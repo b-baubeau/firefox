@@ -14281,6 +14281,26 @@
   value: @IS_NOT_NIGHTLY_BUILD@
   mirror: always
 
+- name: network.http.http3.defense
+  type: RelaxedAtomicUint32
+  value: 0
+  mirror: always
+  rust: true
+
+# When network.http.http3.force-quic-on-all-origins is set, all ConnInfo
+# will be forcing HTTP/3 to connect.
+- name: network.http.http3.force-quic-on-all-origins
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+#- name: network.http.http3.defence_seed
+#  type: RelaxedAtomicUint32
+#  value: 0
+#  mirror: always
+#  rust: true
+
+
 # Send and receive IP ECN marks. Noop if network.http.http3.use_nspr_for_io is
 # true.
 - name: network.http.http3.ecn

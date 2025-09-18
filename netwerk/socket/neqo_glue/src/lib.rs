@@ -226,13 +226,16 @@ impl NeqoHttp3Conn {
             }
         };
 
+
         #[allow(unused_mut)]
         let mut params = ConnectionParameters::default()
             .versions(quic_version, version_list)
             .cc_algorithm(cc_algorithm)
             .max_data(max_data)
             .max_stream_data(StreamType::BiDi, false, max_stream_data)
-            .grease(static_prefs::pref!("security.tls.grease_http3_enable"));
+            .grease(static_prefs::pref!("security.tls.grease_http3_enable"))
+            .set_defense_kind_int(static_prefs::pref!("network.http.http3.defense"));
+        qdebug!("[defense_mod]connection object should have been created with or without defense");
 
         // Set a short timeout when fuzzing.
         #[cfg(feature = "fuzzing")]

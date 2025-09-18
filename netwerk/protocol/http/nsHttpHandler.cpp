@@ -2890,7 +2890,13 @@ void nsHttpHandler::MaybeAddAltSvcForTesting(
     return;
   }
 
-  nsCString* map = mAltSvcMappingTemptativeMap.Get(originHost);
+  //nsCString* map = mAltSvcMappingTemptativeMap.Get(originHost);
+  nsAutoCString wildcard("*");
+  nsCString* map = mAltSvcMappingTemptativeMap.Get(wildcard);
+  if (!map) {
+    map = mAltSvcMappingTemptativeMap.Get(originHost);
+  }
+  // and else if would break the fallback logic
   if (map) {
     int32_t originPort = 80;
     aUri->GetPort(&originPort);

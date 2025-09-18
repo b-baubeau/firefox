@@ -6989,6 +6989,12 @@ nsresult nsHttpChannel::BeginConnect() {
   }
 
   RefPtr<AltSvcMapping> mapping;
+  if (StaticPrefs::network_http_http3_force_quic_on_all_origins()) {
+    LOG(("forcing quic on all origins is set, connInfo should always return h3"));
+    //connInfo = new nsHttpConnectionInfo(host, port, "h3"_ns, mUsername, proxyInfo, originAttributes, isHttps, true, false);
+    connInfo = new nsHttpConnectionInfo(host, port, "h3"_ns, mUsername, proxyInfo, originAttributes, host, port, true);
+  }
+
   if (!mConnectionInfo && LoadAllowAltSvc() &&  // per channel
       !mWebTransportSessionEventListener && (http2Allowed || http3Allowed) &&
       !(mLoadFlags & LOAD_FRESH_CONNECTION) &&

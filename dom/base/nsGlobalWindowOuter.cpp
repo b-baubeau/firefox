@@ -4,27 +4,23 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "mozilla/Assertions.h"
-#include "mozilla/ScopeExit.h"
 #include "nsGlobalWindowOuter.h"
-#include "nsGlobalWindowInner.h"
 
 #include <algorithm>
 
+#include "mozilla/Assertions.h"
 #include "mozilla/MemoryReporting.h"
+#include "mozilla/ScopeExit.h"
+#include "nsGlobalWindowInner.h"
 
 // Local Includes
 #include "Navigator.h"
-#include "nsContentSecurityManager.h"
-#include "nsGlobalWindowOuter.h"
-#include "nsScreen.h"
-#include "nsHistory.h"
-#include "nsDOMNavigationTiming.h"
-#include "nsIDOMStorageManager.h"
-#include "nsISecureBrowserUI.h"
-#include "nsIWebProgressListener.h"
+#include "WindowDestroyedEvent.h"
+#include "WindowNamedPropertiesHandler.h"
 #include "mozilla/AntiTrackingUtils.h"
+#include "mozilla/IntegerPrintfMacros.h"
 #include "mozilla/Result.h"
+#include "mozilla/StorageAccessAPIHelper.h"
 #include "mozilla/dom/AutoPrintEventDispatcher.h"
 #include "mozilla/dom/BindingUtils.h"
 #include "mozilla/dom/BrowserChild.h"
@@ -35,12 +31,12 @@
 #include "mozilla/dom/DocumentInlines.h"
 #include "mozilla/dom/EventTarget.h"
 #include "mozilla/dom/HTMLIFrameElement.h"
-#include "mozilla/dom/LocalStorage.h"
 #include "mozilla/dom/LSObject.h"
-#include "mozilla/dom/Storage.h"
+#include "mozilla/dom/LocalStorage.h"
 #include "mozilla/dom/MaybeCrossOriginObject.h"
 #include "mozilla/dom/Performance.h"
 #include "mozilla/dom/ProxyHandlerUtils.h"
+#include "mozilla/dom/Storage.h"
 #include "mozilla/dom/StorageEvent.h"
 #include "mozilla/dom/StorageEventBinding.h"
 #include "mozilla/dom/StorageNotifierService.h"
@@ -51,61 +47,61 @@
 #include "mozilla/dom/UserActivation.h"
 #include "mozilla/dom/WindowContext.h"
 #include "mozilla/dom/WindowFeatures.h"  // WindowFeatures
+#include "mozilla/dom/WindowGlobalChild.h"
 #include "mozilla/dom/WindowProxyHolder.h"
-#include "mozilla/IntegerPrintfMacros.h"
-#include "mozilla/StorageAccessAPIHelper.h"
-#include "nsBaseCommandController.h"
-#include "nsError.h"
-#include "nsICookieService.h"
-#include "nsISizeOfEventTarget.h"
-#include "nsDOMJSUtils.h"
+#include "mozilla/intl/LocaleService.h"
 #include "nsArrayUtils.h"
+#include "nsBaseCommandController.h"
+#include "nsContentSecurityManager.h"
+#include "nsDOMJSUtils.h"
+#include "nsDOMNavigationTiming.h"
+#include "nsDocShellLoadState.h"
+#include "nsError.h"
+#include "nsFrameSelection.h"
+#include "nsGlobalWindowOuter.h"
+#include "nsHistory.h"
+#include "nsICookieService.h"
+#include "nsIDOMStorageManager.h"
 #include "nsIDocShellTreeOwner.h"
 #include "nsIInterfaceRequestorUtils.h"
 #include "nsIPermissionManager.h"
 #include "nsIScriptContext.h"
+#include "nsISecureBrowserUI.h"
+#include "nsISizeOfEventTarget.h"
+#include "nsIWebProgressListener.h"
+#include "nsNetUtil.h"
+#include "nsPrintfCString.h"
+#include "nsScreen.h"
+#include "nsVariant.h"
 #include "nsWindowMemoryReporter.h"
 #include "nsWindowSizes.h"
 #include "nsWindowWatcher.h"
-#include "WindowNamedPropertiesHandler.h"
-#include "nsFrameSelection.h"
-#include "nsNetUtil.h"
-#include "nsVariant.h"
-#include "nsPrintfCString.h"
-#include "mozilla/intl/LocaleService.h"
-#include "WindowDestroyedEvent.h"
-#include "nsDocShellLoadState.h"
-#include "mozilla/dom/WindowGlobalChild.h"
 
 // Helper Classes
-#include "nsJSUtils.h"
-#include "jsapi.h"
-#include "jsfriendapi.h"
 #include "js/CallAndConstruct.h"    // JS::Call
-#include "js/friend/StackLimits.h"  // js::AutoCheckRecursionLimit
-#include "js/friend/WindowProxy.h"  // js::IsWindowProxy, js::SetWindowProxy
 #include "js/PropertyAndElement.h"  // JS_DefineObject, JS_GetProperty
 #include "js/PropertySpec.h"
 #include "js/RealmIterators.h"
 #include "js/Wrapper.h"
-#include "nsLayoutUtils.h"
-#include "nsReadableUtils.h"
-#include "nsJSEnvironment.h"
-#include "mozilla/dom/ScriptSettings.h"
-#include "mozilla/Preferences.h"
+#include "js/friend/StackLimits.h"  // js::AutoCheckRecursionLimit
+#include "js/friend/WindowProxy.h"  // js::IsWindowProxy, js::SetWindowProxy
+#include "jsapi.h"
+#include "jsfriendapi.h"
 #include "mozilla/Likely.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/SchedulerGroup.h"
 #include "mozilla/SpinEventLoopUntil.h"
 #include "mozilla/Sprintf.h"
 #include "mozilla/Unused.h"
+#include "mozilla/dom/ScriptSettings.h"
+#include "nsJSEnvironment.h"
+#include "nsJSUtils.h"
+#include "nsLayoutUtils.h"
+#include "nsReadableUtils.h"
 
 // Other Classes
-#include "mozilla/dom/BarProps.h"
-#include "nsLayoutStatics.h"
-#include "nsCCUncollectableMarker.h"
-#include "mozilla/dom/WorkerCommon.h"
-#include "mozilla/dom/ToJSValue.h"
-#include "nsJSPrincipals.h"
+#include "AudioChannelService.h"
+#include "PostMessageEvent.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/Components.h"
 #include "mozilla/Debug.h"
@@ -114,66 +110,70 @@
 #include "mozilla/PresShell.h"
 #include "mozilla/ProcessHangMonitor.h"
 #include "mozilla/StaticPrefs_dom.h"
+#include "mozilla/StaticPrefs_fission.h"
 #include "mozilla/StaticPrefs_full_screen_api.h"
 #include "mozilla/StaticPrefs_print.h"
-#include "mozilla/StaticPrefs_fission.h"
 #include "mozilla/ThrottledEventQueue.h"
-#include "AudioChannelService.h"
-#include "nsAboutProtocolUtils.h"
-#include "nsCharTraits.h"  // NS_IS_HIGH/LOW_SURROGATE
-#include "PostMessageEvent.h"
+#include "mozilla/dom/BarProps.h"
 #include "mozilla/dom/DocGroup.h"
+#include "mozilla/dom/ToJSValue.h"
+#include "mozilla/dom/WorkerCommon.h"
 #include "mozilla/net/CookieJarSettings.h"
+#include "nsAboutProtocolUtils.h"
+#include "nsCCUncollectableMarker.h"
+#include "nsCharTraits.h"  // NS_IS_HIGH/LOW_SURROGATE
+#include "nsJSPrincipals.h"
+#include "nsLayoutStatics.h"
 
 // Interfaces Needed
-#include "nsIFrame.h"
-#include "nsCanvasFrame.h"
-#include "nsIWidget.h"
-#include "nsIWidgetListener.h"
-#include "nsIBaseWindow.h"
-#include "nsIDeviceSensors.h"
-#include "nsIContent.h"
-#include "nsIDocShell.h"
-#include "mozilla/dom/Document.h"
 #include "Crypto.h"
-#include "nsDOMString.h"
-#include "nsThreadUtils.h"
-#include "nsILoadContext.h"
-#include "nsView.h"
-#include "nsViewManager.h"
-#include "nsIPrompt.h"
-#include "nsIPromptService.h"
-#include "nsIPromptFactory.h"
-#include "nsIWritablePropertyBag2.h"
-#include "nsIWebNavigation.h"
-#include "nsIWebBrowserChrome.h"
-#include "nsIWebBrowserFind.h"  // For window.find()
-#include "nsComputedDOMStyle.h"
-#include "nsDOMCID.h"
-#include "nsDOMWindowUtils.h"
-#include "nsIWindowWatcher.h"
-#include "nsPIWindowWatcher.h"
-#include "nsIDocumentViewer.h"
-#include "nsIScriptError.h"
-#include "nsISHistory.h"
-#include "nsIControllers.h"
-#include "nsGlobalWindowCommands.h"
-#include "nsQueryObject.h"
-#include "nsContentUtils.h"
-#include "nsCSSProps.h"
-#include "nsIURIFixup.h"
-#include "nsIURIMutator.h"
 #include "mozilla/EventDispatcher.h"
 #include "mozilla/EventStateManager.h"
 #include "mozilla/ScrollContainerFrame.h"
-#include "nsIObserverService.h"
-#include "nsFocusManager.h"
-#include "nsIAppWindow.h"
-#include "nsServiceManagerUtils.h"
 #include "mozilla/dom/CustomEvent.h"
-#include "nsIScreenManager.h"
+#include "mozilla/dom/Document.h"
+#include "nsCSSProps.h"
+#include "nsCanvasFrame.h"
+#include "nsComputedDOMStyle.h"
+#include "nsContentUtils.h"
+#include "nsDOMCID.h"
+#include "nsDOMString.h"
+#include "nsDOMWindowUtils.h"
+#include "nsFocusManager.h"
+#include "nsGlobalWindowCommands.h"
+#include "nsIAppWindow.h"
+#include "nsIBaseWindow.h"
 #include "nsIClassifiedChannel.h"
+#include "nsIContent.h"
+#include "nsIControllers.h"
+#include "nsIDeviceSensors.h"
+#include "nsIDocShell.h"
+#include "nsIDocumentViewer.h"
+#include "nsIFrame.h"
+#include "nsILoadContext.h"
+#include "nsIObserverService.h"
+#include "nsIPrompt.h"
+#include "nsIPromptFactory.h"
+#include "nsIPromptService.h"
+#include "nsISHistory.h"
+#include "nsIScreenManager.h"
+#include "nsIScriptError.h"
+#include "nsIURIFixup.h"
+#include "nsIURIMutator.h"
+#include "nsIWebBrowserChrome.h"
+#include "nsIWebBrowserFind.h"  // For window.find()
+#include "nsIWebNavigation.h"
+#include "nsIWidget.h"
+#include "nsIWidgetListener.h"
+#include "nsIWindowWatcher.h"
+#include "nsIWritablePropertyBag2.h"
 #include "nsIXULRuntime.h"
+#include "nsPIWindowWatcher.h"
+#include "nsQueryObject.h"
+#include "nsServiceManagerUtils.h"
+#include "nsThreadUtils.h"
+#include "nsView.h"
+#include "nsViewManager.h"
 #include "xpcprivate.h"
 
 #ifdef NS_PRINTING
@@ -182,75 +182,66 @@
 #  include "nsIWebBrowserPrint.h"
 #endif
 
-#include "nsWindowRoot.h"
-#include "nsNetCID.h"
-#include "nsIArray.h"
-
-#include "nsIDOMXULCommandDispatcher.h"
-
+#include "AccessCheck.h"
+#include "FxRWindowManager.h"
+#include "VRShMem.h"
+#include "gfxVR.h"
+#include "mozilla/BasePrincipal.h"
+#include "mozilla/DOMEventTargetHelper.h"
 #include "mozilla/GlobalKeyListener.h"
-
-#include "nsIDragService.h"
-#include "mozilla/dom/Element.h"
-#include "mozilla/dom/Selection.h"
-#include "nsFrameLoader.h"
-#include "nsFrameLoaderOwner.h"
-#include "nsXPCOMCID.h"
 #include "mozilla/Logging.h"
 #include "mozilla/ProfilerMarkers.h"
-#include "prenv.h"
-
-#include "mozilla/dom/IDBFactory.h"
-#include "mozilla/dom/MessageChannel.h"
-#include "mozilla/dom/Promise.h"
-
+#include "mozilla/Services.h"
+#include "mozilla/dom/AudioContext.h"
+#include "mozilla/dom/BrowsingContextGroup.h"
+#include "mozilla/dom/Console.h"
+#include "mozilla/dom/Element.h"
+#include "mozilla/dom/Fetch.h"
+#include "mozilla/dom/FunctionBinding.h"
 #include "mozilla/dom/Gamepad.h"
 #include "mozilla/dom/GamepadManager.h"
-
-#include "gfxVR.h"
-#include "VRShMem.h"
-#include "FxRWindowManager.h"
+#include "mozilla/dom/HashChangeEvent.h"
+#include "mozilla/dom/IDBFactory.h"
+#include "mozilla/dom/ImageBitmap.h"
+#include "mozilla/dom/ImageBitmapBinding.h"
+#include "mozilla/dom/IntlUtils.h"
+#include "mozilla/dom/Location.h"
+#include "mozilla/dom/MediaQueryList.h"
+#include "mozilla/dom/MessageChannel.h"
+#include "mozilla/dom/NavigatorBinding.h"
+#include "mozilla/dom/PopStateEvent.h"
+#include "mozilla/dom/PopupBlockedEvent.h"
+#include "mozilla/dom/PrimitiveConversions.h"
+#include "mozilla/dom/Promise.h"
+#include "mozilla/dom/RedirectBlockedEvent.h"
+#include "mozilla/dom/Selection.h"
+#include "mozilla/dom/ServiceWorkerRegistration.h"
 #include "mozilla/dom/VRDisplay.h"
 #include "mozilla/dom/VRDisplayEvent.h"
 #include "mozilla/dom/VRDisplayEventBinding.h"
 #include "mozilla/dom/VREventObserver.h"
-
-#include "nsRefreshDriver.h"
-
-#include "mozilla/extensions/WebExtensionPolicy.h"
-
-#include "mozilla/BasePrincipal.h"
-#include "mozilla/Services.h"
-#include "mozilla/Telemetry.h"
-#include "mozilla/dom/Location.h"
-#include "nsHTMLDocument.h"
-#include "nsWrapperCacheInlines.h"
-#include "mozilla/DOMEventTargetHelper.h"
-#include "prrng.h"
-#include "nsSandboxFlags.h"
-#include "nsXULControllers.h"
-#include "mozilla/dom/AudioContext.h"
-#include "mozilla/dom/BrowserElementDictionariesBinding.h"
-#include "mozilla/dom/BrowsingContextGroup.h"
-#include "mozilla/dom/cache/CacheStorage.h"
-#include "mozilla/dom/Console.h"
-#include "mozilla/dom/Fetch.h"
-#include "mozilla/dom/FunctionBinding.h"
-#include "mozilla/dom/HashChangeEvent.h"
-#include "mozilla/dom/IntlUtils.h"
-#include "mozilla/dom/PopStateEvent.h"
-#include "mozilla/dom/PopupBlockedEvent.h"
-#include "mozilla/dom/PrimitiveConversions.h"
-#include "mozilla/dom/WindowBinding.h"
-#include "nsIBrowserChild.h"
-#include "mozilla/dom/MediaQueryList.h"
-#include "mozilla/dom/NavigatorBinding.h"
-#include "mozilla/dom/ImageBitmap.h"
-#include "mozilla/dom/ImageBitmapBinding.h"
-#include "mozilla/dom/ServiceWorkerRegistration.h"
 #include "mozilla/dom/WebIDLGlobalNameHash.h"
+#include "mozilla/dom/WindowBinding.h"
 #include "mozilla/dom/Worklet.h"
-#include "AccessCheck.h"
+#include "mozilla/dom/cache/CacheStorage.h"
+#include "mozilla/extensions/WebExtensionPolicy.h"
+#include "mozilla/glean/DomMetrics.h"
+#include "nsFrameLoader.h"
+#include "nsFrameLoaderOwner.h"
+#include "nsHTMLDocument.h"
+#include "nsIArray.h"
+#include "nsIBrowserChild.h"
+#include "nsIDOMXULCommandDispatcher.h"
+#include "nsIDragService.h"
+#include "nsNetCID.h"
+#include "nsRefreshDriver.h"
+#include "nsSandboxFlags.h"
+#include "nsWindowRoot.h"
+#include "nsWrapperCacheInlines.h"
+#include "nsXPCOMCID.h"
+#include "nsXULControllers.h"
+#include "prenv.h"
+#include "prrng.h"
 
 #ifdef MOZ_WEBSPEECH
 #  include "mozilla/dom/SpeechSynthesis.h"
@@ -1503,9 +1494,10 @@ void nsGlobalWindowOuter::ClearControllers() {
     while (count--) {
       nsCOMPtr<nsIController> controller;
       mControllers->GetControllerAt(count, getter_AddRefs(controller));
-
-      nsCOMPtr<nsIControllerContext> context = do_QueryInterface(controller);
-      if (context) context->SetCommandContext(nullptr);
+      if (nsCOMPtr<nsBaseCommandController> context =
+              do_QueryInterface(controller)) {
+        context->SetContext(nullptr);
+      }
     }
 
     mControllers = nullptr;
@@ -1757,7 +1749,7 @@ bool nsGlobalWindowOuter::WouldReuseInnerWindow(Document* aNewDocument) {
 }
 
 void nsGlobalWindowOuter::SetInitialPrincipal(
-    nsIPrincipal* aNewWindowPrincipal, nsIContentSecurityPolicy* aCSP,
+    nsIPrincipal* aNewWindowPrincipal, nsIPolicyContainer* aPolicyContainer,
     const Maybe<nsILoadInfo::CrossOriginEmbedderPolicy>& aCOEP) {
   // We should never create windows with an expanded principal.
   // If we have a system principal, make sure we're not using it for a content
@@ -1792,7 +1784,7 @@ void nsGlobalWindowOuter::SetInitialPrincipal(
   // the new window finishes navigating and gets a real storage principal.
   nsDocShell::Cast(GetDocShell())
       ->CreateAboutBlankDocumentViewer(aNewWindowPrincipal, aNewWindowPrincipal,
-                                       aCSP, nullptr,
+                                       aPolicyContainer, nullptr,
                                        /* aIsInitialDocument */ true, aCOEP);
 
   if (mDoc) {
@@ -1808,16 +1800,12 @@ void nsGlobalWindowOuter::SetInitialPrincipal(
   }
 }
 
-#define WINDOWSTATEHOLDER_IID                        \
-  {                                                  \
-    0x0b917c3e, 0xbd50, 0x4683, {                    \
-      0xaf, 0xc9, 0xc7, 0x81, 0x07, 0xae, 0x33, 0x26 \
-    }                                                \
-  }
+#define WINDOWSTATEHOLDER_IID \
+  {0x0b917c3e, 0xbd50, 0x4683, {0xaf, 0xc9, 0xc7, 0x81, 0x07, 0xae, 0x33, 0x26}}
 
 class WindowStateHolder final : public nsISupports {
  public:
-  NS_DECLARE_STATIC_IID_ACCESSOR(WINDOWSTATEHOLDER_IID)
+  NS_INLINE_DECL_STATIC_IID(WINDOWSTATEHOLDER_IID)
   NS_DECL_ISUPPORTS
 
   explicit WindowStateHolder(nsGlobalWindowInner* aWindow);
@@ -1837,8 +1825,6 @@ class WindowStateHolder final : public nsISupports {
   // window ends up recalculating it anyway.
   JS::PersistentRooted<JSObject*> mInnerWindowReflector;
 };
-
-NS_DEFINE_STATIC_IID_ACCESSOR(WindowStateHolder, WINDOWSTATEHOLDER_IID)
 
 WindowStateHolder::WindowStateHolder(nsGlobalWindowInner* aWindow)
     : mInnerWindow(aWindow),
@@ -1955,7 +1941,8 @@ static JS::CompartmentIterResult FindSameOriginCompartment(
   }
 
   auto* compartmentPrivate = xpc::CompartmentPrivate::Get(aCompartment);
-  if (!compartmentPrivate->CanShareCompartmentWith(data->principal)) {
+  if (!compartmentPrivate ||
+      !compartmentPrivate->CanShareCompartmentWith(data->principal)) {
     // Can't reuse this one, keep going.
     return JS::CompartmentIterResult::KeepGoing;
   }
@@ -2046,7 +2033,9 @@ static nsresult CreateNativeGlobalForInner(
       options, principal->IsSystemPrincipal(), aIsSecureContext,
       aDocument->ShouldResistFingerprinting(RFPTarget::JSDateTimeUTC),
       aDocument->ShouldResistFingerprinting(RFPTarget::JSMathFdlibm),
-      aDocument->ShouldResistFingerprinting(RFPTarget::JSLocale));
+      aDocument->ShouldResistFingerprinting(RFPTarget::JSLocale),
+      aDocument->GetBrowsingContext()->Top()->GetLanguageOverride(),
+      aDocument->GetBrowsingContext()->Top()->GetTimezoneOverride());
 
   // Determine if we need the Components object.
   bool needComponents = principal->IsSystemPrincipal();
@@ -2228,7 +2217,9 @@ nsresult nsGlobalWindowOuter::SetNewDocument(Document* aDocument,
       newInnerGlobal = newInnerWindow->GetWrapper();
     } else {
       newInnerWindow = nsGlobalWindowInner::Create(this, thisChrome, aActor);
-      if (StaticPrefs::dom_timeout_defer_during_load()) {
+      if (StaticPrefs::dom_timeout_defer_during_load() &&
+          !aDocument->NodePrincipal()->IsURIInPrefList(
+              "dom.timeout.defer_during_load.force-disable")) {
         // ensure the initial loading state is known
         newInnerWindow->SetActiveLoadingState(
             aDocument->GetReadyStateEnum() ==
@@ -3303,10 +3294,10 @@ Nullable<WindowProxyHolder> nsGlobalWindowOuter::IndexedGetterOuter(
   BrowsingContext* bc = GetBrowsingContext();
   NS_ENSURE_TRUE(bc, nullptr);
 
-  Span<RefPtr<BrowsingContext>> children = bc->NonSyntheticChildren();
+  BrowsingContext* child = bc->NonSyntheticLightDOMChildAt(aIndex);
 
-  if (aIndex < children.Length()) {
-    return WindowProxyHolder(children[aIndex]);
+  if (child) {
+    return WindowProxyHolder(child);
   }
   return nullptr;
 }
@@ -3328,7 +3319,7 @@ nsIControllers* nsGlobalWindowOuter::GetControllersOuter(ErrorResult& aError) {
     }
 
     mControllers->InsertControllerAt(0, commandController);
-    commandController->SetCommandContext(static_cast<nsIDOMWindow*>(this));
+    commandController->SetContext(this);
   }
 
   return mControllers;
@@ -3803,7 +3794,8 @@ double nsGlobalWindowOuter::GetScrollYOuter() { return GetScrollXY(false).y; }
 
 uint32_t nsGlobalWindowOuter::Length() {
   BrowsingContext* bc = GetBrowsingContext();
-  return bc ? bc->NonSyntheticChildren().Length() : 0;
+  NS_ENSURE_TRUE(bc, 0);
+  return bc->NonSyntheticLightDOMChildrenCount();
 }
 
 Nullable<WindowProxyHolder> nsGlobalWindowOuter::GetTopOuter() {
@@ -3836,43 +3828,6 @@ bool nsGlobalWindowOuter::DispatchCustomEvent(
   }
 
   return defaultActionEnabled;
-}
-
-bool nsGlobalWindowOuter::DispatchResizeEvent(const CSSIntSize& aSize) {
-  ErrorResult res;
-  RefPtr<Event> domEvent =
-      mDoc->CreateEvent(u"CustomEvent"_ns, CallerType::System, res);
-  if (res.Failed()) {
-    return false;
-  }
-
-  // We don't init the AutoJSAPI with ourselves because we don't want it
-  // reporting errors to our onerror handlers.
-  AutoJSAPI jsapi;
-  jsapi.Init();
-  JSContext* cx = jsapi.cx();
-  JSAutoRealm ar(cx, GetWrapperPreserveColor());
-
-  DOMWindowResizeEventDetail detail;
-  detail.mWidth = aSize.width;
-  detail.mHeight = aSize.height;
-  JS::Rooted<JS::Value> detailValue(cx);
-  if (!ToJSValue(cx, detail, &detailValue)) {
-    return false;
-  }
-
-  CustomEvent* customEvent = static_cast<CustomEvent*>(domEvent.get());
-  customEvent->InitCustomEvent(cx, u"DOMWindowResize"_ns,
-                               /* aCanBubble = */ true,
-                               /* aCancelable = */ true, detailValue);
-
-  domEvent->SetTrusted(true);
-  domEvent->WidgetEventPtr()->mFlags.mOnlyChromeDispatch = true;
-
-  nsCOMPtr<EventTarget> target = this;
-  domEvent->SetTarget(target);
-
-  return target->DispatchEvent(*domEvent, CallerType::System, IgnoreErrors());
 }
 
 bool nsGlobalWindowOuter::WindowExists(const nsAString& aName,
@@ -4104,8 +4059,8 @@ FullscreenTransitionTask::Run() {
     NS_NewTimerWithObserver(getter_AddRefs(mTimer), observer, timeout,
                             nsITimer::TYPE_ONE_SHOT);
   } else if (stage == eAfterToggle) {
-    Telemetry::AccumulateTimeDelta(Telemetry::FULLSCREEN_TRANSITION_BLACK_MS,
-                                   mFullscreenChangeStartTime);
+    glean::dom::fullscreen_transition_black.AccumulateRawDuration(
+        TimeStamp::Now() - mFullscreenChangeStartTime);
     mWidget->PerformFullscreenTransition(nsIWidget::eAfterFullscreenToggle,
                                          mDuration.mFadeOut, mTransitionData,
                                          this);
@@ -4978,9 +4933,8 @@ void nsGlobalWindowOuter::PrintOuter(ErrorResult& aError) {
     }
   });
 
-  const bool forPreview =
-      !StaticPrefs::print_always_print_silent() &&
-      !Preferences::GetBool("print.prefer_system_dialog", false);
+  const bool forPreview = !StaticPrefs::print_always_print_silent() &&
+                          !StaticPrefs::print_prefer_system_dialog();
   Print(nullptr, nullptr, nullptr, nullptr, IsPreview(forPreview),
         IsForWindowDotPrint::Yes, nullptr, nullptr, aError);
 #endif
@@ -5177,8 +5131,11 @@ Nullable<WindowProxyHolder> nsGlobalWindowOuter::Print(
     // The exception is if we're using the passed-in aCachedBrowsingContext, in
     // which case this is the second print with this static document clone that
     // we created the first time through, and we are responsible for cleaning it
-    // up.
-    closeWindowAfterPrint = usingCachedBrowsingContext;
+    // up. There's also an exception if we're directly using the system print
+    // dialog rather than our preview panel, because in this case the preview
+    // will not take care of cleaning up the cloned doc.
+    closeWindowAfterPrint =
+        usingCachedBrowsingContext || StaticPrefs::print_prefer_system_dialog();
   } else {
     // In this case the document was not a static clone, so we made a static
     // clone for printing purposes and must clean it up after the print is done.
@@ -5206,20 +5163,29 @@ Nullable<WindowProxyHolder> nsGlobalWindowOuter::Print(
     }
   }
 
-  // When using window.print() with the new UI, we usually want to block until
-  // the print dialog is hidden. But we can't really do that if we have print
-  // callbacks, because we are inside a sync operation, and we want to run
-  // microtasks / etc that the print callbacks may create. It is really awkward
-  // to have this subtle behavior difference...
-  //
-  // We also want to do this for fuzzing, so that they can test window.print().
+  // Check whether we're in a case where we need to block in order for
+  // window.print() to function properly:
   const bool shouldBlock = [&] {
     if (aForWindowDotPrint == IsForWindowDotPrint::No) {
+      // We're not doing window.print; no need to block.
       return false;
     }
-    if (aIsPreview == IsPreview::Yes) {
+
+    // When window.print() spawns a print dialog (either our own tab-modal
+    // dialog or the system-print dialog), we usually want window.print() to
+    // block until the print dialog is hidden. But we can't really do that if
+    // we have print callbacks (mozPrintCallback), because we are inside a sync
+    // operation, and we want to run microtasks / etc that the print callbacks
+    // may create. It is really awkward to have this subtle behavior
+    // difference...
+    if (aIsPreview == IsPreview::Yes ||
+        StaticPrefs::print_prefer_system_dialog()) {
       return !hasPrintCallbacks;
     }
+
+    // We also want to allow window.print() to block for fuzzing, so that
+    // fuzzers can test either behavior without needing to interact with a
+    // dialog.
     return StaticPrefs::dom_window_print_fuzzing_block_while_printing();
   }();
 
@@ -5446,9 +5412,12 @@ already_AddRefed<nsPIWindowRoot> nsGlobalWindowOuter::GetTopWindowRoot() {
 }
 
 void nsGlobalWindowOuter::FirePopupBlockedEvent(
-    Document* aDoc, nsIURI* aPopupURI, const nsAString& aPopupWindowName,
+    nsIURI* aPopupURI, const nsAString& aPopupWindowName,
     const nsAString& aPopupWindowFeatures) {
-  MOZ_ASSERT(aDoc);
+  Document* doc = GetDoc();
+  if (!doc) {
+    return;
+  }
 
   // Fire a "DOMPopupBlocked" event so that the UI can hear about
   // blocked popups.
@@ -5463,11 +5432,32 @@ void nsGlobalWindowOuter::FirePopupBlockedEvent(
   init.mPopupWindowFeatures = aPopupWindowFeatures;
 
   RefPtr<PopupBlockedEvent> event =
-      PopupBlockedEvent::Constructor(aDoc, u"DOMPopupBlocked"_ns, init);
-
+      PopupBlockedEvent::Constructor(doc, u"DOMPopupBlocked"_ns, init);
   event->SetTrusted(true);
 
-  aDoc->DispatchEvent(*event);
+  doc->DispatchEvent(*event);
+}
+
+void nsGlobalWindowOuter::FireRedirectBlockedEvent(nsIURI* aRedirectURI) {
+  Document* doc = GetDoc();
+  if (!doc) {
+    return;
+  }
+
+  // Fire a "DOMRedirectBlocked" event so that the UI can hear about
+  // blocked redirects.
+  RedirectBlockedEventInit init;
+  init.mBubbles = true;
+  init.mCancelable = true;
+  init.mRequestingWindow = GetCurrentInnerWindowInternal(this);
+  init.mRedirectURI = aRedirectURI;
+
+  RefPtr<RedirectBlockedEvent> event =
+      RedirectBlockedEvent::Constructor(doc, u"DOMRedirectBlocked"_ns, init);
+  event->SetTrusted(true);
+  event->WidgetEventPtr()->mFlags.mOnlyChromeDispatch = true;
+
+  doc->DispatchEvent(*event);
 }
 
 // static
@@ -5480,32 +5470,6 @@ bool nsGlobalWindowOuter::CanSetProperty(const char* aPrefName) {
   // If the pref is set to true, we can not set the property
   // and vice versa.
   return !Preferences::GetBool(aPrefName, true);
-}
-
-/* If a window open is blocked, fire the appropriate DOM events. */
-void nsGlobalWindowOuter::FireAbuseEvents(
-    const nsACString& aPopupURL, const nsAString& aPopupWindowName,
-    const nsAString& aPopupWindowFeatures) {
-  // fetch the URI of the window requesting the opened window
-  nsCOMPtr<Document> currentDoc = GetDoc();
-  nsCOMPtr<nsIURI> popupURI;
-
-  // build the URI of the would-have-been popup window
-  // (see nsWindowWatcher::URIfromURL)
-
-  // first, fetch the opener's base URI
-
-  nsIURI* baseURL = nullptr;
-
-  nsCOMPtr<Document> doc = GetEntryDocument();
-  if (doc) baseURL = doc->GetDocBaseURI();
-
-  // use the base URI to build what would have been the popup's URI
-  Unused << NS_NewURI(getter_AddRefs(popupURI), aPopupURL, nullptr, baseURL);
-
-  // fire an event block full of informative URIs
-  FirePopupBlockedEvent(currentDoc, popupURI, aPopupWindowName,
-                        aPopupWindowFeatures);
 }
 
 Nullable<WindowProxyHolder> nsGlobalWindowOuter::OpenOuter(
@@ -5959,9 +5923,12 @@ void nsGlobalWindowOuter::CloseOuter(bool aTrustedCaller) {
     nsresult rv = mDoc->GetURL(url);
     NS_ENSURE_SUCCESS_VOID(rv);
 
+    RefPtr<ChildSHistory> csh =
+        nsDocShell::Cast(mDocShell)->GetSessionHistory();
+
     if (!StringBeginsWith(url, u"about:neterror"_ns) &&
         !mBrowsingContext->GetTopLevelCreatedByWebContent() &&
-        !aTrustedCaller && !IsOnlyTopLevelDocumentInSHistory()) {
+        !aTrustedCaller && csh && csh->Count() > 1) {
       bool allowClose =
           mAllowScriptsToClose ||
           Preferences::GetBool("dom.allow_scripts_to_close_windows", true);
@@ -6002,23 +5969,6 @@ void nsGlobalWindowOuter::CloseOuter(bool aTrustedCaller) {
   }
 
   FinalClose();
-}
-
-bool nsGlobalWindowOuter::IsOnlyTopLevelDocumentInSHistory() {
-  NS_ENSURE_TRUE(mDocShell && mBrowsingContext, false);
-  // Disabled since IsFrame() is buggy in Fission
-  // MOZ_ASSERT(mBrowsingContext->IsTop());
-
-  if (mozilla::SessionHistoryInParent()) {
-    return mBrowsingContext->GetIsSingleToplevelInHistory();
-  }
-
-  RefPtr<ChildSHistory> csh = nsDocShell::Cast(mDocShell)->GetSessionHistory();
-  if (csh && csh->LegacySHistory()) {
-    return csh->LegacySHistory()->IsEmptyOrHasEntriesForSingleTopLevelPage();
-  }
-
-  return false;
 }
 
 nsresult nsGlobalWindowOuter::Close() {
@@ -6501,37 +6451,29 @@ Location* nsGlobalWindowOuter::GetLocation() {
 }
 
 void nsGlobalWindowOuter::SetIsBackground(bool aIsBackground) {
-  bool changed = aIsBackground != IsBackground();
+  const bool changed = aIsBackground != IsBackground();
   SetIsBackgroundInternal(aIsBackground);
 
   nsGlobalWindowInner* inner = GetCurrentInnerWindowInternal(this);
-
-  if (inner && changed) {
-    inner->UpdateBackgroundState();
-  }
-
-  if (aIsBackground) {
-    // Notify gamepadManager we are at the background window,
-    // we need to stop vibrate.
-    // Stop the vr telemery time spent when it switches to
-    // the background window.
-    if (inner && changed) {
-      inner->StopGamepadHaptics();
-      inner->StopVRActivity();
-      // true is for asking to set the delta time to
-      // the telemetry.
-      inner->ResetVRTelemetry(true);
-    }
+  if (!inner) {
     return;
   }
 
-  if (inner) {
-    // When switching to be as a top tab, restart the telemetry.
-    // false is for only resetting the timestamp.
-    inner->ResetVRTelemetry(false);
-    inner->SyncGamepadState();
-    inner->StartVRActivity();
+  if (changed) {
+    inner->UpdateBackgroundState();
+    if (aIsBackground) {
+      // Notify gamepadManager we are at the background window,
+      // we need to stop vibrate.
+      // Stop the vr telemery time spent when it switches to
+      // the background window.
+      inner->StopGamepadHaptics();
+      inner->StopVRActivity();
+      return;
+    }
   }
+  // FIXME: Why doing this even if not changed?
+  inner->SyncGamepadState();
+  inner->StartVRActivity();
 }
 
 void nsGlobalWindowOuter::SetIsBackgroundInternal(bool aIsBackground) {
@@ -6650,7 +6592,7 @@ bool nsGlobalWindowOuter::IsSuspended() const {
   if (!mInnerWindow) {
     return true;
   }
-  return mInnerWindow->IsSuspended();
+  return nsGlobalWindowInner::Cast(mInnerWindow)->IsSuspended();
 }
 
 bool nsGlobalWindowOuter::IsFrozen() const {
@@ -6659,7 +6601,7 @@ bool nsGlobalWindowOuter::IsFrozen() const {
   if (!mInnerWindow) {
     return true;
   }
-  return mInnerWindow->IsFrozen();
+  return nsGlobalWindowInner::Cast(mInnerWindow)->IsFrozen();
 }
 
 nsresult nsGlobalWindowOuter::FireDelayedDOMEvents(bool aIncludeSubWindows) {
@@ -6783,8 +6725,9 @@ nsresult nsGlobalWindowOuter::OpenInternal(
   nsCOMPtr<nsIURI> uri;
 
   // It's important to do this security check before determining whether this
-  // window opening should be blocked, to ensure that we don't FireAbuseEvents
-  // for a window opening that wouldn't have succeeded in the first place.
+  // window opening should be blocked, to ensure that we don't
+  // FirePopupBlockedEvent for a window opening that wouldn't have
+  // succeeded in the first place.
   if (!aUrl.IsEmpty()) {
     // It's safe to skip the security check below if we're a dialog because
     // window.openDialog is not callable from content script. See bug 56851.
@@ -6833,7 +6776,7 @@ nsresult nsGlobalWindowOuter::OpenInternal(
         }
       }
 
-      FireAbuseEvents(aUrl, windowName, aOptions);
+      FirePopupBlockedEvent(uri, windowName, aOptions);
       return aDoJSFixups ? NS_OK : NS_ERROR_FAILURE;
     }
   }
@@ -6943,6 +6886,13 @@ nsresult nsGlobalWindowOuter::OpenInternal(
 void nsGlobalWindowOuter::MaybeAllowStorageForOpenedWindow(nsIURI* aURI) {
   nsGlobalWindowInner* inner = GetCurrentInnerWindowInternal(this);
   if (NS_WARN_IF(!inner)) {
+    return;
+  }
+
+  // Don't trigger the heuristic for third-party trackers.
+  if (StaticPrefs::
+          privacy_restrict3rdpartystorage_heuristic_exclude_third_party_trackers() &&
+      nsContentUtils::IsThirdPartyTrackingResourceWindow(inner)) {
     return;
   }
 

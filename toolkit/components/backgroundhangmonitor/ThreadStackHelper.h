@@ -33,9 +33,9 @@
 #    define MOZ_THREADSTACKHELPER_NATIVE_STACK
 #  endif
 
-// Android x86 builds consistently crash in the Background Hang Reporter. bug
-// 1368520.
-#  if defined(__ANDROID__)
+// There are frequent crashes on Android 32 bit ARM builds during EHABI
+// stackwalking. See bug 1969481.
+#  if defined(__ANDROID__) && defined(__arm__)
 #    undef MOZ_THREADSTACKHELPER_PROFILING_STACK
 #    undef MOZ_THREADSTACKHELPER_NATIVE_STACK
 #  endif

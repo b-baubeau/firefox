@@ -25,8 +25,6 @@
 /* These values are private to the JS engine. */
 namespace js {
 
-class NurseryDecommitTask;
-
 JS_PUBLIC_API bool CurrentThreadCanAccessZone(JS::Zone* zone);
 
 // To prevent false sharing, some data structures are aligned to a typical cache
@@ -53,6 +51,7 @@ const size_t PageShift = 12;
 // Expected page size, so we could initialze ArenasPerPage at compile-time.
 // The actual system page size should be queried by SystemPageSize().
 const size_t PageSize = size_t(1) << PageShift;
+const size_t PageMask = PageSize - 1;
 constexpr size_t ArenasPerPage = PageSize / ArenaSize;
 
 const size_t ChunkShift = 20;
@@ -85,6 +84,7 @@ const size_t ArenaBitmapWords = HowMany(ArenaBitmapBits, JS_BITS_PER_WORD);
 enum class ChunkKind : uint8_t {
   Invalid = 0,
   TenuredArenas,
+  Buffers,
   NurseryToSpace,
   NurseryFromSpace
 };
@@ -113,18 +113,31 @@ class ChunkBase {
         runtime(rt),
         kind(kind),
         nurseryChunkIndex(chunkIndex) {
-    MOZ_ASSERT(kind == ChunkKind::NurseryFromSpace ||
-               kind == ChunkKind::NurseryToSpace);
+    MOZ_ASSERT(isNurseryChunk());
     MOZ_ASSERT((uintptr_t(this) & ChunkMask) == 0);
     MOZ_ASSERT(storeBuffer);
   }
 
+  ChunkBase(JSRuntime* rt, ChunkKind kind)
+      : storeBuffer(nullptr),
+        runtime(rt),
+        kind(kind),
+        nurseryChunkIndex(UINT8_MAX) {}
+
  public:
   ChunkKind getKind() const {
-    MOZ_ASSERT_IF(storeBuffer, kind == ChunkKind::NurseryToSpace ||
-                                   kind == ChunkKind::NurseryFromSpace);
-    MOZ_ASSERT_IF(!storeBuffer, kind == ChunkKind::TenuredArenas);
+    MOZ_ASSERT_IF(storeBuffer, isNurseryChunk());
+    MOZ_ASSERT_IF(!storeBuffer, isTenuredChunk());
     return kind;
+  }
+
+  bool isNurseryChunk() const {
+    return kind == ChunkKind::NurseryToSpace ||
+           kind == ChunkKind::NurseryFromSpace;
+  }
+
+  bool isTenuredChunk() const {
+    return kind == ChunkKind::TenuredArenas || kind == ChunkKind::Buffers;
   }
 
   // The store buffer for pointers from tenured things to things in this
@@ -152,6 +165,9 @@ struct ArenaChunkInfo {
 
   /* Number of free, committed arenas. */
   uint32_t numArenasFreeCommitted;
+
+  /* Whether this chunk is the chunk currently being allocated from. */
+  bool isCurrentChunk = false;
 };
 
 /*
@@ -207,11 +223,57 @@ static_assert(ArenasPerChunk == 252,
 
 const size_t FirstArenaOffset = ChunkSize - ArenasPerChunk * ArenaSize;
 
-// Mark bitmaps are atomic because they can be written by gray unmarking on the
-// main thread while read by sweeping on a background thread. The former does
-// not affect the result of the latter.
-using MarkBitmapWord = mozilla::Atomic<uintptr_t, mozilla::Relaxed>;
-static constexpr size_t MarkBitmapWordBits = sizeof(MarkBitmapWord) * CHAR_BIT;
+using AtomicBitmapWord = mozilla::Atomic<uintptr_t, mozilla::Relaxed>;
+
+// A bitmap backed by atomic storage.
+template <size_t N>
+class AtomicBitmap {
+ public:
+  static constexpr size_t BitCount = N;
+
+  using Word = AtomicBitmapWord;
+  static constexpr size_t BitsPerWord = sizeof(Word) * CHAR_BIT;
+
+  static_assert(N % BitsPerWord == 0);
+  static constexpr size_t WordCount = N / BitsPerWord;
+
+ private:
+  Word bitmap[WordCount];
+
+  static uintptr_t BitMask(size_t bit) {
+    MOZ_ASSERT(bit < N);
+    return uintptr_t(1) << (bit % BitsPerWord);
+  }
+
+ public:
+  bool getBit(size_t bit) const {
+    return getWord(bit / BitsPerWord) & BitMask(bit);
+  }
+
+  void setBit(size_t bit, bool value) {
+    Word& word = wordRef(bit / BitsPerWord);
+    if (value) {
+      word |= BitMask(bit);
+    } else {
+      word &= ~BitMask(bit);
+    }
+  }
+
+  uintptr_t getWord(size_t index) const {
+    MOZ_ASSERT(index < WordCount);
+    return bitmap[index];
+  }
+  Word& wordRef(size_t index) {
+    MOZ_ASSERT(index < WordCount);
+    return bitmap[index];
+  }
+
+  inline bool isEmpty() const;
+  inline void clear();
+  inline void copyFrom(const AtomicBitmap& other);
+
+  class Iter;
+};
 
 /*
  * Live objects are marked black or gray. Everything reachable from a JS root is
@@ -229,77 +291,82 @@ enum class ColorBit : uint32_t { BlackBit = 0, GrayOrBlackBit = 1 };
 // cell is.
 enum class MarkColor : uint8_t { Gray = 1, Black = 2 };
 
+static constexpr size_t ChunkMarkBitCount =
+    (ChunkSize - FirstArenaOffset) / CellBytesPerMarkBit;
+
 // Mark bitmap for a tenured heap chunk.
-template <size_t BytesPerMarkBit, size_t FirstThingOffset>
-class alignas(TypicalCacheLineSize) MarkBitmap {
-  static constexpr size_t ByteCount =
-      (ChunkSize - FirstThingOffset) / BytesPerMarkBit;
-  static constexpr size_t WordCount = HowMany(ByteCount, MarkBitmapWordBits);
-  MarkBitmapWord bitmap[WordCount];
+//
+// Mark bitmaps are atomic because they can be written by gray unmarking on the
+// main thread while read by sweeping on a background thread. The former does
+// not affect the result of the latter.
+class alignas(TypicalCacheLineSize) ChunkMarkBitmap
+    : protected AtomicBitmap<ChunkMarkBitCount> {
+  using Bitmap = AtomicBitmap<ChunkMarkBitCount>;
 
  public:
+  using Bitmap::BitsPerWord;
+  using Bitmap::WordCount;
+
   static constexpr size_t FirstThingAdjustmentBits =
-      FirstThingOffset / BytesPerMarkBit;
-
+      FirstArenaOffset / CellBytesPerMarkBit;
+  static_assert(FirstThingAdjustmentBits % BitsPerWord == 0);
   static constexpr size_t FirstThingAdjustmentWords =
-      FirstThingAdjustmentBits / MarkBitmapWordBits;
+      FirstThingAdjustmentBits / BitsPerWord;
 
-  MOZ_ALWAYS_INLINE void getMarkWordAndMask(const TenuredCell* cell,
-                                            ColorBit colorBit,
-                                            MarkBitmapWord** wordp,
-                                            uintptr_t* maskp) {
+  MOZ_ALWAYS_INLINE void getMarkWordAndMask(const void* cell, ColorBit colorBit,
+                                            Word** wordp, uintptr_t* maskp) {
     // Note: the JIT pre-barrier trampolines inline this code. Update
     // MacroAssembler::emitPreBarrierFastPath code too when making changes here!
 
     MOZ_ASSERT(size_t(colorBit) < MarkBitsPerCell);
 
     size_t offset = uintptr_t(cell) & ChunkMask;
-    MOZ_ASSERT(offset >= FirstThingOffset);
+    MOZ_ASSERT(offset >= FirstArenaOffset);
 
-    const size_t bit = offset / BytesPerMarkBit + size_t(colorBit);
-    size_t word = bit / MarkBitmapWordBits - FirstThingAdjustmentWords;
+    const size_t bit = offset / CellBytesPerMarkBit + size_t(colorBit);
+    size_t word = bit / BitsPerWord - FirstThingAdjustmentWords;
     MOZ_ASSERT(word < WordCount);
-    *wordp = &bitmap[word];
-    *maskp = uintptr_t(1) << (bit % MarkBitmapWordBits);
+    *wordp = &wordRef(word);
+    *maskp = uintptr_t(1) << (bit % BitsPerWord);
   }
 
   // The following are not exported and are defined in gc/Heap.h:
-  MOZ_ALWAYS_INLINE bool markBit(const TenuredCell* cell, ColorBit colorBit) {
-    MarkBitmapWord* word;
+  MOZ_ALWAYS_INLINE bool markBit(const void* cell, ColorBit colorBit) {
+    Word* word;
     uintptr_t mask;
     getMarkWordAndMask(cell, colorBit, &word, &mask);
     return *word & mask;
   }
 
-  MOZ_ALWAYS_INLINE bool isMarkedAny(const TenuredCell* cell) {
+  MOZ_ALWAYS_INLINE bool isMarkedAny(const void* cell) {
     return markBit(cell, ColorBit::BlackBit) ||
            markBit(cell, ColorBit::GrayOrBlackBit);
   }
 
-  MOZ_ALWAYS_INLINE bool isMarkedBlack(const TenuredCell* cell) {
+  MOZ_ALWAYS_INLINE bool isMarkedBlack(const void* cell) {
     // Return true if BlackBit is set.
     return markBit(cell, ColorBit::BlackBit);
   }
 
-  MOZ_ALWAYS_INLINE bool isMarkedGray(const TenuredCell* cell) {
+  MOZ_ALWAYS_INLINE bool isMarkedGray(const void* cell) {
     // Return true if GrayOrBlackBit is set and BlackBit is not set.
     return !markBit(cell, ColorBit::BlackBit) &&
            markBit(cell, ColorBit::GrayOrBlackBit);
   }
 
-  inline bool markIfUnmarked(const TenuredCell* cell, MarkColor color);
-  inline bool markIfUnmarkedAtomic(const TenuredCell* cell, MarkColor color);
-  inline void markBlack(const TenuredCell* cell);
-  inline void markBlackAtomic(const TenuredCell* cell);
+  inline bool markIfUnmarked(const void* cell, MarkColor color);
+  inline bool markIfUnmarkedThreadSafe(const void* cell, MarkColor color);
+  inline void markBlack(const void* cell);
+  inline void markBlackAtomic(const void* cell);
   inline void copyMarkBit(TenuredCell* dst, const TenuredCell* src,
                           ColorBit colorBit);
-  inline void unmark(const TenuredCell* cell);
-  inline MarkBitmapWord* arenaBits(Arena* arena);
+  inline void unmark(const void* cell);
+  inline void unmarkOneBit(const void* cell, ColorBit colorBit);
+  inline AtomicBitmapWord* arenaBits(Arena* arena);
 
-  inline void copyFrom(const MarkBitmap& other);
+  inline void copyFrom(const ChunkMarkBitmap& other);
+  using Bitmap::clear;
 };
-
-using ChunkMarkBitmap = MarkBitmap<CellBytesPerMarkBit, FirstArenaOffset>;
 
 // Bitmap with one bit per page used for decommitted page set.
 using ChunkPageBitmap = mozilla::BitSet<PagesPerChunk, uint32_t>;
@@ -473,6 +540,9 @@ class JS_PUBLIC_API GCCellPtr {
     return asCell();
   }
 
+  bool operator==(const GCCellPtr other) const { return ptr == other.ptr; }
+  bool operator!=(const GCCellPtr other) const { return ptr != other.ptr; }
+
   // Simplify checks to the kind.
   template <typename T, typename = std::enable_if_t<JS::IsBaseTraceType_v<T>>>
   bool is() const {
@@ -563,17 +633,6 @@ void ApplyGCThingTyped(GCCellPtr thing, F&& f) {
 
 } /* namespace JS */
 
-// These are defined in the toplevel namespace instead of within JS so that
-// they won't shadow other operator== overloads (see bug 1456512.)
-
-inline bool operator==(JS::GCCellPtr ptr1, JS::GCCellPtr ptr2) {
-  return ptr1.asCell() == ptr2.asCell();
-}
-
-inline bool operator!=(JS::GCCellPtr ptr1, JS::GCCellPtr ptr2) {
-  return !(ptr1 == ptr2);
-}
-
 namespace js {
 namespace gc {
 
@@ -656,15 +715,15 @@ extern JS_PUBLIC_API void AssertCellIsNotGray(const Cell* cell);
 extern JS_PUBLIC_API bool ObjectIsMarkedBlack(const JSObject* obj);
 #endif
 
-MOZ_ALWAYS_INLINE bool CellHasStoreBuffer(const Cell* cell) {
-  return GetCellChunkBase(cell)->storeBuffer;
+MOZ_ALWAYS_INLINE bool ChunkPtrHasStoreBuffer(const void* ptr) {
+  return GetGCAddressChunkBase(ptr)->storeBuffer;
 }
 
 } /* namespace detail */
 
 MOZ_ALWAYS_INLINE bool IsInsideNursery(const Cell* cell) {
   MOZ_ASSERT(cell);
-  return detail::CellHasStoreBuffer(cell);
+  return detail::ChunkPtrHasStoreBuffer(cell);
 }
 
 MOZ_ALWAYS_INLINE bool IsInsideNursery(const TenuredCell* cell) {
@@ -681,8 +740,8 @@ MOZ_ALWAYS_INLINE bool InCollectedNurseryRegion(const Cell* cell) {
          ChunkKind::NurseryFromSpace;
 }
 
-// Allow use before the compiler knows the derivation of JSObject, JSString, and
-// JS::BigInt.
+// Allow use before the compiler knows the derivation of JSObject, JSString,
+// JS::BigInt, and js::GetterSetter.
 MOZ_ALWAYS_INLINE bool IsInsideNursery(const JSObject* obj) {
   return IsInsideNursery(reinterpret_cast<const Cell*>(obj));
 }
@@ -691,6 +750,9 @@ MOZ_ALWAYS_INLINE bool IsInsideNursery(const JSString* str) {
 }
 MOZ_ALWAYS_INLINE bool IsInsideNursery(const JS::BigInt* bi) {
   return IsInsideNursery(reinterpret_cast<const Cell*>(bi));
+}
+MOZ_ALWAYS_INLINE bool IsInsideNursery(const js::GetterSetter* gs) {
+  return IsInsideNursery(reinterpret_cast<const Cell*>(gs));
 }
 MOZ_ALWAYS_INLINE bool InCollectedNurseryRegion(const JSObject* obj) {
   return InCollectedNurseryRegion(reinterpret_cast<const Cell*>(obj));
@@ -876,6 +938,16 @@ static MOZ_ALWAYS_INLINE bool EdgeNeedsSweepUnbarriered(JSObject** objp) {
 
   return EdgeNeedsSweepUnbarrieredSlow(objp);
 }
+
+/*
+ * Sample data about internally mapped memory. This includes all GC heap
+ * allocations (and excludes js_alloc allocations).
+ */
+struct ProfilerMemoryCounts {
+  size_t bytes = 0;
+  uint64_t operations = 0;
+};
+JS_PUBLIC_API ProfilerMemoryCounts GetProfilerMemoryCounts();
 
 }  // namespace gc
 }  // namespace js

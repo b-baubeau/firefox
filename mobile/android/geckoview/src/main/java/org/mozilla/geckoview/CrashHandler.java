@@ -33,6 +33,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import org.mozilla.gecko.GeckoAppShell;
 
+/** Handler for processing application crashes and sending crash reports. */
 public class CrashHandler implements Thread.UncaughtExceptionHandler {
 
   private static final String LOGTAG = "GeckoCrashHandler";
@@ -365,7 +366,9 @@ public class CrashHandler implements Thread.UncaughtExceptionHandler {
         intent.putExtra(GeckoRuntime.EXTRA_MINIDUMP_PATH, dumpFile);
         intent.putExtra(GeckoRuntime.EXTRA_EXTRAS_PATH, extraFile);
         intent.putExtra(
-            GeckoRuntime.EXTRA_CRASH_PROCESS_TYPE, GeckoRuntime.CRASHED_PROCESS_TYPE_MAIN);
+            GeckoRuntime.EXTRA_CRASH_PROCESS_VISIBILITY,
+            GeckoRuntime.CRASHED_PROCESS_VISIBILITY_MAIN);
+        intent.putExtra(GeckoRuntime.EXTRA_CRASH_PROCESS_TYPE, "main");
         intent.setClass(context, mHandlerService);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -393,8 +396,11 @@ public class CrashHandler implements Thread.UncaughtExceptionHandler {
                 GeckoRuntime.EXTRA_EXTRAS_PATH,
                 extraFile,
                 "--es",
+                GeckoRuntime.EXTRA_CRASH_PROCESS_VISIBILITY,
+                GeckoRuntime.CRASHED_PROCESS_VISIBILITY_MAIN,
+                "--es",
                 GeckoRuntime.EXTRA_CRASH_PROCESS_TYPE,
-                GeckoRuntime.CRASHED_PROCESS_TYPE_MAIN);
+                "main");
       } else {
         final String startServiceCommand;
         if (deviceSdkVersion >= 26) {
@@ -420,8 +426,11 @@ public class CrashHandler implements Thread.UncaughtExceptionHandler {
                 GeckoRuntime.EXTRA_EXTRAS_PATH,
                 extraFile,
                 "--es",
+                GeckoRuntime.EXTRA_CRASH_PROCESS_VISIBILITY,
+                GeckoRuntime.CRASHED_PROCESS_VISIBILITY_MAIN,
+                "--es",
                 GeckoRuntime.EXTRA_CRASH_PROCESS_TYPE,
-                GeckoRuntime.CRASHED_PROCESS_TYPE_MAIN);
+                "main");
       }
 
       pb.start().waitFor();

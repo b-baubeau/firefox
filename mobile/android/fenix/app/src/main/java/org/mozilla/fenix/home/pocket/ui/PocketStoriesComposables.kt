@@ -8,45 +8,36 @@ package org.mozilla.fenix.home.pocket.ui
 
 import android.content.res.Configuration
 import android.graphics.Rect
-import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material.Icon
-import androidx.compose.material.Text
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.semantics.testTagsAsResourceId
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewParameter
@@ -54,41 +45,33 @@ import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.max
+import androidx.core.net.toUri
+import mozilla.components.compose.base.SelectableChip
+import mozilla.components.compose.base.SelectableChipColors
+import mozilla.components.compose.base.modifier.onShown
 import mozilla.components.compose.base.utils.inComposePreview
 import mozilla.components.service.pocket.PocketStory
 import mozilla.components.service.pocket.PocketStory.ContentRecommendation
 import mozilla.components.service.pocket.PocketStory.PocketRecommendedStory
 import mozilla.components.service.pocket.PocketStory.PocketSponsoredStory
-import mozilla.components.service.pocket.PocketStory.PocketSponsoredStoryCaps
-import mozilla.components.service.pocket.PocketStory.PocketSponsoredStoryShim
+import mozilla.components.service.pocket.PocketStory.SponsoredContent
 import org.mozilla.fenix.R
-import org.mozilla.fenix.compose.ClickableSubstringLink
-import org.mozilla.fenix.compose.EagerFlingBehavior
 import org.mozilla.fenix.compose.ITEM_WIDTH
-import org.mozilla.fenix.compose.ListItemTabLarge
-import org.mozilla.fenix.compose.ListItemTabLargePlaceholder
 import org.mozilla.fenix.compose.ListItemTabSurface
-import org.mozilla.fenix.compose.SelectableChip
-import org.mozilla.fenix.compose.SelectableChipColors
 import org.mozilla.fenix.compose.TabSubtitleWithInterdot
-import org.mozilla.fenix.compose.ext.onShown
+import org.mozilla.fenix.compose.eagerFlingBehavior
 import org.mozilla.fenix.ext.settings
+import org.mozilla.fenix.home.fake.FakeHomepagePreview
 import org.mozilla.fenix.home.pocket.POCKET_STORIES_DEFAULT_CATEGORY_NAME
 import org.mozilla.fenix.home.pocket.PocketRecommendedStoriesCategory
 import org.mozilla.fenix.home.pocket.PocketRecommendedStoriesSelectedCategory
+import org.mozilla.fenix.home.ui.HomepageTestTag.HOMEPAGE_SPONSORED_STORY
+import org.mozilla.fenix.home.ui.HomepageTestTag.HOMEPAGE_STORY
 import org.mozilla.fenix.theme.FirefoxTheme
 import kotlin.math.roundToInt
 
 private const val URI_PARAM_UTM_KEY = "utm_source"
 private const val POCKET_STORIES_UTM_VALUE = "pocket-newtab-android"
-private const val POCKET_FEATURE_UTM_KEY_VALUE = "utm_source=ff_android"
-
-/**
- * Placeholder [PocketStory] allowing to combine other items in the same list that shows stories.
- * It uses empty values for it's properties ensuring that no conflict is possible since real stories have
- * mandatory values.
- */
-private val placeholderStory = PocketRecommendedStory("", "", "", "", "", 0, 0)
 
 /**
  * Displays a single [PocketRecommendedStory].
@@ -97,7 +80,6 @@ private val placeholderStory = PocketRecommendedStory("", "", "", "", "", 0, 0)
  * @param backgroundColor The background [Color] of the story.
  * @param onStoryClick Callback for when the user taps on this story.
  */
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun PocketStory(
     @PreviewParameter(PocketStoryProvider::class) story: PocketRecommendedStory,
@@ -110,53 +92,51 @@ fun PocketStory(
     )
     val isValidPublisher = story.publisher.isNotBlank()
     val isValidTimeToRead = story.timeToRead >= 0
-    ListItemTabLarge(
+    ListItemTabSurface(
         imageUrl = imageUrl,
         backgroundColor = backgroundColor,
         onClick = { onStoryClick(story) },
-        title = {
+    ) {
+        Text(
+            text = story.title,
+            modifier = Modifier.semantics {
+                testTagsAsResourceId = true
+                testTag = "pocket.story.title"
+            },
+            color = FirefoxTheme.colors.textPrimary,
+            overflow = TextOverflow.Ellipsis,
+            maxLines = 2,
+            style = FirefoxTheme.typography.body2,
+        )
+
+        if (isValidPublisher && isValidTimeToRead) {
+            TabSubtitleWithInterdot(story.publisher, "${story.timeToRead} min")
+        } else if (isValidPublisher) {
             Text(
-                text = story.title,
+                text = story.publisher,
                 modifier = Modifier.semantics {
                     testTagsAsResourceId = true
-                    testTag = "pocket.story.title"
+                    testTag = "pocket.story.publisher"
                 },
-                color = FirefoxTheme.colors.textPrimary,
+                color = FirefoxTheme.colors.textSecondary,
                 overflow = TextOverflow.Ellipsis,
-                maxLines = 2,
-                style = FirefoxTheme.typography.body2,
+                maxLines = 1,
+                style = FirefoxTheme.typography.caption,
             )
-        },
-        subtitle = {
-            if (isValidPublisher && isValidTimeToRead) {
-                TabSubtitleWithInterdot(story.publisher, "${story.timeToRead} min")
-            } else if (isValidPublisher) {
-                Text(
-                    text = story.publisher,
-                    modifier = Modifier.semantics {
-                        testTagsAsResourceId = true
-                        testTag = "pocket.story.publisher"
-                    },
-                    color = FirefoxTheme.colors.textSecondary,
-                    overflow = TextOverflow.Ellipsis,
-                    maxLines = 1,
-                    style = FirefoxTheme.typography.caption,
-                )
-            } else if (isValidTimeToRead) {
-                Text(
-                    text = "${story.timeToRead} min",
-                    modifier = Modifier.semantics {
-                        testTagsAsResourceId = true
-                        testTag = "pocket.story.timeToRead"
-                    },
-                    color = FirefoxTheme.colors.textSecondary,
-                    overflow = TextOverflow.Ellipsis,
-                    maxLines = 1,
-                    style = FirefoxTheme.typography.caption,
-                )
-            }
-        },
-    )
+        } else if (isValidTimeToRead) {
+            Text(
+                text = "${story.timeToRead} min",
+                modifier = Modifier.semantics {
+                    testTagsAsResourceId = true
+                    testTag = "pocket.story.timeToRead"
+                },
+                color = FirefoxTheme.colors.textSecondary,
+                overflow = TextOverflow.Ellipsis,
+                maxLines = 1,
+                style = FirefoxTheme.typography.caption,
+            )
+        }
+    }
 }
 
 /**
@@ -166,7 +146,6 @@ fun PocketStory(
  * @param backgroundColor The background [Color] of the story.
  * @param onStoryClick Callback for when the user taps on this story.
  */
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun PocketSponsoredStory(
     story: PocketSponsoredStory,
@@ -231,13 +210,75 @@ fun PocketSponsoredStory(
 }
 
 /**
+ * Displays a single [SponsoredContent].
+ *
+ * @param sponsoredContent The [SponsoredContent] to be displayed.
+ * @param backgroundColor The background [Color] of the sponsored content.
+ * @param onClick Callback for when the user taps on the sponsored content.
+ */
+@Composable
+fun SponsoredContent(
+    sponsoredContent: SponsoredContent,
+    backgroundColor: Color,
+    onClick: (SponsoredContent) -> Unit,
+) {
+    ListItemTabSurface(
+        imageUrl = sponsoredContent.imageUrl,
+        imageContentScale = ContentScale.Crop,
+        contentPadding = PaddingValues(16.dp, 0.dp),
+        backgroundColor = backgroundColor,
+        onClick = { onClick(sponsoredContent) },
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.SpaceEvenly,
+        ) {
+            Text(
+                text = sponsoredContent.title,
+                modifier = Modifier.semantics {
+                    testTagsAsResourceId = true
+                    testTag = "pocket.sponsoredContent.title"
+                },
+                color = FirefoxTheme.colors.textPrimary,
+                overflow = TextOverflow.Ellipsis,
+                maxLines = 2,
+                style = FirefoxTheme.typography.body2,
+            )
+
+            Text(
+                text = stringResource(R.string.pocket_stories_sponsor_indication),
+                modifier = Modifier.semantics {
+                    testTagsAsResourceId = true
+                    testTag = "pocket.sponsoredContent.identifier"
+                },
+                color = FirefoxTheme.colors.textSecondary,
+                overflow = TextOverflow.Ellipsis,
+                maxLines = 1,
+                style = FirefoxTheme.typography.caption,
+            )
+
+            Text(
+                text = sponsoredContent.sponsor,
+                modifier = Modifier.semantics {
+                    testTagsAsResourceId = true
+                    testTag = "pocket.sponsoredContent.sponsor"
+                },
+                color = FirefoxTheme.colors.textSecondary,
+                overflow = TextOverflow.Ellipsis,
+                maxLines = 1,
+                style = FirefoxTheme.typography.caption,
+            )
+        }
+    }
+}
+
+/**
  * Displays a single [ContentRecommendation].
  *
  * @param recommendation The [ContentRecommendation] to be displayed.
  * @param backgroundColor The background [Color] of the recommendation.
  * @param onClick Callback for when the user taps on the recommendation.
  */
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun ContentRecommendation(
     recommendation: ContentRecommendation,
@@ -249,37 +290,35 @@ fun ContentRecommendation(
         with(LocalDensity.current) { "${116.dp.toPx().roundToInt()}x${84.dp.toPx().roundToInt()}" },
     )
 
-    ListItemTabLarge(
+    ListItemTabSurface(
         imageUrl = imageUrl,
         backgroundColor = backgroundColor,
         onClick = { onClick(recommendation) },
-        title = {
-            Text(
-                text = recommendation.title,
-                modifier = Modifier.semantics {
-                    testTagsAsResourceId = true
-                    testTag = "pocket.contentRecommendation.title"
-                },
-                color = FirefoxTheme.colors.textPrimary,
-                overflow = TextOverflow.Ellipsis,
-                maxLines = 2,
-                style = FirefoxTheme.typography.body2,
-            )
-        },
-        subtitle = {
-            Text(
-                text = recommendation.publisher,
-                modifier = Modifier.semantics {
-                    testTagsAsResourceId = true
-                    testTag = "pocket.contentRecommendation.publisher"
-                },
-                color = FirefoxTheme.colors.textSecondary,
-                overflow = TextOverflow.Ellipsis,
-                maxLines = 1,
-                style = FirefoxTheme.typography.caption,
-            )
-        },
-    )
+    ) {
+        Text(
+            text = recommendation.title,
+            modifier = Modifier.semantics {
+                testTagsAsResourceId = true
+                testTag = "pocket.contentRecommendation.title"
+            },
+            color = FirefoxTheme.colors.textPrimary,
+            overflow = TextOverflow.Ellipsis,
+            maxLines = 2,
+            style = FirefoxTheme.typography.body2,
+        )
+
+        Text(
+            text = recommendation.publisher,
+            modifier = Modifier.semantics {
+                testTagsAsResourceId = true
+                testTag = "pocket.contentRecommendation.publisher"
+            },
+            color = FirefoxTheme.colors.textSecondary,
+            overflow = TextOverflow.Ellipsis,
+            maxLines = 1,
+            style = FirefoxTheme.typography.caption,
+        )
+    }
 }
 
 /**
@@ -291,35 +330,29 @@ fun ContentRecommendation(
  * @param contentPadding Dimension for padding the content after it has been clipped.
  * This space will be used for shadows and also content rendering when the list is scrolled.
  * @param backgroundColor The background [Color] of each story.
- * @param showPlaceholderStory Whether or not to show a "Discover more" placeholder story.
  * @param onStoryShown Callback for when a certain story is visible to the user.
  * @param onStoryClicked Callback for when the user taps on a recommended story.
- * @param onDiscoverMoreClicked Callback for when the user taps an element which contains an
  */
-@OptIn(ExperimentalComposeUiApi::class)
-@Suppress("LongMethod")
+@Suppress("CyclomaticComplexMethod", "LongMethod")
 @Composable
 fun PocketStories(
     @PreviewParameter(PocketStoryProvider::class) stories: List<PocketStory>,
     contentPadding: Dp,
     backgroundColor: Color = FirefoxTheme.colors.layer2,
-    showPlaceholderStory: Boolean = true,
-    onStoryShown: (PocketStory, Pair<Int, Int>) -> Unit,
-    onStoryClicked: (PocketStory, Pair<Int, Int>) -> Unit,
-    onDiscoverMoreClicked: (String) -> Unit,
+    onStoryShown: (PocketStory, Triple<Int, Int, Int>) -> Unit,
+    onStoryClicked: (PocketStory, Triple<Int, Int, Int>) -> Unit,
 ) {
     // Show stories in at most 3 rows but on any number of columns depending on the data received.
-    val maxRowsNo = 3
-    val storiesToShow =
-        (stories + if (showPlaceholderStory) placeholderStory else null)
-            .filterNotNull()
-            .chunked(maxRowsNo)
+    val maxRowsNo = 1
+    val storiesToShow = stories.chunked(maxRowsNo)
 
     val listState = rememberLazyListState()
-    val flingBehavior = EagerFlingBehavior(lazyRowState = listState)
+    val flingBehavior = eagerFlingBehavior(lazyRowState = listState)
 
     val configuration = LocalConfiguration.current
-    val screenWidth = configuration.screenWidthDp.dp
+    val screenWidth = with(LocalDensity.current) {
+        LocalWindowInfo.current.containerSize.width.toDp()
+    }
 
     val endPadding =
         remember { mutableStateOf(endPadding(configuration, screenWidth, contentPadding)) }
@@ -343,32 +376,31 @@ fun PocketStories(
                         modifier = Modifier.semantics {
                             testTagsAsResourceId = true
                             testTag = when (story) {
-                                placeholderStory -> "pocket.discover.more.story"
-                                is PocketRecommendedStory -> "pocket.recommended.story"
-                                else -> "pocket.sponsored.story"
+                                is PocketRecommendedStory,
+                                is ContentRecommendation,
+                                    -> HOMEPAGE_STORY
+
+                                else -> HOMEPAGE_SPONSORED_STORY
                             }
                         },
                     ) {
                         when (story) {
-                            placeholderStory -> {
-                                ListItemTabLargePlaceholder(
-                                    text = stringResource(R.string.pocket_stories_placeholder_text),
-                                    backgroundColor = backgroundColor,
-                                ) {
-                                    onDiscoverMoreClicked("https://getpocket.com/explore?$POCKET_FEATURE_UTM_KEY_VALUE")
-                                }
-                            }
-
                             is PocketRecommendedStory -> {
                                 PocketStory(
                                     story = story,
                                     backgroundColor = backgroundColor,
                                 ) {
-                                    val uri = Uri.parse(story.url)
+                                    val uri = story.url.toUri()
                                         .buildUpon()
-                                        .appendQueryParameter(URI_PARAM_UTM_KEY, POCKET_STORIES_UTM_VALUE)
+                                        .appendQueryParameter(
+                                            URI_PARAM_UTM_KEY,
+                                            POCKET_STORIES_UTM_VALUE,
+                                        )
                                         .build().toString()
-                                    onStoryClicked(it.copy(url = uri), rowIndex to columnIndex)
+                                    onStoryClicked(
+                                        it.copy(url = uri),
+                                        Triple(rowIndex, columnIndex, stories.indexOf(story)),
+                                    )
                                 }
                             }
 
@@ -378,9 +410,7 @@ fun PocketStories(
                                     .apply {
                                         // Check if this is in a preview because `.settings()` breaks previews
                                         if (!inComposePreview) {
-                                            val verticalOffset = LocalContext.current.resources.getDimensionPixelSize(
-                                                R.dimen.browser_toolbar_height,
-                                            )
+                                            val verticalOffset = LocalContext.current.settings().browserToolbarHeight
 
                                             if (LocalContext.current.settings().shouldUseBottomToolbar) {
                                                 bottom -= verticalOffset
@@ -392,7 +422,16 @@ fun PocketStories(
                                 Box(
                                     modifier = Modifier.onShown(
                                         threshold = 0.5f,
-                                        onVisible = { onStoryShown(story, rowIndex to columnIndex) },
+                                        onVisible = {
+                                            onStoryShown(
+                                                story,
+                                                Triple(
+                                                    rowIndex,
+                                                    columnIndex,
+                                                    stories.indexOf(story),
+                                                ),
+                                            )
+                                        },
                                         screenBounds = screenBounds,
                                     ),
                                 ) {
@@ -400,16 +439,68 @@ fun PocketStories(
                                         story = story,
                                         backgroundColor = backgroundColor,
                                     ) {
-                                        onStoryClicked(story, rowIndex to columnIndex)
+                                        onStoryClicked(
+                                            story,
+                                            Triple(rowIndex, columnIndex, stories.indexOf(story)),
+                                        )
                                     }
                                 }
                             }
 
-                            is ContentRecommendation -> ContentRecommendation(
-                                recommendation = story,
-                                backgroundColor = backgroundColor,
-                            ) {
-                                onStoryClicked(story, rowIndex to columnIndex)
+                            is ContentRecommendation -> {
+                                ContentRecommendation(
+                                    recommendation = story,
+                                    backgroundColor = backgroundColor,
+                                ) {
+                                    onStoryClicked(
+                                        story,
+                                        Triple(rowIndex, columnIndex, stories.indexOf(story)),
+                                    )
+                                }
+                            }
+
+                            is SponsoredContent -> {
+                                val screenBounds = Rect()
+                                    .apply { LocalView.current.getWindowVisibleDisplayFrame(this) }
+                                    .apply {
+                                        // Check if this is in a preview because `settings()` breaks previews
+                                        if (!inComposePreview) {
+                                            val verticalOffset = LocalContext.current.settings().browserToolbarHeight
+
+                                            if (LocalContext.current.settings().shouldUseBottomToolbar) {
+                                                bottom -= verticalOffset
+                                            } else {
+                                                top += verticalOffset
+                                            }
+                                        }
+                                    }
+
+                                Box(
+                                    modifier = Modifier.onShown(
+                                        threshold = 0.5f,
+                                        onVisible = {
+                                            onStoryShown(
+                                                story,
+                                                Triple(
+                                                    rowIndex,
+                                                    columnIndex,
+                                                    stories.indexOf(story),
+                                                ),
+                                            )
+                                        },
+                                        screenBounds = screenBounds,
+                                    ),
+                                ) {
+                                    SponsoredContent(
+                                        sponsoredContent = story,
+                                        backgroundColor = backgroundColor,
+                                    ) {
+                                        onStoryClicked(
+                                            story,
+                                            Triple(rowIndex, columnIndex, stories.indexOf(story)),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -441,7 +532,6 @@ private fun alignColumnToTitlePadding(screenWidth: Dp, contentPadding: Dp) =
  * @param categoryColors The color set defined by [SelectableChipColors] used to style Pocket categories.
  * @param onCategoryClick Callback for when the user taps a category.
  */
-@OptIn(ExperimentalComposeUiApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun PocketStoriesCategories(
     categories: List<PocketRecommendedStoriesCategory>,
@@ -460,111 +550,16 @@ fun PocketStoriesCategories(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            categories.filter { it.name != POCKET_STORIES_DEFAULT_CATEGORY_NAME }.forEach { category ->
-                SelectableChip(
-                    text = category.name,
-                    isSelected = selections.map { it.name }.contains(category.name),
-                    isSquare = true,
-                    selectableChipColors = categoryColors,
-                ) {
-                    onCategoryClick(category)
-                }
-            }
-        }
-    }
-}
-
-/**
- * Pocket feature section title.
- * Shows a default text about Pocket and offers a external link to learn more.
- *
- * @param onLearnMoreClicked Callback invoked when the user clicks the "Learn more" link.
- * Contains the full URL for where the user should be navigated to.
- * @param modifier [Modifier] to be applied to the layout.
- * @param textColor [Color] to be applied to the text.
- * @param linkTextColor [Color] of the link text.
- */
-@OptIn(ExperimentalComposeUiApi::class)
-@Suppress("Deprecation")
-@Composable
-fun PoweredByPocketHeader(
-    onLearnMoreClicked: (String) -> Unit,
-    modifier: Modifier = Modifier,
-    textColor: Color = FirefoxTheme.colors.textPrimary,
-    linkTextColor: Color = FirefoxTheme.colors.textAccent,
-) {
-    val link = stringResource(R.string.pocket_stories_feature_learn_more)
-    val text = stringResource(R.string.pocket_stories_feature_caption, link)
-    val linkStartIndex = text.indexOf(link)
-    val linkEndIndex = linkStartIndex + link.length
-
-    Column(
-        modifier = modifier.semantics {
-            testTagsAsResourceId = true
-            testTag = "pocket.header"
-        },
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .semantics(mergeDescendants = true) {},
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                painter = painterResource(id = R.drawable.pocket_vector),
-                contentDescription = null,
-                // Apply the red tint in code. Otherwise the image is black and white.
-                tint = Color(0xFFEF4056),
-            )
-
-            Spacer(modifier = Modifier.width(16.dp))
-
-            val onClickLabel = stringResource(id = R.string.a11y_action_label_pocket_learn_more)
-            Column(
-                Modifier.semantics(mergeDescendants = true) {
-                    role = Role.Button
-                    onClick(label = onClickLabel) {
-                        onLearnMoreClicked(
-                            "https://www.mozilla.org/en-US/firefox/pocket/?$POCKET_FEATURE_UTM_KEY_VALUE",
-                        )
-                        false
-                    }
-                },
-            ) {
-                Text(
-                    text = stringResource(
-                        R.string.pocket_stories_feature_title_2,
-                        LocalContext.current.getString(R.string.pocket_product_name),
-                    ),
-                    modifier = Modifier.semantics {
-                        testTagsAsResourceId = true
-                        testTag = "pocket.header.title"
-                    },
-                    color = textColor,
-                    style = FirefoxTheme.typography.caption,
-                )
-
-                Box(
-                    modifier = modifier.semantics {
-                        testTagsAsResourceId = true
-                        testTag = "pocket.header.subtitle"
-                    },
-                ) {
-                    ClickableSubstringLink(
-                        text = text,
-                        textColor = textColor,
-                        linkTextColor = linkTextColor,
-                        linkTextDecoration = TextDecoration.Underline,
-                        clickableStartIndex = linkStartIndex,
-                        clickableEndIndex = linkEndIndex,
+            categories.filter { it.name != POCKET_STORIES_DEFAULT_CATEGORY_NAME }
+                .forEach { category ->
+                    SelectableChip(
+                        text = category.name,
+                        isSelected = selections.map { it.name }.contains(category.name),
+                        selectableChipColors = categoryColors,
                     ) {
-                        onLearnMoreClicked(
-                            "https://www.mozilla.org/en-US/firefox/pocket/?$POCKET_FEATURE_UTM_KEY_VALUE",
-                        )
+                        onCategoryClick(category)
                     }
                 }
-            }
         }
     }
 }
@@ -573,14 +568,18 @@ fun PoweredByPocketHeader(
 @Preview
 private fun PocketStoriesComposablesPreview() {
     FirefoxTheme {
-        Box(Modifier.background(FirefoxTheme.colors.layer2)) {
+        Box(
+            Modifier
+                .background(FirefoxTheme.colors.layer2)
+                .systemBarsPadding()
+                .padding(top = 32.dp),
+        ) {
             Column {
                 PocketStories(
-                    stories = getFakePocketStories(8),
+                    stories = FakeHomepagePreview.pocketStories(limit = 8),
                     contentPadding = 0.dp,
                     onStoryShown = { _, _ -> },
                     onStoryClicked = { _, _ -> },
-                    onDiscoverMoreClicked = {},
                 )
                 Spacer(Modifier.height(10.dp))
 
@@ -591,68 +590,84 @@ private fun PocketStoriesComposablesPreview() {
                     selections = emptyList(),
                     onCategoryClick = {},
                 )
-                Spacer(Modifier.height(10.dp))
-
-                PoweredByPocketHeader(
-                    onLearnMoreClicked = {},
-                )
             }
+        }
+    }
+}
+
+@Composable
+@Preview
+private fun PocketStoryPreview() {
+    FirefoxTheme {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(FirefoxTheme.colors.layer2)
+                .padding(8.dp),
+        ) {
+            PocketStory(
+                story = FakeHomepagePreview.pocketRecommendedStory(),
+                backgroundColor = FirefoxTheme.colors.layer2,
+            ) {}
+        }
+    }
+}
+
+@Composable
+@Preview
+private fun PocketSponsoredStoryPreview() {
+    FirefoxTheme {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(FirefoxTheme.colors.layer2)
+                .padding(8.dp),
+        ) {
+            PocketSponsoredStory(
+                story = FakeHomepagePreview.pocketSponsoredStory(),
+                backgroundColor = FirefoxTheme.colors.layer2,
+            ) {}
+        }
+    }
+}
+
+@Composable
+@Preview
+private fun ContentRecommendationPreview() {
+    FirefoxTheme {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(FirefoxTheme.colors.layer2)
+                .padding(8.dp),
+        ) {
+            ContentRecommendation(
+                recommendation = FakeHomepagePreview.contentRecommendation(),
+                backgroundColor = FirefoxTheme.colors.layer2,
+            ) {}
+        }
+    }
+}
+
+@Composable
+@Preview
+private fun SponsoredContentPreview() {
+    FirefoxTheme {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(FirefoxTheme.colors.layer2)
+                .padding(8.dp),
+        ) {
+            SponsoredContent(
+                sponsoredContent = FakeHomepagePreview.sponsoredContent(),
+                backgroundColor = FirefoxTheme.colors.layer2,
+            ) {}
         }
     }
 }
 
 private class PocketStoryProvider : PreviewParameterProvider<PocketStory> {
-    override val values = getFakePocketStories(7).asSequence()
+    override val values = FakeHomepagePreview.pocketStories(limit = 7).asSequence()
     override val count = 8
-}
-
-internal fun getFakePocketStories(limit: Int = 1): List<PocketStory> {
-    return mutableListOf<PocketStory>().apply {
-        for (index in 0 until limit) {
-            when {
-                (index % 3 == 0) -> add(
-                    ContentRecommendation(
-                        scheduledCorpusItemId = "scheduledCorpusItemId$index",
-                        url = "https://story$index.com",
-                        title = "Recommendation - This is a ${"very ".repeat(index)} long title",
-                        excerpt = "Excerpt",
-                        topic = null,
-                        publisher = "Publisher",
-                        isTimeSensitive = false,
-                        imageUrl = "",
-                        tileId = index.toLong(),
-                        receivedRank = index,
-                        impressions = index.toLong(),
-                    ),
-                )
-                (index % 2 == 0) -> add(
-                    PocketRecommendedStory(
-                        title = "Story - This is a ${"very ".repeat(index)} long title",
-                        publisher = "Publisher",
-                        url = "https://story$index.com",
-                        imageUrl = "",
-                        timeToRead = index,
-                        category = "Category #$index",
-                        timesShown = index.toLong(),
-                    ),
-                )
-                else -> add(
-                    PocketSponsoredStory(
-                        id = index,
-                        title = "This is a ${"very ".repeat(index)} long title",
-                        url = "https://sponsored-story$index.com",
-                        imageUrl = "",
-                        sponsor = "Mozilla",
-                        shim = PocketSponsoredStoryShim("", ""),
-                        priority = index,
-                        caps = PocketSponsoredStoryCaps(
-                            flightCount = index,
-                            flightPeriod = index * 2,
-                            lifetimeCount = index * 3,
-                        ),
-                    ),
-                )
-            }
-        }
-    }
 }

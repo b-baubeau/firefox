@@ -1,5 +1,5 @@
 ;
-; Copyright (c) 2024, Alliance for Open Media. All rights reserved.
+; Copyright (c) 2025, Alliance for Open Media. All rights reserved.
 ;
 ; This source code is subject to the terms of the BSD 2 Clause License and
 ; the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
@@ -12,6 +12,7 @@
 .equ AOM_ARCH_AARCH64, 0
 .equ AOM_ARCH_ARM, 1
 .equ AOM_ARCH_PPC, 0
+.equ AOM_ARCH_RISCV, 0
 .equ AOM_ARCH_X86, 0
 .equ AOM_ARCH_X86_64, 0
 .equ CONFIG_ACCOUNTING, 0
@@ -39,6 +40,7 @@
 .equ CONFIG_GCC, 1
 .equ CONFIG_GCOV, 0
 .equ CONFIG_GPROF, 0
+.equ CONFIG_HIGHWAY, 0
 .equ CONFIG_INSPECTION, 0
 .equ CONFIG_INTERNAL_STATS, 0
 .equ CONFIG_INTER_STATS_ONLY, 0
@@ -77,11 +79,13 @@
 .equ HAVE_ARM_CRC32, 0
 .equ HAVE_AVX, 0
 .equ HAVE_AVX2, 0
+.equ HAVE_AVX512, 0
 .equ HAVE_FEXCEPT, 1
 .equ HAVE_MMX, 0
 .equ HAVE_NEON, 1
 .equ HAVE_NEON_DOTPROD, 0
 .equ HAVE_NEON_I8MM, 0
+.equ HAVE_RVV, 0
 .equ HAVE_SSE, 0
 .equ HAVE_SSE2, 0
 .equ HAVE_SSE3, 0

@@ -1,6 +1,5 @@
 /* Any copyright is dedicated to the Public Domain.
  * http://creativecommons.org/publicdomain/zero/1.0/ */
-/* eslint no-unused-vars: [2, {"vars": "local"}] */
 
 "use strict";
 
@@ -46,15 +45,6 @@ registerCleanupFunction(async function () {
   // Reset all cookies, tests loading sjs_slow-response-test-server.sjs will
   // set a foo cookie which might have side effects on other tests.
   Services.cookies.removeAll();
-
-  Services.prefs.clearUserPref("devtools.webconsole.ui.filterbar");
-
-  // Reset all filter prefs between tests. First flushPrefEnv in case one of the
-  // filter prefs has been pushed for the test
-  await SpecialPowers.flushPrefEnv();
-  Services.prefs.getChildList("devtools.webconsole.filter").forEach(pref => {
-    Services.prefs.clearUserPref(pref);
-  });
 });
 
 /**
@@ -628,8 +618,10 @@ async function checkClickOnNode(
     const column = frameLinkNode.getAttribute("data-column");
     ok(column, `source column found ("${column}")`);
 
+    // Redux location object uses 0-based column, while we display a 1-based one.
     is(
-      parseInt(dbg._selectors.getSelectedLocation(dbg._getState()).column, 10),
+      parseInt(dbg._selectors.getSelectedLocation(dbg._getState()).column, 10) +
+        1,
       parseInt(column, 10),
       "expected source column"
     );
@@ -638,10 +630,9 @@ async function checkClickOnNode(
   if (logPointExpr !== undefined && logPointExpr !== "") {
     const inputEl = dbg.panelWin.document.activeElement;
 
-    const isPanelFocused = isCm6Enabled
-      ? inputEl.classList.contains("cm-content") &&
-        inputEl.closest(".conditional-breakpoint-panel.log-point")
-      : inputEl.tagName == "TEXTAREA";
+    const isPanelFocused =
+      inputEl.classList.contains("cm-content") &&
+      inputEl.closest(".conditional-breakpoint-panel.log-point");
 
     ok(isPanelFocused, "The textarea of logpoint panel is focused");
 
@@ -1490,7 +1481,7 @@ async function selectFrame(dbg, frame) {
   await onScopes;
 }
 
-async function pauseDebugger(dbg, options = { shouldWaitForLoadScopes: true }) {
+async function pauseDebugger(dbg, options) {
   info("Waiting for debugger to pause");
   const onPaused = waitForPaused(dbg, null, options);
   SpecialPowers.spawn(gBrowser.selectedBrowser, [], function () {

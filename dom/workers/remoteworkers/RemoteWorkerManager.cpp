@@ -8,12 +8,15 @@
 
 #include <utility>
 
+#include "RemoteWorkerServiceParent.h"
+#include "mozilla/AppShutdown.h"
 #include "mozilla/SchedulerGroup.h"
 #include "mozilla/ScopeExit.h"
+#include "mozilla/StaticPrefs_extensions.h"
 #include "mozilla/dom/ContentChild.h"  // ContentChild::GetSingleton
-#include "mozilla/dom/ProcessIsolation.h"
-#include "mozilla/dom/PRemoteWorkerNonLifeCycleOpControllerParent.h"
 #include "mozilla/dom/PRemoteWorkerNonLifeCycleOpControllerChild.h"
+#include "mozilla/dom/PRemoteWorkerNonLifeCycleOpControllerParent.h"
+#include "mozilla/dom/ProcessIsolation.h"
 #include "mozilla/dom/RemoteWorkerController.h"
 #include "mozilla/dom/RemoteWorkerNonLifeCycleOpControllerParent.h"
 #include "mozilla/dom/RemoteWorkerParent.h"
@@ -22,14 +25,11 @@
 #include "mozilla/ipc/PBackgroundParent.h"
 #include "mozilla/net/CookieServiceParent.h"
 #include "mozilla/net/NeckoParent.h"
-#include "mozilla/net/CookieServiceParent.h"
-#include "mozilla/StaticPrefs_extensions.h"
 #include "nsCOMPtr.h"
-#include "nsImportModule.h"
 #include "nsIXULRuntime.h"
+#include "nsImportModule.h"
 #include "nsTArray.h"
 #include "nsThreadUtils.h"
-#include "RemoteWorkerServiceParent.h"
 
 mozilla::LazyLogModule gRemoteWorkerManagerLog("RemoteWorkerManager");
 
@@ -181,52 +181,6 @@ bool RemoteWorkerManager::HasExtensionPrincipal(const RemoteWorkerData& aData) {
                           "moz-extension://"_ns);
 }
 
-// static
-bool RemoteWorkerManager::IsRemoteTypeAllowed(const RemoteWorkerData& aData) {
-  AssertIsOnMainThread();
-
-  // If Gecko is running in single process mode, there is no child process
-  // to select and we have to just consider it valid (if it should haven't
-  // been launched it should have been already prevented before reaching
-  // a RemoteWorkerChild instance).
-  if (!BrowserTabsRemoteAutostart()) {
-    return true;
-  }
-
-  const auto& principalInfo = aData.principalInfo();
-
-  auto* contentChild = ContentChild::GetSingleton();
-  if (!contentChild) {
-    // If e10s isn't disabled, only workers related to the system principal
-    // should be allowed to run in the parent process, and extension principals
-    // if extensions.webextensions.remote is false.
-    return principalInfo.type() == PrincipalInfo::TSystemPrincipalInfo ||
-           (!StaticPrefs::extensions_webextensions_remote() &&
-            aData.remoteType().Equals(NOT_REMOTE_TYPE) &&
-            HasExtensionPrincipal(aData));
-  }
-
-  auto principalOrErr = PrincipalInfoToPrincipal(principalInfo);
-  if (NS_WARN_IF(principalOrErr.isErr())) {
-    return false;
-  }
-  nsCOMPtr<nsIPrincipal> principal = principalOrErr.unwrap();
-
-  // Recompute the remoteType based on the principal, to double-check that it
-  // has not been tempered to select a different child process than the one
-  // expected.
-  bool isServiceWorker = aData.serviceWorkerData().type() ==
-                         OptionalServiceWorkerData::TServiceWorkerData;
-  auto remoteType = GetRemoteType(
-      principal, isServiceWorker ? WorkerKindService : WorkerKindShared);
-  if (NS_WARN_IF(remoteType.isErr())) {
-    LOG(("IsRemoteTypeAllowed: Error to retrieve remote type"));
-    return false;
-  }
-
-  return MatchRemoteType(remoteType.unwrap(), contentChild->GetRemoteType());
-}
-
 /* static */
 already_AddRefed<RemoteWorkerManager> RemoteWorkerManager::GetOrCreate() {
   AssertIsInMainProcess();
@@ -316,7 +270,7 @@ void RemoteWorkerManager::Launch(RemoteWorkerController* aController,
 void RemoteWorkerManager::LaunchInternal(
     RemoteWorkerController* aController,
     RemoteWorkerServiceParent* aTargetActor,
-    UniqueThreadsafeContentParentKeepAlive aKeepAlive,
+    UniqueThreadsafeContentParentKeepAlive&& aKeepAlive,
     const RemoteWorkerData& aData) {
   AssertIsInMainProcess();
   AssertIsOnBackgroundThread();

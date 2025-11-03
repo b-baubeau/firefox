@@ -31,15 +31,18 @@ function waitForState(dbg, predicate, msg) {
       return resolve();
     }
 
-    const unsubscribe = dbg.store.subscribe(() => {
-      if (predicate(dbg.store.getState())) {
-        if (msg) {
-          dump(`Finished waiting for state change: ${msg}\n`);
+    const unsubscribe = dbg.store.subscribe(
+      () => {
+        if (predicate(dbg.store.getState())) {
+          if (msg) {
+            dump(`Finished waiting for state change: ${msg}\n`);
+          }
+          unsubscribe();
+          resolve();
         }
-        unsubscribe();
-        resolve();
-      }
-    });
+      },
+      { ignoreVisibility: true }
+    );
     return false;
   });
 }
@@ -120,20 +123,19 @@ function waitForText(dbg, text) {
 }
 exports.waitForText = waitForText;
 
-function waitForSymbols(dbg) {
-  return waitUntil(() => {
-    const state = dbg.store.getState();
-    const location = dbg.selectors.getSelectedLocation(state);
-    return dbg.selectors.getSymbols(state, location);
-  }, "has file metadata");
-}
-
 function waitForSources(dbg, expectedSources) {
   const { selectors } = dbg;
   function countSources(state) {
     return selectors.getSourceCount(state) >= expectedSources;
   }
   return waitForState(dbg, countSources, "count sources");
+}
+exports.waitForSources = waitForSources;
+
+function waitForInlinePreviews(dbg) {
+  return waitForState(dbg, () =>
+    dbg.selectors.getInlinePreviews(dbg.store.getState())
+  );
 }
 
 function waitForSource(dbg, sourceURL) {
@@ -159,7 +161,9 @@ async function waitForPaused(
   dbg,
   pauseOptions = { shouldWaitForLoadedScopes: true }
 ) {
-  const promises = [];
+  // When the inline previews are ready there is some gurantee that
+  // Codemirror has completed its work
+  const promises = [waitForInlinePreviews(dbg)];
 
   // If original variable mapping is disabled the scopes for
   // original sources are not loaded by default so lets not
@@ -172,12 +176,11 @@ async function waitForPaused(
   } = dbg;
   const onStateChange = waitForState(dbg, state => {
     const thread = getCurrentThread(state);
-    return getSelectedScope(state, thread) && getIsPaused(state, thread);
+    return getSelectedScope(state) && getIsPaused(state, thread);
   });
   promises.push(onStateChange);
 
   await Promise.all(promises);
-  await waitForSymbols(dbg);
 }
 exports.waitForPaused = waitForPaused;
 
@@ -202,6 +205,40 @@ async function waitForLoadedScopes(dbg) {
   const element = '.scopes-list .tree-node[aria-level="2"]';
   return waitForElement(dbg, element);
 }
+
+/**
+ * Waits for the currently triggered scroll to complete
+ *
+ * @param {*} dbg
+ * @param {Object} options
+ * @param {Boolean} options.useTimeoutFallback - defaults to true. When set to false
+ *                                               a scroll must happen for the wait for scrolling to complete
+ * @returns
+ */
+async function waitForScrolling(dbg, { useTimeoutFallback = true } = {}) {
+  return new Promise(resolve => {
+    const editor = getCMEditor(dbg);
+    editor.once("cm-editor-scrolled", resolve);
+    if (useTimeoutFallback) {
+      setTimeout(resolve, 500);
+    }
+  });
+}
+
+/**
+ * Scrolls a specific line and column into view in the editor
+ *
+ * @param {*} dbg
+ * @param {Number} line
+ * @param {Number} column
+ * @returns
+ */
+async function scrollEditorIntoView(dbg, line, column) {
+  const onScrolled = waitForScrolling(dbg);
+  getCMEditor(dbg).scrollTo(line, column);
+  return onScrolled;
+}
+exports.scrollEditorIntoView = scrollEditorIntoView;
 
 function clickElement(dbg, selector) {
   const clickEvent = new dbg.win.MouseEvent("click", {
@@ -388,9 +425,9 @@ async function step(dbg, stepType) {
 }
 exports.step = step;
 
-async function hoverOnToken(dbg, textToWaitFor, textToHover, isCm6Enabled) {
+async function hoverOnToken(dbg, textToWaitFor, textToHover) {
   await waitForText(dbg, textToWaitFor);
-  const selector = isCm6Enabled ? ".cm-editor span" : ".CodeMirror span";
+  const selector = ".cm-editor span";
   const tokenElement = [...dbg.win.document.querySelectorAll(selector)].find(
     el => el.textContent === textToHover
   );
@@ -444,3 +481,64 @@ async function hoverOnToken(dbg, textToWaitFor, textToHover, isCm6Enabled) {
   );
 }
 exports.hoverOnToken = hoverOnToken;
+
+async function openEditorContextMenu(dbg, toolbox) {
+  const waitForOpen = waitForContextMenu(dbg, toolbox);
+  dump(`Open the editor context menu \n`);
+  showContextMenuForElement(dbg, ".cm-content");
+  return waitForOpen;
+}
+exports.openEditorContextMenu = openEditorContextMenu;
+
+async function selectEditorContextMenuItem(dbg, toolbox, itemName) {
+  const dispatchEvents = { "editor-wrapping": "TOGGLE_EDITOR_WRAPPING" };
+  let wait = waitForDispatch(dbg, dispatchEvents[itemName]);
+  dump(`Select the ${itemName} context menu item\n`);
+  const item = findContextMenu(dbg, toolbox, `#node-menu-${itemName}`);
+  item.closest("menupopup").activateItem(item);
+  return wait;
+}
+exports.selectEditorContextMenuItem = selectEditorContextMenuItem;
+
+async function waitForContextMenu(dbg, toolbox) {
+  // the context menu is in the toolbox window
+  const doc = toolbox.topDoc;
+
+  // there are several context menus, we want the one with the menu-api
+  const popup = await waitUntil(() =>
+    doc.querySelector('menupopup[menu-api="true"]')
+  );
+
+  if (popup.state == "open") {
+    return popup;
+  }
+
+  await new Promise(resolve => {
+    popup.addEventListener("popupshown", () => resolve(), { once: true });
+  });
+
+  return popup;
+}
+
+function findContextMenu(dbg, toolbox, selector) {
+  // the context menu is in the toolbox window
+  const doc = toolbox.topDoc;
+
+  // there are several context menus, we want the one with the menu-api
+  const popup = doc.querySelector('menupopup[menu-api="true"]');
+
+  return popup.querySelector(selector);
+}
+
+function showContextMenuForElement(dbg, selector) {
+  const doc = dbg.win.document;
+  const el = doc.querySelector(selector);
+  el.scrollIntoView();
+  el.dispatchEvent(
+    new dbg.win.MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      view: dbg.win,
+    })
+  );
+}

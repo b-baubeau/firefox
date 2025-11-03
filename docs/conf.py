@@ -50,17 +50,29 @@ extensions = [
     "bzlink",
 ]
 
+myst_enable_extensions = [
+    "colon_fence",
+    "smartquotes",
+    "deflist",
+    "html_admonition",
+    "fieldlist",
+]
+
 # JSDoc must run successfully for dirs specified, so running
 # tree-wide (the default) will not work currently.
 # When adding more paths to this list, please ensure that they are not
-# excluded from valid-jsdoc in the top-level .eslintrc.js.
+# excluded from the valid-jsdoc and require-jsdoc sections in the top-level
+# eslint-rollouts.config.mjs.
 js_source_path = [
     "../browser/components/backup",
     "../browser/components/backup/actors",
     "../browser/components/backup/resources",
+    "../browser/components/customizableui",
     "../browser/components/extensions",
     "../browser/components/migration",
     "../browser/components/migration/content",
+    "../browser/components/mozcachedohttp",
+    "../browser/components/mozcachedohttp/actors",
     "../browser/components/uitour",
     "../browser/components/urlbar",
     "../js/xpconnect/loader",
@@ -73,13 +85,17 @@ js_source_path = [
     "../toolkit/actors",
     "../toolkit/components/extensions",
     "../toolkit/components/extensions/parent",
-    "../toolkit/components/featuregates",
-    "../toolkit/components/ml/content/ONNXPipeline.mjs",
+    "../toolkit/components/ml/content/backends/ONNXPipeline.mjs",
+    "../toolkit/modules/BrowserUtils.sys.mjs",
     "../toolkit/mozapps/extensions",
     "../toolkit/components/prompts/src",
     "../toolkit/components/pictureinpicture",
     "../toolkit/components/pictureinpicture/content",
-    "../toolkit/components/search",
+    # This is limited to SearchService.sys.mjs for now, as we only need to
+    # generate docs for that file currently. Other search files
+    # (e.g. SearchEngineSelector) are failing due to
+    # https://github.com/pyodide/sphinx-js/issues/242 or a variant of it.
+    "../toolkit/components/search/SearchService.sys.mjs",
     "../toolkit/components/uniffi-bindgen-gecko-js/components/generated",
 ]
 root_for_relative_js_paths = ".."

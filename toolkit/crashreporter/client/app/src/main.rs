@@ -65,6 +65,7 @@ mod glean;
 mod lang;
 mod logging;
 mod logic;
+mod memory_test;
 mod net;
 mod process;
 mod settings;
@@ -77,15 +78,12 @@ mod test;
 
 fn main() {
     // Determine the mode in which to run. This is very simplistic, but need not be more permissive
-    // nor flexible since we control how the program is invoked.
-    if std::env::args_os()
-        .nth(1)
-        .map(|s| s == "--analyze")
-        .unwrap_or(false)
-    {
-        analyze::main()
-    } else {
-        report_main()
+    // nor flexible since we control how the program is invoked. We don't use the mocked version
+    // because we want the actual args.
+    match ::std::env::args_os().nth(1) {
+        Some(s) if s == "--analyze" => analyze::main(),
+        Some(s) if s == "--memtest" => memory_test::main(),
+        _ => report_main(),
     }
 }
 
@@ -94,8 +92,8 @@ fn report_main() {
     let log_target = logging::init();
 
     let mut config = Config::new();
-    config.read_from_environment();
     config.log_target = Some(log_target);
+    config.read_from_environment();
 
     let mut config = Arc::new(config);
 
@@ -108,10 +106,10 @@ fn report_main() {
         }
         Err(message) => {
             // TODO maybe errors should also delete files?
-            log::error!("exiting with error: {message}");
+            log::error!("exiting with error: {message:#}");
             if !config.auto_submit {
                 // Only show a dialog if auto_submit is disabled.
-                ui::error_dialog(&config, message);
+                ui::error_dialog(config, message);
             }
             std::process::exit(1);
         }
@@ -182,6 +180,7 @@ fn report_main() {
         crate::std::env::MockCurrentExe,
         "work_dir/crashreporter".into(),
     )
+    .set(crate::std::env::MockTempDir, "tmp".into())
     .set(
         crate::std::time::MockCurrentTime,
         time::OffsetDateTime::parse(
@@ -220,6 +219,13 @@ fn try_run(config: &mut Arc<Config>) -> anyhow::Result<bool> {
         } else {
             Ok(false)
         }
+    } else if !config.dump_file().exists() {
+        // Bug 1959875: If the minidump file doesn't exist, it indicates that an error occurred
+        // when generating the minidump, and we should return a specific error message to make
+        // things clear to the user.
+        Err(anyhow::anyhow!(
+            config.string("crashreporter-error-failed-to-generate-minidump")
+        ))
     } else {
         // Use minidump-analyzer to gather stack traces.
         #[cfg(not(mock))]
@@ -242,12 +248,6 @@ fn try_run(config: &mut Arc<Config>) -> anyhow::Result<bool> {
             extra
         };
 
-        // Since Glean v63.0.0, custom pings are required to be instantiated prior to Glean init
-        // in order to ensure they are enabled and able to collect data. This is due to the data
-        // collection state being determined at the ping level now instead of just by the global
-        // Glean collection enabled flag. See Bug 1934931 for more information.
-        _ = &*glean::crash;
-
         // Initialize glean here since it relies on the data directory (which will not change after
         // this point). We could potentially initialize it even later (only just before we need
         // it), however we may use it for more than just the crash ping in the future, in which
@@ -260,3 +260,9 @@ fn try_run(config: &mut Arc<Config>) -> anyhow::Result<bool> {
         logic::ReportCrash::new(config.clone(), extra)?.run()
     }
 }
+
+// `std` uses `raw-dylib` to link this dll, but that doesn't work properly on x86 MinGW, so we explicitly
+// have to link it.
+#[cfg(all(target_os = "windows", target_env = "gnu"))]
+#[link(name = "bcryptprimitives")]
+extern "C" {}

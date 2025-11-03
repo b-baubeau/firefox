@@ -14,8 +14,10 @@
 #include "HTTPSRecordResolver.h"
 #include "NSSErrorsService.h"
 #include "base/basictypes.h"
+#include "mozilla/AppShutdown.h"
 #include "mozilla/Components.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NetwerkMetrics.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "mozilla/net/SSLTokensCache.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/Tokenizer.h"
@@ -140,36 +142,8 @@ void nsHttpTransaction::SetClassOfService(ClassOfService cos) {
   }
 }
 
-class ReleaseOnSocketThread final : public mozilla::Runnable {
- public:
-  explicit ReleaseOnSocketThread(nsTArray<nsCOMPtr<nsISupports>>&& aDoomed)
-      : Runnable("ReleaseOnSocketThread"), mDoomed(std::move(aDoomed)) {}
-
-  NS_IMETHOD
-  Run() override {
-    mDoomed.Clear();
-    return NS_OK;
-  }
-
-  void Dispatch() {
-    nsCOMPtr<nsIEventTarget> sts =
-        do_GetService("@mozilla.org/network/socket-transport-service;1");
-    Unused << sts->Dispatch(this, nsIEventTarget::DISPATCH_NORMAL);
-  }
-
- private:
-  virtual ~ReleaseOnSocketThread() = default;
-
-  nsTArray<nsCOMPtr<nsISupports>> mDoomed;
-};
-
 nsHttpTransaction::~nsHttpTransaction() {
   LOG(("Destroying nsHttpTransaction @%p\n", this));
-
-  if (mPushedStream) {
-    mPushedStream->OnPushFailed();
-    mPushedStream = nullptr;
-  }
 
   if (mTokenBucketCancel) {
     mTokenBucketCancel->Cancel(NS_ERROR_ABORT);
@@ -187,17 +161,6 @@ nsHttpTransaction::~nsHttpTransaction() {
   delete mResponseHead;
   delete mChunkedDecoder;
   ReleaseBlockingTransaction();
-
-  nsTArray<nsCOMPtr<nsISupports>> arrayToRelease;
-  if (mConnection) {
-    arrayToRelease.AppendElement(mConnection.forget());
-  }
-
-  if (!arrayToRelease.IsEmpty()) {
-    RefPtr<ReleaseOnSocketThread> r =
-        new ReleaseOnSocketThread(std::move(arrayToRelease));
-    r->Dispatch();
-  }
 }
 
 nsresult nsHttpTransaction::Init(
@@ -209,8 +172,8 @@ nsresult nsHttpTransaction::Init(
     nsIRequestContext* requestContext, ClassOfService classOfService,
     uint32_t initialRwin, bool responseTimeoutEnabled, uint64_t channelId,
     TransactionObserverFunc&& transactionObserver,
-    OnPushCallback&& aOnPushCallback,
-    HttpTransactionShell* transWithPushedStream, uint32_t aPushedStreamId) {
+    nsILoadInfo::IPAddressSpace aParentIpAddressSpace,
+    const struct LNAPerms& aLnaPermissionStatus) {
   nsresult rv;
 
   LOG1(("nsHttpTransaction::Init [this=%p caps=%x]\n", this, caps));
@@ -229,7 +192,6 @@ nsresult nsHttpTransaction::Init(
 
   mChannelId = channelId;
   mTransactionObserver = std::move(transactionObserver);
-  mOnPushCallback = std::move(aOnPushCallback);
   mBrowserId = browserId;
 
   mTrafficCategory = trafficCategory;
@@ -249,9 +211,13 @@ nsresult nsHttpTransaction::Init(
   if (NS_FAILED(rv)) return rv;
 
   mConnInfo = cinfo;
+  mFinalizedConnInfo = cinfo;
   mCallbacks = callbacks;
   mConsumerTarget = target;
   mCaps = caps;
+
+  mParentIPAddressSpace = aParentIpAddressSpace;
+  mLnaPermissionStatus = aLnaPermissionStatus;
   // eventsink is a nsHttpChannel when we expect "103 Early Hints" responses.
   // We expect it in document requests and not e.g. in TRR requests.
   mEarlyHintObserver = do_QueryInterface(eventsink);
@@ -305,10 +271,7 @@ nsresult nsHttpTransaction::Init(
 
   if (mHasRequestBody) {
     // wrap the headers and request body in a multiplexed input stream.
-    nsCOMPtr<nsIMultiplexInputStream> multi;
-    rv = nsMultiplexInputStreamConstructor(NS_GET_IID(nsIMultiplexInputStream),
-                                           getter_AddRefs(multi));
-    if (NS_FAILED(rv)) return rv;
+    RefPtr<nsMultiplexInputStream> multi = new nsMultiplexInputStream();
 
     rv = multi->AppendStream(headers);
     if (NS_FAILED(rv)) return rv;
@@ -319,9 +282,8 @@ nsresult nsHttpTransaction::Init(
     // wrap the multiplexed input stream with a buffered input stream, so
     // that we write data in the largest chunks possible.  this is actually
     // necessary to workaround some common server bugs (see bug 137155).
-    nsCOMPtr<nsIInputStream> stream(do_QueryInterface(multi));
     rv = NS_NewBufferedInputStream(getter_AddRefs(mRequestStream),
-                                   stream.forget(),
+                                   multi.forget(),
                                    nsIOService::gDefaultSegmentSize);
     if (NS_FAILED(rv)) return rv;
   } else {
@@ -358,13 +320,6 @@ nsresult nsHttpTransaction::Init(
   NS_NewPipe2(getter_AddRefs(mPipeIn), getter_AddRefs(mPipeOut), true, true,
               nsIOService::gDefaultSegmentSize,
               nsIOService::gDefaultSegmentCount);
-
-  if (transWithPushedStream && aPushedStreamId) {
-    RefPtr<nsHttpTransaction> trans =
-        transWithPushedStream->AsHttpTransaction();
-    MOZ_ASSERT(trans);
-    mPushedStream = trans->TakePushedStreamById(aPushedStreamId);
-  }
 
   bool forceUseHTTPSRR = StaticPrefs::network_dns_force_use_https_rr();
   if ((StaticPrefs::network_dns_use_https_rr_as_altsvc() &&
@@ -474,11 +429,17 @@ void nsHttpTransaction::SetH2WSConnRefTaken() {
   }
 }
 
-UniquePtr<nsHttpResponseHead> nsHttpTransaction::TakeResponseHead() {
+UniquePtr<nsHttpResponseHead> nsHttpTransaction::TakeResponseHeadAndConnInfo(
+    nsHttpConnectionInfo** aOut) {
   MOZ_ASSERT(!mResponseHeadTaken, "TakeResponseHead called 2x");
 
   // Lock TakeResponseHead() against main thread
   MutexAutoLock lock(mLock);
+
+  if (aOut) {
+    RefPtr<nsHttpConnectionInfo> connInfo = mFinalizedConnInfo;
+    connInfo.forget(aOut);
+  }
 
   mResponseHeadTaken = true;
 
@@ -528,6 +489,7 @@ void nsHttpTransaction::SetConnection(nsAHttpConnection* conn) {
 }
 
 void nsHttpTransaction::OnActivated() {
+  nsresult rv;
   MOZ_ASSERT(OnSocketThread());
 
   if (mActivated) {
@@ -554,11 +516,24 @@ void nsHttpTransaction::OnActivated() {
     // of the header happens in the h2 compression code. We still have to
     // add the header to the request head here, though, so that devtools can
     // show that we sent the header. FUN!
-    Unused << mRequestHead->SetHeader(nsHttp::TE, "trailers"_ns);
+    nsAutoCString teHeader;
+    rv = mRequestHead->GetHeader(nsHttp::TE, teHeader);
+    if (NS_FAILED(rv) || !teHeader.Equals("moz_no_te_trailers"_ns)) {
+      // If the request already has TE:moz_no_te_trailers then
+      // Http2Compressor::EncodeHeaderBlock won't actually add this header.
+      Unused << mRequestHead->SetHeader(nsHttp::TE, "trailers"_ns);
+    }
   }
 
   mActivated = true;
   gHttpHandler->ConnMgr()->AddActiveTransaction(this);
+  FinalizeConnInfo();
+  if (mConnection) {
+    RefPtr<HttpConnectionBase> conn = mConnection->HttpConnection();
+    if (conn) {
+      conn->RecordConnectionAddressType();
+    }
+  }
 }
 
 void nsHttpTransaction::GetSecurityCallbacks(nsIInterfaceRequestor** cb) {
@@ -611,7 +586,14 @@ void nsHttpTransaction::OnTransportStatus(nsITransport* transport,
     } else if (status == NS_NET_STATUS_RESOLVED_HOST) {
       SetDomainLookupEnd(TimeStamp::Now());
     } else if (status == NS_NET_STATUS_CONNECTING_TO) {
-      SetConnectStart(TimeStamp::Now());
+      TimeStamp tnow = TimeStamp::Now();
+      {
+        MutexAutoLock lock(mLock);
+        mTimings.connectStart = tnow;
+        if (mConnInfo->IsHttp3()) {
+          mTimings.secureConnectionStart = tnow;
+        }
+      }
     } else if (status == NS_NET_STATUS_CONNECTED_TO) {
       TimeStamp tnow = TimeStamp::Now();
       SetConnectEnd(tnow, true);
@@ -1025,51 +1007,6 @@ already_AddRefed<nsHttpConnectionInfo> nsHttpTransaction::GetConnInfo() const {
   return connInfo.forget();
 }
 
-already_AddRefed<Http2PushedStreamWrapper>
-nsHttpTransaction::TakePushedStreamById(uint32_t aStreamId) {
-  MOZ_ASSERT(mConsumerTarget->IsOnCurrentThread());
-  MOZ_ASSERT(aStreamId);
-
-  auto entry = mIDToStreamMap.Lookup(aStreamId);
-  if (entry) {
-    RefPtr<Http2PushedStreamWrapper> stream = entry.Data();
-    entry.Remove();
-    return stream.forget();
-  }
-
-  return nullptr;
-}
-
-void nsHttpTransaction::OnPush(Http2PushedStreamWrapper* aStream) {
-  LOG(("nsHttpTransaction::OnPush %p aStream=%p", this, aStream));
-  MOZ_ASSERT(aStream);
-  MOZ_ASSERT(mOnPushCallback);
-  MOZ_ASSERT(mConsumerTarget);
-
-  RefPtr<Http2PushedStreamWrapper> stream = aStream;
-  if (!mConsumerTarget->IsOnCurrentThread()) {
-    RefPtr<nsHttpTransaction> self = this;
-    if (NS_FAILED(mConsumerTarget->Dispatch(
-            NS_NewRunnableFunction("nsHttpTransaction::OnPush",
-                                   [self, stream]() { self->OnPush(stream); }),
-            NS_DISPATCH_NORMAL))) {
-      stream->OnPushFailed();
-    }
-    return;
-  }
-
-  mIDToStreamMap.WithEntryHandle(stream->StreamID(), [&](auto&& entry) {
-    MOZ_ASSERT(!entry);
-    entry.OrInsert(stream);
-  });
-
-  if (NS_FAILED(mOnPushCallback(stream->StreamID(), stream->GetResourceUrl(),
-                                stream->GetRequestString(), this))) {
-    stream->OnPushFailed();
-    mIDToStreamMap.Remove(stream->StreamID());
-  }
-}
-
 nsHttpTransaction* nsHttpTransaction::AsHttpTransaction() { return this; }
 
 HttpTransactionParent* nsHttpTransaction::AsHttpTransactionParent() {
@@ -1195,7 +1132,7 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
   RefPtr<nsHttpConnectionInfo> failedConnInfo = mConnInfo->Clone();
   mConnInfo = nullptr;
   bool echConfigUsed =
-      gHttpHandler->EchConfigEnabled(failedConnInfo->IsHttp3()) &&
+      nsHttpHandler::EchConfigEnabled(failedConnInfo->IsHttp3()) &&
       !failedConnInfo->GetEchConfig().IsEmpty();
 
   if (mFastFallbackTriggered) {
@@ -1224,7 +1161,7 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
     return;
   }
 
-  Telemetry::HistogramID id = Telemetry::TRANSACTION_ECH_RETRY_OTHERS_COUNT;
+  TRANSACTION_ECH_RETRY_COUNT id = TRANSACTION_ECH_RETRY_OTHERS_COUNT;
   auto updateCount = MakeScopeExit([&] {
     auto entry = mEchRetryCounterMap.Lookup(id);
     MOZ_ASSERT(entry, "table not initialized");
@@ -1237,7 +1174,7 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
     LOG((" Got SSL_ERROR_ECH_RETRY_WITHOUT_ECH, use empty echConfig to retry"));
     failedConnInfo->SetEchConfig(EmptyCString());
     failedConnInfo.swap(mConnInfo);
-    id = Telemetry::TRANSACTION_ECH_RETRY_WITHOUT_ECH_COUNT;
+    id = TRANSACTION_ECH_RETRY_WITHOUT_ECH_COUNT;
     return;
   }
 
@@ -1259,7 +1196,7 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
       failedConnInfo->SetEchConfig(retryEchConfig);
       failedConnInfo.swap(mConnInfo);
     }
-    id = Telemetry::TRANSACTION_ECH_RETRY_WITH_ECH_COUNT;
+    id = TRANSACTION_ECH_RETRY_WITH_ECH_COUNT;
     return;
   }
 
@@ -1269,7 +1206,7 @@ void nsHttpTransaction::PrepareConnInfoForRetry(nsresult aReason) {
       NS_FAILED(aReason)) {
     LOG((" Got SSL_ERROR_ECH_FAILED, try other records"));
     if (aReason == psm::GetXPCOMFromNSSError(SSL_ERROR_ECH_FAILED)) {
-      id = Telemetry::TRANSACTION_ECH_RETRY_ECH_FAILED_COUNT;
+      id = TRANSACTION_ECH_RETRY_ECH_FAILED_COUNT;
     }
     if (mRecordsForRetry.IsEmpty()) {
       if (mHTTPSSVCRecord) {
@@ -1321,8 +1258,8 @@ void nsHttpTransaction::MaybeReportFailedSVCDomain(
     return;
   }
 
-  Telemetry::Accumulate(Telemetry::DNS_HTTPSSVC_CONNECTION_FAILED_REASON,
-                        ErrorCodeToFailedReason(aReason));
+  glean::http::dns_httpssvc_connection_failed_reason.AccumulateSingleSample(
+      ErrorCodeToFailedReason(aReason));
 
   nsCOMPtr<nsIDNSService> dns = do_GetService(NS_DNSSERVICE_CONTRACTID);
   if (dns) {
@@ -1369,12 +1306,6 @@ const int64_t TELEMETRY_REQUEST_SIZE_100M =
 void nsHttpTransaction::Close(nsresult reason) {
   LOG(("nsHttpTransaction::Close [this=%p reason=%" PRIx32 "]\n", this,
        static_cast<uint32_t>(reason)));
-
-  {
-    MutexAutoLock lock(mLock);
-    mEarlyHintObserver = nullptr;
-    mWebTransportSessionEventListener = nullptr;
-  }
 
   if (!mClosed) {
     gHttpHandler->ConnMgr()->RemoveActiveTransaction(this);
@@ -1471,6 +1402,7 @@ void nsHttpTransaction::Close(nsresult reason) {
   if ((reason == NS_ERROR_NET_RESET || reason == NS_OK ||
        reason ==
            psm::GetXPCOMFromNSSError(SSL_ERROR_DOWNGRADE_WITH_EARLY_DATA) ||
+       reason == NS_ERROR_HTTP2_FALLBACK_TO_HTTP1 ||
        ShouldRestartOn0RttError(reason) ||
        shouldRestartTransactionForHTTPSRR) &&
       (!(mCaps & NS_HTTP_STICKY_CONNECTION) ||
@@ -1577,14 +1509,27 @@ void nsHttpTransaction::Close(nsresult reason) {
     }
   }
 
-  Telemetry::Accumulate(Telemetry::HTTP_TRANSACTION_RESTART_REASON,
-                        mRestartReason);
+  glean::http::transaction_restart_reason.AccumulateSingleSample(
+      mRestartReason);
 
   if (!mResponseIsComplete && NS_SUCCEEDED(reason) && isHttp2or3) {
     // Responses without content-length header field are still complete if
     // they are transfered over http2 or http3 and the stream is properly
     // closed.
     mResponseIsComplete = true;
+  }
+
+  if (reason == NS_ERROR_NET_RESET && mResponseIsComplete && isHttp2or3) {
+    // See bug 1940663. When using HTTP/2 or HTTP/3, receiving the
+    // NS_ERROR_NET_RESET error code indicates that the connection intends
+    // to restart this transaction. However, if the transaction has already
+    // completed and we've passed the point of restarting, we should avoid
+    // propagating the error code and overwrite it to NS_OK.
+    //
+    // TODO: Refactor the mechanism by which a connection instructs a
+    // transaction to restart. This will allow us to remove this hack.
+    LOG(("Transaction is already done, overriding error code to NS_OK"));
+    reason = NS_OK;
   }
 
   if ((mChunkedDecoder || (mContentLength >= int64_t(0))) &&
@@ -1665,8 +1610,8 @@ void nsHttpTransaction::Close(nsresult reason) {
     // Use mOrigConnInfo as an indicator that this transaction is completed
     // successfully with an HTTPSSVC record.
     if (mOrigConnInfo) {
-      Telemetry::Accumulate(Telemetry::DNS_HTTPSSVC_CONNECTION_FAILED_REASON,
-                            HTTPSSVC_CONNECTION_OK);
+      glean::http::dns_httpssvc_connection_failed_reason.AccumulateSingleSample(
+          HTTPSSVC_CONNECTION_OK);
     }
   }
 
@@ -1679,59 +1624,83 @@ void nsHttpTransaction::Close(nsresult reason) {
     SetResponseEnd(TimeStamp::Now());
   }
 
-  // Accumulate download throughput telemetry
-  if ((mContentRead > TELEMETRY_REQUEST_SIZE_10M) &&
-      !timings.requestStart.IsNull() && !timings.responseEnd.IsNull()) {
+  if (!timings.requestStart.IsNull() && !timings.responseEnd.IsNull()) {
     TimeDuration elapsed = timings.responseEnd - timings.requestStart;
     double megabits = static_cast<double>(mContentRead) * 8.0 / 1000000.0;
-    uint32_t mpbs = static_cast<uint32_t>(megabits / elapsed.ToSeconds());
+    uint32_t mbps = static_cast<uint32_t>(megabits / elapsed.ToSeconds());
+    nsAutoCString serverKey;
 
     switch (mHttpVersion) {
       case HttpVersion::v1_0:
-      case HttpVersion::v1_1:
-        glean::networking::http_1_download_throughput.AccumulateSingleSample(
-            mpbs);
-        if (mContentRead <= TELEMETRY_REQUEST_SIZE_50M) {
-          glean::networking::http_1_download_throughput_10_50
-              .AccumulateSingleSample(mpbs);
-        } else if (mContentRead <= TELEMETRY_REQUEST_SIZE_100M) {
-          glean::networking::http_1_download_throughput_50_100
-              .AccumulateSingleSample(mpbs);
-        } else {
-          glean::networking::http_1_download_throughput_100
-              .AccumulateSingleSample(mpbs);
+      case HttpVersion::v1_1: {
+        if (NS_SUCCEEDED(reason)) {
+          serverKey.Assign(mServerHeader.EqualsLiteral("cloudflare")
+                               ? "h1_cloudflare"_ns
+                               : "h1_others"_ns);
+        }
+        if (mContentRead > TELEMETRY_REQUEST_SIZE_10M) {
+          glean::networking::http_1_download_throughput.AccumulateSingleSample(
+              mbps);
+          if (mContentRead <= TELEMETRY_REQUEST_SIZE_50M) {
+            glean::networking::http_1_download_throughput_10_50
+                .AccumulateSingleSample(mbps);
+          } else if (mContentRead <= TELEMETRY_REQUEST_SIZE_100M) {
+            glean::networking::http_1_download_throughput_50_100
+                .AccumulateSingleSample(mbps);
+          } else {
+            glean::networking::http_1_download_throughput_100
+                .AccumulateSingleSample(mbps);
+          }
         }
         break;
-      case HttpVersion::v2_0:
-        glean::networking::http_2_download_throughput.AccumulateSingleSample(
-            mpbs);
-        if (mContentRead <= TELEMETRY_REQUEST_SIZE_50M) {
-          glean::networking::http_2_download_throughput_10_50
-              .AccumulateSingleSample(mpbs);
-        } else if (mContentRead <= TELEMETRY_REQUEST_SIZE_100M) {
-          glean::networking::http_2_download_throughput_50_100
-              .AccumulateSingleSample(mpbs);
-        } else {
-          glean::networking::http_2_download_throughput_100
-              .AccumulateSingleSample(mpbs);
+      }
+      case HttpVersion::v2_0: {
+        if (NS_SUCCEEDED(reason)) {
+          serverKey.Assign(mServerHeader.EqualsLiteral("cloudflare")
+                               ? "h2_cloudflare"_ns
+                               : "h2_others"_ns);
+        }
+        if (mContentRead > TELEMETRY_REQUEST_SIZE_10M) {
+          if (mContentRead <= TELEMETRY_REQUEST_SIZE_50M) {
+            glean::networking::http_2_download_throughput_10_50
+                .AccumulateSingleSample(mbps);
+          } else if (mContentRead <= TELEMETRY_REQUEST_SIZE_100M) {
+            glean::networking::http_2_download_throughput_50_100
+                .AccumulateSingleSample(mbps);
+          } else {
+            glean::networking::http_2_download_throughput_100
+                .AccumulateSingleSample(mbps);
+          }
         }
         break;
-      case HttpVersion::v3_0:
-        glean::networking::http_3_download_throughput.AccumulateSingleSample(
-            mpbs);
-        if (mContentRead <= TELEMETRY_REQUEST_SIZE_50M) {
-          glean::networking::http_3_download_throughput_10_50
-              .AccumulateSingleSample(mpbs);
-        } else if (mContentRead <= TELEMETRY_REQUEST_SIZE_100M) {
-          glean::networking::http_3_download_throughput_50_100
-              .AccumulateSingleSample(mpbs);
-        } else {
-          glean::networking::http_3_download_throughput_100
-              .AccumulateSingleSample(mpbs);
+      }
+      case HttpVersion::v3_0: {
+        if (NS_SUCCEEDED(reason)) {
+          serverKey.Assign(mServerHeader.EqualsLiteral("cloudflare")
+                               ? "h3_cloudflare"_ns
+                               : "h3_others"_ns);
+        }
+        if (mContentRead > TELEMETRY_REQUEST_SIZE_10M) {
+          if (mContentRead <= TELEMETRY_REQUEST_SIZE_50M) {
+            glean::networking::http_3_download_throughput_10_50
+                .AccumulateSingleSample(mbps);
+          } else if (mContentRead <= TELEMETRY_REQUEST_SIZE_100M) {
+            glean::networking::http_3_download_throughput_50_100
+                .AccumulateSingleSample(mbps);
+          } else {
+            glean::networking::http_3_download_throughput_100
+                .AccumulateSingleSample(mbps);
+          }
         }
         break;
+      }
       default:
         break;
+    }
+
+    if (!serverKey.IsEmpty()) {
+      glean::network::http_fetch_duration.Get(serverKey).AccumulateRawDuration(
+          elapsed);
     }
   }
 
@@ -1741,11 +1710,6 @@ void nsHttpTransaction::Close(nsresult reason) {
       hta->AccumulateHttpTransferredSize(mTrafficCategory, mTransferSize,
                                          mContentRead);
     }
-  }
-
-  if (relConn && mConnection) {
-    MutexAutoLock lock(mLock);
-    mConnection = nullptr;
   }
 
   if (isHttp2or3 &&
@@ -1762,6 +1726,16 @@ void nsHttpTransaction::Close(nsresult reason) {
     mResolver->Close();
     mResolver = nullptr;
   }
+
+  {
+    MutexAutoLock lock(mLock);
+    mEarlyHintObserver = nullptr;
+    mWebTransportSessionEventListener = nullptr;
+    if (relConn && mConnection) {
+      mConnection = nullptr;
+    }
+  }
+
   ReleaseBlockingTransaction();
 
   // release some resources that we no longer need
@@ -1774,8 +1748,24 @@ void nsHttpTransaction::Close(nsresult reason) {
   }
 
   for (const auto& entry : mEchRetryCounterMap) {
-    Telemetry::Accumulate(static_cast<Telemetry::HistogramID>(entry.GetKey()),
-                          entry.GetData());
+    switch (entry.GetKey()) {
+      case TRANSACTION_ECH_RETRY_OTHERS_COUNT:
+        glean::http::transaction_ech_retry_others_count.AccumulateSingleSample(
+            entry.GetData());
+        break;
+      case TRANSACTION_ECH_RETRY_WITH_ECH_COUNT:
+        glean::http::transaction_ech_retry_with_ech_count
+            .AccumulateSingleSample(entry.GetData());
+        break;
+      case TRANSACTION_ECH_RETRY_WITHOUT_ECH_COUNT:
+        glean::http::transaction_ech_retry_without_ech_count
+            .AccumulateSingleSample(entry.GetData());
+        break;
+      case TRANSACTION_ECH_RETRY_ECH_FAILED_COUNT:
+        glean::http::transaction_ech_retry_ech_failed_count
+            .AccumulateSingleSample(entry.GetData());
+        break;
+    }
   }
 
   // closing this pipe triggers the channel's OnStopRequest method.
@@ -1810,6 +1800,14 @@ static inline void RemoveAlternateServiceUsedHeader(
     DebugOnly<nsresult> rv =
         aRequestHead->SetHeader(nsHttp::Alternate_Service_Used, "0"_ns);
     MOZ_ASSERT(NS_SUCCEEDED(rv));
+  }
+}
+
+void nsHttpTransaction::FinalizeConnInfo() {
+  RefPtr<nsHttpConnectionInfo> cloned = mConnInfo->Clone();
+  {
+    MutexAutoLock lock(mLock);
+    mFinalizedConnInfo.swap(cloned);
   }
 }
 
@@ -2219,8 +2217,8 @@ bool nsHttpTransaction::HandleWebTransportResponse(uint16_t aStatus) {
   if (!(aStatus >= 200 && aStatus < 300)) {
     return false;
   }
-
-  RefPtr<Http3WebTransportSession> wtSession =
+  LOG(("HandleWebTransportResponse mConnection=%p", mConnection.get()));
+  RefPtr<WebTransportSessionBase> wtSession =
       mConnection->GetWebTransportSession(this);
   if (!wtSession) {
     return false;
@@ -2299,6 +2297,8 @@ nsresult nsHttpTransaction::HandleContentStart() {
       // wait to be called again...
       return NS_OK;
     }
+
+    Unused << mResponseHead->GetHeader(nsHttp::Server, mServerHeader);
 
     bool responseChecked = false;
     if (mIsForWebTransport) {
@@ -2382,8 +2382,8 @@ nsresult nsHttpTransaction::HandleContentStart() {
 
     // Report telemetry
     if (mSupportsHTTP3) {
-      Accumulate(Telemetry::TRANSACTION_WAIT_TIME_HTTP2_SUP_HTTP3,
-                 mPendingDurationTime.ToMilliseconds());
+      glean::http::transaction_wait_time_http2_sup_http3.AccumulateRawDuration(
+          mPendingDurationTime);
     }
 
     // If we're only connecting then we're going to be upgrading this
@@ -2939,6 +2939,10 @@ class DeleteHttpTransaction : public Runnable {
 void nsHttpTransaction::DeleteSelfOnConsumerThread() {
   LOG(("nsHttpTransaction::DeleteSelfOnConsumerThread [this=%p]\n", this));
 
+  if (mConnection && OnSocketThread()) {
+    mConnection = nullptr;
+  }
+
   bool val;
   if (!mConsumerTarget ||
       (NS_SUCCEEDED(mConsumerTarget->IsOnCurrentThread(&val)) && val)) {
@@ -3299,10 +3303,9 @@ nsresult nsHttpTransaction::OnHTTPSRRAvailable(
     nsCOMPtr<nsIDNSService> dns = do_GetService(NS_DNSSERVICE_CONTRACTID);
     bool allRecordsExcluded = false;
     Unused << record->GetAllRecordsExcluded(&allRecordsExcluded);
-    Telemetry::Accumulate(Telemetry::DNS_HTTPSSVC_CONNECTION_FAILED_REASON,
-                          allRecordsExcluded
-                              ? HTTPSSVC_CONNECTION_ALL_RECORDS_EXCLUDED
-                              : HTTPSSVC_CONNECTION_NO_USABLE_RECORD);
+    glean::http::dns_httpssvc_connection_failed_reason.AccumulateSingleSample(
+        allRecordsExcluded ? HTTPSSVC_CONNECTION_ALL_RECORDS_EXCLUDED
+                           : HTTPSSVC_CONNECTION_NO_USABLE_RECORD);
     if (allRecordsExcluded &&
         StaticPrefs::network_dns_httpssvc_reset_exclustion_list() && dns) {
       Unused << dns->ResetExcludedSVCDomainName(mConnInfo->GetOrigin());
@@ -3363,14 +3366,12 @@ nsresult nsHttpTransaction::OnHTTPSRRAvailable(
 
   // echConfig is used, so initialize the retry counters to 0.
   if (!mConnInfo->GetEchConfig().IsEmpty()) {
-    mEchRetryCounterMap.InsertOrUpdate(
-        Telemetry::TRANSACTION_ECH_RETRY_WITH_ECH_COUNT, 0);
-    mEchRetryCounterMap.InsertOrUpdate(
-        Telemetry::TRANSACTION_ECH_RETRY_WITHOUT_ECH_COUNT, 0);
-    mEchRetryCounterMap.InsertOrUpdate(
-        Telemetry::TRANSACTION_ECH_RETRY_ECH_FAILED_COUNT, 0);
-    mEchRetryCounterMap.InsertOrUpdate(
-        Telemetry::TRANSACTION_ECH_RETRY_OTHERS_COUNT, 0);
+    mEchRetryCounterMap.InsertOrUpdate(TRANSACTION_ECH_RETRY_WITH_ECH_COUNT, 0);
+    mEchRetryCounterMap.InsertOrUpdate(TRANSACTION_ECH_RETRY_WITHOUT_ECH_COUNT,
+                                       0);
+    mEchRetryCounterMap.InsertOrUpdate(TRANSACTION_ECH_RETRY_ECH_FAILED_COUNT,
+                                       0);
+    mEchRetryCounterMap.InsertOrUpdate(TRANSACTION_ECH_RETRY_OTHERS_COUNT, 0);
   }
 
   return NS_OK;
@@ -3499,7 +3500,7 @@ void nsHttpTransaction::OnFastFallbackTimer() {
     return;
   }
 
-  bool echConfigUsed = gHttpHandler->EchConfigEnabled(mConnInfo->IsHttp3()) &&
+  bool echConfigUsed = nsHttpHandler::EchConfigEnabled(mConnInfo->IsHttp3()) &&
                        !mConnInfo->GetEchConfig().IsEmpty();
   mBackupConnInfo = PrepareFastFallbackConnInfo(echConfigUsed);
   if (!mBackupConnInfo) {
@@ -3601,8 +3602,8 @@ void nsHttpTransaction::CollectTelemetryForUploads() {
   TimeDuration sendTime = mTimings.responseStart - mTimings.requestStart;
   double megabits = static_cast<double>(mRequestSize) * 8.0 / 1000000.0;
   uint32_t mpbs = static_cast<uint32_t>(megabits / sendTime.ToSeconds());
-  Telemetry::Accumulate(Telemetry::HTTP_UPLOAD_BANDWIDTH_MBPS, protocolVersion,
-                        mpbs);
+  glean::http::upload_bandwidth_mbps.Get(protocolVersion)
+      .AccumulateSingleSample(mpbs);
 
   switch (mHttpVersion) {
     case HttpVersion::v1_0:
@@ -3662,6 +3663,69 @@ void nsHttpTransaction::SetIsForWebTransport(bool aIsForWebTransport) {
 void nsHttpTransaction::RemoveConnection() {
   MutexAutoLock lock(mLock);
   mConnection = nullptr;
+}
+
+nsILoadInfo::IPAddressSpace nsHttpTransaction::GetTargetIPAddressSpace() {
+  nsILoadInfo::IPAddressSpace retVal;
+  {
+    MutexAutoLock lock(mLock);
+    retVal = mTargetIpAddressSpace;
+  }
+
+  return retVal;
+}
+
+bool nsHttpTransaction::AllowedToConnectToIpAddressSpace(
+    nsILoadInfo::IPAddressSpace aTargetIpAddressSpace) {
+  // skip checks if LNA feature is disabled
+  if (!StaticPrefs::network_lna_enabled()) {
+    return true;
+  }
+
+  // store targetIpAddress space which is required later by nsHttpChannel for
+  // permission prompts
+  {
+    mozilla::MutexAutoLock lock(mLock);
+    if (mTargetIpAddressSpace == nsILoadInfo::Unknown) {
+      mTargetIpAddressSpace = aTargetIpAddressSpace;
+    }
+  }
+
+  // Deny access to a request moving to a more private addresspsace.
+  // Specifically,
+  // 1. local host resources cannot be accessed from Private or Public
+  // network
+  // 2. private network resources cannot be accessed from Public
+  // network
+  // Refer
+  // https://wicg.github.io/private-network-access/#private-network-request-heading
+  // for private network access
+  // XXX add link to LNA spec once it is published
+
+  if (mozilla::net::IsLocalOrPrivateNetworkAccess(mParentIPAddressSpace,
+                                                  aTargetIpAddressSpace)) {
+    if (aTargetIpAddressSpace == nsILoadInfo::IPAddressSpace::Local &&
+        mLnaPermissionStatus.mLocalHostPermission == LNAPermission::Denied) {
+      return false;
+    }
+
+    if (aTargetIpAddressSpace == nsILoadInfo::IPAddressSpace::Private &&
+        mLnaPermissionStatus.mLocalNetworkPermission == LNAPermission::Denied) {
+      return false;
+    }
+
+    if ((StaticPrefs::network_lna_blocking() ||
+         StaticPrefs::network_lna_block_trackers()) &&
+        (mLnaPermissionStatus.mLocalHostPermission == LNAPermission::Pending) &&
+        (mLnaPermissionStatus.mLocalNetworkPermission ==
+         LNAPermission::Pending)) {
+      // If LNA prompts are enabled or tracker blocking is enabled we disallow
+      // requests
+      return false;
+    }
+  }
+
+  return true;
 }
 
 }  // namespace mozilla::net

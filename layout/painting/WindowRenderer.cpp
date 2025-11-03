@@ -7,9 +7,9 @@
 #include "WindowRenderer.h"
 
 #include "gfxPlatform.h"
+#include "mozilla/EffectSet.h"
 #include "mozilla/dom/Animation.h"  // for Animation
 #include "mozilla/dom/AnimationEffect.h"
-#include "mozilla/EffectSet.h"
 #include "mozilla/layers/PersistentBufferProvider.h"  // for PersistentBufferProviderBasic, PersistentBufferProvider (ptr only)
 #include "nsDisplayList.h"
 
@@ -178,11 +178,7 @@ void WindowRenderer::UpdatePartialPrerenderedAnimations(
   }
 }
 
-void FallbackRenderer::SetTarget(gfxContext* aTarget,
-                                 layers::BufferMode aDoubleBuffering) {
-  mTarget = aTarget;
-  mBufferMode = aDoubleBuffering;
-}
+void FallbackRenderer::SetTarget(gfxContext* aTarget) { mTarget = aTarget; }
 
 bool FallbackRenderer::BeginTransaction(const nsCString& aURL) {
   if (!mTarget) {

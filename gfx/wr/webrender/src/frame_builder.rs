@@ -8,7 +8,7 @@ use plane_split::BspSplitter;
 use crate::batch::{BatchBuilder, AlphaBatchBuilder, AlphaBatchContainer};
 use crate::clip::{ClipStore, ClipTree};
 use crate::command_buffer::{PrimitiveCommand, CommandBufferList, CommandBufferIndex};
-use crate::debug_colors;
+use crate::{debug_colors, ChunkPool};
 use crate::spatial_node::SpatialNodeType;
 use crate::spatial_tree::{SpatialTree, SpatialNodeIndex};
 use crate::composite::{CompositorKind, CompositeState, CompositeStatePreallocator};
@@ -18,7 +18,7 @@ use crate::gpu_types::{PrimitiveHeaders, TransformPalette, ZBufferIdGenerator};
 use crate::gpu_types::{QuadSegment, TransformData};
 use crate::internal_types::{FastHashMap, PlaneSplitter, FrameId, FrameStamp};
 use crate::picture::{DirtyRegion, SliceId, TileCacheInstance};
-use crate::picture::{SurfaceInfo, SurfaceIndex};
+use crate::picture::{SurfaceInfo, SurfaceIndex, ResolvedSurfaceTexture};
 use crate::picture::{SubpixelMode, RasterConfig, PictureCompositeMode};
 use crate::prepare::prepare_picture;
 use crate::prim_store::{PictureIndex, PrimitiveScratchBuffer};
@@ -36,6 +36,7 @@ use crate::scene::{BuiltScene, SceneProperties};
 use crate::space::SpaceMapper;
 use crate::segment::SegmentBuilder;
 use crate::surface::SurfaceBuilder;
+use std::sync::Arc;
 use std::{f32, mem};
 use crate::util::{MaxRect, VecHelper, Preallocator};
 use crate::visibility::{update_prim_visibility, FrameVisibilityState, FrameVisibilityContext};
@@ -67,6 +68,7 @@ pub struct FrameBuilderConfig {
     pub is_software: bool,
     pub low_quality_pinch_zoom: bool,
     pub max_shared_surface_size: i32,
+    pub enable_dithering: bool,
 }
 
 /// A set of common / global resources that are retained between
@@ -246,6 +248,7 @@ pub struct PictureContext {
     pub pic_index: PictureIndex,
     pub surface_spatial_node_index: SpatialNodeIndex,
     pub raster_spatial_node_index: SpatialNodeIndex,
+    pub visibility_spatial_node_index: SpatialNodeIndex,
     /// The surface that this picture will render on.
     pub surface_index: SurfaceIndex,
     pub dirty_region_count: usize,
@@ -256,7 +259,7 @@ pub struct PictureContext {
 /// the children are processed.
 pub struct PictureState {
     pub map_local_to_pic: SpaceMapper<LayoutPixel, PicturePixel>,
-    pub map_pic_to_world: SpaceMapper<PicturePixel, WorldPixel>,
+    pub map_pic_to_vis: SpaceMapper<PicturePixel, VisPixel>,
 }
 
 impl FrameBuilder {
@@ -274,6 +277,7 @@ impl FrameBuilder {
     fn build_layer_screen_rects_and_cull_layers(
         &mut self,
         scene: &mut BuiltScene,
+        present: bool,
         global_screen_world_rect: WorldRect,
         resource_cache: &mut ResourceCache,
         gpu_cache: &mut GpuCache,
@@ -293,6 +297,8 @@ impl FrameBuilder {
         profile: &mut TransactionProfile,
     ) {
         profile_scope!("build_layer_screen_rects_and_cull_layers");
+
+        let render_picture_cache_slices = present;
 
         let root_spatial_node_index = spatial_tree.root_reference_frame_index();
 
@@ -406,14 +412,16 @@ impl FrameBuilder {
                 // the changes, we have to make sure that the image's
                 // generation counter is incremented early in the frame,
                 // before the main visibility pass visits the image items.
-                let snapshot = scene.prim_store
-                    .pictures[pic_index.0]
-                    .snapshot
+                let pic = &scene.prim_store.pictures[pic_index.0];
+                let snapshot = pic.snapshot
                     .unwrap();
                 let key = snapshot.key.as_image();
                 visibility_state.resource_cache
                     .increment_image_generation(key);
 
+                if let Some(node) = pic.clip_root {
+                    visibility_state.clip_tree.push_clip_root_node(node);
+                }
                 update_prim_visibility(
                     *pic_index,
                     None,
@@ -424,9 +432,15 @@ impl FrameBuilder {
                     &mut visibility_state,
                     &mut None,
                 );
+                if scene.prim_store.pictures[pic_index.0].clip_root.is_some() {
+                    visibility_state.clip_tree.pop_clip_root();
+                }
             }
 
             for pic_index in scene.tile_cache_pictures.iter().rev() {
+                if !render_picture_cache_slices {
+                    break;
+                }
                 let pic = &mut scene.prim_store.pictures[pic_index.0];
 
                 match pic.raster_config {
@@ -532,6 +546,7 @@ impl FrameBuilder {
             // primitive.
             let mut default_dirty_region = DirtyRegion::new(
                 root_spatial_node_index,
+                root_spatial_node_index,
             );
             default_dirty_region.add_dirty_region(
                 PictureRect::max_rect(),
@@ -575,6 +590,7 @@ impl FrameBuilder {
         // other dirty regions.
         let mut default_dirty_region = DirtyRegion::new(
             root_spatial_node_index,
+            root_spatial_node_index,
         );
         default_dirty_region.add_dirty_region(
             frame_context.global_screen_world_rect.cast_unit(),
@@ -583,6 +599,10 @@ impl FrameBuilder {
         frame_state.push_dirty_region(default_dirty_region);
 
         for pic_index in &scene.tile_cache_pictures {
+            if !render_picture_cache_slices {
+                break;
+            }
+
             prepare_picture(
                 *pic_index,
                 &mut scene.prim_store,
@@ -617,6 +637,7 @@ impl FrameBuilder {
     pub fn build(
         &mut self,
         scene: &mut BuiltScene,
+        present: bool,
         resource_cache: &mut ResourceCache,
         gpu_cache: &mut GpuCache,
         rg_builder: &mut RenderTaskGraphBuilder,
@@ -631,12 +652,12 @@ impl FrameBuilder {
         dirty_rects_are_valid: bool,
         profile: &mut TransactionProfile,
         minimap_data: FastHashMap<ExternalScrollId, MinimapData>,
-        mut frame_memory: FrameMemory,
+        chunk_pool: Arc<ChunkPool>,
     ) -> Frame {
         profile_scope!("build");
         profile_marker!("BuildFrame");
 
-        frame_memory.begin_frame(stamp.frame_id());
+        let mut frame_memory = FrameMemory::new(chunk_pool, stamp.frame_id());
 
         profile.set(profiler::PRIMITIVES, scene.prim_instances.len());
         profile.set(profiler::PICTURE_CACHE_SLICES, scene.tile_cache_config.picture_cache_slice_count);
@@ -682,6 +703,7 @@ impl FrameBuilder {
 
         self.build_layer_screen_rects_and_cull_layers(
             scene,
+            present,
             screen_world_rect,
             resource_cache,
             gpu_cache,
@@ -772,33 +794,35 @@ impl FrameBuilder {
                 passes.push(pass);
             }
 
-            let mut ctx = RenderTargetContext {
-                global_device_pixel_scale,
-                clip_store: &scene.clip_store,
-                prim_store: &scene.prim_store,
-                resource_cache,
-                use_dual_source_blending,
-                use_advanced_blending: scene.config.gpu_supports_advanced_blend,
-                break_advanced_blend_batches: !scene.config.advanced_blend_is_coherent,
-                batch_lookback_count: scene.config.batch_lookback_count,
-                spatial_tree,
-                data_stores,
-                surfaces: &scene.surfaces,
-                scratch: &mut scratch.primitive,
-                screen_world_rect,
-                globals: &self.globals,
-                tile_caches,
-                root_spatial_node_index: spatial_tree.root_reference_frame_index(),
-                frame_memory: &mut frame_memory,
-            };
+            if present {
+                let mut ctx = RenderTargetContext {
+                    global_device_pixel_scale,
+                    clip_store: &scene.clip_store,
+                    prim_store: &scene.prim_store,
+                    resource_cache,
+                    use_dual_source_blending,
+                    use_advanced_blending: scene.config.gpu_supports_advanced_blend,
+                    break_advanced_blend_batches: !scene.config.advanced_blend_is_coherent,
+                    batch_lookback_count: scene.config.batch_lookback_count,
+                    spatial_tree,
+                    data_stores,
+                    surfaces: &scene.surfaces,
+                    scratch: &mut scratch.primitive,
+                    screen_world_rect,
+                    globals: &self.globals,
+                    tile_caches,
+                    root_spatial_node_index: spatial_tree.root_reference_frame_index(),
+                    frame_memory: &mut frame_memory,
+                };
 
-            self.build_composite_pass(
-                scene,
-                &mut ctx,
-                gpu_cache,
-                &mut deferred_resolves,
-                &mut composite_state,
-            );
+                self.build_composite_pass(
+                    scene,
+                    &mut ctx,
+                    gpu_cache,
+                    &mut deferred_resolves,
+                    &mut composite_state,
+                );
+            }
         }
 
         profile.end_time(profiler::FRAME_BATCHING_TIME);
@@ -822,6 +846,7 @@ impl FrameBuilder {
                 device_origin,
                 scene.output_rect.size(),
             ),
+            present,
             passes,
             transform_palette: transform_palette.finish(),
             render_tasks,
@@ -1111,8 +1136,17 @@ pub fn build_render_pass(
                 match task.kind {
                     RenderTaskKind::Picture(ref pic_task) => {
                         let cmd_buffer = cmd_buffers.get(pic_task.cmd_buffer_index);
-                        let scissor_rect = pic_task.scissor_rect.expect("bug: must be set for cache tasks");
-                        let valid_rect = pic_task.valid_rect.expect("bug: must be set for cache tasks");
+                        let mut dirty_rect = pic_task.scissor_rect.expect("bug: must be set for cache tasks");
+                        let mut valid_rect = pic_task.valid_rect.expect("bug: must be set for cache tasks");
+
+                        // If we have a surface size, clip the dirty and vaild rects
+                        // to that size. This ensures that native compositors will
+                        // pass sanity checks (Bug 1971296).
+                        if let ResolvedSurfaceTexture::Native { size, .. } = surface {
+                            let surface_size_rect = <DeviceIntRect>::from_size(*size);
+                            dirty_rect = dirty_rect.intersection(&surface_size_rect).unwrap_or_default();
+                            valid_rect = valid_rect.intersection(&surface_size_rect).unwrap_or_default();
+                        }
 
                         let batcher = AlphaBatchBuilder::new(
                             screen_size,
@@ -1147,7 +1181,7 @@ pub fn build_render_pass(
 
                         let mut batch_containers = ctx.frame_memory.new_vec();
                         let mut alpha_batch_container = AlphaBatchContainer::new(
-                            Some(scissor_rect),
+                            Some(dirty_rect),
                             &ctx.frame_memory
                         );
 
@@ -1165,13 +1199,24 @@ pub fn build_render_pass(
                             kind: PictureCacheTargetKind::Draw {
                                 alpha_batch_container,
                             },
-                            dirty_rect: scissor_rect,
+                            dirty_rect,
                             valid_rect,
                         };
 
                         pass.picture_cache.push(target);
                     }
                     RenderTaskKind::TileComposite(ref tile_task) => {
+                        let mut dirty_rect = tile_task.scissor_rect;
+                        let mut valid_rect = tile_task.valid_rect;
+                        // If we have a surface size, clip the dirty and vaild rects
+                        // to that size. This ensures that native compositors will
+                        // pass sanity checks (Bug 1971296).
+                        if let ResolvedSurfaceTexture::Native { size, .. } = surface {
+                            let surface_size_rect = <DeviceIntRect>::from_size(*size);
+                            dirty_rect = dirty_rect.intersection(&surface_size_rect).unwrap_or_default();
+                            valid_rect = valid_rect.intersection(&surface_size_rect).unwrap_or_default();
+                        }
+
                         let target = PictureCacheTarget {
                             surface: surface.clone(),
                             clear_color: Some(tile_task.clear_color),
@@ -1179,8 +1224,8 @@ pub fn build_render_pass(
                                 task_id: tile_task.task_id.expect("bug: no source task_id set"),
                                 sub_rect_offset: tile_task.sub_rect_offset,
                             },
-                            dirty_rect: tile_task.scissor_rect,
-                            valid_rect: tile_task.valid_rect,
+                            dirty_rect,
+                            valid_rect,
                         };
 
                         pass.picture_cache.push(target);
@@ -1274,6 +1319,7 @@ pub fn build_render_pass(
 pub struct Frame {
     /// The rectangle to show the frame in, on screen.
     pub device_rect: DeviceIntRect,
+    pub present: bool,
     pub passes: FrameVec<RenderPass>,
 
     pub transform_palette: FrameVec<TransformData>,

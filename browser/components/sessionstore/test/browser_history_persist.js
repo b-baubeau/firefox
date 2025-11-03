@@ -11,12 +11,16 @@ add_task(async function check_history_not_persisted() {
   // Create an about:blank tab
   let tab = BrowserTestUtils.addTab(gBrowser, "about:blank");
   let browser = tab.linkedBrowser;
-  await promiseBrowserLoaded(browser);
+  await BrowserTestUtils.browserLoaded(browser, { wantLoad: "about:blank" });
 
   // Retrieve the tab state.
   await TabStateFlusher.flush(browser);
   let state = JSON.parse(ss.getTabState(tab));
-  ok(!state.entries[0].persist, "Should have collected the persistence state");
+  is(
+    state.entries[0].transient,
+    true,
+    "Should have collected the transient state"
+  );
   BrowserTestUtils.removeTab(tab);
   browser = null;
 
@@ -59,12 +63,12 @@ add_task(async function check_history_default_persisted() {
   // Create an about:blank tab
   let tab = BrowserTestUtils.addTab(gBrowser, "about:blank");
   let browser = tab.linkedBrowser;
-  await promiseBrowserLoaded(browser);
+  await BrowserTestUtils.browserLoaded(browser, { wantLoad: "about:blank" });
 
   // Retrieve the tab state.
   await TabStateFlusher.flush(browser);
   let state = JSON.parse(ss.getTabState(tab));
-  delete state.entries[0].persist;
+  delete state.entries[0].transient;
   BrowserTestUtils.removeTab(tab);
   browser = null;
 

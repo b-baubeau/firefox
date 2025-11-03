@@ -200,7 +200,7 @@ void RtpSenderEgress::SendPacket(std::unique_ptr<RtpPacketToSend> packet,
     if (packet->is_red()) {
       RtpPacketToSend unpacked_packet(*packet);
 
-      const rtc::CopyOnWriteBuffer buffer = packet->Buffer();
+      const CopyOnWriteBuffer buffer = packet->Buffer();
       // Grab media payload type from RED header.
       const size_t headers_size = packet->headers_size();
       unpacked_packet.SetPayloadType(buffer[headers_size]);
@@ -274,15 +274,11 @@ void RtpSenderEgress::CompleteSendPacket(const Packet& compound_packet,
   RTC_DCHECK_RUN_ON(worker_queue_);
   auto& [packet, pacing_info, now] = compound_packet;
   RTC_CHECK(packet);
-  const bool is_media = packet->packet_type() == RtpPacketMediaType::kAudio ||
-                        packet->packet_type() == RtpPacketMediaType::kVideo;
 
   PacketOptions options;
   options.included_in_allocation = force_part_of_allocation_;
-
-  // Downstream code actually uses this flag to distinguish between media and
-  // everything else.
-  options.is_retransmit = !is_media;
+  options.is_media = packet->packet_type() == RtpPacketMediaType::kAudio ||
+                     packet->packet_type() == RtpPacketMediaType::kVideo;
 
   // Set Packet id from transport sequence number header extension if it is
   // used. The source of the header extension is
@@ -306,13 +302,14 @@ void RtpSenderEgress::CompleteSendPacket(const Packet& compound_packet,
     send_packet_observer_->OnSendPacket(packet_id, packet->capture_time(),
                                         packet->Ssrc());
   }
+  options.send_as_ect1 = packet->send_as_ect1();
   options.batchable = enable_send_packet_batching_ && !is_audio_;
   options.last_packet_in_batch = last_in_batch;
   const bool send_success = SendPacketToNetwork(*packet, options, pacing_info);
 
   // Put packet in retransmission history or update pending status even if
   // actual sending fails.
-  if (is_media && packet->allow_retransmission()) {
+  if (options.is_media && packet->allow_retransmission()) {
     packet_history_->PutRtpPacket(std::make_unique<RtpPacketToSend>(*packet),
                                   now);
   } else if (packet->retransmitted_sequence_number()) {
@@ -349,8 +346,15 @@ RtpSendRates RtpSenderEgress::GetSendRates(Timestamp now) const {
 void RtpSenderEgress::GetDataCounters(StreamDataCounters* rtp_stats,
                                       StreamDataCounters* rtx_stats) const {
   RTC_DCHECK_RUN_ON(worker_queue_);
-  *rtp_stats = rtp_stats_;
-  *rtx_stats = rtx_rtp_stats_;
+  if (rtp_stats_callback_) {
+    *rtp_stats = rtp_stats_callback_->GetDataCounters(ssrc_);
+    if (rtx_ssrc_.has_value()) {
+      *rtx_stats = rtp_stats_callback_->GetDataCounters(*rtx_ssrc_);
+    }
+  } else {
+    *rtp_stats = rtp_stats_;
+    *rtx_stats = rtx_rtp_stats_;
+  }
 }
 
 void RtpSenderEgress::ForceIncludeSendPacketsInAllocation(
@@ -375,7 +379,7 @@ void RtpSenderEgress::SetTimestampOffset(uint32_t timestamp) {
 }
 
 std::vector<RtpSequenceNumberMap::Info> RtpSenderEgress::GetSentRtpPacketInfos(
-    rtc::ArrayView<const uint16_t> sequence_numbers) const {
+    ArrayView<const uint16_t> sequence_numbers) const {
   RTC_DCHECK_RUN_ON(worker_queue_);
   RTC_DCHECK(!sequence_numbers.empty());
   if (!need_rtp_packet_infos_) {
@@ -415,7 +419,7 @@ RtpSenderEgress::FetchFecPackets() {
 }
 
 void RtpSenderEgress::OnAbortedRetransmissions(
-    rtc::ArrayView<const uint16_t> sequence_numbers) {
+    ArrayView<const uint16_t> sequence_numbers) {
   RTC_DCHECK_RUN_ON(worker_queue_);
   // Mark aborted retransmissions as sent, rather than leaving them in
   // a 'pending' state - otherwise they can not be requested again and
@@ -467,8 +471,13 @@ void RtpSenderEgress::UpdateRtpStats(Timestamp now,
   // worker thread.
   RtpSendRates send_rates;
 
-  StreamDataCounters* counters =
-      packet_ssrc == rtx_ssrc_ ? &rtx_rtp_stats_ : &rtp_stats_;
+  StreamDataCounters* counters = nullptr;
+  if (rtp_stats_callback_) {
+    rtp_stats_ = rtp_stats_callback_->GetDataCounters(packet_ssrc);
+    counters = &rtp_stats_;
+  } else {
+    counters = packet_ssrc == rtx_ssrc_ ? &rtx_rtp_stats_ : &rtp_stats_;
+  }
 
   counters->MaybeSetFirstPacketTime(now);
 

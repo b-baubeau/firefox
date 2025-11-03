@@ -89,7 +89,8 @@ static constexpr Register ReturnReg{Registers::a0};
 static constexpr Register ScratchRegister{Registers::s11};
 static constexpr Register64 ReturnReg64(ReturnReg);
 
-static constexpr FloatRegister ReturnFloat32Reg{FloatRegisters::fa0};
+static constexpr FloatRegister ReturnFloat32Reg{FloatRegisters::fa0,
+                                                FloatRegisters::Single};
 static constexpr FloatRegister ReturnDoubleReg{FloatRegisters::fa0};
 #ifdef ENABLE_WASM_SIMD
 static constexpr FloatRegister ReturnSimd128Reg{FloatRegisters::invalid_reg};
@@ -97,8 +98,12 @@ static constexpr FloatRegister ScratchSimd128Reg{FloatRegisters::invalid_reg};
 #endif
 static constexpr FloatRegister InvalidFloatReg{};
 
-static constexpr FloatRegister ScratchFloat32Reg{FloatRegisters::ft10};
+static constexpr FloatRegister ScratchFloat32Reg{FloatRegisters::ft10,
+                                                 FloatRegisters::Single};
 static constexpr FloatRegister ScratchDoubleReg{FloatRegisters::ft10};
+
+static constexpr FloatRegister ScratchFloat32Reg2{FloatRegisters::fs11,
+                                                  FloatRegisters::Single};
 static constexpr FloatRegister ScratchDoubleReg2{FloatRegisters::fs11};
 
 static constexpr Register OsrFrameReg{Registers::a3};
@@ -179,6 +184,7 @@ static constexpr Register WasmJitEntryReturnScratch{Registers::t1};
 
 static constexpr Register WasmCallRefCallScratchReg0{ABINonArgReg0};
 static constexpr Register WasmCallRefCallScratchReg1{ABINonArgReg1};
+static constexpr Register WasmCallRefCallScratchReg2{ABINonArgReg2};
 static constexpr Register WasmCallRefReg{ABINonArgReg3};
 
 static constexpr Register WasmTailCallInstanceScratchReg{ABINonArgReg1};

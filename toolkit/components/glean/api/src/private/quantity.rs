@@ -9,8 +9,8 @@ use glean::traits::Quantity;
 
 use super::CommonMetricData;
 
+use super::{BaseMetricId, MetricId};
 use crate::ipc::need_ipc;
-use crate::private::MetricId;
 
 /// A quantity metric.
 ///
@@ -18,6 +18,9 @@ use crate::private::MetricId;
 #[derive(Clone)]
 pub enum QuantityMetric {
     Parent {
+        /// The metric's ID. Used for testing and profiler markers. Quantity
+        /// metrics can be labeled, so we may have either a metric ID or
+        /// sub-metric ID.
         id: MetricId,
         inner: Arc<glean::private::QuantityMetric>,
     },
@@ -26,14 +29,17 @@ pub enum QuantityMetric {
 #[derive(Clone, Debug)]
 pub struct QuantityMetricIpc;
 
+define_metric_metadata_getter!(QuantityMetric, QUANTITY_MAP, LABELED_QUANTITY_MAP);
+define_metric_namer!(QuantityMetric, PARENT_ONLY);
+
 impl QuantityMetric {
     /// Create a new quantity metric.
-    pub fn new(id: MetricId, meta: CommonMetricData) -> Self {
+    pub fn new(id: BaseMetricId, meta: CommonMetricData) -> Self {
         if need_ipc() {
             QuantityMetric::Child(QuantityMetricIpc)
         } else {
             QuantityMetric::Parent {
-                id,
+                id: id.into(),
                 inner: Arc::new(glean::private::QuantityMetric::new(meta)),
             }
         }
@@ -69,7 +75,9 @@ impl Quantity for QuantityMetric {
                         "Quantity::set",
                         super::profiler_utils::TelemetryProfilerCategory,
                         Default::default(),
-                        super::profiler_utils::IntLikeMetricMarker::new(*id, None, value),
+                        super::profiler_utils::IntLikeMetricMarker::<QuantityMetric, i64>::new(
+                            *id, None, value,
+                        ),
                     );
                 }
                 inner.set(value);
@@ -80,28 +88,6 @@ impl Quantity for QuantityMetric {
                 // This is a deliberate violation of Glean's "metric APIs must not throw" design.
                 assert!(!crate::ipc::is_in_automation(), "Attempted to set quantity metric in non-main process, which is forbidden. This panics in automation.");
                 // TODO: Record an error.
-            }
-        }
-    }
-
-    /// **Test-only API.**
-    ///
-    /// Get the currently stored value.
-    /// This doesn't clear the stored value.
-    ///
-    /// ## Arguments
-    ///
-    /// * `ping_name` - the storage name to look into.
-    ///
-    /// ## Return value
-    ///
-    /// Returns the stored value or `None` if nothing stored.
-    pub fn test_get_value<'a, S: Into<Option<&'a str>>>(&self, ping_name: S) -> Option<i64> {
-        let ping_name = ping_name.into().map(|s| s.to_string());
-        match self {
-            QuantityMetric::Parent { inner, .. } => inner.test_get_value(ping_name),
-            QuantityMetric::Child(_) => {
-                panic!("Cannot get test value for quantity metric in non-main process!",)
             }
         }
     }
@@ -129,6 +115,30 @@ impl Quantity for QuantityMetric {
     }
 }
 
+#[inherent]
+impl glean::TestGetValue<i64> for QuantityMetric {
+    /// **Test-only API.**
+    ///
+    /// Get the currently stored value.
+    /// This doesn't clear the stored value.
+    ///
+    /// ## Arguments
+    ///
+    /// * `ping_name` - the storage name to look into.
+    ///
+    /// ## Return value
+    ///
+    /// Returns the stored value or `None` if nothing stored.
+    pub fn test_get_value(&self, ping_name: Option<String>) -> Option<i64> {
+        match self {
+            QuantityMetric::Parent { inner, .. } => inner.test_get_value(ping_name),
+            QuantityMetric::Child(_) => {
+                panic!("Cannot get test value for quantity metric in non-main process!",)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use crate::{common_test::*, ipc, metrics};
@@ -140,7 +150,7 @@ mod test {
         let metric = &metrics::test_only_ipc::a_quantity;
         metric.set(14);
 
-        assert_eq!(14, metric.test_get_value("test-ping").unwrap());
+        assert_eq!(14, metric.test_get_value(Some("test-ping".to_string())).unwrap());
     }
 
     #[test]

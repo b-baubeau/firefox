@@ -59,6 +59,9 @@ const VIEW_TEMPLATE = {
         {
           name: "output",
           tag: "strong",
+          attributes: {
+            dir: "ltr",
+          },
         },
         {
           name: "action",
@@ -72,7 +75,7 @@ const VIEW_TEMPLATE = {
 /**
  * Provide a feature that converts given units.
  */
-class ProviderUnitConversion extends UrlbarProvider {
+export class UrlbarProviderUnitConversion extends UrlbarProvider {
   constructor() {
     super();
     lazy.UrlbarResult.addDynamicResultType(DYNAMIC_RESULT_TYPE);
@@ -80,18 +83,7 @@ class ProviderUnitConversion extends UrlbarProvider {
   }
 
   /**
-   * Returns the name of this provider.
-   *
-   * @returns {string} the name of this provider.
-   */
-  get name() {
-    return "UnitConversion";
-  }
-
-  /**
-   * Returns the type of this provider.
-   *
-   * @returns {integer} one of the types from UrlbarUtils.PROVIDER_TYPE.*
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.PROFILE;
@@ -104,10 +96,8 @@ class ProviderUnitConversion extends UrlbarProvider {
    *
    * @param {UrlbarQueryContext} queryContext
    *   The query context object.
-   * @returns {boolean}
-   *   Whether this provider should be invoked for the search.
    */
-  isActive({ searchString }) {
+  async isActive({ searchString }) {
     if (!lazy.UrlbarPrefs.get("unitConversion.enabled")) {
       return false;
     }
@@ -177,5 +167,3 @@ class ProviderUnitConversion extends UrlbarProvider {
     lazy.ClipboardHelper.copyString(textContent);
   }
 }
-
-export const UrlbarProviderUnitConversion = new ProviderUnitConversion();

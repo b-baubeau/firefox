@@ -48,8 +48,6 @@ support-files = [
 
 ["browser_select_popup_position_in_out_of_process_iframe.js"]
 skip-if = [
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && verify", # bug 1627874
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && verify", # bug 1627874
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
   "os == 'linux' && socketprocess_networking && fission && !debug",
 ] # high frequency intermittent
@@ -74,6 +72,12 @@ support-files = [
   "helper_oopif_reconstruct_nested.html",
   "helper_oopif_reconstruct_nested_child.html",
   "helper_oopif_reconstruct_nested_grandchild.html",
+]
+
+["browser_test_tabpanels.js"]
+support-files = [
+  "470711-1.xhtml",
+  "470711-1-ref.xhtml"
 ]
 
 ["browser_visual_viewport_iframe.js"]

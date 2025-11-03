@@ -81,7 +81,7 @@ for (let metric of METRICS) {
 
 const perfMetadata = {
   owner: "GenAI Team",
-  name: "ML Test Multi Model",
+  name: "browser_ml_engine_multi_perf.js",
   description: "Testing model execution concurrently",
   options: {
     default: {
@@ -90,12 +90,12 @@ const perfMetadata = {
         {
           name: "latency",
           unit: "ms",
-          shouldAlert: true,
+          shouldAlert: false,
         },
         {
           name: "memory",
-          unit: "MB",
-          shouldAlert: true,
+          unit: "MiB",
+          shouldAlert: false,
         },
       ],
       verbose: true,
@@ -109,12 +109,12 @@ const perfMetadata = {
 for (let metric of METRICS) {
   perfMetadata.options.default.perfherder_metrics.push({
     name: metric,
-    unit: metric.includes("latency") ? "ms" : "MB",
-    shouldAlert: true,
+    unit: metric.includes("latency") ? "ms" : "MiB",
+    shouldAlert: false,
   });
 }
 
-requestLongerTimeout(120);
+requestLongerTimeout(10);
 
 async function runEngineWithMetrics(
   engineInstance,
@@ -157,7 +157,7 @@ add_task(async function test_ml_generic_pipeline_concurrent_separate_phases() {
   const engineInstances = await Promise.all(
     Object.values(ENGINES).map(async engineConfig => {
       const { cleanup, engine } = await initializeEngine(
-        new PipelineOptions(engineConfig)
+        new PipelineOptions({ timeoutMS: -1, ...engineConfig })
       );
       return { cleanup, engine };
     })

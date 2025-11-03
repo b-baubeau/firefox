@@ -132,7 +132,8 @@ class TransactionBuilder final {
 
   void ClearDisplayList(Epoch aEpoch, wr::WrPipelineId aPipeline);
 
-  void GenerateFrame(const VsyncId& aVsyncId, wr::RenderReasons aReasons);
+  void GenerateFrame(const VsyncId& aVsyncId, bool aPresent, bool aTracked,
+                     wr::RenderReasons aReasons);
 
   void InvalidateRenderedFrame(wr::RenderReasons aReasons);
 
@@ -206,6 +207,8 @@ class TransactionBuilder final {
   void DeleteFontInstance(wr::FontInstanceKey aKey);
 
   void UpdateQualitySettings(bool aForceSubpixelAAWherePossible);
+
+  void RenderOffscreen(wr::WrPipelineId aPipelineId);
 
   void Notify(wr::Checkpoint aWhen, UniquePtr<NotificationHandler> aHandler);
 
@@ -304,6 +307,7 @@ class WebRenderAPI final {
   uint32_t GetMaxTextureSize() const { return mMaxTextureSize; }
   bool GetUseANGLE() const { return mUseANGLE; }
   bool GetUseDComp() const { return mUseDComp; }
+  bool GetUseLayerCompositor() const { return mUseLayerCompositor; }
   bool GetUseTripleBuffering() const { return mUseTripleBuffering; }
   bool SupportsExternalBufferTextures() const {
     return mSupportsExternalBufferTextures;
@@ -337,7 +341,8 @@ class WebRenderAPI final {
                layers::WebRenderBackend aBackend,
                layers::WebRenderCompositor aCompositor,
                uint32_t aMaxTextureSize, bool aUseANGLE, bool aUseDComp,
-               bool aUseTripleBuffering, bool aSupportsExternalBufferTextures,
+               bool aUseLayerCompositor, bool aUseTripleBuffering,
+               bool aSupportsExternalBufferTextures,
                layers::SyncHandle aSyncHandle,
                wr::WebRenderAPI* aRootApi = nullptr,
                wr::WebRenderAPI* aRootDocumentApi = nullptr);
@@ -479,6 +484,7 @@ class WebRenderAPI final {
   int32_t mMaxTextureSize;
   bool mUseANGLE;
   bool mUseDComp;
+  bool mUseLayerCompositor;
   bool mUseTripleBuffering;
   bool mSupportsExternalBufferTextures;
   bool mCaptureSequence;
@@ -533,6 +539,7 @@ struct MOZ_STACK_CLASS StackingContextParams : public WrStackingContextParams {
   StackingContextParams()
       : WrStackingContextParams{
             WrStackingContextClip::None(),
+            nullptr,
             nullptr,
             nullptr,
             nullptr,
@@ -594,7 +601,7 @@ class DisplayListBuilder final {
 
   Maybe<wr::WrSpatialId> PushStackingContext(
       const StackingContextParams& aParams, const wr::LayoutRect& aBounds,
-      const wr::RasterSpace& aRasterSpace, const wr::SnapshotInfo* aSnapshot);
+      const wr::RasterSpace& aRasterSpace);
   void PopStackingContext(bool aIsReferenceFrame);
 
   wr::WrClipChainId DefineClipChain(const nsTArray<wr::WrClipId>& aClips,
@@ -790,6 +797,8 @@ class DisplayListBuilder final {
                      const float& aSpreadRadius,
                      const wr::BorderRadius& aBorderRadius,
                      const wr::BoxShadowClipMode& aClipMode);
+
+  void PushDebug(uint32_t aVal);
 
   /**
    * Notifies the DisplayListBuilder that it can group together WR display items

@@ -1,35 +1,49 @@
-From: Michael Froman <mfroman@mozilla.com>
-Date: Mon, 14 Oct 2024 18:40:00 -0500
-Subject: Bug 1924098 - (fix-93c9aa1914) add missing include that upstream
- missed
+From: Andreas Pehrson <apehrson@mozilla.com>
+Date: Tue, 28 Jan 2025 21:45:00 +0000
+Subject: Bug 1938047 - Hook up VideoStreamFactory with EncoderInfo like the
+ libwebrtc factory. r=webrtc-reviewers,dbaker
 
-Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/90a6b254783eaa91d0305d8516f27f1ca68c6772
+This is necessary for the factory to factor in the encoder's resolution
+alignment requirements when calculating stream resolutions.
+
+Differential Revision: https://phabricator.services.mozilla.com/D235702
+Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/8b5653392e88ccd0c2b0675c761bb22733364225
 ---
- call/video_receive_stream.h | 1 +
- call/video_send_stream.h    | 1 +
- 2 files changed, 2 insertions(+)
+ video/config/video_encoder_config.h | 4 ++++
+ video/video_stream_encoder.cc       | 1 +
+ 2 files changed, 5 insertions(+)
 
-diff --git a/call/video_receive_stream.h b/call/video_receive_stream.h
-index 6e9a0b1937..d4c59ab52b 100644
---- a/call/video_receive_stream.h
-+++ b/call/video_receive_stream.h
-@@ -25,6 +25,7 @@
- #include "modules/rtp_rtcp/include/rtp_rtcp_defines.h"
- #include "api/crypto/crypto_options.h"
- #include "api/crypto/frame_decryptor_interface.h"
-+#include "api/crypto/frame_encryptor_interface.h"
- #include "api/frame_transformer_interface.h"
- #include "api/rtp_headers.h"
- #include "api/scoped_refptr.h"
-diff --git a/call/video_send_stream.h b/call/video_send_stream.h
-index 2f5ff4ad3c..f2f9561a03 100644
---- a/call/video_send_stream.h
-+++ b/call/video_send_stream.h
-@@ -21,6 +21,7 @@
- #include "api/adaptation/resource.h"
- #include "api/call/transport.h"
- #include "api/crypto/crypto_options.h"
-+#include "api/crypto/frame_encryptor_interface.h"
- #include "api/frame_transformer_interface.h"
- #include "api/rtp_parameters.h"
- #include "api/rtp_sender_setparameters_callback.h"
+diff --git a/video/config/video_encoder_config.h b/video/config/video_encoder_config.h
+index 7fda03ffa8..8ca8462dd0 100644
+--- a/video/config/video_encoder_config.h
++++ b/video/config/video_encoder_config.h
+@@ -26,6 +26,7 @@
+ #include "api/video_codecs/sdp_video_format.h"
+ #include "api/video_codecs/spatial_layer.h"
+ #include "api/video_codecs/video_codec.h"
++#include "api/video_codecs/video_encoder.h"
+ 
+ namespace webrtc {
+ 
+@@ -153,6 +154,9 @@ class VideoEncoderConfig {
+         int frame_height,
+         const VideoEncoderConfig& encoder_config) = 0;
+ 
++    // Mozilla: Patching in necessary info our custom VideoStreamFactory will need to know.
++    virtual void SetEncoderInfo(const VideoEncoder::EncoderInfo& info) {}
++
+    protected:
+     ~VideoStreamFactoryInterface() override {}
+   };
+diff --git a/video/video_stream_encoder.cc b/video/video_stream_encoder.cc
+index e13fb1bafb..d0cf5a3811 100644
+--- a/video/video_stream_encoder.cc
++++ b/video/video_stream_encoder.cc
+@@ -1060,6 +1060,7 @@ void VideoStreamEncoder::ReconfigureEncoder() {
+   std::vector<VideoStream> streams;
+   if (encoder_config_.video_stream_factory) {
+     // Note: only tests set their own EncoderStreamFactory...
++    encoder_config_.video_stream_factory->SetEncoderInfo(encoder_->GetEncoderInfo());
+     streams = encoder_config_.video_stream_factory->CreateEncoderStreams(
+         env_.field_trials(), last_frame_info_->width, last_frame_info_->height,
+         encoder_config_);

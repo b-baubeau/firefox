@@ -13,7 +13,7 @@
 
 #include "nsDebug.h"
 #ifdef MOZ_MEMORY
-#  include "mozmemory_utils.h"
+#  include "mozmemory_stall.h"
 #endif
 
 namespace {
@@ -41,7 +41,8 @@ bool IsSectionSafeToMap(HANDLE aHandle) {
   static NtQuerySectionType nt_query_section_func =
       reinterpret_cast<NtQuerySectionType>(
           ::GetProcAddress(::GetModuleHandle(L"ntdll.dll"), "NtQuerySection"));
-  DCHECK(nt_query_section_func);
+  MOZ_DIAGNOSTIC_ASSERT(nt_query_section_func,
+                        "NtQuerySection function not found in ntdll.dll");
 
   // The handle must have SECTION_QUERY access for this to succeed.
   SECTION_BASIC_INFORMATION basic_information = {};
@@ -156,10 +157,10 @@ static Maybe<PlatformHandle> CreateImpl(size_t aSize, bool aFreezable) {
   }
 }
 
-bool Platform::Create(Handle& aHandle, size_t aSize) {
+bool Platform::Create(MutableHandle& aHandle, size_t aSize) {
   if (auto ph = CreateImpl(aSize, false)) {
     aHandle.mHandle = std::move(*ph);
-    aHandle.mSize = aSize;
+    aHandle.SetSize(aSize);
     return true;
   }
   return false;
@@ -168,7 +169,7 @@ bool Platform::Create(Handle& aHandle, size_t aSize) {
 bool Platform::CreateFreezable(FreezableHandle& aHandle, size_t aSize) {
   if (auto ph = CreateImpl(aSize, true)) {
     aHandle.mHandle = std::move(*ph);
-    aHandle.mSize = aSize;
+    aHandle.SetSize(aSize);
     return true;
   }
   return false;
@@ -197,12 +198,14 @@ bool Platform::Freeze(FreezableHandle& aHandle) {
   return true;
 }
 
-Maybe<void*> Platform::Map(const HandleBase& aHandle, void* aFixedAddress,
-                           bool aReadOnly) {
+Maybe<void*> Platform::Map(const HandleBase& aHandle, uint64_t aOffset,
+                           size_t aSize, void* aFixedAddress, bool aReadOnly) {
+  DWORD fileOffsetHigh = (aOffset >> 32) & 0xffffffff;
+  DWORD fileOffsetLow = aOffset & 0xffffffff;
   void* mem = ::MapViewOfFileEx(
       aHandle.mHandle.get(),
-      aReadOnly ? FILE_MAP_READ : FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
-      aHandle.Size(), aFixedAddress);
+      aReadOnly ? FILE_MAP_READ : FILE_MAP_READ | FILE_MAP_WRITE,
+      fileOffsetHigh, fileOffsetLow, aSize, aFixedAddress);
   if (mem) {
     MOZ_ASSERT(!aFixedAddress || mem == aFixedAddress,
                "MapViewOfFileEx returned an expected address");
@@ -240,6 +243,12 @@ size_t Platform::PageSize() {
   SYSTEM_INFO si;
   ::GetSystemInfo(&si);
   return si.dwPageSize;
+}
+
+size_t Platform::AllocationGranularity() {
+  SYSTEM_INFO si;
+  ::GetSystemInfo(&si);
+  return si.dwAllocationGranularity;
 }
 
 bool Platform::IsSafeToMap(const PlatformHandle& aHandle) {

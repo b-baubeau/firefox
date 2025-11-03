@@ -4,10 +4,10 @@ import os
 import re
 import shutil
 import sys
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from difflib import unified_diff
 from subprocess import check_call
-from typing import Iterable
 
 from compare_locales.merge import merge_channels
 from compare_locales.paths.configparser import TOMLParser
@@ -175,7 +175,7 @@ def test_migration(
             {"file": to_test},
             "Missing or wrong bug number for {file}",
         )
-    if any("part {}".format(n + 1) not in msg for n, msg in enumerate(messages)):
+    if any(f"part {n + 1}" not in msg for n, msg in enumerate(messages)):
         rv = 1
         cmd.log(
             logging.ERROR,

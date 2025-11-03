@@ -5,8 +5,8 @@
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  action: "chrome://remote/content/shared/webdriver/Actions.sys.mjs",
-  Addon: "chrome://remote/content/marionette/addon.sys.mjs",
+  actions: "chrome://remote/content/shared/webdriver/Actions.sys.mjs",
+  Addon: "chrome://remote/content/shared/Addon.sys.mjs",
   AnimationFramePromise: "chrome://remote/content/shared/Sync.sys.mjs",
   AppInfo: "chrome://remote/content/shared/AppInfo.sys.mjs",
   assert: "chrome://remote/content/shared/webdriver/Assert.sys.mjs",
@@ -14,14 +14,12 @@ ChromeUtils.defineESModuleGetters(lazy, {
   capture: "chrome://remote/content/shared/Capture.sys.mjs",
   Context: "chrome://remote/content/marionette/browser.sys.mjs",
   cookie: "chrome://remote/content/marionette/cookie.sys.mjs",
-  DebounceCallback: "chrome://remote/content/marionette/sync.sys.mjs",
   disableEventsActor:
     "chrome://remote/content/marionette/actors/MarionetteEventsParent.sys.mjs",
   dom: "chrome://remote/content/shared/DOM.sys.mjs",
   enableEventsActor:
     "chrome://remote/content/marionette/actors/MarionetteEventsParent.sys.mjs",
   error: "chrome://remote/content/shared/webdriver/Errors.sys.mjs",
-  EventPromise: "chrome://remote/content/shared/Sync.sys.mjs",
   getMarionetteCommandsActorProxy:
     "chrome://remote/content/marionette/actors/MarionetteCommandsParent.sys.mjs",
   l10n: "chrome://remote/content/marionette/l10n.sys.mjs",
@@ -47,8 +45,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
   RemoteAgent: "chrome://remote/content/components/RemoteAgent.sys.mjs",
   ShadowRoot: "chrome://remote/content/marionette/web-reference.sys.mjs",
   TabManager: "chrome://remote/content/shared/TabManager.sys.mjs",
-  TimedPromise: "chrome://remote/content/marionette/sync.sys.mjs",
   Timeouts: "chrome://remote/content/shared/webdriver/Capabilities.sys.mjs",
+  truncate: "chrome://remote/content/shared/Format.sys.mjs",
   unregisterCommandsActor:
     "chrome://remote/content/marionette/actors/MarionetteCommandsParent.sys.mjs",
   waitForInitialNavigationCompleted:
@@ -62,10 +60,6 @@ ChromeUtils.defineESModuleGetters(lazy, {
 
 ChromeUtils.defineLazyGetter(lazy, "logger", () =>
   lazy.Log.get(lazy.Log.TYPES.MARIONETTE)
-);
-
-ChromeUtils.defineLazyGetter(lazy, "prefAsyncEventsEnabled", () =>
-  Services.prefs.getBoolPref("remote.events.async.enabled", false)
 );
 
 const XUL_NS = "http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul";
@@ -85,10 +79,6 @@ ChromeUtils.defineLazyGetter(
       lazy.dom.Strategy.XPath,
     ])
 );
-
-// Timeout used to abort fullscreen, maximize, and minimize
-// commands if no window manager is present.
-const TIMEOUT_NO_WINDOW_MANAGER = 5000;
 
 // Observer topic to wait for until the browser window is ready.
 const TOPIC_BROWSER_READY = "browser-delayed-startup-finished";
@@ -121,6 +111,7 @@ class ActionsHelper {
       dispatchEvent: this.dispatchEvent.bind(this),
       getClientRects: this.getClientRects.bind(this),
       getInViewCentrePoint: this.getInViewCentrePoint.bind(this),
+      toBrowserWindowCoordinates: this.toBrowserWindowCoordinates.bind(this),
     };
   }
 
@@ -165,6 +156,14 @@ class ActionsHelper {
    *     Promise that resolves once the event is dispatched.
    */
   dispatchEvent(eventName, browsingContext, details) {
+    if (
+      eventName === "synthesizeWheelAtPoint" &&
+      lazy.actions.useAsyncWheelEvents
+    ) {
+      browsingContext = browsingContext.topChromeWindow.browsingContext;
+      details.eventData.asyncEnabled = true;
+    }
+
     return this.#getActor(browsingContext).dispatchEvent(eventName, details);
   }
 
@@ -208,10 +207,7 @@ class ActionsHelper {
    *     Promise that resolves to a list of DOMRect-like objects.
    */
   getClientRects(element, browsingContext) {
-    return this.#getActor(browsingContext).executeScript(
-      "return arguments[0].getClientRects()",
-      [element]
-    );
+    return this.#getActor(browsingContext).getClientRects(element);
   }
 
   /**
@@ -244,7 +240,7 @@ class ActionsHelper {
     let inputState = this.#driver._inputStates.get(browsingContext);
 
     if (inputState === undefined) {
-      inputState = new lazy.action.State();
+      inputState = new lazy.actions.State();
       this.#driver._inputStates.set(browsingContext, inputState);
     }
 
@@ -275,6 +271,19 @@ class ActionsHelper {
     if (this.#driver._inputStates.has(browsingContext)) {
       this.#driver._inputStates.delete(browsingContext);
     }
+  }
+
+  /**
+   * Convert a position or rect in browser coordinates of CSS units.
+   *
+   * @param {object} position - Object with the coordinates to convert.
+   * @param {number} position.x - X coordinate.
+   * @param {number} position.y - Y coordinate.
+   * @param {BrowsingContext} browsingContext - The Browsing Context to convert the
+   *     coordinates for.
+   */
+  toBrowserWindowCoordinates(position, browsingContext) {
+    return this.#getActor(browsingContext).toBrowserWindowCoordinates(position);
   }
 }
 
@@ -334,6 +343,10 @@ Object.defineProperty(GeckoDriver.prototype, "context", {
   },
 
   set(context) {
+    if (context === lazy.Context.Chrome) {
+      lazy.assert.hasSystemAccess();
+    }
+
     this._context = lazy.Context.fromString(context);
   },
 });
@@ -779,6 +792,94 @@ GeckoDriver.prototype.getSessionCapabilities = function () {
 };
 
 /**
+ * Register a chrome protocol handler for a directory containing XHTML or XUL
+ * files, allowing them to be loaded via the chrome:// protocol.
+ *
+ * @param {obj} cmd
+ * @param {string} cmd.parameters.manifestPath
+ *     The base manifest path for the entries. URL values are resolved
+ *     relative to this path.
+ * @param {Array<Array<string, string, string>>} cmd.parameters.entries
+ *     An array of arrays, each containing a registry entry (type, namespace,
+ *     path, options) as it would appear in a chrome.manifest file. Only the
+ *     following entry types are currently accepted:
+ *
+ *         - "content" A URL entry. Must be a 3-element array.
+ *         - "override" A URL override entry. Must be a 3-element array.
+ *         - "locale" A locale package entry. Must be a 4-element array.
+ *
+ * @returns {string} id
+ *     The identifier for the registered chrome protocol handler.
+ *
+ * @throws {InvalidArgumentError}
+ *     If <var>id</var> is not a string.
+ * @throws {UnknownError}
+ *     If there is no such registered chrome protocol handler.
+ */
+GeckoDriver.prototype.registerChromeHandler = function (cmd) {
+  const manifestPath = lazy.assert.string(
+    cmd.parameters.manifestPath,
+    lazy.pprint`Expected "path" to be a string, got ${cmd.parameters.manifestPath}`
+  );
+
+  const entries = lazy.assert.array(
+    cmd.parameters.entries,
+    lazy.pprint`Expected "entries" to be an array, got ${cmd.parameters.entries}`
+  );
+  entries.forEach(entry => {
+    const [type, namespace, directory, options] = lazy.assert.array(
+      entry,
+      lazy.pprint`Expected values of "entries" to be an array, got ${entries}`
+    );
+    lazy.assert.string(
+      type,
+      lazy.pprint`Expected "type" of entry to be a string, got ${type}`
+    );
+    lazy.assert.string(
+      namespace,
+      lazy.pprint`Expected "namespace" of entry to be a string, got ${namespace}`
+    );
+    lazy.assert.string(
+      directory,
+      lazy.pprint`Expected "directory" of entry to be a string, got ${directory}`
+    );
+    if (options !== undefined) {
+      lazy.assert.string(
+        options,
+        lazy.pprint`Expected "options" of entry to be a string, got ${options}`
+      );
+    }
+  });
+
+  lazy.assert.hasSystemAccess();
+
+  return this.currentSession.registerChromeHandler(manifestPath, entries);
+};
+
+/**
+ * Unregister a previously registered chrome protocol handler.
+ *
+ * @param {obj} cmd
+ * @param {string} cmd.parameters.id
+ *     The identifier returned when the chrome handler was registered.
+ *
+ * @throws {InvalidArgumentError}
+ *     If <var>id</var> is not a string.
+ * @throws {UnknownError}
+ *     If there is no such registered chrome protocol handler.
+ */
+GeckoDriver.prototype.unregisterChromeHandler = function (cmd) {
+  const id = lazy.assert.string(
+    cmd.parameters.id,
+    lazy.pprint`Expected "id" to be a string, got ${cmd.parameters.id}`
+  );
+
+  lazy.assert.hasSystemAccess();
+
+  this.currentSession.unregisterChromeHandler(id);
+};
+
+/**
  * Sets the context of the subsequent commands.
  *
  * All subsequent requests to commands that in some way involve
@@ -837,14 +938,14 @@ GeckoDriver.prototype.getContext = function () {
  *     The array items must be serialisable to the WebDriver protocol.
  * @param {string=} cmd.parameters.sandbox
  *     Name of the sandbox to evaluate the script in.  The sandbox is
- *     cached for later re-use on the same Window object if
- *     <var>newSandbox</var> is false.  If he parameter is undefined,
+ *     cached for later reuse on the same Window object if
+ *     <var>newSandbox</var> is false.  If the parameter is undefined,
  *     the script is evaluated in a mutable sandbox.  If the parameter
- *     is "system", it will be evaluted in a sandbox with elevated system
+ *     is "system", it will be evaluated in a sandbox with elevated system
  *     privileges, equivalent to chrome space.
  * @param {boolean=} cmd.parameters.newSandbox
  *     Forces the script to be evaluated in a fresh sandbox.  Note that if
- *     it is undefined, the script will normally be evaluted in a fresh
+ *     it is undefined, the script will normally be evaluated in a fresh
  *     sandbox.
  * @param {string=} cmd.parameters.filename
  *     Filename of the client's program where this script is evaluated.
@@ -910,14 +1011,14 @@ GeckoDriver.prototype.executeScript = function (cmd) {
  *     The array items must be serialisable to the WebDriver protocol.
  * @param {string=} cmd.parameters.sandbox
  *     Name of the sandbox to evaluate the script in.  The sandbox is
- *     cached for later re-use on the same Window object if
+ *     cached for later reuse on the same Window object if
  *     <var>newSandbox</var> is false.  If the parameter is undefined,
  *     the script is evaluated in a mutable sandbox.  If the parameter
- *     is "system", it will be evaluted in a sandbox with elevated system
+ *     is "system", it will be evaluated in a sandbox with elevated system
  *     privileges, equivalent to chrome space.
  * @param {boolean=} cmd.parameters.newSandbox
  *     Forces the script to be evaluated in a fresh sandbox.  Note that if
- *     it is undefined, the script will normally be evaluted in a fresh
+ *     it is undefined, the script will normally be evaluated in a fresh
  *     sandbox.
  * @param {string=} cmd.parameters.filename
  *     Filename of the client's program where this script is evaluated.
@@ -1047,11 +1148,13 @@ GeckoDriver.prototype.navigateTo = async function (cmd) {
   );
   await this._handleUserPrompts();
 
-  let validURL;
-  try {
-    validURL = new URL(cmd.parameters.url);
-  } catch (e) {
-    throw new lazy.error.InvalidArgumentError(`Malformed URL: ${e.message}`);
+  let { url } = cmd.parameters;
+
+  let validURL = URL.parse(url);
+  if (!validURL) {
+    throw new lazy.error.InvalidArgumentError(
+      lazy.truncate`Expected "url" to be a valid URL, got ${url}`
+    );
   }
 
   // Switch to the top-level browsing context before navigating
@@ -1366,66 +1469,16 @@ GeckoDriver.prototype.setWindowRect = async function (cmd) {
   const win = this.getCurrentWindow();
   switch (lazy.WindowState.from(win.windowState)) {
     case lazy.WindowState.Fullscreen:
-      await exitFullscreen(win);
+      await lazy.windowManager.setFullscreen(win, false);
       break;
 
     case lazy.WindowState.Maximized:
     case lazy.WindowState.Minimized:
-      await restoreWindow(win);
+      await lazy.windowManager.restoreWindow(win);
       break;
   }
 
-  function geometryMatches() {
-    if (
-      width !== null &&
-      height !== null &&
-      (win.outerWidth !== width || win.outerHeight !== height)
-    ) {
-      return false;
-    }
-    // Wayland doesn't support getting the window position.
-    if (
-      !lazy.AppInfo.isWayland &&
-      x !== null &&
-      y !== null &&
-      (win.screenX !== x || win.screenY !== y)
-    ) {
-      return false;
-    }
-    lazy.logger.trace(`Requested window geometry matches`);
-    return true;
-  }
-
-  if (!geometryMatches()) {
-    // There might be more than one resize or MozUpdateWindowPos event due
-    // to previous geometry changes, such as from restoreWindow(), so
-    // wait longer if window geometry does not match.
-    const options = { checkFn: geometryMatches, timeout: 500 };
-    const promises = [];
-    if (width !== null && height !== null) {
-      promises.push(new lazy.EventPromise(win, "resize", options));
-      win.resizeTo(width, height);
-    }
-    // Wayland doesn't support setting the window position.
-    if (lazy.AppInfo.isWayland !== "wayland" && x !== null && y !== null) {
-      promises.push(
-        new lazy.EventPromise(win.windowRoot, "MozUpdateWindowPos", options)
-      );
-      win.moveTo(x, y);
-    }
-    try {
-      await Promise.race(promises);
-    } catch (e) {
-      if (e instanceof lazy.error.TimeoutError) {
-        // The operating system might not honor the move or resize, in which
-        // case assume that geometry will have been adjusted "as close as
-        // possible" to that requested.  There may be no event received if the
-        // geometry is already as close as possible.
-      } else {
-        throw e;
-      }
-    }
-  }
+  await lazy.windowManager.adjustWindowGeometry(win, x, y, width, height);
 
   return this.curBrowser.rect;
 };
@@ -1677,12 +1730,6 @@ GeckoDriver.prototype.performActions = async function (cmd) {
   const browsingContext = lazy.assert.open(this.getBrowsingContext());
   await this._handleUserPrompts();
 
-  if (!lazy.prefAsyncEventsEnabled) {
-    // Bug 1920959: Remove if we no longer need to dispatch in content.
-    await this.getActor().performActions(actions);
-    return;
-  }
-
   // Bug 1821460: Fetch top-level browsing context.
   const inputState = this._actionsHelper.getInputState(browsingContext);
   const actionsOptions = {
@@ -1690,7 +1737,7 @@ GeckoDriver.prototype.performActions = async function (cmd) {
     context: browsingContext,
   };
 
-  const actionChain = await lazy.action.Chain.fromJSON(
+  const actionChain = await lazy.actions.Chain.fromJSON(
     inputState,
     actions,
     actionsOptions
@@ -1718,12 +1765,6 @@ GeckoDriver.prototype.performActions = async function (cmd) {
 GeckoDriver.prototype.releaseActions = async function () {
   const browsingContext = lazy.assert.open(this.getBrowsingContext());
   await this._handleUserPrompts();
-
-  if (!lazy.prefAsyncEventsEnabled) {
-    // Bug 1920959: Remove if we no longer need to dispatch in content.
-    await this.getActor().releaseActions();
-    return;
-  }
 
   // Bug 1821460: Fetch top-level browsing context.
   const inputState = this._actionsHelper.getInputState(browsingContext);
@@ -2499,7 +2540,7 @@ GeckoDriver.prototype.getCookies = async function () {
   await this._handleUserPrompts();
 
   let { hostname, pathname } = this._getCurrentURL({ top: false });
-  return [...lazy.cookie.iter(hostname, pathname)];
+  return [...lazy.cookie.iter(hostname, this.getBrowsingContext(), pathname)];
 };
 
 /**
@@ -2518,7 +2559,11 @@ GeckoDriver.prototype.deleteAllCookies = async function () {
   await this._handleUserPrompts();
 
   let { hostname, pathname } = this._getCurrentURL({ top: false });
-  for (let toDelete of lazy.cookie.iter(hostname, pathname)) {
+  for (let toDelete of lazy.cookie.iter(
+    hostname,
+    this.getBrowsingContext(),
+    pathname
+  )) {
     lazy.cookie.remove(toDelete);
   }
 };
@@ -2543,7 +2588,11 @@ GeckoDriver.prototype.deleteCookie = async function (cmd) {
     cmd.parameters.name,
     lazy.pprint`Expected "name" to be a string, got ${cmd.parameters.name}`
   );
-  for (let c of lazy.cookie.iter(hostname, pathname)) {
+  for (let c of lazy.cookie.iter(
+    hostname,
+    this.getBrowsingContext(),
+    pathname
+  )) {
     if (c.name === name) {
       lazy.cookie.remove(c);
     }
@@ -2609,22 +2658,42 @@ GeckoDriver.prototype.newWindow = async function (cmd) {
     !["tab", "window"].includes(type) ||
     lazy.AppInfo.isAndroid
   ) {
-    type = "tab";
+    if (lazy.TabManager.supportsTabs()) {
+      type = "tab";
+    } else if (lazy.windowManager.supportsWindows()) {
+      type = "window";
+    } else {
+      throw new lazy.error.UnsupportedOperationError(
+        `Not supported in ${lazy.AppInfo.name}`
+      );
+    }
   }
 
   let contentBrowser;
 
   switch (type) {
     case "window": {
-      let win = await this.curBrowser.openBrowserWindow(focus, isPrivate);
-      contentBrowser = lazy.TabManager.getTabBrowser(win).selectedBrowser;
+      if (lazy.windowManager.supportsWindows()) {
+        let win = await this.curBrowser.openBrowserWindow(focus, isPrivate);
+        contentBrowser = lazy.TabManager.getTabBrowser(win).selectedBrowser;
+      } else {
+        throw new lazy.error.UnsupportedOperationError(
+          `Not supported in ${lazy.AppInfo.name}`
+        );
+      }
       break;
     }
     default: {
       // To not fail if a new type gets added in the future, make opening
       // a new tab the default action.
-      let tab = await this.curBrowser.openTab(focus);
-      contentBrowser = lazy.TabManager.getBrowserForTab(tab);
+      if (lazy.TabManager.supportsTabs()) {
+        let tab = await this.curBrowser.openTab(focus);
+        contentBrowser = lazy.TabManager.getBrowserForTab(tab);
+      } else {
+        throw new lazy.error.UnsupportedOperationError(
+          `Not supported in ${lazy.AppInfo.name}`
+        );
+      }
     }
   }
 
@@ -2911,28 +2980,15 @@ GeckoDriver.prototype.minimizeWindow = async function () {
   const win = this.getCurrentWindow();
   switch (lazy.WindowState.from(win.windowState)) {
     case lazy.WindowState.Fullscreen:
-      await exitFullscreen(win);
+      await lazy.windowManager.setFullscreen(win, false);
       break;
 
     case lazy.WindowState.Maximized:
-      await restoreWindow(win);
+      await lazy.windowManager.restoreWindow(win);
       break;
   }
 
-  if (lazy.WindowState.from(win.windowState) != lazy.WindowState.Minimized) {
-    let cb;
-    // Use a timed promise to abort if no window manager is present
-    await new lazy.TimedPromise(
-      resolve => {
-        cb = new lazy.DebounceCallback(resolve);
-        win.addEventListener("sizemodechange", cb);
-        win.minimize();
-      },
-      { throws: null, timeout: TIMEOUT_NO_WINDOW_MANAGER }
-    );
-    win.removeEventListener("sizemodechange", cb);
-    await new lazy.AnimationFramePromise(win);
-  }
+  await lazy.windowManager.minimizeWindow(win);
 
   return this.curBrowser.rect;
 };
@@ -2963,28 +3019,15 @@ GeckoDriver.prototype.maximizeWindow = async function () {
   const win = this.getCurrentWindow();
   switch (lazy.WindowState.from(win.windowState)) {
     case lazy.WindowState.Fullscreen:
-      await exitFullscreen(win);
+      await lazy.windowManager.setFullscreen(win, false);
       break;
 
     case lazy.WindowState.Minimized:
-      await restoreWindow(win);
+      await lazy.windowManager.restoreWindow(win);
       break;
   }
 
-  if (lazy.WindowState.from(win.windowState) != lazy.WindowState.Maximized) {
-    let cb;
-    // Use a timed promise to abort if no window manager is present
-    await new lazy.TimedPromise(
-      resolve => {
-        cb = new lazy.DebounceCallback(resolve);
-        win.addEventListener("sizemodechange", cb);
-        win.maximize();
-      },
-      { throws: null, timeout: TIMEOUT_NO_WINDOW_MANAGER }
-    );
-    win.removeEventListener("sizemodechange", cb);
-    await new lazy.AnimationFramePromise(win);
-  }
+  await lazy.windowManager.maximizeWindow(win);
 
   return this.curBrowser.rect;
 };
@@ -3016,24 +3059,11 @@ GeckoDriver.prototype.fullscreenWindow = async function () {
   switch (lazy.WindowState.from(win.windowState)) {
     case lazy.WindowState.Maximized:
     case lazy.WindowState.Minimized:
-      await restoreWindow(win);
+      await lazy.windowManager.restoreWindow(win);
       break;
   }
 
-  if (lazy.WindowState.from(win.windowState) != lazy.WindowState.Fullscreen) {
-    let cb;
-    // Use a timed promise to abort if no window manager is present
-    await new lazy.TimedPromise(
-      resolve => {
-        cb = new lazy.DebounceCallback(resolve);
-        win.addEventListener("sizemodechange", cb);
-        win.fullScreen = true;
-      },
-      { throws: null, timeout: TIMEOUT_NO_WINDOW_MANAGER }
-    );
-    win.removeEventListener("sizemodechange", cb);
-  }
-  await new lazy.AnimationFramePromise(win);
+  await lazy.windowManager.setFullscreen(win, true);
 
   return this.curBrowser.rect;
 };
@@ -3201,7 +3231,7 @@ GeckoDriver.prototype._handleUserPrompts = async function () {
 
   if (handlerConfig.notify) {
     throw new lazy.error.UnexpectedAlertOpenError(
-      `Unexpected ${promptType} dialog detected. Performed handler "${handlerConfig.handler}". Dialog text: ${textContent}`,
+      `Unexpected ${promptType} dialog detected. Performed handler "${handlerConfig.handler}"`,
       {
         text: textContent,
       }
@@ -3367,38 +3397,6 @@ GeckoDriver.prototype.uninstallAddon = function (cmd) {
 };
 
 /**
- * Retrieve the localized string for the specified entity id.
- *
- * Example:
- *     localizeEntity(["chrome://branding/locale/brand.dtd"], "brandShortName")
- *
- * @param {object} cmd
- * @param {Array.<string>} cmd.parameters.urls
- *     Array of .dtd URLs.
- * @param {string} cmd.parameters.id
- *     The ID of the entity to retrieve the localized string for.
- *
- * @returns {string}
- *     The localized string for the requested entity.
- */
-GeckoDriver.prototype.localizeEntity = function (cmd) {
-  let { urls, id } = cmd.parameters;
-
-  if (!Array.isArray(urls)) {
-    throw new lazy.error.InvalidArgumentError(
-      "Value of `urls` should be of type 'Array'"
-    );
-  }
-  if (typeof id != "string") {
-    throw new lazy.error.InvalidArgumentError(
-      "Value of `id` should be of type 'string'"
-    );
-  }
-
-  return lazy.l10n.localizeEntity(urls, id);
-};
-
-/**
  * Retrieve the localized string for the specified property id.
  *
  * Example:
@@ -3446,6 +3444,7 @@ GeckoDriver.prototype.setupReftest = async function (cmd) {
     urlCount = {},
     screenshot = "unexpected",
     isPrint = false,
+    cacheScreenshots = true,
   } = cmd.parameters;
   if (!["always", "fail", "unexpected"].includes(screenshot)) {
     throw new lazy.error.InvalidArgumentError(
@@ -3454,7 +3453,7 @@ GeckoDriver.prototype.setupReftest = async function (cmd) {
   }
 
   this._reftest = new lazy.reftest.Runner(this);
-  this._reftest.setup(urlCount, screenshot, isPrint);
+  this._reftest.setup(urlCount, screenshot, isPrint, cacheScreenshots);
 };
 
 /** Run a reftest. */
@@ -3657,9 +3656,9 @@ GeckoDriver.prototype.addVirtualAuthenticator = function (cmd) {
 GeckoDriver.prototype.removeVirtualAuthenticator = function (cmd) {
   const { authenticatorId } = cmd.parameters;
 
-  lazy.assert.positiveInteger(
+  lazy.assert.string(
     authenticatorId,
-    lazy.pprint`Expected "authenticatorId" to be a positiveInteger, got ${authenticatorId}`
+    lazy.pprint`Expected "authenticatorId" to be a string, got ${authenticatorId}`
   );
 
   lazy.webauthn.removeVirtualAuthenticator(authenticatorId);
@@ -3676,9 +3675,9 @@ GeckoDriver.prototype.addCredential = function (cmd) {
     signCount,
   } = cmd.parameters;
 
-  lazy.assert.positiveInteger(
+  lazy.assert.string(
     authenticatorId,
-    lazy.pprint`Expected "authenticatorId" to be a positiveInteger, got ${authenticatorId}`
+    lazy.pprint`Expected "authenticatorId" to be a string, got ${authenticatorId}`
   );
   lazy.assert.string(
     credentialId,
@@ -3721,9 +3720,9 @@ GeckoDriver.prototype.addCredential = function (cmd) {
 GeckoDriver.prototype.getCredentials = function (cmd) {
   const { authenticatorId } = cmd.parameters;
 
-  lazy.assert.positiveInteger(
+  lazy.assert.string(
     authenticatorId,
-    lazy.pprint`Expected "authenticatorId" to be a positiveInteger, got ${authenticatorId}`
+    lazy.pprint`Expected "authenticatorId" to be a string, got ${authenticatorId}`
   );
 
   return lazy.webauthn.getCredentials(authenticatorId);
@@ -3732,9 +3731,9 @@ GeckoDriver.prototype.getCredentials = function (cmd) {
 GeckoDriver.prototype.removeCredential = function (cmd) {
   const { authenticatorId, credentialId } = cmd.parameters;
 
-  lazy.assert.positiveInteger(
+  lazy.assert.string(
     authenticatorId,
-    lazy.pprint`Expected "authenticatorId" to be a positiveInteger, got ${authenticatorId}`
+    lazy.pprint`Expected "authenticatorId" to be a string, got ${authenticatorId}`
   );
   lazy.assert.string(
     credentialId,
@@ -3747,9 +3746,9 @@ GeckoDriver.prototype.removeCredential = function (cmd) {
 GeckoDriver.prototype.removeAllCredentials = function (cmd) {
   const { authenticatorId } = cmd.parameters;
 
-  lazy.assert.positiveInteger(
+  lazy.assert.string(
     authenticatorId,
-    lazy.pprint`Expected "authenticatorId" to be a positiveInteger, got ${authenticatorId}`
+    lazy.pprint`Expected "authenticatorId" to be a string, got ${authenticatorId}`
   );
 
   lazy.webauthn.removeAllCredentials(authenticatorId);
@@ -3758,9 +3757,9 @@ GeckoDriver.prototype.removeAllCredentials = function (cmd) {
 GeckoDriver.prototype.setUserVerified = function (cmd) {
   const { authenticatorId, isUserVerified } = cmd.parameters;
 
-  lazy.assert.positiveInteger(
+  lazy.assert.string(
     authenticatorId,
-    lazy.pprint`Expected "authenticatorId" to be a positiveInteger, got ${authenticatorId}`
+    lazy.pprint`Expected "authenticatorId" to be a string, got ${authenticatorId}`
   );
   lazy.assert.boolean(
     isUserVerified,
@@ -3863,6 +3862,10 @@ GeckoDriver.prototype.commands = {
   "Marionette:GetScreenOrientation": GeckoDriver.prototype.getScreenOrientation,
   "Marionette:GetWindowType": GeckoDriver.prototype.getWindowType,
   "Marionette:Quit": GeckoDriver.prototype.quit,
+  "Marionette:RegisterChromeHandler":
+    GeckoDriver.prototype.registerChromeHandler,
+  "Marionette:UnregisterChromeHandler":
+    GeckoDriver.prototype.unregisterChromeHandler,
   "Marionette:SetContext": GeckoDriver.prototype.setContext,
   "Marionette:SetScreenOrientation": GeckoDriver.prototype.setScreenOrientation,
 
@@ -3871,7 +3874,6 @@ GeckoDriver.prototype.commands = {
   "Addon:Uninstall": GeckoDriver.prototype.uninstallAddon,
 
   // L10n service
-  "L10n:LocalizeEntity": GeckoDriver.prototype.localizeEntity,
   "L10n:LocalizeProperty": GeckoDriver.prototype.localizeProperty,
 
   // Reftest service
@@ -3957,36 +3959,3 @@ GeckoDriver.prototype.commands = {
   "WebAuthn:RemoveAllCredentials": GeckoDriver.prototype.removeAllCredentials,
   "WebAuthn:SetUserVerified": GeckoDriver.prototype.setUserVerified,
 };
-
-async function exitFullscreen(win) {
-  let cb;
-  // Use a timed promise to abort if no window manager is present
-  await new lazy.TimedPromise(
-    resolve => {
-      cb = new lazy.DebounceCallback(resolve);
-      win.addEventListener("sizemodechange", cb);
-      win.fullScreen = false;
-    },
-    { throws: null, timeout: TIMEOUT_NO_WINDOW_MANAGER }
-  );
-  win.removeEventListener("sizemodechange", cb);
-  await new lazy.AnimationFramePromise(win);
-}
-
-async function restoreWindow(win) {
-  let cb;
-  if (lazy.WindowState.from(win.windowState) == lazy.WindowState.Normal) {
-    return;
-  }
-  // Use a timed promise to abort if no window manager is present
-  await new lazy.TimedPromise(
-    resolve => {
-      cb = new lazy.DebounceCallback(resolve);
-      win.addEventListener("sizemodechange", cb);
-      win.restore();
-    },
-    { throws: null, timeout: TIMEOUT_NO_WINDOW_MANAGER }
-  );
-  win.removeEventListener("sizemodechange", cb);
-  await new lazy.AnimationFramePromise(win);
-}

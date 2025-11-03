@@ -23,8 +23,8 @@ class URLAutocompleteTest : TestSetup() {
     private val pageUrl = "https://www.mozilla.org/"
     private val customURL = "680news.com"
 
-    @get: Rule
-    var mActivityTestRule = MainActivityFirstrunTestRule(showFirstRun = false)
+    @get:Rule
+    val mActivityTestRule = MainActivityFirstrunTestRule(showFirstRun = false)
 
     // Test the url autocomplete feature with default settings
     @SmokeTest

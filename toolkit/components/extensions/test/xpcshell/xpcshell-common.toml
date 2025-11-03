@@ -40,9 +40,18 @@ skip-if = ["os == 'android'"] # Bug 1545439
 
 ["test_ext_asyncAPICall_isHandlingUserInput.js"]
 
+["test_ext_audio_mozextension.js"]
+
 ["test_ext_background_api_injection.js"]
 
+["test_ext_background_early_quit.js"]
+
 ["test_ext_background_early_shutdown.js"]
+skip-if = ["isolated_process"] # Bug 1709961
+
+["test_ext_background_empty.js"]
+
+["test_ext_background_file_invalid.js"]
 
 ["test_ext_background_generated_load_events.js"]
 
@@ -96,8 +105,6 @@ skip-if = ["appname == 'thunderbird'"]
 skip-if = [
   "appname == 'thunderbird'",
   "os == 'android'", # CP service is disabled on Android
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && debug", # Bug 1564534
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && debug", # Bug 1564534
 ]
 run-sequentially = "node server exceptions dont replay well"
 
@@ -106,35 +113,27 @@ run-sequentially = "node server exceptions dont replay well"
 skip-if = [
   "appname == 'thunderbird'",
   "os == 'android'", # CP service is disabled on Android,
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && debug", # Bug 1564534
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && debug", # Bug 1564534
 ]
 run-sequentially = "node server exceptions dont replay well"
 
 ["test_ext_content_security_policy.js"]
 skip-if = ["os == 'win'"] # Bug 1762638
 
+["test_ext_contentscript_antitracking.js"]
+
 ["test_ext_contentscript_api_injection.js"]
 
 ["test_ext_contentscript_async_loading.js"]
 skip-if = [
   "os == 'android' && debug", # The generated script takes too long to load on Android debug
-  "fission",  # Bug 1762638
+  "fission", #  Bug 1762638
 ]
 
 ["test_ext_contentscript_context.js"]
-skip-if = [
-  "tsan", # Bug 1683730
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
-  "sessionHistoryInParent", # Bug 1762638
-]
+skip-if = ["tsan"] # Bug 1683730
 
 ["test_ext_contentscript_context_isolation.js"]
-skip-if = [
-  "tsan", # Bug 1683730
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
-  "sessionHistoryInParent", # Bug 1762638
-]
+skip-if = ["tsan"] # Bug 1683730
 
 ["test_ext_contentscript_create_iframe.js"]
 
@@ -142,11 +141,8 @@ skip-if = [
 run-sequentially = "very high failure rate in parallel"
 
 ["test_ext_contentscript_css.js"]
-skip-if = [
-  "os == 'linux' && fission", # Bug 1762638
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && debug", # Bug 1762638
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && debug", # Bug 1762638
-]
+
+["test_ext_contentscript_css_origin.js"]
 
 ["test_ext_contentscript_dynamic_registration.js"]
 
@@ -156,9 +152,13 @@ skip-if = [
 
 ["test_ext_contentscript_in_background.js"]
 
+["test_ext_contentscript_integritypolicy.js"]
+
 ["test_ext_contentscript_json_api.js"]
 
 ["test_ext_contentscript_module_import.js"]
+
+["test_ext_contentscript_order.js"]
 
 ["test_ext_contentscript_preloading.js"]
 
@@ -168,6 +168,8 @@ skip-if = [
 
 ["test_ext_contentscript_teardown.js"]
 skip-if = ["tsan"] # Bug 1683730
+
+["test_ext_contentscript_trustedtypes.js"]
 
 ["test_ext_contentscript_unregister_during_loadContentScript.js"]
 
@@ -191,11 +193,12 @@ skip-if = [
 requesttimeoutfactor = 3 # deleteDatabase may take several minutes in slow environments, Android (bug 1896262)
 skip-if = [
   "appname == 'thunderbird'",
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
   "tsan", # Bug 1683730
 ]
 
 ["test_ext_cookies_errors.js"]
+
+["test_ext_cookies_expirationDate.js"]
 
 ["test_ext_cookies_firstParty.js"]
 skip-if = [
@@ -211,11 +214,15 @@ skip-if = [
 
 ["test_ext_cookies_sort.js"]
 
+["test_ext_cookies_validation.js"]
+
 ["test_ext_cors_mozextension.js"]
 
 ["test_ext_csp_frame_ancestors.js"]
 
 ["test_ext_csp_upgrade_requests.js"]
+
+["test_ext_data_collection_permissions.js"]
 
 ["test_ext_debugging_utils.js"]
 
@@ -237,6 +244,12 @@ skip-if = ["os == 'android'"] # Android: downloads.download goes through the emb
 ["test_ext_dnr_modifyHeaders.js"]
 
 ["test_ext_dnr_private_browsing.js"]
+prefs = [
+  "dom.security.https_first=false", # Bug 1897075
+  "dom.security.https_first_pbm=false", # Bug 1897075
+]
+
+["test_ext_dnr_redirect_main_frame.js"]
 
 ["test_ext_dnr_redirect_transform.js"]
 
@@ -303,6 +316,9 @@ skip-if = ["os == 'android'"]
 ["test_ext_downloads_private.js"]
 skip-if = ["os == 'android'"]
 
+["test_ext_downloads_resume.js"]
+skip-if = ["os == 'android'"]
+
 ["test_ext_downloads_search.js"]
 skip-if = [
   "os == 'android'",
@@ -325,6 +341,9 @@ skip-if = ["os == 'android'"]
 ["test_ext_eventpage_warning.js"]
 
 ["test_ext_experiments.js"]
+skip-if = ["isolated_process"] # Bug 1709961
+
+["test_ext_experiments_console.js"]
 
 ["test_ext_extension.js"]
 
@@ -356,11 +375,15 @@ skip-if = [
 skip-if = ["appname == 'thunderbird'"]
 
 ["test_ext_l10n.js"]
+skip-if = ["isolated_process"] # Bug 1709961
 
 ["test_ext_localStorage.js"]
 
 ["test_ext_management.js"]
 skip-if = ["os == 'win' && !debug"] # Bug 1419183 disable on Windows
+
+["test_ext_management_policy.js"]
+skip-if = ["os == 'android'"]
 
 ["test_ext_management_uninstall_self.js"]
 
@@ -382,10 +405,7 @@ skip-if = ["appname == 'thunderbird'"]
 ["test_ext_permission_xhr.js"]
 
 ["test_ext_permissions.js"]
-skip-if = [
-  "appname == 'thunderbird'",
-  "os == 'android'", # Bug 1350559
-]
+skip-if = ["appname == 'thunderbird'"]
 
 ["test_ext_permissions_api.js"]
 skip-if = [
@@ -413,7 +433,6 @@ skip-if = [
 skip-if = [
   "appname == 'thunderbird'",
   "os == 'android' && debug",
-  "os == 'linux' && !debug", # Bug 1625455
 ]
 
 ["test_ext_privacy_disable.js"]
@@ -425,6 +444,8 @@ skip-if = ["appname == 'thunderbird'"]
 
 ["test_ext_proxy_authorization_via_proxyinfo.js"]
 skip-if = ["true"] # Bug 1622433 needs h2 proxy implementation
+
+["test_ext_proxy_bypass_localhost.js"]
 
 ["test_ext_proxy_config.js"]
 skip-if = ["appname == 'thunderbird'"]
@@ -444,10 +465,8 @@ skip-if = ["socketprocess_networking"]
 run-sequentially = "TCPServerSocket fails otherwise"
 
 ["test_ext_proxy_speculative.js"]
-skip-if = ["ccov && os == 'linux'"] # bug 1607581
 
 ["test_ext_proxy_startup.js"]
-skip-if = ["ccov && os == 'linux'"] # bug 1607581
 
 ["test_ext_redirects.js"]
 skip-if = ["os == 'android' && debug"]
@@ -463,7 +482,6 @@ skip-if = ["os == 'android' && debug"]
 ["test_ext_runtime_getPlatformInfo.js"]
 
 ["test_ext_runtime_id.js"]
-skip-if = ["ccov && os == 'linux'"] # bug 1607581
 
 ["test_ext_runtime_messaging_self.js"]
 
@@ -499,11 +517,6 @@ run-sequentially = "very high failure rate in parallel"
 ["test_ext_scripting_contentScripts.js"]
 
 ["test_ext_scripting_contentScripts_css.js"]
-skip-if = [
-  "os == 'linux' && debug && fission", # Bug 1762638
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && debug", # Bug 1762638
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && debug", # Bug 1762638
-]
 run-sequentially = "very high failure rate in parallel"
 
 ["test_ext_scripting_contentScripts_file.js"]
@@ -569,6 +582,7 @@ skip-if = [
 ]
 
 ["test_ext_storage_session.js"]
+skip-if = ["isolated_process"] # Bug 1709961
 
 ["test_ext_storage_sync.js"]
 skip-if = ["os == 'android'"] # Bug 1625257 - support non-Kinto storage.sync on Android
@@ -598,9 +612,7 @@ skip-if = ["os == 'android'"] # Bug 1258975 on android.
 skip-if = ["os == 'android'"] # Themes aren't supported on android.
 
 ["test_ext_theme_startupData.js"]
-skip-if = [
-  "os == 'android'", # Themes aren't supported on android.
-]
+skip-if = ["os == 'android'"] # Themes aren't supported on android.
 
 ["test_ext_trustworthy_origin.js"]
 
@@ -628,17 +640,12 @@ run-sequentially = "very high failure rate in parallel"
 ["test_ext_userScripts_mv3_worlds.js"]
 
 ["test_ext_userScripts_register.js"]
-skip-if = [
-  "os == 'linux' && !fission", # Bug 1763197
-  "os == 'android'", # Bug 1763197
-]
+skip-if = ["os == 'android'"] # Bug 1763197
 
 ["test_ext_wasm.js"]
 
 ["test_ext_webRequest_auth.js"]
-skip-if = [
-   "os == 'android' && debug",
-]
+skip-if = ["os == 'android' && debug"]
 requesttimeoutfactor = 4 # Prevents TV job failures on Android builds.
 
 ["test_ext_webRequest_cached.js"]
@@ -668,9 +675,7 @@ skip-if = ["os == 'android' && debug"]
 skip-if = ["tsan"] # Bug 1683730
 
 ["test_ext_webRequest_permission.js"]
-skip-if = [
-  "os == 'android' && debug",
-]
+skip-if = ["os == 'android' && debug"]
 
 ["test_ext_webRequest_redirectProperty.js"]
 skip-if = ["os == 'android' && processor == 'x86_64'"] # Bug 1683253
@@ -693,8 +698,6 @@ skip-if = ["os == 'android'"] # bug 1848398 - style cache miss on Android.
 ["test_ext_webRequest_suspend.js"]
 
 ["test_ext_webRequest_type_json.js"]
-prefs = ["javascript.options.experimental.import_attributes=true"]
-skip-if = ["release_or_beta"] # Bug 1777526 - enable JSON modules (import attributes) on non-Nightly
 
 ["test_ext_webRequest_userContextId.js"]
 
@@ -710,6 +713,8 @@ run-sequentially = "very high failure rate in parallel"
 
 ["test_ext_xhr_cors.js"]
 run-sequentially = "very high failure rate in parallel"
+
+["test_extensionUtils.js"]
 
 ["test_native_manifests.js"]
 subprocess = true
@@ -735,3 +740,7 @@ skip-if = ["appname == 'thunderbird'"]
 ["test_webRequest_cookies.js"]
 
 ["test_webRequest_filtering.js"]
+
+["test_wpt_test_events.js"]
+prefs = ["extensions.wpt.enabled=true"]
+skip-if = ["!nightly_build"]

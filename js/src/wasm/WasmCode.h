@@ -29,6 +29,7 @@
 #include "mozilla/PodOperations.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/ScopeExit.h"
+#include "mozilla/Span.h"
 #include "mozilla/UniquePtr.h"
 
 #include <stddef.h>
@@ -185,6 +186,49 @@ enum class CodeBlockKind {
   LazyStubs
 };
 
+// A source of machine code for creating an executable code segment.
+class CodeSource {
+  // The macro assembler to use as the source. If this is set then there is
+  // no `bytes_` pointer.
+  jit::MacroAssembler* masm_ = nullptr;
+  // A raw pointer to the unlinked machine code bytes. If this is set then
+  // there is no `masm_` pointer.
+  const uint8_t* bytes_ = nullptr;
+
+  // The length in bytes for either case. This is always valid and set to
+  // masm.bytesNeeded() if masm_ is present.
+  uint32_t length_ = 0;
+
+  // The link data to use, if any. This is always present if we are linking
+  // from raw bytes. Otherwise it may or may not be present when we are linking
+  // masm. If it is not present for masm we will fall back to basic linking of
+  // code labels and debug symbolic accesses.
+  const LinkData* linkData_;
+
+  // The code object to use, if any, for linking. This is optionally present
+  // in either case. This will not be present if we are doing basic linking
+  // without a link data.
+  const Code* code_;
+
+ public:
+  // Get the machine code from a macro assembler, optional link data, and
+  // optional code object.
+  CodeSource(jit::MacroAssembler& masm, const LinkData* linkData,
+             const Code* code);
+
+  // Get the machine code from a raw bytes range, link data, and optional code
+  // object.
+  CodeSource(const uint8_t* bytes, uint32_t length, const LinkData& linkData,
+             const Code* code);
+
+  // The length of machine code in bytes.
+  uint32_t lengthBytes() const { return length_; }
+
+  // Copy and link the machine code into `codeStart`.
+  bool copyAndLink(jit::AutoMarkJitCodeWritableForThread& writable,
+                   uint8_t* codeStart) const;
+};
+
 // CodeSegment is a fixed-size chunk of executable memory that we can
 // bump-allocate smaller allocations from.
 class CodeSegment : public ShareableBase<CodeSegment> {
@@ -194,6 +238,31 @@ class CodeSegment : public ShareableBase<CodeSegment> {
   const uint32_t capacityBytes_;
   const Code* code_;
 
+  // Create a new, empty code segment with a given capacity. The capacity must
+  // have granularity of ExecutableCodePageSize (64KB).
+  static RefPtr<CodeSegment> create(
+      mozilla::Maybe<jit::AutoMarkJitCodeWritableForThread>& writable,
+      size_t capacityBytes, bool allowLastDitchGC = true);
+
+  // Returns the alignment that all allocations within a code segment must be.
+  //
+  // If we are write-protecting code, then we must start every new allocation
+  // on a new system page, otherwise we can re-use system pages for new
+  // allocations.
+  static size_t AllocationAlignment();
+  // Align `bytes` to be at least the allocation alignment. See above.
+  static size_t AlignAllocationBytes(uintptr_t bytes);
+  // Returns whether `bytes` is aligned to the allocation alignment.
+  static bool IsAligned(uintptr_t bytes);
+
+  // Checks if this code segment has enough room for an allocation of bytes.
+  // The bytes must be aligned to allocation alignment.
+  bool hasSpace(size_t bytes) const;
+
+  // Claims space in this code segment for an allocation of bytes. The bytes
+  // must be aligned to allocation alignment.
+  void claimSpace(size_t bytes, uint8_t** claimedBase);
+
  public:
   CodeSegment(UniqueCodeBytes bytes, uint32_t lengthBytes,
               uint32_t capacityBytes)
@@ -202,30 +271,9 @@ class CodeSegment : public ShareableBase<CodeSegment> {
         capacityBytes_(capacityBytes),
         code_(nullptr) {}
 
-  // Create a new, empty code segment.  Allocation granularity is
-  // ExecutableCodePageSize (64KB).
-  static RefPtr<CodeSegment> createEmpty(size_t capacityBytes,
-                                         bool allowLastDitchGC = true);
-
-  // Create a new code segment and copy/link code from `masm` into it.
-  // Allocation granularity is ExecutableCodePageSize (64KB).
-  static RefPtr<CodeSegment> createFromMasm(jit::MacroAssembler& masm,
-                                            const LinkData& linkData,
-                                            const Code* maybeCode,
-                                            bool allowLastDitchGC = true);
-
-  // Create a new code segment and copy/link code from `unlinkedBytes` into
-  // it.  Allocation granularity is ExecutableCodePageSize (64KB).
-  static RefPtr<CodeSegment> createFromBytes(const uint8_t* unlinkedBytes,
-                                             size_t unlinkedBytesLength,
-                                             const LinkData& linkData,
-                                             bool allowLastDitchGC = true);
-
-  // Claims space for `codeLength` from an existing code segment in a pool, or
-  // else creates a new code segment and adds it to the pool.
-  //
-  // Returns the code segment along with details of the allocation. The caller
-  // must copy, link, and make the code executable.
+  // Copies, links, and makes the machine code executable from the given code
+  // source. Returns the code segment the code was allocated into. An optional
+  // pool of code segments may be provided to allocate from.
   //
   // There are two important ranges created, an 'allocation' range and a 'code
   // range'.
@@ -272,29 +320,11 @@ class CodeSegment : public ShareableBase<CodeSegment> {
   //                         :          codeStart
   //                         :
   //                         allocationStart
-  static RefPtr<CodeSegment> claimSpaceFromPool(
-      uint32_t codeLength,
+  static RefPtr<CodeSegment> allocate(
+      const CodeSource& codeSource,
       Vector<RefPtr<CodeSegment>, 0, SystemAllocPolicy>* segmentPool,
-      bool allowLastDitchGC, uint8_t** allocationStartOut,
-      uint8_t** codeStartOut, uint32_t* allocationLengthOut);
-
-  // For this CodeSegment, link the code given at `codeStart` and make the
-  // range of `[allocationStart, allocationLength)` executable.
-  bool linkAndMakeExecutableSubRange(
-      jit::AutoMarkJitCodeWritableForThread& writable, const LinkData& linkData,
-      const Code* maybeCode, uint8_t* allocationStart, uint8_t* codeStart,
-      uint32_t allocationLength);
-  // Same as above, but only does the minimum necessary linking using a given
-  // masm.
-  bool linkAndMakeExecutableSubRange(
-      jit::AutoMarkJitCodeWritableForThread& writable,
-      jit::MacroAssembler& masm, uint8_t* allocationStart, uint8_t* codeStart,
-      uint32_t allocationLength);
-
-  // For this CodeSegment, perform linking on the entire code area, then make
-  // it executable.
-  bool linkAndMakeExecutable(jit::AutoMarkJitCodeWritableForThread& writable,
-                             const LinkData& linkData, const Code* maybeCode);
+      bool allowLastDitchGC, uint8_t** codeStartOut,
+      uint32_t* allocationLengthOut);
 
   void setCode(const Code& code) { code_ = &code; }
 
@@ -307,25 +337,6 @@ class CodeSegment : public ShareableBase<CodeSegment> {
     MOZ_ASSERT(capacityBytes_ != UINT32_MAX);
     return capacityBytes_;
   }
-
-  // Returns the alignment that all allocations within a code segment must be.
-  //
-  // If we are write-protecting code, then we must start every new allocation
-  // on a new system page, otherwise we can re-use system pages for new
-  // allocations.
-  static size_t AllocationAlignment();
-  // Align `bytes` to be at least the allocation alignment. See above.
-  static size_t AlignAllocationBytes(uintptr_t bytes);
-  // Returns whether `bytes` is aligned to the allocation alignment.
-  static bool IsAligned(uintptr_t bytes);
-
-  // Checks if this code segment has enough room for an allocation of bytes.
-  // The bytes must be aligned to allocation alignment.
-  bool hasSpace(size_t bytes) const;
-
-  // Claims space in this code segment for an allocation of bytes. The bytes
-  // must be aligned to allocation alignment.
-  void claimSpace(size_t bytes, uint8_t** claimedBase);
 
   const Code& code() const { return *code_; }
 
@@ -560,24 +571,17 @@ class CodeBlock {
 
   // The code segment our JIT code is within.
   SharedCodeSegment segment;
-  // The sub-range of the code segment our JIT code is within.
-  const uint8_t* codeBase;
+
+  // Pointer to the beginning of the CodeBlock.
+  uint8_t* codeBase;
   size_t codeLength;
 
   // Metadata about the code we have contributed to the segment.
   //
-  // * `funcToCodeRange` does not involve code locations.
-  //
-  // * `stackMaps` specifies code locations directly, in
-  //   StackMaps::Maplet::nextInsnAddr.
-  //
-  // * All 6 other fields specify a code locations in by carrying an offset
-  //   which is interpreted to be relative to the start of the containing
-  //   segment, *not* relative to `CodeBlock::codeBase`.  That is, the denoted
-  //   address is `segment->base() + ..offset...`.
-  //
+  // All offsets are relative to `codeBase` not the segment base.
   FuncToCodeRangeMap funcToCodeRange;
   CodeRangeVector codeRanges;
+  InliningContext inliningContext;
   CallSites callSites;
   TrapSites trapSites;
   FuncExportVector funcExports;
@@ -600,6 +604,8 @@ class CodeBlock {
       : code(nullptr),
         codeBlockIndex((size_t)-1),
         kind(kind),
+        codeBase(nullptr),
+        codeLength(0),
         unregisterOnDestroy_(false) {}
   ~CodeBlock();
 
@@ -613,6 +619,11 @@ class CodeBlock {
   }
 
   bool initialize(const Code& code, size_t codeBlockIndex);
+  void sendToProfiler(const CodeMetadata& codeMeta,
+                      const CodeTailMetadata& codeTailMeta,
+                      const CodeMetadataForAsmJS* codeMetaForAsmJS,
+                      FuncIonPerfSpewerSpan ionSpewers,
+                      FuncBaselinePerfSpewerSpan baselineSpewers) const;
 
   // Gets the tier for this code block. Only valid for non-lazy stub code.
   Tier tier() const {
@@ -632,15 +643,15 @@ class CodeBlock {
            kind == CodeBlockKind::OptimizedTier;
   }
 
-  // Add an offset to the metadata.  See comment above.
-  void offsetMetadataBy(uint32_t delta);
-
-  const uint8_t* base() const { return codeBase; }
+  uint8_t* base() const { return codeBase; }
   uint32_t length() const { return codeLength; }
   bool containsCodePC(const void* pc) const {
     return pc >= base() && pc < (base() + length());
   }
 
+  const CodeRange& codeRange(uint32_t funcIndex) const {
+    return codeRanges[funcToCodeRange[funcIndex]];
+  }
   const CodeRange& codeRange(const FuncExport& funcExport) const {
     return codeRanges[funcToCodeRange[funcExport.funcIndex()]];
   }
@@ -649,7 +660,7 @@ class CodeBlock {
   bool lookupCallSite(void* pc, CallSite* callSite) const;
   const StackMap* lookupStackMap(uint8_t* pc) const;
   const TryNote* lookupTryNote(const void* pc) const;
-  bool lookupTrap(void* pc, Trap* kindOut, TrapSiteDesc* trapOut) const;
+  bool lookupTrap(void* pc, Trap* kindOut, TrapSite* trapOut) const;
   const CodeRangeUnwindInfo* lookupUnwindInfo(void* pc) const;
   FuncExport& lookupFuncExport(uint32_t funcIndex,
                                size_t* funcExportIndex = nullptr);
@@ -892,7 +903,7 @@ class JumpTables {
     // Make sure that write is atomic; see comment in wasm::Module::finishTier2
     // to that effect.
     MOZ_ASSERT(i < numFuncs_);
-    jit_.get()[i] = target;
+    __atomic_store_n(&jit_.get()[i], target, __ATOMIC_RELAXED);
   }
   void setJitEntryIfNull(size_t i, void* target) const {
     // Make sure that compare-and-write is atomic; see comment in
@@ -900,18 +911,21 @@ class JumpTables {
     MOZ_ASSERT(i < numFuncs_);
     void* expected = nullptr;
     (void)__atomic_compare_exchange_n(&jit_.get()[i], &expected, target,
-                                      /*weak=*/false, __ATOMIC_RELAXED,
-                                      __ATOMIC_RELAXED);
+                                      /*weak=*/false,
+                                      /*success_memorder=*/__ATOMIC_RELAXED,
+                                      /*failure_memorder=*/__ATOMIC_RELAXED);
   }
   void** getAddressOfJitEntry(size_t i) const {
     MOZ_ASSERT(i < numFuncs_);
     MOZ_ASSERT(jit_.get()[i]);
     return &jit_.get()[i];
   }
-  size_t funcIndexFromJitEntry(void** target) const {
+  uint32_t funcIndexFromJitEntry(void** target) const {
     MOZ_ASSERT(target >= &jit_.get()[0]);
     MOZ_ASSERT(target <= &(jit_.get()[numFuncs_ - 1]));
-    return (intptr_t*)target - (intptr_t*)&jit_.get()[0];
+    size_t index = (intptr_t*)target - (intptr_t*)&jit_.get()[0];
+    MOZ_ASSERT(index < wasm::MaxFuncs);
+    return (uint32_t)index;
   }
 
   void setTieringEntry(size_t i, void* target) const {
@@ -957,6 +971,10 @@ class Code : public ShareableBase<Code> {
 
     // A vector of code segments that we can lazily allocate functions into
     SharedCodeSegmentVector lazyFuncSegments;
+
+    // Statistics for tiers of code.
+    CompileAndLinkStats tier1Stats;
+    CompileAndLinkStats tier2Stats;
   };
   using ReadGuard = RWExclusiveData<ProtectedData>::ReadGuard;
   using WriteGuard = RWExclusiveData<ProtectedData>::WriteGuard;
@@ -974,6 +992,10 @@ class Code : public ShareableBase<Code> {
   // Metadata for this module that is needed for the lifetime of Code. This is
   // always non-null.
   SharedCodeMetadata codeMeta_;
+  // Metadata for this module that is needed for the lifetime of Code, and is
+  // only available after the whole module has been decoded. This is always
+  // non-null.
+  SharedCodeTailMetadata codeTailMeta_;
   // This is null for a wasm module, non-null for asm.js
   SharedCodeMetadataForAsmJS codeMetaForAsmJS_;
 
@@ -1057,17 +1079,23 @@ class Code : public ShareableBase<Code> {
       const ExclusiveData<CacheableCharsVector>::Guard& labels,
       const CodeBlock& codeBlock) const;
 
+  void printStats() const;
+
  public:
   Code(CompileMode mode, const CodeMetadata& codeMeta,
+       const CodeTailMetadata& codeTailMeta,
        const CodeMetadataForAsmJS* codeMetaForAsmJS);
+  ~Code();
 
   [[nodiscard]] bool initialize(FuncImportVector&& funcImports,
                                 UniqueCodeBlock sharedStubs,
                                 UniqueLinkData sharedStubsLinkData,
                                 UniqueCodeBlock tier1CodeBlock,
-                                UniqueLinkData tier1LinkData);
+                                UniqueLinkData tier1LinkData,
+                                const CompileAndLinkStats& tier1Stats);
   [[nodiscard]] bool finishTier2(UniqueCodeBlock tier2CodeBlock,
-                                 UniqueLinkData tier2LinkData) const;
+                                 UniqueLinkData tier2LinkData,
+                                 const CompileAndLinkStats& tier2Stats) const;
 
   [[nodiscard]] bool getOrCreateInterpEntry(uint32_t funcIndex,
                                             const FuncExport** funcExport,
@@ -1090,7 +1118,9 @@ class Code : public ShareableBase<Code> {
   void** getAddressOfJitEntry(size_t i) const {
     return jumpTables_.getAddressOfJitEntry(i);
   }
-  uint32_t getFuncIndex(JSFunction* fun) const;
+  uint32_t funcIndexFromJitEntry(void** jitEntry) const {
+    return jumpTables_.funcIndexFromJitEntry(jitEntry);
+  }
 
   uint8_t* trapCode() const { return trapCode_; }
 
@@ -1126,10 +1156,12 @@ class Code : public ShareableBase<Code> {
   const CodeMetadataForAsmJS* codeMetaForAsmJS() const {
     return codeMetaForAsmJS_;
   }
+  const CodeTailMetadata& codeTailMeta() const { return *codeTailMeta_; }
+  bool debugEnabled() const { return codeTailMeta_->debugEnabled; }
 
   const CodeBlock& sharedStubs() const { return *sharedStubs_; }
   const CodeBlock& debugCodeBlock() const {
-    MOZ_ASSERT(codeMeta_->debugEnabled);
+    MOZ_ASSERT(debugEnabled());
     MOZ_ASSERT(completeTier1_->tier() == Tier::Debug);
     return *completeTier1_;
   }
@@ -1144,10 +1176,20 @@ class Code : public ShareableBase<Code> {
     return completeTierCodeBlock(bestCompleteTier());
   }
   bool funcHasTier(uint32_t funcIndex, Tier tier) const {
+    if (funcIndex < funcImports_.length()) {
+      return false;
+    }
     return funcCodeBlock(funcIndex).tier() == tier;
   }
   Tier funcTier(uint32_t funcIndex) const {
+    MOZ_ASSERT(funcIndex >= funcImports_.length());
     return funcCodeBlock(funcIndex).tier();
+  }
+  void funcCodeRange(uint32_t funcIndex, const wasm::CodeRange** range,
+                     uint8_t** codeBase) const {
+    const CodeBlock& codeBlock = funcCodeBlock(funcIndex);
+    *range = &codeBlock.codeRanges[codeBlock.funcToCodeRange[funcIndex]];
+    *codeBase = codeBlock.base();
   }
 
   const LinkData* codeBlockLinkData(const CodeBlock& block) const;
@@ -1186,7 +1228,7 @@ class Code : public ShareableBase<Code> {
     }
     return (*block)->lookupTryNote(pc);
   }
-  bool lookupTrap(void* pc, Trap* kindOut, TrapSiteDesc* trapOut) const {
+  bool lookupTrap(void* pc, Trap* kindOut, TrapSite* trapOut) const {
     const CodeBlock* block = blockMap_.lookup(pc);
     if (!block) {
       return false;
@@ -1200,9 +1242,6 @@ class Code : public ShareableBase<Code> {
     }
     return block->lookupUnwindInfo(pc);
   }
-  // Search through this code to find which tier a code range is from. Returns
-  // false if this code range was not found.
-  bool lookupFunctionTier(const CodeRange* codeRange, Tier* tier) const;
 
   // To save memory, profilingLabels_ are generated lazily when profiling mode
   // is enabled.

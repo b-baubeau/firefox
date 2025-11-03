@@ -3,7 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use mls_platform_api::{
-    ClientIdentifiers, ExporterOutput, GroupIdEpoch, GroupMembers, MlsCommitOutput, Received,
+    ClientIdentifiers, ExporterOutput, GroupDetails, GroupIdEpoch, MlsCommitOutput, Received,
 };
 use nserror::{nsresult, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_OK};
 use nsstring::nsACString;
@@ -154,12 +154,12 @@ pub unsafe extern "C" fn mls_state_delete_group(
 }
 
 #[no_mangle]
-pub extern "C" fn mls_generate_signature_keypair(
+pub extern "C" fn mls_generate_identity(
     storage_prefix: &nsACString,
     ret_identifier: &mut ThinVec<u8>,
 ) -> nsresult {
     // Log the function call
-    log::debug!("Entering mls_generate_signature_keypair");
+    log::debug!("Entering mls_generate_identity");
 
     // Retrieve the platform state based on the storage prefix
     let Ok(mut pstate) = state_access(storage_prefix) else {
@@ -171,8 +171,7 @@ pub extern "C" fn mls_generate_signature_keypair(
 
     // Generate the signature keypair
     let identifier =
-        match mls_platform_api::mls_generate_signature_keypair(&mut pstate, default_gc.ciphersuite)
-        {
+        match mls_platform_api::mls_generate_identity(&mut pstate, default_gc.ciphersuite) {
             Ok(id) => id,
             Err(e) => {
                 log::error!("{:?}", e);
@@ -324,15 +323,15 @@ impl From<ClientIdentifiers> for GkClientIdentifiers {
 }
 
 #[repr(C)]
-pub struct GkGroupMembers {
+pub struct GkGroupDetails {
     pub group_id: ThinVec<u8>,
     pub group_epoch: ThinVec<u8>,
     pub group_members: ThinVec<GkClientIdentifiers>,
 }
 
-impl From<GroupMembers> for GkGroupMembers {
-    fn from(v: GroupMembers) -> Self {
-        let GroupMembers {
+impl From<GroupDetails> for GkGroupDetails {
+    fn from(v: GroupDetails) -> Self {
+        let GroupDetails {
             group_id,
             group_epoch,
             group_members,
@@ -346,16 +345,16 @@ impl From<GroupMembers> for GkGroupMembers {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn mls_group_members(
+pub unsafe extern "C" fn mls_group_details(
     storage_prefix: &nsACString,
     group_id_bytes_ptr: *const u8,
     group_id_bytes_len: usize,
     identifier_bytes_ptr: *const u8,
     identifier_bytes_len: usize,
-    ret_group_members: &mut GkGroupMembers,
+    ret_group_details: &mut GkGroupDetails,
 ) -> nsresult {
     // Log the function call
-    log::debug!("Entering mls_group_members");
+    log::debug!("Entering mls_group_details");
 
     // Validate the inputs
     if group_id_bytes_len == 0 {
@@ -378,19 +377,19 @@ pub unsafe extern "C" fn mls_group_members(
         return NS_ERROR_FAILURE;
     };
 
-    // Retrieve the group membership
-    let Ok(group_members) =
-        mls_platform_api::mls_group_members(&mut pstate, group_id_bytes, identifier_bytes)
+    // Retrieve the group details (includes members)
+    let Ok(group_details) =
+        mls_platform_api::mls_group_details(&mut pstate, group_id_bytes, identifier_bytes)
     else {
-        log::error!("Failed to retrieve group members");
+        log::error!("Failed to retrieve group details");
         return NS_ERROR_FAILURE;
     };
 
     // Log the result
-    log::debug!(" (returns) Group Members: {:?}", group_members);
+    log::debug!(" (returns) Group Details: {:?}", group_details);
 
     // Write the result
-    *ret_group_members = group_members.into();
+    *ret_group_details = group_details.into();
 
     NS_OK
 }
@@ -1023,7 +1022,214 @@ pub unsafe extern "C" fn mls_receive(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn mls_receive_ack(
+pub unsafe extern "C" fn mls_has_pending_proposals(
+    storage_prefix: &nsACString,
+    group_id_bytes_ptr: *const u8,
+    group_id_bytes_len: usize,
+    identifier_bytes_ptr: *const u8,
+    identifier_bytes_len: usize,
+    ret_has_pending_proposals: &mut bool,
+) -> nsresult {
+    // Log the function call
+    log::debug!("Entering mls_has_pending_proposals");
+
+    // Validate the inputs
+    if group_id_bytes_len == 0 {
+        log::error!("Group Identifier argument cannot be empty");
+        return NS_ERROR_INVALID_ARG;
+    }
+    if identifier_bytes_len == 0 {
+        log::error!("Identifier argument cannot be empty");
+        return NS_ERROR_INVALID_ARG;
+    }
+
+    // Convert the raw pointers to slices
+    let group_id_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(group_id_bytes_ptr, group_id_bytes_len) };
+    let identifier_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(identifier_bytes_ptr, identifier_bytes_len) };
+
+    // Retrieve the platform state based on the storage prefix
+    let Ok(pstate) = state_access(storage_prefix) else {
+        return NS_ERROR_FAILURE;
+    };
+
+    // Retrieve whether there are pending proposals
+    let has_pending_proposals = match mls_platform_api::mls_has_pending_proposals(
+        &pstate,
+        group_id_bytes,
+        identifier_bytes,
+    ) {
+        Ok(result) => result,
+        Err(e) => {
+            log::error!("{:?}", e);
+            return NS_ERROR_FAILURE;
+        }
+    };
+
+    // Write whether there are pending proposals to ret_has_pending_proposals
+    *ret_has_pending_proposals = has_pending_proposals;
+
+    log::info!("Successfully retrieved has pending proposals");
+    NS_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mls_clear_pending_proposals(
+    storage_prefix: &nsACString,
+    group_id_bytes_ptr: *const u8,
+    group_id_bytes_len: usize,
+    identifier_bytes_ptr: *const u8,
+    identifier_bytes_len: usize,
+    ret_cleared_pending_proposals: &mut bool,
+) -> nsresult {
+    // Log the function call
+    log::debug!("Entering mls_clear_pending_proposals");
+
+    // Validate the inputs
+    if group_id_bytes_len == 0 {
+        log::error!("Group Identifier argument cannot be empty");
+        return NS_ERROR_INVALID_ARG;
+    }
+    if identifier_bytes_len == 0 {
+        log::error!("Identifier argument cannot be empty");
+        return NS_ERROR_INVALID_ARG;
+    }
+
+    // Convert the raw pointers to slices
+    let group_id_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(group_id_bytes_ptr, group_id_bytes_len) };
+    let identifier_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(identifier_bytes_ptr, identifier_bytes_len) };
+
+    // Retrieve the platform state based on the storage prefix
+    let Ok(pstate) = state_access(storage_prefix) else {
+        return NS_ERROR_FAILURE;
+    };
+
+    // Retrieve the result of clearing pending proposals
+    let has_cleared_pending_proposals = match mls_platform_api::mls_clear_pending_proposals(
+        &pstate,
+        group_id_bytes,
+        identifier_bytes,
+    ) {
+        Ok(result) => result,
+        Err(e) => {
+            log::error!("{:?}", e);
+            return NS_ERROR_FAILURE;
+        }
+    };
+
+    // Write the result of clearing pending proposals to ret_cleared_pending_proposals
+    *ret_cleared_pending_proposals = has_cleared_pending_proposals;
+
+    log::info!("Successfully cleared pending proposals");
+    NS_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mls_has_pending_commit(
+    storage_prefix: &nsACString,
+    group_id_bytes_ptr: *const u8,
+    group_id_bytes_len: usize,
+    identifier_bytes_ptr: *const u8,
+    identifier_bytes_len: usize,
+    ret_has_pending_commit: &mut bool,
+) -> nsresult {
+    // Log the function call
+    log::debug!("Entering mls_has_pending_commit");
+
+    // Validate the inputs
+    if group_id_bytes_len == 0 {
+        log::error!("Group Identifier argument cannot be empty");
+        return NS_ERROR_INVALID_ARG;
+    }
+    if identifier_bytes_len == 0 {
+        log::error!("Identifier argument cannot be empty");
+        return NS_ERROR_INVALID_ARG;
+    }
+
+    // Convert the raw pointers to slices
+    let group_id_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(group_id_bytes_ptr, group_id_bytes_len) };
+    let identifier_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(identifier_bytes_ptr, identifier_bytes_len) };
+
+    // Retrieve the platform state based on the storage prefix
+    let Ok(pstate) = state_access(storage_prefix) else {
+        return NS_ERROR_FAILURE;
+    };
+
+    // Retrieve whether there is pending commit
+    let has_pending_commit =
+        match mls_platform_api::mls_has_pending_commit(&pstate, group_id_bytes, identifier_bytes) {
+            Ok(result) => result,
+            Err(e) => {
+                log::error!("{:?}", e);
+                return NS_ERROR_FAILURE;
+            }
+        };
+
+    // Write whether there is pending commit to ret_has_pending_commit
+    *ret_has_pending_commit = has_pending_commit;
+
+    log::info!("Successfully retrieved has pending commit");
+    NS_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mls_clear_pending_commit(
+    storage_prefix: &nsACString,
+    group_id_bytes_ptr: *const u8,
+    group_id_bytes_len: usize,
+    identifier_bytes_ptr: *const u8,
+    identifier_bytes_len: usize,
+    ret_cleared_pending_commit: &mut bool,
+) -> nsresult {
+    // Log the function call
+    log::debug!("Entering mls_clear_pending_commit");
+
+    // Validate the inputs
+    if group_id_bytes_len == 0 {
+        log::error!("Group Identifier argument cannot be empty");
+        return NS_ERROR_INVALID_ARG;
+    }
+    if identifier_bytes_len == 0 {
+        log::error!("Identifier argument cannot be empty");
+        return NS_ERROR_INVALID_ARG;
+    }
+
+    // Convert the raw pointers to slices
+    let group_id_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(group_id_bytes_ptr, group_id_bytes_len) };
+    let identifier_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(identifier_bytes_ptr, identifier_bytes_len) };
+
+    // Retrieve the platform state based on the storage prefix
+    let Ok(pstate) = state_access(storage_prefix) else {
+        return NS_ERROR_FAILURE;
+    };
+
+    // Retrieve the result of clearing the pending commit
+    let has_cleared_pending_commit =
+        match mls_platform_api::mls_clear_pending_commit(&pstate, group_id_bytes, identifier_bytes)
+        {
+            Ok(result) => result,
+            Err(e) => {
+                log::error!("{:?}", e);
+                return NS_ERROR_FAILURE;
+            }
+        };
+
+    // Write the result of clearing the pending commit to ret_has_pending_proposals
+    *ret_cleared_pending_commit = has_cleared_pending_commit;
+
+    log::info!("Successfully cleared pending commit");
+    NS_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mls_apply_pending_commit(
     storage_prefix: &nsACString,
     group_id_bytes_ptr: *const u8,
     group_id_bytes_len: usize,
@@ -1032,7 +1238,7 @@ pub unsafe extern "C" fn mls_receive_ack(
     ret_received: &mut GkReceived,
 ) -> nsresult {
     // Log the function call
-    log::debug!("Entering mls_receive");
+    log::debug!("Entering mls_apply_pending_commit");
 
     // Validate the inputs
     if group_id_bytes_len == 0 {
@@ -1315,5 +1521,53 @@ pub unsafe extern "C" fn mls_get_group_id(
     log::debug!(" (returns) Group Identifier: {:?}", hex::encode(&gid));
     log::info!("Successfully retrieved group id");
 
+    NS_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mls_get_group_epoch(
+    message_bytes_ptr: *const u8,
+    message_bytes_len: usize,
+    ret_group_epoch: &mut ThinVec<u8>,
+) -> nsresult {
+    // Log the function call
+    log::debug!("Entering mls_get_group_epoch");
+
+    // Validate the inputs
+    if message_bytes_len == 0 {
+        log::error!("Message argument cannot be empty");
+        return NS_ERROR_INVALID_ARG;
+    }
+
+    let message_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(message_bytes_ptr, message_bytes_len) };
+
+    // Retrieve the message from the caller
+    let message = match mls_platform_api::MlsMessage::from_bytes(&message_bytes) {
+        Ok(kp) => kp,
+        Err(e) => {
+            log::error!("{:?}", e);
+            return NS_ERROR_INVALID_ARG;
+        }
+    };
+
+    // Retrieve the group epoch
+    let group_epoch = match mls_platform_api::mls_get_group_epoch(
+        &mls_platform_api::MessageOrAck::MlsMessage(message),
+    ) {
+        Ok(epoch) => epoch,
+        Err(e) => {
+            log::error!("{:?}", e);
+            return NS_ERROR_FAILURE;
+        }
+    };
+
+    // Write the group epoch to ret_group_epoch
+    // Convert the u64 group_epoch to little-endian bytes
+    let epoch_bytes = group_epoch.to_le_bytes();
+    ret_group_epoch.extend_from_slice(&epoch_bytes);
+
+    log::info!(" (returns) Group Epoch: {:?}", group_epoch);
+    log::info!("Successfully retrieved group epoch");
     NS_OK
 }

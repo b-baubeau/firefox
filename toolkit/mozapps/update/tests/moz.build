@@ -69,7 +69,7 @@ if CONFIG["CC_TYPE"] == "clang-cl":
 if CONFIG["OS_ARCH"] == "WINNT":
     DEFINES["UNICODE"] = True
     DEFINES["_UNICODE"] = True
-    USE_STATIC_LIBS = True
+    USE_STATIC_MSVCRT = True
     if CONFIG["CC_TYPE"] in ("clang", "gcc"):
         WIN32_EXE_LDFLAGS += ["-municode"]
 
@@ -103,6 +103,8 @@ FINAL_TARGET_FILES += [
     "data/partial_removed-files",
     "data/partial_removed-files_mac",
     "data/partial_update_manifest",
+    "data/partial_zucchini.mar",
+    "data/partial_zucchini_mac.mar",
     "data/replace_log_success",
     "data/simple.mar",
     "data/syncManagerTestChild.js",
@@ -116,6 +118,11 @@ FINAL_TARGET_FILES += [
 FINAL_TARGET_PP_FILES += [
     "data/xpcshellConstantsPP.js",
 ]
+
+if CONFIG["MOZ_DEBUG"]:
+    WINCONSOLE = True
+else:
+    WINCONSOLE = False
 
 with Files("browser/browser_telemetry_updatePing_*_ready.js"):
     BUG_COMPONENT = ("Toolkit", "Telemetry")

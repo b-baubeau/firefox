@@ -13,7 +13,7 @@ use crate::{
     },
     ffiops,
     object::interface_meta_static_var,
-    util::{ident_to_string, tagged_impl_header},
+    util::{ident_to_string, tagged_impl_header, wasm_single_threaded_annotation},
 };
 
 pub(super) fn gen_trait_scaffolding(
@@ -45,7 +45,7 @@ pub(super) fn gen_trait_scaffolding(
 
     let helper_fn_tokens = quote! {
         #[doc(hidden)]
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         /// Clone a pointer to this object type
         ///
         /// Safety: Only pass pointers returned by a UniFFI call.  Do not pass pointers that were
@@ -54,6 +54,7 @@ pub(super) fn gen_trait_scaffolding(
             ptr: *const ::std::ffi::c_void,
             call_status: &mut ::uniffi::RustCallStatus
         ) -> *const ::std::ffi::c_void {
+            ::uniffi::deps::trace!("clonining trait: {} ({:?})", #trait_name, ptr);
             ::uniffi::rust_call(call_status, || {
                 let ptr = ptr as *mut ::std::sync::Arc<dyn #self_ident>;
                 let arc: ::std::sync::Arc<_> = unsafe { ::std::clone::Clone::clone(&*ptr) };
@@ -66,7 +67,7 @@ pub(super) fn gen_trait_scaffolding(
         }
 
         #[doc(hidden)]
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         /// Free a pointer to this object type
         ///
         /// Safety: Only pass pointers returned by a UniFFI call.  Do not pass pointers that were
@@ -78,6 +79,7 @@ pub(super) fn gen_trait_scaffolding(
             ptr: *const ::std::ffi::c_void,
             call_status: &mut ::uniffi::RustCallStatus
         ) {
+            ::uniffi::deps::trace!("freeing trait: {} ({:?})", #trait_name, ptr);
             ::uniffi::rust_call(call_status, || {
                 ::std::assert!(!ptr.is_null());
                 ::std::mem::drop(unsafe {
@@ -107,7 +109,7 @@ pub(super) fn gen_trait_scaffolding(
         interface_meta_static_var(&self_ident, imp, mod_path, docstring.as_str())
             .unwrap_or_else(syn::Error::into_compile_error)
     });
-    let ffi_converter_tokens = ffi_converter(mod_path, &self_ident, udl_mode, with_foreign);
+    let ffi_converter_tokens = ffi_converter(mod_path, &self_ident, with_foreign);
 
     Ok(quote_spanned! { self_ident.span() =>
         #meta_static_var
@@ -121,11 +123,12 @@ pub(super) fn gen_trait_scaffolding(
 pub(crate) fn ffi_converter(
     mod_path: &str,
     trait_ident: &Ident,
-    udl_mode: bool,
     with_foreign: bool,
 ) -> TokenStream {
-    let impl_spec = tagged_impl_header("FfiConverterArc", &quote! { dyn #trait_ident }, udl_mode);
-    let lift_ref_impl_spec = tagged_impl_header("LiftRef", &quote! { dyn #trait_ident }, udl_mode);
+    // TODO: support defining remote trait interfaces
+    let remote = false;
+    let impl_spec = tagged_impl_header("FfiConverterArc", &quote! { dyn #trait_ident }, remote);
+    let lift_ref_impl_spec = tagged_impl_header("LiftRef", &quote! { dyn #trait_ident }, remote);
     let trait_name = ident_to_string(trait_ident);
     let try_lift = if with_foreign {
         let trait_impl_ident = callback_interface::trait_impl_ident(&trait_name);
@@ -152,12 +155,14 @@ pub(crate) fn ffi_converter(
     };
     let lower_self = ffiops::lower(quote! { ::std::sync::Arc<Self> });
     let try_lift_self = ffiops::try_lift(quote! { ::std::sync::Arc<Self> });
+    let single_threaded_annotation = wasm_single_threaded_annotation();
 
     quote! {
         // All traits must be `Sync + Send`. The generated scaffolding will fail to compile
         // if they are not, but unfortunately it fails with an unactionably obscure error message.
         // By asserting the requirement explicitly, we help Rust produce a more scrutable error message
         // and thus help the user debug why the requirement isn't being met.
+        #single_threaded_annotation
         ::uniffi::deps::static_assertions::assert_impl_all!(
             dyn #trait_ident: ::core::marker::Sync, ::core::marker::Send
         );

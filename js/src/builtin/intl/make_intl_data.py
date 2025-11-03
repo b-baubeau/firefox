@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
 #
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -71,9 +70,9 @@ def writeMappingHeader(println, description, source, url):
     if type(description) is not list:
         description = [description]
     for desc in description:
-        println("// {0}".format(desc))
-    println("// Derived from {0}.".format(source))
-    println("// {0}".format(url))
+        println(f"// {desc}")
+    println(f"// Derived from {source}.")
+    println(f"// {url}")
 
 
 def writeMappingsVar(println, mapping, name, description, source, url):
@@ -85,9 +84,9 @@ def writeMappingsVar(println, mapping, name, description, source, url):
     """
     println("")
     writeMappingHeader(println, description, source, url)
-    println("var {0} = {{".format(name))
+    println(f"var {name} = {{")
     for key, value in sorted(mapping.items(), key=itemgetter(0)):
-        println('    "{0}": "{1}",'.format(key, value))
+        println(f'    "{key}": "{value}",')
     println("};")
 
 
@@ -112,13 +111,11 @@ def writeMappingsBinarySearch(
     println("")
     writeMappingHeader(println, description, source, url)
     println(
-        """
-bool mozilla::intl::Locale::{0}({1} {2}) {{
-  MOZ_ASSERT({3}({2}.Span()));
-  MOZ_ASSERT({4}({2}.Span()));
-""".format(
-            fn_name, type_name, name, validate_fn, validate_case_fn
-        ).strip()
+        f"""
+bool mozilla::intl::Locale::{fn_name}({type_name} {name}) {{
+  MOZ_ASSERT({validate_fn}({name}.Span()));
+  MOZ_ASSERT({validate_case_fn}({name}.Span()));
+""".strip()
     )
     writeMappingsBinarySearchBody(println, name, name, mappings, tag_maxlength)
 
@@ -135,20 +132,14 @@ def writeMappingsBinarySearchBody(
 ):
     def write_array(subtags, name, length, fixed):
         if fixed:
-            println(
-                "    static const char {}[{}][{}] = {{".format(
-                    name, len(subtags), length + 1
-                )
-            )
+            println(f"    static const char {name}[{len(subtags)}][{length + 1}] = {{")
         else:
-            println("    static const char* {}[{}] = {{".format(name, len(subtags)))
+            println(f"    static const char* {name}[{len(subtags)}] = {{")
 
         # Group in pairs of ten to not exceed the 80 line column limit.
         for entries in grouper(subtags, 10):
             entries = (
-                '"{}"'.format(tag).rjust(length + 2)
-                for tag in entries
-                if tag is not None
+                f'"{tag}"'.rjust(length + 2) for tag in entries if tag is not None
             )
             println("      {},".format(", ".join(entries)))
 
@@ -164,11 +155,9 @@ def writeMappingsBinarySearchBody(
         # Omit the length check if the current length is the maximum length.
         if length != tag_maxlength:
             println(
-                """
-  if ({}.Length() == {}) {{
-""".format(
-                    source_name, length
-                ).rstrip(
+                f"""
+  if ({source_name}.Length() == {length}) {{
+""".rstrip(
                     "\n"
                 )
             )
@@ -186,31 +175,27 @@ def writeMappingsBinarySearchBody(
         subtags = sorted(subtags)
 
         def equals(subtag):
-            return """{}.EqualTo("{}")""".format(source_name, subtag)
+            return f"""{source_name}.EqualTo("{subtag}")"""
 
         # Don't emit a binary search for short lists.
         if len(subtags) == 1:
             if type(mappings) is dict:
                 println(
-                    """
-    if ({}) {{
-      {}.Set(mozilla::MakeStringSpan("{}"));
+                    f"""
+    if ({equals(subtags[0])}) {{
+      {target_name}.Set(mozilla::MakeStringSpan("{mappings[subtags[0]]}"));
       return true;
     }}
     return false;
-""".format(
-                        equals(subtags[0]), target_name, mappings[subtags[0]]
-                    ).strip(
+""".strip(
                         "\n"
                     )
                 )
             else:
                 println(
-                    """
-    return {};
-""".format(
-                        equals(subtags[0])
-                    ).strip(
+                    f"""
+    return {equals(subtags[0])};
+""".strip(
                         "\n"
                     )
                 )
@@ -218,14 +203,12 @@ def writeMappingsBinarySearchBody(
             if type(mappings) is dict:
                 for subtag in subtags:
                     println(
-                        """
-    if ({}) {{
-      {}.Set("{}");
+                        f"""
+    if ({equals(subtag)}) {{
+      {target_name}.Set("{mappings[subtag]}");
       return true;
     }}
-""".format(
-                            equals(subtag), target_name, mappings[subtag]
-                        ).strip(
+""".strip(
                             "\n"
                         )
                     )
@@ -241,11 +224,9 @@ def writeMappingsBinarySearchBody(
                 cond = (equals(subtag) for subtag in subtags)
                 cond = (" ||\n" + " " * (4 + len("return "))).join(cond)
                 println(
-                    """
-    return {};
-""".format(
-                        cond
-                    ).strip(
+                    f"""
+    return {cond};
+""".strip(
                         "\n"
                     )
                 )
@@ -256,23 +237,19 @@ def writeMappingsBinarySearchBody(
                 write_array([mappings[k] for k in subtags], "aliases", length, False)
 
                 println(
-                    """
-    if (const char* replacement = SearchReplacement({0}s, aliases, {0})) {{
-      {1}.Set(mozilla::MakeStringSpan(replacement));
+                    f"""
+    if (const char* replacement = SearchReplacement({source_name}s, aliases, {source_name})) {{
+      {target_name}.Set(mozilla::MakeStringSpan(replacement));
       return true;
     }}
     return false;
-""".format(
-                        source_name, target_name
-                    ).rstrip()
+""".rstrip()
                 )
             else:
                 println(
-                    """
-    return HasReplacement({0}s, {0});
-""".format(
-                        source_name
-                    ).rstrip()
+                    f"""
+    return HasReplacement({source_name}s, {source_name});
+""".rstrip()
                 )
 
         println(
@@ -326,48 +303,40 @@ void mozilla::intl::Locale::PerformComplexLanguageMappings() {
         first_language = False
 
         cond = (
-            'Language().EqualTo("{}")'.format(lang)
+            f'Language().EqualTo("{lang}")'
             for lang in [deprecated_language] + language_aliases[key]
         )
         cond = (" ||\n" + " " * (2 + len(if_kind) + 2)).join(cond)
 
         println(
-            """
-  {} ({}) {{""".format(
-                if_kind, cond
-            ).strip(
+            f"""
+  {if_kind} ({cond}) {{""".strip(
                 "\n"
             )
         )
 
         println(
-            """
-    SetLanguage("{}");""".format(
-                language
-            ).strip(
+            f"""
+    SetLanguage("{language}");""".strip(
                 "\n"
             )
         )
 
         if script is not None:
             println(
-                """
+                f"""
     if (Script().Missing()) {{
-      SetScript("{}");
-    }}""".format(
-                    script
-                ).strip(
+      SetScript("{script}");
+    }}""".strip(
                     "\n"
                 )
             )
         if region is not None:
             println(
-                """
+                f"""
     if (Region().Missing()) {{
-      SetRegion("{}");
-    }}""".format(
-                    region
-                ).strip(
+      SetRegion("{region}");
+    }}""".strip(
                     "\n"
                 )
             )
@@ -430,16 +399,14 @@ void mozilla::intl::Locale::PerformComplexRegionMappings() {
         first_region = False
 
         cond = (
-            'Region().EqualTo("{}")'.format(region)
+            f'Region().EqualTo("{region}")'
             for region in [deprecated_region] + region_aliases[key]
         )
         cond = (" ||\n" + " " * (2 + len(if_kind) + 2)).join(cond)
 
         println(
-            """
-  {} ({}) {{""".format(
-                if_kind, cond
-            ).strip(
+            f"""
+  {if_kind} ({cond}) {{""".strip(
                 "\n"
             )
         )
@@ -461,10 +428,8 @@ void mozilla::intl::Locale::PerformComplexRegionMappings() {
 
             def compare_tags(language, script):
                 if script is None:
-                    return 'Language().EqualTo("{}")'.format(language)
-                return '(Language().EqualTo("{}") && Script().EqualTo("{}"))'.format(
-                    language, script
-                )
+                    return f'Language().EqualTo("{language}")'
+                return f'(Language().EqualTo("{language}") && Script().EqualTo("{script}"))'
 
             cond = (
                 compare_tags(language, script)
@@ -473,26 +438,22 @@ void mozilla::intl::Locale::PerformComplexRegionMappings() {
             cond = (" ||\n" + " " * (4 + len(if_kind) + 2)).join(cond)
 
             println(
-                """
-    {} ({}) {{
-      SetRegion("{}");
-    }}""".format(
-                    if_kind, cond, replacement_region
+                f"""
+    {if_kind} ({cond}) {{
+      SetRegion("{replacement_region}");
+    }}""".rstrip().strip(
+                    "\n"
                 )
-                .rstrip()
-                .strip("\n")
             )
 
         println(
-            """
+            f"""
     else {{
-      SetRegion("{}");
+      SetRegion("{default}");
     }}
-  }}""".format(
-                default
+  }}""".rstrip().strip(
+                "\n"
             )
-            .rstrip()
-            .strip("\n")
         )
 
     println(
@@ -508,17 +469,18 @@ def writeVariantTagMappings(println, variant_mappings, description, source, url)
     """Writes a function definition that maps variant subtags."""
     println(
         """
-static const char* ToCharPointer(const char* str) {
-  return str;
+static auto ToSpan(const mozilla::Span<const char>& aSpan) {
+  return aSpan;
 }
 
-static const char* ToCharPointer(const mozilla::intl::UniqueChars& str) {
-  return str.get();
+template <size_t N>
+static auto ToSpan(const mozilla::intl::LanguageTagSubtag<N>& aSubtag) {
+  return aSubtag.Span();
 }
 
 template <typename T, typename U = T>
 static bool IsLessThan(const T& a, const U& b) {
-  return strcmp(ToCharPointer(a), ToCharPointer(b)) < 0;
+  return ToSpan(a) < ToSpan(b);
 }
 """
     )
@@ -534,24 +496,24 @@ bool mozilla::intl::Locale::PerformVariantMappings() {
     mVariants.erase(mVariants.begin() + index);
   };
 
-  auto insertVariantSortedIfNotPresent = [&](const char* variant) {
+  auto insertVariantSortedIfNotPresent = [&](mozilla::Span<const char> variant) {
     auto* p = std::lower_bound(
         mVariants.begin(), mVariants.end(), variant,
         IsLessThan<decltype(mVariants)::ElementType, decltype(variant)>);
 
     // Don't insert the replacement when already present.
-    if (p != mVariants.end() && strcmp(p->get(), variant) == 0) {
+    if (p != mVariants.end() && p->Span() == variant) {
       return true;
     }
 
     // Insert the preferred variant in sort order.
-    auto preferred = DuplicateStringToUniqueChars(variant);
-    return !!mVariants.insert(p, std::move(preferred));
+    auto preferred = mozilla::intl::VariantSubtag{variant};
+    return !!mVariants.insert(p, preferred);
   };
 
   for (size_t i = 0; i < mVariants.length();) {
-    const char* variant = mVariants[i].get();
-    MOZ_ASSERT(IsCanonicallyCasedVariantTag(mozilla::MakeStringSpan(variant)));
+    const auto& variant = mVariants[i];
+    MOZ_ASSERT(IsCanonicallyCasedVariantTag(variant.Span()));
 """.lstrip()
     )
 
@@ -560,7 +522,7 @@ bool mozilla::intl::Locale::PerformVariantMappings() {
     )
 
     no_replacements = " ||\n        ".join(
-        f"""strcmp(variant, "{deprecated_variant}") == 0"""
+        f"""variant.Span() == mozilla::MakeStringSpan("{deprecated_variant}")"""
         for (deprecated_variant, _) in sorted(no_alias, key=itemgetter(0))
     )
 
@@ -579,7 +541,7 @@ bool mozilla::intl::Locale::PerformVariantMappings() {
     ):
         println(
             f"""
-    else if (strcmp(variant, "{deprecated_variant}") == 0) {{
+    else if (variant.Span() == mozilla::MakeStringSpan("{deprecated_variant}")) {{
       removeVariantAt(i);
 """.strip(
                 "\n"
@@ -606,7 +568,7 @@ bool mozilla::intl::Locale::PerformVariantMappings() {
             assert type == "variant"
             println(
                 f"""
-      if (!insertVariantSortedIfNotPresent("{replacement}")) {{
+      if (!insertVariantSortedIfNotPresent(mozilla::MakeStringSpan("{replacement}"))) {{
         return false;
       }}
 """.strip(
@@ -667,30 +629,30 @@ bool mozilla::intl::Locale::UpdateLegacyMappings() {
   MOZ_ASSERT(std::is_sorted(mVariants.begin(), mVariants.end(),
                             IsLessThan<decltype(mVariants)::ElementType>));
 
-  auto findVariant = [this](const char* variant) {
+  auto findVariant = [this](mozilla::Span<const char> variant) {
     auto* p = std::lower_bound(mVariants.begin(), mVariants.end(), variant,
                                IsLessThan<decltype(mVariants)::ElementType,
                                           decltype(variant)>);
 
-    if (p != mVariants.end() && strcmp(p->get(), variant) == 0) {
+    if (p != mVariants.end() && p->Span() == variant) {
       return p;
     }
     return static_cast<decltype(p)>(nullptr);
   };
 
-  auto insertVariantSortedIfNotPresent = [&](const char* variant) {
+  auto insertVariantSortedIfNotPresent = [&](mozilla::Span<const char> variant) {
     auto* p = std::lower_bound(mVariants.begin(), mVariants.end(), variant,
                                IsLessThan<decltype(mVariants)::ElementType,
                                           decltype(variant)>);
 
     // Don't insert the replacement when already present.
-    if (p != mVariants.end() && strcmp(p->get(), variant) == 0) {
+    if (p != mVariants.end() && p->Span() == variant) {
       return true;
     }
 
     // Insert the preferred variant in sort order.
-    auto preferred = DuplicateStringToUniqueChars(variant);
-    return !!mVariants.insert(p, std::move(preferred));
+    auto preferred = mozilla::intl::VariantSubtag{variant};
+    return !!mVariants.insert(p, preferred);
   };
 
   auto removeVariant = [&](auto* p) {
@@ -737,11 +699,11 @@ bool mozilla::intl::Locale::UpdateLegacyMappings() {
         println(
             """
   if (mVariants.length() >= 2) {
-    if (auto* hepburn = findVariant("hepburn")) {
-      if (auto* heploc = findVariant("heploc")) {
+    if (auto* hepburn = findVariant(mozilla::MakeStringSpan("hepburn"))) {
+      if (auto* heploc = findVariant(mozilla::MakeStringSpan("heploc"))) {
         removeVariants(hepburn, heploc);
 
-        if (!insertVariantSortedIfNotPresent("alalc97")) {
+        if (!insertVariantSortedIfNotPresent(mozilla::MakeStringSpan("alalc97"))) {
           return false;
         }
       }
@@ -857,7 +819,7 @@ bool mozilla::intl::Locale::UpdateLegacyMappings() {
                 for i, variant in enumerate(sorted_variants):
                     println(
                         f"""
-    {"  " * i}{maybe_else}if (auto* {variant} = findVariant("{variant}")) {{
+    {"  " * i}{maybe_else}if (auto* {variant} = findVariant(mozilla::MakeStringSpan("{variant}"))) {{
 """.rstrip().lstrip(
                             "\n"
                         )
@@ -1486,7 +1448,7 @@ def readUnicodeExtensions(core_file):
             extension = keyword.get("extension", "u")
             assert (
                 extension == "u" or extension == "t"
-            ), "unknown extension type: {}".format(extension)
+            ), f"unknown extension type: {extension}"
 
             extension_name = keyword.get("name")
 
@@ -1518,7 +1480,7 @@ def readUnicodeExtensions(core_file):
                 # All other names should match the 'type' production.
                 assert (
                     typeRE.match(name) is not None
-                ), "{} matches the 'type' production".format(name)
+                ), f"{name} matches the 'type' production"
 
                 # <https://unicode.org/reports/tr35/#Unicode_Locale_Extension_Data_Files>:
                 #
@@ -1594,7 +1556,7 @@ def readUnicodeExtensions(core_file):
             type = alias.get("type")
             assert (
                 typeRE.match(type) is not None
-            ), "{} matches the 'type' production".format(type)
+            ), f"{type} matches the 'type' production"
 
             # Take the first replacement when multiple ones are present.
             replacement = alias.get("replacement").split(" ")[0].lower()
@@ -1606,7 +1568,7 @@ def readUnicodeExtensions(core_file):
             # Assert the replacement is syntactically correct.
             assert (
                 typeRE.match(replacement) is not None
-            ), "replacement {} matches the 'type' production".format(replacement)
+            ), f"replacement {replacement} matches the 'type' production"
 
             # 'subdivisionAlias' applies to 'rg' and 'sd' keys.
             mapping["u"].setdefault("rg", {})[type] = replacement
@@ -1631,7 +1593,7 @@ def writeCLDRLanguageTagData(println, data, url):
 
     println(generatedFileWarning)
     println("// Version: CLDR-{}".format(data["version"]))
-    println("// URL: {}".format(url))
+    println(f"// URL: {url}")
 
     println(
         """
@@ -1898,7 +1860,7 @@ def writeCLDRLanguageTagLikelySubtagsTest(println, data, url):
             # Assume no complex region mappings are needed for now.
             assert (
                 region not in complex_region_mappings
-            ), "unexpected region with complex mappings: {}".format(region)
+            ), f"unexpected region with complex mappings: {region}"
 
         return (language, script, region)
 
@@ -2021,7 +1983,7 @@ if (typeof reportCompare === "function")
 def readCLDRVersionFromICU():
     icuDir = os.path.join(topsrcdir, "intl/icu/source")
     if not os.path.isdir(icuDir):
-        raise RuntimeError("not a directory: {}".format(icuDir))
+        raise RuntimeError(f"not a directory: {icuDir}")
 
     reVersion = re.compile(r'\s*cldrVersion\{"(\d+(?:\.\d+)?)"\}')
 
@@ -2079,7 +2041,7 @@ def updateCLDRLangTags(args):
             readFiles(cldr_data)
 
     print("Writing Intl data...")
-    with io.open(out, mode="w", encoding="utf-8", newline="") as f:
+    with open(out, mode="w", encoding="utf-8", newline="") as f:
         println = partial(print, file=f)
 
         writeCLDRLanguageTagData(println, data, url)
@@ -2090,7 +2052,7 @@ def updateCLDRLangTags(args):
         js_src_builtin_intl_dir,
         "../../tests/non262/Intl/Locale/likely-subtags-generated.js",
     )
-    with io.open(test_file, mode="w", encoding="utf-8", newline="") as f:
+    with open(test_file, mode="w", encoding="utf-8", newline="") as f:
         println = partial(print, file=f)
 
         println("// |reftest| skip-if(!this.hasOwnProperty('Intl'))")
@@ -2099,13 +2061,13 @@ def updateCLDRLangTags(args):
 
 def flines(filepath, encoding="utf-8"):
     """Open filepath and iterate over its content."""
-    with io.open(filepath, mode="r", encoding=encoding) as f:
+    with open(filepath, encoding=encoding) as f:
         for line in f:
             yield line
 
 
 @total_ordering
-class Zone(object):
+class Zone:
     """Time zone with optional file name."""
 
     def __init__(self, name, filename=""):
@@ -2128,7 +2090,7 @@ class Zone(object):
         return self.name
 
 
-class TzDataDir(object):
+class TzDataDir:
     """tzdata source from a directory."""
 
     def __init__(self, obj):
@@ -2140,7 +2102,7 @@ class TzDataDir(object):
         self.readlines = flines
 
 
-class TzDataFile(object):
+class TzDataFile:
     """tzdata source from a file (tar or gzipped)."""
 
     def __init__(self, obj):
@@ -2666,9 +2628,8 @@ def readZoneTab(tzdataDir):
 def availableNamedTimeZoneIdentifiers(tzdataDir, ignoreFactory):
     js_src_builtin_intl_dir = os.path.dirname(os.path.abspath(__file__))
 
-    with io.open(
+    with open(
         os.path.join(js_src_builtin_intl_dir, "TimeZoneMapping.yaml"),
-        mode="r",
         encoding="utf-8",
     ) as f:
         time_zone_mapping = yaml.safe_load(f)
@@ -2807,7 +2768,7 @@ def processTimeZones(tzdataDir, icuDir, icuTzDir, version, ignoreFactory, out):
         print("<<< Maybe https://ssl.icu-project.org/trac/ticket/12044 was fixed? >>>")
 
     print("Writing Intl tzdata file...")
-    with io.open(out, mode="w", encoding="utf-8", newline="") as f:
+    with open(out, mode="w", encoding="utf-8", newline="") as f:
         println = partial(print, file=f)
 
         println(generatedFileWarning)
@@ -2872,7 +2833,7 @@ def generateTzDataTestLinks(tzdataDir, version, ignoreFactory, testDir):
     # Read zone and link infos.
     (_, links) = availableNamedTimeZoneIdentifiers(tzdataDir, ignoreFactory)
 
-    with io.open(
+    with open(
         os.path.join(testDir, fileName), mode="w", encoding="utf-8", newline=""
     ) as f:
         println = partial(print, file=f)
@@ -2922,7 +2883,7 @@ if (typeof reportCompare === "function")
 def generateTzDataTestVersion(tzdataDir, version, testDir):
     fileName = "timeZone_version.js"
 
-    with io.open(
+    with open(
         os.path.join(testDir, fileName), mode="w", encoding="utf-8", newline=""
     ) as f:
         println = partial(print, file=f)
@@ -2931,7 +2892,7 @@ def generateTzDataTestVersion(tzdataDir, version, testDir):
         println("")
         println(generatedFileWarning)
         println(tzdataVersionComment.format(version))
-        println("""const tzdata = "{0}";""".format(version))
+        println(f"""const tzdata = "{version}";""")
 
         println(
             """
@@ -2955,7 +2916,7 @@ def generateTzDataTestCanonicalZones(tzdataDir, version, ignoreFactory, testDir)
     # Read zone and link infos.
     (zones, _) = availableNamedTimeZoneIdentifiers(tzdataDir, ignoreFactory)
 
-    with io.open(
+    with open(
         os.path.join(testDir, fileName), mode="w", encoding="utf-8", newline=""
     ) as f:
         println = partial(print, file=f)
@@ -2988,7 +2949,7 @@ def generateTzDataTestZones(tzdataDir, version, ignoreFactory, testDir):
     # Read zone and link infos.
     (zones, links) = availableNamedTimeZoneIdentifiers(tzdataDir, ignoreFactory)
 
-    with io.open(
+    with open(
         os.path.join(testDir, fileName), mode="w", encoding="utf-8", newline=""
     ) as f:
         println = partial(print, file=f)
@@ -3189,11 +3150,11 @@ def readCurrencyFile(tree):
 
 
 def writeCurrencyFile(published, currencies, out):
-    with io.open(out, mode="w", encoding="utf-8", newline="") as f:
+    with open(out, mode="w", encoding="utf-8", newline="") as f:
         println = partial(print, file=f)
 
         println(generatedFileWarning)
-        println("// Version: {}".format(published))
+        println(f"// Version: {published}")
 
         println(
             """
@@ -3210,8 +3171,8 @@ def writeCurrencyFile(published, currencies, out):
             sorted(currencies, key=itemgetter(0)), itemgetter(0)
         ):
             for _, minorUnits, currencyName, countryName in entries:
-                println("  // {} ({})".format(currencyName, countryName))
-            println("  {}: {},".format(currency, minorUnits))
+                println(f"  // {currencyName} ({countryName})")
+            println(f"  {currency}: {minorUnits},")
         println("};")
 
 
@@ -3262,24 +3223,22 @@ def updateCurrency(topsrcdir, args):
 
 def writeUnicodeExtensionsMappings(println, mapping, extension):
     println(
-        """
+        f"""
 template <size_t Length>
-static inline bool Is{0}Key(mozilla::Span<const char> key, const char (&str)[Length]) {{
-  static_assert(Length == {0}KeyLength + 1,
-                "{0} extension key is two characters long");
+static inline bool Is{extension}Key(mozilla::Span<const char> key, const char (&str)[Length]) {{
+  static_assert(Length == {extension}KeyLength + 1,
+                "{extension} extension key is two characters long");
   return memcmp(key.data(), str, Length - 1) == 0;
 }}
 
 template <size_t Length>
-static inline bool Is{0}Type(mozilla::Span<const char> type, const char (&str)[Length]) {{
-  static_assert(Length > {0}KeyLength + 1,
-                "{0} extension type contains more than two characters");
+static inline bool Is{extension}Type(mozilla::Span<const char> type, const char (&str)[Length]) {{
+  static_assert(Length > {extension}KeyLength + 1,
+                "{extension} extension type contains more than two characters");
   return type.size() == (Length - 1) &&
          memcmp(type.data(), str, Length - 1) == 0;
 }}
-""".format(
-            extension
-        ).rstrip(
+""".rstrip(
             "\n"
         )
     )
@@ -3293,8 +3252,8 @@ static inline bool Is{0}Type(mozilla::Span<const char> type, const char (&str)[L
 
     if needs_binary_search:
         println(
-            """
-static int32_t Compare{0}Type(const char* a, mozilla::Span<const char> b) {{
+            f"""
+static int32_t Compare{extension}Type(const char* a, mozilla::Span<const char> b) {{
   MOZ_ASSERT(!std::char_traits<char>::find(b.data(), b.size(), '\\0'),
              "unexpected null-character in string");
 
@@ -3314,45 +3273,41 @@ static int32_t Compare{0}Type(const char* a, mozilla::Span<const char> b) {{
 }}
 
 template <size_t Length>
-static inline const char* Search{0}Replacement(
+static inline const char* Search{extension}Replacement(
   const char* (&types)[Length], const char* (&aliases)[Length],
   mozilla::Span<const char> type) {{
 
   auto p = std::lower_bound(std::begin(types), std::end(types), type,
                             [](const auto& a, const auto& b) {{
-                              return Compare{0}Type(a, b) < 0;
+                              return Compare{extension}Type(a, b) < 0;
                             }});
-  if (p != std::end(types) && Compare{0}Type(*p, type) == 0) {{
+  if (p != std::end(types) && Compare{extension}Type(*p, type) == 0) {{
     return aliases[std::distance(std::begin(types), p)];
   }}
   return nullptr;
 }}
-""".format(
-                extension
-            ).rstrip(
+""".rstrip(
                 "\n"
             )
         )
 
     println(
-        """
+        f"""
 /**
- * Mapping from deprecated BCP 47 {0} extension types to their preferred
+ * Mapping from deprecated BCP 47 {extension} extension types to their preferred
  * values.
  *
  * Spec: https://www.unicode.org/reports/tr35/#Unicode_Locale_Extension_Data_Files
  * Spec: https://www.unicode.org/reports/tr35/#t_Extension
  */
-const char* mozilla::intl::Locale::Replace{0}ExtensionType(
+const char* mozilla::intl::Locale::Replace{extension}ExtensionType(
     mozilla::Span<const char> key, mozilla::Span<const char> type) {{
-  MOZ_ASSERT(key.size() == {0}KeyLength);
-  MOZ_ASSERT(IsCanonicallyCased{0}Key(key));
+  MOZ_ASSERT(key.size() == {extension}KeyLength);
+  MOZ_ASSERT(IsCanonicallyCased{extension}Key(key));
 
-  MOZ_ASSERT(type.size() > {0}KeyLength);
-  MOZ_ASSERT(IsCanonicallyCased{0}Type(type));
-""".format(
-            extension
-        )
+  MOZ_ASSERT(type.size() > {extension}KeyLength);
+  MOZ_ASSERT(IsCanonicallyCased{extension}Type(type));
+"""
     )
 
     def to_hash_key(replacements):
@@ -3361,13 +3316,11 @@ const char* mozilla::intl::Locale::Replace{0}ExtensionType(
     def write_array(subtags, name, length):
         max_entries = (80 - len("    ")) // (length + len('"", '))
 
-        println("    static const char* {}[{}] = {{".format(name, len(subtags)))
+        println(f"    static const char* {name}[{len(subtags)}] = {{")
 
         for entries in grouper(subtags, max_entries):
             entries = (
-                '"{}"'.format(tag).center(length + 2)
-                for tag in entries
-                if tag is not None
+                f'"{tag}"'.center(length + 2) for tag in entries if tag is not None
             )
             println("        {},".format(", ".join(entries)))
 
@@ -3388,18 +3341,13 @@ const char* mozilla::intl::Locale::Replace{0}ExtensionType(
         if key in key_aliases[hash_key]:
             continue
 
-        cond = (
-            'Is{}Key(key, "{}")'.format(extension, k)
-            for k in [key] + key_aliases[hash_key]
-        )
+        cond = (f'Is{extension}Key(key, "{k}")' for k in [key] + key_aliases[hash_key])
 
         if_kind = "if" if first_key else "else if"
         cond = (" ||\n" + " " * (2 + len(if_kind) + 2)).join(cond)
         println(
-            """
-  {} ({}) {{""".format(
-                if_kind, cond
-            ).strip(
+            f"""
+  {if_kind} ({cond}) {{""".strip(
                 "\n"
             )
         )
@@ -3415,23 +3363,19 @@ const char* mozilla::intl::Locale::Replace{0}ExtensionType(
             write_array(types, "types", max_len)
             write_array(preferred, "aliases", max_len)
             println(
-                """
-    return Search{}Replacement(types, aliases, type);
-""".format(
-                    extension
-                ).strip(
+                f"""
+    return Search{extension}Replacement(types, aliases, type);
+""".strip(
                     "\n"
                 )
             )
         else:
             for type, replacement in replacements:
                 println(
-                    """
-    if (Is{}Type(type, "{}")) {{
-      return "{}";
-    }}""".format(
-                        extension, type, replacement
-                    ).strip(
+                    f"""
+    if (Is{extension}Type(type, "{type}")) {{
+      return "{replacement}";
+    }}""".strip(
                         "\n"
                     )
                 )
@@ -3541,7 +3485,7 @@ def readICUUnitResourceFile(filepath):
             table[entry_key] = entry_value
             continue
 
-        raise Exception("unexpected line: '{}' in {}".format(line, filepath))
+        raise Exception(f"unexpected line: '{line}' in {filepath}")
 
     assert len(parents) == 0, "Not all tables closed"
     assert len(table) == 1, "More than one root table"
@@ -3580,7 +3524,7 @@ def computeSupportedUnits(all_units, sanctioned_units):
     def compound_unit_identifiers():
         for numerator in sanctioned_units:
             for denominator in sanctioned_units:
-                yield "{}-per-{}".format(numerator, denominator)
+                yield f"{numerator}-per-{denominator}"
 
     supported_simple_units = {find_match(unit) for unit in sanctioned_units}
     assert None not in supported_simple_units
@@ -3595,7 +3539,7 @@ def computeSupportedUnits(all_units, sanctioned_units):
 
 
 def readICUDataFilterForUnits(data_filter_file):
-    with io.open(data_filter_file, mode="r", encoding="utf-8") as f:
+    with open(data_filter_file, encoding="utf-8") as f:
         data_filter = json.load(f)
 
     # Find the rule set for the "unit_tree".
@@ -3630,7 +3574,7 @@ def writeSanctionedSimpleUnitIdentifiersFiles(all_units, sanctioned_units):
     sanctioned_js_file = os.path.join(
         js_src_builtin_intl_dir, "SanctionedSimpleUnitIdentifiersGenerated.js"
     )
-    with io.open(sanctioned_js_file, mode="w", encoding="utf-8", newline="") as f:
+    with open(sanctioned_js_file, mode="w", encoding="utf-8", newline="") as f:
         println = partial(print, file=f)
 
         sanctioned_units_object = json.dumps(
@@ -3652,12 +3596,10 @@ def writeSanctionedSimpleUnitIdentifiersFiles(all_units, sanctioned_units):
         )
 
         println("// prettier-ignore")
-        println(
-            "var sanctionedSimpleUnitIdentifiers = {};".format(sanctioned_units_object)
-        )
+        println(f"var sanctionedSimpleUnitIdentifiers = {sanctioned_units_object};")
 
     sanctioned_h_file = os.path.join(intl_components_src_dir, "MeasureUnitGenerated.h")
-    with io.open(sanctioned_h_file, mode="w", encoding="utf-8", newline="") as f:
+    with open(sanctioned_h_file, mode="w", encoding="utf-8", newline="") as f:
         println = partial(print, file=f)
 
         println(generatedFileWarning)
@@ -3684,7 +3626,7 @@ inline constexpr SimpleMeasureUnit simpleMeasureUnits[] = {
         )
 
         for unit_name in sorted(sanctioned_units):
-            println('  {{"{}", "{}"}},'.format(find_unit_type(unit_name), unit_name))
+            println(f'  {{"{find_unit_type(unit_name)}", "{unit_name}"}},')
 
         println(
             """
@@ -3712,7 +3654,7 @@ def writeUnitTestFiles(all_units, sanctioned_units):
 
     def write_test(file_name, test_content, indent=4):
         file_path = os.path.join(test_dir, file_name)
-        with io.open(file_path, mode="w", encoding="utf-8", newline="") as f:
+        with open(file_path, mode="w", encoding="utf-8", newline="") as f:
             println = partial(print, file=f)
 
             println('// |reftest| skip-if(!this.hasOwnProperty("Intl"))')
@@ -3727,9 +3669,7 @@ def writeUnitTestFiles(all_units, sanctioned_units):
             )
 
             println(
-                "const sanctionedSimpleUnitIdentifiers = {};".format(
-                    sanctioned_units_array
-                )
+                f"const sanctionedSimpleUnitIdentifiers = {sanctioned_units_array};"
             )
 
             println(test_content)
@@ -3763,11 +3703,9 @@ for (const numerator of sanctionedSimpleUnitIdentifiers) {
 
     write_test(
         "unit-well-formed.js",
-        """
-const allUnits = {};
-""".format(
-            all_units_array
-        )
+        f"""
+const allUnits = {all_units_array};
+"""
         + r"""
 // Test only sanctioned unit identifiers are allowed.
 
@@ -3840,9 +3778,8 @@ def updateUnits(topsrcdir, args):
     icu_path = os.path.join(topsrcdir, "intl", "icu")
     icu_unit_path = os.path.join(icu_path, "source", "data", "unit")
 
-    with io.open(
+    with open(
         os.path.join(js_src_builtin_intl_dir, "SanctionedSimpleUnitIdentifiers.yaml"),
-        mode="r",
         encoding="utf-8",
     ) as f:
         sanctioned_units = yaml.safe_load(f)
@@ -3866,13 +3803,13 @@ def updateUnits(topsrcdir, args):
 
         missing = supported_units - filtered_units
         if missing:
-            raise RuntimeError("Missing units: {}".format(units_to_string(missing)))
+            raise RuntimeError(f"Missing units: {units_to_string(missing)}")
 
         # Not exactly an error, but we currently don't have a use case where we need to support
         # more units than required by ECMA-402.
         extra = filtered_units - supported_units
         if extra:
-            raise RuntimeError("Unnecessary units: {}".format(units_to_string(extra)))
+            raise RuntimeError(f"Unnecessary units: {units_to_string(extra)}")
 
     writeSanctionedSimpleUnitIdentifiersFiles(all_units, sanctioned_units)
 
@@ -3958,7 +3895,7 @@ def readICUNumberingSystemsResourceFile(filepath):
             table[entry_key] = entry_value
             continue
 
-        raise Exception("unexpected line: '{}' in {}".format(line, filepath))
+        raise Exception(f"unexpected line: '{line}' in {filepath}")
 
     assert len(parents) == 0, "Not all tables closed"
     assert len(table) == 1, "More than one root table"
@@ -3987,9 +3924,7 @@ def writeNumberingSystemFiles(numbering_systems):
     numbering_systems_js_file = os.path.join(
         js_src_builtin_intl_dir, "NumberingSystemsGenerated.h"
     )
-    with io.open(
-        numbering_systems_js_file, mode="w", encoding="utf-8", newline=""
-    ) as f:
+    with open(numbering_systems_js_file, mode="w", encoding="utf-8", newline="") as f:
         println = partial(print, file=f)
 
         println(generatedFileWarning)
@@ -4015,9 +3950,7 @@ def writeNumberingSystemFiles(numbering_systems):
         println("#define NUMBERING_SYSTEMS_WITH_SIMPLE_DIGIT_MAPPINGS \\")
         println(
             "{}".format(
-                ", \\\n".join(
-                    '  "{}"'.format(name) for name in simple_numbering_systems
-                )
+                ", \\\n".join(f'  "{name}"' for name in simple_numbering_systems)
             )
         )
         println("// clang-format on")
@@ -4030,19 +3963,17 @@ def writeNumberingSystemFiles(numbering_systems):
 
     intl_shell_js_file = os.path.join(test_dir, "shell.js")
 
-    with io.open(intl_shell_js_file, mode="w", encoding="utf-8", newline="") as f:
+    with open(intl_shell_js_file, mode="w", encoding="utf-8", newline="") as f:
         println = partial(print, file=f)
 
         println(generatedFileWarning)
 
         println(
-            """
-// source: CLDR file common/bcp47/number.xml; version CLDR {}.
+            f"""
+// source: CLDR file common/bcp47/number.xml; version CLDR {readCLDRVersionFromICU()}.
 // https://github.com/unicode-org/cldr/blob/master/common/bcp47/number.xml
 // https://github.com/unicode-org/cldr/blob/master/common/supplemental/numberingSystems.xml
-""".format(
-                readCLDRVersionFromICU()
-            ).rstrip()
+""".rstrip()
         )
 
         numbering_systems_object = json.dumps(
@@ -4052,7 +3983,7 @@ def writeNumberingSystemFiles(numbering_systems):
             sort_keys=True,
             ensure_ascii=False,
         )
-        println("const numberingSystems = {};".format(numbering_systems_object))
+        println(f"const numberingSystems = {numbering_systems_object};")
 
 
 def updateNumberingSystems(topsrcdir, args):
@@ -4060,9 +3991,8 @@ def updateNumberingSystems(topsrcdir, args):
     icu_path = os.path.join(topsrcdir, "intl", "icu")
     icu_misc_path = os.path.join(icu_path, "source", "data", "misc")
 
-    with io.open(
+    with open(
         os.path.join(js_src_builtin_intl_dir, "NumberingSystems.yaml"),
-        mode="r",
         encoding="utf-8",
     ) as f:
         numbering_systems = yaml.safe_load(f)
@@ -4081,14 +4011,14 @@ def updateNumberingSystems(topsrcdir, args):
     # something is broken in ICU.
     assert all_numbering_systems_simple_digits.issuperset(
         numbering_systems
-    ), "{}".format(numbering_systems.difference(all_numbering_systems_simple_digits))
+    ), f"{numbering_systems.difference(all_numbering_systems_simple_digits)}"
 
     # Assert the spec requires support for all numbering systems with simple digit mappings. If
     # this assertion fails, file a PR at <https://github.com/tc39/ecma402> to include any new
     # numbering systems.
-    assert all_numbering_systems_simple_digits.issubset(numbering_systems), "{}".format(
-        all_numbering_systems_simple_digits.difference(numbering_systems)
-    )
+    assert all_numbering_systems_simple_digits.issubset(
+        numbering_systems
+    ), f"{all_numbering_systems_simple_digits.difference(numbering_systems)}"
 
     writeNumberingSystemFiles(all_numbering_systems)
 
@@ -4120,7 +4050,7 @@ if __name__ == "__main__":
     parser_cldr_tags.add_argument(
         "--url",
         metavar="URL",
-        default="https://unicode.org/Public/cldr/<VERSION>/cldr-common-<VERSION>.0.zip",
+        default="https://unicode.org/Public/cldr/<VERSION>/cldr-common-<VERSION>.zip",
         type=EnsureHttps,
         help="Download url CLDR data (default: %(default)s)",
     )

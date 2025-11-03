@@ -108,7 +108,8 @@ class ContentBlockingLog final {
   }
 
   void ReportLog();
-  void ReportCanvasFingerprintingLog(nsIPrincipal* aFirstPartyPrincipal);
+  void ReportCanvasFingerprintingLog(nsIPrincipal* aFirstPartyPrincipal,
+                                     bool aShouldReport);
   void ReportFontFingerprintingLog(nsIPrincipal* aFirstPartyPrincipal);
   void ReportEmailTrackingLog(nsIPrincipal* aFirstPartyPrincipal);
 
@@ -248,7 +249,9 @@ class ContentBlockingLog final {
       }
 
       for (const auto& item : entry.mData->mLogs) {
-        if (item.mBlocked) {
+        if (item.mBlocked ||
+            item.mType &
+                nsIWebProgressListener::STATE_ALLOWED_TRACKING_CONTENT) {
           events |= item.mType;
         }
       }

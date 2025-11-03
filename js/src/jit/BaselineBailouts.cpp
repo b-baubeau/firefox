@@ -5,6 +5,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "mozilla/Assertions.h"
+#include "mozilla/MulOverflowMask.h"
 #include "mozilla/ScopeExit.h"
 
 #include "builtin/ModuleObject.h"
@@ -253,7 +254,7 @@ class MOZ_STACK_CLASS BaselineStackBuilder {
 
   [[nodiscard]] bool enlarge() {
     MOZ_ASSERT(header_ != nullptr);
-    if (bufferTotal_ & mozilla::tl::MulOverflowMask<2>::value) {
+    if (bufferTotal_ & mozilla::MulOverflowMask<2>()) {
       ReportOutOfMemory(cx_);
       return false;
     }
@@ -1919,8 +1920,7 @@ bool jit::FinishBailoutToBaseline(BaselineBailoutInfo* bailoutInfoArg) {
         // check if it is clobbered. Ensure that the local binding
         // restored during bailout before storing the arguments object
         // to the slot.
-        RootedScript script(cx, frame->script());
-        SetFrameArgumentsObject(cx, frame, script, argsObj);
+        SetFrameArgumentsObject(cx, frame, argsObj);
       }
 
       if (frameno == 0) {

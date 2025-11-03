@@ -32,19 +32,6 @@ interface nsILoginManager : nsISupports {
   readonly attribute Promise initializationPromise;
 
   /**
-   * Store a new login in the login manager.
-   *
-   * @param aLogin
-   *        The login to be added.
-   * @return a clone of the login info with the guid set (even if it was not provided)
-   *
-   * Default values for the login's nsILoginMetaInfo properties will be
-   * created. However, if the caller specifies non-default values, they will
-   * be used instead.
-   */
-  nsILoginInfo addLogin(in nsILoginInfo aLogin);
-
-  /**
    * Like addLogin, but asynchronous.
    *
    * @param aLogin
@@ -162,6 +149,13 @@ interface nsILoginManager : nsISupports {
    *
    */
   void getAllLoginsWithCallback(in nsILoginSearchCallback aCallback);
+
+  /**
+   * For migration purposes, asynchronously reencrypt all logins in the
+   * background. If a login is updated externally during that reencryption, that
+   * update will take priority and will not be overwritten.
+   */
+  Promise reencryptAllLogins();
 
   /**
    * Obtain a list of all origins for which password saving is disabled.

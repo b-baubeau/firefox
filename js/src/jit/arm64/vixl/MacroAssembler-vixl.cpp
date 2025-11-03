@@ -29,6 +29,8 @@
 #include <ctype.h>
 #include <limits>
 
+#include "jit/RegisterSets.h"
+
 namespace vixl {
 
 MacroAssembler::MacroAssembler()
@@ -844,6 +846,34 @@ void MacroAssembler::Adds(const Register& rd,
   Add(rd, rn, operand, SetFlags);
 }
 
+#define MINMAX(V)        \
+  V(Smax, smax, IsInt8)  \
+  V(Smin, smin, IsInt8)  \
+  V(Umax, umax, IsUint8) \
+  V(Umin, umin, IsUint8)
+
+#define VIXL_DEFINE_MASM_FUNC(MASM, ASM, RANGE)      \
+  void MacroAssembler::MASM(const Register& rd,      \
+                            const Register& rn,      \
+                            const Operand& op) {     \
+    if (op.IsImmediate()) {                          \
+      int64_t imm = op.GetImmediate();               \
+      if (!RANGE(imm)) {                             \
+        UseScratchRegisterScope temps(this);         \
+        Register temp = temps.AcquireSameSizeAs(rd); \
+        Mov(temp, imm);                              \
+        MASM(rd, rn, temp);                          \
+        return;                                      \
+      }                                              \
+    }                                                \
+    SingleEmissionCheckScope guard(this);            \
+    ASM(rd, rn, op);                                 \
+  }
+MINMAX(VIXL_DEFINE_MASM_FUNC)
+#undef VIXL_DEFINE_MASM_FUNC
+
+// Mozilla change: Undefine MINMAX
+#undef MINMAX
 
 void MacroAssembler::Sub(const Register& rd,
                          const Register& rn,
@@ -1217,15 +1247,37 @@ js::wasm::FaultingCodeOffset MacroAssembler::LoadStoreMacro(
       !IsImmLSUnscaled(offset)) {
     // Immediate offset that can't be encoded using unsigned or unscaled
     // addressing modes.
+    VIXL_ASSERT(addr.regoffset().Is(NoReg));
     UseScratchRegisterScope temps(this);
+    int64_t offset = addr.offset();
+    Register recycle0 = NoReg;
+    Register recycle1 = NoReg;
+    if (!temps.HasAvailableRegister()) {
+      // Recycle the first pair of registers which are not aliasing the operands.
+      js::jit::AllocatableGeneralRegisterSet
+          freeRegs(js::jit::GeneralRegisterSet::Volatile());
+      freeRegs.takeUnchecked(addr.base().asUnsized());
+      freeRegs.takeUnchecked(rt.X().asUnsized());
+      recycle0 = Register(freeRegs.takeFirst(), kXRegSize);
+      recycle1 = Register(freeRegs.takeFirst(), kXRegSize);
+      Push(recycle0, recycle1);
+      temps.Include(recycle0, recycle1);
+      if (addr.base().Is(GetStackPointer64())) {
+        offset += 2 * sizeof(uintptr_t);
+      }
+    }
     Register temp = temps.AcquireSameSizeAs(addr.base());
     VIXL_ASSERT(!temp.Is(rt));
-    VIXL_ASSERT(!temp.Is(addr.base()) && !temp.Is(addr.regoffset()));
-    Mov(temp, addr.offset());
+    VIXL_ASSERT(!temp.Is(addr.base()));
+    Mov(temp, offset);
     {
       js::jit::AutoForbidPoolsAndNops afp(this, 1);
       fco = js::wasm::FaultingCodeOffset(currentOffset());
       LoadStore(rt, MemOperand(addr.base(), temp), op);
+    }
+    if (!recycle0.Is(NoReg)) {
+      temps.Exclude(recycle0, recycle1);
+      Pop(recycle1, recycle0);
     }
   } else if (addr.IsPostIndex() && !IsImmLSUnscaled(offset)) {
     // Post-index beyond unscaled addressing range.
@@ -1908,6 +1960,9 @@ bool UseScratchRegisterScope::IsAvailable(const CPURegister& reg) const {
   return available_->IncludesAliasOf(reg) || availablefp_->IncludesAliasOf(reg);
 }
 
+bool UseScratchRegisterScope::HasAvailableRegister() const {
+  return !available_->IsEmpty();
+}
 
 Register UseScratchRegisterScope::AcquireSameSizeAs(const Register& reg) {
   int code = AcquireNextAvailable(available_).code();

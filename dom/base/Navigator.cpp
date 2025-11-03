@@ -5,54 +5,58 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 // Needs to be first.
-#include "base/basictypes.h"
-
 #include "Navigator.h"
-#include "nsIXULAppInfo.h"
-#include "nsPluginArray.h"
-#include "nsMimeTypeArray.h"
+
+#include "Geolocation.h"
+#include "base/basictypes.h"
 #include "mozilla/Components.h"
 #include "mozilla/ContentBlockingNotifier.h"
 #include "mozilla/MemoryReporting.h"
+#include "mozilla/Preferences.h"
+#include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/dom/BodyExtractor.h"
 #include "mozilla/dom/FetchBinding.h"
 #include "mozilla/dom/File.h"
-#include "Geolocation.h"
-#include "nsIClassOfService.h"
-#include "nsIHttpProtocolHandler.h"
-#include "nsIContentPolicy.h"
-#include "nsIPrivateAttributionService.h"
+#include "nsCharSeparatedTokenizer.h"
 #include "nsContentPolicyUtils.h"
+#include "nsContentUtils.h"
+#include "nsIClassOfService.h"
+#include "nsIContentPolicy.h"
+#include "nsIHttpProtocolHandler.h"
+#include "nsIPrivateAttributionService.h"
 #include "nsISupportsPriority.h"
 #include "nsIWebProtocolHandlerRegistrar.h"
-#include "nsCharSeparatedTokenizer.h"
-#include "nsContentUtils.h"
+#include "nsIXULAppInfo.h"
+#include "nsMimeTypeArray.h"
+#include "nsPluginArray.h"
 #include "nsUnicharUtils.h"
-#include "mozilla/Preferences.h"
-#include "mozilla/StaticPrefs_dom.h"
 #ifdef FUZZING
 #  include "mozilla/StaticPrefs_fuzzing.h"
 #endif
+#include "BatteryManager.h"
+#include "Connection.h"
+#include "mozilla/ClearOnShutdown.h"
+#include "mozilla/Hal.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/StaticPrefs_pdfjs.h"
 #include "mozilla/StaticPrefs_privacy.h"
+#include "mozilla/StaticPtr.h"
 #include "mozilla/StorageAccess.h"
-#include "mozilla/Telemetry.h"
-#include "BatteryManager.h"
-#include "mozilla/dom/CredentialsContainer.h"
 #include "mozilla/dom/Clipboard.h"
 #include "mozilla/dom/ContentChild.h"
+#include "mozilla/dom/CredentialsContainer.h"
+#include "mozilla/dom/Event.h"  // for Event
 #include "mozilla/dom/FeaturePolicyUtils.h"
 #include "mozilla/dom/GamepadServiceTest.h"
-#include "mozilla/dom/MediaCapabilities.h"
-#include "mozilla/dom/MediaSession.h"
-#include "mozilla/dom/power/PowerManagerService.h"
-#include "mozilla/dom/PrivateAttribution.h"
 #include "mozilla/dom/LockManager.h"
 #include "mozilla/dom/MIDIAccessManager.h"
 #include "mozilla/dom/MIDIOptionsBinding.h"
+#include "mozilla/dom/MediaCapabilities.h"
+#include "mozilla/dom/MediaSession.h"
+#include "mozilla/dom/NavigatorLogin.h"
 #include "mozilla/dom/Permissions.h"
+#include "mozilla/dom/PrivateAttribution.h"
 #include "mozilla/dom/ServiceWorkerContainer.h"
 #include "mozilla/dom/StorageManager.h"
 #include "mozilla/dom/TCPSocket.h"
@@ -61,67 +65,55 @@
 #include "mozilla/dom/VRDisplay.h"
 #include "mozilla/dom/VRDisplayEvent.h"
 #include "mozilla/dom/VRServiceTest.h"
-#include "mozilla/dom/XRSystem.h"
-#include "mozilla/dom/workerinternals/RuntimeService.h"
 #include "mozilla/dom/WakeLockJS.h"
-#include "mozilla/Hal.h"
-#include "mozilla/ClearOnShutdown.h"
-#include "mozilla/StaticPtr.h"
-#include "Connection.h"
-#include "mozilla/dom/Event.h"  // for Event
+#include "mozilla/dom/XRSystem.h"
+#include "mozilla/dom/power/PowerManagerService.h"
+#include "mozilla/dom/workerinternals/RuntimeService.h"
+#include "nsComponentManagerUtils.h"
 #include "nsGlobalWindowInner.h"
+#include "nsICookieManager.h"
+#include "nsICookieService.h"
+#include "nsIHttpChannel.h"
 #include "nsIPermissionManager.h"
 #include "nsMimeTypes.h"
 #include "nsNetUtil.h"
 #include "nsRFPService.h"
 #include "nsStringStream.h"
-#include "nsComponentManagerUtils.h"
-#include "nsICookieManager.h"
-#include "nsICookieService.h"
-#include "nsIHttpChannel.h"
 #ifdef ENABLE_WEBDRIVER
 #  include "nsIMarionette.h"
 #  include "nsIRemoteAgent.h"
 #endif
-#include "nsStreamUtils.h"
-#include "WidgetUtils.h"
-#include "nsIScriptError.h"
-#include "ReferrerInfo.h"
-#include "mozilla/PermissionDelegateHandler.h"
-
-#include "nsIExternalProtocolHandler.h"
 #include "BrowserChild.h"
-#include "mozilla/ipc/URIUtils.h"
-
-#include "mozilla/dom/MediaDevices.h"
 #include "MediaManager.h"
-
-#include "nsJSUtils.h"
-
-#include "mozilla/dom/Promise.h"
-
-#include "nsIUploadChannel2.h"
+#include "ReferrerInfo.h"
+#include "WidgetUtils.h"
+#include "mozilla/PermissionDelegateHandler.h"
 #include "mozilla/dom/FormData.h"
-#include "nsIDocShell.h"
-
+#include "mozilla/dom/MediaDevices.h"
+#include "mozilla/dom/Promise.h"
 #include "mozilla/dom/WorkerPrivate.h"
 #include "mozilla/dom/WorkerRunnable.h"
+#include "mozilla/ipc/URIUtils.h"
+#include "nsIDocShell.h"
+#include "nsIExternalProtocolHandler.h"
+#include "nsIScriptError.h"
+#include "nsIUploadChannel2.h"
+#include "nsJSUtils.h"
+#include "nsStreamUtils.h"
 
 #if defined(XP_WIN)
 #  include "mozilla/WindowsVersion.h"
 #endif
 
-#include "mozilla/EMEUtils.h"
+#include "AutoplayPolicy.h"
 #include "mozilla/DetailedPromise.h"
+#include "mozilla/EMEUtils.h"
 #include "mozilla/Unused.h"
-
-#include "mozilla/webgpu/Instance.h"
-#include "mozilla/dom/WindowGlobalChild.h"
-
-#include "mozilla/intl/LocaleService.h"
 #include "mozilla/dom/AudioContext.h"
 #include "mozilla/dom/HTMLMediaElement.h"
-#include "AutoplayPolicy.h"
+#include "mozilla/dom/WindowGlobalChild.h"
+#include "mozilla/intl/LocaleService.h"
+#include "mozilla/webgpu/Instance.h"
 
 namespace mozilla::dom {
 
@@ -164,6 +156,7 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(Navigator)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mAddonManager)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mWebGpu)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mLocks)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mLogin)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mPrivateAttribution)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mUserActivation)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mWakeLock)
@@ -253,6 +246,8 @@ void Navigator::Invalidate() {
     mLocks->Shutdown();
     mLocks = nullptr;
   }
+
+  mLogin = nullptr;
 
   mPrivateAttribution = nullptr;
 
@@ -579,6 +574,11 @@ bool Navigator::CookieEnabled() {
 }
 
 bool Navigator::OnLine() {
+  if (nsContentUtils::ShouldResistFingerprinting(
+          GetDocShell(), RFPTarget::NetworkConnection)) {
+    return true;
+  }
+
   if (mWindow) {
     // Check if this tab is set to be offline.
     BrowsingContext* bc = mWindow->GetBrowsingContext();
@@ -649,13 +649,7 @@ void Navigator::GetBuildID(nsAString& aBuildID, CallerType aCallerType,
 }
 
 void Navigator::GetDoNotTrack(nsAString& aResult) {
-  bool doNotTrack = StaticPrefs::privacy_donottrackheader_enabled();
-  if (!doNotTrack) {
-    nsCOMPtr<nsILoadContext> loadContext = do_GetInterface(mWindow);
-    doNotTrack = loadContext && loadContext->UseTrackingProtection();
-  }
-
-  if (doNotTrack) {
+  if (StaticPrefs::privacy_donottrackheader_enabled()) {
     aResult.AssignLiteral("1");
   } else {
     aResult.AssignLiteral("unspecified");
@@ -682,7 +676,9 @@ uint64_t Navigator::HardwareConcurrency() {
 
   return rts->ClampedHardwareConcurrency(
       nsGlobalWindowInner::Cast(mWindow)->ShouldResistFingerprinting(
-          RFPTarget::NavigatorHWConcurrency));
+          RFPTarget::NavigatorHWConcurrency),
+      nsGlobalWindowInner::Cast(mWindow)->ShouldResistFingerprinting(
+          RFPTarget::NavigatorHWConcurrencyTiered));
 }
 
 namespace {
@@ -885,7 +881,7 @@ uint32_t Navigator::MaxTouchPoints(CallerType aCallerType) {
   // we will spoof it into 0 if fingerprinting resistance is on.
   if (aCallerType != CallerType::System &&
       nsContentUtils::ShouldResistFingerprinting(GetDocShell(),
-                                                 RFPTarget::PointerEvents)) {
+                                                 RFPTarget::MaxTouchPoints)) {
     return SPOOFED_MAX_TOUCH_POINTS;
   }
 
@@ -893,7 +889,14 @@ uint32_t Navigator::MaxTouchPoints(CallerType aCallerType) {
       widget::WidgetUtils::DOMWindowToWidget(mWindow->GetOuterWindow());
 
   NS_ENSURE_TRUE(widget, 0);
-  return widget->GetMaxTouchPoints();
+  uint32_t maxTouchPoints = widget->GetMaxTouchPoints();
+
+  if (aCallerType != CallerType::System &&
+      nsContentUtils::ShouldResistFingerprinting(
+          GetDocShell(), RFPTarget::MaxTouchPointsCollapse)) {
+    return nsRFPService::CollapseMaxTouchPoints(maxTouchPoints);
+  }
+  return maxTouchPoints;
 }
 
 //*****************************************************************************
@@ -1232,7 +1235,7 @@ bool Navigator::SendBeaconInternal(const nsAString& aUrl,
   }
 
   // Spec disallows any schemes save for HTTP/HTTPs
-  if (!uri->SchemeIs("http") && !uri->SchemeIs("https")) {
+  if (!net::SchemeIsHttpOrHttps(uri)) {
     aRv.ThrowTypeError<MSG_INVALID_URL_SCHEME>("Beacon",
                                                uri->GetSpecOrDefault());
     return false;
@@ -1351,11 +1354,6 @@ void Navigator::MozGetUserMedia(const MediaStreamConstraints& aConstraints,
     return;
   }
   MOZ_ASSERT(mMediaDevices);
-  if (Document* doc = mWindow->GetExtantDoc()) {
-    if (!mWindow->IsSecureContext()) {
-      doc->SetUseCounter(eUseCounter_custom_MozGetUserMediaInsec);
-    }
-  }
   RefPtr<MediaManager::StreamPromise> sp;
   if (!MediaManager::IsOn(aConstraints.mVideo) &&
       !MediaManager::IsOn(aConstraints.mAudio)) {
@@ -1876,7 +1874,7 @@ network::Connection* Navigator::GetConnection(ErrorResult& aRv) {
     }
     mConnection = network::Connection::CreateForWindow(
         mWindow, nsGlobalWindowInner::Cast(mWindow)->ShouldResistFingerprinting(
-                     RFPTarget::NavigatorConnection));
+                     RFPTarget::NetworkConnection));
   }
 
   return mConnection;
@@ -1941,6 +1939,12 @@ bool Navigator::HasUserMediaSupport(JSContext* cx, JSObject* obj) {
           StaticPrefs::media_peerconnection_enabled()) &&
          (IsSecureContextOrObjectIsFromSecureContext(cx, obj) ||
           StaticPrefs::media_devices_insecure_enabled());
+}
+
+/* static */
+bool Navigator::MozGetUserMediaSupport(JSContext* aCx, JSObject* aObj) {
+  return StaticPrefs::media_navigator_mozgetusermedia_enabled() &&
+         Navigator::HasUserMediaSupport(aCx, aObj);
 }
 
 /* static */
@@ -2103,7 +2107,7 @@ nsresult Navigator::GetUserAgent(nsPIDOMWindowInner* aWindow,
   // specific OS version, etc.
   if (shouldResistFingerprinting) {
     nsAutoCString spoofedUA;
-    nsRFPService::GetSpoofedUserAgent(spoofedUA, false);
+    nsRFPService::GetSpoofedUserAgent(spoofedUA);
     CopyASCIItoUTF16(spoofedUA, aUserAgent);
     return NS_OK;
   }
@@ -2267,6 +2271,13 @@ dom::LockManager* Navigator::Locks() {
     mLocks = dom::LockManager::Create(*GetWindow()->AsGlobal());
   }
   return mLocks;
+}
+
+NavigatorLogin* Navigator::Login() {
+  if (!mLogin) {
+    mLogin = new NavigatorLogin(GetWindow());
+  }
+  return mLogin;
 }
 
 dom::PrivateAttribution* Navigator::PrivateAttribution() {

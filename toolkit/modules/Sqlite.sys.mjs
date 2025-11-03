@@ -1154,7 +1154,10 @@ ConnectionData.prototype = Object.freeze({
    * longer than necessary.
    */
   _getTimeoutPromise() {
-    if (this._timeoutPromise && Cu.now() <= this._timeoutPromiseExpires) {
+    if (
+      this._timeoutPromise &&
+      ChromeUtils.now() <= this._timeoutPromiseExpires
+    ) {
       return this._timeoutPromise;
     }
     let timeoutPromise = new Promise((resolve, reject) => {
@@ -1172,7 +1175,7 @@ ConnectionData.prototype = Object.freeze({
     });
     this._timeoutPromise = timeoutPromise;
     this._timeoutPromiseExpires =
-      Cu.now() + Sqlite.TRANSACTIONS_TIMEOUT_MS * 0.2;
+      ChromeUtils.now() + Sqlite.TRANSACTIONS_TIMEOUT_MS * 0.2;
     return this._timeoutPromise;
   },
 
@@ -1283,7 +1286,7 @@ ConnectionData.prototype = Object.freeze({
  * @param options
  *        (Object) Parameters to control connection and open options.
  *
- * @return Promise<OpenedConnection>
+ * @return {Promise<OpenedConnection>}
  */
 function openConnection(options) {
   let logger = createLoggerWithPrefix("ConnectionOpener");
@@ -1493,7 +1496,7 @@ function openConnection(options) {
  * @param options
  *        (Object) Parameters to control connection and clone options.
  *
- * @return Promise<OpenedConnection>
+ * @return {Promise<OpenedConnection>}
  */
 function cloneStorageConnection(options) {
   let logger = createLoggerWithPrefix("ConnectionCloner");
@@ -1580,7 +1583,7 @@ function cloneStorageConnection(options) {
  * @param options
  *        (Object) Parameters to control connection and wrap options.
  *
- * @return Promise<OpenedConnection>
+ * @return {Promise<OpenedConnection>}
  */
 function wrapStorageConnection(options) {
   let logger = createLoggerWithPrefix("ConnectionWrapper");
@@ -1661,7 +1664,7 @@ function wrapStorageConnection(options) {
  *        (object) Options to control behavior of connection. See
  *        `openConnection`.
  */
-function OpenedConnection(connection, identifier, options = {}) {
+export function OpenedConnection(connection, identifier, options = {}) {
   // Store all connection data in a field distinct from the
   // witness. This enables us to store an additional reference to this
   // field without preventing garbage collection of
@@ -1697,7 +1700,7 @@ function convertStorageTransactionType(type) {
   return OpenedConnection.TRANSACTION_TYPES[type];
 }
 
-OpenedConnection.prototype = Object.freeze({
+OpenedConnection.prototype = {
   TRANSACTION_DEFAULT: "DEFAULT",
   TRANSACTION_DEFERRED: "DEFERRED",
   TRANSACTION_IMMEDIATE: "IMMEDIATE",
@@ -1809,7 +1812,7 @@ OpenedConnection.prototype = Object.freeze({
    *        this parameter will be ignored and the clone will be as privileged as
    *        the original connection.
    *
-   * @return Promise<OpenedConnection>
+   * @return {Promise<OpenedConnection>}
    */
   clone(readOnly = false) {
     return this._connectionData.clone(readOnly);
@@ -2058,7 +2061,11 @@ OpenedConnection.prototype = Object.freeze({
       stepDelayMs
     );
   },
-});
+};
+// This is frozen after the prototype has been assigned to allow TypeScript
+// identify the properties in the prototype. Ideally we'd change this to be a
+// class definition.
+OpenedConnection.prototype = Object.freeze(OpenedConnection.prototype);
 
 export var Sqlite = {
   // The maximum time to wait before considering a transaction stuck and

@@ -30,12 +30,20 @@ MULTI_REVISION_ROOT = f"{API_ROOT}/namespaces"
 MULTI_TASK_ROOT = f"{API_ROOT}/tasks"
 ON_TRY = "MOZ_AUTOMATION" in os.environ
 DOWNLOAD_TIMEOUT = 30
-METRICS_MATCHER = re.compile(r"(perfMetrics\s.*)")
+METRICS_MATCHER = re.compile(r"(perfMetrics.*)")
 PRETTY_APP_NAMES = {
     "org.mozilla.fenix": "fenix",
     "org.mozilla.firefox": "fenix",
     "org.mozilla.geckoview_example": "geckoview",
 }
+
+FIREFOX_MOBILE_APPS = ["fenix", "geckoview", "focus", "refbrow", "fennec"]
+CHROME_MOBILE_APPS = ["chrome-m"]
+MOBILE_APPS = FIREFOX_MOBILE_APPS + CHROME_MOBILE_APPS
+
+FIREFOX_DESKTOP_APPS = ["firefox"]
+CHROME_DESKTOP_APPS = ["chrome"]
+DESKTOP_APPS = FIREFOX_DESKTOP_APPS + CHROME_DESKTOP_APPS
 
 
 class NoPerfMetricsError(Exception):
@@ -79,10 +87,8 @@ class LogProcessor:
                 continue
             self.stdout.write(data.strip("\n") + "\n")
 
-            # Check if a temporary commit wa created
-            match = self.matcher.match(data)
+            match = self.matcher.search(data)
             if match:
-                # Last line found is the revision we want
                 self._match.append(match.group(1))
 
     def flush(self):
@@ -296,6 +302,8 @@ def install_requirements_file(
 # this mapping will map paths when running there.
 # The key is the source path, and the value the ci path
 _TRY_MAPPING = {
+    Path("accessible"): Path("mochitest", "browser", "accessible"),
+    Path("browser"): Path("mochitest", "browser", "browser"),
     Path("netwerk"): Path("xpcshell", "tests", "netwerk"),
     Path("dom"): Path("mochitest", "tests", "dom"),
     Path("toolkit"): Path("mochitest", "browser", "toolkit"),
@@ -332,7 +340,7 @@ def build_test_list(tests):
             for src_path, ci_path in _TRY_MAPPING.items():
                 src_path, ci_path = str(src_path), str(ci_path)  # noqa
                 if test.startswith(src_path):
-                    p_test = Path(test.replace(src_path, ci_path))
+                    p_test = Path(test.replace(src_path, ci_path, 1))
                     break
 
         resolved_test = p_test.resolve()
@@ -581,7 +589,7 @@ _WPT_URL = "{0}/secrets/v1/secret/project/perftest/gecko/level-{1}/perftest-logi
 _DEFAULT_SERVER = "https://firefox-ci-tc.services.mozilla.com"
 
 
-@functools.lru_cache()
+@functools.lru_cache
 def get_tc_secret(wpt=False):
     """Returns the Taskcluster secret.
 

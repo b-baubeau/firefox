@@ -19,9 +19,9 @@ from .. import (
     any_string_or_null,
     assert_cookies,
     int_interval,
+    number_interval,
     recursive_compare,
 )
-
 
 
 def assert_bytes_value(bytes_value):
@@ -334,6 +334,32 @@ def get_cached_url(content_type, response):
     return f"/webdriver/tests/support/http_handlers/cached.py?{query_string}"
 
 
+def get_network_event_timerange(start, end, bidi_session):
+    """
+    Compute a number_interval to be used for timing comparisons in BiDi network
+    events.
+
+    NOTE: This would ideally be just `number_interval(start - 1, end + 1)`,
+    however on Firefox Windows CI builds, there have been relatively frequent
+    intermittent failures where the values are a few ms off the expected time.
+    See https://bugzilla.mozilla.org/show_bug.cgi?id=1921712
+    """
+    if bidi_session.capabilities.get("browserName") == "firefox":
+        return number_interval(start - 100, end + 1)
+
+    return number_interval(start - 1, end + 1)
+
+
+def get_next_event_for_url(network_events, url):
+    """
+    Retrieve the next network event in the network_events list matching the
+    provided url.
+    """
+    return next(
+        e for e in network_events if e["request"]["url"] == url
+    )
+
+
 # Array of status and status text expected to be available in network events
 HTTP_STATUS_AND_STATUS_TEXT = [
     (101, "Switching Protocols"),
@@ -447,6 +473,8 @@ SET_COOKIE_TEST_PARAMETERS = [
             name="foo",
             path="/",
             value=NetworkStringValue("bar"),
+            same_site="none",
+            secure=True
         ),
         None,
         {
@@ -454,7 +482,7 @@ SET_COOKIE_TEST_PARAMETERS = [
             "name": "foo",
             "path": "/",
             "sameSite": "none",
-            "secure": False,
+            "secure": True,
             "size": 6,
             "value": {"type": "string", "value": "bar"},
         },
@@ -464,6 +492,8 @@ SET_COOKIE_TEST_PARAMETERS = [
             name="foo",
             path="/",
             value=NetworkStringValue("bar"),
+            same_site="none",
+            secure=True
         ),
         "default domain",
         {
@@ -471,7 +501,7 @@ SET_COOKIE_TEST_PARAMETERS = [
             "name": "foo",
             "path": "/",
             "sameSite": "none",
-            "secure": False,
+            "secure": True,
             "size": 6,
             "value": {"type": "string", "value": "bar"},
         },
@@ -481,6 +511,8 @@ SET_COOKIE_TEST_PARAMETERS = [
             name="foo",
             path="/",
             value=NetworkStringValue("bar"),
+            same_site="none",
+            secure=True
         ),
         "alt domain",
         {
@@ -488,7 +520,7 @@ SET_COOKIE_TEST_PARAMETERS = [
             "name": "foo",
             "path": "/",
             "sameSite": "none",
-            "secure": False,
+            "secure": True,
             "size": 6,
             "value": {"type": "string", "value": "bar"},
         },
@@ -498,6 +530,8 @@ SET_COOKIE_TEST_PARAMETERS = [
             name="foo",
             path="/some/other/path",
             value=NetworkStringValue("bar"),
+            same_site="none",
+            secure=True
         ),
         None,
         {
@@ -505,7 +539,7 @@ SET_COOKIE_TEST_PARAMETERS = [
             "name": "foo",
             "path": "/some/other/path",
             "sameSite": "none",
-            "secure": False,
+            "secure": True,
             "size": 6,
             "value": {"type": "string", "value": "bar"},
         },
@@ -516,6 +550,8 @@ SET_COOKIE_TEST_PARAMETERS = [
             name="foo",
             path="/",
             value=NetworkStringValue("bar"),
+            same_site="none",
+            secure=True
         ),
         None,
         {
@@ -523,7 +559,7 @@ SET_COOKIE_TEST_PARAMETERS = [
             "name": "foo",
             "path": "/",
             "sameSite": "none",
-            "secure": False,
+            "secure": True,
             "size": 6,
             "value": {"type": "string", "value": "bar"},
         },
@@ -534,6 +570,7 @@ SET_COOKIE_TEST_PARAMETERS = [
             path="/",
             secure=True,
             value=NetworkStringValue("bar"),
+            same_site="none",
         ),
         None,
         {
@@ -552,6 +589,8 @@ SET_COOKIE_TEST_PARAMETERS = [
             name="foo",
             path="/",
             value=NetworkStringValue("bar"),
+            same_site="none",
+            secure=True
         ),
         None,
         {
@@ -560,7 +599,7 @@ SET_COOKIE_TEST_PARAMETERS = [
             "name": "foo",
             "path": "/",
             "sameSite": "none",
-            "secure": False,
+            "secure": True,
             "size": 6,
             "value": {"type": "string", "value": "bar"},
         },
@@ -571,6 +610,8 @@ SET_COOKIE_TEST_PARAMETERS = [
             name="foo",
             path="/",
             value=NetworkStringValue("bar"),
+            same_site="none",
+            secure=True
         ),
         None,
         {
@@ -579,7 +620,7 @@ SET_COOKIE_TEST_PARAMETERS = [
             "name": "foo",
             "path": "/",
             "sameSite": "none",
-            "secure": False,
+            "secure": True,
             "size": 6,
             "value": {"type": "string", "value": "bar"},
         },

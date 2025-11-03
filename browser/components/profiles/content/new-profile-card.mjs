@@ -10,6 +10,7 @@ import { EditProfileCard } from "chrome://browser/content/profiles/edit-profile-
 import "chrome://global/content/elements/moz-support-link.mjs";
 
 const DEFAULT_THEME_ID = "default-theme@mozilla.org";
+const TEN_MINUTES_IN_MS = 10 * 60 * 1000;
 
 /**
  * Element used for updating a profile's name, theme, and avatar.
@@ -20,24 +21,48 @@ export class NewProfileCard extends EditProfileCard {
       return;
     }
 
-    let { currentProfile, profiles, themes, isInAutomation } =
+    let { currentProfile, profiles, profileCreated, themes, isInAutomation } =
       await RPMSendQuery("Profiles:GetNewProfileContent");
 
     if (isInAutomation) {
       this.updateNameDebouncer.timeout = 50;
     }
 
+    if (!isInAutomation) {
+      this.maybeRedirectExistingProfile(profileCreated);
+    }
+
     this.profile = currentProfile;
     this.profiles = profiles;
     this.themes = themes;
 
-    this.setRandomTheme(isInAutomation);
+    if (this.profile.hasCustomAvatar) {
+      super.createAvatarURL();
+    }
 
-    this.setInitialInput();
+    await Promise.all([
+      this.setInitialInput(),
+      this.setRandomTheme(isInAutomation),
+    ]);
 
     super.setFavicon();
+  }
 
-    this.initialized = true;
+  /**
+   * To avoid accidental data loss caused by the no-confirmation delete
+   * button, if the profile is more than 10 minutes old, redirect to
+   * about:editprofile instead.
+   *
+   * Extracted into a helper function to simplify testing.
+   *
+   * @param {number} profileCreated
+   *  Profile creation timestamp (milliseconds since epoch).
+   */
+  maybeRedirectExistingProfile(profileCreated) {
+    if (Date.now() - TEN_MINUTES_IN_MS > profileCreated) {
+      window.removeEventListener("beforeunload", this);
+      window.location.replace("about:editprofile");
+    }
   }
 
   async setRandomTheme(isInAutomation) {
@@ -45,14 +70,13 @@ export class NewProfileCard extends EditProfileCard {
       return;
     }
 
-    let isDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    let possibleThemes = this.themes.filter(t => t.isDark === isDark);
+    let possibleThemes = this.themes;
     if (isInAutomation) {
       possibleThemes = possibleThemes.filter(t => t.useInAutomation);
     }
     let newTheme =
       possibleThemes[Math.floor(Math.random() * possibleThemes.length)];
-    super.updateTheme(newTheme.id);
+    await super.updateTheme(newTheme.id);
   }
 
   async setInitialInput() {
@@ -60,23 +84,24 @@ export class NewProfileCard extends EditProfileCard {
       return;
     }
 
-    await this.updateComplete;
+    await this.getUpdateComplete();
 
     this.nameInput.value = "";
   }
 
   onDeleteClick() {
-    RPMSendAsyncMessage("Profiles:DeleteNewProfile");
+    window.removeEventListener("beforeunload", this);
+    RPMSendAsyncMessage("Profiles:DeleteProfile");
   }
 
   headerTemplate() {
     return html`<div>
-      <h2 data-l10n-id="new-profile-page-header"></h2>
+      <h1 data-l10n-id="new-profile-page-header"></h1>
       <p>
         <span data-l10n-id="new-profile-page-header-description"></span>
         <a
           is="moz-support-link"
-          support-page="profiles"
+          support-page="profile-management"
           data-l10n-id="new-profile-page-learn-more"
         ></a>
       </p>
@@ -90,7 +115,7 @@ export class NewProfileCard extends EditProfileCard {
       size="64"
       aria-errormessage="error-message"
       data-l10n-id="new-profile-page-input-placeholder"
-      value=${this.profile.name}
+      .value=${this.profile.name}
       @input=${super.handleInputEvent}
     />`;
   }

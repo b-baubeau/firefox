@@ -6,12 +6,11 @@
 
 const EventEmitter = require("resource://devtools/shared/event-emitter.js");
 
-loader.lazyRequireGetter(
-  this,
-  "focusableSelector",
-  "resource://devtools/client/shared/focus.js",
-  true
-);
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  focusableSelector: "resource://devtools/client/shared/focus.mjs",
+});
+
 loader.lazyRequireGetter(
   this,
   "TooltipToggle",
@@ -448,6 +447,30 @@ HTMLTooltip.prototype = {
   setContentSize({ width = "auto", height = "auto" } = {}) {
     this.preferredWidth = width;
     this.preferredHeight = height;
+  },
+
+  /**
+   * Update the HTMLTooltip content with a HTMLFragment using fluent for
+   * localization purposes. Force translation early before measuring the tooltip
+   * dimensions.
+   *
+   * @param {HTMLFragment} fragment
+   *     The HTMLFragment to use as tooltip content
+   * @param {object} contentSizeOptions
+   *     See setContentSize().
+   */
+  async setLocalizedFragment(fragment, contentSizeOptions) {
+    this.panel.innerHTML = "";
+
+    // Because Fluent is async we need to manually translate the fragment and
+    // then insert it into the tooltip. This is needed in order for the tooltip
+    // to size to the contents properly and for tests.
+    await this.doc.l10n.translateFragment(fragment);
+    this.doc.l10n.pauseObserving();
+    this.panel.append(fragment);
+    this.doc.l10n.resumeObserving();
+
+    this.setContentSize(contentSizeOptions);
   },
 
   /**
@@ -940,7 +963,7 @@ HTMLTooltip.prototype = {
    * Returns true if we found something to focus on, false otherwise.
    */
   focus() {
-    const focusableElement = this.panel.querySelector(focusableSelector);
+    const focusableElement = this.panel.querySelector(lazy.focusableSelector);
     if (focusableElement) {
       focusableElement.focus();
     }
@@ -953,7 +976,9 @@ HTMLTooltip.prototype = {
    * Returns true if we found something to focus on, false otherwise.
    */
   focusEnd() {
-    const focusableElements = this.panel.querySelectorAll(focusableSelector);
+    const focusableElements = this.panel.querySelectorAll(
+      lazy.focusableSelector
+    );
     if (focusableElements.length) {
       focusableElements[focusableElements.length - 1].focus();
     }

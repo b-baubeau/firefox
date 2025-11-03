@@ -39,7 +39,7 @@
 #include "mozilla/TaskController.h"
 #include "nsXPCOMPrivate.h"
 #include "mozilla/ChaosMode.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/XpcomMetrics.h"
 #include "mozilla/TimeStamp.h"
 #include "mozilla/Unused.h"
 #include "mozilla/dom/DocGroup.h"
@@ -86,6 +86,8 @@ using GetCurrentThreadStackLimitsFn = void(WINAPI*)(PULONG_PTR LowLimit,
 #  include <mach/mach.h>
 #  include <mach/thread_policy.h>
 #  include <sys/qos.h>
+
+#  include "nsCocoaFeatures.h"
 #endif
 
 #ifdef MOZ_CANARY
@@ -337,6 +339,14 @@ void nsThread::ThreadFunc(void* aArg) {
   }
 
   self->InitCommon();
+
+#ifdef XP_MACOSX
+  if (nsCocoaFeatures::OnTahoeOrLater()) {
+    // On macOS 26+, use "User Initiated" as the default quality of service.
+    // It may make sense to do this on all versions of macOS.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+  }
+#endif
 
   // Inform the ThreadManager
   nsThreadManager::get().RegisterCurrentThread(*self);
@@ -671,22 +681,20 @@ void nsThread::SetThreadNameInternal(const nsACString& aName) {
 // nsIEventTarget
 
 NS_IMETHODIMP
-nsThread::DispatchFromScript(nsIRunnable* aEvent, uint32_t aFlags) {
-  MOZ_ASSERT(mEventTarget);
-  NS_ENSURE_TRUE(mEventTarget, NS_ERROR_NOT_IMPLEMENTED);
-
-  nsCOMPtr<nsIRunnable> event(aEvent);
-  return mEventTarget->Dispatch(event.forget(), aFlags);
+nsThread::DispatchFromScript(nsIRunnable* aEvent, DispatchFlags aFlags) {
+  return Dispatch(do_AddRef(aEvent), aFlags);
 }
 
 NS_IMETHODIMP
-nsThread::Dispatch(already_AddRefed<nsIRunnable> aEvent, uint32_t aFlags) {
+nsThread::Dispatch(already_AddRefed<nsIRunnable> aEvent, DispatchFlags aFlags) {
+  MaybeLeakRefPtr<nsIRunnable> event(std::move(aEvent),
+                                     aFlags & NS_DISPATCH_FALLIBLE);
   MOZ_ASSERT(mEventTarget);
   NS_ENSURE_TRUE(mEventTarget, NS_ERROR_NOT_IMPLEMENTED);
 
-  LOG(("THRD(%p) Dispatch [%p %x]\n", this, /* XXX aEvent */ nullptr, aFlags));
+  LOG(("THRD(%p) Dispatch [%p %x]\n", this, event.get(), aFlags));
 
-  return mEventTarget->Dispatch(std::move(aEvent), aFlags);
+  return mEventTarget->Dispatch(event.forget(), aFlags);
 }
 
 NS_IMETHODIMP
@@ -829,9 +837,9 @@ nsThread::BeginShutdown(nsIThreadShutdown** aShutdown) {
 
   // Set mShutdownContext and wake up the thread in case it is waiting for
   // events to process.
-  nsCOMPtr<nsIRunnable> event =
+  RefPtr<nsIRunnable> event =
       new nsThreadShutdownEvent(WrapNotNull(this), WrapNotNull(context));
-  if (!mEvents->PutEvent(event.forget(), EventQueuePriority::Normal)) {
+  if (!mEvents->PutEvent(event, EventQueuePriority::Normal)) {
     // We do not expect this to happen. Let's collect some diagnostics.
     nsAutoCString threadName;
     GetThreadName(threadName);
@@ -934,13 +942,13 @@ nsThread::HasPendingHighPriorityEvents(bool* aResult) {
 NS_IMETHODIMP
 nsThread::DispatchToQueue(already_AddRefed<nsIRunnable> aEvent,
                           EventQueuePriority aQueue) {
-  nsCOMPtr<nsIRunnable> event = aEvent;
+  RefPtr<nsIRunnable> event = aEvent;
 
   if (NS_WARN_IF(!event)) {
     return NS_ERROR_INVALID_ARG;
   }
 
-  if (!mEvents->PutEvent(event.forget(), aQueue)) {
+  if (!mEvents->PutEvent(event, aQueue)) {
     NS_WARNING(
         "An idle event was posted to a thread that will never run it "
         "(rejected)");
@@ -1108,12 +1116,12 @@ nsThread::ProcessNextEvent(bool aMayWait, bool* aResult) {
 #endif
   nsresult rv = NS_OK;
 
+  bool usingTaskController = mIsMainThread;
   {
     // Scope for |event| to make sure that its destructor fires while
     // mNestedEventLoopDepth has been incremented, since that destructor can
     // also do work.
     nsCOMPtr<nsIRunnable> event;
-    bool usingTaskController = mIsMainThread;
     if (usingTaskController) {
       event = TaskController::Get()->GetRunnableForMTTask(reallyWait);
     } else {
@@ -1180,6 +1188,24 @@ nsThread::ProcessNextEvent(bool aMayWait, bool* aResult) {
   }
 
   DrainDirectTasks();
+
+#ifdef MOZ_MEMORY
+  if (usingTaskController) {
+    // Check if there are any outstanding purges we should process. The purge
+    // logic asserts to only ever be run on the main thread, which is the case
+    // when using TaskController.
+    // Translates to a No-Op if the pref memory.lazypurge.enable == false.
+    //
+    // In theory this is not perfect, as we cannot guarantee that some lonely
+    // thread running will not cause an arena to want a new cleanup while the
+    // main thread never awakes after it went idle. But in practice we assume
+    // that most if not all activity on other threads will bounce back to the
+    // main thread soon and/or other events hit the main thread regularly
+    // enough in those processes we activate lazy purge for, such that this
+    // does not matter.
+    TaskController::Get()->MayScheduleIdleMemoryCleanup();
+  }
+#endif
 
   NOTIFY_EVENT_OBSERVERS(EventQueue()->EventObservers(), AfterProcessNextEvent,
                          (this, *aResult));
@@ -1475,8 +1501,8 @@ void PerformanceCounterState::MaybeReportAccumulatedTime(const nsCString& aName,
   TimeDuration duration = aNow - mCurrentTimeSliceStart;
 #ifdef MOZ_COLLECTING_RUNNABLE_TELEMETRY
   if (mIsMainThread && duration.ToMilliseconds() > LONGTASK_TELEMETRY_MS) {
-    Telemetry::Accumulate(Telemetry::EVENT_LONGTASK, aName,
-                          duration.ToMilliseconds());
+    glean::event::longtask.MaybeTruncateAndGet(aName).AccumulateRawDuration(
+        duration);
   }
 #endif
 
@@ -1500,9 +1526,8 @@ void PerformanceCounterState::MaybeReportAccumulatedTime(const nsCString& aName,
         static MarkerSchema MarkerTypeDisplay() {
           using MS = MarkerSchema;
           MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-          schema.AddKeyLabelFormatSearchable("category", "Type",
-                                             MS::Format::String,
-                                             MS::Searchable::Searchable);
+          schema.AddKeyLabelFormat("category", "Type", MS::Format::String,
+                                   MS::PayloadFlags::Searchable);
           return schema;
         }
       };

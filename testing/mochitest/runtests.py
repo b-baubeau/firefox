@@ -34,6 +34,7 @@ from collections import defaultdict
 from contextlib import closing
 from ctypes.util import find_library
 from datetime import datetime, timedelta
+from pathlib import Path
 from shutil import which
 from urllib.parse import quote_plus as encodeURIComponent
 from urllib.request import urlopen
@@ -142,7 +143,7 @@ MOCHITEST_SERVER_LOGGING = False
 TBPL_RETRY = 4  # Defined in mozharness
 
 
-class MessageLogger(object):
+class MessageLogger:
     """File-like object for logging messages (structured logs)"""
 
     BUFFERING_THRESHOLD = 100
@@ -299,9 +300,9 @@ class MessageLogger(object):
                 snipped = len(self.buffered_messages) - self.BUFFERING_THRESHOLD
                 if snipped > 0:
                     self.logger.info(
-                        "<snipped {0} output lines - "
+                        f"<snipped {snipped} output lines - "
                         "if you need more context, please use "
-                        "SimpleTest.requestCompleteLog() in your test>".format(snipped)
+                        "SimpleTest.requestCompleteLog() in your test>"
                     )
                 # Dumping previously buffered messages
                 self.dump_buffered(limit=True)
@@ -352,7 +353,7 @@ class MessageLogger(object):
             # pylint --py3k W1619
             timestamp = datetime.fromtimestamp(buf["time"] / 1000).strftime("%H:%M:%S")
             if timestamp != last_timestamp:
-                self.logger.info("Buffered messages logged at {}".format(timestamp))
+                self.logger.info(f"Buffered messages logged at {timestamp}")
             last_timestamp = timestamp
 
             self.logger.log_raw(buf)
@@ -478,7 +479,7 @@ else:
 #######################
 
 
-class MochitestServer(object):
+class MochitestServer:
     "Web server used to serve Mochitests, for closer fidelity to the real web."
 
     instance_count = 0
@@ -639,7 +640,7 @@ class MochitestServer(object):
                 self._log.info("Web server killed.")
 
 
-class WebSocketServer(object):
+class WebSocketServer:
     "Class which encapsulates the mod_pywebsocket server"
 
     def __init__(self, options, scriptdir, logger, debuggerInfo=None):
@@ -944,7 +945,7 @@ def update_mozinfo():
     mozinfo.find_and_update_from_json(*dirs)
 
 
-class MochitestDesktop(object):
+class MochitestDesktop:
     """
     Mochitest class for desktop firefox.
     """
@@ -1245,8 +1246,8 @@ class MochitestDesktop(object):
         for d in extraTestsDirs:
             if os.path.exists(d):
                 raise FileExistsError(
-                    "Directory '{}' already exists. This is a member of "
-                    "test-directories in manifest {}.".format(d, manifest)
+                    f"Directory '{d}' already exists. This is a member of "
+                    f"test-directories in manifest {manifest}."
                 )
 
         created = []
@@ -1255,10 +1256,8 @@ class MochitestDesktop(object):
             created += [d]
 
         if created != extraTestsDirs:
-            raise EnvironmentError(
-                "Not all directories were created: extraTestsDirs={} -- created={}".format(
-                    extraTestsDirs, created
-                )
+            raise OSError(
+                f"Not all directories were created: extraTestsDirs={extraTestsDirs} -- created={created}"
             )
 
     def getTestsByScheme(
@@ -1643,9 +1642,7 @@ toolbar#nav-bar {
 
     def logPreamble(self, tests):
         """Logs a suite_start message and test_start/test_end at the beginning of a run."""
-        self.log.suite_start(
-            self.tests_by_manifest, name="mochitest-{}".format(self.flavor)
-        )
+        self.log.suite_start(self.tests_by_manifest, name=f"mochitest-{self.flavor}")
         for test in tests:
             if "disabled" in test:
                 self.log.test_start(test["path"])
@@ -1662,10 +1659,10 @@ toolbar#nav-bar {
 
         # Using ":error" to ensure it shows up in the failure summary.
         self.log.warning(
-            "[runtests.py:error] Using {} to filter failures. If there "
+            f"[runtests.py:error] Using {pat_file} to filter failures. If there "
             "is any number mismatch below, you could have fixed "
             "something documented in that file. Please reduce the "
-            "failure count appropriately.".format(pat_file)
+            "failure count appropriately."
         )
         patternRE = re.compile(
             r"""
@@ -1749,7 +1746,7 @@ toolbar#nav-bar {
                     runtime_file = os.path.join(
                         SCRIPT_DIR,
                         "runtimes",
-                        "manifest-runtimes-{}.json".format(platkey),
+                        f"manifest-runtimes-{platkey}.json",
                     )
                     if not os.path.exists(runtime_file):
                         self.log.error("runtime file %s not found!" % runtime_file)
@@ -1757,7 +1754,7 @@ toolbar#nav-bar {
 
                     # Given the mochitest flavor, load the runtimes information
                     # for only that flavor due to manifest runtime format change in Bug 1637463.
-                    with open(runtime_file, "r") as f:
+                    with open(runtime_file) as f:
                         if "suite_name" in options:
                             runtimes = json.load(f).get(options.suite_name, {})
                         else:
@@ -1779,7 +1776,7 @@ toolbar#nav-bar {
                 noDefaultFilters = True
 
             # TODO: remove this when crashreporter is fixed on mac via bug 1910777
-            if info["os"] == "mac" and info["os_version"].split(".")[0] == "14":
+            if info["os"] == "mac" and info["os_version"].split(".")[0] in ["14", "15"]:
                 info["crashreporter"] = False
 
             tests = manifest.active_tests(
@@ -1788,7 +1785,7 @@ toolbar#nav-bar {
                 filters=filters,
                 noDefaultFilters=noDefaultFilters,
                 strictExpressions=True,
-                **info
+                **info,
             )
 
             if len(tests) == 0:
@@ -2049,13 +2046,24 @@ toolbar#nav-bar {
         # If profiling options are enabled, turn on the gecko profiler by using the
         # profiler environmental variables.
         if options.profiler:
-            # The user wants to capture a profile, and automatically view it. The
-            # profile will be saved to a temporary folder, then deleted after
-            # opening in profiler.firefox.com.
-            self.profiler_tempdir = tempfile.mkdtemp()
-            browserEnv["MOZ_PROFILER_SHUTDOWN"] = os.path.join(
-                self.profiler_tempdir, "profile_mochitest.json"
-            )
+            if "MOZ_PROFILER_SHUTDOWN" not in os.environ:
+                # The user wants to capture a profile, and automatically view it. The
+                # profile will be saved to a temporary folder, then deleted after
+                # opening in profiler.firefox.com.
+                self.profiler_tempdir = tempfile.mkdtemp()
+                browserEnv["MOZ_PROFILER_SHUTDOWN"] = os.path.join(
+                    self.profiler_tempdir, "profile_mochitest.json"
+                )
+            else:
+                profile_path = Path(os.getenv("MOZ_PROFILER_SHUTDOWN"))
+                if profile_path.suffix == "":
+                    if not profile_path.exists():
+                        profile_path.mkdir(parents=True, exist_ok=True)
+                    profile_path = profile_path / "profile_mochitest.json"
+                elif not profile_path.parent.exists():
+                    profile_path.parent.mkdir(parents=True, exist_ok=True)
+                browserEnv["MOZ_PROFILER_SHUTDOWN"] = str(profile_path)
+
             browserEnv["MOZ_PROFILER_STARTUP"] = "1"
 
         if options.profilerSaveOnly:
@@ -2079,7 +2087,7 @@ toolbar#nav-bar {
             gmp_path = self.getGMPPluginPath(options)
             if gmp_path is not None:
                 browserEnv["MOZ_GMP_PATH"] = gmp_path
-        except EnvironmentError:
+        except OSError:
             self.log.error("Could not find path to gmp-fake plugin!")
             return None
 
@@ -2150,7 +2158,7 @@ toolbar#nav-bar {
             return
 
         if os.path.isfile(self.start_script):
-            with open(self.start_script, "r") as fh:
+            with open(self.start_script) as fh:
                 script = fh.read()
         else:
             script = self.start_script
@@ -2300,7 +2308,7 @@ toolbar#nav-bar {
             if os.path.isdir(path):
                 profile_data_dir = path
 
-        with open(os.path.join(profile_data_dir, "profiles.json"), "r") as fh:
+        with open(os.path.join(profile_data_dir, "profiles.json")) as fh:
             base_profiles = json.load(fh)[category]
 
         # values to use when interpolating preferences
@@ -2380,17 +2388,13 @@ toolbar#nav-bar {
         )
         if not os.path.exists(cond_prof_target_dir):
             self.log.critical(
-                "Can't find target_dir {}, from get_profile()"
-                "temp_download_dir {}, platform {}, scenario {}".format(
-                    cond_prof_target_dir, temp_download_dir, platform, profile_scenario
-                )
+                f"Can't find target_dir {cond_prof_target_dir}, from get_profile()"
+                f"temp_download_dir {temp_download_dir}, platform {platform}, scenario {profile_scenario}"
             )
             raise OSError
 
         self.log.info(
-            "Original self.conditioned_profile_dir is now set: {}".format(
-                self.conditioned_profile_dir
-            )
+            f"Original self.conditioned_profile_dir is now set: {self.conditioned_profile_dir}"
         )
         return self.conditioned_profile_copy
 
@@ -2469,43 +2473,31 @@ toolbar#nav-bar {
         }
 
         test_timeout = None
-        if options.flavor == "browser" and options.timeout:
-            test_timeout = options.timeout
-
-        # browser-chrome tests use a fairly short default timeout of 45 seconds;
-        # this is sometimes too short on asan and debug, where we expect reduced
-        # performance.
-        if (
-            (mozinfo.info["asan"] or mozinfo.info["debug"])
-            and options.flavor == "browser"
-            and options.timeout is None
-        ):
-            self.log.info("Increasing default timeout to 90 seconds (asan or debug)")
-            test_timeout = 90
-
-        # tsan builds need even more time
-        if (
-            mozinfo.info["tsan"]
-            and options.flavor == "browser"
-            and options.timeout is None
-        ):
-            self.log.info("Increasing default timeout to 120 seconds (tsan)")
-            test_timeout = 120
-
-        if mozinfo.info["os"] == "win" and mozinfo.info["processor"] == "aarch64":
-            test_timeout = self.DEFAULT_TIMEOUT * 4
-            self.log.info(
-                "Increasing default timeout to {} seconds (win aarch64)".format(
-                    test_timeout
-                )
-            )
+        if options.flavor == "browser":
+            if options.timeout:
+                test_timeout = options.timeout
+            else:
+                if mozinfo.info["asan"] or mozinfo.info["debug"]:
+                    # browser-chrome tests use a fairly short default timeout of 45 seconds;
+                    # this is sometimes too short on asan and debug, where we expect reduced
+                    # performance.
+                    self.log.info(
+                        "Increasing default timeout to 90 seconds (asan or debug)"
+                    )
+                    test_timeout = 90
+                elif mozinfo.info["tsan"]:
+                    # tsan builds need even more time
+                    self.log.info("Increasing default timeout to 120 seconds (tsan)")
+                    test_timeout = 120
+                else:
+                    test_timeout = 45
+        elif options.flavor in ("a11y", "chrome"):
+            test_timeout = 45
 
         if "MOZ_CHAOSMODE=0xfb" in options.environment and test_timeout:
             test_timeout *= 2
             self.log.info(
-                "Increasing default timeout to {} seconds (MOZ_CHAOSMODE)".format(
-                    test_timeout
-                )
+                f"Increasing default timeout to {test_timeout} seconds (MOZ_CHAOSMODE)"
             )
 
         if test_timeout:
@@ -2555,7 +2547,7 @@ toolbar#nav-bar {
 
         if not gmp_paths:
             # This is fatal for desktop environments.
-            raise EnvironmentError("Could not find test gmp plugins")
+            raise OSError("Could not find test gmp plugins")
 
         return os.pathsep.join(gmp_paths)
 
@@ -2593,9 +2585,7 @@ toolbar#nav-bar {
                 try:
                     subprocess.check_call([pactl, "unload-module", str(id)])
                 except subprocess.CalledProcessError:
-                    self.log.error(
-                        "Could not remove pulse module with id {}".format(id)
-                    )
+                    self.log.error(f"Could not remove pulse module with id {id}")
                     return None
 
             self.virtualDeviceIdList = []
@@ -2804,11 +2794,21 @@ toolbar#nav-bar {
             # build command line
             cmd = os.path.abspath(app)
             args = list(extraArgs)
+
+            # Enable Marionette and allow system access to execute the mochitest
+            # init script in the chrome scope of the application
             args.append("-marionette")
+            args.append("-remote-allow-system-access")
+
             # TODO: mozrunner should use -foreground at least for mac
             # https://bugzilla.mozilla.org/show_bug.cgi?id=916512
             args.append("-foreground")
             self.start_script_kwargs["testUrl"] = testUrl or "about:blank"
+
+            # Log if slow events are used from chrome.
+            env["MOZ_LOG"] = (
+                env["MOZ_LOG"] + "," if env["MOZ_LOG"] else ""
+            ) + "SlowChromeEvent:3"
 
             if detectShutdownLeaks:
                 env["MOZ_LOG"] = (
@@ -2921,7 +2921,7 @@ toolbar#nav-bar {
                 self.marionette.delete_session()
                 del self.marionette
 
-            except IOError as e:
+            except OSError as e:
                 # Any IOError as thrown by Marionette means that something is
                 # wrong with the process, like a crash or the socket is no
                 # longer open. We defer raising this specific error so that
@@ -2944,6 +2944,20 @@ toolbar#nav-bar {
                 status = 0
             self.log.process_exit("Main app process", status)
             runner.process_handler = None
+
+            if not status and self.message_logger.is_test_running:
+                message = {
+                    "action": "test_end",
+                    "status": "FAIL",
+                    "expected": "PASS",
+                    "thread": None,
+                    "pid": None,
+                    "source": "mochitest",
+                    "time": int(time.time()) * 1000,
+                    "test": self.lastTestSeen,
+                    "message": "Application shut down (without crashing) in the middle of a test!",
+                }
+                self.message_logger.process_message(message)
 
             # finalize output handler
             outputHandler.finish()
@@ -3099,8 +3113,8 @@ toolbar#nav-bar {
             freq = i * DEVICES_BASE_FREQUENCY
             input_devices.append(
                 {
-                    "name": "sine-{}".format(freq),
-                    "description": "{}Hz Sine Source".format(freq),
+                    "name": f"sine-{freq}",
+                    "description": f"{freq}Hz Sine Source",
                     "frequency": freq,
                 }
             )
@@ -3127,9 +3141,7 @@ toolbar#nav-bar {
         for command in required_commands:
             cmd = which(command)
             if not cmd:
-                self.log.error(
-                    "Could not find required program {} on system".format(command)
-                )
+                self.log.error(f"Could not find required program {command} on system")
                 return
 
         # Create outputs
@@ -3212,7 +3224,7 @@ toolbar#nav-bar {
                 try:
                     subprocess.check_call([pactl, "unload-module", str(id)])
                 except subprocess.CalledProcessError:
-                    log.error("Could not remove pulse module with id {}".format(id))
+                    log.error(f"Could not remove pulse module with id {id}")
                     return None
 
         idList = []
@@ -3349,7 +3361,6 @@ toolbar#nav-bar {
             options.keep_open = False
             options.runUntilFailure = True
             options.profilePath = None
-            options.comparePrefs = True
             result = self.runTests(options)
             result = result or (-2 if self.countfail > 0 else 0)
             self.message_logger.finish()
@@ -3492,6 +3503,7 @@ toolbar#nav-bar {
                 "headless": options.headless,
                 "http3": options.useHttp3Server,
                 "http2": options.useHttp2Server,
+                "inc_origin_init": os.environ.get("MOZ_ENABLE_INC_ORIGIN_INIT") == "1",
                 # Until the test harness can understand default pref values,
                 # (https://bugzilla.mozilla.org/show_bug.cgi?id=1577912) this value
                 # should by synchronized with the default pref value indicated in
@@ -3502,7 +3514,8 @@ toolbar#nav-bar {
                 "sessionHistoryInParent": not options.disable_fission
                 or not self.extraPrefs.get(
                     "fission.disableSessionHistoryInParent",
-                    mozinfo.info["os"] == "android",
+                    mozinfo.info["os"] == "android"
+                    and mozinfo.info.get("release_or_beta", False),
                 ),
                 "socketprocess_e10s": self.extraPrefs.get(
                     "network.process.enabled", False
@@ -3530,8 +3543,8 @@ toolbar#nav-bar {
                 "android_version": mozinfo.info.get("android_version", -1),
                 "android": mozinfo.info.get("android", False),
                 "is_emulator": mozinfo.info.get("is_emulator", False),
-                "cm6": mozinfo.info.get("cm6", False),
                 "coverage": mozinfo.info.get("coverage", False),
+                "nogpu": mozinfo.info.get("nogpu", False),
             }
         )
 
@@ -3542,7 +3555,7 @@ toolbar#nav-bar {
                 "can be used to skip tests conditionally:"
             )
             for info in sorted(mozinfo.info.items(), key=lambda item: item[0]):
-                self.log.info("    {key}: {value}".format(key=info[0], value=info[1]))
+                self.log.info(f"    {info[0]}: {info[1]}")
         self.setTestRoot(options)
 
         # Despite our efforts to clean up servers started by this script, in practice
@@ -3580,7 +3593,7 @@ toolbar#nav-bar {
         origPrefs = self.extraPrefs.copy()
         for m in sorted(manifests):
             self.log.group_start(name=m)
-            self.log.info("Running manifest: {}".format(m))
+            self.log.info(f"Running manifest: {m}")
             self.message_logger.setManifest(m)
 
             args = list(self.args_by_manifest[m])[0]
@@ -3600,7 +3613,7 @@ toolbar#nav-bar {
             prefs = list(self.prefs_by_manifest[m])[0]
             self.extraPrefs = origPrefs.copy()
             if prefs:
-                prefs = prefs.strip().split()
+                prefs = [p.strip() for p in prefs.strip().split("\n")]
                 self.log.info(
                     "The following extra prefs will be set:\n  {}".format(
                         "\n  ".join(prefs)
@@ -3864,10 +3877,8 @@ toolbar#nav-bar {
                 if options.conditionedProfile:
                     testURL += "&conditionedProfile=true"
 
-                self.log.info("runtests.py | Running with scheme: {}".format(scheme))
-                self.log.info(
-                    "runtests.py | Running with e10s: {}".format(options.e10s)
-                )
+                self.log.info(f"runtests.py | Running with scheme: {scheme}")
+                self.log.info(f"runtests.py | Running with e10s: {options.e10s}")
                 self.log.info(
                     "runtests.py | Running with fission: {}".format(
                         mozinfo.info.get("fission", True)
@@ -4114,7 +4125,7 @@ toolbar#nav-bar {
                     os.remove(logfile)
                 logzip.close()
 
-    class OutputHandler(object):
+    class OutputHandler:
         """line output handler for mozrunner"""
 
         def __init__(

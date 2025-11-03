@@ -10,29 +10,24 @@
 #include <wayland-egl.h>
 #include "nsGtkUtils.h"
 #include "mozilla/StaticPrefs_widget.h"
+#include "mozilla/ToString.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include "ScreenHelperGTK.h"
-
-/*
-  TODO:
-    - Fractional popups has wrong location / are small
-    - Use set zero size Viewport skip rendering of empty attached base surface
-    - Remove compostor pauses from nsWindow
-    - Get initial scale from monitor (if parent is missing?)
-    - Layer Rendering - do we need emulated frame callback to start rendering?
-*/
+#include "DMABufFormats.h"
+#include "mozilla/gfx/gfxVars.h"
+#ifdef MOZ_LOGGING
+#  include "EncoderConfig.h"
+#endif
 
 #undef LOG
 #ifdef MOZ_LOGGING
 #  include "mozilla/Logging.h"
 #  include "nsTArray.h"
 #  include "Units.h"
-#  include "nsWindow.h"
 #  undef LOGWAYLAND
 #  undef LOGVERBOSE
 extern mozilla::LazyLogModule gWidgetWaylandLog;
-extern mozilla::LazyLogModule gWidgetLog;
 #  define LOGWAYLAND(str, ...)                           \
     MOZ_LOG(gWidgetWaylandLog, mozilla::LogLevel::Debug, \
             ("%s: " str, GetDebugTag().get(), ##__VA_ARGS__))
@@ -98,37 +93,48 @@ WaylandSurface::~WaylandSurface() {
   LOGWAYLAND("WaylandSurface::~WaylandSurface()");
   MOZ_RELEASE_ASSERT(!mIsMapped, "We can't release mapped WaylandSurface!");
   MOZ_RELEASE_ASSERT(!mSurfaceLock, "We can't release locked WaylandSurface!");
-  MOZ_RELEASE_ASSERT(mAttachedBuffers.Length() == 0,
-                     "We can't release surface with buffer attached!");
-  MOZ_RELEASE_ASSERT(!mFrameCheckTimerID,
+  MOZ_RELEASE_ASSERT(mBufferTransactions.Length() == 0,
+                     "We can't release surface with buffers tracked!");
+  MOZ_RELEASE_ASSERT(!mEmulatedFrameCallbackTimerID,
                      "We can't release WaylandSurface with active timer");
+  MOZ_RELEASE_ASSERT(!mIsPendingGdkCleanup,
+                     "We can't release WaylandSurface with Gdk resources!");
+  MOZ_RELEASE_ASSERT(
+      !mDMABufFormatRefreshCallback,
+      "We can't release WaylandSurface with DMABufFormatRefreshCallback!");
+  MOZ_RELEASE_ASSERT(!mGdkCommitCallback,
+                     "We can't release WaylandSurface with GdkCommitCallback!");
+  MOZ_RELEASE_ASSERT(!mUnmapCallback,
+                     "We can't release WaylandSurface with numap callback!");
 }
 
-void WaylandSurface::InitialFrameCallbackHandler(struct wl_callback* callback) {
+void WaylandSurface::ReadyToDrawFrameCallbackHandler(
+    struct wl_callback* callback) {
   LOGWAYLAND(
-      "WaylandSurface::InitialFrameCallbackHandler() "
-      "mInitialFrameCallback %p mIsReadyToDraw %d initial_draw callback %zd\n",
-      (void*)mInitialFrameCallback, (bool)mIsReadyToDraw,
-      mInitialDrawCallbacks.size());
+      "WaylandSurface::ReadyToDrawFrameCallbackHandler() "
+      "mReadyToDrawFrameCallback %p mIsReadyToDraw %d initial_draw callback "
+      "%zd\n",
+      (void*)mReadyToDrawFrameCallback, (bool)mIsReadyToDraw,
+      mReadyToDrawCallbacks.size());
 
   // We're supposed to run on main thread only.
   AssertIsOnMainThread();
 
-  // mInitialFrameCallback/callback can be nullptr when redering directly
-  // to GtkWidget and InitialFrameCallbackHandler is called by us from main
+  // mReadyToDrawFrameCallback/callback can be nullptr when redering directly
+  // to GtkWidget and ReadyToDrawFrameCallbackHandler is called by us from main
   // thread by WaylandSurface::Map().
-  MOZ_RELEASE_ASSERT(mInitialFrameCallback == callback);
+  MOZ_RELEASE_ASSERT(mReadyToDrawFrameCallback == callback);
 
   std::vector<std::function<void(void)>> cbs;
   {
     WaylandSurfaceLock lock(this);
-    MozClearPointer(mInitialFrameCallback, wl_callback_destroy);
+    MozClearPointer(mReadyToDrawFrameCallback, wl_callback_destroy);
     // It's possible that we're already unmapped so quit in such case.
     if (!mSurface) {
       LOGWAYLAND("  WaylandSurface is unmapped, quit.");
-      if (!mInitialDrawCallbacks.empty()) {
+      if (!mReadyToDrawCallbacks.empty()) {
         NS_WARNING("Unmapping WaylandSurface with active draw callback!");
-        mInitialDrawCallbacks.clear();
+        mReadyToDrawCallbacks.clear();
       }
       return;
     }
@@ -136,7 +142,9 @@ void WaylandSurface::InitialFrameCallbackHandler(struct wl_callback* callback) {
       return;
     }
     mIsReadyToDraw = true;
-    cbs = std::move(mInitialDrawCallbacks);
+    cbs = std::move(mReadyToDrawCallbacks);
+
+    RequestFrameCallbackLocked(lock);
   }
 
   // We can't call the callbacks under lock
@@ -147,114 +155,106 @@ void WaylandSurface::InitialFrameCallbackHandler(struct wl_callback* callback) {
     LOGWAYLAND("  initial callback fire  [%d]", callbackNum++);
     cb();
   }
-
-  // If there's any frame callback waiting, register the handler now to fire
-  // them
-  if (!mPersistentFrameCallbackHandlers.empty() ||
-      !mOneTimeFrameCallbackHandlers.empty()) {
-    LOGWAYLAND("  initial callback: Register regular frame callback");
-    WaylandSurfaceLock lock(this);
-    RequestFrameCallbackLocked(lock, IsEmulatedFrameCallbackPending());
-  }
 }
 
-static void InitialFrameCallbackHandler(void* aWaylandSurface,
-                                        struct wl_callback* callback,
-                                        uint32_t time) {
+static void ReadyToDrawFrameCallbackHandler(void* aWaylandSurface,
+                                            struct wl_callback* callback,
+                                            uint32_t time) {
   auto* waylandSurface = static_cast<WaylandSurface*>(aWaylandSurface);
-  waylandSurface->InitialFrameCallbackHandler(callback);
+  waylandSurface->ReadyToDrawFrameCallbackHandler(callback);
 }
 
-static const struct wl_callback_listener sWaylandSurfaceInitialFrameListener = {
-    ::InitialFrameCallbackHandler};
+static const struct wl_callback_listener
+    sWaylandSurfaceReadyToDrawFrameListener = {
+        ::ReadyToDrawFrameCallbackHandler};
 
-void WaylandSurface::AddInitialDrawCallbackLocked(
+void WaylandSurface::AddReadyToDrawCallbackLocked(
     const WaylandSurfaceLock& aProofOfLock,
-    const std::function<void(void)>& aInitialDrawCB) {
-  LOGVERBOSE("WaylandSurface::AddInitialDrawCallbackLocked()");
+    const std::function<void(void)>& aDrawCB) {
+  LOGVERBOSE("WaylandSurface::AddReadyToDrawCallbackLocked()");
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
 
   if (mIsReadyToDraw && !mSurface) {
     NS_WARNING(
-        "WaylandSurface::AddInitialDrawCallbackLocked():"
+        "WaylandSurface::AddReadyToDrawCallbackLocked():"
         " ready to draw without wayland surface!");
   }
   MOZ_DIAGNOSTIC_ASSERT(!mIsReadyToDraw || !mSurface);
-  mInitialDrawCallbacks.push_back(aInitialDrawCB);
+  mReadyToDrawCallbacks.push_back(aDrawCB);
 }
 
-void WaylandSurface::AddOrFireInitialDrawCallback(
-    const std::function<void(void)>& aInitialDrawCB) {
+void WaylandSurface::AddOrFireReadyToDrawCallback(
+    const std::function<void(void)>& aDrawCB) {
   {
     WaylandSurfaceLock lock(this);
     if (mIsReadyToDraw && !mSurface) {
       NS_WARNING(
-          "WaylandSurface::AddOrFireInitialDrawCallback(): ready to draw "
+          "WaylandSurface::AddOrFireReadyToDrawCallback(): ready to draw "
           "without wayland surface!");
     }
     if (!mIsReadyToDraw || !mSurface) {
       LOGVERBOSE(
-          "WaylandSurface::AddOrFireInitialDrawCallback() callback stored");
-      mInitialDrawCallbacks.push_back(aInitialDrawCB);
+          "WaylandSurface::AddOrFireReadyToDrawCallback() callback stored");
+      mReadyToDrawCallbacks.push_back(aDrawCB);
       return;
     }
   }
 
-  LOGWAYLAND("WaylandSurface::AddOrFireInitialDrawCallback() callback fire");
+  LOGWAYLAND("WaylandSurface::AddOrFireReadyToDrawCallback() callback fire");
 
   // We're ready to draw and we have a surface to draw into.
-  aInitialDrawCB();
+  aDrawCB();
 }
 
-void WaylandSurface::ClearInitialDrawCallbacksLocked(
+void WaylandSurface::ClearReadyToDrawCallbacksLocked(
     const WaylandSurfaceLock& aProofOfLock) {
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
-  MozClearPointer(mInitialFrameCallback, wl_callback_destroy);
-  mInitialDrawCallbacks.clear();
+  MozClearPointer(mReadyToDrawFrameCallback, wl_callback_destroy);
+  mReadyToDrawCallbacks.clear();
 }
 
-void WaylandSurface::ClearInitialDrawCallbacks() {
+void WaylandSurface::ClearReadyToDrawCallbacks() {
   WaylandSurfaceLock lock(this);
-  ClearInitialDrawCallbacksLocked(lock);
+  ClearReadyToDrawCallbacksLocked(lock);
 }
 
-bool WaylandSurface::IsEmulatedFrameCallbackPending() const {
-  if (mBufferAttached) {
-    return false;
-  }
-  for (auto const& cb : mPersistentFrameCallbackHandlers) {
-    if (cb.mEmulated) {
-      return true;
-    }
-  }
-  return false;
+bool WaylandSurface::HasEmulatedFrameCallbackLocked(
+    const WaylandSurfaceLock& aProofOfLock) const {
+  return mFrameCallbackHandler.IsSet() && mFrameCallbackHandler.mEmulated;
 }
 
 void WaylandSurface::FrameCallbackHandler(struct wl_callback* aCallback,
                                           uint32_t aTime,
                                           bool aRoutedFromChildSurface) {
-  // aCallback is nullptr if it's emulated or called from external source
-  MOZ_DIAGNOSTIC_ASSERT(aCallback == nullptr || mFrameCallback == aCallback);
-
   // We're supposed to run on main thread only.
   AssertIsOnMainThread();
 
   bool emulatedCallback = !aCallback && !aTime;
 
-  std::vector<FrameCallback> cbs;
+  FrameCallback cb;
   {
     WaylandSurfaceLock lock(this);
-    LOGVERBOSE(
-        "WaylandSurface::FrameCallbackHandler() one-time %zd "
-        "persistent %zd emulated %d routed %d",
-        mOneTimeFrameCallbackHandlers.size(),
-        mPersistentFrameCallbackHandlers.size(), emulatedCallback,
-        aRoutedFromChildSurface);
 
     // Don't run emulated callbacks on hidden surfaces
-    if (emulatedCallback && !mIsReadyToDraw) {
+    if ((emulatedCallback || aRoutedFromChildSurface) && !mIsReadyToDraw) {
       return;
     }
+
+    LOGVERBOSE(
+        "WaylandSurface::FrameCallbackHandler() "
+        "set %d emulated %d routed %d",
+        mFrameCallbackHandler.IsSet(), emulatedCallback,
+        aRoutedFromChildSurface);
+
+    // It's possible to get regular frame callback right after unmap
+    // if frame callbacks was already in event queue so ignore it.
+    if (!emulatedCallback && !aRoutedFromChildSurface && !mFrameCallback) {
+      MOZ_DIAGNOSTIC_ASSERT(!mIsMapped);
+      return;
+    }
+
+    MOZ_DIAGNOSTIC_ASSERT(aCallback == nullptr || mFrameCallback == aCallback);
+
     if (aCallback) {
       ClearFrameCallbackLocked(lock);
     }
@@ -265,35 +265,19 @@ void WaylandSurface::FrameCallbackHandler(struct wl_callback* aCallback,
       mBufferAttached = true;
     }
 
-    // We don't support emulated one-time callbacks
-    if (!emulatedCallback) {
-      cbs = std::move(mOneTimeFrameCallbackHandlers);
-    }
-    std::copy(mPersistentFrameCallbackHandlers.begin(),
-              mPersistentFrameCallbackHandlers.end(), back_inserter(cbs));
+    cb = mFrameCallbackHandler;
+
+    // Fire frame callback again if there's any pending frame callback
+    RequestFrameCallbackLocked(lock);
   }
 
   // We can't run the callbacks under WaylandSurfaceLock
-#ifdef MOZ_LOGGING
-  int callbackNum = 0;
-#endif
-  for (auto const& cb : cbs) {
-    LOGVERBOSE("  frame callback fire [%d]", callbackNum++);
-    const auto& [callback, runEmulated] = cb;
-    if (emulatedCallback && !runEmulated) {
-      continue;
-    }
-    callback(aCallback, aTime);
+  LOGVERBOSE("  frame callback fire");
+  if (emulatedCallback && !cb.mEmulated) {
+    return;
   }
-
-  // Fire frame callback again if there's any pending frame callback
-  if (!mPersistentFrameCallbackHandlers.empty() ||
-      !mOneTimeFrameCallbackHandlers.empty()) {
-    bool enableCallbackEmulation = emulatedCallback || aRoutedFromChildSurface;
-
-    WaylandSurfaceLock lock(this);
-    RequestFrameCallbackLocked(
-        lock, enableCallbackEmulation && IsEmulatedFrameCallbackPending());
+  if (cb.IsSet()) {
+    cb.mCb(aCallback, aTime);
   }
 }
 
@@ -309,21 +293,33 @@ static const struct wl_callback_listener sWaylandSurfaceFrameListener = {
     ::FrameCallbackHandler};
 
 void WaylandSurface::RequestFrameCallbackLocked(
-    const WaylandSurfaceLock& aProofOfLock, bool aRequestEmulated) {
+    const WaylandSurfaceLock& aProofOfLock) {
   LOGVERBOSE(
-      "WaylandSurface::RequestFrameCallbackLocked(), mapped %d emulate "
-      "%d mFrameCallback %d",
-      !!mIsMapped, aRequestEmulated, !!mFrameCallback);
+      "WaylandSurface::RequestFrameCallbackLocked(), enabled %d mapped %d "
+      " mFrameCallback %d",
+      mFrameCallbackEnabled, !!mIsMapped, !!mFrameCallback);
 
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
 
-  // Frame callback will be added by initial frame callback after Map
-  // or we're unmapped/hidden.
-  if (!mIsReadyToDraw) {
+  // Frame callback will be added by Map.
+  if (!mIsMapped) {
     return;
   }
 
-  if (!mFrameCallbackEnabled) {
+  if (mPendingOpaqueRegion && !mOpaqueRegionFrameCallback) {
+    LOGVERBOSE(
+        "WaylandSurface::RequestFrameCallbackLocked(): add opaque frame "
+        "callback handler");
+    static const struct wl_callback_listener listener{
+        [](void* aData, struct wl_callback* callback, uint32_t time) {
+          RefPtr waylandSurface = static_cast<WaylandSurface*>(aData);
+          waylandSurface->OpaqueCallbackHandler();
+        }};
+    mOpaqueRegionFrameCallback = wl_surface_frame(mSurface);
+    wl_callback_add_listener(mOpaqueRegionFrameCallback, &listener, this);
+  }
+
+  if (!mFrameCallbackEnabled || !mFrameCallbackHandler.IsSet()) {
     return;
   }
 
@@ -336,8 +332,12 @@ void WaylandSurface::RequestFrameCallbackLocked(
     mSurfaceNeedsCommit = true;
   }
 
-  // Emulate callbacks for empty wl_surfaces only
-  if (aRequestEmulated && !mBufferAttached && !mFrameCheckTimerID) {
+  // Request frame callback emulation if:
+  // - we have registered any emulated frame callbacks
+  // - we don't have buffer attached so we can't get regular frame callback
+  // - emulated frame callback is not already pending
+  if (HasEmulatedFrameCallbackLocked(aProofOfLock) && !mBufferAttached &&
+      !mEmulatedFrameCallbackTimerID) {
     LOGVERBOSE(
         "WaylandSurface::RequestFrameCallbackLocked() emulated, schedule "
         "next check");
@@ -347,15 +347,22 @@ void WaylandSurface::RequestFrameCallbackLocked(
         [this, self = RefPtr{this}]() {
           MOZ_DIAGNOSTIC_ASSERT(NS_IsMainThread());
           WaylandSurfaceLock lock(this);
-          if (mIsMapped && !mFrameCheckTimerID) {
-            mFrameCheckTimerID = g_timeout_add(
-                sFrameCheckTimeoutMs,
+          if (mIsMapped && !mEmulatedFrameCallbackTimerID) {
+            mIsPendingGdkCleanup = true;
+            mEmulatedFrameCallbackTimerID = g_timeout_add(
+                sEmulatedFrameCallbackTimeoutMs,
                 [](void* data) -> gint {
                   RefPtr surface = static_cast<WaylandSurface*>(data);
-                  LOGS_VERBOSE("[%p]: WaylandSurface::Fallback frame callback",
+                  LOGS_VERBOSE("[%p]: WaylandSurface emulated frame callbacks",
                                surface->GetLoggingWidget());
                   // Clear timer ID as we're going to remove this timer
-                  surface->mFrameCheckTimerID = 0;
+                  surface->mEmulatedFrameCallbackTimerID = 0;
+
+                  if (!surface->mGdkAfterPaintId &&
+                      !surface->mIsOpaqueSurfaceHandlerSet) {
+                    surface->mIsPendingGdkCleanup = false;
+                  }
+
                   surface->FrameCallbackHandler(
                       nullptr, 0, /* aRoutedFromChildSurface */ false);
                   return G_SOURCE_REMOVE;
@@ -372,33 +379,28 @@ void WaylandSurface::ClearFrameCallbackLocked(
   MozClearPointer(mFrameCallback, wl_callback_destroy);
 }
 
-void WaylandSurface::AddOneTimeFrameCallbackLocked(
-    const WaylandSurfaceLock& aProofOfLock,
-    const std::function<void(wl_callback*, uint32_t)>& aFrameCallbackHandler) {
+void WaylandSurface::ClearFrameCallbackHandlerLocked(
+    const WaylandSurfaceLock& aProofOfLock) {
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
-  LOGWAYLAND("WaylandSurface::AddOneTimeFrameCallbackLocked()");
-
-  mOneTimeFrameCallbackHandlers.push_back(
-      FrameCallback{aFrameCallbackHandler, false});
-  RequestFrameCallbackLocked(aProofOfLock, /* aEmulateFrameCallback */ false);
+  mFrameCallbackHandler = FrameCallback{};
 }
 
-void WaylandSurface::AddPersistentFrameCallbackLocked(
+void WaylandSurface::SetFrameCallbackLocked(
     const WaylandSurfaceLock& aProofOfLock,
     const std::function<void(wl_callback*, uint32_t)>& aFrameCallbackHandler,
     bool aEmulateFrameCallback) {
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
-  LOGWAYLAND("WaylandSurface::AddPersistentFrameCallbackLocked()");
 
-  mPersistentFrameCallbackHandlers.push_back(
-      FrameCallback{aFrameCallbackHandler, aEmulateFrameCallback});
-  RequestFrameCallbackLocked(aProofOfLock, aEmulateFrameCallback);
+  LOGWAYLAND("WaylandSurface::SetFrameCallbackLocked()");
+
+  mFrameCallbackHandler =
+      FrameCallback{aFrameCallbackHandler, aEmulateFrameCallback};
+  RequestFrameCallbackLocked(aProofOfLock);
 }
 
-void WaylandSurface::SetFrameCallbackState(bool aEnabled) {
+void WaylandSurface::SetFrameCallbackStateLocked(
+    const WaylandSurfaceLock& aProofOfLock, bool aEnabled) {
   LOGWAYLAND("WaylandSurface::SetFrameCallbackState() state %d", aEnabled);
-
-  WaylandSurfaceLock lock(this);
   if (mFrameCallbackEnabled == aEnabled) {
     return;
   }
@@ -406,13 +408,20 @@ void WaylandSurface::SetFrameCallbackState(bool aEnabled) {
 
   // If there's any frame callback waiting, register the handler.
   if (mFrameCallbackEnabled) {
-    if (!mPersistentFrameCallbackHandlers.empty() ||
-        !mOneTimeFrameCallbackHandlers.empty()) {
-      RequestFrameCallbackLocked(lock, IsEmulatedFrameCallbackPending());
-    }
+    RequestFrameCallbackLocked(aProofOfLock);
   } else {
-    ClearFrameCallbackLocked(lock);
+    ClearFrameCallbackLocked(aProofOfLock);
   }
+  if (mFrameCallbackStateHandler) {
+    mFrameCallbackStateHandler(aEnabled);
+  }
+}
+
+void WaylandSurface::SetFrameCallbackStateHandlerLocked(
+    const WaylandSurfaceLock& aProofOfLock,
+    const std::function<void(bool)>& aFrameCallbackStateHandler) {
+  MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
+  mFrameCallbackStateHandler = aFrameCallbackStateHandler;
 }
 
 bool WaylandSurface::CreateViewportLocked(
@@ -438,37 +447,50 @@ bool WaylandSurface::CreateViewportLocked(
   return !!mViewport;
 }
 
+void WaylandSurface::EnableDMABufFormatsLocked(
+    const WaylandSurfaceLock& aProofOfLock,
+    const std::function<void(DMABufFormats*)>& aFormatRefreshCB) {
+  // Ignore DMABuf feedback requests if we export dmabuf surfaces
+  // directly from EGLImage.
+  if (gfx::gfxVars::UseDMABufSurfaceExport()) {
+    return;
+  }
+
+  mUseDMABufFormats = true;
+  mDMABufFormatRefreshCallback = aFormatRefreshCB;
+
+  // We'll set up on Map
+  if (!mIsMapped) {
+    return;
+  }
+
+  mFormats = CreateDMABufFeedbackFormats(mSurface, aFormatRefreshCB);
+  if (!mFormats) {
+    LOGWAYLAND(
+        "WaylandSurface::SetDMABufFormatsLocked(): Failed to get DMABuf "
+        "formats!");
+  }
+}
+
+void WaylandSurface::DisableDMABufFormatsLocked(
+    const WaylandSurfaceLock& aProofOfLock) {
+  mUseDMABufFormats = false;
+  mDMABufFormatRefreshCallback = nullptr;
+  mFormats = nullptr;
+}
+
 bool WaylandSurface::MapLocked(const WaylandSurfaceLock& aProofOfLock,
-                               GdkWindow* aGdkWindow,
                                wl_surface* aParentWLSurface,
                                WaylandSurfaceLock* aParentWaylandSurfaceLock,
                                gfx::IntPoint aSubsurfacePosition,
-                               bool aCommitToParent, bool aSubsurfaceDesync,
-                               bool aRegisterAsOpaqueSurface) {
+                               bool aSubsurfaceDesync,
+                               bool aUseReadyToDrawCallback) {
   LOGWAYLAND("WaylandSurface::MapLocked()");
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
-
-  // We're already mapped, so just update subsurface position.
-  if (mIsMapped) {
-    if (mCommitToParentSurface) {
-      return true;
-    }
-    wl_surface* newParentSurface =
-        aParentWLSurface
-            ? aParentWLSurface
-            : aParentWaylandSurfaceLock->GetWaylandSurface()->mSurface;
-    MOZ_RELEASE_ASSERT(mParentSurface == newParentSurface);
-    MoveLocked(aProofOfLock, aSubsurfacePosition);
-    return true;
-  }
-
+  MOZ_DIAGNOSTIC_ASSERT(!mIsMapped, "Already mapped?");
   MOZ_DIAGNOSTIC_ASSERT(!(aParentWLSurface && aParentWaylandSurfaceLock),
                         "Only one parent can be used.");
-  MOZ_DIAGNOSTIC_ASSERT(aGdkWindow,
-                        "Missing parent GdkWindow, parent is unmapped?");
   MOZ_DIAGNOSTIC_ASSERT(!mSurface && !mSubsurface, "Already mapped?");
-
-  mGdkWindow = aGdkWindow;
 
   if (aParentWLSurface) {
     mParentSurface = aParentWLSurface;
@@ -479,22 +501,12 @@ bool WaylandSurface::MapLocked(const WaylandSurfaceLock& aProofOfLock,
     mParentSurface = mParent->mSurface;
   }
 
-  mCommitToParentSurface = aCommitToParent;
   mSubsurfacePosition = aSubsurfacePosition;
-
-  if (mCommitToParentSurface) {
-    LOGWAYLAND("    commit to parent");
-    mIsMapped = true;
-    mSurface = mParentSurface;
-    NS_DispatchToCurrentThread(NS_NewRunnableFunction(
-        "InitialFrameCallbackHandler", [self = RefPtr{this}]() {
-          self->InitialFrameCallbackHandler(nullptr);
-        }));
-    return true;
-  }
 
   // Created wl_surface is without buffer attached
   mBufferAttached = false;
+  mLatestAttachedBuffer = 0;
+
   struct wl_compositor* compositor = WaylandDisplayGet()->GetCompositor();
   mSurface = wl_compositor_create_surface(compositor);
   if (!mSurface) {
@@ -509,27 +521,32 @@ bool WaylandSurface::MapLocked(const WaylandSurfaceLock& aProofOfLock,
     LOGWAYLAND("    Failed - can't create sub-surface!");
     return false;
   }
+  mSubsurfaceDesync = aSubsurfaceDesync;
   if (aSubsurfaceDesync) {
     wl_subsurface_set_desync(mSubsurface);
   }
   wl_subsurface_set_position(mSubsurface, mSubsurfacePosition.x,
                              mSubsurfacePosition.y);
 
-  mInitialFrameCallback = wl_surface_frame(mParentSurface);
-  wl_callback_add_listener(mInitialFrameCallback,
-                           &sWaylandSurfaceInitialFrameListener, this);
-  LOGWAYLAND("    created frame callback ID %d\n",
-             wl_proxy_get_id((struct wl_proxy*)mInitialFrameCallback));
+  if (aUseReadyToDrawCallback) {
+    mReadyToDrawFrameCallback = wl_surface_frame(mParentSurface);
+    wl_callback_add_listener(mReadyToDrawFrameCallback,
+                             &sWaylandSurfaceReadyToDrawFrameListener, this);
+    LOGWAYLAND("    created ready to draw frame callback ID %d\n",
+               wl_proxy_get_id((struct wl_proxy*)mReadyToDrawFrameCallback));
+  }
+
+  LOGWAYLAND("  register frame callback");
+  RequestFrameCallbackLocked(aProofOfLock);
 
   CommitLocked(aProofOfLock, /* aForceCommit */ true,
                /* aForceDisplayFlush */ true);
 
-  if (aRegisterAsOpaqueSurface) {
-    MOZ_DIAGNOSTIC_ASSERT(mGdkWindow);
-    AddOpaqueSurfaceHandlerLocked(aProofOfLock);
-  }
-
   mIsMapped = true;
+
+  if (mUseDMABufFormats) {
+    EnableDMABufFormatsLocked(aProofOfLock, mDMABufFormatRefreshCallback);
+  }
 
   LOGWAYLAND("    created surface %p ID %d", (void*)mSurface,
              wl_proxy_get_id((struct wl_proxy*)mSurface));
@@ -537,49 +554,80 @@ bool WaylandSurface::MapLocked(const WaylandSurfaceLock& aProofOfLock,
 }
 
 bool WaylandSurface::MapLocked(const WaylandSurfaceLock& aProofOfLock,
-                               GdkWindow* aGdkWindow,
                                wl_surface* aParentWLSurface,
-                               gfx::IntPoint aSubsurfacePosition,
-                               bool aCommitToParent) {
-  return MapLocked(aProofOfLock, aGdkWindow, aParentWLSurface, nullptr,
-                   aSubsurfacePosition, aCommitToParent,
-                   /* aSubsurfaceDesync */ true,
-                   /* aRegisterAsOpaqueSurface */ true);
+                               gfx::IntPoint aSubsurfacePosition) {
+  return MapLocked(aProofOfLock, aParentWLSurface, nullptr, aSubsurfacePosition,
+                   /* aSubsurfaceDesync */ true);
 }
 
 bool WaylandSurface::MapLocked(const WaylandSurfaceLock& aProofOfLock,
-                               GdkWindow* aGdkWindow,
                                WaylandSurfaceLock* aParentWaylandSurfaceLock,
                                gfx::IntPoint aSubsurfacePosition) {
-  return MapLocked(aProofOfLock, aGdkWindow, nullptr, aParentWaylandSurfaceLock,
+  return MapLocked(aProofOfLock, nullptr, aParentWaylandSurfaceLock,
                    aSubsurfacePosition,
-                   /* aCommitToParent */ false,
-                   /* aSubsurfaceDesync */ true,
-                   /* aRegisterAsOpaqueSurface */ false);
+                   /* aSubsurfaceDesync */ false,
+                   /* aUseReadyToDrawCallback */ false);
 }
 
-void WaylandSurface::Unmap() {
+void WaylandSurface::SetUnmapCallbackLocked(
+    const WaylandSurfaceLock& aProofOfLock,
+    const std::function<void(void)>& aUnmapCB) {
+  mUnmapCallback = aUnmapCB;
+}
+
+void WaylandSurface::ClearUnmapCallbackLocked(
+    const WaylandSurfaceLock& aProofOfLock) {
+  mUnmapCallback = nullptr;
+}
+
+void WaylandSurface::RunUnmapCallback() {
+  AssertIsOnMainThread();
+  MOZ_DIAGNOSTIC_ASSERT(
+      mIsMapped, "RunUnmapCallback is supposed to run before surface unmap!");
+  if (mUnmapCallback) {
+    mUnmapCallback();
+  }
+}
+
+void WaylandSurface::GdkCleanUpLocked(const WaylandSurfaceLock& aProofOfLock) {
+  LOGWAYLAND("WaylandSurface::GdkCleanUp()");
+  AssertIsOnMainThread();
+  MOZ_DIAGNOSTIC_ASSERT(mSurface);
+  if (mGdkWindow) {
+    RemoveOpaqueSurfaceHandlerLocked(aProofOfLock);
+    mGdkWindow = nullptr;
+  }
+  MozClearHandleID(mEmulatedFrameCallbackTimerID, g_source_remove);
+
+  mIsPendingGdkCleanup = false;
+  if (!mIsMapped) {
+    MozClearPointer(mSurface, wl_surface_destroy);
+  }
+}
+
+void WaylandSurface::ReleaseAllWaylandTransactionsLocked(
+    WaylandSurfaceLock& aSurfaceLock) {
+  LOGWAYLAND("WaylandSurface::ReleaseAllWaylandTransactionsLocked(), num %d",
+             (int)mBufferTransactions.Length());
+  MOZ_DIAGNOSTIC_ASSERT(!mIsMapped);
+  auto transactions = std::move(mBufferTransactions);
+  MOZ_ASSERT(mBufferTransactions.IsEmpty());
+  for (auto& transaction : transactions) {
+    transaction->DeleteTransactionLocked(aSurfaceLock);
+  }
+}
+
+void WaylandSurface::UnmapLocked(WaylandSurfaceLock& aSurfaceLock) {
   if (!mIsMapped) {
     return;
   }
-
-  WaylandSurfaceLock lock(this);
-  LOGWAYLAND("WaylandSurface::Unmap()");
   mIsMapped = false;
 
-  // If mCommitToParentSurface is set, mSurface may be already deleted as
-  // unamp/hide Gtk handler is called before us and we can't do anything
-  // with it (at least I don't know how to override it).
-  // So make it cleat and don't use it.
-  // It doesn't matter much as we use direct rendering for D&D popups only.
-  if (mCommitToParentSurface) {
-    mSurface = nullptr;
-  }
+  LOGWAYLAND("WaylandSurface::UnmapLocked()");
 
-  ClearInitialDrawCallbacksLocked(lock);
-  RemoveOpaqueSurfaceHandlerLocked(lock);
-  ClearFrameCallbackLocked(lock);
-  ClearScaleLocked(lock);
+  ClearReadyToDrawCallbacksLocked(aSurfaceLock);
+  ClearFrameCallbackLocked(aSurfaceLock);
+  ClearScaleLocked(aSurfaceLock);
 
   MozClearPointer(mViewport, wp_viewport_destroy);
   mViewportDestinationSize = gfx::IntSize(-1, -1);
@@ -590,28 +638,59 @@ void WaylandSurface::Unmap() {
   MozClearPointer(tmp, wl_egl_window_destroy);
   MozClearPointer(mFractionalScaleListener, wp_fractional_scale_v1_destroy);
   MozClearPointer(mSubsurface, wl_subsurface_destroy);
-  MozClearPointer(mSurface, wl_surface_destroy);
+  MozClearPointer(mColorSurface, wp_color_management_surface_v1_destroy);
+  MozClearPointer(mColorRepresentationSurface,
+                  wp_color_representation_surface_v1_destroy);
+  MozClearPointer(mImageDescription, wp_image_description_v1_destroy);
+  mParentSurface = nullptr;
+  mFormats = nullptr;
 
-  // Remove references to WaylandBuffers attached to mSurface.
-  // We may not get buffer release callback when wl_surface is destroyed.
-  // Also compositors may fail to send wl_buffer release callback sometime
-  // which leads to memleaks.
-  mAttachedBuffers.Clear();
+  MozClearPointer(mPendingOpaqueRegion, wl_region_destroy);
+  MozClearPointer(mOpaqueRegionFrameCallback, wl_callback_destroy);
 
-  mGdkWindow = nullptr;
+  // We can't release mSurface if it's used by Gdk for frame callback routing,
+  // it will be released at GdkCleanUpLocked().
+  if (!mIsPendingGdkCleanup) {
+    MozClearPointer(mSurface, wl_surface_destroy);
+  }
+
   mIsReadyToDraw = false;
   mBufferAttached = false;
-  MozClearHandleID(mFrameCheckTimerID, g_source_remove);
+
+  // Remove references to WaylandBuffers attached to mSurface,
+  // we don't want to get any buffer release callback when we're unmapped.
+  ReleaseAllWaylandTransactionsLocked(aSurfaceLock);
+
+  // Add ref until all events are processed
+  AddRef();
+  static const struct wl_callback_listener listener{
+      [](void* aData, struct wl_callback* callback, uint32_t time) {
+        RefPtr surface = dont_AddRef(static_cast<WaylandSurface*>(aData));
+        LOGS_VERBOSE("WaylandSurface::UnmapLocked() finished callback [%p] ",
+                     aData);
+      }};
+  wl_callback_add_listener(wl_display_sync(WaylandDisplayGetWLDisplay()),
+                           &listener, this);
 }
 
 void WaylandSurface::Commit(WaylandSurfaceLock* aProofOfLock, bool aForceCommit,
                             bool aForceDisplayFlush) {
   MOZ_DIAGNOSTIC_ASSERT(aProofOfLock == mSurfaceLock);
+
   // mSurface may be already deleted, see WaylandSurface::Unmap();
   if (mSurface && (aForceCommit || mSurfaceNeedsCommit)) {
     LOGVERBOSE(
-        "WaylandSurface::Commit() needs commit %d, force commit %d flush %d",
-        mSurfaceNeedsCommit, aForceCommit, aForceDisplayFlush);
+        "WaylandSurface::Commit() allowed [%d] needs commit %d, force commit "
+        "%d flush %d",
+        mCommitAllowed, !!mSurfaceNeedsCommit, aForceCommit,
+        aForceDisplayFlush);
+    if (!mCommitAllowed) {
+      return;
+    }
+    if (!mSubsurfaceDesync && mParent) {
+      LOGVERBOSE("  request force commit to parent [%p]", mParent.get());
+      mParent->ForceCommit();
+    }
     mSurfaceNeedsCommit = false;
     wl_surface_commit(mSurface);
     if (aForceDisplayFlush) {
@@ -626,11 +705,11 @@ void WaylandSurface::CommitLocked(const WaylandSurfaceLock& aProofOfLock,
 }
 
 void WaylandSurface::MoveLocked(const WaylandSurfaceLock& aProofOfLock,
-                                gfx::IntPoint& aPosition) {
+                                gfx::IntPoint aPosition) {
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
   MOZ_DIAGNOSTIC_ASSERT(mIsMapped);
 
-  if (mSubsurfacePosition == aPosition || mCommitToParentSurface) {
+  if (mSubsurfacePosition == aPosition) {
     return;
   }
 
@@ -655,29 +734,14 @@ bool WaylandSurface::DisableUserInputLocked(
   return true;
 }
 
-void WaylandSurface::SetOpaqueRegionLocked(
-    const WaylandSurfaceLock& aProofOfLock, const gfx::IntRegion& aRegion) {
-  MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
-  if (!mSurface || !IsOpaqueRegionEnabled()) {
-    return;
-  }
-  // Region should be in surface-logical coordinates, so we need to divide by
-  // the buffer scale. We use round-in in order to be safe with subpixels.
-  UnknownScaleFactor scale(GetScaleSafe());
-  wl_region* region =
-      wl_compositor_create_region(WaylandDisplayGet()->GetCompositor());
-  for (auto iter = aRegion.RectIter(); !iter.Done(); iter.Next()) {
-    const auto& rect = gfx::RoundedIn(iter.Get().ToUnknownRect() / scale);
-    wl_region_add(region, rect.x, rect.y, rect.Width(), rect.Height());
-  }
-  wl_surface_set_opaque_region(mSurface, region);
-  wl_region_destroy(region);
-  mSurfaceNeedsCommit = true;
-}
-
-void WaylandSurface::SetOpaqueRegion(const gfx::IntRegion& aRegion) {
+void WaylandSurface::OpaqueCallbackHandler() {
   WaylandSurfaceLock lock(this);
-  SetOpaqueRegionLocked(lock, aRegion);
+  if (mPendingOpaqueRegion) {
+    LOGVERBOSE("WaylandSurface::OpaqueCallbackHandler()");
+    wl_surface_set_opaque_region(mSurface, mPendingOpaqueRegion);
+    MozClearPointer(mPendingOpaqueRegion, wl_region_destroy);
+    mSurfaceNeedsCommit = true;
+  }
 }
 
 void WaylandSurface::SetOpaqueLocked(const WaylandSurfaceLock& aProofOfLock) {
@@ -685,12 +749,56 @@ void WaylandSurface::SetOpaqueLocked(const WaylandSurfaceLock& aProofOfLock) {
   if (!mSurface || !IsOpaqueRegionEnabled()) {
     return;
   }
-  wl_region* region =
+  LOGVERBOSE("WaylandSurface::SetOpaqueLocked()");
+  MozClearPointer(mPendingOpaqueRegion, wl_region_destroy);
+  mPendingOpaqueRegion =
       wl_compositor_create_region(WaylandDisplayGet()->GetCompositor());
-  wl_region_add(region, 0, 0, INT32_MAX, INT32_MAX);
-  wl_surface_set_opaque_region(mSurface, region);
-  wl_region_destroy(region);
-  mSurfaceNeedsCommit = true;
+  wl_region_add(mPendingOpaqueRegion, 0, 0, INT32_MAX, INT32_MAX);
+  RequestFrameCallbackLocked(aProofOfLock);
+}
+
+void WaylandSurface::SetOpaqueRegionLocked(
+    const WaylandSurfaceLock& aProofOfLock, const gfx::IntRegion& aRegion) {
+  MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
+  if (!mSurface || !IsOpaqueRegionEnabled()) {
+    return;
+  }
+
+  LOGVERBOSE("WaylandSurface::SetOpaqueRegionLocked()");
+
+  // Region should be in surface-logical coordinates, so we need to divide by
+  // the buffer scale. We use round-in in order to be safe with subpixels.
+  UnknownScaleFactor scale(GetScale());
+
+  MozClearPointer(mPendingOpaqueRegion, wl_region_destroy);
+  mPendingOpaqueRegion =
+      wl_compositor_create_region(WaylandDisplayGet()->GetCompositor());
+  for (auto iter = aRegion.RectIter(); !iter.Done(); iter.Next()) {
+    const auto& rect = gfx::RoundedIn(iter.Get().ToUnknownRect() / scale);
+    wl_region_add(mPendingOpaqueRegion, rect.x, rect.y, rect.Width(),
+                  rect.Height());
+    LOGVERBOSE("  region [%d, %d] -> [%d x %d]", rect.x, rect.y, rect.Width(),
+               rect.Height());
+  }
+  RequestFrameCallbackLocked(aProofOfLock);
+}
+
+void WaylandSurface::SetOpaqueRegion(const gfx::IntRegion& aRegion) {
+  WaylandSurfaceLock lock(this);
+  SetOpaqueRegionLocked(lock, aRegion);
+}
+
+void WaylandSurface::ClearOpaqueRegionLocked(
+    const WaylandSurfaceLock& aProofOfLock) {
+  MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
+  if (!mSurface) {
+    return;
+  }
+  LOGVERBOSE("WaylandSurface::ClearOpaqueLocked()");
+  MozClearPointer(mPendingOpaqueRegion, wl_region_destroy);
+  mPendingOpaqueRegion =
+      wl_compositor_create_region(WaylandDisplayGet()->GetCompositor());
+  RequestFrameCallbackLocked(aProofOfLock);
 }
 
 void WaylandSurface::FractionalScaleHandler(void* data,
@@ -769,11 +877,7 @@ void WaylandSurface::ClearScaleLocked(const WaylandSurfaceLock& aProofOfLock) {
 void WaylandSurface::SetCeiledScaleLocked(
     const WaylandSurfaceLock& aProofOfLock, int aScreenCeiledScale) {
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
-
-  // Allow to set scale for unmapped surfaces unconditionally.
-  // It sets initial scale factor so we have something to work with.
-  if (!mIsMapped || IsCeiledScaleLocked(aProofOfLock)) {
-    // mScreenScale = (double)aScreenCeiledScale;
+  if (IsCeiledScaleLocked(aProofOfLock)) {
     mScreenScale = aScreenCeiledScale;
     LOGWAYLAND("WaylandSurface::SetCeiledScaleLocked() scale %f",
                (double)mScreenScale);
@@ -797,20 +901,26 @@ void WaylandSurface::SetSizeLocked(const WaylandSurfaceLock& aProofOfLock,
 void WaylandSurface::SetViewPortDestLocked(
     const WaylandSurfaceLock& aProofOfLock, gfx::IntSize aDestSize) {
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
-  if (mViewport) {
-    if (mViewportDestinationSize == aDestSize) {
-      return;
-    }
-    LOGWAYLAND("WaylandSurface::SetViewPortDestLocked(): Size [%d x %d]",
-               aDestSize.width, aDestSize.height);
-    mViewportDestinationSize = aDestSize;
-    if (!mViewportDestinationSize.width || !mViewportDestinationSize.height) {
-      mViewportDestinationSize.width = mViewportDestinationSize.height = -1;
-    }
-    wp_viewport_set_destination(mViewport, mViewportDestinationSize.width,
-                                mViewportDestinationSize.height);
-    mSurfaceNeedsCommit = true;
+  if (!mViewport) {
+    return;
   }
+  if (mViewportDestinationSize == aDestSize) {
+    return;
+  }
+  LOGWAYLAND("WaylandSurface::SetViewPortDestLocked(): Size [%d x %d]",
+             aDestSize.width, aDestSize.height);
+  if (aDestSize.width < 1 || aDestSize.height < 1) {
+    NS_WARNING(
+        nsPrintfCString(
+            "WaylandSurface::SetViewPortDestLocked(%s): Wrong coordinates!",
+            ToString(aDestSize).c_str())
+            .get());
+    aDestSize.width = aDestSize.height = -1;
+  }
+  mViewportDestinationSize = aDestSize;
+  wp_viewport_set_destination(mViewport, mViewportDestinationSize.width,
+                              mViewportDestinationSize.height);
+  mSurfaceNeedsCommit = true;
 }
 
 void WaylandSurface::SetViewPortSourceRectLocked(
@@ -824,6 +934,16 @@ void WaylandSurface::SetViewPortSourceRectLocked(
   LOGWAYLAND(
       "WaylandSurface::SetViewPortSourceRectLocked(): [%f, %f] -> [%f x %f]",
       aRect.x, aRect.y, aRect.width, aRect.height);
+
+  // Don't throw protocol error with bad coords
+  if (aRect.x < 0 || aRect.y < 0 || aRect.width < 1 || aRect.height < 1) {
+    NS_WARNING(nsPrintfCString("WaylandSurface::SetViewPortSourceRectLocked(%s)"
+                               ": Wrong coordinates!",
+                               ToString(aRect).c_str())
+                   .get());
+    aRect.x = aRect.y = aRect.width = aRect.height = -1;
+  }
+
   mViewportSourceRect = aRect;
   wp_viewport_set_source(
       mViewport, wl_fixed_from_double(aRect.x), wl_fixed_from_double(aRect.y),
@@ -837,6 +957,7 @@ wl_surface* WaylandSurface::Lock(WaylandSurfaceLock* aWaylandSurfaceLock)
     // which we want.
     MOZ_NO_THREAD_SAFETY_ANALYSIS {
   mMutex.Lock();
+  MOZ_DIAGNOSTIC_ASSERT(!mSurfaceLock);
   mSurfaceLock = aWaylandSurfaceLock;
   return mIsReadyToDraw ? mSurface : nullptr;
 }
@@ -854,10 +975,24 @@ void WaylandSurface::Unlock(struct wl_surface** aSurface,
   mMutex.Unlock();
 }
 
-void WaylandSurface::OpaqueSurfaceHandler(GdkFrameClock* aClock, void* aData) {
+void WaylandSurface::SetGdkCommitCallbackLocked(
+    const WaylandSurfaceLock& aProofOfLock,
+    const std::function<void(void)>& aGdkCommitCB) {
+  mGdkCommitCallback = aGdkCommitCB;
+}
+
+void WaylandSurface::ClearGdkCommitCallbackLocked(
+    const WaylandSurfaceLock& aProofOfLock) {
+  mGdkCommitCallback = nullptr;
+}
+
+void WaylandSurface::AfterPaintHandler(GdkFrameClock* aClock, void* aData) {
   auto* waylandSurface = static_cast<WaylandSurface*>(aData);
   if (waylandSurface->IsMapped()) {
-    LOGS("[%p]: WaylandSurface::OpaqueSurfaceHandler()",
+    if (waylandSurface->mGdkCommitCallback) {
+      waylandSurface->mGdkCommitCallback();
+    }
+    LOGS("[%p]: WaylandSurface::AfterPaintHandler()",
          waylandSurface->mLoggingWidget);
     WaylandSurfaceLock lock(waylandSurface);
     waylandSurface->CommitLocked(lock, /* aForceCommit */ true);
@@ -865,17 +1000,19 @@ void WaylandSurface::OpaqueSurfaceHandler(GdkFrameClock* aClock, void* aData) {
 }
 
 bool WaylandSurface::AddOpaqueSurfaceHandlerLocked(
-    const WaylandSurfaceLock& aProofOfLock, bool aRegisterCommitHandler) {
+    const WaylandSurfaceLock& aProofOfLock, GdkWindow* aGdkWindow,
+    bool aRegisterCommitHandler) {
   if (!IsOpaqueRegionEnabled() || mIsOpaqueSurfaceHandlerSet) {
     return false;
   }
 
   LOGWAYLAND(
-      "WaylandSurface::AddOpaqueSurfaceHandlerLocked() aRegisterCommitHandler "
-      "%d",
+      "WaylandSurface::AddOpaqueSurfaceHandlerLocked() "
+      "aRegisterCommitHandler %d",
       aRegisterCommitHandler);
-
   AssertIsOnMainThread();
+
+  mGdkWindow = aGdkWindow;
   sGdkWaylandWindowAddCallbackSurface(mGdkWindow, mSurface);
   mIsOpaqueSurfaceHandlerSet = true;
 
@@ -883,8 +1020,10 @@ bool WaylandSurface::AddOpaqueSurfaceHandlerLocked(
     MOZ_DIAGNOSTIC_ASSERT(!mGdkAfterPaintId);
     mGdkAfterPaintId = g_signal_connect_after(
         gdk_window_get_frame_clock(mGdkWindow), "after-paint",
-        G_CALLBACK(WaylandSurface::OpaqueSurfaceHandler), this);
+        G_CALLBACK(WaylandSurface::AfterPaintHandler), this);
   }
+
+  mIsPendingGdkCleanup = true;
   return true;
 }
 
@@ -920,7 +1059,7 @@ wl_egl_window* WaylandSurface::GetEGLWindow(nsIntSize aUnscaledSize) {
     return nullptr;
   }
 
-  auto scale = GetScaleSafe();
+  auto scale = GetScale();
   // TODO: Correct size rounding
   nsIntSize scaledSize((int)floor(aUnscaledSize.width * scale),
                        (int)floor(aUnscaledSize.height * scale));
@@ -956,7 +1095,7 @@ bool WaylandSurface::SetEGLWindowSize(nsIntSize aScaledSize) {
     return true;
   }
 
-  auto scale = GetScaleSafe();
+  auto scale = GetScale();
   // TODO: Avoid precision lost here? Load coordinates from window?
   nsIntSize unscaledSize((int)round(aScaledSize.width / scale),
                          (int)round(aScaledSize.height / scale));
@@ -978,16 +1117,9 @@ void WaylandSurface::InvalidateRegionLocked(
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
   MOZ_DIAGNOSTIC_ASSERT(mSurface);
 
-  if (mCommitToParentSurface) {
-    // When committing to parent surface we must use wl_surface_damage().
-    // A parent surface is created as v.3 object which does not support
-    // wl_surface_damage_buffer().
-    wl_surface_damage(mSurface, 0, 0, INT32_MAX, INT32_MAX);
-  } else {
-    for (auto iter = aInvalidRegion.RectIter(); !iter.Done(); iter.Next()) {
-      gfx::IntRect r = iter.Get();
-      wl_surface_damage_buffer(mSurface, r.x, r.y, r.width, r.height);
-    }
+  for (auto iter = aInvalidRegion.RectIter(); !iter.Done(); iter.Next()) {
+    gfx::IntRect r = iter.Get();
+    wl_surface_damage_buffer(mSurface, r.x, r.y, r.width, r.height);
   }
   mSurfaceNeedsCommit = true;
 }
@@ -996,98 +1128,130 @@ void WaylandSurface::InvalidateLocked(const WaylandSurfaceLock& aProofOfLock) {
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
   MOZ_DIAGNOSTIC_ASSERT(mSurface);
 
-  wl_surface_damage(mSurface, 0, 0, INT32_MAX, INT32_MAX);
+  wl_surface_damage_buffer(mSurface, 0, 0, INT32_MAX, INT32_MAX);
   mSurfaceNeedsCommit = true;
 }
 
-bool WaylandSurface::CheckAndRemoveWaylandBuffer(WaylandBuffer* aWaylandBuffer,
-                                                 bool aRemove) {
-  for (size_t i = 0; i < mAttachedBuffers.Length(); i++) {
-    if (mAttachedBuffers[i] == aWaylandBuffer) {
-      if (aRemove) {
-        MOZ_DIAGNOSTIC_ASSERT(!mAttachedBuffers[i]->IsAttached(),
-                              "Removing attached buffer!");
-        mAttachedBuffers.RemoveElementAt(i);
-      }
-      return true;
-    }
+void WaylandSurface::RemoveTransactionLocked(
+    const WaylandSurfaceLock& aProofOfLock,
+    RefPtr<BufferTransaction> aTransaction) {
+  // If we're called from
+  // ReleaseAllWaylandTransactionsLocked -> DeleteTransactionLocked
+  // then mBufferTransactions is empty.
+  if (mBufferTransactions.IsEmpty()) {
+    return;
   }
-  return false;
+  LOGVERBOSE("WaylandSurface::RemoveTransactionLocked() [%p]",
+             (void*)aTransaction);
+  MOZ_DIAGNOSTIC_ASSERT(aTransaction->IsDeleted());
+  [[maybe_unused]] bool removed =
+      mBufferTransactions.RemoveElement(aTransaction);
+  MOZ_DIAGNOSTIC_ASSERT(!mBufferTransactions.Contains(aTransaction));
 }
 
-bool WaylandSurface::AttachLocked(const WaylandSurfaceLock& aProofOfLock,
-                                  RefPtr<WaylandBuffer> aWaylandBuffer) {
-  MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
+BufferTransaction* WaylandSurface::GetNextTransactionLocked(
+    const WaylandSurfaceLock& aSurfaceLock, WaylandBuffer* aBuffer) {
+  auto* nextTransaction = aBuffer->GetTransaction(aSurfaceLock);
+  if (!nextTransaction) {
+    return nullptr;
+  }
+
+  // Iterate through transactions attached to this WaylandSurface
+  // and delete detached transactions which belongs to old (previously attached)
+  // WaylandBuffer.
+  auto transactions = std::move(mBufferTransactions);
+  bool addedNext = false;
+  // DeleteTransactionLocked() may delete BufferTransaction so
+  // iterate with ref taken.
+  for (auto t : transactions) {
+    LOGVERBOSE(
+        "WaylandSurface::GetNextTransactionLocked() transaction [%p] det %d "
+        "del %d",
+        t.get(), t->IsDetached(), t->IsDeleted());
+    if (t == nextTransaction) {
+      mBufferTransactions.AppendElement(nextTransaction);
+      addedNext = true;
+      continue;
+    }
+    MOZ_DIAGNOSTIC_ASSERT(!t->IsDeleted());
+    // Remove detached transactions from unused buffers.
+    if (t->IsDetached() && !t->MatchesBuffer(mLatestAttachedBuffer)) {
+      t->DeleteTransactionLocked(aSurfaceLock);
+    } else {
+      mBufferTransactions.AppendElement(t);
+    }
+  }
+  if (!addedNext) {
+    mBufferTransactions.AppendElement(nextTransaction);
+  }
+  return nextTransaction;
+}
+
+bool WaylandSurface::IsBufferAttached(WaylandBuffer* aBuffer) {
+  return mLatestAttachedBuffer == reinterpret_cast<uintptr_t>(aBuffer) &&
+         mBufferAttached;
+}
+
+bool WaylandSurface::AttachLocked(const WaylandSurfaceLock& aSurfaceLock,
+                                  RefPtr<WaylandBuffer> aBuffer) {
+  MOZ_DIAGNOSTIC_ASSERT(&aSurfaceLock == mSurfaceLock);
   MOZ_DIAGNOSTIC_ASSERT(mSurface);
 
-  wl_buffer* buffer = aWaylandBuffer->BorrowBuffer(this);
-  if (!buffer) {
-    LOGWAYLAND("WaylandSurface::AttachLocked() failed, BorrowBuffer() failed");
+  auto scale = GetScale();
+  LayoutDeviceIntSize bufferSize = aBuffer->GetSize();
+  // TODO: rounding?
+  SetSizeLocked(aSurfaceLock, gfx::IntSize(bufferSize.width, bufferSize.height),
+                gfx::IntSize((int)round(bufferSize.width / scale),
+                             (int)round(bufferSize.height / scale)));
+
+  LOGWAYLAND(
+      "WaylandSurface::AttachLocked() transactions [%d] WaylandBuffer [%p] "
+      "attached [%d] size [%d x %d] fractional scale %f",
+      (int)mBufferTransactions.Length(), aBuffer.get(), aBuffer->IsAttached(),
+      bufferSize.width, bufferSize.height, scale);
+
+  auto* transaction = GetNextTransactionLocked(aSurfaceLock, aBuffer);
+  if (!transaction) {
     return false;
   }
 
-  auto scale = GetScaleSafe();
-  LayoutDeviceIntSize bufferSize = aWaylandBuffer->GetSize();
-  // TODO: rounding?
-  SetSizeLocked(aProofOfLock, gfx::IntSize(bufferSize.width, bufferSize.height),
-                gfx::IntSize((int)round(bufferSize.width / scale),
-                             (int)round(bufferSize.height / scale)));
-  LOGWAYLAND(
-      "WaylandSurface::AttachLocked() WaylandBuffer [%p] size [%d x %d] "
-      "fractional scale %f",
-      aWaylandBuffer.get(), bufferSize.width, bufferSize.height, scale);
-
-  // Take reference to buffer until it's released by compositor
-  MOZ_DIAGNOSTIC_ASSERT(
-      !CheckAndRemoveWaylandBuffer(aWaylandBuffer, /* aRemove */ false),
-      "Wayland buffer is already attached?");
-  mAttachedBuffers.AppendElement(std::move(aWaylandBuffer));
-  if (mCommitToParentSurface) {
-    wl_surface_set_buffer_scale(mSurface, 1);
-  }
-  wl_surface_attach(mSurface, buffer, 0, 0);
-  mBufferAttached = true;
+  wl_surface_attach(mSurface, transaction->BufferBorrowLocked(aSurfaceLock), 0,
+                    0);
+  mLatestAttachedBuffer = reinterpret_cast<uintptr_t>(aBuffer.get());
   mSurfaceNeedsCommit = true;
+  mBufferAttached = true;
   return true;
 }
 
 void WaylandSurface::RemoveAttachedBufferLocked(
-    const WaylandSurfaceLock& aProofOfLock) {
-  MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
+    const WaylandSurfaceLock& aSurfaceLock) {
+  MOZ_DIAGNOSTIC_ASSERT(&aSurfaceLock == mSurfaceLock);
   MOZ_DIAGNOSTIC_ASSERT(mSurface);
 
   LOGWAYLAND("WaylandSurface::RemoveAttachedBufferLocked()");
 
-  // Set our size according to attached buffer
-  SetSizeLocked(aProofOfLock, gfx::IntSize(0, 0), gfx::IntSize(0, 0));
+  SetSizeLocked(aSurfaceLock, gfx::IntSize(0, 0), gfx::IntSize(0, 0));
   wl_surface_attach(mSurface, nullptr, 0, 0);
+  mLatestAttachedBuffer = 0;
   mSurfaceNeedsCommit = true;
   mBufferAttached = false;
-}
-
-void WaylandSurface::DetachedLocked(const WaylandSurfaceLock& aProofOfLock,
-                                    RefPtr<WaylandBuffer> aWaylandBuffer) {
-  LOGWAYLAND("WaylandSurface::DetachedLocked() WaylandBuffer [%p]",
-             aWaylandBuffer.get());
-  MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
-
-  if (!CheckAndRemoveWaylandBuffer(aWaylandBuffer, /* aRemove */ true)) {
-    MOZ_DIAGNOSTIC_ASSERT(false, "Wayland buffer is not attached?");
-    NS_WARNING(
-        "WaylandSurface::DetachedLocked(): Wayland buffer is not attached?");
-  }
 }
 
 // Place this WaylandSurface above aLowerSurface
 void WaylandSurface::PlaceAboveLocked(const WaylandSurfaceLock& aProofOfLock,
                                       WaylandSurfaceLock& aLowerSurfaceLock) {
-  LOGWAYLAND("WaylandSurface::PlaceAboveLocked() aLowerSurface [%p]",
+  LOGVERBOSE("WaylandSurface::PlaceAboveLocked() aLowerSurface [%p]",
              aLowerSurfaceLock.GetWaylandSurface());
   MOZ_DIAGNOSTIC_ASSERT(&aProofOfLock == mSurfaceLock);
   MOZ_DIAGNOSTIC_ASSERT(mSubsurface);
 
   // WaylandSurface is reffed by WaylandSurfaceLock
   WaylandSurface* lowerSurface = aLowerSurfaceLock.GetWaylandSurface();
+
+  // lowerSurface has to be sibling or child of this
+  MOZ_DIAGNOSTIC_ASSERT(lowerSurface->mParent == mParent ||
+                        lowerSurface->mParent == this);
+
   // It's possible that lowerSurface becomed unmapped. In such rare case
   // just skip the operation, we may be deleted anyway.
   if (lowerSurface->mSurface) {
@@ -1145,21 +1309,119 @@ double WaylandSurface::GetScale() {
     return scale;
   }
 
-  LOGVERBOSE("WaylandSurface::GetScale() no scale available");
-  return sNoScale;
-}
-
-double WaylandSurface::GetScaleSafe() {
-  double scale = GetScale();
-  if (scale != sNoScale) {
-    return scale;
-  }
-  return ScreenHelperGTK::GetGTKMonitorScaleFactor();
+  return ScreenHelperGTK::GetGTKMonitorFractionalScaleFactor();
 }
 
 void WaylandSurface::SetParentLocked(const WaylandSurfaceLock& aProofOfLock,
                                      RefPtr<WaylandSurface> aParent) {
   mParent = aParent;
+}
+
+void WaylandSurface::ImageDescriptionFailed(
+    void* aData, struct wp_image_description_v1* aImageDescription,
+    uint32_t aCause, const char* aMsg) {
+  RefPtr waylandSurface = dont_AddRef(static_cast<WaylandSurface*>(aData));
+  WaylandSurfaceLock lock(waylandSurface);
+  waylandSurface->mHDRSet = false;
+  LOGS("[%p] WaylandSurface::ImageDescriptionFailed()",
+       waylandSurface->mLoggingWidget);
+}
+
+void WaylandSurface::ImageDescriptionReady(
+    void* aData, struct wp_image_description_v1* aImageDescription,
+    uint32_t aIdentity) {
+  RefPtr waylandSurface = dont_AddRef(static_cast<WaylandSurface*>(aData));
+  WaylandSurfaceLock lock(waylandSurface);
+  wp_color_management_surface_v1_set_image_description(
+      waylandSurface->mColorSurface, waylandSurface->mImageDescription, 0);
+  waylandSurface->mHDRSet = true;
+  LOGS("[%p] WaylandSurface::ImageDescriptionReady()",
+       waylandSurface->mLoggingWidget);
+}
+
+static const struct wp_image_description_v1_listener
+    image_description_listener = {
+        WaylandSurface::ImageDescriptionFailed,
+        WaylandSurface::ImageDescriptionReady,
+};
+
+bool WaylandSurface::EnableColorManagementLocked(
+    const WaylandSurfaceLock& aProofOfLock) {
+  MOZ_DIAGNOSTIC_ASSERT(mIsMapped);
+  MOZ_DIAGNOSTIC_ASSERT(!mColorSurface);
+
+  auto* colorManager = WaylandDisplayGet()->GetColorManager();
+  if (!colorManager || !WaylandDisplayGet()->IsHDREnabled()) {
+    return false;
+  }
+
+  LOGWAYLAND("WaylandSurface::EnableColorManagementLocked()");
+
+  mColorSurface = wp_color_manager_v1_get_surface(colorManager, mSurface);
+
+  auto* params = wp_color_manager_v1_create_parametric_creator(colorManager);
+  wp_image_description_creator_params_v1_set_primaries_named(
+      params, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
+  wp_image_description_creator_params_v1_set_tf_named(
+      params, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
+  mImageDescription = wp_image_description_creator_params_v1_create(params);
+  // wp_image_description_creator_params_v1_create() consumes params
+  params = nullptr;
+
+  // AddRef this to keep it live until callback
+  AddRef();
+  wp_image_description_v1_add_listener(mImageDescription,
+                                       &image_description_listener, this);
+
+  return true;
+}
+
+static int YUVColorSpaceToWLColorCoeficients(
+    mozilla::gfx::YUVColorSpace aColorSpace) {
+  switch (aColorSpace) {
+    case gfx::YUVColorSpace::BT601:
+      return WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT601;
+    case gfx::YUVColorSpace::BT709:
+      return WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT709;
+    case gfx::YUVColorSpace::BT2020:
+      return WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_BT2020;
+    default:
+      MOZ_DIAGNOSTIC_CRASH("Unsupported YUV color space!");
+      return 0;
+  }
+}
+
+void WaylandSurface::SetColorRepresentationLocked(
+    const WaylandSurfaceLock& aProofOfLock,
+    mozilla::gfx::YUVColorSpace aColorSpace, bool aFullRange) {
+  auto* colorRepresentation =
+      WaylandDisplayGet()->GetColorRepresentationManager();
+  if (!colorRepresentation) {
+    return;
+  }
+
+  auto coefficients = YUVColorSpaceToWLColorCoeficients(aColorSpace);
+  if (!coefficients) {
+    return;
+  }
+  auto range = WaylandDisplayGet()->GetColorRange(coefficients, aFullRange);
+  if (!range) {
+    return;
+  }
+
+  LOGWAYLAND(
+      "WaylandSurface::SetColorRepresentationLocked() colorspace %s full range "
+      "%d",
+      YUVColorSpaceToString(aColorSpace), aFullRange);
+  MOZ_DIAGNOSTIC_ASSERT(!mColorRepresentationSurface);
+  mColorRepresentationSurface = wp_color_representation_manager_v1_get_surface(
+      colorRepresentation, mSurface);
+  wp_color_representation_surface_v1_set_coefficients_and_range(
+      mColorRepresentationSurface, coefficients, range);
+}
+
+void WaylandSurface::AssertCurrentThreadOwnsMutex() {
+  mMutex.AssertCurrentThreadOwns();
 }
 
 }  // namespace mozilla::widget

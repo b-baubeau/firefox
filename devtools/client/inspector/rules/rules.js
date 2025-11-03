@@ -62,6 +62,17 @@ loader.lazyRequireGetter(
   "clipboardHelper",
   "resource://devtools/shared/platform/clipboard.js"
 );
+loader.lazyRequireGetter(
+  this,
+  "openContentLink",
+  "resource://devtools/client/shared/link.js",
+  true
+);
+
+const lazy = {};
+ChromeUtils.defineESModuleGetters(lazy, {
+  AppConstants: "resource://gre/modules/AppConstants.sys.mjs",
+});
 
 const HTML_NS = "http://www.w3.org/1999/xhtml";
 const PREF_UA_STYLES = "devtools.inspector.showUserAgentStyles";
@@ -70,8 +81,9 @@ const PREF_DRAGGABLE = "devtools.inspector.draggable_properties";
 const PREF_INPLACE_EDITOR_FOCUS_NEXT_ON_ENTER =
   "devtools.inspector.rule-view.focusNextOnEnter";
 const FILTER_CHANGED_TIMEOUT = 150;
-// Removes the flash-out class from an element after 1 second.
-const PROPERTY_FLASHING_DURATION = 1000;
+// Removes the flash-out class from an element after 1 second (100ms in tests so they
+// don't take too long to run).
+const PROPERTY_FLASHING_DURATION = flags.testing ? 100 : 1000;
 
 // This is used to parse user input when filtering.
 const FILTER_PROP_RE = /\s*([^:\s]*)\s*:\s*(.*?)\s*;?$/;
@@ -163,7 +175,6 @@ function CssRuleView(inspector, document, store) {
   this._onToggleDarkColorSchemeSimulation =
     this._onToggleDarkColorSchemeSimulation.bind(this);
   this._onTogglePrintSimulation = this._onTogglePrintSimulation.bind(this);
-  this.highlightElementRule = this.highlightElementRule.bind(this);
   this.highlightProperty = this.highlightProperty.bind(this);
   this.refreshPanel = this.refreshPanel.bind(this);
 
@@ -269,6 +280,7 @@ function CssRuleView(inspector, document, store) {
   this.tooltips = new TooltipsOverlay(this);
 
   this.cssRegisteredPropertiesByTarget = new Map();
+  this._elementsWithPendingClicks = new this.styleWindow.WeakSet();
 }
 
 CssRuleView.prototype = {
@@ -389,7 +401,7 @@ CssRuleView.prototype = {
       this.inspector.sidebar &&
       this.inspector.toolbox.currentToolId === "inspector" &&
       (this.inspector.sidebar.getCurrentTabID() == "ruleview" ||
-        this.inspector.is3PaneModeEnabled)
+        this.inspector.isThreePaneModeEnabled)
     );
   },
 
@@ -495,6 +507,33 @@ CssRuleView.prototype = {
         this.inspector.selection.nodeFront,
         "rule"
       );
+    }
+
+    const valueSpan = target.closest(".ruleview-propertyvalue");
+    if (valueSpan) {
+      if (this._elementsWithPendingClicks.has(valueSpan)) {
+        // When we start handling a drag in the TextPropertyEditor valueSpan,
+        // we make the valueSpan capture the pointer. Then, `click` event target is always
+        // the valueSpan with the latest spec of Pointer Events.
+        // Therefore, we should stop immediate propagation of the `click` event
+        // if we've handled a drag to prevent moving focus to the inplace editor.
+        event.stopImmediatePropagation();
+        return;
+      }
+
+      // Handle link click in RuleEditor property value
+      if (target.nodeName === "a") {
+        event.stopPropagation();
+        event.preventDefault();
+        openContentLink(target.href, {
+          relatedToCurrent: true,
+          inBackground:
+            event.button === 1 ||
+            (lazy.AppConstants.platform === "macosx"
+              ? event.metaKey
+              : event.ctrlKey),
+        });
+      }
     }
   },
 
@@ -715,6 +754,9 @@ CssRuleView.prototype = {
     const elementStyle = this._elementStyle;
     const element = elementStyle.element;
     const pseudoClasses = element.pseudoClassLocks;
+
+    // Clear the search input so the new rule is visible
+    this._onClearSearch();
 
     this._focusNextUserAddedRule = true;
     this.pageStyle.addNewRule(element, pseudoClasses);
@@ -1044,6 +1086,9 @@ CssRuleView.prototype = {
       return Promise.resolve(undefined);
     }
 
+    const isProfilerActive = Services.profiler?.IsActive();
+    const startTime = isProfilerActive ? ChromeUtils.now() : null;
+
     this.pageStyle = element.inspectorFront.pageStyle;
     this.pageStyle.on("stylesheet-updated", this.refreshPanel);
 
@@ -1089,6 +1134,17 @@ CssRuleView.prototype = {
           this._elementStyle.onChanged = () => {
             this._changed();
           };
+        }
+        if (isProfilerActive && this._elementStyle.rules) {
+          let declarations = 0;
+          for (const rule of this._elementStyle.rules) {
+            declarations += rule.textProps.length;
+          }
+          ChromeUtils.addProfilerMarker(
+            "DevTools:CssRuleView.selectElement",
+            startTime,
+            `${declarations} CSS declarations in ${this._elementStyle.rules.length} rules`
+          );
         }
       })
       .catch(e => {
@@ -1408,12 +1464,11 @@ CssRuleView.prototype = {
   _createEditors() {
     // Run through the current list of rules, attaching
     // their editors in order.  Create editors if needed.
-    let lastInheritedSource = "";
-    let lastKeyframes = null;
-    let seenPseudoElement = false;
+    let lastInherited = null;
+    let lastinheritedSectionLabel = "";
     let seenNormalElement = false;
     let seenSearchTerm = false;
-    let container = null;
+    const containers = new Map();
 
     if (!this._elementStyle.rules) {
       return Promise.resolve();
@@ -1427,7 +1482,9 @@ CssRuleView.prototype = {
 
       // Initialize rule editor
       if (!rule.editor) {
-        rule.editor = new RuleEditor(this, rule);
+        rule.editor = new RuleEditor(this, rule, {
+          elementsWithPendingClicks: this._elementsWithPendingClicks,
+        });
         editorReadyPromises.push(rule.editor.once("source-link-updated"));
       }
 
@@ -1440,8 +1497,14 @@ CssRuleView.prototype = {
         }
       }
 
+      const isNonInheritedPseudo = !!rule.pseudoElement && !rule.inherited;
+
       // Only print header for this element if there are pseudo elements
-      if (seenPseudoElement && !seenNormalElement && !rule.pseudoElement) {
+      if (
+        containers.has(PSEUDO_ELEMENTS_CONTAINER_ID) &&
+        !seenNormalElement &&
+        !rule.pseudoElement
+      ) {
         seenNormalElement = true;
         const div = this.styleDocument.createElementNS(HTML_NS, "div");
         div.className = RULE_VIEW_HEADER_CLASSNAME;
@@ -1450,8 +1513,20 @@ CssRuleView.prototype = {
         this.element.appendChild(div);
       }
 
-      const inheritedSource = rule.inherited;
-      if (inheritedSource && inheritedSource !== lastInheritedSource) {
+      const { inherited, inheritedSectionLabel } = rule;
+      // We need to check both `inherited` (a NodeFront) and `inheritedSectionLabel` (string),
+      // as element-backed pseudo element rules (e.g. `::details-content`) can have the same
+      // `inherited` property as a regular rule (e.g. on `<details>`), but the element is
+      // to be considered as a child of the binding element.
+      // e.g. we want to have
+      // This element
+      // Inherited by details::details-content
+      // Inherited by details
+      if (
+        inherited &&
+        (inherited !== lastInherited ||
+          inheritedSectionLabel !== lastinheritedSectionLabel)
+      ) {
         const div = this.styleDocument.createElementNS(HTML_NS, "div");
         div.classList.add(
           RULE_VIEW_HEADER_CLASSNAME,
@@ -1459,31 +1534,46 @@ CssRuleView.prototype = {
         );
         div.setAttribute("role", "heading");
         div.setAttribute("aria-level", "3");
-        div.textContent = rule.inheritedSource;
-        lastInheritedSource = inheritedSource;
+        div.textContent = rule.inheritedSectionLabel;
+        lastInherited = inherited;
+        lastinheritedSectionLabel = inheritedSectionLabel;
         this.element.appendChild(div);
       }
 
-      if (!seenPseudoElement && rule.pseudoElement) {
-        seenPseudoElement = true;
-        container = this.createExpandableContainer(
-          this.pseudoElementLabel,
-          PSEUDO_ELEMENTS_CONTAINER_ID,
-          true
-        );
-      }
-
       const keyframes = rule.keyframes;
-      if (keyframes && keyframes !== lastKeyframes) {
-        lastKeyframes = keyframes;
-        container = this.createExpandableContainer(
-          rule.keyframesName,
-          `keyframes-container-${keyframes.name}`
-        );
+
+      let containerKey = null;
+
+      // Don't display inherited pseudo element rules (e.g. ::details-content) inside
+      // the pseudo element container
+      if (isNonInheritedPseudo) {
+        containerKey = PSEUDO_ELEMENTS_CONTAINER_ID;
+        if (!containers.has(containerKey)) {
+          containers.set(
+            containerKey,
+            this.createExpandableContainer(
+              this.pseudoElementLabel,
+              containerKey,
+              true
+            )
+          );
+        }
+      } else if (keyframes) {
+        containerKey = keyframes;
+        if (!containers.has(containerKey)) {
+          containers.set(
+            containerKey,
+            this.createExpandableContainer(
+              rule.keyframesName,
+              `keyframes-container-${keyframes.name}`
+            )
+          );
+        }
       }
 
       rule.editor.element.setAttribute("role", "article");
-      if (container && (rule.pseudoElement || keyframes)) {
+      const container = containers.get(containerKey);
+      if (container) {
         container.appendChild(rule.editor.element);
       } else {
         this.element.appendChild(rule.editor.element);
@@ -1637,7 +1727,7 @@ CssRuleView.prototype = {
       ? styleSheetSource === this.searchData.strictSearchValue
       : styleSheetSource.includes(this.searchValue);
 
-    if (isStyleSheetHighlighted) {
+    if (isStyleSheetHighlighted && rule.editor.source) {
       rule.editor.source.classList.add("ruleview-highlight");
     }
 
@@ -1726,7 +1816,7 @@ CssRuleView.prototype = {
     let isComputedHighlighted = false;
 
     // Highlight search matches in the computed list of properties
-    editor._populateComputed();
+    editor.populateComputed();
     for (const computed of editor.prop.computed) {
       if (computed.element) {
         // Get the actual property value displayed in the computed list
@@ -1975,25 +2065,28 @@ CssRuleView.prototype = {
    *
    * @param  {Element} element
    *         The element.
+   * @returns {Promise} Promise that resolves after the element was flashed-out
    */
   _flashElement(element) {
     flashElementOn(element, {
       backgroundClass: "theme-bg-contrast",
     });
 
-    if (this._flashMutationTimer) {
-      clearTimeout(this._removeFlashOutTimer);
-      this._flashMutationTimer = null;
+    if (this._flashMutationCallback) {
+      this._flashMutationCallback();
     }
 
-    this._flashMutationTimer = setTimeout(() => {
-      flashElementOff(element, {
-        backgroundClass: "theme-bg-contrast",
-      });
+    return new Promise(resolve => {
+      this._flashMutationCallback = () => {
+        flashElementOff(element, {
+          backgroundClass: "theme-bg-contrast",
+        });
+        this._flashMutationCallback = null;
+        resolve();
+      };
 
-      // Emit "scrolled-to-property" for use by tests.
-      this.emit("scrolled-to-element");
-    }, PROPERTY_FLASHING_DURATION);
+      setTimeout(this._flashMutationCallback, PROPERTY_FLASHING_DURATION);
+    });
   },
 
   /**
@@ -2044,65 +2137,37 @@ CssRuleView.prototype = {
   },
 
   /**
-   * Finds the rule with the matching actorID and highlights it.
-   *
-   * @param  {String} ruleId
-   *         The actorID of the rule.
-   */
-  highlightElementRule(ruleId) {
-    let scrollBehavior = "smooth";
-
-    const rule = this.rules.find(r => r.domRule.actorID === ruleId);
-
-    if (!rule) {
-      return;
-    }
-
-    if (rule.domRule.actorID === ruleId) {
-      // If using 2-Pane mode, then switch to the Rules tab first.
-      if (!this.inspector.is3PaneModeEnabled) {
-        this.inspector.sidebar.select("ruleview");
-      }
-
-      if (rule.pseudoElement.length && !this.showPseudoElements) {
-        scrollBehavior = "auto";
-        this._togglePseudoElementRuleContainer();
-      }
-
-      const {
-        editor: { element },
-      } = rule;
-
-      // Scroll to the top of the rule and highlight it.
-      this._scrollToElement(element, null, scrollBehavior);
-      this._flashElement(element);
-    }
-  },
-
-  /**
    * Finds the specified TextProperty name in the rule view. If found, scroll to and
    * flash the TextProperty.
    *
    * @param  {String} name
    *         The property name to scroll to and highlight.
+   * @param  {Object} options
+   * @param  {Function|undefined} options.ruleValidator
+   *         An optional function that can be used to filter out rules we shouldn't look
+   *         into to find the property name. The function is called with a Rule object,
+   *         and the rule will be skipped if the function returns a falsy value.
    * @return {Boolean} true if the TextProperty name is found, and false otherwise.
    */
-  highlightProperty(name) {
+  highlightProperty(name, { ruleValidator } = {}) {
+    // First, let's clear any search we might have, as the property could be hidden
+    this._onClearSearch();
+
+    let scrollBehavior = "auto";
+    const hasRuleValidator = typeof ruleValidator === "function";
     for (const rule of this.rules) {
+      if (hasRuleValidator && !ruleValidator(rule)) {
+        continue;
+      }
       for (const textProp of rule.textProps) {
         if (textProp.overridden || textProp.invisible || !textProp.enabled) {
           continue;
         }
 
-        const {
-          editor: { selectorText },
-        } = rule;
-        let scrollBehavior = "smooth";
-
         // First, search for a matching authored property.
         if (textProp.name === name) {
           // If using 2-Pane mode, then switch to the Rules tab first.
-          if (!this.inspector.is3PaneModeEnabled) {
+          if (!this.inspector.isThreePaneModeEnabled) {
             this.inspector.sidebar.select("ruleview");
           }
 
@@ -2115,15 +2180,11 @@ CssRuleView.prototype = {
             this._togglePseudoElementRuleContainer();
           }
 
-          // Scroll to the top of the property's rule so that both the property and its
-          // rule are visible.
-          this._scrollToElement(
-            selectorText,
+          this._highlightElementInRule(
+            rule,
             textProp.editor.element,
             scrollBehavior
           );
-          this._flashElement(textProp.editor.element);
-
           return true;
         }
 
@@ -2134,7 +2195,7 @@ CssRuleView.prototype = {
           }
 
           if (computed.name === name) {
-            if (!this.inspector.is3PaneModeEnabled) {
+            if (!this.inspector.isThreePaneModeEnabled) {
               this.inspector.sidebar.select("ruleview");
             }
 
@@ -2149,20 +2210,61 @@ CssRuleView.prototype = {
             // Expand the computed list.
             textProp.editor.expandForFilter();
 
-            this._scrollToElement(
-              selectorText,
+            this._highlightElementInRule(
+              rule,
               computed.element,
               scrollBehavior
             );
-            this._flashElement(computed.element);
 
             return true;
           }
         }
       }
     }
+    // If the property is a CSS variable and we didn't find its declaration, it might
+    // be a registered property
+    if (name.startsWith("--")) {
+      // Get a potential @property section
+      const propertyContainer = this.styleDocument.getElementById(
+        REGISTERED_PROPERTIES_CONTAINER_ID
+      );
+      if (propertyContainer) {
+        const propertyEl = propertyContainer.querySelector(
+          `[data-name="${name}"]`
+        );
+        if (propertyEl) {
+          const toggle = this.styleDocument.querySelector(
+            `[aria-controls="${REGISTERED_PROPERTIES_CONTAINER_ID}"]`
+          );
+          if (toggle.ariaExpanded === "false") {
+            this._toggleContainerVisibility(toggle, propertyContainer);
+          }
+
+          this._highlightElementInRule(null, propertyEl, scrollBehavior);
+        }
+        return true;
+      }
+    }
 
     return false;
+  },
+
+  /**
+   * Highlight a given element in a rule editor
+   *
+   * @param {Rule} rule
+   * @param {Element} element
+   * @param {String} scrollBehavior
+   */
+  _highlightElementInRule(rule, element, scrollBehavior) {
+    if (rule) {
+      this._scrollToElement(rule.editor.selectorText, element, scrollBehavior);
+    } else {
+      this._scrollToElement(element, null, scrollBehavior);
+    }
+    this._flashElement(element).then(() =>
+      this.emitForTests("element-highlighted", element)
+    );
   },
 
   /**

@@ -8,9 +8,7 @@
 
 use crate::media_queries::MediaList;
 use crate::parser::{Parse, ParserContext};
-use crate::shared_lock::{
-    DeepCloneWithLock, SharedRwLock, SharedRwLockReadGuard, ToCssWithGuard,
-};
+use crate::shared_lock::{DeepCloneWithLock, SharedRwLock, SharedRwLockReadGuard, ToCssWithGuard};
 use crate::str::CssStringWriter;
 use crate::stylesheets::{
     layer_rule::LayerName, supports_rule::SupportsCondition, CssRule, CssRuleType,
@@ -85,18 +83,12 @@ impl ImportSheet {
 
 #[cfg(feature = "gecko")]
 impl DeepCloneWithLock for ImportSheet {
-    fn deep_clone_with_lock(
-        &self,
-        _lock: &SharedRwLock,
-        _guard: &SharedRwLockReadGuard,
-    ) -> Self {
+    fn deep_clone_with_lock(&self, _lock: &SharedRwLock, _guard: &SharedRwLockReadGuard) -> Self {
         use crate::gecko::data::GeckoStyleSheet;
         use crate::gecko_bindings::bindings;
         match *self {
             ImportSheet::Sheet(ref s) => {
-                let clone = unsafe {
-                    bindings::Gecko_StyleSheet_Clone(s.raw() as *const _)
-                };
+                let clone = unsafe { bindings::Gecko_StyleSheet_Clone(s.raw() as *const _) };
                 ImportSheet::Sheet(unsafe { GeckoStyleSheet::from_addrefed(clone) })
             },
             ImportSheet::Pending => ImportSheet::Pending,
@@ -108,30 +100,58 @@ impl DeepCloneWithLock for ImportSheet {
 /// A sheet that is held from an import rule.
 #[cfg(feature = "servo")]
 #[derive(Debug)]
-pub struct ImportSheet(pub ::servo_arc::Arc<crate::stylesheets::Stylesheet>);
+pub enum ImportSheet {
+    /// A bonafide stylesheet.
+    Sheet(::servo_arc::Arc<crate::stylesheets::Stylesheet>),
+
+    /// An @import created with a false <supports-condition>, so will never be fetched.
+    Refused,
+}
 
 #[cfg(feature = "servo")]
 impl ImportSheet {
+    /// Creates a new ImportSheet from a stylesheet.
+    pub fn new(sheet: ::servo_arc::Arc<crate::stylesheets::Stylesheet>) -> Self {
+        ImportSheet::Sheet(sheet)
+    }
+
+    /// Creates a refused ImportSheet for a load that will not happen.
+    pub fn new_refused() -> Self {
+        ImportSheet::Refused
+    }
+
+    /// Returns a reference to the stylesheet in this ImportSheet, if it exists.
+    pub fn as_sheet(&self) -> Option<&::servo_arc::Arc<crate::stylesheets::Stylesheet>> {
+        match *self {
+            ImportSheet::Sheet(ref s) => Some(s),
+            ImportSheet::Refused => None,
+        }
+    }
+
     /// Returns the media list for this import rule.
     pub fn media<'a>(&'a self, guard: &'a SharedRwLockReadGuard) -> Option<&'a MediaList> {
-        self.0.media(guard)
+        self.as_sheet().and_then(|s| s.media(guard))
     }
 
     /// Returns the rules for this import rule.
     pub fn rules<'a>(&'a self, guard: &'a SharedRwLockReadGuard) -> &'a [CssRule] {
-        self.0.rules()
+        match self.as_sheet() {
+            Some(s) => s.rules(guard),
+            None => &[],
+        }
     }
 }
 
 #[cfg(feature = "servo")]
 impl DeepCloneWithLock for ImportSheet {
-    fn deep_clone_with_lock(
-        &self,
-        _lock: &SharedRwLock,
-        _guard: &SharedRwLockReadGuard,
-    ) -> Self {
-        use servo_arc::Arc;
-        ImportSheet(Arc::new((&*self.0).clone()))
+    fn deep_clone_with_lock(&self, _lock: &SharedRwLock, _guard: &SharedRwLockReadGuard) -> Self {
+        match *self {
+            ImportSheet::Sheet(ref s) => {
+                use servo_arc::Arc;
+                ImportSheet::Sheet(Arc::new((&**s).clone()))
+            },
+            ImportSheet::Refused => ImportSheet::Refused,
+        }
     }
 }
 
@@ -228,18 +248,14 @@ impl ImportRule {
                 .unwrap_or(ImportLayer::None)
         };
 
-        let supports = if !static_prefs::pref!("layout.css.import-supports.enabled") {
-            None
-        } else {
-            input
-                .try_parse(SupportsCondition::parse_for_import)
-                .map(|condition| {
-                    let enabled = context
-                        .nest_for_rule(CssRuleType::Style, |context| condition.eval(context));
-                    ImportSupportsCondition { condition, enabled }
-                })
-                .ok()
-        };
+        let supports = input
+            .try_parse(SupportsCondition::parse_for_import)
+            .map(|condition| {
+                let enabled =
+                    context.nest_for_rule(CssRuleType::Style, |context| condition.eval(context));
+                ImportSupportsCondition { condition, enabled }
+            })
+            .ok();
 
         (layer, supports)
     }
@@ -254,11 +270,7 @@ impl ToShmem for ImportRule {
 }
 
 impl DeepCloneWithLock for ImportRule {
-    fn deep_clone_with_lock(
-        &self,
-        lock: &SharedRwLock,
-        guard: &SharedRwLockReadGuard,
-    ) -> Self {
+    fn deep_clone_with_lock(&self, lock: &SharedRwLock, guard: &SharedRwLockReadGuard) -> Self {
         ImportRule {
             url: self.url.clone(),
             stylesheet: self.stylesheet.deep_clone_with_lock(lock, guard),

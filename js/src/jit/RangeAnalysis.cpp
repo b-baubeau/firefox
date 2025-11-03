@@ -180,6 +180,10 @@ bool RangeAnalysis::addBetaNodes() {
   JitSpew(JitSpew_Range, "Adding beta nodes");
 
   for (PostorderIterator i(graph_.poBegin()); i != graph_.poEnd(); i++) {
+    if (mir->shouldCancel("RangeAnalysis addBetaNodes")) {
+      return false;
+    }
+
     MBasicBlock* block = *i;
     JitSpew(JitSpew_Range, "Looking at block %u", block->id());
 
@@ -543,8 +547,12 @@ Range* Range::intersect(TempAllocator& alloc, const Range* lhs,
 
   FractionalPartFlag newCanHaveFractionalPart = FractionalPartFlag(
       lhs->canHaveFractionalPart_ && rhs->canHaveFractionalPart_);
+
+  // As 0.0 == -0.0, the intersection should include negative zero if any of the
+  // operands can be negative zero.
   NegativeZeroFlag newMayIncludeNegativeZero =
-      NegativeZeroFlag(lhs->canBeNegativeZero_ && rhs->canBeNegativeZero_);
+      NegativeZeroFlag((lhs->canBeNegativeZero_ && rhs->canBeZero()) ||
+                       (rhs->canBeNegativeZero_ && lhs->canBeZero()));
 
   uint16_t newExponent = std::min(lhs->max_exponent_, rhs->max_exponent_);
 
@@ -722,21 +730,31 @@ void Range::setDouble(double l, double h) {
   canHaveFractionalPart_ = ExcludesFractionalParts;
   canBeNegativeZero_ = ExcludesNegativeZero;
 
+  // If denormals are disabled, any value with exponent 0 will be immediately
+  // flushed to 0. This gives 2**53 bit patterns that compare equal to zero.
+  //
+  // Check whether the range [l .. h] can cross any of the 2^53 zeros. We have
+  // to be conservative as the main thread might not interpret doubles the same
+  // way as the compiler thread.
+  const double doubleMin = mozilla::BitwiseCast<double>(
+      mozilla::SpecificFloatingPointBits<double, 0, 1, 0>::value);
+  bool includesNegative = std::isnan(l) || l < doubleMin;
+  bool includesPositive = std::isnan(h) || h > -doubleMin;
+  bool crossesZero = includesNegative && includesPositive;
+
   // Infer the canHaveFractionalPart_ setting. We can have a
   // fractional part if the range crosses through the neighborhood of zero. We
   // won't have a fractional value if the value is always beyond the point at
   // which double precision can't represent fractional values.
   uint16_t minExp = std::min(lExp, hExp);
-  bool includesNegative = std::isnan(l) || l < 0;
-  bool includesPositive = std::isnan(h) || h > 0;
-  bool crossesZero = includesNegative && includesPositive;
   if (crossesZero || minExp < MaxTruncatableExponent) {
     canHaveFractionalPart_ = IncludesFractionalParts;
   }
 
-  // Infer the canBeNegativeZero_ setting. We can have a negative zero if
-  // either bound is zero.
-  if (!(l > 0) && !(h < 0)) {
+  // Infer a conservative value for canBeNegativeZero_ setting. We can have a
+  // negative zero value if the range crosses through the neighborhood of zero
+  // and the lower bound can have a sign bit.
+  if (crossesZero && (std::isnan(l) || mozilla::IsNegative(l))) {
     canBeNegativeZero_ = IncludesNegativeZero;
   }
 
@@ -745,14 +763,6 @@ void Range::setDouble(double l, double h) {
 
 void Range::setDoubleSingleton(double d) {
   setDouble(d, d);
-
-  // The above setDouble call is for comparisons, and treats negative zero
-  // as equal to zero. We're aiming for a minimum range, so we can clear the
-  // negative zero flag if the value isn't actually negative zero.
-  if (!IsNegativeZero(d)) {
-    canBeNegativeZero_ = ExcludesNegativeZero;
-  }
-
   assertInvariants();
 }
 
@@ -1805,13 +1815,6 @@ void MArrayBufferViewByteOffset::computeRange(TempAllocator& alloc) {
   }
 }
 
-void MResizableTypedArrayByteOffsetMaybeOutOfBounds::computeRange(
-    TempAllocator& alloc) {
-  if constexpr (ArrayBufferObject::ByteLengthLimit <= INT32_MAX) {
-    setRange(Range::NewUInt32Range(alloc, 0, INT32_MAX));
-  }
-}
-
 void MResizableTypedArrayLength::computeRange(TempAllocator& alloc) {
   if constexpr (ArrayBufferObject::ByteLengthLimit <= INT32_MAX) {
     setRange(Range::NewUInt32Range(alloc, 0, INT32_MAX));
@@ -2010,6 +2013,10 @@ bool RangeAnalysis::analyzeLoop(const MBasicBlock* header) {
 
     for (ReversePostorderIterator iter(graph_.rpoBegin(header));
          iter != graph_.rpoEnd(); iter++) {
+      if (mir->shouldCancel("RangeAnalysis analyzeLoop")) {
+        return false;
+      }
+
       MBasicBlock* block = *iter;
       if (!block->isMarked()) {
         continue;
@@ -2411,6 +2418,10 @@ bool RangeAnalysis::analyze() {
 
   for (ReversePostorderIterator iter(graph_.rpoBegin());
        iter != graph_.rpoEnd(); iter++) {
+    if (mir->shouldCancel("RangeAnalysis analyze")) {
+      return false;
+    }
+
     MBasicBlock* block = *iter;
     // No blocks are supposed to be unreachable, except when we have an OSR
     // block, in which case the Value Numbering phase add fixup blocks which
@@ -2482,7 +2493,7 @@ bool RangeAnalysis::addRangeAssertions() {
 
       // Perform range checking for all numeric and numeric-like types.
       if (!IsNumberType(ins->type()) && ins->type() != MIRType::Boolean &&
-          ins->type() != MIRType::Value && ins->type() != MIRType::IntPtr) {
+          ins->type() != MIRType::Value) {
         continue;
       }
 
@@ -2824,6 +2835,12 @@ TruncateKind MStoreTypedArrayElementHole::operandTruncateKind(
     size_t index) const {
   // An integer store truncates the stored value.
   return (index == 3 && isIntegerWrite()) ? TruncateKind::Truncate
+                                          : TruncateKind::NoTruncate;
+}
+
+TruncateKind MTypedArrayFill::operandTruncateKind(size_t index) const {
+  // An integer store truncates the stored value.
+  return (index == 1 && isIntegerWrite()) ? TruncateKind::Truncate
                                           : TruncateKind::NoTruncate;
 }
 
@@ -3200,6 +3217,10 @@ bool RangeAnalysis::truncate() {
 
   for (PostorderIterator block(graph_.poBegin()); block != graph_.poEnd();
        block++) {
+    if (mir->shouldCancel("RangeAnalysis truncate")) {
+      return false;
+    }
+
     for (MInstructionReverseIterator iter(block->rbegin());
          iter != block->rend(); iter++) {
       if (iter->isRecoveredOnBailout()) {
@@ -3645,6 +3666,10 @@ bool RangeAnalysis::tryRemovingGuards() {
 
   for (ReversePostorderIterator block = graph_.rpoBegin();
        block != graph_.rpoEnd(); block++) {
+    if (mir->shouldCancel("RangeAnalysis tryRemovingGuards (block loop)")) {
+      return false;
+    }
+
     for (MDefinitionIterator iter(*block); iter; iter++) {
       if (!iter->isGuardRangeBailouts()) {
         continue;
@@ -3662,6 +3687,10 @@ bool RangeAnalysis::tryRemovingGuards() {
   // bailout-paths which are used to shrink the input range of the
   // operands of the condition.
   for (size_t i = 0; i < guards.length(); i++) {
+    if (mir->shouldCancel("RangeAnalysis tryRemovingGuards (guards loop)")) {
+      return false;
+    }
+
     MDefinition* guard = guards[i];
 
     // If this ins is a guard even without guardRangeBailouts,

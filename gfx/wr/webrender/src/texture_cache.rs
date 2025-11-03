@@ -774,7 +774,7 @@ impl TextureCache {
         // Number of moved pixels after which we stop attempting to move more items for this frame.
         // The constant is up for adjustment, the main goal is to avoid causing frame spikes on
         // low end GPUs.
-        let area_threshold = 512*512; 
+        let area_threshold = 512*512;
 
         let mut changes = Vec::new();
         allocator_lists[idx].try_compaction(area_threshold, &mut changes);
@@ -918,6 +918,7 @@ impl TextureCache {
         uv_rect_kind: UvRectKind,
         eviction: Eviction,
         shader: TargetShader,
+        force_standalone_texture: bool,
     ) {
         debug_assert!(self.now.is_valid());
         // Determine if we need to allocate texture cache memory
@@ -939,7 +940,7 @@ impl TextureCache {
 
         if realloc {
             let params = CacheAllocParams { descriptor, filter, user_data, uv_rect_kind, shader };
-            self.allocate(&params, handle, eviction);
+            self.allocate(&params, handle, eviction, force_standalone_texture);
 
             // If we reallocated, we need to upload the whole item again.
             dirty_rect = DirtyRect::All;
@@ -1016,6 +1017,34 @@ impl TextureCache {
         }
     }
 
+    pub fn try_get(&self, handle: &TextureCacheHandle) -> Option<CacheItem> {
+        let (texture_id, uv_rect, swizzle, uv_rect_handle, user_data) = self.try_get_cache_location(handle)?;
+        Some(CacheItem {
+            uv_rect_handle,
+            texture_id: TextureSource::TextureCache(
+                texture_id,
+                swizzle,
+            ),
+            uv_rect,
+            user_data,
+        })
+    }
+
+    pub fn try_get_cache_location(
+        &self,
+        handle: &TextureCacheHandle,
+    ) -> Option<(CacheTextureId, DeviceIntRect, Swizzle, GpuCacheHandle, [f32; 4])> {
+        let entry = self.get_entry_opt(handle)?;
+        let origin = entry.details.describe();
+        Some((
+            entry.texture_id,
+            DeviceIntRect::from_origin_and_size(origin, entry.size),
+            entry.swizzle,
+            entry.uv_rect_handle,
+            entry.user_data,
+        ))
+    }
+
     /// A more detailed version of get(). This allows access to the actual
     /// device rect of the cache allocation.
     ///
@@ -1025,18 +1054,7 @@ impl TextureCache {
         &self,
         handle: &TextureCacheHandle,
     ) -> (CacheTextureId, DeviceIntRect, Swizzle, GpuCacheHandle, [f32; 4]) {
-        let entry = self
-            .get_entry_opt(handle)
-            .expect("BUG: was dropped from cache or not updated!");
-        debug_assert_eq!(entry.last_access, self.now);
-        let origin = entry.details.describe();
-        (
-            entry.texture_id,
-            DeviceIntRect::from_origin_and_size(origin, entry.size),
-            entry.swizzle,
-            entry.uv_rect_handle,
-            entry.user_data,
-        )
+        self.try_get_cache_location(handle).expect("BUG: was dropped from cache or not updated!")
     }
 
     /// Internal helper function to evict a strong texture cache handle
@@ -1470,13 +1488,14 @@ impl TextureCache {
         params: &CacheAllocParams,
         handle: &mut TextureCacheHandle,
         eviction: Eviction,
+        force_standalone_texture: bool,
     ) {
         debug_assert!(self.now.is_valid());
         assert!(!params.descriptor.size.is_empty());
 
         // If this image doesn't qualify to go in the shared (batching) cache,
         // allocate a standalone entry.
-        let use_shared_cache = self.is_allowed_in_shared_cache(params.filter, &params.descriptor);
+        let use_shared_cache = !force_standalone_texture && self.is_allowed_in_shared_cache(params.filter, &params.descriptor);
         let (new_cache_entry, budget_type) = if use_shared_cache {
             self.allocate_from_shared_cache(params)
         } else {
@@ -1693,6 +1712,7 @@ mod test_texture_cache {
                 UvRectKind::Rect,
                 Eviction::Manual,
                 TargetShader::Text,
+                false,
             );
             texture_cache_handle
         }).collect();

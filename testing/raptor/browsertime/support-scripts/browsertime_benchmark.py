@@ -1,6 +1,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
+import json
 import pathlib
 import sys
 from collections.abc import Iterable
@@ -149,16 +150,12 @@ class BenchmarkSupport(PageloadSupport):
 
                 # build a list of subtests and append all related replicates
                 create_subtest_entry(
-                    "{}_decoded_frames".format(_sub),
+                    f"{_sub}_decoded_frames",
                     _value["decodedFrames"],
                     lower_is_better=False,
                 )
-                create_subtest_entry(
-                    "{}_dropped_frames".format(_sub), _value["droppedFrames"]
-                )
-                create_subtest_entry(
-                    "{}_%_dropped_frames".format(_sub), percent_dropped
-                )
+                create_subtest_entry(f"{_sub}_dropped_frames", _value["droppedFrames"])
+                create_subtest_entry(f"{_sub}_%_dropped_frames", percent_dropped)
 
         # Check if any youtube test failed and generate exception
         if len(self.failed_tests) > 0:
@@ -177,6 +174,71 @@ class BenchmarkSupport(PageloadSupport):
             if name.endswith("X_dropped_frames"):
                 vals.append([_subtests[name]["value"], name])
 
+        return subtests, vals
+
+    def parseWebCodecsOutput(self, test):
+        """
+        Example output (this is one page cycle):
+
+        {
+            'name': 'webcodecs',
+            'type': 'benchmark',
+            'measurements': {
+            'webcodecs': [
+                ['{
+                    "vp8 realtime encode": {
+                        "frame-to-frame mean (key)": {"value":5.222857,"unit":"ms"},
+                        "frame-to-frame cv (key)":{"value":27.052957,"unit":"%"},
+                        "frame-dropping rate (key)":{"value":0,"unit":"%"},
+                        "frame-to-frame mean (non key)":{"value":1.460678,"unit":"ms"},
+                        "frame-to-frame cv (non key)":{"value":65.4360136,"unit":"%"},
+                        "frame-dropping rate (non key)":{"value":0,"unit":"%"}
+                    }
+                }'],
+                ...
+            ]
+            },
+            'lower_is_better': False,
+            'unit': 'score'
+        }
+        """
+
+        data = test["measurements"]["webcodecs"]
+        results = {}
+        for page_cycle in data:
+            d = json.loads(page_cycle[0])
+            for test_name, test_data in d.items():
+                results.setdefault(test_name, []).append(test_data)
+
+        _subtests = {}
+        for test_name in results:
+            for result in results[test_name]:
+                for subtest_name, subtest_result in result.items():
+                    subtest_result_name = f"{test_name} - {subtest_name}"
+                    _subtests.setdefault(
+                        subtest_result_name,
+                        {
+                            "unit": subtest_result["unit"],
+                            "alertThreshold": float(test["alert_threshold"]),
+                            "lowerIsBetter": test["subtest_lower_is_better"],
+                            "name": subtest_result_name,
+                            "replicates": [],
+                            "shouldAlert": True,
+                        },
+                    )["replicates"].append(subtest_result["value"])
+
+            for subtest_name in results[test_name]:
+                for subtest_name in result:
+                    subtest_result_name = f"{test_name} - {subtest_name}"
+                    _subtests[subtest_result_name]["value"] = filters.median(
+                        _subtests[subtest_result_name]["replicates"]
+                    )
+
+        subtests = sorted(_subtests.values(), key=lambda x: x["name"], reverse=True)
+        for subtest in subtests:
+            if isinstance(subtest["value"], float):
+                subtest["value"] = round(subtest["value"], 3)
+        vals = [[subtest["value"], subtest["name"]] for subtest in subtests]
         return subtests, vals
 
     def parseUnknown(self, test):
@@ -273,7 +335,7 @@ class BenchmarkSupport(PageloadSupport):
             correctionFactor = 3
             results = _filter(vals)
 
-            # stylebench has 5 tests, each of these are made of up 5 subtests
+            # stylebench has 6 tests. Five of them are made of up 5 subtests
             #
             #   * Adding classes.
             #   * Removing classes.
@@ -305,11 +367,44 @@ class BenchmarkSupport(PageloadSupport):
             #
             # We receive 76 entries per test, which ads up to 380. We want to use
             # the 5 test entries, not the rest.
-            if len(results) != 380:
+            #
+            # Then there's the sixth "Dynamic media queries" test, which gives
+            # results for viewports in increments of 50px like:
+            #
+            #   Dynamic media queries/Resizing to 300px - 0/Sync
+            #   Dynamic media queries/Resizing to 300px - 0/Async
+            #   Dynamic media queries/Resizing to 300px - 0
+            #   Dynamic media queries/Resizing to 350px - 0/Sync
+            #   Dynamic media queries/Resizing to 350px - 0/Async
+            #   Dynamic media queries/Resizing to 350px - 0
+            #   ...
+            #   Dynamic media queries/Resizing to 800px - 0/Sync
+            #   Dynamic media queries/Resizing to 800px - 0/Async
+            #   Dynamic media queries/Resizing to 800px - 0
+            #   Dynamic media queries/Resizing to 350px - 1/Sync
+            #   Dynamic media queries/Resizing to 350px - 1/Async
+            #   Dynamic media queries/Resizing to 350px - 1
+            #   Dynamic media queries/Resizing to 400px - 1/Sync
+            #   Dynamic media queries/Resizing to 400px - 1/Async
+            #   Dynamic media queries/Resizing to 400px - 1
+            #   ...
+            #   Dynamic media queries/Resizing to 800px - 4/Sync
+            #   Dynamic media queries/Resizing to 800px - 4/Async
+            #   Dynamic media queries/Resizing to 800px - 4
+            #   Dynamic media queries <- What we want
+            #
+            # So len([300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800]) is 11.
+            #
+            # So, 11 (subtests) *
+            #     5 (repetitions) *
+            #     3 (entries per repetition (sync/async/sum)) =
+            #     165 entries for test before the sum.
+            EXPECTED_ENTRIES = 380 + 166
+            if len(results) != EXPECTED_ENTRIES:
                 raise Exception(
-                    "StyleBench requires 380 entries, found: %s instead" % len(results)
+                    f"StyleBench requires {EXPECTED_ENTRIES} entries, found: {len(results)} instead"
                 )
-            results = results[75::76]
+            results = results[:380][75::76] + [results[-1]]
             # pylint --py3k W1619
             return 60 * 1000 / filters.geometric_mean(results) / correctionFactor
 
@@ -338,6 +433,25 @@ class BenchmarkSupport(PageloadSupport):
 
         if "twitch-animation" in testname:
             return round(filters.geometric_mean(_filter(vals, "run")), 2)
+
+        if "ve" in testname:
+            if "rt" in testname:
+                # We collect the mean and cv of frame-to-frame performance and the
+                # frame-dropping rate for both keyframe and non-keyframe. However,
+                # the most important factor is the frame-to-frame mean, so we only
+                # include it in the summarized score. Note that all the values
+                # collected are monitored by "shouldAlert".
+                means = [i for i, j in vals if "mean" in j]
+                if len(means) > 0:
+                    return round(filters.geometric_mean(means), 2)
+                return -1
+
+            if "q" in testname:
+                if len(vals) > 0:
+                    return round(filters.mean(_filter(vals)), 2)
+                return -1
+
+            raise NotImplementedError("Summary for %s is not implemented" % testname)
 
         if testname.startswith("supporting_data"):
             if not unit:
@@ -430,6 +544,8 @@ class BenchmarkSupport(PageloadSupport):
         subtests = None
         if "youtube-playback" in test["name"]:
             subtests, vals = self.parseYoutubePlaybackPerformanceOutput(test)
+        elif "ve" in test["name"]:
+            subtests, vals = self.parseWebCodecsOutput(test)
         else:
             # Attempt to parse the unknown benchmark by flattening the
             # given data and merging all the arrays of non-iterable

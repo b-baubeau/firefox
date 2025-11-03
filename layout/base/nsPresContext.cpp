@@ -7,109 +7,106 @@
 /* a presentation of a document, part 1 */
 
 #include "nsPresContext.h"
-#include "nsPresContextInlines.h"
 
 #include "mozilla/ArrayUtils.h"
+#include "nsPresContextInlines.h"
 #if defined(MOZ_WIDGET_ANDROID)
 #  include "mozilla/AsyncEventDispatcher.h"
 #endif
+#include "COLRFonts.h"
+#include "CounterStyleManager.h"
+#include "LayerUserData.h"
+#include "MobileViewportManager.h"
+#include "base/basictypes.h"
+#include "gfxPlatform.h"
+#include "gfxTextRun.h"
+#include "mozilla/AnimationEventDispatcher.h"
+#include "mozilla/ContentBlockingAllowList.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/DebugOnly.h"
+#include "mozilla/EffectCompositor.h"
 #include "mozilla/Encoding.h"
 #include "mozilla/EventDispatcher.h"
+#include "mozilla/EventListenerManager.h"
 #include "mozilla/EventStateManager.h"
+#include "mozilla/GlobalStyleSheetCache.h"
+#include "mozilla/LookAndFeel.h"
+#include "mozilla/MediaFeatureChange.h"
+#include "mozilla/MemoryReporting.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/PresShellInlines.h"
-
-#include "base/basictypes.h"
-#include "nsCRT.h"
-#include "nsCOMPtr.h"
-#include "nsCSSFrameConstructor.h"
-#include "nsDocShell.h"
-#include "nsIConsoleService.h"
-#include "nsIDocumentViewer.h"
-#include "nsPIDOMWindow.h"
-#include "mozilla/ServoStyleSet.h"
-#include "mozilla/MediaFeatureChange.h"
-#include "nsIContent.h"
-#include "nsIFrame.h"
-#include "mozilla/dom/BrowsingContext.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/DocumentInlines.h"
-#include "nsIPrintSettings.h"
-#include "nsLanguageAtomService.h"
-#include "mozilla/LookAndFeel.h"
-#include "nsIInterfaceRequestorUtils.h"
-#include "nsHTMLDocument.h"
-#include "nsIWeakReferenceUtils.h"
-#include "nsThreadUtils.h"
-#include "nsLayoutUtils.h"
-#include "nsViewManager.h"
 #include "mozilla/RestyleManager.h"
-#include "gfxPlatform.h"
-#include "nsFontFaceLoader.h"
-#include "mozilla/AnimationEventDispatcher.h"
-#include "mozilla/EffectCompositor.h"
-#include "mozilla/EventListenerManager.h"
-#include "prenv.h"
-#include "nsTransitionManager.h"
-#include "nsAnimationManager.h"
-#include "CounterStyleManager.h"
-#include "mozilla/MemoryReporting.h"
-#include "mozilla/dom/Element.h"
-#include "nsIMessageManager.h"
-#include "mozilla/dom/HTMLBodyElement.h"
-#include "mozilla/dom/MediaQueryList.h"
 #include "mozilla/SMILAnimationController.h"
-#include "mozilla/css/ImageLoader.h"
-#include "mozilla/dom/PBrowserParent.h"
-#include "mozilla/dom/BrowserChild.h"
-#include "mozilla/dom/BrowserParent.h"
-#include "mozilla/dom/FontFaceSet.h"
-#include "mozilla/StaticPresData.h"
-#include "nsRefreshDriver.h"
-#include "LayerUserData.h"
-#include "mozilla/dom/NotifyPaintEvent.h"
-#include "nsFontCache.h"
-#include "nsFrameLoader.h"
-#include "nsContentUtils.h"
-#include "nsPIWindowRoot.h"
-#include "mozilla/Preferences.h"
-#include "gfxTextRun.h"
-#include "nsFontFaceUtils.h"
-#include "COLRFonts.h"
-#include "mozilla/ContentBlockingAllowList.h"
-#include "mozilla/GlobalStyleSheetCache.h"
 #include "mozilla/ServoBindings.h"
+#include "mozilla/ServoStyleSet.h"
 #include "mozilla/StaticPrefs_bidi.h"
 #include "mozilla/StaticPrefs_layout.h"
 #include "mozilla/StaticPrefs_widget.h"
 #include "mozilla/StaticPrefs_zoom.h"
+#include "mozilla/StaticPresData.h"
 #include "mozilla/StyleSheet.h"
 #include "mozilla/StyleSheetInlines.h"
 #include "mozilla/Telemetry.h"
 #include "mozilla/TimelineManager.h"
+#include "mozilla/css/ImageLoader.h"
+#include "mozilla/dom/BrowserChild.h"
+#include "mozilla/dom/BrowserParent.h"
+#include "mozilla/dom/BrowsingContext.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/DocumentInlines.h"
+#include "mozilla/dom/Element.h"
+#include "mozilla/dom/FontFaceSet.h"
+#include "mozilla/dom/HTMLBodyElement.h"
+#include "mozilla/dom/InteractiveWidget.h"
+#include "mozilla/dom/MediaQueryList.h"
+#include "mozilla/dom/NotifyPaintEvent.h"
+#include "mozilla/dom/PBrowserParent.h"
 #include "mozilla/dom/Performance.h"
 #include "mozilla/dom/PerformanceMainThread.h"
-#include "mozilla/dom/PerformanceTiming.h"
 #include "mozilla/dom/PerformancePaintTiming.h"
+#include "mozilla/dom/PerformanceTiming.h"
+#include "mozilla/glean/LayoutMetrics.h"
 #include "mozilla/layers/APZThreadUtils.h"
-#include "MobileViewportManager.h"
-#include "mozilla/dom/ImageTracker.h"
-#include "mozilla/dom/InteractiveWidget.h"
+#include "nsAnimationManager.h"
+#include "nsCOMPtr.h"
+#include "nsCRT.h"
+#include "nsCSSFrameConstructor.h"
+#include "nsContentUtils.h"
+#include "nsDocShell.h"
+#include "nsFontCache.h"
+#include "nsFontFaceLoader.h"
+#include "nsFontFaceUtils.h"
+#include "nsFrameLoader.h"
+#include "nsHTMLDocument.h"
+#include "nsIConsoleService.h"
+#include "nsIContent.h"
+#include "nsIDocumentViewer.h"
+#include "nsIFrame.h"
+#include "nsIInterfaceRequestorUtils.h"
+#include "nsIMessageManager.h"
+#include "nsIPrintSettings.h"
+#include "nsIWeakReferenceUtils.h"
+#include "nsLanguageAtomService.h"
+#include "nsLayoutUtils.h"
+#include "nsPIDOMWindow.h"
+#include "nsPIWindowRoot.h"
+#include "nsRefreshDriver.h"
+#include "nsThreadUtils.h"
+#include "nsTransitionManager.h"
+#include "nsViewManager.h"
+#include "prenv.h"
 #ifdef ACCESSIBILITY
 #  include "mozilla/a11y/DocAccessible.h"
 #endif
 
 // Needed for Start/Stop of Image Animation
 #include "imgIContainer.h"
-#include "nsIImageLoadingContent.h"
-
-#include "nsBidiUtils.h"
-#include "nsServiceManagerUtils.h"
-
-#include "mozilla/dom/URL.h"
 #include "mozilla/ServoCSSParser.h"
+#include "mozilla/dom/URL.h"
+#include "nsBidiUtils.h"
+#include "nsIImageLoadingContent.h"
+#include "nsServiceManagerUtils.h"
 
 using namespace mozilla;
 using namespace mozilla::dom;
@@ -132,12 +129,12 @@ bool nsPresContext::IsDOMPaintEventPending() {
   }
 
   nsRootPresContext* drpc = GetRootPresContext();
-  if (drpc && drpc->mRefreshDriver->ViewManagerFlushIsPending()) {
-    // Since we're promising that there will be a MozAfterPaint event
-    // fired, we record an empty invalidation in case display list
-    // invalidation doesn't invalidate anything further.
+  if (drpc && drpc->mRefreshDriver->IsPaintPending()) {
+    // Since we're promising that there will be a MozAfterPaint event fired, we
+    // record an empty invalidation in case display list invalidation doesn't
+    // invalidate anything further.
     NotifyInvalidation(drpc->mRefreshDriver->LastTransactionId().Next(),
-                       nsRect(0, 0, 0, 0));
+                       nsRect());
     return true;
   }
   return false;
@@ -247,7 +244,6 @@ nsPresContext::nsPresContext(dom::Document* aDocument, nsPresContextType aType)
       mCurAppUnitsPerDevPixel(0),
       mDynamicToolbarMaxHeight(0),
       mDynamicToolbarHeight(0),
-      mKeyboardHeight(0),
       mPageSize(-1, -1),
       mPageScale(0.0),
       mPPScale(1.0f),
@@ -333,24 +329,24 @@ nsPresContext::nsPresContext(dom::Document* aDocument, nsPresContextType aType)
 }
 
 static const char* gExactCallbackPrefs[] = {
-    "browser.active_color",
-    "browser.anchor_color",
-    "browser.visited_color",
     "dom.meta-viewport.enabled",
     "image.animation_mode",
     "intl.accept_languages",
     "layout.css.devPixelsPerPx",
     "layout.css.dpi",
     "layout.css.letter-spacing.model",
+    "layout.css.ruby.normalize-metrics-factor",
     "layout.css.text-transform.uppercase-eszett.enabled",
     "privacy.trackingprotection.enabled",
-    "ui.use_standins_for_native_colors",
     nullptr,
 };
 
 static const char* gPrefixCallbackPrefs[] = {
-    "bidi.", "browser.display.",    "browser.viewport.",
-    "font.", "gfx.font_rendering.", "layout.css.font-visibility.",
+    "bidi.",
+    "browser.viewport.",
+    "font.",
+    "gfx.font_rendering.",
+    "layout.css.font-visibility.",
     nullptr,
 };
 
@@ -434,8 +430,6 @@ void nsPresContext::GetUserPreferences() {
     // get a presshell.
     return;
   }
-
-  PreferenceSheet::EnsureInitialized();
 
   Document()->SetMayNeedFontPrefsUpdate();
 
@@ -573,14 +567,6 @@ void nsPresContext::PreferenceChanged(const char* aPrefName) {
 
   auto changeHint = nsChangeHint{0};
   auto restyleHint = RestyleHint{0};
-  // Changing any of these potentially changes the value of @media
-  // (prefers-contrast).
-  if (prefName.EqualsLiteral("browser.display.document_color_use") ||
-      prefName.EqualsLiteral("browser.display.foreground_color") ||
-      prefName.EqualsLiteral("browser.display.background_color")) {
-    MediaFeatureValuesChanged({MediaFeatureChangeReason::PreferenceChange},
-                              MediaFeatureChangePropagation::JustThisDocument);
-  }
   if (prefName.EqualsLiteral(GFX_MISSING_FONTS_NOTIFY_PREF)) {
     if (StaticPrefs::gfx_missing_fonts_notify()) {
       if (!mMissingFonts) {
@@ -617,10 +603,9 @@ void nsPresContext::PreferenceChanged(const char* aPrefName) {
     changeHint |= NS_STYLE_HINT_REFLOW;
   }
 
-  if (PreferenceSheet::AffectedByPref(prefName)) {
-    restyleHint |= RestyleHint::RestyleSubtree();
-    PreferenceSheet::Refresh();
-    UpdateForcedColors();
+  if (prefName.EqualsLiteral("layout.css.ruby.normalize-metrics-factor")) {
+    mRubyPositioningFactor = -1;  // mark as uninitialized
+    changeHint |= NS_STYLE_HINT_REFLOW;
   }
 
   // Same, this just frees a bunch of memory.
@@ -642,6 +627,23 @@ void nsPresContext::PreferenceChanged(const char* aPrefName) {
   }
 
   InvalidatePaintedLayers();
+}
+
+bool nsPresContext::NormalizeRubyMetrics() {
+  if (mRubyPositioningFactor < 0.0f) {
+    // Expected pref values are 0 or [100..200], treated as a percentage.
+    // We store the value divided by 100, to use as a scaling factor.
+    mRubyPositioningFactor =
+        StaticPrefs::layout_css_ruby_normalize_metrics_factor() / 100.0f;
+    // Clamp to the range of reasonable values.
+    if (mRubyPositioningFactor <= 0.0f) {
+      mRubyPositioningFactor = 0.0f;
+    } else {
+      mRubyPositioningFactor =
+          std::max(1.0f, std::min(2.0f, mRubyPositioningFactor));
+    }
+  }
+  return mRubyPositioningFactor > 0.0f;
 }
 
 nsresult nsPresContext::Init(nsDeviceContext* aDeviceContext) {
@@ -722,8 +724,6 @@ nsresult nsPresContext::Init(nsDeviceContext* aDeviceContext) {
 #if defined(MOZ_WIDGET_ANDROID)
   if (IsRootContentDocumentCrossProcess()) {
     if (BrowserChild* browserChild = BrowserChild::GetFrom(GetDocShell())) {
-      mKeyboardHeight = browserChild->GetKeyboardHeight();
-
       if (MOZ_LIKELY(!Preferences::HasUserValue(
               "layout.dynamic-toolbar-max-height"))) {
         mDynamicToolbarMaxHeight = browserChild->GetDynamicToolbarMaxHeight();
@@ -787,94 +787,8 @@ bool nsPresContext::ForcingColors() const {
 
 bool nsPresContext::UpdateFontVisibility() {
   FontVisibility oldValue = mFontVisibility;
-
-  /*
-   * Expected behavior in order of precedence:
-   *  1  Chrome Rules give User Level (3)
-   *  2  RFP gives Highest Level (1 aka Base)
-   *  3  An RFPTarget of Base gives Base Level (1)
-   *  4  An RFPTarget of LangPack gives LangPack Level (2)
-   *  5  The value of the Standard Font Visibility Pref
-   *
-   * If the ETP toggle is disabled (aka
-   * ContentBlockingAllowList::Check is true), it will only override 3-5,
-   * not rules 1 or 2.
-   */
-
-  // Rule 1: Allow all font access for privileged contexts, including
-  // chrome and devtools contexts.
-  if (Document()->ChromeRulesEnabled()) {
-    mFontVisibility = FontVisibility::User;
-    return mFontVisibility != oldValue;
-  }
-
-  // Is this a private browsing context?
-  bool isPrivate = false;
-  if (nsCOMPtr<nsILoadContext> loadContext = mDocument->GetLoadContext()) {
-    isPrivate = loadContext->UsePrivateBrowsing();
-  }
-
-  int32_t level;
-  // Rule 3
-  if (mDocument->ShouldResistFingerprinting(
-          RFPTarget::FontVisibilityBaseSystem)) {
-    // Rule 2: Check RFP pref
-    // This is inside Rule 3 in case this document is exempted from RFP.
-    // But if it is not exempted, and RFP is enabled, we return immediately
-    // to prevent the override below from occurring.
-    if (nsRFPService::IsRFPPrefEnabled(isPrivate)) {
-      mFontVisibility = FontVisibility::Base;
-      return mFontVisibility != oldValue;
-    }
-
-    level = int32_t(FontVisibility::Base);
-  }
-  // Rule 4
-  else if (mDocument->ShouldResistFingerprinting(
-               RFPTarget::FontVisibilityLangPack)) {
-    level = int32_t(FontVisibility::LangPack);
-  }
-  // Rule 5
-  else {
-    level = StaticPrefs::layout_css_font_visibility();
-  }
-
-  // Override Rules 3-5 Only: Determine if the user has exempted the
-  // domain from tracking protections, if so, use the default value.
-  if (level != StaticPrefs::layout_css_font_visibility() &&
-      ContentBlockingAllowList::Check(mDocument->CookieJarSettings())) {
-    level = StaticPrefs::layout_css_font_visibility();
-  }
-
-  // Clamp result to the valid range of levels.
-  level = std::clamp(level, int32_t(FontVisibility::Base),
-                     int32_t(FontVisibility::User));
-
-  mFontVisibility = FontVisibility(level);
+  mFontVisibility = ComputeFontVisibility();
   return mFontVisibility != oldValue;
-}
-
-void nsPresContext::ReportBlockedFontFamilyName(const nsCString& aFamily,
-                                                FontVisibility aVisibility) {
-  if (!mBlockedFonts.EnsureInserted(aFamily)) {
-    return;
-  }
-  nsAutoString msg;
-  msg.AppendPrintf(
-      "Request for font \"%s\" blocked at visibility level %d (requires %d)\n",
-      aFamily.get(), int(GetFontVisibility()), int(aVisibility));
-  nsContentUtils::ReportToConsoleNonLocalized(msg, nsIScriptError::warningFlag,
-                                              "Security"_ns, mDocument);
-}
-
-void nsPresContext::ReportBlockedFontFamily(const fontlist::Family& aFamily) {
-  auto* fontList = gfxPlatformFontList::PlatformFontList()->SharedFontList();
-  const nsCString& name = aFamily.DisplayName().AsString(fontList);
-  ReportBlockedFontFamilyName(name, aFamily.Visibility());
-}
-
-void nsPresContext::ReportBlockedFontFamily(const gfxFontFamily& aFamily) {
-  ReportBlockedFontFamilyName(aFamily.Name(), aFamily.Visibility());
 }
 
 void nsPresContext::InitFontCache() {
@@ -1093,13 +1007,11 @@ struct QueryContainerState {
     if (mType != aNewState.mType) {
       return true;
     }
-    switch (mType) {
-      case StyleContainerType::Normal:
-        break;
-      case StyleContainerType::Size:
-        return mSize != aNewState.mSize;
-      case StyleContainerType::InlineSize:
-        return GetInlineSize() != aNewState.GetInlineSize();
+    if (mType & StyleContainerType::SIZE) {
+      return mSize != aNewState.mSize;
+    }
+    if (mType & StyleContainerType::INLINE_SIZE) {
+      return GetInlineSize() != aNewState.GetInlineSize();
     }
     return false;
   }
@@ -1118,24 +1030,28 @@ void nsPresContext::FinishedContainerQueryUpdate() {
   mUpdatedContainerQueryContents.Clear();
 }
 
-bool nsPresContext::UpdateContainerQueryStyles() {
+void nsPresContext::UpdateContainerQueryStylesAndAnchorPosLayout() {
+  const auto result = PresShell()->UpdateAnchorPosLayout();
   if (mContainerQueryFrames.IsEmpty()) {
-    return false;
+    return;
   }
 
   AUTO_PROFILER_LABEL_RELEVANT_FOR_JS("Container Query Styles Update", LAYOUT);
-  AUTO_PROFILER_MARKER_TEXT("UpdateContainerQueryStyles", LAYOUT, {}, ""_ns);
+  AUTO_PROFILER_MARKER_UNTYPED("UpdateContainerQueryStyles", LAYOUT, {});
 
-  PresShell()->DoFlushLayout(/* aInterruptible = */ false);
+  using AnchorPosUpdateResult = PresShell::AnchorPosUpdateResult;
+  if (result == AnchorPosUpdateResult::NotApplicable ||
+      result == AnchorPosUpdateResult::NeedReflow) {
+    PresShell()->DoFlushLayout(/* aInterruptible = */ false);
+  }
 
   AutoTArray<nsIFrame*, 8> framesToUpdate;
 
-  bool anyChanged = false;
   for (nsIFrame* frame : mContainerQueryFrames.IterFromShallowest()) {
     MOZ_ASSERT(frame->IsPrimaryFrame());
 
     auto type = frame->StyleDisplay()->mContainerType;
-    MOZ_ASSERT(type != StyleContainerType::Normal,
+    MOZ_ASSERT(type != StyleContainerType::NORMAL,
                "Non-container frames shouldn't be in this set");
 
     const QueryContainerState newState{frame->GetSize(),
@@ -1185,9 +1101,7 @@ bool nsPresContext::UpdateContainerQueryStyles() {
     RestyleManager()->PostRestyleEvent(frame->GetContent()->AsElement(),
                                        RestyleHint::RestyleSubtree(),
                                        nsChangeHint(0));
-    anyChanged = true;
   }
-  return anyChanged;
 }
 
 void nsPresContext::DocumentCharSetChanged(NotNull<const Encoding*> aCharSet) {
@@ -1294,7 +1208,7 @@ bool nsPresContext::UserInputEventsAllowed() {
   }
 
   // Special document
-  if (Document()->IsEverInitialDocument()) {
+  if (Document()->IsEverInitialDocument() || Document()->IsStaticDocument()) {
     return true;
   }
 
@@ -1336,7 +1250,8 @@ bool nsPresContext::UserInputEventsAllowed() {
 void nsPresContext::MaybeIncreaseMeasuredTicksSinceLoading() {
   MOZ_ASSERT(IsRoot());
   if (mMeasuredTicksSinceLoading >=
-      StaticPrefs::dom_input_events_security_minNumTicks()) {
+          StaticPrefs::dom_input_events_security_minNumTicks() ||
+      Document()->IsStaticDocument()) {
     return;
   }
 
@@ -1488,7 +1403,21 @@ float nsPresContext::GetDeviceFullZoom() {
 }
 
 void nsPresContext::SetFullZoom(float aZoom) {
-  if (!mPresShell || mFullZoom == aZoom) {
+  if (!mPresShell) {
+    return;
+  }
+
+  // Sanitize aZoom to check for bogus values. (Outer iframes with small or
+  // huge css 'zoom' can end up stacking to propagate an extremely small/huge
+  // full-zoom value to inner iframes, possibly reaching 0 or infinity. We
+  // handle that edge case by just falling back to 1.0f here, so we can render
+  // something, and particularly so we don't do something invalid like trying
+  // to allocate a zero-sized or infinite-sized surface.)
+  if (MOZ_UNLIKELY(!std::isfinite(aZoom) || aZoom <= 0.0f)) {
+    aZoom = 1.0f;
+  }
+
+  if (mFullZoom == aZoom) {
     return;
   }
 
@@ -1776,7 +1705,7 @@ void nsPresContext::RecordInteractionTime(InteractionType aType,
 
   // Array of references to the member variable of each time stamp
   // for the different interaction types, keyed by InteractionType.
-  TimeStamp nsPresContext::*interactionTimes[] = {
+  TimeStamp nsPresContext::* interactionTimes[] = {
       &nsPresContext::mFirstClickTime, &nsPresContext::mFirstKeyTime,
       &nsPresContext::mFirstMouseMoveTime, &nsPresContext::mFirstScrollTime};
 
@@ -1812,7 +1741,7 @@ void nsPresContext::RecordInteractionTime(InteractionType aType,
 
   // Check if we are recording the first of any of the interaction types.
   bool isFirstInteraction = true;
-  for (TimeStamp nsPresContext::*memberPtr : interactionTimes) {
+  for (TimeStamp nsPresContext::* memberPtr : interactionTimes) {
     TimeStamp& timeStamp = this->*(memberPtr);
     if (!timeStamp.IsNull()) {
       isFirstInteraction = false;
@@ -1824,12 +1753,9 @@ void nsPresContext::RecordInteractionTime(InteractionType aType,
   // Only the top level content pres context reports first interaction
   // time to telemetry (if it hasn't already done so).
   if (this == inProcessRootPresContext) {
-    if (Telemetry::CanRecordExtended()) {
-      double millis =
-          (interactionTime - mFirstNonBlankPaintTime).ToMilliseconds();
-      if (isFirstInteraction) {
-        Telemetry::Accumulate(Telemetry::TIME_TO_FIRST_INTERACTION_MS, millis);
-      }
+    if (Telemetry::CanRecordExtended() && isFirstInteraction) {
+      glean::layout::time_to_first_interaction.AccumulateRawDuration(
+          interactionTime - mFirstNonBlankPaintTime);
     }
   } else {
     inProcessRootPresContext->RecordInteractionTime(aType, aTimeStamp);
@@ -2107,7 +2033,7 @@ void nsPresContext::MediaFeatureValuesChanged(
   if (aPropagation & MediaFeatureChangePropagation::Images) {
     // Propagate the media feature value change down to any SVG images the
     // document is using.
-    mDocument->ImageTracker()->MediaFeatureValuesChangedAllDocuments(aChange);
+    mDocument->PropagateMediaFeatureChangeToTrackedImages(aChange);
   }
 
   if (aPropagation & MediaFeatureChangePropagation::SubDocuments) {
@@ -2383,81 +2309,6 @@ void nsPresContext::FireDOMPaintEvent(
                                     static_cast<Event*>(event), this, nullptr);
 }
 
-static bool MayHavePaintEventListener(nsPIDOMWindowInner* aInnerWindow) {
-  if (!aInnerWindow) {
-    return false;
-  }
-  if (aInnerWindow->HasPaintEventListeners()) {
-    return true;
-  }
-
-  EventTarget* parentTarget = aInnerWindow->GetParentTarget();
-  if (!parentTarget) {
-    return false;
-  }
-
-  EventListenerManager* manager = nullptr;
-  if ((manager = parentTarget->GetExistingListenerManager()) &&
-      manager->MayHavePaintEventListener()) {
-    return true;
-  }
-
-  nsCOMPtr<nsINode> node;
-  if (parentTarget != aInnerWindow->GetChromeEventHandler()) {
-    nsCOMPtr<nsIInProcessContentFrameMessageManager> mm =
-        do_QueryInterface(parentTarget);
-    if (mm) {
-      node = mm->GetOwnerContent();
-    }
-  }
-
-  if (!node) {
-    node = nsINode::FromEventTarget(parentTarget);
-  }
-  if (node) {
-    return MayHavePaintEventListener(node->OwnerDoc()->GetInnerWindow());
-  }
-
-  if (nsCOMPtr<nsPIDOMWindowInner> window =
-          nsPIDOMWindowInner::FromEventTarget(parentTarget)) {
-    return MayHavePaintEventListener(window);
-  }
-
-  if (nsCOMPtr<nsPIWindowRoot> root =
-          nsPIWindowRoot::FromEventTarget(parentTarget)) {
-    EventTarget* browserChildGlobal;
-    return root && (browserChildGlobal = root->GetParentTarget()) &&
-           (manager = browserChildGlobal->GetExistingListenerManager()) &&
-           manager->MayHavePaintEventListener();
-  }
-
-  return false;
-}
-
-bool nsPresContext::MayHavePaintEventListener() {
-  return ::MayHavePaintEventListener(mDocument->GetInnerWindow());
-}
-
-void nsPresContext::NotifyInvalidation(TransactionId aTransactionId,
-                                       const nsIntRect& aRect) {
-  // Prevent values from overflow after DevPixelsToAppUnits().
-  //
-  // DevPixelsTopAppUnits() will multiple a factor (60) to the value,
-  // it may make the result value over the edge (overflow) of max or
-  // min value of int32_t. Compute the max sized dev pixel rect that
-  // we can support and intersect with it.
-  nsIntRect clampedRect = nsIntRect::MaxIntRect();
-  clampedRect.ScaleInverseRoundIn(AppUnitsPerDevPixel());
-
-  clampedRect = clampedRect.Intersect(aRect);
-
-  nsRect rect(DevPixelsToAppUnits(clampedRect.x),
-              DevPixelsToAppUnits(clampedRect.y),
-              DevPixelsToAppUnits(clampedRect.width),
-              DevPixelsToAppUnits(clampedRect.height));
-  NotifyInvalidation(aTransactionId, rect);
-}
-
 nsPresContext::TransactionInvalidations* nsPresContext::GetInvalidations(
     TransactionId aTransactionId) {
   for (TransactionInvalidations& t : mTransactions) {
@@ -2472,22 +2323,14 @@ void nsPresContext::NotifyInvalidation(TransactionId aTransactionId,
                                        const nsRect& aRect) {
   MOZ_ASSERT(GetContainerWeak(), "Invalidation in detached pres context");
 
-  // If there is no paint event listener, then we don't need to fire
-  // the asynchronous event. We don't even need to record invalidation.
-  // MayHavePaintEventListener is pretty cheap and we could make it
-  // even cheaper by providing a more efficient
-  // nsPIDOMWindow::GetListenerManager.
-
-  nsPresContext* pc;
-  for (pc = this; pc; pc = pc->GetParentPresContext()) {
+  for (nsPresContext* pc = this; pc; pc = pc->GetParentPresContext()) {
     TransactionInvalidations* transaction =
         pc->GetInvalidations(aTransactionId);
     if (transaction) {
       break;
-    } else {
-      transaction = pc->mTransactions.AppendElement();
-      transaction->mTransactionId = aTransactionId;
     }
+    transaction = pc->mTransactions.AppendElement();
+    transaction->mTransactionId = aTransactionId;
   }
 
   TransactionInvalidations* transaction = GetInvalidations(aTransactionId);
@@ -2640,7 +2483,7 @@ void nsPresContext::NotifyDidPaintForSubtree(
 }
 
 already_AddRefed<nsITimer> nsPresContext::CreateTimer(
-    nsTimerCallbackFunc aCallback, const char* aName, uint32_t aDelay) {
+    nsTimerCallbackFunc aCallback, const nsACString& aName, uint32_t aDelay) {
   nsCOMPtr<nsITimer> timer;
   NS_NewTimerWithFuncCallback(getter_AddRefs(timer), aCallback, this, aDelay,
                               nsITimer::TYPE_ONE_SHOT, aName,
@@ -2915,8 +2758,7 @@ void nsPresContext::NotifyContentfulPaint() {
                "We should only notify contentful paint during refresh "
                "driver ticks");
     if (!perf->HadFCPTimingEntry()) {
-      TimeStamp nowTime = rootPresContext->RefreshDriver()->MostRecentRefresh(
-          /* aEnsureTimerStarted */ false);
+      TimeStamp nowTime = rootPresContext->RefreshDriver()->MostRecentRefresh();
       MOZ_ASSERT(!nowTime.IsNull(),
                  "Most recent refresh timestamp should exist since we are in "
                  "a refresh driver tick");
@@ -3129,7 +2971,7 @@ void nsPresContext::UpdateDynamicToolbarOffset(ScreenIntCoord aOffset) {
 
   dom::InteractiveWidget interactiveWidget = mDocument->InteractiveWidget();
   if (interactiveWidget == InteractiveWidget::OverlaysContent &&
-      mKeyboardHeight > 0) {
+      GetKeyboardHeight() > 0) {
     // On overlays-content mode, the toolbar offset change should NOT affect
     // the visual viewport while the software keyboard is being shown since
     // the toolbar will be positioned somewhere in the middle of the visual
@@ -3147,7 +2989,8 @@ void nsPresContext::UpdateDynamicToolbarOffset(ScreenIntCoord aOffset) {
   if (mDynamicToolbarHeight == 0 || aOffset == -mDynamicToolbarMaxHeight) {
     mPresShell->MarkFixedFramesForReflow(IntrinsicDirty::None);
     mPresShell->MarkStickyFramesForReflow();
-    mPresShell->AddResizeEventFlushObserverIfNeeded();
+    mPresShell->ScheduleResizeEventIfNeeded(
+        PresShell::ResizeEventKind::Regular);
   }
 
   mDynamicToolbarHeight = mDynamicToolbarMaxHeight + aOffset;
@@ -3163,8 +3006,6 @@ void nsPresContext::UpdateDynamicToolbarOffset(ScreenIntCoord aOffset) {
 
 void nsPresContext::UpdateKeyboardHeight(ScreenIntCoord aHeight) {
   MOZ_ASSERT(IsRootContentDocumentCrossProcess());
-  mKeyboardHeight = aHeight;
-
   if (!mPresShell) {
     return;
   }
@@ -3175,8 +3016,13 @@ void nsPresContext::UpdateKeyboardHeight(ScreenIntCoord aHeight) {
   }
 }
 
+ScreenIntCoord nsPresContext::GetKeyboardHeight() const {
+  MobileViewportManager* mvm = mPresShell->GetMobileViewportManager();
+  return mvm ? mvm->GetKeyboardHeight() : ScreenIntCoord(0);
+}
+
 bool nsPresContext::IsKeyboardHiddenOrResizesContentMode() const {
-  return mKeyboardHeight == 0 ||
+  return GetKeyboardHeight() == 0 ||
          mDocument->InteractiveWidget() == InteractiveWidget::ResizesContent;
 }
 
@@ -3261,6 +3107,33 @@ void nsPresContext::ValidatePresShellAndDocumentReleation() const {
 }
 
 #endif  // #ifdef DEBUG
+
+// FontVisibilityProvider implementation
+FontVisibility nsPresContext::GetFontVisibility() const {
+  return mFontVisibility;
+}
+
+bool nsPresContext::ShouldResistFingerprinting(RFPTarget aTarget) const {
+  return Document()->ShouldResistFingerprinting(aTarget);
+}
+
+void nsPresContext::ReportBlockedFontFamily(const nsCString& aMsg) const {
+  nsContentUtils::ReportToConsoleNonLocalized(NS_ConvertUTF8toUTF16(aMsg),
+                                              nsIScriptError::warningFlag,
+                                              "Security"_ns, Document());
+}
+
+bool nsPresContext::IsPrivateBrowsing() const {
+  return Document()->IsInPrivateBrowsing();
+}
+
+nsICookieJarSettings* nsPresContext::GetCookieJarSettings() const {
+  return Document()->CookieJarSettings();
+}
+
+Maybe<FontVisibility> nsPresContext::MaybeInheritFontVisibility() const {
+  return Nothing();
+}
 
 nsRootPresContext::nsRootPresContext(dom::Document* aDocument,
                                      nsPresContextType aType)

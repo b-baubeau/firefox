@@ -69,6 +69,13 @@ void MacroAssembler::and32(Register src, Register dest) { andl(src, dest); }
 
 void MacroAssembler::and32(Imm32 imm, Register dest) { andl(imm, dest); }
 
+void MacroAssembler::and32(Imm32 imm, Register src, Register dest) {
+  if (src != dest) {
+    movl(src, dest);
+  }
+  andl(imm, dest);
+}
+
 void MacroAssembler::and32(Imm32 imm, const Address& dest) {
   andl(imm, Operand(dest));
 }
@@ -81,6 +88,13 @@ void MacroAssembler::or32(Register src, Register dest) { orl(src, dest); }
 
 void MacroAssembler::or32(Imm32 imm, Register dest) { orl(imm, dest); }
 
+void MacroAssembler::or32(Imm32 imm, Register src, Register dest) {
+  if (src != dest) {
+    movl(src, dest);
+  }
+  orl(imm, dest);
+}
+
 void MacroAssembler::or32(Imm32 imm, const Address& dest) {
   orl(imm, Operand(dest));
 }
@@ -88,6 +102,13 @@ void MacroAssembler::or32(Imm32 imm, const Address& dest) {
 void MacroAssembler::xor32(Register src, Register dest) { xorl(src, dest); }
 
 void MacroAssembler::xor32(Imm32 imm, Register dest) { xorl(imm, dest); }
+
+void MacroAssembler::xor32(Imm32 imm, Register src, Register dest) {
+  if (src != dest) {
+    movl(src, dest);
+  }
+  xorl(imm, dest);
+}
 
 void MacroAssembler::xor32(Imm32 imm, const Address& dest) {
   xorl(imm, Operand(dest));
@@ -454,12 +475,34 @@ void MacroAssembler::lshift32(Imm32 shift, Register srcDest) {
   shll(shift, srcDest);
 }
 
+void MacroAssembler::lshift32(Imm32 shift, Register src, Register dest) {
+  if (src != dest) {
+    movl(src, dest);
+  }
+  shll(shift, dest);
+}
+
 void MacroAssembler::rshift32(Imm32 shift, Register srcDest) {
   shrl(shift, srcDest);
 }
 
+void MacroAssembler::rshift32(Imm32 shift, Register src, Register dest) {
+  if (src != dest) {
+    movl(src, dest);
+  }
+  shrl(shift, dest);
+}
+
 void MacroAssembler::rshift32Arithmetic(Imm32 shift, Register srcDest) {
   sarl(shift, srcDest);
+}
+
+void MacroAssembler::rshift32Arithmetic(Imm32 shift, Register src,
+                                        Register dest) {
+  if (src != dest) {
+    movl(src, dest);
+  }
+  sarl(shift, dest);
 }
 
 // ===============================================================
@@ -1214,70 +1257,66 @@ void MacroAssembler::spectreZeroRegister(Condition cond, Register scratch,
 
 // ========================================================================
 // Memory access primitives.
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedDouble(
-    FloatRegister src, const Address& dest) {
+FaultingCodeOffset MacroAssembler::storeDouble(FloatRegister src,
+                                               const Address& dest) {
   FaultingCodeOffset fco = FaultingCodeOffset(currentOffset());
   vmovsd(src, dest);
   return fco;
 }
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedDouble(
-    FloatRegister src, const BaseIndex& dest) {
+FaultingCodeOffset MacroAssembler::storeDouble(FloatRegister src,
+                                               const BaseIndex& dest) {
   FaultingCodeOffset fco = FaultingCodeOffset(currentOffset());
   vmovsd(src, dest);
   return fco;
 }
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedDouble(
-    FloatRegister src, const Operand& dest) {
+FaultingCodeOffset MacroAssembler::storeDouble(FloatRegister src,
+                                               const Operand& dest) {
   switch (dest.kind()) {
     case Operand::MEM_REG_DISP:
-      return storeUncanonicalizedDouble(src, dest.toAddress());
+      return storeDouble(src, dest.toAddress());
     case Operand::MEM_SCALE:
-      return storeUncanonicalizedDouble(src, dest.toBaseIndex());
+      return storeDouble(src, dest.toBaseIndex());
     default:
       MOZ_CRASH("unexpected operand kind");
   }
 }
 
-template FaultingCodeOffset MacroAssembler::storeDouble(FloatRegister src,
-                                                        const Operand& dest);
-
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedFloat32(
-    FloatRegister src, const Address& dest) {
+FaultingCodeOffset MacroAssembler::storeFloat32(FloatRegister src,
+                                                const Address& dest) {
   FaultingCodeOffset fco = FaultingCodeOffset(currentOffset());
   vmovss(src, dest);
   return fco;
 }
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedFloat32(
-    FloatRegister src, const BaseIndex& dest) {
+FaultingCodeOffset MacroAssembler::storeFloat32(FloatRegister src,
+                                                const BaseIndex& dest) {
   FaultingCodeOffset fco = FaultingCodeOffset(currentOffset());
   vmovss(src, dest);
   return fco;
 }
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedFloat32(
-    FloatRegister src, const Operand& dest) {
+FaultingCodeOffset MacroAssembler::storeFloat32(FloatRegister src,
+                                                const Operand& dest) {
   switch (dest.kind()) {
     case Operand::MEM_REG_DISP:
-      return storeUncanonicalizedFloat32(src, dest.toAddress());
+      return storeFloat32(src, dest.toAddress());
     case Operand::MEM_SCALE:
-      return storeUncanonicalizedFloat32(src, dest.toBaseIndex());
+      return storeFloat32(src, dest.toBaseIndex());
     default:
       MOZ_CRASH("unexpected operand kind");
   }
 }
 
-template FaultingCodeOffset MacroAssembler::storeFloat32(FloatRegister src,
-                                                         const Operand& dest);
-
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedFloat16(
-    FloatRegister src, const Address& dest, Register scratch) {
+FaultingCodeOffset MacroAssembler::storeFloat16(FloatRegister src,
+                                                const Address& dest,
+                                                Register scratch) {
   vmovd(src, scratch);
 
   FaultingCodeOffset fco = FaultingCodeOffset(currentOffset());
   movw(scratch, Operand(dest));
   return fco;
 }
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedFloat16(
-    FloatRegister src, const BaseIndex& dest, Register scratch) {
+FaultingCodeOffset MacroAssembler::storeFloat16(FloatRegister src,
+                                                const BaseIndex& dest,
+                                                Register scratch) {
   vmovd(src, scratch);
 
   FaultingCodeOffset fco = FaultingCodeOffset(currentOffset());
@@ -1285,8 +1324,8 @@ FaultingCodeOffset MacroAssembler::storeUncanonicalizedFloat16(
   return fco;
 }
 
-void MacroAssembler::memoryBarrier(MemoryBarrierBits barrier) {
-  if (barrier & MembarStoreLoad) {
+void MacroAssembler::memoryBarrier(MemoryBarrier barrier) {
+  if (barrier.hasStoreLoad()) {
     // This implementation follows Linux.
     masm.mfence();
   }

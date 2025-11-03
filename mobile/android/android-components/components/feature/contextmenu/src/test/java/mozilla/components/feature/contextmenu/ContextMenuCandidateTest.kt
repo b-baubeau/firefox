@@ -8,9 +8,12 @@ import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
 import android.content.Context
 import android.view.View
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.coordinatorlayout.widget.CoordinatorLayout
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.MainScope
+import mozilla.components.browser.state.action.BrowserAction
+import mozilla.components.browser.state.action.EngineAction
 import mozilla.components.browser.state.engine.EngineMiddleware
 import mozilla.components.browser.state.selector.selectedTab
 import mozilla.components.browser.state.state.BrowserState
@@ -18,7 +21,7 @@ import mozilla.components.browser.state.state.ContentState
 import mozilla.components.browser.state.state.EngineState
 import mozilla.components.browser.state.state.SessionState
 import mozilla.components.browser.state.state.TabSessionState
-import mozilla.components.browser.state.state.content.ShareInternetResourceState
+import mozilla.components.browser.state.state.content.ShareResourceState
 import mozilla.components.browser.state.state.createTab
 import mozilla.components.browser.state.store.BrowserStore
 import mozilla.components.concept.engine.EngineSession
@@ -30,6 +33,7 @@ import mozilla.components.support.test.any
 import mozilla.components.support.test.argumentCaptor
 import mozilla.components.support.test.eq
 import mozilla.components.support.test.libstate.ext.waitUntilIdle
+import mozilla.components.support.test.middleware.CaptureActionsMiddleware
 import mozilla.components.support.test.mock
 import mozilla.components.support.test.robolectric.testContext
 import mozilla.components.ui.widgets.SnackbarDelegate
@@ -272,6 +276,43 @@ class ContextMenuCandidateTest {
         store.waitUntilIdle()
 
         assertEquals("https://www.mozilla_uri.org", store.state.tabs.last().content.url)
+    }
+
+    @Test
+    fun `Open Link in New Tab with text fragment`() {
+        val middleware = CaptureActionsMiddleware<BrowserState, BrowserAction>()
+        val store = BrowserStore(
+            middleware = listOf(middleware),
+            initialState = BrowserState(
+                tabs = listOf(
+                    createTab("https://www.mozilla.org", id = "mozilla"),
+                ),
+                selectedTabId = "mozilla",
+            ),
+        )
+
+        val tabsUseCases = TabsUseCases(store)
+        val parentView = CoordinatorLayout(testContext)
+
+        val openInNewTab = ContextMenuCandidate.createOpenInNewTabCandidate(
+            testContext,
+            tabsUseCases,
+            parentView,
+            snackbarDelegate,
+        )
+
+        assertEquals(1, store.state.tabs.size)
+
+        openInNewTab.action.invoke(
+            store.state.tabs.first(),
+            HitResult.UNKNOWN("https://www.mozilla.org"),
+        )
+        store.waitUntilIdle()
+
+        middleware.assertLastAction(EngineAction.LoadUrlAction::class) { action ->
+            assertEquals("https://www.mozilla.org", action.url)
+            assertEquals(true, action.textDirectiveUserActivation)
+        }
     }
 
     @Test
@@ -1255,7 +1296,7 @@ class ContextMenuCandidateTest {
         val shareUsecase: ContextMenuUseCases.InjectShareInternetResourceUseCase = mock()
         doReturn(shareUsecase).`when`(usecases).injectShareFromInternet
         val shareImage = ContextMenuCandidate.createShareImageCandidate(context, usecases)
-        val shareStateCaptor = argumentCaptor<ShareInternetResourceState>()
+        val shareStateCaptor = argumentCaptor<ShareResourceState.InternetResource>()
         // showFor
 
         assertTrue(
@@ -1330,7 +1371,7 @@ class ContextMenuCandidateTest {
         val copyUseCase: ContextMenuUseCases.InjectCopyInternetResourceUseCase = mock()
         doReturn(copyUseCase).`when`(useCases).injectCopyFromInternet
         val copyImage = ContextMenuCandidate.createCopyImageCandidate(context, useCases)
-        val shareStateCaptor = argumentCaptor<ShareInternetResourceState>()
+        val shareStateCaptor = argumentCaptor<ShareResourceState.InternetResource>()
 
         // showFor
 
@@ -1468,6 +1509,47 @@ class ContextMenuCandidateTest {
         val clipboardManager = testContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         assertEquals(
             "https://getpocket.com",
+            clipboardManager.primaryClip!!.getItemAt(0).text,
+        )
+    }
+
+    @Test
+    fun `Candidate 'Copy Link' for videos`() {
+        val parentView = CoordinatorLayout(testContext)
+
+        val copyLink = ContextMenuCandidate.createCopyLinkCandidate(
+            testContext,
+            parentView,
+            snackbarDelegate,
+        )
+
+        assertTrue(
+            copyLink.showFor(
+                createTab("https://www.mozilla.org"),
+                HitResult.VIDEO("https://www.mozilla.org"),
+            ),
+        )
+
+        val store = BrowserStore(
+            initialState = BrowserState(
+                tabs = listOf(
+                    createTab("https://www.mozilla.org", id = "mozilla", private = true),
+                ),
+                selectedTabId = "mozilla",
+            ),
+        )
+
+        copyLink.action.invoke(
+            store.state.tabs.first(),
+            HitResult.VIDEO(src = "https://www.video_test.com", title = "video_test"),
+        )
+
+        assertTrue(snackbarDelegate.hasShownSnackbar)
+
+        val clipboardManager =
+            testContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        assertEquals(
+            "https://www.video_test.com",
             clipboardManager.primaryClip!!.getItemAt(0).text,
         )
     }
@@ -2091,9 +2173,12 @@ private class TestSnackbarDelegate : SnackbarDelegate {
     override fun show(
         snackBarParentView: View,
         text: Int,
+        subText: String?,
+        subTextOverflow: TextOverflow?,
         duration: Int,
         isError: Boolean,
         action: Int,
+        withDismissAction: Boolean,
         listener: ((v: View) -> Unit)?,
     ) {
         hasShownSnackbar = true
@@ -2103,9 +2188,12 @@ private class TestSnackbarDelegate : SnackbarDelegate {
     override fun show(
         snackBarParentView: View,
         text: String,
+        subText: String?,
+        subTextOverflow: TextOverflow?,
         duration: Int,
         isError: Boolean,
         action: String?,
+        withDismissAction: Boolean,
         listener: ((v: View) -> Unit)?,
-    ) = show(snackBarParentView, 0, duration, isError, 0, listener)
+    ) = show(snackBarParentView, 0, "", null, duration, isError, 0, false, listener)
 }

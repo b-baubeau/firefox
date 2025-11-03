@@ -6,31 +6,23 @@
 
 use std::time::Instant;
 
-use neqo_common::event::Provider;
+use neqo_common::event::Provider as _;
 use neqo_crypto::AuthenticationStatus;
 use neqo_http3::{
     Header, Http3Client, Http3ClientEvent, Http3Server, Http3ServerEvent, Http3State, Priority,
 };
 use test_fixture::*;
 
-fn exchange_packets(client: &mut Http3Client, server: &mut Http3Server) {
-    let mut out = None;
-    loop {
-        out = client.process(out, now()).dgram();
-        let client_done = out.is_none();
-        out = server.process(out, now()).dgram();
-        if out.is_none() && client_done {
-            break;
-        }
-    }
-}
-
-// Perform only Quic transport handshake.
+// Perform only QUIC transport handshake.
 fn connect_with(client: &mut Http3Client, server: &mut Http3Server) {
     assert_eq!(client.state(), Http3State::Initializing);
     let out = client.process_output(now());
+    let out2 = client.process_output(now());
     assert_eq!(client.state(), Http3State::Initializing);
 
+    _ = server.process(out.dgram(), now());
+    let out = server.process(out2.dgram(), now());
+    let out = client.process(out.dgram(), now());
     let out = server.process(out.dgram(), now());
     let out = client.process(out.dgram(), now());
     let out = server.process(out.dgram(), now());
@@ -45,7 +37,7 @@ fn connect_with(client: &mut Http3Client, server: &mut Http3Server) {
     assert!(client.events().any(connected));
 
     assert_eq!(client.state(), Http3State::Connected);
-    // Exchange H3 setttings
+    // Exchange H3 settings
     let out = server.process(out.dgram(), now());
     let out = client.process(out.dgram(), now());
     let out = server.process(out.dgram(), now());
@@ -72,7 +64,7 @@ fn priority_update() {
             Priority::new(4, true),
         )
         .unwrap();
-    exchange_packets(&mut client, &mut server);
+    exchange_packets(&mut client, &mut server, false, None);
 
     // get event of the above request, skipping events of the connection setup
     let header_event = loop {
@@ -83,11 +75,7 @@ fn priority_update() {
     };
 
     match header_event {
-        Http3ServerEvent::Headers {
-            stream: _,
-            headers,
-            fin,
-        } => {
+        Http3ServerEvent::Headers { headers, fin, .. } => {
             let expected_headers = &[
                 Header::new(":method", "GET"),
                 Header::new(":scheme", "https"),
@@ -103,7 +91,7 @@ fn priority_update() {
 
     let update_priority = Priority::new(3, false);
     client.priority_update(stream_id, update_priority).unwrap();
-    exchange_packets(&mut client, &mut server);
+    exchange_packets(&mut client, &mut server, false, None);
 
     let found = server.events().any(|e| {
         if let Http3ServerEvent::PriorityUpdate {
@@ -133,12 +121,12 @@ fn priority_update_dont_send_for_cancelled_stream() {
             Priority::new(5, false),
         )
         .unwrap();
-    exchange_packets(&mut client, &mut server);
+    exchange_packets(&mut client, &mut server, false, None);
 
     let update_priority = Priority::new(6, false);
     client.priority_update(stream_id, update_priority).unwrap();
     client.cancel_fetch(stream_id, 11).unwrap();
-    exchange_packets(&mut client, &mut server);
+    exchange_packets(&mut client, &mut server, false, None);
 
     while let Some(event) = server.next_event() {
         if matches!(event, Http3ServerEvent::PriorityUpdate { .. }) {

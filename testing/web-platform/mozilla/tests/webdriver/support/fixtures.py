@@ -1,5 +1,6 @@
 import pytest
 import pytest_asyncio
+from tests.support.helpers import deep_update
 
 from .helpers import (
     Browser,
@@ -12,6 +13,20 @@ from .helpers import (
 )
 
 
+def pytest_collection_modifyitems(items):
+    """Auto-apply markers for specific API usage by fixtures"""
+    for item in items:
+        if "use_pref" in getattr(item, "fixturenames", ()):
+            item.add_marker("allow_system_access")
+
+
+def pytest_configure(config):
+    # register the allow_system_access marker
+    config.addinivalue_line(
+        "markers", "allow_system_access: Mark test to allow system access"
+    )
+
+
 @pytest.fixture(scope="module")
 def browser(configuration, firefox_options):
     """Start a Firefox instance without using geckodriver.
@@ -21,7 +36,7 @@ def browser(configuration, firefox_options):
 
     Starting Firefox without geckodriver allows to set those command line arguments
     as needed. The fixture method returns the browser instance that should be used
-    to connect to a RemoteAgent supported protocol (CDP, WebDriver BiDi).
+    to connect to a RemoteAgent supported protocol (WebDriver BiDi).
     """
     current_browser = None
 
@@ -30,7 +45,6 @@ def browser(configuration, firefox_options):
         extra_args=None,
         extra_prefs=None,
         use_bidi=False,
-        use_cdp=False,
         use_marionette=False,
     ):
         nonlocal current_browser
@@ -56,7 +70,6 @@ def browser(configuration, firefox_options):
                 and current_browser.extra_prefs == extra_prefs
                 and current_browser.is_running
                 and current_browser.use_bidi == use_bidi
-                and current_browser.use_cdp == use_cdp
                 and current_browser.use_marionette == use_marionette
                 and current_browser.log_level == log_level
                 and current_browser.truncate_enabled == truncate_enabled
@@ -85,7 +98,6 @@ def browser(configuration, firefox_options):
             log_level=log_level,
             truncate_enabled=truncate_enabled,
             use_bidi=use_bidi,
-            use_cdp=use_cdp,
             use_marionette=use_marionette,
         )
         current_browser.start()
@@ -97,6 +109,37 @@ def browser(configuration, firefox_options):
     if current_browser is not None:
         current_browser.quit()
         current_browser = None
+
+
+@pytest.fixture
+def default_capabilities(request):
+    """Default capabilities to use for a new WebDriver session for Mozilla specific tests."""
+
+    # Get the value from the overwritten original fixture
+    capabilities = request.getfixturevalue("default_capabilities")
+
+    allow_system_access = any(
+        marker.name == "allow_system_access" for marker in request.node.own_markers
+    )
+
+    if allow_system_access:
+        deep_update(
+            capabilities,
+            {
+                "moz:firefoxOptions": {
+                    "args": [
+                        "--remote-allow-system-access",
+                    ]
+                }
+            },
+        )
+
+    return capabilities
+
+
+@pytest.fixture
+def default_preferences(profile_folder):
+    return read_user_preferences(profile_folder)
 
 
 @pytest.fixture(name="create_custom_profile")
@@ -117,11 +160,6 @@ def fixture_create_custom_profile(default_preferences, profile_folder):
         profile.cleanup()
 
 
-@pytest.fixture
-def default_preferences(profile_folder):
-    return read_user_preferences(profile_folder)
-
-
 @pytest.fixture(scope="session")
 def firefox_options(configuration):
     return configuration["capabilities"]["moz:firefoxOptions"]
@@ -132,13 +170,13 @@ async def geckodriver(configuration):
     """Start a geckodriver instance directly."""
     driver = None
 
-    def _geckodriver(config=None, hostname=None, extra_args=None):
+    def _geckodriver(config=None, hostname=None, extra_args=None, extra_env=None):
         nonlocal driver
 
         if config is None:
             config = configuration
 
-        driver = Geckodriver(config, hostname, extra_args)
+        driver = Geckodriver(config, hostname, extra_args, extra_env)
         driver.start()
 
         return driver

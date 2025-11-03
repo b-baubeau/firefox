@@ -6,12 +6,14 @@
 
 #include "nsMathMLmrootFrame.h"
 
-#include "mozilla/PresShell.h"
-#include "nsLayoutUtils.h"
-#include "nsPresContext.h"
 #include <algorithm>
+
 #include "gfxContext.h"
 #include "gfxMathTable.h"
+#include "mozilla/PresShell.h"
+#include "mozilla/StaticPrefs_mathml.h"
+#include "nsLayoutUtils.h"
+#include "nsPresContext.h"
 
 using namespace mozilla;
 
@@ -45,7 +47,7 @@ void nsMathMLmrootFrame::Init(nsIContent* aContent, nsContainerFrame* aParent,
 }
 
 bool nsMathMLmrootFrame::ShouldUseRowFallback() {
-  bool isRootWithIndex = GetContent()->IsMathMLElement(nsGkAtoms::mroot_);
+  bool isRootWithIndex = GetContent()->IsMathMLElement(nsGkAtoms::mroot);
   if (!isRootWithIndex) {
     return false;
   }
@@ -59,7 +61,7 @@ bool nsMathMLmrootFrame::ShouldUseRowFallback() {
 }
 
 bool nsMathMLmrootFrame::IsMrowLike() {
-  bool isRootWithIndex = GetContent()->IsMathMLElement(nsGkAtoms::mroot_);
+  bool isRootWithIndex = GetContent()->IsMathMLElement(nsGkAtoms::mroot);
   if (isRootWithIndex) {
     return false;
   }
@@ -70,7 +72,7 @@ NS_IMETHODIMP
 nsMathMLmrootFrame::InheritAutomaticData(nsIFrame* aParent) {
   nsMathMLContainerFrame::InheritAutomaticData(aParent);
 
-  bool isRootWithIndex = GetContent()->IsMathMLElement(nsGkAtoms::mroot_);
+  bool isRootWithIndex = GetContent()->IsMathMLElement(nsGkAtoms::mroot);
   if (!isRootWithIndex) {
     mPresentationData.flags |= NS_MATHML_STRETCH_ALL_CHILDREN_VERTICALLY;
   }
@@ -80,24 +82,28 @@ nsMathMLmrootFrame::InheritAutomaticData(nsIFrame* aParent) {
 
 NS_IMETHODIMP
 nsMathMLmrootFrame::TransmitAutomaticData() {
-  bool isRootWithIndex = GetContent()->IsMathMLElement(nsGkAtoms::mroot_);
+  bool isRootWithIndex = GetContent()->IsMathMLElement(nsGkAtoms::mroot);
   if (isRootWithIndex) {
     // 1. The REC says:
     //    The <mroot> element increments scriptlevel by 2, and sets displaystyle
     //    to "false", within index, but leaves both attributes unchanged within
     //    base.
     // 2. The TeXbook (Ch 17. p.141) says \sqrt is compressed
-    UpdatePresentationDataFromChildAt(1, 1, NS_MATHML_COMPRESSED,
-                                      NS_MATHML_COMPRESSED);
-    UpdatePresentationDataFromChildAt(0, 0, NS_MATHML_COMPRESSED,
-                                      NS_MATHML_COMPRESSED);
+    if (!StaticPrefs::mathml_math_shift_enabled()) {
+      UpdatePresentationDataFromChildAt(1, 1, NS_MATHML_COMPRESSED,
+                                        NS_MATHML_COMPRESSED);
+      UpdatePresentationDataFromChildAt(0, 0, NS_MATHML_COMPRESSED,
+                                        NS_MATHML_COMPRESSED);
+    }
 
     PropagateFrameFlagFor(mFrames.LastChild(),
                           NS_FRAME_MATHML_SCRIPT_DESCENDANT);
   } else {
     // The TeXBook (Ch 17. p.141) says that \sqrt is cramped
-    UpdatePresentationDataFromChildAt(0, -1, NS_MATHML_COMPRESSED,
-                                      NS_MATHML_COMPRESSED);
+    if (!StaticPrefs::mathml_math_shift_enabled()) {
+      UpdatePresentationDataFromChildAt(0, -1, NS_MATHML_COMPRESSED,
+                                        NS_MATHML_COMPRESSED);
+    }
   }
 
   return NS_OK;
@@ -170,7 +176,7 @@ nsresult nsMathMLmrootFrame::Place(DrawTarget* aDrawTarget,
     return PlaceAsMrow(aDrawTarget, aFlags, aDesiredSize);
   }
 
-  const bool isRootWithIndex = GetContent()->IsMathMLElement(nsGkAtoms::mroot_);
+  const bool isRootWithIndex = GetContent()->IsMathMLElement(nsGkAtoms::mroot);
   nsBoundingMetrics bmSqr, bmBase, bmIndex;
   nsIFrame *baseFrame = nullptr, *indexFrame = nullptr;
   nsMargin baseMargin, indexMargin;

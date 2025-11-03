@@ -18,7 +18,7 @@
 #include "api/video/video_sink_interface.h"
 #include "rtc_base/system/rtc_export.h"
 
-namespace rtc {
+namespace webrtc {
 
 // VideoSinkWants is used for notifying the source of properties a video frame
 // should have when it is delivered to a certain sink.
@@ -82,7 +82,8 @@ struct RTC_EXPORT VideoSinkWants {
   // should only be used as a hint when constructing the webrtc::VideoFrame.
   std::vector<FrameSize> resolutions;
 
-  // This is the resolution requested by the user using RtpEncodingParameters.
+  // This is the resolution requested by the user using RtpEncodingParameters,
+  // which is the maximum `scale_resolution_down_by` value of any encoding.
   std::optional<FrameSize> requested_resolution;
 
   // `is_active` : Is this VideoSinkWants from an encoder that is encoding any
@@ -96,7 +97,7 @@ struct RTC_EXPORT VideoSinkWants {
   // that aggregates several VideoSinkWants (and sends them to
   // AdaptedVideoTrackSource).
   struct Aggregates {
-    // `active_without_requested_resolution` is set by VideoBroadcaster
+    // `any_active_without_requested_resolution` is set by VideoBroadcaster
     // when aggregating sink wants if there exists any sink (encoder) that is
     // active but has not set the `requested_resolution`, i.e is relying on
     // OnOutputFormatRequest to handle encode resolution.
@@ -131,5 +132,14 @@ class VideoSourceInterface {
   virtual void RequestRefreshFrame() {}
 };
 
+}  //  namespace webrtc
+
+// Re-export symbols from the webrtc namespace for backwards compatibility.
+// TODO(bugs.webrtc.org/4222596): Remove once all references are updated.
+#ifdef WEBRTC_ALLOW_DEPRECATED_NAMESPACES
+namespace rtc {
+using ::webrtc::VideoSinkWants;
+using ::webrtc::VideoSourceInterface;
 }  // namespace rtc
+#endif  // WEBRTC_ALLOW_DEPRECATED_NAMESPACES
 #endif  // API_VIDEO_VIDEO_SOURCE_INTERFACE_H_

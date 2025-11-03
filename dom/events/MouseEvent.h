@@ -7,10 +7,10 @@
 #ifndef mozilla_dom_MouseEvent_h_
 #define mozilla_dom_MouseEvent_h_
 
-#include "mozilla/dom/BindingDeclarations.h"
-#include "mozilla/dom/UIEvent.h"
-#include "mozilla/dom/MouseEventBinding.h"
 #include "mozilla/EventForwards.h"
+#include "mozilla/dom/BindingDeclarations.h"
+#include "mozilla/dom/MouseEventBinding.h"
+#include "mozilla/dom/UIEvent.h"
 
 namespace mozilla::dom {
 
@@ -104,7 +104,7 @@ class MouseEvent : public UIEvent {
   bool AltKey();
   bool MetaKey();
   int16_t Button();
-  uint16_t Buttons();
+  uint16_t Buttons() const;
   already_AddRefed<EventTarget> GetRelatedTarget();
   void InitMouseEvent(const nsAString& aType, bool aCanBubble, bool aCancelable,
                       nsGlobalWindowInner* aView, int32_t aDetail,
@@ -139,6 +139,7 @@ class MouseEvent : public UIEvent {
                         float aPressure, uint16_t aInputSource);
   void PreventClickEvent();
   bool ClickEventPrevented();
+  already_AddRefed<Event> GetTriggerEvent() const;
 
  protected:
   ~MouseEvent() = default;
@@ -159,14 +160,19 @@ class MouseEvent : public UIEvent {
                               EventTarget* aRelatedTarget,
                               const nsAString& aModifiersList);
 
-  // mWidgetRelativePoint  stores the reference point of the event within the
-  // double coordinates.  If this is a trusted event, the values are copied from
-  // mEvent->mRefPoint whose type is LayoutDeviceIntPoint.  Therefore, the
-  // values are always integer.  On the other hand, if this is an untrusted
-  // event, this may store fractional values if and only if the event should
-  // expose fractional coordinates.  Otherwise, this is floored values for the
-  // backward compatibility.
-  LayoutDeviceDoublePoint mWidgetRelativePoint;
+  // mWidgetOrScreenRelativePoint stores the reference point of the event within
+  // the double coordinates until ending of the propagation.  If this is a
+  // trusted event, the values are copied from mEvent->mRefPoint whose type is
+  // LayoutDeviceIntPoint which should be the relative point in the widget.
+  // Therefore, the values are always integer.  However, once the propagation
+  // ends, this starts storing the screen point because mEvent->mWidget is
+  // cleared by Event::DuplicatePrivateData() and we won't be able to compute
+  // screen point from its relative point without the widget.
+  // On the other hand, if this is an untrusted event, this stores a screen
+  // point since there is no widget.  And the values may be fractional values if
+  // and only if the event should expose fractional coordinates.  Otherwise,
+  // this is floored values for the backward compatibility.
+  LayoutDeviceDoublePoint mWidgetOrScreenRelativePoint;
 
   // If this is a trusted event and after dispatching this, mDefaultClientPoint
   // stores the clientX and clientY values at duplicating the data.

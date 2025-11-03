@@ -7,19 +7,18 @@
 #ifndef mozilla_dom_InternalRequest_h
 #define mozilla_dom_InternalRequest_h
 
-#include "mozilla/dom/HeadersBinding.h"
-#include "mozilla/dom/InternalResponse.h"
-#include "mozilla/dom/InternalHeaders.h"
-#include "mozilla/dom/RequestBinding.h"
-#include "mozilla/dom/SafeRefPtr.h"
 #include "mozilla/LoadTainting.h"
 #include "mozilla/UniquePtr.h"
-
+#include "mozilla/dom/HeadersBinding.h"
+#include "mozilla/dom/InternalHeaders.h"
+#include "mozilla/dom/InternalResponse.h"
+#include "mozilla/dom/RequestBinding.h"
+#include "mozilla/dom/SafeRefPtr.h"
+#include "mozilla/net/NeckoChannelParams.h"
 #include "nsIChannelEventSink.h"
 #include "nsIInputStream.h"
 #include "nsISupportsImpl.h"
 #include "nsISupportsPriority.h"
-#include "mozilla/net/NeckoChannelParams.h"
 #ifdef DEBUG
 #  include "nsIURLParser.h"
 #  include "nsNetCID.h"
@@ -228,7 +227,7 @@ class InternalRequest final : public AtomicSafeRefCounted<InternalRequest> {
   LoadTainting GetResponseTainting() const { return mResponseTainting; }
 
   void MaybeIncreaseResponseTainting(LoadTainting aTainting) {
-    if (aTainting > mResponseTainting) {
+    if (aTainting > mResponseTainting && !mNeverTaint) {
       mResponseTainting = aTainting;
     }
   }
@@ -270,6 +269,10 @@ class InternalRequest final : public AtomicSafeRefCounted<InternalRequest> {
   nsIPrincipal* GetTriggeringPrincipalOverride() {
     return mTriggeringPrincipalOverride;
   }
+
+  void SetNeverTaint(bool aNeverTaint) { mNeverTaint = aNeverTaint; }
+
+  bool GetNeverTaint() { return mNeverTaint; }
 
   const nsCString& GetFragment() const { return mFragment; }
 
@@ -448,6 +451,7 @@ class InternalRequest final : public AtomicSafeRefCounted<InternalRequest> {
   nsCOMPtr<nsIInputStream> mBodyStream;
 
   nsCOMPtr<nsIPrincipal> mTriggeringPrincipalOverride;
+  bool mNeverTaint = false;
   int64_t mBodyLength{InternalResponse::UNKNOWN_BODY_SIZE};
 
   nsCString mPreferredAlternativeDataType;

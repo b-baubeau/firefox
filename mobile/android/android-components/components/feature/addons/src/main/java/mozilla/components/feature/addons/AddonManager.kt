@@ -39,6 +39,8 @@ import java.util.Collections.newSetFromMap
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
+internal const val SHORT_READ_TIMEOUT_IN_SECONDS = 3L
+
 /**
  * Provides access to installed and recommended [Addon]s and manages their states.
  *
@@ -95,6 +97,19 @@ class AddonManager(
                 pendingAddonActions.awaitAll()
             }
 
+            val readTimeoutInSeconds = if (installedExtensions.any { !it.value.isBuiltIn() }) {
+                // When the user has already installed any extension, they most likely want to
+                // manage an existing extension. To avoid excessive delays when the network is
+                // slow, choose a very conservative deadline.
+                SHORT_READ_TIMEOUT_IN_SECONDS
+            } else {
+                // When the set of installed extensions is empty, there is no criticial information
+                // that needs to be displayed sooner. Thus we can patiently wait until the featured
+                // extensions have been fetched (until the default DEFAULT_READ_TIMEOUT_IN_SECONDS
+                // timeout is reached).
+                null
+            }
+
             // Get all the featured add-ons not installed from provider.
             // NB: We're keeping translations only for the default locale.
             var featuredAddons = emptyList<Addon>()
@@ -102,7 +117,7 @@ class AddonManager(
                 val userLanguage = Locale.getDefault().language
                 val locales = listOf(userLanguage)
                 featuredAddons =
-                    addonsProvider.getFeaturedAddons(allowCache, language = userLanguage)
+                    addonsProvider.getFeaturedAddons(allowCache, readTimeoutInSeconds, language = userLanguage)
                         .filter { addon -> !installedExtensions.containsKey(addon.id) }
                         .map { addon -> addon.filterTranslations(locales) }
             } catch (throwable: Throwable) {
@@ -120,6 +135,33 @@ class AddonManager(
                 }
 
             return@withContext featuredAddons + installedAddons
+        } catch (throwable: Throwable) {
+            throw AddonManagerException(throwable)
+        }
+    }
+
+    /**
+     * Returns the [Addon] for an installed extension with the given ID.
+     *
+     * @param addonId The id of the installed add-on.
+     * @throws AddonManagerException in case of a problem reading from
+     * the [addonsProvider] or querying web extension state from the engine / store.
+     */
+    @Throws(AddonManagerException::class)
+    @Suppress("TooGenericExceptionCaught")
+    suspend fun getAddonByID(addonId: String): Addon? = withContext(ioDispatcher) {
+        try {
+            WebExtensionSupport.awaitInitialization()
+
+            // If there was a way to wait for a specific add-on, we would, but for now just await
+            // all pending add-on actions.
+            pendingAddonActions.awaitAll()
+
+            val addon = installedExtensions[addonId]?.let { extension ->
+                val installedState = toInstalledState(extension)
+                Addon.newFromWebExtension(extension, installedState)
+            }
+            return@withContext addon
         } catch (throwable: Throwable) {
             throw AddonManagerException(throwable)
         }
@@ -227,11 +269,12 @@ class AddonManager(
     }
 
     /**
-     * Add the provided [permissions] and [origins] to [Addon].
+     * Add the provided [permissions], [origins] and/or [dataCollectionPermissions] to [Addon].
      *
      * @param addon the [Addon] to add the provided [permissions] and [origins].
-     * @param permissions the permissions to added, pass an empty array for opt-out.
-     * @param origins the origins to added, pass an empty array for opt-out.
+     * @param permissions the permissions to add, pass an empty array for opt-out.
+     * @param origins the origins to add, pass an empty array for opt-out.
+     * @param dataCollectionPermissions the data collection permissions to add, pass an empty array for opt-out.
      * @param onSuccess (optional) callback invoked with the added permissions and origins.
      * @param onError (optional) callback invoked if there was an error adding.
      */
@@ -239,11 +282,16 @@ class AddonManager(
         addon: Addon,
         permissions: List<String> = emptyList(),
         origins: List<String> = emptyList(),
+        dataCollectionPermissions: List<String> = emptyList(),
         onSuccess: ((Addon) -> Unit) = { },
         onError: ((Throwable) -> Unit) = { },
     ) {
-        if (permissions.isEmpty() && origins.isEmpty()) {
-            onError(IllegalStateException("Either permissions or origins must not be empty"))
+        if (permissions.isEmpty() && origins.isEmpty() && dataCollectionPermissions.isEmpty()) {
+            onError(
+                IllegalStateException(
+                    "At least one of permissions, origins or dataCollectionPermissions must not be empty",
+                ),
+            )
             return
         }
         val extension = addon.installedState?.let { installedExtensions[it.id] }
@@ -257,6 +305,7 @@ class AddonManager(
             extension.id,
             permissions = permissions,
             origins = origins,
+            dataCollectionPermissions = dataCollectionPermissions,
             onSuccess = { ext ->
                 val updatedAddon = Addon.newFromWebExtension(ext, toInstalledState(ext))
                 completePendingAddonAction(pendingAction)
@@ -270,11 +319,12 @@ class AddonManager(
     }
 
     /**
-     * Remove the provided [permissions] and [origins] from [Addon].
+     * Remove the provided [permissions], [origins] and/or [dataCollectionPermissions] from [Addon].
      *
      * @param addon the [Addon] to remove the provided [permissions] and [origins].
-     * @param permissions the permissions to be removed, pass an empty array for opt-out.
-     * @param origins the origins to be removed, pass an empty array for opt-out.
+     * @param permissions the permissions to remove, pass an empty array for opt-out.
+     * @param origins the origins to remove, pass an empty array for opt-out.
+     * @param dataCollectionPermissions the data collection permissions to remove, pass an empty array for opt-out.
      * @param onSuccess (optional) callback invoked with the removed permissions and origins.
      * @param onError (optional) callback invoked if there was an error removed.
      */
@@ -282,11 +332,16 @@ class AddonManager(
         addon: Addon,
         permissions: List<String> = emptyList(),
         origins: List<String> = emptyList(),
+        dataCollectionPermissions: List<String> = emptyList(),
         onSuccess: ((Addon) -> Unit) = { },
         onError: ((Throwable) -> Unit) = { },
     ) {
-        if (permissions.isEmpty() && origins.isEmpty()) {
-            onError(IllegalStateException("Either permissions or origins must not be empty"))
+        if (permissions.isEmpty() && origins.isEmpty() && dataCollectionPermissions.isEmpty()) {
+            onError(
+                IllegalStateException(
+                    "At least one of permissions, origins or dataCollectionPermissions must not be empty",
+                ),
+            )
             return
         }
 
@@ -301,6 +356,7 @@ class AddonManager(
             extension.id,
             permissions = permissions,
             origins = origins,
+            dataCollectionPermissions = dataCollectionPermissions,
             onSuccess = { ext ->
                 val updatedAddon = Addon.newFromWebExtension(ext, toInstalledState(ext))
                 completePendingAddonAction(pendingAction)

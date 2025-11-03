@@ -16,6 +16,8 @@ support-files = [
 ]
 prefs = ["browser.bookmarks.testing.skipDefaultBookmarksImport=true"]
 
+["browser_glean_telemetry_abandonment_available_semantic.js"]
+
 ["browser_glean_telemetry_abandonment_groups.js"]
 
 ["browser_glean_telemetry_abandonment_interaction.js"]
@@ -35,6 +37,12 @@ prefs = ["browser.bookmarks.testing.skipDefaultBookmarksImport=true"]
 ["browser_glean_telemetry_abandonment_tips.js"]
 
 ["browser_glean_telemetry_abandonment_type.js"]
+
+["browser_glean_telemetry_bounce.js"]
+
+["browser_glean_telemetry_disable.js"]
+
+["browser_glean_telemetry_engagement_available_semantic.js"]
 
 ["browser_glean_telemetry_engagement_edge_cases.js"]
 
@@ -66,9 +74,11 @@ skip-if = ["verify"] # Bug 1852375 - MerinoTestUtils.initWeather() doesn't play 
 
 ["browser_glean_telemetry_exposure_edge_cases.js"]
 
-["browser_glean_telemetry_fakespot_engagement.js"]
-
 ["browser_glean_telemetry_keyword_exposure.js"]
+
+["browser_glean_telemetry_realtime_market_engagement.js"]
+
+["browser_glean_telemetry_realtime_optin_engagement.js"]
 
 ["browser_glean_telemetry_record_preferences.js"]
 

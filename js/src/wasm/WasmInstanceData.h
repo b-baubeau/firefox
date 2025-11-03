@@ -69,8 +69,6 @@ struct TypeDefInstanceData {
   // arrays.
   GCPtr<Shape*> shape;
   const JSClass* clasp;
-  // The allocation site for GC types. This is used for pre-tenuring.
-  alignas(8) gc::AllocSite allocSite;
   // Only valid for structs.
   gc::AllocKind allocKind;
 
@@ -96,9 +94,6 @@ struct TypeDefInstanceData {
   }
   static constexpr size_t offsetOfSuperTypeVector() {
     return offsetof(TypeDefInstanceData, superTypeVector);
-  }
-  static constexpr size_t offsetOfAllocSite() {
-    return offsetof(TypeDefInstanceData, allocSite);
   }
   static constexpr size_t offsetOfArrayElemSize() {
     return offsetof(TypeDefInstanceData, arrayElemSize);
@@ -142,10 +137,14 @@ struct FuncImportInstanceData {
   // values for lazy table initialization.
   GCPtr<JSObject*> callable;
   static_assert(sizeof(GCPtr<JSObject*>) == sizeof(void*), "for JIT access");
+
+  // See "Wasm Function.prototype.call.bind optimization" in WasmInstance.cpp
+  // for more information.
+  bool isFunctionCallBind;
 };
 
 struct MemoryInstanceData {
-  // Pointer the memory object.
+  // Pointer to the memory object.
   GCPtr<WasmMemoryObject*> memory;
 
   // Pointer to the base of the memory.
@@ -167,8 +166,10 @@ struct MemoryInstanceData {
 // to bounds-check and index the table.
 
 struct TableInstanceData {
-  // Length of the table in number of elements (not bytes).
-  uint32_t length;
+  // Length of the table in number of elements (not bytes). Although the type is
+  // uint64_t, the maximum value fits in 32 bits -- this value can safely be
+  // loaded as either a 32-bit value or a 64-bit value.
+  uint64_t length;
 
   // Pointer to the array of elements (which can have various representations).
   // For tables of anyref this is null.

@@ -10,15 +10,23 @@ let gAreas = CustomizableUI.getTestOnlyInternalProp("gAreas");
 
 const SIDEBAR_BUTTON_INTRODUCED_PREF =
   "browser.toolbarbuttons.introduced.sidebar-button";
-const SIDEBAR_VISIBILITY_PREF = "sidebar.visibility";
 
 add_setup(async () => {
+  // Only vertical tabs mode has expanded state
   await SpecialPowers.pushPrefEnv({
     set: [
+      [VERTICAL_TABS_PREF, true],
       [SIDEBAR_BUTTON_INTRODUCED_PREF, false],
-      [SIDEBAR_VISIBILITY_PREF, "always-show"],
+      ["sidebar.main.tools", "aichat,passwords,syncedtabs,history"],
     ],
   });
+  await waitForTabstripOrientation("vertical");
+  Assert.equal(
+    Services.prefs.getStringPref(SIDEBAR_VISIBILITY_PREF),
+    "always-show",
+    "Sanity check the visibility pref when verticalTabs are enabled"
+  );
+
   let navbarDefaults = gAreas.get("nav-bar").get("defaultPlacements");
   let hadSavedState = !!CustomizableUI.getTestOnlyInternalProp("gSavedState");
   if (!hadSavedState) {
@@ -43,13 +51,12 @@ add_setup(async () => {
     0,
     "sidebar-button"
   );
-  if (window.SidebarController.sidebarMain?.expanded) {
-    info("In setup, the sidebar is currently expanded. Collapsing it");
-    await window.SidebarController.setUIState({ expanded: false });
-    await window.SidebarController.sidebarMain.updateComplete;
-  }
   ok(
-    BrowserTestUtils.isVisible(window.SidebarController.sidebarMain),
+    SidebarController.sidebarMain?.expanded,
+    "With verticalTabs enabled, the launcher should be initially expanded"
+  );
+  ok(
+    BrowserTestUtils.isVisible(SidebarController.sidebarMain),
     "Sidebar launcher is visible at setup"
   );
 });
@@ -78,29 +85,38 @@ add_task(async function test_toolbar_sidebar_button() {
 });
 
 add_task(async function test_expanded_state_for_always_show() {
-  info(
-    `Current window's sidebarMain.expanded: ${window.SidebarController.sidebarMain?.expanded}`
-  );
-  const win = await BrowserTestUtils.openNewBrowserWindow();
-  const { SidebarController, document } = win;
+  await waitForTabstripOrientation("vertical");
   const { sidebarMain, toolbarButton } = SidebarController;
-  await SidebarController.promiseInitialized;
-  info(`New window's sidebarMain.expanded: ${sidebarMain?.expanded}`);
 
   const checkExpandedState = async (
     expanded,
     component = sidebarMain,
     button = toolbarButton
   ) => {
-    await TestUtils.waitForCondition(
-      () => Boolean(component.expanded) == expanded,
-      expanded ? "Sidebar is expanded." : "Sidebar is collapsed."
+    info(
+      `Waiting for component to become ${expanded ? "expanded" : "collapsed"}`
     );
-    await TestUtils.waitForCondition(
-      () => Boolean(button.checked) == expanded,
+    await BrowserTestUtils.waitForMutationCondition(
+      component,
+      { attributes: true, attributeFilter: ["expanded"] },
+      () => Boolean(component.expanded) == expanded
+    );
+    ok(true, expanded ? "Sidebar is expanded." : "Sidebar is collapsed.");
+    info(
+      `Waiting for button to become ${expanded ? "highlighted" : "not highlighted"}`
+    );
+    await BrowserTestUtils.waitForMutationCondition(
+      button,
+      { attributes: true, attributeFilter: ["checked", "expanded"] },
+      () =>
+        Boolean(button.checked) == expanded &&
+        button.hasAttribute("expanded") == expanded
+    );
+    ok(
+      true,
       expanded
-        ? "Toolbar button is highlighted."
-        : "Toolbar button is not highlighted."
+        ? "Toolbar button is highlighted and expanded attribute is present.."
+        : "Toolbar button is not highlighted and expanded attribute is absent."
     );
     Assert.deepEqual(
       document.l10n.getAttributes(button),
@@ -115,90 +131,129 @@ add_task(async function test_expanded_state_for_always_show() {
       },
       "Toolbar button has the correct tooltip."
     );
-    await TestUtils.waitForCondition(
-      () => button.hasAttribute("expanded") == expanded,
-      expanded
-        ? "Toolbar button expanded attribute is present."
-        : "Toolbar button expanded attribute is absent."
-    );
   };
 
-  info("Check default expanded state.");
-  await checkExpandedState(false);
-  ok(
-    BrowserTestUtils.isVisible(sidebarMain),
-    "The sidebar launcher is visible"
-  );
-  ok(
-    !toolbarButton.hasAttribute("checked"),
-    "The toolbar button is not checked."
-  );
+  await checkExpandedState(true);
+
   info("Toggle expanded state via toolbar button.");
-  EventUtils.synthesizeMouseAtCenter(toolbarButton, {}, win);
-  await checkExpandedState(true);
-  ok(toolbarButton.hasAttribute("checked"), "The toolbar button is checked.");
-  EventUtils.synthesizeMouseAtCenter(toolbarButton, {}, win);
+  EventUtils.synthesizeMouseAtCenter(toolbarButton, {}, window);
+  await SidebarController.waitUntilStable();
   await checkExpandedState(false);
 
-  info("Collapse the sidebar by loading a tool.");
-  await SidebarController.setUIState({ expanded: true });
-  await sidebarMain.updateComplete;
+  info("Don't collapse the sidebar by loading a tool.");
+  await SidebarController.initializeUIState({
+    launcherExpanded: true,
+    command: "",
+  });
+  info("Waiting to re-initialize UI state to make the launcher expanded");
+  await BrowserTestUtils.waitForMutationCondition(
+    sidebarMain,
+    { attributes: true, attributeFilter: ["expanded"] },
+    () => Boolean(sidebarMain.expanded)
+  );
+
   const toolButton = sidebarMain.toolButtons[0];
-  EventUtils.synthesizeMouseAtCenter(toolButton, {}, win);
-  await checkExpandedState(false);
-
-  info("Restore the sidebar back to its previous state.");
-  EventUtils.synthesizeMouseAtCenter(toolButton, {}, win);
+  EventUtils.synthesizeMouseAtCenter(toolButton, {}, window);
   await checkExpandedState(true);
+  SidebarController.hide();
 
   info("Load and unload a tool with the sidebar collapsed to begin with.");
-  await SidebarController.setUIState({ expanded: false });
-  await sidebarMain.updateComplete;
-  EventUtils.synthesizeMouseAtCenter(toolButton, {}, win);
+  await SidebarController.initializeUIState({
+    launcherExpanded: false,
+    command: "",
+  });
+  info("Waiting to re-initialize UI state to make the launcher collapsed");
+  await BrowserTestUtils.waitForMutationCondition(
+    sidebarMain,
+    { attributes: true, attributeFilter: ["expanded"] },
+    () => !sidebarMain.expanded
+  );
+
+  EventUtils.synthesizeMouseAtCenter(toolButton, {}, window);
   await checkExpandedState(false);
-  EventUtils.synthesizeMouseAtCenter(toolButton, {}, win);
-  await checkExpandedState(false);
+  SidebarController.hide();
+
+  await SidebarController.initializeUIState({
+    launcherExpanded: true,
+    command: "",
+  });
+  info("Waiting to re-initialize UI state to make the launcher expanded");
+  await BrowserTestUtils.waitForMutationCondition(
+    sidebarMain,
+    { attributes: true, attributeFilter: ["expanded"] },
+    () => Boolean(sidebarMain.expanded)
+  );
 
   info("Check expanded state on a new window.");
-  await SidebarController.setUIState({ expanded: true });
-  await sidebarMain.updateComplete;
   const newWin = await BrowserTestUtils.openNewBrowserWindow();
+  await waitForTabstripOrientation("vertical", newWin);
   await checkExpandedState(
     true,
     newWin.SidebarController.sidebarMain,
     newWin.SidebarController.toolbarButton
   );
 
-  await BrowserTestUtils.closeWindow(win);
   await BrowserTestUtils.closeWindow(newWin);
-  await SpecialPowers.popPrefEnv();
 });
 
 add_task(async function test_states_for_hide_sidebar() {
+  // With horizontal tabs and visibility set to "hide-sidebar", check launcher is initially visible
   await SpecialPowers.pushPrefEnv({
-    set: [[SIDEBAR_VISIBILITY_PREF, "hide-sidebar"]],
+    set: [[VERTICAL_TABS_PREF, false]],
   });
-  const win = await BrowserTestUtils.openNewBrowserWindow();
-  const { SidebarController } = win;
+  await waitForTabstripOrientation("horizontal");
+
   const { sidebarContainer, sidebarMain, toolbarButton } = SidebarController;
 
+  Assert.equal(
+    Services.prefs.getStringPref(SIDEBAR_VISIBILITY_PREF),
+    "hide-sidebar",
+    "Sanity check the visibility pref when verticalTabs are disabled"
+  );
+  // The sidebar launcher should be initially visible when visibility is "hide-sidebar"
+  Assert.ok(
+    !SidebarController.sidebarContainer.hidden,
+    "The launcher is initially visible"
+  );
+  Assert.ok(
+    SidebarController.toolbarButton.checked,
+    "The toolbar button is initially checked"
+  );
+
   const checkStates = async (
-    { hidden, expanded },
+    { hidden },
     container = sidebarContainer,
     component = sidebarMain,
     button = toolbarButton
   ) => {
-    await TestUtils.waitForCondition(
-      () => container.hidden == hidden,
-      "Hidden state is correct."
+    info(`Waiting for container to become ${hidden ? "hidden" : "not hidden"}`);
+    await BrowserTestUtils.waitForMutationCondition(
+      container,
+      { attributes: true, attributeFilter: ["hidden"] },
+      () => container.hidden == hidden
     );
-    await TestUtils.waitForCondition(
-      () => component.expanded == expanded,
-      "Expanded state is correct."
+    ok(
+      true,
+      hidden ? "Sidebar container is hidden." : "Sidebar container is shown."
     );
-    await TestUtils.waitForCondition(
-      () => button.checked == !hidden,
-      "Toolbar button state is correct."
+    info("Waiting for component to be not expanded");
+    await BrowserTestUtils.waitForMutationCondition(
+      component,
+      { attributes: true, attributeFilter: ["expanded"] },
+      () => !component.expanded
+    );
+    ok(true, "Sidebar should not be expanded");
+    info(
+      `Waiting for button to be ${hidden ? "not highlighted" : "highlighted"}`
+    );
+    await BrowserTestUtils.waitForMutationCondition(
+      button,
+      { attributes: true, attributeFilter: ["checked", "expanded"] },
+      () => button.checked == !hidden && !button.hasAttribute("expanded")
+    );
+    ok(
+      true,
+      "Toolbar button checked state is correct and expanded attribute is absent."
     );
     Assert.deepEqual(
       document.l10n.getAttributes(button),
@@ -213,42 +268,217 @@ add_task(async function test_states_for_hide_sidebar() {
       },
       "Toolbar button has the correct tooltip."
     );
-    await TestUtils.waitForCondition(
-      () => button.hasAttribute("expanded") == expanded,
-      expanded
-        ? "Toolbar button expanded attribute is present."
-        : "Toolbar button expanded attribute is absent."
+  };
+
+  info("Check the launcher is initially visible");
+  await checkStates({ hidden: false });
+
+  info("Hide sidebar using the toolbar button.");
+  await SimpleTest.promiseFocus(window);
+  EventUtils.synthesizeMouseAtCenter(toolbarButton, {}, window);
+  await checkStates({ hidden: true });
+  Assert.ok(
+    !toolbarButton.checked,
+    "The toolbar button becomes unchecked when clicking it hides the launcher"
+  );
+
+  info("Check states on a new window.");
+  const newWin = await BrowserTestUtils.openNewBrowserWindow();
+  await waitForTabstripOrientation("horizontal", newWin);
+  await checkStates(
+    { hidden: true },
+    newWin.SidebarController.sidebarContainer,
+    newWin.SidebarController.sidebarMain,
+    newWin.SidebarController.toolbarButton
+  );
+  Assert.ok(
+    !newWin.SidebarController.toolbarButton.checked,
+    "The toolbar button in the new window is unchecked when the launcher is hidden"
+  );
+
+  await BrowserTestUtils.closeWindow(newWin);
+  await SpecialPowers.popPrefEnv();
+  await waitForTabstripOrientation("vertical");
+});
+
+add_task(async function test_toolbar_sidebar_badges() {
+  const SIDEBAR_COMMAND_ID = "viewGenaiChatSidebar";
+
+  await SpecialPowers.pushPrefEnv({
+    set: [["sidebar.notification.badge.aichat", true]],
+  });
+  await SpecialPowers.pushPrefEnv({
+    set: [[VERTICAL_TABS_PREF, false]],
+  });
+  await waitForTabstripOrientation("horizontal");
+
+  let toolbarButton = document.getElementById("sidebar-button");
+  let badgeEl = toolbarButton?.querySelector(".toolbarbutton-badge");
+  let toolEntry = SidebarController.toolsAndExtensions.get(SIDEBAR_COMMAND_ID);
+
+  await SidebarController.initializeUIState({ launcherExpanded: true });
+  Assert.ok(
+    !badgeEl.classList.contains("feature-callout"),
+    "Toolbar badge should not be visible when sidebar is open"
+  );
+  Assert.ok(
+    toolEntry.attention,
+    "Sidebar tool badge should show when sidebar is open"
+  );
+
+  // Simulate user closing the sidebar
+  EventUtils.synthesizeMouseAtCenter(toolbarButton, {}, window);
+  Assert.ok(
+    badgeEl.classList.contains("feature-callout"),
+    "Toolbar badge should appear when sidebar is closed"
+  );
+
+  // Set badge pref false to check if all badges are cleared
+  await SpecialPowers.pushPrefEnv({
+    set: [[`sidebar.notification.badge.aichat`, false]],
+  });
+  Assert.ok(
+    !badgeEl.classList.contains("feature-callout") && !toolEntry.attention,
+    "Toolbar badge and sidebar badge should clear when pref is false"
+  );
+
+  // Test that disabled tools don't show badges
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      ["sidebar.main.tools", "history"],
+      ["sidebar.notification.badge.aichat", true],
+    ],
+  });
+  Assert.ok(
+    !badgeEl.classList.contains("feature-callout"),
+    "Toolbar badge should not appear for disabled tools"
+  );
+  await SpecialPowers.popPrefEnv();
+
+  // Test that hidden tools don't show badges
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      ["browser.ml.chat.enabled", false],
+      ["sidebar.notification.badge.aichat", true],
+    ],
+  });
+  Assert.ok(
+    !badgeEl.classList.contains("feature-callout"),
+    "Toolbar badge should not appear for hidden tools"
+  );
+  await SpecialPowers.popPrefEnv();
+
+  await SpecialPowers.popPrefEnv();
+  await SpecialPowers.popPrefEnv();
+  await waitForTabstripOrientation("vertical");
+
+  Assert.ok(
+    !badgeEl.classList.contains("feature-callout"),
+    "Toolbar button don't appear a badge in vertical sidebar"
+  );
+
+  await SpecialPowers.popPrefEnv();
+});
+
+add_task(async function test_states_for_hide_sidebar_vertical() {
+  info(
+    `starting test with pref values: verticalTabs: ${Services.prefs.getBoolPref(VERTICAL_TABS_PREF)},
+    visibility: ${Services.prefs.getStringPref(SIDEBAR_VISIBILITY_PREF)}`
+  );
+  await waitForTabstripOrientation("vertical", window);
+  await SpecialPowers.pushPrefEnv({
+    set: [[SIDEBAR_VISIBILITY_PREF, "hide-sidebar"]],
+  });
+  await window.SidebarController.sidebarMain.updateComplete;
+  ok(
+    window.SidebarController.sidebarContainer.hidden,
+    "Sidebar is hidden when visibility is set to hide-sidebar"
+  );
+
+  info("Initial state ok, opening a new browser window");
+  const win = await BrowserTestUtils.openNewBrowserWindow();
+  await waitForTabstripOrientation("vertical", win);
+  const { SidebarController } = win;
+  const { sidebarContainer, sidebarMain, toolbarButton } = SidebarController;
+
+  const checkStates = async (
+    { hidden, expanded },
+    container = sidebarContainer,
+    component = sidebarMain,
+    button = toolbarButton
+  ) => {
+    info(`Waiting for container to become ${hidden ? "hidden" : "not hidden"}`);
+    await BrowserTestUtils.waitForMutationCondition(
+      container,
+      { attributes: true, attributeFilter: ["hidden"] },
+      () => container.hidden == hidden
+    );
+    ok(
+      true,
+      hidden ? "Sidebar container is hidden." : "Sidebar container is shown."
+    );
+    info(
+      `Waiting for component to be ${expanded ? "expanded" : "not expanded"}`
+    );
+    await BrowserTestUtils.waitForMutationCondition(
+      component,
+      { attributes: true, attributeFilter: ["expanded"] },
+      () => Boolean(component.expanded) == expanded
+    );
+    ok(true, expanded ? "Sidebar is expanded." : "Sidebar is collapsed.");
+    info(
+      `Waiting for button to be ${hidden ? "not highlighted" : "highlighted"}`
+    );
+    await BrowserTestUtils.waitForMutationCondition(
+      button,
+      { attributes: true, attributeFilter: ["checked", "expanded"] },
+      () =>
+        button.checked == !hidden && button.hasAttribute("expanded") == expanded
+    );
+    ok(
+      true,
+      `Toolbar button checked state is correct and expanded attribute is ${expanded ? "present" : "absent"}.`
+    );
+    Assert.deepEqual(
+      document.l10n.getAttributes(button),
+      {
+        id: hidden
+          ? "sidebar-widget-show-sidebar2"
+          : "sidebar-widget-hide-sidebar2",
+        args:
+          AppConstants.platform === "macosx"
+            ? { shortcut: "⌃Z" }
+            : { shortcut: "Alt+Ctrl+Z" },
+      },
+      "Toolbar button has the correct tooltip."
     );
   };
 
-  // Hide the sidebar
-  EventUtils.synthesizeMouseAtCenter(toolbarButton, {}, win);
-  info("Check default hidden state.");
+  // Check initial sidebar state - it should be hidden
+  info("Check default hidden state in the new window.");
   await checkStates({ hidden: true, expanded: false });
-
   info("Show expanded sidebar using the toolbar button.");
   EventUtils.synthesizeMouseAtCenter(toolbarButton, {}, win);
   await checkStates({ hidden: false, expanded: true });
+  await SidebarController.waitUntilStable();
 
-  info("Collapse the sidebar by loading a tool.");
-  const toolButton = sidebarMain.toolButtons[0];
+  info("Don't collapse the sidebar by loading a tool.");
+  const toolButton = sidebarMain.toolButtons[2];
   EventUtils.synthesizeMouseAtCenter(toolButton, {}, win);
-  await checkStates({ hidden: false, expanded: false });
 
-  info("Restore the sidebar back to its previous state.");
-  EventUtils.synthesizeMouseAtCenter(toolButton, {}, win);
   await checkStates({ hidden: false, expanded: true });
+
+  ok(SidebarController.isOpen, "Panel is open.");
 
   info("Close a panel using the toolbar button.");
-  EventUtils.synthesizeMouseAtCenter(toolButton, {}, win);
-  ok(SidebarController.isOpen, "Panel is open.");
   EventUtils.synthesizeMouseAtCenter(toolbarButton, {}, win);
-  ok(!SidebarController.isOpen, "Panel is closed.");
-  await checkStates({ hidden: true, expanded: true });
 
-  info("Check states on a new window.");
+  await checkStates({ hidden: true, expanded: false });
+  ok(!SidebarController.isOpen, "Panel is closed.");
+
   EventUtils.synthesizeMouseAtCenter(toolbarButton, {}, win);
   await checkStates({ hidden: false, expanded: true });
+  info("Check states on a new window.");
   const newWin = await BrowserTestUtils.openNewBrowserWindow();
   await checkStates(
     { hidden: false, expanded: true },
@@ -260,7 +490,7 @@ add_task(async function test_states_for_hide_sidebar() {
   await BrowserTestUtils.closeWindow(win);
   await BrowserTestUtils.closeWindow(newWin);
   await SpecialPowers.popPrefEnv();
-}).skip(); //bug 1896421
+});
 
 add_task(async function test_sidebar_button_runtime_pref_enabled() {
   await SpecialPowers.pushPrefEnv({
@@ -278,8 +508,9 @@ add_task(async function test_sidebar_button_runtime_pref_enabled() {
     "The sidebar button is not visible after being removed"
   );
 
-  // rever the pref change, this should cause the button to be placed in the nav-bar
+  // revert the pref change, this should cause the button to be placed in the nav-bar
   await SpecialPowers.popPrefEnv();
+  await SidebarController.waitUntilStable();
   button = document.getElementById("sidebar-button");
   Assert.ok(
     BrowserTestUtils.isVisible(button),
@@ -292,25 +523,55 @@ add_task(async function test_sidebar_button_runtime_pref_enabled() {
     CustomizableUI.AREA_NAVBAR,
     "The sidebar button is in the nav-bar"
   );
+  Assert.ok(
+    !BrowserTestUtils.isVisible(document.querySelector("sidebar-main")),
+    "The sidebar launcher is hidden"
+  );
+  Assert.ok(
+    !button.checked,
+    "Sidebar button should be un-checked when the launcher is hidden."
+  );
 
-  // When the button was removed, "hide-sidebar" was set automatically. Revert for the next test.
-  // Expanded is the default when "hide-sidebar" is set - click the button to revert to collapsed for the next test.
+  button.doCommand();
+  await SidebarController.waitUntilStable();
+  Assert.ok(button.checked, "Sidebar button should be checked");
+  Assert.ok(
+    BrowserTestUtils.isVisible(document.querySelector("sidebar-main")),
+    "The sidebar launcher is visible"
+  );
+
   await SpecialPowers.pushPrefEnv({
-    set: [[SIDEBAR_VISIBILITY_PREF, "always-show"]],
+    set: [["sidebar.revamp", false]],
   });
-  const sidebar = document.querySelector("sidebar-main");
-  button.click();
-  Assert.ok(!sidebar.expanded, "Sidebar collapsed by click");
+  Assert.ok(
+    !button.checked,
+    "Sidebar button should not be checked when old sidebar is not showing."
+  );
+
+  await SpecialPowers.popPrefEnv();
+  await SidebarController.waitUntilStable();
 });
 
 /**
  * Check that keyboard shortcut toggles sidebar
  */
 add_task(async function test_keyboard_shortcut() {
+  // When the button was removed, "hide-sidebar" was set automatically. Revert for this test.
+  // Expanded is the default when "hide-sidebar" is set - revert to collapsed.
+  await SpecialPowers.pushPrefEnv({
+    set: [[SIDEBAR_VISIBILITY_PREF, "always-show"]],
+  });
+  await SidebarController.initializeUIState({ launcherExpanded: false });
+
   const sidebar = document.querySelector("sidebar-main");
   const key = document.getElementById("toggleSidebarKb");
 
-  Assert.ok(!sidebar.expanded, "Sidebar collapsed by default");
+  Assert.equal(
+    Services.prefs.getStringPref(SIDEBAR_VISIBILITY_PREF),
+    "always-show",
+    "Got expected visibility value"
+  );
+  Assert.ok(!sidebar.expanded, "Sidebar initially not expanded");
 
   key.doCommand();
 
@@ -336,6 +597,4 @@ add_task(async function test_keyboard_shortcut() {
     "false",
     "Glean event recorded that sidebar was collapsed/hidden with keyboard shortcut"
   );
-
-  Services.fog.testResetFOG();
 });

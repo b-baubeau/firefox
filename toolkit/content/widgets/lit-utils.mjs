@@ -7,6 +7,7 @@ import {
   html,
   ifDefined,
   nothing,
+  classMap,
 } from "chrome://global/content/vendor/lit.all.mjs";
 
 /**
@@ -160,7 +161,14 @@ export class MozLitElement extends LitElement {
       this.#l10nRootConnected = true;
 
       if (this.constructor.fluentProperties?.length) {
-        this.dataset.l10nAttrs = this.constructor.fluentProperties.join(",");
+        let { fluentProperties } = this.constructor;
+        if (this.dataset.l10nAttrs) {
+          // Not worrying about duplication since this may happen a lot and we
+          // could avoid it by not providing the duplicates manually.
+          // Copy the fluentProperties since they're stored on our class.
+          fluentProperties = fluentProperties.concat(this.dataset.l10nAttrs);
+        }
+        this.dataset.l10nAttrs = fluentProperties.join(",");
         if (this.dataset.l10nId) {
           this.#l10n.translateElements([this]);
         }
@@ -231,6 +239,11 @@ export class MozLitElement extends LitElement {
  * @property {string} iconSrc - The src for an optional icon
  * @property {string} description - The text for the description element that helps describe the input control
  * @property {string} supportPage - Name of the SUMO support page to link to.
+ * @property {boolean} parentDisabled - When this element is nested under another input and that
+ *     input is disabled or unchecked/unpressed the parent will set this property to true so this
+ *     element can be disabled.
+ * @property {string} ariaLabel
+ *  The aria-label text for cases where there is no visible label.
  */
 export class MozBaseInputElement extends MozLitElement {
   #internals;
@@ -241,10 +254,12 @@ export class MozBaseInputElement extends MozLitElement {
     name: { type: String },
     value: { type: String },
     iconSrc: { type: String },
-    disabled: { type: Boolean, reflect: true },
+    disabled: { type: Boolean },
     description: { type: String, fluent: true },
     supportPage: { type: String, attribute: "support-page" },
     accessKey: { type: String, mapped: true, fluent: true },
+    parentDisabled: { type: Boolean, state: true },
+    ariaLabel: { type: String, mapped: true },
   };
   static inputLayout = "inline";
 
@@ -264,6 +279,15 @@ export class MozBaseInputElement extends MozLitElement {
     this.#updateInternalState(this.description, "description");
     this.#updateInternalState(this.supportPage, "support-link");
     this.#updateInternalState(this.label, "label");
+
+    let activatedProperty = this.constructor.activatedProperty;
+    if (
+      (activatedProperty && changedProperties.has(activatedProperty)) ||
+      changedProperties.has("disabled") ||
+      changedProperties.has("parentDisabled")
+    ) {
+      this.updateNestedElements();
+    }
   }
 
   #updateInternalState(propVal, stateKey) {
@@ -278,6 +302,22 @@ export class MozBaseInputElement extends MozLitElement {
       this.#internals.states.add(internalStateKey);
     } else {
       this.#internals.states.delete(internalStateKey);
+    }
+  }
+
+  updateNestedElements() {
+    if (this.isDisabled) {
+      this.#internals.states.add("disabled");
+    } else {
+      this.#internals.states.delete("disabled");
+    }
+    for (let el of this.nestedEls) {
+      if ("parentDisabled" in el) {
+        el.parentDisabled =
+          this.parentDisabled ||
+          !this[this.constructor.activatedProperty] ||
+          this.disabled;
+      }
     }
   }
 
@@ -297,6 +337,10 @@ export class MozBaseInputElement extends MozLitElement {
     return this.renderRoot.getElementById("description");
   }
 
+  get nestedEls() {
+    return this.renderRoot.querySelector(".nested")?.assignedElements() ?? [];
+  }
+
   get hasDescription() {
     return this.#internals.states.has("has-description");
   }
@@ -309,12 +353,24 @@ export class MozBaseInputElement extends MozLitElement {
     return this.#internals.states.has("has-label");
   }
 
+  get isInlineLayout() {
+    return this.constructor.inputLayout == "inline";
+  }
+
+  get isDisabled() {
+    return !!(this.disabled || this.parentDisabled);
+  }
+
   click() {
     this.inputEl.click();
   }
 
   focus() {
     this.inputEl.focus();
+  }
+
+  select() {
+    this.inputEl.select();
   }
 
   blur() {
@@ -349,7 +405,6 @@ export class MozBaseInputElement extends MozLitElement {
   }
 
   render() {
-    let isInlineLayout = this.constructor.inputLayout == "inline";
     return html`
       <link
         rel="stylesheet"
@@ -359,16 +414,17 @@ export class MozBaseInputElement extends MozLitElement {
       <span class="label-wrapper">
         <label
           is="moz-label"
+          id="label"
           part="label"
           for="input"
           shownaccesskey=${ifDefined(this.accessKey)}
-          >${isInlineLayout
+          >${this.isInlineLayout
             ? this.inputTemplate()
             : ""}${this.labelTemplate()}</label
         >${this.hasDescription ? "" : this.supportLinkTemplate()}
       </span>
       ${this.descriptionTemplate()}
-      ${!isInlineLayout ? this.inputTemplate() : ""}
+      ${!this.isInlineLayout ? this.inputTemplate() : ""}
       ${this.nestedFieldsTemplate()}
     `;
   }
@@ -377,20 +433,24 @@ export class MozBaseInputElement extends MozLitElement {
     if (!this.label) {
       return "";
     }
-
-    return html`<span class="label-content"
-      >${this.iconTemplate()}<span class="text">${this.label}</span></span
-    >`;
+    return html`<span class="text-container"
+      >${this.iconTemplate()}<span
+        class="text"
+        .textContent=${this.label}
+      ></span
+    ></span>`;
   }
 
   descriptionTemplate() {
     return html`
-      <div id="description" class="description text-deemphasized">
-        ${this.description ??
-        html`<slot
-          name="description"
-          @slotchange=${this.onSlotchange}
-        ></slot>`}${this.hasDescription ? this.supportLinkTemplate() : ""}
+      <div class="description text-deemphasized">
+        <span id="description" class="description-text">
+          ${this.description ??
+          html`<slot
+            name="description"
+            @slotchange=${this.onSlotchange}
+          ></slot>`}</span
+        >${this.hasDescription ? this.supportLinkTemplate() : ""}
       </div>
     `;
   }
@@ -408,6 +468,7 @@ export class MozBaseInputElement extends MozLitElement {
         is="moz-support-link"
         support-page=${this.supportPage}
         part="support-link"
+        aria-describedby=${this.isInlineLayout ? nothing : "label description"}
       ></a>`;
     }
     return html`<slot
@@ -417,18 +478,23 @@ export class MozBaseInputElement extends MozLitElement {
   }
 
   nestedFieldsTemplate() {
-    return html`<slot
-      name="nested"
-      class="nested"
-      @slotchange=${this.handleNestedContent}
-    ></slot>`;
+    if (this.constructor.activatedProperty) {
+      return html`<slot
+        name="nested"
+        class="nested"
+        @slotchange=${this.updateNestedElements}
+      ></slot>`;
+    }
+    return "";
   }
 
   onSlotchange(e) {
     let propName = e.target.name;
     let hasSlottedContent = e.target
       .assignedNodes()
-      .some(node => node.textContent.trim());
+      .some(
+        node => node.textContent.trim() || node.getAttribute("data-l10n-id")
+      );
 
     if (hasSlottedContent == this.#hasSlottedContent.get(propName)) {
       return;
@@ -436,5 +502,87 @@ export class MozBaseInputElement extends MozLitElement {
 
     this.#hasSlottedContent.set(propName, hasSlottedContent);
     this.requestUpdate();
+  }
+}
+
+/**
+ * Base class for moz-box-* elements providing common properties and templates.
+ *
+ * @property {string} label - The text for the label element.
+ * @property {string} description - The text for the description element.
+ * @property {string} iconSrc - The src for an optional icon.
+ */
+export class MozBoxBase extends MozLitElement {
+  static properties = {
+    label: { type: String, fluent: true },
+    description: { type: String, fluent: true },
+    iconSrc: { type: String },
+  };
+
+  constructor() {
+    super();
+    this.label = "";
+    this.description = "";
+    this.iconSrc = "";
+  }
+
+  get labelEl() {
+    return this.renderRoot.querySelector(".label");
+  }
+
+  get descriptionEl() {
+    return this.renderRoot.querySelector(".description");
+  }
+
+  get iconEl() {
+    return this.renderRoot.querySelector(".icon");
+  }
+
+  stylesTemplate() {
+    return html`
+      <link
+        rel="stylesheet"
+        href="chrome://global/content/elements/moz-box-common.css"
+      />
+      <link
+        rel="stylesheet"
+        href="chrome://global/skin/design-system/text-and-typography.css"
+      />
+    `;
+  }
+
+  textTemplate() {
+    return html`<div
+      class=${classMap({
+        "text-content": true,
+        "has-icon": this.iconSrc,
+        "has-description": this.description,
+      })}
+    >
+      ${this.iconTemplate()}${this.labelTemplate()}${this.descriptionTemplate()}
+    </div>`;
+  }
+
+  labelTemplate() {
+    if (!this.label) {
+      return "";
+    }
+    return html`<span class="label" id="label">${this.label}</span>`;
+  }
+
+  iconTemplate() {
+    if (!this.iconSrc) {
+      return "";
+    }
+    return html`<img src=${this.iconSrc} role="presentation" class="icon" />`;
+  }
+
+  descriptionTemplate() {
+    if (!this.description) {
+      return "";
+    }
+    return html`<span class="description text-deemphasized" id="description">
+      ${this.description}
+    </span>`;
   }
 }

@@ -26,22 +26,22 @@
 //   ValueForCache() and ExpirationTime() members. For style, this is the
 //   SheetLoadData.
 
+#include "mozilla/MemoryReporting.h"
 #include "mozilla/PrincipalHashKey.h"
 #include "mozilla/RefPtr.h"
-#include "mozilla/WeakPtr.h"
-#include "nsTHashMap.h"
-#include "nsIMemoryReporter.h"
-#include "nsRefPtrHashtable.h"
-#include "mozilla/MemoryReporting.h"
+#include "mozilla/StaticPtr.h"
 #include "mozilla/StoragePrincipalHelper.h"
-#include "mozilla/dom/CacheExpirationTime.h"
 #include "mozilla/TimeStamp.h"
+#include "mozilla/WeakPtr.h"
+#include "mozilla/dom/CacheExpirationTime.h"
+#include "mozilla/dom/CacheablePerformanceTimingData.h"
 #include "mozilla/dom/Document.h"
 #include "nsContentUtils.h"
 #include "nsHttpResponseHead.h"
+#include "nsIMemoryReporter.h"
 #include "nsISupportsImpl.h"
-#include "mozilla/StaticPtr.h"
-#include "mozilla/dom/CacheablePerformanceTimingData.h"
+#include "nsRefPtrHashtable.h"
+#include "nsTHashMap.h"
 
 namespace mozilla {
 
@@ -119,6 +119,14 @@ void AddPerformanceEntryForCache(
     const nsString& aEntryName, const nsString& aInitiatorType,
     const SubResourceNetworkMetadataHolder* aNetworkMetadata,
     TimeStamp aStartTime, TimeStamp aEndTime, dom::Document* aDocument);
+
+bool ShouldClearEntry(nsIURI* aEntryURI, nsIPrincipal* aEntryLoaderPrincipal,
+                      nsIPrincipal* aEntryPartitionPrincipal,
+                      const Maybe<bool>& aChrome,
+                      const Maybe<nsCOMPtr<nsIPrincipal>>& aPrincipal,
+                      const Maybe<nsCString>& aSchemelessSite,
+                      const Maybe<OriginAttributesPattern>& aPattern,
+                      const Maybe<nsCString>& aURL);
 
 }  // namespace SharedSubResourceCacheUtils
 
@@ -206,7 +214,7 @@ class SharedSubResourceCache {
   [[nodiscard]] bool CoalesceLoad(const Key&, LoadingValue& aNewLoad,
                                   CachedSubResourceState aExistingLoadState);
 
-  size_t SizeOfIncludingThis(MallocSizeOf) const;
+  size_t SizeOfExcludingThis(MallocSizeOf) const;
 
   // Puts the load into the "loading" set.
   void LoadStarted(const Key&, LoadingValue&);
@@ -216,6 +224,9 @@ class SharedSubResourceCache {
 
   // Inserts a value into the cache.
   void Insert(LoadingValue&);
+
+  // Evict the specific cache.
+  void Evict(const Key&);
 
   // Puts a load into the "pending" set.
   void DeferLoad(const Key&, LoadingValue&);
@@ -236,14 +247,20 @@ class SharedSubResourceCache {
   // to be called when the document goes away, or when its principal changes.
   void UnregisterLoader(Loader&);
 
-  void ClearInProcess(const Maybe<nsCOMPtr<nsIPrincipal>>& aPrincipal,
+  void PrepareForShutdown();
+
+  void ClearInProcess(const Maybe<bool>& aChrome,
+                      const Maybe<nsCOMPtr<nsIPrincipal>>& aPrincipal,
                       const Maybe<nsCString>& aSchemelessSite,
-                      const Maybe<OriginAttributesPattern>& aPattern);
+                      const Maybe<OriginAttributesPattern>& aPattern,
+                      const Maybe<nsCString>& aURL);
 
  protected:
   void CancelPendingLoadsForLoader(Loader&);
 
   void WillStartPendingLoad(LoadingValue&);
+
+  void EvictPrincipal(nsIPrincipal*);
 
   nsTHashMap<Key, CompleteSubResource> mComplete;
   nsRefPtrHashtable<Key, LoadingValue> mPending;
@@ -266,55 +283,23 @@ class SharedSubResourceCache {
 
 template <typename Traits, typename Derived>
 void SharedSubResourceCache<Traits, Derived>::ClearInProcess(
-    const Maybe<nsCOMPtr<nsIPrincipal>>& aPrincipal,
+    const Maybe<bool>& aChrome, const Maybe<nsCOMPtr<nsIPrincipal>>& aPrincipal,
     const Maybe<nsCString>& aSchemelessSite,
-    const Maybe<OriginAttributesPattern>& aPattern) {
+    const Maybe<OriginAttributesPattern>& aPattern,
+    const Maybe<nsCString>& aURL) {
   MOZ_ASSERT(aSchemelessSite.isSome() == aPattern.isSome(),
              "Must pass both site and OA pattern.");
 
-  if (!aPrincipal && !aSchemelessSite) {
+  if (!aChrome && !aPrincipal && !aSchemelessSite && !aURL) {
     mComplete.Clear();
     return;
   }
 
   for (auto iter = mComplete.Iter(); !iter.Done(); iter.Next()) {
-    const bool shouldRemove = [&] {
-      if (aPrincipal && iter.Key().Principal()->Equals(aPrincipal.ref())) {
-        return true;
-      }
-      if (!aSchemelessSite) {
-        return false;
-      }
-      // Clear by site.
-      nsIPrincipal* partitionPrincipal = iter.Key().PartitionPrincipal();
-
-      // Clear entries with site. This includes entries which are partitioned
-      // under other top level sites (= have a partitionKey set).
-      nsAutoCString principalBaseDomain;
-      nsresult rv = partitionPrincipal->GetBaseDomain(principalBaseDomain);
-      if (NS_WARN_IF(NS_FAILED(rv))) {
-        return false;
-      }
-      if (principalBaseDomain.Equals(aSchemelessSite.ref()) &&
-          aPattern.ref().Matches(partitionPrincipal->OriginAttributesRef())) {
-        return true;
-      }
-
-      // Clear entries partitioned under aSchemelessSite. We need to add the
-      // partition key filter to aPattern so that we include any OA filtering
-      // specified by the caller. For example the caller may pass aPattern = {
-      // privateBrowsingId: 1 } which means we may only clear partitioned
-      // private browsing data.
-      OriginAttributesPattern patternWithPartitionKey(aPattern.ref());
-      patternWithPartitionKey.mPartitionKeyPattern.Construct();
-      patternWithPartitionKey.mPartitionKeyPattern.Value()
-          .mBaseDomain.Construct(NS_ConvertUTF8toUTF16(aSchemelessSite.ref()));
-
-      return patternWithPartitionKey.Matches(
-          partitionPrincipal->OriginAttributesRef());
-    }();
-
-    if (shouldRemove) {
+    if (SharedSubResourceCacheUtils::ShouldClearEntry(
+            iter.Key().URI(), iter.Key().LoaderPrincipal(),
+            iter.Key().PartitionPrincipal(), aChrome, aPrincipal,
+            aSchemelessSite, aPattern, aURL)) {
       iter.Remove();
     }
   }
@@ -334,11 +319,18 @@ void SharedSubResourceCache<Traits, Derived>::UnregisterLoader(
   MOZ_RELEASE_ASSERT(lookup.Data());
   if (!--lookup.Data()) {
     lookup.Remove();
-    // TODO(emilio): Do this off a timer or something maybe.
-    for (auto iter = mComplete.Iter(); !iter.Done(); iter.Next()) {
-      if (iter.Key().LoaderPrincipal()->Equals(prin)) {
-        iter.Remove();
-      }
+    // TODO(emilio): Do this off a timer or something maybe, though in practice
+    // BFCache is good enough at keeping things alive.
+    AsDerived().EvictPrincipal(prin);
+  }
+}
+
+template <typename Traits, typename Derived>
+void SharedSubResourceCache<Traits, Derived>::EvictPrincipal(
+    nsIPrincipal* aPrincipal) {
+  for (auto iter = mComplete.Iter(); !iter.Done(); iter.Next()) {
+    if (iter.Key().LoaderPrincipal()->Equals(aPrincipal)) {
+      iter.Remove();
     }
   }
 }
@@ -474,6 +466,11 @@ void SharedSubResourceCache<Traits, Derived>::Insert(LoadingValue& aValue) {
 }
 
 template <typename Traits, typename Derived>
+void SharedSubResourceCache<Traits, Derived>::Evict(const Key& aKey) {
+  (void)mComplete.Remove(aKey);
+}
+
+template <typename Traits, typename Derived>
 bool SharedSubResourceCache<Traits, Derived>::CoalesceLoad(
     const Key& aKey, LoadingValue& aNewLoad,
     CachedSubResourceState aExistingLoadState) {
@@ -547,11 +544,9 @@ auto SharedSubResourceCache<Traits, Derived>::Lookup(Loader& aLoader,
 }
 
 template <typename Traits, typename Derived>
-size_t SharedSubResourceCache<Traits, Derived>::SizeOfIncludingThis(
+size_t SharedSubResourceCache<Traits, Derived>::SizeOfExcludingThis(
     MallocSizeOf aMallocSizeOf) const {
-  size_t n = aMallocSizeOf(&AsDerived());
-
-  n += mComplete.ShallowSizeOfExcludingThis(aMallocSizeOf);
+  size_t n = mComplete.ShallowSizeOfExcludingThis(aMallocSizeOf);
   for (const auto& data : mComplete.Values()) {
     n += data.mResource->SizeOfIncludingThis(aMallocSizeOf);
   }

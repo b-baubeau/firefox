@@ -1,5 +1,5 @@
 [DEFAULT]
-head = "head.js"
+head = "../../../../../toolkit/profile/test/xpcshell/head.js ../../../../../browser/components/profiles/tests/unit/head.js head.js"
 tags = "nimbus"
 firefox-appdir = "browser"
 support-files = ["reference_aboutwelcome_experiment_content.json"]
@@ -7,7 +7,12 @@ skip-if = [
   "os == 'android'",
   "appname == 'thunderbird'",
 ]
-run-sequentially = "very high failure rate in parallel"
+prefs = [
+  "app.normandy.run_interval_seconds=0", # This turns off the update interval for fetching recipes from Remote Settings
+  "messaging-system.log=all", # Enable all Nimbus logging.
+]
+
+["test_Enrollments.js"]
 
 ["test_ExperimentAPI.js"]
 
@@ -33,13 +38,15 @@ run-sequentially = "very high failure rate in parallel"
 
 ["test_ExperimentStore.js"]
 
+["test_FirefoxLabs.js"]
+
+["test_Migrations.js"]
+
 ["test_NimbusTestUtils.js"]
 
 ["test_RemoteSettingsExperimentLoader.js"]
 
 ["test_RemoteSettingsExperimentLoader_updateRecipes.js"]
-
-["test_SharedDataMap.js"]
 
 ["test_TargetingContextRecorder.js"]
 skip-if = ["artifact"]
@@ -51,5 +58,6 @@ skip-if = ["artifact"]
 ["test_policy.js"]
 
 ["test_prefFlips.js"]
+skip-if = ["os == 'mac' && os_version == '15.30' && arch == 'aarch64'"] # Bug 1960885
 
 ["test_schema_uris.js"]

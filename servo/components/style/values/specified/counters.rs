@@ -113,7 +113,7 @@ fn parse_counters<'i, 't>(
 
         let value = match input.try_parse(|input| Integer::parse(context, input)) {
             Ok(start) => {
-                if start.value == i32::min_value() {
+                if start.value() == i32::min_value() {
                     // The spec says that values must be clamped to the valid range,
                     // and we reserve i32::min_value() as an internal magic value.
                     // https://drafts.csswg.org/css-lists/#auto-numbering
@@ -262,9 +262,9 @@ impl Parse for Content {
                     });
                 },
                 Token::Delim('/')
-                    if alt_start.is_none() &&
-                        !items.is_empty() &&
-                        static_prefs::pref!("layout.css.content.alt-text.enabled") =>
+                    if alt_start.is_none()
+                        && !items.is_empty()
+                        && static_prefs::pref!("layout.css.content.alt-text.enabled") =>
                 {
                     alt_start = Some(items.len());
                 },

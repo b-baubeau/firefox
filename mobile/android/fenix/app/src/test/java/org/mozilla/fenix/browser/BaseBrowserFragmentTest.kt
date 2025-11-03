@@ -14,7 +14,6 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkStatic
-import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.unmockkStatic
 import io.mockk.verify
@@ -33,12 +32,11 @@ import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
 import org.mozilla.fenix.R
-import org.mozilla.fenix.browser.tabstrip.isTabStripEnabled
 import org.mozilla.fenix.components.FindInPageIntegration
 import org.mozilla.fenix.components.toolbar.BottomToolbarContainerView
+import org.mozilla.fenix.components.toolbar.BrowserNavigationBar
 import org.mozilla.fenix.components.toolbar.BrowserToolbarView
 import org.mozilla.fenix.components.toolbar.ToolbarContainerView
-import org.mozilla.fenix.components.toolbar.navbar.EngineViewClippingBehavior
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.ext.isKeyboardVisible
 import org.mozilla.fenix.ext.settings
@@ -57,7 +55,9 @@ class BaseBrowserFragmentTest {
         fragment = spyk(TestBaseBrowserFragment())
         swipeRefreshLayout = mockk(relaxed = true)
         engineView = mockk(relaxed = true)
-        settings = mockk(relaxed = true)
+        settings = mockk(relaxed = true) {
+            every { isTabStripEnabled } returns false
+        }
         testContext = mockk(relaxed = true)
 
         every {
@@ -106,7 +106,6 @@ class BaseBrowserFragmentTest {
     fun `initializeEngineView should setDynamicToolbarMaxHeight to toolbar height if dynamic toolbar is enabled`() {
         every { settings.shouldUseFixedTopToolbar } returns false
         every { settings.isDynamicToolbarEnabled } returns true
-        every { settings.navigationToolbarEnabled } returns true
 
         fragment.initializeEngineView(
             topToolbarHeight = 13,
@@ -133,20 +132,15 @@ class BaseBrowserFragmentTest {
     fun `initializeEngineView should set EngineViewClippingBehavior when dynamic toolbar is enabled`() {
         every { settings.shouldUseFixedTopToolbar } returns false
         every { settings.isDynamicToolbarEnabled } returns true
-        every { settings.navigationToolbarEnabled } returns true
+        every { settings.shouldShowMicrosurveyPrompt } returns true
         val params: CoordinatorLayout.LayoutParams = mockk(relaxed = true)
         every { params.behavior } returns mockk(relaxed = true)
         every { swipeRefreshLayout.layoutParams } returns params
-        val behavior = slot<EngineViewClippingBehavior>()
 
         fragment.initializeEngineView(
             topToolbarHeight = 13,
             bottomToolbarHeight = 0,
         )
-
-        // EngineViewClippingBehavior constructor parameters are not properties, we cannot check them.
-        // Ensure just that the right behavior is set.
-        verify { params.behavior = capture(behavior) }
     }
 
     @Test
@@ -258,7 +252,6 @@ class BaseBrowserFragmentTest {
     fun `WHEN initializeEngineView is called  THEN setDynamicToolbarMaxHeight sets max height to the engine view as a sum of two toolbars heights`() {
         every { settings.shouldUseFixedTopToolbar } returns false
         every { settings.isDynamicToolbarEnabled } returns true
-        every { settings.navigationToolbarEnabled } returns true
 
         fragment.initializeEngineView(
             topToolbarHeight = 13,
@@ -283,7 +276,6 @@ class BaseBrowserFragmentTest {
     fun `GIVEN dynamic toolbars and not a PWA WHEN initializeEngineView is called THEN set a custom behavior for the browser`() {
         every { settings.shouldUseFixedTopToolbar } returns false
         every { settings.isDynamicToolbarEnabled } returns true
-        every { settings.navigationToolbarEnabled } returns true
         fragment.webAppToolbarShouldBeVisible = true
 
         fragment.initializeEngineView(0, 0)
@@ -296,7 +288,6 @@ class BaseBrowserFragmentTest {
     fun `GIVEN dynamic toolbars for a PWA WHEN initializeEngineView is called THEN don't set a custom behavior for the browser`() {
         every { settings.shouldUseFixedTopToolbar } returns false
         every { settings.isDynamicToolbarEnabled } returns true
-        every { settings.navigationToolbarEnabled } returns true
         fragment.webAppToolbarShouldBeVisible = false
 
         fragment.initializeEngineView(0, 0)
@@ -364,15 +355,13 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 5
+        every { settings.getBottomToolbarHeight() } returns 5
         every { settings.isDynamicToolbarEnabled } returns false
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns false
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
@@ -391,16 +380,14 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 0
+        every { settings.getBottomToolbarHeight() } returns 0
         every { settings.isDynamicToolbarEnabled } returns true
         every { settings.shouldUseFixedTopToolbar } returns false
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns false
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
@@ -422,16 +409,14 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 0
+        every { settings.getBottomToolbarHeight() } returns 0
         every { settings.isDynamicToolbarEnabled } returns true
         every { settings.shouldUseFixedTopToolbar } returns false
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns false
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
@@ -455,16 +440,14 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 0
+        every { settings.getBottomToolbarHeight() } returns 0
         every { settings.isDynamicToolbarEnabled } returns true
         every { settings.shouldUseFixedTopToolbar } returns false
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns false
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
@@ -491,16 +474,14 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 0
+        every { settings.getBottomToolbarHeight() } returns 0
         every { settings.isDynamicToolbarEnabled } returns true
         every { settings.shouldUseFixedTopToolbar } returns false
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns false
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
@@ -519,16 +500,14 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 0
-        every { settings.getBottomToolbarHeight(any()) } returns 22
+        every { settings.getBottomToolbarHeight() } returns 22
         every { settings.isDynamicToolbarEnabled } returns true
         every { settings.shouldUseFixedTopToolbar } returns false
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns false
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
@@ -550,16 +529,14 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 0
-        every { settings.getBottomToolbarHeight(any()) } returns 22
+        every { settings.getBottomToolbarHeight() } returns 22
         every { settings.isDynamicToolbarEnabled } returns true
         every { settings.shouldUseFixedTopToolbar } returns false
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns false
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
@@ -568,7 +545,7 @@ class BaseBrowserFragmentTest {
     }
 
     @Test
-    fun `GIVEN addressbar and navbar shown WHEN setting engine view insets THEN use both toolbars' heights`() {
+    fun `GIVEN addressbar and micro survey shown WHEN setting engine view insets THEN use both toolbars' heights`() {
         val currentTab = createTab("https://example.com")
         every { testContext.components.core.store.state } returns BrowserState(
             tabs = listOf(currentTab),
@@ -578,22 +555,19 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 22
+        every { settings.getBottomToolbarHeight() } returns 131
         every { settings.isDynamicToolbarEnabled } returns true
         every { settings.shouldUseFixedTopToolbar } returns false
-        every { testContext.resources.getDimensionPixelSize(R.dimen.browser_navbar_height) } returns 10
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns false
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
 
-        verify { engineView.setDynamicToolbarMaxHeight(33) }
+        verify { engineView.setDynamicToolbarMaxHeight(142) }
     }
 
     @Test
@@ -610,17 +584,15 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 22
+        every { settings.getBottomToolbarHeight() } returns 22
         every { settings.isDynamicToolbarEnabled } returns true
         every { settings.shouldUseFixedTopToolbar } returns false
         every { testContext.resources.getDimensionPixelSize(R.dimen.browser_navbar_height) } returns 10
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns false
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
@@ -639,22 +611,20 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 22
+        every { settings.getBottomToolbarHeight() } returns 22
         every { settings.isDynamicToolbarEnabled } returns true
         every { settings.shouldUseFixedTopToolbar } returns false
         every { testContext.resources.getDimensionPixelSize(R.dimen.browser_navbar_height) } returns 10
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns true
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
 
-        verify { engineView.setDynamicToolbarMaxHeight(23) }
+        verify { engineView.setDynamicToolbarMaxHeight(33) }
     }
 
     @Test
@@ -671,17 +641,15 @@ class BaseBrowserFragmentTest {
             every { context } returns testContext
         }
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 22
+        every { settings.getBottomToolbarHeight() } returns 22
         every { settings.isDynamicToolbarEnabled } returns true
         every { settings.shouldUseFixedTopToolbar } returns false
         every { testContext.resources.getDimensionPixelSize(R.dimen.browser_navbar_height) } returns 10
 
         safeMockkStatic(
             View::isKeyboardVisible,
-            Context::isTabStripEnabled,
         ) {
             every { any<View>().isKeyboardVisible() } returns true
-            every { testContext.isTabStripEnabled() } returns false
 
             fragment.configureEngineViewWithDynamicToolbarsMaxHeight()
         }
@@ -694,14 +662,18 @@ class BaseBrowserFragmentTest {
         val browserToolbarView = mockk<BrowserToolbarView>(relaxed = true)
         val toolbarContainerView = mockk<ToolbarContainerView>(relaxed = true)
         val bottomToolbarContainerView = mockk<BottomToolbarContainerView>()
+        val browserNavigationBar = mockk<BrowserNavigationBar>(relaxed = true)
         every { bottomToolbarContainerView.toolbarContainerView } returns toolbarContainerView
         fragment._browserToolbarView = browserToolbarView
         fragment._bottomToolbarContainerView = bottomToolbarContainerView
+        fragment.browserNavigationBar = browserNavigationBar
 
         fragment.expandBrowserView()
 
         verify { browserToolbarView.collapse() }
         verify { browserToolbarView.gone() }
+        verify { browserNavigationBar.collapse() }
+        verify { browserNavigationBar.gone() }
         verify { toolbarContainerView.collapse() }
         verify { toolbarContainerView.isVisible = false }
         val browserViewParams = swipeRefreshLayout.layoutParams as CoordinatorLayout.LayoutParams
@@ -720,9 +692,11 @@ class BaseBrowserFragmentTest {
         val browserToolbarView = mockk<BrowserToolbarView>(relaxed = true)
         val toolbarContainerView = mockk<ToolbarContainerView>(relaxed = true)
         val bottomToolbarContainerView = mockk<BottomToolbarContainerView>()
+        val browserNavigationBar = mockk<BrowserNavigationBar>(relaxed = true)
         every { bottomToolbarContainerView.toolbarContainerView } returns toolbarContainerView
         fragment._browserToolbarView = browserToolbarView
         fragment._bottomToolbarContainerView = bottomToolbarContainerView
+        fragment.browserNavigationBar = browserNavigationBar
 
         fragment.collapseBrowserView()
 
@@ -730,6 +704,7 @@ class BaseBrowserFragmentTest {
         verify { browserToolbarView.visible() }
         verify { toolbarContainerView.isVisible = true }
         verify { browserToolbarView.expand() }
+        verify { browserNavigationBar.expand() }
         verify { toolbarContainerView.expand() }
     }
 
@@ -755,13 +730,9 @@ class BaseBrowserFragmentTest {
     fun `GIVEN normal browsing WHEN reinitializing the engine view THEN use the toolbar heights`() {
         fragment.webAppToolbarShouldBeVisible = true
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 5
+        every { settings.getBottomToolbarHeight() } returns 5
 
-        safeMockkStatic(Context::isTabStripEnabled) {
-            every { testContext.isTabStripEnabled() } returns false
-
-            fragment.reinitializeEngineView()
-        }
+        fragment.reinitializeEngineView()
 
         verify { fragment.initializeEngineView(11, 5) }
     }
@@ -770,13 +741,9 @@ class BaseBrowserFragmentTest {
     fun `GIVEN a PWA WHEN reinitializing the engine view THEN ignore toolbar heights`() {
         fragment.webAppToolbarShouldBeVisible = false
         every { settings.getTopToolbarHeight(any()) } returns 11
-        every { settings.getBottomToolbarHeight(any()) } returns 5
+        every { settings.getBottomToolbarHeight() } returns 5
 
-        safeMockkStatic(Context::isTabStripEnabled) {
-            every { testContext.isTabStripEnabled() } returns false
-
-            fragment.reinitializeEngineView()
-        }
+        fragment.reinitializeEngineView()
 
         verify { fragment.initializeEngineView(0, 0) }
     }

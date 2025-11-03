@@ -84,6 +84,22 @@ const ADDRESS_FORM_WITH_PAGE_NAVIGATION_BUTTONS =
   "address/capture_address_on_page_navigation.html";
 const FORM_IFRAME_SANDBOXED_URL =
   "https://example.org" + HTTP_TEST_PATH + "autocomplete_iframe_sandboxed.html";
+const FORMS_WITH_DYNAMIC_FORM_CHANGE =
+  "https://example.org" + HTTP_TEST_PATH + "dynamic_forms.html";
+const FORMS_REPLACING_ALL_FIELDS_ON_INPUT =
+  "https://example.org" + HTTP_TEST_PATH + "dynamic_forms.html";
+const FORM_WITH_USER_INITIATED_FORM_CHANGE =
+  "https://example.org" +
+  HTTP_TEST_PATH +
+  "dynamic_form_changing_on_user_interaction.html";
+const FORMLESS_FIELDS_WITH_DYNAMIC_FORM_CHANGE_AFTER_NODE_MUTATIONS =
+  "https://example.org" +
+  HTTP_TEST_PATH +
+  "dynamic_formless_fields_updated_due_to_node_mutations.html";
+const FORMLESS_FIELDS_WITH_DYNAMIC_FORM_CHANGE_AFTER_VISIBILITY_STATE_CHANGE =
+  "https://example.org" +
+  HTTP_TEST_PATH +
+  "dynamic_formless_fields_updated_due_to_visiblity_state_change.html";
 const CREDITCARD_FORM_URL =
   "https://example.org" +
   HTTP_TEST_PATH +
@@ -256,7 +272,7 @@ const TEST_ADDRESS_IE_1 = {
   "street-address": "123 Kilkenny St.",
   "address-level3": "Some Townland",
   "address-level2": "Dublin",
-  "address-level1": "Co. Dublin",
+  "address-level1": "D",
   "postal-code": "A65 F4E2",
   country: "IE",
   tel: "+13534564947391",
@@ -329,9 +345,7 @@ function getDisplayedPopupItems(
   } = browser;
   const listItemElems = itemsBox.querySelectorAll(selector);
 
-  return [...listItemElems].filter(
-    item => item.getAttribute("collapsed") != "true"
-  );
+  return [...listItemElems].filter(item => !item.hasAttribute("collapsed"));
 }
 
 async function sleep(ms = 500) {
@@ -375,6 +389,28 @@ async function waitForStorageChangedEvents(...eventTypes) {
       )
     )
   );
+}
+
+/**
+ * Sets up a promise that resolves when the FormAutofillParent sends out a notification
+ * that the field detection processes have completed in all FormAutofill children.
+ *
+ * @returns {Promise}
+ */
+async function getFieldDetectionCompletedPromiseResolver() {
+  let fieldDetectionCompletedPromiseResolver;
+  const fieldDetectionCompletedObserver = {
+    fieldDetectionCompleted() {
+      info(`All fields detected.`);
+      fieldDetectionCompletedPromiseResolver();
+      FormAutofillParent.removeMessageObserver(fieldDetectionCompletedObserver);
+    },
+  };
+
+  return new Promise(resolve => {
+    fieldDetectionCompletedPromiseResolver = resolve;
+    FormAutofillParent.addMessageObserver(fieldDetectionCompletedObserver);
+  });
 }
 
 /**
@@ -488,7 +524,10 @@ async function focusUpdateSubmitForm(target, args, submit = true) {
 
     for (const [selector, value] of Object.entries(obj.newValues)) {
       element = form.querySelector(selector);
-      if (content.HTMLInputElement.isInstance(element)) {
+      if (
+        content.HTMLInputElement.isInstance(element) ||
+        content.HTMLTextAreaElement.isInstance(element)
+      ) {
         element.setUserInput(value);
       } else if (
         content.HTMLSelectElement.isInstance(element) &&
@@ -930,7 +969,10 @@ async function testDialog(url, testFn, arg = undefined) {
     arg.record["cc-number-encrypted"]
   ) {
     arg.record = Object.assign({}, arg.record, {
-      "cc-number": await OSKeyStore.decrypt(arg.record["cc-number-encrypted"]),
+      "cc-number": await OSKeyStore.decrypt(
+        arg.record["cc-number-encrypted"],
+        "testing"
+      ),
     });
   }
   const win = window.openDialog(url, null, "width=600,height=600", {
@@ -975,7 +1017,7 @@ function verifySectionAutofillResult(section, result, expectedSection) {
 function getSelectorFromFieldDetail(fieldDetail) {
   // identifier is set with `${element.id}/${element.name}`;
   const id = fieldDetail.identifier.split("/")[0];
-  return `input#${id}, select#${id}`;
+  return `input#${id}, select#${id}, textarea#${id}`;
 }
 
 /**
@@ -1092,7 +1134,11 @@ async function findContext(browser, selector) {
         // TODO: replace the following with an approach that can precisely find the
         // element we want without basing on visibility.
         const e = content.document.querySelector(selector);
-        if (e && content.HTMLInputElement.isInstance(e)) {
+        if (
+          e &&
+          (content.HTMLInputElement.isInstance(e) ||
+            content.HTMLTextAreaElement.isInstance(e))
+        ) {
           return !!(
             e.checkVisibility({
               checkOpacity: true,
@@ -1406,9 +1452,12 @@ async function triggerCapture(browser, submitButtonSelector, fillSelectors) {
  *        Region to assign before running the test
  * @param {Array} patterns.expectedResult
  *        The expected result of this heuristic test. See below for detailed explanation
+ * @param {Function} patterns.onTestStart
+ *        Function that is executed before the test starts. This runs after the form
+ *        field has been focused.
  * @param {Function} patterns.onTestComplete
- *        Function that is executed when the test is complete. This can be used by the test
- *        to verify the status after running the test.
+ *        Function that is executed when the test is complete, but before the tab is closed.
+ *        This can be used by the test to verify the status after running the test.
  *
  * @param {string} patterns.autofillTrigger
  *        The selector to find the element to trigger the autocomplete popup.
@@ -1570,6 +1619,10 @@ async function add_heuristic_tests(
         }
       }
 
+      if (testPattern.onTestStart) {
+        await testPattern.onTestStart();
+      }
+
       info(`Waiting for expected section count`);
       const actor =
         browser.browsingContext.currentWindowGlobal.getActor("FormAutofill");
@@ -1620,11 +1673,11 @@ async function add_heuristic_tests(
         verifyCaptureRecord(guid, testPattern.captureExpectedRecord);
         await removeAllRecords();
       }
-    });
 
-    if (testPattern.onTestComplete) {
-      await testPattern.onTestComplete();
-    }
+      if (testPattern.onTestComplete) {
+        await testPattern.onTestComplete();
+      }
+    });
 
     if (testPattern.profile) {
       await removeAllRecords();
@@ -1652,40 +1705,24 @@ async function add_heuristic_tests(
 }
 
 async function add_capture_heuristic_tests(patterns, fixturePathPrefix = "") {
-  const oldValue = FormAutofillUtils.getOSAuthEnabled(
-    FormAutofillUtils.AUTOFILL_CREDITCARDS_REAUTH_PREF
-  );
+  const oldValue = FormAutofillUtils.getOSAuthEnabled();
 
-  FormAutofillUtils.setOSAuthEnabled(
-    FormAutofillUtils.AUTOFILL_CREDITCARDS_REAUTH_PREF,
-    false
-  );
+  FormAutofillUtils.setOSAuthEnabled(false);
 
   registerCleanupFunction(() => {
-    FormAutofillUtils.setOSAuthEnabled(
-      FormAutofillUtils.AUTOFILL_CREDITCARDS_REAUTH_PREF,
-      oldValue
-    );
+    FormAutofillUtils.setOSAuthEnabled(oldValue);
   });
 
   add_heuristic_tests(patterns, fixturePathPrefix, { testCapture: true });
 }
 
 async function add_autofill_heuristic_tests(patterns, fixturePathPrefix = "") {
-  const oldValue = FormAutofillUtils.getOSAuthEnabled(
-    FormAutofillUtils.AUTOFILL_CREDITCARDS_REAUTH_PREF
-  );
+  const oldValue = FormAutofillUtils.getOSAuthEnabled();
 
-  FormAutofillUtils.setOSAuthEnabled(
-    FormAutofillUtils.AUTOFILL_CREDITCARDS_REAUTH_PREF,
-    false
-  );
+  FormAutofillUtils.setOSAuthEnabled(false);
 
   registerCleanupFunction(() => {
-    FormAutofillUtils.setOSAuthEnabled(
-      FormAutofillUtils.AUTOFILL_CREDITCARDS_REAUTH_PREF,
-      oldValue
-    );
+    FormAutofillUtils.setOSAuthEnabled(oldValue);
   });
 
   add_heuristic_tests(patterns, fixturePathPrefix, { testAutofill: true });

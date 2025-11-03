@@ -11,7 +11,7 @@
 #include "mozilla/Atomics.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/Compiler.h"
-#include "mozilla/TemplateLib.h"
+#include "mozilla/MulOverflowMask.h"
 #include "mozilla/UniquePtr.h"
 
 #include <stdlib.h>
@@ -58,16 +58,17 @@ enum ThreadType {
   THREAD_TYPE_MAIN,                           // 1
   THREAD_TYPE_WASM_COMPILE_TIER1,             // 2
   THREAD_TYPE_WASM_COMPILE_TIER2,             // 3
-  THREAD_TYPE_ION,                            // 4
-  THREAD_TYPE_COMPRESS,                       // 5
-  THREAD_TYPE_GCPARALLEL,                     // 6
-  THREAD_TYPE_PROMISE_TASK,                   // 7
-  THREAD_TYPE_ION_FREE,                       // 8
-  THREAD_TYPE_WASM_GENERATOR_COMPLETE_TIER2,  // 9
-  THREAD_TYPE_WASM_COMPILE_PARTIAL_TIER2,     // 10
-  THREAD_TYPE_WORKER,                         // 11
-  THREAD_TYPE_DELAZIFY,                       // 12
-  THREAD_TYPE_DELAZIFY_FREE,                  // 13
+  THREAD_TYPE_BASELINE,                       // 4
+  THREAD_TYPE_ION,                            // 5
+  THREAD_TYPE_COMPRESS,                       // 6
+  THREAD_TYPE_GCPARALLEL,                     // 7
+  THREAD_TYPE_PROMISE_TASK,                   // 8
+  THREAD_TYPE_ION_FREE,                       // 9
+  THREAD_TYPE_WASM_GENERATOR_COMPLETE_TIER2,  // 10
+  THREAD_TYPE_WASM_COMPILE_PARTIAL_TIER2,     // 11
+  THREAD_TYPE_WORKER,                         // 12
+  THREAD_TYPE_DELAZIFY,                       // 13
+  THREAD_TYPE_DELAZIFY_FREE,                  // 14
   THREAD_TYPE_MAX  // Used to check shell function arguments
 };
 
@@ -556,7 +557,7 @@ template <typename T>
 [[nodiscard]] inline bool CalculateAllocSize(size_t numElems,
                                              size_t* bytesOut) {
   *bytesOut = numElems * sizeof(T);
-  return (numElems & mozilla::tl::MulOverflowMask<sizeof(T)>::value) == 0;
+  return (numElems & mozilla::MulOverflowMask<sizeof(T)>()) == 0;
 }
 
 /*
@@ -568,7 +569,7 @@ template <typename T, typename Extra>
 [[nodiscard]] inline bool CalculateAllocSizeWithExtra(size_t numExtra,
                                                       size_t* bytesOut) {
   *bytesOut = sizeof(T) + numExtra * sizeof(Extra);
-  return (numExtra & mozilla::tl::MulOverflowMask<sizeof(Extra)>::value) == 0 &&
+  return (numExtra & mozilla::MulOverflowMask<sizeof(Extra)>()) == 0 &&
          *bytesOut >= sizeof(T);
 }
 
@@ -625,7 +626,7 @@ template <class T>
 static MOZ_ALWAYS_INLINE T* js_pod_arena_realloc(arena_id_t arena, T* prior,
                                                  size_t oldSize,
                                                  size_t newSize) {
-  MOZ_ASSERT(!(oldSize & mozilla::tl::MulOverflowMask<sizeof(T)>::value));
+  MOZ_ASSERT(!(oldSize & mozilla::MulOverflowMask<sizeof(T)>()));
   size_t bytes;
   if (MOZ_UNLIKELY(!js::CalculateAllocSize<T>(newSize, &bytes))) {
     return nullptr;

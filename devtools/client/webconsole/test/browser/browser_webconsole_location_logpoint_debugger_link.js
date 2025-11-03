@@ -32,10 +32,6 @@ add_task(async function () {
   const dbg = createDebuggerContext(toolbox);
   await selectSource(dbg, "test-location-debugger-link-logpoint-1.js");
 
-  // Wait a bit for CM6 to complete any updates so the log panel
-  // does not lose focus after the it has been opened
-  await waitForDocumentLoadComplete(dbg);
-
   info("Add a logpoint with an invalid expression");
   await setLogPoint(dbg, 7, "undefinedVariable");
 
@@ -61,8 +57,8 @@ add_task(async function () {
     text: "undefinedVariable is not defined",
     typeSelector: ".logPointError",
     expectUrl: true,
-    expectLine: false,
-    expectColumn: false,
+    expectLine: true,
+    expectColumn: true,
     logPointExpr: "undefinedVariable",
   });
 
@@ -72,8 +68,8 @@ add_task(async function () {
     text: "a is 1",
     typeSelector: ".logPoint",
     expectUrl: true,
-    expectLine: false,
-    expectColumn: false,
+    expectLine: true,
+    expectColumn: true,
     logPointExpr: "`a is ${a}`",
   });
 
@@ -126,15 +122,12 @@ add_task(async function () {
 
   info("Add a logpoint to the first file");
   await selectSource(dbg, "test-location-debugger-link-logpoint-1.js");
-  // Wait a bit for CM6 to complete any updates so the log panel
-  // does not lose focus after the it has been opened
-  await waitForDocumentLoadComplete(dbg);
+
   await setLogPoint(dbg, 8, "`a is ${a}`");
 
   info("Add a logpoint to the second file");
   await selectSource(dbg, "test-location-debugger-link-logpoint-2.js");
-  // See comment above
-  await waitForDocumentLoadComplete(dbg);
+
   await setLogPoint(dbg, 8, "`c is ${c}`");
 
   info("Selecting the console");

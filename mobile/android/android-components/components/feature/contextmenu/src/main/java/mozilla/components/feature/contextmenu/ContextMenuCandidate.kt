@@ -9,13 +9,13 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.view.View
 import androidx.annotation.VisibleForTesting
+import androidx.core.net.toUri
 import com.google.android.material.snackbar.Snackbar
 import mozilla.components.browser.state.state.SessionState
 import mozilla.components.browser.state.state.content.DownloadState
-import mozilla.components.browser.state.state.content.ShareInternetResourceState
+import mozilla.components.browser.state.state.content.ShareResourceState
 import mozilla.components.concept.engine.HitResult
 import mozilla.components.feature.app.links.AppLinksUseCases
 import mozilla.components.feature.contextmenu.ContextMenuCandidate.Companion.MAX_TITLE_LENGTH
@@ -125,6 +125,7 @@ data class ContextMenuCandidate(
                     hitResult.getLink(),
                     selectTab = false,
                     startLoading = true,
+                    textDirectiveUserActivation = true,
                     parentId = parent.id,
                     contextId = parent.contextId,
                 )
@@ -168,6 +169,7 @@ data class ContextMenuCandidate(
                     hitResult.getLink(),
                     selectTab = false,
                     startLoading = true,
+                    textDirectiveUserActivation = true,
                     parentId = parent.id,
                     private = true,
                 )
@@ -394,7 +396,7 @@ data class ContextMenuCandidate(
             action = { tab, hitResult ->
                 contextMenuUseCases.injectCopyFromInternet(
                     tab.id,
-                    ShareInternetResourceState(
+                    ShareResourceState.InternetResource(
                         url = hitResult.src,
                         private = tab.content.private,
                         referrerUrl = tab.content.url,
@@ -491,7 +493,7 @@ data class ContextMenuCandidate(
                 val intent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                    putExtra(Intent.EXTRA_TEXT, hitResult.getLink())
+                    putExtra(Intent.EXTRA_TEXT, hitResult.getUrl())
                 }
 
                 try {
@@ -535,7 +537,7 @@ data class ContextMenuCandidate(
             action = { tab, hitResult ->
                 contextMenuUseCases.injectShareFromInternet(
                     tab.id,
-                    ShareInternetResourceState(
+                    ShareResourceState.InternetResource(
                         url = hitResult.src,
                         private = tab.content.private,
                         referrerUrl = tab.content.url,
@@ -570,7 +572,7 @@ data class ContextMenuCandidate(
                 clipPlainText(
                     context,
                     hitResult.getLink(),
-                    hitResult.getLink(),
+                    hitResult.getUrl(),
                     R.string.mozac_feature_contextmenu_snackbar_link_copied,
                     snackBarParentView,
                     snackbarDelegate,
@@ -689,12 +691,21 @@ internal fun HitResult.getLink(): String = when (this) {
     else -> "about:blank"
 }
 
+internal fun HitResult.getUrl(): String = when (this) {
+    is HitResult.UNKNOWN -> src
+    is HitResult.IMAGE_SRC -> uri
+    is HitResult.IMAGE -> src
+    is HitResult.VIDEO -> src
+    is HitResult.AUDIO -> src
+    else -> "about:blank"
+}
+
 @VisibleForTesting
 internal fun SessionState.isUrlSchemeAllowed(url: String): Boolean {
     return when (val engineSession = engineState.engineSession) {
         null -> true
         else -> {
-            val urlScheme = Uri.parse(url).normalizeScheme().scheme
+            val urlScheme = url.toUri().normalizeScheme().scheme
             !engineSession.getBlockedSchemes().contains(urlScheme)
         }
     }

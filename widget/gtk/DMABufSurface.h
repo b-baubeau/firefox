@@ -16,20 +16,31 @@
 #include "mozilla/gfx/Types.h"
 #include "mozilla/Mutex.h"
 #include "mozilla/webgpu/ffi/wgpu.h"
+#include "mozilla/widget/DMABufFormats.h"
 
 typedef void* EGLImageKHR;
 typedef void* EGLSyncKHR;
 
 #define DMABUF_BUFFER_PLANES 4
 
+// The files bellow has exact description of all formats:
+// media/ffvpx/libavutil/pixdesc.h
+// media/ffvpx/libavutil/pixdesc.c
+
 #ifndef VA_FOURCC_NV12
 #  define VA_FOURCC_NV12 0x3231564E
+#endif
+#ifndef VA_FOURCC_I420
+#  define VA_FOURCC_I420 0x30323449
 #endif
 #ifndef VA_FOURCC_YV12
 #  define VA_FOURCC_YV12 0x32315659
 #endif
 #ifndef VA_FOURCC_P010
 #  define VA_FOURCC_P010 0x30313050
+#endif
+#ifndef VA_FOURCC_P016
+#  define VA_FOURCC_P016 0x36313050
 #endif
 
 namespace mozilla {
@@ -51,6 +62,9 @@ namespace ffi {
 struct WGPUDMABufInfo;
 }
 }  // namespace webgpu
+namespace widget {
+class DMABufDeviceLock;
+}  // namespace widget
 }  // namespace mozilla
 
 typedef enum {
@@ -58,6 +72,8 @@ typedef enum {
   DMABUF_ALPHA = 1 << 0,
   // Surface is used as texture and may be also shared
   DMABUF_TEXTURE = 1 << 1,
+  // Surface is used for direct rendering (wl_buffer).
+  DMABUF_SCANOUT = 1 << 2,
   // Use modifiers. Such dmabuf surface may have more planes
   // and complex internal structure (tiling/compression/etc.)
   // so we can't do direct rendering to it.
@@ -68,8 +84,8 @@ class DMABufSurfaceRGBA;
 class DMABufSurfaceYUV;
 struct wl_buffer;
 
-namespace mozilla::widget {
-struct GbmFormat;
+namespace mozilla::layers {
+class PlanarYCbCrImage;
 }
 
 class DMABufSurface {
@@ -78,13 +94,14 @@ class DMABufSurface {
 
   enum SurfaceType {
     SURFACE_RGBA = 0,
-    SURFACE_NV12 = 1,
-    SURFACE_YUV420 = 2,
+    SURFACE_YUV = 1,
   };
 
 #ifdef MOZ_LOGGING
-  constexpr static const char* sSurfaceTypeNames[] = {"RGBA", "NV12", "YUV420"};
+  constexpr static const char* sSurfaceTypeNames[] = {"RGBA", "YUV"};
 #endif
+
+  nsAutoCString GetDebugTag() const;
 
   // Import surface from SurfaceDescriptor. This is usually
   // used to copy surface from another process over IPC.
@@ -100,7 +117,6 @@ class DMABufSurface {
   virtual int GetWidth(int aPlane = 0) = 0;
   virtual int GetHeight(int aPlane = 0) = 0;
   virtual mozilla::gfx::SurfaceFormat GetFormat() = 0;
-  virtual mozilla::gfx::SurfaceFormat GetFormatGL() = 0;
 
   virtual bool CreateTexture(mozilla::gl::GLContext* aGLContext,
                              int aPlane = 0) = 0;
@@ -112,18 +128,19 @@ class DMABufSurface {
   const char* GetSurfaceTypeName() {
     return sSurfaceTypeNames[static_cast<int>(mSurfaceType)];
   };
-  int32_t GetFOURCCFormat();
+  int32_t GetFOURCCFormat() const { return mFOURCCFormat; };
   virtual int GetTextureCount() = 0;
+  virtual bool HoldsTexture() = 0;
 
+#ifdef MOZ_LOGGING
   bool IsMapped(int aPlane = 0) { return (mMappedRegion[aPlane] != nullptr); };
   void Unmap(int aPlane = 0);
+#endif
 
   virtual DMABufSurfaceRGBA* GetAsDMABufSurfaceRGBA() { return nullptr; }
   virtual DMABufSurfaceYUV* GetAsDMABufSurfaceYUV() { return nullptr; }
   virtual already_AddRefed<mozilla::gfx::DataSourceSurface>
-  GetAsSourceSurface() {
-    return nullptr;
-  }
+  GetAsSourceSurface();
 
   virtual nsresult BuildSurfaceDescriptorBuffer(
       mozilla::layers::SurfaceDescriptorBuffer& aSdBuffer,
@@ -138,6 +155,7 @@ class DMABufSurface {
   void SetColorRange(mozilla::gfx::ColorRange aColorRange) {
     mColorRange = aColorRange;
   };
+  virtual bool IsHDRSurface() { return false; }
 
   void FenceSet();
   void FenceWait();
@@ -149,6 +167,17 @@ class DMABufSurface {
   // and it's used to track surface lifetime in various parts of rendering
   // engine.
   uint32_t GetUID() const { return mUID; };
+
+  // Get PID of process where surface was created. PID+UID gives global
+  // surface ID which is unique for all used surfaces.
+  uint32_t GetPID() const { return mPID; };
+
+  bool Matches(DMABufSurface* aSurface) const {
+    return mUID == aSurface->mUID && mPID == aSurface->mPID;
+  }
+
+  bool CanRecycle() const { return mCanRecycle && mPID; }
+  void DisableRecycle() { mCanRecycle = false; }
 
   // Creates a global reference counter objects attached to the surface.
   // It's created as unreferenced, i.e. IsGlobalRefSet() returns false
@@ -168,29 +197,50 @@ class DMABufSurface {
 
   // If global reference counter was created by GlobalRefCountCreate()
   // returns true when there's an active surface reference.
-  bool IsGlobalRefSet() const;
+  bool IsGlobalRefSet();
 
   // Add/Remove additional reference to the surface global reference counter.
   void GlobalRefAdd();
+  void GlobalRefAddLocked(const mozilla::MutexAutoLock& aProofOfLock);
+
   void GlobalRefRelease();
 
   // Release all underlying data.
   virtual void ReleaseSurface() = 0;
 
-#ifdef DEBUG
+#ifdef MOZ_LOGGING
+  virtual void Clear(unsigned int aValue) {};
   virtual void DumpToFile(const char* pFile) {};
 #endif
 
 #ifdef MOZ_WAYLAND
-  virtual bool CreateWlBuffer() = 0;
-  void ReleaseWlBuffer();
-  wl_buffer* GetWlBuffer() { return mWlBuffer; };
+  // Create wl_buffer over DMABuf surface, ownership is transfered to caller.
+  // If underlying DMABuf surface is deleted before wl_buffer destroy,
+  // behaviour is undefined and may lead to rendering artifacts as
+  // GPU memory may be reused.
+  //
+  // Every CreateWlBuffer() creates new wl_buffer and one DMABuf surface
+  // can have multiple wl_buffers created over it.
+  // That's correct as one DMABuf surface may be attached and rendred by
+  // more wl_surfaces at the same time.
+  virtual wl_buffer* CreateWlBuffer() = 0;
 #endif
+
+  static bool UseDmaBufGL(mozilla::gl::GLContext* aGLContext);
+  static bool UseDmaBufExportExtension(mozilla::gl::GLContext* aGLContext);
+
+  static void ReleaseSnapshotGLContext();
+
+  static void InitMemoryReporting();
 
   DMABufSurface(SurfaceType aSurfaceType);
 
  protected:
   virtual bool Create(const mozilla::layers::SurfaceDescriptor& aDesc) = 0;
+
+  static RefPtr<mozilla::gl::GLContext> ClaimSnapshotGLContext();
+  static void ReturnSnapshotGLContext(
+      RefPtr<mozilla::gl::GLContext> aGLContext);
 
   // Import global ref count object from IPC by file descriptor.
   // This adds global ref count reference to the surface.
@@ -200,49 +250,72 @@ class DMABufSurface {
 
   void ReleaseDMABuf();
 
+#ifdef MOZ_LOGGING
   void* MapInternal(uint32_t aX, uint32_t aY, uint32_t aWidth, uint32_t aHeight,
                     uint32_t* aStride, int aGbmFlags, int aPlane = 0);
+#endif
 
-  // We want to keep number of opened file descriptors low so open/close
-  // DMABuf file handles only when we need them, i.e. when DMABuf is exported
-  // to another process or to EGL.
   virtual bool OpenFileDescriptorForPlane(
-      const mozilla::MutexAutoLock& aProofOfLock, int aPlane) = 0;
-  virtual void CloseFileDescriptorForPlane(
-      const mozilla::MutexAutoLock& aProofOfLock, int aPlane,
-      bool aForceClose = false) = 0;
-  bool OpenFileDescriptors(const mozilla::MutexAutoLock& aProofOfLock);
-  void CloseFileDescriptors(const mozilla::MutexAutoLock& aProofOfLock,
-                            bool aForceClose = false);
+      mozilla::widget::DMABufDeviceLock* aDeviceLock, int aPlane) = 0;
+
+  bool OpenFileDescriptors(mozilla::widget::DMABufDeviceLock* aDeviceLock);
+  void CloseFileDescriptors();
+
+  nsresult ReadIntoBuffer(mozilla::gl::GLContext* aGLContext, uint8_t* aData,
+                          int32_t aStride, const mozilla::gfx::IntSize& aSize,
+                          mozilla::gfx::SurfaceFormat aFormat);
 
   virtual ~DMABufSurface();
 
+  // Surface type (RGBA or YUV)
   SurfaceType mSurfaceType;
-  uint64_t mBufferModifiers[DMABUF_BUFFER_PLANES];
 
-  int mBufferPlaneCount;
+  // Actual FOURCC format of whole surface (includes all planes).
+  int32_t mFOURCCFormat = 0;
+
+  // Configuration of surface planes, it depends on surface modifiers.
+  // RGBA surface may use one RGBA plane or two planes (RGB + A)
+  // YUV surfaces use various planes setup (Y + UV planes or Y+U+V planes)
+  int mBufferPlaneCount = 0;
   RefPtr<mozilla::gfx::FileHandleWrapper> mDmabufFds[DMABUF_BUFFER_PLANES];
-  int32_t mDrmFormats[DMABUF_BUFFER_PLANES];
   int32_t mStrides[DMABUF_BUFFER_PLANES];
   int32_t mOffsets[DMABUF_BUFFER_PLANES];
 
   struct gbm_bo* mGbmBufferObject[DMABUF_BUFFER_PLANES];
+  uint32_t mGbmBufferFlags;
+
+#ifdef MOZ_LOGGING
   void* mMappedRegion[DMABUF_BUFFER_PLANES];
   void* mMappedRegionData[DMABUF_BUFFER_PLANES];
   uint32_t mMappedRegionStride[DMABUF_BUFFER_PLANES];
+#endif
 
   RefPtr<mozilla::gfx::FileHandleWrapper> mSyncFd;
   EGLSyncKHR mSync;
   RefPtr<mozilla::gfx::FileHandleWrapper> mSemaphoreFd;
+  // mGL is tied to textures/eglimages created over dmabuf and it's null for
+  // dmabuf without textures/eglimages.
   RefPtr<mozilla::gl::GLContext> mGL;
 
-  int mGlobalRefCountFd;
-  uint32_t mUID;
-  mozilla::Mutex mSurfaceLock MOZ_UNANNOTATED;
+  // Inter process properties, used to share DMABuf among various processes
+  // like RDD/Main.
 
-#ifdef MOZ_WAYLAND
-  wl_buffer* mWlBuffer = nullptr;
-#endif
+  // Global refcount tracks DMABuf usage by rendering process,
+  // it's used for surface recycle.
+  int mGlobalRefCountFd;
+
+  // mUID/mPID is set when DMABuf is created and/or exported to different
+  // process. Allows to identify surfaces created by different process.
+  uint32_t mUID;
+  uint32_t mPID;
+
+  // Internal DMABuf flag, it's not exported (Serialized).
+  // If set to false we can't recycle this surfaces as we can't ensure
+  // mUID/mPID consistency. Also mPID may be zero in this case.
+  // Applies to copied DMABuf surfaces for instance.
+  bool mCanRecycle;
+
+  mozilla::Mutex mSurfaceLock MOZ_UNANNOTATED;
 
   mozilla::gfx::ColorRange mColorRange = mozilla::gfx::ColorRange::LIMITED;
 };
@@ -250,12 +323,9 @@ class DMABufSurface {
 class DMABufSurfaceRGBA final : public DMABufSurface {
  public:
   static already_AddRefed<DMABufSurfaceRGBA> CreateDMABufSurface(
-      int aWidth, int aHeight, int aDMABufSurfaceFlags);
-
-  static already_AddRefed<DMABufSurface> CreateDMABufSurface(
-      mozilla::gl::GLContext* aGLContext, const EGLImageKHR aEGLImage,
-      int aWidth, int aHeight);
-
+      mozilla::gl::GLContext* aGLContext, int aWidth, int aHeight,
+      int aDMABufSurfaceFlags = 0,
+      RefPtr<mozilla::widget::DRMFormat> aFormat = nullptr);
   static already_AddRefed<DMABufSurface> CreateDMABufSurface(
       RefPtr<mozilla::gfx::FileHandleWrapper>&& aFd,
       const mozilla::webgpu::ffi::WGPUDMABufInfo& aDMABufInfo, int aWidth,
@@ -265,8 +335,6 @@ class DMABufSurfaceRGBA final : public DMABufSurface {
 
   DMABufSurfaceRGBA* GetAsDMABufSurfaceRGBA() override { return this; }
 
-  void Clear();
-
   void ReleaseSurface() override;
 
   bool CopyFrom(class DMABufSurface* aSourceSurface);
@@ -274,9 +342,9 @@ class DMABufSurfaceRGBA final : public DMABufSurface {
   int GetWidth(int aPlane = 0) override { return mWidth; };
   int GetHeight(int aPlane = 0) override { return mHeight; };
   mozilla::gfx::SurfaceFormat GetFormat() override;
-  mozilla::gfx::SurfaceFormat GetFormatGL() override;
   bool HasAlpha();
 
+#ifdef MOZ_LOGGING
   void* MapReadOnly(uint32_t aX, uint32_t aY, uint32_t aWidth, uint32_t aHeight,
                     uint32_t* aStride = nullptr);
   void* MapReadOnly(uint32_t* aStride = nullptr);
@@ -287,6 +355,8 @@ class DMABufSurfaceRGBA final : public DMABufSurface {
   uint32_t GetMappedRegionStride(int aPlane = 0) {
     return mMappedRegionStride[aPlane];
   };
+  virtual void Clear(unsigned int aValue) override;
+#endif
 
   bool CreateTexture(mozilla::gl::GLContext* aGLContext,
                      int aPlane = 0) override;
@@ -295,12 +365,13 @@ class DMABufSurfaceRGBA final : public DMABufSurface {
   EGLImageKHR GetEGLImage(int aPlane = 0) override { return mEGLImage; };
 
 #ifdef MOZ_WAYLAND
-  bool CreateWlBuffer() override;
+  wl_buffer* CreateWlBuffer() override;
 #endif
 
   int GetTextureCount() override { return 1; };
+  bool HoldsTexture() override;
 
-#ifdef DEBUG
+#ifdef MOZ_LOGGING
   void DumpToFile(const char* pFile) override;
 #endif
 
@@ -311,38 +382,36 @@ class DMABufSurfaceRGBA final : public DMABufSurface {
   DMABufSurfaceRGBA& operator=(const DMABufSurfaceRGBA&) = delete;
   ~DMABufSurfaceRGBA();
 
-  bool Create(int aWidth, int aHeight, int aDMABufSurfaceFlags);
+  bool Create(mozilla::gl::GLContext* aGLContext, int aWidth, int aHeight,
+              int aDMABufSurfaceFlags,
+              RefPtr<mozilla::widget::DRMFormat> aFormat = nullptr);
+  bool CreateGBM(int aWidth, int aHeight, int aDMABufSurfaceFlags,
+                 RefPtr<mozilla::widget::DRMFormat> aFormat);
+  bool CreateExport(mozilla::gl::GLContext* aGLContext, int aWidth, int aHeight,
+                    int aDMABufSurfaceFlags);
+
   bool Create(const mozilla::layers::SurfaceDescriptor& aDesc) override;
-  bool Create(mozilla::gl::GLContext* aGLContext, const EGLImageKHR aEGLImage,
-              int aWidth, int aHeight);
   bool Create(RefPtr<mozilla::gfx::FileHandleWrapper>&& aFd,
               const mozilla::webgpu::ffi::WGPUDMABufInfo& aDMABufInfo,
               int aWidth, int aHeight);
 
   bool ImportSurfaceDescriptor(const mozilla::layers::SurfaceDescriptor& aDesc);
+  bool OpenFileDescriptorForPlane(
+      mozilla::widget::DMABufDeviceLock* aDeviceLock, int aPlane) override;
 
-  bool OpenFileDescriptorForPlane(const mozilla::MutexAutoLock& aProofOfLock,
-                                  int aPlane) override;
-  void CloseFileDescriptorForPlane(const mozilla::MutexAutoLock& aProofOfLock,
-                                   int aPlane, bool aForceClose) override;
+  size_t GetUsedMemoryRGBA();
 
  private:
-  int mSurfaceFlags;
-
   int mWidth;
   int mHeight;
-  mozilla::widget::GbmFormat* mGmbFormat;
 
   EGLImageKHR mEGLImage;
   GLuint mTexture;
-  uint32_t mGbmBufferFlags;
+  uint64_t mBufferModifier;
 };
 
 class DMABufSurfaceYUV final : public DMABufSurface {
  public:
-  static already_AddRefed<DMABufSurfaceYUV> CreateYUVSurface(
-      int aWidth, int aHeight, void** aPixelData = nullptr,
-      int* aLineSizes = nullptr);
   static already_AddRefed<DMABufSurfaceYUV> CreateYUVSurface(
       const VADRMPRIMESurfaceDescriptor& aDesc, int aWidth, int aHeight);
   static already_AddRefed<DMABufSurfaceYUV> CopyYUVSurface(
@@ -353,8 +422,6 @@ class DMABufSurfaceYUV final : public DMABufSurface {
   bool Serialize(mozilla::layers::SurfaceDescriptor& aOutDescriptor) override;
 
   DMABufSurfaceYUV* GetAsDMABufSurfaceYUV() override { return this; };
-  already_AddRefed<mozilla::gfx::DataSourceSurface> GetAsSourceSurface()
-      override;
 
   nsresult BuildSurfaceDescriptorBuffer(
       mozilla::layers::SurfaceDescriptorBuffer& aSdBuffer,
@@ -365,7 +432,11 @@ class DMABufSurfaceYUV final : public DMABufSurface {
   int GetWidth(int aPlane = 0) override { return mWidth[aPlane]; }
   int GetHeight(int aPlane = 0) override { return mHeight[aPlane]; }
   mozilla::gfx::SurfaceFormat GetFormat() override;
-  mozilla::gfx::SurfaceFormat GetFormatGL() override;
+
+  // Get hardware compatible format for SW decoded one.
+  // It's used for uploading SW decoded images to DMABuf.
+  mozilla::gfx::SurfaceFormat GetHWFormat(
+      mozilla::gfx::SurfaceFormat aSWFormat);
 
   bool CreateTexture(mozilla::gl::GLContext* aGLContext,
                      int aPlane = 0) override;
@@ -379,6 +450,7 @@ class DMABufSurfaceYUV final : public DMABufSurface {
   };
 
   int GetTextureCount() override;
+  bool HoldsTexture() override;
 
   void SetYUVColorSpace(mozilla::gfx::YUVColorSpace aColorSpace) {
     mColorSpace = aColorSpace;
@@ -392,17 +464,22 @@ class DMABufSurfaceYUV final : public DMABufSurface {
   void SetTransferFunction(mozilla::gfx::TransferFunction aTransferFunction) {
     mTransferFunction = aTransferFunction;
   }
-  bool IsHDRSurface() { return true; };
+  bool IsHDRSurface() override {
+    return mColorPrimaries == mozilla::gfx::ColorSpace2::BT2020 &&
+           (mTransferFunction == mozilla::gfx::TransferFunction::PQ ||
+            mTransferFunction == mozilla::gfx::TransferFunction::HLG);
+  }
 
   DMABufSurfaceYUV();
 
-  bool UpdateYUVData(void** aPixelData, int* aLineSizes);
   bool UpdateYUVData(const VADRMPRIMESurfaceDescriptor& aDesc, int aWidth,
                      int aHeight, bool aCopy);
+  bool UpdateYUVData(const mozilla::layers::PlanarYCbCrData& aData,
+                     mozilla::gfx::SurfaceFormat aImageFormat);
   bool VerifyTextureCreation();
 
 #ifdef MOZ_WAYLAND
-  bool CreateWlBuffer() override;
+  wl_buffer* CreateWlBuffer() override;
 #endif
 
  private:
@@ -411,11 +488,11 @@ class DMABufSurfaceYUV final : public DMABufSurface {
   ~DMABufSurfaceYUV();
 
   bool Create(const mozilla::layers::SurfaceDescriptor& aDesc) override;
-  bool Create(int aWidth, int aHeight, void** aPixelData, int* aLineSizes);
-  bool CreateYUVPlane(int aPlane);
-  bool CreateLinearYUVPlane(int aPlane, int aWidth, int aHeight,
-                            int aDrmFormat);
-  void UpdateYUVPlane(int aPlane, void* aPixelData, int aLineSize);
+  bool CreateYUVPlane(mozilla::gl::GLContext* aGLContext, int aPlane,
+                      mozilla::widget::DRMFormat* aFormat = nullptr);
+  bool CreateYUVPlaneGBM(int aPlane,
+                         mozilla::widget::DRMFormat* aFormat = nullptr);
+  bool CreateYUVPlaneExport(mozilla::gl::GLContext* aGLContext, int aPlane);
 
   bool MoveYUVDataImpl(const VADRMPRIMESurfaceDescriptor& aDesc, int aWidth,
                        int aHeight);
@@ -427,17 +504,11 @@ class DMABufSurfaceYUV final : public DMABufSurface {
   bool ImportSurfaceDescriptor(
       const mozilla::layers::SurfaceDescriptorDMABuf& aDesc);
 
-  bool OpenFileDescriptorForPlane(const mozilla::MutexAutoLock& aProofOfLock,
-                                  int aPlane) override;
-  void CloseFileDescriptorForPlane(const mozilla::MutexAutoLock& aProofOfLock,
-                                   int aPlane, bool aForceClose) override;
+  bool OpenFileDescriptorForPlane(
+      mozilla::widget::DMABufDeviceLock* aDeviceLock, int aPlane) override;
 
-  bool CreateEGLImage(mozilla::gl::GLContext* aGLContext, int aPlane);
-  void ReleaseEGLImages(mozilla::gl::GLContext* aGLContext);
-
-  nsresult ReadIntoBuffer(uint8_t* aData, int32_t aStride,
-                          const mozilla::gfx::IntSize& aSize,
-                          mozilla::gfx::SurfaceFormat aFormat);
+  static size_t GetUsedMemoryYUV(int32_t aFOURCCFormat, int aWidth,
+                                 int aHeight);
 
   int mWidth[DMABUF_BUFFER_PLANES];
   int mHeight[DMABUF_BUFFER_PLANES];
@@ -446,8 +517,11 @@ class DMABufSurfaceYUV final : public DMABufSurface {
   // needs that (Bug 1724385).
   int mWidthAligned[DMABUF_BUFFER_PLANES];
   int mHeightAligned[DMABUF_BUFFER_PLANES];
+  // DRM (fourcc) formats for each plane.
+  int32_t mDrmFormats[DMABUF_BUFFER_PLANES];
   EGLImageKHR mEGLImage[DMABUF_BUFFER_PLANES];
   GLuint mTexture[DMABUF_BUFFER_PLANES];
+  uint64_t mBufferModifiers[DMABUF_BUFFER_PLANES];
   mozilla::gfx::YUVColorSpace mColorSpace =
       mozilla::gfx::YUVColorSpace::Default;
   mozilla::gfx::ColorSpace2 mColorPrimaries =

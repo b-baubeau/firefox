@@ -22,12 +22,7 @@
 #include "absl/strings/string_view.h"
 #include "rtc_base/platform_thread_types.h"
 
-#include "rtc_base/deprecated/recursive_critical_section.h"
-
-namespace rtc {
-
-// Bug 1691641
-class PlatformUIThread;
+namespace webrtc {
 
 enum class ThreadPriority {
   kLow = 1,
@@ -76,7 +71,7 @@ class PlatformThread final {
   // For a PlatformThread that's been spawned joinable, the destructor suspends
   // the calling thread until the created thread exits unless the thread has
   // already exited.
-  virtual ~PlatformThread();
+  ~PlatformThread();
 
   // Finalizes any allocated resources.
   // For a PlatformThread that's been spawned joinable, Finalize() suspends
@@ -119,10 +114,18 @@ class PlatformThread final {
 
   std::optional<Handle> handle_;
   bool joinable_ = false;
-  // Bug 1691641
-  friend PlatformUIThread;
 };
 
+}  //  namespace webrtc
+
+// Re-export symbols from the webrtc namespace for backwards compatibility.
+// TODO(bugs.webrtc.org/4222596): Remove once all references are updated.
+#ifdef WEBRTC_ALLOW_DEPRECATED_NAMESPACES
+namespace rtc {
+using ::webrtc::PlatformThread;
+using ::webrtc::ThreadAttributes;
+using ::webrtc::ThreadPriority;
 }  // namespace rtc
+#endif  // WEBRTC_ALLOW_DEPRECATED_NAMESPACES
 
 #endif  // RTC_BASE_PLATFORM_THREAD_H_

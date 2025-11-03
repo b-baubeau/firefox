@@ -3,18 +3,29 @@
 
 /// <reference path="../../../../../toolkit/components/translations/tests/browser/shared-head.js" />
 
-"use strict";
+// Load the shared-head file first.
+Services.scriptloader.loadSubScript(
+  "chrome://mochitests/content/browser/toolkit/components/ml/tests/browser/shared-head.js",
+  this
+);
 
 /**
  * @type {import("../../actors/MLEngineParent.sys.mjs")}
  */
-const { MLEngineParent } = ChromeUtils.importESModule(
+const { MLEngineParent, MLEngine } = ChromeUtils.importESModule(
   "resource://gre/actors/MLEngineParent.sys.mjs"
 );
 
-const { ModelHub, IndexedDBCache } = ChromeUtils.importESModule(
+const { ModelHub, TestIndexedDBCache } = ChromeUtils.importESModule(
   "chrome://global/content/ml/ModelHub.sys.mjs"
 );
+
+const { getInferenceProcessInfo } = ChromeUtils.importESModule(
+  "chrome://global/content/ml/Utils.sys.mjs"
+);
+
+const MS_PER_SEC = 1000;
+const IndexedDBCache = TestIndexedDBCache;
 
 const {
   createEngine,
@@ -34,18 +45,20 @@ Services.scriptloader.loadSubScript(
   this
 );
 
-const { HttpServer } = ChromeUtils.importESModule(
-  "resource://testing-common/httpd.sys.mjs"
-);
-
 /**
  * Sets up the stage for a test
  *
  */
-async function setup({ disabled = false, prefs = [], records = null } = {}) {
+async function setup({
+  disabled = false,
+  prefs = [],
+  records = null,
+  backend,
+} = {}) {
   const { removeMocks, remoteClients } = await createAndMockMLRemoteSettings({
     autoDownloadFromRemoteSettings: false,
     records,
+    backend,
   });
 
   await SpecialPowers.pushPrefEnv({
@@ -76,11 +89,16 @@ async function setup({ disabled = false, prefs = [], records = null } = {}) {
   };
 }
 
-function getDefaultWasmRecords() {
+function getDefaultWasmRecords(backend) {
   return [
     {
-      name: MLEngineParent.WASM_FILENAME,
-      version: MLEngineParent.WASM_MAJOR_VERSION + ".0",
+      name: MLEngineParent.WASM_FILENAME[
+        backend || MLEngineParent.DEFAULT_BACKEND
+      ],
+      version:
+        MLEngineParent.WASM_MAJOR_VERSION[
+          backend || MLEngineParent.DEFAULT_BACKEND
+        ] + ".0",
     },
   ];
 }
@@ -88,14 +106,17 @@ function getDefaultWasmRecords() {
 async function createAndMockMLRemoteSettings({
   autoDownloadFromRemoteSettings = false,
   records = null,
+  backend,
 } = {}) {
-  const wasmRecords = getDefaultWasmRecords().map(({ name, version }) => ({
-    id: crypto.randomUUID(),
-    name,
-    version,
-    last_modified: Date.now(),
-    schema: Date.now(),
-  }));
+  const wasmRecords = getDefaultWasmRecords(backend).map(
+    ({ name, version }) => ({
+      id: crypto.randomUUID(),
+      name,
+      version,
+      last_modified: Date.now(),
+      schema: Date.now(),
+    })
+  );
   const runtime = await createRemoteClient({
     collectionName: "test-translation-wasm",
     records: wasmRecords,
@@ -186,7 +207,7 @@ async function createRemoteClient({
 /*
  * Perftest related
  */
-const MB_TO_BYTES = 1024 * 1024;
+const ONE_MIB = 1024 * 1024;
 const INIT_START = "initializationStart";
 const INIT_END = "initializationEnd";
 const RUN_START = "runStart";
@@ -198,9 +219,20 @@ const INITIALIZATION_LATENCY = "initialization-latency";
 const MODEL_RUN_LATENCY = "model-run-latency";
 const TOTAL_MEMORY_USAGE = "total-memory-usage";
 const COLD_START_PREFIX = "cold-start-";
-const ITERATIONS = 10;
+const PEAK_MEMORY_USAGE = "peak-memory-usage";
+const ITERATIONS = 4;
 const WHEN = "when";
 const MEMORY = "memory";
+const E2E_INIT_LATENCY = "e2e-init-latency";
+const E2E_RUN_LATENCY = "e2e-run-latency";
+const FIRST_TOKEN_LATENCY = "1st-token-latency";
+const DECODING_LATENCY = "decoding-latency";
+// Token speeds are apppropriate for comparing the speed of the same model.
+const DECODING_TOKEN_SPEED = "decoding-tokenSpeed";
+const PROMPT_TOKEN_SPEED = "prompt-tokenSpeed";
+// Characters speed is appropriate for comparing the speed of two different models.
+const DECODING_CHARACTERS_SPEED = "decoding-charactersSpeed";
+const PROMPT_CHARACTERS_SPEED = "prompt-charactersSpeed";
 
 const formatNumber = new Intl.NumberFormat("en-US", {
   maximumSignificantDigits: 4,
@@ -230,21 +262,24 @@ function stringify(arr) {
 }
 
 function reportMetrics(journal) {
-  let metrics = {};
   let text = "\nResults (ms)\n";
-
   const names = Object.keys(journal);
   const prefixLen = 1 + Math.max(...names.map(str => str.length));
-
   for (const name in journal) {
     const med = median(journal[name]);
     text += (name + ":").padEnd(prefixLen, " ") + stringify(journal[name]);
     text += "   median " + formatNumber(med) + "\n";
-    metrics[name] = med;
   }
-
+  const reportedMetrics = [];
+  for (const [name, values] of Object.entries(journal)) {
+    reportedMetrics.push({
+      name,
+      values,
+      value: median(values),
+    });
+  }
   dump(text);
-  info(`perfMetrics | ${JSON.stringify(metrics)}`);
+  info(`perfMetrics | ${JSON.stringify(reportedMetrics)}`);
 }
 
 /**
@@ -290,51 +325,40 @@ function fetchMetrics(metrics, isFirstRun) {
   };
 }
 
-function startHttpServer(directoryPath) {
-  // Create a new HTTP server
-  const server = new HttpServer();
-
-  // Set the base directory that the server will serve files from
-  const baseDirectory = new FileUtils.File(directoryPath);
-
-  // Register a path to serve files from the directory
-  server.registerDirectory("/", baseDirectory);
-
-  // Start the server on a random available port (-1)
-  server.start(-1);
-
-  // Ensure that the server is stopped regardless of uncaught exceptions.
-  registerCleanupFunction(async () => {
-    // Stop the server manually before moving to the next stage
-    await new Promise(resolve => server.stop(resolve));
-  });
-
-  // Get the primary port that the server is using
-  const port = server.identity.primaryPort;
-  const baseUrl = `http://localhost:${port}/`;
-
-  // Return the server instance and the base URL
-  return { server, baseUrl };
-}
-
-async function initializeEngine(pipelineOptions) {
+async function initializeEngine(pipelineOptions, prefs = null) {
   const modelDirectory = normalizePathForOS(
     `${Services.env.get("MOZ_FETCHES_DIR")}/onnx-models`
   );
   info(`Model Directory: ${modelDirectory}`);
-  const { baseUrl: modelHubRootUrl } = startHttpServer(modelDirectory);
+
+  const modelHubRootUrl = Services.env.get("MOZ_MODELS_HUB");
+  if (!modelHubRootUrl) {
+    throw new Error(
+      "MOZ_MODELS_HUB is not set, you need to run with --hooks toolkit/components/ml/tests/tools/hooks_local_hub.py"
+    );
+  }
+
   info(`ModelHubRootUrl: ${modelHubRootUrl}`);
+  var browserPrefs = [["browser.ml.modelHubRootUrl", modelHubRootUrl]];
+  if (prefs) {
+    browserPrefs = browserPrefs.concat(prefs);
+  }
+
   const { cleanup } = await perfSetup({
-    prefs: [["browser.ml.modelHubRootUrl", modelHubRootUrl]],
+    prefs: browserPrefs,
+    backend: pipelineOptions.backend,
   });
   info("Get the engine process");
-  const mlEngineParent = await EngineProcess.getMLEngineParent();
+  const startTime = performance.now();
+  const engine = await createEngine(new PipelineOptions(pipelineOptions));
+  const e2eInitTime = performance.now() - startTime;
 
   info("Get Pipeline Options");
   info("Run the inference");
   return {
     cleanup,
-    engine: await mlEngineParent.getEngine(pipelineOptions),
+    engine,
+    e2eInitTime,
   };
 }
 
@@ -348,24 +372,27 @@ function normalizePathForOS(path) {
   return path.replace(/\\/g, "/");
 }
 
-async function perfSetup({ disabled = false, prefs = [] } = {}) {
+async function perfSetup({ disabled = false, prefs = [], backend } = {}) {
   const { removeMocks, remoteClients } = await createAndMockMLRemoteSettings({
     autoDownloadFromRemoteSettings: false,
+    backend,
   });
+
+  var finalPrefs = [
+    // Enabled by default.
+    ["browser.ml.enable", !disabled],
+    ["browser.ml.logLevel", "Error"],
+    ["browser.ml.modelCacheTimeout", 1000],
+    ["browser.ml.checkForMemory", false],
+    ["javascript.options.wasm_lazy_tiering", true],
+    ...prefs,
+  ];
 
   await SpecialPowers.pushPrefEnv({
-    set: [
-      // Enabled by default.
-      ["browser.ml.enable", !disabled],
-      ["browser.ml.logLevel", "Error"],
-      ["browser.ml.modelCacheTimeout", 1000],
-      ["browser.ml.checkForMemory", false],
-      ["javascript.options.wasm_lazy_tiering", true],
-      ...prefs,
-    ],
+    set: finalPrefs,
   });
 
-  const artifactDirectory = normalizePathForOS(
+  let artifactDirectory = normalizePathForOS(
     `${Services.env.get("MOZ_FETCHES_DIR")}`
   );
 
@@ -379,21 +406,28 @@ async function perfSetup({ disabled = false, prefs = [] } = {}) {
 
   // Stop immediately if this fails.
   if (!artifactDirectory) {
+    artifactDirectory = normalizePathForOS(
+      `${Services.env.get("MOZ_ML_LOCAL_DIR")}`
+    );
+  }
+
+  if (!artifactDirectory) {
     throw new Error(
       `The wasm artifact directory is not set. This usually happens when running locally. " +
       "Please download all the files from taskcluster/kinds/fetch/onnxruntime-web-fetch.yml. " +
-      "Place them in a directory and rerun the test with the environment variable 'MOZ_FETCHES_DIR' " +
-      "set such that all the files are directly inside 'MOZ_FETCHES_DIR'`
+      "Place them in a directory and rerun the test with the environment variable 'MOZ_ML_LOCAL_DIR' " +
+      "set such that all the files are directly inside 'MOZ_ML_LOCAL_DIR'`
     );
   }
 
   if (!PathUtils.isAbsolute(artifactDirectory)) {
     throw new Error(
-      "Please provide an absolute path for 'MOZ_FETCHES_DIR and not a relative path"
+      "Please provide an absolute path for 'MOZ_ML_LOCAL_DIR and not a relative path"
     );
   }
 
   async function download(record) {
+    info(`Downloading record: ${record.name}`);
     const recordPath = normalizePathForOS(
       `${artifactDirectory}/${record.name}`
     );
@@ -413,6 +447,22 @@ async function perfSetup({ disabled = false, prefs = [] } = {}) {
 
   remoteClients["ml-onnx-runtime"].client.attachments.download = download;
 
+  let downloadRSAttachmentStub;
+
+  // Lot of unit tests even the one outside our components declare sinon
+  // So we are not making it module level to allow including this file without issue
+  const { sinon } = ChromeUtils.importESModule(
+    "resource://testing-common/Sinon.sys.mjs"
+  );
+
+  if (typeof MLEngineParent.downloadRSAttachment.restore !== "function") {
+    downloadRSAttachmentStub = sinon
+      .stub(MLEngineParent, "downloadRSAttachment")
+      .callsFake(async ({ wasmRecord }) => {
+        return (await download(wasmRecord)).buffer;
+      });
+  }
+
   return {
     remoteClients,
     async cleanup() {
@@ -424,55 +474,121 @@ async function perfSetup({ disabled = false, prefs = [] } = {}) {
         200
       );
       await SpecialPowers.popPrefEnv();
+      if (downloadRSAttachmentStub) {
+        downloadRSAttachmentStub.restore();
+      }
     },
   };
 }
 
 /**
- * Returns the total memory usage in MiB for the inference process
+ * Returns the current total physical memory usage in MiB for the inference process
  */
 async function getTotalMemoryUsage() {
-  let mgr = Cc["@mozilla.org/memory-reporter-manager;1"].getService(
-    Ci.nsIMemoryReporterManager
-  );
-
-  let total = 0;
-
-  const handleReport = (
-    aProcess,
-    aPath,
-    _aKind,
-    _aUnits,
-    aAmount,
-    _aDescription
-  ) => {
-    if (aProcess.startsWith("inference")) {
-      if (aPath.startsWith("explicit")) {
-        total += aAmount;
-      }
-    }
-  };
-
-  await new Promise(r =>
-    mgr.getReports(handleReport, null, r, null, /* anonymized = */ false)
-  );
-
-  return Math.round(total / 1024 / 1024);
+  const procInfo = await getInferenceProcessInfo();
+  return Math.round(procInfo.memory / ONE_MIB);
 }
 
 /**
  * Runs an inference given the options and arguments
  *
  */
-async function runInference(pipelineOptions, request, isFirstRun = false) {
-  const { cleanup, engine } = await initializeEngine(pipelineOptions);
+async function runInference({
+  pipelineOptions,
+  request,
+  isFirstRun = false,
+  browserPrefs = null,
+}) {
+  info(
+    `runInference is request null | ${request === null || request === undefined}`
+  );
+  const { cleanup, engine, e2eInitTime } = await initializeEngine(
+    pipelineOptions,
+    browserPrefs
+  );
+
+  const streamerOptions = {
+    perTokens: true,
+    skipPrompt: pipelineOptions.taskName !== "text-generation",
+    returnTokens: true,
+    ...(request.streamerOptions || {}),
+  };
+  request = { ...request, streamerOptions };
+
   let metrics = {};
+  let timeToFirstToken;
+  let startTime;
+  let runStartTime;
+  let runEndTime;
+  let numGeneratedCharacters = 0;
+  let numGeneratedTokens = 0;
+  let numPromptCharacters = 0;
+  if (streamerOptions.skipPrompt && Array.isArray(request?.args)) {
+    numPromptCharacters += request.args
+      .flat()
+      .reduce((sum, item) => sum + (item?.length || 0), 0);
+  }
+  let numPromptTokens = 0;
+  const run = async () => {
+    let isFirstTokenReceived = false;
+    let result;
+    let currentTokenLen = 0;
+    let currentCharLen = 0;
+    startTime = performance.now();
+    runStartTime = startTime;
+    const generator = engine.runWithGenerator(request);
+
+    do {
+      result = await generator.next();
+
+      currentTokenLen = result.value?.tokens?.flat()?.length || 0;
+      currentCharLen = result.value?.text?.length || 0;
+
+      if (result.value?.isPrompt) {
+        numPromptCharacters += currentCharLen;
+        numPromptTokens += currentTokenLen;
+      } else {
+        numGeneratedCharacters += currentCharLen;
+        numGeneratedTokens += currentTokenLen;
+        if (!isFirstTokenReceived) {
+          timeToFirstToken = performance.now() - startTime;
+          isFirstTokenReceived = true;
+          startTime = performance.now();
+        }
+      }
+    } while (!result.done);
+
+    return result.value;
+  };
+
   try {
-    const res = await engine.run(request);
-    metrics = fetchMetrics(res.metrics, isFirstRun);
+    const res = await run();
+    runEndTime = performance.now();
+    const decodingTime = runEndTime - startTime;
+    metrics = fetchMetrics(res.metrics || [], isFirstRun);
     metrics[`${isFirstRun ? COLD_START_PREFIX : ""}${TOTAL_MEMORY_USAGE}`] =
       await getTotalMemoryUsage();
+
+    metrics[`${isFirstRun ? COLD_START_PREFIX : ""}${E2E_INIT_LATENCY}`] =
+      e2eInitTime;
+    metrics[`${isFirstRun ? COLD_START_PREFIX : ""}${FIRST_TOKEN_LATENCY}`] =
+      timeToFirstToken;
+    metrics[`${isFirstRun ? COLD_START_PREFIX : ""}${DECODING_LATENCY}`] =
+      decodingTime;
+    metrics[`${isFirstRun ? COLD_START_PREFIX : ""}${E2E_RUN_LATENCY}`] =
+      runEndTime - runStartTime;
+    metrics[
+      `${isFirstRun ? COLD_START_PREFIX : ""}${DECODING_CHARACTERS_SPEED}`
+    ] = numGeneratedCharacters / (decodingTime / MS_PER_SEC);
+    metrics[`${isFirstRun ? COLD_START_PREFIX : ""}${DECODING_TOKEN_SPEED}`] =
+      numGeneratedTokens / (decodingTime / MS_PER_SEC);
+    metrics[
+      `${isFirstRun ? COLD_START_PREFIX : ""}${PROMPT_CHARACTERS_SPEED}`
+    ] = numPromptCharacters / (timeToFirstToken / MS_PER_SEC);
+    metrics[`${isFirstRun ? COLD_START_PREFIX : ""}${PROMPT_TOKEN_SPEED}`] =
+      numPromptTokens / (timeToFirstToken / MS_PER_SEC);
   } finally {
+    await engine.terminate();
     await EngineProcess.destroyMLEngine();
     await cleanup();
   }
@@ -480,32 +596,92 @@ async function runInference(pipelineOptions, request, isFirstRun = false) {
 }
 
 /**
+ * Can be used to track peak memory
+ *
+ */
+class PeakMemoryTracker {
+  constructor(interval = 500) {
+    this._memory = 0;
+    this._intervalId = null;
+    this._interval = interval;
+  }
+
+  async collectPeakMemory() {
+    const procInfo = await getInferenceProcessInfo();
+    if (procInfo.memory && procInfo.memory > this._memory) {
+      this._memory = procInfo.memory;
+    }
+  }
+
+  start() {
+    if (this._intervalId !== null) {
+      return;
+    } // Prevent multiple intervals
+    this._intervalId = setInterval(() => {
+      this.collectPeakMemory().catch(console.error);
+    }, this._interval);
+  }
+
+  stop() {
+    if (this._intervalId !== null) {
+      clearInterval(this._intervalId);
+      this._intervalId = null;
+    }
+
+    try {
+      return Math.round(this._memory / ONE_MIB);
+    } finally {
+      this._memory = 0;
+    }
+  }
+}
+/**
  * Runs a performance test for the given name, options, and arguments and
  * reports the results for perfherder.
  */
-async function perfTest(
+async function perfTest({
   name,
   options,
   request,
   iterations = ITERATIONS,
-  addColdStart = false
-) {
+  addColdStart = false,
+  trackPeakMemory = false,
+  peakMemoryInterval = 500,
+  browserPrefs = null,
+}) {
+  info(`is request null | ${request === null || request === undefined}`);
   name = name.toUpperCase();
 
-  let METRICS = [
-    `${name}-${PIPELINE_READY_LATENCY}`,
-    `${name}-${INITIALIZATION_LATENCY}`,
-    `${name}-${MODEL_RUN_LATENCY}`,
-    `${name}-${TOTAL_MEMORY_USAGE}`,
-    ...(addColdStart
-      ? [
-          `${name}-${COLD_START_PREFIX}${PIPELINE_READY_LATENCY}`,
-          `${name}-${COLD_START_PREFIX}${INITIALIZATION_LATENCY}`,
-          `${name}-${COLD_START_PREFIX}${MODEL_RUN_LATENCY}`,
-          `${name}-${COLD_START_PREFIX}${TOTAL_MEMORY_USAGE}`,
-        ]
-      : []),
-  ];
+  let METRICS;
+
+  // When tracking peak memory we only do this because we're
+  // stressing the system with 500ms callbacks so other netrics are impacted
+  if (trackPeakMemory) {
+    METRICS = [`${name}-${PEAK_MEMORY_USAGE}`];
+  } else {
+    METRICS = [
+      `${name}-${PIPELINE_READY_LATENCY}`,
+      `${name}-${INITIALIZATION_LATENCY}`,
+      `${name}-${MODEL_RUN_LATENCY}`,
+      `${name}-${TOTAL_MEMORY_USAGE}`,
+      `${name}-${E2E_RUN_LATENCY}`,
+      `${name}-${E2E_INIT_LATENCY}`,
+      `${name}-${FIRST_TOKEN_LATENCY}`,
+      `${name}-${DECODING_LATENCY}`,
+      `${name}-${DECODING_CHARACTERS_SPEED}`,
+      `${name}-${DECODING_TOKEN_SPEED}`,
+      `${name}-${PROMPT_CHARACTERS_SPEED}`,
+      `${name}-${PROMPT_TOKEN_SPEED}`,
+      ...(addColdStart
+        ? [
+            `${name}-${COLD_START_PREFIX}${PIPELINE_READY_LATENCY}`,
+            `${name}-${COLD_START_PREFIX}${INITIALIZATION_LATENCY}`,
+            `${name}-${COLD_START_PREFIX}${MODEL_RUN_LATENCY}`,
+            `${name}-${COLD_START_PREFIX}${TOTAL_MEMORY_USAGE}`,
+          ]
+        : []),
+    ];
+  }
 
   const journal = {};
   for (let metric of METRICS) {
@@ -513,21 +689,43 @@ async function perfTest(
   }
 
   const pipelineOptions = new PipelineOptions(options);
+  var tracker;
+
   let nIterations = addColdStart ? iterations + 1 : iterations;
   for (let i = 0; i < nIterations; i++) {
+    if (trackPeakMemory) {
+      tracker = new PeakMemoryTracker(peakMemoryInterval);
+      tracker.start();
+    }
     const shouldAddColdStart = addColdStart && i === 0;
-    let metrics = await runInference(
+    let metrics = await runInference({
       pipelineOptions,
       request,
-      shouldAddColdStart
-    );
-    for (let [metricName, metricVal] of Object.entries(metrics)) {
-      if (metricVal === null || metricVal === undefined || metricVal < 0) {
-        metricVal = 0;
+      isFirstRun: shouldAddColdStart,
+      browserPrefs,
+    });
+    if (trackPeakMemory) {
+      journal[`${name}-${PEAK_MEMORY_USAGE}`].push(tracker.stop());
+    } else {
+      for (let [metricName, metricVal] of Object.entries(metrics)) {
+        if (!Number.isFinite(metricVal) || metricVal < 0) {
+          metricVal = 0;
+        }
+        // Add the metric if it wasn't there
+        if (journal[`${name}-${metricName}`] === undefined) {
+          journal[`${name}-${metricName}`] = [];
+        }
+        journal[`${name}-${metricName}`].push(metricVal);
       }
-      journal[`${name}-${metricName}`].push(metricVal);
     }
   }
   Assert.ok(true);
   reportMetrics(journal);
+}
+
+/**
+ * Measures floating point value within epsilon tolerance
+ */
+function isEqualWithTolerance(A, B, epsilon = 0.000001) {
+  return Math.abs(Math.abs(A) - Math.abs(B)) < epsilon;
 }

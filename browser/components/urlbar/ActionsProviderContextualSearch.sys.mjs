@@ -13,13 +13,16 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
-  OpenSearchEngine: "resource://gre/modules/OpenSearchEngine.sys.mjs",
+  OpenSearchEngine:
+    "moz-src:///toolkit/components/search/OpenSearchEngine.sys.mjs",
+  OpenSearchManager:
+    "moz-src:///browser/components/search/OpenSearchManager.sys.mjs",
   loadAndParseOpenSearchEngine:
-    "resource://gre/modules/OpenSearchLoader.sys.mjs",
+    "moz-src:///toolkit/components/search/OpenSearchLoader.sys.mjs",
+  PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
+  PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
-  UrlbarProviderAutofill: "resource:///modules/UrlbarProviderAutofill.sys.mjs",
   UrlbarSearchUtils: "resource:///modules/UrlbarSearchUtils.sys.mjs",
-  UrlbarTokenizer: "resource:///modules/UrlbarTokenizer.sys.mjs",
 });
 
 const ENABLED_PREF = "contextualSearch.enabled";
@@ -39,11 +42,24 @@ class ProviderContextualSearch extends ActionsProvider {
   // expensive lookups and we don't want to redo the query every time
   // the user types when the result will not change.
   #hostEngines = new Map();
+  // Cache the result of the query that checks whether an engines domain
+  // has been visited recently. We only want to show engines the user
+  // is using.
+  #visitedEngineDomains = new Map();
+
   // Store the engine returned to the user in case they select it.
   #resultEngine = null;
 
+  #placesObserver = null;
+
   constructor() {
     super();
+
+    this.#placesObserver = new PlacesWeakCallbackWrapper(
+      this.handlePlacesEvents.bind(this)
+    );
+
+    PlacesObservers.addListener(["history-cleared"], this.#placesObserver);
   }
 
   get name() {
@@ -55,21 +71,14 @@ class ProviderContextualSearch extends ActionsProvider {
       queryContext.trimmedSearchString &&
       lazy.UrlbarPrefs.getScotchBonnetPref(ENABLED_PREF) &&
       !queryContext.searchMode &&
-      queryContext.tokens.length == 1 &&
-      queryContext.tokens[0].type != lazy.UrlbarTokenizer.TYPE.URL &&
       lazy.UrlbarPrefs.get("suggest.engines")
     );
   }
 
   async queryActions(queryContext) {
     this.#resultEngine = await this.matchEngine(queryContext);
-    let defaultEngine = lazy.UrlbarSearchUtils.getDefaultEngine();
-
-    if (
-      this.#resultEngine &&
-      this.#resultEngine.engine?.name != defaultEngine?.name
-    ) {
-      return [await this.createActionResult(this.#resultEngine)];
+    if (this.#resultEngine) {
+      return [await this.#createActionResult(this.#resultEngine)];
     }
     return null;
   }
@@ -81,30 +90,24 @@ class ProviderContextualSearch extends ActionsProvider {
     this.#hostEngines.clear();
   }
 
-  async createActionResult({ type, engine }) {
+  async #createActionResult({ type, engine, key = "contextual-search" }) {
     let icon = engine?.icon || (await engine?.getIconURL?.()) || DEFAULT_ICON;
-    return new ActionsResult({
-      key: "contextual-search",
+    let result = {
+      key,
       l10nId: "urlbar-result-search-with",
       l10nArgs: { engine: engine.name || engine.title },
       icon,
       onPick: (context, controller) => {
         this.pickAction(context, controller);
       },
-      onSelection: async (result, element) => {
-        // We don't enter preview searchMode unless the engine is installed.
-        if (type != INSTALLED_ENGINE) {
-          return;
-        }
-        result.payload.engine = engine.name;
-        result.payload.query = "";
-        element.ownerGlobal.gURLBar.maybeConfirmSearchModeFromResult({
-          result,
-          checkValue: false,
-          startQuery: false,
-        });
-      },
-    });
+    };
+
+    if (type == INSTALLED_ENGINE) {
+      result.engine = engine.name;
+      result.dataset = { providesSearchMode: true };
+    }
+
+    return new ActionsResult(result);
   }
 
   /*
@@ -120,7 +123,11 @@ class ProviderContextualSearch extends ActionsProvider {
     }
 
     let browser =
-      lazy.BrowserWindowTracker.getTopWindow().gBrowser.selectedBrowser;
+      lazy.BrowserWindowTracker.getTopWindow()?.gBrowser.selectedBrowser;
+    if (!browser) {
+      return null;
+    }
+
     let host;
     try {
       host = UrlbarUtils.stripPrefixAndTrim(browser.currentURI.host, {
@@ -163,11 +170,36 @@ class ProviderContextualSearch extends ActionsProvider {
     }
 
     // Lastly match any openSearch
-    if (browser?.engines?.length) {
-      return { type: OPEN_SEARCH_ENGINE, engine: browser.engines[0] };
+    if (browser) {
+      let openSearchEngines = lazy.OpenSearchManager.getEngines(browser);
+      if (openSearchEngines.length) {
+        return { type: OPEN_SEARCH_ENGINE, engine: openSearchEngines[0] };
+      }
     }
 
     return null;
+  }
+
+  /**
+   * Called from `onLocationChange` in browser.js. It is used to update
+   * the cache for `visitedEngineDomains` so we can avoid expensive places
+   * queries.
+   *
+   * @param {window} window
+   *  The browser window where the location change happened.
+   * @param {nsIURI} uri
+   *  The URI being navigated to.
+   * @param {nsIWebProgress} _webProgress
+   *   The progress object, which can have event listeners added to it.
+   * @param {number} _flags
+   *   Load flags. See nsIWebProgressListener.idl for possible values.
+   */
+  async onLocationChange(window, uri, _webProgress, _flags) {
+    try {
+      if (this.#visitedEngineDomains.has(uri.host)) {
+        this.#visitedEngineDomains.set(uri.host, true);
+      }
+    } catch (e) {}
   }
 
   async #matchInstalledEngine(query) {
@@ -181,53 +213,68 @@ class ProviderContextualSearch extends ActionsProvider {
   }
 
   /*
-   * This logic is copied from `UrlbarProviderTabToSearch.sys.mjs` and
-   * matches a users search query to an installed engine.
+   * Matches a users search query to the name of an installed engine.
    */
   async #matchTabToSearchEngine(queryContext) {
     let searchStr = queryContext.trimmedSearchString.toLocaleLowerCase();
-    let engines = await lazy.UrlbarSearchUtils.enginesForDomainPrefix(
-      searchStr,
-      {
-        matchAllDomainLevels: true,
-      }
-    );
 
-    if (!engines.length) {
-      return null;
-    }
-
-    let partialMatchEnginesByHost = new Map();
-
-    for (let engine of engines) {
-      let [host] = UrlbarUtils.stripPrefixAndTrim(engine.searchUrlDomain, {
-        stripWww: true,
-      });
-      if (host.startsWith(searchStr)) {
-        return { type: INSTALLED_ENGINE, engine };
-      }
-      if (host.includes("." + searchStr)) {
-        partialMatchEnginesByHost.set(engine.searchUrlDomain, engine);
-      }
-      let baseDomain = Services.eTLD.getBaseDomainFromHost(
-        engine.searchUrlDomain
-      );
-      if (baseDomain.startsWith(searchStr)) {
-        partialMatchEnginesByHost.set(baseDomain, engine);
-      }
-    }
-
-    if (partialMatchEnginesByHost.size) {
-      let host = await lazy.UrlbarProviderAutofill.getTopHostOverThreshold(
-        queryContext,
-        Array.from(partialMatchEnginesByHost.keys())
-      );
-      if (host) {
-        let engine = partialMatchEnginesByHost.get(host);
-        return { type: INSTALLED_ENGINE, engine };
+    for (let engine of await Services.search.getVisibleEngines()) {
+      if (
+        engine.name.toLocaleLowerCase().startsWith(searchStr) &&
+        ((await this.#shouldskipRecentVisitCheck(searchStr)) ||
+          (await this.#engineDomainHasRecentVisits(engine.searchUrlDomain)))
+      ) {
+        return {
+          type: INSTALLED_ENGINE,
+          engine,
+          key: "matched-contextual-search",
+        };
       }
     }
     return null;
+  }
+
+  /*
+   * Check that an engines domain has been visited within the last 30 days
+   * before providing as a match to the users query.
+   */
+  async #engineDomainHasRecentVisits(host) {
+    if (this.#visitedEngineDomains.has(host)) {
+      return this.#visitedEngineDomains.get(host);
+    }
+
+    let db = await lazy.PlacesUtils.promiseLargeCacheDBConnection();
+    let rows = await db.executeCached(
+      `
+      SELECT 1 FROM moz_places
+        WHERE rev_host BETWEEN get_unreversed_host(:host || '.') || '.' AND get_unreversed_host(:host || '.') || '/'
+        AND (foreign_count > 0
+          OR last_visit_date > strftime('%s','now','localtime','start of day','-30 days','utc') * 1000000)
+      LIMIT 1;`,
+      { host }
+    );
+
+    let visited = !!rows.length;
+    this.#visitedEngineDomains.set(host, visited);
+    return visited;
+  }
+
+  async #shouldskipRecentVisitCheck(query) {
+    // If the user has entered enough characters they are very likely looking for
+    // the engine, this avoids confusion for users searching for engines they have
+    // not visited.
+    if (query.length > 3) {
+      return true;
+    }
+    // If we do not store history we cannot check whether an engine has been
+    // visited, in that case we show the engines when matching.
+    return (
+      Services.prefs.getBoolPref("places.history.enabled", true) &&
+      !(
+        Services.prefs.getBoolPref("privacy.clearOnShutdown.history") ||
+        lazy.PrivateBrowsingUtils.permanentPrivateBrowsing
+      )
+    );
   }
 
   async pickAction(queryContext, controller, _element) {
@@ -254,6 +301,10 @@ class ProviderContextualSearch extends ActionsProvider {
     ) {
       this.#showInstallPrompt(controller, engine);
     }
+  }
+
+  handlePlacesEvents(_events) {
+    this.#visitedEngineDomains.clear();
   }
 
   async #performSearch(engine, search, input, enterSearchMode) {
@@ -295,6 +346,8 @@ class ProviderContextualSearch extends ActionsProvider {
       buttons
     );
   }
+
+  QueryInterface = ChromeUtils.generateQI([Ci.nsISupportsWeakReference]);
 }
 
 export var ActionsProviderContextualSearch = new ProviderContextualSearch();

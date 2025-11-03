@@ -3,6 +3,8 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use error_support::{ErrorHandling, GetErrorHandling};
+// reexport logging helpers.
+pub use error_support::{debug, error, info, trace, warn};
 
 pub type ApiResult<T> = std::result::Result<T, RemoteSettingsError>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -25,10 +27,14 @@ pub enum RemoteSettingsError {
 /// Internal error class, this is what we use inside this crate
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Error opening database: {0}")]
+    OpenDatabase(#[from] sql_support::open_database::Error),
     #[error("JSON Error: {0}")]
     JSONError(#[from] serde_json::Error),
     #[error("Error writing downloaded attachment: {0}")]
-    FileError(#[from] std::io::Error),
+    AttachmentFileError(std::io::Error),
+    #[error("Error creating storage dir: {0}")]
+    CreateDirError(std::io::Error),
     /// An error has occurred while sending a request.
     #[error("Error sending request: {0}")]
     RequestError(#[from] viaduct::Error),
@@ -47,8 +53,18 @@ pub enum Error {
     ConfigError(String),
     #[error("Database error: {0}")]
     DatabaseError(#[from] rusqlite::Error),
+    #[error("Database closed")]
+    DatabaseClosed,
     #[error("No attachment in given record: {0}")]
     RecordAttachmentMismatchError(String),
+    #[error("Incomplete signature data: {0}")]
+    IncompleteSignatureDataError(String),
+    #[cfg(feature = "signatures")]
+    #[error("Data could not be serialized: {0}")]
+    SerializationError(#[from] canonical_json::CanonicalJSONError),
+    #[cfg(feature = "signatures")]
+    #[error("Signature could not be verified: {0}")]
+    SignatureError(#[from] rc_crypto::Error),
 }
 
 // Define how our internal errors are handled and converted to external errors
@@ -75,7 +91,7 @@ impl GetErrorHandling for Error {
             _ => ErrorHandling::convert(RemoteSettingsError::Other {
                 reason: self.to_string(),
             })
-            .report_error("logins-unexpected"),
+            .report_error("remote-settings-unexpected"),
         }
     }
 }

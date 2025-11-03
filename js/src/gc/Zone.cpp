@@ -159,11 +159,13 @@ template class TrackedAllocPolicy<TrackingKind::Cell>;
 JS::Zone::Zone(JSRuntime* rt, Kind kind)
     : ZoneAllocator(rt, kind),
       arenas(this),
+      bufferAllocator(this),
       data(nullptr),
       suppressAllocationMetadataBuilder(false),
       allocNurseryObjects_(true),
       allocNurseryStrings_(true),
       allocNurseryBigInts_(true),
+      allocNurseryGetterSetters_(true),
       pretenuring(this),
       crossZoneStringWrappers_(this),
       shapeZone_(this),
@@ -173,7 +175,8 @@ JS::Zone::Zone(JSRuntime* rt, Kind kind)
       keepPropMapTables_(false),
       wasCollected_(false),
       listNext_(NotOnList),
-      keptObjects(this) {
+      keptAliveSet(this),
+      objectFuses(rt) {
   /* Ensure that there are no vtables to mess us up here. */
   MOZ_ASSERT(reinterpret_cast<JS::shadow::Zone*>(this) ==
              static_cast<JS::shadow::Zone*>(this));
@@ -201,6 +204,11 @@ Zone::~Zone() {
   }
 
   js_delete(jitZone_.ref());
+
+  if (preservedWrappers_) {
+    MOZ_RELEASE_ASSERT(preservedWrappersCount_ == 0);
+    js_free(preservedWrappers_);
+  }
 }
 
 bool Zone::init() {
@@ -370,14 +378,14 @@ void Zone::checkStringWrappersAfterMovingGC() {
 }
 #endif
 
-void Zone::discardJitCode(JS::GCContext* gcx, const DiscardOptions& options) {
+void Zone::maybeDiscardJitCode(JS::GCContext* gcx) {
   if (!isPreservingCode()) {
-    forceDiscardJitCode(gcx, options);
+    forceDiscardJitCode(gcx);
   }
 }
 
 void Zone::forceDiscardJitCode(JS::GCContext* gcx,
-                               const DiscardOptions& options) {
+                               const JitDiscardOptions& options) {
   if (!jitZone()) {
     return;
   }
@@ -431,11 +439,13 @@ void Zone::forceDiscardJitCode(JS::GCContext* gcx,
           script->maybeReleaseJitScript(gcx);
           jitScript = script->maybeJitScript();
           if (!jitScript) {
-            // Try to discard the ScriptCounts too.
+            // If we successfully discarded the JIT script, try to discard the
+            // ScriptCounts too.
             if (!script->realm()->collectCoverageForDebug() &&
                 !gcx->runtime()->profilingScripts) {
               script->destroyScriptCounts();
             }
+            script->realm()->removeFromCompileQueue(script);
             return;  // Continue script loop.
           }
         }
@@ -454,11 +464,6 @@ void Zone::forceDiscardJitCode(JS::GCContext* gcx,
 
         // Reset the active flag of each ICScript.
         jitScript->resetAllActiveFlags();
-
-        // Optionally trace weak edges in remaining JitScripts.
-        if (options.traceWeakJitScripts) {
-          jitScript->traceWeak(options.traceWeakJitScripts);
-        }
       });
 
   // Also clear references to jit code from RegExpShared cells at this point.
@@ -604,6 +609,13 @@ Zone* Zone::nextZone() const {
   return listNext_;
 }
 
+void Zone::prepareForMovingGC() {
+  JS::GCContext* gcx = runtimeFromMainThread()->gcContext();
+
+  MOZ_ASSERT(!isPreservingCode());
+  forceDiscardJitCode(gcx);
+}
+
 void Zone::fixupAfterMovingGC() {
   ZoneAllocator::fixupAfterMovingGC();
   shapeZone().fixupPropMapShapeTableAfterMovingGC();
@@ -622,8 +634,8 @@ void Zone::purgeAtomCache() {
 void Zone::addSizeOfIncludingThis(
     mozilla::MallocSizeOf mallocSizeOf, size_t* zoneObject, JS::CodeSizes* code,
     size_t* regexpZone, size_t* jitZone, size_t* cacheIRStubs,
-    size_t* uniqueIdMap, size_t* initialPropMapTable, size_t* shapeTables,
-    size_t* atomsMarkBitmaps, size_t* compartmentObjects,
+    size_t* objectFusesArg, size_t* uniqueIdMap, size_t* initialPropMapTable,
+    size_t* shapeTables, size_t* atomsMarkBitmaps, size_t* compartmentObjects,
     size_t* crossCompartmentWrappersTables, size_t* compartmentsPrivateData,
     size_t* scriptCountsMapArg) {
   *zoneObject += mallocSizeOf(this);
@@ -631,6 +643,7 @@ void Zone::addSizeOfIncludingThis(
   if (jitZone_) {
     jitZone_->addSizeOfIncludingThis(mallocSizeOf, code, jitZone, cacheIRStubs);
   }
+  *objectFusesArg += objectFuses.sizeOfExcludingThis(mallocSizeOf);
   *uniqueIdMap += uniqueIds().shallowSizeOfExcludingThis(mallocSizeOf);
   shapeZone().addSizeOfExcludingThis(mallocSizeOf, initialPropMapTable,
                                      shapeTables);
@@ -786,10 +799,6 @@ void Zone::traceRootsInMajorGC(JSTracer* trc) {
   // Trace zone script-table roots. See comment below for justification re:
   // calling this only during major (non-nursery) collections.
   traceScriptTableRoots(trc);
-
-  if (FinalizationObservers* observers = finalizationObservers()) {
-    observers->traceRoots(trc);
-  }
 }
 
 void Zone::traceScriptTableRoots(JSTracer* trc) {
@@ -954,13 +963,14 @@ void Zone::finishRoots() {
   }
 }
 
-void Zone::traceKeptObjects(JSTracer* trc) { keptObjects.ref().trace(trc); }
+void Zone::traceKeptObjects(JSTracer* trc) { keptAliveSet.ref().trace(trc); }
 
-bool Zone::addToKeptObjects(HandleObject target) {
-  return keptObjects.ref().put(target);
+bool Zone::addToKeptObjects(HandleValue target) {
+  MOZ_ASSERT(CanBeHeldWeakly(target));
+  return keptAliveSet.ref().put(target);
 }
 
-void Zone::clearKeptObjects() { keptObjects.ref().clear(); }
+void Zone::clearKeptObjects() { keptAliveSet.ref().clear(); }
 
 bool Zone::ensureFinalizationObservers() {
   if (finalizationObservers_.ref()) {

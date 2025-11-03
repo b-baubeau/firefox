@@ -36,8 +36,8 @@ class ScriptLoadRequest;
 
 using Utf8Unit = mozilla::Utf8Unit;
 
-void HostAddRefTopLevelScript(const JS::Value& aPrivate);
-void HostReleaseTopLevelScript(const JS::Value& aPrivate);
+void HostAddRefTopLevelScript(const Value& aPrivate);
+void HostReleaseTopLevelScript(const Value& aPrivate);
 
 class ClassicScript;
 class ModuleScript;
@@ -55,15 +55,14 @@ class LoadContextBase;
 // exposed to the memory reporter such that sharing might be accounted for
 // properly.
 class LoadedScript : public nsIMemoryReporter {
-  ScriptKind mKind;
-  const mozilla::dom::ReferrerPolicy mReferrerPolicy;
-  RefPtr<ScriptFetchOptions> mFetchOptions;
-  nsCOMPtr<nsIURI> mURI;
-  nsCOMPtr<nsIURI> mBaseURL;
-
  protected:
   LoadedScript(ScriptKind aKind, mozilla::dom::ReferrerPolicy aReferrerPolicy,
                ScriptFetchOptions* aFetchOptions, nsIURI* aURI);
+
+  LoadedScript(const LoadedScript& aOther);
+
+  template <typename T, typename... Args>
+  friend RefPtr<T> mozilla::MakeRefPtr(Args&&... aArgs);
 
   virtual ~LoadedScript();
 
@@ -126,7 +125,7 @@ class LoadedScript : public nsIMemoryReporter {
   using ScriptTextBuffer = mozilla::Vector<Unit, 0, js::MallocAllocPolicy>;
 
   using MaybeSourceText =
-      mozilla::MaybeOneOf<JS::SourceText<char16_t>, JS::SourceText<Utf8Unit>>;
+      mozilla::MaybeOneOf<SourceText<char16_t>, SourceText<Utf8Unit>>;
 
   bool IsUnknownDataType() const { return mDataType == DataType::eUnknown; }
   bool IsTextSource() const { return mDataType == DataType::eTextSource; }
@@ -150,7 +149,7 @@ class LoadedScript : public nsIMemoryReporter {
     mDataType = DataType::eBytecode;
   }
 
-  void SetStencil(already_AddRefed<JS::Stencil> aStencil) {
+  void SetStencil(already_AddRefed<Stencil> aStencil) {
     SetUnknownDataType();
     mDataType = DataType::eStencil;
     mStencil = aStencil;
@@ -207,19 +206,19 @@ class LoadedScript : public nsIMemoryReporter {
     return IsBytecode() || IsSource() || IsStencil();
   }
 
-  JS::TranscodeBuffer& SRIAndBytecode() {
+  TranscodeBuffer& SRIAndBytecode() {
     // Note: SRIAndBytecode might be called even if the IsSource() returns true,
     // as we want to be able to save the bytecode content when we are loading
     // from source.
     MOZ_ASSERT(CanHaveBytecode());
     return mScriptBytecode;
   }
-  JS::TranscodeRange Bytecode() const {
+  TranscodeRange Bytecode() const {
     MOZ_ASSERT(IsBytecode());
     const auto& bytecode = mScriptBytecode;
     auto offset = mBytecodeOffset;
-    return JS::TranscodeRange(bytecode.begin() + offset,
-                              bytecode.length() - offset);
+    return TranscodeRange(bytecode.begin() + offset,
+                          bytecode.length() - offset);
   }
 
   size_t GetSRILength() const {
@@ -228,7 +227,7 @@ class LoadedScript : public nsIMemoryReporter {
   }
   void SetSRILength(size_t sriLength) {
     MOZ_ASSERT(CanHaveBytecode());
-    mBytecodeOffset = JS::AlignTranscodingBytecodeOffset(sriLength);
+    mBytecodeOffset = AlignTranscodingBytecodeOffset(sriLength);
   }
 
   void DropBytecode() {
@@ -236,7 +235,7 @@ class LoadedScript : public nsIMemoryReporter {
     mScriptBytecode.clearAndFree();
   }
 
-  JS::Stencil* GetStencil() const {
+  Stencil* GetStencil() const {
     MOZ_ASSERT(IsStencil());
     return mStencil;
   }
@@ -247,6 +246,22 @@ class LoadedScript : public nsIMemoryReporter {
   // Determine whether the mScriptData or mScriptBytecode is used.
   DataType mDataType;
 
+ private:
+  ScriptKind mKind;
+
+ protected:
+  mozilla::dom::ReferrerPolicy mReferrerPolicy;
+
+ public:
+  // Offset of the bytecode in mScriptBytecode.
+  uint32_t mBytecodeOffset;
+
+ private:
+  RefPtr<ScriptFetchOptions> mFetchOptions;
+  nsCOMPtr<nsIURI> mURI;
+  nsCOMPtr<nsIURI> mBaseURL;
+
+ public:
   // Holds script source data for non-inline scripts.
   mozilla::Maybe<
       Variant<ScriptTextBuffer<char16_t>, ScriptTextBuffer<Utf8Unit>>>
@@ -259,10 +274,9 @@ class LoadedScript : public nsIMemoryReporter {
   // Holds the SRI serialized hash and the script bytecode for non-inline
   // scripts. The data is laid out according to ScriptBytecodeDataLayout
   // or, if compression is enabled, ScriptBytecodeCompressedDataLayout.
-  JS::TranscodeBuffer mScriptBytecode;
-  uint32_t mBytecodeOffset;  // Offset of the bytecode in mScriptBytecode
+  TranscodeBuffer mScriptBytecode;
 
-  RefPtr<JS::Stencil> mStencil;
+  RefPtr<Stencil> mStencil;
 };
 
 // Provide accessors for any classes `Derived` which is providing the
@@ -305,7 +319,7 @@ class LoadedScriptDelegate {
 
   void SetBytecode() { GetLoadedScript()->SetBytecode(); }
 
-  void SetStencil(already_AddRefed<JS::Stencil> aStencil) {
+  void SetStencil(already_AddRefed<Stencil> aStencil) {
     GetLoadedScript()->SetStencil(std::move(aStencil));
   }
 
@@ -346,10 +360,10 @@ class LoadedScriptDelegate {
 
   void ClearScriptText() { GetLoadedScript()->ClearScriptText(); }
 
-  JS::TranscodeBuffer& SRIAndBytecode() {
+  TranscodeBuffer& SRIAndBytecode() {
     return GetLoadedScript()->SRIAndBytecode();
   }
-  JS::TranscodeRange Bytecode() const { return GetLoadedScript()->Bytecode(); }
+  TranscodeRange Bytecode() const { return GetLoadedScript()->Bytecode(); }
 
   size_t GetSRILength() const { return GetLoadedScript()->GetSRILength(); }
   void SetSRILength(size_t sriLength) {
@@ -358,7 +372,7 @@ class LoadedScriptDelegate {
 
   void DropBytecode() { GetLoadedScript()->DropBytecode(); }
 
-  JS::Stencil* GetStencil() const { return GetLoadedScript()->GetStencil(); }
+  Stencil* GetStencil() const { return GetLoadedScript()->GetStencil(); }
 };
 
 class ClassicScript final : public LoadedScript {
@@ -383,12 +397,13 @@ class EventScript final : public LoadedScript {
 // A single module script. May be used to satisfy multiple load requests.
 
 class ModuleScript final : public LoadedScript {
-  JS::Heap<JSObject*> mModuleRecord;
-  JS::Heap<JS::Value> mParseError;
-  JS::Heap<JS::Value> mErrorToRethrow;
-  bool mForPreload;
-  bool mHadImportMap;
-  bool mDebuggerDataInitialized;
+  // Those fields are used only after instantiated, and they're reset to
+  // null and false when stored into the cache as LoadedScript instance.
+  Heap<JSObject*> mModuleRecord;
+  Heap<Value> mParseError;
+  Heap<Value> mErrorToRethrow;
+  bool mForPreload = false;
+  bool mHadImportMap = false;
 
   ~ModuleScript();
 
@@ -402,31 +417,43 @@ class ModuleScript final : public LoadedScript {
   ModuleScript(mozilla::dom::ReferrerPolicy aReferrerPolicy,
                ScriptFetchOptions* aFetchOptions, nsIURI* aURI);
 
+  explicit ModuleScript(const LoadedScript& other);
+
+  template <typename T, typename... Args>
+  friend RefPtr<T> mozilla::MakeRefPtr(Args&&... aArgs);
+
   friend class ScriptLoadRequest;
 
  public:
-  void SetModuleRecord(JS::Handle<JSObject*> aModuleRecord);
-  void SetParseError(const JS::Value& aError);
-  void SetErrorToRethrow(const JS::Value& aError);
+  // Convert between cacheable LoadedScript instance, which is used by
+  // mozilla::dom::SharedScriptCache.
+  static already_AddRefed<ModuleScript> FromCache(const LoadedScript& aScript);
+  already_AddRefed<LoadedScript> ToCache();
+
+  void SetModuleRecord(Handle<JSObject*> aModuleRecord);
+  void SetParseError(const Value& aError);
+  void SetErrorToRethrow(const Value& aError);
   void SetForPreload(bool aValue);
   void SetHadImportMap(bool aValue);
-  void SetDebuggerDataInitialized();
 
   JSObject* ModuleRecord() const { return mModuleRecord; }
 
-  JS::Value ParseError() const { return mParseError; }
-  JS::Value ErrorToRethrow() const { return mErrorToRethrow; }
+  Value ParseError() const { return mParseError; }
+  Value ErrorToRethrow() const { return mErrorToRethrow; }
   bool HasParseError() const { return !mParseError.isUndefined(); }
   bool HasErrorToRethrow() const { return !mErrorToRethrow.isUndefined(); }
   bool ForPreload() const { return mForPreload; }
   bool HadImportMap() const { return mHadImportMap; }
-  bool DebuggerDataInitialized() const { return mDebuggerDataInitialized; }
 
   void Shutdown();
 
   void UnlinkModuleRecord();
 
-  friend void CheckModuleScriptPrivate(LoadedScript*, const JS::Value&);
+  friend void CheckModuleScriptPrivate(LoadedScript*, const Value&);
+
+  void UpdateReferrerPolicy(mozilla::dom::ReferrerPolicy aReferrerPolicy) {
+    mReferrerPolicy = aReferrerPolicy;
+  }
 };
 
 ClassicScript* LoadedScript::AsClassicScript() {

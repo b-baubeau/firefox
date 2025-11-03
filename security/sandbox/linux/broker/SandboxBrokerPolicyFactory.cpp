@@ -18,7 +18,7 @@
 #include "mozilla/StaticMutex.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/UniquePtrExtensions.h"
-#include "mozilla/ipc/SharedMemory.h"
+#include "mozilla/ipc/SharedMemoryHandle.h"
 #include "nsComponentManagerUtils.h"
 #include "nsPrintfCString.h"
 #include "nsString.h"
@@ -34,6 +34,10 @@
 
 #include "nsNetCID.h"
 #include "prenv.h"
+
+#if defined(MOZ_PROFILE_GENERATE)
+#  include <string>
+#endif
 
 #ifdef ANDROID
 #  include "cutils/properties.h"
@@ -316,7 +320,7 @@ static void AddLdLibraryEnvPaths(SandboxBroker::Policy* aPolicy) {
 
 static void AddSharedMemoryPaths(SandboxBroker::Policy* aPolicy, pid_t aPid) {
   std::string shmPath("/dev/shm");
-  if (ipc::SharedMemory::AppendPosixShmPrefix(&shmPath, aPid)) {
+  if (ipc::shared_memory::AppendPosixShmPrefix(&shmPath, aPid)) {
     aPolicy->AddPrefix(rdwrcr, shmPath.c_str());
   }
 }
@@ -417,9 +421,37 @@ static void AddGLDependencies(SandboxBroker::Policy* policy) {
   // server, because headless GL (e.g., Mesa GBM) may not need it.
 }
 
+// Assums this is an absolute path, SandboxBroker does not like relative paths:
+// RealPath() will try to get the absolute path of the llvm profile path to open
+// for writing but this will return errno=2 because the file does not exists, so
+// sandbox will not allow for its creation.
+//
+// Forcing expecting an absolute path will be enough to make sure it can be
+// allowed.
+//
+// It should only be allowed on instrumented builds, never on production
+// builds.
+#if defined(MOZ_PROFILE_GENERATE)
+static void AddLLVMProfilePathDirectory(SandboxBroker::Policy* aPolicy) {
+  std::string parentPath;
+  if (GetLlvmProfileDir(parentPath)) {
+    aPolicy->AddFutureDir(rdwrcr, parentPath.c_str());
+  }
+}
+#endif  // defined(MOZ_PROFILE_GENERATE)
+
+// Make sure the path read from environment is correct (absolute).
+const char* PathFromEnvIfAbsolute(const char* aPath) {
+  const char* envValue = PR_GetEnv(aPath);
+  if (envValue && envValue[0] == '/') {
+    return envValue;
+  }
+  return nullptr;
+}
+
 void SandboxBrokerPolicyFactory::InitContentPolicy() {
-  const bool headless =
-      StaticPrefs::security_sandbox_content_headless_AtStartup();
+  const int level = GetEffectiveContentSandboxLevel();
+  const bool headless = level >= 5;
 
   // Policy entries that are the same in every process go here, and
   // are cached over the lifetime of the factory.
@@ -480,20 +512,24 @@ void SandboxBrokerPolicyFactory::InitContentPolicy() {
   // For that we use AddPath(, SandboxBroker::Policy::AddCondition::AddAlways).
   //
   // Allow access to XDG_CONFIG_HOME and XDG_CONFIG_DIRS
-  nsAutoCString xdgConfigHome(PR_GetEnv("XDG_CONFIG_HOME"));
+  nsAutoCString xdgConfigHome(PathFromEnvIfAbsolute("XDG_CONFIG_HOME"));
   if (!xdgConfigHome.IsEmpty()) {  // AddPath will fail on empty strings
     policy->AddFutureDir(rdonly, xdgConfigHome.get());
   }
 
   nsAutoCString xdgConfigDirs(PR_GetEnv("XDG_CONFIG_DIRS"));
   for (const auto& path : xdgConfigDirs.Split(':')) {
+    if (path[0] != '/') {
+      continue;
+    }
+
     if (!path.IsEmpty()) {  // AddPath will fail on empty strings
       policy->AddFutureDir(rdonly, PromiseFlatCString(path).get());
     }
   }
 
   // Allow fonts subdir in XDG_DATA_HOME
-  nsAutoCString xdgDataHome(PR_GetEnv("XDG_DATA_HOME"));
+  nsAutoCString xdgDataHome(PathFromEnvIfAbsolute("XDG_DATA_HOME"));
   if (!xdgDataHome.IsEmpty()) {
     nsAutoCString fontPath(xdgDataHome);
     fontPath.Append("/fonts");
@@ -503,6 +539,10 @@ void SandboxBrokerPolicyFactory::InitContentPolicy() {
   // Any font subdirs in XDG_DATA_DIRS
   nsAutoCString xdgDataDirs(PR_GetEnv("XDG_DATA_DIRS"));
   for (const auto& path : xdgDataDirs.Split(':')) {
+    if (path[0] != '/') {
+      continue;
+    }
+
     nsAutoCString fontPath(path);
     fontPath.Append("/fonts");
     policy->AddFutureDir(rdonly, PromiseFlatCString(fontPath).get());
@@ -721,7 +761,6 @@ void SandboxBrokerPolicyFactory::InitContentPolicy() {
     }
   }
 
-  const int level = GetEffectiveContentSandboxLevel();
   bool allowPulse = false;
   bool allowAlsa = false;
   if (level < 4) {
@@ -772,6 +811,10 @@ void SandboxBrokerPolicyFactory::InitContentPolicy() {
     policy->AddTree(rdonly, "/opt/amdgpu/share");
     policy->AddPath(rdonly, "/sys/module/amdgpu");
   }
+
+#if defined(MOZ_PROFILE_GENERATE)
+  AddLLVMProfilePathDirectory(policy);
+#endif
 
   mCommonContentPolicy.reset(policy);
 }
@@ -962,6 +1005,10 @@ SandboxBrokerPolicyFactory::GetRDDPolicy(int aPid) {
   policy->AddPath(rdwr, "/dev/nvhost-vic");
 #endif  // defined(__aarch64__)
 
+#if defined(MOZ_PROFILE_GENERATE)
+  AddLLVMProfilePathDirectory(policy.get());
+#endif
+
   if (policy->IsEmpty()) {
     policy = nullptr;
   }
@@ -1016,6 +1063,10 @@ SandboxBrokerPolicyFactory::GetSocketProcessPolicy(int aPid) {
       policy->AddTree(rdonly, tmpPath.get());
     }
   }
+
+#if defined(MOZ_PROFILE_GENERATE)
+  AddLLVMProfilePathDirectory(policy.get());
+#endif
 
   if (policy->IsEmpty()) {
     policy = nullptr;
@@ -1074,6 +1125,10 @@ SandboxBrokerPolicyFactory::GetUtilityProcessPolicy(int aPid) {
       policy->AddTree(rdonly, tmpPath.get());
     }
   }
+
+#if defined(MOZ_PROFILE_GENERATE)
+  AddLLVMProfilePathDirectory(policy.get());
+#endif
 
   if (policy->IsEmpty()) {
     policy = nullptr;

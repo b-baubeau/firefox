@@ -14,12 +14,7 @@ namespace js {
 namespace jit {
 
 class CodeGeneratorX86Shared;
-class OutOfLineBailout;
-class OutOfLineUndoALUOperation;
-class OutOfLineLoadTypedArrayOutOfBounds;
-class MulNegativeZeroCheck;
 class ModOverflowCheck;
-class ReturnZero;
 class OutOfLineTableSwitch;
 
 using OutOfLineWasmTruncateCheck =
@@ -33,24 +28,8 @@ class CodeGeneratorX86Shared : public CodeGeneratorShared {
 
  protected:
   CodeGeneratorX86Shared(MIRGenerator* gen, LIRGraph* graph,
-                         MacroAssembler* masm);
-
-  // Load a NaN or zero into a register for an out of bounds AsmJS load.
-  class OutOfLineAsmJSLoadHeapOutOfBounds
-      : public OutOfLineCodeBase<CodeGeneratorX86Shared> {
-    AnyRegister dest_;
-    Scalar::Type viewType_;
-
-   public:
-    OutOfLineAsmJSLoadHeapOutOfBounds(AnyRegister dest, Scalar::Type viewType)
-        : dest_(dest), viewType_(viewType) {}
-
-    AnyRegister dest() const { return dest_; }
-    Scalar::Type viewType() const { return viewType_; }
-    void accept(CodeGeneratorX86Shared* codegen) override {
-      codegen->visitOutOfLineAsmJSLoadHeapOutOfBounds(this);
-    }
-  };
+                         MacroAssembler* masm,
+                         const wasm::CodeMetadata* wasmCodeMeta);
 
   NonAssertingLabel deoptLabel_;
 
@@ -59,9 +38,9 @@ class CodeGeneratorX86Shared : public CodeGeneratorShared {
   Operand ToOperand(const LDefinition* def);
 
 #ifdef JS_PUNBOX64
-  Operand ToOperandOrRegister64(const LInt64Allocation input);
+  Operand ToOperandOrRegister64(const LInt64Allocation& input);
 #else
-  Register64 ToOperandOrRegister64(const LInt64Allocation input);
+  Register64 ToOperandOrRegister64(const LInt64Allocation& input);
 #endif
 
   MoveOperand toMoveOperand(LAllocation a) const;
@@ -113,34 +92,16 @@ class CodeGeneratorX86Shared : public CodeGeneratorShared {
 
   void generateInvalidateEpilogue();
 
-  void canonicalizeIfDeterministic(Scalar::Type type, const LAllocation* value);
-
   template <typename T>
   Operand toMemoryAccessOperand(T* lir, int32_t disp);
 
  public:
+  void emitUndoALUOperationOOL(LInstruction* ins);
+
   // Out of line visitors.
-  void visitOutOfLineBailout(OutOfLineBailout* ool);
-  void visitOutOfLineUndoALUOperation(OutOfLineUndoALUOperation* ool);
-  void visitMulNegativeZeroCheck(MulNegativeZeroCheck* ool);
   void visitModOverflowCheck(ModOverflowCheck* ool);
-  void visitReturnZero(ReturnZero* ool);
   void visitOutOfLineTableSwitch(OutOfLineTableSwitch* ool);
-  void visitOutOfLineAsmJSLoadHeapOutOfBounds(
-      OutOfLineAsmJSLoadHeapOutOfBounds* ool);
   void visitOutOfLineWasmTruncateCheck(OutOfLineWasmTruncateCheck* ool);
-};
-
-// An out-of-line bailout thunk.
-class OutOfLineBailout : public OutOfLineCodeBase<CodeGeneratorX86Shared> {
-  LSnapshot* snapshot_;
-
- public:
-  explicit OutOfLineBailout(LSnapshot* snapshot) : snapshot_(snapshot) {}
-
-  void accept(CodeGeneratorX86Shared* codegen) override;
-
-  LSnapshot* snapshot() const { return snapshot_; }
 };
 
 }  // namespace jit

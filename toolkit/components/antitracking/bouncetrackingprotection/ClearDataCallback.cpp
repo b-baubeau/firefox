@@ -3,8 +3,10 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "ClearDataCallback.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/AntitrackingBouncetrackingprotectionMetrics.h"
+#include "nsContentUtils.h"
 #include "nsIBounceTrackingProtection.h"
+#include "nsIObserverService.h"
 #include "nsIURIClassifier.h"
 #include "mozilla/net/UrlClassifierFeatureFactory.h"
 #include "nsNetCID.h"
@@ -150,7 +152,8 @@ void ClearDataCallback::RecordURLClassifierTelemetry() {
 
   MOZ_ASSERT(sUrlClassifierFeatures);
   rv = uriClassifier->AsyncClassifyLocalWithFeatures(
-      uri, *sUrlClassifierFeatures, nsIUrlClassifierFeature::blocklist, this);
+      uri, *sUrlClassifierFeatures, nsIUrlClassifierFeature::blocklist, this,
+      false);
   NS_ENSURE_SUCCESS_VOID(rv);
 }
 
@@ -189,6 +192,9 @@ void ClearDataCallback::RecordPurgeEventTelemetry(bool aSuccess) {
       .bounceTime = Some(mEntry->TimeStampRef() / PR_USEC_PER_SEC),
       .isDryRun = Some(StaticPrefs::privacy_bounceTrackingProtection_mode() ==
                        nsIBounceTrackingProtection::MODE_ENABLED_DRY_RUN),
+      .requireStatefulBounces =
+          Some(StaticPrefs::
+                   privacy_bounceTrackingProtection_requireStatefulBounces()),
       .siteHost = Some(nsAutoCString(mEntry->SiteHostRef())),
       .success = Some(aSuccess),
   };

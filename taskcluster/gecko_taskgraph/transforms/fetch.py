@@ -169,6 +169,11 @@ def make_task(config, jobs):
             task["scopes"] = ["secrets:get:" + job.get("secret")]
             task["worker"]["taskcluster-proxy"] = True
 
+        # Fetches that are used for local development need to be built on a
+        # level-3 branch to be installable via `mach bootstrap`.
+        if attributes.get("local-fetch"):
+            task["run-on-projects"] = ["integration", "release"]
+
         if not taskgraph.fast:
             cache_name = task["label"].replace(f"{config.kind}-", "", 1)
 
@@ -252,7 +257,7 @@ def create_fetch_url_task(config, name, fetch):
             gecko_taskgraph.GECKO, fetch["gpg-signature"]["key-path"]
         )
 
-        with open(key_path, "r") as fh:
+        with open(key_path) as fh:
             gpg_key = fh.read()
 
         env["FETCH_GPG_KEY"] = gpg_key
@@ -348,6 +353,36 @@ def create_git_fetch_task(config, name, fetch):
 
 
 @fetch_builder(
+    "onnxruntime-deps-fetch",
+    schema={
+        Required("repo"): str,
+        Required("revision"): str,
+        Required("artifact-name"): str,
+    },
+)
+def create_onnxruntime_deps_fetch_task(config, name, fetch):
+    artifact_name = fetch.get("artifact-name")
+    workdir = "/builds/worker"
+
+    script = os.path.join(workdir, "bin/fetch-onnxruntime-deps.sh")
+    repo = fetch["repo"]
+    revision = fetch["revision"]
+
+    cmd = ["bash", "-c", f"cd {workdir} && /bin/sh {script} {repo} {revision}"]
+
+    return {
+        "command": cmd,
+        "artifact_name": artifact_name,
+        "docker-image": "fetch-more",
+        "digest_data": [
+            f"repo={repo}",
+            f"revision={revision}",
+            f"artifact_name={artifact_name}",
+        ],
+    }
+
+
+@fetch_builder(
     "chromium-fetch",
     schema={
         Required("script"): str,
@@ -397,6 +432,12 @@ def create_chromium_fetch_task(config, name, fetch):
         Required("platform"): str,
         # The name to give to the generated artifact.
         Required("artifact-name"): str,
+        # The chrome channel to download from.
+        Optional("channel"): str,
+        # Determine if we are fetching a backup (stable version - 1) driver.
+        Optional("backup"): bool,
+        # Pin a stable version of chrome to download from. To be used together with `backup`.
+        Optional("version"): str,
     },
 )
 def create_cft_canary_fetch_task(config, name, fetch):
@@ -405,8 +446,19 @@ def create_cft_canary_fetch_task(config, name, fetch):
     workdir = "/builds/worker"
 
     platform = fetch.get("platform")
+    channel = fetch.get("channel")
+    version = fetch.get("version")
+    backup = fetch.get("backup", False)
 
     args = "--platform " + shell_quote(platform)
+    if channel:
+        args += " --channel " + shell_quote(channel)
+
+    if backup:
+        args += " --backup"
+        # only allow pinning version with backup
+        if version:
+            args += " --version " + shell_quote(version)
 
     cmd = [
         "bash",

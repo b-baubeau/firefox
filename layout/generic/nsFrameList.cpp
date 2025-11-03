@@ -6,9 +6,9 @@
 
 #include "nsFrameList.h"
 
-#include "mozilla/intl/BidiEmbeddingLevel.h"
 #include "mozilla/ArenaObjectID.h"
 #include "mozilla/PresShell.h"
+#include "mozilla/intl/BidiEmbeddingLevel.h"
 #include "nsBidiPresUtils.h"
 #include "nsContainerFrame.h"
 #include "nsGkAtoms.h"
@@ -455,8 +455,6 @@ const char* ChildListName(FrameChildListID aListID) {
   switch (aListID) {
     case FrameChildListID::Principal:
       return "";
-    case FrameChildListID::Caption:
-      return "CaptionList";
     case FrameChildListID::ColGroup:
       return "ColGroupList";
     case FrameChildListID::Absolute:

@@ -9,7 +9,7 @@ const { ComponentUtils } = ChromeUtils.importESModule(
 );
 
 ChromeUtils.defineESModuleGetters(this, {
-  AboutHomeStartupCache: "resource:///modules/BrowserGlue.sys.mjs",
+  AboutHomeStartupCache: "resource:///modules/AboutHomeStartupCache.sys.mjs",
   AboutNewTab: "resource:///modules/AboutNewTab.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
   PerTestCoverageUtils:
@@ -181,7 +181,7 @@ TalosPowersService.prototype = {
    *        Marker name.
    */
   profilerSubtestStart(marker = null) {
-    profilerSubtestStartTime = Cu.now();
+    profilerSubtestStartTime = ChromeUtils.now();
 
     if (marker) {
       this.addInstantMarker(marker);

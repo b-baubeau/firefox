@@ -13,12 +13,12 @@ import org.mozilla.fenix.helpers.Constants.defaultTopSitesList
 import org.mozilla.fenix.helpers.DataGenerationHelper.generateRandomString
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
 import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
+import org.mozilla.fenix.helpers.MockBrowserDataHelper
 import org.mozilla.fenix.helpers.TestAssetHelper.getGenericAsset
-import org.mozilla.fenix.helpers.TestHelper.clickSnackbarButton
 import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestHelper.verifySnackBarText
-import org.mozilla.fenix.helpers.TestHelper.waitUntilSnackbarGone
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.browserScreen
 import org.mozilla.fenix.ui.robots.homeScreen
 import org.mozilla.fenix.ui.robots.navigationToolbar
@@ -38,6 +38,9 @@ class TopSitesTest : TestSetup() {
         HomeActivityIntentTestRule.withDefaultSettingsOverrides(skipOnboarding = true),
     ) { it.activity }
 
+    @get:Rule
+    val memoryLeaksRule = DetectMemoryLeaksRule()
+
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/532598
     @SmokeTest
     @Test
@@ -45,7 +48,7 @@ class TopSitesTest : TestSetup() {
         val defaultWebPage = getGenericAsset(mockWebServer, 1)
 
         homeScreen {
-            verifyExistingTopSitesList()
+            verifyExistingTopSitesList(activityIntentTestRule)
         }
         navigationToolbar {
         }.enterURLAndEnterToBrowser(defaultWebPage.url) {
@@ -55,66 +58,53 @@ class TopSitesTest : TestSetup() {
             verifyAddToShortcutsButton(shouldExist = true)
         }.addToFirefoxHome {
             verifySnackBarText(getStringResource(R.string.snackbar_added_to_shortcuts))
-        }.goToHomescreen {
-            verifyExistingTopSitesList()
-            verifyExistingTopSitesTabs(defaultWebPage.title)
+        }.goToHomescreen(activityIntentTestRule) {
+            verifyExistingTopSitesList(activityIntentTestRule)
+            verifyExistingTopSitesTabs(activityIntentTestRule, defaultWebPage.title)
         }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/532599
     @Test
     fun openTopSiteInANewTabTest() {
-        val defaultWebPage = getGenericAsset(mockWebServer, 1)
+        val webPage = getGenericAsset(mockWebServer, 1)
+
+        MockBrowserDataHelper.addPinnedSite(
+            Pair(webPage.title, webPage.url.toString()),
+            activityTestRule = activityIntentTestRule.activityRule,
+        )
 
         homeScreen {
-            verifyExistingTopSitesList()
+            verifyExistingTopSitesList(activityIntentTestRule)
+            verifyExistingTopSitesTabs(activityIntentTestRule, webPage.title)
+        }.openTopSiteTabWithTitle(activityIntentTestRule, title = webPage.title) {
+            verifyUrl(webPage.url.toString().replace("http://", ""))
+        }.goToHomescreen(activityIntentTestRule) {
+            verifyExistingTopSitesList(activityIntentTestRule)
+            verifyExistingTopSitesTabs(activityIntentTestRule, webPage.title)
+        }.openContextMenuOnTopSitesWithTitle(activityIntentTestRule, webPage.title) {
+            verifyTopSiteContextMenuItems(activityIntentTestRule)
+            // Dismiss context menu popup
+            mDevice.pressBack()
         }
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
-            verifyPageContent(defaultWebPage.content)
-        }.openThreeDotMenu {
-            expandMenuFully()
-            verifyAddToShortcutsButton(shouldExist = true)
-        }.addToFirefoxHome {
-            verifySnackBarText(getStringResource(R.string.snackbar_added_to_shortcuts))
-        }.goToHomescreen {
-            verifyExistingTopSitesList()
-            verifyExistingTopSitesTabs(defaultWebPage.title)
-        }.openTopSiteTabWithTitle(title = defaultWebPage.title) {
-            verifyUrl(defaultWebPage.url.toString().replace("http://", ""))
-        }.goToHomescreen {
-            verifyExistingTopSitesList()
-            verifyExistingTopSitesTabs(defaultWebPage.title)
-        }.openContextMenuOnTopSitesWithTitle(defaultWebPage.title) {
-            verifyTopSiteContextMenuItems()
-        }
-
-        // Dismiss context menu popup
-        mDevice.pressBack()
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/532600
     @Test
     fun openTopSiteInANewPrivateTabTest() {
-        val defaultWebPage = getGenericAsset(mockWebServer, 1)
+        val webPage = getGenericAsset(mockWebServer, 1)
+
+        MockBrowserDataHelper.addPinnedSite(
+            Pair(webPage.title, webPage.url.toString()),
+            activityTestRule = activityIntentTestRule.activityRule,
+        )
 
         homeScreen {
-            verifyExistingTopSitesList()
-        }
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
-            verifyPageContent(defaultWebPage.content)
-        }.openThreeDotMenu {
-            expandMenuFully()
-            verifyAddToShortcutsButton(shouldExist = true)
-        }.addToFirefoxHome {
-            verifySnackBarText(getStringResource(R.string.snackbar_added_to_shortcuts))
-        }.goToHomescreen {
-            verifyExistingTopSitesList()
-            verifyExistingTopSitesTabs(defaultWebPage.title)
-        }.openContextMenuOnTopSitesWithTitle(defaultWebPage.title) {
-            verifyTopSiteContextMenuItems()
-        }.openTopSiteInPrivateTab {
+            verifyExistingTopSitesList(activityIntentTestRule)
+            verifyExistingTopSitesTabs(activityIntentTestRule, webPage.title)
+        }.openContextMenuOnTopSitesWithTitle(activityIntentTestRule, webPage.title) {
+            verifyTopSiteContextMenuItems(activityIntentTestRule)
+        }.openTopSiteInPrivateTab(activityIntentTestRule) {
             verifyCurrentPrivateSession(activityIntentTestRule.activity.applicationContext)
         }
     }
@@ -122,56 +112,44 @@ class TopSitesTest : TestSetup() {
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1110321
     @Test
     fun editTopSiteTest() {
-        val defaultWebPage = getGenericAsset(mockWebServer, 1)
-        val genericWebPage = getGenericAsset(mockWebServer, 2)
+        val webPage = getGenericAsset(mockWebServer, 1)
+        val newWebPageURL = getGenericAsset(mockWebServer, 2)
         val newPageTitle = generateRandomString(5)
 
+        MockBrowserDataHelper.addPinnedSite(
+            Pair(webPage.title, webPage.url.toString()),
+            activityTestRule = activityIntentTestRule.activityRule,
+        )
+
         homeScreen {
-            verifyExistingTopSitesList()
-        }
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
-            waitForPageToLoad()
-        }.openThreeDotMenu {
-            expandMenuFully()
-            verifyAddToShortcutsButton(shouldExist = true)
-        }.addToFirefoxHome {
-            verifySnackBarText(getStringResource(R.string.snackbar_added_to_shortcuts))
-        }.goToHomescreen {
-            verifyExistingTopSitesList()
-            verifyExistingTopSitesTabs(defaultWebPage.title)
-        }.openContextMenuOnTopSitesWithTitle(defaultWebPage.title) {
-            verifyTopSiteContextMenuItems()
-        }.editTopSite(newPageTitle, genericWebPage.url.toString()) {
-            verifyExistingTopSitesList()
-            verifyExistingTopSitesTabs(newPageTitle)
-        }.openTopSiteTabWithTitle(title = newPageTitle) {
-            verifyUrl(genericWebPage.url.toString())
+            verifyExistingTopSitesList(activityIntentTestRule)
+            verifyExistingTopSitesTabs(activityIntentTestRule, webPage.title)
+        }.openContextMenuOnTopSitesWithTitle(activityIntentTestRule, webPage.title) {
+            verifyTopSiteContextMenuItems(activityIntentTestRule)
+        }.editTopSite(activityIntentTestRule, newPageTitle, newWebPageURL.url.toString()) {
+            verifyExistingTopSitesList(activityIntentTestRule)
+            verifyExistingTopSitesTabs(activityIntentTestRule, newPageTitle)
+        }.openTopSiteTabWithTitle(activityIntentTestRule, title = newPageTitle) {
+            verifyUrl(newWebPageURL.url.toString())
         }
     }
 
     @Test
     fun editTopSiteTestWithInvalidURL() {
-        val defaultWebPage = getGenericAsset(mockWebServer, 1)
+        val webPage = getGenericAsset(mockWebServer, 1)
         val newPageTitle = generateRandomString(5)
 
+        MockBrowserDataHelper.addPinnedSite(
+            Pair(webPage.title, webPage.url.toString()),
+            activityTestRule = activityIntentTestRule.activityRule,
+        )
+
         homeScreen {
-            verifyExistingTopSitesList()
-        }
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
-            waitForPageToLoad()
-        }.openThreeDotMenu {
-            expandMenuFully()
-            verifyAddToShortcutsButton(shouldExist = true)
-        }.addToFirefoxHome {
-            verifySnackBarText(getStringResource(R.string.snackbar_added_to_shortcuts))
-        }.goToHomescreen {
-            verifyExistingTopSitesList()
-            verifyExistingTopSitesTabs(defaultWebPage.title)
-        }.openContextMenuOnTopSitesWithTitle(defaultWebPage.title) {
-            verifyTopSiteContextMenuItems()
-        }.editTopSite(newPageTitle, "gl") {
+            verifyExistingTopSitesList(activityIntentTestRule)
+            verifyExistingTopSitesTabs(activityIntentTestRule, webPage.title)
+        }.openContextMenuOnTopSitesWithTitle(activityIntentTestRule, webPage.title) {
+            verifyTopSiteContextMenuItems(activityIntentTestRule)
+        }.editTopSite(activityIntentTestRule, newPageTitle, "gl") {
             verifyTopSiteContextMenuUrlErrorMessage()
         }
     }
@@ -179,59 +157,42 @@ class TopSitesTest : TestSetup() {
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/532601
     @Test
     fun removeTopSiteUsingMenuButtonTest() {
-        val defaultWebPage = getGenericAsset(mockWebServer, 1)
+        val webPage = getGenericAsset(mockWebServer, 1)
+
+        MockBrowserDataHelper.addPinnedSite(
+            Pair(webPage.title, webPage.url.toString()),
+            activityTestRule = activityIntentTestRule.activityRule,
+        )
 
         homeScreen {
-            verifyExistingTopSitesList()
-        }
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
-            verifyPageContent(defaultWebPage.content)
-        }.openThreeDotMenu {
-            expandMenuFully()
-            verifyAddToShortcutsButton(shouldExist = true)
-        }.addToFirefoxHome {
-            verifySnackBarText(getStringResource(R.string.snackbar_added_to_shortcuts))
-        }.goToHomescreen {
-            verifyExistingTopSitesList()
-            verifyExistingTopSitesTabs(defaultWebPage.title)
-        }.openContextMenuOnTopSitesWithTitle(defaultWebPage.title) {
-            verifyTopSiteContextMenuItems()
-        }.removeTopSite {
-            clickSnackbarButton(activityIntentTestRule, "UNDO")
-            verifyExistingTopSitesTabs(defaultWebPage.title)
-        }.openContextMenuOnTopSitesWithTitle(defaultWebPage.title) {
-            verifyTopSiteContextMenuItems()
-        }.removeTopSite {
-            verifyNotExistingTopSitesList(defaultWebPage.title)
+            verifyExistingTopSitesList(activityIntentTestRule)
+            verifyExistingTopSitesTabs(activityIntentTestRule, webPage.title)
+        }.openContextMenuOnTopSitesWithTitle(activityIntentTestRule, webPage.title) {
+            verifyTopSiteContextMenuItems(activityIntentTestRule)
+        }.removeTopSite(activityIntentTestRule) {
+            verifyNotExistingTopSiteItem(activityIntentTestRule, webPage.title)
         }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2323641
     @Test
     fun removeTopSiteFromMainMenuTest() {
-        val defaultWebPage = getGenericAsset(mockWebServer, 1)
+        val webPage = getGenericAsset(mockWebServer, 1)
+
+        MockBrowserDataHelper.addPinnedSite(
+            Pair(webPage.title, webPage.url.toString()),
+            activityTestRule = activityIntentTestRule.activityRule,
+        )
 
         homeScreen {
-            verifyExistingTopSitesList()
-        }
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
-            verifyPageContent(defaultWebPage.content)
-        }.openThreeDotMenu {
-            expandMenuFully()
-            verifyAddToShortcutsButton(shouldExist = true)
-        }.addToFirefoxHome {
-            verifySnackBarText(getStringResource(R.string.snackbar_added_to_shortcuts))
-        }.goToHomescreen {
-            verifyExistingTopSitesList()
-            verifyExistingTopSitesTabs(defaultWebPage.title)
-        }.openTopSiteTabWithTitle(defaultWebPage.title) {
+            verifyExistingTopSitesList(activityIntentTestRule)
+            verifyExistingTopSitesTabs(activityIntentTestRule, webPage.title)
+        }.openTopSiteTabWithTitle(activityIntentTestRule, webPage.title) {
         }.openThreeDotMenu {
             verifyRemoveFromShortcutsButton()
         }.clickRemoveFromShortcuts {
-        }.goToHomescreen {
-            verifyNotExistingTopSitesList(defaultWebPage.title)
+        }.goToHomescreen(activityIntentTestRule) {
+            verifyNotExistingTopSiteItem(activityIntentTestRule, webPage.title)
         }
     }
 
@@ -240,9 +201,9 @@ class TopSitesTest : TestSetup() {
     @Test
     fun verifyENLocalesDefaultTopSitesListTest() {
         homeScreen {
-            verifyExistingTopSitesList()
+            verifyExistingTopSitesList(activityIntentTestRule)
             defaultTopSitesList.values.forEach { value ->
-                verifyExistingTopSitesTabs(value)
+                verifyExistingTopSitesTabs(activityIntentTestRule, value)
             }
         }
     }
@@ -261,13 +222,11 @@ class TopSitesTest : TestSetup() {
         }
 
         browserScreen {
-        }.goToHomescreen {
-            verifyExistingTopSitesList()
-            verifyExistingTopSitesTabs(defaultWebPage.title)
-        }.openContextMenuOnTopSitesWithTitle(defaultWebPage.title) {
-        }.deleteTopSiteFromHistory {
-            verifySnackBarText(getStringResource(R.string.snackbar_top_site_removed))
-            waitUntilSnackbarGone()
+        }.goToHomescreen(activityIntentTestRule) {
+            verifyExistingTopSitesList(activityIntentTestRule)
+            verifyExistingTopSitesTabs(activityIntentTestRule, defaultWebPage.title)
+        }.openContextMenuOnTopSitesWithTitle(activityIntentTestRule, defaultWebPage.title) {
+        }.removeTopSite(activityIntentTestRule) {
         }.openThreeDotMenu {
         }.openHistory {
             verifyEmptyHistoryView()

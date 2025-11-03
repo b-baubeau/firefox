@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "absl/container/inlined_vector.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "api/media_types.h"
 #include "api/priority.h"
@@ -136,7 +137,7 @@ struct RTC_EXPORT RtpCodec {
   std::string name;
 
   // The media type of this codec. Equivalent to MIME top-level type.
-  cricket::MediaType kind = cricket::MEDIA_TYPE_AUDIO;
+  webrtc::MediaType kind = webrtc::MediaType::AUDIO;
 
   // If unset, the implementation default is used.
   std::optional<int> clock_rate;
@@ -191,6 +192,16 @@ struct RTC_EXPORT RtpCodecCapability : public RtpCodec {
            scalability_modes == o.scalability_modes;
   }
   bool operator!=(const RtpCodecCapability& o) const { return !(*this == o); }
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const RtpCodecCapability& cap) {
+    if (cap.kind == webrtc::MediaType::AUDIO) {
+      absl::Format(&sink, "[audio/%s/%d/%d]", cap.name,
+                   cap.clock_rate.value_or(0), cap.num_channels.value_or(1));
+    } else {
+      absl::Format(&sink, "[video/%s]", cap.name);
+    }
+  }
 };
 
 // Used in RtpCapabilities and RtpTransceiverInterface's header extensions query
@@ -202,8 +213,9 @@ struct RTC_EXPORT RtpCodecCapability : public RtpCodec {
 // RtpHeaderExtensionParameters.
 //
 // Note that ORTC includes a "kind" field, but we omit this because it's
-// redundant; if you call "RtpReceiver::GetCapabilities(MEDIA_TYPE_AUDIO)",
-// you know you're getting audio capabilities.
+// redundant; if you call
+// "RtpReceiver::GetCapabilities(webrtc::MediaType::AUDIO)", you know you're
+// getting audio capabilities.
 struct RTC_EXPORT RtpHeaderExtensionCapability {
   // URI of this extension, as defined in RFC8285.
   std::string uri;
@@ -395,6 +407,15 @@ struct RTC_EXPORT RtpExtension {
   std::string uri;
   int id = 0;
   bool encrypt = false;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const RtpExtension& extension) {
+    if (extension.encrypt) {
+      absl::Format(&sink, "[%d %s (encrypted)]", extension.id, extension.uri);
+    } else {
+      absl::Format(&sink, "[%d %s]", extension.id, extension.uri);
+    }
+  }
 };
 
 struct RTC_EXPORT RtpFecParameters {
@@ -497,23 +518,16 @@ struct RTC_EXPORT RtpEncodingParameters {
   // https://w3c.github.io/webrtc-svc/#rtcrtpencodingparameters
   std::optional<std::string> scalability_mode;
 
-  // Requested encode resolution.
+  // This is an alternative API to `scale_resolution_down_by` but expressed in
+  // absolute terms (max width and max height) as opposed to relative terms (a
+  // scaling factor that is relative to the input frame size).
   //
-  // This field provides an alternative to `scale_resolution_down_by`
-  // that is not dependent on the video source.
+  // If both `scale_resolution_down_by` and `scale_resolution_down_to` are
+  // specified, the "scale by" value is ignored.
   //
-  // When setting requested_resolution it is not necessary to adapt the
-  // video source using OnOutputFormatRequest, since the VideoStreamEncoder
-  // will apply downscaling if necessary. requested_resolution will also be
-  // propagated to the video source, this allows downscaling earlier in the
-  // pipeline which can be beneficial if the source is consumed by multiple
-  // encoders, but is not strictly necessary.
-  //
-  // The `requested_resolution` is subject to resource adaptation.
-  //
-  // It is an error to set both `requested_resolution` and
-  // `scale_resolution_down_by`.
-  std::optional<Resolution> requested_resolution;
+  // See spec:
+  // https://w3c.github.io/webrtc-extensions/#dom-rtcrtpencodingparameters-scaleresolutiondownto
+  std::optional<Resolution> scale_resolution_down_to;
 
   // For an RtpSender, set to true to cause this encoding to be encoded and
   // sent, and false for it not to be encoded and sent. This allows control
@@ -545,7 +559,8 @@ struct RTC_EXPORT RtpEncodingParameters {
            scale_resolution_down_by == o.scale_resolution_down_by &&
            active == o.active && rid == o.rid &&
            adaptive_ptime == o.adaptive_ptime &&
-           requested_resolution == o.requested_resolution && codec == o.codec;
+           scale_resolution_down_to == o.scale_resolution_down_to &&
+           codec == o.codec;
   }
   bool operator!=(const RtpEncodingParameters& o) const {
     return !(*this == o);

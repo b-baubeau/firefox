@@ -6,6 +6,7 @@ package org.mozilla.fenix.experiments
 
 import android.os.Build
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -18,11 +19,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mozilla.experiments.nimbus.internal.validateEventQueries
+import org.mozilla.fenix.GleanMetrics.Pings
 import org.mozilla.fenix.helpers.FenixGleanTestRule
-import org.mozilla.fenix.helpers.FenixRobolectricTestRunner
+import org.robolectric.RobolectricTestRunner
 import org.mozilla.fenix.GleanMetrics.NimbusSystem as GleanNimbus
 
-@RunWith(FenixRobolectricTestRunner::class)
+@RunWith(RobolectricTestRunner::class)
 class RecordedNimbusContextTest {
 
     @get:Rule
@@ -58,7 +60,6 @@ class RecordedNimbusContextTest {
                 put("install_referrer_response_utm_campaign", "")
                 put("install_referrer_response_utm_term", "")
                 put("install_referrer_response_utm_content", "")
-                put("is_review_checker_enabled", false)
                 put("android_sdk_version", Build.VERSION.SDK_INT.toString())
                 put("app_version", "")
                 put("locale", "")
@@ -68,6 +69,10 @@ class RecordedNimbusContextTest {
                 put("region", "US")
                 put("device_manufacturer", Build.MANUFACTURER)
                 put("device_model", Build.MODEL)
+                put("user_accepted_tou", true)
+                put("no_shortcuts_or_stories_opt_outs", true)
+                put("user_clicked_tou_prompt_link", true)
+                put("user_clicked_tou_prompt_remind_me_later", true)
             },
             contextAsJson,
         )
@@ -75,6 +80,11 @@ class RecordedNimbusContextTest {
 
     @Test
     fun `GIVEN an instance of RecordedNimbusContext WHEN record called THEN the value recorded to Glean should match the expected value`() {
+        var recordedValue: JsonElement? = null
+        val job = Pings.nimbus.testBeforeNextSubmit {
+            recordedValue = GleanNimbus.recordedNimbusContext.testGetValue()
+        }
+
         val recordedContext = RecordedNimbusContext.createForTest()
         recordedContext.setEventQueryValues(
             mapOf(
@@ -83,8 +93,7 @@ class RecordedNimbusContextTest {
         )
         recordedContext.record()
 
-        val recordedValue = GleanNimbus.recordedNimbusContext.testGetValue()
-
+        job.join()
         assertNotNull(recordedValue)
         assertEquals(
             buildJsonObject {
@@ -103,10 +112,13 @@ class RecordedNimbusContextTest {
                 put("installReferrerResponseUtmTerm", "")
                 put("installReferrerResponseUtmContent", "")
                 put("isFirstRun", false)
-                put("isReviewCheckerEnabled", false)
                 put("language", "en")
                 put("locale", "")
                 put("region", "US")
+                put("userAcceptedTou", true)
+                put("noShortcutsOrStoriesOptOuts", true)
+                put("userClickedTouPromptLink", true)
+                put("userClickedTouPromptRemindMeLater", true)
             },
             recordedValue?.jsonObject,
         )

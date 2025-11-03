@@ -8,27 +8,27 @@
 
 #include "SMILCSSValueType.h"
 
-#include "nsComputedDOMStyle.h"
-#include "nsColor.h"
-#include "nsCSSProps.h"
-#include "nsCSSValue.h"
-#include "nsDebug.h"
-#include "nsPresContextInlines.h"
-#include "nsPresContext.h"
-#include "nsString.h"
-#include "nsStyleUtil.h"
 #include "mozilla/DeclarationBlock.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/PresShellInlines.h"
-#include "mozilla/ServoBindings.h"
-#include "mozilla/StyleAnimationValue.h"
-#include "mozilla/ServoCSSParser.h"
-#include "mozilla/ServoStyleSet.h"
 #include "mozilla/SMILParserUtils.h"
 #include "mozilla/SMILValue.h"
+#include "mozilla/ServoBindings.h"
+#include "mozilla/ServoCSSParser.h"
+#include "mozilla/ServoStyleSet.h"
+#include "mozilla/StyleAnimationValue.h"
 #include "mozilla/dom/BaseKeyframeTypesBinding.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/Element.h"
+#include "nsCSSProps.h"
+#include "nsCSSValue.h"
+#include "nsColor.h"
+#include "nsComputedDOMStyle.h"
+#include "nsDebug.h"
+#include "nsPresContext.h"
+#include "nsPresContextInlines.h"
+#include "nsString.h"
+#include "nsStyleUtil.h"
 
 using namespace mozilla::dom;
 
@@ -123,14 +123,14 @@ static const ValueWrapper* ExtractValueWrapper(const SMILValue& aValue) {
 
 // Class methods
 // -------------
-void SMILCSSValueType::Init(SMILValue& aValue) const {
+void SMILCSSValueType::InitValue(SMILValue& aValue) const {
   MOZ_ASSERT(aValue.IsNull(), "Unexpected SMIL value type");
 
   aValue.mU.mPtr = nullptr;
   aValue.mType = this;
 }
 
-void SMILCSSValueType::Destroy(SMILValue& aValue) const {
+void SMILCSSValueType::DestroyValue(SMILValue& aValue) const {
   MOZ_ASSERT(aValue.mType == this, "Unexpected SMIL value type");
   delete static_cast<ValueWrapper*>(aValue.mU.mPtr);
   aValue.mType = SMILNullType::Singleton();
@@ -452,7 +452,7 @@ void SMILCSSValueType::ValueFromString(nsCSSPropertyID aPropID,
   }
 
   if (!parsedValues.IsEmpty()) {
-    sSingleton.Init(aValue);
+    sSingleton.InitValue(aValue);
     aValue.mU.mPtr = new ValueWrapper(aPropID, std::move(parsedValues));
   }
 }
@@ -474,7 +474,7 @@ SMILValue SMILCSSValueType::ValueFromAnimationValue(
     return result;
   }
 
-  sSingleton.Init(result);
+  sSingleton.InitValue(result);
   result.mU.mPtr = new ValueWrapper(aPropID, aValue);
 
   return result;

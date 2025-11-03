@@ -32,7 +32,7 @@
 #include "mozilla/layers/ScreenshotGrabber.h"
 #include "mozilla/layers/SurfacePoolCA.h"
 #include "mozilla/StaticPrefs_gfx.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/GfxMetrics.h"
 #include "mozilla/webrender/RenderMacIOSurfaceTextureHost.h"
 #include "ScopedGLHelpers.h"
 
@@ -55,47 +55,67 @@ using gl::GLContext;
 using gl::GLContextCGL;
 #endif
 
-static Maybe<Telemetry::LABELS_GFX_MACOS_VIDEO_LOW_POWER>
-VideoLowPowerTypeToTelemetryType(VideoLowPowerType aVideoLowPower) {
+static void EmitTelemetryForVideoLowPower(VideoLowPowerType aVideoLowPower) {
   switch (aVideoLowPower) {
+    case VideoLowPowerType::NotVideo:
+      glean::gfx::macos_video_low_power
+          .EnumGet(glean::gfx::MacosVideoLowPowerLabel::eNotvideo)
+          .Add();
+      return;
+
     case VideoLowPowerType::LowPower:
-      return Some(Telemetry::LABELS_GFX_MACOS_VIDEO_LOW_POWER::LowPower);
+      glean::gfx::macos_video_low_power
+          .EnumGet(glean::gfx::MacosVideoLowPowerLabel::eLowpower)
+          .Add();
+      return;
 
     case VideoLowPowerType::FailMultipleVideo:
-      return Some(
-          Telemetry::LABELS_GFX_MACOS_VIDEO_LOW_POWER::FailMultipleVideo);
+      glean::gfx::macos_video_low_power
+          .EnumGet(glean::gfx::MacosVideoLowPowerLabel::eFailmultiplevideo)
+          .Add();
+      return;
 
     case VideoLowPowerType::FailWindowed:
-      return Some(Telemetry::LABELS_GFX_MACOS_VIDEO_LOW_POWER::FailWindowed);
+      glean::gfx::macos_video_low_power
+          .EnumGet(glean::gfx::MacosVideoLowPowerLabel::eFailwindowed)
+          .Add();
+      return;
 
     case VideoLowPowerType::FailOverlaid:
-      return Some(Telemetry::LABELS_GFX_MACOS_VIDEO_LOW_POWER::FailOverlaid);
+      glean::gfx::macos_video_low_power
+          .EnumGet(glean::gfx::MacosVideoLowPowerLabel::eFailoverlaid)
+          .Add();
+      return;
 
     case VideoLowPowerType::FailBacking:
-      return Some(Telemetry::LABELS_GFX_MACOS_VIDEO_LOW_POWER::FailBacking);
+      glean::gfx::macos_video_low_power
+          .EnumGet(glean::gfx::MacosVideoLowPowerLabel::eFailbacking)
+          .Add();
+      return;
 
     case VideoLowPowerType::FailMacOSVersion:
-      return Some(
-          Telemetry::LABELS_GFX_MACOS_VIDEO_LOW_POWER::FailMacOSVersion);
+      glean::gfx::macos_video_low_power
+          .EnumGet(glean::gfx::MacosVideoLowPowerLabel::eFailmacosversion)
+          .Add();
+      return;
 
     case VideoLowPowerType::FailPref:
-      return Some(Telemetry::LABELS_GFX_MACOS_VIDEO_LOW_POWER::FailPref);
+      glean::gfx::macos_video_low_power
+          .EnumGet(glean::gfx::MacosVideoLowPowerLabel::eFailpref)
+          .Add();
+      return;
 
     case VideoLowPowerType::FailSurface:
-      return Some(Telemetry::LABELS_GFX_MACOS_VIDEO_LOW_POWER::FailSurface);
+      glean::gfx::macos_video_low_power
+          .EnumGet(glean::gfx::MacosVideoLowPowerLabel::eFailsurface)
+          .Add();
+      return;
 
     case VideoLowPowerType::FailEnqueue:
-      return Some(Telemetry::LABELS_GFX_MACOS_VIDEO_LOW_POWER::FailEnqueue);
-
-    default:
-      return Nothing();
-  }
-}
-
-static void EmitTelemetryForVideoLowPower(VideoLowPowerType aVideoLowPower) {
-  auto telemetryValue = VideoLowPowerTypeToTelemetryType(aVideoLowPower);
-  if (telemetryValue.isSome()) {
-    Telemetry::AccumulateCategorical(telemetryValue.value());
+      glean::gfx::macos_video_low_power
+          .EnumGet(glean::gfx::MacosVideoLowPowerLabel::eFailenqueue)
+          .Add();
+      return;
   }
 }
 
@@ -236,6 +256,13 @@ already_AddRefed<NativeLayer> NativeLayerRootCA::CreateLayerForColor(
   return layer.forget();
 }
 
+already_AddRefed<NativeLayerCA>
+NativeLayerRootCA::CreateLayerForSurfacePresentation(const IntSize& aSize,
+                                                     bool aIsOpaque) {
+  RefPtr<NativeLayerCA> layer = new NativeLayerCA(aSize, aIsOpaque);
+  return layer.forget();
+}
+
 void NativeLayerRootCA::AppendLayer(NativeLayer* aLayer) {
   MutexAutoLock lock(mMutex);
 
@@ -345,7 +372,7 @@ bool NativeLayerRootCA::CommitToScreen() {
         NSString* filename =
             [NSString stringWithFormat:@"frame-%d.html", frameID];
         NSString* filePath = [dirPath stringByAppendingPathComponent:filename];
-        DumpLayerTreeToFile([filePath UTF8String]);
+        DumpLayerTreeToFile([filePath UTF8String], lock);
       } else {
         NSLog(@"Failed to create directory %@", dirPath);
       }
@@ -530,8 +557,8 @@ NativeLayerRootSnapshotterCA::Create(NativeLayerRootCA* aLayerRoot,
 }
 #endif
 
-void NativeLayerRootCA::DumpLayerTreeToFile(const char* aPath) {
-  MutexAutoLock lock(mMutex);
+void NativeLayerRootCA::DumpLayerTreeToFile(const char* aPath,
+                                            const MutexAutoLock& aProofOfLock) {
   NSLog(@"Dumping NativeLayer contents to %s", aPath);
   std::ofstream fileOutput(aPath);
   if (fileOutput.fail()) {
@@ -657,9 +684,14 @@ VideoLowPowerType NativeLayerRootCA::CheckVideoLowPower(
     // assert this instead of if-ing it, to ensure that we always have a
     // return value from this clause.
 #ifdef DEBUG
-    MOZ_ASSERT(topLayer->mTextureHost);
-    MacIOSurface* macIOSurface = topLayer->mTextureHost->GetSurface();
-    CFTypeRefPtr<IOSurfaceRef> surface = macIOSurface->GetIOSurfaceRef();
+    CFTypeRefPtr<IOSurfaceRef> surface;
+    if (auto textureHost = topLayer->mTextureHost) {
+      MacIOSurface* macIOSurface = textureHost->GetSurface();
+      surface = macIOSurface->GetIOSurfaceRef();
+    } else {
+      surface = topLayer->mSurfaceToPresent;
+    }
+    MOZ_ASSERT(surface);
     OSType pixelFormat = IOSurfaceGetPixelFormat(surface.get());
     MOZ_ASSERT(
         !(pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
@@ -823,18 +855,13 @@ NativeLayerRootSnapshotterCA::CreateAsyncReadbackBuffer(const IntSize& aSize) {
 
 NativeLayerCA::NativeLayerCA(const IntSize& aSize, bool aIsOpaque,
                              SurfacePoolHandleCA* aSurfacePoolHandle)
-    : mMutex("NativeLayerCA"),
-      mSurfacePoolHandle(aSurfacePoolHandle),
-      mSize(aSize),
-      mIsOpaque(aIsOpaque) {
-  MOZ_RELEASE_ASSERT(mSurfacePoolHandle,
-                     "Need a non-null surface pool handle.");
+    : mMutex("NativeLayerCA"), mIsOpaque(aIsOpaque) {
+  // We need a surface handler for this type of layer.
+  mSurfaceHandler.emplace(aSize, aSurfacePoolHandle);
 }
 
 NativeLayerCA::NativeLayerCA(bool aIsOpaque)
-    : mMutex("NativeLayerCA"),
-      mSurfacePoolHandle(nullptr),
-      mIsOpaque(aIsOpaque) {
+    : mMutex("NativeLayerCA"), mIsOpaque(aIsOpaque) {
 #ifdef NIGHTLY_BUILD
   if (StaticPrefs::gfx_core_animation_specialize_video_log()) {
     NSLog(@"VIDEO_LOG: NativeLayerCA: %p is being created to host an external "
@@ -853,12 +880,13 @@ CGColorRef CGColorCreateForDeviceColor(gfx::DeviceColor aColor) {
 }
 
 NativeLayerCA::NativeLayerCA(gfx::DeviceColor aColor)
-    : mMutex("NativeLayerCA"),
-      mSurfacePoolHandle(nullptr),
-      mIsOpaque(aColor.a >= 1.0f) {
+    : mMutex("NativeLayerCA"), mIsOpaque(aColor.a >= 1.0f) {
   MOZ_ASSERT(aColor.a > 0.0f, "Can't handle a fully transparent backdrop.");
   mColor.AssignUnderCreateRule(CGColorCreateForDeviceColor(aColor));
 }
+
+NativeLayerCA::NativeLayerCA(const IntSize& aSize, bool aIsOpaque)
+    : mMutex("NativeLayerCA"), mSize(aSize), mIsOpaque(aIsOpaque) {}
 
 NativeLayerCA::~NativeLayerCA() {
 #ifdef NIGHTLY_BUILD
@@ -869,20 +897,6 @@ NativeLayerCA::~NativeLayerCA() {
           this);
   }
 #endif
-  if (mInProgressLockedIOSurface) {
-    mInProgressLockedIOSurface->Unlock(false);
-    mInProgressLockedIOSurface = nullptr;
-  }
-  if (mInProgressSurface) {
-    IOSurfaceDecrementUseCount(mInProgressSurface->mSurface.get());
-    mSurfacePoolHandle->ReturnSurfaceToPool(mInProgressSurface->mSurface);
-  }
-  if (mFrontSurface) {
-    mSurfacePoolHandle->ReturnSurfaceToPool(mFrontSurface->mSurface);
-  }
-  for (const auto& surf : mSurfaces) {
-    mSurfacePoolHandle->ReturnSurfaceToPool(surf.mEntry.mSurface);
-  }
 }
 
 void NativeLayerCA::AttachExternalImage(wr::RenderTextureHost* aExternalImage) {
@@ -894,6 +908,9 @@ void NativeLayerCA::AttachExternalImage(wr::RenderTextureHost* aExternalImage) {
                      "Shouldn't change layer type to external.");
 #endif
 
+  MOZ_ASSERT(!mSurfaceHandler,
+             "Shouldn't have a surface handler for external images.");
+
   wr::RenderMacIOSurfaceTextureHost* texture =
       aExternalImage->AsRenderMacIOSurfaceTextureHost();
   MOZ_ASSERT(texture);
@@ -904,7 +921,7 @@ void NativeLayerCA::AttachExternalImage(wr::RenderTextureHost* aExternalImage) {
   }
 
   // Determine if TextureHost is a video surface.
-  mIsTextureHostVideo = gfx::Info(mTextureHost->GetFormat())->isYuv;
+  mTextureHostIsVideo = gfx::Info(mTextureHost->GetFormat())->isYuv;
 
   gfx::IntSize oldSize = mSize;
   mSize = texture->GetSize(0);
@@ -912,9 +929,27 @@ void NativeLayerCA::AttachExternalImage(wr::RenderTextureHost* aExternalImage) {
 
   mDisplayRect = IntRect(IntPoint{}, mSize);
 
-  bool oldSpecializeVideo = mSpecializeVideo;
-  mSpecializeVideo = ShouldSpecializeVideo(lock);
-  bool changedSpecializeVideo = (mSpecializeVideo != oldSpecializeVideo);
+  bool isDRM = aExternalImage->IsFromDRMSource();
+  bool changedIsDRM = (mIsDRM != isDRM);
+  mIsDRM = isDRM;
+
+  bool isHDR = false;
+  MacIOSurface* macIOSurface = texture->GetSurface();
+  if (macIOSurface->GetYUVColorSpace() == gfx::YUVColorSpace::BT2020) {
+    // BT2020 colorSpace is a signifier of HDR.
+    isHDR = true;
+  }
+
+  if (macIOSurface->GetColorDepth() == gfx::ColorDepth::COLOR_10) {
+    // 10-bit color is a signifier of HDR.
+    isHDR = true;
+  }
+  mIsHDR = isHDR;
+
+  bool specializeVideo = ShouldSpecializeVideo(lock);
+  bool changedSpecializeVideo = (mSpecializeVideo != specializeVideo);
+  mSpecializeVideo = specializeVideo;
+
 #ifdef NIGHTLY_BUILD
   if (changedSpecializeVideo &&
       StaticPrefs::gfx_core_animation_specialize_video_log()) {
@@ -923,10 +958,6 @@ void NativeLayerCA::AttachExternalImage(wr::RenderTextureHost* aExternalImage) {
         this);
   }
 #endif
-
-  bool oldIsDRM = mIsDRM;
-  mIsDRM = aExternalImage->IsFromDRMSource();
-  bool changedIsDRM = (mIsDRM != oldIsDRM);
 
   ForAllRepresentations([&](Representation& r) {
     r.mMutatedFrontSurface = true;
@@ -954,10 +985,7 @@ GpuFence* NativeLayerCA::GetGpuFence() {
 }
 
 bool NativeLayerCA::IsVideo(const MutexAutoLock& aProofOfLock) {
-  // If we have a texture host, we've checked to see if it's providing video.
-  // And if we don't have a texture host, it isn't video, so we just check
-  // the value we've computed.
-  return mIsTextureHostVideo;
+  return mTextureHostIsVideo;
 }
 
 bool NativeLayerCA::ShouldSpecializeVideo(const MutexAutoLock& aProofOfLock) {
@@ -966,25 +994,13 @@ bool NativeLayerCA::ShouldSpecializeVideo(const MutexAutoLock& aProofOfLock) {
     return false;
   }
 
-  MOZ_ASSERT(mTextureHost);
-
   // DRM video is supported in macOS 10.15 and beyond, and such video must use
   // a specialized video layer.
-  if (mTextureHost->IsFromDRMSource()) {
+  if (mIsDRM) {
     return true;
   }
 
-  // Beyond this point, we need to know about the format of the video.
-  MacIOSurface* macIOSurface = mTextureHost->GetSurface();
-  if (macIOSurface->GetYUVColorSpace() == gfx::YUVColorSpace::BT2020) {
-    // BT2020 is a signifier of HDR color space, whether or not the bit depth
-    // is expanded to cover that color space. This video needs a specialized
-    // video layer.
-    return true;
-  }
-
-  if (macIOSurface->GetColorDepth() == gfx::ColorDepth::COLOR_10) {
-    // 10-bit videos require specialized video layers.
+  if (mIsHDR) {
     return true;
   }
 
@@ -1030,8 +1046,15 @@ void NativeLayerCA::SetRootWindowIsFullscreen(bool aFullscreen) {
 void NativeLayerCA::SetSurfaceIsFlipped(bool aIsFlipped) {
   MutexAutoLock lock(mMutex);
 
-  if (aIsFlipped != mSurfaceIsFlipped) {
+  bool oldIsFlipped = mSurfaceIsFlipped;
+  if (mSurfaceHandler) {
+    oldIsFlipped = mSurfaceHandler->SurfaceIsFlipped();
+    mSurfaceHandler->SetSurfaceIsFlipped(aIsFlipped);
+  } else {
     mSurfaceIsFlipped = aIsFlipped;
+  }
+
+  if (aIsFlipped != oldIsFlipped) {
     ForAllRepresentations(
         [&](Representation& r) { r.mMutatedSurfaceIsFlipped = true; });
   }
@@ -1039,11 +1062,17 @@ void NativeLayerCA::SetSurfaceIsFlipped(bool aIsFlipped) {
 
 bool NativeLayerCA::SurfaceIsFlipped() {
   MutexAutoLock lock(mMutex);
+  if (mSurfaceHandler) {
+    return mSurfaceHandler->SurfaceIsFlipped();
+  }
   return mSurfaceIsFlipped;
 }
 
 IntSize NativeLayerCA::GetSize() {
   MutexAutoLock lock(mMutex);
+  if (mSurfaceHandler) {
+    return mSurfaceHandler->Size();
+  }
   return mSize;
 }
 
@@ -1090,7 +1119,11 @@ Matrix4x4 NativeLayerCA::GetTransform() {
 
 IntRect NativeLayerCA::GetRect() {
   MutexAutoLock lock(mMutex);
-  return IntRect(mPosition, mSize);
+  IntSize size = mSize;
+  if (mSurfaceHandler) {
+    size = mSurfaceHandler->Size();
+  }
+  return IntRect(mPosition, size);
 }
 
 void NativeLayerCA::SetBackingScale(float aBackingScale) {
@@ -1123,11 +1156,36 @@ Maybe<gfx::IntRect> NativeLayerCA::ClipRect() {
   return mClipRect;
 }
 
+void NativeLayerCA::SetRoundedClipRect(const Maybe<gfx::RoundedRect>& aClip) {
+  MutexAutoLock lock(mMutex);
+
+  if (aClip != mRoundedClipRect) {
+    mRoundedClipRect = aClip;
+    ForAllRepresentations(
+        [&](Representation& r) { r.mMutatedRoundedClipRect = true; });
+  }
+}
+
+Maybe<gfx::RoundedRect> NativeLayerCA::RoundedClipRect() {
+  MutexAutoLock lock(mMutex);
+  return mRoundedClipRect;
+}
+
 void NativeLayerCA::DumpLayer(std::ostream& aOutputStream) {
   MutexAutoLock lock(mMutex);
 
-  Maybe<CGRect> scaledClipRect = CalculateClipGeometry(
-      mSize, mPosition, mTransform, mDisplayRect, mClipRect, mBackingScale);
+  IntSize surfaceSize = mSize;
+  IntRect displayRect = mDisplayRect;
+  bool surfaceIsFlipped = mSurfaceIsFlipped;
+  if (mSurfaceHandler) {
+    surfaceSize = mSurfaceHandler->Size();
+    displayRect = mSurfaceHandler->DisplayRect();
+    surfaceIsFlipped = mSurfaceHandler->SurfaceIsFlipped();
+  }
+
+  Maybe<CGRect> scaledClipRect =
+      CalculateClipGeometry(surfaceSize, mPosition, mTransform, displayRect,
+                            mClipRect, mBackingScale);
 
   CGRect useClipRect;
   if (scaledClipRect.isSome()) {
@@ -1160,7 +1218,7 @@ void NativeLayerCA::DumpLayer(std::ostream& aOutputStream) {
 
   aOutputStream << "\">";
 
-  auto size = gfx::Size(mSize) / mBackingScale;
+  auto size = gfx::Size(surfaceSize) / mBackingScale;
 
   aOutputStream << "<img style=\"";
   aOutputStream << "width: " << size.width << "px; ";
@@ -1175,8 +1233,8 @@ void NativeLayerCA::DumpLayer(std::ostream& aOutputStream) {
   transform.PostTranslate((-useClipRect.origin.x * mBackingScale),
                           (-useClipRect.origin.y * mBackingScale), 0);
 
-  if (mSurfaceIsFlipped) {
-    transform.PreTranslate(0, mSize.height, 0).PreScale(1, -1, 1);
+  if (surfaceIsFlipped) {
+    transform.PreTranslate(0, surfaceSize.height, 0).PreScale(1, -1, 1);
   }
 
   if (!transform.IsIdentity()) {
@@ -1196,15 +1254,22 @@ void NativeLayerCA::DumpLayer(std::ostream& aOutputStream) {
   aOutputStream << "\" ";
 
   CFTypeRefPtr<IOSurfaceRef> surface;
-  if (mFrontSurface) {
-    surface = mFrontSurface->mSurface;
-    aOutputStream << "alt=\"regular surface 0x" << std::hex
+  if (mSurfaceToPresent) {
+    surface = mSurfaceToPresent;
+    aOutputStream << "alt=\"presented surface 0x" << std::hex
                   << int(IOSurfaceGetID(surface.get())) << "\" ";
+  } else if (mSurfaceHandler) {
+    if (auto frontSurface = mSurfaceHandler->FrontSurface()) {
+      surface = frontSurface->mSurface;
+      aOutputStream << "alt=\"regular surface 0x" << std::hex
+                    << int(IOSurfaceGetID(surface.get())) << "\" ";
+    }
   } else if (mTextureHost) {
     surface = mTextureHost->GetSurface()->GetIOSurfaceRef();
     aOutputStream << "alt=\"TextureHost surface 0x" << std::hex
                   << int(IOSurfaceGetID(surface.get())) << "\" ";
-  } else {
+  }
+  if (!surface) {
     aOutputStream << "alt=\"no surface 0x\" ";
   }
 
@@ -1238,7 +1303,73 @@ void NativeLayerCA::DumpLayer(std::ostream& aOutputStream) {
 
 gfx::IntRect NativeLayerCA::CurrentSurfaceDisplayRect() {
   MutexAutoLock lock(mMutex);
+  if (mSurfaceHandler) {
+    return mSurfaceHandler->DisplayRect();
+  }
   return mDisplayRect;
+}
+
+void NativeLayerCA::SetDisplayRect(const gfx::IntRect& aDisplayRect) {
+  MutexAutoLock lock(mMutex);
+  MOZ_ASSERT(!mSurfaceHandler, "Setting display rect will have no effect.");
+  if (!mDisplayRect.IsEqualInterior(aDisplayRect)) {
+    mDisplayRect = aDisplayRect;
+
+    ForAllRepresentations(
+        [&](Representation& r) { r.mMutatedDisplayRect = true; });
+  }
+}
+
+void NativeLayerCA::SetSurfaceToPresent(CFTypeRefPtr<IOSurfaceRef> aSurfaceRef,
+                                        gfx::IntSize& aSize, bool aIsDRM,
+                                        bool aIsHDR) {
+  MutexAutoLock lock(mMutex);
+  MOZ_ASSERT(!mSurfaceHandler,
+             "Shouldn't call this for layers that manage their own surfaces.");
+  MOZ_ASSERT(!mTextureHost,
+             "Shouldn't call this for layers that get external surfaces.");
+
+  bool changedSurface = (mSurfaceToPresent != aSurfaceRef);
+  mSurfaceToPresent = aSurfaceRef;
+
+  bool changedSize = (mSize != aSize);
+  mSize = aSize;
+
+  // Figure out if the surface is a video.
+  if (mSurfaceToPresent) {
+    auto pixelFormat = IOSurfaceGetPixelFormat(mSurfaceToPresent.get());
+    bool hasAlpha = !mIsOpaque;
+    auto surfaceFormat =
+        MacIOSurface::SurfaceFormatForPixelFormat(pixelFormat, hasAlpha);
+    mTextureHostIsVideo = gfx::Info(surfaceFormat)->isYuv;
+  } else {
+    mTextureHostIsVideo = false;
+  }
+
+  bool changedIsDRM = (mIsDRM != aIsDRM);
+  mIsDRM = aIsDRM;
+
+  mIsHDR = aIsHDR;
+
+  bool specializeVideo = ShouldSpecializeVideo(lock);
+  bool changedSpecializeVideo = (mSpecializeVideo != specializeVideo);
+  mSpecializeVideo = specializeVideo;
+
+#ifdef NIGHTLY_BUILD
+  if (changedSpecializeVideo &&
+      StaticPrefs::gfx_core_animation_specialize_video_log()) {
+    NSLog(
+        @"VIDEO_LOG: SetSurfaceToPresent: %p is forcing a video layer rebuild.",
+        this);
+  }
+#endif
+
+  ForAllRepresentations([&](Representation& r) {
+    r.mMutatedFrontSurface |= changedSurface;
+    r.mMutatedSize |= changedSize;
+    r.mMutatedSpecializeVideo |= changedSpecializeVideo;
+    r.mMutatedIsDRM |= changedIsDRM;
+  });
 }
 
 NativeLayerCA::Representation::Representation()
@@ -1246,6 +1377,7 @@ NativeLayerCA::Representation::Representation()
       mMutatedTransform(true),
       mMutatedDisplayRect(true),
       mMutatedClipRect(true),
+      mMutatedRoundedClipRect(true),
       mMutatedBackingScale(true),
       mMutatedSize(true),
       mMutatedSurfaceIsFlipped(true),
@@ -1258,48 +1390,7 @@ NativeLayerCA::Representation::~Representation() {
   [mContentCALayer release];
   [mOpaquenessTintLayer release];
   [mWrappingCALayer release];
-}
-
-void NativeLayerCA::InvalidateRegionThroughoutSwapchain(
-    const MutexAutoLock& aProofOfLock, const IntRegion& aRegion) {
-  IntRegion r = aRegion;
-  if (mInProgressSurface) {
-    mInProgressSurface->mInvalidRegion.OrWith(r);
-  }
-  if (mFrontSurface) {
-    mFrontSurface->mInvalidRegion.OrWith(r);
-  }
-  for (auto& surf : mSurfaces) {
-    surf.mEntry.mInvalidRegion.OrWith(r);
-  }
-}
-
-bool NativeLayerCA::NextSurface(const MutexAutoLock& aProofOfLock) {
-  if (mSize.IsEmpty()) {
-    gfxCriticalError()
-        << "NextSurface returning false because of invalid mSize ("
-        << mSize.width << ", " << mSize.height << ").";
-    return false;
-  }
-
-  MOZ_RELEASE_ASSERT(!mInProgressSurface,
-                     "ERROR: Do not call NextSurface twice in sequence. Call "
-                     "NotifySurfaceReady before the "
-                     "next call to NextSurface.");
-
-  Maybe<SurfaceWithInvalidRegion> surf =
-      GetUnusedSurfaceAndCleanUp(aProofOfLock);
-  if (!surf) {
-    CFTypeRefPtr<IOSurfaceRef> newSurf =
-        mSurfacePoolHandle->ObtainSurfaceFromPool(mSize);
-    MOZ_RELEASE_ASSERT(
-        newSurf, "NextSurface IOSurfaceCreate failed to create the surface.");
-    surf = Some(SurfaceWithInvalidRegion{newSurf, IntRect({}, mSize)});
-  }
-
-  mInProgressSurface = std::move(surf);
-  IOSurfaceIncrementUseCount(mInProgressSurface->mSurface.get());
-  return true;
+  [mRoundedClipCALayer release];
 }
 
 template <typename F>
@@ -1307,109 +1398,26 @@ void NativeLayerCA::HandlePartialUpdate(const MutexAutoLock& aProofOfLock,
                                         const IntRect& aDisplayRect,
                                         const IntRegion& aUpdateRegion,
                                         F&& aCopyFn) {
-  MOZ_RELEASE_ASSERT(IntRect({}, mSize).Contains(aUpdateRegion.GetBounds()),
-                     "The update region should be within the surface bounds.");
-  MOZ_RELEASE_ASSERT(IntRect({}, mSize).Contains(aDisplayRect),
-                     "The display rect should be within the surface bounds.");
-
-  MOZ_RELEASE_ASSERT(!mInProgressUpdateRegion);
-  MOZ_RELEASE_ASSERT(!mInProgressDisplayRect);
-
-  mInProgressUpdateRegion = Some(aUpdateRegion);
-  mInProgressDisplayRect = Some(aDisplayRect);
-
-  if (mFrontSurface) {
-    // Copy not-overwritten valid content from mFrontSurface so that valid
-    // content never gets lost.
-    gfx::IntRegion copyRegion;
-    copyRegion.Sub(mInProgressSurface->mInvalidRegion, aUpdateRegion);
-    copyRegion.SubOut(mFrontSurface->mInvalidRegion);
-
-    if (!copyRegion.IsEmpty()) {
-      // Now copy the valid content, using a caller-provided copy function.
-      aCopyFn(mFrontSurface->mSurface, copyRegion);
-      mInProgressSurface->mInvalidRegion.SubOut(copyRegion);
-    }
-  }
-
-  InvalidateRegionThroughoutSwapchain(aProofOfLock, aUpdateRegion);
+  MOZ_ASSERT(mSurfaceHandler);
+  mSurfaceHandler->HandlePartialUpdate(aDisplayRect, aUpdateRegion, aCopyFn);
 }
 
 RefPtr<gfx::DrawTarget> NativeLayerCA::NextSurfaceAsDrawTarget(
     const IntRect& aDisplayRect, const IntRegion& aUpdateRegion,
     gfx::BackendType aBackendType) {
   MutexAutoLock lock(mMutex);
-  if (!NextSurface(lock)) {
-    return nullptr;
-  }
-
-  auto surf = MakeRefPtr<MacIOSurface>(mInProgressSurface->mSurface);
-  if (NS_WARN_IF(!surf->Lock(false))) {
-    gfxCriticalError() << "NextSurfaceAsDrawTarget lock surface failed.";
-    return nullptr;
-  }
-
-  mInProgressLockedIOSurface = std::move(surf);
-  RefPtr<gfx::DrawTarget> dt =
-      mInProgressLockedIOSurface->GetAsDrawTargetLocked(aBackendType);
-
-  HandlePartialUpdate(
-      lock, aDisplayRect, aUpdateRegion,
-      [&](CFTypeRefPtr<IOSurfaceRef> validSource,
-          const gfx::IntRegion& copyRegion) {
-        RefPtr<MacIOSurface> source = new MacIOSurface(validSource);
-        if (source->Lock(true)) {
-          RefPtr<gfx::DrawTarget> sourceDT =
-              source->GetAsDrawTargetLocked(aBackendType);
-          RefPtr<gfx::SourceSurface> sourceSurface = sourceDT->Snapshot();
-
-          for (auto iter = copyRegion.RectIter(); !iter.Done(); iter.Next()) {
-            const gfx::IntRect& r = iter.Get();
-            dt->CopySurface(sourceSurface, r, r.TopLeft());
-          }
-          source->Unlock(true);
-        } else {
-          gfxCriticalError() << "HandlePartialUpdate lock surface failed.";
-        }
-      });
-
-  return dt;
+  MOZ_ASSERT(mSurfaceHandler);
+  return mSurfaceHandler->NextSurfaceAsDrawTarget(aDisplayRect, aUpdateRegion,
+                                                  aBackendType);
 }
 
 Maybe<GLuint> NativeLayerCA::NextSurfaceAsFramebuffer(
     const IntRect& aDisplayRect, const IntRegion& aUpdateRegion,
     bool aNeedsDepth) {
   MutexAutoLock lock(mMutex);
-  MOZ_RELEASE_ASSERT(NextSurface(lock),
-                     "NextSurfaceAsFramebuffer needs a surface.");
-
-  Maybe<GLuint> fbo = mSurfacePoolHandle->GetFramebufferForSurface(
-      mInProgressSurface->mSurface, aNeedsDepth);
-  MOZ_RELEASE_ASSERT(fbo, "GetFramebufferForSurface failed.");
-
-  HandlePartialUpdate(
-      lock, aDisplayRect, aUpdateRegion,
-      [&](CFTypeRefPtr<IOSurfaceRef> validSource,
-          const gfx::IntRegion& copyRegion) {
-        // Copy copyRegion from validSource to fbo.
-        MOZ_RELEASE_ASSERT(mSurfacePoolHandle->gl());
-        mSurfacePoolHandle->gl()->MakeCurrent();
-        Maybe<GLuint> sourceFBO =
-            mSurfacePoolHandle->GetFramebufferForSurface(validSource, false);
-        MOZ_RELEASE_ASSERT(
-            sourceFBO,
-            "GetFramebufferForSurface failed during HandlePartialUpdate.");
-        for (auto iter = copyRegion.RectIter(); !iter.Done(); iter.Next()) {
-          gfx::IntRect r = iter.Get();
-          if (mSurfaceIsFlipped) {
-            r.y = mSize.height - r.YMost();
-          }
-          mSurfacePoolHandle->gl()->BlitHelper()->BlitFramebufferToFramebuffer(
-              *sourceFBO, *fbo, r, r, LOCAL_GL_NEAREST);
-        }
-      });
-
-  return fbo;
+  MOZ_ASSERT(mSurfaceHandler);
+  return mSurfaceHandler->NextSurfaceAsFramebuffer(aDisplayRect, aUpdateRegion,
+                                                   aNeedsDepth);
 }
 
 void NativeLayerCA::NotifySurfaceReady() {
@@ -1421,46 +1429,19 @@ void NativeLayerCA::NotifySurfaceReady() {
                      "Shouldn't change layer type to drawn.");
 #endif
 
-  MOZ_RELEASE_ASSERT(
-      mInProgressSurface,
-      "NotifySurfaceReady called without preceding call to NextSurface");
+  MOZ_ASSERT(mSurfaceHandler);
+  bool mutatedDisplayRect = mSurfaceHandler->NotifySurfaceReady();
 
-  mIsTextureHostVideo = false;
-
-  if (mInProgressLockedIOSurface) {
-    mInProgressLockedIOSurface->Unlock(false);
-    mInProgressLockedIOSurface = nullptr;
-  }
-
-  if (mFrontSurface) {
-    mSurfaces.push_back({*mFrontSurface, 0});
-    mFrontSurface = Nothing();
-  }
-
-  MOZ_RELEASE_ASSERT(mInProgressUpdateRegion);
-  IOSurfaceDecrementUseCount(mInProgressSurface->mSurface.get());
-  mFrontSurface = std::move(mInProgressSurface);
-  mFrontSurface->mInvalidRegion.SubOut(mInProgressUpdateRegion.extract());
-
-  ForAllRepresentations(
-      [&](Representation& r) { r.mMutatedFrontSurface = true; });
-
-  MOZ_RELEASE_ASSERT(mInProgressDisplayRect);
-  if (!mDisplayRect.IsEqualInterior(*mInProgressDisplayRect)) {
-    mDisplayRect = *mInProgressDisplayRect;
-    ForAllRepresentations(
-        [&](Representation& r) { r.mMutatedDisplayRect = true; });
-  }
-  mInProgressDisplayRect = Nothing();
+  ForAllRepresentations([&](Representation& r) {
+    r.mMutatedFrontSurface = true;
+    r.mMutatedDisplayRect = mutatedDisplayRect;
+  });
 }
 
 void NativeLayerCA::DiscardBackbuffers() {
   MutexAutoLock lock(mMutex);
-
-  for (const auto& surf : mSurfaces) {
-    mSurfacePoolHandle->ReturnSurfaceToPool(surf.mEntry.mSurface);
-  }
-  mSurfaces.clear();
+  MOZ_ASSERT(mSurfaceHandler);
+  mSurfaceHandler->DiscardBackbuffers();
 }
 
 NativeLayerCA::Representation& NativeLayerCA::GetRepresentation(
@@ -1518,16 +1499,28 @@ bool NativeLayerCA::ApplyChanges(WhichRepresentation aRepresentation,
                                  NativeLayerCA::UpdateType aUpdate) {
   MutexAutoLock lock(mMutex);
   CFTypeRefPtr<IOSurfaceRef> surface;
-  if (mFrontSurface) {
-    surface = mFrontSurface->mSurface;
+  IntSize size = mSize;
+  IntRect displayRect = mDisplayRect;
+  bool surfaceIsFlipped = mSurfaceIsFlipped;
+
+  if (mSurfaceToPresent) {
+    surface = mSurfaceToPresent;
+  } else if (mSurfaceHandler) {
+    if (auto frontSurface = mSurfaceHandler->FrontSurface()) {
+      surface = frontSurface->mSurface;
+    }
+    size = mSurfaceHandler->Size();
+    displayRect = mSurfaceHandler->DisplayRect();
+    surfaceIsFlipped = mSurfaceHandler->SurfaceIsFlipped();
   } else if (mTextureHost) {
     surface = mTextureHost->GetSurface()->GetIOSurfaceRef();
   }
+
   return GetRepresentation(aRepresentation)
-      .ApplyChanges(aUpdate, mSize, mIsOpaque, mPosition, mTransform,
-                    mDisplayRect, mClipRect, mBackingScale, mSurfaceIsFlipped,
-                    mSamplingFilter, mSpecializeVideo, surface, mColor, mIsDRM,
-                    IsVideo(lock));
+      .ApplyChanges(aUpdate, size, mIsOpaque, mPosition, mTransform,
+                    displayRect, mClipRect, mRoundedClipRect, mBackingScale,
+                    surfaceIsFlipped, mSamplingFilter, mSpecializeVideo,
+                    surface, mColor, mIsDRM, IsVideo(lock));
 }
 
 CALayer* NativeLayerCA::UnderlyingCALayer(WhichRepresentation aRepresentation) {
@@ -1730,10 +1723,10 @@ bool NativeLayerCA::Representation::ApplyChanges(
     NativeLayerCA::UpdateType aUpdate, const IntSize& aSize, bool aIsOpaque,
     const IntPoint& aPosition, const Matrix4x4& aTransform,
     const IntRect& aDisplayRect, const Maybe<IntRect>& aClipRect,
-    float aBackingScale, bool aSurfaceIsFlipped,
-    gfx::SamplingFilter aSamplingFilter, bool aSpecializeVideo,
-    CFTypeRefPtr<IOSurfaceRef> aFrontSurface, CFTypeRefPtr<CGColorRef> aColor,
-    bool aIsDRM, bool aIsVideo) {
+    const Maybe<gfx::RoundedRect>& aRoundedClip, float aBackingScale,
+    bool aSurfaceIsFlipped, gfx::SamplingFilter aSamplingFilter,
+    bool aSpecializeVideo, CFTypeRefPtr<IOSurfaceRef> aFrontSurface,
+    CFTypeRefPtr<CGColorRef> aColor, bool aIsDRM, bool aIsVideo) {
   // If we have an OnlyVideo update, handle it and early exit.
   if (aUpdate == UpdateType::OnlyVideo) {
     // If we don't have any updates to do, exit early with success. This is
@@ -1784,6 +1777,8 @@ bool NativeLayerCA::Representation::ApplyChanges(
     mOpaquenessTintLayer = nil;
     [mWrappingCALayer release];
     mWrappingCALayer = nil;
+    [mRoundedClipCALayer release];
+    mRoundedClipCALayer = nil;
   }
 
   bool layerNeedsInitialization = false;
@@ -1796,10 +1791,20 @@ bool NativeLayerCA::Representation::ApplyChanges(
     mWrappingCALayer.contentsGravity = kCAGravityTopLeft;
     mWrappingCALayer.edgeAntialiasingMask = 0;
 
+    mRoundedClipCALayer = [[CALayer layer] retain];
+    mRoundedClipCALayer.position = CGPointZero;
+    mRoundedClipCALayer.bounds = CGRectZero;
+    mRoundedClipCALayer.anchorPoint = CGPointZero;
+    mRoundedClipCALayer.contentsGravity = kCAGravityTopLeft;
+    mRoundedClipCALayer.edgeAntialiasingMask = 0;
+    mRoundedClipCALayer.masksToBounds = NO;
+
+    [mWrappingCALayer addSublayer:mRoundedClipCALayer];
+
     if (aColor) {
-      // Color layers set a color on the wrapping layer and don't get a content
+      // Color layers set a color on the clip layer and don't get a content
       // layer.
-      mWrappingCALayer.backgroundColor = aColor.get();
+      mRoundedClipCALayer.backgroundColor = aColor.get();
     } else {
       if (aSpecializeVideo) {
 #ifdef NIGHTLY_BUILD
@@ -1846,7 +1851,7 @@ bool NativeLayerCA::Representation::ApplyChanges(
         [mContentCALayer setContentsOpaque:aIsOpaque];
       }
 
-      [mWrappingCALayer addSublayer:mContentCALayer];
+      [mRoundedClipCALayer addSublayer:mContentCALayer];
     }
   }
 
@@ -1868,7 +1873,7 @@ bool NativeLayerCA::Representation::ApplyChanges(
       mOpaquenessTintLayer.backgroundColor =
           CGColorCreateGenericRGB(1, 0, 0, 0.5);
     }
-    [mWrappingCALayer addSublayer:mOpaquenessTintLayer];
+    [mRoundedClipCALayer addSublayer:mOpaquenessTintLayer];
   } else if (!shouldTintOpaqueness && mOpaquenessTintLayer) {
     [mOpaquenessTintLayer removeFromSuperlayer];
     [mOpaquenessTintLayer release];
@@ -1898,8 +1903,8 @@ bool NativeLayerCA::Representation::ApplyChanges(
   }
 
   if (mMutatedBackingScale || mMutatedPosition || mMutatedDisplayRect ||
-      mMutatedClipRect || mMutatedTransform || mMutatedSurfaceIsFlipped ||
-      mMutatedSize || layerNeedsInitialization) {
+      mMutatedClipRect || mMutatedRoundedClipRect || mMutatedTransform ||
+      mMutatedSurfaceIsFlipped || mMutatedSize || layerNeedsInitialization) {
     Maybe<CGRect> scaledClipRect = CalculateClipGeometry(
         aSize, aPosition, aTransform, aDisplayRect, aClipRect, aBackingScale);
 
@@ -1915,11 +1920,81 @@ bool NativeLayerCA::Representation::ApplyChanges(
         CGRectMake(0, 0, useClipRect.size.width, useClipRect.size.height);
     mWrappingCALayer.masksToBounds = scaledClipRect.isSome();
 
+    // Default the clip rect for the rounded rect clip layer to be the
+    // same as the wrapping layer clip. This ensures that if it's not used,
+    // and the background color is applied to this layer, it draws correctly.
+    CGRect rrClipRect =
+        CGRectMake(0, 0, useClipRect.size.width, useClipRect.size.height);
+
+    // We currently support only the easy case here (where the radii is uniform
+    // or zero). If a clip is supplied with non-uniform, non-zero radii we'll
+    // silently render incorrectly. However, WR only promotes compositor clips
+    // that match this criteria, so we won't hit an incorrect rendering path due
+    // to the higher level check.
+    // https://bugzilla.mozilla.org/show_bug.cgi?id=1960515#c2 has details on
+    // supporting the harder cases.
+
+    // Reset the rounded clip layer params to disabled, in case they were
+    // mutated and don't get selected below.
+    mRoundedClipCALayer.cornerRadius = 0.0f;
+    mRoundedClipCALayer.masksToBounds = NO;
+    mRoundedClipCALayer.maskedCorners = 0;
+
+    if (aRoundedClip.isSome()) {
+      // Select which corner(s) the rounded clip should be applied to
+      // Select from the corners which is the maximum radius (since we know
+      // they are either uniform or zero).
+      CACornerMask maskedCorners = 0;
+      auto effectiveRadius = 0.0f;
+      if (aRoundedClip->corners.radii[0].width > 0.0) {
+        maskedCorners |= kCALayerMinXMinYCorner;
+        effectiveRadius =
+            std::max(effectiveRadius, aRoundedClip->corners.radii[0].width);
+      }
+      if (aRoundedClip->corners.radii[1].width > 0.0) {
+        maskedCorners |= kCALayerMaxXMinYCorner;
+        effectiveRadius =
+            std::max(effectiveRadius, aRoundedClip->corners.radii[1].width);
+      }
+      if (aRoundedClip->corners.radii[2].width > 0.0) {
+        maskedCorners |= kCALayerMaxXMaxYCorner;
+        effectiveRadius =
+            std::max(effectiveRadius, aRoundedClip->corners.radii[2].width);
+      }
+      if (aRoundedClip->corners.radii[3].width > 0.0) {
+        maskedCorners |= kCALayerMinXMaxYCorner;
+        effectiveRadius =
+            std::max(effectiveRadius, aRoundedClip->corners.radii[3].width);
+      }
+
+      // Only create a rounded clip mask if we had 1+ non-zero corner radius
+      if (maskedCorners != 0) {
+        rrClipRect.origin.x = aRoundedClip->rect.x / aBackingScale;
+        rrClipRect.origin.y = aRoundedClip->rect.y / aBackingScale;
+        rrClipRect.size.width = aRoundedClip->rect.width / aBackingScale;
+        rrClipRect.size.height = aRoundedClip->rect.height / aBackingScale;
+
+        // Move in to local space relative to the parent wrapping layer
+        rrClipRect.origin.x -= useClipRect.origin.x;
+        rrClipRect.origin.y -= useClipRect.origin.y;
+
+        mRoundedClipCALayer.cornerRadius = effectiveRadius / aBackingScale;
+        mRoundedClipCALayer.masksToBounds = YES;
+        mRoundedClipCALayer.maskedCorners = maskedCorners;
+      }
+    }
+
+    // Position the rounded clip layer in the right space
+    mRoundedClipCALayer.position = rrClipRect.origin;
+    mRoundedClipCALayer.bounds =
+        CGRectMake(0, 0, rrClipRect.size.width, rrClipRect.size.height);
+
     if (mContentCALayer) {
       Matrix4x4 transform = aTransform;
       transform.PreTranslate(aPosition.x, aPosition.y, 0);
-      transform.PostTranslate((-useClipRect.origin.x * aBackingScale),
-                              (-useClipRect.origin.y * aBackingScale), 0);
+      transform.PostTranslate(
+          ((-useClipRect.origin.x - rrClipRect.origin.x) * aBackingScale),
+          ((-useClipRect.origin.y - rrClipRect.origin.y) * aBackingScale), 0);
 
       if (aSurfaceIsFlipped) {
         transform.PreTranslate(0, aSize.height, 0).PreScale(1, -1, 1);
@@ -2006,6 +2081,7 @@ bool NativeLayerCA::Representation::ApplyChanges(
   mMutatedSurfaceIsFlipped = false;
   mMutatedDisplayRect = false;
   mMutatedClipRect = false;
+  mMutatedRoundedClipRect = false;
   mMutatedFrontSurface = false;
   mMutatedSamplingFilter = false;
   mMutatedSpecializeVideo = false;
@@ -2023,8 +2099,8 @@ NativeLayerCA::UpdateType NativeLayerCA::Representation::HasUpdate(
   // This check intentionally skips mMutatedFrontSurface. We'll check it later
   // to see if we can attempt an OnlyVideo update.
   if (mMutatedPosition || mMutatedTransform || mMutatedDisplayRect ||
-      mMutatedClipRect || mMutatedBackingScale || mMutatedSize ||
-      mMutatedSurfaceIsFlipped || mMutatedSamplingFilter ||
+      mMutatedClipRect || mMutatedRoundedClipRect || mMutatedBackingScale ||
+      mMutatedSize || mMutatedSurfaceIsFlipped || mMutatedSamplingFilter ||
       mMutatedSpecializeVideo || mMutatedIsDRM) {
     return UpdateType::All;
   }
@@ -2045,45 +2121,6 @@ bool NativeLayerCA::WillUpdateAffectLayers(
   MutexAutoLock lock(mMutex);
   auto& r = GetRepresentation(aRepresentation);
   return r.mMutatedSpecializeVideo || !r.UnderlyingCALayer();
-}
-
-// Called when mMutex is already being held by the current thread.
-Maybe<NativeLayerCA::SurfaceWithInvalidRegion>
-NativeLayerCA::GetUnusedSurfaceAndCleanUp(const MutexAutoLock& aProofOfLock) {
-  std::vector<SurfaceWithInvalidRegionAndCheckCount> usedSurfaces;
-  Maybe<SurfaceWithInvalidRegion> unusedSurface;
-
-  // Separate mSurfaces into used and unused surfaces.
-  for (auto& surf : mSurfaces) {
-    if (IOSurfaceIsInUse(surf.mEntry.mSurface.get())) {
-      surf.mCheckCount++;
-      if (surf.mCheckCount < 10) {
-        usedSurfaces.push_back(std::move(surf));
-      } else {
-        // The window server has been holding on to this surface for an
-        // unreasonably long time. This is known to happen sometimes, for
-        // example in occluded windows or after a GPU switch. In that case,
-        // release our references to the surface so that it doesn't look like
-        // we're trying to keep it alive.
-        mSurfacePoolHandle->ReturnSurfaceToPool(
-            std::move(surf.mEntry.mSurface));
-      }
-    } else {
-      if (unusedSurface) {
-        // Multiple surfaces are unused. Keep the most recent one and release
-        // any earlier ones. The most recent one requires the least amount of
-        // copying during partial repaints.
-        mSurfacePoolHandle->ReturnSurfaceToPool(
-            std::move(unusedSurface->mSurface));
-      }
-      unusedSurface = Some(std::move(surf.mEntry));
-    }
-  }
-
-  // Put the used surfaces back into mSurfaces.
-  mSurfaces = std::move(usedSurfaces);
-
-  return unusedSurface;
 }
 
 bool DownscaleTargetNLRS::DownscaleFrom(

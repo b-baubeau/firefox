@@ -30,7 +30,7 @@ std::optional<AudioDecoderG722::Config> AudioDecoderG722::SdpToConfig(
   if (absl::EqualsIgnoreCase(format.name, "G722") &&
       format.clockrate_hz == 8000 &&
       (format.num_channels == 1 || format.num_channels == 2)) {
-    return Config{rtc::dchecked_cast<int>(format.num_channels)};
+    return Config{dchecked_cast<int>(format.num_channels)};
   }
   return std::nullopt;
 }
@@ -43,7 +43,7 @@ void AudioDecoderG722::AppendSupportedDecoders(
 std::unique_ptr<AudioDecoder> AudioDecoderG722::MakeAudioDecoder(
     Config config,
     std::optional<AudioCodecPairId> /*codec_pair_id*/,
-    const FieldTrialsView* field_trials) {
+    const FieldTrialsView* /* field_trials */) {
   if (!config.IsOk()) {
     RTC_DCHECK_NOTREACHED();
     return nullptr;

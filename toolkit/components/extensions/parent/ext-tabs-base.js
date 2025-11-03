@@ -525,6 +525,15 @@ class TabBase {
   }
 
   /**
+   * @property {integer} groupId
+   *        @readonly
+   *        @abstract
+   */
+  get groupId() {
+    throw new Error("Not implemented");
+  }
+
+  /**
    * Returns true if this tab matches the the given query info object. Omitted
    * or null have no effect on the match.
    *
@@ -565,6 +574,8 @@ class TabBase {
    *        than an exact value match, and will do so in the future.
    * @param {MatchPattern} [queryInfo.url]
    *        Requires the tab's URL to match the given MatchPattern object.
+   * @param {integer} [queryInfo.groupId]
+   *        Matches against the exact value of the tab's `groupId` attribute.
    *
    * @returns {boolean}
    *        True if the tab matches the query.
@@ -581,6 +592,7 @@ class TabBase {
       "openerTabId",
       "pinned",
       "status",
+      "groupId",
     ];
 
     function checkProperty(prop, obj) {
@@ -665,6 +677,7 @@ class TabBase {
       isInReaderMode: this.isInReaderMode,
       sharingState: this.sharingState,
       successorTabId: this.successorTabId,
+      groupId: this.groupId,
       cookieStoreId: this.cookieStoreId,
     };
 
@@ -1188,9 +1201,6 @@ class WindowBase {
     return undefined;
   }
 
-  // The JSDoc validator does not support @returns tags in abstract functions or
-  // star functions without return statements.
-  /* eslint-disable valid-jsdoc */
   /**
    * Returns the window state of the given window.
    *
@@ -1243,7 +1253,6 @@ class WindowBase {
   getTabAtIndex(_index) {
     throw new Error("Not implemented");
   }
-  /* eslint-enable valid-jsdoc */
 }
 
 Object.assign(WindowBase, { WINDOW_ID_NONE, WINDOW_ID_CURRENT });
@@ -1358,9 +1367,6 @@ class TabTrackerBase extends EventEmitter {
     throw new Error("Not implemented");
   }
 
-  // The JSDoc validator does not support @returns tags in abstract functions or
-  // star functions without return statements.
-  /* eslint-disable valid-jsdoc */
   /**
    * Returns the numeric ID for the given native tab.
    *
@@ -1397,14 +1403,13 @@ class TabTrackerBase extends EventEmitter {
    * Returns basic information about the tab and window that the given browser
    * belongs to.
    *
-   * @param {XULElement} browser
+   * @param {XULElement} _browser
    *        The XUL browser element for which to return data.
    *
    * @returns {BrowserData}
    * @abstract
    */
-  /* eslint-enable valid-jsdoc */
-  getBrowserData() {
+  getBrowserData(_browser) {
     throw new Error("Not implemented");
   }
 
@@ -1499,19 +1504,15 @@ class WindowTrackerBase extends EventEmitter {
     return documentElement.getAttribute("windowtype") === "navigator:browser";
   }
 
-  // The JSDoc validator does not support @returns tags in abstract functions or
-  // star functions without return statements.
-  /* eslint-disable valid-jsdoc */
   /**
    * Returns an iterator for all currently active browser windows.
    *
-   * @param {boolean} [includeInomplete = false]
+   * @param {boolean} [includeIncomplete = false]
    *        If true, include browser windows which are not yet fully loaded.
    *        Otherwise, only include windows which are.
    *
    * @returns {Iterator<DOMWindow>}
    */
-  /* eslint-enable valid-jsdoc */
   *browserWindows(includeIncomplete = false) {
     // The window type parameter is only available once the window's document
     // element has been created. This means that, when looking for incomplete
@@ -1600,7 +1601,7 @@ class WindowTrackerBase extends EventEmitter {
    *
    * @param {integer} id
    *        The ID of the window to return.
-   * @param {BaseContext} context
+   * @param {BaseContext} [context]
    *        The extension context for which the matching is being performed.
    *        Used to determine the current window for relevant properties.
    * @param {boolean} [strict = true]
@@ -2068,9 +2069,6 @@ class TabManagerBase {
     return this.getWrapper(nativeTab).convert(fallbackTabSize);
   }
 
-  // The JSDoc validator does not support @returns tags in abstract functions or
-  // star functions without return statements.
-  /* eslint-disable valid-jsdoc */
   /**
    * Returns an iterator of TabBase objects which match the given query info.
    *
@@ -2231,9 +2229,6 @@ class WindowManagerBase {
     );
   }
 
-  // The JSDoc validator does not support @returns tags in abstract functions or
-  // star functions without return statements.
-  /* eslint-disable valid-jsdoc */
   /**
    * Returns an iterator of WindowBase objects which match the given query info.
    *
@@ -2320,7 +2315,6 @@ class WindowManagerBase {
   wrapWindow(_window) {
     throw new Error("Not implemented");
   }
-  /* eslint-enable valid-jsdoc */
 }
 
 function getUserContextIdForCookieStoreId(

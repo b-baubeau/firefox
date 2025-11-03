@@ -45,6 +45,7 @@
 #include "mozilla/gfx/GPUProcessManager.h"
 #include "mozilla/gfx/gfxVars.h"
 #include "mozilla/layers/APZCCallbackHelper.h"
+#include "mozilla/layers/AsyncDragMetrics.h"
 #include "mozilla/layers/TouchActionHelper.h"
 #include "mozilla/layers/APZEventState.h"
 #include "mozilla/layers/APZInputBridge.h"
@@ -69,6 +70,7 @@
 #include "nsIAppWindow.h"
 #include "nsIBaseWindow.h"
 #include "nsIContent.h"
+#include "nsIDOMWindowUtils.h"
 #include "nsIScreenManager.h"
 #include "nsISimpleEnumerator.h"
 #include "nsIWidgetListener.h"
@@ -115,9 +117,9 @@ int32_t nsIWidget::sPointerIdCounter = 0;
 
 // Some statics from nsIWidget.h
 /*static*/
-uint64_t AutoObserverNotifier::sObserverId = 0;
-MOZ_RUNINIT /*static*/ nsTHashMap<uint64_t, nsCOMPtr<nsIObserver>>
-    AutoObserverNotifier::sSavedObservers;
+uint64_t AutoSynthesizedEventCallbackNotifier::sCallbackId = 0;
+MOZ_RUNINIT nsTHashMap<uint64_t, nsCOMPtr<nsISynthesizedEventCallback>>
+    AutoSynthesizedEventCallbackNotifier::sSavedCallbacks;
 
 // The maximum amount of time to let the EnableDragDrop runnable wait in the
 // idle queue before timing out and moving it to the regular queue. Value is in
@@ -444,6 +446,30 @@ void nsIWidget::RemoveAllChildren() {
   }
 }
 
+void nsBaseWidget::DynamicToolbarOffsetChanged(
+    mozilla::ScreenIntCoord aOffset) {
+  if (mCompositorBridgeChild) {
+    mCompositorBridgeChild->SendDynamicToolbarOffsetChanged(aOffset);
+  }
+}
+
+LayoutDeviceIntRect nsIWidget::MaybeRoundToDisplayPixels(
+    const LayoutDeviceIntRect& aRect, TransparencyMode aTransparency,
+    int32_t aRound) {
+  if (aRound == 1) {
+    return aRect;
+  }
+
+  // If the widget doesn't support transparency, we prefer truncating to
+  // ceiling, so that we don't have extra pixels not painted by our frame.
+  auto size = aTransparency == TransparencyMode::Opaque
+                  ? aRect.Size().TruncatedToMultiple(aRound)
+                  : aRect.Size().CeiledToMultiple(aRound);
+  Unused << NS_WARN_IF(aTransparency == TransparencyMode::Opaque &&
+                       size != aRect.Size());
+  return {aRect.TopLeft().RoundedToMultiple(aRound), size};
+}
+
 //-------------------------------------------------------------------------
 //
 // Accessor functions to get/set the client data
@@ -499,10 +525,9 @@ already_AddRefed<nsIWidget> nsBaseWidget::CreateChild(
 
 // Attach a view to our widget which we'll send events to.
 void nsBaseWidget::AttachViewToTopLevel(bool aUseAttachedEvents) {
-  NS_ASSERTION((mWindowType == WindowType::TopLevel ||
-                mWindowType == WindowType::Dialog ||
-                mWindowType == WindowType::Invisible ||
-                mWindowType == WindowType::Child),
+  NS_ASSERTION(mWindowType == WindowType::TopLevel ||
+                   mWindowType == WindowType::Dialog ||
+                   mWindowType == WindowType::Invisible,
                "Can't attach to window of that type");
 
   mUseAttachedEvents = aUseAttachedEvents;
@@ -587,8 +612,8 @@ nsIntSize nsIWidget::CustomCursorSize(const Cursor& aCursor) {
   return {width, height};
 }
 
-LayoutDeviceIntSize nsIWidget::ClientToWindowSizeDifference() {
-  auto margin = ClientToWindowMargin();
+LayoutDeviceIntSize nsIWidget::NormalSizeModeClientToWindowSizeDifference() {
+  auto margin = NormalSizeModeClientToWindowMargin();
   MOZ_ASSERT(margin.top >= 0, "Window should be bigger than client area");
   MOZ_ASSERT(margin.left >= 0, "Window should be bigger than client area");
   MOZ_ASSERT(margin.right >= 0, "Window should be bigger than client area");
@@ -921,18 +946,18 @@ nsresult nsBaseWidget::MakeFullScreen(bool aFullScreen) {
 }
 
 nsBaseWidget::AutoLayerManagerSetup::AutoLayerManagerSetup(
-    nsBaseWidget* aWidget, gfxContext* aTarget, BufferMode aDoubleBuffering)
+    nsBaseWidget* aWidget, gfxContext* aTarget)
     : mWidget(aWidget) {
   WindowRenderer* renderer = mWidget->GetWindowRenderer();
-  if (renderer->AsFallback()) {
-    mRenderer = renderer->AsFallback();
-    mRenderer->SetTarget(aTarget, aDoubleBuffering);
+  if (auto* fallback = renderer->AsFallback()) {
+    mRenderer = fallback;
+    mRenderer->SetTarget(aTarget);
   }
 }
 
 nsBaseWidget::AutoLayerManagerSetup::~AutoLayerManagerSetup() {
   if (mRenderer) {
-    mRenderer->SetTarget(nullptr, mozilla::layers::BufferMode::BUFFER_NONE);
+    mRenderer->SetTarget(nullptr);
   }
 }
 
@@ -952,8 +977,8 @@ bool nsBaseWidget::UseAPZ() const {
     return false;
   }
 
-  // Always use APZ for top-level windows
-  if (mWindowType == WindowType::TopLevel || mWindowType == WindowType::Child) {
+  // Always use APZ for top-level windows. XXX what about Dialog?
+  if (mWindowType == WindowType::TopLevel) {
     return true;
   }
 
@@ -969,7 +994,9 @@ bool nsBaseWidget::UseAPZ() const {
   if (HasRemoteContent()) {
     return mWindowType == WindowType::Dialog ||
            mWindowType == WindowType::Popup;
-  } else if (StaticPrefs::apz_popups_without_remote_enabled()) {
+  }
+
+  if (StaticPrefs::apz_popups_without_remote_enabled()) {
     return mWindowType == WindowType::Popup;
   }
 
@@ -1213,12 +1240,12 @@ class DispatchInputOnControllerThread : public Runnable {
   const APZOnly mAPZOnly;
 };
 
-void nsBaseWidget::DispatchTouchInput(MultiTouchInput& aInput,
-                                      uint16_t aInputSource) {
+void nsBaseWidget::DispatchTouchInput(MultiTouchInput& aInput) {
   MOZ_ASSERT(NS_IsMainThread());
-  MOZ_ASSERT(aInputSource ==
+  MOZ_ASSERT(aInput.mInputSource ==
                  mozilla::dom::MouseEvent_Binding::MOZ_SOURCE_TOUCH ||
-             aInputSource == mozilla::dom::MouseEvent_Binding::MOZ_SOURCE_PEN);
+             aInput.mInputSource ==
+                 mozilla::dom::MouseEvent_Binding::MOZ_SOURCE_PEN);
   if (mAPZC) {
     MOZ_ASSERT(APZThreadUtils::IsControllerThread());
 
@@ -1227,10 +1254,10 @@ void nsBaseWidget::DispatchTouchInput(MultiTouchInput& aInput,
       return;
     }
 
-    WidgetTouchEvent event = aInput.ToWidgetEvent(this, aInputSource);
+    WidgetTouchEvent event = aInput.ToWidgetEvent(this);
     ProcessUntransformedAPZEvent(&event, result);
   } else {
-    WidgetTouchEvent event = aInput.ToWidgetEvent(this, aInputSource);
+    WidgetTouchEvent event = aInput.ToWidgetEvent(this);
 
     nsEventStatus status;
     DispatchEvent(&event, status);
@@ -1452,6 +1479,7 @@ already_AddRefed<WebRenderLayerManager> nsBaseWidget::CreateCompositorSession(
       options.SetAllowSoftwareWebRenderOGL(
           gfx::gfxVars::AllowSoftwareWebRenderOGL());
     }
+    options.SetAllowNativeCompositor(WidgetTypeSupportsNativeCompositing());
 #endif
 
 #ifdef MOZ_WIDGET_ANDROID
@@ -1620,13 +1648,6 @@ void nsBaseWidget::ClearCachedWebrenderResources() {
     return;
   }
   mWindowRenderer->AsWebRender()->ClearCachedResources();
-}
-
-void nsBaseWidget::ClearWebrenderAnimationResources() {
-  if (!mWindowRenderer || !mWindowRenderer->AsWebRender()) {
-    return;
-  }
-  mWindowRenderer->AsWebRender()->ClearAnimationResources();
 }
 
 bool nsBaseWidget::SetNeedFastSnaphot() {
@@ -2107,10 +2128,10 @@ nsBaseWidget::GetDesktopToDeviceScaleByScreen() {
       ->GetDesktopToDeviceScale();
 }
 
-nsresult nsIWidget::SynthesizeNativeTouchTap(LayoutDeviceIntPoint aPoint,
-                                             bool aLongTap,
-                                             nsIObserver* aObserver) {
-  AutoObserverNotifier notifier(aObserver, "touchtap");
+nsresult nsIWidget::SynthesizeNativeTouchTap(
+    LayoutDeviceIntPoint aPoint, bool aLongTap,
+    nsISynthesizedEventCallback* aCallback) {
+  AutoSynthesizedEventCallbackNotifier notifier(aCallback);
 
   if (sPointerIdCounter > TOUCH_INJECT_MAX_POINTS) {
     sPointerIdCounter = 0;
@@ -2146,7 +2167,7 @@ nsresult nsIWidget::SynthesizeNativeTouchTap(LayoutDeviceIntPoint aPoint,
     }
     mLongTapTimer->InitWithNamedFuncCallback(
         OnLongTapTimerCallback, this, timeout, nsITimer::TYPE_REPEATING_SLACK,
-        "nsIWidget::SynthesizeNativeTouchTap");
+        "nsIWidget::SynthesizeNativeTouchTap"_ns);
   }
 
   // If we already have a long tap pending, cancel it. We only allow one long
@@ -2157,7 +2178,7 @@ nsresult nsIWidget::SynthesizeNativeTouchTap(LayoutDeviceIntPoint aPoint,
   }
 
   mLongTapTouchPoint = MakeUnique<LongTapInfo>(
-      pointerId, aPoint, TimeDuration::FromMilliseconds(elapse), aObserver);
+      pointerId, aPoint, TimeDuration::FromMilliseconds(elapse), aCallback);
   notifier.SkipNotification();  // we'll do it in the long-tap callback
   return NS_OK;
 }
@@ -2178,8 +2199,8 @@ void nsIWidget::OnLongTapTimerCallback(nsITimer* aTimer, void* aClosure) {
     return;
   }
 
-  AutoObserverNotifier notifier(self->mLongTapTouchPoint->mObserver,
-                                "touchtap");
+  AutoSynthesizedEventCallbackNotifier notifier(
+      self->mLongTapTouchPoint->mCallback);
 
   // finished, remove the touch point
   self->mLongTapTimer->Cancel();
@@ -2199,23 +2220,6 @@ float nsIWidget::GetFallbackDPI() {
 CSSToLayoutDeviceScale nsIWidget::GetFallbackDefaultScale() {
   RefPtr<const Screen> s = ScreenManager::GetSingleton().GetPrimaryScreen();
   return s->GetCSSToLayoutDeviceScale(Screen::IncludeOSZoom::No);
-}
-
-nsresult nsIWidget::ClearNativeTouchSequence(nsIObserver* aObserver) {
-  AutoObserverNotifier notifier(aObserver, "cleartouch");
-
-  // XXX This is odd.  This is called by the constructor of nsIWidget.  However,
-  //     at that point, nsIWidget::mLongTapTimer must be nullptr.  Therefore,
-  //     this must do nothing at initializing the instance.
-  if (!mLongTapTimer) {
-    return NS_OK;
-  }
-  mLongTapTimer->Cancel();
-  mLongTapTimer = nullptr;
-  SynthesizeNativeTouchPoint(mLongTapTouchPoint->mPointerId, TOUCH_CANCEL,
-                             mLongTapTouchPoint->mPosition, 0, 0, nullptr);
-  mLongTapTouchPoint = nullptr;
-  return NS_OK;
 }
 
 MultiTouchInput nsBaseWidget::UpdateSynthesizedTouchState(
@@ -2492,6 +2496,11 @@ bool nsBaseWidget::MayStartSwipeForNonAPZ(const PanGestureInput& aPanInput) {
   }
 
   return true;
+}
+
+LayersId nsBaseWidget::GetLayersId() const {
+  return mCompositorSession ? mCompositorSession->RootLayerTreeId()
+                            : LayersId{0};
 }
 
 const IMENotificationRequests& nsIWidget::IMENotificationRequestsRef() {

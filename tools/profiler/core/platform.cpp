@@ -49,6 +49,7 @@
 #include "mozilla/Maybe.h"
 #include "mozilla/MozPromise.h"
 #include "mozilla/Perfetto.h"
+#include "nsCExternalHandlerService.h"
 #include "nsCOMPtr.h"
 #include "nsDebug.h"
 #include "nsISupports.h"
@@ -58,14 +59,16 @@
 #include "ETWTools.h"
 
 #include "js/ProfilingFrameIterator.h"
+#include "memory_counter.h"
 #include "memory_hooks.h"
-#include "mozilla/ArrayUtils.h"
+#include "memory_markers.h"
+#include "mozilla/ArrayAlgorithm.h"
 #include "mozilla/AutoProfilerLabel.h"
 #include "mozilla/BaseAndGeckoProfilerDetail.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/ExtensionPolicyService.h"
 #include "mozilla/extensions/WebExtensionPolicy.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/ProcesstoolsMetrics.h"
 #include "mozilla/Monitor.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/Printf.h"
@@ -310,36 +313,48 @@ class GeckoJavaSampler
     return profiler_time();
   };
 
-  static void JavaStringArrayToCharArray(jni::ObjectArray::Param& aJavaArray,
-                                         Vector<const char*>& aCharArray,
-                                         JNIEnv* aJni) {
+  static void JavaStringArrayToCharArray(
+      jni::ObjectArray::Param& aJavaArray,
+      Vector<UniqueFreePtr<char>>& aCharArray, JNIEnv* aJni) {
     int arraySize = aJavaArray->Length();
     for (int i = 0; i < arraySize; i++) {
       jstring javaString =
           (jstring)(aJni->GetObjectArrayElement(aJavaArray.Get(), i));
       const char* filterString = aJni->GetStringUTFChars(javaString, 0);
-      // FIXME. These strings are leaked.
-      MOZ_RELEASE_ASSERT(aCharArray.append(filterString));
+      if (filterString != nullptr) {
+        int filterStringLen = aJni->GetStringUTFLength(javaString);
+        MOZ_RELEASE_ASSERT(
+            aCharArray.append(strndup(filterString, filterStringLen)));
+        aJni->ReleaseStringUTFChars(javaString, filterString);
+      }
     }
   }
 
   static void StartProfiler(jni::ObjectArray::Param aFiltersArray,
                             jni::ObjectArray::Param aFeaturesArray) {
     JNIEnv* jni = jni::GetEnvForThread();
-    Vector<const char*> filtersTemp;
-    Vector<const char*> featureStringArray;
+    Vector<UniqueFreePtr<char>> filtersTemp;
+    Vector<UniqueFreePtr<char>> featureStringArray;
 
     JavaStringArrayToCharArray(aFiltersArray, filtersTemp, jni);
     JavaStringArrayToCharArray(aFeaturesArray, featureStringArray, jni);
 
     uint32_t features = 0;
-    features = ParseFeaturesFromStringArray(featureStringArray.begin(),
-                                            featureStringArray.length());
+    auto convertToPtr = [](const UniqueFreePtr<char>& ptr) -> const char* {
+      return ptr.get();
+    };
+    auto featureStringArrayPtr =
+        mozilla::TransformIntoNewArray(featureStringArray, convertToPtr);
+    features = ParseFeaturesFromStringArray(featureStringArrayPtr.Elements(),
+                                            featureStringArrayPtr.Length());
 
     // 128 * 1024 * 1024 is the entries preset that is given in
     // devtools/client/performance-new/shared/background.sys.mjs
+    auto filtersTempPtr =
+        mozilla::TransformIntoNewArray(filtersTemp, convertToPtr);
     profiler_start(PowerOfTwo32(128 * 1024 * 1024), 5.0, features,
-                   filtersTemp.begin(), filtersTemp.length(), 0, Nothing());
+                   filtersTempPtr.Elements(), filtersTempPtr.Length(), 0,
+                   Nothing());
   }
 
   static void StopProfiler(jni::Object::Param aGeckoResult) {
@@ -420,8 +435,10 @@ static uint32_t AvailableFeatures() {
   }
 #else
   // The memory hooks are not available.
-  ProfilerFeature::ClearMemory(features);
   ProfilerFeature::ClearNativeAllocations(features);
+#endif
+#if !defined(MOZ_MEMORY) or !defined(MOZ_PROFILER_MEMORY)
+  ProfilerFeature::ClearMemory(features);
 #endif
 
 #if !defined(GP_OS_windows)
@@ -1199,6 +1216,10 @@ class ActivePS {
         "mMaybePowerCounters should have been deleted before ~ActivePS()");
     MOZ_ASSERT(!mMaybeCPUFreq,
                "mMaybeCPUFreq should have been deleted before ~ActivePS()");
+#if defined(MOZ_MEMORY) && defined(MOZ_PROFILER_MEMORY)
+    MOZ_ASSERT(!mMemoryCounter,
+               "mMemoryCounter should have been deleted before ~ActivePS()");
+#endif
 
 #if !defined(RELEASE_OR_BETA)
     if (ShouldInterposeIOs()) {
@@ -1217,6 +1238,11 @@ class ActivePS {
       }
     }
 #endif
+
+#if defined(MOZ_PROFILER_MEMORY) && defined(MOZJEMALLOC_PROFILING_CALLBACKS)
+    unregister_profiler_memory_callbacks();
+#endif
+
     if (mProfileBufferChunkManager) {
       // We still control the chunk manager, remove it from the core buffer.
       profiler_get_core_buffer().ResetChunkManager();
@@ -1287,6 +1313,14 @@ class ActivePS {
       delete sInstance->mMaybeCPUFreq;
       sInstance->mMaybeCPUFreq = nullptr;
     }
+
+#if defined(MOZ_MEMORY) && defined(MOZ_PROFILER_MEMORY)
+    if (sInstance->mMemoryCounter) {
+      locked_profiler_remove_sampled_counter(aLock,
+                                             sInstance->mMemoryCounter.get());
+      sInstance->mMemoryCounter = nullptr;
+    }
+#endif
 
     ProfilerBandwidthCounter* counter = CorePS::GetBandwidthCounter();
     if (counter && counter->IsRegistered()) {
@@ -1594,11 +1628,11 @@ class ActivePS {
   // This is a counter to collect process CPU utilization during profiling.
   // It cannot be a raw `ProfilerCounter` because we need to manually add/remove
   // it while the profiler lock is already held.
-  class ProcessCPUCounter final : public BaseProfilerCount {
+  class ProcessCPUCounter final : public AtomicProfilerCount {
    public:
     explicit ProcessCPUCounter(PSLockRef aLock)
-        : BaseProfilerCount("processCPU", &mCounter, nullptr, "CPU",
-                            "Process CPU utilization") {
+        : AtomicProfilerCount("processCPU", &mCounter, nullptr, "CPU",
+                              "Process CPU utilization") {
       // Adding on construction, so it's ready before the sampler starts.
       locked_profiler_add_sampled_counter(aLock, this);
       // Note: Removed from ActivePS::Destroy, because a lock is needed.
@@ -1759,17 +1793,19 @@ class ActivePS {
     return profiles;
   }
 
-#if defined(MOZ_REPLACE_MALLOC) && defined(MOZ_PROFILER_MEMORY)
-  static void SetMemoryCounter(const BaseProfilerCount* aMemoryCounter) {
+#if defined(MOZ_MEMORY) && defined(MOZ_PROFILER_MEMORY)
+  static void SetMemoryCounter(UniquePtr<BaseProfilerCount> aMemoryCounter,
+                               PSLockRef aLock) {
     MOZ_ASSERT(sInstance);
 
-    sInstance->mMemoryCounter = aMemoryCounter;
+    sInstance->mMemoryCounter = std::move(aMemoryCounter);
   }
 
-  static bool IsMemoryCounter(const BaseProfilerCount* aMemoryCounter) {
+  static bool IsMemoryCounter(const BaseProfilerCount* aMemoryCounter,
+                              PSLockRef aLock) {
     MOZ_ASSERT(sInstance);
 
-    return sInstance->mMemoryCounter == aMemoryCounter;
+    return sInstance->mMemoryCounter.get() == aMemoryCounter;
   }
 #endif
 
@@ -1871,8 +1907,8 @@ class ActivePS {
   };
   Vector<ExitProfile> mExitProfiles;
 
-#if defined(MOZ_REPLACE_MALLOC) && defined(MOZ_PROFILER_MEMORY)
-  Atomic<const BaseProfilerCount*> mMemoryCounter;
+#if defined(MOZ_MEMORY) && defined(MOZ_PROFILER_MEMORY)
+  UniquePtr<BaseProfilerCount> mMemoryCounter;
 #endif
 };
 
@@ -3097,25 +3133,18 @@ static void StreamCategories(SpliceableJSONWriter& aWriter) {
   //   },
   //   ...
   // ]
-
-#define CATEGORY_JSON_BEGIN_CATEGORY(name, labelAsString, color) \
-  aWriter.Start();                                               \
-  aWriter.StringProperty("name", labelAsString);                 \
-  aWriter.StringProperty("color", color);                        \
-  aWriter.StartArrayProperty("subcategories");
-#define CATEGORY_JSON_SUBCATEGORY(supercategory, name, labelAsString) \
-  aWriter.StringElement(labelAsString);
-#define CATEGORY_JSON_END_CATEGORY \
-  aWriter.EndArray();              \
-  aWriter.EndObject();
-
-  MOZ_PROFILING_CATEGORY_LIST(CATEGORY_JSON_BEGIN_CATEGORY,
-                              CATEGORY_JSON_SUBCATEGORY,
-                              CATEGORY_JSON_END_CATEGORY)
-
-#undef CATEGORY_JSON_BEGIN_CATEGORY
-#undef CATEGORY_JSON_SUBCATEGORY
-#undef CATEGORY_JSON_END_CATEGORY
+  for (const auto& categoryInfo :
+       mozilla::baseprofiler::GetProfilingCategoryList()) {
+    aWriter.Start();
+    aWriter.StringProperty("name", MakeStringSpan(categoryInfo.mName));
+    aWriter.StringProperty("color", MakeStringSpan(categoryInfo.mColor));
+    aWriter.StartArrayProperty("subcategories");
+    for (const auto& subcategoryName : categoryInfo.mSubcategoryNames) {
+      aWriter.StringElement(MakeStringSpan(subcategoryName));
+    }
+    aWriter.EndArray();
+    aWriter.EndObject();
+  }
 }
 
 static void StreamMarkerSchema(SpliceableJSONWriter& aWriter) {
@@ -3272,6 +3301,28 @@ static PreRecordedMetaInformation PreRecordMetaInformation(
 static void StreamMetaPlatformSampleUnits(PSLockRef aLock,
                                           SpliceableJSONWriter& aWriter);
 
+static void MaybeWriteRawStartTimeValue(SpliceableJSONWriter& aWriter,
+                                        const TimeStamp& aStartTime) {
+#ifdef XP_LINUX
+  aWriter.DoubleProperty(
+      "startTimeAsClockMonotonicNanosecondsSinceBoot",
+      static_cast<double>(aStartTime.RawClockMonotonicNanosecondsSinceBoot()));
+#endif
+
+#ifdef XP_DARWIN
+  aWriter.DoubleProperty(
+      "startTimeAsMachAbsoluteTimeNanoseconds",
+      static_cast<double>(aStartTime.RawMachAbsoluteTimeNanoseconds()));
+#endif
+
+#ifdef XP_WIN
+  Maybe<uint64_t> startTimeQPC = aStartTime.RawQueryPerformanceCounterValue();
+  if (startTimeQPC)
+    aWriter.DoubleProperty("startTimeAsQueryPerformanceCounterValue",
+                           static_cast<double>(*startTimeQPC));
+#endif
+}
+
 static void StreamMetaJSCustomObject(
     PSLockRef aLock, SpliceableJSONWriter& aWriter, bool aIsShuttingDown,
     const PreRecordedMetaInformation& aPreRecordedMetaInformation) {
@@ -3280,14 +3331,20 @@ static void StreamMetaJSCustomObject(
   aWriter.IntProperty("version", GECKO_PROFILER_FORMAT_VERSION);
 
   // The "startTime" field holds the number of milliseconds since midnight
-  // January 1, 1970 GMT. This grotty code computes (Now - (Now -
-  // ProcessStartTime)) to convert CorePS::ProcessStartTime() into that form.
-  // Note: This is the only absolute time in the profile! All other timestamps
-  // are relative to this startTime.
-  TimeDuration delta = TimeStamp::Now() - CorePS::ProcessStartTime();
-  aWriter.DoubleProperty(
-      "startTime",
-      static_cast<double>(PR_Now() / 1000.0 - delta.ToMilliseconds()));
+  // January 1, 1970 GMT (the "Unix epoch"). This grotty code computes (Now -
+  // (Now - ProcessStartTime)) to convert CorePS::ProcessStartTime() into that
+  // form. Note: This start time, and the platform-specific "raw start time",
+  // are the only absolute time values in the profile! All other timestamps are
+  // relative to this startTime.
+  TimeStamp startTime = CorePS::ProcessStartTime();
+  TimeStamp now = TimeStamp::Now();
+  double millisecondsSinceUnixEpoch = static_cast<double>(PR_Now()) / 1000.0;
+  double millisecondsSinceStartTime = (now - startTime).ToMilliseconds();
+  double millisecondsBetweenUnixEpochAndStartTime =
+      millisecondsSinceUnixEpoch - millisecondsSinceStartTime;
+  aWriter.DoubleProperty("startTime", millisecondsBetweenUnixEpochAndStartTime);
+
+  MaybeWriteRawStartTimeValue(aWriter, startTime);
 
   aWriter.DoubleProperty("profilingStartTime", (ActivePS::ProfilingStartTime() -
                                                 CorePS::ProcessStartTime())
@@ -3528,8 +3585,8 @@ struct JavaMarkerWithDetails {
     schema.SetTooltipLabel("{marker.name}");
     schema.SetChartLabel("{marker.data.name}");
     schema.SetTableLabel("{marker.name} - {marker.data.name}");
-    schema.AddKeyLabelFormatSearchable("name", "Details", MS::Format::String,
-                                       MS::Searchable::Searchable);
+    schema.AddKeyLabelFormat("name", "Details", MS::Format::String,
+                             MS::PayloadFlags::Searchable);
     return schema;
   }
 };
@@ -3747,7 +3804,9 @@ locked_profiler_stream_json_for_this_process(
 
   // Put page data
   aWriter.StartArrayProperty("pages");
-  { StreamPages(aLock, aWriter); }
+  {
+    StreamPages(aLock, aWriter);
+  }
   aWriter.EndArray();
   aProgressLogger.SetLocalProgress(6_pc, "Wrote pages");
 
@@ -4655,8 +4714,8 @@ void SamplerThread::Run() {
             buffer.AddEntry(ProfileBufferEntry::CounterId(counter));
             buffer.AddEntry(
                 ProfileBufferEntry::Time(counterSampleStartDeltaMs));
-#if defined(MOZ_REPLACE_MALLOC) && defined(MOZ_PROFILER_MEMORY)
-            if (ActivePS::IsMemoryCounter(counter)) {
+#if defined(MOZ_MEMORY) && defined(MOZ_PROFILER_MEMORY)
+            if (ActivePS::IsMemoryCounter(counter, lock)) {
               // For the memory counter, substract the size of our buffer to
               // avoid giving the misleading impression that the memory use
               // keeps on growing when it's just the profiler session that's
@@ -5151,10 +5210,10 @@ struct UnregisteredThreadLifetimeMarker {
   static MarkerSchema MarkerTypeDisplay() {
     using MS = MarkerSchema;
     MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.AddKeyFormatSearchable("Thread Id", MS::Format::Integer,
-                                  MS::Searchable::Searchable);
-    schema.AddKeyFormatSearchable("Thread Name", MS::Format::String,
-                                  MS::Searchable::Searchable);
+    schema.AddKeyFormat("Thread Id", MS::Format::Integer,
+                        MS::PayloadFlags::Searchable);
+    schema.AddKeyFormat("Thread Name", MS::Format::String,
+                        MS::PayloadFlags::Searchable);
     schema.AddKeyFormat("End Event", MS::Format::String);
     schema.AddStaticLabelValue(
         "Note",
@@ -5183,8 +5242,8 @@ struct UnregisteredThreadCPUMarker {
   static MarkerSchema MarkerTypeDisplay() {
     using MS = MarkerSchema;
     MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.AddKeyFormatSearchable("Thread Id", MS::Format::Integer,
-                                  MS::Searchable::Searchable);
+    schema.AddKeyFormat("Thread Id", MS::Format::Integer,
+                        MS::PayloadFlags::Searchable);
     schema.AddKeyFormat("CPU Time", MS::Format::Nanoseconds);
     schema.AddKeyFormat("CPU Utilization", MS::Format::Percentage);
     schema.SetChartLabel("{marker.data.CPU Utilization}");
@@ -5837,7 +5896,7 @@ void profiler_dump_and_stop() {
 #if defined(GECKO_PROFILER_ASYNC_POSIX_SIGNAL_CONTROL)
 void profiler_init_signal_handlers() {
   // Set a handler to start the profiler
-  struct sigaction prof_start_sa {};
+  struct sigaction prof_start_sa{};
   memset(&prof_start_sa, 0, sizeof(struct sigaction));
   prof_start_sa.sa_sigaction = profiler_start_signal_handler;
   prof_start_sa.sa_flags = SA_RESTART | SA_SIGINFO;
@@ -5846,7 +5905,7 @@ void profiler_init_signal_handlers() {
   MOZ_ASSERT(rstart == 0, "Failed to install Profiler SIGUSR1 handler");
 
   // Set a handler to stop the profiler
-  struct sigaction prof_stop_sa {};
+  struct sigaction prof_stop_sa{};
   memset(&prof_stop_sa, 0, sizeof(struct sigaction));
   prof_stop_sa.sa_sigaction = profiler_stop_signal_handler;
   prof_stop_sa.sa_flags = SA_RESTART | SA_SIGINFO;
@@ -6104,19 +6163,6 @@ void profiler_init(void* aStackTop) {
   // so let's record it again now.
   profiler_mark_thread_awake();
 
-#if defined(MOZ_REPLACE_MALLOC) && defined(MOZ_PROFILER_MEMORY)
-  if (ProfilerFeature::ShouldInstallMemoryHooks(features)) {
-    // Start counting memory allocations (outside of lock because this may call
-    // profiler_add_sampled_counter which would attempt to take the lock.)
-    ActivePS::SetMemoryCounter(mozilla::profiler::install_memory_hooks());
-  } else {
-    // Unregister the memory counter in case it was registered before. This will
-    // make sure that the empty memory counter from the previous profiler run is
-    // removed completely and we don't serialize the memory counters.
-    mozilla::profiler::unregister_memory_counter();
-  }
-#endif
-
   invoke_profiler_state_change_callbacks(ProfilingState::Started);
 
   // We do this with gPSMutex unlocked. The comment in profiler_stop() explains
@@ -6146,8 +6192,13 @@ void profiler_shutdown(IsFastShutdown aIsFastShutdown) {
   }
   invoke_profiler_state_change_callbacks(ProfilingState::ShuttingDown);
 
-  const auto preRecordedMetaInformation =
-      PreRecordMetaInformation(/* aShutdown = */ true);
+  // We collect information here to be used below so it can be done outside of
+  // the lock. We only need it if MOZ_PROFILER_SHUTDOWN is set and not empty.
+  const char* filename = getenv("MOZ_PROFILER_SHUTDOWN");
+  PreRecordedMetaInformation preRecordedMetaInformation = {};
+  if (filename && filename[0] != '\0') {
+    preRecordedMetaInformation = PreRecordMetaInformation(/* aShutdown */ true);
+  }
 
   ProfilerParent::ProfilerWillStopIfStarted();
 
@@ -6159,7 +6210,6 @@ void profiler_shutdown(IsFastShutdown aIsFastShutdown) {
 
     // Save the profile on shutdown if requested.
     if (ActivePS::Exists(lock)) {
-      const char* filename = getenv("MOZ_PROFILER_SHUTDOWN");
       if (filename && filename[0] != '\0') {
         locked_profiler_save_profile_to_file(lock, filename,
                                              preRecordedMetaInformation,
@@ -6674,6 +6724,17 @@ static void locked_profiler_start(PSLockRef aLock, PowerOfTwo32 aCapacity,
   }
 #endif
 
+#if defined(MOZ_MEMORY) && defined(MOZ_PROFILER_MEMORY)
+  if (ActivePS::FeatureMemory(aLock)) {
+    auto counter = mozilla::profiler::create_memory_counter();
+    locked_profiler_add_sampled_counter(aLock, counter.get());
+    ActivePS::SetMemoryCounter(std::move(counter), aLock);
+#  ifdef MOZJEMALLOC_PROFILING_CALLBACKS
+    register_profiler_memory_callbacks();
+#  endif
+  }
+#endif
+
 #if defined(MOZ_REPLACE_MALLOC) && defined(MOZ_PROFILER_MEMORY)
   if (ActivePS::FeatureNativeAllocations(aLock)) {
     if (isMainThreadBeingProfiled) {
@@ -6732,19 +6793,6 @@ RefPtr<GenericPromise> profiler_start(PowerOfTwo32 aCapacity, double aInterval,
   }
 
   PollJSSamplingForCurrentThread();
-
-#if defined(MOZ_REPLACE_MALLOC) && defined(MOZ_PROFILER_MEMORY)
-  if (ProfilerFeature::ShouldInstallMemoryHooks(aFeatures)) {
-    // Start counting memory allocations (outside of lock because this may call
-    // profiler_add_sampled_counter which would attempt to take the lock.)
-    ActivePS::SetMemoryCounter(mozilla::profiler::install_memory_hooks());
-  } else {
-    // Unregister the memory counter in case it was registered before. This will
-    // make sure that the empty memory counter from the previous profiler run is
-    // removed completely and we don't serialize the memory counters.
-    mozilla::profiler::unregister_memory_counter();
-  }
-#endif
 
   invoke_profiler_state_change_callbacks(ProfilingState::Started);
 
@@ -6980,9 +7028,9 @@ void profiler_lookup_async_signal_dump_directory() {
 #if !defined(XP_WIN)
   LOG("profiler_lookup_async_signal_dump_directory");
 
-  MOZ_ASSERT(
-      NS_IsMainThread(),
-      "We can only get access to the directory service from the main thread");
+  MOZ_ASSERT(XRE_IsParentProcess() && NS_IsMainThread(),
+             "We can only get access to the directory service from the parent "
+             "process main thread");
 
   // Make sure the profiler is actually running~
   MOZ_RELEASE_ASSERT(CorePS::Exists());
@@ -7011,17 +7059,34 @@ void profiler_lookup_async_signal_dump_directory() {
 
     CorePS::SetAsyncSignalDumpDirectory(lock, Some(mozUploadDirFile));
   } else {
+#  if defined(GP_OS_android)
+    // Bug 1904639: GetPreferredDownloadsDirectory is not implemented for
+    // Android.
+    return;
+#  endif
+
     LOG("Defaulting to the user's Download directory for profile dumps");
     nsCOMPtr<nsIFile> tDownloadDir;
-    rv = NS_GetSpecialDirectory(NS_OS_DEFAULT_DOWNLOAD_DIR,
-                                getter_AddRefs(tDownloadDir));
+    nsresult rv;
+    nsCOMPtr<nsIExternalHelperAppService> svc =
+        do_GetService(NS_EXTERNALHELPERAPPSERVICE_CONTRACTID, &rv);
+
+    if (NS_FAILED(rv)) {
+      LOG("Failed to get nsIExternalHelperAppService for the download "
+          "directory. Profiler signal handling will not be able to save to "
+          "disk. Error: %s",
+          GetStaticErrorName(rv));
+      return;
+    }
+
+    rv = svc->GetPreferredDownloadsDirectory(getter_AddRefs(tDownloadDir));
     if (NS_FAILED(rv)) {
       LOG("Failed to find download directory. Profiler signal handling will "
           "not be able to save to disk. Error: %s",
           GetStaticErrorName(rv));
-    } else {
-      CorePS::SetAsyncSignalDumpDirectory(lock, Some(tDownloadDir));
+      return;
     }
+    CorePS::SetAsyncSignalDumpDirectory(lock, Some(tDownloadDir));
   }
 #endif
 }
@@ -7674,7 +7739,8 @@ bool profiler_capture_backtrace_into(ProfileChunkedBuffer& aChunkedBuffer,
   MOZ_RELEASE_ASSERT(CorePS::Exists());
 
   if (!profiler_is_active() ||
-      aCaptureOptions == StackCaptureOptions::NoStack) {
+      aCaptureOptions == StackCaptureOptions::NoStack ||
+      profiler_is_locked_on_current_thread()) {
     return false;
   }
 

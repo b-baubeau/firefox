@@ -13,6 +13,10 @@ ChromeUtils.defineLazyGetter(lazy, "console", () => {
   });
 });
 
+ChromeUtils.defineESModuleGetters(lazy, {
+  AsyncShutdown: "resource://gre/modules/AsyncShutdown.sys.mjs",
+});
+
 const HAS_UNSUBMITTED_DATA_PREF = "captchadetection.hasUnsubmittedData";
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
@@ -26,7 +30,7 @@ XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
   "submissionInterval",
   SUBMISSION_INTERVAL_PREF,
-  // See #i32SafeDate() function for why we divide by 1000.
+  // See i32SafeDate() function for why we divide by 1000.
   Math.floor((24 * 60 * 60) / 1000)
 );
 
@@ -62,7 +66,7 @@ export class CaptchaDetectionPingUtils {
     }
   }
 
-  static #i32SafeDate() {
+  static i32SafeDate() {
     // Prefs int values are 32-bit signed integers, so we can't store the full
     // Date.now(). We could divide by 1000, but that is safe until 2038, after
     // which it will overflow. Dividing by 1000 again will make it safe until
@@ -89,6 +93,13 @@ export class CaptchaDetectionPingUtils {
       return;
     }
 
+    if (!CaptchaDetectionPingUtils.profileIsOpen) {
+      lazy.console.debug(
+        "Not submitting ping because profile is closing or already closed."
+      );
+      return;
+    }
+
     lazy.console.debug("Flushing ping.");
     GleanPings.captchaDetection.submit();
 
@@ -96,10 +107,20 @@ export class CaptchaDetectionPingUtils {
     Services.prefs.setBoolPref(HAS_UNSUBMITTED_DATA_PREF, false);
 
     lazy.console.debug("Setting lastSubmission to now.");
-    Services.prefs.setIntPref(LAST_SUBMISSION_PREF, this.#i32SafeDate());
+    Services.prefs.setIntPref(
+      LAST_SUBMISSION_PREF,
+      CaptchaDetectionPingUtils.i32SafeDate()
+    );
   }
 
   static maybeSubmitPing(setHasUnsubmittedDataFlag = true) {
+    if (!CaptchaDetectionPingUtils.profileIsOpen) {
+      lazy.console.debug(
+        "Not submitting ping because profile is closing or already closed."
+      );
+      return;
+    }
+
     if (setHasUnsubmittedDataFlag) {
       CaptchaDetectionPingUtils.#setHasUnsubmittedDataFlag();
     }
@@ -109,11 +130,17 @@ export class CaptchaDetectionPingUtils {
       // If this is the first time maybeSubmitPing is called, set the lastSubmission time to now
       // so that we don't submit a ping with just one event.
       lazy.console.debug("Setting lastSubmission to now.");
-      Services.prefs.setIntPref(LAST_SUBMISSION_PREF, this.#i32SafeDate());
+      Services.prefs.setIntPref(
+        LAST_SUBMISSION_PREF,
+        CaptchaDetectionPingUtils.i32SafeDate()
+      );
       return;
     }
 
-    if (lastSubmission > this.#i32SafeDate() - lazy.submissionInterval) {
+    if (
+      lastSubmission >
+      CaptchaDetectionPingUtils.i32SafeDate() - lazy.submissionInterval
+    ) {
       lazy.console.debug("Not enough time has passed since last submission.");
       return;
     }
@@ -121,7 +148,6 @@ export class CaptchaDetectionPingUtils {
     CaptchaDetectionPingUtils.flushPing();
   }
 
-  static hasPrefObservers = false;
   static prefsOfInterest = {
     networkCookieCookiebehavior: {
       type: "Int",
@@ -168,8 +194,12 @@ export class CaptchaDetectionPingUtils {
       name: "privacy.resistFingerprinting.pbmode",
     },
   };
+
+  static initialized = false;
+  static profileIsOpen = true;
+
   static init() {
-    if (CaptchaDetectionPingUtils.hasPrefObservers) {
+    if (CaptchaDetectionPingUtils.initialized) {
       return;
     }
 
@@ -187,7 +217,23 @@ export class CaptchaDetectionPingUtils {
       );
     }
 
-    this.hasPrefObservers = true;
+    this.initialized = true;
+    try {
+      lazy.AsyncShutdown.profileBeforeChange.addBlocker(
+        "CaptchaDetectionPingUtils: Don't submit pings after shutdown",
+        async () => {
+          this.profileIsOpen = false;
+        }
+      );
+    } catch (e) {
+      // This is not a critical error, so we just log it.
+      // According to https://searchfox.org/mozilla-central/rev/d5baa11e35e0186c3c867f4948010f0742198467/toolkit/components/asyncshutdown/nsIAsyncShutdown.idl#82-103
+      // this error can happen if it is too late to add a blocker.
+      lazy.console.error(
+        "Failed to add blocker for profileBeforeChange: " + e.message
+      );
+      this.profileIsOpen = false;
+    }
   }
 }
 
@@ -195,4 +241,5 @@ export class CaptchaDetectionPingUtils {
  * @typedef lazy
  * @type {object}
  * @property {ConsoleInstance} console - console instance.
+ * @property {AsyncShutdown} AsyncShutdown - AsyncShutdown module.
  */

@@ -11,8 +11,8 @@ Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/a636ecdcb91afb1c5
  modules/video_capture/linux/device_info_v4l2.cc    | 8 +++++++-
  modules/video_capture/linux/video_capture_linux.cc | 9 ++++++++-
  rtc_base/byte_order.h                              | 2 ++
+ rtc_base/cpu_info.cc                               | 4 ++--
  rtc_base/physical_socket_server.cc                 | 7 +++++--
- system_wrappers/source/cpu_info.cc                 | 4 ++--
  6 files changed, 30 insertions(+), 6 deletions(-)
 
 diff --git a/modules/video_capture/linux/device_info_linux.cc b/modules/video_capture/linux/device_info_linux.cc
@@ -62,7 +62,7 @@ index 7397a10625..19b32f16b9 100644
  int32_t DeviceInfoV4l2::Init() {
    return 0;
 diff --git a/modules/video_capture/linux/video_capture_linux.cc b/modules/video_capture/linux/video_capture_linux.cc
-index a2ea218a8b..23a8f4f3f3 100644
+index 0b57cfe90c..1c635ea440 100644
 --- a/modules/video_capture/linux/video_capture_linux.cc
 +++ b/modules/video_capture/linux/video_capture_linux.cc
 @@ -10,7 +10,6 @@
@@ -89,7 +89,7 @@ index a2ea218a8b..23a8f4f3f3 100644
  #include <new>
  #include <string>
 diff --git a/rtc_base/byte_order.h b/rtc_base/byte_order.h
-index ed7c75996f..be49d1b9e1 100644
+index 95c8ebc864..9098998a52 100644
 --- a/rtc_base/byte_order.h
 +++ b/rtc_base/byte_order.h
 @@ -90,6 +90,8 @@
@@ -101,11 +101,33 @@ index ed7c75996f..be49d1b9e1 100644
  #elif defined(WEBRTC_POSIX)
  #include <endian.h>
  #else
+diff --git a/rtc_base/cpu_info.cc b/rtc_base/cpu_info.cc
+index 99a5bc8f8a..53be490dc1 100644
+--- a/rtc_base/cpu_info.cc
++++ b/rtc_base/cpu_info.cc
+@@ -14,7 +14,7 @@
+ 
+ #if defined(WEBRTC_WIN)
+ #include <windows.h>
+-#elif defined(WEBRTC_LINUX)
++#elif defined(WEBRTC_LINUX) || defined(WEBRTC_BSD)
+ #include <unistd.h>
+ #elif defined(WEBRTC_MAC)
+ #include <sys/sysctl.h>
+@@ -34,7 +34,7 @@ uint32_t DetectNumberOfCores() {
+   SYSTEM_INFO si;
+   GetNativeSystemInfo(&si);
+   number_of_cores = static_cast<int>(si.dwNumberOfProcessors);
+-#elif defined(WEBRTC_LINUX) || defined(WEBRTC_ANDROID)
++#elif defined(WEBRTC_LINUX) || defined(WEBRTC_ANDROID) || defined(WEBRTC_BSD)
+   number_of_cores = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+   if (number_of_cores <= 0) {
+     RTC_LOG(LS_ERROR) << "Failed to get number of cores";
 diff --git a/rtc_base/physical_socket_server.cc b/rtc_base/physical_socket_server.cc
-index 71da31ecec..9b8584e74f 100644
+index b18052a0a7..5a7c7e1c66 100644
 --- a/rtc_base/physical_socket_server.cc
 +++ b/rtc_base/physical_socket_server.cc
-@@ -74,7 +74,10 @@ typedef void* SockOptArg;
+@@ -85,7 +85,10 @@ typedef void* SockOptArg;
  
  #endif  // WEBRTC_POSIX
  
@@ -117,7 +139,7 @@ index 71da31ecec..9b8584e74f 100644
  
  int64_t GetSocketRecvTimestamp(int socket) {
    struct timeval tv_ioctl;
-@@ -697,7 +700,7 @@ int PhysicalSocket::TranslateOption(Option opt, int* slevel, int* sopt) {
+@@ -707,7 +710,7 @@ int PhysicalSocket::TranslateOption(Option opt, int* slevel, int* sopt) {
        *slevel = IPPROTO_IP;
        *sopt = IP_DONTFRAGMENT;
        break;
@@ -126,25 +148,3 @@ index 71da31ecec..9b8584e74f 100644
        RTC_LOG(LS_WARNING) << "Socket::OPT_DONTFRAGMENT not supported.";
        return -1;
  #elif defined(WEBRTC_POSIX)
-diff --git a/system_wrappers/source/cpu_info.cc b/system_wrappers/source/cpu_info.cc
-index eff720371a..94aed09c48 100644
---- a/system_wrappers/source/cpu_info.cc
-+++ b/system_wrappers/source/cpu_info.cc
-@@ -12,7 +12,7 @@
- 
- #if defined(WEBRTC_WIN)
- #include <windows.h>
--#elif defined(WEBRTC_LINUX)
-+#elif defined(WEBRTC_LINUX) || defined(WEBRTC_BSD)
- #include <unistd.h>
- #elif defined(WEBRTC_MAC)
- #include <sys/sysctl.h>
-@@ -30,7 +30,7 @@ static int DetectNumberOfCores() {
-   SYSTEM_INFO si;
-   GetNativeSystemInfo(&si);
-   number_of_cores = static_cast<int>(si.dwNumberOfProcessors);
--#elif defined(WEBRTC_LINUX) || defined(WEBRTC_ANDROID)
-+#elif defined(WEBRTC_LINUX) || defined(WEBRTC_ANDROID) || defined(WEBRTC_BSD)
-   number_of_cores = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
-   if (number_of_cores <= 0) {
-     RTC_LOG(LS_ERROR) << "Failed to get number of cores";

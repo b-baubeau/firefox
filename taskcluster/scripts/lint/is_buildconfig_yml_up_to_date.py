@@ -24,12 +24,10 @@ def _buildconfig_files_diff():
     cmd = [
         "hg",
         "diff",
-        "--rev",
-        "draft() and ancestors(.)",
         "-I",
         "**/.buildconfig.yml",
     ]
-    p = subprocess.run(cmd, capture_output=True, universal_newlines=True)
+    p = subprocess.run(cmd, capture_output=True, text=True)
     return p.stdout
 
 

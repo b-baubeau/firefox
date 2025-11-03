@@ -69,7 +69,7 @@ class Requirement {
 
     MOZ_ASSERT(newRequirement.kind() == Requirement::REGISTER);
     if (kind() == Requirement::FIXED) {
-      return allocation().isRegister();
+      return allocation().isAnyRegister();
     }
 
     *this = newRequirement;
@@ -178,6 +178,16 @@ using UsePositionIterator = InlineForwardListIterator<UsePosition>;
 
 class LiveBundle;
 class VirtualRegister;
+
+} /* namespace jit */
+
+// A VirtualRegister may contain malloced memory but can still be LifoAlloc'ed
+// because it is always owned by a BacktrackingAllocator with a destructor that
+// destroys it.
+template <>
+struct CanLifoAlloc<js::jit::VirtualRegister> : std::true_type {};
+
+namespace jit {
 
 class LiveRange : public TempObject, public InlineForwardListNode<LiveRange> {
  public:
@@ -441,9 +451,10 @@ class LiveBundle : public TempObject {
     ranges_.removeAndIncrement(iter);
   }
   void removeAllRangesFromVirtualRegisters();
-  void addRange(LiveRange* range);
-  [[nodiscard]] bool addRange(TempAllocator& alloc, VirtualRegister* vreg,
-                              CodePosition from, CodePosition to);
+  void addRange(LiveRange* range, LiveRange* startAt = nullptr);
+  void addRangeAtEnd(LiveRange* range);
+  [[nodiscard]] bool addRangeAtEnd(TempAllocator& alloc, VirtualRegister* vreg,
+                                   CodePosition from, CodePosition to);
   [[nodiscard]] bool addRangeAndDistributeUses(TempAllocator& alloc,
                                                LiveRange* oldRange,
                                                CodePosition from,
@@ -663,18 +674,35 @@ class VirtualRegister {
 using SplitPositionVector =
     js::Vector<CodePosition, 4, BackgroundSystemAllocPolicy>;
 
-class BacktrackingAllocator : protected RegisterAllocator {
-  friend class JSONSpewer;
+class MOZ_STACK_CLASS BacktrackingAllocator : protected RegisterAllocator {
+ public:
+  using IsStackAllocated = std::true_type;
 
-  // This flag is set when testing new allocator modifications.
-  bool testbed;
+ private:
+  friend class GraphSpewer;
 
-  using VirtualRegBitSet = SparseBitSet<BackgroundSystemAllocPolicy>;
+  // Computed data
+  InstructionDataMap insData;
+  Vector<CodePosition, 12, SystemAllocPolicy> entryPositions;
+  Vector<CodePosition, 12, SystemAllocPolicy> exitPositions;
+
+  // ~BacktrackingAllocator will call ~VirtualRegBitSet and ~VirtualRegister for
+  // everything in these collections.
+  using VirtualRegBitSet =
+      SparseBitSet<BackgroundSystemAllocPolicy, BacktrackingAllocator>;
   Vector<VirtualRegBitSet, 0, JitAllocPolicy> liveIn;
   Vector<VirtualRegister, 0, JitAllocPolicy> vregs;
 
   // Allocation state.
   StackSlotAllocator stackSlotAllocator;
+
+  // List of all instructions with a safepoint. The order is the same as the
+  // order of the instructions in the LIR graph.
+  Vector<LInstruction*, 0, JitAllocPolicy> safepoints_;
+
+  // List of all non-call instructions with a safepoint. The order is the same
+  // as the order of the instructions in the LIR graph.
+  Vector<LInstruction*, 0, JitAllocPolicy> nonCallSafepoints_;
 
   // Priority queue element: a bundle and the associated priority.
   struct QueueItem {
@@ -683,7 +711,9 @@ class BacktrackingAllocator : protected RegisterAllocator {
     QueueItem(LiveBundle* bundle, size_t priority)
         : bundle(bundle), priority_(priority) {}
 
-    static size_t priority(const QueueItem& v) { return v.priority_; }
+    static bool higherPriority(const QueueItem& a, const QueueItem& b) {
+      return a.priority_ > b.priority_;
+    }
 
    private:
     size_t priority_;
@@ -725,8 +755,8 @@ class BacktrackingAllocator : protected RegisterAllocator {
     LStackSlot alloc;
     LiveRangePlusSet allocated;
 
-    SpillSlot(uint32_t slot, LifoAlloc* alloc)
-        : alloc(slot), allocated(alloc) {}
+    SpillSlot(uint32_t slot, LStackSlot::Width width, LifoAlloc* alloc)
+        : alloc(slot, width), allocated(alloc) {}
   };
   using SpillSlotList = InlineForwardList<SpillSlot>;
 
@@ -751,6 +781,16 @@ class BacktrackingAllocator : protected RegisterAllocator {
   }
 
   uint32_t getNextBundleId() { return nextBundleId_++; }
+
+  CodePosition entryOf(const LBlock* block) {
+    return entryPositions[block->mir()->id()];
+  }
+  CodePosition exitOf(const LBlock* block) {
+    return exitPositions[block->mir()->id()];
+  }
+
+  // Atomic group helper.  See comments in BacktrackingAllocator.cpp.
+  CodePosition minimalDefEnd(LNode* ins) const;
 
   // Helpers for creating and adding MoveGroups
   [[nodiscard]] bool addMove(LMoveGroup* moves, LiveRange* from, LiveRange* to,
@@ -828,7 +868,7 @@ class BacktrackingAllocator : protected RegisterAllocator {
                                                         CodePosition to);
 
   // Merging and queueing of LiveRange groups
-  [[nodiscard]] bool tryMergeBundles(LiveBundle* bundle0, LiveBundle* bundle1);
+  void tryMergeBundles(LiveBundle* bundle0, LiveBundle* bundle1);
   void allocateStackDefinition(VirtualRegister& reg);
   [[nodiscard]] bool tryMergeReusedRegister(VirtualRegister& def,
                                             VirtualRegister& input);
@@ -897,8 +937,9 @@ class BacktrackingAllocator : protected RegisterAllocator {
       const VirtualRegister& reg, const ControlFlowEdgeVector& edges);
   [[nodiscard]] AVOID_INLINE_FOR_DEBUGGING bool
   createMoveGroupsFromLiveRangeTransitions();
-  size_t findFirstNonCallSafepoint(CodePosition from);
-  void addLiveRegistersForRange(VirtualRegister& reg, LiveRange* range);
+  size_t findFirstNonCallSafepoint(CodePosition pos, size_t startFrom);
+  void addLiveRegistersForRange(VirtualRegister& reg, LiveRange* range,
+                                size_t* firstNonCallSafepoint);
   [[nodiscard]] AVOID_INLINE_FOR_DEBUGGING bool installAllocationsInLIR();
   size_t findFirstSafepoint(CodePosition pos, size_t startFrom);
   [[nodiscard]] AVOID_INLINE_FOR_DEBUGGING bool populateSafepoints();
@@ -914,12 +955,12 @@ class BacktrackingAllocator : protected RegisterAllocator {
   // Top level of the register allocation machinery, and the only externally
   // visible bit.
  public:
-  BacktrackingAllocator(MIRGenerator* mir, LIRGenerator* lir, LIRGraph& graph,
-                        bool testbed)
+  BacktrackingAllocator(MIRGenerator* mir, LIRGenerator* lir, LIRGraph& graph)
       : RegisterAllocator(mir, lir, graph),
-        testbed(testbed),
         liveIn(mir->alloc()),
-        vregs(mir->alloc()) {}
+        vregs(mir->alloc()),
+        safepoints_(mir->alloc()),
+        nonCallSafepoints_(mir->alloc()) {}
 
   [[nodiscard]] bool go();
 };

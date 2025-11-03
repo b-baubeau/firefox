@@ -13,7 +13,6 @@ add_setup(async function () {
   registerCleanupFunction(() => {
     window.windowUtils.disableNonTestMouseEvents(false);
   });
-  Services.telemetry.clearScalars();
 });
 
 add_task(async function enter_mainButton_url() {
@@ -128,7 +127,7 @@ async function doTest({ click, buttonUrl = undefined, helpUrl = undefined }) {
   });
   let row = await UrlbarTestUtils.waitForAutocompleteResultAt(window, 0);
   let mainButton = row._buttons.get("0");
-  let target = helpUrl ? row._buttons.get("menu") : mainButton;
+  let target = helpUrl ? row._buttons.get("result-menu") : mainButton;
 
   // If we're picking the tip with the keyboard, TAB to select the proper
   // target.
@@ -141,35 +140,8 @@ async function doTest({ click, buttonUrl = undefined, helpUrl = undefined }) {
     );
   }
 
-  // Now pick the target and wait for provider.onEngagement to be called
-  // and the URL to load if necessary.
-  let loadPromise;
-  if (buttonUrl || helpUrl) {
-    loadPromise = BrowserTestUtils.browserLoaded(gBrowser.selectedBrowser);
-  }
-  await UrlbarTestUtils.promisePopupClose(window, () => {
-    if (helpUrl) {
-      UrlbarTestUtils.openResultMenuAndPressAccesskey(window, "h", {
-        openByMouse: click,
-        resultIndex: 0,
-      });
-    } else if (click) {
-      EventUtils.synthesizeMouseAtCenter(target, {});
-    } else {
-      EventUtils.synthesizeKey("KEY_Enter");
-    }
-  });
-  await loadPromise;
-
-  // Check telemetry.
-  let scalars = TelemetryTestUtils.getProcessScalars("parent", true, true);
-  TelemetryTestUtils.assertKeyedScalar(
-    scalars,
-    "urlbar.tips",
-    helpUrl ? "test-help" : "test-picked",
-    1
-  );
   // Done.
+  await UrlbarTestUtils.promisePopupClose(window);
   UrlbarProvidersManager.unregisterProvider(provider);
   if (tab) {
     BrowserTestUtils.removeTab(tab);

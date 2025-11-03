@@ -20,7 +20,7 @@ import sys
 from configparser import NoSectionError, RawConfigParser
 from functools import wraps
 from pathlib import Path
-from typing import List, Union
+from typing import Union
 
 
 class ConfigException(Exception):
@@ -288,7 +288,7 @@ class ConfigSettings(collections.abc.Mapping):
     def load_file(self, filename: Union[str, Path]):
         self.load_files([Path(filename)])
 
-    def load_files(self, filenames: List[Path]):
+    def load_files(self, filenames: list[Path]):
         """Load a config from files specified by their paths.
 
         Files are loaded in the order given. Subsequent files will overwrite
@@ -360,7 +360,7 @@ class ConfigSettings(collections.abc.Mapping):
 
             if option in config_settings[section]:
                 raise ConfigException(
-                    "Setting has already been registered: {}.{}".format(section, option)
+                    f"Setting has already been registered: {section}.{option}"
                 )
 
             meta = self._format_metadata(*setting[1:])
@@ -372,7 +372,7 @@ class ConfigSettings(collections.abc.Mapping):
             for k, v in settings.items():
                 if k in section:
                     raise ConfigException(
-                        "Setting already registered: {}.{}".format(section_name, k)
+                        f"Setting already registered: {section_name}.{k}"
                     )
 
                 section[k] = v

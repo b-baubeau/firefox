@@ -24,6 +24,12 @@ async function clickRemoveAllPasswords(megalist) {
   const getShadowBtn = (el, selector) =>
     el.querySelector(selector).shadowRoot.querySelector("button");
   const menu = megalist.querySelector("panel-list");
+
+  await BrowserTestUtils.waitForCondition(
+    () => megalist.querySelector("#more-options-menubutton"),
+    "menu button failed to render"
+  );
+
   const menuButton = megalist.querySelector("#more-options-menubutton");
   menuButton.click();
   await BrowserTestUtils.waitForEvent(menu, "shown");
@@ -32,6 +38,8 @@ async function clickRemoveAllPasswords(megalist) {
 }
 
 add_task(async function test_passwords_remove_all_notification() {
+  Services.fog.testResetFOG();
+  await Services.fog.testFlushAllChildren();
   info("Check that notification is shown when user removes all passwords.");
   const megalist = await openPasswordsSidebar();
   await addMockPasswords();
@@ -42,30 +50,45 @@ add_task(async function test_passwords_remove_all_notification() {
   );
 
   const originalPromptService = Services.prompt;
-  Services.prompt = {
-    confirmEx(
-      win,
-      title,
-      message,
-      _flags,
-      _button0,
-      _button1,
-      _button2,
-      _checkLabel,
-      _checkValue
-    ) {
-      info(`Prompt title ${title}`);
-      info(`Prompt message ${message}`);
-      return 0;
-    },
-  };
+  Services.prompt = mockServicePrompt();
 
   await clickRemoveAllPasswords(megalist);
-  await waitForNotification(megalist, "delete-login-success");
+  const notifMsgBar = await checkNotificationAndTelemetry(
+    megalist,
+    "delete-login-success"
+  );
   ok(true, "Notification is shown.");
+
+  checkNotificationInteractionTelemetry(notifMsgBar, "primary-action", {
+    notification_detail: "delete_login_success",
+    action_type: "dismiss",
+  });
 
   await checkEmptyState(".no-logins-card-content", megalist);
   ok(true, "Empty state rendered after logins are removed.");
+
+  info("Closing the sidebar");
+  SidebarController.hide();
+  Services.prompt = originalPromptService;
+});
+
+add_task(async function test_remove_all_passwords_checkbox() {
+  info("Check that passwords are not removed when prompt checkbox is checked");
+  const megalist = await openPasswordsSidebar();
+  await addMockPasswords();
+  await checkAllLoginsRendered(megalist);
+  await BrowserTestUtils.waitForCondition(
+    () => megalist.querySelector(".second-row"),
+    "Second row failed to render"
+  );
+
+  const originalPromptService = Services.prompt;
+  Services.prompt = mockServicePrompt(0, true);
+  await clickRemoveAllPasswords(megalist);
+
+  const logins = await Services.logins.getAllLogins();
+
+  ok(!!logins.length, "Logins were not removed");
 
   info("Closing the sidebar");
   SidebarController.hide();

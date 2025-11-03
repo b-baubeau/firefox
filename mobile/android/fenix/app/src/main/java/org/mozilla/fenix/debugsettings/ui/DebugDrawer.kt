@@ -6,30 +6,35 @@ package org.mozilla.fenix.debugsettings.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.Scaffold
-import androidx.compose.material.Text
-import androidx.compose.material.TopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import mozilla.components.compose.base.annotation.LightDarkPreview
 import org.mozilla.fenix.R
 import org.mozilla.fenix.debugsettings.navigation.DebugDrawerDestination
 import org.mozilla.fenix.theme.FirefoxTheme
+import mozilla.components.ui.icons.R as iconsR
 
 /**
  * The debug drawer UI.
@@ -39,6 +44,7 @@ import org.mozilla.fenix.theme.FirefoxTheme
  * the [NavHost] with screens.
  * @param onBackButtonClick Invoked when the user taps on the back button in the app bar.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DebugDrawer(
     navController: NavHostController,
@@ -59,16 +65,30 @@ fun DebugDrawer(
                         style = FirefoxTheme.typography.headline6,
                     )
                 },
-                navigationIcon = if (backButtonVisible) {
-                    topBarBackButton(onClick = onBackButtonClick)
-                } else {
-                    null
+                modifier = Modifier.shadow(elevation = 5.dp),
+                navigationIcon = {
+                    if (backButtonVisible) {
+                        IconButton(
+                            onClick = onBackButtonClick,
+                        ) {
+                            Icon(
+                                painter = painterResource(iconsR.drawable.mozac_ic_back_24),
+                                contentDescription = stringResource(
+                                    id = R.string.debug_drawer_back_button_content_description,
+                                ),
+                                tint = FirefoxTheme.colors.iconPrimary,
+                            )
+                        }
+                    }
                 },
-                backgroundColor = FirefoxTheme.colors.layer1,
-                elevation = 5.dp,
+                windowInsets = WindowInsets(
+                    top = 0.dp,
+                    bottom = 0.dp,
+                ),
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = FirefoxTheme.colors.layer1),
             )
         },
-        backgroundColor = FirefoxTheme.colors.layer1,
+        containerColor = FirefoxTheme.colors.layer1,
     ) { paddingValues ->
         NavHost(
             navController = navController,
@@ -96,20 +116,7 @@ fun DebugDrawer(
 }
 
 @Composable
-private fun topBarBackButton(onClick: () -> Unit): @Composable () -> Unit = {
-    IconButton(
-        onClick = onClick,
-    ) {
-        Icon(
-            painter = painterResource(R.drawable.mozac_ic_back_24),
-            contentDescription = stringResource(R.string.debug_drawer_back_button_content_description),
-            tint = FirefoxTheme.colors.iconPrimary,
-        )
-    }
-}
-
-@Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun DebugDrawerPreview() {
     val navController = rememberNavController()
     val destinations = remember {

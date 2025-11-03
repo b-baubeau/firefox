@@ -5,8 +5,12 @@
 package mozilla.components.feature.downloads
 
 import android.app.DownloadManager
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import androidx.annotation.VisibleForTesting
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +34,7 @@ import mozilla.components.lib.state.Store
 import mozilla.components.support.base.android.DefaultPowerManagerInfoProvider
 import mozilla.components.support.base.android.StartForegroundService
 import mozilla.components.support.base.log.logger.Logger
+import java.io.File
 import kotlin.coroutines.CoroutineContext
 
 /**
@@ -41,6 +46,7 @@ import kotlin.coroutines.CoroutineContext
 class DownloadMiddleware(
     private val applicationContext: Context,
     private val downloadServiceClass: Class<*>,
+    private val deleteFileFromStorage: () -> Boolean,
     coroutineContext: CoroutineContext = Dispatchers.IO,
     @get:VisibleForTesting
     internal val downloadStorage: DownloadStorage = DownloadStorage(applicationContext),
@@ -62,6 +68,7 @@ class DownloadMiddleware(
             is DownloadAction.RemoveAllDownloadsAction -> removeDownloads()
             is DownloadAction.UpdateDownloadAction -> updateDownload(action.download, context)
             is DownloadAction.RestoreDownloadsStateAction -> restoreDownloads(context.store)
+            is DownloadAction.RemoveDeletedDownloads -> removeDeletedDownloads(context.store)
             is ContentAction.CancelDownloadAction -> closeDownloadResponse(context.store, action.sessionId)
             is DownloadAction.AddDownloadAction -> {
                 if (!action.download.private && !saveDownload(context.store, action.download)) {
@@ -103,10 +110,32 @@ class DownloadMiddleware(
     private fun removeDownload(
         downloadId: String,
         store: Store<BrowserState, BrowserAction>,
-    ) = scope.launch {
-        store.state.downloads[downloadId]?.let {
-            downloadStorage.remove(it)
-            logger.debug("Removed download ${it.fileName} from the storage")
+    ) {
+        val downloadToDelete = store.state.downloads[downloadId] ?: return
+
+        scope.launch {
+            if (deleteFileFromStorage()) {
+                removeFileFromStorage(downloadToDelete.filePath)
+            }
+
+            downloadStorage.remove(downloadToDelete)
+            logger.debug("Removed download ${downloadToDelete.fileName} from the storage")
+        }
+    }
+
+    private fun removeFileFromStorage(filePath: String) {
+        val file = File(filePath)
+        if (!file.exists()) {
+            logger.warn("File to delete not found: $filePath")
+            return
+        }
+
+        val deletedSuccessfully = deleteMediaFile(applicationContext.contentResolver, file)
+
+        if (deletedSuccessfully) {
+            logger.debug("Successfully deleted file: $filePath")
+        } else {
+            logger.error("Failed to delete file: $filePath (OS Version: ${Build.VERSION.SDK_INT})")
         }
     }
 
@@ -128,9 +157,20 @@ class DownloadMiddleware(
         }
     }
 
+    private fun removeDeletedDownloads(store: Store<BrowserState, BrowserAction>) = scope.launch {
+        downloadStorage.getDownloadsList()
+            .filter { (it.status == COMPLETED || it.status == CANCELLED) && !File(it.filePath).exists() }
+            .forEach { download ->
+                store.dispatch(DownloadAction.RemoveDownloadAction(download.id))
+            }
+    }
+
     private fun restoreDownloads(store: Store<BrowserState, BrowserAction>) = scope.launch {
         downloadStorage.getDownloadsList().forEach { download ->
-            if (!store.state.downloads.containsKey(download.id) && !download.private) {
+            if (!File(download.filePath).exists()) {
+                downloadStorage.remove(download)
+                logger.debug("Removed deleted download ${download.fileName} from the storage")
+            } else if (!store.state.downloads.containsKey(download.id) && !download.private) {
                 store.dispatch(DownloadAction.RestoreDownloadStateAction(download))
                 logger.debug("Download restored from the storage ${download.fileName}")
             }
@@ -192,5 +232,37 @@ class DownloadMiddleware(
     internal fun removePrivateNotifications(store: Store<BrowserState, BrowserAction>) {
         val privateDownloads = store.state.downloads.filterValues { it.private }
         privateDownloads.forEach { removeStatusBarNotification(store, it.value) }
+    }
+
+    @Suppress("TooGenericExceptionCaught")
+    @VisibleForTesting
+    internal fun deleteMediaFile(contentResolver: ContentResolver, file: File): Boolean {
+        val fileUri = getUriFromFile(contentResolver, file) ?: return false
+        try {
+            val rowsDeleted = contentResolver.delete(fileUri, null, null)
+            return rowsDeleted > 0
+        } catch (e: SecurityException) {
+            logger.debug("SecurityException: ${e.message}")
+        } catch (e: Exception) {
+            logger.debug("Error deleting file: ${e.message}")
+        }
+        return false
+    }
+
+    private fun getUriFromFile(contentResolver: ContentResolver, file: File): Uri? {
+        val cursor = contentResolver.query(
+            MediaStore.Files.getContentUri("external"),
+            arrayOf(MediaStore.Files.FileColumns._ID),
+            "${MediaStore.Files.FileColumns.DATA}=?",
+            arrayOf(file.absolutePath),
+            null,
+        )
+        cursor?.use {
+            if (it.moveToFirst()) {
+                val id = it.getLong(it.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID))
+                return Uri.withAppendedPath(MediaStore.Files.getContentUri("external"), "" + id)
+            }
+        }
+        return null
     }
 }

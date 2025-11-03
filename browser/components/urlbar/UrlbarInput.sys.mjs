@@ -10,19 +10,24 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   ASRouter: "resource:///modules/asrouter/ASRouter.sys.mjs",
-  BrowserSearchTelemetry: "resource:///modules/BrowserSearchTelemetry.sys.mjs",
+  BrowserSearchTelemetry:
+    "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs",
   BrowserUIUtils: "resource:///modules/BrowserUIUtils.sys.mjs",
   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
-  CustomizableUI: "resource:///modules/CustomizableUI.sys.mjs",
+  CustomizableUI:
+    "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   ExtensionSearchHandler:
     "resource://gre/modules/ExtensionSearchHandler.sys.mjs",
+  ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
   ObjectUtils: "resource://gre/modules/ObjectUtils.sys.mjs",
   PartnerLinkAttribution: "resource:///modules/PartnerLinkAttribution.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
-  ReaderMode: "resource://gre/modules/ReaderMode.sys.mjs",
+  ReaderMode: "moz-src:///toolkit/components/reader/ReaderMode.sys.mjs",
+  SearchbarProvidersManager:
+    "resource:///modules/UrlbarProvidersManager.sys.mjs",
   SearchModeSwitcher: "resource:///modules/SearchModeSwitcher.sys.mjs",
-  SearchUIUtils: "resource:///modules/SearchUIUtils.sys.mjs",
-  SearchUtils: "resource://gre/modules/SearchUtils.sys.mjs",
+  SearchUIUtils: "moz-src:///browser/components/search/SearchUIUtils.sys.mjs",
+  SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
   UrlbarController: "resource:///modules/UrlbarController.sys.mjs",
   UrlbarEventBufferer: "resource:///modules/UrlbarEventBufferer.sys.mjs",
   UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
@@ -67,8 +72,11 @@ XPCOMUtils.defineLazyPreferenceGetter(
   false
 );
 
+ChromeUtils.defineLazyGetter(lazy, "logger", () =>
+  lazy.UrlbarUtils.getLogger({ prefix: "Input" })
+);
+
 const DEFAULT_FORM_HISTORY_NAME = "searchbar-history";
-const SEARCH_BUTTON_CLASS = "urlbar-search-button";
 
 const UNLIMITED_MAX_RESULTS = 99;
 
@@ -81,46 +89,30 @@ let px = number => number.toFixed(2) + "px";
  */
 export class UrlbarInput {
   #allowBreakout = false;
+  #breakoutBlockerCount = 0;
+  #userTypedValue;
 
   /**
    * @param {object} options
    *   The initial options for UrlbarInput.
-   * @param {object} options.textbox
+   * @param {HTMLDivElement} options.textbox
    *   The container element.
+   * @param {string} options.eventTelemetryCategory
+   * @param {boolean} [options.isAddressbar]
+   *   Whether this instance is meant to display the browser's current address,
+   *   as opposed to being just a search input.
    */
-  constructor(options = {}) {
-    this.textbox = options.textbox;
-
+  constructor({ textbox, eventTelemetryCategory, isAddressbar = false }) {
+    this.textbox = textbox;
+    this.isAddressbar = !!isAddressbar;
     this.window = this.textbox.ownerGlobal;
-    this.isPrivate = lazy.PrivateBrowsingUtils.isWindowPrivate(this.window);
     this.document = this.window.document;
-
-    // Create the panel to contain results.
-    this.textbox.appendChild(
-      this.window.MozXULElement.parseXULToFragment(`
-        <vbox class="urlbarView"
-              role="group"
-              tooltip="aHTMLTooltip">
-          <html:div class="urlbarView-body-outer">
-            <html:div class="urlbarView-body-inner">
-              <html:div id="urlbar-results"
-                        class="urlbarView-results"
-                        role="listbox"/>
-            </html:div>
-          </html:div>
-          <menupopup class="urlbarView-result-menu"
-                     consumeoutsideclicks="false"/>
-          <hbox class="search-one-offs"
-                includecurrentengine="true"
-                disabletab="true"/>
-        </vbox>
-      `)
-    );
+    this.isPrivate = lazy.PrivateBrowsingUtils.isWindowPrivate(this.window);
     this.panel = this.textbox.querySelector(".urlbarView");
-
     this.controller = new lazy.UrlbarController({
       input: this,
-      eventTelemetryCategory: options.eventTelemetryCategory,
+      eventTelemetryCategory,
+      manager: isAddressbar ? null : lazy.SearchbarProvidersManager,
     });
     this.view = new lazy.UrlbarView(this);
     this.valueIsTyped = false;
@@ -140,12 +132,13 @@ export class UrlbarInput {
       "nsIObserver",
       "nsISupportsWeakReference",
     ]);
-    this._addObservers();
 
     // This exists only for tests.
     this._enableAutofillPlaceholder = true;
 
     // Forward certain methods and properties.
+    // Note if you are extending these, you'll also need to extend the inline
+    // type definitions.
     const CONTAINER_METHODS = [
       "getAttribute",
       "hasAttribute",
@@ -186,33 +179,30 @@ export class UrlbarInput {
       });
     }
 
-    this.inputField = this.querySelector(".urlbar-input");
+    this.inputField = /** @type {HTMLInputElement} */ (
+      this.querySelector(".urlbar-input")
+    );
     this._inputContainer = this.querySelector(".urlbar-input-container");
     this._identityBox = this.querySelector(".identity-box");
     this._revertButton = this.querySelector(".urlbar-revert-button");
     this._searchModeIndicator = this.querySelector(
       "#urlbar-search-mode-indicator"
     );
-    this._searchModeIndicatorTitle = this._searchModeIndicator.querySelector(
+    this._searchModeIndicatorTitle = this._searchModeIndicator?.querySelector(
       "#urlbar-search-mode-indicator-title"
     );
-    this._searchModeIndicatorClose = this._searchModeIndicator.querySelector(
+    this._searchModeIndicatorClose = this._searchModeIndicator?.querySelector(
       "#urlbar-search-mode-indicator-close"
     );
-    this._searchModeLabel = this.querySelector("#urlbar-label-search-mode");
-
-    ChromeUtils.defineLazyGetter(this, "valueFormatter", () => {
-      return new lazy.UrlbarValueFormatter(this);
-    });
-
-    ChromeUtils.defineLazyGetter(this, "addSearchEngineHelper", () => {
-      return new AddSearchEngineHelper(this);
-    });
 
     // If the toolbar is not visible in this window or the urlbar is readonly,
     // we'll stop here, so that most properties of the input object are valid,
     // but we won't handle events.
-    if (!this.window.toolbar.visible || this.readOnly) {
+    if (
+      !this.window.toolbar.visible ||
+      this.window.document.documentElement.hasAttribute("taskbartab") ||
+      this.readOnly
+    ) {
       return;
     }
 
@@ -266,9 +256,14 @@ export class UrlbarInput {
     this.view.panel.addEventListener("command", this, true);
 
     lazy.CustomizableUI.addListener(this);
+    lazy.UrlbarPrefs.addObserver(this);
+
     this.window.addEventListener("unload", this);
 
     this.window.gBrowser.tabContainer.addEventListener("TabSelect", this);
+    this.window.gBrowser.tabContainer.addEventListener("TabClose", this);
+
+    this.window.gBrowser.addTabsProgressListener(this);
 
     this.window.addEventListener("customizationstarting", this);
     this.window.addEventListener("aftercustomization", this);
@@ -293,7 +288,11 @@ export class UrlbarInput {
       observer.observe(this.textbox.parentNode);
     }
 
-    this.updateLayoutBreakout();
+    this.#updateLayoutBreakout();
+
+    // The engine name is not known yet, but update placeholder
+    // anyway to reflect value of keyword.enabled.
+    this._setPlaceholder("");
 
     this._initCopyCutController();
     this._initPasteAndGo();
@@ -306,10 +305,100 @@ export class UrlbarInput {
 
     this.editor.newlineHandling =
       Ci.nsIEditor.eNewlinesStripSurroundingWhitespace;
+  }
 
-    ChromeUtils.defineLazyGetter(this, "logger", () =>
-      lazy.UrlbarUtils.getLogger({ prefix: "Input" })
-    );
+  #lazy = XPCOMUtils.declareLazy({
+    valueFormatter: () => new lazy.UrlbarValueFormatter(this),
+    addSearchEngineHelper: () => new AddSearchEngineHelper(this),
+  });
+
+  /**
+   * Manages the Add Search Engine contextual menu entries.
+   */
+  get addSearchEngineHelper() {
+    return this.#lazy.addSearchEngineHelper;
+  }
+
+  /**
+   * @type {typeof HTMLDivElement.prototype.getAttribute}
+   */
+  getAttribute;
+
+  /**
+   * @type {typeof HTMLDivElement.prototype.hasAttribute}
+   */
+  hasAttribute;
+
+  /**
+   * @type {typeof HTMLDivElement.prototype.querySelector}
+   */
+  querySelector;
+
+  /**
+   * @type {typeof HTMLDivElement.prototype.setAttribute}
+   */
+  setAttribute;
+
+  /**
+   * @type {typeof HTMLDivElement.prototype.removeAttribute}
+   */
+  removeAttribute;
+
+  /**
+   * @type {typeof HTMLDivElement.prototype.toggleAttribute}
+   */
+  toggleAttribute;
+
+  /**
+   * @type {typeof HTMLInputElement.prototype.addEventListener}
+   */
+  addEventListener;
+
+  /**
+   * @type {typeof HTMLInputElement.prototype.blur}
+   */
+  blur;
+
+  /**
+   * @type {typeof HTMLInputElement.prototype.removeEventListener}
+   */
+  removeEventListener;
+
+  /**
+   * @type {typeof HTMLInputElement.prototype.placeholder}
+   */
+  placeholder;
+
+  /**
+   * @type {typeof HTMLInputElement.prototype.readOnly}
+   */
+  readOnly;
+
+  /**
+   * @type {typeof HTMLInputElement.prototype.selectionStart}
+   */
+  selectionStart;
+
+  /**
+   * @type {typeof HTMLInputElement.prototype.selectionEnd}
+   */
+  selectionEnd;
+
+  /**
+   * Called when a urlbar or urlbar related pref changes.
+   *
+   * @param {string} pref
+   *   The name of the pref. Relative to `browser.urlbar` for urlbar prefs.
+   */
+  onPrefChanged(pref) {
+    switch (pref) {
+      case "keyword.enabled":
+        this._updatePlaceholderFromDefaultEngine().catch(e =>
+          // This can happen if the search service failed.
+          console.warn("Falied to update urlbar placeholder:", e)
+        );
+        break;
+    }
   }
 
   /**
@@ -317,8 +406,8 @@ export class UrlbarInput {
    */
   formatValue() {
     // The editor may not exist if the toolbar is not visible.
-    if (this.editor) {
-      this.valueFormatter.update();
+    if (this.isAddressbar && this.editor) {
+      this.#lazy.valueFormatter.update();
     }
   }
 
@@ -424,6 +513,11 @@ export class UrlbarInput {
     hideSearchTerms = false,
     isSameDocument = false
   ) {
+    if (!this.isAddressbar) {
+      throw new Error(
+        "Cannot set URI for UrlbarInput that is not an address bar"
+      );
+    }
     // We only need to update the searchModeUI on tab switch conditionally
     // as we only persist searchMode with ScotchBonnet enabled.
     if (
@@ -434,57 +528,17 @@ export class UrlbarInput {
     }
 
     let state = this.getBrowserState(this.window.gBrowser.selectedBrowser);
-    if (lazy.UrlbarPrefs.isPersistedSearchTermsEnabled()) {
-      // The first time the browser URI has been loaded to the input. If
-      // persist is not defined, it is likely due to the tab being created in
-      // the background or an existing tab moved to a new window and we have to
-      // do the work for the first time.
-      let firstView = (!isSameDocument && !dueToTabSwitch) || !state.persist;
-      if (firstView) {
-        lazy.UrlbarSearchTermsPersistence.setPersistenceState(
-          state,
-          this.window.gBrowser.selectedBrowser.originalURI
-        );
-      }
-      let shouldPersist =
-        !hideSearchTerms &&
-        lazy.UrlbarSearchTermsPersistence.shouldPersist(state, {
-          dueToTabSwitch,
-          isSameDocument,
-          uri,
-          userTypedValue: this.window.gBrowser.userTypedValue,
-          firstView,
-        });
+    this.#handlePersistedSearchTerms({
+      state,
+      uri,
+      dueToTabSwitch,
+      hideSearchTerms,
+      isSameDocument,
+    });
 
-      // When persisting, userTypedValue should have a value consistent with the
-      // search terms to mimic a user typing the search terms.
-      // When turning off persist, check if the userTypedValue needs to be
-      // removed in order for the URL to return to the address bar. Single page
-      // application SERPs will load secondary search pages (e.g. Maps, Images)
-      // with the same document, which won't unset userTypedValue.
-      if (shouldPersist) {
-        this.window.gBrowser.userTypedValue = state.persist.searchTerms;
-      } else if (
-        isSameDocument &&
-        state.persist.shouldPersist &&
-        !shouldPersist
-      ) {
-        this.window.gBrowser.userTypedValue = null;
-      }
-      state.persist.shouldPersist = shouldPersist;
-      this.toggleAttribute("persistsearchterms", state.persist.shouldPersist);
-      if (state.persist.shouldPersist && !isSameDocument) {
-        Glean.urlbarPersistedsearchterms.viewCount.add(1);
-      }
-    } else if (state.persist) {
-      // Ensure the persist search state is unloaded for tabs that had state
-      // related to Persisted Search but disabled the feature.
-      this.removeAttribute("persistsearchterms");
-      delete state.persist;
-    }
-
-    let value = this.window.gBrowser.userTypedValue;
+    let value = this.userTypedValue;
     let valid = false;
+    let isReverting = !uri;
 
     // If `value` is null or if it's an empty string and we're switching tabs
     // set value to the browser's current URI. When a user empties the input,
@@ -533,7 +587,7 @@ export class UrlbarInput {
       valid =
         !dueToSessionRestore &&
         (!this.window.isBlankPageURL(uri.spec) ||
-          uri.schemeIs("moz-extension") ||
+          lazy.ExtensionUtils.isExtensionUrl(uri) ||
           isInitialPageControlledByWebContent);
     } else if (
       this.window.isInitialPage(value) &&
@@ -593,7 +647,14 @@ export class UrlbarInput {
 
     // The proxystate must be set before setting search mode below because
     // search mode depends on it.
-    this.setPageProxyState(valid ? "valid" : "invalid", dueToTabSwitch);
+    this.setPageProxyState(
+      valid ? "valid" : "invalid",
+      dueToTabSwitch,
+      !isReverting &&
+        dueToTabSwitch &&
+        this.getBrowserState(this.window.gBrowser.selectedBrowser)
+          .isUnifiedSearchButtonAvailable
+    );
 
     if (
       state.persist?.shouldPersist &&
@@ -655,6 +716,38 @@ export class UrlbarInput {
   }
 
   /**
+   * Function for tabs progress listener.
+   *
+   * @param {nsIBrowser} browser
+   * @param {nsIWebProgress} webProgress
+   *   The nsIWebProgress instance that fired the notification.
+   * @param {nsIRequest} request
+   *   The associated nsIRequest.  This may be null in some cases.
+   * @param {nsIURI} location
+   *   The URI of the location that is being loaded.
+   */
+  onLocationChange(browser, webProgress, request, location) {
+    if (!webProgress.isTopLevel) {
+      return;
+    }
+
+    if (
+      browser != this.window.gBrowser.selectedBrowser &&
+      !this.window.isBlankPageURL(location.spec)
+    ) {
+      // If the page is loaded on background tab, make Unified Search Button
+      // unavailable when back to the tab.
+      this.getBrowserState(browser).isUnifiedSearchButtonAvailable = false;
+    }
+
+    // Using browser navigation buttons should potentially trigger a bounce
+    // telemetry event.
+    if (webProgress.loadType & Ci.nsIDocShell.LOAD_CMD_HISTORY) {
+      this.controller.engagementEvent.handleBounceEventTrigger(browser);
+    }
+  }
+
+  /**
    * Passes DOM events to the _on_<event type> methods.
    *
    * @param {Event} event The event to handle.
@@ -687,7 +780,7 @@ export class UrlbarInput {
     // the triggering event is not a mouse click -- i.e., it's a Return
     // key -- or if the one-off was mouse-clicked.
     if (this.view.isOpen) {
-      let selectedOneOff = this.view.oneOffSearchButtons.selectedButton;
+      let selectedOneOff = this.view.oneOffSearchButtons?.selectedButton;
       if (selectedOneOff && (!isMouseEvent || event.target == selectedOneOff)) {
         this.view.oneOffSearchButtons.handleSearchCommand(event, {
           engineName: selectedOneOff.engine?.name,
@@ -708,14 +801,14 @@ export class UrlbarInput {
    *   Where we expect the result to be opened.
    * @property {object} openParams
    *   The parameters related to where the result will be opened.
-   * @property {Node} engine
+   * @property {nsISearchEngine} engine
    *   The selected one-off's engine.
    */
 
   /**
    * Handles an event which would cause a URL or text to be opened.
    *
-   * @param {object} [options]
+   * @param {object} options
    *   Options for the navigation.
    * @param {Event} [options.event]
    *   The event triggering the open.
@@ -807,7 +900,21 @@ export class UrlbarInput {
         oneOffParams.engine,
         searchString
       );
-      this._recordSearch(oneOffParams.engine, event);
+      if (oneOffParams.openWhere == "tab") {
+        this.window.gBrowser.tabContainer.addEventListener(
+          "TabOpen",
+          tabEvent =>
+            this._recordSearch(
+              oneOffParams.engine,
+              event,
+              {},
+              tabEvent.target.linkedBrowser
+            ),
+          { once: true }
+        );
+      } else {
+        this._recordSearch(oneOffParams.engine, event);
+      }
 
       lazy.UrlbarUtils.addToFormHistory(
         this,
@@ -836,9 +943,6 @@ export class UrlbarInput {
       return;
     }
 
-    let selectedResult = result || this.view.selectedResult;
-    this.controller.recordSelectedResult(event, selectedResult);
-
     let where = oneOffParams?.openWhere || this._whereToOpen(event);
     if (selectedPrivateResult) {
       where = "window";
@@ -847,6 +951,7 @@ export class UrlbarInput {
     openParams.allowInheritPrincipal = false;
     url = this._maybeCanonizeURL(event, url) || url.trim();
 
+    let selectedResult = result || this.view.selectedResult;
     this.controller.engagementEvent.record(event, {
       element,
       selType,
@@ -854,12 +959,7 @@ export class UrlbarInput {
       result: selectedResult || this._resultForCurrentValue || null,
     });
 
-    let isValidUrl = false;
-    try {
-      new URL(url);
-      isValidUrl = true;
-    } catch (ex) {}
-    if (isValidUrl) {
+    if (URL.canParse(url)) {
       // Annotate if the untrimmed value contained a scheme, to later potentially
       // be upgraded by schemeless HTTPS-First.
       openParams.schemelessInput = this.#getSchemelessInput(
@@ -888,7 +988,11 @@ export class UrlbarInput {
     // the appropriate engine submission url.
     let browser = this.window.gBrowser.selectedBrowser;
     let lastLocationChange = browser.lastLocationChange;
-    lazy.UrlbarUtils.getHeuristicResultFor(url, this.window)
+
+    // Increment rate denominator measuring how often Address Bar handleCommand fallback path is hit.
+    Glean.urlbar.heuristicResultMissing.addToDenominator(1);
+
+    lazy.UrlbarUtils.getHeuristicResultFor(url, this)
       .then(newResult => {
         // Because this happens asynchronously, we must verify that the browser
         // location did not change in the meanwhile.
@@ -906,6 +1010,10 @@ export class UrlbarInput {
           // some parts of the profile are corrupt.
           // The urlbar should still allow to search or visit the typed string,
           // so that the user can look for help to resolve the problem.
+
+          // Increment rate numerator measuring how often Address Bar handleCommand fallback path is hit.
+          Glean.urlbar.heuristicResultMissing.addToNumerator(1);
+
           let flags =
             Ci.nsIURIFixup.FIXUP_FLAG_FIX_SCHEME_TYPOS |
             Ci.nsIURIFixup.FIXUP_FLAG_ALLOW_KEYWORD_LOOKUP;
@@ -938,10 +1046,14 @@ export class UrlbarInput {
   }
 
   handleRevert() {
-    this.window.gBrowser.userTypedValue = null;
+    this.userTypedValue = null;
     // Nullify search mode before setURI so it won't try to restore it.
     this.searchMode = null;
-    this.setURI(null, true, false, true);
+    if (this.isAddressbar) {
+      this.setURI(null, true, false, true);
+    } else {
+      this.value = "";
+    }
     if (this.value && this.focused) {
       this.select();
     }
@@ -984,12 +1096,12 @@ export class UrlbarInput {
   /**
    * Called when an element of the view is picked.
    *
-   * @param {Element} element The element that was picked.
+   * @param {HTMLElement} element The element that was picked.
    * @param {Event} event The event that picked the element.
    */
   pickElement(element, event) {
     let result = this.view.getResultFromElement(element);
-    this.logger.debug(
+    lazy.logger.debug(
       `pickElement ${element} with event ${event?.type}, result: ${result}`
     );
     if (!result) {
@@ -1003,7 +1115,7 @@ export class UrlbarInput {
    *
    * @param {UrlbarResult} result The result that was picked.
    * @param {Event} event The event that picked the result.
-   * @param {DOMElement} element the picked view element, if available.
+   * @param {HTMLElement} element the picked view element, if available.
    * @param {object} browser The browser to use for the load.
    */
   // eslint-disable-next-line complexity
@@ -1023,6 +1135,17 @@ export class UrlbarInput {
       return;
     }
 
+    if (
+      result.providerName == lazy.UrlbarProviderGlobalActions.name &&
+      this.#providesSearchMode(result)
+    ) {
+      this.maybeConfirmSearchModeFromResult({
+        result,
+        checkValue: false,
+      });
+      return;
+    }
+
     // When a one-off is selected, we restyle heuristic results to look like
     // search results. In the unlikely event that they are clicked, instead of
     // picking the results as usual, we confirm search mode, same as if the user
@@ -1034,7 +1157,7 @@ export class UrlbarInput {
         result.providerName == lazy.UrlbarProviderGlobalActions.name) ||
       (result.heuristic &&
         this.searchMode?.isPreview &&
-        this.view.oneOffSearchButtons.selectedButton)
+        this.view.oneOffSearchButtons?.selectedButton)
     ) {
       this.confirmSearchMode();
       this.search(this.value);
@@ -1062,12 +1185,14 @@ export class UrlbarInput {
     let isCanonized = this.setValueFromResult({
       result,
       event,
+      element,
       urlOverride: resultUrl,
     });
     let where = this._whereToOpen(event);
     let openParams = {
       allowInheritPrincipal: false,
       globalHistoryOptions: {
+        triggeringSource: "urlbar",
         triggeringSearchEngine: result.payload?.engine,
         triggeringSponsoredURL: result.payload?.isSponsored
           ? result.payload.url
@@ -1076,21 +1201,14 @@ export class UrlbarInput {
       private: this.isPrivate,
     };
 
-    if (
-      resultUrl &&
-      result.type != lazy.UrlbarUtils.RESULT_TYPE.TIP &&
-      where == "current"
-    ) {
-      // Open non-tip help links in a new tab unless the user held a modifier.
-      // TODO (bug 1696232): Do this for tip help links, too.
+    if (resultUrl && where == "current") {
+      // Open help links in a new tab.
       where = "tab";
     }
 
-    if (!result.payload.providesSearchMode) {
+    if (!this.#providesSearchMode(result)) {
       this.view.close({ elementPicked: true });
     }
-
-    this.controller.recordSelectedResult(event, result);
 
     if (isCanonized) {
       this.controller.engagementEvent.record(event, {
@@ -1105,7 +1223,7 @@ export class UrlbarInput {
 
     let { url, postData } = resultUrl
       ? { url: resultUrl, postData: null }
-      : lazy.UrlbarUtils.getUrlFromResult(result);
+      : lazy.UrlbarUtils.getUrlFromResult(result, { element });
     openParams.postData = postData;
 
     switch (result.type) {
@@ -1178,7 +1296,10 @@ export class UrlbarInput {
           element,
           searchString,
           searchMode,
-          selType: "tabswitch",
+          selType: this.controller.engagementEvent.typeFromElement(
+            result,
+            element
+          ),
         });
 
         let switched = this.window.switchToTabHavingURI(
@@ -1208,10 +1329,11 @@ export class UrlbarInput {
         // tabs that are not currently open. Find out why tabs are not being
         // properly unregistered when they are being closed.
         if (!switched) {
-          console.error(`Tried to switch to non existant tab: ${url}`);
+          console.error(`Tried to switch to non-existent tab: ${url}`);
           lazy.UrlbarProviderOpenTabs.unregisterOpenTab(
             url,
             result.payload.userContextId,
+            result.payload.tabGroup,
             this.isPrivate
           );
         }
@@ -1275,7 +1397,24 @@ export class UrlbarInput {
           alias: result.payload.keyword,
         };
         const engine = Services.search.getEngineByName(result.payload.engine);
-        this._recordSearch(engine, event, actionDetails);
+
+        if (where == "tab") {
+          // The TabOpen event is fired synchronously so tabEvent.target
+          // is guaranteed to be our new search tab.
+          this.window.gBrowser.tabContainer.addEventListener(
+            "TabOpen",
+            tabEvent =>
+              this._recordSearch(
+                engine,
+                event,
+                actionDetails,
+                tabEvent.target.linkedBrowser
+              ),
+            { once: true }
+          );
+        } else {
+          this._recordSearch(engine, event, actionDetails);
+        }
 
         if (!result.payload.inPrivateWindow) {
           lazy.UrlbarUtils.addToFormHistory(
@@ -1287,8 +1426,6 @@ export class UrlbarInput {
         break;
       }
       case lazy.UrlbarUtils.RESULT_TYPE.TIP: {
-        let scalarName = `${result.payload.type}-picked`;
-        Glean.urlbar.tips[scalarName].add(1);
         if (url) {
           break;
         }
@@ -1387,6 +1524,14 @@ export class UrlbarInput {
       }
     }
 
+    this.controller.engagementEvent.startTrackingBounceEvent(browser, event, {
+      result,
+      element,
+      searchString: this._lastSearchString,
+      selType: this.controller.engagementEvent.typeFromElement(result, element),
+      searchSource: this.getSearchSource(event),
+    });
+
     this.controller.engagementEvent.record(event, {
       result,
       element,
@@ -1439,11 +1584,20 @@ export class UrlbarInput {
    *   The event that picked the result.
    * @param {string} [options.urlOverride]
    *   Normally the URL is taken from `result.payload.url`, but if `urlOverride`
-   *   is specified, it's used instead.
+   *   is specified, it's used instead. See `#getValueFromResult()`.
+   * @param {Element} [options.element]
+   *   The element that was selected or picked, if available. For results that
+   *   have multiple selectable children, the value may be taken from a child
+   *   element rather than the result. See `#getValueFromResult()`.
    * @returns {boolean}
    *   Whether the value has been canonized
    */
-  setValueFromResult({ result = null, event = null, urlOverride = null } = {}) {
+  setValueFromResult({
+    result = null,
+    event = null,
+    urlOverride = null,
+    element = null,
+  } = {}) {
     // Usually this is set by a previous input event, but in certain cases, like
     // when opening Top Sites on a loaded page, it wouldn't happen. To avoid
     // confusing the user, we always enforce it when a result changes our value.
@@ -1453,8 +1607,8 @@ export class UrlbarInput {
     // we might stay in a search mode of some kind, exit it now.
     if (
       this.searchMode?.isPreview &&
-      !result?.payload.providesSearchMode &&
-      !this.view.oneOffSearchButtons.selectedButton
+      !this.#providesSearchMode(result) &&
+      !this.view.oneOffSearchButtons?.selectedButton
     ) {
       this.searchMode = null;
     }
@@ -1480,8 +1634,10 @@ export class UrlbarInput {
     // like transforming a url into a search.
     // This choice also makes it easier to copy the full url of a result.
 
-    // For autofilled results, the value that should be canonized is not the
-    // autofilled value but the value that the user typed.
+    // We are supporting canonization of any result, in particular this allows
+    // for single word search suggestions to be converted to a .com URL.
+    // For autofilled results, the value to canonize is the user typed string,
+    // not the autofilled value.
     let canonizedUrl = this._maybeCanonizeURL(
       event,
       result.autofill ? this._lastSearchString : this.value
@@ -1497,7 +1653,7 @@ export class UrlbarInput {
       this._autofillValue(result.autofill);
     }
 
-    if (result.payload.providesSearchMode) {
+    if (this.#providesSearchMode(result)) {
       let enteredSearchMode;
       // Only preview search mode if the result is selected.
       if (this.view.resultIsSelected(result)) {
@@ -1525,7 +1681,8 @@ export class UrlbarInput {
     }
 
     if (!result.autofill) {
-      this._setValue(this.#getValueFromResult(result, urlOverride), {
+      let value = this.#getValueFromResult(result, { urlOverride, element });
+      this._setValue(value, {
         actionType: this.#getActionTypeFromResult(result),
       });
     }
@@ -1628,7 +1785,7 @@ export class UrlbarInput {
     if (
       firstResult.heuristic &&
       firstResult.payload.keyword &&
-      !firstResult.payload.providesSearchMode &&
+      !this.#providesSearchMode(firstResult) &&
       this.maybeConfirmSearchModeFromResult({
         result: firstResult,
         entry: "typed",
@@ -1650,7 +1807,7 @@ export class UrlbarInput {
       !this.value.endsWith(" ")
     ) {
       this._autofillPlaceholder = null;
-      this._setValue(this.window.gBrowser.userTypedValue);
+      this._setValue(this.userTypedValue);
     }
 
     return false;
@@ -1809,6 +1966,14 @@ export class UrlbarInput {
     }
   }
 
+  /**
+   * Opens a search page if the value is non-empty, otherwise opens the
+   * search engine homepage (searchform).
+   *
+   * @param {string} value
+   * @param {object} options
+   * @param {nsISearchEngine} options.searchEngine
+   */
   openEngineHomePage(value, { searchEngine }) {
     if (!searchEngine) {
       console.warn("No searchEngine parameter");
@@ -1818,13 +1983,11 @@ export class UrlbarInput {
     let trimmedValue = value.trim();
     let url;
     if (trimmedValue) {
-      url = searchEngine.getSubmission(
-        trimmedValue,
-        null,
-        "search-mode-switcher"
-      ).uri.spec;
+      url = searchEngine.getSubmission(trimmedValue, null).uri.spec;
+      // TODO: record SAP telemetry, see Bug 1961789.
     } else {
       url = searchEngine.searchForm;
+      lazy.BrowserSearchTelemetry.recordSearchForm(searchEngine, "urlbar");
     }
 
     this._lastSearchString = "";
@@ -1998,7 +2161,7 @@ export class UrlbarInput {
       if (searchMode) {
         // Set userTypedValue to the query string so that it's properly restored
         // when switching back to the current tab and across sessions.
-        this.window.gBrowser.userTypedValue = this.untrimmedValue;
+        this.userTypedValue = this.untrimmedValue;
         this.valueIsTyped = true;
         if (!searchMode.isPreview && !areSearchModesSame) {
           try {
@@ -2047,7 +2210,9 @@ export class UrlbarInput {
       this.searchMode = searchMode;
 
       // Unselect the one-off search button to ensure UI consistency.
-      this.view.oneOffSearchButtons.selectedButton = null;
+      if (this.view.oneOffSearchButtons) {
+        this.view.oneOffSearchButtons.selectedButton = null;
+      }
     }
   }
 
@@ -2069,12 +2234,26 @@ export class UrlbarInput {
     return this.inputField.value;
   }
 
+  set value(val) {
+    this._setValue(val, { allowTrim: true });
+  }
+
   get untrimmedValue() {
     return this._untrimmedValue;
   }
 
-  set value(val) {
-    this._setValue(val, { allowTrim: true });
+  get userTypedValue() {
+    return this.isAddressbar
+      ? this.window.gBrowser.userTypedValue
+      : this.#userTypedValue;
+  }
+
+  set userTypedValue(val) {
+    if (this.isAddressbar) {
+      this.window.gBrowser.userTypedValue = val;
+    } else {
+      this.#userTypedValue = val;
+    }
   }
 
   get lastSearchString() {
@@ -2100,7 +2279,7 @@ export class UrlbarInput {
     return state;
   }
 
-  async updateLayoutBreakout() {
+  async #updateLayoutBreakout() {
     if (!this.#allowBreakout) {
       return;
     }
@@ -2110,7 +2289,7 @@ export class UrlbarInput {
       this.window.addEventListener(
         "fullscreen",
         () => {
-          this.updateLayoutBreakout();
+          this.#updateLayoutBreakout();
         },
         { once: true }
       );
@@ -2120,12 +2299,9 @@ export class UrlbarInput {
   }
 
   startLayoutExtend() {
-    // Do not expand if:
-    // The Urlbar does not support being expanded or it is already expanded
-    if (
-      !this.hasAttribute("breakout") ||
-      this.hasAttribute("breakout-extend")
-    ) {
+    if (!this.#allowBreakout || this.hasAttribute("breakout-extend")) {
+      // Do not expand if the Urlbar does not support being expanded or it is
+      // already expanded.
       return;
     }
     if (!this.view.isOpen) {
@@ -2133,14 +2309,6 @@ export class UrlbarInput {
     }
 
     this.#updateTextboxPosition();
-
-    if (Cu.isInAutomation) {
-      if (lazy.UrlbarPrefs.get("disableExtendForTests")) {
-        this.setAttribute("breakout-extend-disabled", "true");
-        return;
-      }
-      this.removeAttribute("breakout-extend-disabled");
-    }
 
     this.setAttribute("breakout-extend", "true");
 
@@ -2182,14 +2350,24 @@ export class UrlbarInput {
    *        Indicates whether we should update the PopupNotifications
    *        visibility due to this change, otherwise avoid doing so as it is
    *        being handled somewhere else.
+   * @param {boolean} [forceUnifiedSearchButtonAvailable]
+   *        If this parameter is true, force to make Unified Search Button available.
+   *        Otherwise, the availability will be depedent on the proxy state.
+   *        Default value is false.
    */
-  setPageProxyState(state, updatePopupNotifications) {
+  setPageProxyState(
+    state,
+    updatePopupNotifications,
+    forceUnifiedSearchButtonAvailable = false
+  ) {
     let prevState = this.getAttribute("pageproxystate");
 
     this.setAttribute("pageproxystate", state);
     this._inputContainer.setAttribute("pageproxystate", state);
     this._identityBox?.setAttribute("pageproxystate", state);
-    this.toggleAttribute("unifiedsearchbutton-available", state == "invalid");
+    this.setUnifiedSearchButtonAvailability(
+      forceUnifiedSearchButtonAvailable || state == "invalid"
+    );
 
     if (state == "valid") {
       this._lastValidURLStr = this.value;
@@ -2267,17 +2445,27 @@ export class UrlbarInput {
   observe(subject, topic, data) {
     switch (topic) {
       case lazy.SearchUtils.TOPIC_ENGINE_MODIFIED: {
+        let engine = subject.QueryInterface(Ci.nsISearchEngine);
         switch (data) {
           case lazy.SearchUtils.MODIFIED_TYPE.CHANGED:
           case lazy.SearchUtils.MODIFIED_TYPE.REMOVED: {
             let searchMode = this.searchMode;
-            let engine = subject.QueryInterface(Ci.nsISearchEngine);
             if (searchMode?.engineName == engine.name) {
               // Exit search mode if the current search mode engine was removed.
               this.searchMode = searchMode;
             }
             break;
           }
+          case lazy.SearchUtils.MODIFIED_TYPE.DEFAULT:
+            if (!this.isPrivate) {
+              this._updatePlaceholder(engine.name);
+            }
+            break;
+          case lazy.SearchUtils.MODIFIED_TYPE.DEFAULT_PRIVATE:
+            if (this.isPrivate) {
+              this._updatePlaceholder(engine.name);
+            }
+            break;
         }
         break;
       }
@@ -2297,7 +2485,7 @@ export class UrlbarInput {
       return "urlbar-handoff";
     }
 
-    const isOneOff = this.view.oneOffSearchButtons.eventTargetIsAOneOff(event);
+    const isOneOff = this.view.oneOffSearchButtons?.eventTargetIsAOneOff(event);
     if (this.searchMode && !isOneOff) {
       // Without checking !isOneOff, we might record the string
       // oneoff_urlbar-searchmode in the SEARCH_COUNTS probe (in addition to
@@ -2320,6 +2508,24 @@ export class UrlbarInput {
   }
 
   // Private methods below.
+
+  /*
+   * Actions can have several buttons in the same result where not all
+   * will provide a searchMode so check the currently selected button
+   * in that case.
+   */
+  #providesSearchMode(result) {
+    if (!result) {
+      return false;
+    }
+    if (
+      this.view.selectedElement &&
+      result.providerName == lazy.UrlbarProviderGlobalActions.name
+    ) {
+      return this.view.selectedElement.dataset.providesSearchmode == "true";
+    }
+    return result.payload.providesSearchMode;
+  }
 
   _addObservers() {
     Services.obs.addObserver(
@@ -2378,7 +2584,8 @@ export class UrlbarInput {
       return;
     }
     // The input may retain focus when switching tabs in which case we
-    // need to close the view explicitly.
+    // need to close the view and search mode switcher popup explicitly.
+    this.searchModeSwitcher.closePanel();
     this.view.close();
   }
 
@@ -2420,6 +2627,22 @@ export class UrlbarInput {
     this._layoutBreakoutUpdateKey = {};
   }
 
+  incrementBreakoutBlockerCount() {
+    this.#breakoutBlockerCount++;
+    if (this.#breakoutBlockerCount == 1) {
+      this.#stopBreakout();
+    }
+  }
+
+  decrementBreakoutBlockerCount() {
+    if (this.#breakoutBlockerCount > 0) {
+      this.#breakoutBlockerCount--;
+    }
+    if (this.#breakoutBlockerCount === 0) {
+      this.#updateLayoutBreakout();
+    }
+  }
+
   async #updateLayoutBreakoutDimensions() {
     this.#stopBreakout();
 
@@ -2443,6 +2666,10 @@ export class UrlbarInput {
           "--urlbar-height",
           px(getBoundsWithoutFlushing(this.textbox).height)
         );
+
+        if (this.#breakoutBlockerCount) {
+          return;
+        }
 
         this.setAttribute("breakout", "true");
         this.textbox.parentNode.setAttribute("breakout", "true");
@@ -2524,12 +2751,18 @@ export class UrlbarInput {
    *
    * @param {UrlbarResult} result
    *   The result to extract the value from.
-   * @param {string | null} urlOverride
+   * @param {object} options
+   *   Options object.
+   * @param {string} [options.urlOverride]
    *   For results normally returning a url string, this allows to override
    *   it. A blank string may passed-in to clear the input.
+   * @param {Element} [options.element]
+   *   The element that was selected or picked, if available. For results that
+   *   have multiple selectable children, the value may be taken from a child
+   *   element rather than the result.
    * @returns {string} The value.
    */
-  #getValueFromResult(result, urlOverride = null) {
+  #getValueFromResult(result, { urlOverride = null, element = null } = {}) {
     switch (result.type) {
       case lazy.UrlbarUtils.RESULT_TYPE.KEYWORD:
         return result.payload.input;
@@ -2544,9 +2777,21 @@ export class UrlbarInput {
       case lazy.UrlbarUtils.RESULT_TYPE.OMNIBOX:
         return result.payload.content;
       case lazy.UrlbarUtils.RESULT_TYPE.DYNAMIC:
-        return result.payload.input || "";
+        return (
+          element?.dataset.query ||
+          result.payload.input ||
+          result.payload.query ||
+          ""
+        );
       case lazy.UrlbarUtils.RESULT_TYPE.RESTRICT:
         return result.payload.autofillKeyword + " ";
+      case lazy.UrlbarUtils.RESULT_TYPE.TIP: {
+        let value = element?.dataset.url || element?.dataset.input;
+        if (value) {
+          return value;
+        }
+        break;
+      }
     }
 
     // Always respect a set urlOverride property.
@@ -2570,8 +2815,8 @@ export class UrlbarInput {
     let stripHttp =
       result.heuristic &&
       result.payload.url.startsWith("http://") &&
-      this.window.gBrowser.userTypedValue &&
-      this.#getSchemelessInput(this.window.gBrowser.userTypedValue) ==
+      this.userTypedValue &&
+      this.#getSchemelessInput(this.userTypedValue) ==
         Ci.nsILoadInfo.SchemelessInputTypeSchemeless;
     if (!stripHttp) {
       return url;
@@ -2797,9 +3042,8 @@ export class UrlbarInput {
         return result.payload.url;
       }
 
-      try {
-        uri = Services.io.newURI(this._untrimmedValue);
-      } catch (ex) {
+      uri = URL.parse(this._untrimmedValue)?.URI;
+      if (!uri) {
         return selectedVal;
       }
     }
@@ -2835,10 +3079,11 @@ export class UrlbarInput {
     // Unless decodeURLsOnCopy is set. Do not encode data: URIs.
     if (!lazy.UrlbarPrefs.get("decodeURLsOnCopy") && !uri.schemeIs("data")) {
       try {
-        new URL(selectedVal);
-        // Use encodeURI instead of URL.href because we don't want
-        // trailing slash.
-        selectedVal = encodeURI(selectedVal);
+        if (URL.canParse(selectedVal)) {
+          // Use encodeURI instead of URL.href because we don't want
+          // trailing slash.
+          selectedVal = encodeURI(selectedVal);
+        }
       } catch (ex) {
         // URL is invalid. Return original selected value.
       }
@@ -2884,19 +3129,27 @@ export class UrlbarInput {
    *   The engine to generate the query for.
    * @param {Event} event
    *   The event that triggered this query.
-   * @param {object} searchActionDetails
+   * @param {object} [searchActionDetails]
    *   The details associated with this search query.
-   * @param {boolean} searchActionDetails.isSuggestion
+   * @param {boolean} [searchActionDetails.isSuggestion]
    *   True if this query was initiated from a suggestion from the search engine.
-   * @param {boolean} searchActionDetails.alias
+   * @param {boolean} [searchActionDetails.alias]
    *   True if this query was initiated via a search alias.
-   * @param {boolean} searchActionDetails.isFormHistory
+   * @param {boolean} [searchActionDetails.isFormHistory]
    *   True if this query was initiated from a form history result.
-   * @param {string} searchActionDetails.url
+   * @param {string} [searchActionDetails.url]
    *   The url this query was triggered with.
+   * @param {XULBrowserElement} [browser]
+   *   The browser where the search is being opened.
+   *   Defaults to the window's selected browser.
    */
-  _recordSearch(engine, event, searchActionDetails = {}) {
-    const isOneOff = this.view.oneOffSearchButtons.eventTargetIsAOneOff(event);
+  _recordSearch(
+    engine,
+    event,
+    searchActionDetails = {},
+    browser = this.window.gBrowser.selectedBrowser
+  ) {
+    const isOneOff = this.view.oneOffSearchButtons?.eventTargetIsAOneOff(event);
     const searchSource = this.getSearchSource(event);
 
     // Record when the user uses the search bar to be
@@ -2906,7 +3159,7 @@ export class UrlbarInput {
       "browser.search.totalSearches"
     );
     const totalSearchesCap = 100;
-    if (totalSearches <= totalSearchesCap) {
+    if (totalSearches < totalSearchesCap) {
       Services.prefs.setIntPref(
         "browser.search.totalSearches",
         totalSearches + 1
@@ -2915,7 +3168,7 @@ export class UrlbarInput {
 
     // Sending a trigger to ASRouter when a search happens
     lazy.ASRouter.sendTriggerMessage({
-      browser: this.window.gBrowser.selectedBrowser,
+      browser,
       id: "onSearch",
       context: {
         isSuggestion: searchActionDetails.isSuggestion || false,
@@ -2924,16 +3177,11 @@ export class UrlbarInput {
       },
     });
 
-    lazy.BrowserSearchTelemetry.recordSearch(
-      this.window.gBrowser.selectedBrowser,
-      engine,
-      searchSource,
-      {
-        ...searchActionDetails,
-        isOneOff,
-        newtabSessionId: this._handoffSession,
-      }
-    );
+    lazy.BrowserSearchTelemetry.recordSearch(browser, engine, searchSource, {
+      ...searchActionDetails,
+      isOneOff,
+      newtabSessionId: this._handoffSession,
+    });
   }
 
   /**
@@ -2945,15 +3193,34 @@ export class UrlbarInput {
    *   The trimmed string
    */
   _trimValue(val) {
+    if (!this.isAddressbar) {
+      return val;
+    }
     let trimmedValue = lazy.UrlbarPrefs.get("trimURLs")
       ? lazy.BrowserUIUtils.trimURL(val)
       : val;
     // Only trim value if the directionality doesn't change to RTL and we're not
     // showing a strikeout https protocol.
     return lazy.UrlbarUtils.isTextDirectionRTL(trimmedValue, this.window) ||
-      this.valueFormatter.willShowFormattedMixedContentProtocol(val)
+      this.#lazy.valueFormatter.willShowFormattedMixedContentProtocol(val)
       ? val
       : trimmedValue;
+  }
+
+  /**
+   * Returns whether the passed-in event may represents a canonization request.
+   *
+   * @param {DOMEvent} event a KeyboardEvent to examine.
+   * @returns {boolean} Whether the event is a canonization one.
+   */
+  #isCanonizeKeyboardEvent(event) {
+    return (
+      KeyboardEvent.isInstance(event) &&
+      event.keyCode == KeyEvent.DOM_VK_RETURN &&
+      (AppConstants.platform == "macosx" ? event.metaKey : event.ctrlKey) &&
+      !event._disableCanonization &&
+      lazy.UrlbarPrefs.get("ctrlCanonizesURLs")
+    );
   }
 
   /**
@@ -2971,10 +3238,7 @@ export class UrlbarInput {
     // Only add the suffix when the URL bar value isn't already "URL-like",
     // and only if we get a keyboard event, to match user expectations.
     if (
-      !KeyboardEvent.isInstance(event) ||
-      event._disableCanonization ||
-      !event.ctrlKey ||
-      !lazy.UrlbarPrefs.get("ctrlCanonizesURLs") ||
+      !this.#isCanonizeKeyboardEvent(event) ||
       !/^\s*[^.:\/\s]+(?:\/.*|\s*)$/i.test(value)
     ) {
       return null;
@@ -3022,9 +3286,9 @@ export class UrlbarInput {
    *   The options object.
    * @param {string} options.value
    *   The value to autofill.
-   * @param {integer} options.selectionStart
+   * @param {number} options.selectionStart
    *   The new selectionStart.
-   * @param {integer} options.selectionEnd
+   * @param {number} options.selectionEnd
    *   The new selectionEnd.
    * @param {"origin" | "url" | "adaptive"} options.type
    *   The autofill type, one of: "origin", "url", "adaptive"
@@ -3061,7 +3325,7 @@ export class UrlbarInput {
    *
    * @param {UrlbarResult} result The result that was picked.
    * @param {Event} event The event that picked the result.
-   * @param {DOMElement} element the picked view element, if available.
+   * @param {HTMLElement} element the picked view element, if available.
    * @param {object} browser The browser to use for the load.
    */
   #pickMenuResult(result, event, element, browser) {
@@ -3069,11 +3333,7 @@ export class UrlbarInput {
       result,
       element,
       searchString: this._lastSearchString,
-      selType:
-        element.dataset.command == "help" &&
-        result.type == lazy.UrlbarUtils.RESULT_TYPE.TIP
-          ? "tiphelp"
-          : element.dataset.command,
+      selType: element.dataset.command,
     });
 
     if (element.dataset.command == "manage") {
@@ -3092,18 +3352,12 @@ export class UrlbarInput {
     }
 
     let where = this._whereToOpen(event);
-    if (result.type != lazy.UrlbarUtils.RESULT_TYPE.TIP && where == "current") {
-      // Open non-tip help links in a new tab unless the user held a modifier.
-      // TODO (bug 1696232): Do this for tip help links, too.
+    if (element.dataset.command == "help" && where == "current") {
+      // Open help links in a new tab.
       where = "tab";
     }
 
     this.view.close({ elementPicked: true });
-
-    if (result.type == lazy.UrlbarUtils.RESULT_TYPE.TIP) {
-      let scalarName = `${result.payload.type}-help`;
-      Glean.urlbar.tips[scalarName].add(1);
-    }
 
     this._loadURL(
       url,
@@ -3126,39 +3380,33 @@ export class UrlbarInput {
    *
    * @param {string} url
    *   The URL to open.
-   * @param {Event} event
-   *   The event that triggered to load the url.
    * @param {string} openUILinkWhere
    *   Where we expect the result to be opened.
    * @param {object} params
    *   The parameters related to how and where the result will be opened.
-   *   Further supported paramters are listed in utilityOverlay.js#openUILinkIn.
+   *   Further supported paramters are listed in _loadURL.
    * @param {object} params.triggeringPrincipal
    *   The principal that the action was triggered from.
-   * @param {nsIInputStream} [params.postData]
-   *   The POST data associated with a search submission.
-   * @param {boolean} [params.allowInheritPrincipal]
-   *   Whether the principal can be inherited.
-   * @param {SchemelessInputType} [params.schemelessInput]
-   *   Whether the search/URL term was without an explicit scheme.
    * @param {object} [resultDetails]
    *   Details of the selected result, if any.
-   * @param {UrlbarUtils.RESULT_TYPE} [resultDetails.type]
-   *   Details of the result type, if any.
+   *   Further supported details are listed in _loadURL.
    * @param {string} [resultDetails.searchTerm]
    *   Search term of the result source, if any.
-   * @param {UrlbarUtils.RESULT_SOURCE} [resultDetails.source]
-   *   Details of the result source, if any.
-   * @param {object} browser [optional] the browser to use for the load.
+   * @param {object} browser the browser to use for the load.
    */
-  _loadURL(
+  #prepareAddressbarLoad(
     url,
-    event,
     openUILinkWhere,
     params,
     resultDetails = null,
-    browser = this.window.gBrowser.selectedBrowser
+    browser
   ) {
+    if (!this.isAddressbar) {
+      throw new Error(
+        "Can't prepare addressbar load when this isn't an addressbar input"
+      );
+    }
+
     // No point in setting these because we'll handleRevert() a few rows below.
     if (openUILinkWhere == "current") {
       // Make sure URL is formatted properly (don't show punycode).
@@ -3168,8 +3416,7 @@ export class UrlbarInput {
       } catch {}
 
       this.value =
-        lazy.UrlbarPrefs.get("showSearchTermsFeatureGate") &&
-        lazy.UrlbarPrefs.get("showSearchTerms.enabled") &&
+        lazy.UrlbarPrefs.isPersistedSearchTermsEnabled() &&
         resultDetails?.searchTerm
           ? resultDetails.searchTerm
           : formattedURL;
@@ -3210,6 +3457,58 @@ export class UrlbarInput {
       ) {
         this.window.SitePermissions.clearTemporaryBlockPermissions(browser);
       }
+    }
+
+    // Specifies that the URL load was initiated by the URL bar.
+    params.initiatedByURLBar = true;
+  }
+
+  /**
+   * Loads the url in the appropriate place.
+   *
+   * @param {string} url
+   *   The URL to open.
+   * @param {Event} event
+   *   The event that triggered to load the url.
+   * @param {string} openUILinkWhere
+   *   Where we expect the result to be opened.
+   * @param {object} params
+   *   The parameters related to how and where the result will be opened.
+   *   Further supported paramters are listed in utilityOverlay.js#openUILinkIn.
+   * @param {object} params.triggeringPrincipal
+   *   The principal that the action was triggered from.
+   * @param {nsIInputStream} [params.postData]
+   *   The POST data associated with a search submission.
+   * @param {boolean} [params.allowInheritPrincipal]
+   *   Whether the principal can be inherited.
+   * @param {SchemelessInputType} [params.schemelessInput]
+   *   Whether the search/URL term was without an explicit scheme.
+   * @param {object} [resultDetails]
+   *   Details of the selected result, if any.
+   * @param {UrlbarUtils.RESULT_TYPE} [resultDetails.type]
+   *   Details of the result type, if any.
+   * @param {string} [resultDetails.searchTerm]
+   *   Search term of the result source, if any.
+   * @param {UrlbarUtils.RESULT_SOURCE} [resultDetails.source]
+   *   Details of the result source, if any.
+   * @param {object} browser [optional] the browser to use for the load.
+   */
+  _loadURL(
+    url,
+    event,
+    openUILinkWhere,
+    params,
+    resultDetails = null,
+    browser = this.window.gBrowser.selectedBrowser
+  ) {
+    if (this.isAddressbar) {
+      this.#prepareAddressbarLoad(
+        url,
+        openUILinkWhere,
+        params,
+        resultDetails,
+        browser
+      );
     }
 
     params.allowThirdPartyFixup = true;
@@ -3260,7 +3559,7 @@ export class UrlbarInput {
     }
 
     // Notify about the start of navigation.
-    this._notifyStartNavigation(resultDetails);
+    this.#notifyStartNavigation(resultDetails);
 
     try {
       this.window.openTrustedLinkIn(url, openUILinkWhere, params);
@@ -3294,13 +3593,9 @@ export class UrlbarInput {
       // We support using 'alt' to open in a tab, because ctrl/shift
       // might be used for canonizing URLs:
       where = event.shiftKey ? "tabshifted" : "tab";
-    } else if (
-      isKeyboardEvent &&
-      event.ctrlKey &&
-      lazy.UrlbarPrefs.get("ctrlCanonizesURLs")
-    ) {
-      // If we're allowing canonization, and this is a key event with ctrl
-      // pressed, open in current tab to allow ctrl-enter to canonize URL.
+    } else if (this.#isCanonizeKeyboardEvent(event)) {
+      // If we're allowing canonization, and this is a canonization key event,
+      // open in current tab to avoid handling as new tab modifier.
       where = "current";
     } else {
       where = lazy.BrowserUtils.whereToOpenLink(event, false, false);
@@ -3365,10 +3660,9 @@ export class UrlbarInput {
       return null;
     }
     let strippedURI = null;
-    let uri = null;
 
     // Error check occurs during isClipboardURIValid
-    uri = Services.io.newURI(copyString);
+    let uri = Services.io.newURI(copyString);
     try {
       strippedURI = lazy.QueryStringStripper.stripForCopyOrShare(uri);
     } catch (e) {
@@ -3392,14 +3686,8 @@ export class UrlbarInput {
     if (!copyString) {
       return false;
     }
-    // throws if the selected string is not a valid URI
-    try {
-      Services.io.newURI(copyString);
-    } catch (e) {
-      return false;
-    }
 
-    return true;
+    return URL.canParse(copyString);
   }
 
   /**
@@ -3488,7 +3776,7 @@ export class UrlbarInput {
             .filter(Boolean)
             .join("@");
         } catch (ex) {
-          this.logger.error("Should only try to untrim valid URLs");
+          lazy.logger.error("Should only try to untrim valid URLs");
         }
         if (!this.#selectedText.startsWith(prePathMinusPort)) {
           selectionStart += offset;
@@ -3616,8 +3904,10 @@ export class UrlbarInput {
    * @param {UrlbarResult} result
    *   Details of the result that was selected, if any.
    */
-  _notifyStartNavigation(result) {
-    Services.obs.notifyObservers({ result }, "urlbar-user-start-navigation");
+  #notifyStartNavigation(result) {
+    if (this.isAddressbar) {
+      Services.obs.notifyObservers({ result }, "urlbar-user-start-navigation");
+    }
   }
 
   /**
@@ -3667,7 +3957,7 @@ export class UrlbarInput {
           case "UrlbarProviderTopSites":
             searchMode.entry = "topsites_urlbar";
             break;
-          case "TabToSearch":
+          case "UrlbarProviderTabToSearch":
             if (result.payload.dynamicType) {
               searchMode.entry = "tabtosearch_onboard";
             } else {
@@ -3694,35 +3984,35 @@ export class UrlbarInput {
     let { engineName, source, isGeneralPurposeEngine } = searchMode || {};
 
     // As an optimization, bail if the given search mode is null but search mode
-    // is already inactive.  Otherwise browser_preferences_usage.js fails due to
+    // is already inactive. Otherwise, browser_preferences_usage.js fails due to
     // accessing the browser.urlbar.placeholderName pref (via the call to
-    // BrowserSearch.initPlaceHolder below) too many times.  That test does not
-    // enter search mode, but it triggers many calls to this method with a null
-    // search mode, via setURI.
+    // initPlaceHolder below) too many times. That test does not enter search mode,
+    // but it triggers many calls to this method with a null search mode, via setURI.
     if (!engineName && !source && !this.hasAttribute("searchmode")) {
       return;
     }
 
-    this._searchModeIndicatorTitle.textContent = "";
-    this._searchModeLabel.textContent = "";
-    this._searchModeIndicatorTitle.removeAttribute("data-l10n-id");
-    this._searchModeLabel.removeAttribute("data-l10n-id");
+    if (this._searchModeIndicatorTitle) {
+      this._searchModeIndicatorTitle.textContent = "";
+      this._searchModeIndicatorTitle.removeAttribute("data-l10n-id");
+    }
 
     if (!engineName && !source) {
       try {
         // This will throw before DOMContentLoaded in
         // PrivateBrowsingUtils.privacyContextFromWindow because
         // aWindow.docShell is null.
-        this.window.BrowserSearch.initPlaceHolder(true);
+        this.initPlaceHolder(true);
       } catch (ex) {}
       this.removeAttribute("searchmode");
       return;
     }
 
     if (engineName) {
-      // Set text content for the search mode indicator.
-      this._searchModeIndicatorTitle.textContent = engineName;
-      this._searchModeLabel.textContent = engineName;
+      if (this._searchModeIndicatorTitle) {
+        // Set text content for the search mode indicator.
+        this._searchModeIndicatorTitle.textContent = engineName;
+      }
       this.document.l10n.setAttributes(
         this.inputField,
         isGeneralPurposeEngine
@@ -3731,20 +4021,28 @@ export class UrlbarInput {
         { name: engineName }
       );
     } else if (source) {
+      const messageIDs = {
+        actions: "urlbar-placeholder-search-mode-other-actions",
+        bookmarks: "urlbar-placeholder-search-mode-other-bookmarks",
+        engine: "urlbar-placeholder-search-mode-other-engine",
+        history: "urlbar-placeholder-search-mode-other-history",
+        tabs: "urlbar-placeholder-search-mode-other-tabs",
+      };
       let sourceName = lazy.UrlbarUtils.getResultSourceName(source);
       let l10nID = `urlbar-search-mode-${sourceName}`;
-      this.document.l10n.setAttributes(this._searchModeIndicatorTitle, l10nID);
-      this.document.l10n.setAttributes(this._searchModeLabel, l10nID);
-      this.document.l10n.setAttributes(
-        this.inputField,
-        `urlbar-placeholder-search-mode-other-${sourceName}`
-      );
+      if (this._searchModeIndicatorTitle) {
+        this.document.l10n.setAttributes(
+          this._searchModeIndicatorTitle,
+          l10nID
+        );
+      }
+      this.document.l10n.setAttributes(this.inputField, messageIDs[sourceName]);
     }
 
     this.toggleAttribute("searchmode", true);
     // Clear autofill.
-    if (this._autofillPlaceholder && this.window.gBrowser.userTypedValue) {
-      this.value = this.window.gBrowser.userTypedValue;
+    if (this._autofillPlaceholder && this.userTypedValue) {
+      this.value = this.userTypedValue;
     }
     // Search mode should only be active when pageproxystate is invalid.
     if (this.getAttribute("pageproxystate") == "valid") {
@@ -3753,6 +4051,260 @@ export class UrlbarInput {
     }
 
     this.searchModeSwitcher?.onSearchModeChanged();
+  }
+
+  /**
+   * Handles persisted search terms logic for the current browser. This manages
+   * state and updates the UI accordingly.
+   *
+   * @param {object} options
+   * @param {object} options.state
+   *   The state object for the currently viewed browser.
+   * @param {boolean} options.hideSearchTerms
+   *   True if we must hide the search terms and instead show the page URL.
+   * @param {boolean} options.dueToTabSwitch
+   *   True if the browser was revealed again due to a tab switch.
+   * @param {boolean} options.isSameDocument
+   *   True if the page load was same document.
+   * @param {nsIURI} [options.uri]
+   *   The latest URI of the page.
+   * @returns {boolean}
+   *   Whether search terms should persist.
+   */
+  #handlePersistedSearchTerms({
+    state,
+    hideSearchTerms,
+    dueToTabSwitch,
+    isSameDocument,
+    uri,
+  }) {
+    if (!lazy.UrlbarPrefs.isPersistedSearchTermsEnabled()) {
+      if (state.persist) {
+        this.removeAttribute("persistsearchterms");
+        delete state.persist;
+      }
+      return false;
+    }
+
+    // The first time the browser URI has been loaded to the input. If
+    // persist is not defined, it is likely due to the tab being created in
+    // the background or an existing tab moved to a new window and we have to
+    // do the work for the first time.
+    let firstView = (!isSameDocument && !dueToTabSwitch) || !state.persist;
+
+    let cachedUriDidChange =
+      state.persist?.originalURI &&
+      !state.persist.originalURI.equals(
+        this.window.gBrowser.selectedBrowser.originalURI
+      );
+
+    // Capture the shouldPersist property if it exists before
+    // setPersistenceState potentially modifies it.
+    let wasPersisting = state.persist?.shouldPersist ?? false;
+
+    if (firstView || cachedUriDidChange) {
+      lazy.UrlbarSearchTermsPersistence.setPersistenceState(
+        state,
+        this.window.gBrowser.selectedBrowser.originalURI
+      );
+    }
+    let shouldPersist =
+      !hideSearchTerms &&
+      lazy.UrlbarSearchTermsPersistence.shouldPersist(state, {
+        dueToTabSwitch,
+        isSameDocument,
+        uri: uri ?? this.window.gBrowser.currentURI,
+        userTypedValue: this.userTypedValue,
+        firstView,
+      });
+    // When persisting, userTypedValue should have a value consistent with the
+    // search terms to mimic a user typing the search terms.
+    // When turning off persist, check if the userTypedValue needs to be
+    // removed in order for the URL to return to the address bar. Single page
+    // application SERPs will load secondary search pages (e.g. Maps, Images)
+    // with the same document, which won't unset userTypedValue.
+    if (shouldPersist) {
+      this.userTypedValue = state.persist.searchTerms;
+    } else if (wasPersisting && !shouldPersist) {
+      this.userTypedValue = null;
+    }
+
+    state.persist.shouldPersist = shouldPersist;
+    this.toggleAttribute("persistsearchterms", state.persist.shouldPersist);
+
+    if (state.persist.shouldPersist && !isSameDocument) {
+      Glean.urlbarPersistedsearchterms.viewCount.add(1);
+    }
+
+    return shouldPersist;
+  }
+
+  /**
+   * Initializes the urlbar placeholder to the pre-saved engine name. We do this
+   * via a preference, to avoid needing to synchronously init the search service.
+   *
+   * This should be called around the time of DOMContentLoaded, so that it is
+   * initialized quickly before the user sees anything.
+   *
+   * Note: If the preference doesn't exist, we don't do anything as the default
+   * placeholder is a string which doesn't have the engine name; however, this
+   * can be overridden using the `force` parameter.
+   *
+   * @param {boolean} force If true and the preference doesn't exist, the
+   *                        placeholder will be set to the default version
+   *                        without an engine name ("Search or enter address").
+   */
+  initPlaceHolder(force = false) {
+    if (!this.isAddressbar) {
+      return;
+    }
+
+    let prefName =
+      "browser.urlbar.placeholderName" + (this.isPrivate ? ".private" : "");
+    let engineName = Services.prefs.getStringPref(prefName, "");
+    if (engineName || force) {
+      // We can do this directly, since we know we're at DOMContentLoaded.
+      this._setPlaceholder(engineName);
+    }
+  }
+
+  /**
+   * Asynchronously changes the urlbar placeholder to the name of the default
+   * engine according to the search service when it is initialized.
+   *
+   * This should be called around the time of MozAfterPaint. Since the
+   * placeholder was already initialized to the pre-saved engine name by
+   * initPlaceHolder when this is called, the update is delayed to avoid
+   * confusing the user.
+   */
+  async delayedStartupInit() {
+    // Only delay if requested, and we're not displaying text in the URL bar
+    // currently.
+    if (!this.value) {
+      // Delays changing the URL Bar placeholder and Unified Search Button icon
+      // until the user is not going to be seeing it, e.g. when there is a value
+      // entered in the bar, or if there is a tab switch to a tab which has a url
+      // loaded. We delay the update until the user is out of search mode since
+      // an alternative placeholder is used in search mode.
+      let updateListener = () => {
+        if (this.value && !this.searchMode) {
+          // By the time the user has switched, they may have changed the engine
+          // again, so we need to call this function again but with the
+          // new engine name.
+          // No need to await for this to finish, we're in a listener here anyway.
+          this.searchModeSwitcher.updateSearchIcon();
+          this._updatePlaceholderFromDefaultEngine();
+          this.removeEventListener("input", updateListener);
+          this.window.gBrowser.tabContainer.removeEventListener(
+            "TabSelect",
+            updateListener
+          );
+        }
+      };
+
+      this.addEventListener("input", updateListener);
+      this.window.gBrowser.tabContainer.addEventListener(
+        "TabSelect",
+        updateListener
+      );
+    } else {
+      await this._updatePlaceholderFromDefaultEngine();
+    }
+
+    // If we haven't finished initializing, ensure the placeholder
+    // preference is set for the next startup.
+    lazy.SearchUIUtils.updatePlaceholderNamePreference(
+      await this._getDefaultSearchEngine(),
+      this.isPrivate
+    );
+
+    this._addObservers();
+  }
+
+  /**
+   * Set Unified Search Button availability.
+   *
+   * @param {boolean} available If true Unified Search Button will be available.
+   */
+  setUnifiedSearchButtonAvailability(available) {
+    this.toggleAttribute("unifiedsearchbutton-available", available);
+    this.getBrowserState(
+      this.window.gBrowser.selectedBrowser
+    ).isUnifiedSearchButtonAvailable = available;
+  }
+
+  /**
+   * Returns a Promise that resolves with default search engine.
+   *
+   * @returns {Promise<nsISearchEngine>}
+   */
+  _getDefaultSearchEngine() {
+    return this.isPrivate
+      ? Services.search.getDefaultPrivate()
+      : Services.search.getDefault();
+  }
+
+  /**
+   * This is a wrapper around '_updatePlaceholder' that uses the appropriate
+   * default engine to get the engine name.
+   */
+  async _updatePlaceholderFromDefaultEngine() {
+    const defaultEngine = await this._getDefaultSearchEngine();
+    this._updatePlaceholder(defaultEngine.name);
+  }
+
+  /**
+   * Updates the URLBar placeholder for the specified engine, delaying the
+   * update if required.
+   *
+   * Note: The engine name will only be displayed for application-provided
+   * engines, as we know they should have short names.
+   *
+   * @param {string}  engineName     The search engine name to use for the update.
+   */
+  _updatePlaceholder(engineName) {
+    if (!engineName) {
+      throw new Error("Expected an engineName to be specified");
+    }
+
+    if (this.searchMode || !this.isAddressbar) {
+      return;
+    }
+
+    const engine = Services.search.getEngineByName(engineName);
+    if (!engine.isConfigEngine) {
+      // Set the engine name to an empty string for non-config-engines, which'll
+      // make sure we display the default placeholder string.
+      engineName = "";
+    }
+
+    this._setPlaceholder(engineName);
+  }
+
+  /**
+   * Sets the URLBar placeholder to either something based on the engine name,
+   * or the default placeholder.
+   *
+   * @param {string} name
+   * The name of the engine or an empty string to use the default placeholder.
+   */
+  _setPlaceholder(name) {
+    if (!this.isAddressbar) {
+      return;
+    }
+
+    let l10nId;
+    if (lazy.UrlbarPrefs.get("keyword.enabled")) {
+      l10nId = name ? "urlbar-placeholder-with-name" : "urlbar-placeholder";
+    } else {
+      l10nId = "urlbar-placeholder-keyword-disabled";
+    }
+
+    this.document.l10n.setAttributes(
+      this.inputField,
+      l10nId,
+      l10nId == "urlbar-placeholder-with-name" ? { name } : undefined
+    );
   }
 
   /**
@@ -3787,7 +4339,7 @@ export class UrlbarInput {
   }
 
   _on_blur(event) {
-    this.logger.debug("Blur Event");
+    lazy.logger.debug("Blur Event");
     // We cannot count every blur events after a missed engagement as abandoment
     // because the user may have clicked on some view element that executes
     // a command causing a focus change. For example opening preferences from
@@ -3804,13 +4356,13 @@ export class UrlbarInput {
     this._isHandoffSession = false;
     this.removeAttribute("focused");
 
-    if (this._autofillPlaceholder && this.window.gBrowser.userTypedValue) {
+    if (this._autofillPlaceholder && this.userTypedValue) {
       // If we were autofilling, remove the autofilled portion, by restoring
       // the value to the last typed one.
-      this.value = this.window.gBrowser.userTypedValue;
+      this.value = this.userTypedValue;
     } else if (
       this.value == this._untrimmedValue &&
-      !this.window.gBrowser.userTypedValue &&
+      !this.userTypedValue &&
       !this.focused
     ) {
       // If the value was untrimmed by _on_focus and didn't change, trim it.
@@ -3854,6 +4406,8 @@ export class UrlbarInput {
       this._keyDownEnterDeferred = null;
     }
     this._isKeyDownWithCtrl = false;
+    this._isKeyDownWithMeta = false;
+    this._isKeyDownWithMetaAndLeft = false;
 
     Services.obs.notifyObservers(null, "urlbar-blur");
   }
@@ -3861,8 +4415,7 @@ export class UrlbarInput {
   _on_click(event) {
     if (
       event.target == this.inputField ||
-      event.target == this._inputContainer ||
-      event.target.classList.contains(SEARCH_BUTTON_CLASS)
+      event.target == this._inputContainer
     ) {
       this._maybeSelectAll();
       this.#maybeUntrimUrl();
@@ -3870,7 +4423,9 @@ export class UrlbarInput {
 
     if (event.target == this._searchModeIndicatorClose && event.button != 2) {
       this.searchMode = null;
-      this.view.oneOffSearchButtons.selectedButton = null;
+      if (this.view.oneOffSearchButtons) {
+        this.view.oneOffSearchButtons.selectedButton = null;
+      }
       if (this.view.isOpen) {
         this.startQuery({
           event,
@@ -3885,7 +4440,7 @@ export class UrlbarInput {
   }
 
   _on_contextmenu(event) {
-    this.addSearchEngineHelper.refreshContextMenu(event);
+    this.#lazy.addSearchEngineHelper.refreshContextMenu(event);
 
     // Context menu opened via keyboard shortcut.
     if (!event.button) {
@@ -3896,7 +4451,7 @@ export class UrlbarInput {
   }
 
   _on_focus(event) {
-    this.logger.debug("Focus Event");
+    lazy.logger.debug("Focus Event");
     if (!this._hideFocus) {
       this.toggleAttribute("focused", true);
     }
@@ -3976,8 +4531,7 @@ export class UrlbarInput {
 
         if (
           event.target != this.inputField &&
-          event.target != this._inputContainer &&
-          !event.target.classList.contains(SEARCH_BUTTON_CLASS)
+          event.target != this._inputContainer
         ) {
           break;
         }
@@ -4003,18 +4557,13 @@ export class UrlbarInput {
           this.inputField.setSelectionRange(0, 0);
         }
 
-        if (event.target.classList.contains(SEARCH_BUTTON_CLASS)) {
-          this._preventClickSelectsAll = true;
-          this.search(lazy.UrlbarTokenizer.RESTRICT.SEARCH);
-        } else {
-          // Do not suppress the focus border if we are already focused. If we
-          // did, we'd hide the focus border briefly then show it again if the
-          // user has Top Sites disabled, creating a flashing effect.
-          this.view.autoOpen({
-            event,
-            suppressFocusBorder: !hasFocus,
-          });
-        }
+        // Do not suppress the focus border if we are already focused. If we
+        // did, we'd hide the focus border briefly then show it again if the
+        // user has Top Sites disabled, creating a flashing effect.
+        this.view.autoOpen({
+          event,
+          suppressFocusBorder: !hasFocus,
+        });
         break;
       }
       case this.window:
@@ -4054,7 +4603,7 @@ export class UrlbarInput {
   _on_input(event) {
     if (
       this._autofillPlaceholder &&
-      this.value === this.window.gBrowser.userTypedValue &&
+      this.value === this.userTypedValue &&
       (event.inputType === "deleteContentBackward" ||
         event.inputType === "deleteContentForward")
     ) {
@@ -4068,7 +4617,7 @@ export class UrlbarInput {
     this._protocolIsTrimmed = false;
     this._resultForCurrentValue = null;
 
-    this.window.gBrowser.userTypedValue = value;
+    this.userTypedValue = value;
     // Unset userSelectionBehavior because the user is modifying the search
     // string, thus there's no valid selection. This is also used by the view
     // to set "aria-activedescendant", thus it should never get stale.
@@ -4114,7 +4663,7 @@ export class UrlbarInput {
       }
       if (!value && !lazy.UrlbarPrefs.get("suggest.topsites")) {
         this.view.clear();
-        if (!this.searchMode || !this.view.oneOffSearchButtons.hasView) {
+        if (!this.searchMode || !this.view.oneOffSearchButtons?.hasView) {
           this.view.close();
           return;
         }
@@ -4170,7 +4719,7 @@ export class UrlbarInput {
         this._autofillPlaceholder.selectionEnd != this.selectionEnd)
     ) {
       this._autofillPlaceholder = null;
-      this.window.gBrowser.userTypedValue = this.value;
+      this.userTypedValue = this.value;
     }
   }
 
@@ -4262,8 +4811,8 @@ export class UrlbarInput {
       event.stopImmediatePropagation();
 
       const value = oldStart + pasteData + oldEnd;
-      this._setValue(value);
-      this.window.gBrowser.userTypedValue = value;
+      this._setValue(value, { valueIsTyped: true });
+      this.userTypedValue = value;
 
       this.toggleAttribute("usertyping", this._untrimmedValue);
 
@@ -4352,6 +4901,7 @@ export class UrlbarInput {
       userContextId: parseInt(
         this.window.gBrowser.selectedBrowser.getAttribute("usercontextid") || 0
       ),
+      tabGroup: this.window.gBrowser.selectedTab.group?.id ?? null,
       currentPage: this.window.gBrowser.currentURI.spec,
       formHistoryName: this.formHistoryName,
       prohibitRemoteResults:
@@ -4383,6 +4933,19 @@ export class UrlbarInput {
     this._afterTabSelectAndFocusChange();
   }
 
+  _on_TabClose(event) {
+    this.controller.engagementEvent.handleBounceEventTrigger(
+      event.target.linkedBrowser
+    );
+
+    if (this.view.isOpen) {
+      // Refresh results when a tab is closed while the results view is open.
+      // This prevents switch-to-tab results from remaining in the results
+      // list after their tab is closed.
+      this.startQuery();
+    }
+  }
+
   _on_beforeinput(event) {
     if (event.data && this._keyDownEnterDeferred) {
       // Ignore char key input while processing enter key.
@@ -4407,20 +4970,32 @@ export class UrlbarInput {
     if (!event.repeat) {
       this.#allTextSelectedOnKeyDown = this.#allTextSelected;
 
-      this._isKeyDownWithMetaAndLeft =
-        event.keyCode == KeyEvent.DOM_VK_LEFT &&
-        event.metaKey &&
-        !event.shiftKey;
-
       if (event.keyCode === KeyEvent.DOM_VK_RETURN) {
         if (this._keyDownEnterDeferred) {
           this._keyDownEnterDeferred.reject();
         }
         this._keyDownEnterDeferred = Promise.withResolvers();
-        event._disableCanonization = this._isKeyDownWithCtrl;
-      } else if (event.keyCode !== KeyEvent.DOM_VK_CONTROL && event.ctrlKey) {
+        event._disableCanonization =
+          AppConstants.platform == "macosx"
+            ? this._isKeyDownWithMeta
+            : this._isKeyDownWithCtrl;
+      }
+
+      // Now set the keydown trackers for the current event, anything that wants
+      // to check the previous events should have happened before this point.
+      // The previously value is persisted until keyup, as we check if the
+      // modifiers were down, even if other keys are pressed in the meanwhile.
+      if (event.ctrlKey && event.keyCode != KeyEvent.DOM_VK_CONTROL) {
         this._isKeyDownWithCtrl = true;
       }
+      if (event.metaKey && event.keyCode != KeyEvent.DOM_VK_META) {
+        this._isKeyDownWithMeta = true;
+      }
+      // This is used in keyup, so it can be set every time.
+      this._isKeyDownWithMetaAndLeft =
+        this._isKeyDownWithMeta &&
+        !event.shiftKey &&
+        event.keyCode == KeyEvent.DOM_VK_LEFT;
 
       this._toggleActionOverride(event);
     }
@@ -4457,6 +5032,7 @@ export class UrlbarInput {
       this.#maybeUntrimUrl({ moveCursorToStart });
     }
     if (event.keyCode === KeyEvent.DOM_VK_META) {
+      this._isKeyDownWithMeta = false;
       this._isKeyDownWithMetaAndLeft = false;
     }
     if (event.keyCode === KeyEvent.DOM_VK_CONTROL) {
@@ -4514,7 +5090,7 @@ export class UrlbarInput {
         // This can happen for example if we entered search mode typing a
         // a partial engine domain and selecting a tab-to-search result.
         if (!this.value) {
-          this.window.gBrowser.userTypedValue = null;
+          this.userTypedValue = null;
         }
         this.confirmSearchMode();
       }
@@ -4602,18 +5178,20 @@ export class UrlbarInput {
       this.controller.setLastQueryContextCache(queryContext);
       this.controller.engagementEvent.start(event, queryContext);
       this.handleNavigation({ triggeringPrincipal: principal });
-      // For safety reasons, in the drop case we don't want to immediately show
-      // the the dropped value, instead we want to keep showing the current page
-      // url until an onLocationChange happens.
-      // See the handling in `setURI` for further details.
-      this.window.gBrowser.userTypedValue = null;
-      this.setURI(null, true);
+      if (this.isAddressbar) {
+        // For safety reasons, in the drop case we don't want to immediately show
+        // the dropped value, instead we want to keep showing the current page
+        // url until an onLocationChange happens.
+        // See the handling in `setURI` for further details.
+        this.userTypedValue = null;
+        this.setURI(null, true);
+      }
     }
   }
 
   _on_customizationstarting() {
+    this.incrementBreakoutBlockerCount();
     this.blur();
-    this.#stopBreakout();
 
     this.inputField.controllers.removeController(this._copyCutController);
     delete this._copyCutController;
@@ -4622,10 +5200,18 @@ export class UrlbarInput {
   // TODO(emilio, bug 1927942): Consider removing this listener and using
   // onCustomizeEnd.
   _on_aftercustomization() {
-    this.updateLayoutBreakout();
+    this.decrementBreakoutBlockerCount();
+    this.#updateLayoutBreakout();
     this._initCopyCutController();
     this._initPasteAndGo();
     this._initStripOnShare();
+  }
+
+  uiDensityChanged() {
+    if (this.#breakoutBlockerCount) {
+      return;
+    }
+    this.#updateLayoutBreakout();
   }
 
   // CustomizableUI might unbind and bind us again, which makes us lose the
@@ -4771,7 +5357,7 @@ function getDroppableData(event) {
   }
   // The URL bar automatically handles inputs with newline characters,
   // so we can get away with treating text/x-moz-url flavours as text/plain.
-  if (links.length && links[0].url) {
+  if (links[0]?.url) {
     event.preventDefault();
     let href = links[0].url;
     if (lazy.UrlbarUtils.stripUnsafeProtocolOnPaste(href) != href) {
@@ -4781,13 +5367,13 @@ function getDroppableData(event) {
       return null;
     }
 
-    try {
-      // If this throws, checkLoadURStrWithPrincipal would also throw,
-      // as that's what it does with things that don't pass the IO
-      // service's newURI constructor without fixup. It's conceivable we
-      // may want to relax this check in the future (so e.g. www.foo.com
-      // gets fixed up), but not right now.
-      let url = new URL(href);
+    // If this fails, checkLoadURIStrWithPrincipal would also fail,
+    // as that's what it does with things that don't pass the IO
+    // service's newURI constructor without fixup. It's conceivable we
+    // may want to relax this check in the future (so e.g. www.foo.com
+    // gets fixed up), but not right now.
+    let url = URL.parse(href);
+    if (url) {
       // If we succeed, try to pass security checks. If this works, return the
       // URL object. If the *security checks* fail, return null.
       try {
@@ -4802,9 +5388,8 @@ function getDroppableData(event) {
       } catch (ex) {
         return null;
       }
-    } catch (ex) {
-      // We couldn't make a URL out of this. Continue on, and return text below.
     }
+    // We couldn't make a URL out of this. Continue on, and return text below.
   }
   // Handle as text.
   return event.dataTransfer.getData("text/plain");
@@ -4851,6 +5436,10 @@ function losslessDecodeURI(aURI) {
     }
   }
 
+  // IMPORTANT: The following regular expressions are Unicode-aware due to /v.
+  // Avoid matching high or low surrogate pairs directly, always work with
+  // full Unicode scalar values.
+
   // Encode potentially invisible characters:
   //   U+0000-001F: C0/C1 control characters
   //   U+007F-009F: commands
@@ -4869,7 +5458,7 @@ function losslessDecodeURI(aURI) {
   // preserve them encoded.
   value = value.replace(
     // eslint-disable-next-line no-control-regex
-    /[[\p{Separator}--\u0020]\p{Control}\u2800\ufffc]|\u0020(?=[\p{Other}\p{Separator}])|\s$/gv,
+    /[[\p{Separator}--\u{0020}]\p{Control}\u{2800}\u{FFFC}]|\u{0020}(?=[\p{Other}\p{Separator}])|\s$/gv,
     encodeURIComponent
   );
 
@@ -4880,21 +5469,18 @@ function losslessDecodeURI(aURI) {
   // per bug 582186:
   //   U+00AD, U+034F, U+06DD, U+070F, U+115F-1160, U+17B4, U+17B5, U+180B-180E,
   //   U+2060, U+FEFF, U+200B, U+2060-206F, U+3164, U+FE00-FE0F, U+FFA0,
-  //   U+FFF0-FFFB, U+1D173-1D17A (U+D834 + DD73-DD7A),
-  //   U+E0000-E0FFF (U+DB40-DB43 + U+DC00-DFFF)
+  //   U+FFF0-FFFB, U+1D173-1D17A, U+E0000-E0FFF
   // Bidi control characters (RFC 3987 sections 3.2 and 4.1 paragraph 6):
   //   U+061C, U+200E, U+200F, U+202A-202E, U+2066-2069
   // Other format characters in the Cf category that are unlikely to be rendered
   // usefully:
-  //   U+0600-0605, U+08E2, U+110BD (U+D804 + U+DCBD),
-  //   U+110CD (U+D804 + U+DCCD), U+13430-13438 (U+D80D + U+DC30-DC38),
-  //   U+1BCA0-1BCA3 (U+D82F + U+DCA0-DCA3)
+  //   U+0600-0605, U+08E2, U+110BD, U+110CD, U+13430-13438, U+1BCA0-1BCA3
   // Mimicking UI parts:
-  //   U+1F50F-1F513 (U+D83D + U+DD0F-DD13), U+1F6E1 (U+D83D + U+DEE1)
+  //   U+1F50F-1F513, U+1F6E1
   // Unassigned codepoints, sometimes shown as empty glyphs.
   value = value.replace(
     // eslint-disable-next-line no-misleading-character-class
-    /[\u00ad\u034f\u061c\u06dd\u070f\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u3164\u0600-\u0605\u08e2\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\p{Unassigned}\p{Private_Use}]|\ud804[\udcbd\udccd]|\ud80d[\udc30-\udc38]|\ud82f[\udca0-\udca3]|\ud834[\udd73-\udd7a]|[\udb40-\udb43][\udc00-\udfff]|\ud83d[\udd0f-\udd13\udee1]/gv,
+    /[[\p{Format}--[\u{200C}\u{200D}]]\u{034F}\u{115F}\u{1160}\u{17B4}\u{17B5}\u{180B}-\u{180D}\u{3164}\u{FE00}-\u{FE0F}\u{FFA0}\u{FFF0}-\u{FFFB}\p{Unassigned}\p{Private_Use}\u{E0000}-\u{E0FFF}\u{1F50F}-\u{1F513}\u{1F6E1}]/gv,
     encodeURIComponent
   );
   return value;
@@ -5007,17 +5593,18 @@ class AddSearchEngineHelper {
   }
 
   /**
-   * Invoked by browser when the list of available engines changes.
+   * Invoked by OpenSearchManager when the list of available engines changes.
    *
-   * @param {object} browser The invoking browser.
+   * @param {object} browser The current browser.
+   * @param {object} engines The updated list of available engines.
    */
-  setEnginesFromBrowser(browser) {
+  setEnginesFromBrowser(browser, engines) {
     this.browsingContext = browser.browsingContext;
     // Make a copy of the array for state comparison.
-    let engines = browser.engines?.slice() || [];
+    engines = engines.slice();
     if (!this._sameEngines(this.engines, engines)) {
       this.engines = engines;
-      this.shortcutButtons.updateWebEngines(engines);
+      this.shortcutButtons.updateWebEngines();
     }
   }
 
@@ -5043,7 +5630,7 @@ class AddSearchEngineHelper {
     if (engine.icon) {
       elt.setAttribute("image", engine.icon);
     } else {
-      elt.removeAttribute("image", engine.icon);
+      elt.removeAttribute("image");
     }
     elt.addEventListener("command", this._onCommand.bind(this));
     return elt;
@@ -5059,7 +5646,7 @@ class AddSearchEngineHelper {
       "search-one-offs-add-engine-menu"
     );
     if (engine.icon) {
-      elt.setAttribute("image", engine.icon);
+      elt.setAttribute("image", ChromeUtils.encodeURIForSrcset(engine.icon));
     }
     let popup = this.input.document.createXULElement("menupopup");
     elt.appendChild(popup);

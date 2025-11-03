@@ -5,6 +5,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "mozilla/dom/ImageTrack.h"
+
 #include "ImageContainer.h"
 #include "mozilla/dom/ImageTrackList.h"
 #include "mozilla/dom/WebCodecsUtils.h"
@@ -76,7 +77,7 @@ void ImageTrack::OnDecodeFramesSuccess(
                              aResult.mFrames.Length());
 
   for (const auto& f : aResult.mFrames) {
-    VideoColorSpaceInit colorSpace;
+    VideoColorSpaceInternal colorSpace;
     gfx::IntSize size = f.mSurface->GetSize();
     gfx::IntRect rect(gfx::IntPoint(0, 0), size);
 

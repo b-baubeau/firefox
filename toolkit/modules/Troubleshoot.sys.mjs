@@ -14,7 +14,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
 // We use a list of prefs for display to make sure we only show prefs that
 // are useful for support and won't compromise the user's privacy.  Note that
 // entries are *prefixes*: for example, "accessibility." applies to all prefs
-// under the "accessibility.*" branch.
+// under the "accessibility.*" branch.  To exclude entries, add them to
+// PREF_REGEXES_NOT_TO_DISPLAY or PREFS_UNIMPORTANT_LOCKED.
 const PREFS_FOR_DISPLAY = [
   "accessibility.",
   "apz.",
@@ -57,6 +58,7 @@ const PREFS_FOR_DISPLAY = [
   "browser.zoom.",
   "doh-rollout.",
   "dom.",
+  "extensions.backgroundServiceWorker.enabled",
   "extensions.checkCompatibility",
   "extensions.eventPages.enabled",
   "extensions.formautofill.",
@@ -64,7 +66,6 @@ const PREFS_FOR_DISPLAY = [
   "extensions.manifestV3.enabled",
   "extensions.quarantinedDomains.enabled",
   "extensions.InstallTrigger.enabled",
-  "extensions.InstallTriggerImpl.enabled",
   "fission.autostart",
   "font.",
   "general.autoScroll",
@@ -77,7 +78,7 @@ const PREFS_FOR_DISPLAY = [
   "javascript.",
   "keyword.",
   "layers.",
-  "layout.css.dpi",
+  "layout.css.",
   "layout.display-list.",
   "layout.frame_rate",
   "media.",
@@ -133,10 +134,11 @@ PREFS_GETTERS[Ci.nsIPrefBranch.PREF_BOOL] = (prefs, name) =>
   prefs.getBoolPref(name);
 
 // List of unimportant locked prefs (won't be shown on the troubleshooting
-// session)
+// session). You only need to add prefs here if they are matched by
+// PREFS_FOR_DISPLAY yet not by PREF_REGEXES_NOT_TO_DISPLAY.
 const PREFS_UNIMPORTANT_LOCKED = [
   "dom.postMessage.sharedArrayBuffer.bypassCOOP_COEP.insecure.enabled",
-  "extensions.backgroundServiceWorkerEnabled.enabled",
+  "extensions.backgroundServiceWorker.enabled",
   "privacy.restrict3rdpartystorage.url_decorations",
 ];
 
@@ -335,7 +337,6 @@ var dataProviders = {
       "sitepermission",
       "theme",
     ]);
-    addons = addons.filter(e => !e.isSystem);
     addons.sort(function (a, b) {
       if (a.isActive != b.isActive) {
         return b.isActive ? 1 : -1;
@@ -357,7 +358,7 @@ var dataProviders = {
       }
       return 0;
     });
-    let props = ["name", "type", "version", "isActive", "id"];
+    let props = ["name", "type", "version", "isActive", "id", "locationName"];
     done(
       addons.map(function (ext) {
         return props.reduce(function (extData, prop) {
@@ -386,33 +387,6 @@ var dataProviders = {
     }
 
     done(data);
-  },
-
-  features: async function features(done) {
-    let features = await AddonManager.getAddonsByTypes(["extension"]);
-    features = features.filter(f => f.isSystem);
-    features.sort(function (a, b) {
-      // In some unfortunate cases addon names can be null.
-      let aname = a.name || null;
-      let bname = b.name || null;
-      let lc = aname.localeCompare(bname);
-      if (lc != 0) {
-        return lc;
-      }
-      if (a.version != b.version) {
-        return a.version > b.version ? 1 : -1;
-      }
-      return 0;
-    });
-    let props = ["name", "version", "id"];
-    done(
-      features.map(function (f) {
-        return props.reduce(function (fData, prop) {
-          fData[prop] = f[prop];
-          return fData;
-        }, {});
-      })
-    );
   },
 
   processes: async function processes(done) {
@@ -476,27 +450,6 @@ var dataProviders = {
     };
 
     done(data);
-  },
-
-  async experimentalFeatures(done) {
-    if (AppConstants.MOZ_BUILD_APP != "browser") {
-      done();
-      return;
-    }
-    let { FeatureGate } = ChromeUtils.importESModule(
-      "resource://featuregates/FeatureGate.sys.mjs"
-    );
-
-    let gates = await FeatureGate.all();
-    done(
-      gates.map(gate => {
-        return [
-          gate.title,
-          gate.preference,
-          Services.prefs.getBoolPref(gate.preference),
-        ];
-      })
-    );
   },
 
   async legacyUserStylesheets(done) {
@@ -1048,8 +1001,8 @@ var dataProviders = {
       ChromeUtils.importESModule(
         "resource://normandy/lib/PreferenceRollouts.sys.mjs"
       );
-    const { ExperimentManager } = ChromeUtils.importESModule(
-      "resource://nimbus/lib/ExperimentManager.sys.mjs"
+    const { ExperimentAPI } = ChromeUtils.importESModule(
+      "resource://nimbus/ExperimentAPI.sys.mjs"
     );
 
     // Get Normandy data in parallel, and sort each group by slug.
@@ -1064,12 +1017,12 @@ var dataProviders = {
         NormandyAddonStudies.getAllActive(),
         NormandyPreferenceRollouts.getAllActive(),
         NormandyPreferenceStudies.getAllActive(),
-        ExperimentManager.store
+        ExperimentAPI.manager.store
           .ready()
-          .then(() => ExperimentManager.store.getAllActiveExperiments()),
-        ExperimentManager.store
+          .then(() => ExperimentAPI.manager.store.getAllActiveExperiments()),
+        ExperimentAPI.manager.store
           .ready()
-          .then(() => ExperimentManager.store.getAllActiveRollouts()),
+          .then(() => ExperimentAPI.manager.store.getAllActiveRollouts()),
       ].map(promise =>
         promise
           .catch(error => {

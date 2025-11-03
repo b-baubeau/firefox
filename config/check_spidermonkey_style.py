@@ -11,7 +11,7 @@
 #
 # - No cyclic dependencies.
 #
-# - No normal header should #include a inlines.h/-inl.h file.
+# - No normal header should #include a -inl.h file.
 #
 # - #ifndef wrappers should have the right form. (XXX: not yet implemented)
 #   - Every header file should have one.
@@ -50,6 +50,7 @@ ignored_js_src_dirs = [
     "js/src/gdb/",  # auxiliary stuff
     "js/src/vtune/",  # imported code
     "js/src/zydis/",  # imported code
+    "js/src/xsum/",  # imported code
 ]
 
 # We ignore #includes of these files, because they don't follow the usual rules.
@@ -57,12 +58,19 @@ included_inclnames_to_ignore = set(
     [
         "ffi.h",  # generated in ctypes/libffi/
         "devtools/Instruments.h",  # we ignore devtools/ in general
+        "diplomat_runtime.hpp",  # ICU4X
         "double-conversion/double-conversion.h",  # strange MFBT case
         "javascript-trace.h",  # generated in $OBJDIR if HAVE_DTRACE is defined
         "frontend/ReservedWordsGenerated.h",  # generated in $OBJDIR
-        "frontend/smoosh_generated.h",  # generated in $OBJDIR
         "gc/StatsPhasesGenerated.h",  # generated in $OBJDIR
         "gc/StatsPhasesGenerated.inc",  # generated in $OBJDIR
+        "icu4x/Calendar.hpp",  # ICU4X
+        "icu4x/Date.hpp",  # ICU4X
+        "icu4x/GraphemeClusterSegmenter.hpp",  # ICU4X
+        "icu4x/IsoDate.hpp",  # ICU4X
+        "icu4x/Locale.hpp",  # ICU4X
+        "icu4x/SentenceSegmenter.hpp",  # ICU4X
+        "icu4x/WordSegmenter.hpp",  # ICU4X
         "jit/ABIFunctionTypeGenerated.h",  # generated in $OBJDIR"
         "jit/AtomicOperationsGenerated.h",  # generated in $OBJDIR
         "jit/CacheIROpsGenerated.h",  # generated in $OBJDIR
@@ -77,21 +85,8 @@ included_inclnames_to_ignore = set(
         "fdlibm.h",  # fdlibm
         "FuzzerDefs.h",  # included without a path
         "FuzzingInterface.h",  # included without a path
-        "diplomat_runtime.h",  # ICU4X
-        "ICU4XAnyCalendarKind.h",  # ICU4X
-        "ICU4XCalendar.h",  # ICU4X
-        "ICU4XDate.h",  # ICU4X
-        "ICU4XError.h",  # ICU4X
-        "ICU4XGraphemeClusterSegmenter.h",  # ICU4X
-        "ICU4XIsoDate.h",  # ICU4X
-        "ICU4XIsoWeekday.h",  # ICU4X
-        "ICU4XSentenceSegmenter.h",  # ICU4X
-        "ICU4XWeekCalculator.h",  # ICU4X
-        "ICU4XWeekOf.h",  # ICU4X
-        "ICU4XWeekRelativeUnit.h",  # ICU4X
-        "ICU4XWordSegmenter.h",  # ICU4X
         "mozmemory.h",  # included without a path
-        "mozmemory_utils.h",  # included without a path
+        "mozmemory_stall.h",  # included without a path
         "pratom.h",  # NSPR
         "prcvar.h",  # NSPR
         "prerror.h",  # NSPR
@@ -113,6 +108,8 @@ included_inclnames_to_ignore = set(
         "vtune/VTuneWrapper.h",  # VTune
         "wasm/WasmBuiltinModuleGenerated.h",  # generated in $OBJDIR"
         "zydis/ZydisAPI.h",  # Zydis
+        "xsum/xsum.h",  # xsum
+        "fmt/format.h",  # {fmt} main header
     ]
 )
 
@@ -144,11 +141,17 @@ oddly_ordered_inclnames = set(
         "psapi.h",  # Must be included after "util/WindowsWrapper.h" on Windows
         "machine/endian.h",  # Must be included after <sys/types.h> on BSD
         "process.h",  # Windows-specific
-        "winbase.h",  # Must precede other system headers(?)
-        "windef.h",  # Must precede other system headers(?)
-        "windows.h",  # Must precede other system headers(?)
+        "util/WindowsWrapper.h",  # Must precede other system headers(?)
     ]
 )
+
+# System headers which shouldn't be included directly, but instead use the
+# designated wrapper.
+wrapper_system_inclnames = {
+    "windows.h": "util/WindowsWrapper.h",
+    "windef.h": "util/WindowsWrapper.h",
+    "winbase.h": "util/WindowsWrapper.h",
+}
 
 # The files in tests/style/ contain code that fails this checking in various
 # ways.  Here is the output we expect.  If the actual output differs from
@@ -220,8 +223,6 @@ js/src/tests/style/BadIncludesOrder-inl.h:28:29: error:
       -> tests/style/HeaderCycleB3-inl.h
          -> tests/style/HeaderCycleB4-inl.h
             -> tests/style/HeaderCycleB1-inl.h
-            -> tests/style/jsheadercycleB5inlines.h
-               -> tests/style/HeaderCycleB1-inl.h
       -> tests/style/HeaderCycleB4-inl.h
 
 """.splitlines(
@@ -246,7 +247,7 @@ def error(filename, linenum, *lines):
     out("")
 
 
-class FileKind(object):
+class FileKind:
     C = 1
     CPP = 2
     INL_H = 3
@@ -262,10 +263,10 @@ class FileKind(object):
         if filename.endswith(".cpp"):
             return FileKind.CPP
 
-        if filename.endswith(("inlines.h", "-inl.h")):
+        if filename.endswith("-inl.h"):
             return FileKind.INL_H
 
-        if filename.endswith(".h"):
+        if filename.endswith((".h", ".hpp")):
             return FileKind.H
 
         if filename.endswith(".tbl"):
@@ -351,12 +352,7 @@ def check_style(enable_fixup):
     for filename in sorted(js_names.keys()):
         inclname = js_names[filename]
         file_kind = FileKind.get(filename)
-        if (
-            file_kind == FileKind.C
-            or file_kind == FileKind.CPP
-            or file_kind == FileKind.H
-            or file_kind == FileKind.INL_H
-        ):
+        if file_kind in {FileKind.C, FileKind.CPP, FileKind.H, FileKind.INL_H}:
             included_h_inclnames = set()  # type: set(inclname)
 
             with open(filename, encoding="utf-8") as f:
@@ -391,13 +387,10 @@ def check_style(enable_fixup):
 
 
 def module_name(name):
-    """Strip the trailing .cpp, .h, inlines.h or -inl.h from a filename."""
+    """Strip the trailing .cpp, .h, or -inl.h from a filename."""
 
     return (
-        name.replace("inlines.h", "")
-        .replace("-inl.h", "")
-        .replace(".h", "")
-        .replace(".cpp", "")
+        name.replace("-inl.h", "").replace(".h", "").replace(".cpp", "")
     )  # NOQA: E501
 
 
@@ -428,7 +421,7 @@ def is_module_header(enclosing_inclname, header_inclname):
     return False
 
 
-class Include(object):
+class Include:
     """Important information for a single #include statement."""
 
     def __init__(self, include_prefix, inclname, line_suffix, linenum, is_system):
@@ -447,21 +440,20 @@ class Include(object):
         """Identify which section inclname belongs to.
 
         The section numbers are as follows.
-          0. Module header (e.g. jsfoo.h or jsfooinlines.h within jsfoo.cpp)
+          0. Module header (e.g. jsfoo.h or jsfoo-inl.h within jsfoo.cpp)
           1. mozilla/Foo.h
           2. <foo.h> or <foo>
           3. jsfoo.h, prmjtime.h, etc
           4. foo/Bar.h
-          5. jsfooinlines.h
-          6. foo/Bar-inl.h
-          7. non-.h, e.g. *.tbl, *.msg (these can be scattered throughout files)
+          5. foo/Bar-inl.h
+          6. non-.h, e.g. *.tbl, *.msg (these can be scattered throughout files)
         """
 
         if self.is_system:
             return 2
 
-        if not self.inclname.endswith(".h"):
-            return 7
+        if not self.inclname.endswith((".h", ".hpp")):
+            return 6
 
         # A couple of modules have the .h file in js/ and the .cpp file elsewhere and so need
         # special handling.
@@ -473,12 +465,9 @@ class Include(object):
                 return 1
 
             if self.inclname.endswith("-inl.h"):
-                return 6
+                return 5
 
             return 4
-
-        if self.inclname.endswith("inlines.h"):
-            return 5
 
         return 3
 
@@ -495,7 +484,7 @@ class Include(object):
         return self.include_prefix + self.quote() + self.line_suffix + "\n"
 
 
-class CppBlock(object):
+class CppBlock:
     """C preprocessor block: a whole file or a single #if/#elif/#else block.
 
     A #if/#endif block is the contents of a #if/#endif (or similar) section.
@@ -612,7 +601,7 @@ class CppBlock(object):
         return self.start + "".join(kid.to_source() for kid in self.kids) + self.end
 
 
-class OrdinaryCode(object):
+class OrdinaryCode:
     """A list of lines of code that aren't #include/#if/#else/#endif lines."""
 
     def __init__(self, lines=None):
@@ -711,6 +700,18 @@ def check_file(
                     'the #include "..." form',
                 )
 
+            # Check for system header which shouldn't be included directly.
+            if (
+                include.inclname in wrapper_system_inclnames
+                and wrapper_system_inclnames[include.inclname] != inclname
+            ):
+                wrapper_inclname = wrapper_system_inclnames[include.inclname]
+                error(
+                    filename,
+                    include.linenum,
+                    f"{include.quote()} should not be included directly, "
+                    f'instead use "{wrapper_inclname}"',
+                )
         else:
             msg = deprecated_inclnames.get(include.inclname)
             if msg:
@@ -720,7 +721,7 @@ def check_file(
                     include.quote() + " is deprecated: " + msg,
                 )
 
-            if file_kind == FileKind.H or file_kind == FileKind.INL_H:
+            if file_kind in {FileKind.H, FileKind.INL_H}:
                 msg = deprecated_inclnames_in_header.get(include.inclname)
                 if msg and filename not in deprecated_inclnames_in_header_excludes:
                     error(
@@ -743,7 +744,7 @@ def check_file(
 
                 # Record inclusions of .h files for cycle detection later.
                 # (Exclude .tbl and .msg files.)
-                elif included_kind == FileKind.H or included_kind == FileKind.INL_H:
+                elif included_kind in {FileKind.H, FileKind.INL_H}:
                     included_h_inclnames.add(include.inclname)
 
                 # Check a H file doesn't #include an INL_H file.

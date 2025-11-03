@@ -9,17 +9,30 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::RecvTimeoutError;
 use flate2::read::GzDecoder;
-use glean_core::glean_test_get_experimentation_id;
+use glean_core::{glean_test_get_experimentation_id, DynamicLabelType, LabeledCounter};
 use serde_json::Value as JsonValue;
 
 use crate::private::PingType;
-use crate::private::{BooleanMetric, CounterMetric, EventMetric, StringMetric, TextMetric};
+use crate::private::{
+    BooleanMetric, CounterMetric, DualLabeledCounterMetric, EventMetric, StringMetric, TextMetric,
+};
 
 use super::*;
 use crate::common_test::{lock_test, new_glean, GLOBAL_APPLICATION_ID};
 
 fn new_test_ping(name: &str) -> PingType {
-    PingType::new(name, true, true, true, true, true, vec![], vec![], true)
+    PingType::new(
+        name,
+        true,
+        true,
+        true,
+        true,
+        true,
+        vec![],
+        vec![],
+        true,
+        vec![],
+    )
 }
 
 #[test]
@@ -34,7 +47,8 @@ fn send_a_ping() {
         sender: crossbeam_channel::Sender<net::PingUploadRequest>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -75,7 +89,8 @@ fn send_a_ping_without_info_sections() {
         sender: crossbeam_channel::Sender<net::PingUploadRequest>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -104,6 +119,7 @@ fn send_a_ping_without_info_sections() {
         vec![],
         vec![],
         true,
+        vec![],
     );
     custom_ping.submit(None);
 
@@ -240,7 +256,8 @@ fn sending_of_foreground_background_pings() {
         sender: crossbeam_channel::Sender<String>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.url).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -308,7 +325,8 @@ fn sending_of_startup_baseline_ping() {
         sender: crossbeam_channel::Sender<String>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.url).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -355,7 +373,8 @@ fn no_dirty_baseline_on_clean_shutdowns() {
         sender: crossbeam_channel::Sender<String>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.url).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -578,8 +597,9 @@ fn ping_collection_must_happen_after_concurrently_scheduled_metrics_recordings()
         sender: crossbeam_channel::Sender<(String, JsonValue)>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
-            let net::PingUploadRequest { body, url, .. } = upload_request;
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let net::PingUploadRequest { body, url, .. } =
+                upload_request.capable(|_| true).unwrap();
             // Decode the gzipped body.
             let mut gzip_decoder = GzDecoder::new(&body[..]);
             let mut s = String::with_capacity(body.len());
@@ -663,9 +683,8 @@ fn basic_metrics_should_be_cleared_when_disabling_uploading() {
     assert_eq!("TEST VALUE", metric.test_get_value(None).unwrap());
 }
 
-// TODO: Should probably move into glean-core.
 #[test]
-fn core_metrics_should_be_cleared_and_restored_when_disabling_and_enabling_uploading() {
+fn core_metrics_are_not_cleared_when_disabling_and_enabling_uploading() {
     let _lock = lock_test();
 
     let dir = tempfile::tempdir().unwrap();
@@ -691,12 +710,13 @@ fn core_metrics_should_be_cleared_and_restored_when_disabling_and_enabling_uploa
     });
 
     assert!(os_version.test_get_value(None).is_some());
+    let initial_value = os_version.test_get_value(None).unwrap();
 
     set_upload_enabled(false);
-    assert!(os_version.test_get_value(None).is_none());
+    assert_eq!(initial_value, os_version.test_get_value(None).unwrap());
 
     set_upload_enabled(true);
-    assert!(os_version.test_get_value(None).is_some());
+    assert_eq!(initial_value, os_version.test_get_value(None).unwrap());
 }
 
 #[test]
@@ -712,7 +732,8 @@ fn sending_deletion_ping_if_disabled_outside_of_run() {
         sender: crossbeam_channel::Sender<String>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.url).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -757,7 +778,8 @@ fn no_sending_of_deletion_ping_if_unchanged_outside_of_run() {
         sender: crossbeam_channel::Sender<String>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.url).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -800,7 +822,8 @@ fn deletion_request_ping_contains_experimentation_id() {
         sender: crossbeam_channel::Sender<JsonValue>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             let body = upload_request.body;
             let mut gzip_decoder = GzDecoder::new(&body[..]);
             let mut body_str = String::with_capacity(body.len());
@@ -864,8 +887,9 @@ fn test_sending_of_startup_baseline_ping_with_application_lifetime_metric() {
         sender: crossbeam_channel::Sender<(String, JsonValue)>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
-            let net::PingUploadRequest { url, body, .. } = upload_request;
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let net::PingUploadRequest { url, body, .. } =
+                upload_request.capable(|_| true).unwrap();
             // Decode the gzipped body.
             let mut gzip_decoder = GzDecoder::new(&body[..]);
             let mut s = String::with_capacity(body.len());
@@ -945,7 +969,8 @@ fn setting_debug_view_tag_before_initialization_should_not_crash() {
         sender: crossbeam_channel::Sender<Vec<(String, String)>>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.headers).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -991,7 +1016,8 @@ fn setting_source_tags_before_initialization_should_not_crash() {
         sender: crossbeam_channel::Sender<Vec<(String, String)>>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.headers).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -1036,7 +1062,8 @@ fn setting_source_tags_after_initialization_should_not_crash() {
         sender: crossbeam_channel::Sender<Vec<(String, String)>>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.headers).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -1095,7 +1122,8 @@ fn flipping_upload_enabled_respects_order_of_events() {
         sender: crossbeam_channel::Sender<String>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.url).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -1148,7 +1176,8 @@ fn registering_pings_before_init_must_work() {
         sender: crossbeam_channel::Sender<String>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.url).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -1189,7 +1218,8 @@ fn test_a_ping_before_submission() {
         sender: crossbeam_channel::Sender<String>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.url).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -1245,12 +1275,77 @@ fn test_boolean_get_num_errors() {
         send_in_pings: vec!["custom1".into()],
         lifetime: Lifetime::Application,
         disabled: false,
-        dynamic_label: Some(str::to_string("asdf")),
+        dynamic_label: Some(DynamicLabelType::Label(str::to_string("asdf"))),
     });
 
     // Check specifically for an invalid label
     let result = metric.test_get_num_recorded_errors(ErrorType::InvalidLabel);
 
+    assert_eq!(result, 0);
+}
+
+#[test]
+fn test_labeled_counter_metric() {
+    let _lock = lock_test();
+
+    let _t = new_glean(None, false);
+
+    let metric = LabeledCounter::new(
+        LabeledMetricData::Common {
+            cmd: CommonMetricData {
+                name: "labeled_counter".into(),
+                category: "telemetry".into(),
+                send_in_pings: vec!["store1".into()],
+                disabled: false,
+                lifetime: Lifetime::Ping,
+                ..Default::default()
+            },
+        },
+        Some(vec!["key1".into()]),
+    );
+
+    metric.get("key1").add(1);
+    metric.get("key2").add(2);
+
+    // Check that the value was recorded
+    let value = metric.test_get_value(Some("store1".into())).unwrap();
+    assert_eq!(value["key1"], 1);
+    assert_eq!(value["key2"], 2);
+
+    // Check for an invalid label
+    let result = metric.test_get_num_recorded_errors(ErrorType::InvalidLabel);
+    assert_eq!(result, 0);
+}
+
+#[test]
+fn test_dual_labeled_counter_metric() {
+    let _lock = lock_test();
+
+    let _t = new_glean(None, false);
+
+    let metric = DualLabeledCounterMetric::new(
+        CommonMetricData {
+            name: "dual_labeled_counter".into(),
+            category: "telemetry".into(),
+            send_in_pings: vec!["store1".into()],
+            disabled: false,
+            lifetime: Lifetime::Ping,
+            ..Default::default()
+        },
+        Some(vec!["key1".into()]),
+        Some(vec!["category1".into()]),
+    );
+
+    metric.get("key1", "category1").add(1);
+
+    // Check that the value was recorded
+    let value = metric
+        .get("key1", "category1")
+        .test_get_value(Some("store1".into()));
+    assert_eq!(value.unwrap(), 1);
+
+    // Check for an invalid label
+    let result = metric.test_get_num_recorded_errors(ErrorType::InvalidLabel);
     assert_eq!(result, 0);
 }
 
@@ -1266,7 +1361,7 @@ fn test_text_can_hold_long_string() {
         send_in_pings: vec!["custom1".into()],
         lifetime: Lifetime::Application,
         disabled: false,
-        dynamic_label: Some(str::to_string("text")),
+        dynamic_label: Some(DynamicLabelType::Label(str::to_string("text"))),
     });
 
     // 216 characters, which would overflow StringMetric
@@ -1291,7 +1386,7 @@ fn signaling_done() {
         counter: Arc<Mutex<HashMap<ThreadId, u32>>>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, _upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, _upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
             let mut map = self.counter.lock().unwrap();
             *map.entry(thread::current().id()).or_insert(0) += 1;
 
@@ -1363,7 +1458,8 @@ fn configure_ping_throttling() {
         done: Arc<std::sync::atomic::AtomicBool>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             if self.done.load(std::sync::atomic::Ordering::SeqCst) {
                 // If we've outlived the test, just lie.
                 return net::UploadResult::http_status(200);
@@ -1438,7 +1534,8 @@ fn pings_ride_along_builtin_pings() {
         sender: crossbeam_channel::Sender<String>,
     }
     impl net::PingUploader for FakeUploader {
-        fn upload(&self, upload_request: net::PingUploadRequest) -> net::UploadResult {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
             self.sender.send(upload_request.url).unwrap();
             net::UploadResult::http_status(200)
         }
@@ -1470,4 +1567,106 @@ fn pings_ride_along_builtin_pings() {
     // We expect a ride-along ping to ride along.
     let url = r.recv().unwrap();
     assert!(url.contains("ride-along"));
+}
+
+#[test]
+fn pings_get_submitted_on_disabled_ping_schedule() {
+    let _lock = lock_test();
+
+    // Define a fake uploader that reports back the submission headers
+    // using a crossbeam channel.
+    let (s, r) = crossbeam_channel::bounded::<String>(3);
+
+    #[derive(Debug)]
+    pub struct FakeUploader {
+        sender: crossbeam_channel::Sender<String>,
+    }
+    impl net::PingUploader for FakeUploader {
+        fn upload(&self, upload_request: net::CapablePingUploadRequest) -> net::UploadResult {
+            let upload_request = upload_request.capable(|_| true).unwrap();
+            self.sender.send(upload_request.url).unwrap();
+            net::UploadResult::http_status(200)
+        }
+    }
+
+    // Create a custom configuration to use a fake uploader.
+    let dir = tempfile::tempdir().unwrap();
+    let tmpname = dir.path().to_path_buf();
+
+    let ping_schedule = HashMap::from([("baseline".to_string(), vec!["ride-along".to_string()])]);
+
+    let cfg = ConfigurationBuilder::new(false, tmpname, GLOBAL_APPLICATION_ID)
+        .with_server_endpoint("invalid-test-host")
+        .with_uploader(FakeUploader { sender: s })
+        .with_ping_schedule(ping_schedule)
+        .build();
+
+    let _t = new_glean(Some(cfg), true);
+
+    let ride_along_ping = PingType::new(
+        "ride-along",
+        true,
+        true,
+        true,
+        true,
+        true,
+        vec![],
+        vec![],
+        false,
+        vec![],
+    );
+    ride_along_ping.set_enabled(true);
+
+    // Simulate becoming active.
+    handle_client_active();
+
+    // We expect a ride-along ping to ride along.
+    let url = r.recv_timeout(Duration::from_millis(100)).unwrap();
+    assert!(url.contains("ride-along"));
+}
+
+#[test]
+fn test_attribution_and_distribution_updates_before_glean_inits() {
+    let _lock = lock_test();
+    let dir = tempfile::tempdir().unwrap();
+    let tmpname = dir.path().to_path_buf();
+
+    destroy_glean(true, &tmpname);
+
+    // No Glean, let's set and update some attribution + distribution.
+    let mut attribution = AttributionMetrics {
+        source: Some("source".into()),
+        medium: Some("medium".into()),
+        campaign: Some("campaign".into()),
+        term: Some("term".into()),
+        content: Some("content".into()),
+    };
+    let distribution = DistributionMetrics {
+        name: Some("name".into()),
+    };
+    update_attribution(attribution.clone());
+    update_distribution(distribution);
+
+    let attribution_update = AttributionMetrics {
+        term: Some("new term".into()),
+        ..Default::default()
+    };
+    let distribution_update = DistributionMetrics {
+        name: Some("different name".into()),
+    };
+    update_attribution(attribution_update);
+    update_distribution(distribution_update.clone());
+
+    test_reset_glean(
+        ConfigurationBuilder::new(true, tmpname, GLOBAL_APPLICATION_ID)
+            .with_server_endpoint("invalid-test-host")
+            .build(),
+        ClientInfoMetrics::unknown(),
+        false,
+    );
+
+    // Ensure the updated attribution + distribution are correctly stored.
+    attribution.term = Some("new term".into());
+    assert_eq!(attribution, test_get_attribution());
+    assert_eq!(distribution_update, test_get_distribution());
 }

@@ -204,12 +204,13 @@ export class EncryptedMediaParent extends JSWindowActorParent {
       return;
     }
 
-    let msgPrefix = "eme-notifications-drm-content-playing";
-    let msgId = msgPrefix;
-    let manageLabelId = msgPrefix + "-manage";
-    let manageAccessKeyId = msgPrefix + "-manage-accesskey";
-    let dismissLabelId = msgPrefix + "-dismiss";
-    let dismissAccessKeyId = msgPrefix + "-dismiss-accesskey";
+    let msgId = "eme-notifications-drm-content-playing";
+    let manageLabelId = "eme-notifications-drm-content-playing-manage";
+    let manageAccessKeyId =
+      "eme-notifications-drm-content-playing-manage-accesskey";
+    let dismissLabelId = "eme-notifications-drm-content-playing-dismiss";
+    let dismissAccessKeyId =
+      "eme-notifications-drm-content-playing-dismiss-accesskey";
 
     let [
       message,
@@ -276,13 +277,6 @@ export class EncryptedMediaParent extends JSWindowActorParent {
   }
 
   async reportEMEDecryptionProbe() {
-    const isGleanReported =
-      await Glean.mediadrm.decryption.has_hardware_decryption.testGetValue();
-    if (typeof isGleanReported === "boolean") {
-      // Probe already exists, no need to report it again.
-      return;
-    }
-
     let hasHardwareDecryption = false;
     let hasSoftwareClearlead = false;
     let hasHardwareClearlead = false;

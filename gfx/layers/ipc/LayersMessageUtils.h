@@ -14,8 +14,10 @@
 #include "FrameMetrics.h"
 #include "VsyncSource.h"
 #include "chrome/common/ipc_message_utils.h"
+#include "ImageContainer.h"
 #include "ipc/EnumSerializer.h"
 #include "ipc/IPCMessageUtils.h"
+#include "mozilla/RelativeTo.h"
 #include "mozilla/ScrollSnapInfo.h"
 #include "mozilla/ServoBindings.h"
 #include "mozilla/ParamTraits_IsEnumCase.h"
@@ -26,6 +28,7 @@
 #include "mozilla/layers/APZInputBridge.h"
 #include "mozilla/layers/AsyncDragMetrics.h"
 #include "mozilla/layers/CompositorOptions.h"
+#include "mozilla/layers/CompositorScrollUpdate.h"
 #include "mozilla/layers/CompositorTypes.h"
 #include "mozilla/layers/FocusTarget.h"
 #include "mozilla/layers/GeckoContentControllerTypes.h"
@@ -262,16 +265,14 @@ struct ParamTraits<mozilla::layers::GpuProcessTextureId> {
 };
 
 template <>
-struct ParamTraits<mozilla::layers::GpuProcessQueryId> {
-  typedef mozilla::layers::GpuProcessQueryId paramType;
+struct ParamTraits<mozilla::layers::CompositeProcessFencesHolderId> {
+  typedef mozilla::layers::CompositeProcessFencesHolderId paramType;
 
   static void Write(MessageWriter* writer, const paramType& param) {
     WriteParam(writer, param.mId);
-    WriteParam(writer, param.mOnlyForOverlay);
   }
   static bool Read(MessageReader* reader, paramType* result) {
-    return ReadParam(reader, &result->mId) &&
-           ReadParam(reader, &result->mOnlyForOverlay);
+    return ReadParam(reader, &result->mId);
   }
 };
 
@@ -552,6 +553,13 @@ struct ParamTraits<mozilla::ScrollTriggeredByScript>
           mozilla::ScrollTriggeredByScript::Yes> {};
 
 template <>
+struct ParamTraits<mozilla::ViewportType>
+    : public ContiguousEnumSerializerInclusive<mozilla::ViewportType,
+                                               mozilla::ViewportType::Layout,
+                                               mozilla::ViewportType::Visual> {
+};
+
+template <>
 struct ParamTraits<mozilla::ScrollPositionUpdate> {
   typedef mozilla::ScrollPositionUpdate paramType;
 
@@ -563,6 +571,7 @@ struct ParamTraits<mozilla::ScrollPositionUpdate> {
     WriteParam(aWriter, aParam.mDestination);
     WriteParam(aWriter, aParam.mSource);
     WriteParam(aWriter, aParam.mDelta);
+    WriteParam(aWriter, aParam.mViewportType);
     WriteParam(aWriter, aParam.mTriggeredByScript);
     WriteParam(aWriter, aParam.mSnapTargetIds);
   }
@@ -575,6 +584,7 @@ struct ParamTraits<mozilla::ScrollPositionUpdate> {
            ReadParam(aReader, &aResult->mDestination) &&
            ReadParam(aReader, &aResult->mSource) &&
            ReadParam(aReader, &aResult->mDelta) &&
+           ReadParam(aReader, &aResult->mViewportType) &&
            ReadParam(aReader, &aResult->mTriggeredByScript) &&
            ReadParam(aReader, &aResult->mSnapTargetIds);
   }
@@ -674,6 +684,7 @@ struct ParamTraits<mozilla::layers::TextureFactoryIdentifier> {
     WriteParam(aWriter, aParam.mMaxTextureSize);
     WriteParam(aWriter, aParam.mCompositorUseANGLE);
     WriteParam(aWriter, aParam.mCompositorUseDComp);
+    WriteParam(aWriter, aParam.mUseLayerCompositor);
     WriteParam(aWriter, aParam.mUseCompositorWnd);
     WriteParam(aWriter, aParam.mSupportsTextureBlitting);
     WriteParam(aWriter, aParam.mSupportsPartialUploads);
@@ -690,6 +701,7 @@ struct ParamTraits<mozilla::layers::TextureFactoryIdentifier> {
                   ReadParam(aReader, &aResult->mMaxTextureSize) &&
                   ReadParam(aReader, &aResult->mCompositorUseANGLE) &&
                   ReadParam(aReader, &aResult->mCompositorUseDComp) &&
+                  ReadParam(aReader, &aResult->mUseLayerCompositor) &&
                   ReadParam(aReader, &aResult->mUseCompositorWnd) &&
                   ReadParam(aReader, &aResult->mSupportsTextureBlitting) &&
                   ReadParam(aReader, &aResult->mSupportsPartialUploads) &&
@@ -1011,6 +1023,7 @@ struct ParamTraits<mozilla::layers::CompositorOptions> {
     WriteParam(aWriter, aParam.mAllowSoftwareWebRenderOGL);
     WriteParam(aWriter, aParam.mInitiallyPaused);
     WriteParam(aWriter, aParam.mNeedFastSnaphot);
+    WriteParam(aWriter, aParam.mAllowNativeCompositor);
   }
 
   static bool Read(MessageReader* aReader, paramType* aResult) {
@@ -1019,7 +1032,8 @@ struct ParamTraits<mozilla::layers::CompositorOptions> {
            ReadParam(aReader, &aResult->mAllowSoftwareWebRenderD3D11) &&
            ReadParam(aReader, &aResult->mAllowSoftwareWebRenderOGL) &&
            ReadParam(aReader, &aResult->mInitiallyPaused) &&
-           ReadParam(aReader, &aResult->mNeedFastSnaphot);
+           ReadParam(aReader, &aResult->mNeedFastSnaphot) &&
+           ReadParam(aReader, &aResult->mAllowNativeCompositor);
   }
 };
 
@@ -1129,6 +1143,13 @@ struct ParamTraits<mozilla::layers::CompositionPayload> {
 };
 
 template <>
+struct ParamTraits<mozilla::layers::ClearImagesType>
+    : public ContiguousEnumSerializerInclusive<
+          mozilla::layers::ClearImagesType,
+          mozilla::layers::ClearImagesType::All,
+          mozilla::layers::ClearImagesType::CacheOnly> {};
+
+template <>
 struct ParamTraits<mozilla::layers::CantZoomOutBehavior>
     : public ContiguousEnumSerializerInclusive<
           mozilla::layers::CantZoomOutBehavior,
@@ -1168,6 +1189,43 @@ struct ParamTraits<mozilla::layers::DoubleTapToZoomMetrics> {
     return (ReadParam(aReader, &aResult->mVisualViewport) &&
             ReadParam(aReader, &aResult->mRootScrollableRect) &&
             ReadParam(aReader, &aResult->mTransformMatrix));
+  }
+};
+
+template <>
+struct ParamTraits<mozilla::layers::CompositorScrollUpdate::Source>
+    : public ContiguousEnumSerializerInclusive<
+          mozilla::layers::CompositorScrollUpdate::Source,
+          mozilla::layers::CompositorScrollUpdate::Source::UserInteraction,
+          mozilla::layers::CompositorScrollUpdate::Source::Other> {};
+
+template <>
+struct ParamTraits<mozilla::layers::CompositorScrollUpdate::Metrics> {
+  typedef mozilla::layers::CompositorScrollUpdate::Metrics paramType;
+
+  static void Write(MessageWriter* aWriter, const paramType& aParam) {
+    WriteParam(aWriter, aParam.mVisualScrollOffset);
+    WriteParam(aWriter, aParam.mZoom);
+  }
+
+  static bool Read(MessageReader* aReader, paramType* aResult) {
+    return (ReadParam(aReader, &aResult->mVisualScrollOffset) &&
+            ReadParam(aReader, &aResult->mZoom));
+  }
+};
+
+template <>
+struct ParamTraits<mozilla::layers::CompositorScrollUpdate> {
+  typedef mozilla::layers::CompositorScrollUpdate paramType;
+
+  static void Write(MessageWriter* aWriter, const paramType& aParam) {
+    WriteParam(aWriter, aParam.mMetrics);
+    WriteParam(aWriter, aParam.mSource);
+  }
+
+  static bool Read(MessageReader* aReader, paramType* aResult) {
+    return (ReadParam(aReader, &aResult->mMetrics) &&
+            ReadParam(aReader, &aResult->mSource));
   }
 };
 

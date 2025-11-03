@@ -12,6 +12,7 @@
 #include "nsCOMPtr.h"
 #include "nsIObserver.h"
 #include "nsIWeakReferenceUtils.h"
+#include "nsILoadInfo.h"
 #include "nsINetUtil.h"
 #include "nsIChannelEventSink.h"
 #include "nsCategoryCache.h"
@@ -40,7 +41,6 @@ class nsIPrefBranch;
 class nsIProtocolProxyService2;
 class nsIProxyInfo;
 class nsPISocketTransportService;
-
 namespace mozilla {
 class MemoryReportingProcess;
 namespace net {
@@ -48,6 +48,7 @@ class NeckoChild;
 class nsAsyncRedirectVerifyHelper;
 class SocketProcessHost;
 class SocketProcessMemoryReporter;
+union NetAddr;
 
 class nsIOService final : public nsIIOService,
                           public nsIObserver,
@@ -149,6 +150,14 @@ class nsIOService final : public nsIIOService,
   static bool ShouldAddAdditionalSearchHeaders(nsIURI* aURI, bool* val);
 #endif
 
+  // Returns true if this is an essential domain and a fallback domain
+  // mapping exists.
+  bool GetFallbackDomain(const nsACString& aDomain,
+                         nsACString& aFallbackDomain);
+
+  NS_IMETHODIMP GetOverridenIpAddressSpace(
+      nsILoadInfo::IPAddressSpace* aIpAddressSpace, const NetAddr& aAddr);
+
  private:
   // These shouldn't be called directly:
   // - construct using GetInstance
@@ -182,8 +191,7 @@ class nsIOService final : public nsIIOService,
       const mozilla::Maybe<mozilla::dom::ClientInfo>& aLoadingClientInfo,
       const mozilla::Maybe<mozilla::dom::ServiceWorkerDescriptor>& aController,
       uint32_t aSecurityFlags, nsContentPolicyType aContentPolicyType,
-      uint32_t aSandboxFlags, bool aSkipCheckForBrokenURLOrZeroSized,
-      nsIChannel** result);
+      uint32_t aSandboxFlags, nsIChannel** result);
 
   nsresult NewChannelFromURIWithProxyFlagsInternal(nsIURI* aURI,
                                                    nsIURI* aProxyURI,
@@ -202,6 +210,9 @@ class nsIOService final : public nsIIOService,
 
   bool UsesExternalProtocolHandler(const nsACString& aScheme)
       MOZ_REQUIRES_SHARED(mLock);
+
+  void UpdateAddressSpaceOverrideList(const char* aPrefName,
+                                      nsTArray<nsCString>& aTargetList);
 
  private:
   mozilla::Atomic<bool, mozilla::Relaxed> mOffline{true};
@@ -232,6 +243,11 @@ class nsIOService final : public nsIIOService,
   RWLock mLock{"nsIOService::mLock"};
   nsTArray<int32_t> mRestrictedPortList MOZ_GUARDED_BY(mLock);
   nsTArray<nsCString> mForceExternalSchemes MOZ_GUARDED_BY(mLock);
+
+  nsTArray<nsCString> mPublicAddressSpaceOverridesList MOZ_GUARDED_BY(mLock);
+  nsTArray<nsCString> mPrivateAddressSpaceOverridesList MOZ_GUARDED_BY(mLock);
+  nsTArray<nsCString> mLocalAddressSpaceOverrideList MOZ_GUARDED_BY(mLock);
+
   nsTHashMap<nsCString, RuntimeProtocolHandler> mRuntimeProtocolHandlers
       MOZ_GUARDED_BY(mLock);
 
@@ -269,6 +285,11 @@ class nsIOService final : public nsIIOService,
   nsCOMPtr<nsIObserverService> mObserverService;
 
   SimpleURIUnknownSchemes mSimpleURIUnknownSchemes;
+
+  // Maps essential domains to a fallback domain that can be used
+  // to retry that request when it fails.
+  // Only accessible via main thread.
+  nsTHashMap<nsCStringHashKey, nsCString> mEssentialDomainMapping;
 
  public:
   // Used for all default buffer sizes that necko allocates.

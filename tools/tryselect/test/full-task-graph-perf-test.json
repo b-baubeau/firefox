@@ -47,5 +47,25 @@
         "command": [[]]
       }
     }
+  },
+  "perftest-linux-ml-multi-perf": {
+    "task": {
+      "payload": {
+        "command": [
+          ["perftest/test/finder/path/perftest_finder_ml_engine_perf.js"]
+        ]
+      }
+    }
+  },
+  "perftest-android-hw-a55-background-resource-chrome": {
+    "task": {
+      "payload": {
+        "command": [
+          [
+            "mozperftest/runner.py testing/performance/android-resource/main-background.sh --android"
+          ]
+        ]
+      }
+    }
   }
 }

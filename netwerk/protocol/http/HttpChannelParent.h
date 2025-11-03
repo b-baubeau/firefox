@@ -64,7 +64,7 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
   NS_DECL_NSIREDIRECTRESULTLISTENER
   NS_DECL_NSIMULTIPARTCHANNELLISTENER
 
-  NS_DECLARE_STATIC_IID_ACCESSOR(HTTP_CHANNEL_PARENT_IID)
+  NS_INLINE_DECL_STATIC_IID(HTTP_CHANNEL_PARENT_IID)
 
   HttpChannelParent(dom::BrowserParent* iframeEmbedding,
                     nsILoadContext* aLoadContext,
@@ -107,14 +107,12 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
   // BeginConnect.
   void OverrideReferrerInfoDuringBeginConnect(nsIReferrerInfo* aReferrerInfo);
 
-  // Set the cookie strings, which will be informed to the child actor during
-  // PHttpBackgroundChannel::OnStartRequest. Note that CookieService also sends
-  // the information to all actors via PContent, a main thread IPC, which could
-  // be slower than background IPC PHttpBackgroundChannel::OnStartRequest.
-  // Therefore, another cookie notification via PBackground is needed to
-  // guarantee the listener in child has the necessary cookies before
-  // OnStartRequest.
-  void SetCookieHeaders(const nsTArray<nsCString>& aCookieHeaders);
+  // Set the cookie changes triggered by the channel, which will be applied by
+  // the child actor during PHttpBackgroundChannel::OnStartRequest. Note that
+  // CookieService also sends the information to all actors via PContent, a main
+  // thread IPC, which could be slower than background IPC
+  // PHttpBackgroundChannel::OnStartRequest.
+  void SetCookieChanges(nsTArray<CookieChange>&& aCookieChanges);
 
   using ChildEndpointPromise =
       MozPromise<ipc::Endpoint<extensions::PStreamFilterChild>, bool, true>;
@@ -153,8 +151,7 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
       const bool& aAllowStaleCacheContent,
       const bool& aPreferCacheLoadOverBypass, const nsCString& aContentTypeHint,
       const dom::RequestMode& aRequestMode, const uint32_t& aRedirectMode,
-      const uint64_t& aChannelId, const nsString& aIntegrityMetadata,
-      const uint64_t& aContentWindowId,
+      const uint64_t& aChannelId, const uint64_t& aContentWindowId,
       const nsTArray<PreferredAlternativeDataTypeParams>&
           aPreferredAlternativeTypes,
       const uint64_t& aBrowserId, const TimeStamp& aLaunchServiceWorkerStart,
@@ -290,9 +287,9 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
   // original one. This info will be sent in OnStartRequest.
   nsCOMPtr<nsIReferrerInfo> mOverrideReferrerInfo;
 
-  // The cookie string in Set-Cookie header. This info will be sent in
-  // OnStartRequest.
-  nsTArray<nsCString> mCookieHeaders;
+  // The cookie changes received while processing the Set-Cookie header. This
+  // info will be sent in OnStartRequest.
+  nsTArray<CookieChange> mCookieChanges;
 
   // OnStatus is always called before OnProgress.
   // Set true in OnStatus if next OnProgress can be ignored
@@ -320,8 +317,6 @@ class HttpChannelParent final : public nsIInterfaceRequestor,
   // directly.
   uint8_t mDataSentToChildProcess : 1;
 };
-
-NS_DEFINE_STATIC_IID_ACCESSOR(HttpChannelParent, HTTP_CHANNEL_PARENT_IID)
 
 }  // namespace net
 }  // namespace mozilla

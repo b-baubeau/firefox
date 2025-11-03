@@ -134,9 +134,7 @@ void MacroAssembler::and32(Register src, Register dest) {
       Operand(ARMRegister(src, 32)));
 }
 
-void MacroAssembler::and32(Imm32 imm, Register dest) {
-  And(ARMRegister(dest, 32), ARMRegister(dest, 32), Operand(imm.value));
-}
+void MacroAssembler::and32(Imm32 imm, Register dest) { and32(imm, dest, dest); }
 
 void MacroAssembler::and32(Imm32 imm, Register src, Register dest) {
   And(ARMRegister(dest, 32), ARMRegister(src, 32), Operand(imm.value));
@@ -165,7 +163,11 @@ void MacroAssembler::andPtr(Register src, Register dest) {
 }
 
 void MacroAssembler::andPtr(Imm32 imm, Register dest) {
-  And(ARMRegister(dest, 64), ARMRegister(dest, 64), Operand(imm.value));
+  andPtr(imm, dest, dest);
+}
+
+void MacroAssembler::andPtr(Imm32 imm, Register src, Register dest) {
+  And(ARMRegister(dest, 64), ARMRegister(src, 64), Operand(imm.value));
 }
 
 void MacroAssembler::and64(Imm64 imm, Register64 dest) {
@@ -181,8 +183,10 @@ void MacroAssembler::or64(Imm64 imm, Register64 dest) {
   Orr(ARMRegister(dest.reg, 64), ARMRegister(dest.reg, 64), Operand(imm.value));
 }
 
-void MacroAssembler::or32(Imm32 imm, Register dest) {
-  Orr(ARMRegister(dest, 32), ARMRegister(dest, 32), Operand(imm.value));
+void MacroAssembler::or32(Imm32 imm, Register dest) { or32(imm, dest, dest); }
+
+void MacroAssembler::or32(Imm32 imm, Register src, Register dest) {
+  Orr(ARMRegister(dest, 32), ARMRegister(src, 32), Operand(imm.value));
 }
 
 void MacroAssembler::or32(Register src, Register dest) {
@@ -204,8 +208,10 @@ void MacroAssembler::orPtr(Register src, Register dest) {
       Operand(ARMRegister(src, 64)));
 }
 
-void MacroAssembler::orPtr(Imm32 imm, Register dest) {
-  Orr(ARMRegister(dest, 64), ARMRegister(dest, 64), Operand(imm.value));
+void MacroAssembler::orPtr(Imm32 imm, Register dest) { orPtr(imm, dest, dest); }
+
+void MacroAssembler::orPtr(Imm32 imm, Register src, Register dest) {
+  Orr(ARMRegister(dest, 64), ARMRegister(src, 64), Operand(imm.value));
 }
 
 void MacroAssembler::or64(Register64 src, Register64 dest) {
@@ -221,8 +227,10 @@ void MacroAssembler::xor32(Register src, Register dest) {
       Operand(ARMRegister(src, 32)));
 }
 
-void MacroAssembler::xor32(Imm32 imm, Register dest) {
-  Eor(ARMRegister(dest, 32), ARMRegister(dest, 32), Operand(imm.value));
+void MacroAssembler::xor32(Imm32 imm, Register dest) { xor32(imm, dest, dest); }
+
+void MacroAssembler::xor32(Imm32 imm, Register src, Register dest) {
+  Eor(ARMRegister(dest, 32), ARMRegister(src, 32), Operand(imm.value));
 }
 
 void MacroAssembler::xor32(Imm32 imm, const Address& dest) {
@@ -248,7 +256,11 @@ void MacroAssembler::xorPtr(Register src, Register dest) {
 }
 
 void MacroAssembler::xorPtr(Imm32 imm, Register dest) {
-  Eor(ARMRegister(dest, 64), ARMRegister(dest, 64), Operand(imm.value));
+  xorPtr(imm, dest, dest);
+}
+
+void MacroAssembler::xorPtr(Imm32 imm, Register src, Register dest) {
+  Eor(ARMRegister(dest, 64), ARMRegister(src, 64), Operand(imm.value));
 }
 
 void MacroAssembler::xor64(Imm64 imm, Register64 dest) {
@@ -647,6 +659,10 @@ void MacroAssembler::negateDouble(FloatRegister reg) {
 }
 
 void MacroAssembler::abs32(Register src, Register dest) {
+  if (CPUHas(vixl::CPUFeatures::kCSSC)) {
+    Abs(ARMRegister(dest, 32), ARMRegister(src, 32));
+    return;
+  }
   Cmp(ARMRegister(src, 32), wzr);
   Cneg(ARMRegister(dest, 32), ARMRegister(src, 32), Assembler::LessThan);
 }
@@ -665,6 +681,38 @@ void MacroAssembler::sqrtFloat32(FloatRegister src, FloatRegister dest) {
 
 void MacroAssembler::sqrtDouble(FloatRegister src, FloatRegister dest) {
   fsqrt(ARMFPRegister(dest, 64), ARMFPRegister(src, 64));
+}
+
+void MacroAssembler::min32(Register lhs, Register rhs, Register dest) {
+  minMax32(lhs, rhs, dest, /* isMax = */ false);
+}
+
+void MacroAssembler::min32(Register lhs, Imm32 rhs, Register dest) {
+  minMax32(lhs, rhs, dest, /* isMax = */ false);
+}
+
+void MacroAssembler::max32(Register lhs, Register rhs, Register dest) {
+  minMax32(lhs, rhs, dest, /* isMax = */ true);
+}
+
+void MacroAssembler::max32(Register lhs, Imm32 rhs, Register dest) {
+  minMax32(lhs, rhs, dest, /* isMax = */ true);
+}
+
+void MacroAssembler::minPtr(Register lhs, Register rhs, Register dest) {
+  minMaxPtr(lhs, rhs, dest, /* isMax = */ false);
+}
+
+void MacroAssembler::minPtr(Register lhs, ImmWord rhs, Register dest) {
+  minMaxPtr(lhs, rhs, dest, /* isMax = */ false);
+}
+
+void MacroAssembler::maxPtr(Register lhs, Register rhs, Register dest) {
+  minMaxPtr(lhs, rhs, dest, /* isMax = */ true);
+}
+
+void MacroAssembler::maxPtr(Register lhs, ImmWord rhs, Register dest) {
+  minMaxPtr(lhs, rhs, dest, /* isMax = */ true);
 }
 
 void MacroAssembler::minFloat32(FloatRegister other, FloatRegister srcDest,
@@ -699,8 +747,12 @@ void MacroAssembler::maxDouble(FloatRegister other, FloatRegister srcDest,
 // Shift functions
 
 void MacroAssembler::lshiftPtr(Imm32 imm, Register dest) {
+  lshiftPtr(imm, dest, dest);
+}
+
+void MacroAssembler::lshiftPtr(Imm32 imm, Register src, Register dest) {
   MOZ_ASSERT(0 <= imm.value && imm.value < 64);
-  Lsl(ARMRegister(dest, 64), ARMRegister(dest, 64), imm.value);
+  Lsl(ARMRegister(dest, 64), ARMRegister(src, 64), imm.value);
 }
 
 void MacroAssembler::lshiftPtr(Register shift, Register dest) {
@@ -730,13 +782,16 @@ void MacroAssembler::flexibleLshift32(Register src, Register dest) {
 }
 
 void MacroAssembler::lshift32(Imm32 imm, Register dest) {
+  lshift32(imm, dest, dest);
+}
+
+void MacroAssembler::lshift32(Imm32 imm, Register src, Register dest) {
   MOZ_ASSERT(0 <= imm.value && imm.value < 32);
-  Lsl(ARMRegister(dest, 32), ARMRegister(dest, 32), imm.value);
+  Lsl(ARMRegister(dest, 32), ARMRegister(src, 32), imm.value);
 }
 
 void MacroAssembler::rshiftPtr(Imm32 imm, Register dest) {
-  MOZ_ASSERT(0 <= imm.value && imm.value < 64);
-  Lsr(ARMRegister(dest, 64), ARMRegister(dest, 64), imm.value);
+  rshiftPtr(imm, dest, dest);
 }
 
 void MacroAssembler::rshiftPtr(Imm32 imm, Register src, Register dest) {
@@ -761,13 +816,22 @@ void MacroAssembler::flexibleRshift32(Register src, Register dest) {
 }
 
 void MacroAssembler::rshift32(Imm32 imm, Register dest) {
+  rshift32(imm, dest, dest);
+}
+
+void MacroAssembler::rshift32(Imm32 imm, Register src, Register dest) {
   MOZ_ASSERT(0 <= imm.value && imm.value < 32);
-  Lsr(ARMRegister(dest, 32), ARMRegister(dest, 32), imm.value);
+  Lsr(ARMRegister(dest, 32), ARMRegister(src, 32), imm.value);
 }
 
 void MacroAssembler::rshiftPtrArithmetic(Imm32 imm, Register dest) {
+  rshiftPtrArithmetic(imm, dest, dest);
+}
+
+void MacroAssembler::rshiftPtrArithmetic(Imm32 imm, Register src,
+                                         Register dest) {
   MOZ_ASSERT(0 <= imm.value && imm.value < 64);
-  Asr(ARMRegister(dest, 64), ARMRegister(dest, 64), imm.value);
+  Asr(ARMRegister(dest, 64), ARMRegister(src, 64), imm.value);
 }
 
 void MacroAssembler::rshiftPtrArithmetic(Register shift, Register dest) {
@@ -784,8 +848,13 @@ void MacroAssembler::rshift32Arithmetic(Register shift, Register dest) {
 }
 
 void MacroAssembler::rshift32Arithmetic(Imm32 imm, Register dest) {
+  rshift32Arithmetic(imm, dest, dest);
+}
+
+void MacroAssembler::rshift32Arithmetic(Imm32 imm, Register src,
+                                        Register dest) {
   MOZ_ASSERT(0 <= imm.value && imm.value < 32);
-  Asr(ARMRegister(dest, 32), ARMRegister(dest, 32), imm.value);
+  Asr(ARMRegister(dest, 32), ARMRegister(src, 32), imm.value);
 }
 
 void MacroAssembler::flexibleRshift32Arithmetic(Register src, Register dest) {
@@ -972,6 +1041,10 @@ void MacroAssembler::clz32(Register src, Register dest, bool knownNotZero) {
 }
 
 void MacroAssembler::ctz32(Register src, Register dest, bool knownNotZero) {
+  if (CPUHas(vixl::CPUFeatures::kCSSC)) {
+    Ctz(ARMRegister(dest, 32), ARMRegister(src, 32));
+    return;
+  }
   Rbit(ARMRegister(dest, 32), ARMRegister(src, 32));
   Clz(ARMRegister(dest, 32), ARMRegister(dest, 32));
 }
@@ -981,17 +1054,27 @@ void MacroAssembler::clz64(Register64 src, Register64 dest) {
 }
 
 void MacroAssembler::ctz64(Register64 src, Register64 dest) {
+  if (CPUHas(vixl::CPUFeatures::kCSSC)) {
+    Ctz(ARMRegister(dest.reg, 64), ARMRegister(src.reg, 64));
+    return;
+  }
   Rbit(ARMRegister(dest.reg, 64), ARMRegister(src.reg, 64));
   Clz(ARMRegister(dest.reg, 64), ARMRegister(dest.reg, 64));
 }
 
 void MacroAssembler::popcnt32(Register src_, Register dest_, Register tmp_) {
+  ARMRegister src(src_, 32);
+  ARMRegister dest(dest_, 32);
+
+  if (CPUHas(vixl::CPUFeatures::kCSSC)) {
+    Cnt(dest, src);
+    return;
+  }
+
   MOZ_ASSERT(tmp_ != Register::Invalid());
 
   // Equivalent to mozilla::CountPopulation32().
 
-  ARMRegister src(src_, 32);
-  ARMRegister dest(dest_, 32);
   ARMRegister tmp(tmp_, 32);
 
   Mov(tmp, src);
@@ -1014,12 +1097,18 @@ void MacroAssembler::popcnt32(Register src_, Register dest_, Register tmp_) {
 
 void MacroAssembler::popcnt64(Register64 src_, Register64 dest_,
                               Register tmp_) {
+  ARMRegister src(src_.reg, 64);
+  ARMRegister dest(dest_.reg, 64);
+
+  if (CPUHas(vixl::CPUFeatures::kCSSC)) {
+    Cnt(dest, src);
+    return;
+  }
+
   MOZ_ASSERT(tmp_ != Register::Invalid());
 
   // Equivalent to mozilla::CountPopulation64(), though likely more efficient.
 
-  ARMRegister src(src_.reg, 64);
-  ARMRegister dest(dest_.reg, 64);
   ARMRegister tmp(tmp_, 64);
 
   Mov(tmp, src);
@@ -1404,7 +1493,7 @@ void MacroAssembler::branchPrivatePtr(Condition cond, const Address& lhs,
 
 void MacroAssembler::branchFloat(DoubleCondition cond, FloatRegister lhs,
                                  FloatRegister rhs, Label* label) {
-  compareFloat(cond, lhs, rhs);
+  compareFloat(lhs, rhs);
   switch (cond) {
     case DoubleNotEqual: {
       Label unordered;
@@ -1426,26 +1515,8 @@ void MacroAssembler::branchFloat(DoubleCondition cond, FloatRegister lhs,
 void MacroAssembler::branchTruncateFloat32MaybeModUint32(FloatRegister src,
                                                          Register dest,
                                                          Label* fail) {
-  vixl::UseScratchRegisterScope temps(this);
-  const ARMRegister scratch64 = temps.AcquireX();
-
-  ARMFPRegister src32(src, 32);
-  ARMRegister dest64(dest, 64);
-
-  MOZ_ASSERT(!scratch64.Is(dest64));
-
-  // Convert scalar to signed 64-bit fixed-point, rounding toward zero.
-  // In the case of overflow, the output is saturated.
-  // In the case of NaN and -0, the output is zero.
-  Fcvtzs(dest64, src32);
-
-  // Fail if the result is saturated, i.e. it's either INT64_MIN or INT64_MAX.
-  Add(scratch64, dest64, Operand(0x7fff'ffff'ffff'ffff));
-  Cmn(scratch64, 3);
-  B(fail, Assembler::Above);
-
-  // Clear upper 32 bits.
-  Uxtw(dest64, dest64);
+  // Infallible operation on ARM64.
+  truncateFloat32ModUint32(src, dest);
 }
 
 void MacroAssembler::branchTruncateFloat32ToInt32(FloatRegister src,
@@ -1455,7 +1526,7 @@ void MacroAssembler::branchTruncateFloat32ToInt32(FloatRegister src,
 
 void MacroAssembler::branchDouble(DoubleCondition cond, FloatRegister lhs,
                                   FloatRegister rhs, Label* label) {
-  compareDouble(cond, lhs, rhs);
+  compareDouble(lhs, rhs);
   switch (cond) {
     case DoubleNotEqual: {
       Label unordered;
@@ -1478,13 +1549,8 @@ void MacroAssembler::branchTruncateDoubleMaybeModUint32(FloatRegister src,
                                                         Register dest,
                                                         Label* fail) {
   // ARMv8.3 chips support the FJCVTZS instruction, which handles exactly this
-  // logic. But the simulator does not implement it.
-#if defined(JS_SIMULATOR_ARM64)
-  const bool fjscvt = false;
-#else
-  const bool fjscvt = CPUHas(vixl::CPUFeatures::kFP, vixl::CPUFeatures::kJSCVT);
-#endif
-  if (fjscvt) {
+  // logic.
+  if (hasFjcvtzs()) {
     Fjcvtzs(ARMRegister(dest, 32), ARMFPRegister(src, 64));
     return;
   }
@@ -1557,7 +1623,6 @@ template <typename T>
 void MacroAssembler::branchMul32(Condition cond, T src, Register dest,
                                  Label* label) {
   MOZ_ASSERT(cond == Assembler::Overflow);
-  vixl::UseScratchRegisterScope temps(this);
   mul32(src, dest, dest, label);
 }
 
@@ -2093,7 +2158,8 @@ void MacroAssembler::branchTestMagic(Condition cond, const Address& valaddr,
   B(label, cond);
 }
 
-void MacroAssembler::branchTestValue(Condition cond, const BaseIndex& lhs,
+template <typename T>
+void MacroAssembler::branchTestValue(Condition cond, const T& lhs,
                                      const ValueOperand& rhs, Label* label) {
   MOZ_ASSERT(cond == Assembler::Equal || cond == Assembler::NotEqual);
   branchPtr(cond, lhs, rhs.valueReg(), label);
@@ -2194,16 +2260,16 @@ void MacroAssembler::cmp32Load32(Condition cond, Register lhs, Register rhs,
 
 void MacroAssembler::cmp32Load32(Condition cond, Register lhs, Imm32 rhs,
                                  const Address& src, Register dest) {
-  // ARM64 does not support conditional loads, so we use a branch with a CSel
-  // (to prevent Spectre attacks).
-  vixl::UseScratchRegisterScope temps(this);
-  const ARMRegister scratch32 = temps.AcquireW();
-
   // Can't use branch32() here, because it may select Cbz/Cbnz which don't
   // affect condition flags.
   Label done;
   cmp32(lhs, rhs);
   B(&done, Assembler::InvertCondition(cond));
+
+  // ARM64 does not support conditional loads, so we use a branch with a CSel
+  // (to prevent Spectre attacks).
+  vixl::UseScratchRegisterScope temps(this);
+  const ARMRegister scratch32 = temps.AcquireW();
 
   load32(src, scratch32.asUnsized());
   Csel(ARMRegister(dest, 32), scratch32, ARMRegister(dest, 32), cond);
@@ -2220,16 +2286,16 @@ void MacroAssembler::cmp32MovePtr(Condition cond, Register lhs, Imm32 rhs,
 
 void MacroAssembler::cmp32LoadPtr(Condition cond, const Address& lhs, Imm32 rhs,
                                   const Address& src, Register dest) {
-  // ARM64 does not support conditional loads, so we use a branch with a CSel
-  // (to prevent Spectre attacks).
-  vixl::UseScratchRegisterScope temps(this);
-  const ARMRegister scratch64 = temps.AcquireX();
-
   // Can't use branch32() here, because it may select Cbz/Cbnz which don't
   // affect condition flags.
   Label done;
   cmp32(lhs, rhs);
   B(&done, Assembler::InvertCondition(cond));
+
+  // ARM64 does not support conditional loads, so we use a branch with a CSel
+  // (to prevent Spectre attacks).
+  vixl::UseScratchRegisterScope temps(this);
+  const ARMRegister scratch64 = temps.AcquireX();
 
   loadPtr(src, scratch64.asUnsized());
   Csel(ARMRegister(dest, 64), scratch64, ARMRegister(dest, 64), cond);
@@ -2241,12 +2307,14 @@ void MacroAssembler::test32LoadPtr(Condition cond, const Address& addr,
                                    Register dest) {
   MOZ_ASSERT(cond == Assembler::Zero || cond == Assembler::NonZero);
 
+  Label done;
+  branchTest32(Assembler::InvertCondition(cond), addr, mask, &done);
+
   // ARM64 does not support conditional loads, so we use a branch with a CSel
   // (to prevent Spectre attacks).
   vixl::UseScratchRegisterScope temps(this);
   const ARMRegister scratch64 = temps.AcquireX();
-  Label done;
-  branchTest32(Assembler::InvertCondition(cond), addr, mask, &done);
+
   loadPtr(src, scratch64.asUnsized());
   Csel(ARMRegister(dest, 64), scratch64, ARMRegister(dest, 64), cond);
   bind(&done);
@@ -2341,37 +2409,38 @@ void MacroAssembler::spectreBoundsCheckPtr(Register index,
 
 // ========================================================================
 // Memory access primitives.
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedDouble(
-    FloatRegister src, const Address& dest) {
+FaultingCodeOffset MacroAssembler::storeDouble(FloatRegister src,
+                                               const Address& dest) {
   return Str(ARMFPRegister(src, 64), toMemOperand(dest));
 }
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedDouble(
-    FloatRegister src, const BaseIndex& dest) {
+FaultingCodeOffset MacroAssembler::storeDouble(FloatRegister src,
+                                               const BaseIndex& dest) {
   return doBaseIndex(ARMFPRegister(src, 64), dest, vixl::STR_d);
 }
 
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedFloat32(
-    FloatRegister src, const Address& addr) {
+FaultingCodeOffset MacroAssembler::storeFloat32(FloatRegister src,
+                                                const Address& addr) {
   return Str(ARMFPRegister(src, 32), toMemOperand(addr));
 }
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedFloat32(
-    FloatRegister src, const BaseIndex& addr) {
+FaultingCodeOffset MacroAssembler::storeFloat32(FloatRegister src,
+                                                const BaseIndex& addr) {
   return doBaseIndex(ARMFPRegister(src, 32), addr, vixl::STR_s);
 }
 
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedFloat16(
-    FloatRegister src, const Address& dest, Register) {
+FaultingCodeOffset MacroAssembler::storeFloat16(FloatRegister src,
+                                                const Address& dest, Register) {
   return Str(ARMFPRegister(src, 16), toMemOperand(dest));
 }
-FaultingCodeOffset MacroAssembler::storeUncanonicalizedFloat16(
-    FloatRegister src, const BaseIndex& dest, Register) {
+FaultingCodeOffset MacroAssembler::storeFloat16(FloatRegister src,
+                                                const BaseIndex& dest,
+                                                Register) {
   return doBaseIndex(ARMFPRegister(src, 16), dest, vixl::STR_h);
 }
 
-void MacroAssembler::memoryBarrier(MemoryBarrierBits barrier) {
+void MacroAssembler::memoryBarrier(MemoryBarrier barrier) {
   // Bug 1715494: Discriminating barriers such as StoreStore are hard to reason
   // about.  Execute the full barrier for everything that requires a barrier.
-  if (barrier) {
+  if (!barrier.isNone()) {
     Dmb(vixl::InnerShareable, vixl::BarrierAll);
   }
 }

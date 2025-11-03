@@ -13,6 +13,7 @@
 #include <memory>
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "api/environment/environment.h"
 #include "api/peer_connection_interface.h"
 #include "api/scoped_refptr.h"
@@ -26,11 +27,6 @@
 namespace webrtc {
 namespace {
 
-using ::cricket::CompositeMediaEngine;
-using ::cricket::MediaEngineInterface;
-using ::cricket::WebRtcVideoEngine;
-using ::cricket::WebRtcVoiceEngine;
-
 class MediaFactoryImpl : public MediaFactory {
  public:
   MediaFactoryImpl() = default;
@@ -39,18 +35,21 @@ class MediaFactoryImpl : public MediaFactory {
   ~MediaFactoryImpl() override = default;
 
   std::unique_ptr<Call> CreateCall(CallConfig config) override {
-    return webrtc::Call::Create(std::move(config));
+    return Call::Create(std::move(config));
   }
 
   std::unique_ptr<MediaEngineInterface> CreateMediaEngine(
       const Environment& env,
       PeerConnectionFactoryDependencies& deps) override {
+    absl_nullable scoped_refptr<AudioProcessing> audio_processing;
+    if (deps.audio_processing_builder != nullptr) {
+      audio_processing = std::move(deps.audio_processing_builder)->Build(env);
+    }
+
     auto audio_engine = std::make_unique<WebRtcVoiceEngine>(
-        &env.task_queue_factory(), deps.adm.get(),
-        std::move(deps.audio_encoder_factory),
+        env, std::move(deps.adm), std::move(deps.audio_encoder_factory),
         std::move(deps.audio_decoder_factory), std::move(deps.audio_mixer),
-        std::move(deps.audio_processing), std::move(deps.audio_frame_processor),
-        env.field_trials());
+        std::move(audio_processing), std::move(deps.audio_frame_processor));
     auto video_engine = std::make_unique<WebRtcVideoEngine>(
         std::move(deps.video_encoder_factory),
         std::move(deps.video_decoder_factory), env.field_trials());

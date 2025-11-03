@@ -254,15 +254,25 @@ ENameValueFlag RemoteAccessible::Name(nsString& aName) const {
   return nameFlag;
 }
 
-void RemoteAccessible::Description(nsString& aDescription) const {
+EDescriptionValueFlag RemoteAccessible::Description(
+    nsString& aDescription) const {
   if (RequestDomainsIfInactive(CacheDomain::NameAndDescription)) {
-    return;
+    return eDescriptionOK;
   }
 
+  EDescriptionValueFlag descFlag = eDescriptionOK;
+
   if (mCachedFields) {
+    auto cachedDescriptionFlag =
+        mCachedFields->GetAttribute<int32_t>(CacheKey::DescriptionValueFlag);
+    if (cachedDescriptionFlag) {
+      descFlag = static_cast<EDescriptionValueFlag>(*cachedDescriptionFlag);
+    }
     mCachedFields->GetAttribute(CacheKey::Description, aDescription);
     VERIFY_CACHE(CacheDomain::NameAndDescription);
   }
+
+  return descFlag;
 }
 
 void RemoteAccessible::Value(nsString& aValue) const {
@@ -487,7 +497,14 @@ bool RemoteAccessible::ContainsPoint(int32_t aX, int32_t aY) {
     MOZ_ASSERT(lineEnd >= lineStart);
     nsRect lineRect = GetCachedCharRect(lineStart);
     if (lineEnd > lineStart) {
-      lineRect.UnionRect(lineRect, GetCachedCharRect(lineEnd));
+      nsRect lineEndRect = GetCachedCharRect(lineEnd);
+      if (lineEndRect.IsEmpty() && lineEnd - 1 > lineStart) {
+        // The line feed character at the end of a line in pre-formatted text
+        // doesn't have a useful rect. Use the previous character. Otherwise,
+        // lineRect won't span the line of text and we'll miss characters.
+        lineEndRect = GetCachedCharRect(lineEnd - 1);
+      }
+      lineRect.UnionRect(lineRect, lineEndRect);
     }
     if (BoundsWithOffset(Some(lineRect), true).Contains(aX, aY)) {
       return true;
@@ -1202,20 +1219,36 @@ Relation RemoteAccessible::RelationByType(RelationType aType) const {
   // the cached relations need to take precedence. For example, a <figure> with
   // both aria-labelledby and a <figcaption> must return two LABELLED_BY
   // targets: the aria-labelledby and then the <figcaption>.
-  if (aType == RelationType::LABELLED_BY && TagName() == nsGkAtoms::figure) {
+  auto AddChildWithTag = [this, &rel](nsAtom* aTarget) {
     uint32_t count = ChildCount();
     for (uint32_t c = 0; c < count; ++c) {
       RemoteAccessible* child = RemoteChildAt(c);
       MOZ_ASSERT(child);
-      if (child->TagName() == nsGkAtoms::figcaption) {
+      if (child->TagName() == aTarget) {
         rel.AppendTarget(child);
       }
     }
-  } else if (aType == RelationType::LABEL_FOR &&
-             TagName() == nsGkAtoms::figcaption) {
-    if (RemoteAccessible* parent = RemoteParent()) {
-      if (parent->TagName() == nsGkAtoms::figure) {
-        rel.AppendTarget(parent);
+  };
+  if (aType == RelationType::LABELLED_BY) {
+    auto tag = TagName();
+    if (tag == nsGkAtoms::figure) {
+      AddChildWithTag(nsGkAtoms::figcaption);
+    } else if (tag == nsGkAtoms::fieldset) {
+      AddChildWithTag(nsGkAtoms::legend);
+    }
+  } else if (aType == RelationType::LABEL_FOR) {
+    auto tag = TagName();
+    if (tag == nsGkAtoms::figcaption) {
+      if (RemoteAccessible* parent = RemoteParent()) {
+        if (parent->TagName() == nsGkAtoms::figure) {
+          rel.AppendTarget(parent);
+        }
+      }
+    } else if (tag == nsGkAtoms::legend) {
+      if (RemoteAccessible* parent = RemoteParent()) {
+        if (parent->TagName() == nsGkAtoms::fieldset) {
+          rel.AppendTarget(parent);
+        }
       }
     }
   }
@@ -1509,6 +1542,16 @@ RefPtr<const AccAttributes> RemoteAccessible::GetCachedTextAttributes() {
   return nullptr;
 }
 
+std::pair<LayoutDeviceIntRect, nsIWidget*> RemoteAccessible::GetCaretRect() {
+  nsIWidget* widget = nullptr;
+  LocalAccessible* outerDoc = OuterDocOfRemoteBrowser();
+  if (outerDoc) {
+    widget = nsContentUtils::WidgetForContent(outerDoc->GetContent());
+  }
+
+  return {mDoc->GetCachedCaretRect(), widget};
+}
+
 already_AddRefed<AccAttributes> RemoteAccessible::DefaultTextAttributes() {
   if (RequestDomainsIfInactive(CacheDomain::Text)) {
     return nullptr;
@@ -1521,10 +1564,10 @@ already_AddRefed<AccAttributes> RemoteAccessible::DefaultTextAttributes() {
   return result.forget();
 }
 
-RefPtr<const AccAttributes> RemoteAccessible::GetCachedARIAAttributes() const {
+const AccAttributes* RemoteAccessible::GetCachedARIAAttributes() const {
   ASSERT_DOMAINS_ACTIVE(CacheDomain::ARIA);
   if (mCachedFields) {
-    auto attrs = mCachedFields->GetAttributeRefPtr<AccAttributes>(
+    auto attrs = mCachedFields->GetAttributeWeakPtr<AccAttributes>(
         CacheKey::ARIAAttributes);
     VERIFY_CACHE(CacheDomain::ARIA);
     return attrs;
@@ -1557,13 +1600,6 @@ uint64_t RemoteAccessible::State() {
             mCachedFields->GetAttribute<uint64_t>(CacheKey::State)) {
       VERIFY_CACHE(CacheDomain::State);
       state = *rawState;
-      // Handle states that are derived from other states.
-      if (!(state & states::UNAVAILABLE)) {
-        state |= states::ENABLED | states::SENSITIVE;
-      }
-      if (state & states::EXPANDABLE && !(state & states::EXPANDED)) {
-        state |= states::COLLAPSED;
-      }
     }
 
     ApplyImplicitState(state);
@@ -1784,18 +1820,6 @@ nsAtom* RemoteAccessible::TagName() const {
   return nullptr;
 }
 
-already_AddRefed<nsAtom> RemoteAccessible::InputType() const {
-  if (mCachedFields) {
-    if (auto inputType =
-            mCachedFields->GetAttribute<RefPtr<nsAtom>>(CacheKey::InputType)) {
-      RefPtr<nsAtom> result = *inputType;
-      return result.forget();
-    }
-  }
-
-  return nullptr;
-}
-
 already_AddRefed<nsAtom> RemoteAccessible::DisplayStyle() const {
   if (RequestDomainsIfInactive(CacheDomain::Style)) {
     return nullptr;
@@ -1824,6 +1848,21 @@ float RemoteAccessible::Opacity() const {
   return 1.0f;
 }
 
+WritingMode RemoteAccessible::GetWritingMode() const {
+  if (RequestDomainsIfInactive(CacheDomain::Style)) {
+    return WritingMode();
+  }
+
+  if (mCachedFields) {
+    if (auto wm =
+            mCachedFields->GetAttribute<WritingMode>(CacheKey::WritingMode)) {
+      return *wm;
+    }
+  }
+
+  return WritingMode();
+}
+
 void RemoteAccessible::LiveRegionAttributes(nsAString* aLive,
                                             nsAString* aRelevant,
                                             Maybe<bool>* aAtomic,
@@ -1834,7 +1873,7 @@ void RemoteAccessible::LiveRegionAttributes(nsAString* aLive,
   if (!mCachedFields) {
     return;
   }
-  RefPtr<const AccAttributes> attrs = GetCachedARIAAttributes();
+  auto attrs = GetCachedARIAAttributes();
   if (!attrs) {
     return;
   }
@@ -2314,20 +2353,28 @@ nsTArray<int32_t>& RemoteAccessible::GetCachedHyperTextOffsets() {
       CacheKey::HyperTextOffsets);
 }
 
-void RemoteAccessible::SetCaretOffset(int32_t aOffset) {
-  Unused << mDoc->SendSetCaretOffset(mID, aOffset);
-}
-
 Maybe<int32_t> RemoteAccessible::GetIntARIAAttr(nsAtom* aAttrName) const {
   if (RequestDomainsIfInactive(CacheDomain::ARIA)) {
     return Nothing();
   }
-  if (RefPtr<const AccAttributes> attrs = GetCachedARIAAttributes()) {
+  if (auto attrs = GetCachedARIAAttributes()) {
     if (auto val = attrs->GetAttribute<int32_t>(aAttrName)) {
       return val;
     }
   }
   return Nothing();
+}
+
+bool RemoteAccessible::GetStringARIAAttr(nsAtom* aAttrName,
+                                         nsAString& aAttrValue) const {
+  if (RequestDomainsIfInactive(CacheDomain::ARIA)) {
+    return false;
+  }
+  if (auto attrs = GetCachedARIAAttributes()) {
+    return attrs->GetAttribute(aAttrName, aAttrValue);
+  }
+
+  return false;
 }
 
 void RemoteAccessible::Language(nsAString& aLocale) {

@@ -38,8 +38,6 @@ loader.lazyRequireGetter(
   "resource://devtools/shared/async-storage.js"
 );
 
-const CSS_GRID_COUNT_HISTOGRAM_ID = "DEVTOOLS_NUMBER_OF_CSS_GRIDS_IN_A_PAGE";
-
 const SHOW_GRID_AREAS = "devtools.gridinspector.showGridAreas";
 const SHOW_GRID_LINE_NUMBERS = "devtools.gridinspector.showGridLineNumbers";
 const SHOW_INFINITE_LINES_PREF = "devtools.gridinspector.showInfiniteLines";
@@ -167,7 +165,7 @@ class GridInspector {
     this.inspector.sidebar.off("select", this.onSidebarSelect);
     this.inspector.off("new-root", this.onNavigate);
 
-    this.inspector.off("reflow-in-selected-target", this.onReflow);
+    this.inspector.off("reflow", this.onReflow);
 
     this._highlighters = null;
     this.document = null;
@@ -329,9 +327,9 @@ class GridInspector {
 
     // Log how many CSS Grid elements DevTools sees.
     if (currentUrl != this.inspector.previousURL) {
-      this.telemetry
-        .getHistogramById(CSS_GRID_COUNT_HISTOGRAM_ID)
-        .add(gridFronts.length);
+      Glean.devtoolsInspector.numberOfCssGridsInAPage.accumulateSingleSample(
+        gridFronts.length
+      );
       this.inspector.previousURL = currentUrl;
     }
 
@@ -631,11 +629,13 @@ class GridInspector {
    */
   onSidebarSelect() {
     if (!this.isPanelVisible()) {
-      this.inspector.off("reflow-in-selected-target", this.onReflow);
+      this.inspector.off("reflow", this.onReflow);
       return;
     }
 
-    this.inspector.on("reflow-in-selected-target", this.onReflow);
+    // The panel shows grids from all debugged document, so we need to listen for the
+    // `reflow` event (and not `reflow-in-selected-target`).
+    this.inspector.on("reflow", this.onReflow);
     this.updateGridPanel();
   }
 

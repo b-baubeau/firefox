@@ -4,8 +4,6 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-#![allow(clippy::module_name_repetitions)]
-
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use neqo_common::{event::Provider as EventProvider, Header};
@@ -16,13 +14,14 @@ use crate::{
     connection::Http3State,
     features::extended_connect::{ExtendedConnectEvents, ExtendedConnectType, SessionCloseReason},
     settings::HSettingType,
-    CloseType, Http3StreamInfo, HttpRecvStreamEvents, RecvStreamEvents, SendStreamEvents,
+    CloseType, Error, Http3StreamInfo, HttpRecvStreamEvents, PushId, RecvStreamEvents, Res,
+    SendStreamEvents,
 };
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum WebTransportEvent {
     Negotiated(bool),
-    Session {
+    NewSession {
         stream_id: StreamId,
         status: u16,
         headers: Vec<Header>,
@@ -68,24 +67,24 @@ pub enum Http3ClientEvent {
     },
     /// A new push promise.
     PushPromise {
-        push_id: u64,
+        push_id: PushId,
         request_stream_id: StreamId,
         headers: Vec<Header>,
     },
     /// A push response headers are ready.
     PushHeaderReady {
-        push_id: u64,
+        push_id: PushId,
         headers: Vec<Header>,
         interim: bool,
         fin: bool,
     },
     /// New bytes are available on a push stream for reading.
-    PushDataReadable { push_id: u64 },
+    PushDataReadable { push_id: PushId },
     /// A push has been canceled.
-    PushCanceled { push_id: u64 },
+    PushCanceled { push_id: PushId },
     /// A push stream was been reset due to a `HttpGeneralProtocol` error.
     /// Most common case are malformed response headers.
-    PushReset { push_id: u64, error: AppError },
+    PushReset { push_id: PushId, error: AppError },
     /// New stream can be created
     RequestsCreatable,
     /// Cert authentication needed
@@ -113,14 +112,14 @@ pub struct Http3ClientEvents {
 
 impl RecvStreamEvents for Http3ClientEvents {
     /// Add a new `DataReadable` event
-    fn data_readable(&self, stream_info: Http3StreamInfo) {
+    fn data_readable(&self, stream_info: &Http3StreamInfo) {
         self.insert(Http3ClientEvent::DataReadable {
             stream_id: stream_info.stream_id(),
         });
     }
 
     /// Add a new `Reset` event.
-    fn recv_closed(&self, stream_info: Http3StreamInfo, close_type: CloseType) {
+    fn recv_closed(&self, stream_info: &Http3StreamInfo, close_type: CloseType) {
         let stream_id = stream_info.stream_id();
         let (local, error) = match close_type {
             CloseType::ResetApp(_) => {
@@ -150,7 +149,7 @@ impl HttpRecvStreamEvents for Http3ClientEvents {
     /// Add a new `HeaderReady` event.
     fn header_ready(
         &self,
-        stream_info: Http3StreamInfo,
+        stream_info: &Http3StreamInfo,
         headers: Vec<Header>,
         interim: bool,
         fin: bool,
@@ -166,13 +165,13 @@ impl HttpRecvStreamEvents for Http3ClientEvents {
 
 impl SendStreamEvents for Http3ClientEvents {
     /// Add a new `DataWritable` event.
-    fn data_writable(&self, stream_info: Http3StreamInfo) {
+    fn data_writable(&self, stream_info: &Http3StreamInfo) {
         self.insert(Http3ClientEvent::DataWritable {
             stream_id: stream_info.stream_id(),
         });
     }
 
-    fn send_closed(&self, stream_info: Http3StreamInfo, close_type: CloseType) {
+    fn send_closed(&self, stream_info: &Http3StreamInfo, close_type: CloseType) {
         let stream_id = stream_info.stream_id();
         self.remove_send_stream_events(stream_id);
         if let CloseType::ResetRemote(error) = close_type {
@@ -190,13 +189,15 @@ impl ExtendedConnectEvents for Http3ClientEvents {
         headers: Vec<Header>,
     ) {
         if connect_type == ExtendedConnectType::WebTransport {
-            self.insert(Http3ClientEvent::WebTransport(WebTransportEvent::Session {
-                stream_id,
-                status,
-                headers,
-            }));
+            self.insert(Http3ClientEvent::WebTransport(
+                WebTransportEvent::NewSession {
+                    stream_id,
+                    status,
+                    headers,
+                },
+            ));
         } else {
-            unreachable!("There is only ExtendedConnectType::WebTransport.");
+            unreachable!("There is only ExtendedConnectType::WebTransport");
         }
     }
 
@@ -216,17 +217,18 @@ impl ExtendedConnectEvents for Http3ClientEvents {
                 },
             ));
         } else {
-            unreachable!("There are no other types.");
+            unreachable!("There are no other types");
         }
     }
 
-    fn extended_connect_new_stream(&self, stream_info: Http3StreamInfo) {
+    fn extended_connect_new_stream(&self, stream_info: Http3StreamInfo) -> Res<()> {
         self.insert(Http3ClientEvent::WebTransport(
             WebTransportEvent::NewStream {
                 stream_id: stream_info.stream_id(),
-                session_id: stream_info.session_id().unwrap(),
+                session_id: stream_info.session_id().ok_or(Error::Internal)?,
             },
         ));
+        Ok(())
     }
 
     fn new_datagram(&self, session_id: StreamId, datagram: Vec<u8>) {
@@ -240,7 +242,7 @@ impl ExtendedConnectEvents for Http3ClientEvents {
 }
 
 impl Http3ClientEvents {
-    pub fn push_promise(&self, push_id: u64, request_stream_id: StreamId, headers: Vec<Header>) {
+    pub fn push_promise(&self, push_id: PushId, request_stream_id: StreamId, headers: Vec<Header>) {
         self.insert(Http3ClientEvent::PushPromise {
             push_id,
             request_stream_id,
@@ -248,12 +250,12 @@ impl Http3ClientEvents {
         });
     }
 
-    pub fn push_canceled(&self, push_id: u64) {
+    pub fn push_canceled(&self, push_id: PushId) {
         self.remove_events_for_push_id(push_id);
         self.insert(Http3ClientEvent::PushCanceled { push_id });
     }
 
-    pub fn push_reset(&self, push_id: u64, error: AppError) {
+    pub fn push_reset(&self, push_id: PushId, error: AppError) {
         self.remove_events_for_push_id(push_id);
         self.insert(Http3ClientEvent::PushReset { push_id, error });
     }
@@ -336,7 +338,7 @@ impl Http3ClientEvents {
         });
     }
 
-    pub fn has_push(&self, push_id: u64) -> bool {
+    pub fn has_push(&self, push_id: PushId) -> bool {
         for iter in &*self.events.borrow() {
             if matches!(iter, Http3ClientEvent::PushPromise{push_id:x, ..} if *x == push_id) {
                 return true;
@@ -345,7 +347,7 @@ impl Http3ClientEvents {
         false
     }
 
-    pub fn remove_events_for_push_id(&self, push_id: u64) {
+    pub fn remove_events_for_push_id(&self, push_id: PushId) {
         self.remove(|evt| {
             matches!(evt,
                 Http3ClientEvent::PushPromise{ push_id: x, .. }

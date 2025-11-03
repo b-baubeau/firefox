@@ -68,6 +68,7 @@ dictionary MLSReceived {
 
 typedef MLSBytes MLSClientId;
 typedef MLSBytes MLSGroupId;
+typedef MLSBytes MLSGroupEpoch;
 typedef MLSBytes MLSCredential;
 typedef MLSBytes MLSKeyPackage;
 typedef MLSBytes MLSProposal;
@@ -75,9 +76,9 @@ typedef (MLSBytes or Uint8Array) MLSBytesOrUint8Array;
 typedef (Uint8Array or UTF8String) Uint8ArrayOrUTF8String;
 typedef (MLSBytes or Uint8Array or UTF8String) MLSBytesOrUint8ArrayOrUTF8String;
 
-[Pref="security.mls.enabled",
-  SecureContext,
-  Exposed=(Window,Worker)]
+[Trial="MLS",
+ SecureContext,
+ Exposed=(Window,Worker)]
 interface MLS {
   [Throws]
   constructor();
@@ -98,11 +99,13 @@ interface MLS {
   // Utility functions
   [Throws]
   Promise<MLSGroupId> getGroupIdFromMessage(MLSBytesOrUint8Array message);
+  [Throws]
+  Promise<MLSGroupEpoch> getGroupEpochFromMessage(MLSBytesOrUint8Array message);
 };
 
-[Pref="security.mls.enabled",
-  SecureContext,
-  Exposed=(Window,Worker)]
+[Trial="MLS",
+ SecureContext,
+ Exposed=(Window,Worker)]
 interface MLSGroupView {
   [Throws]
   readonly attribute Uint8Array groupId;
@@ -126,6 +129,14 @@ interface MLSGroupView {
   Promise<MLSBytes> send(MLSBytesOrUint8ArrayOrUTF8String message);
   [Throws]
   Promise<MLSReceived> receive(MLSBytesOrUint8Array message);
+  [Throws]
+  Promise<MLSReceived> hasPendingProposals();
+  [Throws]
+  Promise<MLSReceived> clearPendingProposals();
+  [Throws]
+  Promise<MLSReceived> hasPendingCommit();
+  [Throws]
+  Promise<MLSReceived> clearPendingCommit();
   [Throws]
   Promise<MLSReceived> applyPendingCommit();
   [Throws]

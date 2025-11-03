@@ -28,6 +28,7 @@
 #include "wasm/WasmCompile.h"
 #include "wasm/WasmCompileArgs.h"
 #include "wasm/WasmModuleTypes.h"
+#include "wasm/WasmOpIter.h"
 #include "wasm/WasmProcess.h"
 #include "wasm/WasmTypeDef.h"
 
@@ -159,12 +160,6 @@ using ValidatingOpIter = OpIter<ValidatingPolicy>;
 [[nodiscard]] bool ValidateFunctionBody(const CodeMetadata& codeMeta,
                                         uint32_t funcIndex, uint32_t bodySize,
                                         Decoder& d);
-#ifdef DEBUG
-[[nodiscard]] bool DumpFunctionBody(const CodeMetadata& codeMeta,
-                                    uint32_t funcIndex,
-                                    const uint8_t* bodyBegin, uint32_t bodySize,
-                                    IndentedPrinter& out, UniqueChars* error);
-#endif
 
 [[nodiscard]] bool DecodeModuleTail(Decoder& d, CodeMetadata* codeMeta,
                                     ModuleMetadata* meta);
@@ -174,8 +169,46 @@ using ValidatingOpIter = OpIter<ValidatingPolicy>;
 //  - if *error is null, the caller should report out-of-memory
 //  - otherwise, there was a legitimate error described by *error
 
-[[nodiscard]] bool Validate(JSContext* cx, const ShareableBytes& bytecode,
+[[nodiscard]] bool Validate(JSContext* cx, const BytecodeSource& bytecode,
                             const FeatureOptions& options, UniqueChars* error);
+
+struct NopOpDumper {
+  void dumpOpBegin(OpBytes op) {}
+  void dumpOpEnd() {}
+  void dumpTypeIndex(uint32_t typeIndex, bool asTypeUse = false) {}
+  void dumpFuncIndex(uint32_t funcIndex) {}
+  void dumpTableIndex(uint32_t tableIndex) {}
+  void dumpGlobalIndex(uint32_t globalIndex) {}
+  void dumpMemoryIndex(uint32_t memoryIndex) {}
+  void dumpElemIndex(uint32_t elemIndex) {}
+  void dumpDataIndex(uint32_t dataIndex) {}
+  void dumpTagIndex(uint32_t tagIndex) {}
+  void dumpLocalIndex(uint32_t localIndex) {}
+  void dumpBlockType(BlockType type) {}
+  void dumpI32Const(int32_t constant) {}
+  void dumpI64Const(int64_t constant) {}
+  void dumpF32Const(float constant) {}
+  void dumpF64Const(double constant) {}
+  void dumpV128Const(V128 constant) {}
+  void dumpVectorMask(V128 mask) {}
+  void dumpRefType(RefType type) {}
+  void dumpHeapType(RefType type) {}
+  void dumpValType(ValType type) {}
+  void dumpTryTableCatches(const TryTableCatchVector& catches) {}
+  void dumpLinearMemoryAddress(LinearMemoryAddress<mozilla::Nothing> addr) {}
+  void dumpBlockDepth(uint32_t relativeDepth) {}
+  void dumpBlockDepths(const Uint32Vector& relativeDepths) {}
+  void dumpFieldIndex(uint32_t fieldIndex) {}
+  void dumpNumElements(uint32_t numElements) {}
+  void dumpLaneIndex(uint32_t laneIndex) {}
+
+  void startScope() {};
+  void endScope() {};
+};
+
+template <class T>
+[[nodiscard]] bool ValidateOps(ValidatingOpIter& iter, T& dumper,
+                               const CodeMetadata& codeMeta);
 
 }  // namespace wasm
 }  // namespace js

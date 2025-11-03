@@ -40,11 +40,11 @@ def unzip(fileobj, dest):
 
 def writable_dir(path):
     if not os.path.isdir(path):
-        raise argparse.ArgumentTypeError("{0} is not a valid dir".format(path))
+        raise argparse.ArgumentTypeError(f"{path} is not a valid dir")
     if os.access(path, os.W_OK):
         return path
     else:
-        raise argparse.ArgumentTypeError("{0} is not a writable dir".format(path))
+        raise argparse.ArgumentTypeError(f"{path} is not a writable dir")
 
 
 def create_parser_interventions():
@@ -116,6 +116,13 @@ def create_parser_interventions():
         action="store_true",
         default=False,
         help="Do not save a screenshot for each test failure",
+    )
+    parser.add_argument(
+        "-P",
+        "--platform-override",
+        action="store",
+        choices=["android", "linux", "mac", "windows"],
+        help="Override key navigator properties to match the given platform and/or use responsive design mode to mimic the given platform",
     )
 
     desktop_group = parser.add_argument_group("Desktop-specific arguments")
@@ -235,10 +242,11 @@ class InterventionTest(MozbuildObject):
                 verify_android_device,
             )
 
+            # verify_android_device sets up device/emulator and records selected
+            # one to DEVICE_SERIAL environment.
             verify_android_device(
                 command_context, app=app, network=True, install=InstallIntent.YES
             )
-
             kwargs["device_serial"] = os.environ.get("DEVICE_SERIAL")
 
         # GVE does not have the webcompat addon by default. Add it.
@@ -313,6 +321,7 @@ class InterventionTest(MozbuildObject):
                     log_level=log_level,
                     failure_screenshots_dir=kwargs.get("failure_screenshots_dir"),
                     no_failure_screenshots=kwargs.get("no_failure_screenshots"),
+                    platform_override=kwargs.get("platform_override"),
                 )
 
         if kwargs["shims"] != "none":
@@ -341,6 +350,7 @@ class InterventionTest(MozbuildObject):
                     do2fa=kwargs["do2fa"],
                     failure_screenshots_dir=kwargs.get("failure_screenshots_dir"),
                     no_failure_screenshots=kwargs.get("no_failure_screenshots"),
+                    platform_override=kwargs.get("platform_override"),
                 )
 
         summary = status_handler.summarize()
@@ -354,14 +364,44 @@ class InterventionTest(MozbuildObject):
 
 def webcompat_addon(command_context):
     import shutil
+    import tempfile
 
     src = os.path.join(command_context.topsrcdir, "browser", "extensions", "webcompat")
-    dst = os.path.join(
-        command_context.virtualenv_manager.virtualenv_root, "webcompat.xpi"
-    )
-    shutil.make_archive(dst, "zip", src)
-    shutil.move(f"{dst}.zip", dst)
-    return dst
+
+    # We use #include directives in the system addon's moz.build (to inject our JSON config
+    # into interventions.js), so we must do that here to make a working XPI.
+    tmpdir_kwargs = {}
+    if sys.version_info.major >= 3 and sys.version_info.minor >= 10:
+        tmpdir_kwargs["ignore_cleanup_errors"] = True
+    with tempfile.TemporaryDirectory(**tmpdir_kwargs) as src_copy:
+
+        def process_includes(path):
+            fullpath = os.path.join(src_copy, path)
+            in_lines = None
+            with open(fullpath) as f:
+                in_lines = f.readlines()
+            with open(fullpath, "w") as f:
+                for line in in_lines:
+                    if not line.startswith("#include"):
+                        f.write(line)
+                        continue
+                    include_path = line.split()[1]
+                    include_fullpath = os.path.join(
+                        os.path.dirname(fullpath), include_path
+                    )
+                    with open(include_fullpath) as inc:
+                        f.write(inc.read())
+                    f.write("\n")
+
+        shutil.copytree(src, src_copy, dirs_exist_ok=True)
+        process_includes("run.js")
+
+        dst = os.path.join(
+            command_context.virtualenv_manager.virtualenv_root, "webcompat.xpi"
+        )
+        shutil.make_archive(dst, "zip", src_copy)
+        shutil.move(f"{dst}.zip", dst)
+        return dst
 
 
 def push_to_device(adb_path, device_serial, local_path, remote_path):

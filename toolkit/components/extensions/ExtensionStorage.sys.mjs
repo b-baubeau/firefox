@@ -9,20 +9,14 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 const { DefaultWeakMap, ExtensionError } = ExtensionUtils;
 
-/** @type {Lazy} */
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   ExtensionCommon: "resource://gre/modules/ExtensionCommon.sys.mjs",
   JSONFile: "resource://gre/modules/JSONFile.sys.mjs",
+  enforceSessionQuota: {
+    pref: "webextensions.storage.session.enforceQuota",
+    default: false,
+  },
 });
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "enforceSessionQuota",
-  "webextensions.storage.session.enforceQuota",
-  false
-);
 
 function isStructuredCloneHolder(value) {
   return (
@@ -97,8 +91,10 @@ function serialize(name, anonymizedName, value) {
   return value;
 }
 
+/** @import {JSONFile} from "resource://gre/modules/JSONFile.sys.mjs" */
+
 export var ExtensionStorage = {
-  /** @type {Map<string, Promise<typeof lazy.JSONFile>>} */
+  /** @type {Map<string, Promise<JSONFile>>} */
   jsonFilePromises: new Map(),
 
   listeners: new Map(),
@@ -109,7 +105,7 @@ export var ExtensionStorage = {
    *
    * @param {string} extensionId
    *        The ID of the extension for which to return a file.
-   * @returns {Promise<InstanceType<Lazy['JSONFile']>>}
+   * @returns {Promise<JSONFile>}
    */
   async _readFile(extensionId) {
     await IOUtils.makeDirectory(this.getExtensionDir(extensionId));
@@ -133,7 +129,7 @@ export var ExtensionStorage = {
    *
    * @param {string} extensionId
    *        The ID of the extension for which to return a file.
-   * @returns {Promise<InstanceType<Lazy['JSONFile']>>}
+   * @returns {Promise<JSONFile>}
    */
   getFile(extensionId) {
     let promise = this.jsonFilePromises.get(extensionId);
@@ -348,6 +344,45 @@ export var ExtensionStorage = {
     return this._filterProperties(extensionId, jsonFile.data, keys);
   },
 
+  /**
+   * Asynchronously retrieves the bytes in use for the given storage items.
+   *
+   * @param {string} extensionId
+   * @param {Array<string>|string|null} [keys]
+   * @returns {Promise<number>}
+   */
+  async getBytesInUse(extensionId, keys) {
+    const jsonFile = await this.getFile(extensionId);
+    const dataObj = Object.assign({}, jsonFile.data.toJSON());
+    if (typeof keys === "string") {
+      keys = [keys];
+    }
+    let bytesInUse = 0;
+    const utf8Encoder = new TextEncoder();
+    for (let key in dataObj) {
+      if (keys === null || keys.includes(key)) {
+        bytesInUse += utf8Encoder.encode(
+          key + JSON.stringify(dataObj[key])
+        ).length;
+      }
+    }
+    return bytesInUse;
+  },
+
+  /**
+   * Asynchronously retrieves the keys for the given extension ID.
+   *
+   * @param {string} extensionId
+   *        The ID of the extension for which to get storage keys.
+   * @returns {Promise<Array<string>>}
+   *        An array of keys for the given extension ID.
+   */
+
+  async getKeys(extensionId) {
+    let jsonFile = await this.getFile(extensionId);
+    return jsonFile.data.keys().toArray();
+  },
+
   async _filterProperties(extensionId, data, keys) {
     let result = {};
     if (keys === null) {
@@ -523,14 +558,10 @@ class QuotaMap extends Map {
       after += this.getSizeDelta(key, holder);
     }
 
-    if (after > QuotaMap.QUOTA_BYTES) {
-      const quotaExceededError = new ExtensionError(
+    if (after > QuotaMap.QUOTA_BYTES && lazy.enforceSessionQuota) {
+      throw new ExtensionError(
         "QuotaExceededError: storage.session API call exceeded its quota limitations."
       );
-      if (lazy.enforceSessionQuota) {
-        throw quotaExceededError;
-      }
-      return { warningError: quotaExceededError };
     }
   }
 
@@ -594,12 +625,23 @@ export var extensionStorageSession = {
     return result;
   },
 
+  /**
+   * Returns an array of keys for the given extension.
+   *
+   * @param {Extension} extension
+   * @returns {Array<string>}
+   */
+  getKeys(extension) {
+    let bucket = this.buckets.get(extension);
+    return Array.from(bucket.keys().toArray());
+  },
+
   set(extension, items) {
     let bucket = this.buckets.get(extension);
 
     // set() below also checks the quota for each item, but
     // this check includes all inputs to avoid partial updates.
-    const { warningError } = bucket.checkQuota(items) ?? {};
+    bucket.checkQuota(items);
 
     let changes = {};
     for (let [key, value] of Object.entries(items)) {
@@ -610,10 +652,6 @@ export var extensionStorageSession = {
       bucket.set(key, value);
     }
     this.notifyListeners(extension, changes);
-    // Return the warningError to the child process (where it is going to be
-    // logged and associated to the extension page that has originated the
-    // call exceeding the quota).
-    return { warningError };
   },
 
   remove(extension, keys) {

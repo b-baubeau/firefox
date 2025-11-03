@@ -8,6 +8,7 @@
 
 #include "jsapi.h"  // JS_ValueToId, JS_IdToValue
 #include "builtin/Object.h"
+#include "js/PropertyAndElement.h"  // JS_SetPropertyById
 #include "vm/PlainObject.h"
 
 #include "vm/JSObject-inl.h"  // NewBuiltinClassInstance
@@ -31,8 +32,7 @@ ParseRecordObject* ParseRecordObject::create(JSContext* cx, const Value& val) {
 ParseRecordObject* ParseRecordObject::create(JSContext* cx,
                                              Handle<JSONParseNode*> parseNode,
                                              const Value& val) {
-  Rooted<ParseRecordObject*> obj(
-      cx, NewObjectWithGivenProto<ParseRecordObject>(cx, nullptr));
+  auto* obj = NewObjectWithGivenProto<ParseRecordObject>(cx, nullptr);
   if (!obj) {
     return nullptr;
   }
@@ -60,34 +60,10 @@ bool ParseRecordObject::setKey(JSContext* cx, const JS::PropertyKey& key) {
   return true;
 }
 
-bool ParseRecordObject::setEntries(JSContext* cx, Handle<EntryMap*> entries) {
-  Rooted<JS::IdVector> props(cx, IdVector(cx));
-  Rooted<ParseRecordObject*> thisObj(cx, this);
-  if (!JS_Enumerate(cx, entries, &props)) {
-    return false;
-  }
-  Rooted<Value> prop(cx);
-  for (uint32_t i = 0; i < props.length(); i++) {
-    if (!JS_GetPropertyById(cx, entries, props[i], &prop)) {
-      return false;
-    }
-    if (!JS_SetPropertyById(cx, thisObj, props[i], prop)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool ParseRecordObject::getEntries(JSContext* cx,
-                                   MutableHandle<EntryMap*> entries) {
-  Rooted<JSObject*> thisObj(cx, this);
-  int32_t length = 0;
-  if (!obj_keys_length(cx, thisObj, length)) {
-    return false;
-  }
-  MOZ_ASSERT(!entries.get());
-  if (length) {
-    entries.set(thisObj.get());
-  }
-  return true;
+bool ParseRecordObject::addEntries(JSContext* cx, Handle<JS::PropertyKey> key,
+                                   Handle<ParseRecordObject*> parseRecord) {
+  parseRecord->setKey(cx, key.get());
+  Rooted<Value> pro(cx, ObjectValue(*parseRecord));
+  Rooted<JSObject*> obj(cx, this);
+  return JS_SetPropertyById(cx, obj, key, pro);
 }

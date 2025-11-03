@@ -8,7 +8,7 @@
 
 #include "mozilla/a11y/Role.h"
 #include "mozilla/a11y/AccTypes.h"
-#include "nsString.h"
+#include "nsStringFwd.h"
 #include "nsRect.h"
 #include "Units.h"
 
@@ -20,6 +20,8 @@ struct nsRoleMapEntry;
 class nsIURI;
 
 namespace mozilla {
+class WritingMode;
+
 namespace a11y {
 
 class AccAttributes;
@@ -51,7 +53,31 @@ enum ENameValueFlag {
   /**
    * Tooltip was used as a name.
    */
-  eNameFromTooltip
+  eNameFromTooltip,
+
+  /**
+   * Labelling relations were used for the name.
+   */
+  eNameFromRelations,
+};
+
+/**
+ * Description type flags.
+ */
+enum EDescriptionValueFlag {
+  /**
+   * Description either
+   *  a) present (not empty): !description.IsEmpty()
+   *  b) no description (was missed): IsVoid() or IsEmpty(),
+   *     or NameAndDescription caching domain is not active.
+   */
+  eDescriptionOK,
+
+  /**
+   * Description was provided by ARIA (either aria-description or
+   * aria-describedby)
+   */
+  eDescriptionFromARIA,
 };
 
 /**
@@ -315,7 +341,7 @@ class Accessible {
   /*
    * Get the description of this accessible.
    */
-  virtual void Description(nsString& aDescription) const = 0;
+  virtual EDescriptionValueFlag Description(nsString& aDescription) const = 0;
 
   /**
    * Get the value of this accessible.
@@ -382,6 +408,8 @@ class Accessible {
 
   virtual float Opacity() const = 0;
 
+  virtual WritingMode GetWritingMode() const = 0;
+
   /**
    * Get the live region attributes (if any) for this single Accessible. This
    * does not propagate attributes from ancestors. If any argument is null, that
@@ -403,6 +431,9 @@ class Accessible {
   LayoutDeviceIntPoint Position(uint32_t aCoordType);
 
   virtual Maybe<int32_t> GetIntARIAAttr(nsAtom* aAttrName) const = 0;
+
+  virtual bool GetStringARIAAttr(nsAtom* aAttrName,
+                                 nsAString& aAttrValue) const = 0;
 
   /**
    * Get the relation of the given type.
@@ -441,11 +472,6 @@ class Accessible {
    * Return tag name of associated DOM node.
    */
   virtual nsAtom* TagName() const = 0;
-
-  /**
-   * Return input `type` attribute
-   */
-  virtual already_AddRefed<nsAtom> InputType() const = 0;
 
   /**
    * Return a landmark role if applied.
@@ -645,8 +671,6 @@ class Accessible {
   }
 
   bool IsDateTimeField() const { return mType == eHTMLDateTimeFieldType; }
-
-  bool IsSearchbox() const;
 
   virtual bool HasNumericValue() const = 0;
 

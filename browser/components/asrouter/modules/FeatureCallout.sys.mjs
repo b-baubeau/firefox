@@ -2,14 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
-
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   AboutWelcomeParent: "resource:///actors/AboutWelcomeParent.sys.mjs",
   ASRouter: "resource:///modules/asrouter/ASRouter.sys.mjs",
-  CustomizableUI: "resource:///modules/CustomizableUI.sys.mjs",
+  CustomizableUI:
+    "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   PageEventManager: "resource:///modules/asrouter/PageEventManager.sys.mjs",
 });
 
@@ -88,12 +87,6 @@ export class FeatureCallout {
 
     this._handlePrefChange = this._handlePrefChange.bind(this);
 
-    XPCOMUtils.defineLazyPreferenceGetter(
-      this,
-      "cfrFeaturesUserPref",
-      "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features",
-      true
-    );
     this.setupFeatureTourProgress();
 
     // When the window is focused, ensure tour is synced with tours in any other
@@ -157,7 +150,7 @@ export class FeatureCallout {
   _addPanelConflictListeners() {
     if (!this._panelConflictListenersRegistered) {
       this.win.addEventListener("popupshowing", this);
-      this.win.gURLBar.controller.addQueryListener(this);
+      this.win.gURLBar.controller.addListener(this);
       this._panelConflictListenersRegistered = true;
     }
   }
@@ -165,14 +158,14 @@ export class FeatureCallout {
   _removePanelConflictListeners() {
     if (this._panelConflictListenersRegistered) {
       this.win.removeEventListener("popupshowing", this);
-      this.win.gURLBar.controller.removeQueryListener(this);
+      this.win.gURLBar.controller.removeListener(this);
       this._panelConflictListenersRegistered = false;
     }
   }
 
   /**
    * Close the tour when the urlbar is opened in the chrome. Set up by
-   * gURLBar.controller.addQueryListener in _addPanelConflictListeners.
+   * gURLBar.controller.addListener in _addPanelConflictListeners.
    */
   onViewOpen() {
     this.endTour();
@@ -192,13 +185,138 @@ export class FeatureCallout {
           this._featureTourProgress = null;
         }
         if (topic === "nsPref:changed") {
-          this._maybeAdvanceScreens();
+          this._advanceOnTourPrefChange();
         }
         break;
     }
   }
 
-  _maybeAdvanceScreens() {
+  /**
+   * @typedef {Object} AdvanceScreensOptions
+   * @property {Boolean|"actionResult"} [behavior] Set to true to take effect
+   *   immediately, or set to "actionResult" to only advance screens after the
+   *   special message action has resolved successfully. "actionResult" requires
+   *   `action.needsAwait` to be true. Defaults to true.
+   * @property {String} [id] The id of the screen to advance to. If both id and
+   *   direction are provided (which they shouldn't be), the id takes priority.
+   *   Either `id` or `direction` is required. Passing `%end%` ends the tour.
+   * @property {Number} [direction] How many screens, and in which direction, to
+   *   advance. Positive integers advance forward, negative integers advance
+   *   backward. Must be an integer. If advancing by the specified number of
+   *   screens would take you beyond the last screen, it will end the tour, just
+   *   like if you used `dismiss: true`. If it's a negative integer that
+   *   advances beyond the first screen, it will stop at the first screen.
+   */
+
+  /** @param {AdvanceScreensOptions} options */
+  _advanceScreens({ id, direction } = {}) {
+    if (!this.currentScreen) {
+      lazy.log.error(
+        `In ${this.location}: Cannot advance screens without a current screen.`
+      );
+      return;
+    }
+    if ((!direction || !Number.isInteger(direction)) && !id) {
+      lazy.log.debug(
+        `In ${this.location}: Cannot advance screens without a valid direction or id.`
+      );
+      return;
+    }
+    if (id === "%end%") {
+      // Special case for ending the tour. When `id` is `%end%`, we should end
+      // the tour and clear the current screen.
+      this.endTour();
+      return;
+    }
+    let nextIndex = -1; // Default to -1 to indicate an invalid index.
+    let currentIndex = this.config.screens.findIndex(
+      screen => screen.id === this.currentScreen.id
+    );
+    if (id) {
+      nextIndex = this.config.screens.findIndex(screen => screen.id === id);
+      if (nextIndex === -1) {
+        lazy.log.debug(
+          `In ${this.location}: Unable to find screen with id: ${id}`
+        );
+        return;
+      }
+      if (nextIndex === currentIndex) {
+        lazy.log.debug(
+          `In ${this.location}: Already on screen with id: ${id}. Not advancing.`
+        );
+        return;
+      }
+    } else {
+      // Calculate the next index based on the current screen and direction.
+      nextIndex = Math.max(0, currentIndex + direction);
+    }
+    if (nextIndex < 0) {
+      // Don't allow going before the first screen.
+      lazy.log.debug(
+        `In ${this.location}: Cannot advance before the first screen.`
+      );
+      return;
+    }
+    if (nextIndex >= this.config.screens.length) {
+      // Allow ending the tour if we would go beyond the last screen.
+      this.endTour();
+      return;
+    }
+
+    this.ready = false;
+    this._container?.classList.toggle(
+      "hidden",
+      this._container?.localName !== "panel"
+    );
+    this._pageEventManager?.emit({
+      type: "touradvance",
+      target: this._container,
+    });
+    const onFadeOut = async () => {
+      this._container?.remove();
+      this.renderObserver?.disconnect();
+      this._removePositionListeners();
+      this._removePanelConflictListeners();
+      this.doc.querySelector(`[src="${BUNDLE_SRC}"]`)?.remove();
+      if (this.message) {
+        const isMessageUnblocked = await lazy.ASRouter.isUnblockedMessage(
+          this.message
+        );
+        if (!isMessageUnblocked) {
+          this.endTour();
+          return;
+        }
+      }
+      let updated = await this._updateConfig(this.message, nextIndex);
+      if (!updated && !this.currentScreen) {
+        this.endTour();
+        return;
+      }
+      let rendering = await this._renderCallout();
+      if (!rendering) {
+        this.endTour();
+      }
+    };
+    if (this._container?.localName === "panel") {
+      this._container.removeEventListener("popuphiding", this);
+      const controller = new AbortController();
+      this._container.addEventListener(
+        "popuphidden",
+        event => {
+          if (event.target === this._container) {
+            controller.abort();
+            onFadeOut();
+          }
+        },
+        { signal: controller.signal }
+      );
+      this._container.hidePopup(true);
+    } else {
+      this.win.setTimeout(onFadeOut, TRANSITION_MS);
+    }
+  }
+
+  _advanceOnTourPrefChange() {
     if (this.doc.visibilityState === "hidden" || !this.featureTourProgress) {
       return;
     }
@@ -219,7 +337,7 @@ export class FeatureCallout {
     let prefVal = this.featureTourProgress;
     // End the tour according to the tour progress pref or if the user disabled
     // contextual feature recommendations.
-    if (prefVal.complete || !this.cfrFeaturesUserPref) {
+    if (prefVal.complete) {
       this.endTour();
     } else if (prefVal.screen !== this.currentScreen?.id) {
       // Pref changes only matter to us insofar as they let us advance an
@@ -282,9 +400,17 @@ export class FeatureCallout {
       };
       if (this._container?.localName === "panel") {
         this._container.removeEventListener("popuphiding", this);
-        this._container.addEventListener("popuphidden", onFadeOut, {
-          once: true,
-        });
+        const controller = new AbortController();
+        this._container.addEventListener(
+          "popuphidden",
+          event => {
+            if (event.target === this._container) {
+              controller.abort();
+              onFadeOut();
+            }
+          },
+          { signal: controller.signal }
+        );
         this._container.hidePopup(true);
       } else {
         this.win.setTimeout(onFadeOut, TRANSITION_MS);
@@ -330,33 +456,21 @@ export class FeatureCallout {
         if (!this._container) {
           return;
         }
-        let focusedElement =
-          this.context === "chrome"
-            ? Services.focus.focusedElement
-            : this.doc.activeElement;
-        // If the window has a focused element, let it handle the ESC key instead.
-        if (
-          !focusedElement ||
-          focusedElement === this.doc.body ||
-          (focusedElement === this.browser && this.theme.simulateContent) ||
-          this._container.contains(focusedElement)
-        ) {
-          this.win.AWSendEventTelemetry?.({
-            event: "DISMISS",
-            event_context: {
-              source: `KEY_${event.key}`,
-              page: this.location,
-            },
-            message_id: this.config?.id.toUpperCase(),
-          });
-          this._dismiss();
-          event.preventDefault();
-        }
+        this.win.AWSendEventTelemetry?.({
+          event: "DISMISS",
+          event_context: {
+            source: `KEY_${event.key}`,
+            page: this.location,
+          },
+          message_id: this.config?.id.toUpperCase(),
+        });
+        this._dismiss();
+        event.preventDefault();
         break;
       }
 
       case "visibilitychange":
-        this._maybeAdvanceScreens();
+        this._advanceOnTourPrefChange();
         break;
 
       case "resize":
@@ -517,6 +631,19 @@ export class FeatureCallout {
    */
 
   /**
+   * @typedef {Object} AutoFocusOptions For the optional autofocus feature.
+   * @property {String} [selector] A preferred CSS selector, if you want a
+   *   specific element to be focused. If omitted, the default prioritization
+   *   listed below will be used, based on `use_defaults`.
+   * Default prioritization: primary_button, secondary_button, additional_button
+   *   (excluding pseudo-links), dismiss_button, <input>, any button.
+   * @property {Boolean} [use_defaults] Whether to use the default element
+   *   prioritization. If `selector` is provided and the element can't be found,
+   *   and this is set to false, nothing will be selected. If `selector` is not
+   *   provided, this must be true. Defaults to true.
+   */
+
+  /**
    * @typedef {Object} Anchor
    * @property {String} selector CSS selector for the anchor node.
    * @property {Element} [element] The anchor node resolved from the selector.
@@ -535,6 +662,9 @@ export class FeatureCallout {
    *   [open] style. Buttons do, for example. It's usually similar to :active.
    * @property {Number} [arrow_width] The desired width of the arrow in a number
    *   of pixels. 33.94113 by default (this corresponds to 24px edges).
+   * @property {AutoFocusOptions} [autofocus] Options for the optional autofocus
+   *   feature. Typically omitted, but if provided, an element inside the
+   *   callout will be automatically focused when the callout appears.
    */
 
   /**
@@ -589,65 +719,29 @@ export class FeatureCallout {
         );
         continue;
       }
-      let scope = this.doc.documentElement;
-      // %triggerTab% is a special token that gets replaced with :scope, and
-      // instructs us to look for the anchor element within the trigger tab.
-      if (this.browser && selector.includes("%triggerTab%")) {
-        let triggerTab = this.browser.ownerGlobal.gBrowser?.getTabForBrowser(
-          this.browser
-        );
-        if (triggerTab) {
-          selector = selector.replace("%triggerTab%", ":scope");
-          scope = triggerTab;
-        } else {
-          continue;
-        }
+
+      const resolvedSelectorAndScope = this._resolveSelectorAndScope(selector);
+      // Attempt to resolve the selector into a usable DOM context.
+      // Handles special tokens like %triggerTab%, shadow DOM traversal (::%shadow%), etc.
+      // If resolution fails (e.g., element is not visible or overflows), returns null.
+      // Applies to both plain selectors and tokenized ones.
+      if (!resolvedSelectorAndScope) {
+        continue;
       }
-      if (selector.includes("::%shadow%")) {
-        let parts = selector.split("::%shadow%");
-        for (let i = 0; i < parts.length; i++) {
-          selector = parts[i].trim();
-          if (i === parts.length - 1) {
-            break;
-          }
-          let el = scope.querySelector(selector);
-          if (!el) {
-            break;
-          }
-          if (el.shadowRoot) {
-            scope = el.shadowRoot;
-          }
-        }
-      }
-      let element = scope.querySelector(selector);
+      const { scope, selector: resolvedSelector } = resolvedSelectorAndScope;
+      let element = scope.querySelector(resolvedSelector);
+
       // The element may not be a child of the scope, but the scope itself. For
       // example, if we're anchoring directly to the trigger tab, our selector
       // might look like `%triggerTab%[visuallyselected]`. In this case,
       // querySelector() will return nothing, but matches() will return true.
-      if (!element && scope.matches(selector)) {
+      if (!element && scope.matches?.(resolvedSelector)) {
         element = scope;
       }
       if (!element) {
         continue; // Element doesn't exist at all.
       }
-      const isVisible = () => {
-        if (
-          this.context === "chrome" &&
-          typeof this.win.isElementVisible === "function"
-        ) {
-          // In chrome windows, we can use the isElementVisible function to
-          // check that the element has non-zero width and height. If it was
-          // hidden, it would most likely have zero width and/or height.
-          if (!this.win.isElementVisible(element)) {
-            return false;
-          }
-        }
-        // CSS rules like visibility: hidden or display: none. These result in
-        // element being invisible and unclickable.
-        const style = this.win.getComputedStyle(element);
-        return style?.visibility === "visible" && style?.display !== "none";
-      };
-      if (!isVisible()) {
+      if (!this._isElementVisible(element)) {
         continue;
       }
       if (
@@ -672,6 +766,148 @@ export class FeatureCallout {
       return { ...anchor, element };
     }
     return null;
+  }
+
+  _isElementVisible(el) {
+    if (
+      this.context === "chrome" &&
+      typeof this.win.isElementVisible === "function" &&
+      !this.win.isElementVisible(el)
+    ) {
+      return false;
+    }
+
+    const style = this.win.getComputedStyle(el);
+    return style?.visibility === "visible" && style?.display !== "none";
+  }
+
+  /**
+   * Resolves selector tokens into a usable scope and selector.
+   *
+   * The selector string may contain custom tokens that are substituted and resolved
+   * against the appropriate DOM context.
+   *
+   * Supported custom tokens:
+   * - %triggerTab%: The <tab> element associated with the current browser.
+   * - %triggeredTabBookmark%: Bookmark item in the toolbar matching the current tab's URL or label.
+   * - ::%shadow%: Traverses nested shadow DOM boundaries.
+   *
+   * @param {string} selector
+   * @returns {{scope: Element, selector: string} | null}
+   */
+  _resolveSelectorAndScope(selector) {
+    let scope = this.doc.documentElement;
+    let normalizedSelector = selector;
+
+    // %triggerTab%
+    if (this.browser && normalizedSelector.includes("%triggerTab%")) {
+      const triggerTab = this.browser.ownerGlobal.gBrowser?.getTabForBrowser(
+        this.browser
+      );
+      if (!triggerTab) {
+        lazy.log.debug(
+          `In ${this.location}: Failed to resolve %triggerTab% in selector: ${selector}`
+        );
+        return null;
+      }
+      scope = triggerTab;
+      normalizedSelector = normalizedSelector.replace("%triggerTab%", ":scope");
+    }
+
+    // %triggeredTabBookmark%
+    if (normalizedSelector.includes("%triggeredTabBookmark%")) {
+      const gBrowser = this.browser?.ownerGlobal?.gBrowser;
+      const tab = gBrowser?.getTabForBrowser(this.browser);
+      const url = this.browser?.currentURI?.spec;
+      const label = tab?.label;
+      const toolbar = this.doc.getElementById("PersonalToolbar");
+      const scrollbox = this.doc.getElementById("PlacesToolbarItems");
+
+      // Early return if the toolbar is collapsed or missing context
+      if (!toolbar || toolbar.collapsed || !scrollbox || (!url && !label)) {
+        lazy.log.debug(
+          `In ${this.location}: Bookmarks toolbar is collapsed: ${selector}`
+        );
+        return null;
+      }
+
+      // If a selector prefix is provided before the %triggeredTabBookmark% token,
+      // resolve it as the root scope. If there's a selector suffix after the token,
+      // it is appended to the resolved element using :scope as the base,
+      // e.g. `:root %triggeredTabBookmark% > image` becomes `:scope > image`.
+      const [preTokenSelector, postTokenSelector = ""] =
+        normalizedSelector.split("%triggeredTabBookmark%");
+      const rootScope = preTokenSelector.trim()
+        ? this.doc.querySelector(preTokenSelector.trim())
+        : this.doc;
+
+      const match = [
+        ...rootScope.querySelectorAll("#PlacesToolbarItems .bookmark-item"),
+      ].find(el => {
+        const node = el._placesNode;
+        return (
+          node &&
+          (node.uri === url ||
+            [this.browser.contentTitle, url].includes(node.title) ||
+            el.getAttribute("label") === label)
+        );
+      });
+
+      if (!match) {
+        lazy.log.debug(
+          `In ${this.location}: No bookmark matched. Tab URL: ${url}, Tab Title: ${this.browser.contentTitle}, History Title: ${this._cachedHistoryTitle?.title}`
+        );
+        return null;
+      }
+
+      if (!this._isElementVisible(match)) {
+        lazy.log.debug(
+          `In ${this.location}: Bookmark item is not visible or overflowed: ${selector}`
+        );
+        return null;
+      }
+
+      scope = match;
+      normalizedSelector = `:scope${postTokenSelector}`;
+    }
+
+    // ::%shadow%
+    if (normalizedSelector.includes("::%shadow%")) {
+      let parts = normalizedSelector.split("::%shadow%");
+      for (let i = 0; i < parts.length; i++) {
+        normalizedSelector = parts[i].trim();
+        if (i === parts.length - 1) {
+          break;
+        }
+        let el = scope.querySelector(normalizedSelector);
+        if (!el) {
+          break;
+        }
+        if (el.shadowRoot) {
+          scope = el.shadowRoot;
+        }
+      }
+    }
+
+    // Attempts to resolve the final element using the normalized selector and
+    // scope. If querySelector fails (e.g. when the selector is ":scope"), fall
+    // back to checking whether the scope itself matches the selector. This is
+    // necessary for cases like "%triggeredTabBookmark%" or "%triggerTab%",
+    // where the target element is the scope.
+    let element = scope.querySelector(normalizedSelector);
+    if (!element && scope.matches?.(normalizedSelector)) {
+      element = scope;
+    }
+    if (!element || !this._isElementVisible(element)) {
+      lazy.log.debug(
+        `In ${this.location}: Selector failed to resolve or is not visible: ${normalizedSelector}`
+      );
+      return null;
+    }
+
+    // Use the matched element as the anchor by returning it as scope,
+    // and ":scope" as the selector so it matches itself in _getAnchor().
+    return { scope: element, selector: ":scope" };
   }
 
   /** @see PopupAttachmentPoint */
@@ -783,7 +1019,7 @@ export class FeatureCallout {
       return false;
     }
 
-    const { autohide, padding } = this.currentScreen.content;
+    const { autohide, ignorekeys, padding } = this.currentScreen.content;
     const { panel_position, hide_arrow, no_open_on_anchor, arrow_width } =
       anchor;
     const needsPanel =
@@ -800,13 +1036,15 @@ export class FeatureCallout {
         let fragment = this.win.MozXULElement.parseXULToFragment(`<panel
             class="panel-no-padding"
             orient="vertical"
-            ignorekeys="true"
             noautofocus="true"
             flip="slide"
             type="arrow"
+            consumeoutsideclicks="never"
+            norolluponanchor="true"
             position="${panel_position.panel_position_string}"
             ${hide_arrow ? "" : 'show-arrow=""'}
             ${autohide ? "" : 'noautohide="true"'}
+            ${ignorekeys ? 'ignorekeys="true"' : ""}
             ${no_open_on_anchor ? 'no-open-on-anchor=""' : ""}
           />`);
         this._container = fragment.firstElementChild;
@@ -815,7 +1053,7 @@ export class FeatureCallout {
         this._container = this.doc.createElement("div");
         this._container?.classList.add("hidden");
       }
-      this._container.classList.add("featureCallout", "callout-arrow");
+      this._container.classList.add("featureCallout");
       if (hide_arrow) {
         this._container.setAttribute("hide-arrow", "permanent");
       } else {
@@ -824,7 +1062,7 @@ export class FeatureCallout {
       this._container.id = CONTAINER_ID;
       this._container.setAttribute(
         "aria-describedby",
-        `#${CONTAINER_ID} .welcome-text`
+        "multi-stage-message-welcome-text"
       );
       if (arrow_width) {
         this._container.style.setProperty("--arrow-width", `${arrow_width}px`);
@@ -832,7 +1070,21 @@ export class FeatureCallout {
         this._container.style.removeProperty("--arrow-width");
       }
       if (padding) {
-        this._container.style.setProperty("--callout-padding", `${padding}px`);
+        // This property used to accept a number value, either a number or a
+        // string that is a number. It now accepts a standard CSS padding value
+        // (e.g. "10px 12px" or "1em"), but we need to maintain backwards
+        // compatibility with the old number value until there are no more uses
+        // of it across experiments.
+        if (CSS.supports("padding", padding)) {
+          this._container.style.setProperty("--callout-padding", padding);
+        } else {
+          let cssValue = `${padding}px`;
+          if (CSS.supports("padding", cssValue)) {
+            this._container.style.setProperty("--callout-padding", cssValue);
+          } else {
+            this._container.style.removeProperty("--callout-padding");
+          }
+        }
       } else {
         this._container.style.removeProperty("--callout-padding");
       }
@@ -1342,6 +1594,7 @@ export class FeatureCallout {
       ),
       AWSendToParent: (name, data) => getActionHandler(name)(data),
       AWFinish: () => this.endTour(),
+      AWAdvanceScreens: options => this._advanceScreens(options),
       AWEvaluateScreenTargeting: getActionHandler("EVALUATE_SCREEN_TARGETING"),
       AWEvaluateAttributeTargeting: getActionHandler(
         "EVALUATE_ATTRIBUTE_TARGETING"
@@ -1419,9 +1672,17 @@ export class FeatureCallout {
       this._emitEvent("end");
     };
     if (this._container?.localName === "panel") {
-      this._container.addEventListener("popuphidden", onFadeOut, {
-        once: true,
-      });
+      const controller = new AbortController();
+      this._container.addEventListener(
+        "popuphidden",
+        event => {
+          if (event.target === this._container) {
+            controller.abort();
+            onFadeOut();
+          }
+        },
+        { signal: controller.signal }
+      );
       this._container.hidePopup(!skipFadeOut);
     } else if (this._container) {
       this.win.setTimeout(onFadeOut, skipFadeOut ? 0 : TRANSITION_MS);
@@ -1431,7 +1692,9 @@ export class FeatureCallout {
   }
 
   _dismiss() {
-    let action = this.currentScreen?.content.dismiss_button?.action;
+    let action =
+      this.currentScreen?.content.dismiss_action ??
+      this.currentScreen?.content.dismiss_button?.action;
     if (action?.type) {
       this.win.AWSendToParent("SPECIAL_ACTION", action);
       if (!action.dismiss) {
@@ -1442,8 +1705,8 @@ export class FeatureCallout {
   }
 
   async _addScriptsAndRender() {
-    const reactSrc = "resource://activity-stream/vendor/react.js";
-    const domSrc = "resource://activity-stream/vendor/react-dom.js";
+    const reactSrc = "chrome://global/content/vendor/react.js";
+    const domSrc = "chrome://global/content/vendor/react-dom.js";
     // Add React script
     const getReactReady = () => {
       return new Promise(resolve => {
@@ -1486,21 +1749,22 @@ export class FeatureCallout {
    * in this.config, which is returned by AWGetFeatureConfig. The aboutwelcome
    * bundle will use that function to get the content when it executes.
    * @param {Object} [message] ASRouter message. Omit to request a new one.
+   * @param {Number} [screenIndex] Index of the screen to render.
    * @returns {Promise<boolean>} true if a message is loaded, false if not.
    */
-  async _updateConfig(message) {
+  async _updateConfig(message, screenIndex) {
     if (this.loadingConfig) {
       return false;
     }
 
-    this.message = message || (await this._loadConfig());
+    this.message = structuredClone(message || (await this._loadConfig()));
 
     switch (this.message.template) {
       case "feature_callout":
         break;
       case "spotlight":
-        // Special handling for spotlight messages, which can be configured as a
-        // kind of introduction to a feature tour.
+        // Deprecated: Special handling for spotlight messages, used as an
+        // introduction to feature tours.
         this.currentScreen = "spotlight";
       // fall through
       default:
@@ -1509,12 +1773,29 @@ export class FeatureCallout {
 
     this.config = this.message.content;
 
-    // Set the default start screen.
-    let newScreen = this.config?.screens?.[this.config?.startScreen || 0];
+    if (!this.config.screens) {
+      lazy.log.error(
+        `In ${
+          this.location
+        }: Expected a message object with content.screens property, got: ${JSON.stringify(
+          this.message
+        )}`
+      );
+      return false;
+    }
+
+    // Set or override the default start screen.
+    let overrideScreen = Number.isInteger(screenIndex);
+    if (overrideScreen) {
+      this.config.startScreen = screenIndex;
+    }
+
+    let newScreen = this.config?.screens?.[this.config?.startScreen ?? 0];
+
     // If we have a feature tour in progress, try to set the start screen to
     // whichever screen is configured in the feature tour pref.
     if (
-      this.config.screens &&
+      !overrideScreen &&
       this.config?.tour_pref_name &&
       this.config.tour_pref_name === this.pref?.name &&
       this.featureTourProgress
@@ -1590,20 +1871,25 @@ export class FeatureCallout {
    * @property {PageEventListenerOptions} [options] addEventListener options
    *
    * @typedef {Object} PageEventListenerOptions
-   * @property {Boolean} [capture] Use event capturing phase?
-   * @property {Boolean} [once] Remove listener after first event?
-   * @property {Boolean} [preventDefault] Prevent default action?
+   * @property {Boolean} [capture] Use event capturing phase
+   * @property {Boolean} [once] Remove listener after first event
+   * @property {Boolean} [preventDefault] Prevent default action
    * @property {Number} [interval] Used only for `timeout` and `interval` event
    *   types. These don't set up real event listeners, but instead invoke the
    *   action on a timer.
-   * @property {Boolean} [every_window] Extend addEventListener to all windows?
+   * @property {Boolean} [every_window] Extend addEventListener to all windows.
    *   Not compatible with `interval`.
    *
    * @typedef {Object} PageEventListenerAction Action sent to AboutWelcomeParent
    * @property {String} [type] Action type, e.g. `OPEN_URL`
    * @property {Object} [data] Extra data, properties depend on action type
-   * @property {Boolean} [dismiss] Dismiss screen after performing action?
-   * @property {Boolean} [reposition] Reposition screen after performing action?
+   * @property {AdvanceScreensOptions} [advance_screens] Jump to a new screen
+   * @property {Boolean|"actionResult"} [dismiss] Dismiss callout
+   * @property {Boolean|"actionResult"} [reposition] Reposition callout
+   * @property {Boolean} [needsAwait] Wait for any special message actions
+   *   (given by the type property above) to resolve before advancing screens,
+   *   dismissing, or repositioning the callout, if those actions are set to
+   *   "actionResult".
    */
   _attachPageEventListeners(listeners) {
     listeners?.forEach(({ params, action }) =>
@@ -1624,13 +1910,14 @@ export class FeatureCallout {
    * @param {PageEventListenerAction} action
    * @param {Event} event Triggering event
    */
-  _handlePageEventAction(action, event) {
+  async _handlePageEventAction(action, event) {
     const page = this.location;
     const message_id = this.config?.id.toUpperCase();
     const source =
       typeof event.target === "string"
         ? event.target
         : this._getUniqueElementIdentifier(event.target);
+    let actionResult;
     if (action.type) {
       this.win.AWSendEventTelemetry?.({
         event: "PAGE_EVENT",
@@ -1642,9 +1929,36 @@ export class FeatureCallout {
         },
         message_id,
       });
-      this.win.AWSendToParent("SPECIAL_ACTION", action);
+      let actionPromise = this.win.AWSendToParent("SPECIAL_ACTION", action);
+      if (action.needsAwait) {
+        actionResult = await actionPromise;
+      }
     }
-    if (action.dismiss) {
+
+    // `navigate` and `dismiss` can be true/false/undefined, or they can be a
+    // string "actionResult" in which case we should use the actionResult
+    // (boolean resolved by handleUserAction)
+    const shouldDoBehavior = behavior => {
+      if (behavior !== "actionResult") {
+        return behavior;
+      }
+      if (action.needsAwait) {
+        return actionResult;
+      }
+      lazy.log.warn(
+        `In ${
+          this.location
+        }: "actionResult" is only supported for actions with needsAwait, got: ${JSON.stringify(action)}`
+      );
+      return false;
+    };
+
+    if (action.advance_screens) {
+      if (shouldDoBehavior(action.advance_screens.behavior ?? true)) {
+        this._advanceScreens?.(action.advance_screens);
+      }
+    }
+    if (shouldDoBehavior(action.dismiss)) {
       this.win.AWSendEventTelemetry?.({
         event: "DISMISS",
         event_context: { source: `PAGE_EVENT:${source}`, page },
@@ -1652,7 +1966,7 @@ export class FeatureCallout {
       });
       this._dismiss();
     }
-    if (action.reposition) {
+    if (shouldDoBehavior(action.reposition)) {
       this.win.requestAnimationFrame(() => this._positionCallout());
     }
   }
@@ -1698,33 +2012,43 @@ export class FeatureCallout {
   }
 
   /**
-   * Get the element that should be initially focused. Prioritize the primary
-   * button, then the secondary button, then any additional button, excluding
-   * pseudo-links and the dismiss button. If no button is found, focus the first
-   * input element. If no affirmative action is found, focus the first button,
-   * which is probably the dismiss button. If no button is found, focus the
-   * container itself.
+   * Get the element that should be autofocused when the callout first opens. By
+   * default, prioritize the primary button, then the secondary button, then any
+   * additional button, excluding pseudo-links and the dismiss button. If no
+   * button is found, focus the first input element. If no affirmative action is
+   * found, focus the first button, which is probably the dismiss button. A
+   * custom selector can also be provided to focus a specific element.
+   * @param {AutoFocusOptions} [options]
    * @returns {Element|null} The element to focus when the callout is shown.
    */
-  getInitialFocus() {
+  getAutoFocusElement({ selector, use_defaults = true } = {}) {
     if (!this._container) {
       return null;
     }
-    return (
-      this._container.querySelector(
-        ".primary:not(:disabled, [hidden], .text-link, .cta-link, .split-button)"
-      ) ||
-      this._container.querySelector(
-        ".secondary:not(:disabled, [hidden], .text-link, .cta-link, .split-button)"
-      ) ||
-      this._container.querySelector(
-        "button:not(:disabled, [hidden], .text-link, .cta-link, .dismiss-button, .split-button)"
-      ) ||
-      this._container.querySelector("input:not(:disabled, [hidden])") ||
-      this._container.querySelector(
-        "button:not(:disabled, [hidden], .text-link, .cta-link)"
-      )
-    );
+    if (selector) {
+      let element = this._container.querySelector(selector);
+      if (element) {
+        return element;
+      }
+    }
+    if (use_defaults) {
+      return (
+        this._container.querySelector(
+          ".primary:not(:disabled, [hidden], .text-link, .cta-link, .split-button)"
+        ) ||
+        this._container.querySelector(
+          ".secondary:not(:disabled, [hidden], .text-link, .cta-link, .split-button)"
+        ) ||
+        this._container.querySelector(
+          "button:not(:disabled, [hidden], .text-link, .cta-link, .dismiss-button, .split-button)"
+        ) ||
+        this._container.querySelector("input:not(:disabled, [hidden])") ||
+        this._container.querySelector(
+          "button:not(:disabled, [hidden], .text-link, .cta-link)"
+        )
+      );
+    }
+    return null;
   }
 
   /**
@@ -1744,13 +2068,16 @@ export class FeatureCallout {
       this.renderObserver = new this.win.MutationObserver(() => {
         // Check if the Feature Callout screen has loaded for the first time
         if (!this.ready && this._container.querySelector(".screen")) {
+          const anchor = this._getAnchor();
           const onRender = () => {
             this.ready = true;
             this._pageEventManager?.clear();
             this._attachPageEventListeners(
               this.currentScreen?.content?.page_event_listeners
             );
-            this.getInitialFocus()?.focus();
+            if (anchor?.autofocus) {
+              this.getAutoFocusElement(anchor.autofocus)?.focus();
+            }
             this.win.addEventListener("keypress", this, { capture: true });
             if (this._container.localName === "div") {
               this.win.addEventListener("focus", this, {
@@ -1781,7 +2108,6 @@ export class FeatureCallout {
               this.win.requestAnimationFrame(onRender);
             });
           } else if (this._container.localName === "panel") {
-            const anchor = this._getAnchor();
             if (!anchor?.panel_position) {
               this.endTour();
               return;
@@ -1806,11 +2132,6 @@ export class FeatureCallout {
     this.ready = false;
     this._container?.remove();
     this.renderObserver?.disconnect();
-
-    if (!this.cfrFeaturesUserPref) {
-      this.endTour();
-      return false;
-    }
 
     let rendering = (await this._renderCallout()) && !!this.currentScreen;
     if (!rendering) {
@@ -1939,6 +2260,9 @@ export class FeatureCallout {
     "link-color-hover",
     "link-color-active",
     "icon-success-color",
+    "dismiss-button-background",
+    "dismiss-button-background-hover",
+    "dismiss-button-background-active",
   ];
 
   /** @type {Object<String, FeatureCalloutTheme>} */
@@ -1948,44 +2272,46 @@ export class FeatureCallout {
     "themed-content": {
       all: {
         background:
-          "var(--newtab-background-color, var(--in-content-page-background)) linear-gradient(var(--newtab-background-color-secondary), var(--newtab-background-color-secondary))",
-        color: "var(--newtab-text-primary-color, var(--in-content-page-color))",
+          "var(--newtab-background-color, var(--background-color-canvas)) linear-gradient(var(--newtab-background-color-secondary), var(--newtab-background-color-secondary))",
+        color: "var(--newtab-text-primary-color, var(--text-color))",
         border:
           "color-mix(in srgb, var(--newtab-background-color-secondary) 80%, #000)",
-        "accent-color": "var(--in-content-primary-button-background)",
+        "accent-color": "var(--button-background-color-primary)",
         "button-background": "color-mix(in srgb, transparent 93%, #000)",
-        "button-color":
-          "var(--newtab-text-primary-color, var(--in-content-page-color))",
+        "button-color": "var(--newtab-text-primary-color, var(--text-color))",
         "button-border": "transparent",
         "button-background-hover": "color-mix(in srgb, transparent 88%, #000)",
         "button-color-hover":
-          "var(--newtab-text-primary-color, var(--in-content-page-color))",
+          "var(--newtab-text-primary-color, var(--text-color))",
         "button-border-hover": "transparent",
         "button-background-active": "color-mix(in srgb, transparent 80%, #000)",
         "button-color-active":
-          "var(--newtab-text-primary-color, var(--in-content-page-color))",
+          "var(--newtab-text-primary-color, var(--text-color))",
         "button-border-active": "transparent",
-        "primary-button-background":
-          "var(--in-content-primary-button-background)",
-        "primary-button-color": "var(--in-content-primary-button-text-color)",
-        "primary-button-border":
-          "var(--in-content-primary-button-border-color)",
+        "primary-button-background": "var(--button-background-color-primary)",
+        "primary-button-color": "var(--button-text-color-primary)",
+        "primary-button-border": "var(--button-border-color-primary)",
         "primary-button-background-hover":
-          "var(--in-content-primary-button-background-hover)",
-        "primary-button-color-hover":
-          "var(--in-content-primary-button-text-color-hover)",
+          "var(--button-background-color-primary-hover)",
+        "primary-button-color-hover": "var(--button-text-color-primary-hover)",
         "primary-button-border-hover":
-          "var(--in-content-primary-button-border-hover)",
+          "var(--button-border-color-primary-hover)",
         "primary-button-background-active":
-          "var(--in-content-primary-button-background-active)",
+          "var(--button-background-color-primary-active)",
         "primary-button-color-active":
-          "var(--in-content-primary-button-text-color-active)",
+          "var(--button-text-color-primary-active)",
         "primary-button-border-active":
-          "var(--in-content-primary-button-border-active)",
+          "var(--button-border-color-primary-active)",
         "link-color": "LinkText",
         "link-color-hover": "LinkText",
         "link-color-active": "ActiveText",
         "link-color-visited": "VisitedText",
+        "dismiss-button-background":
+          "var(--newtab-background-color, var(--background-color-canvas)) linear-gradient(var(--newtab-background-color-secondary), var(--newtab-background-color-secondary))",
+        "dismiss-button-background-hover":
+          "var(--newtab-background-color, var(--background-color-canvas)) linear-gradient(color-mix(in srgb, currentColor 14%, var(--newtab-background-color-secondary)), color-mix(in srgb, currentColor 14%, var(--newtab-background-color-secondary)))",
+        "dismiss-button-background-active":
+          "var(--newtab-background-color, var(--background-color-canvas)) linear-gradient(color-mix(in srgb, currentColor 21%, var(--newtab-background-color-secondary)), color-mix(in srgb, currentColor 21%, var(--newtab-background-color-secondary)))",
       },
       dark: {
         border:
@@ -2008,6 +2334,11 @@ export class FeatureCallout {
         "button-background-active": "ButtonText",
         "button-color-active": "ButtonFace",
         "button-border-active": "ButtonText",
+        "dismiss-button-background": "-moz-dialog",
+        "dismiss-button-background-hover":
+          "color-mix(in srgb, currentColor 14%, SelectedItem)",
+        "dismiss-button-background-active":
+          "color-mix(in srgb, currentColor 21%, SelectedItem)",
       },
     },
     // PDF.js colors are from toolkit/components/pdfjs/content/web/viewer.css
@@ -2031,6 +2362,11 @@ export class FeatureCallout {
         "link-color-hover": "LinkText",
         "link-color-active": "ActiveText",
         "link-color-visited": "VisitedText",
+        "dismiss-button-background": "#FFF",
+        "dismiss-button-background-hover":
+          "color-mix(in srgb, currentColor 14%, #FFF)",
+        "dismiss-button-background-active":
+          "color-mix(in srgb, currentColor 21%, #FFF)",
       },
       dark: {
         background: "#1C1B22",
@@ -2042,6 +2378,11 @@ export class FeatureCallout {
         "button-color-hover": "#F9F9FA",
         "button-background-active": "rgb(102, 102, 103)",
         "button-color-active": "#F9F9FA",
+        "dismiss-button-background": "#1C1B22",
+        "dismiss-button-background-hover":
+          "color-mix(in srgb, currentColor 14%, #1C1B22)",
+        "dismiss-button-background-active":
+          "color-mix(in srgb, currentColor 21%, #1C1B22)",
       },
       hcm: {
         background: "-moz-dialog",
@@ -2057,6 +2398,11 @@ export class FeatureCallout {
         "button-background-active": "Highlight",
         "button-color-active": "CanvasText",
         "button-border-active": "Highlight",
+        "dismiss-button-background": "-moz-dialog",
+        "dismiss-button-background-hover":
+          "color-mix(in srgb, currentColor 14%, SelectedItem)",
+        "dismiss-button-background-active":
+          "color-mix(in srgb, currentColor 21%, SelectedItem)",
       },
     },
     newtab: {
@@ -2082,6 +2428,12 @@ export class FeatureCallout {
         "link-color-active": "color-mix(in srgb, rgb(0, 97, 224) 80%, #000)",
         "link-color-visited": "rgb(0, 97, 224)",
         "icon-success-color": "#2AC3A2",
+        "dismiss-button-background":
+          "var(--newtab-background-color, #F9F9FB) linear-gradient(var(--newtab-background-color-secondary, #FFF), var(--newtab-background-color-secondary, #FFF))",
+        "dismiss-button-background-hover":
+          "var(--newtab-background-color, #F9F9FB) linear-gradient(color-mix(in srgb, currentColor 14%, var(--newtab-background-color-secondary, #FFF)), color-mix(in srgb, currentColor 14%, var(--newtab-background-color-secondary, #FFF)))",
+        "dismiss-button-background-active":
+          "var(--newtab-background-color, #F9F9FB) linear-gradient(color-mix(in srgb, currentColor 21%, var(--newtab-background-color-secondary, #FFF)), color-mix(in srgb, currentColor 21%, var(--newtab-background-color-secondary, #FFF)))",
       },
       dark: {
         "accent-color": "rgb(0, 221, 255)",
@@ -2097,6 +2449,12 @@ export class FeatureCallout {
         "link-color-active": "color-mix(in srgb, rgb(0, 221, 255) 60%, #FFF)",
         "link-color-visited": "rgb(0, 221, 255)",
         "icon-success-color": "#54FFBD",
+        "dismiss-button-background":
+          "var(--newtab-background-color, #2B2A33) linear-gradient(var(--newtab-background-color-secondary, #42414D), var(--newtab-background-color-secondary, #42414D))",
+        "dismiss-button-background-hover":
+          "var(--newtab-background-color, #2B2A33) linear-gradient(color-mix(in srgb, currentColor 14%, var(--newtab-background-color-secondary, #42414D)), color-mix(in srgb, currentColor 14%, var(--newtab-background-color-secondary, #42414D)))",
+        "dismiss-button-background-active":
+          "var(--newtab-background-color, #2B2A33) linear-gradient(color-mix(in srgb, currentColor 21%, var(--newtab-background-color-secondary, #42414D), color-mix(in srgb, currentColor 21%, var(--newtab-background-color-secondary, #42414D)))",
       },
       hcm: {
         background: "-moz-dialog",
@@ -2116,6 +2474,11 @@ export class FeatureCallout {
         "link-color-hover": "LinkText",
         "link-color-active": "ActiveText",
         "link-color-visited": "VisitedText",
+        "dismiss-button-background": "-moz-dialog",
+        "dismiss-button-background-hover":
+          "color-mix(in srgb, currentColor 14%, SelectedItem)",
+        "dismiss-button-background-active":
+          "color-mix(in srgb, currentColor 21%, SelectedItem)",
       },
     },
     // These colors are intended to inherit the user's theme properties from the
@@ -2133,33 +2496,63 @@ export class FeatureCallout {
         color: "var(--arrowpanel-color)",
         border: "var(--arrowpanel-border-color)",
         "accent-color": "var(--focus-outline-color)",
+        // Button Background
         "button-background": "var(--button-background-color)",
-        "button-color": "var(--button-text-color)",
-        "button-border": "transparent",
         "button-background-hover": "var(--button-background-color-hover)",
-        "button-color-hover": "var(--button-text-color)",
-        "button-border-hover": "transparent",
         "button-background-active": "var(--button-background-color-active)",
-        "button-color-active": "var(--button-text-color)",
-        "button-border-active": "transparent",
-        "primary-button-background": "var(--color-accent-primary)",
-        "primary-button-color": "var(--button-text-color-primary)",
-        "primary-button-border": "transparent",
-        "primary-button-background-hover": "var(--color-accent-primary-hover)",
-        "primary-button-color-hover": "var(--button-text-color-primary)",
-        "primary-button-border-hover": "transparent",
+        "button-background-disabled": "var(--button-background-color-disabled)",
+        // Button Text
+        "button-color": "var(--button-text-color)",
+        "button-color-hover": "var(--button-text-color-hover)",
+        "button-color-active": "var(--button-text-color-active)",
+        // Button Border
+        "button-border": "var(--button-border-color)",
+        "button-border-color": "var(--button-border-color)",
+        "button-border-hover": "var(--button-border-color-hover)",
+        "button-border-active": "var(--button-border-color-active)",
+        "button-border-disabled": "var(--button-border-color-disabled)",
+        // Primary Button Background
+        "primary-button-background": "var(--button-background-color-primary)",
+        "primary-button-background-hover":
+          "var(--button-background-color-primary-hover)",
         "primary-button-background-active":
-          "var(--color-accent-primary-active)",
+          "var(--button-background-color-primary-active)",
+        "primary-button-background-disabled":
+          "var(--button-background-color-primary-disabled)",
+        // Primary Button Color
+        "primary-button-color": "var(--button-text-color-primary)",
+        "primary-button-color-hover": "var(--button-text-color-primary)",
         "primary-button-color-active": "var(--button-text-color-primary)",
-        "primary-button-border-active": "transparent",
+        "primary-button-color-disabled": "var(--button-text-color-primary)",
+        // Primary Button Border
+        "primary-button-border": "var(--button-border-color-primary)",
+        "primary-button-border-hover":
+          "var(--button-border-color-primary-hover)",
+        "primary-button-border-active":
+          "var(--button-border-color-primary-active)",
+        "primary-button-border-disabled":
+          "var(--button-border-color-primary-disabled)",
+        // Links
         "link-color": "LinkText",
         "link-color-hover": "LinkText",
         "link-color-active": "ActiveText",
         "link-color-visited": "VisitedText",
         "icon-success-color": "var(--attention-dot-color)",
+        // Dismiss Button
+        "dismiss-button-background":
+          "Menu linear-gradient(var(--arrowpanel-background), var(--arrowpanel-background))",
+        "dismiss-button-background-hover":
+          "Menu linear-gradient(color-mix(in srgb, currentColor 14%, var(--arrowpanel-background)))",
+        "dismiss-button-background-active":
+          "Menu linear-gradient(color-mix(in srgb, currentColor 21%, var(--arrowpanel-background)))",
       },
       hcm: {
         background: "var(--arrowpanel-background)",
+        "dismiss-button-background": "var(--arrowpanel-background)",
+        "dismiss-button-background-hover":
+          "color-mix(in srgb, currentColor 14%, SelectedItem)",
+        "dismiss-button-background-active":
+          "color-mix(in srgb, currentColor 21%, SelectedItem)",
       },
     },
   };

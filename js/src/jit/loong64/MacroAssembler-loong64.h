@@ -33,8 +33,6 @@ enum LiFlags {
 };
 
 struct ImmShiftedTag : public ImmWord {
-  explicit ImmShiftedTag(JSValueShiftedTag shtag) : ImmWord((uintptr_t)shtag) {}
-
   explicit ImmShiftedTag(JSValueType type)
       : ImmWord(uintptr_t(JSValueShiftedTag(JSVAL_TYPE_TO_SHIFTED_TAG(type)))) {
   }
@@ -110,6 +108,7 @@ class MacroAssemblerLOONG64 : public Assembler {
   // arithmetic based ops
   // add
   void ma_add_d(Register rd, Register rj, Imm32 imm);
+  void ma_add_d(Register rd, Register rj, ImmWord imm);
   void ma_add32TestOverflow(Register rd, Register rj, Register rk,
                             Label* overflow);
   void ma_add32TestOverflow(Register rd, Register rj, Imm32 imm,
@@ -126,9 +125,16 @@ class MacroAssemblerLOONG64 : public Assembler {
                           Label* overflow);
   void ma_addPtrTestCarry(Condition cond, Register rd, Register rj, ImmWord imm,
                           Label* overflow);
+  void ma_addPtrTestSigned(Condition cond, Register rd, Register rj,
+                           Register rk, Label* taken);
+  void ma_addPtrTestSigned(Condition cond, Register rd, Register rj, Imm32 imm,
+                           Label* taken);
+  void ma_addPtrTestSigned(Condition cond, Register rd, Register rj,
+                           ImmWord imm, Label* taken);
 
   // subtract
   void ma_sub_d(Register rd, Register rj, Imm32 imm);
+  void ma_sub_d(Register rd, Register rj, ImmWord imm);
   void ma_sub32TestOverflow(Register rd, Register rj, Register rk,
                             Label* overflow);
   void ma_subPtrTestOverflow(Register rd, Register rj, Register rk,
@@ -138,6 +144,7 @@ class MacroAssemblerLOONG64 : public Assembler {
 
   // multiplies.  For now, there are only few that we care about.
   void ma_mul_d(Register rd, Register rj, Imm32 imm);
+  void ma_mul_d(Register rd, Register rj, ImmWord imm);
   void ma_mulh_d(Register rd, Register rj, Imm32 imm);
   void ma_mulPtrTestOverflow(Register rd, Register rj, Register rk,
                              Label* overflow);
@@ -183,6 +190,7 @@ class MacroAssemblerLOONG64 : public Assembler {
 
   void ma_cmp_set(Register dst, Register lhs, ImmWord imm, Condition c);
   void ma_cmp_set(Register dst, Register lhs, ImmPtr imm, Condition c);
+  void ma_cmp_set(Register dst, Register lhs, ImmGCPtr imm, Condition c);
   void ma_cmp_set(Register dst, Address address, Register rhs, Condition c);
   void ma_cmp_set(Register dst, Address address, Imm32 imm, Condition c);
   void ma_cmp_set(Register dst, Address address, ImmWord imm, Condition c);
@@ -343,6 +351,9 @@ class MacroAssemblerLOONG64 : public Assembler {
     as_movfr2gr_s(dest, src);
   }
 
+  void minMaxPtr(Register lhs, Register rhs, Register dest, bool isMax);
+  void minMaxPtr(Register lhs, ImmWord rhs, Register dest, bool isMax);
+
   // Evaluate srcDest = minmax<isMax>{Float32,Double}(srcDest, other).
   // Handle NaN specially if handleNaN is true.
   void minMaxDouble(FloatRegister srcDest, FloatRegister other, bool handleNaN,
@@ -440,6 +451,7 @@ class MacroAssemblerLOONG64Compat : public MacroAssemblerLOONG64 {
   void movq(Register rj, Register rd);
 
   void computeScaledAddress(const BaseIndex& address, Register dest);
+  void computeScaledAddress32(const BaseIndex& address, Register dest);
 
   void computeEffectiveAddress(const Address& address, Register dest) {
     ma_add_d(dest, address.base, Imm32(address.offset));
@@ -449,6 +461,17 @@ class MacroAssemblerLOONG64Compat : public MacroAssemblerLOONG64 {
     computeScaledAddress(address, dest);
     if (address.offset) {
       ma_add_d(dest, dest, Imm32(address.offset));
+    }
+  }
+
+  void computeEffectiveAddress32(const Address& address, Register dest) {
+    ma_add_w(dest, address.base, Imm32(address.offset));
+  }
+
+  void computeEffectiveAddress32(const BaseIndex& address, Register dest) {
+    computeScaledAddress32(address, dest);
+    if (address.offset) {
+      ma_add_w(dest, dest, Imm32(address.offset));
     }
   }
 
@@ -464,15 +487,15 @@ class MacroAssemblerLOONG64Compat : public MacroAssemblerLOONG64 {
   void mov(Address src, Register dest) { MOZ_CRASH("NYI-IC"); }
 
   void writeDataRelocation(const Value& val) {
+    MOZ_ASSERT(val.isGCThing(), "only called for gc-things");
+
     // Raw GC pointer relocations and Value relocations both end up in
     // TraceOneDataRelocation.
-    if (val.isGCThing()) {
-      gc::Cell* cell = val.toGCThing();
-      if (cell && gc::IsInsideNursery(cell)) {
-        embedsNurseryPointers_ = true;
-      }
-      dataRelocations_.writeUnsigned(currentOffset());
+    gc::Cell* cell = val.toGCThing();
+    if (cell && gc::IsInsideNursery(cell)) {
+      embedsNurseryPointers_ = true;
     }
+    dataRelocations_.writeUnsigned(currentOffset());
   }
 
   void branch(JitCode* c) {
@@ -484,9 +507,9 @@ class MacroAssemblerLOONG64Compat : public MacroAssemblerLOONG64 {
   }
   void branch(const Register reg) { as_jirl(zero, reg, BOffImm16(0)); }
   void nop() { as_nop(); }
-  void ret() {
+  BufferOffset ret() {
     ma_pop(ra);
-    as_jirl(zero, ra, BOffImm16(0));
+    return as_jirl(zero, ra, BOffImm16(0));
   }
   inline void retn(Imm32 n);
   void push(Imm32 imm) {
@@ -609,16 +632,8 @@ class MacroAssemblerLOONG64Compat : public MacroAssemblerLOONG64 {
     }
     ScratchRegisterScope scratch(asMasm());
     MOZ_ASSERT(scratch != src);
-    mov(ImmWord(JSVAL_TYPE_TO_SHIFTED_TAG(type)), scratch);
+    mov(ImmShiftedTag(type), scratch);
     as_xor(dest, src, scratch);
-  }
-
-  template <typename T>
-  void unboxObjectOrNull(const T& src, Register dest) {
-    unboxNonDouble(src, dest, JSVAL_TYPE_OBJECT);
-    static_assert(JS::detail::ValueObjectOrNullBit ==
-                  (uint64_t(0x8) << JSVAL_TAG_SHIFT));
-    as_bstrins_d(dest, zero, JSVAL_TAG_SHIFT + 3, JSVAL_TAG_SHIFT + 3);
   }
 
   void unboxGCThingForGCBarrier(const Address& src, Register dest) {
@@ -693,6 +708,7 @@ class MacroAssemblerLOONG64Compat : public MacroAssemblerLOONG64 {
   // boxing code
   void boxDouble(FloatRegister src, const ValueOperand& dest, FloatRegister);
   void boxNonDouble(JSValueType type, Register src, const ValueOperand& dest);
+  void boxNonDouble(Register type, Register src, const ValueOperand& dest);
 
   // Extended unboxing API. If the payload is already in a register, returns
   // that register. Otherwise, provides a move to the given scratch register,
@@ -753,56 +769,6 @@ class MacroAssemblerLOONG64Compat : public MacroAssemblerLOONG64 {
     }
   }
 
-  void storeUnboxedPayload(ValueOperand value, BaseIndex address, size_t nbytes,
-                           JSValueType type) {
-    switch (nbytes) {
-      case 8: {
-        ScratchRegisterScope scratch(asMasm());
-        SecondScratchRegisterScope scratch2(asMasm());
-        if (type == JSVAL_TYPE_OBJECT) {
-          unboxObjectOrNull(value, scratch2);
-        } else {
-          unboxNonDouble(value, scratch2, type);
-        }
-        computeEffectiveAddress(address, scratch);
-        as_st_d(scratch2, scratch, 0);
-        return;
-      }
-      case 4:
-        store32(value.valueReg(), address);
-        return;
-      case 1:
-        store8(value.valueReg(), address);
-        return;
-      default:
-        MOZ_CRASH("Bad payload width");
-    }
-  }
-
-  void storeUnboxedPayload(ValueOperand value, Address address, size_t nbytes,
-                           JSValueType type) {
-    switch (nbytes) {
-      case 8: {
-        SecondScratchRegisterScope scratch2(asMasm());
-        if (type == JSVAL_TYPE_OBJECT) {
-          unboxObjectOrNull(value, scratch2);
-        } else {
-          unboxNonDouble(value, scratch2, type);
-        }
-        storePtr(scratch2, address);
-        return;
-      }
-      case 4:
-        store32(value.valueReg(), address);
-        return;
-      case 1:
-        store8(value.valueReg(), address);
-        return;
-      default:
-        MOZ_CRASH("Bad payload width");
-    }
-  }
-
   void boxValue(JSValueType type, Register src, Register dest) {
     ScratchRegisterScope scratch(asMasm());
     if (src == dest) {
@@ -818,13 +784,14 @@ class MacroAssemblerLOONG64Compat : public MacroAssemblerLOONG64 {
       bind(&upper32BitsSignExtended);
     }
 #endif
-    ma_li(dest, ImmWord(JSVAL_TYPE_TO_SHIFTED_TAG(type)));
+    ma_li(dest, ImmShiftedTag(type));
     if (type == JSVAL_TYPE_INT32 || type == JSVAL_TYPE_BOOLEAN) {
       as_bstrins_d(dest, src, 31, 0);
     } else {
       as_bstrins_d(dest, src, JSVAL_TAG_SHIFT - 1, 0);
     }
   }
+  void boxValue(Register type, Register src, Register dest);
 
   void storeValue(ValueOperand val, const Address& dest);
   void storeValue(ValueOperand val, const BaseIndex& dest);

@@ -21,13 +21,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import mozilla.components.support.AppServicesInitializer
 import mozilla.components.support.base.facts.register
 import mozilla.components.support.base.log.Log
 import mozilla.components.support.base.log.sink.AndroidLogSink
 import mozilla.components.support.ktx.android.content.isMainProcess
 import mozilla.components.support.locale.LocaleAwareApplication
+import mozilla.components.support.remotesettings.GlobalRemoteSettingsDependencyProvider
 import mozilla.components.support.rusthttp.RustHttpConfig
-import mozilla.components.support.rustlog.RustLog
 import mozilla.components.support.webextensions.WebExtensionSupport
 import org.mozilla.focus.biometrics.LockObserver
 import org.mozilla.focus.experiments.finishNimbusInitialization
@@ -85,6 +86,8 @@ open class FocusApplication : LocaleAwareApplication(), Provider, CoroutineScope
 
             initializeWebExtensionSupport()
 
+            initializeRemoteSettingsSupport()
+
             setupLeakCanary()
 
             components.appStartReasonProvider.registerInAppOnCreate(this)
@@ -123,6 +126,9 @@ open class FocusApplication : LocaleAwareApplication(), Provider, CoroutineScope
     protected open fun initializeTelemetry() {
         components.metrics.initialize(this)
         FactsProcessor.initialize()
+        if (components.settings.isDailyUsagePingEnabled) {
+            components.usageReportingMetricsService.start()
+        }
     }
 
     /**
@@ -140,12 +146,7 @@ open class FocusApplication : LocaleAwareApplication(), Provider, CoroutineScope
      * thread, early in the app startup sequence.
      */
     private fun beginSetupMegazord() {
-        // Note: Megazord.init() must be called as soon as possible ...
-        // Megazord.init()
-
-        // ... but RustHttpConfig.setClient() and RustLog.enable() can be called later.
-
-        RustLog.enable()
+        AppServicesInitializer.init(components.crashReporter)
     }
 
     /**
@@ -164,6 +165,11 @@ open class FocusApplication : LocaleAwareApplication(), Provider, CoroutineScope
             // experiments recipes from the server.
             finishNimbusInitialization(components.experiments)
         }
+    }
+
+    private fun initializeRemoteSettingsSupport() {
+        GlobalRemoteSettingsDependencyProvider.initialize(components.remoteSettingsService)
+        components.remoteSettingsSyncScheduler.registerForSync()
     }
 
     private fun setTheme(context: Context) {
@@ -207,31 +213,29 @@ open class FocusApplication : LocaleAwareApplication(), Provider, CoroutineScope
 
     private fun enableStrictMode() {
         // Only enable StrictMode in debug builds
-        if (!AppConstants.isDevBuild) {
-            return
+        if (AppConstants.isDevBuild) {
+            val threadPolicyBuilder = StrictMode.ThreadPolicy.Builder().detectAll()
+            val vmPolicyBuilder = StrictMode.VmPolicy.Builder()
+                .detectActivityLeaks()
+                .detectFileUriExposure()
+                .detectLeakedClosableObjects()
+                .detectLeakedRegistrationObjects()
+                .detectLeakedSqlLiteObjects()
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                vmPolicyBuilder.detectNonSdkApiUsage()
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                vmPolicyBuilder.detectUnsafeIntentLaunch()
+            }
+
+            threadPolicyBuilder.penaltyLog()
+            vmPolicyBuilder.penaltyLog()
+
+            StrictMode.setThreadPolicy(threadPolicyBuilder.build())
+            StrictMode.setVmPolicy(vmPolicyBuilder.build())
         }
-
-        val threadPolicyBuilder = StrictMode.ThreadPolicy.Builder().detectAll()
-        val vmPolicyBuilder = StrictMode.VmPolicy.Builder()
-            .detectActivityLeaks()
-            .detectFileUriExposure()
-            .detectLeakedClosableObjects()
-            .detectLeakedRegistrationObjects()
-            .detectLeakedSqlLiteObjects()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            vmPolicyBuilder.detectNonSdkApiUsage()
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            vmPolicyBuilder.detectUnsafeIntentLaunch()
-        }
-
-        threadPolicyBuilder.penaltyLog()
-        vmPolicyBuilder.penaltyLog()
-
-        StrictMode.setThreadPolicy(threadPolicyBuilder.build())
-        StrictMode.setVmPolicy(vmPolicyBuilder.build())
     }
 
     @VisibleForTesting

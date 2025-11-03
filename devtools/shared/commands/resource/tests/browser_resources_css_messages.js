@@ -12,6 +12,7 @@ const { MESSAGE_CATEGORY } = require("resource://devtools/shared/constants.js");
 const httpServer = createTestHTTPServer();
 httpServer.registerPathHandler(`/test_css_messages.html`, (req, res) => {
   res.setStatusLine(req.httpVersion, 200, "OK");
+  res.setHeader("Content-Type", "text/html");
   res.write(`<meta charset=utf8>
     <style>
       html {
@@ -84,6 +85,9 @@ async function testWatchingCachedCssMessages() {
   // for CSS messages, we need to set the cssErrorReportingEnabled flag on the docShell.
   await SpecialPowers.spawn(gBrowser.selectedBrowser, [], function () {
     content.docShell.cssErrorReportingEnabled = true;
+    ChromeUtils.clearResourceCache({
+      types: ["stylesheet"],
+    });
   });
 
   // Setting the docShell flag only indicates to the Parser that from now on, it should

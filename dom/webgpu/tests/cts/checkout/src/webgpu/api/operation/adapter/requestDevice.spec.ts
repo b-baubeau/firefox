@@ -8,9 +8,9 @@ potentially limited native resources.
 import { Fixture } from '../../../../common/framework/fixture.js';
 import { makeTestGroup } from '../../../../common/framework/test_group.js';
 import { getGPU } from '../../../../common/util/navigator_gpu.js';
-import { assert, assertReject, raceWithRejectOnTimeout } from '../../../../common/util/util.js';
+import { assert, assertReject } from '../../../../common/util/util.js';
 import {
-  getDefaultLimitsForAdapter,
+  getDefaultLimitsForCTS,
   kFeatureNames,
   kLimits,
   kLimitClasses,
@@ -42,10 +42,19 @@ g.test('default')
     const device = await t.requestDeviceTracked(adapter, ...args);
     assert(device !== null);
 
-    // Default device should have no features.
-    t.expect(device.features.size === 0, 'Default device should not have any features');
+    if (device.features.size === 1) {
+      t.expect(
+        device.features.has('core-features-and-limits'),
+        'Default device should not have any features other than "core-features-and-limits"'
+      );
+    } else {
+      t.expect(
+        device.features.size === 0,
+        'Default device should not have any features other than "core-features-and-limits"'
+      );
+    }
     // All limits should be defaults.
-    const limitInfo = getDefaultLimitsForAdapter(adapter);
+    const limitInfo = getDefaultLimitsForCTS();
     for (const limit of kLimits) {
       t.expect(
         device.limits[limit] === limitInfo[limit].default,
@@ -60,8 +69,7 @@ g.test('invalid')
     Test that requesting device on an invalid adapter resolves with lost device.
     - Induce invalid adapter via a device lost from a device.destroy()
     - Check the device is lost with reason 'destroyed'
-    - Try creating another device on the now-stale adapter
-    - Check that returns a device lost with 'unknown'
+    - Try creating another device on the now-stale adapter fails.
     `
   )
   .fn(async t => {
@@ -78,12 +86,8 @@ g.test('invalid')
       t.expect(lostInfo.reason === 'destroyed');
     }
 
-    // The adapter should now be invalid since a device was lost. Requesting another device should
-    // return an already lost device.
-    const kTimeoutMS = 1000;
-    const device = await t.requestDeviceTracked(adapter);
-    const lost = await raceWithRejectOnTimeout(device.lost, kTimeoutMS, 'device was not lost');
-    t.expect(lost.reason === 'unknown');
+    // The adapter should now be invalid since a device was lost. Requesting another device is not possible anymore.
+    t.shouldReject('OperationError', t.requestDeviceTracked(adapter));
   });
 
 g.test('stale')
@@ -164,20 +168,8 @@ g.test('stale')
       );
     }
 
-    const kTimeoutMS = 1000;
-    const lostDevice = await t.requestDeviceTracked(adapter);
-    const lost = await raceWithRejectOnTimeout(
-      lostDevice.lost,
-      kTimeoutMS,
-      'adapter was not stale'
-    );
-    t.expect(lost.reason === 'unknown');
-
-    // Make sure to destroy the valid device after trying to get a second one. Otherwise, the second
-    // device may fail because the adapter is put into an invalid state from the destroy.
-    if (device) {
-      device.destroy();
-    }
+    // Since the adapter is consumed now, requesting another device is not possible anymore.
+    t.shouldReject('OperationError', t.requestDeviceTracked(adapter));
   });
 
 g.test('features,unknown')
@@ -265,7 +257,7 @@ g.test('limits,supported')
     const adapter = await gpu.requestAdapter();
     assert(adapter !== null);
 
-    const limitInfo = getDefaultLimitsForAdapter(adapter);
+    const limitInfo = getDefaultLimitsForCTS();
     let value: number | undefined = -1;
     let result: number = -1;
     switch (limitValue) {
@@ -274,7 +266,7 @@ g.test('limits,supported')
         result = value;
         break;
       case 'adapter':
-        value = adapter.limits[limit];
+        value = adapter.limits[limit]!;
         result = value;
         break;
       case 'undefined':
@@ -283,11 +275,13 @@ g.test('limits,supported')
         break;
     }
 
-    const device = await t.requestDeviceTracked(adapter, { requiredLimits: { [limit]: value } });
+    const requiredLimits: Record<string, number | undefined> = { [limit]: value };
+
+    const device = await t.requestDeviceTracked(adapter, { requiredLimits });
     assert(device !== null);
     t.expect(
       device.limits[limit] === result,
-      'Devices reported limit should match the required limit'
+      `Devices reported limit for ${limit}(${device.limits[limit]}) should match the required limit (${result})`
     );
   });
 
@@ -326,8 +320,8 @@ g.test('limit,better_than_supported')
     const adapter = await gpu.requestAdapter();
     assert(adapter !== null);
 
-    const limitInfo = getDefaultLimitsForAdapter(adapter);
-    const value = adapter.limits[limit] * mul + add;
+    const limitInfo = getDefaultLimitsForCTS();
+    const value = adapter.limits[limit]! * mul + add;
     const requiredLimits = {
       [limit]: clamp(value, { min: 0, max: limitInfo[limit].maximumValue }),
     };
@@ -372,7 +366,7 @@ g.test('limit,out_of_range')
     const gpu = getGPU(t.rec);
     const adapter = await gpu.requestAdapter();
     assert(adapter !== null);
-    const limitInfo = getDefaultLimitsForAdapter(adapter)[limit];
+    const limitInfo = getDefaultLimitsForCTS()[limit];
 
     const requiredLimits = {
       [limit]: value,
@@ -381,7 +375,7 @@ g.test('limit,out_of_range')
     const errorName =
       value < 0 || value > Number.MAX_SAFE_INTEGER
         ? 'TypeError'
-        : limitInfo.class === 'maximum' && value > adapter.limits[limit]
+        : limitInfo.class === 'maximum' && value > adapter.limits[limit]!
         ? 'OperationError'
         : limitInfo.class === 'alignment' && (value > 2 ** 31 || !isPowerOfTwo(value))
         ? 'OperationError'
@@ -430,7 +424,7 @@ g.test('limit,worse_than_default')
     const adapter = await gpu.requestAdapter();
     assert(adapter !== null);
 
-    const limitInfo = getDefaultLimitsForAdapter(adapter);
+    const limitInfo = getDefaultLimitsForCTS();
     const value = limitInfo[limit].default * mul + add;
     const requiredLimits = {
       [limit]: clamp(value, { min: 0, max: limitInfo[limit].maximumValue }),
@@ -475,30 +469,32 @@ g.test('always_returns_device')
 
     Note: This is a regression test for a Chrome bug crbug.com/349062459
     Checking that a requestDevice always return a device is checked in other tests above
-    but those tests have 'compatibilityMode: true' set for them by the API that getGPU
+    but those tests have 'featureLevel: "compatibility"' set for them by the API that getGPU
     returns when the test suite is run in compatibility mode.
 
     This test tries to force both compat and core separately so both code paths are
     tested in the same browser configuration.
   `
   )
-  .params(u => u.combine('compatibilityMode', [false, true] as const))
+  .params(u => u.combine('featureLevel', ['core', 'compatibility'] as const))
   .fn(async t => {
-    const { compatibilityMode } = t.params;
+    const { featureLevel } = t.params;
     const gpu = getGPU(t.rec);
-    // MAINTENANCE_TODO: Remove this cast compatibilityMode is added.
-    const adapter = await gpu.requestAdapter({ compatibilityMode } as GPURequestAdapterOptions);
+    const adapter = await gpu.requestAdapter({
+      featureLevel,
+    });
     if (adapter) {
-      if (!compatibilityMode) {
-        // This check is to make sure something lower-level is not forcing compatibility mode
-        // MAINTENANCE_TODO: Remove this cast compatibilityMode is added.
+      const device = await t.requestDeviceTracked(adapter);
+      assert(device instanceof GPUDevice, 'requestDevice must return a device or throw');
+
+      if (featureLevel === 'core' && adapter.features.has('core-features-and-limits')) {
+        // Check if the device supports core, when featureLevel is core and adapter supports core.
+        // This check is to make sure something lower-level is not forcing compatibility mode.
+
         t.expect(
-          !(adapter as unknown as { isCompatibilityMode?: boolean }).isCompatibilityMode,
-          'must not be compatibility mode'
+          device.features.has('core-features-and-limits'),
+          'must not get a Compatibility adapter if not requested'
         );
       }
-      const device = await t.requestDeviceTracked(adapter);
-      t.expect(device instanceof GPUDevice, 'requestDevice must return a device or throw');
-      device.destroy();
     }
   });

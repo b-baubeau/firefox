@@ -76,10 +76,6 @@ const void* CompileRuntime::addressOfInterruptBits() {
   return runtime()->mainContextFromAnyThread()->addressOfInterruptBits();
 }
 
-const void* CompileRuntime::addressOfInlinedICScript() {
-  return runtime()->mainContextFromAnyThread()->addressOfInlinedICScript();
-}
-
 const void* CompileRuntime::addressOfRealm() {
   return runtime()->mainContextFromAnyThread()->addressOfRealm();
 }
@@ -118,6 +114,10 @@ bool CompileRuntime::hasSeenObjectEmulateUndefinedFuseIntact() {
   // (This value is also checked by ref() rather than skipped like the address
   // call above.)
   return runtime()->hasSeenObjectEmulateUndefinedFuse.ref().intact();
+}
+
+bool CompileRuntime::hasSeenArrayExceedsInt32LengthFuseIntact() {
+  return runtime()->hasSeenArrayExceedsInt32LengthFuse.ref().intact();
 }
 
 const DOMCallbacks* CompileRuntime::DOMcallbacks() {
@@ -178,7 +178,7 @@ void* CompileZone::addressOfNurseryPosition() {
 
 void* CompileZone::addressOfNurseryAllocatedSites() {
   JSRuntime* rt = zone()->runtimeFromAnyThread();
-  return rt->gc.nursery().addressOfNurseryAllocatedSites();
+  return rt->gc.addressOfNurseryAllocatedSites();
 }
 
 bool CompileZone::canNurseryAllocateStrings() {

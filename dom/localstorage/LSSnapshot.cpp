@@ -19,6 +19,7 @@
 #include <new>
 #include <type_traits>
 #include <utility>
+
 #include "ErrorList.h"
 #include "mozilla/DebugOnly.h"
 #include "mozilla/MacroForEach.h"
@@ -30,12 +31,12 @@
 #include "mozilla/UniquePtr.h"
 #include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/LSValue.h"
-#include "mozilla/dom/quota/QuotaCommon.h"
-#include "mozilla/dom/quota/ResultExtensions.h"
-#include "mozilla/dom/quota/ScopedLogExtraInfo.h"
 #include "mozilla/dom/PBackgroundLSDatabase.h"
 #include "mozilla/dom/PBackgroundLSSharedTypes.h"
 #include "mozilla/dom/PBackgroundLSSnapshot.h"
+#include "mozilla/dom/quota/QuotaCommon.h"
+#include "mozilla/dom/quota/ResultExtensions.h"
+#include "mozilla/dom/quota/ScopedLogExtraInfo.h"
 #include "nsBaseHashtable.h"
 #include "nsCOMPtr.h"
 #include "nsContentUtils.h"
@@ -383,7 +384,12 @@ nsresult LSSnapshot::SetItem(const nsAString& aKey, const nsAString& aValue,
       QM_TRY(MOZ_TO_RESULT(UpdateUsage(delta)), QM_PROPAGATE, QM_NO_CLEANUP,
              ([]() {
                static uint32_t counter = 0u;
-               const bool result = 0u != (counter & (1u + counter));
+               // To not flood the product maintenance diagnostics,
+               // this predicate qualifies an error by returning true
+               // only when counter and 1 + counter bits are like
+               // 0111... and 1000... , i.e. when counter is one less
+               // than a power of two.
+               const bool result = 0u == (counter & (1u + counter));
                ++counter;
                return result;
              }));
@@ -1078,7 +1084,7 @@ LSSnapshot::Run() {
     MOZ_ALWAYS_SUCCEEDS(mIdleTimer->InitWithNamedFuncCallback(
         IdleTimerCallback, this,
         StaticPrefs::dom_storage_snapshot_idle_timeout_ms(),
-        nsITimer::TYPE_ONE_SHOT, "LSSnapshot::IdleTimerCallback"));
+        nsITimer::TYPE_ONE_SHOT, "LSSnapshot::IdleTimerCallback"_ns));
 
     mHasPendingIdleTimerCallback = true;
   }

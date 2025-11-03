@@ -35,6 +35,23 @@ const TOPIC_MAYBE_UPDATE_USER_LANG_TAG =
 const TOPIC_APP_LOCALES_CHANGED = "intl:app-locales-changed";
 const USE_LEXICAL_SHORTLIST_PREF = "browser.translations.useLexicalShortlist";
 
+/**
+ * @typedef {object} Lazy
+ * @property {typeof setTimeout} setTimeout
+ * @property {typeof clearTimeout} clearTimeout
+ * @property {typeof console} console
+ * @property {boolean} automaticallyPopupPref
+ * @property {any} BrowserHandler
+ * @property {typeof import("resource://services-settings/remote-settings.sys.mjs").RemoteSettings} RemoteSettings
+ * @property {typeof import("chrome://global/content/translations/TranslationsTelemetry.sys.mjs").TranslationsTelemetry} TranslationsTelemetry
+ * @property {typeof import("chrome://global/content/ml/EngineProcess.sys.mjs").EngineProcess} EngineProcess
+ */
+
+/**
+ * @import {DetectionResult} from "../translations.d.ts"
+ */
+
+/** @type {Lazy} */
 const lazy = {};
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
@@ -69,7 +86,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   TranslationsTelemetry:
     "chrome://global/content/translations/TranslationsTelemetry.sys.mjs",
   TranslationsUtils:
-    "chrome://global/content/translations/TranslationsUtils.sys.mjs",
+    "chrome://global/content/translations/TranslationsUtils.mjs",
   EngineProcess: "chrome://global/content/ml/EngineProcess.sys.mjs",
 });
 
@@ -206,20 +223,17 @@ const VERIFY_SIGNATURES_FROM_FS = false;
  * @typedef {import("../translations").TranslationModelRecord} TranslationModelRecord
  * @typedef {import("../translations").RemoteSettingsClient} RemoteSettingsClient
  * @typedef {import("../translations").TranslationModelPayload} TranslationModelPayload
+ * @typedef {import("../translations").TranslationsEnginePayload} TranslationsEnginePayload
  * @typedef {import("../translations").LanguageTranslationModelFiles} LanguageTranslationModelFiles
  * @typedef {import("../translations").WasmRecord} WasmRecord
  * @typedef {import("../translations").LangTags} LangTags
  * @typedef {import("../translations").LanguagePair} LanguagePair
+ * @typedef {import("../translations").ModelLanguages} ModelLanguages
  * @typedef {import("../translations").SupportedLanguages} SupportedLanguages
  * @typedef {import("../translations").TranslationErrors} TranslationErrors
- */
-
-/**
- * @typedef {object} TranslationPair
- * @property {string} fromLanguage
- * @property {string} toLanguage
- * @property {string} [fromDisplayLanguage]
- * @property {string} [toDisplayLanguage]
+ *
+ * // Implementation exists at toolkit/content/widgets/findbar.js
+ * @typedef {any} MozFindbar
  */
 
 /**
@@ -240,9 +254,9 @@ class StatePerTopChromeWindow {
   static #states = new WeakMap();
 
   /**
-   * When reloading the page, store the translation pair that needs translating.
+   * When reloading the page, store the language pair that needs translating.
    *
-   * @type {null | TranslationPair}
+   * @type {null | LanguagePair}
    */
   translateOnPageReload = null;
 
@@ -355,8 +369,13 @@ export class TranslationsParent extends JSWindowActorParent {
    *
    *     Notes: The 2.x WASM binary introduces segmentation changes that are necessary
    *            to translate CJK languages.
+   *
+   * 3.x Wasm Major Versions
+   *
+   *   - This update introduces memory savings that required a new bergamot-translator.js
+   *     file due to ASM offsets, but makes no other changes.
    */
-  static BERGAMOT_MAJOR_VERSION = 2;
+  static BERGAMOT_MAJOR_VERSION = 3;
 
   /**
    * The BERGAMOT_MAJOR_VERSION defined above has only a single value, because there will
@@ -429,21 +448,39 @@ export class TranslationsParent extends JSWindowActorParent {
   resolveEngine = null;
 
   /**
-   * The cached URI spec where the panel was first ever shown, as determined by the
-   * browser.translations.panelShown pref.
+   * The TranslationsEngineParent instance which requests from this
+   * TranslationsParent are being handled by.
    *
-   * Holding on to this URI value allows us to show the introductory message in the panel
-   * when the panel opens, as long as the active panel is open on that particular URI.
+   * Used to ensure translations are discarded when the actor dies.
    *
-   * @type {string | null}
+   * @type {null | TranslationsEngineParent}
    */
-  firstShowUriSpec = null;
+  engineActor = null;
 
   /**
    * Do not send queries or do work when the actor is already destroyed. This flag needs
    * to be checked after calls to `await`.
    */
   #isDestroyed = false;
+
+  /**
+   * The findBar associated with this TranslationsParent actor instance.
+   * This will be null until the findBar is initialized in the current tab.
+   * If the find-in-page functionality is never used, this will never be initialized.
+   *
+   * @type {MozFindbar | null}
+   */
+  #findBar = null;
+
+  /**
+   * Returns the findBar associated with this TranslationsParent actor if one has been
+   * initialized for the current tab, otherwise null.
+   *
+   * @returns {MozFindbar | null}
+   */
+  get findBar() {
+    return this.#findBar;
+  }
 
   /**
    * There is only one static TranslationsParent for all of the top ChromeWindows.
@@ -476,18 +513,22 @@ export class TranslationsParent extends JSWindowActorParent {
 
     if (windowState.translateOnPageReload) {
       // The actor was recreated after a page reload, start the translation.
-      const { fromLanguage, toLanguage } = windowState.translateOnPageReload;
+      const languagePair = windowState.translateOnPageReload;
       windowState.translateOnPageReload = null;
 
       lazy.console.log(
-        `Translating on a page reload from "${fromLanguage}" to "${toLanguage}".`
+        `Translating on a page reload from "${lazy.TranslationsUtils.serializeLanguagePair(languagePair)}".`
       );
 
       this.translate(
-        fromLanguage,
-        toLanguage,
+        languagePair,
         false // reportAsAutoTranslate
       );
+    }
+
+    const browser = this.browsingContext.top.embedderElement;
+    if (browser) {
+      this.#registerFindBarEventListeners(browser);
     }
   }
 
@@ -640,10 +681,25 @@ export class TranslationsParent extends JSWindowActorParent {
    * Offer translations (for instance by automatically opening the popup panel) whenever
    * languages are detected, but only do it once per host per session.
    *
+   * Keep this table up to date with:
+   * browser/components/translations/tests/browser/browser_translations_full_page_language_id_behavior.js
+   *
+   * ┌──────────┬───────────┬───────────┬─────────────────────┐
+   * │ Has HTML │ Detection │ Detection │ Outcome             │
+   * │ Tag      │ Agrees    │ Confident │                     │
+   * ├──────────┼───────────┼───────────┼─────────────────────┤
+   * │ TRUE     │ TRUE      │ TRUE      │ Offer Matching Tag  │
+   * │ TRUE     │ TRUE      │ FALSE     │ Offer Matching Tag  │
+   * │ TRUE     │ FALSE     │ TRUE      │ Show Button Only    │
+   * │ TRUE     │ FALSE     │ FALSE     │ Show Button Only    │
+   * │ FALSE    │ N/A       │ TRUE      │ Offer Detected Tag  │
+   * │ FALSE    │ N/A       │ FALSE     │ Show Button Only    │
+   * └──────────┴───────────┴───────────┴─────────────────────┘
+   *
    * @param {LangTags} detectedLanguages
    */
-  maybeOfferTranslations(detectedLanguages) {
-    if (!this.browsingContext.currentWindowGlobal) {
+  async maybeOfferTranslations(detectedLanguages) {
+    if (!this.browsingContext?.currentWindowGlobal) {
       return;
     }
     if (!lazy.automaticallyPopupPref) {
@@ -666,7 +722,7 @@ export class TranslationsParent extends JSWindowActorParent {
       // behavior.
       lazy.console.log(
         "maybeOfferTranslations - Do not offer translations in automation.",
-        documentURI.spec
+        documentURI?.spec
       );
       return;
     }
@@ -683,28 +739,10 @@ export class TranslationsParent extends JSWindowActorParent {
       return;
     }
 
-    let host;
-    try {
-      host = documentURI.host;
-    } catch {
-      // nsIURI.host can throw if the URI scheme doesn't have a host. In this case
-      // do not offer a translation.
-      return;
-    }
-    if (TranslationsParent.#hostsOffered.has(host)) {
-      // This host was already offered a translation.
-      lazy.console.log(
-        "maybeOfferTranslations - Host already offered a translation, so skip.",
-        documentURI.spec
-      );
-      return;
-    }
     const browser = this.browsingContext.top.embedderElement;
     if (!browser) {
       return;
     }
-    TranslationsParent.#hostsOffered.add(host);
-    const { CustomEvent } = browser.ownerGlobal;
 
     if (
       TranslationsParent.shouldNeverTranslateLanguage(
@@ -713,14 +751,14 @@ export class TranslationsParent extends JSWindowActorParent {
     ) {
       lazy.console.log(
         `maybeOfferTranslations - Should never translate language. "${detectedLanguages.docLangTag}"`,
-        documentURI.spec
+        documentURI?.spec
       );
       return;
     }
     if (this.shouldNeverTranslateSite()) {
       lazy.console.log(
         "maybeOfferTranslations - Should never translate site.",
-        documentURI.spec
+        documentURI?.spec
       );
       return;
     }
@@ -733,29 +771,140 @@ export class TranslationsParent extends JSWindowActorParent {
     ) {
       lazy.console.error(
         "maybeOfferTranslations - The document and user lang tag are the same, not offering a translation.",
-        documentURI.spec
+        documentURI?.spec
       );
       return;
     }
+
+    // Before offering this translation, do a final language detection of the page.
+    // Frequently pages' lang attributes are mislabeled. If there is a mismatch between
+    // the identified and declared language, the translation icon will be shown, but the
+    // popup will not be shown.
+    if (detectedLanguages.htmlLangAttribute && !detectedLanguages.identified) {
+      // Compare language langTagsMatch
+      detectedLanguages.identified = await this.queryIdentifyLanguage();
+
+      if (
+        !lazy.TranslationsUtils.langTagsMatch(
+          detectedLanguages.identified.language,
+          detectedLanguages.docLangTag
+        )
+      ) {
+        detectedLanguages.identified.language = Intl.getCanonicalLocales(
+          detectedLanguages.identified.language
+        )[0];
+        if (
+          !lazy.TranslationsUtils.langTagsMatch(
+            detectedLanguages.identified.language,
+            detectedLanguages.docLangTag
+          )
+        ) {
+          if (!detectedLanguages.identified.confident) {
+            lazy.console.log(
+              "The identified language was not confident, and the language tags don't match so don't offer a translation.",
+              this.languageState.detectedLanguages
+            );
+            return;
+          }
+
+          // The identified language and the declared document language do not match,
+          // but we are confident in the results of the contents of the page.
+
+          const originalDocLangTag = detectedLanguages.docLangTag;
+          // We support the identified language, use that as the preferred target
+          // language. Duplicate the object so that it will be dispatched to any
+          // consumers that are using it.
+          detectedLanguages = {
+            ...detectedLanguages,
+            docLangTag: detectedLanguages.identified.language,
+          };
+          this.languageState.detectedLanguages = detectedLanguages;
+
+          if (originalDocLangTag) {
+            lazy.console.log(
+              "maybeOfferTranslations - The document language tag was changed, but there was an original language, so don't offer.",
+              documentURI?.spec,
+              detectedLanguages
+            );
+            return;
+          }
+
+          if (
+            !TranslationsParent.findCompatibleSourceLangTagSync(
+              detectedLanguages.identifiedLangTag,
+              await TranslationsParent.getNonPivotLanguagePairs()
+            )
+          ) {
+            lazy.console.log(
+              "maybeOfferTranslations - There was no original language tag, but the detected language is not supported.",
+              documentURI?.spec,
+              detectedLanguages
+            );
+            return;
+          }
+        }
+      }
+      if (detectedLanguages.identified) {
+        // Since we've performed a language identification, and the html lang
+        // attribute matches, we should mark the identification as confident.
+        detectedLanguages.identified.confident = true;
+      }
+    }
+
+    if (
+      detectedLanguages.identified &&
+      !detectedLanguages.identified.confident
+    ) {
+      lazy.console.log(
+        "maybeOfferTranslations - The identified language was not confident.",
+        documentURI?.spec
+      );
+      return;
+    }
+
+    // Do the host check after the language identify check so that the translations popup
+    // will update the language correctly.
+    let host;
+    try {
+      host = documentURI?.host;
+    } catch {
+      // nsIURI.host can throw if the URI scheme doesn't have a host. In this case
+      // do not offer a translation.
+    }
+    if (!host) {
+      return;
+    }
+    if (TranslationsParent.#hostsOffered.has(host)) {
+      // This host was already offered a translation.
+      lazy.console.log(
+        "maybeOfferTranslations - Host already offered a translation, so skip.",
+        documentURI?.spec
+      );
+      return;
+    }
+    TranslationsParent.#hostsOffered.add(host);
 
     // Only offer the translation if it's still the current page.
     let isCurrentPage = false;
     if (AppConstants.platform !== "android") {
       isCurrentPage =
-        documentURI.spec ===
-        this.browsingContext.topChromeWindow.gBrowser.selectedBrowser
+        documentURI?.spec ===
+        this.browsingContext.topChromeWindow?.gBrowser.selectedBrowser
           .documentURI.spec;
     } else {
       // In Android, the active window is the active tab.
-      isCurrentPage = documentURI.spec === browser.documentURI.spec;
+      isCurrentPage = documentURI?.spec === browser.documentURI?.spec;
     }
     if (isCurrentPage) {
       lazy.console.log(
         "maybeOfferTranslations - Offering a translation",
-        documentURI.spec,
+        documentURI?.spec,
         detectedLanguages
       );
 
+      /* eslint-disable-next-line no-shadow */
+      // @ts-ignore
+      const { CustomEvent } = browser.ownerGlobal;
       browser.dispatchEvent(
         new CustomEvent("TranslationsParent:OfferTranslation", {
           bubbles: true,
@@ -859,6 +1008,7 @@ export class TranslationsParent extends JSWindowActorParent {
       case "https":
       case "http":
       case "file":
+      case "moz-extension":
         return false;
     }
     return true;
@@ -903,7 +1053,7 @@ export class TranslationsParent extends JSWindowActorParent {
 
   /**
    * The "Accept-Language" values that the localizer or user has indicated for
-   * the preferences for the web. https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept-Language
+   * the preferences for the web. https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Accept-Language
    *
    * Note that this preference always has English in the fallback chain, even if the
    * user doesn't actually speak English, and to other languages they potentially do
@@ -976,6 +1126,15 @@ export class TranslationsParent extends JSWindowActorParent {
     ].reverse();
 
     return TranslationsParent.#mostRecentTargetLanguages;
+  }
+
+  /**
+   * Returns true if the active user has ever triggered a translation request, otherwise false.
+   *
+   * @returns {boolean}
+   */
+  static hasUserEverTranslated() {
+    return !!TranslationsParent.#getMostRecentTargetLanguages().length;
   }
 
   /**
@@ -1076,6 +1235,113 @@ export class TranslationsParent extends JSWindowActorParent {
   }
 
   /**
+   * @param {CustomEvent} event
+   */
+  handleEvent(event) {
+    if (this.#isDestroyed) {
+      return;
+    }
+
+    const { type } = event;
+
+    switch (type) {
+      case "TabFindInitialized": {
+        const browser = event.target.linkedBrowser;
+        this.#registerFindBarEventListeners(browser);
+        break;
+      }
+      case "SwapDocShells": {
+        const newBrowser = event.detail;
+        newBrowser.addEventListener(
+          "EndSwapDocShells",
+          () => {
+            this.#registerFindBarEventListeners(newBrowser);
+          },
+          { once: true }
+        );
+        break;
+      }
+      case "findbaropen": {
+        this.sendAsyncMessage("Translations:FindBarOpen");
+        break;
+      }
+      case "findbarclose": {
+        this.sendAsyncMessage("Translations:FindBarClose");
+        break;
+      }
+    }
+  }
+
+  /**
+   * Registers event listeners related to the FindBar associated with the current tab.
+   *
+   * If the FindBar has been initialized, we need to listen for it to open or close.
+   * If it hasn't been initialized, we need to listen for it to be initialized.
+   *
+   * We also ned to handle the SwapDocShells event, in which case we may need to
+   * associate with a new FindBar in the new DocShell.
+   *
+   * @param {any} browser
+   */
+  #registerFindBarEventListeners(browser) {
+    if (AppConstants.platform === "android") {
+      return;
+    }
+
+    const tabBrowser = browser.getTabBrowser();
+    const tab = tabBrowser.getTabForBrowser(browser);
+    const findBar = tabBrowser.getCachedFindBar(tab);
+
+    if (findBar) {
+      // This tab already has an initialized find bar, so
+      // so we can hook up event listeners directly.
+      this.#findBar = findBar;
+      findBar.addEventListener("findbaropen", this, { capture: true });
+      findBar.addEventListener("findbarclose", this, { capture: true });
+    } else {
+      // Otherwise we need to listen for a find bar to be
+      // initialized for this tab, and then we will hook
+      // up the event listeners above.
+      tab.addEventListener("TabFindInitialized", this, { once: true });
+    }
+
+    // Finally, if we swap doc shells, we will need to update
+    // which find bar the TranslationsParent actor is bound to.
+    browser.addEventListener("SwapDocShells", this, { capture: true });
+  }
+
+  /**
+   * Removes all event listeners associated with the FindBar in this tab.
+   */
+  #removeFindBarEventListeners() {
+    if (AppConstants.platform === "android") {
+      return;
+    }
+
+    if (this.#findBar) {
+      this.#findBar.removeEventListener("findbaropen", this);
+      this.#findBar.removeEventListener("findbarclose", this);
+      this.#findBar = null;
+      return;
+    }
+
+    // This tab has not initialized a find bar yet, so
+    // we need to remove our event listener that will
+    // register the other find-bar listeners when it does.
+    const browser = this.browsingContext?.top.embedderElement;
+
+    if (!browser) {
+      return;
+    }
+
+    const tabBrowser = browser.getTabBrowser();
+    const tab = tabBrowser.getTabForBrowser(browser);
+
+    tab.removeEventListener("TabFindInitialized", this);
+    browser.removeEventListener("SwapDocShells", this);
+  }
+
+  /**
    * Observes notifications from a given subject, handling them according to the topic.
    *
    * @param {nsISupports} subject
@@ -1134,15 +1400,13 @@ export class TranslationsParent extends JSWindowActorParent {
       case TOPIC_TRANSLATIONS_PREF_CHANGED: {
         switch (data) {
           case USE_LEXICAL_SHORTLIST_PREF: {
-            TranslationsParent.#invalidateTranslationModelRecords();
-
             // This is an extreme edge case where someone would flip the useLexicalShortlist
             // pref during an active translation. Most people will not be flipping this pref
             // at all, much less during a translation. But if it does happen, we should destroy
             // the current engine to be rebuilt with the new configuration.
-            lazy.EngineProcess.destroyTranslationsEngine().catch(error =>
-              lazy.console.error(error)
-            );
+            lazy.EngineProcess.destroyTranslationsEngine()
+              .catch(error => lazy.console.error(error))
+              .finally(TranslationsParent.#invalidateTranslationModelRecords);
 
             break;
           }
@@ -1214,8 +1478,7 @@ export class TranslationsParent extends JSWindowActorParent {
   /**
    * Requests a new translations port.
    *
-   * @param {string} fromLanguage - The BCP-47 from-language tag.
-   * @param {string} toLanguage - The BCP-47 to-language tag.
+   * @param {LanguagePair} languagePair
    * @param {TranslationsParent} [translationsParent] - A TranslationsParent actor instance.
    *   NOTE: This value should be provided only if your port is associated with Full Page Translations.
    *   This will associate this translations port with the TranslationsParent actor instance, which will mean that changes
@@ -1223,11 +1486,7 @@ export class TranslationsParent extends JSWindowActorParent {
    *
    * @returns {Promise<MessagePort | undefined>} The port for communication with the translation engine, or undefined on failure.
    */
-  static async requestTranslationsPort(
-    fromLanguage,
-    toLanguage,
-    translationsParent
-  ) {
+  static async requestTranslationsPort(languagePair, translationsParent) {
     let translationsEngineParent;
     try {
       translationsEngineParent =
@@ -1237,12 +1496,17 @@ export class TranslationsParent extends JSWindowActorParent {
       return undefined;
     }
 
+    if (translationsParent) {
+      // NOTE: It's OK if this overrides an existing engine actor reference, as
+      // only one TranslationsEngineParent instance may be active at a time.
+      translationsParent.engineActor = translationsEngineParent;
+    }
+
     // The MessageChannel will be used for communicating directly between the content
     // process and the engine's process.
     const { port1, port2 } = new MessageChannel();
     translationsEngineParent.startTranslation(
-      fromLanguage,
-      toLanguage,
+      languagePair,
       port1,
       translationsParent
     );
@@ -1251,11 +1515,15 @@ export class TranslationsParent extends JSWindowActorParent {
   }
 
   async receiveMessage({ name, data }) {
+    if (this.#isDestroyed) {
+      return undefined;
+    }
+
     switch (name) {
       case "Translations:ReportLangTags": {
-        const { documentElementLang, href } = data;
+        const { htmlLangAttribute, href } = data;
         const detectedLanguages = await this.getDetectedLanguages(
-          documentElementLang,
+          htmlLangAttribute,
           href
         ).catch(error => {
           // Detecting the languages can fail if the page gets destroyed before it
@@ -1265,6 +1533,10 @@ export class TranslationsParent extends JSWindowActorParent {
           lazy.console.log("Failed to get the detected languages.", error);
         });
 
+        if (this.#isDestroyed) {
+          return undefined;
+        }
+
         if (!detectedLanguages) {
           // The actor was already destroyed, and the detectedLanguages weren't reported
           // in time.
@@ -1273,22 +1545,34 @@ export class TranslationsParent extends JSWindowActorParent {
 
         this.languageState.detectedLanguages = detectedLanguages;
 
-        if (this.shouldAutoTranslate(detectedLanguages)) {
+        if (await this.shouldAutoTranslate(detectedLanguages)) {
+          if (this.#isDestroyed) {
+            return undefined;
+          }
+
           this.translate(
-            detectedLanguages.docLangTag,
-            detectedLanguages.userLangTag,
+            {
+              sourceLanguage: detectedLanguages.docLangTag,
+              targetLanguage: detectedLanguages.userLangTag,
+            },
             true // reportAsAutoTranslate
           );
         } else {
-          this.maybeOfferTranslations(detectedLanguages);
+          if (this.#isDestroyed) {
+            return undefined;
+          }
+
+          this.maybeOfferTranslations(detectedLanguages).catch(error =>
+            lazy.console.error(error)
+          );
         }
         return undefined;
       }
       case "Translations:RequestPort": {
-        const { requestedTranslationPair } = this.languageState;
-        if (!requestedTranslationPair) {
+        const { requestedLanguagePair } = this.languageState;
+        if (!requestedLanguagePair) {
           lazy.console.error(
-            "A port was requested but no translation pair was previously requested"
+            "A port was requested but no language pair was previously requested"
           );
           return undefined;
         }
@@ -1304,16 +1588,18 @@ export class TranslationsParent extends JSWindowActorParent {
           );
         }
 
-        const { fromLanguage, toLanguage } = requestedTranslationPair;
         const port = await TranslationsParent.requestTranslationsPort(
-          fromLanguage,
-          toLanguage,
+          requestedLanguagePair,
           this
         );
 
+        if (this.#isDestroyed) {
+          return undefined;
+        }
+
         if (!port) {
           lazy.console.error(
-            `Failed to create a translations port for language pair: (${fromLanguage} -> ${toLanguage})`
+            `Failed to create a translations port for language pair: ${lazy.TranslationsUtils.serializeLanguagePair(requestedLanguagePair)}`
           );
           return undefined;
         }
@@ -1334,11 +1620,14 @@ export class TranslationsParent extends JSWindowActorParent {
   }
 
   /**
-   * @param {string} fromLanguage
-   * @param {string} toLanguage
+   * Retrieves the payload required to construct the TranslationsEngine for the given language pair.
+   *
+   * @param {LanguagePair} languagePair
+   *
+   * @returns {Promise<TranslationsEnginePayload>}
    */
-  static async getTranslationsEnginePayload(fromLanguage, toLanguage) {
-    const wasmStartTime = Cu.now();
+  static async getTranslationsEnginePayload(languagePair) {
+    const wasmStartTime = ChromeUtils.now();
     const bergamotWasmArrayBufferPromise =
       TranslationsParent.#getBergamotWasmArrayBuffer();
     bergamotWasmArrayBufferPromise
@@ -1353,35 +1642,44 @@ export class TranslationsParent extends JSWindowActorParent {
         // Do nothing.
       });
 
-    const modelStartTime = Cu.now();
+    const modelStartTime = ChromeUtils.now();
 
-    let translationModelPayloads;
-    const nonPivotPayload = await TranslationsParent.getTranslationModelPayload(
-      fromLanguage,
-      toLanguage
-    );
-
-    if (nonPivotPayload) {
-      // A direct translation model was found for the language pair.
-      translationModelPayloads = [nonPivotPayload];
+    /** @type {TranslationModelPayload[]} */
+    const translationModelPayloads = [];
+    const { sourceLanguage, targetLanguage, sourceVariant, targetVariant } =
+      languagePair;
+    if (sourceLanguage === PIVOT_LANGUAGE) {
+      translationModelPayloads.push(
+        await TranslationsParent.getTranslationModelPayload(
+          sourceLanguage,
+          targetLanguage,
+          targetVariant
+        )
+      );
+    } else if (targetLanguage === PIVOT_LANGUAGE) {
+      translationModelPayloads.push(
+        await TranslationsParent.getTranslationModelPayload(
+          sourceLanguage,
+          targetLanguage,
+          sourceVariant
+        )
+      );
     } else {
       // No matching model was found, try to pivot between English.
-      const [payload1, payload2] = await Promise.all([
-        TranslationsParent.getTranslationModelPayload(
-          fromLanguage,
-          PIVOT_LANGUAGE
-        ),
-        TranslationsParent.getTranslationModelPayload(
-          PIVOT_LANGUAGE,
-          toLanguage
-        ),
-      ]);
-      if (!payload1 || !payload2) {
-        throw new Error(
-          `No language models were found for ${fromLanguage} to ${toLanguage}`
-        );
-      }
-      translationModelPayloads = [payload1, payload2];
+      translationModelPayloads.push(
+        ...(await Promise.all([
+          TranslationsParent.getTranslationModelPayload(
+            sourceLanguage,
+            PIVOT_LANGUAGE,
+            sourceVariant
+          ),
+          TranslationsParent.getTranslationModelPayload(
+            PIVOT_LANGUAGE,
+            targetLanguage,
+            targetVariant
+          ),
+        ]))
+      );
     }
 
     ChromeUtils.addProfilerMarker(
@@ -1420,14 +1718,17 @@ export class TranslationsParent extends JSWindowActorParent {
   }
 
   /**
-   * Creates a lookup key that is unique to each fromLanguage-toLanguage pair.
+   * Creates a lookup key that is unique to each sourceLanguage-targetLanguage pair.
    *
-   * @param {string} fromLanguage
-   * @param {string} toLanguage
+   * @param {string} sourceLanguage
+   * @param {string} targetLanguage
+   * @param {string} [variant]
    * @returns {string}
    */
-  static languagePairKey(fromLanguage, toLanguage) {
-    return `${fromLanguage},${toLanguage}`;
+  static nonPivotKey(sourceLanguage, targetLanguage, variant) {
+    return variant
+      ? `${sourceLanguage},${targetLanguage},${variant}`
+      : `${sourceLanguage},${targetLanguage}`;
   }
 
   /**
@@ -1452,23 +1753,36 @@ export class TranslationsParent extends JSWindowActorParent {
    */
   static #invalidateTranslationModelRecords() {
     TranslationsParent.#translationModelRecords = null;
+    Services.obs.notifyObservers(null, "translations:model-records-changed");
   }
 
   /**
-   * Get the list of translation pairs supported by the translations engine.
+   * Get the list of language pairs supported by the translations engine.
    *
-   * @returns {Promise<Array<LanguagePair>>}
+   * @returns {Promise<Array<NonPivotLanguagePair>>}
    */
-  static getLanguagePairs() {
+  static getNonPivotLanguagePairs() {
     if (!TranslationsParent.#languagePairs) {
       TranslationsParent.#languagePairs =
         TranslationsParent.#getTranslationModelRecords().then(records => {
           const languagePairMap = new Map();
 
-          for (const { fromLang, toLang } of records.values()) {
-            const key = TranslationsParent.languagePairKey(fromLang, toLang);
+          for (const {
+            fromLang: sourceLanguage,
+            toLang: targetLanguage,
+            variant,
+          } of records.values()) {
+            const key = TranslationsParent.nonPivotKey(
+              sourceLanguage,
+              targetLanguage,
+              variant
+            );
             if (!languagePairMap.has(key)) {
-              languagePairMap.set(key, { fromLang, toLang });
+              languagePairMap.set(key, {
+                sourceLanguage,
+                targetLanguage,
+                variant,
+              });
             }
           }
           return Array.from(languagePairMap.values());
@@ -1482,8 +1796,8 @@ export class TranslationsParent extends JSWindowActorParent {
 
   /**
    * Get the list of languages and their display names, sorted by their display names.
-   * This is more expensive of a call than getLanguagePairs since the display names
-   * are looked up.
+   * This is more expensive of a call than getNonPivotLanguagePairs since the display
+   * names are looked up.
    *
    * This is all of the information needed to render dropdowns for translation
    * language selection.
@@ -1492,16 +1806,25 @@ export class TranslationsParent extends JSWindowActorParent {
    */
   static async getSupportedLanguages() {
     await chaosMode(1 / 4);
-    const languagePairs = await TranslationsParent.getLanguagePairs();
+    const languagePairs = await TranslationsParent.getNonPivotLanguagePairs();
 
     /** @type {Set<string>} */
-    const fromLanguages = new Set();
+    const sourceLanguageKeys = new Set();
     /** @type {Set<string>} */
-    const toLanguages = new Set();
+    const targetLanguageKeys = new Set();
 
-    for (const { fromLang, toLang } of languagePairs) {
-      fromLanguages.add(fromLang);
-      toLanguages.add(toLang);
+    for (const { sourceLanguage, targetLanguage, variant } of languagePairs) {
+      if (sourceLanguage === PIVOT_LANGUAGE) {
+        // Ignore variants for the pivot language, as every variant targets English.
+        sourceLanguageKeys.add(PIVOT_LANGUAGE);
+      } else {
+        sourceLanguageKeys.add(
+          variant ? `${sourceLanguage},${variant}` : sourceLanguage
+        );
+      }
+      targetLanguageKeys.add(
+        variant ? `${targetLanguage},${variant}` : targetLanguage
+      );
     }
 
     // Build a map of the langTag to the display name.
@@ -1511,8 +1834,9 @@ export class TranslationsParent extends JSWindowActorParent {
       const languageDisplayNames =
         TranslationsParent.createLanguageDisplayNames();
 
-      for (const langTagSet of [fromLanguages, toLanguages]) {
-        for (const langTag of langTagSet.keys()) {
+      for (const langTagSet of [sourceLanguageKeys, targetLanguageKeys]) {
+        for (const langTagKey of langTagSet) {
+          const [langTag] = langTagKey.split(",");
           if (displayNames.has(langTag)) {
             continue;
           }
@@ -1521,19 +1845,31 @@ export class TranslationsParent extends JSWindowActorParent {
       }
     }
 
-    const addDisplayName = langTag => ({
-      langTag,
-      displayName: displayNames.get(langTag),
-    });
+    const addDisplayName = langTagKey => {
+      const [langTag, variant] = langTagKey.split(",");
+      let displayName = displayNames.get(langTag);
+      if (variant) {
+        // Right now if there is a variant always append the variant name, but in the
+        // future it might be a good idea to not show the variant name if there is only
+        // 1 variant for a language. For now this is only developer facing. This is also
+        // why Fluent isn't used here, as it's not exposed to end users.
+        //
+        // The display needs to work with languages that use script tags,
+        // e.g. "Chinese (Traditional) - base".
+        //      "Spanish - decoder-bigger-embeddings".
+        displayName = `${displayName} - ${variant}`;
+      }
+      return { langTag, variant, langTagKey, displayName };
+    };
 
     const sort = (a, b) => a.displayName.localeCompare(b.displayName);
 
     return {
       languagePairs,
-      fromLanguages: Array.from(fromLanguages.keys())
+      sourceLanguages: Array.from(sourceLanguageKeys.keys())
         .map(addDisplayName)
         .sort(sort),
-      toLanguages: Array.from(toLanguages.keys())
+      targetLanguages: Array.from(targetLanguageKeys.keys())
         .map(addDisplayName)
         .sort(sort),
     };
@@ -1548,8 +1884,8 @@ export class TranslationsParent extends JSWindowActorParent {
   static getLanguageList(supportedLanguages) {
     const displayNames = new Map();
     for (const languages of [
-      supportedLanguages.fromLanguages,
-      supportedLanguages.toLanguages,
+      supportedLanguages.sourceLanguages,
+      supportedLanguages.targetLanguages,
     ]) {
       for (const { langTag, displayName } of languages) {
         displayNames.set(langTag, displayName);
@@ -1597,7 +1933,7 @@ export class TranslationsParent extends JSWindowActorParent {
     fallback = "code",
     languageDisplay = "standard",
   } = {}) {
-    return new Services.intl.DisplayNames(undefined, {
+    return new Services.intl.DisplayNames(Services.locale.appLocaleAsBCP47, {
       type: "language",
       languageDisplay,
       fallback,
@@ -1966,17 +2302,16 @@ export class TranslationsParent extends JSWindowActorParent {
 
     TranslationsParent.#maybeStartObservingPrefs();
 
-    const { promise, resolve } = Promise.withResolvers();
-    const records = new Map();
-    const now = Date.now();
-    const client = TranslationsParent.#getTranslationModelsRemoteClient();
-
     // Load the models. If no data is present, then there will be an initial sync.
     // Rely on Remote Settings for the syncing strategy for receiving updates.
     lazy.console.log(`Getting remote language models.`);
+    const now = Date.now();
+
+    const { promise, resolve } = Promise.withResolvers();
+    const client = TranslationsParent.#getTranslationModelsRemoteClient();
 
     /** @type {TranslationModelRecord[]} */
-    const translationModelRecords =
+    const maxSupportedVersionRecords =
       await TranslationsParent.getMaxSupportedVersionRecords(client, {
         minSupportedMajorVersion:
           TranslationsParent.LANGUAGE_MODEL_MAJOR_VERSION_MIN,
@@ -1985,23 +2320,36 @@ export class TranslationsParent extends JSWindowActorParent {
         // Names in this collection are not unique, so we are appending the languagePairKey
         // to guarantee uniqueness.
         lookupKey: record =>
-          `${record.name}${TranslationsParent.languagePairKey(
+          `${record.name}${TranslationsParent.nonPivotKey(
             record.fromLang,
-            record.toLang
+            record.toLang,
+            record.variant
           )}`,
       });
 
-    if (translationModelRecords.length === 0) {
+    if (maxSupportedVersionRecords.length === 0) {
       throw new Error("Unable to retrieve the translation models.");
     }
 
-    for (const record of TranslationsParent.#ensureLanguagePairsHavePivots(
-      translationModelRecords
-    )) {
-      if (record.fileType === "lex" && !lazy.useLexicalShortlist) {
-        // Do not include lexical shortlists if our config is set to not use them.
-        continue;
-      }
+    // Filter out language pairs that do not have pivot coverage.
+    const pivotFilteredRecords =
+      TranslationsParent.#ensureLanguagePairsHavePivots(
+        maxSupportedVersionRecords
+      );
+
+    // Exclude the lexical shortlist records based on the pref configuration.
+    const lexFilteredRecords = lazy.useLexicalShortlist
+      ? pivotFilteredRecords
+      : pivotFilteredRecords.filter(r => r.fileType !== "lex");
+
+    // For each language-pair key, find the version of the "model" file-type record
+    // and discard records that do not match that version exactly.
+    const versionFilteredRecords =
+      TranslationsParent.#filterByModelVersion(lexFilteredRecords);
+
+    // Build a final mapping of id to record.
+    const records = new Map();
+    for (const record of versionFilteredRecords) {
       records.set(record.id, record);
     }
 
@@ -2103,6 +2451,61 @@ export class TranslationsParent extends JSWindowActorParent {
   }
 
   /**
+   * Finds the version of the "model" file-type record for each language-pair key
+   * and retains only records that match that version exactly.
+   *
+   * Even though we retrieve our records via getMaxSupportedVersionRecords(), it is
+   * possible that the maximum version for each record type is not the same. For example,
+   * if we upgraded a model from a shared-vocab configuration to a split-vocab configuration,
+   * then we might have a leftover shared "vocab" file of version `N.M`, while the rest of the
+   * newly updated files for that language pair are all at version `N.M+1`.
+   *
+   * In such a case, we want to ignore the file from the older version, since it is not
+   * intended to be utilized in the current config. The version of the "model" file-type
+   * record is guaranteed to be the exact intended version for the current configuration.
+   *
+   * @param {TranslationModelRecord[]} records
+   * @returns {TranslationModelRecord[]} The records after filtering.
+   */
+  static #filterByModelVersion(records) {
+    const recordGroups = new Map();
+    for (const record of records) {
+      const key = TranslationsParent.nonPivotKey(
+        record.fromLang,
+        record.toLang,
+        record.variant
+      );
+
+      let recordGroup = recordGroups.get(key);
+      if (!recordGroup) {
+        recordGroup = [];
+        recordGroups.set(key, recordGroup);
+      }
+
+      recordGroup.push(record);
+    }
+
+    const filteredRecords = [];
+    for (const [key, groupedRecords] of recordGroups) {
+      const modelRecordVersion = groupedRecords.find(
+        ({ fileType }) => fileType === "model"
+      )?.version;
+
+      if (!modelRecordVersion) {
+        throw new Error(`No model file found for "${key}".`);
+      }
+
+      for (const record of groupedRecords) {
+        if (record.version === modelRecordVersion) {
+          filteredRecords.push(record);
+        }
+      }
+    }
+
+    return filteredRecords;
+  }
+
+  /**
    * Lazily initializes the RemoteSettingsClient for the downloaded wasm binary data.
    *
    * @returns {RemoteSettingsClient}
@@ -2180,20 +2583,38 @@ export class TranslationsParent extends JSWindowActorParent {
         // Load the wasm binary from remote settings, if it hasn't been already.
         lazy.console.log(`Getting remote bergamot-translator wasm records.`);
 
-        /** @type {WasmRecord[]} */
-        const wasmRecords =
-          await TranslationsParent.getMaxSupportedVersionRecords(client, {
+        const getWasmRecords = () =>
+          TranslationsParent.getMaxSupportedVersionRecords(client, {
             filters: { name: "bergamot-translator" },
             minSupportedMajorVersion: TranslationsParent.BERGAMOT_MAJOR_VERSION,
             maxSupportedMajorVersion: TranslationsParent.BERGAMOT_MAJOR_VERSION,
           });
 
+        /** @type {WasmRecord[]} */
+        let wasmRecords = await getWasmRecords();
+
         if (wasmRecords.length === 0) {
-          // The remote settings client provides an empty list of records when there is
-          // an error.
-          throw new Error(
-            "Unable to get the bergamot translator from Remote Settings."
-          );
+          // No matching client was found, we need to sync to get the latest one.
+          lazy.console.log("No wasm records found, syncing the wasm client.");
+          const wasmClient =
+            await TranslationsParent.#getTranslationsWasmRemoteClient();
+          await wasmClient.sync();
+
+          lazy.console.log("Syncing the models as well.");
+          const modelsClient =
+            await TranslationsParent.#getTranslationModelsRemoteClient();
+          await modelsClient.sync();
+
+          wasmRecords = await getWasmRecords();
+
+          if (wasmRecords.length === 0) {
+            // The remote settings client provides an empty list of records when there is
+            // an error.
+            throw new Error(
+              "No bergamot-translators were found that matched the major version: " +
+                TranslationsParent.BERGAMOT_MAJOR_VERSION
+            );
+          }
         }
 
         if (wasmRecords.length > 1) {
@@ -2363,19 +2784,19 @@ export class TranslationsParent extends JSWindowActorParent {
    * This will delete a downloaded model set when it is incomplete, for example en->es (downloaded) and es->en
    * (not-downloaded) will delete en->es to clear the lingering one-sided package.
    *
-   * @returns {Set<string>}  Directional language pairs in the form of "fromLang,toLang" that indicates translation pairs that were deleted.
+   * @returns {Set<string>}  Directional language pairs in the form of "sourceLanguage,targetLanguage" that indicates language pairs that were deleted.
    */
   static async deleteCachedLanguageFiles() {
-    const languagePairs = await TranslationsParent.getLanguagePairs();
+    const languagePairs = await TranslationsParent.getNonPivotLanguagePairs();
 
     const deletionRequest = [];
     let deletedPairs = new Set();
 
-    for (const { fromLang, toLang } of languagePairs) {
+    for (const { sourceLanguage, targetLanguage } of languagePairs) {
       const { downloadedPairs, nonDownloadedPairs } =
         await TranslationsParent.getDownloadedFileStatusToAndFromPair(
-          fromLang,
-          toLang
+          sourceLanguage,
+          targetLanguage
         );
 
       if (downloadedPairs.size && nonDownloadedPairs.size) {
@@ -2384,8 +2805,8 @@ export class TranslationsParent extends JSWindowActorParent {
         downloadedPairs.forEach(langPair => deletedPairs.add(langPair));
         deletionRequest.push(
           TranslationsParent.deleteLanguageFilesToAndFromPair(
-            fromLang,
-            toLang,
+            sourceLanguage,
+            targetLanguage,
             /* deletePivots */ false
           )
         );
@@ -2405,9 +2826,9 @@ export class TranslationsParent extends JSWindowActorParent {
    *
    * @returns {object} status The status between the pairs.
    * @returns {Set<string>} status.downloadedPairs A set of strings that has directionality about what side
-   *                                                is downloaded, in the format "fromLang,toLang".
+   *                                                is downloaded, in the format "sourceLanguage,targetLanguage".
    * @returns {Set<string>} status.nonDownloadedPairs A set of strings that has directionality about what side
-   *                                                   is not downloaded, in the format "fromLang,toLang". It is possible to have files both in nonDownloadedFiles
+   *                                                   is not downloaded, in the format "sourceLanguage,targetLanguage". It is possible to have files both in nonDownloadedFiles
    *                                                   and downloadedFiles in the case of incomplete downloads.
    */
 
@@ -2430,11 +2851,19 @@ export class TranslationsParent extends JSWindowActorParent {
 
       if (isDownloaded) {
         downloadedPairs.add(
-          TranslationsParent.languagePairKey(record.fromLang, record.toLang)
+          TranslationsParent.nonPivotKey(
+            record.fromLang,
+            record.toLang,
+            record.variant
+          )
         );
       } else {
         nonDownloadedPairs.add(
-          TranslationsParent.languagePairKey(record.fromLang, record.toLang)
+          TranslationsParent.nonPivotKey(
+            record.fromLang,
+            record.toLang,
+            record.variant
+          )
         );
       }
     }
@@ -2492,12 +2921,15 @@ export class TranslationsParent extends JSWindowActorParent {
       return matchedRecords;
     }
 
-    const addLanguagePair = (fromLang, toLang) => {
+    const addLanguagePair = (sourceLanguage, targetLanguage) => {
       let matchFound = false;
       for (const record of records.values()) {
         if (
-          lazy.TranslationsUtils.langTagsMatch(record.fromLang, fromLang) &&
-          lazy.TranslationsUtils.langTagsMatch(record.toLang, toLang)
+          lazy.TranslationsUtils.langTagsMatch(
+            record.fromLang,
+            sourceLanguage
+          ) &&
+          lazy.TranslationsUtils.langTagsMatch(record.toLang, targetLanguage)
         ) {
           matchedRecords.add(record);
           matchFound = true;
@@ -2566,15 +2998,24 @@ export class TranslationsParent extends JSWindowActorParent {
    *
    * Results are only returned if the model is found.
    *
-   * @param {string} fromLanguage
-   * @param {string} toLanguage
-   * @returns {null | TranslationModelPayload}
+   * @param {string} sourceLanguage
+   * @param {string} targetLanguage
+   * @param {string} [variant]
+   * @returns {TranslationModelPayload}
    */
-  static async getTranslationModelPayload(fromLanguage, toLanguage) {
+  static async getTranslationModelPayload(
+    sourceLanguage,
+    targetLanguage,
+    variant
+  ) {
+    if (!sourceLanguage || !targetLanguage) {
+      console.error({ sourceLanguage, targetLanguage });
+      throw new Error("A source or target language was not provided.");
+    }
     const client = TranslationsParent.#getTranslationModelsRemoteClient();
 
     lazy.console.log(
-      `Beginning model downloads: "${fromLanguage}" to "${toLanguage}"`
+      `Beginning model downloads: "${sourceLanguage}" to "${targetLanguage}"`
     );
 
     const records = [
@@ -2582,7 +3023,7 @@ export class TranslationsParent extends JSWindowActorParent {
     ];
 
     /** @type {LanguageTranslationModelFiles} */
-    let results;
+    const languageModelFiles = {};
 
     // Use Promise.all to download (or retrieve from cache) the model files in parallel.
     await Promise.all(
@@ -2595,16 +3036,16 @@ export class TranslationsParent extends JSWindowActorParent {
         if (
           !lazy.TranslationsUtils.langTagsMatch(
             record.fromLang,
-            fromLanguage
+            sourceLanguage
           ) ||
-          !lazy.TranslationsUtils.langTagsMatch(record.toLang, toLanguage)
+          !lazy.TranslationsUtils.langTagsMatch(
+            record.toLang,
+            targetLanguage
+          ) ||
+          record.variant !== variant
         ) {
           // Only use models that match.
           return;
-        }
-
-        if (!results) {
-          results = {};
         }
 
         const start = Date.now();
@@ -2616,7 +3057,7 @@ export class TranslationsParent extends JSWindowActorParent {
         /** @type {{buffer: ArrayBuffer }} */
         const { buffer } = await client.attachments.download(record);
 
-        results[record.fileType] = {
+        languageModelFiles[record.fileType] = {
           buffer,
           record,
         };
@@ -2626,54 +3067,51 @@ export class TranslationsParent extends JSWindowActorParent {
           `Translation model fetched in ${duration / 1000} seconds:`,
           record.fromLang,
           record.toLang,
+          record.variant,
           record.fileType,
           record.version
         );
       })
     );
 
-    if (!results) {
-      // No model files were found, pivoting will be required.
-      return null;
-    }
-
     // Validate that all of the files we expected were actually available and
     // downloaded.
 
-    if (!results.model) {
+    if (!languageModelFiles.model) {
       throw new Error(
-        `No model file was found for "${fromLanguage}" to "${toLanguage}."`
+        `No model file was found for "${sourceLanguage}" to "${targetLanguage}."`
       );
     }
 
-    if (!results.lex && lazy.useLexicalShortlist) {
+    if (!languageModelFiles.lex && lazy.useLexicalShortlist) {
       throw new Error(
-        `No lex file was found for "${fromLanguage}" to "${toLanguage}."`
+        `No lex file was found for "${sourceLanguage}" to "${targetLanguage}."`
       );
     }
 
-    if (results.vocab) {
-      if (results.srcvocab) {
+    if (languageModelFiles.vocab) {
+      if (languageModelFiles.srcvocab) {
         throw new Error(
-          `A srcvocab and vocab file were both included for "${fromLanguage}" to "${toLanguage}." Only one is needed.`
+          `A srcvocab and vocab file were both included for "${sourceLanguage}" to "${targetLanguage}." Only one is needed.`
         );
       }
-      if (results.trgvocab) {
+      if (languageModelFiles.trgvocab) {
         throw new Error(
-          `A trgvocab and vocab file were both included for "${fromLanguage}" to "${toLanguage}." Only one is needed.`
+          `A trgvocab and vocab file were both included for "${sourceLanguage}" to "${targetLanguage}." Only one is needed.`
         );
       }
-    } else if (!results.srcvocab || !results.trgvocab) {
+    } else if (!languageModelFiles.srcvocab || !languageModelFiles.trgvocab) {
       throw new Error(
-        `No vocab files were provided for "${fromLanguage}" to "${toLanguage}."`
+        `No vocab files were provided for "${sourceLanguage}" to "${targetLanguage}."`
       );
     }
 
     /** @type {TranslationModelPayload} */
     return {
-      sourceLanguage: fromLanguage,
-      targetLanguage: toLanguage,
-      languageModelFiles: results,
+      sourceLanguage,
+      targetLanguage,
+      variant,
+      languageModelFiles,
     };
   }
 
@@ -2700,26 +3138,29 @@ export class TranslationsParent extends JSWindowActorParent {
   /**
    * Gets the expected download size that will occur (if any) if translate is called on two given languages for display purposes.
    *
-   * @param {string} fromLanguage
-   * @param {string} toLanguage
+   * @param {string} sourceLanguage
+   * @param {string} targetLanguage
    * @returns {Promise<long>} Size in bytes of the expected download. A result of 0 indicates no download is expected for the request.
    */
-  static async getExpectedTranslationDownloadSize(fromLanguage, toLanguage) {
+  static async getExpectedTranslationDownloadSize(
+    sourceLanguage,
+    targetLanguage
+  ) {
     const directSize = await this.#getModelDownloadSize(
-      fromLanguage,
-      toLanguage
+      sourceLanguage,
+      targetLanguage
     );
 
     // If a direct model is not found, then check pivots.
     if (directSize.downloadSize == 0 && !directSize.modelFound) {
       const indirectFrom = await TranslationsParent.#getModelDownloadSize(
-        fromLanguage,
+        sourceLanguage,
         PIVOT_LANGUAGE
       );
 
       const indirectTo = await TranslationsParent.#getModelDownloadSize(
         PIVOT_LANGUAGE,
-        toLanguage
+        targetLanguage
       );
 
       // Note, will also return 0 due to the models not being available as well.
@@ -2733,14 +3174,14 @@ export class TranslationsParent extends JSWindowActorParent {
   /**
    * Determines the language model download size for a specified translation for display purposes.
    *
-   * @param {string} fromLanguage
-   * @param {string} toLanguage
+   * @param {string} sourceLanguage
+   * @param {string} targetLanguage
    * @returns {Promise<{downloadSize: long, modelFound: boolean}>} Download size is the
    *   size in bytes of the estimated download for display purposes. Model found indicates
    *   a model was found. e.g., a result of {size: 0, modelFound: false} indicates no
    *   bytes to download, because a model wasn't located.
    */
-  static async #getModelDownloadSize(fromLanguage, toLanguage) {
+  static async #getModelDownloadSize(sourceLanguage, targetLanguage) {
     const client = TranslationsParent.#getTranslationModelsRemoteClient();
     const records = [
       ...(await TranslationsParent.#getTranslationModelRecords()).values(),
@@ -2764,9 +3205,9 @@ export class TranslationsParent extends JSWindowActorParent {
         if (
           !lazy.TranslationsUtils.langTagsMatch(
             record.fromLang,
-            fromLanguage
+            sourceLanguage
           ) ||
-          !lazy.TranslationsUtils.langTagsMatch(record.toLang, toLanguage)
+          !lazy.TranslationsUtils.langTagsMatch(record.toLang, targetLanguage)
         ) {
           return;
         }
@@ -2864,32 +3305,36 @@ export class TranslationsParent extends JSWindowActorParent {
   }
 
   /**
-   * @param {string} fromLanguage
-   * @param {string} toLanguage
+   * @param {LanguagePair} languagePair
    * @param {boolean} reportAsAutoTranslate - In telemetry, report this as
    *   an auto-translate.
    */
-  async translate(fromLanguage, toLanguage, reportAsAutoTranslate) {
-    if (!fromLanguage || !toLanguage) {
+  async translate(languagePair, reportAsAutoTranslate) {
+    const { sourceLanguage, targetLanguage } = languagePair;
+    if (!sourceLanguage || !targetLanguage) {
       lazy.console.error(
-        "A translation was requested but the fromLanguage or toLanguage was not set.",
-        { fromLanguage, toLanguage, reportAsAutoTranslate }
+        new Error(
+          "A translation was requested but the sourceLanguage or targetLanguage was not set."
+        ),
+        { sourceLanguage, targetLanguage, reportAsAutoTranslate }
       );
       return;
     }
-    if (lazy.TranslationsUtils.langTagsMatch(fromLanguage, toLanguage)) {
+    if (lazy.TranslationsUtils.langTagsMatch(sourceLanguage, targetLanguage)) {
       lazy.console.error(
-        "A translation was requested where the from and to language match.",
-        { fromLanguage, toLanguage, reportAsAutoTranslate }
+        new Error(
+          "A translation was requested where the source and target languages match."
+        ),
+        { sourceLanguage, targetLanguage, reportAsAutoTranslate }
       );
       return;
     }
-    if (this.languageState.requestedTranslationPair) {
+    if (this.languageState.requestedLanguagePair) {
       // This page has already been translated, restore it and translate it
       // again once the actor has been recreated.
       const windowState = this.getWindowState();
-      windowState.translateOnPageReload = { fromLanguage, toLanguage };
-      this.restorePage(fromLanguage);
+      windowState.translateOnPageReload = languagePair;
+      this.restorePage(sourceLanguage);
     } else {
       const { docLangTag } = this.languageState.detectedLanguages;
 
@@ -2902,22 +3347,18 @@ export class TranslationsParent extends JSWindowActorParent {
       // The MessageChannel will be used for communicating directly between the content
       // process and the engine's process.
       const port = await TranslationsParent.requestTranslationsPort(
-        fromLanguage,
-        toLanguage,
+        languagePair,
         this
       );
 
       if (!port) {
         lazy.console.error(
-          `Failed to create a translations port for language pair: (${fromLanguage} -> ${toLanguage})`
+          `Failed to create a translations port for language pair: (${lazy.TranslationsUtils.serializeLanguagePair(languagePair)})`
         );
         return;
       }
 
-      this.languageState.requestedTranslationPair = {
-        fromLanguage,
-        toLanguage,
-      };
+      this.languageState.requestedLanguagePair = languagePair;
 
       const preferredLanguages = TranslationsParent.getPreferredLanguages();
       const topPreferredLanguage =
@@ -2927,20 +3368,40 @@ export class TranslationsParent extends JSWindowActorParent {
 
       TranslationsParent.telemetry().onTranslate({
         docLangTag,
-        fromLanguage,
-        toLanguage,
+        sourceLanguage,
+        targetLanguage,
         topPreferredLanguage,
         autoTranslate: reportAsAutoTranslate,
         requestTarget: "full_page",
       });
 
-      TranslationsParent.storeMostRecentTargetLanguage(toLanguage);
+      TranslationsParent.storeMostRecentTargetLanguage(targetLanguage);
+
+      let isFindBarOpen;
+
+      if (this.#findBar) {
+        isFindBarOpen = !this.#findBar.hidden;
+      }
+
+      if (isFindBarOpen === undefined && AppConstants.platform !== "android") {
+        const browser = this.browsingContext?.top.embedderElement;
+        if (browser) {
+          const tabBrowser = browser.getTabBrowser();
+          const findBar = tabBrowser.getCachedFindBar();
+
+          if (findBar) {
+            isFindBarOpen = findBar.hidden;
+          } else {
+            isFindBarOpen = false;
+          }
+        }
+      }
 
       this.sendAsyncMessage(
         "Translations:TranslatePage",
         {
-          fromLanguage,
-          toLanguage,
+          isFindBarOpen,
+          languagePair,
           port,
         },
         // https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API/Transferable_objects
@@ -2959,7 +3420,7 @@ export class TranslationsParent extends JSWindowActorParent {
     const windowState = this.getWindowState();
     windowState.isPageRestored = true;
     this.languageState.hasVisibleChange = false;
-    this.languageState.requestedTranslationPair = null;
+    this.languageState.requestedLanguagePair = null;
     windowState.previousDetectedLanguages =
       this.languageState.detectedLanguages;
 
@@ -2982,12 +3443,16 @@ export class TranslationsParent extends JSWindowActorParent {
     actor?.languageState.locationChanged();
   }
 
+  /**
+   * @returns {Promise<DetectionResult>}
+   */
   async queryIdentifyLanguage() {
     if (
       TranslationsParent.isInAutomation() &&
       !TranslationsParent.#isTranslationsEngineMocked
     ) {
-      return null;
+      // In automation assume English is the language, but don't be confident.
+      return { confident: false, language: "en", languages: [] };
     }
     return this.sendQuery("Translations:IdentifyLanguage").catch(error => {
       if (this.#isDestroyed) {
@@ -3008,9 +3473,25 @@ export class TranslationsParent extends JSWindowActorParent {
   }
 
   /**
+   *
+   * Keep this table up to date with:
+   * browser/components/translations/tests/browser/browser_translations_full_page_language_id_behavior.js
+   *
+   * ┌──────────┬───────────┬───────────┬─────────────────────────────┐
+   * │ Has HTML │ Detection │ Detection │ Outcome                     │
+   * │ Tag      │ Agrees    │ Confident │                             │
+   * ├──────────┼───────────┼───────────┼─────────────────────────────┤
+   * │ TRUE     │ TRUE      │ TRUE      │ Auto Translate Matching Tag │
+   * │ TRUE     │ TRUE      │ FALSE     │ Auto Translate Matching Tag │
+   * │ TRUE     │ FALSE     │ TRUE      │ Show Button Only            │
+   * │ TRUE     │ FALSE     │ FALSE     │ Show Button Only            │
+   * │ FALSE    │ N/A       │ TRUE      │ Auto Translate Detected Tag │
+   * │ FALSE    │ N/A       │ FALSE     │ Show Button Only            │
+   * └──────────┴───────────┴───────────┴─────────────────────────────┘
+   *
    * @param {LangTags} langTags
    */
-  shouldAutoTranslate(langTags) {
+  async shouldAutoTranslate(langTags) {
     if (
       langTags.docLangTag &&
       langTags.userLangTag &&
@@ -3019,7 +3500,25 @@ export class TranslationsParent extends JSWindowActorParent {
       !TranslationsParent.shouldNeverTranslateLanguage(langTags.docLangTag) &&
       !this.shouldNeverTranslateSite()
     ) {
-      return true;
+      // Do a final check that the identified language matches the reported language
+      // tag to ensure that the page isn't reporting the incorrect languages. This
+      // check is deferred to now for performance considerations.
+      langTags.identified = await this.queryIdentifyLanguage();
+      langTags.docLangTag = langTags.identified.language;
+
+      if (
+        langTags.identified &&
+        langTags.identified.language === langTags.htmlLangAttribute
+      ) {
+        return true;
+      }
+
+      // Since there is a mismatch of the html lang attribute and the identified language,
+      // perform another check with the updated language.
+      return (
+        TranslationsParent.shouldAlwaysTranslateLanguage(langTags) &&
+        !TranslationsParent.shouldNeverTranslateLanguage(langTags.docLangTag)
+      );
     }
 
     return false;
@@ -3029,9 +3528,9 @@ export class TranslationsParent extends JSWindowActorParent {
    * Finds a compatible source language tag for translation synchronously.
    * Searches the provided language pairs for a match based on the given language tag.
    *
-   * @param {string} langTag - A BCP-47 language tag to match against source languages.
-   * @param {Array<{ fromLang: string, toLang: string }>} languagePairs - An array of language pair objects,
-   *   where each object contains `fromLang` and `toLang` properties.
+   * @param {string | null} langTag - A BCP-47 language tag to match against source languages.
+   * @param {Array<{ sourceLanguage: string, targetLanguage: string }>} languagePairs - An array of language pair objects,
+   *   where each object contains `sourceLanguage` and `targetLanguage` properties.
    * @returns {string | null} - The compatible source language tag, or `null` if no match is found.
    */
   static findCompatibleSourceLangTagSync(langTag, languagePairs) {
@@ -3039,11 +3538,11 @@ export class TranslationsParent extends JSWindowActorParent {
       return null;
     }
 
-    const langPair = languagePairs.find(({ fromLang }) =>
-      lazy.TranslationsUtils.langTagsMatch(fromLang, langTag)
+    const langPair = languagePairs.find(({ sourceLanguage }) =>
+      lazy.TranslationsUtils.langTagsMatch(sourceLanguage, langTag)
     );
 
-    return langPair?.fromLang;
+    return langPair?.sourceLanguage;
   }
 
   /**
@@ -3055,7 +3554,7 @@ export class TranslationsParent extends JSWindowActorParent {
    *   or `null` if no match is found.
    */
   static async findCompatibleSourceLangTag(langTag) {
-    const languagePairs = await TranslationsParent.getLanguagePairs();
+    const languagePairs = await TranslationsParent.getNonPivotLanguagePairs();
     return TranslationsParent.findCompatibleSourceLangTagSync(
       langTag,
       languagePairs
@@ -3067,8 +3566,8 @@ export class TranslationsParent extends JSWindowActorParent {
    * Searches the provided language pairs for a match based on the given language tag.
    *
    * @param {string} langTag - A BCP-47 language tag to match against target languages.
-   * @param {Array<{ fromLang: string, toLang: string }>} languagePairs - An array of language pair objects,
-   *   where each object contains `fromLang` and `toLang` properties.
+   * @param {Array<{ sourceLanguage: string, targetLanguage: string }>} languagePairs - An array of language pair objects,
+   *   where each object contains `sourceLanguage` and `targetLanguage` properties.
    * @returns {string | null} - The compatible target language tag, or `null` if no match is found.
    */
   static findCompatibleTargetLangTagSync(langTag, languagePairs) {
@@ -3076,11 +3575,11 @@ export class TranslationsParent extends JSWindowActorParent {
       return null;
     }
 
-    const langPair = languagePairs.find(({ toLang }) =>
-      lazy.TranslationsUtils.langTagsMatch(toLang, langTag)
+    const langPair = languagePairs.find(({ targetLanguage }) =>
+      lazy.TranslationsUtils.langTagsMatch(targetLanguage, langTag)
     );
 
-    return langPair?.toLang;
+    return langPair?.targetLanguage;
   }
 
   /**
@@ -3092,7 +3591,7 @@ export class TranslationsParent extends JSWindowActorParent {
    *   or `null` if no match is found.
    */
   static async findCompatibleTargetLangTag(langTag) {
-    const languagePairs = await TranslationsParent.getLanguagePairs();
+    const languagePairs = await TranslationsParent.getNonPivotLanguagePairs();
     return TranslationsParent.findCompatibleTargetLangTagSync(
       langTag,
       languagePairs
@@ -3111,7 +3610,7 @@ export class TranslationsParent extends JSWindowActorParent {
       excludeLangTags,
     });
 
-    const languagePairs = await TranslationsParent.getLanguagePairs();
+    const languagePairs = await TranslationsParent.getNonPivotLanguagePairs();
     for (const langTag of preferredLanguages) {
       const compatibleLangTag =
         TranslationsParent.findCompatibleTargetLangTagSync(
@@ -3131,7 +3630,7 @@ export class TranslationsParent extends JSWindowActorParent {
    * If no special cases apply, the provided language tag is returned as-is.
    *
    * @param {string} langTag - A BCP-47 language tag to evaluate and possibly refine.
-   * @returns {Promise<string>} - The refined language tag, or null if processing was interrupted.
+   * @returns {string} - The refined language tag, or null if processing was interrupted.
    */
   maybeRefineMacroLanguageTag(langTag) {
     if (langTag === "no") {
@@ -3153,12 +3652,12 @@ export class TranslationsParent extends JSWindowActorParent {
    * Returns the lang tags that should be offered for translation. This is in the parent
    * rather than the child to remove the per-content process memory allocation amount.
    *
-   * @param {string} [documentElementLang]
+   * @param {string} [htmlLangAttribute]
    * @param {string} [href]
    * @returns {Promise<LangTags | null>} - Returns null if the actor was destroyed before
    *   the result could be resolved.
    */
-  async getDetectedLanguages(documentElementLang, href) {
+  async getDetectedLanguages(htmlLangAttribute, href) {
     if (this.languageState.detectedLanguages) {
       return this.languageState.detectedLanguages;
     }
@@ -3167,24 +3666,27 @@ export class TranslationsParent extends JSWindowActorParent {
       return null;
     }
 
-    if (documentElementLang === undefined) {
-      documentElementLang = await this.queryDocumentElementLang();
+    if (htmlLangAttribute === undefined) {
+      htmlLangAttribute = await this.queryDocumentElementLang();
       if (this.#isDestroyed) {
         return null;
       }
     }
 
-    documentElementLang = this.maybeRefineMacroLanguageTag(documentElementLang);
+    htmlLangAttribute = this.maybeRefineMacroLanguageTag(htmlLangAttribute);
 
-    let languagePairs = await TranslationsParent.getLanguagePairs();
+    let languagePairs = await TranslationsParent.getNonPivotLanguagePairs();
     if (this.#isDestroyed) {
       return null;
     }
 
+    /** @type {LangTags} */
     const langTags = {
       docLangTag: null,
       userLangTag: null,
       isDocLangTagSupported: false,
+      htmlLangAttribute: htmlLangAttribute ?? null,
+      identifiedLangTag: null,
     };
 
     /**
@@ -3226,19 +3728,23 @@ export class TranslationsParent extends JSWindowActorParent {
     // First try to get the langTag from the document's markup.
     // Attempt to find a supported locale from highest specificity to lowest specificity.
     try {
-      langTags.docLangTag = new Intl.Locale(documentElementLang).baseName;
+      langTags.docLangTag = new Intl.Locale(htmlLangAttribute).baseName;
       maybeNormalizeDocLangTag();
     } catch (error) {
-      // Failed to create a locale from documentElementLang, continue on.
+      // Failed to create a locale from htmlLangAttribute, continue on.
     }
 
     if (!langTags.docLangTag) {
-      // If the document's markup had no specified langTag, attempt to identify the page's language.
-      langTags.docLangTag = await this.queryIdentifyLanguage();
+      // If the document's markup had no specified langTag, attempt to identify the
+      // page's language.
+      langTags.identified = await this.queryIdentifyLanguage();
+      langTags.docLangTag = langTags.identified.language;
+      maybeNormalizeDocLangTag();
+      langTags.identified.language = langTags.docLangTag;
+
       if (this.#isDestroyed) {
         return null;
       }
-      maybeNormalizeDocLangTag();
     }
 
     if (!langTags.docLangTag) {
@@ -3296,7 +3802,7 @@ export class TranslationsParent extends JSWindowActorParent {
 
     if (!langTags.userLangTag) {
       // No language pairs match.
-      const message = `No matching translation pairs were found for translating from "${langTags.docLangTag}".`;
+      const message = `No matching language pairs were found for translating from "${langTags.docLangTag}".`;
       ChromeUtils.addProfilerMarker(
         "TranslationsParent",
         { innerWindowId: this.innerWindowId },
@@ -3363,7 +3869,7 @@ export class TranslationsParent extends JSWindowActorParent {
    * Returns true if the current site is denied permissions to translate,
    * otherwise returns false.
    *
-   * @returns {Promise<boolean>}
+   * @returns {boolean}
    */
   shouldNeverTranslateSite() {
     const perms = Services.perms;
@@ -3645,20 +4151,9 @@ export class TranslationsParent extends JSWindowActorParent {
    * are misbehaving.
    */
   #ensureTranslationsDiscarded() {
-    if (!lazy.EngineProcess.translationsEngineParent) {
-      return;
+    if (this.engineActor && this.languageState.requestedLanguagePair) {
+      this.engineActor.discardTranslations(this.innerWindowId);
     }
-    lazy.EngineProcess.translationsEngineParent
-      // If the engine fails to load, ignore it since we are ending translations.
-      .catch(() => null)
-      .then(actor => {
-        if (actor && this.languageState.requestedTranslationPair) {
-          actor.discardTranslations(this.innerWindowId);
-        }
-      })
-      // This error will be one from the endTranslation code, which we need to
-      // surface.
-      .catch(error => lazy.console.error(error));
   }
 
   didDestroy() {
@@ -3677,6 +4172,7 @@ export class TranslationsParent extends JSWindowActorParent {
     }
 
     this.#ensureTranslationsDiscarded();
+    this.#removeFindBarEventListeners();
 
     this.#isDestroyed = true;
   }
@@ -3737,8 +4233,8 @@ class TranslationsLanguageState {
   /** @type {TranslationsParent} */
   #actor;
 
-  /** @type {TranslationPair | null} */
-  #requestedTranslationPair = null;
+  /** @type {LanguagePair | null} */
+  #requestedLanguagePair = null;
 
   /** @type {LangTags | null} */
   #detectedLanguages = null;
@@ -3759,6 +4255,8 @@ class TranslationsLanguageState {
     if (!browser) {
       return;
     }
+
+    /* eslint-disable-next-line no-shadow */
     const { CustomEvent } = browser.ownerGlobal;
     browser.dispatchEvent(
       new CustomEvent("TranslationsParent:LanguageState", {
@@ -3772,25 +4270,25 @@ class TranslationsLanguageState {
   }
 
   /**
-   * When a translation is requested, this contains the translation pair. This means
+   * When a translation is requested, this contains the language pair. This means
    * that the TranslationsChild should be creating a TranslationsDocument and keep
    * the page updated with the target language.
    *
-   * @returns {TranslationPair | null}
+   * @returns {LanguagePair | null}
    */
-  get requestedTranslationPair() {
-    return this.#requestedTranslationPair;
+  get requestedLanguagePair() {
+    return this.#requestedLanguagePair;
   }
 
-  set requestedTranslationPair(requestedTranslationPair) {
-    if (this.#requestedTranslationPair === requestedTranslationPair) {
+  set requestedLanguagePair(requestedLanguagePair) {
+    if (this.#requestedLanguagePair === requestedLanguagePair) {
       return;
     }
 
     this.#error = null;
     this.#isEngineReady = false;
-    this.#requestedTranslationPair = requestedTranslationPair;
-    this.dispatch({ reason: "requestedTranslationPair" });
+    this.#requestedLanguagePair = requestedLanguagePair;
+    this.dispatch({ reason: "requestedLanguagePair" });
   }
 
   /**
@@ -3877,8 +4375,8 @@ class TranslationsLanguageState {
       return;
     }
     this.#error = error;
-    // Setting an error invalidates the requested translation pair.
-    this.#requestedTranslationPair = null;
+    // Setting an error invalidates the requested language pair.
+    this.#requestedLanguagePair = null;
     this.#isEngineReady = false;
     this.dispatch({ reason: "error" });
   }

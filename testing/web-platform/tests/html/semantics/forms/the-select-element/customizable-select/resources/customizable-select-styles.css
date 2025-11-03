@@ -1,12 +1,13 @@
-/* These are UA styles for select and customizable select. */
-/* TODO(crbug.com/41483940): These rules will probably change here:
- * https://github.com/w3c/csswg-drafts/issues/10857 */
+/* These are standardized UA styles for base appearance select. */
 
 .customizable-select-button, .customizable-select-popover {
   box-sizing: border-box;
 }
 
 .customizable-select-popover {
+  position: fixed;
+  width: fit-content;
+  height: fit-content;
   box-sizing: border-box;
   border: 1px solid;
   padding: 0;
@@ -33,7 +34,7 @@
   padding-inline: 0.5em;
   padding-block-end: 0;
   display: flex;
-  place-items: center;
+  align-items: center;
   gap: 0.5em;
   white-space: nowrap;
 }
@@ -67,8 +68,14 @@
   /* min-size rules ensure that we meet accessibility guidelines for minimum target size.
    * https://github.com/openui/open-ui/issues/1026
    * https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html */
-  min-inline-size: 24px;
-  min-block-size: max(24px, 1lh);
+  min-inline-size: 24px; /* fallback for lack of calc-size() support */
+  min-inline-size: calc-size(auto, max(size, 24px));
+  min-block-size: max(24px, 1lh); /* fallback for lack of calc-size() support */
+  min-block-size: calc-size(auto, max(size, 24px, 1lh));
+}
+
+.customizable-select-button.disabled {
+  color: color-mix(in srgb, currentColor 50%, transparent);
 }
 
 .customizable-select-button.hover {
@@ -81,6 +88,7 @@
 
 .customizable-select-button::after {
   content: counter(fake-counter-name, disclosure-open);
+  margin-inline-start: auto;
 }
 
 .customizable-select-legend {

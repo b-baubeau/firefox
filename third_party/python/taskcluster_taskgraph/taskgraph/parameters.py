@@ -4,7 +4,6 @@
 
 import gzip
 import hashlib
-import json
 import os
 import time
 from datetime import datetime
@@ -18,7 +17,7 @@ from urllib.request import urlopen
 import mozilla_repo_urls
 from voluptuous import ALLOW_EXTRA, Any, Optional, Required, Schema
 
-from taskgraph.util import yaml
+from taskgraph.util import json, yaml
 from taskgraph.util.readonlydict import ReadOnlyDict
 from taskgraph.util.schema import validate_schema
 from taskgraph.util.taskcluster import find_task_id, get_artifact_url
@@ -29,7 +28,8 @@ class ParameterMismatch(Exception):
     """Raised when a parameters.yml has extra or missing parameters."""
 
 
-# Please keep this list sorted and in sync with docs/reference/parameters.rst
+#: Schema for base parameters.
+#: Please keep this list sorted and in sync with docs/reference/parameters.rst
 base_schema = Schema(
     {
         Required("base_repository"): str,
@@ -110,7 +110,7 @@ def _get_defaults(repo_root=None):
         "do_not_optimize": [],
         "enable_always_target": True,
         "existing_tasks": {},
-        "files_changed": repo.get_changed_files("AM"),
+        "files_changed": lambda: repo.get_changed_files("AM"),
         "filters": ["target_tasks_method"],
         "head_ref": repo.branch or repo.head_rev,
         "head_repository": repo_url,
@@ -210,7 +210,7 @@ class Parameters(ReadOnlyDict):
 
         for name, default in defaults.items():
             if name not in kwargs:
-                kwargs[name] = default
+                kwargs[name] = default() if callable(default) else default
         return kwargs
 
     def check(self):
@@ -254,8 +254,8 @@ class Parameters(ReadOnlyDict):
         :return str: The URL displaying the given path.
         """
         if self["repository_type"] == "hg":
-            if path.startswith("comm/"):
-                path = path[len("comm/") :]
+            if "comm/" in path:
+                path = path.split("comm/")[1]
                 repo = self["comm_head_repository"]
                 rev = self["comm_head_rev"]
             else:
@@ -286,8 +286,7 @@ class Parameters(ReadOnlyDict):
                 )
             else:
                 raise ParameterMismatch(
-                    "Don't know how to determine file URL for non-github"
-                    f"repo: {repo}"
+                    f"Don't know how to determine file URL for non-githubrepo: {repo}"
                 )
         else:
             raise RuntimeError(
@@ -364,10 +363,7 @@ def load_parameters_file(
 
 def parameters_loader(spec, strict=True, overrides=None):
     def get_parameters(graph_config):
-        try:
-            repo_root = graph_config.vcs_root
-        except Exception:
-            repo_root = None
+        repo_root = graph_config.vcs_root
 
         parameters = load_parameters_file(
             spec,

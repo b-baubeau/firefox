@@ -7,9 +7,9 @@
 
 ChromeUtils.defineESModuleGetters(this, {
   BrowserUsageTelemetry: "resource:///modules/BrowserUsageTelemetry.sys.mjs",
-  GroupsPanel: "resource:///modules/GroupsList.sys.mjs",
+  GroupsPanel: "moz-src:///browser/components/tabbrowser/GroupsList.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
-  TabsPanel: "resource:///modules/TabsList.sys.mjs",
+  TabsPanel: "moz-src:///browser/components/tabbrowser/TabsList.sys.mjs",
 });
 
 var gTabsPanel = {
@@ -21,7 +21,10 @@ var gTabsPanel = {
     containerTabsView: "allTabsMenu-containerTabsView",
     hiddenTabsButton: "allTabsMenu-hiddenTabsButton",
     hiddenTabsView: "allTabsMenu-hiddenTabsView",
+    hiddenTabsViewTabs: "allTabsMenu-hiddenTabsView-tabs",
+    hiddenAudioTabs: "allTabsMenu-allTabsView-hiddenAudio-tabs",
     groupsView: "allTabsMenu-groupsView",
+    groupsSubView: "allTabsMenu-groupsSubView",
   },
   _initialized: false,
   _initializedElements: false,
@@ -55,19 +58,25 @@ var gTabsPanel = {
 
     this.hiddenAudioTabsPopup = new TabsPanel({
       view: this.allTabsView,
-      insertBefore: document.getElementById("allTabsMenu-tabsSeparator"),
-      filterFn: tab => tab.hidden && tab.soundPlaying,
+      containerNode: this.hiddenAudioTabs,
+      filterFn: tab => tab.soundPlaying,
+      onlyHiddenTabs: true,
     });
     this.allTabsPanel = new TabsPanel({
       view: this.allTabsView,
       containerNode: this.allTabsViewTabs,
       filterFn: tab => !tab.hidden,
       dropIndicator: this.dropIndicator,
-      showGroups: true,
+      onlyHiddenTabs: false,
     });
     this.groupsPanel = new GroupsPanel({
       view: this.allTabsView,
       containerNode: this.groupsView,
+    });
+    this.showAllGroupsPanel = new GroupsPanel({
+      view: this.groupsSubView,
+      containerNode: document.getElementById("allTabsMenu-groupsSubView-body"),
+      showAll: true,
     });
 
     this.allTabsView.addEventListener("ViewShowing", () => {
@@ -125,6 +134,9 @@ var gTabsPanel = {
         case "allTabsMenu-syncedTabs":
           SidebarController.show("viewTabsSidebar");
           break;
+        case "allTabsMenu-groupsViewShowMore":
+          PanelUI.showSubView(this.kElements.groupsSubView, target);
+          break;
       }
     });
 
@@ -172,7 +184,9 @@ var gTabsPanel = {
 
     this.hiddenTabsPopup = new TabsPanel({
       view: this.hiddenTabsView,
-      filterFn: tab => tab.hidden && tab != FirefoxViewHandler.tab,
+      containerNode: this.hiddenTabsViewTabs,
+      filterFn: tab => tab != FirefoxViewHandler.tab,
+      onlyHiddenTabs: true,
     });
 
     this._initialized = true;
@@ -206,8 +220,9 @@ var gTabsPanel = {
   },
 
   hideAllTabsPanel() {
-    if (this.allTabsView) {
-      PanelMultiView.hidePopup(this.allTabsView.closest("panel"));
+    let panel = this.allTabsView?.closest("panel");
+    if (panel) {
+      PanelMultiView.hidePopup(panel);
     }
   },
 

@@ -7,9 +7,10 @@
 #ifndef ChildIterator_h
 #define ChildIterator_h
 
+#include <stdint.h>
+
 #include "nsIContent.h"
 #include "nsIContentInlines.h"
-#include <stdint.h>
 
 class nsIContent;
 
@@ -44,6 +45,10 @@ class FlattenedChildIterator {
   nsIContent* GetPreviousChild();
 
   bool ShadowDOMInvolved() const { return mShadowDOMInvolved; }
+
+  static uint32_t GetLength(const nsINode* aParent);
+  static Maybe<uint32_t> GetIndexOf(const nsINode* aParent,
+                                    const nsINode* aPossibleChild);
 
  protected:
   // The parent of the children being iterated. For shadow hosts this will point

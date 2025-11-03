@@ -15,19 +15,22 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.Text
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
+import mozilla.components.compose.base.Dropdown
 import mozilla.components.compose.base.annotation.FlexibleWindowLightDarkPreview
+import mozilla.components.compose.base.button.PrimaryButton
+import mozilla.components.compose.base.menu.MenuItem
+import mozilla.components.compose.base.text.Text
+import mozilla.components.compose.base.textfield.TextField
 import mozilla.components.lib.state.ext.observeAsState
 import org.mozilla.fenix.R
 import org.mozilla.fenix.compose.SwitchWithLabel
-import org.mozilla.fenix.compose.TextField
-import org.mozilla.fenix.compose.button.PrimaryButton
 import org.mozilla.fenix.compose.list.TextListItem
 import org.mozilla.fenix.debugsettings.gleandebugtools.GleanDebugToolsAction
 import org.mozilla.fenix.debugsettings.gleandebugtools.GleanDebugToolsState
@@ -38,24 +41,26 @@ import org.mozilla.fenix.theme.FirefoxTheme
  * Glean Debug Tools UI that allows for glean test pings to be sent.
  *
  * @param gleanDebugToolsStore [GleanDebugToolsStore] used to access [GleanDebugToolsState].
+ * @param modifier [Modifier] to be applied to the screen.
  */
 @Composable
 fun GleanDebugToolsScreen(
     gleanDebugToolsStore: GleanDebugToolsStore,
+    modifier: Modifier = Modifier,
 ) {
     val gleanDebugToolsState by gleanDebugToolsStore.observeAsState(gleanDebugToolsStore.state) { it }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(top = FirefoxTheme.space.small),
+            .padding(top = FirefoxTheme.layout.space.dynamic400),
     ) {
         GleanDebugLoggingSection(logPingsToConsoleEnabled = gleanDebugToolsState.logPingsToConsoleEnabled) {
             gleanDebugToolsStore.dispatch(GleanDebugToolsAction.LogPingsToConsoleToggled)
         }
 
-        Spacer(modifier = Modifier.height(FirefoxTheme.space.xSmall))
+        Spacer(modifier = Modifier.height(FirefoxTheme.layout.space.dynamic150))
 
         GleanDebugViewSection(
             buttonsEnabled = gleanDebugToolsState.isDebugTagButtonEnabled,
@@ -79,13 +84,14 @@ fun GleanDebugToolsScreen(
             gleanDebugToolsStore.dispatch(GleanDebugToolsAction.DebugViewTagChanged(newTag))
         }
 
-        Spacer(modifier = Modifier.height(FirefoxTheme.space.xSmall))
+        Spacer(modifier = Modifier.height(FirefoxTheme.layout.space.dynamic150))
 
         GleanDebugSendPingsSection(
             isButtonEnabled = gleanDebugToolsState.isDebugTagButtonEnabled,
-            onSendPendingEventPing = { gleanDebugToolsStore.dispatch(GleanDebugToolsAction.SendPendingEventPing) },
-            onSendBaselinePing = { gleanDebugToolsStore.dispatch(GleanDebugToolsAction.SendBaselinePing) },
-            onSendMetricsPing = { gleanDebugToolsStore.dispatch(GleanDebugToolsAction.SendMetricsPing) },
+            curPing = gleanDebugToolsState.pingType,
+            pingTypes = gleanDebugToolsState.pingTypes,
+            onPingItemClicked = { gleanDebugToolsStore.dispatch(GleanDebugToolsAction.ChangePingType(it)) },
+            onSendPing = { gleanDebugToolsStore.dispatch(GleanDebugToolsAction.SendPing) },
         )
     }
 }
@@ -100,7 +106,7 @@ private fun GleanDebugLoggingSection(
     SwitchWithLabel(
         label = stringResource(R.string.glean_debug_tools_log_pings_to_console),
         checked = logPingsToConsoleEnabled,
-        modifier = Modifier.padding(horizontal = FirefoxTheme.space.small),
+        modifier = Modifier.padding(horizontal = FirefoxTheme.layout.space.dynamic400),
     ) {
         onLogPingsToConsoleToggled()
     }
@@ -120,7 +126,7 @@ private fun GleanDebugViewSection(
 
     GleanDebugSectionTitle(text = stringResource(id = R.string.glean_debug_tools_debug_view_title))
 
-    Spacer(modifier = Modifier.height(FirefoxTheme.space.small))
+    Spacer(modifier = Modifier.height(FirefoxTheme.layout.space.dynamic400))
 
     TextField(
         value = debugViewTag,
@@ -136,7 +142,7 @@ private fun GleanDebugViewSection(
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = FirefoxTheme.space.small),
+            .padding(horizontal = FirefoxTheme.layout.space.dynamic400),
         isError = hasDebugViewTagError,
         keyboardOptions = KeyboardOptions(
             keyboardType = KeyboardType.Ascii,
@@ -178,29 +184,33 @@ private fun GleanDebugViewSection(
 @Composable
 private fun GleanDebugSendPingsSection(
     isButtonEnabled: Boolean,
-    onSendPendingEventPing: () -> Unit,
-    onSendBaselinePing: () -> Unit,
-    onSendMetricsPing: () -> Unit,
+    curPing: String,
+    pingTypes: List<String>,
+    onPingItemClicked: (String) -> Unit,
+    onSendPing: () -> Unit,
 ) {
     Column(
-        modifier = Modifier.padding(horizontal = FirefoxTheme.space.small),
+        modifier = Modifier.padding(horizontal = FirefoxTheme.layout.space.dynamic400),
     ) {
-        GleanTestPingButton(
-            text = stringResource(R.string.glean_debug_tools_send_pending_event_pings_button_text),
-            enabled = isButtonEnabled,
-            onClick = onSendPendingEventPing,
+        Dropdown(
+            label = "Ping Type",
+            placeholder = "",
+            dropdownItems = getPingDropdownMenu(
+                curPing = curPing,
+                pings = pingTypes,
+                onClickItem = onPingItemClicked,
+            ),
         )
 
-        GleanTestPingButton(
-            text = stringResource(R.string.glean_debug_tools_send_baseline_pings_button_text),
-            enabled = isButtonEnabled,
-            onClick = onSendBaselinePing,
-        )
+        Spacer(modifier = Modifier.height(FirefoxTheme.layout.space.dynamic400))
 
-        GleanTestPingButton(
-            text = stringResource(R.string.glean_debug_tools_send_metrics_pings_button_text),
+        PrimaryButton(
+            text = stringResource(R.string.glean_debug_tools_send_ping_button_text),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = FirefoxTheme.layout.space.dynamic200),
             enabled = isButtonEnabled,
-            onClick = onSendMetricsPing,
+            onClick = onSendPing,
         )
     }
 }
@@ -216,7 +226,7 @@ private fun GleanDebugSectionTitle(
 ) {
     Text(
         text = text,
-        modifier = Modifier.padding(horizontal = FirefoxTheme.space.small),
+        modifier = Modifier.padding(horizontal = FirefoxTheme.layout.space.dynamic400),
         color = FirefoxTheme.colors.textAccent,
         style = FirefoxTheme.typography.subtitle1,
     )
@@ -241,28 +251,15 @@ private fun GleanDebugButton(
     )
 }
 
-/**
- * The UI for a send test ping button on the Glean Debug Tools page.
- *
- * @param text The text on the button.
- * @param enabled Controls the enabled state of the list item. When `false`, the list item will not
- * be clickable.
- * @param onClick Called when the user clicks on the button.
- */
-@Composable
-private fun GleanTestPingButton(
-    text: String,
-    enabled: Boolean,
-    onClick: () -> Unit,
-) {
-    PrimaryButton(
-        text = text,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = FirefoxTheme.space.xxSmall),
-        enabled = enabled,
-        onClick = onClick,
-    )
+private fun getPingDropdownMenu(
+    curPing: String,
+    pings: List<String>,
+    onClickItem: (String) -> Unit,
+) = pings.map {
+    MenuItem.CheckableItem(
+        text = Text.String(it),
+        isChecked = it == curPing,
+    ) { onClickItem(it) }
 }
 
 @Composable
@@ -279,6 +276,12 @@ private fun GleanDebugToolsPreview() {
                     initialState = GleanDebugToolsState(
                         logPingsToConsoleEnabled = false,
                         debugViewTag = "",
+                        pingTypes = listOf(
+                            "metrics",
+                            "baseline",
+                            "ping type 3",
+                            "ping type 4",
+                        ),
                     ),
                 ),
             )

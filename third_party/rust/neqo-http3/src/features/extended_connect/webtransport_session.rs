@@ -4,11 +4,17 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::{cell::RefCell, collections::BTreeSet, mem, rc::Rc};
+use std::{
+    cell::RefCell,
+    fmt::{self, Display, Formatter},
+    mem,
+    rc::Rc,
+};
 
 use neqo_common::{qtrace, Encoder, Header, MessageType, Role};
-use neqo_qpack::{QPackDecoder, QPackEncoder};
+use neqo_qpack as qpack;
 use neqo_transport::{Connection, DatagramTracking, StreamId};
+use rustc_hash::FxHashSet as HashSet;
 
 use super::{ExtendedConnectEvents, ExtendedConnectType, SessionCloseReason};
 use crate::{
@@ -21,49 +27,50 @@ use crate::{
 };
 
 #[derive(Debug, PartialEq)]
-enum SessionState {
+enum State {
     Negotiating,
     Active,
     FinPending,
     Done,
 }
 
-impl SessionState {
+impl State {
     pub const fn closing_state(&self) -> bool {
         matches!(self, Self::FinPending | Self::Done)
     }
 }
 
 #[derive(Debug)]
-pub struct WebTransportSession {
+pub struct Session {
     control_stream_recv: Box<dyn RecvStream>,
     control_stream_send: Box<dyn SendStream>,
-    stream_event_listener: Rc<RefCell<WebTransportSessionListener>>,
-    session_id: StreamId,
-    state: SessionState,
+    stream_event_listener: Rc<RefCell<Listener>>,
+    /// The WebTransport session ID, i.e. the stream ID of the control stream.
+    id: StreamId,
+    state: State,
     frame_reader: FrameReader,
     events: Box<dyn ExtendedConnectEvents>,
-    send_streams: BTreeSet<StreamId>,
-    recv_streams: BTreeSet<StreamId>,
+    send_streams: HashSet<StreamId>,
+    recv_streams: HashSet<StreamId>,
     role: Role,
 }
 
-impl ::std::fmt::Display for WebTransportSession {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        write!(f, "WebTransportSession session={}", self.session_id)
+impl Display for Session {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "WebTransportSession session={}", self.id)
     }
 }
 
-impl WebTransportSession {
+impl Session {
     #[must_use]
     pub fn new(
         session_id: StreamId,
         events: Box<dyn ExtendedConnectEvents>,
         role: Role,
-        qpack_encoder: Rc<RefCell<QPackEncoder>>,
-        qpack_decoder: Rc<RefCell<QPackDecoder>>,
+        qpack_encoder: Rc<RefCell<qpack::Encoder>>,
+        qpack_decoder: Rc<RefCell<qpack::Decoder>>,
     ) -> Self {
-        let stream_event_listener = Rc::new(RefCell::new(WebTransportSessionListener::default()));
+        let stream_event_listener = Rc::new(RefCell::new(Listener::default()));
         Self {
             control_stream_recv: Box::new(RecvMessage::new(
                 &RecvMessageInfo {
@@ -73,7 +80,7 @@ impl WebTransportSession {
                     first_frame_type: None,
                 },
                 qpack_decoder,
-                Box::new(stream_event_listener.clone()),
+                Box::new(Rc::clone(&stream_event_listener)),
                 None,
                 PriorityHandler::new(false, Priority::default()),
             )),
@@ -82,15 +89,15 @@ impl WebTransportSession {
                 Http3StreamType::ExtendedConnect,
                 session_id,
                 qpack_encoder,
-                Box::new(stream_event_listener.clone()),
+                Box::new(Rc::clone(&stream_event_listener)),
             )),
             stream_event_listener,
-            session_id,
-            state: SessionState::Negotiating,
+            id: session_id,
+            state: State::Negotiating,
             frame_reader: FrameReader::new(),
             events,
-            send_streams: BTreeSet::new(),
-            recv_streams: BTreeSet::new(),
+            send_streams: HashSet::default(),
+            recv_streams: HashSet::default(),
             role,
         }
     }
@@ -99,35 +106,34 @@ impl WebTransportSession {
     ///
     /// This function is only called with `RecvStream` and `SendStream` that also implement
     /// the http specific functions and `http_stream()` will never return `None`.
-    #[must_use]
     pub fn new_with_http_streams(
         session_id: StreamId,
         events: Box<dyn ExtendedConnectEvents>,
         role: Role,
         mut control_stream_recv: Box<dyn RecvStream>,
         mut control_stream_send: Box<dyn SendStream>,
-    ) -> Self {
-        let stream_event_listener = Rc::new(RefCell::new(WebTransportSessionListener::default()));
+    ) -> Res<Self> {
+        let stream_event_listener = Rc::new(RefCell::new(Listener::default()));
         control_stream_recv
             .http_stream()
-            .unwrap()
-            .set_new_listener(Box::new(stream_event_listener.clone()));
+            .ok_or(Error::Internal)?
+            .set_new_listener(Box::new(Rc::clone(&stream_event_listener)));
         control_stream_send
             .http_stream()
-            .unwrap()
-            .set_new_listener(Box::new(stream_event_listener.clone()));
-        Self {
+            .ok_or(Error::Internal)?
+            .set_new_listener(Box::new(Rc::clone(&stream_event_listener)));
+        Ok(Self {
             control_stream_recv,
             control_stream_send,
             stream_event_listener,
-            session_id,
-            state: SessionState::Active,
+            id: session_id,
+            state: State::Active,
             frame_reader: FrameReader::new(),
             events,
-            send_streams: BTreeSet::new(),
-            recv_streams: BTreeSet::new(),
+            send_streams: HashSet::default(),
+            recv_streams: HashSet::default(),
             role,
-        }
+        })
     }
 
     /// # Errors
@@ -141,56 +147,55 @@ impl WebTransportSession {
     pub fn send_request(&mut self, headers: &[Header], conn: &mut Connection) -> Res<()> {
         self.control_stream_send
             .http_stream()
-            .unwrap()
+            .ok_or(Error::Internal)?
             .send_headers(headers, conn)
     }
 
     fn receive(&mut self, conn: &mut Connection) -> Res<(ReceiveOutput, bool)> {
-        qtrace!([self], "receive control data");
+        qtrace!("[{self}] receive control data");
         let (out, _) = self.control_stream_recv.receive(conn)?;
         debug_assert!(out == ReceiveOutput::NoOutput);
-        self.maybe_check_headers();
+        self.maybe_check_headers()?;
         self.read_control_stream(conn)?;
-        Ok((ReceiveOutput::NoOutput, self.state == SessionState::Done))
+        Ok((ReceiveOutput::NoOutput, self.state == State::Done))
     }
 
     fn header_unblocked(&mut self, conn: &mut Connection) -> Res<(ReceiveOutput, bool)> {
         let (out, _) = self
             .control_stream_recv
             .http_stream()
-            .unwrap()
+            .ok_or(Error::Internal)?
             .header_unblocked(conn)?;
         debug_assert!(out == ReceiveOutput::NoOutput);
-        self.maybe_check_headers();
+        self.maybe_check_headers()?;
         self.read_control_stream(conn)?;
-        Ok((ReceiveOutput::NoOutput, self.state == SessionState::Done))
+        Ok((ReceiveOutput::NoOutput, self.state == State::Done))
     }
 
-    fn maybe_update_priority(&mut self, priority: Priority) -> bool {
+    fn maybe_update_priority(&mut self, priority: Priority) -> Res<bool> {
         self.control_stream_recv
             .http_stream()
-            .unwrap()
+            .ok_or(Error::Internal)?
             .maybe_update_priority(priority)
     }
 
     fn priority_update_frame(&mut self) -> Option<HFrame> {
         self.control_stream_recv
-            .http_stream()
-            .unwrap()
+            .http_stream()?
             .priority_update_frame()
     }
 
-    fn priority_update_sent(&mut self) {
+    fn priority_update_sent(&mut self) -> Res<()> {
         self.control_stream_recv
             .http_stream()
-            .unwrap()
-            .priority_update_sent();
+            .ok_or(Error::Internal)?
+            .priority_update_sent()
     }
 
     fn send(&mut self, conn: &mut Connection) -> Res<()> {
         self.control_stream_send.send(conn)?;
         if self.control_stream_send.done() {
-            self.state = SessionState::Done;
+            self.state = State::Done;
         }
         Ok(())
     }
@@ -200,7 +205,7 @@ impl WebTransportSession {
     }
 
     fn done(&self) -> bool {
-        self.state == SessionState::Done
+        self.state == State::Done
     }
 
     fn close(&mut self, close_type: CloseType) {
@@ -208,11 +213,11 @@ impl WebTransportSession {
             return;
         }
         qtrace!("ExtendedConnect close the session");
-        self.state = SessionState::Done;
+        self.state = State::Done;
         if !close_type.locally_initiated() {
             self.events.session_end(
                 ExtendedConnectType::WebTransport,
-                self.session_id,
+                self.id,
                 SessionCloseReason::from(close_type),
                 None,
             );
@@ -222,31 +227,27 @@ impl WebTransportSession {
     /// # Panics
     ///
     /// This cannot panic because headers are checked before this function called.
-    pub fn maybe_check_headers(&mut self) {
-        if SessionState::Negotiating != self.state {
-            return;
+    pub fn maybe_check_headers(&mut self) -> Res<()> {
+        if State::Negotiating != self.state {
+            return Ok(());
         }
 
         if let Some((headers, interim, fin)) = self.stream_event_listener.borrow_mut().get_headers()
         {
-            qtrace!(
-                "ExtendedConnect response headers {:?}, fin={}",
-                headers,
-                fin
-            );
+            qtrace!("ExtendedConnect response headers {headers:?}, fin={fin}");
 
             if interim {
                 if fin {
                     self.events.session_end(
                         ExtendedConnectType::WebTransport,
-                        self.session_id,
+                        self.id,
                         SessionCloseReason::Clean {
                             error: 0,
                             message: String::new(),
                         },
                         Some(headers),
                     );
-                    self.state = SessionState::Done;
+                    self.state = State::Done;
                 }
             } else {
                 let status = headers
@@ -258,44 +259,45 @@ impl WebTransportSession {
                             None
                         }
                     })
-                    .unwrap();
+                    .ok_or(Error::Internal)?;
 
                 self.state = if (200..300).contains(&status) {
                     if fin {
                         self.events.session_end(
                             ExtendedConnectType::WebTransport,
-                            self.session_id,
+                            self.id,
                             SessionCloseReason::Clean {
                                 error: 0,
                                 message: String::new(),
                             },
                             Some(headers),
                         );
-                        SessionState::Done
+                        State::Done
                     } else {
                         self.events.session_start(
                             ExtendedConnectType::WebTransport,
-                            self.session_id,
+                            self.id,
                             status,
                             headers,
                         );
-                        SessionState::Active
+                        State::Active
                     }
                 } else {
                     self.events.session_end(
                         ExtendedConnectType::WebTransport,
-                        self.session_id,
+                        self.id,
                         SessionCloseReason::Status(status),
                         Some(headers),
                     );
-                    SessionState::Done
+                    State::Done
                 };
             }
         }
+        Ok(())
     }
 
-    pub fn add_stream(&mut self, stream_id: StreamId) {
-        if self.state == SessionState::Active {
+    pub fn add_stream(&mut self, stream_id: StreamId) -> Res<()> {
+        if self.state == State::Active {
             if stream_id.is_bidi() {
                 self.send_streams.insert(stream_id);
                 self.recv_streams.insert(stream_id);
@@ -309,10 +311,11 @@ impl WebTransportSession {
                 self.events
                     .extended_connect_new_stream(Http3StreamInfo::new(
                         stream_id,
-                        ExtendedConnectType::WebTransport.get_stream_type(self.session_id),
-                    ));
+                        ExtendedConnectType::WebTransport.get_stream_type(self.id),
+                    ))?;
             }
         }
+        Ok(())
     }
 
     pub fn remove_recv_stream(&mut self, stream_id: StreamId) {
@@ -325,10 +328,10 @@ impl WebTransportSession {
 
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        matches!(self.state, SessionState::Active)
+        matches!(self.state, State::Active)
     }
 
-    pub fn take_sub_streams(&mut self) -> (BTreeSet<StreamId>, BTreeSet<StreamId>) {
+    pub fn take_sub_streams(&mut self) -> (HashSet<StreamId>, HashSet<StreamId>) {
         (
             mem::take(&mut self.recv_streams),
             mem::take(&mut self.send_streams),
@@ -346,30 +349,26 @@ impl WebTransportSession {
                 &mut self.control_stream_recv,
             ))
             .map_err(|_| Error::HttpGeneralProtocolStream)?;
-        qtrace!([self], "Received frame: {:?} fin={}", f, fin);
+        qtrace!("[{self}] Received frame: {f:?} fin={fin}");
         if let Some(WebTransportFrame::CloseSession { error, message }) = f {
             self.events.session_end(
                 ExtendedConnectType::WebTransport,
-                self.session_id,
+                self.id,
                 SessionCloseReason::Clean { error, message },
                 None,
             );
-            self.state = if fin {
-                SessionState::Done
-            } else {
-                SessionState::FinPending
-            };
+            self.state = if fin { State::Done } else { State::FinPending };
         } else if fin {
             self.events.session_end(
                 ExtendedConnectType::WebTransport,
-                self.session_id,
+                self.id,
                 SessionCloseReason::Clean {
                     error: 0,
                     message: String::new(),
                 },
                 None,
             );
-            self.state = SessionState::Done;
+            self.state = State::Done;
         }
         Ok(())
     }
@@ -379,7 +378,7 @@ impl WebTransportSession {
     /// Return an error if the stream was closed on the transport layer, but that information is not
     /// yet consumed on the http/3 layer.
     pub fn close_session(&mut self, conn: &mut Connection, error: u32, message: &str) -> Res<()> {
-        self.state = SessionState::Done;
+        self.state = State::Done;
         let close_frame = WebTransportFrame::CloseSession {
             error,
             message: message.to_string(),
@@ -390,9 +389,9 @@ impl WebTransportSession {
             .send_data_atomic(conn, encoder.as_ref())?;
         self.control_stream_send.close(conn)?;
         self.state = if self.control_stream_send.done() {
-            SessionState::Done
+            State::Done
         } else {
-            SessionState::FinPending
+            State::FinPending
         };
         Ok(())
     }
@@ -404,16 +403,16 @@ impl WebTransportSession {
     /// # Errors
     ///
     /// Returns an error if the datagram exceeds the remote datagram size limit.
-    pub fn send_datagram(
+    pub fn send_datagram<I: Into<DatagramTracking>>(
         &self,
         conn: &mut Connection,
         buf: &[u8],
-        id: impl Into<DatagramTracking>,
+        id: I,
     ) -> Res<()> {
-        qtrace!([self], "send_datagram state={:?}", self.state);
-        if self.state == SessionState::Active {
+        qtrace!("[{self}] send_datagram state={:?}", self.state);
+        if self.state == State::Active {
             let mut dgram_data = Encoder::default();
-            dgram_data.encode_varint(self.session_id.as_u64() / 4);
+            dgram_data.encode_varint(self.id.as_u64() / 4);
             dgram_data.encode(buf);
             conn.send_datagram(dgram_data.into(), id)?;
         } else {
@@ -424,19 +423,19 @@ impl WebTransportSession {
     }
 
     pub fn datagram(&self, datagram: Vec<u8>) {
-        if self.state == SessionState::Active {
-            self.events.new_datagram(self.session_id, datagram);
+        if self.state == State::Active {
+            self.events.new_datagram(self.id, datagram);
         }
     }
 }
 
-impl Stream for Rc<RefCell<WebTransportSession>> {
+impl Stream for Rc<RefCell<Session>> {
     fn stream_type(&self) -> Http3StreamType {
         Http3StreamType::ExtendedConnect
     }
 }
 
-impl RecvStream for Rc<RefCell<WebTransportSession>> {
+impl RecvStream for Rc<RefCell<Session>> {
     fn receive(&mut self, conn: &mut Connection) -> Res<(ReceiveOutput, bool)> {
         self.borrow_mut().receive(conn)
     }
@@ -450,17 +449,17 @@ impl RecvStream for Rc<RefCell<WebTransportSession>> {
         Some(self)
     }
 
-    fn webtransport(&self) -> Option<Rc<RefCell<WebTransportSession>>> {
-        Some(self.clone())
+    fn webtransport(&self) -> Option<Rc<RefCell<Session>>> {
+        Some(Self::clone(self))
     }
 }
 
-impl HttpRecvStream for Rc<RefCell<WebTransportSession>> {
+impl HttpRecvStream for Rc<RefCell<Session>> {
     fn header_unblocked(&mut self, conn: &mut Connection) -> Res<(ReceiveOutput, bool)> {
         self.borrow_mut().header_unblocked(conn)
     }
 
-    fn maybe_update_priority(&mut self, priority: Priority) -> bool {
+    fn maybe_update_priority(&mut self, priority: Priority) -> Res<bool> {
         self.borrow_mut().maybe_update_priority(priority)
     }
 
@@ -468,12 +467,12 @@ impl HttpRecvStream for Rc<RefCell<WebTransportSession>> {
         self.borrow_mut().priority_update_frame()
     }
 
-    fn priority_update_sent(&mut self) {
-        self.borrow_mut().priority_update_sent();
+    fn priority_update_sent(&mut self) -> Res<()> {
+        self.borrow_mut().priority_update_sent()
     }
 }
 
-impl SendStream for Rc<RefCell<WebTransportSession>> {
+impl SendStream for Rc<RefCell<Session>> {
     fn send(&mut self, conn: &mut Connection) -> Res<()> {
         self.borrow_mut().send(conn)
     }
@@ -506,11 +505,11 @@ impl SendStream for Rc<RefCell<WebTransportSession>> {
 }
 
 #[derive(Debug, Default)]
-struct WebTransportSessionListener {
+struct Listener {
     headers: Option<(Vec<Header>, bool, bool)>,
 }
 
-impl WebTransportSessionListener {
+impl Listener {
     fn set_headers(&mut self, headers: Vec<Header>, interim: bool, fin: bool) {
         self.headers = Some((headers, interim, fin));
     }
@@ -520,12 +519,12 @@ impl WebTransportSessionListener {
     }
 }
 
-impl RecvStreamEvents for Rc<RefCell<WebTransportSessionListener>> {}
+impl RecvStreamEvents for Rc<RefCell<Listener>> {}
 
-impl HttpRecvStreamEvents for Rc<RefCell<WebTransportSessionListener>> {
+impl HttpRecvStreamEvents for Rc<RefCell<Listener>> {
     fn header_ready(
         &self,
-        _stream_info: Http3StreamInfo,
+        _stream_info: &Http3StreamInfo,
         headers: Vec<Header>,
         interim: bool,
         fin: bool,
@@ -536,4 +535,4 @@ impl HttpRecvStreamEvents for Rc<RefCell<WebTransportSessionListener>> {
     }
 }
 
-impl SendStreamEvents for Rc<RefCell<WebTransportSessionListener>> {}
+impl SendStreamEvents for Rc<RefCell<Listener>> {}

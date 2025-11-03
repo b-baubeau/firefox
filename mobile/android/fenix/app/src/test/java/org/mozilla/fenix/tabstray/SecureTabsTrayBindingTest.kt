@@ -6,13 +6,11 @@ package org.mozilla.fenix.tabstray
 
 import android.view.Window
 import android.view.WindowManager
-import androidx.appcompat.content.res.AppCompatResources
 import androidx.fragment.app.Fragment
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
-import io.mockk.mockkStatic
 import io.mockk.verify
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import mozilla.components.support.test.libstate.ext.waitUntilIdle
@@ -37,8 +35,6 @@ class SecureTabsTrayBindingTest {
 
     @Before
     fun setup() {
-        mockkStatic(AppCompatResources::class)
-        every { AppCompatResources.getDrawable(any(), any()) } returns mockk(relaxed = true)
         every { fragment.secure() } just Runs
         every { fragment.removeSecure() } just Runs
         every { dialog.window } returns window
@@ -57,7 +53,7 @@ class SecureTabsTrayBindingTest {
         )
 
         secureTabsTrayBinding.start()
-        tabsTrayStore.dispatch(TabsTrayAction.PageSelected(Page.positionToPage(Page.PrivateTabs.ordinal)))
+        tabsTrayStore.dispatch(TabsTrayAction.PageSelected(Page.PrivateTabs))
         tabsTrayStore.waitUntilIdle()
 
         verify { fragment.secure() }
@@ -76,7 +72,7 @@ class SecureTabsTrayBindingTest {
         every { settings.allowScreenshotsInPrivateMode } returns true
 
         secureTabsTrayBinding.start()
-        tabsTrayStore.dispatch(TabsTrayAction.PageSelected(Page.positionToPage(Page.PrivateTabs.ordinal)))
+        tabsTrayStore.dispatch(TabsTrayAction.PageSelected(Page.PrivateTabs))
         tabsTrayStore.waitUntilIdle()
 
         verify { fragment.removeSecure() }
@@ -95,7 +91,7 @@ class SecureTabsTrayBindingTest {
         )
 
         secureTabsTrayBinding.start()
-        tabsTrayStore.dispatch(TabsTrayAction.PageSelected(Page.positionToPage(Page.NormalTabs.ordinal)))
+        tabsTrayStore.dispatch(TabsTrayAction.PageSelected(Page.NormalTabs))
         tabsTrayStore.waitUntilIdle()
 
         verify { fragment.removeSecure() }
@@ -114,7 +110,7 @@ class SecureTabsTrayBindingTest {
         )
 
         secureTabsTrayBinding.start()
-        tabsTrayStore.dispatch(TabsTrayAction.PageSelected(Page.positionToPage(Page.NormalTabs.ordinal)))
+        tabsTrayStore.dispatch(TabsTrayAction.PageSelected(Page.NormalTabs))
         tabsTrayStore.waitUntilIdle()
 
         verify(exactly = 0) { fragment.removeSecure() }

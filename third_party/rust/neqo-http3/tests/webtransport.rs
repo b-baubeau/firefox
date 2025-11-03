@@ -4,19 +4,21 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
+#![cfg(test)]
+
 use std::{cell::RefCell, rc::Rc};
 
-use neqo_common::{event::Provider, Header};
+use neqo_common::{event::Provider as _, header::HeadersExt as _};
 use neqo_crypto::AuthenticationStatus;
 use neqo_http3::{
     Http3Client, Http3ClientEvent, Http3OrWebTransportStream, Http3Parameters, Http3Server,
     Http3ServerEvent, Http3State, WebTransportEvent, WebTransportRequest, WebTransportServerEvent,
     WebTransportSessionAcceptAction,
 };
-use neqo_transport::{StreamId, StreamType};
+use neqo_transport::{ConnectionParameters, StreamId, StreamType};
 use test_fixture::{
-    anti_replay, fixture_init, now, CountingConnectionIdGenerator, DEFAULT_ADDR, DEFAULT_ALPN_H3,
-    DEFAULT_KEYS, DEFAULT_SERVER_NAME,
+    anti_replay, exchange_packets, fixture_init, now, CountingConnectionIdGenerator, DEFAULT_ADDR,
+    DEFAULT_ALPN_H3, DEFAULT_KEYS, DEFAULT_SERVER_NAME,
 };
 
 fn connect() -> (Http3Client, Http3Server) {
@@ -42,8 +44,12 @@ fn connect() -> (Http3Client, Http3Server) {
     .expect("create a server");
     assert_eq!(client.state(), Http3State::Initializing);
     let out = client.process_output(now());
+    let out2 = client.process_output(now());
     assert_eq!(client.state(), Http3State::Initializing);
 
+    _ = server.process(out.dgram(), now());
+    let out = server.process(out2.dgram(), now());
+    let out = client.process(out.dgram(), now());
     let out = server.process(out.dgram(), now());
     let out = client.process(out.dgram(), now());
     let out = server.process(out.dgram(), now());
@@ -59,7 +65,7 @@ fn connect() -> (Http3Client, Http3Server) {
 
     assert_eq!(client.state(), Http3State::Connected);
 
-    // Exchange H3 setttings
+    // Exchange H3 settings
     loop {
         out = server.process(out, now()).dgram();
         let dgram_present = out.is_some();
@@ -71,22 +77,11 @@ fn connect() -> (Http3Client, Http3Server) {
     (client, server)
 }
 
-fn exchange_packets(client: &mut Http3Client, server: &mut Http3Server) {
-    let mut out = None;
-    loop {
-        out = client.process(out, now()).dgram();
-        out = server.process(out, now()).dgram();
-        if out.is_none() {
-            break;
-        }
-    }
-}
-
 fn create_wt_session(client: &mut Http3Client, server: &mut Http3Server) -> WebTransportRequest {
     let wt_session_id = client
         .webtransport_create_session(now(), &("https", "something.com", "/"), &[])
         .unwrap();
-    exchange_packets(client, server);
+    exchange_packets(client, server, false, None);
 
     let mut wt_server_session = None;
     while let Some(event) = server.next_event() {
@@ -96,12 +91,8 @@ fn create_wt_session(client: &mut Http3Client, server: &mut Http3Server) -> WebT
                 headers,
             }) => {
                 assert!(
-                    headers
-                        .iter()
-                        .any(|h| h.name() == ":method" && h.value() == "CONNECT")
-                        && headers
-                            .iter()
-                            .any(|h| h.name() == ":protocol" && h.value() == "webtransport")
+                    headers.contains_header(":method", "CONNECT")
+                        && headers.contains_header(":protocol", "webtransport")
                 );
                 session
                     .response(&WebTransportSessionAcceptAction::Accept)
@@ -115,19 +106,19 @@ fn create_wt_session(client: &mut Http3Client, server: &mut Http3Server) -> WebT
         }
     }
 
-    exchange_packets(client, server);
+    exchange_packets(client, server, false, None);
 
     let wt_session_negotiated_event = |e| {
         matches!(
             e,
-            Http3ClientEvent::WebTransport(WebTransportEvent::Session{
+            Http3ClientEvent::WebTransport(WebTransportEvent::NewSession{
                 stream_id,
                 status,
                 headers,
             }) if (
                 stream_id == wt_session_id &&
                 status == 200 &&
-                headers.contains(&Header::new(":status", "200"))
+                headers.contains_header(":status", "200")
             )
         )
     };
@@ -145,7 +136,7 @@ fn send_data_client(
     data: &[u8],
 ) {
     assert_eq!(client.send_data(wt_stream_id, data).unwrap(), data.len());
-    exchange_packets(client, server);
+    exchange_packets(client, server, false, None);
 }
 
 fn send_data_server(
@@ -155,7 +146,7 @@ fn send_data_server(
     data: &[u8],
 ) {
     assert_eq!(wt_stream.send_data(data).unwrap(), data.len());
-    exchange_packets(client, server);
+    exchange_packets(client, server, false, None);
 }
 
 fn receive_data_client(
@@ -172,6 +163,7 @@ fn receive_data_client(
             Http3ClientEvent::WebTransport(WebTransportEvent::NewStream { stream_id, .. }) => {
                 assert_eq!(stream_id, expected_stream_id);
                 new_stream_received = true;
+                assert!(!data_received, "expect NewStream before DataReadable");
             }
             Http3ClientEvent::DataReadable { stream_id } => {
                 assert_eq!(stream_id, expected_stream_id);
@@ -197,7 +189,7 @@ fn receive_data_server(
     expected_data: &[u8],
     expected_fin: bool,
 ) -> Http3OrWebTransportStream {
-    exchange_packets(client, server);
+    exchange_packets(client, server, false, None);
     let mut new_stream_received = false;
     let mut data_received = false;
     let mut wt_stream = None;
@@ -230,6 +222,22 @@ fn receive_data_server(
 }
 
 #[test]
+fn wt_keepalive() {
+    let (mut client, mut server) = connect();
+    let _wt_session = create_wt_session(&mut client, &mut server);
+    // Expect client and server to send PING after half of the idle timeout in order to keep
+    // connection alive.
+    assert_eq!(
+        client.process_output(now()).callback(),
+        ConnectionParameters::DEFAULT_IDLE_TIMEOUT / 2
+    );
+    assert_eq!(
+        server.process_output(now()).callback(),
+        ConnectionParameters::DEFAULT_IDLE_TIMEOUT / 2
+    );
+}
+
+#[test]
 fn wt_client_stream_uni() {
     const BUF_CLIENT: &[u8] = &[0; 10];
 
@@ -239,7 +247,7 @@ fn wt_client_stream_uni() {
         .webtransport_create_stream(wt_session.stream_id(), StreamType::UniDi)
         .unwrap();
     send_data_client(&mut client, &mut server, wt_stream, BUF_CLIENT);
-    exchange_packets(&mut client, &mut server);
+    exchange_packets(&mut client, &mut server, false, None);
     receive_data_server(&mut client, &mut server, wt_stream, true, BUF_CLIENT, false);
 }
 

@@ -5,15 +5,15 @@
 #ifndef nsTableFrame_h__
 #define nsTableFrame_h__
 
-#include "mozilla/Attributes.h"
-#include "celldata.h"
-#include "nscore.h"
-#include "nsContainerFrame.h"
-#include "nsStyleConsts.h"
-#include "nsCellMap.h"
-#include "nsGkAtoms.h"
-#include "nsDisplayList.h"
 #include "TableArea.h"
+#include "celldata.h"
+#include "mozilla/Attributes.h"
+#include "nsCellMap.h"
+#include "nsContainerFrame.h"
+#include "nsDisplayList.h"
+#include "nsGkAtoms.h"
+#include "nsStyleConsts.h"
+#include "nscore.h"
 
 struct BCPaintBorderAction;
 class nsTableCellFrame;
@@ -95,9 +95,6 @@ class nsDisplayTableBackgroundSet {
   }
 
   const ActiveScrolledRoot* GetTableASR() { return mTableASR; }
-  layers::ScrollableLayerGuid::ViewID GetScrollParentId() {
-    return mCurrentScrollParentId;
-  }
 
  private:
   // This class is only used on stack, so we don't have to worry about leaking
@@ -114,7 +111,6 @@ class nsDisplayTableBackgroundSet {
   nsTArray<nsTableColFrame*> mColumns;
   nsPoint mToReferenceFrame;
   nsRect mDirtyRect;
-  layers::ScrollableLayerGuid::ViewID mCurrentScrollParentId;
 
   const DisplayItemClipChain* mCombinedTableClipChain;
   const ActiveScrolledRoot* mTableASR;

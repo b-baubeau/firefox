@@ -23,6 +23,10 @@ export class Aggregator {
         this.#attachedViewModels.splice(i, 1);
       }
     }
+
+    if (!this.#attachedViewModels.length) {
+      this.#sources.forEach(source => source.willDestroy?.());
+    }
   }
 
   /**
@@ -94,8 +98,18 @@ export class Aggregator {
         aggregator.forEachViewModel(vm => vm.setNotification(notification));
       },
 
+      setDisplayMode(displayMode) {
+        aggregator.forEachViewModel(vm => vm.setDisplayMode(displayMode));
+      },
+
       discardChangesConfirmed() {
         aggregator.forEachViewModel(vm => vm.discardChangesConfirmed());
+      },
+
+      setPrimaryPasswordAuthenticated(isAuthenticated) {
+        aggregator.forEachViewModel(vm =>
+          vm.setPrimaryPasswordAuthenticated(isAuthenticated)
+        );
       },
     };
   }

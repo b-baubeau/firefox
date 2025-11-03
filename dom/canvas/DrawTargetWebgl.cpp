@@ -5,43 +5,88 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "DrawTargetWebglInternal.h"
-#include "SourceSurfaceWebgl.h"
-
-#include "mozilla/ClearOnShutdown.h"
-#include "mozilla/StaticPrefs_gfx.h"
-#include "mozilla/gfx/AAStroke.h"
-#include "mozilla/gfx/Blur.h"
-#include "mozilla/gfx/DrawTargetSkia.h"
-#include "mozilla/gfx/gfxVars.h"
-#include "mozilla/gfx/Helpers.h"
-#include "mozilla/gfx/HelpersSkia.h"
-#include "mozilla/gfx/Logging.h"
-#include "mozilla/gfx/PathHelpers.h"
-#include "mozilla/gfx/PathSkia.h"
-#include "mozilla/gfx/Swizzle.h"
-#include "mozilla/layers/ImageDataSerializer.h"
-#include "mozilla/layers/RemoteTextureMap.h"
-#include "mozilla/widget/ScreenManager.h"
-#include "skia/include/core/SkPixmap.h"
-#include "nsContentUtils.h"
-
+#include "FilterNodeWebgl.h"
 #include "GLContext.h"
-#include "WebGLContext.h"
-#include "WebGLChild.h"
+#include "GLScreenBuffer.h"
+#include "SharedSurface.h"
+#include "SourceSurfaceWebgl.h"
+#include "WebGL2Context.h"
 #include "WebGLBuffer.h"
+#include "WebGLChild.h"
+#include "WebGLContext.h"
 #include "WebGLFramebuffer.h"
 #include "WebGLProgram.h"
 #include "WebGLShader.h"
 #include "WebGLTexture.h"
 #include "WebGLVertexArray.h"
-
 #include "gfxPlatform.h"
+#include "mozilla/ClearOnShutdown.h"
+#include "mozilla/StaticPrefs_gfx.h"
+#include "mozilla/gfx/AAStroke.h"
+#include "mozilla/gfx/Blur.h"
+#include "mozilla/gfx/DrawTargetSkia.h"
+#include "mozilla/gfx/Helpers.h"
+#include "mozilla/gfx/HelpersSkia.h"
+#include "mozilla/gfx/Logging.h"
+#include "mozilla/gfx/PathHelpers.h"
+#include "mozilla/gfx/PathSkia.h"
+#include "mozilla/gfx/Scale.h"
+#include "mozilla/gfx/Swizzle.h"
+#include "mozilla/gfx/gfxVars.h"
+#include "mozilla/layers/ImageDataSerializer.h"
+#include "mozilla/layers/RemoteTextureMap.h"
+#include "mozilla/widget/ScreenManager.h"
+#include "nsContentUtils.h"
+#include "nsIMemoryReporter.h"
+#include "skia/include/core/SkPixmap.h"
 
 #ifdef XP_MACOSX
 #  include "mozilla/gfx/ScaledFontMac.h"
 #endif
 
 namespace mozilla::gfx {
+
+static Atomic<size_t> gReportedTextureMemory;
+static Atomic<size_t> gReportedHeapData;
+static Atomic<size_t> gReportedContextCount;
+static Atomic<size_t> gReportedTargetCount;
+
+class AcceleratedCanvas2DMemoryReporter final : public nsIMemoryReporter {
+  ~AcceleratedCanvas2DMemoryReporter() = default;
+
+ public:
+  NS_DECL_THREADSAFE_ISUPPORTS
+
+  MOZ_DEFINE_MALLOC_SIZE_OF_ON_ALLOC(MallocSizeOfOnAlloc)
+  MOZ_DEFINE_MALLOC_SIZE_OF_ON_FREE(MallocSizeOfOnFree)
+
+  NS_IMETHOD CollectReports(nsIHandleReportCallback* aHandleReport,
+                            nsISupports* aData, bool aAnonymize) override {
+    MOZ_COLLECT_REPORT("ac2d-texture-memory", KIND_OTHER, UNITS_BYTES,
+                       gReportedTextureMemory,
+                       "GPU memory used by Accelerated Canvas2D textures.");
+    MOZ_COLLECT_REPORT("explicit/ac2d/heap-resources", KIND_HEAP, UNITS_BYTES,
+                       gReportedHeapData,
+                       "Heap overhead for Accelerated Canvas2D resources.");
+    MOZ_COLLECT_REPORT("ac2d-context-count", KIND_OTHER, UNITS_COUNT,
+                       gReportedContextCount,
+                       "Number of Accelerated Canvas2D contexts.");
+    MOZ_COLLECT_REPORT("ac2d-target-count", KIND_OTHER, UNITS_COUNT,
+                       gReportedTargetCount,
+                       "Number of Accelerated Canvas2D targets.");
+    return NS_OK;
+  }
+
+  static void Register() {
+    static bool registered = false;
+    if (!registered) {
+      registered = true;
+      RegisterStrongMemoryReporter(new AcceleratedCanvas2DMemoryReporter);
+    }
+  }
+};
+
+NS_IMPL_ISUPPORTS(AcceleratedCanvas2DMemoryReporter, nsIMemoryReporter)
 
 BackingTexture::BackingTexture(const IntSize& aSize, SurfaceFormat aFormat,
                                const RefPtr<WebGLTexture>& aTexture)
@@ -155,10 +200,17 @@ DrawTargetWebgl::~DrawTargetWebgl() {
       mSkia->DetachAllSnapshots();
     }
     mSharedContext->ClearLastTexture(true);
-    mClipMask = nullptr;
+    if (mClipMask) {
+      mSharedContext->RemoveUntrackedTextureMemory(mClipMask);
+      mClipMask = nullptr;
+    }
     mFramebuffer = nullptr;
-    mTex = nullptr;
+    if (mTex) {
+      mSharedContext->RemoveUntrackedTextureMemory(mTex);
+      mTex = nullptr;
+    }
     mSharedContext->mDrawTargetCount--;
+    gReportedTargetCount--;
   }
 }
 
@@ -169,11 +221,21 @@ SharedContextWebgl::~SharedContextWebgl() {
   if (mWebgl) {
     ExitTlsScope();
     mWebgl->ActiveTexture(0);
+    gReportedContextCount--;
   }
   if (mWGRPathBuilder) {
     WGR::wgr_builder_release(mWGRPathBuilder);
     mWGRPathBuilder = nullptr;
   }
+  if (mWGROutputBuffer) {
+    RemoveHeapData(mWGROutputBuffer.get());
+    mWGROutputBuffer = nullptr;
+  }
+  if (mPathVertexBuffer) {
+    RemoveUntrackedTextureMemory(mPathVertexBuffer);
+    mPathVertexBuffer = nullptr;
+  }
+  ClearZeroBuffer();
   ClearAllTextures();
   UnlinkSurfaceTextures();
   UnlinkGlyphCaches();
@@ -212,8 +274,7 @@ inline void SharedContextWebgl::UnlinkSurfaceTexture(
     if (surface->GetType() == SurfaceType::WEBGL) {
       static_cast<SourceSurfaceWebgl*>(surface.get())->OnUnlinkTexture(this);
     }
-    surface->RemoveUserData(aHandle->IsShadow() ? &mShadowTextureKey
-                                                : &mTextureHandleKey);
+    surface->RemoveUserData(&mTextureHandleKey);
   }
 }
 
@@ -252,19 +313,85 @@ void SharedContextWebgl::ClearAllTextures() {
   }
 }
 
+static inline size_t TextureMemoryUsage(WebGLTexture* aTexture) {
+  return aTexture->MemoryUsage();
+}
+
+static inline size_t TextureMemoryUsage(WebGLBuffer* aBuffer) {
+  return aBuffer->ByteLength();
+}
+
+inline void SharedContextWebgl::AddHeapData(const void* aBuf) {
+  if (aBuf) {
+    gReportedHeapData +=
+        AcceleratedCanvas2DMemoryReporter::MallocSizeOfOnAlloc(aBuf);
+  }
+}
+
+inline void SharedContextWebgl::RemoveHeapData(const void* aBuf) {
+  if (aBuf) {
+    gReportedHeapData -=
+        AcceleratedCanvas2DMemoryReporter::MallocSizeOfOnFree(aBuf);
+  }
+}
+
+inline void SharedContextWebgl::AddUntrackedTextureMemory(size_t aBytes) {
+  gReportedTextureMemory += aBytes;
+}
+
+inline void SharedContextWebgl::RemoveUntrackedTextureMemory(size_t aBytes) {
+  gReportedTextureMemory -= aBytes;
+}
+
+template <typename T>
+inline void SharedContextWebgl::AddUntrackedTextureMemory(
+    const RefPtr<T>& aObject, size_t aBytes) {
+  size_t usedBytes = aBytes > 0 ? aBytes : TextureMemoryUsage(aObject);
+  AddUntrackedTextureMemory(usedBytes);
+  gReportedHeapData += aObject->SizeOfIncludingThis(
+      AcceleratedCanvas2DMemoryReporter::MallocSizeOfOnAlloc);
+}
+
+template <typename T>
+inline void SharedContextWebgl::RemoveUntrackedTextureMemory(
+    const RefPtr<T>& aObject, size_t aBytes) {
+  size_t usedBytes = aBytes > 0 ? aBytes : TextureMemoryUsage(aObject);
+  RemoveUntrackedTextureMemory(usedBytes);
+  gReportedHeapData -= aObject->SizeOfIncludingThis(
+      AcceleratedCanvas2DMemoryReporter::MallocSizeOfOnFree);
+}
+
+inline void SharedContextWebgl::AddTextureMemory(BackingTexture* aTexture) {
+  size_t usedBytes = aTexture->UsedBytes();
+  mTotalTextureMemory += usedBytes;
+  AddUntrackedTextureMemory(aTexture->GetWebGLTexture(), usedBytes);
+}
+
+inline void SharedContextWebgl::RemoveTextureMemory(BackingTexture* aTexture) {
+  size_t usedBytes = aTexture->UsedBytes();
+  mTotalTextureMemory -= usedBytes;
+  RemoveUntrackedTextureMemory(aTexture->GetWebGLTexture(), usedBytes);
+}
+
 // Scan through the shared texture pages looking for any that are empty and
 // delete them.
 void SharedContextWebgl::ClearEmptyTextureMemory() {
   for (auto pos = mSharedTextures.begin(); pos != mSharedTextures.end();) {
     if (!(*pos)->HasAllocatedHandles()) {
       RefPtr<SharedTexture> shared = *pos;
-      size_t usedBytes = shared->UsedBytes();
-      mEmptyTextureMemory -= usedBytes;
-      mTotalTextureMemory -= usedBytes;
+      mEmptyTextureMemory -= shared->UsedBytes();
+      RemoveTextureMemory(shared);
       pos = mSharedTextures.erase(pos);
     } else {
       ++pos;
     }
+  }
+}
+
+void SharedContextWebgl::ClearZeroBuffer() {
+  if (mZeroBuffer) {
+    RemoveUntrackedTextureMemory(mZeroBuffer);
+    mZeroBuffer = nullptr;
   }
 }
 
@@ -275,7 +402,7 @@ void SharedContextWebgl::ClearCachesIfNecessary() {
   if (!mShouldClearCaches.exchange(false)) {
     return;
   }
-  mZeroBuffer = nullptr;
+  ClearZeroBuffer();
   ClearAllTextures();
   if (mEmptyTextureMemory) {
     ClearEmptyTextureMemory();
@@ -287,8 +414,14 @@ void SharedContextWebgl::ClearCachesIfNecessary() {
 // not exceed the available texture limits and that shader creation succeeded.
 bool DrawTargetWebgl::Init(const IntSize& size, const SurfaceFormat format,
                            const RefPtr<SharedContextWebgl>& aSharedContext) {
-  MOZ_ASSERT(format == SurfaceFormat::B8G8R8A8 ||
-             format == SurfaceFormat::B8G8R8X8);
+  switch (format) {
+    case SurfaceFormat::B8G8R8A8:
+    case SurfaceFormat::B8G8R8X8:
+      break;
+    default:
+      MOZ_ASSERT_UNREACHABLE("Unsupported format for DrawTargetWebgl.");
+      return false;
+  }
 
   mSize = size;
   mFormat = format;
@@ -300,6 +433,7 @@ bool DrawTargetWebgl::Init(const IntSize& size, const SurfaceFormat format,
   }
   mSharedContext = aSharedContext;
   mSharedContext->mDrawTargetCount++;
+  gReportedTargetCount++;
 
   if (size_t(std::max(size.width, size.height)) >
       mSharedContext->mMaxTextureSize) {
@@ -316,25 +450,28 @@ bool DrawTargetWebgl::Init(const IntSize& size, const SurfaceFormat format,
     return false;
   }
 
-  size_t shmemSize = mozilla::ipc::SharedMemory::PageAlignedSize(byteSize);
+  size_t shmemSize = mozilla::ipc::shared_memory::PageAlignedSize(byteSize);
   if (NS_WARN_IF(shmemSize > UINT32_MAX)) {
     MOZ_ASSERT_UNREACHABLE("Buffer too big?");
     return false;
   }
 
-  auto shmem = MakeRefPtr<mozilla::ipc::SharedMemory>();
-  if (NS_WARN_IF(!shmem->Create(shmemSize)) ||
-      NS_WARN_IF(!shmem->Map(shmemSize))) {
+  auto handle = mozilla::ipc::shared_memory::Create(shmemSize);
+  if (NS_WARN_IF(!handle)) {
+    return false;
+  }
+  auto mapping = handle.Map();
+  if (NS_WARN_IF(!mapping)) {
     return false;
   }
 
-  mShmem = std::move(shmem);
-  mShmemSize = shmemSize;
+  mShmemHandle = std::move(handle).ToReadOnly();
+  mShmem = std::move(mapping);
 
   mSkia = new DrawTargetSkia;
   auto stride = layers::ImageDataSerializer::ComputeRGBStride(
       SurfaceFormat::B8G8R8A8, size.width);
-  if (!mSkia->Init(reinterpret_cast<uint8_t*>(mShmem->Memory()), size, stride,
+  if (!mSkia->Init(mShmem.DataAs<uint8_t>(), size, stride,
                    SurfaceFormat::B8G8R8A8, true)) {
     return false;
   }
@@ -374,6 +511,8 @@ already_AddRefed<SharedContextWebgl> SharedContextWebgl::Create() {
 }
 
 bool SharedContextWebgl::Initialize() {
+  AcceleratedCanvas2DMemoryReporter::Register();
+
   WebGLContextOptions options = {};
   options.alpha = true;
   options.depth = false;
@@ -422,6 +561,8 @@ bool SharedContextWebgl::Initialize() {
 
   mWGRPathBuilder = WGR::wgr_new_builder();
 
+  gReportedContextCount++;
+
   return true;
 }
 
@@ -431,12 +572,15 @@ inline void SharedContextWebgl::BlendFunc(GLenum aSrcFactor,
 }
 
 void SharedContextWebgl::SetBlendState(CompositionOp aOp,
-                                       const Maybe<DeviceColor>& aColor) {
-  if (aOp == mLastCompositionOp && mLastBlendColor == aColor) {
+                                       const Maybe<DeviceColor>& aColor,
+                                       uint8_t aStage) {
+  if (aOp == mLastCompositionOp && mLastBlendColor == aColor &&
+      mLastBlendStage == aStage) {
     return;
   }
   mLastCompositionOp = aOp;
   mLastBlendColor = aColor;
+  mLastBlendStage = aStage;
   // AA is not supported for all composition ops, so switching blend modes may
   // cause a toggle in AA state. Certain ops such as OP_SOURCE require output
   // alpha that is blended separately from AA coverage. This would require two
@@ -482,6 +626,24 @@ void SharedContextWebgl::SetBlendState(CompositionOp aOp,
           IsOpaque(mCurrentTarget->GetFormat()) ? LOCAL_GL_ONE : LOCAL_GL_ZERO,
           LOCAL_GL_ONE_MINUS_SRC_ALPHA);
       break;
+    case CompositionOp::OP_MULTIPLY:
+      switch (aStage) {
+        // Single stage, assume dest is opaque alpha.
+        case 0:
+          BlendFunc(LOCAL_GL_DST_COLOR, LOCAL_GL_ONE_MINUS_SRC_ALPHA);
+          break;
+        // Multi-stage, decompose into [Cs*(1 - Ad)] + [Cd*(1 - As) + Cs*Cd]
+        case 1:
+          BlendFunc(LOCAL_GL_DST_COLOR, LOCAL_GL_ONE_MINUS_SRC_ALPHA);
+          break;
+        case 2:
+          BlendFunc(LOCAL_GL_ONE_MINUS_DST_ALPHA, LOCAL_GL_ONE);
+          break;
+      }
+      break;
+    case CompositionOp::OP_SCREEN:
+      BlendFunc(LOCAL_GL_ONE, LOCAL_GL_ONE_MINUS_SRC_COLOR);
+      break;
     default:
       enabled = false;
       break;
@@ -491,17 +653,37 @@ void SharedContextWebgl::SetBlendState(CompositionOp aOp,
 }
 
 // Ensure the WebGL framebuffer is set to the current target.
-bool SharedContextWebgl::SetTarget(DrawTargetWebgl* aDT) {
+bool SharedContextWebgl::SetTarget(DrawTargetWebgl* aDT,
+                                   const RefPtr<TextureHandle>& aHandle,
+                                   const IntSize& aViewportSize) {
   if (!mWebgl || mWebgl->IsContextLost()) {
     return false;
   }
-  if (aDT != mCurrentTarget) {
+  if (aDT != mCurrentTarget || mTargetHandle != aHandle) {
     mCurrentTarget = aDT;
-    if (aDT) {
+    mTargetHandle = aHandle;
+    IntRect bounds;
+    if (aHandle) {
+      if (!mTargetFramebuffer) {
+        mTargetFramebuffer = mWebgl->CreateFramebuffer();
+      }
+      mWebgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, mTargetFramebuffer);
+
+      webgl::FbAttachInfo attachInfo;
+      attachInfo.tex = aHandle->GetBackingTexture()->GetWebGLTexture();
+      mWebgl->FramebufferAttach(LOCAL_GL_FRAMEBUFFER,
+                                LOCAL_GL_COLOR_ATTACHMENT0, LOCAL_GL_TEXTURE_2D,
+                                attachInfo);
+
+      bounds = aHandle->GetBounds();
+    } else if (aDT) {
       mWebgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, aDT->mFramebuffer);
-      mViewportSize = aDT->GetSize();
-      mWebgl->Viewport(0, 0, mViewportSize.width, mViewportSize.height);
+      bounds = aDT->GetRect();
     }
+    mViewportSize = !aViewportSize.IsEmpty() ? Min(aViewportSize, bounds.Size())
+                                             : bounds.Size();
+    mWebgl->Viewport(bounds.x, bounds.y, mViewportSize.width,
+                     mViewportSize.height);
   }
   return true;
 }
@@ -620,6 +802,10 @@ bool DrawTargetWebgl::GenerateComplexClipMask() {
   // uploading to only the clip region.
   RefPtr<DrawTargetSkia> dt = new DrawTargetSkia;
   if (!dt->Init(mClipBounds.Size(), SurfaceFormat::A8)) {
+    if (init) {
+      // Ensure that the clip mask is reinitialized on the next attempt.
+      mClipMask = nullptr;
+    }
     return false;
   }
   // Set the clip region and fill the entire inside of it
@@ -666,6 +852,9 @@ bool DrawTargetWebgl::GenerateComplexClipMask() {
   mSharedContext->SetClipRect(mClipBounds);
   // We uploaded a surface, just as if we missed the texture cache, so account
   // for that here.
+  if (init) {
+    mSharedContext->AddUntrackedTextureMemory(mClipMask);
+  }
   mProfile.OnCacheMiss();
   return !!data;
 }
@@ -708,10 +897,17 @@ bool DrawTargetWebgl::SetSimpleClipRect() {
 
 // Installs the Skia clip rectangle, if applicable, onto the shared WebGL
 // context as well as sets the WebGL framebuffer to the current target.
-bool DrawTargetWebgl::PrepareContext(bool aClipped) {
-  if (!aClipped) {
+bool DrawTargetWebgl::PrepareContext(bool aClipped,
+                                     const RefPtr<TextureHandle>& aHandle,
+                                     const IntSize& aViewportSize) {
+  if (!aClipped || aHandle) {
     // If no clipping requested, just set the clip rect to the viewport.
-    mSharedContext->SetClipRect(GetRect());
+    mSharedContext->SetClipRect(
+        aHandle
+            ? IntRect(IntPoint(), !aViewportSize.IsEmpty()
+                                      ? Min(aHandle->GetSize(), aViewportSize)
+                                      : aHandle->GetSize())
+            : GetRect());
     mSharedContext->SetNoClipMask();
     // Ensure the clip gets reset if clipping is later requested for the target.
     mRefreshClipState = true;
@@ -724,7 +920,24 @@ bool DrawTargetWebgl::PrepareContext(bool aClipped) {
     mClipChanged = false;
     mRefreshClipState = false;
   }
-  return mSharedContext->SetTarget(this);
+  return mSharedContext->SetTarget(this, aHandle, aViewportSize);
+}
+
+void SharedContextWebgl::RestoreCurrentTarget(
+    const RefPtr<WebGLTexture>& aClipMask) {
+  if (!mCurrentTarget) {
+    return;
+  }
+  mWebgl->BindFramebuffer(
+      LOCAL_GL_FRAMEBUFFER,
+      mTargetHandle ? mTargetFramebuffer : mCurrentTarget->mFramebuffer);
+  IntPoint offset =
+      mTargetHandle ? mTargetHandle->GetBounds().TopLeft() : IntPoint(0, 0);
+  mWebgl->Viewport(offset.x, offset.y, mViewportSize.width,
+                   mViewportSize.height);
+  if (aClipMask) {
+    SetClipMask(aClipMask);
+  }
 }
 
 bool SharedContextWebgl::IsContextLost() const {
@@ -833,7 +1046,7 @@ already_AddRefed<TextureHandle> SharedContextWebgl::WrapSnapshot(
       new StandaloneTexture(aSize, aFormat, aTex.forget());
   mStandaloneTextures.push_back(handle);
   mTextureHandles.insertFront(handle);
-  mTotalTextureMemory += usedBytes;
+  AddTextureMemory(handle);
   mUsedTextureMemory += usedBytes;
   ++mNumTextureHandles;
   return handle.forget();
@@ -873,26 +1086,14 @@ already_AddRefed<TextureHandle> SharedContextWebgl::CopySnapshot(
   // If copying from a non-DT source, we have to bind a scratch framebuffer for
   // reading.
   if (aHandle) {
-    if (!mScratchFramebuffer) {
-      mScratchFramebuffer = mWebgl->CreateFramebuffer();
-    }
-    mWebgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, mScratchFramebuffer);
-
-    webgl::FbAttachInfo attachInfo;
-    attachInfo.tex = aHandle->GetBackingTexture()->GetWebGLTexture();
-    mWebgl->FramebufferAttach(LOCAL_GL_FRAMEBUFFER, LOCAL_GL_COLOR_ATTACHMENT0,
-                              LOCAL_GL_TEXTURE_2D, attachInfo);
+    BindScratchFramebuffer(aHandle, false);
   }
 
   // Create a texture to hold the copy
-  mWebgl->BindTexture(LOCAL_GL_TEXTURE_2D, tex);
-  mWebgl->TexStorage(LOCAL_GL_TEXTURE_2D, 1, LOCAL_GL_RGBA8,
-                     {uint32_t(aRect.width), uint32_t(aRect.height), 1});
-  InitTexParameters(tex);
+  BindAndInitRenderTex(tex, SurfaceFormat::B8G8R8A8, aRect.Size());
   // Copy the framebuffer into the texture
   mWebgl->CopyTexImage(LOCAL_GL_TEXTURE_2D, 0, 0, {0, 0, 0}, {aRect.x, aRect.y},
                        {uint32_t(aRect.width), uint32_t(aRect.height)});
-  ClearLastTexture();
 
   SurfaceFormat format =
       aHandle ? aHandle->GetFormat() : mCurrentTarget->GetFormat();
@@ -900,8 +1101,8 @@ already_AddRefed<TextureHandle> SharedContextWebgl::CopySnapshot(
       WrapSnapshot(aRect.Size(), format, tex.forget());
 
   // Restore the actual framebuffer after reading is done.
-  if (aHandle && mCurrentTarget) {
-    mWebgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, mCurrentTarget->mFramebuffer);
+  if (aHandle) {
+    RestoreCurrentTarget();
   }
 
   return result;
@@ -991,20 +1192,14 @@ bool SharedContextWebgl::ReadInto(uint8_t* aDstData, int32_t aDstStride,
                                   SurfaceFormat aFormat, const IntRect& aBounds,
                                   TextureHandle* aHandle) {
   MOZ_ASSERT(aFormat == SurfaceFormat::B8G8R8A8 ||
-             aFormat == SurfaceFormat::B8G8R8X8);
+             aFormat == SurfaceFormat::B8G8R8X8 ||
+             aFormat == SurfaceFormat::A8);
 
   // If reading into a new texture, we have to bind it to a scratch framebuffer
   // for reading.
   if (aHandle) {
-    if (!mScratchFramebuffer) {
-      mScratchFramebuffer = mWebgl->CreateFramebuffer();
-    }
-    mWebgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, mScratchFramebuffer);
-    webgl::FbAttachInfo attachInfo;
-    attachInfo.tex = aHandle->GetBackingTexture()->GetWebGLTexture();
-    mWebgl->FramebufferAttach(LOCAL_GL_FRAMEBUFFER, LOCAL_GL_COLOR_ATTACHMENT0,
-                              LOCAL_GL_TEXTURE_2D, attachInfo);
-  } else if (mCurrentTarget && mCurrentTarget->mIsClear) {
+    BindScratchFramebuffer(aHandle, false);
+  } else if (mCurrentTarget && !mTargetHandle && mCurrentTarget->mIsClear) {
     // If reading from a target that is still clear, then avoid the readback by
     // just clearing the data.
     SkPixmap(MakeSkiaImageInfo(aBounds.Size(), aFormat), aDstData, aDstStride)
@@ -1015,13 +1210,13 @@ bool SharedContextWebgl::ReadInto(uint8_t* aDstData, int32_t aDstStride,
   webgl::ReadPixelsDesc desc;
   desc.srcOffset = *ivec2::From(aBounds);
   desc.size = *uvec2::FromSize(aBounds);
-  desc.packState.rowLength = aDstStride / 4;
+  desc.packState.rowLength = aDstStride / BytesPerPixel(aFormat);
   Range<uint8_t> range = {aDstData, size_t(aDstStride) * aBounds.height};
   mWebgl->ReadPixelsInto(desc, range);
 
   // Restore the actual framebuffer after reading is done.
-  if (aHandle && mCurrentTarget) {
-    mWebgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, mCurrentTarget->mFramebuffer);
+  if (aHandle) {
+    RestoreCurrentTarget();
   }
 
   return true;
@@ -1107,7 +1302,7 @@ void DrawTargetWebgl::MarkSkiaChanged(bool aOverwrite) {
       // Signal that we've hit a complete software fallback.
       mProfile.OnFallback();
     }
-  } else if (mSkiaLayer) {
+  } else if (mSkiaLayer && !mLayerDepth) {
     FlattenSkia();
   }
   mWebglValid = false;
@@ -1181,7 +1376,15 @@ static const float kRectVertexData[12] = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f,
 // Orphans the contents of the path vertex buffer. The beginning of the buffer
 // always contains data for a simple rectangle draw to avoid needing to switch
 // buffers.
-void SharedContextWebgl::ResetPathVertexBuffer(bool aChanged) {
+void SharedContextWebgl::ResetPathVertexBuffer() {
+  if (!mPathVertexBuffer) {
+    MOZ_ASSERT(false);
+    return;
+  }
+
+  size_t oldCapacity = mPathVertexBuffer->ByteLength();
+  RemoveUntrackedTextureMemory(oldCapacity);
+
   mWebgl->BindBuffer(LOCAL_GL_ARRAY_BUFFER, mPathVertexBuffer.get());
   mWebgl->UninitializedBufferData_SizeOnly(
       LOCAL_GL_ARRAY_BUFFER,
@@ -1190,14 +1393,35 @@ void SharedContextWebgl::ResetPathVertexBuffer(bool aChanged) {
   mWebgl->BufferSubData(LOCAL_GL_ARRAY_BUFFER, 0, sizeof(kRectVertexData),
                         (const uint8_t*)kRectVertexData);
   mPathVertexOffset = sizeof(kRectVertexData);
-  if (aChanged) {
-    mWGROutputBuffer.reset(
-        mPathVertexCapacity > 0
-            ? new (fallible) WGR::OutputVertex[mPathVertexCapacity /
-                                               sizeof(WGR::OutputVertex)]
-            : nullptr);
+
+  size_t newCapacity = mPathVertexBuffer->ByteLength();
+  AddUntrackedTextureMemory(newCapacity);
+
+  if (mWGROutputBuffer &&
+      (!mPathVertexCapacity || newCapacity != oldCapacity)) {
+    RemoveHeapData(mWGROutputBuffer.get());
+    mWGROutputBuffer = nullptr;
+  }
+
+  if (mPathVertexCapacity > 0 && !mWGROutputBuffer) {
+    mWGROutputBuffer.reset(new (
+        fallible) WGR::OutputVertex[newCapacity / sizeof(WGR::OutputVertex)]);
+    AddHeapData(mWGROutputBuffer.get());
   }
 }
+
+// Sigma below which contribution of neighbor pixels is visually insignificant.
+#define BLUR_ACCEL_SIGMA_MIN 0.27f
+// Maximum blur sigma allowed by shadows and filters currently.
+#define BLUR_ACCEL_SIGMA_MAX 100
+#define BLUR_ACCEL_RADIUS(sigma) (int(ceil(1.5 * (sigma))) * 2)
+#define BLUR_ACCEL_RADIUS_MAX (3 * BLUR_ACCEL_SIGMA_MAX)
+
+// Threshold for when to downscale blur inputs.
+#define BLUR_ACCEL_DOWNSCALE_SIGMA 20
+#define BLUR_ACCEL_DOWNSCALE_SIZE 32
+// How much to downscale blur inputs.
+#define BLUR_ACCEL_DOWNSCALE_ITERS 2
 
 // Attempts to create all shaders and resources to be used for drawing commands.
 // Returns whether or not this succeeded.
@@ -1207,6 +1431,7 @@ bool SharedContextWebgl::CreateShaders() {
   }
   if (!mPathVertexBuffer) {
     mPathVertexBuffer = mWebgl->CreateBuffer();
+    AddUntrackedTextureMemory(mPathVertexBuffer);
     mWebgl->BindVertexArray(mPathVertexArray.get());
     ResetPathVertexBuffer();
     mWebgl->EnableVertexAttribArray(0);
@@ -1402,14 +1627,157 @@ bool SharedContextWebgl::CreateShaders() {
     UniformData(LOCAL_GL_INT, mImageProgramSampler, Array<int32_t, 1>{0});
     UniformData(LOCAL_GL_INT, mImageProgramClipMask, Array<int32_t, 1>{1});
   }
+  if (!mBlurProgram) {
+    auto vsSource =
+        "#version 300 es\n"
+        "uniform vec2 u_viewport;\n"
+        "uniform vec4 u_clipbounds;\n"
+        "uniform vec4 u_transform;\n"
+        "uniform vec4 u_texmatrix;\n"
+        "uniform vec4 u_texbounds;\n"
+        "uniform vec2 u_offsetscale;\n"
+        "uniform float u_sigma;\n"
+        "in vec3 a_vertex;\n"
+        "out vec2 v_cliptc;\n"
+        "out vec2 v_texcoord;\n"
+        "out vec4 v_texbounds;\n"
+        "out vec4 v_clipdist;\n"
+        "flat out vec2 v_gauss_coeffs;\n"
+        "flat out ivec2 v_support;\n"
+        "void calculate_gauss_coeffs(float sigma) {\n"
+        "  v_gauss_coeffs = vec2(1.0 / (sqrt(2.0 * 3.14159265) * sigma),\n"
+        "                        exp(-0.5 / (sigma * sigma)));\n"
+        "  vec3 gauss_coeff = vec3(v_gauss_coeffs,\n"
+        "                           v_gauss_coeffs.y * v_gauss_coeffs.y);\n"
+        "  float gauss_coeff_total = gauss_coeff.x;\n"
+        "  for (int i = 1; i <= v_support.x; i += 2) {\n"
+        "    gauss_coeff.xy *= gauss_coeff.yz;\n"
+        "    float gauss_coeff_subtotal = gauss_coeff.x;\n"
+        "    gauss_coeff.xy *= gauss_coeff.yz;\n"
+        "    gauss_coeff_subtotal += gauss_coeff.x;\n"
+        "    gauss_coeff_total += 2.0 * gauss_coeff_subtotal;\n"
+        "  }\n"
+        "  v_gauss_coeffs.x /= gauss_coeff_total;\n"
+        "}\n"
+        "void main() {\n"
+        "  vec2 vertex = u_transform.xy * a_vertex.xy + u_transform.zw;\n"
+        "  gl_Position = vec4(vertex * 2.0 / u_viewport - 1.0, 0.0, 1.0);\n"
+        "  v_cliptc = vertex / u_viewport;\n"
+        "  v_clipdist = vec4(vertex - u_clipbounds.xy,\n"
+        "                    u_clipbounds.zw - vertex);\n"
+        "  v_texcoord = u_texmatrix.xy * a_vertex.xy + u_texmatrix.zw;\n"
+        "  vec4 texbounds = vec4(v_texcoord - u_texbounds.xy,\n"
+        "                        u_texbounds.zw - v_texcoord);\n"
+        "  v_texbounds = u_offsetscale.x != 0.0 ?\n"
+        "     vec4(texbounds.xz / u_offsetscale.x, texbounds.yw) :\n"
+        "     vec4(texbounds.yw / u_offsetscale.y, texbounds.xz);\n"
+        "  v_support.x = " MOZ_STRINGIFY(BLUR_ACCEL_RADIUS(u_sigma)) ";\n"
+        "  calculate_gauss_coeffs(u_sigma);\n"
+        "}\n";
+    auto fsSource =
+        "#version 300 es\n"
+        "precision mediump float;\n"
+        "uniform vec4 u_color;\n"
+        "uniform float u_swizzle;\n"
+        "uniform highp vec4 u_texbounds;\n"
+        "uniform highp vec2 u_offsetscale;\n"
+        "uniform sampler2D u_sampler;\n"
+        "uniform sampler2D u_clipmask;\n"
+        "in highp vec2 v_cliptc;\n"
+        "in highp vec2 v_texcoord;\n"
+        "in highp vec4 v_texbounds;\n"
+        "in vec4 v_clipdist;\n"
+        "flat in vec2 v_gauss_coeffs;\n"
+        "flat in ivec2 v_support;\n"
+        "out vec4 out_FragColor;\n"
+        "void main() {\n"
+        "  vec3 gauss_coeff = vec3(v_gauss_coeffs,\n"
+        "                          v_gauss_coeffs.y * v_gauss_coeffs.y);\n"
+        "  bvec4 inside = greaterThanEqual(v_texbounds, vec4(0.0));\n"
+        "  vec4 avg_color = texture(u_sampler, v_texcoord) *\n"
+        "                   (all(inside.xy) ? gauss_coeff.x : 0.0);\n"
+        "  int support = min(v_support.x,\n"
+        "                    " MOZ_STRINGIFY(BLUR_ACCEL_RADIUS_MAX) ");\n"
+        "  for (int i = 1; i <= support; i += 2) {\n"
+        "    gauss_coeff.xy *= gauss_coeff.yz;\n"
+        "    float gauss_coeff_subtotal = gauss_coeff.x;\n"
+        "    gauss_coeff.xy *= gauss_coeff.yz;\n"
+        "    gauss_coeff_subtotal += gauss_coeff.x;\n"
+        "    float gauss_ratio = gauss_coeff.x / gauss_coeff_subtotal;\n"
+        "    vec4 curbounds = v_texbounds.xyxy + vec4(-1.0, 1.0, 1.0, -1.0) * float(i);\n"
+        "    bvec4 inside0 = greaterThanEqual(curbounds.xyxy, vec4(0.0, 0.0, 1.0, -1.0));\n"
+        "    bvec4 inside1 = greaterThanEqual(curbounds.zwzw, vec4(0.0, 0.0, -1.0, 1.0));\n"
+        "    vec2 weights0 =\n"
+        "      (all(inside0.xy) ? vec2(1.0, gauss_ratio) : vec2(gauss_ratio, 1.0)) -\n"
+        "        (all(inside0.zw) ? 0.0 : gauss_ratio);\n"
+        "    vec2 weights1 =\n"
+        "      (all(inside1.xy) ? vec2(1.0, gauss_ratio) : vec2(gauss_ratio, 1.0)) -\n"
+        "        (all(inside1.zw) ? 0.0 : gauss_ratio);\n"
+        "    vec2 tc0 = v_texcoord - u_offsetscale * (float(i) + weights0.y);\n"
+        "    vec2 tc1 = v_texcoord + u_offsetscale * (float(i) + weights1.y);\n"
+        "    avg_color += gauss_coeff_subtotal * (\n"
+        "      texture(u_sampler, tc0) * weights0.x +\n"
+        "      texture(u_sampler, tc1) * weights1.x);\n"
+        "  }\n"
+        "  float clip = texture(u_clipmask, v_cliptc).r;\n"
+        "  vec2 dist = min(v_clipdist.xy, v_clipdist.zw);\n"
+        "  float aa = clamp(min(dist.x, dist.y), 0.0, 1.0);\n"
+        "  out_FragColor = clip * aa * u_color * float(all(inside.zw)) *\n"
+        "                  mix(avg_color, avg_color.rrrr, u_swizzle);\n"
+        "}\n";
+    RefPtr<WebGLShader> vsId = mWebgl->CreateShader(LOCAL_GL_VERTEX_SHADER);
+    mWebgl->ShaderSource(*vsId, vsSource);
+    mWebgl->CompileShader(*vsId);
+    if (!mWebgl->GetCompileResult(*vsId).success) {
+      return false;
+    }
+    RefPtr<WebGLShader> fsId = mWebgl->CreateShader(LOCAL_GL_FRAGMENT_SHADER);
+    mWebgl->ShaderSource(*fsId, fsSource);
+    mWebgl->CompileShader(*fsId);
+    if (!mWebgl->GetCompileResult(*fsId).success) {
+      return false;
+    }
+    mBlurProgram = mWebgl->CreateProgram();
+    mWebgl->AttachShader(*mBlurProgram, *vsId);
+    mWebgl->AttachShader(*mBlurProgram, *fsId);
+    mWebgl->BindAttribLocation(*mBlurProgram, 0, "a_vertex");
+    mWebgl->LinkProgram(*mBlurProgram);
+    if (!mWebgl->GetLinkResult(*mBlurProgram).success) {
+      return false;
+    }
+    mBlurProgramViewport = GetUniformLocation(mBlurProgram, "u_viewport");
+    mBlurProgramTransform = GetUniformLocation(mBlurProgram, "u_transform");
+    mBlurProgramTexMatrix = GetUniformLocation(mBlurProgram, "u_texmatrix");
+    mBlurProgramTexBounds = GetUniformLocation(mBlurProgram, "u_texbounds");
+    mBlurProgramOffsetScale = GetUniformLocation(mBlurProgram, "u_offsetscale");
+    mBlurProgramSigma = GetUniformLocation(mBlurProgram, "u_sigma");
+    mBlurProgramColor = GetUniformLocation(mBlurProgram, "u_color");
+    mBlurProgramSwizzle = GetUniformLocation(mBlurProgram, "u_swizzle");
+    mBlurProgramSampler = GetUniformLocation(mBlurProgram, "u_sampler");
+    mBlurProgramClipMask = GetUniformLocation(mBlurProgram, "u_clipmask");
+    mBlurProgramClipBounds = GetUniformLocation(mBlurProgram, "u_clipbounds");
+    if (!mBlurProgramViewport || !mBlurProgramTransform ||
+        !mBlurProgramTexMatrix || !mBlurProgramTexBounds ||
+        !mBlurProgramOffsetScale || !mBlurProgramSigma || !mBlurProgramColor ||
+        !mBlurProgramSwizzle || !mBlurProgramSampler || !mBlurProgramClipMask ||
+        !mBlurProgramClipBounds) {
+      return false;
+    }
+    mWebgl->UseProgram(mBlurProgram);
+    UniformData(LOCAL_GL_INT, mBlurProgramSampler, Array<int32_t, 1>{0});
+    UniformData(LOCAL_GL_INT, mBlurProgramClipMask, Array<int32_t, 1>{1});
+  }
   return true;
 }
 
-void SharedContextWebgl::EnableScissor(const IntRect& aRect) {
+void SharedContextWebgl::EnableScissor(const IntRect& aRect, bool aForce) {
   // Only update scissor state if it actually changes.
-  if (!mLastScissor.IsEqualEdges(aRect)) {
-    mLastScissor = aRect;
-    mWebgl->Scissor(aRect.x, aRect.y, aRect.width, aRect.height);
+  IntRect rect = !aForce && mTargetHandle
+                     ? aRect + mTargetHandle->GetBounds().TopLeft()
+                     : aRect;
+  if (!mLastScissor.IsEqualEdges(rect)) {
+    mLastScissor = rect;
+    mWebgl->Scissor(rect.x, rect.y, rect.width, rect.height);
   }
   if (!mScissorEnabled) {
     mScissorEnabled = true;
@@ -1417,7 +1785,11 @@ void SharedContextWebgl::EnableScissor(const IntRect& aRect) {
   }
 }
 
-void SharedContextWebgl::DisableScissor() {
+void SharedContextWebgl::DisableScissor(bool aForce) {
+  if (!aForce && mTargetHandle) {
+    EnableScissor(IntRect(IntPoint(), mViewportSize));
+    return;
+  }
   if (mScissorEnabled) {
     mScissorEnabled = false;
     mWebgl->SetEnabled(LOCAL_GL_SCISSOR_TEST, {}, false);
@@ -1503,10 +1875,7 @@ bool DrawTargetWebgl::CreateFramebuffer() {
   }
   if (!mTex) {
     mTex = webgl->CreateTexture();
-    webgl->BindTexture(LOCAL_GL_TEXTURE_2D, mTex);
-    webgl->TexStorage(LOCAL_GL_TEXTURE_2D, 1, LOCAL_GL_RGBA8,
-                      {uint32_t(mSize.width), uint32_t(mSize.height), 1});
-    mSharedContext->InitTexParameters(mTex);
+    mSharedContext->BindAndInitRenderTex(mTex, SurfaceFormat::B8G8R8A8, mSize);
     webgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, mFramebuffer);
     webgl::FbAttachInfo attachInfo;
     attachInfo.tex = mTex;
@@ -1518,7 +1887,7 @@ bool DrawTargetWebgl::CreateFramebuffer() {
     webgl->ClearColor(color.b, color.g, color.r, color.a);
     webgl->Clear(LOCAL_GL_COLOR_BUFFER_BIT);
     mSharedContext->ClearTarget();
-    mSharedContext->ClearLastTexture();
+    mSharedContext->AddUntrackedTextureMemory(mTex);
   }
   return true;
 }
@@ -1569,7 +1938,7 @@ void DrawTargetWebgl::CopySurface(SourceSurface* aSurface,
     // source rectangle instead.
     IntRect surfaceRect = aSurface->GetRect();
     if (!srcRect.IsEqualEdges(surfaceRect)) {
-      samplingRect = srcRect.SafeIntersect(surfaceRect);
+      samplingRect = srcRect.SafeIntersect(surfaceRect) - surfaceRect.TopLeft();
     }
   }
 
@@ -1616,6 +1985,10 @@ void DrawTargetWebgl::PushDeviceSpaceClipRects(const IntRect* aRects,
 }
 
 void DrawTargetWebgl::PopClip() {
+  if (mClipStack.empty()) {
+    return;
+  }
+
   mClipChanged = true;
   mRefreshClipState = true;
   mSkia->PopClip();
@@ -1668,9 +2041,27 @@ static inline bool SupportsDrawOptions(const DrawOptions& aOptions) {
     case CompositionOp::OP_ATOP:
     case CompositionOp::OP_SOURCE:
     case CompositionOp::OP_CLEAR:
+    case CompositionOp::OP_MULTIPLY:
+    case CompositionOp::OP_SCREEN:
       return true;
     default:
       return false;
+  }
+}
+
+// Whether the composition operator requires multiple blend stages to
+// approximate with WebGL blend modes.
+inline uint8_t SharedContextWebgl::RequiresMultiStageBlend(
+    const DrawOptions& aOptions, DrawTargetWebgl* aDT) {
+  switch (aOptions.mCompositionOp) {
+    case CompositionOp::OP_MULTIPLY:
+      return !IsOpaque(aDT ? aDT->GetFormat()
+                           : (mTargetHandle ? mTargetHandle->GetFormat()
+                                            : mCurrentTarget->GetFormat()))
+                 ? 2
+                 : 0;
+    default:
+      return 0;
   }
 }
 
@@ -1682,7 +2073,7 @@ static inline bool SupportsExtendMode(const SurfacePattern& aPattern) {
     case ExtendMode::REPEAT_X:
     case ExtendMode::REPEAT_Y:
       if ((!aPattern.mSurface ||
-           aPattern.mSurface->GetType() == SurfaceType::WEBGL) &&
+           aPattern.mSurface->GetUnderlyingType() == SurfaceType::WEBGL) &&
           !aPattern.mSamplingRect.IsEmpty()) {
         return false;
       }
@@ -1818,22 +2209,27 @@ void DrawTargetWebgl::DrawRectFallback(const Rect& aRect,
     // No transform nor clipping was requested, so it is essentially just a
     // copy.
     auto surfacePattern = static_cast<const SurfacePattern&>(aPattern);
-    mSkia->CopySurface(surfacePattern.mSurface,
-                       surfacePattern.mSurface->GetRect(),
-                       IntPoint::Round(aRect.TopLeft()));
+    IntRect destRect = RoundedOut(aRect);
+    IntRect srcRect =
+        destRect - IntPoint::Round(surfacePattern.mMatrix.GetTranslation());
+    mSkia->CopySurface(surfacePattern.mSurface, srcRect, destRect.TopLeft());
   } else {
     MOZ_ASSERT(false);
   }
 }
 
 inline already_AddRefed<WebGLTexture> SharedContextWebgl::GetCompatibleSnapshot(
-    SourceSurface* aSurface) const {
-  if (aSurface->GetType() == SurfaceType::WEBGL) {
+    SourceSurface* aSurface, RefPtr<TextureHandle>* aHandle,
+    bool aCheckTarget) const {
+  if (aSurface->GetUnderlyingType() == SurfaceType::WEBGL) {
     RefPtr<SourceSurfaceWebgl> webglSurf =
-        static_cast<SourceSurfaceWebgl*>(aSurface);
+        aSurface->GetUnderlyingSurface().downcast<SourceSurfaceWebgl>();
     if (this == webglSurf->mSharedContext) {
       // If there is a snapshot copy in a texture handle, use that.
       if (webglSurf->mHandle) {
+        if (aHandle) {
+          *aHandle = webglSurf->mHandle;
+        }
         return do_AddRef(
             webglSurf->mHandle->GetBackingTexture()->GetWebGLTexture());
       }
@@ -1842,7 +2238,7 @@ inline already_AddRefed<WebGLTexture> SharedContextWebgl::GetCompatibleSnapshot(
         // texture directly. This is only safe if the targets don't match, but
         // MarkChanged should ensure that any snapshots were copied into a
         // texture handle before we ever get here.
-        if (!IsCurrentTarget(webglDT)) {
+        if (!aCheckTarget || !IsCurrentTarget(webglDT)) {
           return do_AddRef(webglDT->mTex);
         }
       }
@@ -1862,10 +2258,29 @@ bool SharedContextWebgl::UploadSurface(DataSourceSurface* aData,
                                        const IntPoint& aDstOffset, bool aInit,
                                        bool aZero,
                                        const RefPtr<WebGLTexture>& aTex) {
-  webgl::TexUnpackBlobDesc texDesc = {
-      LOCAL_GL_TEXTURE_2D,
-      {uint32_t(aSrcRect.width), uint32_t(aSrcRect.height), 1}};
+  webgl::TexUnpackBlobDesc texDesc = {LOCAL_GL_TEXTURE_2D};
+  IntRect srcRect(aSrcRect);
+  IntPoint dstOffset(aDstOffset);
+  if (srcRect.IsEmpty()) {
+    return true;
+  }
   if (aData) {
+    // If the source rect could not possibly overlap the surface, then it is
+    // effectively empty with nothing to upload.
+    srcRect = srcRect.SafeIntersect(IntRect(IntPoint(0, 0), aData->GetSize()));
+    if (srcRect.IsEmpty()) {
+      return true;
+    }
+    // If there is a non-empty rect remaining, then ensure the dest offset
+    // reflects the change in source rect.
+    dstOffset += srcRect.TopLeft() - aSrcRect.TopLeft();
+
+    // Ensure source data matches the expected format size.
+    int32_t bpp = BytesPerPixel(aFormat);
+    if (bpp != BytesPerPixel(aData->GetFormat())) {
+      return false;
+    }
+
     // The surface needs to be uploaded to its backing texture either to
     // initialize or update the texture handle contents. Map the data
     // contents of the surface so it can be read.
@@ -1874,13 +2289,11 @@ bool SharedContextWebgl::UploadSurface(DataSourceSurface* aData,
       return false;
     }
     int32_t stride = map.GetStride();
-    int32_t bpp = BytesPerPixel(aFormat);
     // Get the data pointer range considering the sampling rect offset and
     // size.
     Span<const uint8_t> range(
-        map.GetData() + aSrcRect.y * size_t(stride) + aSrcRect.x * bpp,
-        std::max(aSrcRect.height - 1, 0) * size_t(stride) +
-            aSrcRect.width * bpp);
+        map.GetData() + srcRect.y * size_t(stride) + srcRect.x * bpp,
+        std::max(srcRect.height - 1, 0) * size_t(stride) + srcRect.width * bpp);
     texDesc.cpuData = Some(range);
     // If the stride happens to be 4 byte aligned, assume that is the
     // desired alignment regardless of format (even A8). Otherwise, we
@@ -1890,11 +2303,18 @@ bool SharedContextWebgl::UploadSurface(DataSourceSurface* aData,
   } else if (aZero) {
     // Create a PBO filled with zero data to initialize the texture data and
     // avoid slow initialization inside WebGL.
-    MOZ_ASSERT(aSrcRect.TopLeft() == IntPoint(0, 0));
-    size_t size =
-        size_t(GetAlignedStride<4>(aSrcRect.width, BytesPerPixel(aFormat))) *
-        aSrcRect.height;
+    if (srcRect.TopLeft() != IntPoint(0, 0)) {
+      MOZ_ASSERT_UNREACHABLE("Invalid origin for texture initialization.");
+      return false;
+    }
+    int32_t stride = GetAlignedStride<4>(srcRect.width, BytesPerPixel(aFormat));
+    if (stride <= 0) {
+      MOZ_ASSERT_UNREACHABLE("Invalid stride for texture initialization.");
+      return false;
+    }
+    size_t size = size_t(stride) * srcRect.height;
     if (!mZeroBuffer || size > mZeroSize) {
+      ClearZeroBuffer();
       mZeroBuffer = mWebgl->CreateBuffer();
       mZeroSize = size;
       mWebgl->BindBuffer(LOCAL_GL_PIXEL_UNPACK_BUFFER, mZeroBuffer);
@@ -1902,11 +2322,13 @@ bool SharedContextWebgl::UploadSurface(DataSourceSurface* aData,
       // explicitly.
       mWebgl->BufferData(LOCAL_GL_PIXEL_UNPACK_BUFFER, size, nullptr,
                          LOCAL_GL_STATIC_DRAW);
+      AddUntrackedTextureMemory(mZeroBuffer);
     } else {
       mWebgl->BindBuffer(LOCAL_GL_PIXEL_UNPACK_BUFFER, mZeroBuffer);
     }
     texDesc.pboOffset = Some(0);
   }
+  texDesc.size = uvec3(uint32_t(srcRect.width), uint32_t(srcRect.height), 1);
   // Upload as RGBA8 to avoid swizzling during upload. Surfaces provide
   // data as BGRA, but we manually swizzle that in the shader. An A8
   // surface will be stored as an R8 texture that will also be swizzled
@@ -1921,7 +2343,7 @@ bool SharedContextWebgl::UploadSurface(DataSourceSurface* aData,
     mWebgl->BindTexture(LOCAL_GL_TEXTURE_2D, aTex);
   }
   mWebgl->TexImage(0, aInit ? intFormat : 0,
-                   {uint32_t(aDstOffset.x), uint32_t(aDstOffset.y), 0}, texPI,
+                   {uint32_t(dstOffset.x), uint32_t(dstOffset.y), 0}, texPI,
                    texDesc);
   if (aTex) {
     mWebgl->BindTexture(LOCAL_GL_TEXTURE_2D, mLastTexture);
@@ -1932,11 +2354,99 @@ bool SharedContextWebgl::UploadSurface(DataSourceSurface* aData,
   return true;
 }
 
+void SharedContextWebgl::UploadSurfaceToHandle(
+    const RefPtr<DataSourceSurface>& aData, const IntPoint& aSrcOffset,
+    const RefPtr<TextureHandle>& aHandle) {
+  BackingTexture* backing = aHandle->GetBackingTexture();
+  RefPtr<WebGLTexture> tex = backing->GetWebGLTexture();
+  if (mLastTexture != tex) {
+    mWebgl->BindTexture(LOCAL_GL_TEXTURE_2D, tex);
+    mLastTexture = tex;
+  }
+  if (!backing->IsInitialized()) {
+    backing->MarkInitialized();
+    InitTexParameters(tex);
+    if (aHandle->GetSize() != backing->GetSize()) {
+      UploadSurface(nullptr, backing->GetFormat(),
+                    IntRect(IntPoint(), backing->GetSize()), IntPoint(), true,
+                    true);
+    }
+  }
+  UploadSurface(
+      aData, aHandle->GetFormat(), IntRect(aSrcOffset, aHandle->GetSize()),
+      aHandle->GetBounds().TopLeft(), aHandle->GetSize() == backing->GetSize());
+  // Signal that we had to upload new data to the texture cache.
+  mCurrentTarget->mProfile.OnCacheMiss();
+}
+
+void SharedContextWebgl::BindAndInitRenderTex(const RefPtr<WebGLTexture>& aTex,
+                                              SurfaceFormat aFormat,
+                                              const IntSize& aSize) {
+  mWebgl->BindTexture(LOCAL_GL_TEXTURE_2D, aTex);
+  mWebgl->TexStorage(
+      LOCAL_GL_TEXTURE_2D, 1,
+      aFormat == SurfaceFormat::A8 ? LOCAL_GL_R8 : LOCAL_GL_RGBA8,
+      {uint32_t(aSize.width), uint32_t(aSize.height), 1});
+  InitTexParameters(aTex);
+  ClearLastTexture();
+}
+
+void SharedContextWebgl::InitRenderTex(BackingTexture* aBacking) {
+  // Initialize the backing texture if necessary.
+  if (!aBacking->IsInitialized()) {
+    // If the backing texture is uninitialized, it needs its sampling parameters
+    // set for later use.
+    BindAndInitRenderTex(aBacking->GetWebGLTexture(), aBacking->GetFormat(),
+                         aBacking->GetSize());
+  }
+}
+
+void SharedContextWebgl::ClearRenderTex(BackingTexture* aBacking) {
+  if (!aBacking->IsInitialized()) {
+    aBacking->MarkInitialized();
+    // WebGL implicitly clears the backing texture the first time it is used.
+  } else {
+    // Ensure the mask background is clear.
+    mWebgl->ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    mWebgl->Clear(LOCAL_GL_COLOR_BUFFER_BIT);
+  }
+}
+
+void SharedContextWebgl::BindScratchFramebuffer(TextureHandle* aHandle,
+                                                bool aInit,
+                                                const IntSize& aViewportSize) {
+  BackingTexture* backing = aHandle->GetBackingTexture();
+  if (aInit) {
+    InitRenderTex(backing);
+  }
+
+  // Set up a scratch framebuffer to render to the appropriate sub-texture of
+  // the backing texture.
+  if (!mScratchFramebuffer) {
+    mScratchFramebuffer = mWebgl->CreateFramebuffer();
+  }
+  mWebgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, mScratchFramebuffer);
+  webgl::FbAttachInfo attachInfo;
+  attachInfo.tex = backing->GetWebGLTexture();
+  mWebgl->FramebufferAttach(LOCAL_GL_FRAMEBUFFER, LOCAL_GL_COLOR_ATTACHMENT0,
+                            LOCAL_GL_TEXTURE_2D, attachInfo);
+  IntRect bounds = aHandle->GetBounds();
+  if (!aViewportSize.IsEmpty()) {
+    bounds.SizeTo(Min(bounds.Size(), aViewportSize));
+  }
+  mWebgl->Viewport(bounds.x, bounds.y, bounds.width, bounds.height);
+
+  if (aInit) {
+    EnableScissor(bounds, true);
+    ClearRenderTex(backing);
+  }
+}
+
 // Allocate a new texture handle backed by either a standalone texture or as a
 // sub-texture of a larger shared texture.
 already_AddRefed<TextureHandle> SharedContextWebgl::AllocateTextureHandle(
     SurfaceFormat aFormat, const IntSize& aSize, bool aAllowShared,
-    bool aRenderable) {
+    bool aRenderable, BackingTexture* aAvoid) {
   RefPtr<TextureHandle> handle;
   // Calculate the bytes that would be used by this texture handle, and prune
   // enough other textures to ensure we have that much usable texture space
@@ -1953,7 +2463,7 @@ already_AddRefed<TextureHandle> SharedContextWebgl::AllocateTextureHandle(
     // from that if possible.
     for (auto& shared : mSharedTextures) {
       if (shared->GetFormat() == aFormat &&
-          shared->IsRenderable() == aRenderable) {
+          shared->IsRenderable() == aRenderable && shared != aAvoid) {
         bool wasEmpty = !shared->HasAllocatedHandles();
         handle = shared->Allocate(aSize);
         if (handle) {
@@ -1976,7 +2486,7 @@ already_AddRefed<TextureHandle> SharedContextWebgl::AllocateTextureHandle(
           shared->MarkRenderable();
         }
         mSharedTextures.push_back(shared);
-        mTotalTextureMemory += shared->UsedBytes();
+        AddTextureMemory(shared);
         handle = shared->Allocate(aSize);
       }
     }
@@ -1990,7 +2500,7 @@ already_AddRefed<TextureHandle> SharedContextWebgl::AllocateTextureHandle(
         standalone->MarkRenderable();
       }
       mStandaloneTextures.push_back(standalone);
-      mTotalTextureMemory += standalone->UsedBytes();
+      AddTextureMemory(standalone);
       handle = standalone;
     }
   }
@@ -2128,7 +2638,7 @@ bool SharedContextWebgl::DrawRectAccel(
     Maybe<DeviceColor> aMaskColor, RefPtr<TextureHandle>* aHandle,
     bool aTransformed, bool aClipped, bool aAccelOnly, bool aForceUpdate,
     const StrokeOptions* aStrokeOptions, const PathVertexRange* aVertexRange,
-    const Matrix* aRectXform) {
+    const Matrix* aRectXform, uint8_t aBlendStage) {
   // If the rect or clip rect is empty, then there is nothing to draw.
   if (aRect.IsEmpty() || mClipRect.IsEmpty()) {
     return true;
@@ -2141,7 +2651,7 @@ bool SharedContextWebgl::DrawRectAccel(
   // is otherwise a supported type.
   if (!SupportsDrawOptions(aOptions) ||
       (!aForceUpdate && !SupportsPattern(aPattern)) || aStrokeOptions ||
-      !mCurrentTarget->MarkChanged()) {
+      (!mTargetHandle && !mCurrentTarget->MarkChanged())) {
     // If only accelerated drawing was requested, bail out without software
     // drawing fallback.
     if (!aAccelOnly) {
@@ -2152,6 +2662,19 @@ bool SharedContextWebgl::DrawRectAccel(
     return false;
   }
 
+  if (!aBlendStage) {
+    if (uint8_t numStages = RequiresMultiStageBlend(aOptions)) {
+      for (uint8_t stage = 1; stage <= numStages; ++stage) {
+        if (!DrawRectAccel(aRect, aPattern, aOptions, aMaskColor, aHandle,
+                           aTransformed, aClipped, aAccelOnly, aForceUpdate,
+                           aStrokeOptions, aVertexRange, aRectXform, stage)) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
   const Matrix& currentTransform = mCurrentTarget->GetTransform();
   // rectXform only applies to the rect, but should not apply to the pattern,
   // as it might inadvertently alter the pattern.
@@ -2160,12 +2683,15 @@ bool SharedContextWebgl::DrawRectAccel(
     rectXform.PreMultiply(*aRectXform);
   }
 
-  if (aOptions.mCompositionOp == CompositionOp::OP_SOURCE && aTransformed &&
-      aClipped &&
-      (HasClipMask() || !rectXform.PreservesAxisAlignedRectangles() ||
-       !rectXform.TransformBounds(aRect).Contains(Rect(mClipAARect)) ||
+  if (aOptions.mCompositionOp == CompositionOp::OP_SOURCE && aClipped &&
+      (aVertexRange ||
+       !(aTransformed
+             ? rectXform.PreservesAxisAlignedRectangles() &&
+                   rectXform.TransformBounds(aRect).Contains(mClipAARect)
+             : aRect.IsEqualEdges(Rect(mClipRect)) ||
+                   aRect.Contains(mClipAARect)) ||
        (aPattern.GetType() == PatternType::SURFACE &&
-        !IsAlignedRect(aTransformed, rectXform, aRect)))) {
+        (HasClipMask() || !IsAlignedRect(false, Matrix(), mClipAARect))))) {
     // Clear outside the mask region for masks that are not bounded by clip.
     return DrawRectAccel(Rect(mClipRect), ColorPattern(DeviceColor(0, 0, 0, 0)),
                          DrawOptions(1.0f, CompositionOp::OP_SOURCE,
@@ -2246,7 +2772,7 @@ bool SharedContextWebgl::DrawRectAccel(
         // Both source and clear operators should output a mask from the shader.
         color = DeviceColor(1, 1, 1, 1);
       }
-      SetBlendState(aOptions.mCompositionOp, blendColor);
+      SetBlendState(aOptions.mCompositionOp, blendColor, aBlendStage);
       // Since it couldn't be mapped to a scissored clear, we need to use the
       // solid color shader with supplied transform.
       if (mLastProgram != mSolidProgram) {
@@ -2300,13 +2826,17 @@ bool SharedContextWebgl::DrawRectAccel(
       auto surfacePattern = static_cast<const SurfacePattern&>(aPattern);
       // If a texture handle was supplied, or if the surface already has an
       // assigned texture handle stashed in its used data, try to use it.
+      RefPtr<SourceSurface> underlyingSurface =
+          surfacePattern.mSurface
+              ? surfacePattern.mSurface->GetUnderlyingSurface()
+              : nullptr;
       RefPtr<TextureHandle> handle =
-          aHandle ? aHandle->get()
-                  : (surfacePattern.mSurface
-                         ? static_cast<TextureHandle*>(
-                               surfacePattern.mSurface->GetUserData(
-                                   &mTextureHandleKey))
-                         : nullptr);
+          aHandle
+              ? aHandle->get()
+              : (underlyingSurface
+                     ? static_cast<TextureHandle*>(
+                           underlyingSurface->GetUserData(&mTextureHandleKey))
+                     : nullptr);
       IntSize texSize;
       IntPoint offset;
       SurfaceFormat format;
@@ -2325,13 +2855,13 @@ bool SharedContextWebgl::DrawRectAccel(
         // Otherwise, there is no handle that can be used yet, so extract
         // information from the surface pattern.
         handle = nullptr;
-        if (!surfacePattern.mSurface) {
+        if (!underlyingSurface) {
           // If there was no actual surface supplied, then we tried to draw
           // using a texture handle, but the texture handle wasn't valid.
           break;
         }
-        texSize = surfacePattern.mSurface->GetSize();
-        format = surfacePattern.mSurface->GetFormat();
+        texSize = underlyingSurface->GetSize();
+        format = underlyingSurface->GetFormat();
         if (!surfacePattern.mSamplingRect.IsEmpty()) {
           texSize = surfacePattern.mSamplingRect.Size();
           offset = surfacePattern.mSamplingRect.TopLeft();
@@ -2340,6 +2870,11 @@ bool SharedContextWebgl::DrawRectAccel(
 
       // We need to be able to transform from local space into texture space.
       Matrix invMatrix = surfacePattern.mMatrix;
+      // Determine if the requested surface itself is offset from the underlying
+      // surface.
+      if (surfacePattern.mSurface) {
+        invMatrix.PreTranslate(surfacePattern.mSurface->GetRect().TopLeft());
+      }
       // If drawing a pre-transformed vertex range, then we need to ensure the
       // user-space pattern is still transformed to screen-space.
       if (aVertexRange && !aTransformed) {
@@ -2357,30 +2892,36 @@ bool SharedContextWebgl::DrawRectAccel(
       RefPtr<WebGLTexture> tex;
       IntRect bounds;
       IntSize backingSize;
-      RefPtr<DataSourceSurface> data;
       if (handle) {
         if (aForceUpdate) {
-          data = surfacePattern.mSurface->GetDataSurface();
+          RefPtr<DataSourceSurface> data = underlyingSurface->GetDataSurface();
           if (!data) {
             break;
           }
+          UploadSurfaceToHandle(data, offset, handle);
           // The size of the texture may change if we update contents.
           mUsedTextureMemory -= handle->UsedBytes();
           handle->UpdateSize(texSize);
           mUsedTextureMemory += handle->UsedBytes();
           handle->SetSamplingOffset(surfacePattern.mSamplingRect.TopLeft());
+        } else {
+          // Count reusing a snapshot texture (no readback) as a cache hit.
+          mCurrentTarget->mProfile.OnCacheHit();
         }
         // If using an existing handle, move it to the front of the MRU list.
         handle->remove();
         mTextureHandles.insertFront(handle);
-      } else if ((tex = GetCompatibleSnapshot(surfacePattern.mSurface))) {
-        backingSize = surfacePattern.mSurface->GetSize();
+      } else if ((tex = GetCompatibleSnapshot(underlyingSurface, &handle))) {
+        backingSize = underlyingSurface->GetSize();
         bounds = IntRect(offset, texSize);
         // Count reusing a snapshot texture (no readback) as a cache hit.
         mCurrentTarget->mProfile.OnCacheHit();
+        if (aHandle) {
+          *aHandle = handle;
+        }
       } else {
         // If we get here, we need a data surface for a texture upload.
-        data = surfacePattern.mSurface->GetDataSurface();
+        RefPtr<DataSourceSurface> data = underlyingSurface->GetDataSurface();
         if (!data) {
           break;
         }
@@ -2394,14 +2935,15 @@ bool SharedContextWebgl::DrawRectAccel(
           MOZ_ASSERT(false);
           break;
         }
+        UploadSurfaceToHandle(data, offset, handle);
         // Link the handle to the surface's user data.
         handle->SetSamplingOffset(surfacePattern.mSamplingRect.TopLeft());
         if (aHandle) {
           *aHandle = handle;
         } else {
-          handle->SetSurface(surfacePattern.mSurface);
-          surfacePattern.mSurface->AddUserData(&mTextureHandleKey, handle.get(),
-                                               nullptr);
+          handle->SetSurface(underlyingSurface);
+          underlyingSurface->AddUserData(&mTextureHandleKey, handle.get(),
+                                         nullptr);
         }
       }
 
@@ -2410,7 +2952,8 @@ bool SharedContextWebgl::DrawRectAccel(
       // blending. If we encounter the source op here, then assume the surface
       // is opaque (non-opaque is handled above) and emulate it with over.
       SetBlendState(aOptions.mCompositionOp,
-                    format != SurfaceFormat::A8 ? aMaskColor : Nothing());
+                    format != SurfaceFormat::A8 ? aMaskColor : Nothing(),
+                    aBlendStage);
       // Switch to the image shader and set up relevant transforms.
       if (mLastProgram != mImageProgram) {
         mWebgl->UseProgram(mImageProgram);
@@ -2465,42 +3008,19 @@ bool SharedContextWebgl::DrawRectAccel(
                        mImageProgramUniformState.mSwizzle);
 
       // Start binding the WebGL state for the texture.
-      BackingTexture* backing = nullptr;
       if (handle) {
-        backing = handle->GetBackingTexture();
+        BackingTexture* backing = handle->GetBackingTexture();
         if (!tex) {
           tex = backing->GetWebGLTexture();
         }
-        bounds = handle->GetBounds();
+        bounds = bounds.IsEmpty() ? handle->GetBounds()
+                                  : handle->GetBounds().SafeIntersect(
+                                        bounds + handle->GetBounds().TopLeft());
         backingSize = backing->GetSize();
       }
       if (mLastTexture != tex) {
         mWebgl->BindTexture(LOCAL_GL_TEXTURE_2D, tex);
         mLastTexture = tex;
-      }
-
-      if (backing && !backing->IsInitialized()) {
-        // If this is the first time the texture is used, we need to initialize
-        // the clamping and filtering state.
-        backing->MarkInitialized();
-        InitTexParameters(tex);
-        if (texSize != backingSize) {
-          // If this is a shared texture handle whose actual backing texture is
-          // larger than it, then we need to allocate the texture page to the
-          // full backing size before we can do a partial upload of the surface.
-          UploadSurface(nullptr, format, IntRect(IntPoint(), backingSize),
-                        IntPoint(), true, true);
-        }
-      }
-
-      if (data) {
-        UploadSurface(data, format, IntRect(offset, texSize), bounds.TopLeft(),
-                      texSize == backingSize);
-        // Signal that we had to upload new data to the texture cache.
-        mCurrentTarget->mProfile.OnCacheMiss();
-      } else {
-        // Signal that we are reusing data from the texture cache.
-        mCurrentTarget->mProfile.OnCacheHit();
       }
 
       // Set up the texture coordinate matrix to map from the input rectangle to
@@ -2577,6 +3097,594 @@ bool SharedContextWebgl::DrawRectAccel(
   return success;
 }
 
+// Provides a single pass of a separable blur.
+bool SharedContextWebgl::BlurRectPass(
+    const Rect& aDestRect, const Point& aSigma, bool aHorizontal,
+    const RefPtr<SourceSurface>& aSurface, const IntRect& aSourceRect,
+    const DrawOptions& aOptions, Maybe<DeviceColor> aMaskColor,
+    RefPtr<TextureHandle>* aHandle, RefPtr<TextureHandle>* aTargetHandle,
+    bool aFilter) {
+  // Now try to actually draw the pattern...
+  // If a texture handle was supplied, or if the surface already has an
+  // assigned texture handle stashed in its used data, try to use it.
+  RefPtr<SourceSurface> underlyingSurface =
+      aSurface ? aSurface->GetUnderlyingSurface() : nullptr;
+  RefPtr<TextureHandle> handle =
+      aHandle ? aHandle->get()
+              : (underlyingSurface
+                     ? static_cast<TextureHandle*>(
+                           underlyingSurface->GetUserData(&mTextureHandleKey))
+                     : nullptr);
+  IntSize texSize;
+  IntPoint offset;
+  SurfaceFormat format;
+  // Check if the found handle is still valid.
+  if (handle && handle->IsValid() &&
+      (aSourceRect.IsEmpty() ||
+       handle->GetSamplingRect().IsEqualEdges(aSourceRect))) {
+    texSize = handle->GetSize();
+    format = handle->GetFormat();
+    offset = handle->GetSamplingOffset();
+  } else {
+    // Otherwise, there is no handle that can be used yet, so extract
+    // information from the surface pattern.
+    handle = nullptr;
+    if (!underlyingSurface) {
+      // If there was no actual surface supplied, then we tried to draw
+      // using a texture handle, but the texture handle wasn't valid.
+      return false;
+    }
+    texSize = underlyingSurface->GetSize();
+    format = underlyingSurface->GetFormat();
+    if (!aSourceRect.IsEmpty()) {
+      texSize = aSourceRect.Size();
+      offset = aSourceRect.TopLeft();
+    }
+  }
+
+  RefPtr<WebGLTexture> tex;
+  IntRect bounds;
+  IntSize backingSize;
+  if (handle) {
+    // If using an existing handle, move it to the front of the MRU list.
+    handle->remove();
+    mTextureHandles.insertFront(handle);
+    // Count reusing a snapshot texture (no readback) as a cache hit.
+    mCurrentTarget->mProfile.OnCacheHit();
+  } else if ((tex = GetCompatibleSnapshot(underlyingSurface, &handle))) {
+    backingSize = underlyingSurface->GetSize();
+    bounds = IntRect(offset, texSize);
+    // Count reusing a snapshot texture (no readback) as a cache hit.
+    mCurrentTarget->mProfile.OnCacheHit();
+  } else {
+    // If we get here, we need a data surface for a texture upload.
+    RefPtr<DataSourceSurface> data = underlyingSurface->GetDataSurface();
+    if (!data) {
+      return false;
+    }
+    // There is no existing handle. Try to allocate a new one. If the
+    // surface size may change via a forced update, then don't allocate
+    // from a shared texture page.
+    handle = AllocateTextureHandle(format, texSize);
+    if (!handle) {
+      MOZ_ASSERT(false);
+      return false;
+    }
+    UploadSurfaceToHandle(data, offset, handle);
+    // Link the handle to the surface's user data.
+    handle->SetSamplingOffset(aSourceRect.TopLeft());
+    if (aHandle) {
+      *aHandle = handle;
+    } else {
+      handle->SetSurface(underlyingSurface);
+      underlyingSurface->AddUserData(&mTextureHandleKey, handle.get(), nullptr);
+    }
+  }
+
+  IntSize viewportSize = mViewportSize;
+  IntSize blurRadius(BLUR_ACCEL_RADIUS(aSigma.x), BLUR_ACCEL_RADIUS(aSigma.y));
+  bool needTarget = !!aTargetHandle;
+  if (needTarget) {
+    // For the initial horizontal pass, and also for the second pass of filters,
+    // we need to render to a temporary framebuffer that has been inflated to
+    // accommodate blurred pixels in the margins.
+    IntSize targetSize(
+        int(ceil(aDestRect.width)) + blurRadius.width * 2,
+        aHorizontal ? texSize.height
+                    : int(ceil(aDestRect.height)) + blurRadius.height * 2);
+    viewportSize = targetSize;
+    // If sourcing from a texture handle as input, be careful not to render to
+    // a handle with the same exact backing texture, which is not allowed in
+    // WebGL.
+    BackingTexture* avoid =
+        aHandle && aHandle->get()
+            ? aHandle->get()->GetBackingTexture()
+            : (handle ? handle->GetBackingTexture() : nullptr);
+    // Blur filters need to render to a color target, whereas shadows will only
+    // sample alpha.
+    RefPtr<TextureHandle> targetHandle =
+        AllocateTextureHandle(aFilter ? handle->GetFormat() : SurfaceFormat::A8,
+                              targetSize, true, true, avoid);
+    if (!targetHandle) {
+      MOZ_ASSERT(false);
+      return false;
+    }
+
+    *aTargetHandle = targetHandle;
+
+    BindScratchFramebuffer(targetHandle, true, targetSize);
+
+    SetBlendState(CompositionOp::OP_OVER);
+  } else {
+    // Set up the scissor test to reflect the clipping rectangle, if supplied.
+    if (!mClipRect.Contains(IntRect(IntPoint(), mViewportSize))) {
+      EnableScissor(mClipRect);
+    } else {
+      DisableScissor();
+    }
+
+    // Map the composition op to a WebGL blend mode, if possible.
+    SetBlendState(aOptions.mCompositionOp);
+  }
+
+  // Switch to the image shader and set up relevant transforms.
+  if (mLastProgram != mBlurProgram) {
+    mWebgl->UseProgram(mBlurProgram);
+    mLastProgram = mBlurProgram;
+  }
+
+  Array<float, 2> viewportData = {float(viewportSize.width),
+                                  float(viewportSize.height)};
+  MaybeUniformData(LOCAL_GL_FLOAT_VEC2, mBlurProgramViewport, viewportData,
+                   mBlurProgramUniformState.mViewport);
+
+  Rect xformRect;
+  if (needTarget) {
+    // If rendering to a temporary target for an intermediate pass, then fill
+    // the entire framebuffer.
+    xformRect = Rect(IntRect(IntPoint(), viewportSize));
+  } else {
+    // If doing a final composite, then render to the requested rectangle,
+    // inflated for the blurred margin pixels.
+    xformRect = aDestRect;
+    xformRect.Inflate(Size(blurRadius));
+  }
+  Array<float, 4> xformData = {xformRect.width, xformRect.height, xformRect.x,
+                               xformRect.y};
+  MaybeUniformData(LOCAL_GL_FLOAT_VEC4, mBlurProgramTransform, xformData,
+                   mBlurProgramUniformState.mTransform);
+
+  Rect clipRect;
+  if (needTarget) {
+    // Disable any AA clipping.
+    clipRect = xformRect;
+  } else {
+    clipRect = mClipAARect;
+  }
+  // Offset the clip AA bounds by 0.5 to ensure AA falls to 0 at pixel
+  // boundary.
+  clipRect.Inflate(0.5f);
+  Array<float, 4> clipData = {clipRect.x, clipRect.y, clipRect.XMost(),
+                              clipRect.YMost()};
+  MaybeUniformData(LOCAL_GL_FLOAT_VEC4, mBlurProgramClipBounds, clipData,
+                   mBlurProgramUniformState.mClipBounds);
+
+  DeviceColor color =
+      needTarget ? DeviceColor(1, 1, 1, 1)
+                 : PremultiplyColor(aMaskColor.valueOr(DeviceColor(1, 1, 1, 1)),
+                                    aOptions.mAlpha);
+  Array<float, 4> colorData = {color.b, color.g, color.r, color.a};
+  Array<float, 1> swizzleData = {format == SurfaceFormat::A8 ? 1.0f : 0.0f};
+  MaybeUniformData(LOCAL_GL_FLOAT_VEC4, mBlurProgramColor, colorData,
+                   mBlurProgramUniformState.mColor);
+  MaybeUniformData(LOCAL_GL_FLOAT, mBlurProgramSwizzle, swizzleData,
+                   mBlurProgramUniformState.mSwizzle);
+
+  // Start binding the WebGL state for the texture.
+  if (handle) {
+    BackingTexture* backing = handle->GetBackingTexture();
+    if (!tex) {
+      tex = backing->GetWebGLTexture();
+    }
+    bounds = bounds.IsEmpty() ? handle->GetBounds()
+                              : handle->GetBounds().SafeIntersect(
+                                    bounds + handle->GetBounds().TopLeft());
+    backingSize = backing->GetSize();
+  }
+  if (mLastTexture != tex) {
+    mWebgl->BindTexture(LOCAL_GL_TEXTURE_2D, tex);
+    mLastTexture = tex;
+  }
+
+  // Set up the texture coordinate matrix to map from the input rectangle to
+  // the backing texture subrect.
+  Size backingSizeF(backingSize);
+  Rect uvXform((bounds.x - offset.x - (xformRect.width - bounds.width) / 2) /
+                   backingSizeF.width,
+               (bounds.y - offset.y - (xformRect.height - bounds.height) / 2) /
+                   backingSizeF.height,
+               xformRect.width / backingSizeF.width,
+               xformRect.height / backingSizeF.height);
+  Array<float, 4> uvData = {uvXform.width, uvXform.height, uvXform.x,
+                            uvXform.y};
+  MaybeUniformData(LOCAL_GL_FLOAT_VEC4, mBlurProgramTexMatrix, uvData,
+                   mBlurProgramUniformState.mTexMatrix);
+
+  // Bounds for inclusion testing. These are not offset by half a pixel because
+  // they are not used for clamping, but rather denote pixel thresholds.
+  Array<float, 4> texBounds = {
+      bounds.x / backingSizeF.width,
+      bounds.y / backingSizeF.height,
+      bounds.XMost() / backingSizeF.width,
+      bounds.YMost() / backingSizeF.height,
+  };
+  MaybeUniformData(LOCAL_GL_FLOAT_VEC4, mBlurProgramTexBounds, texBounds,
+                   mBlurProgramUniformState.mTexBounds);
+
+  Array<float, 1> sigmaData = {aHorizontal ? aSigma.x : aSigma.y};
+  MaybeUniformData(LOCAL_GL_FLOAT, mBlurProgramSigma, sigmaData,
+                   mBlurProgramUniformState.mSigma);
+
+  Array<float, 2> offsetScale =
+      aHorizontal ? Array<float, 2>{1.0f / backingSizeF.width, 0.0f}
+                  : Array<float, 2>{0.0f, 1.0f / backingSizeF.height};
+  MaybeUniformData(LOCAL_GL_FLOAT_VEC2, mBlurProgramOffsetScale, offsetScale,
+                   mBlurProgramUniformState.mOffsetScale);
+
+  RefPtr<WebGLTexture> prevClipMask;
+  if (needTarget) {
+    // Ensure the current clip mask is ignored.
+    prevClipMask = mLastClipMask;
+    SetNoClipMask();
+  }
+
+  DrawQuad();
+
+  if (needTarget) {
+    // Restore the previous framebuffer state.
+    RestoreCurrentTarget(prevClipMask);
+  }
+
+  return true;
+}
+
+// Utility function to schedule multiple blur passes of a separable blur.
+bool SharedContextWebgl::BlurRectAccel(
+    const Rect& aDestRect, const Point& aSigma,
+    const RefPtr<SourceSurface>& aSurface, const IntRect& aSourceRect,
+    const DrawOptions& aOptions, Maybe<DeviceColor> aMaskColor,
+    RefPtr<TextureHandle>* aHandle, RefPtr<TextureHandle>* aTargetHandle,
+    RefPtr<TextureHandle>* aResultHandle, bool aFilter) {
+  if (!aResultHandle && !mCurrentTarget->MarkChanged()) {
+    return false;
+  }
+  RefPtr<TextureHandle> targetHandle =
+      aTargetHandle ? aTargetHandle->get() : nullptr;
+  if (targetHandle && targetHandle->IsValid() &&
+      BlurRectPass(aDestRect, aSigma, false, nullptr, IntRect(), aOptions,
+                   aMaskColor, &targetHandle, aResultHandle, aFilter)) {
+    return true;
+  }
+
+  RefPtr<TextureHandle> handle = aHandle ? aHandle->get() : nullptr;
+  if (BlurRectPass(aDestRect, aSigma, true, aSurface, aSourceRect,
+                   DrawOptions(), Nothing(), &handle, &targetHandle, aFilter) &&
+      targetHandle &&
+      BlurRectPass(aDestRect, aSigma, false, nullptr, IntRect(), aOptions,
+                   aMaskColor, &targetHandle, aResultHandle, aFilter)) {
+    if (aHandle) {
+      *aHandle = handle.forget();
+    }
+    if (aTargetHandle) {
+      *aTargetHandle = targetHandle.forget();
+    }
+    return true;
+  }
+  return false;
+}
+
+// Halves the dimensions of a blur input texture for sufficiently large blurs
+// where scaling won't significantly impact resultant blur quality.
+already_AddRefed<SourceSurface> SharedContextWebgl::DownscaleBlurInput(
+    SourceSurface* aSurface, const IntRect& aSourceRect, int aIters) {
+  if (std::max(aSourceRect.width, aSourceRect.height) <= 1) {
+    return nullptr;
+  }
+  RefPtr<TextureHandle> fullHandle;
+  // First check if the source surface is actually a texture.
+  if (RefPtr<WebGLTexture> fullTex =
+          GetCompatibleSnapshot(aSurface, &fullHandle)) {
+    IntRect sourceRect = aSourceRect;
+    for (int i = 0; i < aIters; ++i) {
+      IntSize halfSize = (sourceRect.Size() + IntSize(1, 1)) / 2;
+      // Allocate a half-size texture for the downscale target.
+      RefPtr<TextureHandle> halfHandle = AllocateTextureHandle(
+          aSurface->GetFormat(), halfSize, true, true,
+          fullHandle ? fullHandle->GetBackingTexture() : nullptr);
+      if (!halfHandle) {
+        break;
+      }
+
+      // Set up the read framebuffer for the full-size texture.
+      if (!mScratchFramebuffer) {
+        mScratchFramebuffer = mWebgl->CreateFramebuffer();
+      }
+      mWebgl->BindFramebuffer(LOCAL_GL_READ_FRAMEBUFFER, mScratchFramebuffer);
+      webgl::FbAttachInfo readInfo;
+      readInfo.tex = fullTex;
+      mWebgl->FramebufferAttach(LOCAL_GL_READ_FRAMEBUFFER,
+                                LOCAL_GL_COLOR_ATTACHMENT0, LOCAL_GL_TEXTURE_2D,
+                                readInfo);
+
+      // Set up the draw framebuffer for the half-size texture.
+      if (!mTargetFramebuffer) {
+        mTargetFramebuffer = mWebgl->CreateFramebuffer();
+      }
+      BackingTexture* halfBacking = halfHandle->GetBackingTexture();
+      InitRenderTex(halfBacking);
+
+      mWebgl->BindFramebuffer(LOCAL_GL_DRAW_FRAMEBUFFER, mTargetFramebuffer);
+      webgl::FbAttachInfo drawInfo;
+      drawInfo.tex = halfBacking->GetWebGLTexture();
+      mWebgl->FramebufferAttach(LOCAL_GL_DRAW_FRAMEBUFFER,
+                                LOCAL_GL_COLOR_ATTACHMENT0, LOCAL_GL_TEXTURE_2D,
+                                drawInfo);
+
+      IntRect halfBounds = halfHandle->GetBounds();
+      EnableScissor(halfBounds, true);
+      if (!halfBacking->IsInitialized()) {
+        halfBacking->MarkInitialized();
+        // WebGL implicitly clears the backing texture the first time it is
+        // used.
+      } else if (i == 0 && !aSurface->GetRect().Contains(sourceRect)) {
+        // Only clear if the blit does not completely fill the framebuffer.
+        ClearRenderTex(halfBacking);
+      }
+
+      // Do a linear-scaled blit from the full-size to the half-size texture.
+      IntRect fullBounds = sourceRect;
+      if (fullHandle) {
+        fullBounds += fullHandle->GetBounds().TopLeft();
+      }
+      static_cast<WebGL2Context*>(mWebgl.get())
+          ->BlitFramebuffer(fullBounds.x, fullBounds.y, fullBounds.XMost(),
+                            fullBounds.YMost(), halfBounds.x, halfBounds.y,
+                            halfBounds.XMost(), halfBounds.YMost(),
+                            LOCAL_GL_COLOR_BUFFER_BIT, LOCAL_GL_LINEAR);
+
+      fullHandle = halfHandle;
+      fullTex = halfBacking->GetWebGLTexture();
+      sourceRect = IntRect(IntPoint(), halfBounds.Size());
+    }
+    RestoreCurrentTarget();
+    if (fullHandle) {
+      if (sourceRect.IsEqualEdges(aSourceRect)) {
+        return nullptr;
+      }
+      // Wrap the half-size texture with a surface.
+      RefPtr<SourceSurfaceWebgl> surface = new SourceSurfaceWebgl(this);
+      surface->SetHandle(fullHandle);
+      return surface.forget();
+    }
+  }
+
+  // If the full-size source surface is not actually a texture, downscale it
+  // with a software filter as it will still improve upload performance while
+  // reducing the final blur cost.
+  IntRect sourceRect = aSourceRect;
+  RefPtr<SourceSurface> fullSurface = aSurface;
+  for (int i = 0; i < aIters; ++i) {
+    IntSize halfSize = (sourceRect.Size() + IntSize(1, 1)) / 2;
+    RefPtr<DrawTarget> halfDT = Factory::CreateDrawTarget(
+        BackendType::SKIA, halfSize, aSurface->GetFormat());
+    if (!halfDT) {
+      break;
+    }
+    halfDT->DrawSurface(
+        fullSurface, Rect(halfDT->GetRect()), Rect(sourceRect),
+        DrawSurfaceOptions(SamplingFilter::LINEAR),
+        DrawOptions(1.0f, aSurface->GetFormat() == SurfaceFormat::A8
+                              ? CompositionOp::OP_OVER
+                              : CompositionOp::OP_SOURCE));
+    RefPtr<SourceSurface> halfSurface = halfDT->Snapshot();
+    if (!halfSurface) {
+      break;
+    }
+    fullSurface = halfSurface;
+    sourceRect = halfSurface->GetRect();
+  }
+  if (sourceRect.IsEqualEdges(aSourceRect)) {
+    return nullptr;
+  }
+  return fullSurface.forget();
+}
+
+// Blurs a surface and draws the result at the specified offset.
+bool DrawTargetWebgl::BlurSurface(float aSigma, SourceSurface* aSurface,
+                                  const IntRect& aSourceRect,
+                                  const Point& aDest,
+                                  const DrawOptions& aOptions,
+                                  const DeviceColor& aColor) {
+  Maybe<DeviceColor> maskColor =
+      aSurface->GetFormat() == SurfaceFormat::A8 ? Some(aColor) : Nothing();
+  if (aSigma >= 0.0f && aSigma <= BLUR_ACCEL_SIGMA_MAX &&
+      ShouldAccelPath(aOptions, nullptr)) {
+    IntRect sourceRect =
+        aSourceRect.IsEmpty() ? aSurface->GetRect() : aSourceRect;
+    if (aSigma < BLUR_ACCEL_SIGMA_MIN) {
+      SurfacePattern maskPattern(aSurface, ExtendMode::CLAMP,
+                                 Matrix::Translation(aDest));
+      if (!sourceRect.IsEqualEdges(aSurface->GetRect())) {
+        maskPattern.mSamplingRect = sourceRect;
+      }
+      return DrawRect(Rect(aDest, Size(sourceRect.Size())), maskPattern,
+                      aOptions, maskColor);
+    }
+    // For large blurs, attempt to downscale the input texture so that
+    // the blur radius can also be reduced to help performance.
+    if (aSigma >= BLUR_ACCEL_DOWNSCALE_SIGMA &&
+        std::max(sourceRect.width, sourceRect.height) >=
+            BLUR_ACCEL_DOWNSCALE_SIZE) {
+      if (RefPtr<SourceSurface> scaleSurf = mSharedContext->DownscaleBlurInput(
+              aSurface, sourceRect, BLUR_ACCEL_DOWNSCALE_ITERS)) {
+        // Approximate the large blur with a smaller blur that scales the sigma
+        // proportionally to the surface size.
+        IntSize scaleSize = scaleSurf->GetSize();
+        Point scale(float(sourceRect.width) / float(scaleSize.width),
+                    float(sourceRect.height) / float(scaleSize.height));
+        RefPtr<TextureHandle> resultHandle;
+        if (mSharedContext->BlurRectAccel(
+                Rect(scaleSurf->GetRect()),
+                Point(aSigma / scale.x, aSigma / scale.y), scaleSurf,
+                scaleSurf->GetRect(), DrawOptions(), Nothing(), nullptr,
+                nullptr, &resultHandle, true) &&
+            resultHandle) {
+          IntSize blurMargin = (resultHandle->GetSize() - scaleSize) / 2;
+          Point blurOrigin = aDest - Point(blurMargin.width * scale.x,
+                                           blurMargin.height * scale.y);
+          SurfacePattern blurPattern(
+              nullptr, ExtendMode::CLAMP,
+              Matrix::Scaling(scale.x, scale.y).PostTranslate(blurOrigin));
+          return mSharedContext->DrawRectAccel(
+              Rect(blurOrigin,
+                   Size(resultHandle->GetSize()) * Size(scale.x, scale.y)),
+              blurPattern,
+              DrawOptions(aOptions.mAlpha, aOptions.mCompositionOp,
+                          AntialiasMode::DEFAULT),
+              maskColor, &resultHandle, true, true, true);
+        }
+      }
+    }
+    if (mTransform.IsTranslation() &&
+        !mSharedContext->RequiresMultiStageBlend(aOptions, this)) {
+      return mSharedContext->BlurRectAccel(
+          Rect(aDest + mTransform.GetTranslation(), Size(sourceRect.Size())),
+          Point(aSigma, aSigma), aSurface, sourceRect, aOptions, maskColor,
+          nullptr, nullptr, nullptr, true);
+    }
+    RefPtr<TextureHandle> resultHandle;
+    if (mSharedContext->BlurRectAccel(
+            Rect(Point(0, 0), Size(sourceRect.Size())), Point(aSigma, aSigma),
+            aSurface, sourceRect, DrawOptions(), Nothing(), nullptr, nullptr,
+            &resultHandle, true) &&
+        resultHandle) {
+      IntSize blurMargin = (resultHandle->GetSize() - sourceRect.Size()) / 2;
+      Point blurOrigin = aDest - Point(blurMargin.width, blurMargin.height);
+      SurfacePattern blurPattern(nullptr, ExtendMode::CLAMP,
+                                 Matrix::Translation(blurOrigin));
+      return mSharedContext->DrawRectAccel(
+          Rect(blurOrigin, Size(resultHandle->GetSize())), blurPattern,
+          aOptions, maskColor, &resultHandle, true, true, true);
+    }
+  }
+  return false;
+}
+
+static inline int RoundToFactor(int aDim, int aFactor) {
+  // If the size is either greater than the factor or not power-of-two, round it
+  // up to the round factor.
+  int mask = aFactor - 1;
+  return aDim > 1 && (aDim > mask || (aDim & (aDim - 1)))
+             ? (aDim + mask) & ~mask
+             : aDim;
+}
+
+already_AddRefed<TextureHandle> SharedContextWebgl::ResolveFilterInputAccel(
+    DrawTargetWebgl* aDT, const Path* aPath, const Pattern& aPattern,
+    const IntRect& aSourceRect, const Matrix& aDestTransform,
+    const DrawOptions& aOptions, const StrokeOptions* aStrokeOptions,
+    SurfaceFormat aFormat) {
+  if (!SupportsDrawOptions(aOptions)) {
+    return nullptr;
+  }
+  if (IsContextLost()) {
+    return nullptr;
+  }
+  // Round size to account for potential mipping from blur filters.
+  int roundFactor = 2 << BLUR_ACCEL_DOWNSCALE_ITERS;
+  IntSize roundSize =
+      std::max(aSourceRect.width, aSourceRect.height) >=
+              BLUR_ACCEL_DOWNSCALE_SIZE
+          ? IntSize(RoundToFactor(aSourceRect.width, roundFactor),
+                    RoundToFactor(aSourceRect.height, roundFactor))
+          : aSourceRect.Size();
+  RefPtr<TextureHandle> handle =
+      AllocateTextureHandle(aFormat, roundSize, true, true);
+  if (!handle) {
+    return nullptr;
+  }
+
+  BackingTexture* targetBacking = handle->GetBackingTexture();
+  InitRenderTex(targetBacking);
+  if (!aDT->PrepareContext(false, handle)) {
+    return nullptr;
+  }
+  DisableScissor();
+  ClearRenderTex(targetBacking);
+
+  AutoRestoreTransform restore(aDT);
+  aDT->SetTransform(
+      Matrix(aDestTransform).PostTranslate(-aSourceRect.TopLeft()));
+
+  const SkPath& skiaPath = static_cast<const PathSkia*>(aPath)->GetPath();
+  SkRect skiaRect = SkRect::MakeEmpty();
+  // Draw the path as a simple rectangle with a supported pattern when
+  // possible.
+  if (!aStrokeOptions && skiaPath.isRect(&skiaRect)) {
+    RectDouble rect = SkRectToRectDouble(skiaRect);
+    RectDouble xformRect = aDT->TransformDouble(rect);
+    if (aPattern.GetType() == PatternType::COLOR) {
+      if (Maybe<Rect> clipped = aDT->RectClippedToViewport(xformRect)) {
+        // If the pattern is transform-invariant and the rect clips to
+        // the viewport, just clip drawing to the viewport to avoid
+        // transform issues.
+        if (DrawRectAccel(*clipped, aPattern, aOptions, Nothing(), nullptr,
+                          false, false, true)) {
+          return handle.forget();
+        }
+        return nullptr;
+      }
+    }
+    if (RectInsidePrecisionLimits(xformRect)) {
+      if (SupportsPattern(aPattern)) {
+        if (DrawRectAccel(NarrowToFloat(rect), aPattern, aOptions, Nothing(),
+                          nullptr, true, true, true)) {
+          return handle.forget();
+        }
+        return nullptr;
+      }
+      if (aPattern.GetType() == PatternType::LINEAR_GRADIENT) {
+        if (Maybe<SurfacePattern> surface =
+                aDT->LinearGradientToSurface(xformRect, aPattern)) {
+          if (DrawRectAccel(NarrowToFloat(rect), *surface, aOptions, Nothing(),
+                            nullptr, true, true, true)) {
+            return handle.forget();
+          }
+          return nullptr;
+        }
+      }
+    }
+  }
+  if (DrawPathAccel(aPath, aPattern, aOptions, aStrokeOptions)) {
+    return handle.forget();
+  }
+  return nullptr;
+}
+
+already_AddRefed<SourceSurfaceWebgl> DrawTargetWebgl::ResolveFilterInputAccel(
+    const Path* aPath, const Pattern& aPattern, const IntRect& aSourceRect,
+    const Matrix& aDestTransform, const DrawOptions& aOptions,
+    const StrokeOptions* aStrokeOptions, SurfaceFormat aFormat) {
+  if (RefPtr<TextureHandle> handle = mSharedContext->ResolveFilterInputAccel(
+          this, aPath, aPattern, aSourceRect, aDestTransform, aOptions,
+          aStrokeOptions, aFormat)) {
+    RefPtr<SourceSurfaceWebgl> surface = new SourceSurfaceWebgl(mSharedContext);
+    surface->SetHandle(handle);
+    return surface.forget();
+  }
+  return nullptr;
+}
+
 bool SharedContextWebgl::RemoveSharedTexture(
     const RefPtr<SharedTexture>& aTexture) {
   auto pos =
@@ -2589,11 +3697,11 @@ bool SharedContextWebgl::RemoveSharedTexture(
   // just add it to the reserve. Otherwise, erase the empty texture page.
   size_t maxBytes = StaticPrefs::gfx_canvas_accelerated_reserve_empty_cache()
                     << 20;
-  size_t usedBytes = aTexture->UsedBytes();
-  if (mEmptyTextureMemory + usedBytes <= maxBytes) {
-    mEmptyTextureMemory += usedBytes;
+  size_t totalEmpty = mEmptyTextureMemory + aTexture->UsedBytes();
+  if (totalEmpty <= maxBytes) {
+    mEmptyTextureMemory = totalEmpty;
   } else {
-    mTotalTextureMemory -= usedBytes;
+    RemoveTextureMemory(aTexture);
     mSharedTextures.erase(pos);
     ClearLastTexture();
   }
@@ -2617,7 +3725,7 @@ bool SharedContextWebgl::RemoveStandaloneTexture(
   if (pos == mStandaloneTextures.end()) {
     return false;
   }
-  mTotalTextureMemory -= aTexture->UsedBytes();
+  RemoveTextureMemory(aTexture);
   mStandaloneTextures.erase(pos);
   ClearLastTexture();
   return true;
@@ -2820,6 +3928,8 @@ static inline bool HasMatchingScale(const Matrix& aTransform1,
          FuzzyEqual(aTransform1._21, aTransform2._21);
 }
 
+static const float kIgnoreSigma = 1e6f;
+
 // Determines if an existing path cache entry matches an incoming path and
 // pattern.
 inline bool PathCacheEntry::MatchesPath(
@@ -2841,7 +3951,7 @@ inline bool PathCacheEntry::MatchesPath(
               ? !mStrokeOptions
               : mStrokeOptions && *aStrokeOptions == *mStrokeOptions &&
                     mAAStrokeMode == aStrokeMode) &&
-         aSigma == mSigma;
+         (aSigma == kIgnoreSigma || aSigma == mSigma);
 }
 
 PathCacheEntry::PathCacheEntry(QuantizedPath&& aPath, Pattern* aPattern,
@@ -2894,6 +4004,26 @@ already_AddRefed<PathCacheEntry> PathCache::FindOrInsertEntry(
                          aTransform, aBounds, aOrigin, hash, aSigma);
   Insert(entry);
   return entry.forget();
+}
+
+// Attempt to find a matching entry in the path cache. If one isn't found,
+// just return failure and don't actually create an entry.
+already_AddRefed<PathCacheEntry> PathCache::FindEntry(
+    const QuantizedPath& aPath, const Pattern* aPattern,
+    const StrokeOptions* aStrokeOptions, AAStrokeMode aStrokeMode,
+    const Matrix& aTransform, const IntRect& aBounds, const Point& aOrigin,
+    float aSigma, bool aHasSecondaryHandle) {
+  HashNumber hash =
+      PathCacheEntry::HashPath(aPath, aPattern, aTransform, aBounds, aOrigin);
+  for (const RefPtr<PathCacheEntry>& entry : GetChain(hash)) {
+    if (entry->MatchesPath(aPath, aPattern, aStrokeOptions, aStrokeMode,
+                           aTransform, aBounds, aOrigin, hash, aSigma) &&
+        (!aHasSecondaryHandle || (entry->GetSecondaryHandle() &&
+                                  entry->GetSecondaryHandle()->IsValid()))) {
+      return do_AddRef(entry);
+    }
+  }
+  return nullptr;
 }
 
 void DrawTargetWebgl::Fill(const Path* aPath, const Pattern& aPattern,
@@ -3267,38 +4397,7 @@ already_AddRefed<TextureHandle> SharedContextWebgl::DrawStrokeMask(
   }
 
   IntRect texBounds = handle->GetBounds();
-  BackingTexture* backing = handle->GetBackingTexture();
-  if (!backing->IsInitialized()) {
-    // If the backing texture is uninitialized, it needs its sampling parameters
-    // set for later use.
-    mWebgl->BindTexture(LOCAL_GL_TEXTURE_2D, backing->GetWebGLTexture());
-    mWebgl->TexStorage(LOCAL_GL_TEXTURE_2D, 1, LOCAL_GL_R8,
-                       {uint32_t(backing->GetSize().width),
-                        uint32_t(backing->GetSize().height), 1});
-    InitTexParameters(backing->GetWebGLTexture());
-    ClearLastTexture();
-  }
-
-  // Set up a scratch framebuffer to render to the appropriate sub-texture of
-  // the backing texture.
-  if (!mScratchFramebuffer) {
-    mScratchFramebuffer = mWebgl->CreateFramebuffer();
-  }
-  mWebgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, mScratchFramebuffer);
-  webgl::FbAttachInfo attachInfo;
-  attachInfo.tex = backing->GetWebGLTexture();
-  mWebgl->FramebufferAttach(LOCAL_GL_FRAMEBUFFER, LOCAL_GL_COLOR_ATTACHMENT0,
-                            LOCAL_GL_TEXTURE_2D, attachInfo);
-  mWebgl->Viewport(texBounds.x, texBounds.y, texBounds.width, texBounds.height);
-  EnableScissor(texBounds);
-  if (!backing->IsInitialized()) {
-    backing->MarkInitialized();
-    // WebGL implicitly clears the backing texture the first time it is used.
-  } else {
-    // Ensure the mask background is clear.
-    mWebgl->ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    mWebgl->Clear(LOCAL_GL_COLOR_BUFFER_BIT);
-  }
+  BindScratchFramebuffer(handle, true);
 
   // Reset any blending when drawing the mask.
   SetBlendState(CompositionOp::OP_OVER);
@@ -3334,11 +4433,7 @@ already_AddRefed<TextureHandle> SharedContextWebgl::DrawStrokeMask(
   DrawTriangles(aVertexRange);
 
   // Restore the previous framebuffer state.
-  mWebgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, mCurrentTarget->mFramebuffer);
-  mWebgl->Viewport(0, 0, mViewportSize.width, mViewportSize.height);
-  if (prevClipMask) {
-    SetClipMask(prevClipMask);
-  }
+  RestoreCurrentTarget(prevClipMask);
 
   return handle.forget();
 }
@@ -3368,12 +4463,22 @@ bool SharedContextWebgl::DrawPathAccel(
     return false;
   }
   IntRect viewport(IntPoint(), mViewportSize);
+  bool accelShadow = false;
   if (aShadow) {
     // Inflate the bounds to account for the blur radius.
     bounds += aShadow->mOffset;
-    int32_t blurRadius = aShadow->BlurRadius();
-    bounds.Inflate(blurRadius);
-    viewport.Inflate(blurRadius);
+    if (aShadow->mSigma > 0.0f && aShadow->mSigma <= BLUR_ACCEL_SIGMA_MAX &&
+        !RequiresMultiStageBlend(aOptions)) {
+      // Allow the input texture to be reused regardless of sigma since it
+      // doesn't actually differ.
+      viewport.Inflate(2 * BLUR_ACCEL_RADIUS_MAX);
+      accelShadow = true;
+    } else {
+      // Software blurs require inflated inputs dependent on blur radius.
+      int32_t blurRadius = aShadow->BlurRadius();
+      bounds.Inflate(blurRadius);
+      viewport.Inflate(blurRadius);
+    }
   }
   Point realOrigin = bounds.TopLeft();
   if (aCacheable) {
@@ -3441,6 +4546,12 @@ bool SharedContextWebgl::DrawPathAccel(
   SamplingFilter filter =
       aShadow ? SamplingFilter::GOOD : GetSamplingFilter(aPattern);
   if (handle && handle->IsValid()) {
+    if (accelShadow) {
+      return BlurRectAccel(quantBounds, Point(aShadow->mSigma, aShadow->mSigma),
+                           nullptr, IntRect(), aOptions, shadowColor, nullptr,
+                           &handle);
+    }
+
     // If the entry has a valid texture handle still, use it. However, the
     // entry texture is assumed to be located relative to its previous bounds.
     // We need to offset the pattern by the difference between its new unclipped
@@ -3559,7 +4670,7 @@ bool SharedContextWebgl::DrawPathAccel(
         if (mPathCache) {
           mPathCache->ClearVertexRanges();
         }
-        ResetPathVertexBuffer(false);
+        ResetPathVertexBuffer();
       }
       if (vertexBytes <= mPathVertexCapacity - mPathVertexOffset) {
         // If there is actually room to fit the vertex data in the vertex buffer
@@ -3630,7 +4741,35 @@ bool SharedContextWebgl::DrawPathAccel(
   if (aStrokeOptions &&
       intBounds.width * intBounds.height >
           (mViewportSize.width / 2) * (mViewportSize.height / 2)) {
+    // Avoid filling cache with empty entries.
+    if (entry) {
+      entry->Unlink();
+    }
     return false;
+  }
+
+  // If there is a similar shadow entry with a different blur radius that still
+  // has a valid input texture cached. The blurred texture can be generated from
+  // the previously cached input texture without incurring an upload cost.
+  if (accelShadow && entry) {
+    if (RefPtr<PathCacheEntry> similarEntry = mPathCache->FindEntry(
+            entry->GetPath(), color ? nullptr : &aPattern, aStrokeOptions,
+            aaStrokeMode, currentTransform, intBounds, quantizedOrigin,
+            kIgnoreSigma, true)) {
+      if (RefPtr<TextureHandle> inputHandle =
+              similarEntry->GetSecondaryHandle().get()) {
+        if (inputHandle->IsValid() &&
+            BlurRectAccel(quantBounds, Point(aShadow->mSigma, aShadow->mSigma),
+                          nullptr, IntRect(), aOptions, shadowColor,
+                          &inputHandle, &handle)) {
+          if (entry) {
+            entry->Link(handle);
+            entry->SetSecondaryHandle(WeakPtr(inputHandle));
+          }
+          return true;
+        }
+      }
+    }
   }
 
   // If there isn't a valid texture handle, then we need to rasterize the
@@ -3655,6 +4794,8 @@ bool SharedContextWebgl::DrawPathAccel(
     // If the source pattern is a DrawTargetWebgl snapshot, we may shift
     // targets when drawing the path, so back up the old target.
     DrawTargetWebgl* oldTarget = mCurrentTarget;
+    RefPtr<TextureHandle> oldHandle = mTargetHandle;
+    IntSize oldViewport = mViewportSize;
     {
       RefPtr<const Path> path;
       if (!aPathXform || (color && !aStrokeOptions)) {
@@ -3679,6 +4820,29 @@ bool SharedContextWebgl::DrawPathAccel(
       }
     }
     if (aShadow && aShadow->mSigma > 0.0f) {
+      if (accelShadow) {
+        RefPtr<SourceSurface> pathSurface = pathDT->Snapshot();
+        // If the target changed, try to restore it.
+        if ((mCurrentTarget == oldTarget && mTargetHandle == oldHandle &&
+             mViewportSize == oldViewport) ||
+            oldTarget->PrepareContext(!oldHandle, oldHandle, oldViewport)) {
+          RefPtr<TextureHandle> inputHandle;
+          // Generate the accelerated shadow from the software surface.
+          if (BlurRectAccel(quantBounds,
+                            Point(aShadow->mSigma, aShadow->mSigma),
+                            pathSurface, IntRect(), aOptions, shadowColor,
+                            &inputHandle, &handle)) {
+            if (entry) {
+              entry->Link(handle);
+              entry->SetSecondaryHandle(WeakPtr(inputHandle));
+            }
+          } else if (entry) {
+            entry->Unlink();
+          }
+          return true;
+        }
+        return false;
+      }
       // Blur the shadow if required.
       uint8_t* data = nullptr;
       IntSize size;
@@ -3692,11 +4856,11 @@ bool SharedContextWebgl::DrawPathAccel(
       }
     }
     RefPtr<SourceSurface> pathSurface = pathDT->Snapshot();
-    if (pathSurface) {
-      // If the target changed, try to restore it.
-      if (mCurrentTarget != oldTarget && !oldTarget->PrepareContext()) {
-        return false;
-      }
+    // If the target changed, try to restore it.
+    if (pathSurface &&
+        ((mCurrentTarget == oldTarget && mTargetHandle == oldHandle &&
+          mViewportSize == oldViewport) ||
+         oldTarget->PrepareContext(!oldHandle, oldHandle, oldViewport))) {
       SurfacePattern pathPattern(pathSurface, ExtendMode::CLAMP,
                                  Matrix::Translation(quantBounds.TopLeft()),
                                  filter);
@@ -3717,6 +4881,10 @@ bool SharedContextWebgl::DrawPathAccel(
     }
   }
 
+  // Avoid filling cache with empty entries.
+  if (entry) {
+    entry->Unlink();
+  }
   return false;
 }
 
@@ -3782,11 +4950,16 @@ void DrawTargetWebgl::DrawSurface(SourceSurface* aSurface, const Rect& aDest,
                                   const DrawOptions& aOptions) {
   Matrix matrix = Matrix::Scaling(aDest.width / aSource.width,
                                   aDest.height / aSource.height);
-  matrix.PreTranslate(-aSource.x, -aSource.y);
-  matrix.PostTranslate(aDest.x, aDest.y);
+  matrix.PreTranslate(-aSource.TopLeft());
+  matrix.PostTranslate(aDest.TopLeft());
+
+  // Ensure the source rect is clipped to the surface bounds.
+  Rect src = aSource.Intersect(Rect(aSurface->GetRect()));
+  // Ensure the destination rect does not sample outside the surface bounds.
+  Rect dest = matrix.TransformBounds(src).Intersect(aDest);
   SurfacePattern pattern(aSurface, ExtendMode::CLAMP, matrix,
                          aSurfOptions.mSamplingFilter);
-  DrawRect(aDest, pattern, aOptions);
+  DrawRect(dest, pattern, aOptions);
 }
 
 void DrawTargetWebgl::Mask(const Pattern& aSource, const Pattern& aMask,
@@ -3812,8 +4985,9 @@ void DrawTargetWebgl::MaskSurface(const Pattern& aSource, SourceSurface* aMask,
     mSkia->MaskSurface(aSource, aMask, aOffset, aOptions);
   } else {
     auto sourceColor = static_cast<const ColorPattern&>(aSource).mColor;
-    SurfacePattern pattern(aMask, ExtendMode::CLAMP,
-                           Matrix::Translation(aOffset));
+    SurfacePattern pattern(
+        aMask, ExtendMode::CLAMP,
+        Matrix::Translation(aOffset + aMask->GetRect().TopLeft()));
     DrawRect(Rect(aOffset, Size(aMask->GetSize())), pattern, aOptions,
              Some(sourceColor));
   }
@@ -4575,6 +5749,9 @@ bool SharedContextWebgl::DrawGlyphsAccel(ScaledFont* aFont,
       }
     }
   }
+
+  // Avoid filling cache with empty entries.
+  entry->Unlink();
   return false;
 }
 
@@ -4849,6 +6026,86 @@ bool DrawTargetWebgl::CopyToSwapChain(
                                                  options, aOwnerClient);
 }
 
+std::shared_ptr<gl::SharedSurface> SharedContextWebgl::ExportSharedSurface(
+    layers::TextureType aTextureType, SourceSurface* aSurface) {
+  RefPtr<WebGLTexture> tex = GetCompatibleSnapshot(aSurface, nullptr, false);
+  if (!tex) {
+    return nullptr;
+  }
+  if (!mExportFramebuffer) {
+    mExportFramebuffer = mWebgl->CreateFramebuffer();
+  }
+  mWebgl->BindFramebuffer(LOCAL_GL_FRAMEBUFFER, mExportFramebuffer);
+  webgl::FbAttachInfo attachInfo;
+  attachInfo.tex = tex;
+  mWebgl->FramebufferAttach(LOCAL_GL_FRAMEBUFFER, LOCAL_GL_COLOR_ATTACHMENT0,
+                            LOCAL_GL_TEXTURE_2D, attachInfo);
+  // Copy and swizzle the WebGL framebuffer to the swap chain front buffer.
+  webgl::SwapChainOptions options;
+  options.bgra = true;
+  std::shared_ptr<gl::SharedSurface> sharedSurface;
+  if (mWebgl->CopyToSwapChain(mExportFramebuffer, aTextureType, options)) {
+    if (gl::SwapChain* swapChain =
+            mWebgl->GetSwapChain(mExportFramebuffer, false)) {
+      sharedSurface = swapChain->FrontBuffer();
+    }
+  }
+  RestoreCurrentTarget();
+  return sharedSurface;
+}
+
+already_AddRefed<SourceSurface> SharedContextWebgl::ImportSurfaceDescriptor(
+    const layers::SurfaceDescriptor& aDesc, const IntSize& aSize,
+    SurfaceFormat aFormat) {
+  if (IsContextLost()) {
+    return nullptr;
+  }
+
+  RefPtr<TextureHandle> handle =
+      AllocateTextureHandle(aFormat, aSize, true, true);
+  if (!handle) {
+    return nullptr;
+  }
+  BackingTexture* backing = handle->GetBackingTexture();
+  RefPtr<WebGLTexture> tex = backing->GetWebGLTexture();
+  if (mLastTexture != tex) {
+    mWebgl->BindTexture(LOCAL_GL_TEXTURE_2D, tex);
+    mLastTexture = tex;
+  }
+  if (!backing->IsInitialized()) {
+    backing->MarkInitialized();
+    InitTexParameters(tex);
+    if (handle->GetSize() != backing->GetSize()) {
+      UploadSurface(nullptr, backing->GetFormat(),
+                    IntRect(IntPoint(), backing->GetSize()), IntPoint(), true,
+                    true);
+    }
+  }
+
+  IntRect bounds = handle->GetBounds();
+  webgl::TexUnpackBlobDesc texDesc = {
+      LOCAL_GL_TEXTURE_2D, {uint32_t(aSize.width), uint32_t(aSize.height), 1}};
+  texDesc.sd = Some(aDesc);
+  texDesc.structuredSrcSize = uvec2::FromSize(aSize);
+  GLenum intFormat =
+      aFormat == SurfaceFormat::A8 ? LOCAL_GL_R8 : LOCAL_GL_RGBA8;
+  GLenum extFormat =
+      aFormat == SurfaceFormat::A8 ? LOCAL_GL_RED : LOCAL_GL_RGBA;
+  webgl::PackingInfo texPI = {extFormat, LOCAL_GL_UNSIGNED_BYTE};
+  mWebgl->TexImage(0, handle->GetSize() == backing->GetSize() ? intFormat : 0,
+                   {uint32_t(bounds.x), uint32_t(bounds.y), 0}, texPI, texDesc);
+
+  RefPtr<SourceSurfaceWebgl> surface = new SourceSurfaceWebgl(this);
+  surface->SetHandle(handle);
+  return surface.forget();
+}
+
+already_AddRefed<SourceSurface> DrawTargetWebgl::ImportSurfaceDescriptor(
+    const layers::SurfaceDescriptor& aDesc, const IntSize& aSize,
+    SurfaceFormat aFormat) {
+  return mSharedContext->ImportSurfaceDescriptor(aDesc, aSize, aFormat);
+}
+
 already_AddRefed<DrawTarget> DrawTargetWebgl::CreateSimilarDrawTarget(
     const IntSize& aSize, SurfaceFormat aFormat) const {
   return mSkia->CreateSimilarDrawTarget(aSize, aFormat);
@@ -4878,7 +6135,7 @@ DrawTargetWebgl::CreateSourceSurfaceFromNativeSurface(
 
 already_AddRefed<SourceSurface> DrawTargetWebgl::OptimizeSourceSurface(
     SourceSurface* aSurface) const {
-  if (aSurface->GetType() == SurfaceType::WEBGL) {
+  if (aSurface->GetUnderlyingType() == SurfaceType::WEBGL) {
     return do_AddRef(aSurface);
   }
   return mSkia->OptimizeSourceSurface(aSurface);
@@ -4896,12 +6153,33 @@ already_AddRefed<GradientStops> DrawTargetWebgl::CreateGradientStops(
 }
 
 already_AddRefed<FilterNode> DrawTargetWebgl::CreateFilter(FilterType aType) {
-  return mSkia->CreateFilter(aType);
+  return FilterNodeWebgl::Create(aType);
+}
+
+already_AddRefed<FilterNode> DrawTargetWebgl::DeferFilterInput(
+    const Path* aPath, const Pattern& aPattern, const IntRect& aSourceRect,
+    const IntPoint& aDestOffset, const DrawOptions& aOptions,
+    const StrokeOptions* aStrokeOptions) {
+  RefPtr<FilterNode> filter = new FilterNodeDeferInputWebgl(
+      do_AddRef((Path*)aPath), aPattern, aSourceRect,
+      GetTransform().PostTranslate(aDestOffset), aOptions, aStrokeOptions);
+  return filter.forget();
 }
 
 void DrawTargetWebgl::DrawFilter(FilterNode* aNode, const Rect& aSourceRect,
                                  const Point& aDestPoint,
                                  const DrawOptions& aOptions) {
+  if (!aNode || aNode->GetBackendType() != FILTER_BACKEND_WEBGL) {
+    return;
+  }
+  auto* webglFilter = static_cast<FilterNodeWebgl*>(aNode);
+  webglFilter->Draw(this, aSourceRect, aDestPoint, aOptions);
+}
+
+void DrawTargetWebgl::DrawFilterFallback(FilterNode* aNode,
+                                         const Rect& aSourceRect,
+                                         const Point& aDestPoint,
+                                         const DrawOptions& aOptions) {
   MarkSkiaChanged(aOptions);
   mSkia->DrawFilter(aNode, aSourceRect, aDestPoint, aOptions);
 }

@@ -68,13 +68,6 @@
 #include "vm/TypedArrayObject.h"
 #include "vm/Watchtower.h"
 #include "vm/WrapperObject.h"
-#ifdef ENABLE_RECORD_TUPLE
-#  include "builtin/RecordObject.h"
-#  include "builtin/TupleObject.h"
-#  include "vm/RecordType.h"
-#  include "vm/TupleType.h"
-#endif
-
 #include "gc/StableCellHasher-inl.h"
 #include "vm/BooleanObject-inl.h"
 #include "vm/EnvironmentObject-inl.h"
@@ -137,10 +130,7 @@ JS_PUBLIC_API const char* JS::InformalValueTypeName(const Value& v) {
     case ValueType::BigInt:
       return "bigint";
     case ValueType::Object:
-#ifdef ENABLE_RECORD_TUPLE
-    case ValueType::ExtendedPrimitive:
-#endif
-      return v.getObjectPayload().getClass()->name;
+      return v.toObject().getClass()->name;
     case ValueType::Magic:
       return "magic";
     case ValueType::PrivateGCThing:
@@ -649,9 +639,11 @@ bool js::TestIntegrityLevel(JSContext* cx, HandleObject obj,
       return false;
     }
 
-    // Typed array elements are configurable, writable properties, so if any
-    // elements are present, the typed array can neither be sealed nor frozen.
+    // Typed array elements are configurable, writable properties if the backing
+    // buffer is mutable, so if any elements are present, the typed array can
+    // neither be sealed nor frozen.
     if (nobj->is<TypedArrayObject>() &&
+        !nobj->is<ImmutableTypedArrayObject>() &&
         nobj->as<TypedArrayObject>().length().valueOr(0) > 0) {
       *result = false;
       return true;
@@ -759,9 +751,7 @@ static MOZ_ALWAYS_INLINE NativeObject* NewObject(
   MOZ_ASSERT(!ClassCanHaveFixedData(clasp));
   size_t nfixed = GetGCKindSlots(kind);
 
-  if (CanChangeToBackgroundAllocKind(kind, clasp)) {
-    kind = ForegroundToBackgroundAllocKind(kind);
-  }
+  kind = gc::GetFinalizedAllocKindForClass(kind, clasp);
 
   Rooted<SharedShape*> shape(
       cx, SharedShape::getInitialShape(cx, clasp, cx->realm(), proto, nfixed,
@@ -1015,7 +1005,7 @@ bool js::ObjectMayBeSwapped(const JSObject* obj) {
   return clasp->isProxyObject() || clasp->isDOMClass();
 }
 
-bool NativeObject::prepareForSwap(JSContext* cx,
+bool NativeObject::prepareForSwap(JSContext* cx, JSObject* other,
                                   MutableHandleValueVector slotValuesOut) {
   MOZ_ASSERT(slotValuesOut.empty());
 
@@ -1026,40 +1016,30 @@ bool NativeObject::prepareForSwap(JSContext* cx,
   }
 
   if (hasDynamicSlots()) {
-    ObjectSlots* slotsHeader = getSlotsHeader();
-    size_t size = ObjectSlots::allocSize(slotsHeader->capacity());
-    RemoveCellMemory(this, size, MemoryUse::ObjectSlots);
-    if (!cx->nursery().isInside(slotsHeader)) {
-      if (!isTenured()) {
-        cx->nursery().removeMallocedBuffer(slotsHeader, size);
-      }
-      js_free(slotsHeader);
-    }
     setEmptyDynamicSlots(0);
   }
 
-  if (hasDynamicElements()) {
+  // Copy elements if we're swapping between tenured and nursery objects to
+  // prevent:
+  //  1. Tenured objects with pointers to direct nursery allocations
+  //  2. Tenured objects with pointers to buffers marked as nursery-owned
+  if (hasDynamicElements() && IsInsideNursery(this) != IsInsideNursery(other)) {
     ObjectElements* elements = getElementsHeader();
-    void* allocatedElements = getUnshiftedElementsHeader();
     size_t count = elements->numAllocatedElements();
     size_t size = count * sizeof(HeapSlot);
-
-    if (isTenured()) {
-      RemoveCellMemory(this, size, MemoryUse::ObjectElements);
-    } else if (cx->nursery().isInside(allocatedElements)) {
-      // Move nursery allocated elements in case they end up in a tenured
-      // object.
-      ObjectElements* newElements =
-          reinterpret_cast<ObjectElements*>(js_pod_malloc<HeapSlot>(count));
-      if (!newElements) {
-        return false;
-      }
-
-      memmove(newElements, elements, size);
-      elements_ = newElements->elements();
-    } else {
-      cx->nursery().removeMallocedBuffer(allocatedElements, size);
+    void* buffer = AllocBuffer(cx->zone(), size, IsInsideNursery(other));
+    if (!buffer) {
+      return false;
     }
+
+    memmove(buffer, getUnshiftedElementsHeader(), size);
+
+    uint32_t numShifted = elements->numShiftedElements();
+    auto* newElements = reinterpret_cast<ObjectElements*>(
+        reinterpret_cast<HeapSlot*>(buffer) + numShifted);
+
+    elements_ = newElements->elements();
+
     MOZ_ASSERT(hasDynamicElements());
   }
 
@@ -1107,17 +1087,18 @@ bool NativeObject::fixupAfterSwap(JSContext* cx, Handle<NativeObject*> obj,
     obj->initSlotUnchecked(i, slotValues[i]);
   }
 
-  if (obj->hasDynamicElements()) {
-    ObjectElements* elements = obj->getElementsHeader();
-    void* allocatedElements = obj->getUnshiftedElementsHeader();
-    MOZ_ASSERT(!cx->nursery().isInside(allocatedElements));
-    size_t size = elements->numAllocatedElements() * sizeof(HeapSlot);
-    if (obj->isTenured()) {
-      AddCellMemory(obj, size, MemoryUse::ObjectElements);
-    } else if (!cx->nursery().registerMallocedBuffer(allocatedElements, size)) {
-      return false;
-    }
+#ifdef DEBUG
+  Zone* zone = obj->zone();
+  if (obj->hasDynamicSlots() && gc::IsBufferAlloc(obj->getSlotsHeader())) {
+    MOZ_ASSERT(gc::IsNurseryOwned(zone, obj->getSlotsHeader()) ==
+               IsInsideNursery(obj));
   }
+  if (obj->hasDynamicElements() &&
+      gc::IsBufferAlloc(obj->getUnshiftedElementsHeader())) {
+    MOZ_ASSERT(gc::IsNurseryOwned(zone, obj->getUnshiftedElementsHeader()) ==
+               IsInsideNursery(obj));
+  }
+#endif
 
   return true;
 }
@@ -1214,7 +1195,8 @@ static gc::AllocKind SwappableObjectAllocKind(JSObject* obj) {
 void JSObject::swap(JSContext* cx, HandleObject a, HandleObject b,
                     AutoEnterOOMUnsafeRegion& oomUnsafe) {
   // Ensure swap doesn't cause a finalizer to be run at the wrong time.
-  MOZ_ASSERT(a->isBackgroundFinalized() == b->isBackgroundFinalized());
+  MOZ_ASSERT(gc::GetFinalizeKind(a->allocKind()) ==
+             gc::GetFinalizeKind(b->allocKind()));
 
   MOZ_ASSERT(a->compartment() == b->compartment());
 
@@ -1300,9 +1282,6 @@ void JSObject::swap(JSContext* cx, HandleObject a, HandleObject b,
     // When both objects are the same size and in the same heap, just do a plain
     // swap of their contents.
 
-    // Swap slot associations.
-    zone->swapCellMemory(a, b, MemoryUse::ObjectSlots);
-
     size_t size = sa;
     char tmp[sizeof(JSObject_Slots16)];
     MOZ_ASSERT(size <= sizeof(tmp));
@@ -1311,7 +1290,6 @@ void JSObject::swap(JSContext* cx, HandleObject a, HandleObject b,
     js_memcpy(a, b, size);
     js_memcpy(b, tmp, size);
 
-    zone->swapCellMemory(a, b, MemoryUse::ObjectElements);
     zone->swapCellMemory(a, b, MemoryUse::ProxyExternalValueArray);
 
     if (aIsProxyWithInlineValues) {
@@ -1327,10 +1305,10 @@ void JSObject::swap(JSContext* cx, HandleObject a, HandleObject b,
     // objects.
     RootedValueVector avals(cx);
     RootedValueVector bvals(cx);
-    if (na && !na->prepareForSwap(cx, &avals)) {
+    if (na && !na->prepareForSwap(cx, b, &avals)) {
       oomUnsafe.crash("NativeObject::prepareForSwap");
     }
-    if (nb && !nb->prepareForSwap(cx, &bvals)) {
+    if (nb && !nb->prepareForSwap(cx, a, &bvals)) {
       oomUnsafe.crash("NativeObject::prepareForSwap");
     }
 
@@ -1870,68 +1848,6 @@ bool js::GetGetterPure(JSContext* cx, JSObject* obj, jsid id, JSFunction** fp) {
   return prop.isNativeProperty() && NativeGetGetterPureInline(pobj, prop, fp);
 }
 
-bool js::GetOwnGetterPure(JSContext* cx, JSObject* obj, jsid id,
-                          JSFunction** fp) {
-  JS::AutoCheckCannotGC nogc;
-  PropertyResult prop;
-  if (!LookupOwnPropertyPure(cx, obj, id, &prop)) {
-    return false;
-  }
-
-  if (prop.isNotFound()) {
-    *fp = nullptr;
-    return true;
-  }
-
-  return prop.isNativeProperty() &&
-         NativeGetGetterPureInline(&obj->as<NativeObject>(), prop, fp);
-}
-
-bool js::GetOwnNativeGetterPure(JSContext* cx, JSObject* obj, jsid id,
-                                JSNative* native) {
-  JS::AutoCheckCannotGC nogc;
-  *native = nullptr;
-  PropertyResult prop;
-  if (!LookupOwnPropertyPure(cx, obj, id, &prop)) {
-    return false;
-  }
-
-  if (!prop.isNativeProperty()) {
-    return true;
-  }
-
-  PropertyInfo propInfo = prop.propertyInfo();
-
-  NativeObject* nobj = &obj->as<NativeObject>();
-  if (!nobj->hasGetter(propInfo)) {
-    return true;
-  }
-
-  JSObject* getterObj = nobj->getGetter(propInfo);
-  if (!getterObj->is<JSFunction>()) {
-    return true;
-  }
-
-  JSFunction* getter = &getterObj->as<JSFunction>();
-  if (!getter->isNativeFun()) {
-    return true;
-  }
-
-  *native = getter->native();
-  return true;
-}
-
-bool js::HasOwnDataPropertyPure(JSContext* cx, JSObject* obj, jsid id,
-                                bool* result) {
-  PropertyResult prop;
-  if (!LookupOwnPropertyPure(cx, obj, id, &prop)) {
-    return false;
-  }
-
-  *result = prop.isNativeProperty() && prop.propertyInfo().isDataProperty();
-  return true;
-}
-
 bool js::GetPrototypeIfOrdinary(JSContext* cx, HandleObject obj,
                                 bool* isOrdinary, MutableHandleObject protop) {
   if (obj->is<js::ProxyObject>()) {
@@ -2248,8 +2164,7 @@ JS_PUBLIC_API bool js::ShouldIgnorePropertyDefinition(JSContext* cx,
   }
 
   if (key == JSProto_FinalizationRegistry &&
-      JS::GetWeakRefsEnabled() ==
-          JS::WeakRefSpecifier::EnabledWithoutCleanupSome &&
+      !JS::Prefs::experimental_weakrefs_expose_cleanupSome() &&
       id == NameToId(cx->names().cleanupSome)) {
     return true;
   }
@@ -2258,49 +2173,11 @@ JS_PUBLIC_API bool js::ShouldIgnorePropertyDefinition(JSContext* cx,
   // to realize is that this is a -constructor function-, not a function
   // on the prototype; and the proto of the constructor is JSProto_Function.
   if (key == JSProto_Function) {
-    if (!JS::Prefs::array_grouping() && (id == NameToId(cx->names().groupBy))) {
-      return true;
-    }
-
     if (!JS::Prefs::experimental_uint8array_base64() &&
         (id == NameToId(cx->names().fromBase64) ||
          id == NameToId(cx->names().fromHex))) {
       return true;
     }
-  }
-
-  if (key == JSProto_Set && !JS::Prefs::experimental_new_set_methods() &&
-      (id == NameToId(cx->names().union_) ||
-       id == NameToId(cx->names().difference) ||
-       id == NameToId(cx->names().intersection) ||
-       id == NameToId(cx->names().isSubsetOf) ||
-       id == NameToId(cx->names().isSupersetOf) ||
-       id == NameToId(cx->names().isDisjointFrom) ||
-       id == NameToId(cx->names().symmetricDifference))) {
-    return true;
-  }
-
-  if (key == JSProto_ArrayBuffer &&
-      !JS::Prefs::experimental_arraybuffer_resizable() &&
-      (id == NameToId(cx->names().maxByteLength) ||
-       id == NameToId(cx->names().resizable) ||
-       id == NameToId(cx->names().resize))) {
-    return true;
-  }
-
-  if (key == JSProto_SharedArrayBuffer &&
-      !JS::Prefs::experimental_sharedarraybuffer_growable() &&
-      (id == NameToId(cx->names().maxByteLength) ||
-       id == NameToId(cx->names().growable) ||
-       id == NameToId(cx->names().grow))) {
-    return true;
-  }
-
-  if (key == JSProto_ArrayBuffer && !JS::Prefs::arraybuffer_transfer() &&
-      (id == NameToId(cx->names().transfer) ||
-       id == NameToId(cx->names().transferToFixedLength) ||
-       id == NameToId(cx->names().detached))) {
-    return true;
   }
 
   if (key == JSProto_Uint8Array &&
@@ -2321,17 +2198,13 @@ JS_PUBLIC_API bool js::ShouldIgnorePropertyDefinition(JSContext* cx,
          id == NameToId(cx->names().fromHex))) {
       return true;
     }
-    if (!JS::Prefs::experimental_promise_try() &&
-        id == NameToId(cx->names().try_)) {
-      return true;
-    }
-    if (!JS::Prefs::experimental_regexp_escape() &&
-        id == NameToId(cx->names().escape)) {
+    if (!JS::Prefs::experimental_error_iserror() &&
+        id == NameToId(cx->names().isError)) {
       return true;
     }
   }
 
-#ifdef JS_HAS_TEMPORAL_API
+#ifdef JS_HAS_INTL_API
   if (key == JSProto_Date && !JS::Prefs::experimental_temporal() &&
       id == NameToId(cx->names().toTemporalInstant)) {
     return true;
@@ -2343,10 +2216,6 @@ JS_PUBLIC_API bool js::ShouldIgnorePropertyDefinition(JSContext* cx,
   // to realize is that this is a -constructor function-, not a function
   // on the prototype; and the proto of the constructor is JSProto_Function.
   if (key == JSProto_Function) {
-    if (!JS::Prefs::experimental_error_iserror() &&
-        id == NameToId(cx->names().isError)) {
-      return true;
-    }
     if (!JS::Prefs::experimental_iterator_range() &&
         (id == NameToId(cx->names().range))) {
       return true;
@@ -2361,15 +2230,28 @@ JS_PUBLIC_API bool js::ShouldIgnorePropertyDefinition(JSContext* cx,
       return true;
     }
   }
-  if (key == JSProto_Math && !JS::Prefs::experimental_math_sumprecise() &&
-      id == NameToId(cx->names().sumPrecise)) {
-    return true;
+  if (key == JSProto_Map || key == JSProto_WeakMap) {
+    if (!JS::Prefs::experimental_upsert() &&
+        (id == NameToId(cx->names().getOrInsert) ||
+         id == NameToId(cx->names().getOrInsertComputed))) {
+      return true;
+    }
   }
-  if (key == JSProto_Atomics && !JS::Prefs::experimental_atomics_pause() &&
-      id == NameToId(cx->names().pause)) {
-    return true;
+  if (key == JSProto_ArrayBuffer &&
+      !JS::Prefs::experimental_arraybuffer_immutable()) {
+    if (id == NameToId(cx->names().immutable) ||
+        id == NameToId(cx->names().sliceToImmutable) ||
+        id == NameToId(cx->names().transferToImmutable)) {
+      return true;
+    }
   }
 #endif
+
+  if (key == JSProto_Function &&
+      !JS::Prefs::experimental_error_capture_stack_trace() &&
+      id == NameToId(cx->names().captureStackTrace)) {
+    return true;
+  }
 
   if (key == JSProto_JSON &&
       !JS::Prefs::experimental_json_parse_with_source() &&
@@ -2378,13 +2260,17 @@ JS_PUBLIC_API bool js::ShouldIgnorePropertyDefinition(JSContext* cx,
     return true;
   }
 
-  if (key == JSProto_Math && !JS::Prefs::experimental_float16array() &&
-      (id == NameToId(cx->names().f16round))) {
+  if (key == JSProto_Math && !JS::Prefs::experimental_math_sumprecise() &&
+      id == NameToId(cx->names().sumPrecise)) {
     return true;
   }
-  if (key == JSProto_DataView && !JS::Prefs::experimental_float16array() &&
-      (id == NameToId(cx->names().getFloat16) ||
-       id == NameToId(cx->names().setFloat16))) {
+
+  if (key == JSProto_Atomics && !JS::Prefs::experimental_atomics_pause() &&
+      id == NameToId(cx->names().pause)) {
+    return true;
+  }
+  if (key == JSProto_Atomics && !JS::Prefs::atomics_wait_async() &&
+      id == NameToId(cx->names().waitAsync)) {
     return true;
   }
 
@@ -2571,10 +2457,11 @@ bool js::ToPrimitiveSlow(JSContext* cx, JSType preferredType,
   // (2015 Mar 17) 7.1.1 ToPrimitive.
   MOZ_ASSERT(preferredType == JSTYPE_UNDEFINED ||
              preferredType == JSTYPE_STRING || preferredType == JSTYPE_NUMBER);
-  RootedObject obj(cx, &vp.toObject());
+  RootedTuple<JSObject*, Value, Value> roots(cx);
+  RootedField<JSObject*, 0> obj(roots, &vp.toObject());
 
   // Steps 4-5.
-  RootedValue method(cx);
+  RootedField<Value, 1> method(roots);
   if (!GetInterestingSymbolProperty(cx, obj, cx->wellKnownSymbols().toPrimitive,
                                     &method)) {
     return false;
@@ -2590,8 +2477,8 @@ bool js::ToPrimitiveSlow(JSContext* cx, JSType preferredType,
     }
 
     // Steps 1-3, 6.a-b.
-    RootedValue arg0(
-        cx,
+    RootedField<Value, 2> arg0(
+        roots,
         StringValue(preferredType == JSTYPE_STRING   ? cx->names().string
                     : preferredType == JSTYPE_NUMBER ? cx->names().number
                                                      : cx->names().default_));
@@ -2671,22 +2558,6 @@ JSObject* js::PrimitiveToObject(JSContext* cx, const Value& v) {
       RootedBigInt bigInt(cx, v.toBigInt());
       return BigIntObject::create(cx, bigInt);
     }
-#ifdef ENABLE_RECORD_TUPLE
-    case ValueType::ExtendedPrimitive: {
-      JSObject& obj = v.toExtendedPrimitive();
-
-      if (obj.is<RecordType>()) {
-        Rooted<RecordType*> rec(cx, &obj.as<RecordType>());
-        return RecordObject::create(cx, rec);
-      }
-      if (obj.is<TupleType>()) {
-        Rooted<TupleType*> tuple(cx, &obj.as<TupleType>());
-        return TupleObject::create(cx, tuple);
-      }
-
-      MOZ_CRASH("Unexpected ExtendedPrimitive type.");
-    }
-#endif
     case ValueType::Undefined:
     case ValueType::Null:
     case ValueType::Magic:
@@ -2715,16 +2586,6 @@ JSProtoKey js::PrimitiveToProtoKey(JSContext* cx, const Value& v) {
       return JSProto_Symbol;
     case ValueType::BigInt:
       return JSProto_BigInt;
-#ifdef ENABLE_RECORD_TUPLE
-    case ValueType::ExtendedPrimitive:
-      if (v.toExtendedPrimitive().is<TupleType>()) {
-        return JSProto_Tuple;
-      }
-      if (v.toExtendedPrimitive().is<RecordType>()) {
-        return JSProto_Null;
-      }
-      MOZ_CRASH("Unsupported ExtendedPrimitive");
-#endif
     case ValueType::Undefined:
     case ValueType::Null:
     case ValueType::Magic:
@@ -2807,11 +2668,15 @@ JSObject* js::ToObjectSlowForPropertyAccess(JSContext* cx, JS::HandleValue val,
   return PrimitiveToObject(cx, val);
 }
 
+enum class SlotsKind { Fixed, Dynamic };
+
 class GetObjectSlotNameFunctor : public JS::TracingContext::Functor {
-  JSObject* obj;
+  NativeObject* obj;
+  SlotsKind kind;
 
  public:
-  explicit GetObjectSlotNameFunctor(JSObject* ctx) : obj(ctx) {}
+  explicit GetObjectSlotNameFunctor(NativeObject* obj, SlotsKind kind)
+      : obj(obj), kind(kind) {}
   virtual void operator()(JS::TracingContext* trc, const char* name, char* buf,
                           size_t bufsize) override;
 };
@@ -2822,15 +2687,16 @@ void GetObjectSlotNameFunctor::operator()(JS::TracingContext* tcx,
   MOZ_ASSERT(tcx->index() != JS::TracingContext::InvalidIndex);
 
   uint32_t slot = uint32_t(tcx->index());
+  if (kind == SlotsKind::Dynamic) {
+    slot += obj->numFixedSlots();
+  }
 
   Maybe<PropertyKey> key;
-  if (obj->is<NativeObject>()) {
-    NativeShape* shape = obj->as<NativeObject>().shape();
-    for (ShapePropertyIter<NoGC> iter(shape); !iter.done(); iter++) {
-      if (iter->hasSlot() && iter->slot() == slot) {
-        key.emplace(iter->key());
-        break;
-      }
+  NativeShape* shape = obj->as<NativeObject>().shape();
+  for (ShapePropertyIter<NoGC> iter(shape); !iter.done(); iter++) {
+    if (iter->hasSlot() && iter->slot() == slot) {
+      key.emplace(iter->key());
+      break;
     }
   }
 
@@ -2882,7 +2748,7 @@ void GetObjectSlotNameFunctor::operator()(JS::TracingContext* tcx,
     } else if (key->isSymbol()) {
       snprintf(buf, bufsize, "**SYMBOL KEY**");
     } else {
-      snprintf(buf, bufsize, "**FINALIZED ATOM KEY**");
+      MOZ_CRASH("Unexpected key kind");
     }
   }
 }
@@ -3270,6 +3136,15 @@ bool JSObject::isBackgroundFinalized() const {
   return js::gc::IsBackgroundFinalized(allocKindForTenure(nursery));
 }
 
+js::gc::AllocKind JSObject::allocKind() const {
+  if (isTenured()) {
+    return asTenured().getAllocKind();
+  }
+
+  Nursery& nursery = runtimeFromMainThread()->gc.nursery();
+  return allocKindForTenure(nursery);
+}
+
 js::gc::AllocKind JSObject::allocKindForTenure(
     const js::Nursery& nursery) const {
   using namespace js::gc;
@@ -3277,17 +3152,20 @@ js::gc::AllocKind JSObject::allocKindForTenure(
   MOZ_ASSERT(IsInsideNursery(this));
 
   if (is<NativeObject>()) {
-    if (canHaveFixedElements()) {
+    if (is<ArrayObject>()) {
       const NativeObject& nobj = as<NativeObject>();
       MOZ_ASSERT(nobj.numFixedSlots() == 0);
 
       /* Use minimal size object if we are just going to copy the pointer. */
       if (!nursery.isInside(nobj.getUnshiftedElementsHeader())) {
-        return gc::AllocKind::OBJECT0_BACKGROUND;
+        return gc::AllocKind::OBJECT0;
       }
 
       size_t nelements = nobj.getDenseCapacity();
-      return ForegroundToBackgroundAllocKind(GetGCArrayKind(nelements));
+      AllocKind kind = GetGCArrayKind(nelements);
+      MOZ_ASSERT(GetObjectFinalizeKind(getClass()) == gc::FinalizeKind::None);
+      MOZ_ASSERT(!IsFinalizedKind(kind));
+      return kind;
     }
 
     if (is<JSFunction>()) {
@@ -3313,7 +3191,8 @@ js::gc::AllocKind JSObject::allocKindForTenure(
   if (is<WasmStructObject>()) {
     // Figure out the size of this object, from the object's TypeDef.
     const wasm::TypeDef* typeDef = &as<WasmStructObject>().typeDef();
-    return WasmStructObject::allocKindForTypeDef(typeDef);
+    AllocKind kind = WasmStructObject::allocKindForTypeDef(typeDef);
+    return GetFinalizedAllocKindForClass(kind, getClass());
   }
 
   // WasmArrayObjects sometimes have a variable-length tail which contains the
@@ -3326,14 +3205,16 @@ js::gc::AllocKind JSObject::allocKindForTenure(
 void JSObject::addSizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf,
                                       JS::ClassInfo* info,
                                       JS::RuntimeSizes* runtimeSizes) {
+  // TODO: These will eventually count as GC heap memory.
   if (is<NativeObject>() && as<NativeObject>().hasDynamicSlots()) {
     info->objectsMallocHeapSlots +=
-        mallocSizeOf(as<NativeObject>().getSlotsHeader());
+        gc::GetAllocSize(zone(), as<NativeObject>().getSlotsHeader());
   }
 
   if (is<NativeObject>() && as<NativeObject>().hasDynamicElements()) {
     void* allocatedElements = as<NativeObject>().getUnshiftedElementsHeader();
-    info->objectsMallocHeapElementsNormal += mallocSizeOf(allocatedElements);
+    info->objectsMallocHeapElementsNormal +=
+        gc::GetAllocSize(zone(), allocatedElements);
   }
 
   // Other things may be measured in the future if DMD indicates it is
@@ -3376,6 +3257,12 @@ void JSObject::addSizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf,
   } else if (is<WeakCollectionObject>()) {
     info->objectsMallocHeapMisc +=
         as<WeakCollectionObject>().sizeOfExcludingThis(mallocSizeOf);
+  } else if (is<WasmStructObject>()) {
+    WasmStructObject::addSizeOfExcludingThis(this, mallocSizeOf, info,
+                                             runtimeSizes);
+  } else if (is<WasmArrayObject>()) {
+    WasmArrayObject::addSizeOfExcludingThis(this, mallocSizeOf, info,
+                                            runtimeSizes);
   }
 #ifdef JS_HAS_CTYPES
   else {
@@ -3386,9 +3273,8 @@ void JSObject::addSizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf,
 #endif
 }
 
-size_t JSObject::sizeOfIncludingThisInNursery() const {
-  // This function doesn't concern itself yet with typed objects (bug 1133593).
-
+size_t JSObject::sizeOfIncludingThisInNursery(
+    mozilla::MallocSizeOf mallocSizeOf) const {
   MOZ_ASSERT(!isTenured());
 
   const Nursery& nursery = runtimeFromMainThread()->gc.nursery();
@@ -3408,6 +3294,16 @@ size_t JSObject::sizeOfIncludingThisInNursery() const {
     if (is<ArgumentsObject>()) {
       size += as<ArgumentsObject>().sizeOfData();
     }
+  } else if (is<WasmStructObject>()) {
+    const WasmStructObject& s = as<WasmStructObject>();
+    if (s.outlineData_) {
+      size += mallocSizeOf(s.outlineData_);
+    }
+  } else if (is<WasmArrayObject>()) {
+    const WasmArrayObject& a = as<WasmArrayObject>();
+    if (!a.isDataInline()) {
+      size += mallocSizeOf(a.dataHeader());
+    }
   }
 
   return size;
@@ -3418,7 +3314,7 @@ JS::ubi::Node::Size JS::ubi::Concrete<JSObject>::size(
   JSObject& obj = get();
 
   if (!obj.isTenured()) {
-    return obj.sizeOfIncludingThisInNursery();
+    return obj.sizeOfIncludingThisInNursery(mallocSizeOf);
   }
 
   JS::ClassInfo info;
@@ -3435,23 +3331,44 @@ void JSObject::traceChildren(JSTracer* trc) {
   if (objShape->isNative()) {
     NativeObject* nobj = &as<NativeObject>();
 
-    {
-      GetObjectSlotNameFunctor func(nobj);
-      JS::AutoTracingDetails ctx(trc, func);
-      JS::AutoTracingIndex index(trc);
-      // Tracing can mutate the target but cannot change the slot count,
-      // but the compiler has no way of knowing this.
-      const uint32_t nslots = nobj->slotSpan();
-      for (uint32_t i = 0; i < nslots; ++i) {
-        TraceEdge(trc, &nobj->getSlotRef(i), "object slot");
-        ++index;
+    if (nobj->hasDynamicSlots()) {
+      ObjectSlots* slots = nobj->getSlotsHeader();
+      MOZ_ASSERT(nobj->slots_ == slots->slots());
+      TraceBufferEdge(trc, nobj, &slots, "objectDynamicSlots buffer");
+      if (slots != nobj->getSlotsHeader()) {
+        nobj->slots_ = slots->slots();
       }
-      MOZ_ASSERT(nslots == nobj->slotSpan());
+    }
+
+    if (nobj->hasDynamicElements()) {
+      void* buffer = nobj->getUnshiftedElementsHeader();
+      uint32_t numShifted = nobj->getElementsHeader()->numShiftedElements();
+      TraceBufferEdge(trc, nobj, &buffer, "objectDynamicElements buffer");
+      if (buffer != nobj->getUnshiftedElementsHeader()) {
+        nobj->elements_ =
+            reinterpret_cast<ObjectElements*>(buffer)->elements() + numShifted;
+      }
+    }
+
+    const uint32_t nslots = nobj->slotSpan();
+    const uint32_t nfixed = nobj->numFixedSlots();
+
+    {
+      GetObjectSlotNameFunctor func(nobj, SlotsKind::Fixed);
+      JS::AutoTracingDetails ctx(trc, func);
+      TraceRange(trc, std::min(nslots, nfixed), nobj->fixedSlots(),
+                 "objectFixedSlots");
+    }
+
+    if (nslots > nfixed) {
+      MOZ_ASSERT(nobj->hasDynamicSlots());
+      GetObjectSlotNameFunctor func(nobj, SlotsKind::Dynamic);
+      JS::AutoTracingDetails ctx(trc, func);
+      TraceRange(trc, nslots - nfixed, nobj->slots_, "objectDynamicSlots");
     }
 
     TraceRange(trc, nobj->getDenseInitializedLength(),
-               static_cast<HeapSlot*>(nobj->getDenseElements()),
-               "objectElements");
+               nobj->getDenseElements().begin(), "objectElements");
   }
 
   // Call the trace hook at the end so that during a moving GC the trace hook
@@ -3558,12 +3475,6 @@ bool js::Unbox(JSContext* cx, HandleObject obj, MutableHandleValue vp) {
     vp.setSymbol(obj->as<SymbolObject>().unbox());
   } else if (obj->is<BigIntObject>()) {
     vp.setBigInt(obj->as<BigIntObject>().unbox());
-#ifdef ENABLE_RECORD_TUPLE
-  } else if (obj->is<RecordObject>()) {
-    vp.setExtendedPrimitive(*obj->as<RecordObject>().unbox());
-  } else if (obj->is<TupleObject>()) {
-    vp.setExtendedPrimitive(obj->as<TupleObject>().unbox());
-#endif
   } else {
     vp.setUndefined();
   }
@@ -3609,8 +3520,17 @@ void JSObject::debugCheckNewObject(Shape* shape, js::gc::AllocKind allocKind,
     }
   }
 
-  // Assert background finalization is used when possible.
-  MOZ_ASSERT(!CanChangeToBackgroundAllocKind(allocKind, clasp));
+  using namespace gc;
+  if (!clasp->isProxyObject()) {
+    // Check |allocKind| has the correct finalization kind for the class.
+    gc::FinalizeKind finalizeKind = GetObjectFinalizeKind(clasp);
+    MOZ_ASSERT_IF(finalizeKind == gc::FinalizeKind::None,
+                  !IsFinalizedKind(allocKind));
+    MOZ_ASSERT_IF(finalizeKind == gc::FinalizeKind::Background,
+                  IsBackgroundFinalized(allocKind));
+    MOZ_ASSERT_IF(finalizeKind == gc::FinalizeKind::Foreground,
+                  IsForegroundFinalized(allocKind));
+  }
 
   // Classes with a finalizer must specify whether instances will be finalized
   // on the main thread or in the background, except proxies whose behaviour
@@ -3622,8 +3542,6 @@ void JSObject::debugCheckNewObject(Shape* shape, js::gc::AllocKind allocKind,
   if (clasp->hasFinalize() && !clasp->isProxyObject()) {
     MOZ_ASSERT(finalizeFlags == JSCLASS_FOREGROUND_FINALIZE ||
                finalizeFlags == JSCLASS_BACKGROUND_FINALIZE);
-    MOZ_ASSERT((finalizeFlags == JSCLASS_BACKGROUND_FINALIZE) ==
-               IsBackgroundFinalized(allocKind));
   } else {
     MOZ_ASSERT(finalizeFlags == 0);
   }
@@ -3634,6 +3552,11 @@ void JSObject::debugCheckNewObject(Shape* shape, js::gc::AllocKind allocKind,
                     clasp->isProxyObject());
 
   MOZ_ASSERT(!shape->isDictionary());
+
+  // If the class has the JSCLASS_DELAY_METADATA_BUILDER flag, the caller must
+  // use AutoSetNewObjectMetadata.
+  MOZ_ASSERT_IF(clasp->shouldDelayMetadataBuilder(),
+                shape->realm()->hasActiveAutoSetNewObjectMetadata());
   MOZ_ASSERT(!shape->realm()->hasObjectPendingMetadata());
 
   // Non-native classes manage their own data and slots, so numFixedSlots is

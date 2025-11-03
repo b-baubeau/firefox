@@ -1,6 +1,5 @@
 /* Any copyright is dedicated to the Public Domain.
  http://creativecommons.org/publicdomain/zero/1.0/ */
-/* eslint no-unused-vars: [2, {"vars": "local"}] */
 
 "use strict";
 
@@ -9,10 +8,6 @@ Services.scriptloader.loadSubScript(
   "chrome://mochitests/content/browser/devtools/client/inspector/test/head.js",
   this
 );
-
-registerCleanupFunction(() => {
-  Services.prefs.clearUserPref("devtools.defaultColorUnit");
-});
 
 /**
  * Dispatch the copy event on the given element
@@ -166,14 +161,19 @@ function expandComputedViewPropertyByIndex(view, index) {
  * @param {CssComputedView} view
  *        The instance of the computed view panel
  * @param {Number} index
- *        The index of the link to be retrieved
+ *        The index of the matched selector element
  * @return {DOMNode} The link at the given index, if one exists, null otherwise
  */
 function getComputedViewLinkByIndex(view, index) {
-  const links = view.styleDocument.querySelectorAll(
-    ".rule-link .computed-link"
+  const matchedSelectors = view.styleDocument.querySelectorAll(
+    ".matchedselectors > p"
   );
-  return links[index];
+  const matchedSelector = matchedSelectors[index];
+  if (!matchedSelector) {
+    return null;
+  }
+
+  return matchedSelector.querySelector(`.rule-link .computed-link`);
 }
 
 /**

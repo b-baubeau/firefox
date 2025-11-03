@@ -5,7 +5,7 @@
     <title>ArkoseLabs Puzzle Completion Detection Test</title>
     <script src="/tests/SimpleTest/SimpleTest.js"></script>
     <link rel="stylesheet" href="/tests/SimpleTest/test.css" />
-    <script src="GleanTest.js"></script>
+    <script src="/tests/SimpleTest/GleanTest.js"></script>
     <script src="CaptchaTestingUtils.js"></script>
   </head>
   <body>
@@ -45,6 +45,10 @@
           2,
           "The number of solutions required should be 2"
         );
+
+        const occurredCount =
+          await GleanTest.captchaDetection.arkoselabsOc.testGetValue();
+        is(occurredCount, 1, "We should have detected the occurrence");
 
         await CaptchaTestingUtils.clearPrefs();
       });

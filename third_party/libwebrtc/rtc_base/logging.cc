@@ -12,6 +12,10 @@
 
 #include <string.h>
 
+#include <atomic>
+#include <cstdint>
+#include <string>
+
 #if RTC_LOG_ENABLED()
 
 #if defined(WEBRTC_WIN)
@@ -54,7 +58,7 @@ static const int kMaxLogLineSize = 1024 - 60;
 #include "rtc_base/thread_annotations.h"
 #include "rtc_base/time_utils.h"
 
-namespace rtc {
+namespace webrtc {
 
 bool LogMessage::aec_debug_ = false;
 std::string LogMessage::aec_filename_base_;
@@ -97,16 +101,16 @@ const char* FilenameFromPath(const char* file) {
 }
 
 // Global lock for log subsystem, only needed to serialize access to streams_.
-webrtc::Mutex& GetLoggingLock() {
-  static webrtc::Mutex& mutex = *new webrtc::Mutex();
+Mutex& GetLoggingLock() {
+  static Mutex& mutex = *new Mutex();
   return mutex;
 }
 
 }  // namespace
 
 std::string LogLineRef::DefaultLogLine() const {
-  rtc::StringBuilder log_output;
-  if (timestamp_ != webrtc::Timestamp::MinusInfinity()) {
+  StringBuilder log_output;
+  if (timestamp_ != Timestamp::MinusInfinity()) {
     // TODO(kwiberg): Switch to absl::StrFormat, if binary size is ok.
     char timestamp[50];  // Maximum string length of an int64_t is 20.
     int len =
@@ -164,7 +168,7 @@ LogMessage::LogMessage(const char* file,
     // Also ensure WallClockStartTime is initialized, so that it matches
     // LogStartTime.
     WallClockStartTime();
-    log_line_.set_timestamp(webrtc::Timestamp::Millis(time));
+    log_line_.set_timestamp(Timestamp::Millis(time));
   }
 
   if (log_thread_) {
@@ -231,7 +235,7 @@ LogMessage::~LogMessage() {
     OutputToDebug(log_line_);
   }
 
-  webrtc::MutexLock lock(&GetLoggingLock());
+  MutexLock lock(&GetLoggingLock());
   for (LogSink* entry = streams_; entry != nullptr; entry = entry->next_) {
     if (log_line_.severity() >= entry->min_severity_) {
       entry->OnLogMessage(log_line_);
@@ -239,13 +243,13 @@ LogMessage::~LogMessage() {
   }
 }
 
-void LogMessage::AddTag(const char* tag) {
+void LogMessage::AddTag([[maybe_unused]] const char* tag) {
 #ifdef WEBRTC_ANDROID
   log_line_.set_tag(tag);
 #endif
 }
 
-rtc::StringBuilder& LogMessage::stream() {
+StringBuilder& LogMessage::stream() {
   return print_stream_;
 }
 
@@ -275,8 +279,8 @@ void LogMessage::LogTimestamps(bool on) {
 }
 
 void LogMessage::LogToDebug(LoggingSeverity min_sev) {
-  webrtc::MutexLock lock(&GetLoggingLock());
   g_dbg_sev = min_sev;
+  MutexLock lock(&GetLoggingLock());
   UpdateMinLogSeverity();
 }
 
@@ -285,7 +289,7 @@ void LogMessage::SetLogToStderr(bool log_to_stderr) {
 }
 
 int LogMessage::GetLogToStream(LogSink* stream) {
-  webrtc::MutexLock lock(&GetLoggingLock());
+  MutexLock lock(&GetLoggingLock());
   LoggingSeverity sev = LS_NONE;
   for (LogSink* entry = streams_; entry != nullptr; entry = entry->next_) {
     if (stream == nullptr || stream == entry) {
@@ -296,7 +300,7 @@ int LogMessage::GetLogToStream(LogSink* stream) {
 }
 
 void LogMessage::AddLogToStream(LogSink* stream, LoggingSeverity min_sev) {
-  webrtc::MutexLock lock(&GetLoggingLock());
+  MutexLock lock(&GetLoggingLock());
   stream->min_severity_ = min_sev;
   stream->next_ = streams_;
   streams_ = stream;
@@ -305,7 +309,7 @@ void LogMessage::AddLogToStream(LogSink* stream, LoggingSeverity min_sev) {
 }
 
 void LogMessage::RemoveLogToStream(LogSink* stream) {
-  webrtc::MutexLock lock(&GetLoggingLock());
+  MutexLock lock(&GetLoggingLock());
   for (LogSink** entry = &streams_; *entry != nullptr;
        entry = &(*entry)->next_) {
     if (*entry == stream) {
@@ -460,9 +464,6 @@ void LogMessage::OutputToDebug(const LogLineRef& log_line) {
 
 // static
 bool LogMessage::IsNoop(LoggingSeverity severity) {
-  // Added MutexLock to fix tsan warnings on accessing g_dbg_sev. (mjf)
-  // See https://bugs.chromium.org/p/chromium/issues/detail?id=1228729
-  webrtc::MutexLock lock(&GetLoggingLock());
   if (severity >= g_dbg_sev || severity >= g_min_sev)
     return false;
   return streams_empty_.load(std::memory_order_relaxed);
@@ -535,9 +536,6 @@ void Log(const LogArgType* fmt, ...) {
       case LogArgType::kDouble:
         log_message.stream() << va_arg(args, double);
         break;
-      case LogArgType::kLongDouble:
-        log_message.stream() << va_arg(args, long double);
-        break;
       case LogArgType::kCharP: {
         const char* s = va_arg(args, const char*);
         log_message.stream() << (s ? s : "(null)");
@@ -550,8 +548,8 @@ void Log(const LogArgType* fmt, ...) {
         log_message.stream() << *va_arg(args, const absl::string_view*);
         break;
       case LogArgType::kVoidP:
-        log_message.stream() << rtc::ToHex(
-            reinterpret_cast<uintptr_t>(va_arg(args, const void*)));
+        log_message.stream()
+            << ToHex(reinterpret_cast<uintptr_t>(va_arg(args, const void*)));
         break;
       default:
         RTC_DCHECK_NOTREACHED();
@@ -564,10 +562,10 @@ void Log(const LogArgType* fmt, ...) {
 }
 
 }  // namespace webrtc_logging_impl
-}  // namespace rtc
+}  // namespace webrtc
 #endif
 
-namespace rtc {
+namespace webrtc {
 // Default implementation, override is recomended.
 void LogSink::OnLogMessage(const LogLineRef& log_line) {
 #if defined(WEBRTC_ANDROID)
@@ -605,4 +603,4 @@ void LogSink::OnLogMessage(absl::string_view msg,
 void LogSink::OnLogMessage(absl::string_view msg) {
   OnLogMessage(std::string(msg));
 }
-}  // namespace rtc
+}  // namespace webrtc

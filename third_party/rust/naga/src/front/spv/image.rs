@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use crate::{
     arena::{Handle, UniqueArena},
     Scalar,
@@ -200,7 +202,7 @@ pub(super) fn patch_comparison_type(
         return false;
     }
 
-    log::debug!("Flipping comparison for {:?}", var);
+    log::debug!("Flipping comparison for {var:?}");
     let original_ty = &arena[var.ty];
     let original_ty_span = arena.get_span(var.ty);
     let ty_inner = match original_ty.inner {
@@ -277,7 +279,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
 
         if image_ops != 0 {
             let other = spirv::ImageOperands::from_bits_truncate(image_ops);
-            log::warn!("Unknown image write ops {:?}", other);
+            log::warn!("Unknown image write ops {other:?}");
             for _ in 1..words_left {
                 self.next()?;
             }
@@ -311,12 +313,51 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
 
         let value_lexp = self.lookup_expression.lookup(value_id)?;
         let value = self.get_expr_handle(value_id, value_lexp, ctx, emitter, block, body_idx);
+        let value_type = self.lookup_type.lookup(value_lexp.type_id)?.handle;
+
+        // In hlsl etc, the write value may not be the vector 4.
+        let expanded_value = match ctx.module.types[value_type].inner {
+            crate::TypeInner::Scalar(_) => Some(crate::Expression::Splat {
+                value,
+                size: crate::VectorSize::Quad,
+            }),
+            crate::TypeInner::Vector { size, .. } => match size {
+                crate::VectorSize::Bi => Some(crate::Expression::Swizzle {
+                    size: crate::VectorSize::Quad,
+                    vector: value,
+                    pattern: [
+                        crate::SwizzleComponent::X,
+                        crate::SwizzleComponent::Y,
+                        crate::SwizzleComponent::Y,
+                        crate::SwizzleComponent::Y,
+                    ],
+                }),
+                crate::VectorSize::Tri => Some(crate::Expression::Swizzle {
+                    size: crate::VectorSize::Quad,
+                    vector: value,
+                    pattern: [
+                        crate::SwizzleComponent::X,
+                        crate::SwizzleComponent::Y,
+                        crate::SwizzleComponent::Z,
+                        crate::SwizzleComponent::Z,
+                    ],
+                }),
+                crate::VectorSize::Quad => None,
+            },
+            _ => return Err(Error::InvalidVectorType(value_type)),
+        };
+
+        let value_patched = if let Some(s) = expanded_value {
+            ctx.expressions.append(s, crate::Span::default())
+        } else {
+            value
+        };
 
         Ok(crate::Statement::ImageStore {
             image: image_lexp.handle,
             coordinate,
             array_index,
-            value,
+            value: value_patched,
         })
     }
 
@@ -362,7 +403,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                     words_left -= 1;
                 }
                 other => {
-                    log::warn!("Unknown image load op {:?}", other);
+                    log::warn!("Unknown image load op {other:?}");
                     for _ in 0..words_left {
                         self.next()?;
                     }
@@ -505,12 +546,11 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                     };
 
                     level = if options.compare {
-                        log::debug!("Assuming {:?} is zero", lod_handle);
+                        log::debug!("Assuming {lod_handle:?} is zero");
                         crate::SampleLevel::Zero
                     } else if is_depth_image {
                         log::debug!(
-                            "Assuming level {:?} converts losslessly to an integer",
-                            lod_handle
+                            "Assuming level {lod_handle:?} converts losslessly to an integer"
                         );
                         let expr = crate::Expression::As {
                             expr: lod_handle,
@@ -547,9 +587,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                     );
                     level = if options.compare {
                         log::debug!(
-                            "Assuming gradients {:?} and {:?} are not greater than 1",
-                            grad_x_handle,
-                            grad_y_handle
+                            "Assuming gradients {grad_x_handle:?} and {grad_y_handle:?} are not greater than 1"
                         );
                         crate::SampleLevel::Zero
                     } else {
@@ -561,21 +599,21 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                     words_left -= 2;
                 }
                 spirv::ImageOperands::CONST_OFFSET => {
-                    let offset_constant = self.next()?;
-                    let offset_expr = self
-                        .lookup_constant
-                        .lookup(offset_constant)?
-                        .inner
-                        .to_expr();
-                    let offset_handle = ctx
-                        .module
-                        .global_expressions
-                        .append(offset_expr, Default::default());
+                    let offset_expr = self.next()?;
+                    let offset_lexp = self.lookup_expression.lookup(offset_expr)?;
+                    let offset_handle = self.get_expr_handle(
+                        offset_expr,
+                        offset_lexp,
+                        ctx,
+                        emitter,
+                        block,
+                        body_idx,
+                    );
                     offset = Some(offset_handle);
                     words_left -= 1;
                 }
                 other => {
-                    log::warn!("Unknown image sample operand {:?}", other);
+                    log::warn!("Unknown image sample operand {other:?}");
                     for _ in 0..words_left {
                         self.next()?;
                     }
@@ -713,6 +751,7 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
             offset,
             level,
             depth_ref,
+            clamp_to_edge: false,
         };
         let image_sample_handle = ctx.expressions.append(expr, self.span_from_with_op(start));
         let handle = if is_depth && depth_ref.is_none() {

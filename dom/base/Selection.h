@@ -16,6 +16,7 @@
 #include "mozilla/WeakPtr.h"
 #include "mozilla/dom/Highlight.h"
 #include "mozilla/dom/StyledRange.h"
+#include "mozilla/intl/BidiEmbeddingLevel.h"
 #include "nsDirection.h"
 #include "nsISelectionController.h"
 #include "nsISelectionListener.h"
@@ -49,6 +50,7 @@ struct AutoPrepareFocusRange;
 struct PrimaryFrameData;
 namespace dom {
 class DocGroup;
+class ShadowRootOrGetComposedRangesOptions;
 }  // namespace dom
 }  // namespace mozilla
 
@@ -113,14 +115,6 @@ class MOZ_RAII SelectionNodeCache final {
   friend PresShell;
   explicit SelectionNodeCache(PresShell& aOwningPresShell);
   /**
-   * Collects all nodes from a given list of selections.
-   *
-   * This method assumes that the selections itself won't change during this
-   * object's lifetime. It's not possible to 'update' the cached selected ranges
-   * by calling this method again.
-   */
-  void MaybeCollect(const nsTArray<Selection*>& aSelections);
-  /**
    * Iterates all ranges in `aSelection` and collects its fully selected nodes
    * into a hash set, which is also returned.
    *
@@ -143,6 +137,7 @@ class Selection final : public nsSupportsWeakReference,
                         public SupportsWeakPtr {
   using AllowRangeCrossShadowBoundary =
       mozilla::dom::AllowRangeCrossShadowBoundary;
+  using IsUnlinking = AbstractRange::IsUnlinking;
 
  protected:
   virtual ~Selection();
@@ -174,8 +169,8 @@ class Selection final : public nsSupportsWeakReference,
    * @param aReasons potentially multiple of the reasons defined in
    * nsISelectionListener.idl
    */
-  void EndBatchChanges(const char* aDetails,
-                       int16_t aReason = nsISelectionListener::NO_REASON);
+  MOZ_CAN_RUN_SCRIPT void EndBatchChanges(
+      const char* aDetails, int16_t aReason = nsISelectionListener::NO_REASON);
 
   /**
    * NotifyAutoCopy() starts to notify AutoCopyListener of selection changes.
@@ -280,7 +275,8 @@ class Selection final : public nsSupportsWeakReference,
 
  public:
   nsresult RemoveCollapsedRanges();
-  void Clear(nsPresContext* aPresContext);
+  void Clear(nsPresContext* aPresContext,
+             IsUnlinking aIsUnlinking = IsUnlinking::No);
   MOZ_CAN_RUN_SCRIPT nsresult CollapseInLimiter(nsINode* aContainer,
                                                 uint32_t aOffset) {
     if (!aContainer) {
@@ -357,7 +353,7 @@ class Selection final : public nsSupportsWeakReference,
   // WebIDL methods
   nsINode* GetAnchorNode(CallerType aCallerType = CallerType::System) const {
     const RangeBoundary& anchor = AnchorRef();
-    nsINode* anchorNode = anchor.IsSet() ? anchor.Container() : nullptr;
+    nsINode* anchorNode = anchor.IsSet() ? anchor.GetContainer() : nullptr;
     if (!anchorNode || aCallerType == CallerType::System ||
         !anchorNode->ChromeOnlyAccess()) {
       return anchorNode;
@@ -368,7 +364,7 @@ class Selection final : public nsSupportsWeakReference,
   uint32_t AnchorOffset(CallerType aCallerType = CallerType::System) const {
     const RangeBoundary& anchor = AnchorRef();
     if (aCallerType != CallerType::System && anchor.IsSet() &&
-        anchor.Container()->ChromeOnlyAccess()) {
+        anchor.GetContainer()->ChromeOnlyAccess()) {
       return 0;
     }
     const Maybe<uint32_t> offset =
@@ -377,7 +373,7 @@ class Selection final : public nsSupportsWeakReference,
   }
   nsINode* GetFocusNode(CallerType aCallerType = CallerType::System) const {
     const RangeBoundary& focus = FocusRef();
-    nsINode* focusNode = focus.IsSet() ? focus.Container() : nullptr;
+    nsINode* focusNode = focus.IsSet() ? focus.GetContainer() : nullptr;
     if (!focusNode || aCallerType == CallerType::System ||
         !focusNode->ChromeOnlyAccess()) {
       return focusNode;
@@ -388,7 +384,7 @@ class Selection final : public nsSupportsWeakReference,
   uint32_t FocusOffset(CallerType aCallerType = CallerType::System) const {
     const RangeBoundary& focus = FocusRef();
     if (aCallerType != CallerType::System && focus.IsSet() &&
-        focus.Container()->ChromeOnlyAccess()) {
+        focus.GetContainer()->ChromeOnlyAccess()) {
       return 0;
     }
     const Maybe<uint32_t> offset =
@@ -398,7 +394,7 @@ class Selection final : public nsSupportsWeakReference,
 
   nsINode* GetMayCrossShadowBoundaryAnchorNode() const {
     const RangeBoundary& anchor = AnchorRef(AllowRangeCrossShadowBoundary::Yes);
-    return anchor.IsSet() ? anchor.Container() : nullptr;
+    return anchor.IsSet() ? anchor.GetContainer() : nullptr;
   }
 
   uint32_t MayCrossShadowBoundaryAnchorOffset() const {
@@ -410,7 +406,7 @@ class Selection final : public nsSupportsWeakReference,
 
   nsINode* GetMayCrossShadowBoundaryFocusNode() const {
     const RangeBoundary& focus = FocusRef(AllowRangeCrossShadowBoundary::Yes);
-    return focus.IsSet() ? focus.Container() : nullptr;
+    return focus.IsSet() ? focus.GetContainer() : nullptr;
   }
 
   uint32_t MayCrossShadowBoundaryFocusOffset() const {
@@ -468,12 +464,11 @@ class Selection final : public nsSupportsWeakReference,
     }
 
     AbstractRange* range = mStyledRanges.mRanges[0].mRange;
-    MOZ_ASSERT_IF(
-        range->MayCrossShadowBoundary(),
-        !range->AsDynamicRange()->CrossShadowBoundaryRangeCollapsed());
-    // Returns false if nsRange::mCrossBoundaryRange exists,
-    // true otherwise.
-    return !range->MayCrossShadowBoundary();
+    if (range->MayCrossShadowBoundary()) {
+      return range->AsDynamicRange()->CrossShadowBoundaryRangeCollapsed();
+    }
+
+    return true;
   }
 
   // *JS() methods are mapped to Selection.*().
@@ -512,7 +507,10 @@ class Selection final : public nsSupportsWeakReference,
 
   MOZ_CAN_RUN_SCRIPT void RemoveAllRanges(mozilla::ErrorResult& aRv);
 
+  // https://www.w3.org/TR/selection-api/#ref-for-dom-selection-getcomposedranges-1
   void GetComposedRanges(
+      const ShadowRootOrGetComposedRangesOptions&
+          aShadowRootOrGetComposedRangesOptions,
       const Sequence<OwningNonNull<ShadowRoot>>& aShadowRoots,
       nsTArray<RefPtr<StaticRange>>& aComposedRanges);
 
@@ -521,7 +519,9 @@ class Selection final : public nsSupportsWeakReference,
    */
   enum class FlushFrames { No, Yes };
   MOZ_CAN_RUN_SCRIPT
-  void Stringify(nsAString& aResult, FlushFrames = FlushFrames::Yes);
+  void Stringify(nsAString& aResult,
+                 CallerType aCallerType = CallerType::System,
+                 FlushFrames = FlushFrames::Yes);
 
   /**
    * Indicates whether the node is part of the selection. If partlyContained
@@ -553,16 +553,10 @@ class Selection final : public nsSupportsWeakReference,
    * @param direction can be one of { "forward", "backward", "left", "right" }
    * @param granularity can be one of { "character", "word",
    *                                    "line", "lineboundary" }
-   *
-   * @throws NS_ERROR_NOT_IMPLEMENTED if the granularity is "sentence",
-   * "sentenceboundary", "paragraph", "paragraphboundary", or
-   * "documentboundary".  Throws NS_ERROR_INVALID_ARG if alter, direction,
-   * or granularity has an unrecognized value.
    */
   MOZ_CAN_RUN_SCRIPT void Modify(const nsAString& aAlter,
                                  const nsAString& aDirection,
-                                 const nsAString& aGranularity,
-                                 mozilla::ErrorResult& aRv);
+                                 const nsAString& aGranularity);
 
   MOZ_CAN_RUN_SCRIPT
   void SetBaseAndExtentJS(nsINode& aAnchorNode, uint32_t aAnchorOffset,
@@ -609,7 +603,11 @@ class Selection final : public nsSupportsWeakReference,
    * This includes the highlight name as well as its priority and type.
    */
   void SetHighlightSelectionData(
-      HighlightSelectionData aHighlightSelectionData);
+      dom::HighlightSelectionData aHighlightSelectionData);
+
+  const dom::HighlightSelectionData& HighlightSelectionData() const {
+    return mHighlightData;
+  }
 
   /**
    * See documentation of `GetRangesForInterval` in Selection.webidl.
@@ -790,8 +788,8 @@ class Selection final : public nsSupportsWeakReference,
                              const TextRangeStyle& aTextRangeStyle);
 
   // Methods to manipulate our mFrameSelection's ancestor limiter.
-  nsIContent* GetAncestorLimiter() const;
-  void SetAncestorLimiter(nsIContent* aLimiter);
+  [[nodiscard]] Element* GetAncestorLimiter() const;
+  MOZ_CAN_RUN_SCRIPT void SetAncestorLimiter(Element* aLimiter);
 
   /*
    * Frame Offset cache can be used just during calling
@@ -939,11 +937,8 @@ class Selection final : public nsSupportsWeakReference,
       PostContentIterator& aPostOrderIter, nsIContent* aContent,
       bool aSelected) const;
 
-  /**
-   * https://dom.spec.whatwg.org/#concept-shadow-including-descendant
-   */
-  void SelectFramesOfShadowIncludingDescendantsOfContent(nsIContent* aContent,
-                                                         bool aSelected) const;
+  void SelectFramesOfFlattenedTreeOfContent(nsIContent* aContent,
+                                            bool aSelected) const;
 
   nsresult SelectFrames(nsPresContext* aPresContext, AbstractRange& aRange,
                         bool aSelect) const;
@@ -964,7 +959,8 @@ class Selection final : public nsSupportsWeakReference,
 
   Document* GetDocument() const;
 
-  MOZ_CAN_RUN_SCRIPT void RemoveAllRangesInternal(mozilla::ErrorResult& aRv);
+  MOZ_CAN_RUN_SCRIPT void RemoveAllRangesInternal(
+      mozilla::ErrorResult& aRv, IsUnlinking aIsUnlinking = IsUnlinking::No);
 
   void Disconnect();
 
@@ -984,19 +980,21 @@ class Selection final : public nsSupportsWeakReference,
 
     /**
      * Binary searches the given sorted array of ranges for the insertion point
-     * for the given node/offset. The given comparator is used, and the index
+     * for the given aBoundary. The given comparator is used, and the index
      * where the point should appear in the array is returned.
 
-     * If there is an item in the array equal to the input point (aPointNode,
-     * aPointOffset), we will return the index of this item.
+     * If there is an item in the array equal to aBoundary, we will return the
+     index of this item.
      *
      * @return the index where the point should appear in the array. In
      *         [0, `aElementArray->Length()`].
      */
+    template <typename PT, typename RT>
     static size_t FindInsertionPoint(
-        const nsTArray<StyledRange>* aElementArray, const nsINode& aPointNode,
-        uint32_t aPointOffset,
-        int32_t (*aComparator)(const nsINode&, uint32_t, const AbstractRange&));
+        const nsTArray<StyledRange>* aElementArray,
+        const RangeBoundaryBase<PT, RT>& aBoundary,
+        int32_t (*aComparator)(const RangeBoundaryBase<PT, RT>&,
+                               const AbstractRange&));
 
     /**
      * Works on the same principle as GetRangesForIntervalArray, however
@@ -1075,7 +1073,7 @@ class Selection final : public nsSupportsWeakReference,
     static nsresult SubtractRange(StyledRange& aRange, nsRange& aSubtract,
                                   nsTArray<StyledRange>* aOutput);
 
-    void UnregisterSelection();
+    void UnregisterSelection(IsUnlinking aIsUnlinking = IsUnlinking::No);
 
     // `mRanges` always needs to be sorted by the Range's start point.
     // Especially when dealing with `StaticRange`s this is not guaranteed
@@ -1130,7 +1128,7 @@ class Selection final : public nsSupportsWeakReference,
   CachedOffsetForFrame* mCachedOffsetForFrame;
   nsDirection mDirection;
   const SelectionType mSelectionType;
-  HighlightSelectionData mHighlightData;
+  dom::HighlightSelectionData mHighlightData;
   UniquePtr<SelectionCustomColors> mCustomColors;
 
   // Non-zero if we don't want any changes we make to the selection to be
@@ -1179,15 +1177,13 @@ class MOZ_STACK_CLASS SelectionBatcher final {
    * This won't be stored nor exposed to selection listeners etc, used only for
    * logging.  This MUST be living when the destructor runs.
    */
-  // TODO: Mark these constructors `MOZ_CAN_RUN_SCRIPT` because the destructor
-  //       may run script via nsISelectionListener.
-  explicit SelectionBatcher(Selection& aSelectionRef,
-                            const char* aRequesterFuncName,
-                            int16_t aReasons = nsISelectionListener::NO_REASON)
+  MOZ_CAN_RUN_SCRIPT explicit SelectionBatcher(
+      Selection& aSelectionRef, const char* aRequesterFuncName,
+      int16_t aReasons = nsISelectionListener::NO_REASON)
       : SelectionBatcher(&aSelectionRef, aRequesterFuncName, aReasons) {}
-  explicit SelectionBatcher(Selection* aSelection,
-                            const char* aRequesterFuncName,
-                            int16_t aReasons = nsISelectionListener::NO_REASON)
+  MOZ_CAN_RUN_SCRIPT explicit SelectionBatcher(
+      Selection* aSelection, const char* aRequesterFuncName,
+      int16_t aReasons = nsISelectionListener::NO_REASON)
       : mSelection(aSelection),
         mReasons(aReasons),
         mRequesterFuncName(aRequesterFuncName) {
@@ -1196,9 +1192,9 @@ class MOZ_STACK_CLASS SelectionBatcher final {
     }
   }
 
-  ~SelectionBatcher() {
+  MOZ_CAN_RUN_SCRIPT ~SelectionBatcher() {
     if (mSelection) {
-      mSelection->EndBatchChanges(mRequesterFuncName, mReasons);
+      MOZ_KnownLive(mSelection)->EndBatchChanges(mRequesterFuncName, mReasons);
     }
   }
 };

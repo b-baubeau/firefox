@@ -7,51 +7,50 @@
 #ifndef nsGlobalWindowInner_h___
 #define nsGlobalWindowInner_h___
 
-#include "nsPIDOMWindow.h"
-
 #include "nsHashKeys.h"
+#include "nsPIDOMWindow.h"
 
 // Local Includes
 // Helper Classes
 #include "mozilla/WeakPtr.h"
 #include "nsCOMPtr.h"
-#include "nsWeakReference.h"
-#include "nsTHashMap.h"
 #include "nsCycleCollectionParticipant.h"
+#include "nsTHashMap.h"
+#include "nsWeakReference.h"
 
 // Interfaces Needed
-#include "nsIBrowserDOMWindow.h"
-#include "nsIInterfaceRequestor.h"
-#include "nsIScriptGlobalObject.h"
-#include "nsIScriptObjectPrincipal.h"
+#include "Units.h"
+#include "mozilla/Attributes.h"
+#include "mozilla/CallState.h"
 #include "mozilla/EventListenerManager.h"
-#include "nsIPrincipal.h"
-#include "nsSize.h"
 #include "mozilla/FlushType.h"
-#include "prclist.h"
+#include "mozilla/LinkedList.h"
+#include "mozilla/MozPromise.h"
+#include "mozilla/StorageAccess.h"
+#include "mozilla/TimeStamp.h"
+#include "mozilla/UniquePtr.h"
 #include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/ChromeMessageBroadcaster.h"
 #include "mozilla/dom/DebuggerNotificationManager.h"
+#include "mozilla/dom/EventTarget.h"
 #include "mozilla/dom/GamepadHandle.h"
+#include "mozilla/dom/ImageBitmapBinding.h"
+#include "mozilla/dom/ImageBitmapSource.h"
 #include "mozilla/dom/Location.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/StorageEvent.h"
-#include "mozilla/CallState.h"
-#include "mozilla/Attributes.h"
-#include "mozilla/LinkedList.h"
-#include "mozilla/StorageAccess.h"
-#include "mozilla/TimeStamp.h"
-#include "nsWrapperCacheInlines.h"
-#include "mozilla/dom/EventTarget.h"
 #include "mozilla/dom/WindowBinding.h"
 #include "mozilla/dom/WindowProxyHolder.h"
-#include "Units.h"
 #include "nsCheapSets.h"
-#include "mozilla/dom/ImageBitmapBinding.h"
-#include "mozilla/dom/ImageBitmapSource.h"
-#include "mozilla/UniquePtr.h"
+#include "nsIBrowserDOMWindow.h"
+#include "nsIInterfaceRequestor.h"
+#include "nsIPrincipal.h"
+#include "nsIScriptGlobalObject.h"
+#include "nsIScriptObjectPrincipal.h"
+#include "nsSize.h"
 #include "nsThreadUtils.h"
-#include "mozilla/MozPromise.h"
+#include "nsWrapperCacheInlines.h"
+#include "prclist.h"
 
 class nsIArray;
 class nsIBaseWindow;
@@ -77,7 +76,7 @@ class nsGlobalWindowOuter;
 class nsDOMWindowUtils;
 class nsIUserIdleService;
 struct nsRect;
-
+class nsWindowRoot;
 class nsWindowSizes;
 
 class IdleRequestExecutor;
@@ -86,8 +85,10 @@ class PromiseDocumentFlushedResolver;
 
 namespace mozilla {
 class AbstractThread;
-class ScrollContainerFrame;
 class ErrorResult;
+template <class T>
+class OwningNonNull;
+class ScrollContainerFrame;
 
 namespace glean {
 class Glean;
@@ -117,10 +118,8 @@ class ContentMediaController;
 enum class ImageBitmapFormat : uint8_t;
 class IdleRequest;
 class IdleRequestCallback;
-class InstallTriggerImpl;
 class IntlUtils;
 class MediaQueryList;
-class Navigation;
 class OwningExternalOrWindowProxy;
 class Promise;
 class PostMessageEvent;
@@ -131,10 +130,12 @@ class Selection;
 struct SizeToContentConstraints;
 class WebTaskScheduler;
 class WebTaskSchedulerMainThread;
+class WebTaskSchedulingState;
 class SpeechSynthesis;
 class Timeout;
 class TrustedTypePolicyFactory;
 class VisualViewport;
+class VoidFunction;
 class VRDisplay;
 enum class VRDisplayEventReason : uint8_t;
 class VREventObserver;
@@ -335,7 +336,16 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   void Freeze(bool aIncludeSubWindows = true);
   void Thaw(bool aIncludeSubWindows = true);
   virtual bool IsFrozen() const override;
+  virtual bool HasActiveIndexedDBDatabases() const override;
+  virtual bool HasActivePeerConnections() override;
+  virtual bool HasOpenWebSockets() const override;
+  void AudioPlaybackChanged(bool aIsPlayingAudio);
+  virtual bool HasScheduledNormalOrHighPriorityWebTasks() const override;
   void SyncStateFromParentWindow();
+  virtual void UpdateWebSocketCount(int32_t aDelta) override;
+  // Increase/Decrease the number of active IndexedDB databases for the
+  // decision making of timeout-throttling.
+  virtual void UpdateActiveIndexedDBDatabaseCount(int32_t aDelta) override;
 
   // Called on the current inner window of a browsing context when its
   // background state changes according to selected tab or visibility of the
@@ -356,9 +366,9 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   mozilla::Maybe<mozilla::dom::ServiceWorkerDescriptor> GetController()
       const override;
 
-  void SetCsp(nsIContentSecurityPolicy* aCsp);
+  void SetPolicyContainer(nsIPolicyContainer* aPolicyContainer);
+  nsIPolicyContainer* GetPolicyContainer();
   void SetPreloadCsp(nsIContentSecurityPolicy* aPreloadCsp);
-  nsIContentSecurityPolicy* GetCsp();
 
   virtual already_AddRefed<mozilla::dom::ServiceWorkerContainer>
   GetServiceWorkerContainer() override;
@@ -419,11 +429,6 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   static bool IsPrivilegedChromeWindow(JSContext*, JSObject* aObj);
 
   static bool DeviceSensorsEnabled(JSContext*, JSObject*);
-
-  static bool CachesEnabled(JSContext* aCx, JSObject*);
-
-  // WebIDL permission Func for whether Glean APIs are permitted.
-  static bool IsGleanNeeded(JSContext*, JSObject*);
 
   bool DoResolve(
       JSContext* aCx, JS::Handle<JSObject*> aObj, JS::Handle<jsid> aId,
@@ -535,10 +540,6 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   // Enable/disable updates for VR
   void EnableVRUpdates();
   void DisableVRUpdates();
-  // Reset telemetry data when switching windows.
-  // aUpdate, true for accumulating the result to the histogram.
-  // false for only resetting the timestamp.
-  void ResetVRTelemetry(bool aUpdate);
 
   void StartVRActivity();
   void StopVRActivity();
@@ -615,7 +616,6 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   void SetName(const nsAString& aName, mozilla::ErrorResult& aError);
   mozilla::dom::Location* Location() override;
   nsHistory* GetHistory(mozilla::ErrorResult& aError);
-  mozilla::dom::Navigation* Navigation();
   mozilla::dom::CustomElementRegistry* CustomElements() override;
   mozilla::dom::CustomElementRegistry* GetExistingCustomElements();
   mozilla::dom::BarProp* GetLocationbar(mozilla::ErrorResult& aError);
@@ -720,7 +720,7 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
       JSContext* aCx,
       const mozilla::dom::FunctionOrTrustedScriptOrString& aHandler,
       int32_t aTimeout, const mozilla::dom::Sequence<JS::Value>& /* unused */,
-      mozilla::ErrorResult& aError);
+      nsIPrincipal* aSubjectPrincipal, mozilla::ErrorResult& aError);
 
   MOZ_CAN_RUN_SCRIPT
   void ClearTimeout(int32_t aHandle);
@@ -731,7 +731,7 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
       const mozilla::dom::FunctionOrTrustedScriptOrString& aHandler,
       const int32_t aTimeout,
       const mozilla::dom::Sequence<JS::Value>& /* unused */,
-      mozilla::ErrorResult& aError);
+      nsIPrincipal* aSubjectPrincipal, mozilla::ErrorResult& aError);
 
   MOZ_CAN_RUN_SCRIPT
   void ClearInterval(int32_t aHandle);
@@ -762,6 +762,7 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
       const nsACString& aQuery, mozilla::dom::CallerType aCallerType,
       mozilla::ErrorResult& aError);
   nsScreen* Screen();
+  bool HasScreen() const { return !!mScreen; }
   void MoveTo(int32_t aXPos, int32_t aYPos,
               mozilla::dom::CallerType aCallerType,
               mozilla::ErrorResult& aError);
@@ -919,6 +920,7 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   void Restore();
   void GetWorkspaceID(nsAString& workspaceID);
   void MoveToWorkspace(const nsAString& workspaceID);
+  bool IsCloaked() const;
   void NotifyDefaultButtonLoaded(mozilla::dom::Element& aDefaultButton,
                                  mozilla::ErrorResult& aError);
   mozilla::dom::ChromeMessageBroadcaster* MessageManager();
@@ -937,7 +939,7 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
 
   bool ShouldReportForServiceWorkerScope(const nsAString& aScope);
 
-  mozilla::dom::InstallTriggerImpl* GetInstallTrigger();
+  void GetInstallTrigger(JSContext* aCx, JS::MutableHandle<JSObject*> aResult);
 
   nsIDOMWindowUtils* GetWindowUtils(mozilla::ErrorResult& aRv);
 
@@ -962,8 +964,23 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
 
   // https://whatpr.org/html/4734/structured-data.html#cross-origin-isolated
   bool CrossOriginIsolated() const override;
+  bool OriginAgentCluster() const;
 
   mozilla::dom::WebTaskScheduler* Scheduler();
+  void SetWebTaskSchedulingState(
+      mozilla::dom::WebTaskSchedulingState* aState) override;
+  mozilla::dom::WebTaskSchedulingState* GetWebTaskSchedulingState()
+      const override {
+    return mWebTaskSchedulingState;
+  }
+
+  MOZ_CAN_RUN_SCRIPT bool SynthesizeMouseEvent(
+      const nsAString& aType, float aOffsetX, float aOffsetY,
+      const mozilla::dom::SynthesizeMouseEventData& aMouseEventData,
+      const mozilla::dom::SynthesizeMouseEventOptions& aOptions,
+      const mozilla::dom::Optional<
+          mozilla::OwningNonNull<mozilla::dom::VoidFunction>>& aCallback,
+      mozilla::ErrorResult& aError);
 
  protected:
   // Web IDL helpers
@@ -1034,7 +1051,6 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   template <typename Method, typename... Args>
   mozilla::CallState CallOnInProcessDescendants(Method aMethod,
                                                 Args&&... aArgs) {
-    MOZ_ASSERT(IsCurrentInnerWindow());
     return CallOnInProcessDescendantsInternal(GetBrowsingContext(), false,
                                               aMethod, aArgs...);
   }
@@ -1072,12 +1088,12 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
       JSContext* aCx,
       const mozilla::dom::FunctionOrTrustedScriptOrString& aHandler,
       int32_t aTimeout, const mozilla::dom::Sequence<JS::Value>& aArguments,
-      bool aIsInterval, mozilla::ErrorResult& aError);
+      bool aIsInterval, nsIPrincipal* aSubjectPrincipal,
+      mozilla::ErrorResult& aError);
 
   // Return true if |aTimeout| was cleared while its handler ran.
   MOZ_CAN_RUN_SCRIPT
-  bool RunTimeoutHandler(mozilla::dom::Timeout* aTimeout,
-                         nsIScriptContext* aScx);
+  bool RunTimeoutHandler(mozilla::dom::Timeout* aTimeout) override;
 
   // Helper Functions
   already_AddRefed<nsIDocShellTreeOwner> GetTreeOwner();
@@ -1092,10 +1108,10 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
 
   void FlushPendingNotifications(mozilla::FlushType aType);
 
-  void ScrollTo(const mozilla::CSSIntPoint& aScroll,
+  void ScrollTo(const mozilla::CSSPoint& aScroll,
                 const mozilla::dom::ScrollOptions& aOptions);
 
-  already_AddRefed<nsIWidget> GetMainWidget();
+  already_AddRefed<nsIWidget> GetMainWidget() const;
   nsIWidget* GetNearestWidget() const;
 
   bool IsInModalState();
@@ -1208,6 +1224,7 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
 
  public:
   static uint32_t GetShortcutsPermission(nsIPrincipal* aPrincipal);
+  bool IsPlayingAudio() override;
 
   // Dispatch a runnable related to the global.
   nsresult Dispatch(already_AddRefed<nsIRunnable>&& aRunnable) const final;
@@ -1280,6 +1297,7 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   RefPtr<mozilla::dom::ContentMediaController> mContentMediaController;
 
   RefPtr<mozilla::dom::WebTaskSchedulerMainThread> mWebTaskScheduler;
+  RefPtr<mozilla::dom::WebTaskSchedulingState> mWebTaskSchedulingState;
 
   RefPtr<mozilla::dom::TrustedTypePolicyFactory> mTrustedTypePolicyFactory;
 
@@ -1293,7 +1311,7 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   // Represents whether the inner window's page has had a slow script notice.
   // Only used by inner windows; will always be false for outer windows.
   // This is used to implement Telemetry measures such as
-  // SLOW_SCRIPT_PAGE_COUNT.
+  // SLOW_SCRIPT_PAGE_COUNT (glean::dom::slow_script_page_count).
   bool mHasHadSlowScript : 1;
 
   // Fast way to tell if this is a chrome window (without having to QI).
@@ -1307,7 +1325,6 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   // Indicates that the current document has never received a document focus
   // event.
   bool mNeedsFocus : 1;
-  bool mHasFocus : 1;
 
   // true if tab navigation has occurred for this window. Focus rings
   // should be displayed.
@@ -1377,7 +1394,6 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   RefPtr<mozilla::dom::CookieStore> mCookieStore;
   RefPtr<mozilla::dom::Worklet> mPaintWorklet;
   RefPtr<mozilla::dom::External> mExternal;
-  RefPtr<mozilla::dom::InstallTriggerImpl> mInstallTrigger;
 
   RefPtr<mozilla::dom::Storage> mLocalStorage;
   RefPtr<mozilla::dom::Storage> mSessionStorage;
@@ -1385,20 +1401,19 @@ class nsGlobalWindowInner final : public mozilla::dom::EventTarget,
   RefPtr<mozilla::EventListenerManager> mListenerManager;
   RefPtr<mozilla::dom::Location> mLocation;
   RefPtr<nsHistory> mHistory;
-  RefPtr<mozilla::dom::Navigation> mNavigation;
   RefPtr<mozilla::dom::CustomElementRegistry> mCustomElements;
 
   nsTObserverArray<RefPtr<mozilla::dom::SharedWorker>> mSharedWorkers;
 
   RefPtr<mozilla::dom::VisualViewport> mVisualViewport;
 
-  // The document's principals and CSP are only stored if
+  // The document's principals and policyContainer are only stored if
   // FreeInnerObjects has been called.
   nsCOMPtr<nsIPrincipal> mDocumentPrincipal;
   nsCOMPtr<nsIPrincipal> mDocumentCookiePrincipal;
   nsCOMPtr<nsIPrincipal> mDocumentStoragePrincipal;
   nsCOMPtr<nsIPrincipal> mDocumentPartitionedPrincipal;
-  nsCOMPtr<nsIContentSecurityPolicy> mDocumentCsp;
+  nsCOMPtr<nsIPolicyContainer> mDocumentPolicyContainer;
 
   // Used to cache the result of StorageAccess::StorageAllowedForWindow.
   // Don't use this field directly, use StorageAccess::StorageAllowedForWindow

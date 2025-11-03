@@ -5,21 +5,22 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "mozilla/dom/CallbackObject.h"
+
+#include "WorkerPrivate.h"
+#include "WorkerScope.h"
+#include "js/ContextOptions.h"
+#include "jsapi.h"
+#include "jsfriendapi.h"
 #include "mozilla/CycleCollectedJSContext.h"
 #include "mozilla/dom/BindingUtils.h"
-#include "jsfriendapi.h"
-#include "nsIScriptGlobalObject.h"
-#include "nsIScriptContext.h"
-#include "nsPIDOMWindow.h"
-#include "nsJSUtils.h"
-#include "xpcprivate.h"
-#include "WorkerPrivate.h"
 #include "nsContentUtils.h"
 #include "nsGlobalWindowInner.h"
-#include "WorkerScope.h"
-#include "jsapi.h"
-#include "js/ContextOptions.h"
+#include "nsIScriptContext.h"
+#include "nsIScriptGlobalObject.h"
 #include "nsJSPrincipals.h"
+#include "nsJSUtils.h"
+#include "nsPIDOMWindow.h"
+#include "xpcprivate.h"
 
 namespace mozilla::dom {
 
@@ -87,7 +88,7 @@ NS_IMPL_CYCLE_COLLECTION_TRACE_BEGIN(CallbackObject)
   // If a new member is added here, don't forget to update IsBlackForCC.
 NS_IMPL_CYCLE_COLLECTION_TRACE_END
 
-void CallbackObject::Trace(JSTracer* aTracer) {
+void CallbackObjectBase::Trace(JSTracer* aTracer) {
   JS::TraceEdge(aTracer, &mCallback, "CallbackObject.mCallback");
   JS::TraceEdge(aTracer, &mCallbackGlobal, "CallbackObject.mCallbackGlobal");
   JS::TraceEdge(aTracer, &mCreationStack, "CallbackObject.mCreationStack");
@@ -98,7 +99,7 @@ void CallbackObject::Trace(JSTracer* aTracer) {
 void CallbackObject::FinishSlowJSInitIfMoreThanOneOwner(JSContext* aCx) {
   MOZ_ASSERT(mRefCnt.get() > 0);
   if (mRefCnt.get() > 1) {
-    mozilla::HoldJSObjects(this);
+    mozilla::HoldJSObjectsWithKey(this);
     if (JS::IsAsyncStackCaptureEnabledForRealm(aCx)) {
       JS::Rooted<JSObject*> stack(aCx);
       if (!JS::CaptureCurrentStack(aCx, &stack)) {
@@ -119,7 +120,7 @@ void CallbackObject::FinishSlowJSInitIfMoreThanOneOwner(JSContext* aCx) {
   }
 }
 
-JSObject* CallbackObject::Callback(JSContext* aCx) {
+JSObject* CallbackObjectBase::Callback(JSContext* aCx) {
   JSObject* callback = CallbackOrNull();
   if (!callback) {
     callback = JS_NewDeadWrapper(aCx);
@@ -129,7 +130,7 @@ JSObject* CallbackObject::Callback(JSContext* aCx) {
   return callback;
 }
 
-void CallbackObject::GetDescription(nsACString& aOutString) {
+void CallbackObjectBase::GetDescription(nsACString& aOutString) {
   JSObject* wrappedCallback = CallbackOrNull();
   if (!wrappedCallback) {
     aOutString.Append("<callback from a nuked compartment>");
@@ -188,12 +189,12 @@ void CallbackObject::GetDescription(nsACString& aOutString) {
   aOutString.Append(")");
 }
 
-CallbackObject::CallSetup::CallSetup(CallbackObject* aCallback,
-                                     ErrorResult& aRv,
-                                     const char* aExecutionReason,
-                                     ExceptionHandling aExceptionHandling,
-                                     JS::Realm* aRealm,
-                                     bool aIsJSImplementedWebIDL)
+CallbackObjectBase::CallSetup::CallSetup(CallbackObjectBase* aCallback,
+                                         ErrorResult& aRv,
+                                         const char* aExecutionReason,
+                                         ExceptionHandling aExceptionHandling,
+                                         JS::Realm* aRealm,
+                                         bool aIsJSImplementedWebIDL)
     : mCx(nullptr),
       mRealm(aRealm),
       mErrorResult(aRv),
@@ -319,7 +320,7 @@ CallbackObject::CallSetup::CallSetup(CallbackObject* aCallback,
   mCallContext.emplace(cx, nullptr);
 }
 
-bool CallbackObject::CallSetup::ShouldRethrowException(
+bool CallbackObjectBase::CallSetup::ShouldRethrowException(
     JS::Handle<JS::Value> aException) {
   if (mExceptionHandling == eRethrowExceptions) {
     MOZ_ASSERT(!mRealm);
@@ -340,7 +341,7 @@ bool CallbackObject::CallSetup::ShouldRethrowException(
   return js::GetNonCCWObjectRealm(obj) == mRealm;
 }
 
-CallbackObject::CallSetup::~CallSetup() {
+CallbackObjectBase::CallSetup::~CallSetup() {
   // To get our nesting right we have to destroy our JSAutoRealm first.
   // In particular, we want to do this before we try reporting any exceptions,
   // so we end up reporting them while in the realm of our entry point,

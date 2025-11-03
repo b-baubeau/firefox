@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 
+#include "api/audio/audio_mixer.h"
 #include "api/audio_codecs/audio_codec_pair_id.h"
 #include "api/audio_codecs/audio_decoder_factory.h"
 #include "api/audio_codecs/audio_format.h"
@@ -101,11 +102,11 @@ class AudioReceiveStreamInterface : public MediaReceiveStreamInterface {
     std::optional<int64_t> estimated_playout_ntp_timestamp_ms;
     // Remote outbound stats derived by the received RTCP sender reports.
     // https://w3c.github.io/webrtc-stats/#remoteoutboundrtpstats-dict*
-    std::optional<int64_t> last_sender_report_timestamp_ms;
+    std::optional<Timestamp> last_sender_report_timestamp;
     // TODO: bugs.webrtc.org/370535296 - Remove the utc timestamp when linked
     // issue is fixed.
-    std::optional<int64_t> last_sender_report_utc_timestamp_ms;
-    std::optional<int64_t> last_sender_report_remote_utc_timestamp_ms;
+    std::optional<Timestamp> last_sender_report_utc_timestamp;
+    std::optional<Timestamp> last_sender_report_remote_utc_timestamp;
     uint64_t sender_reports_packets_sent = 0;
     uint64_t sender_reports_bytes_sent = 0;
     uint64_t sender_reports_reports_count = 0;
@@ -152,7 +153,7 @@ class AudioReceiveStreamInterface : public MediaReceiveStreamInterface {
     // Decoder specifications for every payload type that we can receive.
     std::map<int, SdpAudioFormat> decoder_map;
 
-    rtc::scoped_refptr<AudioDecoderFactory> decoder_factory;
+    scoped_refptr<AudioDecoderFactory> decoder_factory;
 
     std::optional<AudioCodecPairId> codec_pair_id;
 
@@ -165,14 +166,14 @@ class AudioReceiveStreamInterface : public MediaReceiveStreamInterface {
     // TODO(tommi): Remove this member variable from the struct. It's not
     // a part of the AudioReceiveStreamInterface state but rather a pass through
     // variable.
-    rtc::scoped_refptr<webrtc::FrameDecryptorInterface> frame_decryptor;
+    scoped_refptr<webrtc::FrameDecryptorInterface> frame_decryptor;
 
     // An optional frame transformer used by insertable streams to transform
     // encoded frames.
     // TODO(tommi): Remove this member variable from the struct. It's not
     // a part of the AudioReceiveStreamInterface state but rather a pass through
     // variable.
-    rtc::scoped_refptr<webrtc::FrameTransformerInterface> frame_transformer;
+    scoped_refptr<webrtc::FrameTransformerInterface> frame_transformer;
   };
 
   // Methods that support reconfiguring the stream post initialization.
@@ -212,6 +213,10 @@ class AudioReceiveStreamInterface : public MediaReceiveStreamInterface {
   // This member will not change mid-stream and can be assumed to be const
   // post initialization.
   virtual uint32_t remote_ssrc() const = 0;
+
+  // Get the object suitable to inject into the AudioMixer
+  // (normally "this").
+  virtual AudioMixer::Source* source() = 0;
 
  protected:
   virtual ~AudioReceiveStreamInterface() {}

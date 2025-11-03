@@ -31,8 +31,8 @@ class SettingsPrivacyTest : TestSetup() {
     private val featureSettingsHelper = FeatureSettingsHelper()
     private lateinit var webServer: MockWebServer
 
-    @get: Rule
-    var mActivityTestRule = MainActivityFirstrunTestRule(showFirstRun = false)
+    @get:Rule
+    val mActivityTestRule = MainActivityFirstrunTestRule(showFirstRun = false)
 
     @Rule
     @JvmField

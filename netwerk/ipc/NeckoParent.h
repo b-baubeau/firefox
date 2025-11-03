@@ -137,10 +137,11 @@ class NeckoParent : public PNeckoParent {
       const uint64_t& aInnerWindowID);
   bool DeallocPWebSocketEventListenerParent(PWebSocketEventListenerParent*);
 
-  already_AddRefed<PDataChannelParent> AllocPDataChannelParent();
+  already_AddRefed<PDataChannelParent> AllocPDataChannelParent(
+      const uint32_t& channelId);
 
   virtual mozilla::ipc::IPCResult RecvPDataChannelConstructor(
-      PDataChannelParent* aActor) override;
+      PDataChannelParent* aActor, const uint32_t& channelId) override;
 #  ifdef MOZ_WIDGET_GTK
   PGIOChannelParent* AllocPGIOChannelParent(
       PBrowserParent* aBrowser, const SerializedLoadContext& aSerialized,
@@ -151,6 +152,17 @@ class NeckoParent : public PNeckoParent {
       PGIOChannelParent* aActor, PBrowserParent* aBrowser,
       const SerializedLoadContext& aSerialized,
       const GIOChannelCreationArgs& aOpenArgs) override;
+#  endif
+#  ifdef MOZ_WIDGET_ANDROID
+  already_AddRefed<PGeckoViewContentChannelParent>
+  AllocPGeckoViewContentChannelParent(
+      PBrowserParent* aBrowser, const SerializedLoadContext& aSerialized,
+      const GeckoViewContentChannelArgs& aOpenArgs);
+
+  virtual mozilla::ipc::IPCResult RecvPGeckoViewContentChannelConstructor(
+      PGeckoViewContentChannelParent* aActor, PBrowserParent* aBrowser,
+      const SerializedLoadContext& aSerialized,
+      const GeckoViewContentChannelArgs& args) override;
 #  endif
   PSimpleChannelParent* AllocPSimpleChannelParent(const uint32_t& channelId);
   bool DeallocPSimpleChannelParent(PSimpleChannelParent* actor);

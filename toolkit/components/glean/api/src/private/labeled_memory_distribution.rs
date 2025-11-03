@@ -4,10 +4,12 @@
 
 use inherent::inherent;
 
-use glean::traits::MemoryDistribution;
-
 use crate::ipc::with_ipc_payload;
-use crate::private::{DistributionData, MemoryDistributionMetric, MetricId};
+use crate::private::{
+    BaseMetric, BaseMetricId, BaseMetricResult, DistributionData, MemoryDistributionMetric,
+    MetricMetadataGetterImpl,
+};
+use glean::traits::MemoryDistribution;
 use std::collections::HashMap;
 
 #[cfg(feature = "with_gecko")]
@@ -23,15 +25,24 @@ use super::profiler_utils::{
 #[derive(Clone)]
 pub enum LabeledMemoryDistributionMetric {
     Parent(MemoryDistributionMetric),
-    Child { id: MetricId, label: String },
+    Child { id: BaseMetricId, label: String },
 }
+
+define_metric_metadata_getter!(
+    MemoryDistributionMetric,
+    LabeledMemoryDistributionMetric,
+    MEMORY_DISTRIBUTION_MAP,
+    LABELED_MEMORY_DISTRIBUTION_MAP
+);
+
+define_metric_namer!(LabeledMemoryDistributionMetric, LABELED);
 
 impl LabeledMemoryDistributionMetric {
     #[cfg(test)]
-    pub(crate) fn metric_id(&self) -> MetricId {
+    pub(crate) fn metric_id(&self) -> crate::private::MetricId {
         match self {
             LabeledMemoryDistributionMetric::Parent(p) => p.metric_id(),
-            LabeledMemoryDistributionMetric::Child { id, .. } => *id,
+            LabeledMemoryDistributionMetric::Child { id, .. } => (*id).into(),
         }
     }
 
@@ -45,8 +56,8 @@ impl LabeledMemoryDistributionMetric {
                         "MemoryDistribution::accumulate",
                         TelemetryProfilerCategory,
                         Default::default(),
-                        DistributionMetricMarker::new(
-                            *id,
+                        DistributionMetricMarker::<LabeledMemoryDistributionMetric, u64>::new(
+                            (*id).into(),
                             Some(label.clone()),
                             DistributionValues::Samples(truncate_vector_for_marker(&samples)),
                         ),
@@ -82,8 +93,8 @@ impl MemoryDistribution for LabeledMemoryDistributionMetric {
                         "MemoryDistribution::accumulate",
                         TelemetryProfilerCategory,
                         Default::default(),
-                        DistributionMetricMarker::new(
-                            *id,
+                        DistributionMetricMarker::<LabeledMemoryDistributionMetric, u64>::new(
+                            (*id).into(),
                             Some(label.clone()),
                             DistributionValues::Sample(sample),
                         ),
@@ -106,18 +117,6 @@ impl MemoryDistribution for LabeledMemoryDistributionMetric {
         }
     }
 
-    pub fn test_get_value<'a, S: Into<Option<&'a str>>>(
-        &self,
-        ping_name: S,
-    ) -> Option<DistributionData> {
-        match self {
-            LabeledMemoryDistributionMetric::Parent(p) => p.test_get_value(ping_name),
-            LabeledMemoryDistributionMetric::Child { id, .. } => {
-                panic!("Cannot get test value for labeled_memory_distribution {:?} in non-parent process!", id)
-            }
-        }
-    }
-
     pub fn test_get_num_recorded_errors(&self, error: glean::ErrorType) -> i32 {
         match self {
             LabeledMemoryDistributionMetric::Parent(p) => p.test_get_num_recorded_errors(error),
@@ -125,6 +124,32 @@ impl MemoryDistribution for LabeledMemoryDistributionMetric {
                 "Cannot get the number of recorded errors for labeled_memory_distribution {:?} in non-parent process!",
                 id
             ),
+        }
+    }
+}
+
+#[inherent]
+impl glean::TestGetValue<DistributionData> for LabeledMemoryDistributionMetric {
+    pub fn test_get_value(&self, ping_name: Option<String>) -> Option<DistributionData> {
+        match self {
+            LabeledMemoryDistributionMetric::Parent(p) => p.test_get_value(ping_name),
+            LabeledMemoryDistributionMetric::Child { id, .. } => {
+                panic!("Cannot get test value for labeled_memory_distribution {:?} in non-parent process!", id)
+            }
+        }
+    }
+}
+
+impl BaseMetric for LabeledMemoryDistributionMetric {
+    type BaseMetricT = MemoryDistributionMetric;
+    fn get_base_metric<'a>(&'a self) -> BaseMetricResult<'a, Self::BaseMetricT> {
+        match self {
+            LabeledMemoryDistributionMetric::Parent(memory_distribution_metric) => {
+                BaseMetricResult::BaseMetric(&memory_distribution_metric)
+            }
+            LabeledMemoryDistributionMetric::Child { id, label } => {
+                BaseMetricResult::IndexLabelPair(*id, &label)
+            }
         }
     }
 }
@@ -177,7 +202,12 @@ mod test {
                     vec![13 * 9],
                     *payload
                         .labeled_memory_samples
-                        .get(&child_metric.metric_id())
+                        .get(
+                            &child_metric
+                                .metric_id()
+                                .base_metric_id()
+                                .expect("Cannot perform IPC calls without a BaseMetricId")
+                        )
                         .unwrap()
                         .get(label)
                         .unwrap(),

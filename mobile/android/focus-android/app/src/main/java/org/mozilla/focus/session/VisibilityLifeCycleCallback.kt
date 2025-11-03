@@ -1,6 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 package org.mozilla.focus.session
 
 import android.app.Activity
@@ -45,10 +46,9 @@ class VisibilityLifeCycleCallback(private val context: Context) : ActivityLifecy
     override fun onActivityResumed(activity: Activity) {}
     override fun onActivityPaused(activity: Activity) {}
     override fun onActivityCreated(activity: Activity, bundle: Bundle?) {
-        if (!appInForeground) {
-            appInForeground = true
-            AppReviewUtils.addAppOpenings(context)
-        }
+        if (appInForeground) return
+        appInForeground = true
+        AppReviewUtils.addAppOpenings(context)
     }
 
     override fun onActivitySaveInstanceState(activity: Activity, bundle: Bundle) {}
@@ -60,6 +60,8 @@ class VisibilityLifeCycleCallback(private val context: Context) : ActivityLifecy
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {}
+
+    @Suppress("OVERRIDE_DEPRECATION")
     override fun onLowMemory() {}
 
     companion object {

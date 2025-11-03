@@ -15,7 +15,10 @@ import org.mozilla.experiments.nimbus.internal.JsonObject
 import org.mozilla.experiments.nimbus.internal.RecordedContext
 import org.mozilla.experiments.nimbus.internal.getCalculatedAttributes
 import org.mozilla.fenix.GleanMetrics.NimbusSystem
+import org.mozilla.fenix.GleanMetrics.Pings
 import org.mozilla.fenix.ext.settings
+import org.mozilla.fenix.home.pocket.ContentRecommendationsFeatureHelper
+import org.mozilla.fenix.utils.Settings
 import java.io.File
 
 /**
@@ -48,7 +51,6 @@ class RecordedNimbusContext(
     val utmCampaign: String,
     val utmTerm: String,
     val utmContent: String,
-    val isReviewCheckerEnabled: Boolean,
     val androidSdkVersion: String = Build.VERSION.SDK_INT.toString(),
     val appVersion: String?,
     val locale: String,
@@ -58,6 +60,10 @@ class RecordedNimbusContext(
     val region: String?,
     val deviceManufacturer: String = Build.MANUFACTURER,
     val deviceModel: String = Build.MODEL,
+    val userAcceptedTou: Boolean,
+    val noShortcutsOrStoriesOptOuts: Boolean,
+    val userClickedTouPromptLink: Boolean,
+    val userClickedTouPromptRemindMeLater: Boolean,
 ) : RecordedContext {
     /**
      * [getEventQueries] is called by the Nimbus SDK Rust code to retrieve the map of event
@@ -87,7 +93,6 @@ class RecordedNimbusContext(
                 installReferrerResponseUtmCampaign = utmCampaign,
                 installReferrerResponseUtmTerm = utmTerm,
                 installReferrerResponseUtmContent = utmContent,
-                isReviewCheckerEnabled = isReviewCheckerEnabled,
                 androidSdkVersion = androidSdkVersion,
                 appVersion = appVersion,
                 locale = locale,
@@ -97,8 +102,13 @@ class RecordedNimbusContext(
                 region = region,
                 deviceManufacturer = deviceManufacturer,
                 deviceModel = deviceModel,
+                userAcceptedTou = userAcceptedTou,
+                noShortcutsOrStoriesOptOuts = noShortcutsOrStoriesOptOuts,
+                userClickedTouPromptLink = userClickedTouPromptLink,
+                userClickedTouPromptRemindMeLater = userClickedTouPromptRemindMeLater,
             ),
         )
+        Pings.nimbus.submit()
     }
 
     /**
@@ -130,7 +140,6 @@ class RecordedNimbusContext(
                 "install_referrer_response_utm_campaign" to utmCampaign,
                 "install_referrer_response_utm_term" to utmTerm,
                 "install_referrer_response_utm_content" to utmContent,
-                "is_review_checker_enabled" to isReviewCheckerEnabled,
                 "android_sdk_version" to androidSdkVersion,
                 "app_version" to appVersion,
                 "locale" to locale,
@@ -140,6 +149,10 @@ class RecordedNimbusContext(
                 "region" to region,
                 "device_manufacturer" to deviceManufacturer,
                 "device_model" to deviceModel,
+                "user_accepted_tou" to userAcceptedTou,
+                "no_shortcuts_or_stories_opt_outs" to noShortcutsOrStoriesOptOuts,
+                "user_clicked_tou_prompt_link" to userClickedTouPromptLink,
+                "user_clicked_tou_prompt_remind_me_later" to userClickedTouPromptRemindMeLater,
             ),
         )
         return obj
@@ -179,15 +192,43 @@ class RecordedNimbusContext(
                 utmCampaign = settings.utmCampaign,
                 utmTerm = settings.utmTerm,
                 utmContent = settings.utmContent,
-                isReviewCheckerEnabled = settings.isReviewQualityCheckEnabled,
                 appVersion = packageInfo.versionName,
                 locale = deviceInfo.localeTag,
                 daysSinceInstall = calculatedAttributes.daysSinceInstall,
                 daysSinceUpdate = calculatedAttributes.daysSinceUpdate,
                 language = calculatedAttributes.language,
                 region = calculatedAttributes.region,
+                userAcceptedTou = settings.hasAcceptedTermsOfService,
+                noShortcutsOrStoriesOptOuts = settings.noShortcutsOrStoriesOptOuts(context),
+                userClickedTouPromptLink = settings.hasClickedTermOfUsePromptLink,
+                userClickedTouPromptRemindMeLater = settings.hasClickedTermOfUsePromptRemindMeLater,
             )
         }
+
+        /**
+         * Checks whether an eligible user has opted out of any sponsored top sites or stories.
+         *
+         *  @return `true` if the user has opted out of any sponsored top sites or stories,
+         * `false` otherwise.
+         */
+        private fun Settings.noShortcutsOrStoriesOptOuts(context: Context) =
+            !optedOutOfSponsoredTopSites() && !optedOutOfSponsoredStories(context)
+
+        /**
+         * Checks whether an eligible user has opted out of the sponsored top sites feature.
+         *
+         * This is not entirely self evident from the API descriptions, please note:
+         * [Settings.showContileFeature] indicates whether the sponsored shortcuts are shown.
+         * [Settings.showTopSitesFeature] indicates whether the feature should be shown at all.
+         */
+        private fun Settings.optedOutOfSponsoredTopSites() =
+            !showContileFeature || !showTopSitesFeature
+
+        private fun Settings.optedOutOfSponsoredStories(context: Context) =
+            isEligibleForStories(context) && (!showPocketSponsoredStories || !showPocketRecommendationsFeature)
+
+        private fun isEligibleForStories(context: Context): Boolean =
+            ContentRecommendationsFeatureHelper.isContentRecommendationsFeatureEnabled(context)
 
         /**
          * Creates a RecordedNimbusContext instance for test purposes
@@ -209,13 +250,16 @@ class RecordedNimbusContext(
                 utmCampaign = "",
                 utmTerm = "",
                 utmContent = "",
-                isReviewCheckerEnabled = false,
                 appVersion = "",
                 locale = "",
                 daysSinceInstall = 5,
                 daysSinceUpdate = 0,
                 language = "en",
                 region = "US",
+                userAcceptedTou = true,
+                noShortcutsOrStoriesOptOuts = true,
+                userClickedTouPromptLink = true,
+                userClickedTouPromptRemindMeLater = true,
             )
         }
     }

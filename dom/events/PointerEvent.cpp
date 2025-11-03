@@ -6,15 +6,16 @@
  *
  * Portions Copyright 2013 Microsoft Open Technologies, Inc. */
 
-#include "mozilla/dom/MouseEventBinding.h"
-#include "mozilla/dom/PointerEvent.h"
-#include "mozilla/dom/PointerEventBinding.h"
-#include "mozilla/dom/PointerEventHandler.h"
+#include "PointerEvent.h"
+
+#include "jsfriendapi.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/StaticPrefs_dom.h"
+#include "mozilla/dom/MouseEventBinding.h"
+#include "mozilla/dom/PointerEventBinding.h"
+#include "mozilla/dom/PointerEventHandler.h"
 #include "nsContentUtils.h"
 #include "prtime.h"
-#include "jsfriendapi.h"
 
 namespace mozilla::dom {
 
@@ -148,6 +149,9 @@ already_AddRefed<PointerEvent> PointerEvent::Constructor(
   if (aParam.mAzimuthAngle.WasPassed()) {
     e->mAzimuthAngle.emplace(aParam.mAzimuthAngle.Value());
   }
+
+  e->mPersistentDeviceId.emplace(aParam.mPersistentDeviceId);
+
   if (!aParam.mCoalescedEvents.IsEmpty()) {
     e->mCoalescedEvents.AppendElements(aParam.mCoalescedEvents);
   }
@@ -332,6 +336,24 @@ double PointerEvent::AzimuthAngle() {
 
 bool PointerEvent::IsPrimary() { return mEvent->AsPointerEvent()->mIsPrimary; }
 
+int32_t PointerEvent::PersistentDeviceId() {
+  if (mPersistentDeviceId.isNothing()) {
+    if (mEvent->IsTrusted() &&
+        mEvent->AsPointerEvent()->mInputSource ==
+            MouseEvent_Binding::MOZ_SOURCE_MOUSE &&
+        IsPointerEventMessage(mEvent->mMessage) &&
+        !IsPointerEventMessageOriginallyMouseEventMessage(mEvent->mMessage)) {
+      // Follow the behavior which Chrome has for mouse.
+      mPersistentDeviceId.emplace(1);
+    } else {
+      // For now the default value is reported for non-mouse based events.
+      mPersistentDeviceId.emplace(0);
+    }
+  }
+
+  return mPersistentDeviceId.value();
+}
+
 bool PointerEvent::EnableGetCoalescedEvents(JSContext* aCx, JSObject* aGlobal) {
   return !StaticPrefs::
              dom_w3c_pointer_events_getcoalescedevents_only_in_securecontext() ||
@@ -368,9 +390,6 @@ void PointerEvent::GetCoalescedEvents(
       // duplicate its private data to avoid the widget event is destroyed.
       domEvent->DuplicatePrivateData();
 
-      // Setup mPresContext again after DuplicatePrivateData since it clears
-      // mPresContext.
-      domEvent->mPresContext = mPresContext;
       mCoalescedEvents.AppendElement(domEvent);
     }
   }
@@ -387,7 +406,9 @@ void PointerEvent::GetCoalescedEvents(
 
 void PointerEvent::EnsureFillingCoalescedEvents(
     WidgetPointerEvent& aWidgetEvent) {
-  if (!aWidgetEvent.IsTrusted() || aWidgetEvent.mMessage != ePointerMove ||
+  if (!aWidgetEvent.IsTrusted() ||
+      (aWidgetEvent.mMessage != ePointerMove &&
+       aWidgetEvent.mMessage != ePointerRawUpdate) ||
       !mCoalescedEvents.IsEmpty() ||
       (aWidgetEvent.mCoalescedWidgetEvents &&
        !aWidgetEvent.mCoalescedWidgetEvents->mEvents.IsEmpty()) ||

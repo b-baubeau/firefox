@@ -1,12 +1,11 @@
 [DEFAULT]
-skip-if = ["os == 'android'"]
 support-files = [
   "tree_shared.js",
   "popup_shared.js",
   "window_label_checkbox.xhtml",
   "window_menubar.xhtml",
   "seek_with_sound.webm",
-  "input-test-helpers.js",
+  "lit-test-helpers.js",
 ]
 prefs = ["app.support.baseURL='https://support.mozilla.org/'"]
 
@@ -19,12 +18,23 @@ prefs = ["app.support.baseURL='https://support.mozilla.org/'"]
 ["test_label_checkbox.xhtml"]
 
 ["test_menubar.xhtml"]
-skip-if = [
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64'", # Bug 1933983
-  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'", # Bug 1933983
-]
+skip-if = ["os == 'mac' && os_version == '14.70' && processor == 'x86_64'"] # Bug 1933983
+
+["test_moz_badge.html"]
 
 ["test_moz_base_input_element.html"]
+
+["test_moz_box_button.html"]
+
+["test_moz_box_group.html"]
+
+["test_moz_box_item.html"]
+
+["test_moz_box_link.html"]
+
+["test_moz_breadcrumb.html"]
+
+["test_moz_breadcrumb_group.html"]
 
 ["test_moz_button.html"]
 
@@ -38,6 +48,14 @@ skip-if = [
 
 ["test_moz_five_star.html"]
 
+["test_moz_input_color.html"]
+
+["test_moz_input_folder.html"]
+
+["test_moz_input_password.html"]
+
+["test_moz_input_search.html"]
+
 ["test_moz_input_text.html"]
 
 ["test_moz_label.html"]
@@ -48,9 +66,13 @@ skip-if = [
 
 ["test_moz_page_nav.html"]
 
+["test_moz_promo.html"]
+
 ["test_moz_radio.html"]
 
 ["test_moz_radio_group.html"]
+
+["test_moz_reorderable_list.html"]
 
 ["test_moz_select.html"]
 
@@ -58,9 +80,13 @@ skip-if = [
 
 ["test_moz_toggle.html"]
 
+["test_moz_visual_picker.html"]
+
 ["test_panel_item_accesskey.html"]
 
 ["test_panel_item_checkbox.html"]
+
+["test_panel_item_disabled.html"]
 
 ["test_panel_list_accessibility.html"]
 
@@ -71,9 +97,6 @@ skip-if = [
 ["test_panel_list_min_width_from_anchor.html"]
 
 ["test_popupanchor.xhtml"]
-skip-if = [
-  "verify && os == 'win'",
-]
 
 ["test_popupreflows.xhtml"]
 
@@ -83,9 +106,6 @@ skip-if = [
 support-files = [
   "head.js",
   "video.webm",
-]
-skip-if = [
-  "os == 'android'",
 ]
 
 ["test_videocontrols_onclickplay.html"]

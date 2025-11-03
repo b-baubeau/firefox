@@ -186,6 +186,7 @@
 
     async setAlign() {
       const hostElement = this.parentElement || this.getRootNode().host;
+
       if (!hostElement) {
         // This could get called before we're added to the DOM.
         // Nothing to do in that case.
@@ -216,7 +217,9 @@
 
         requestAnimationFrame(() =>
           setTimeout(() => {
-            let target = this.getTargetForEvent(this.triggeringEvent);
+            let target =
+              this.lastAnchorNode ||
+              this.getTargetForEvent(this.triggeringEvent);
             let anchorElement = target || hostElement;
             // It's possible this is being used in a context where windowUtils is
             // not available. In that case, fallback to using the element.
@@ -228,6 +231,10 @@
             let anchorBounds = getBounds(anchorElement);
             let panelBounds = getBounds(this);
             let clientWidth = document.scrollingElement.clientWidth;
+            let panelHeight =
+              this.scrollHeight > panelBounds.height
+                ? this.scrollHeight
+                : panelBounds.height;
 
             resolve({
               anchorBottom: anchorBounds.bottom,
@@ -235,7 +242,7 @@
               anchorLeft: anchorBounds.left,
               anchorTop: anchorBounds.top,
               anchorWidth: anchorBounds.width,
-              panelHeight: panelBounds.height,
+              panelHeight,
               panelWidth: panelBounds.width,
               winHeight: innerHeight,
               winScrollX: scrollX,
@@ -273,7 +280,7 @@
         // If there's more space between the bottom of the anchor element and the bottom of the viewport, we valign bottom.
         if (
           anchorBottom > bottomSpaceY &&
-          anchorBottom + panelHeight > winHeight
+          anchorBottom + panelHeight + VIEWPORT_PANEL_MIN_MARGIN > winHeight
         ) {
           // Never want to have a negative value for topOffset, so ensure it's at least 10px.
           topOffset = Math.max(
@@ -295,9 +302,19 @@
         this.setAttribute("align", align);
         this.setAttribute("valign", valign);
         hostElement.style.overflow = "";
-
-        this.style.left = `${leftOffset + winScrollX}px`;
-        this.style.top = `${topOffset + winScrollY}px`;
+        // Decide positioning based on where this panel will be rendered
+        const offsetParentIsBody =
+          this.offsetParent === document?.body || !this.offsetParent;
+        if (offsetParentIsBody) {
+          // viewport-based
+          this.style.left = `${leftOffset + winScrollX}px`;
+          this.style.top = `${topOffset + winScrollY}px`;
+        } else {
+          // container-relative
+          const offsetParentRect = this.offsetParent.getBoundingClientRect();
+          this.style.left = `${leftOffset - offsetParentRect.left}px`;
+          this.style.top = `${topOffset - offsetParentRect.top}px`;
+        }
       }
 
       this.style.minWidth = this.hasAttribute("min-width-from-anchor")
@@ -600,7 +617,7 @@
     #defaultSlot;
 
     static get observedAttributes() {
-      return ["accesskey", "type"];
+      return ["accesskey", "type", "disabled"];
     }
 
     constructor() {
@@ -742,7 +759,7 @@
         } else {
           this._accessKey = null;
         }
-      } else if (name === "type") {
+      } else if (name === "type" || name === "disabled") {
         this.#setButtonAttributes();
       }
     }
@@ -755,6 +772,7 @@
         this.button.setAttribute("role", "menuitem");
         this.button.removeAttribute("aria-checked");
       }
+      this.button.toggleAttribute("disabled", this.disabled);
     }
 
     #setLabelContents() {
@@ -772,11 +790,11 @@
     }
 
     get disabled() {
-      return this.button.hasAttribute("disabled");
+      return this.hasAttribute("disabled");
     }
 
     set disabled(val) {
-      this.button.toggleAttribute("disabled", val);
+      this.toggleAttribute("disabled", val);
     }
 
     get checked() {

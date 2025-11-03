@@ -95,10 +95,10 @@ Device <- CommandBuffer = insert(device.start, device.end, buffer.start, buffer.
 [`UsageScope`]: https://gpuweb.github.io/gpuweb/#programming-model-synchronization
 */
 
+mod blas;
 mod buffer;
 mod metadata;
 mod range;
-mod ray_tracing;
 mod stateless;
 mod texture;
 
@@ -106,24 +106,29 @@ use crate::{
     binding_model, command,
     lock::{rank, Mutex},
     pipeline,
-    resource::{self, Labeled, ResourceErrorIdent},
+    resource::{self, Labeled, RawResourceAccess, ResourceErrorIdent},
     snatch::SnatchGuard,
+    track::blas::BlasTracker,
 };
 
-use std::{fmt, ops, sync::Arc};
+use alloc::{sync::Arc, vec::Vec};
+use core::{fmt, mem, ops};
+
 use thiserror::Error;
 
-use crate::track::ray_tracing::AccelerationStructureTracker;
 pub(crate) use buffer::{
     BufferBindGroupState, BufferTracker, BufferUsageScope, DeviceBufferTracker,
 };
 use metadata::{ResourceMetadata, ResourceMetadataProvider};
 pub(crate) use stateless::StatelessTracker;
 pub(crate) use texture::{
-    DeviceTextureTracker, TextureSelector, TextureTracker, TextureTrackerSetSingle,
-    TextureUsageScope, TextureViewBindGroupState,
+    DeviceTextureTracker, TextureTracker, TextureTrackerSetSingle, TextureUsageScope,
+    TextureViewBindGroupState,
 };
-use wgt::strict_assert_ne;
+use wgt::{
+    error::{ErrorType, WebGpuError},
+    strict_assert_ne,
+};
 
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -220,6 +225,7 @@ pub(crate) struct TrackerIndexAllocators {
     pub buffers: Arc<SharedTrackerIndexAllocator>,
     pub textures: Arc<SharedTrackerIndexAllocator>,
     pub texture_views: Arc<SharedTrackerIndexAllocator>,
+    pub external_textures: Arc<SharedTrackerIndexAllocator>,
     pub samplers: Arc<SharedTrackerIndexAllocator>,
     pub bind_groups: Arc<SharedTrackerIndexAllocator>,
     pub compute_pipelines: Arc<SharedTrackerIndexAllocator>,
@@ -236,6 +242,7 @@ impl TrackerIndexAllocators {
             buffers: Arc::new(SharedTrackerIndexAllocator::new()),
             textures: Arc::new(SharedTrackerIndexAllocator::new()),
             texture_views: Arc::new(SharedTrackerIndexAllocator::new()),
+            external_textures: Arc::new(SharedTrackerIndexAllocator::new()),
             samplers: Arc::new(SharedTrackerIndexAllocator::new()),
             bind_groups: Arc::new(SharedTrackerIndexAllocator::new()),
             compute_pipelines: Arc::new(SharedTrackerIndexAllocator::new()),
@@ -258,9 +265,9 @@ pub(crate) struct PendingTransition<S: ResourceUses> {
     pub usage: hal::StateTransition<S>,
 }
 
-pub(crate) type PendingTransitionList = Vec<PendingTransition<hal::TextureUses>>;
+pub(crate) type PendingTransitionList = Vec<PendingTransition<wgt::TextureUses>>;
 
-impl PendingTransition<hal::BufferUses> {
+impl PendingTransition<wgt::BufferUses> {
     /// Produce the hal barrier corresponding to the transition.
     pub fn into_hal<'a>(
         self,
@@ -275,15 +282,15 @@ impl PendingTransition<hal::BufferUses> {
     }
 }
 
-impl PendingTransition<hal::TextureUses> {
+impl PendingTransition<wgt::TextureUses> {
     /// Produce the hal barrier corresponding to the transition.
     pub fn into_hal(
         self,
         texture: &dyn hal::DynTexture,
     ) -> hal::TextureBarrier<'_, dyn hal::DynTexture> {
         // These showing up in a barrier is always a bug
-        strict_assert_ne!(self.usage.from, hal::TextureUses::UNKNOWN);
-        strict_assert_ne!(self.usage.to, hal::TextureUses::UNKNOWN);
+        strict_assert_ne!(self.usage.from, wgt::TextureUses::UNKNOWN);
+        strict_assert_ne!(self.usage.to, wgt::TextureUses::UNKNOWN);
 
         let mip_count = self.selector.mips.end - self.selector.mips.start;
         strict_assert_ne!(mip_count, 0);
@@ -343,7 +350,7 @@ pub enum ResourceUsageCompatibilityError {
     #[error("Attempted to use {res} with {invalid_use}.")]
     Buffer {
         res: ResourceErrorIdent,
-        invalid_use: InvalidUse<hal::BufferUses>,
+        invalid_use: InvalidUse<wgt::BufferUses>,
     },
     #[error(
         "Attempted to use {res} (mips {mip_levels:?} layers {array_layers:?}) with {invalid_use}."
@@ -352,15 +359,21 @@ pub enum ResourceUsageCompatibilityError {
         res: ResourceErrorIdent,
         mip_levels: ops::Range<u32>,
         array_layers: ops::Range<u32>,
-        invalid_use: InvalidUse<hal::TextureUses>,
+        invalid_use: InvalidUse<wgt::TextureUses>,
     },
+}
+
+impl WebGpuError for ResourceUsageCompatibilityError {
+    fn webgpu_error_type(&self) -> ErrorType {
+        ErrorType::Validation
+    }
 }
 
 impl ResourceUsageCompatibilityError {
     fn from_buffer(
         buffer: &resource::Buffer,
-        current_state: hal::BufferUses,
-        new_state: hal::BufferUses,
+        current_state: wgt::BufferUses,
+        new_state: wgt::BufferUses,
     ) -> Self {
         Self::Buffer {
             res: buffer.error_ident(),
@@ -373,9 +386,9 @@ impl ResourceUsageCompatibilityError {
 
     fn from_texture(
         texture: &resource::Texture,
-        selector: TextureSelector,
-        current_state: hal::TextureUses,
-        new_state: hal::TextureUses,
+        selector: wgt::TextureSelector,
+        current_state: wgt::TextureUses,
+        new_state: wgt::TextureUses,
     ) -> Self {
         Self::Texture {
             res: texture.error_ident(),
@@ -425,6 +438,7 @@ impl<T: ResourceUses> fmt::Display for InvalidUse<T> {
 pub(crate) struct BindGroupStates {
     pub buffers: BufferBindGroupState,
     pub views: TextureViewBindGroupState,
+    pub external_textures: StatelessTracker<resource::ExternalTexture>,
     pub samplers: StatelessTracker<resource::Sampler>,
     pub acceleration_structures: StatelessTracker<resource::Tlas>,
 }
@@ -434,6 +448,7 @@ impl BindGroupStates {
         Self {
             buffers: BufferBindGroupState::new(),
             views: TextureViewBindGroupState::new(),
+            external_textures: StatelessTracker::new(),
             samplers: StatelessTracker::new(),
             acceleration_structures: StatelessTracker::new(),
         }
@@ -515,10 +530,9 @@ impl<'a> Drop for UsageScope<'a> {
         // clear vecs and push into pool
         self.buffers.clear();
         self.textures.clear();
-        self.pool.lock().push((
-            std::mem::take(&mut self.buffers),
-            std::mem::take(&mut self.textures),
-        ));
+        self.pool
+            .lock()
+            .push((mem::take(&mut self.buffers), mem::take(&mut self.textures)));
     }
 }
 
@@ -602,8 +616,8 @@ impl DeviceTracker {
 pub(crate) struct Tracker {
     pub buffers: BufferTracker,
     pub textures: TextureTracker,
-    pub blas_s: AccelerationStructureTracker<resource::Blas>,
-    pub tlas_s: AccelerationStructureTracker<resource::Tlas>,
+    pub blas_s: BlasTracker,
+    pub tlas_s: StatelessTracker<resource::Tlas>,
     pub views: StatelessTracker<resource::TextureView>,
     pub bind_groups: StatelessTracker<binding_model::BindGroup>,
     pub compute_pipelines: StatelessTracker<pipeline::ComputePipeline>,
@@ -617,8 +631,8 @@ impl Tracker {
         Self {
             buffers: BufferTracker::new(),
             textures: TextureTracker::new(),
-            blas_s: AccelerationStructureTracker::new(),
-            tlas_s: AccelerationStructureTracker::new(),
+            blas_s: BlasTracker::new(),
+            tlas_s: StatelessTracker::new(),
             views: StatelessTracker::new(),
             bind_groups: StatelessTracker::new(),
             compute_pipelines: StatelessTracker::new(),
@@ -643,7 +657,7 @@ impl Tracker {
     /// bind group as a source of which IDs to look at. The bind groups
     /// must have first been added to the usage scope.
     ///
-    /// Only stateful things are merged in herell other resources are owned
+    /// Only stateful things are merged in here, all other resources are owned
     /// indirectly by the bind group.
     ///
     /// # Safety

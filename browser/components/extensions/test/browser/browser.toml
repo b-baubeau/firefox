@@ -55,6 +55,8 @@ skip-if = [
 
 ["browser_ExtensionControlledPopup.js"]
 
+["browser_browserSetting_vertical_tabs.js"]
+
 ["browser_ext_action_popup_allowed_urls.js"]
 
 ["browser_ext_activeScript.js"]
@@ -85,6 +87,8 @@ https_first_disabled = true
 
 ["browser_ext_browserAction_keyclick.js"]
 
+["browser_ext_browserAction_onUserSettingsChanged.js"]
+
 ["browser_ext_browserAction_pageAction_icon.js"]
 
 ["browser_ext_browserAction_pageAction_icon_permissions.js"]
@@ -113,16 +117,17 @@ https_first_disabled = true
 
 ["browser_ext_browsingData_history.js"]
 
+["browser_ext_canOpenModalPicker.js"]
+skip-if = [
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && opt && socketprocess_networking", # Bug 1949651
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64' && opt", # Bug 1949651
+]
+
 ["browser_ext_chrome_settings_overrides_home.js"]
 
 ["browser_ext_commands_execute_browser_action.js"]
 
 ["browser_ext_commands_execute_page_action.js"]
-skip-if = [
-  "os == 'linux' && os_version == '18.04' && verify",
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && verify",
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && verify",
-]
 
 ["browser_ext_commands_execute_sidebar_action.js"]
 
@@ -131,6 +136,8 @@ skip-if = [
 ["browser_ext_commands_onChanged.js"]
 
 ["browser_ext_commands_onCommand.js"]
+
+["browser_ext_commands_openShortcutSettings.js"]
 
 ["browser_ext_commands_update.js"]
 
@@ -155,11 +162,16 @@ https_first_disabled = true
 ["browser_ext_contentscript_nontab_connect.js"]
 
 ["browser_ext_contentscript_sender_url.js"]
-skip-if = ["debug"] # The nature of the reduced STR test triggers an unrelated debug assertion in DOM IPC code, see bug 1736590.
+skip-if = [
+  "debug", # The nature of the reduced STR test triggers an unrelated debug assertion in DOM IPC code, see bug 1736590.
+  "os == 'win' && os_version == '11.26100' && processor == 'x86' && opt", # Bug 1933435
+  "os == 'win' && os_version == '11.26100' && processor == 'x86_64' && opt", # Bug 1933435
+]
 tags = "bleedover"
 
 ["browser_ext_contextMenus.js"]
 support-files = [ "!/browser/components/places/tests/browser/head.js"]
+skip-if = ["os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11'"] # Bug 1971622
 
 ["browser_ext_contextMenus_bookmarks.js"]
 support-files = [ "!/browser/components/places/tests/browser/head.js"]
@@ -178,7 +190,10 @@ https_first_disabled = true
 ["browser_ext_contextMenus_srcUrl_redirect.js"]
 
 ["browser_ext_contextMenus_targetUrlPatterns.js"]
-skip-if = ["os == 'mac' && os_version == '11.20' && arch == 'aarch64'"] # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
+skip-if = [
+  "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
+]
 tags = "bleedover"
 
 ["browser_ext_contextMenus_uninstall.js"]
@@ -220,11 +235,6 @@ support-files = ["../../../../../devtools/client/inspector/extensions/test/head_
 
 ["browser_ext_find.js"]
 https_first_disabled = true
-skip-if = [
-  "os == 'linux' && os_version == '18.04' && verify",
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && verify",
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && verify",
-]
 
 ["browser_ext_getViews.js"]
 
@@ -235,9 +245,7 @@ skip-if = [
 ["browser_ext_incognito_popup.js"]
 
 ["browser_ext_incognito_views.js"]
-skip-if = [
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && !fission", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
-]
+skip-if = ["os == 'mac' && os_version == '11.20' && arch == 'aarch64' && !fission"] # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
 tags = "bleedover"
 
 ["browser_ext_lastError.js"]
@@ -268,6 +276,7 @@ https_first_disabled = true
 ["browser_ext_menus_refresh.js"]
 
 ["browser_ext_menus_replace_menu.js"]
+skip-if = ["os == 'mac' && os_version == '15.30' && arch == 'aarch64' && opt"] # Bug 1775561
 
 ["browser_ext_menus_replace_menu_context.js"]
 https_first_disabled = true
@@ -279,13 +288,19 @@ https_first_disabled = true
 ["browser_ext_menus_targetElement.js"]
 
 ["browser_ext_menus_targetElement_extension.js"]
-skip-if = ["os == 'mac' && os_version == '11.20' && arch == 'aarch64'"] # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
+skip-if = [
+  "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
+]
 tags = "bleedover"
 
 ["browser_ext_menus_targetElement_shadow.js"]
 
 ["browser_ext_menus_viewType.js"]
-skip-if = ["os == 'mac' && os_version == '11.20' && arch == 'aarch64'"] # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
+skip-if = [
+  "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
+]
 tags = "bleedover"
 
 ["browser_ext_menus_visible.js"]
@@ -297,12 +312,10 @@ https_first_disabled = true
 
 ["browser_ext_omnibox.js"]
 
+["browser_ext_omnibox_activeTab.js"]
+
 ["browser_ext_openPanel.js"]
-skip-if = [
-  "os == 'linux' && os_version == '18.04' && !debug && verify",
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && !debug && verify",
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && !debug && verify",
-]
+skip-if = ["os == 'mac' && os_version == '15.30' && arch == 'aarch64' && opt"] # Bug 1775565
 
 ["browser_ext_optionsPage_activity.js"]
 
@@ -321,7 +334,7 @@ https_first_disabled = true
 
 ["browser_ext_originControls_internals.js"]
 
-["browser_ext_overflow_underflow_events.js"]
+["browser_ext_originControls_multiple_windows.js"]
 
 ["browser_ext_pageAction_activeTab.js"]
 
@@ -329,17 +342,12 @@ https_first_disabled = true
 
 ["browser_ext_pageAction_context.js"]
 https_first_disabled = true
-skip-if = ["os == 'linux' && os_version == '18.04' && !debug && verify"]
 
 ["browser_ext_pageAction_contextMenu.js"]
 
 ["browser_ext_pageAction_popup.js"]
 
 ["browser_ext_pageAction_popup_resize.js"]
-skip-if = [
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && debug && verify",
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && debug && verify",
-]
 
 ["browser_ext_pageAction_show_matches.js"]
 https_first_disabled = true
@@ -462,6 +470,20 @@ skip-if = ["true"] # Bug 1575369
 ["browser_ext_slow_script.js"]
 https_first_disabled = true
 
+["browser_ext_tabGroups.js"]
+
+["browser_ext_tabGroups_collapsed.js"]
+
+["browser_ext_tabGroups_move.js"]
+
+["browser_ext_tabGroups_move_event_order.js"]
+
+["browser_ext_tabGroups_move_onMoved.js"]
+
+["browser_ext_tabGroups_private.js"]
+
+["browser_ext_tabGroups_query.js"]
+
 ["browser_ext_tab_runtimeConnect.js"]
 
 ["browser_ext_tabs_attention.js"]
@@ -496,7 +518,7 @@ https_first_disabled = true
 ["browser_ext_tabs_events.js"]
 skip-if = [
   "os == 'win' && os_version == '11.26100' && processor == 'x86' && debug", # Bug 1786601
-  "os == 'win' && os_version == '11.26100' && processor == 'x86_64' && debug", # Bug 1786601
+  "os == 'win' && os_version == '11.26100' && processor == 'x86_64'", # Bug 1786601
 ]
 
 ["browser_ext_tabs_events_order.js"]
@@ -523,6 +545,12 @@ https_first_disabled = true
 
 ["browser_ext_tabs_goBack_goForward.js"]
 
+["browser_ext_tabs_groupId.js"]
+
+["browser_ext_tabs_group_ungroup.js"]
+
+["browser_ext_tabs_group_windowId.js"]
+
 ["browser_ext_tabs_hide.js"]
 https_first_disabled = true
 
@@ -544,6 +572,7 @@ https_first_disabled = true
 https_first_disabled = true
 
 ["browser_ext_tabs_move_array_multiple_windows.js"]
+skip-if = ["os == 'win' && os_version == '11.26100' && processor == 'x86_64' && ccov"] # Bug 1786601
 
 ["browser_ext_tabs_move_discarded.js"]
 
@@ -560,6 +589,8 @@ https_first_disabled = true
 ["browser_ext_tabs_onUpdated.js"]
 
 ["browser_ext_tabs_onUpdated_filter.js"]
+
+["browser_ext_tabs_onUpdated_groupId.js"]
 
 ["browser_ext_tabs_opener.js"]
 
@@ -605,16 +636,19 @@ https_first_disabled = true
 ["browser_ext_themes_validation.js"]
 
 ["browser_ext_topSites.js"]
+skip-if = ["os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && opt && a11y_checks && swgl"] # Bug 1775583
 
 ["browser_ext_url_overrides_newtab.js"]
 skip-if = [
   "os == 'linux' && os_version == '18.04'", # Bug 1651261
-  "win11_2009 && asan", # Bug 1797751
-  "win11_2009 && debug", # Bug 1797751
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11'", # Bug 1651261
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'", # Bug 1869793
   "os == 'win' && os_version == '11.26100' && processor == 'x86' && debug", # Bug 1797751
   "os == 'win' && os_version == '11.26100' && processor == 'x86_64' && asan", # Bug 1797751
+  "os == 'win' && os_version == '11.26100' && processor == 'x86_64' && ccov", # Bug 1797751
   "os == 'win' && os_version == '11.26100' && processor == 'x86_64' && debug", # Bug 1797751
-  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'", # Bug 1869793
+  "win11_2009 && asan", # Bug 1797751
+  "win11_2009 && debug", # Bug 1797751
 ]
 
 ["browser_ext_user_events.js"]
@@ -648,6 +682,7 @@ skip-if = [
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64'", # Bug 1565738
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # Bug 1565738
   "os == 'mac' && os_version == '14.70' && processor == 'x86_64'", # Bug 1565738
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # Bug 1565738
 ]
 
 ["browser_ext_windows.js"]
@@ -657,10 +692,6 @@ https_first_disabled = true
 https_first_disabled = true
 
 ["browser_ext_windows_create.js"]
-skip-if = [
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && verify",
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && verify",
-]
 tags = "fullscreen"
 
 ["browser_ext_windows_create_cookieStoreId.js"]
@@ -683,15 +714,15 @@ skip-if = [
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64'",
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'",
   "os == 'mac' && os_version == '14.70' && processor == 'x86_64'", # Bug 1869793
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'",
 ]
 
 ["browser_ext_windows_update.js"]
 tags = "fullscreen"
 skip-if = [
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && verify",
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && verify",
-  "os == 'mac' && os_version == '10.15' && debug", # Bug 1780998
   "os == 'linux' && os_version == '18.04'", # Bug 1533982 for linux1804
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11'", # Bug 1533982
+  "os == 'mac' && os_version == '10.15' && debug", # Bug 1780998
   "os == 'mac' && os_version == '14.70' && processor == 'x86_64'", # Bug 1869793
 ]
 
@@ -701,11 +732,24 @@ skip-if = [
 
 ["browser_unified_extensions_accessibility.js"]
 
+["browser_unified_extensions_appmenu_item.js"]
+
+["browser_unified_extensions_button_visibility.js"]
+
+["browser_unified_extensions_button_visibility_attention.js"]
+
+["browser_unified_extensions_button_visibility_browserAction.js"]
+
 ["browser_unified_extensions_context_menu.js"]
 
 ["browser_unified_extensions_cui.js"]
 
 ["browser_unified_extensions_doorhangers.js"]
+
+["browser_unified_extensions_doorhangers_install.js"]
+support-files = ["!/toolkit/mozapps/extensions/test/xpinstall/amosigned.xpi"]
+
+["browser_unified_extensions_doorhangers_postinstall.js"]
 
 ["browser_unified_extensions_item_messagebar.js"]
 

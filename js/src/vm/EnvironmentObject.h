@@ -221,7 +221,7 @@ extern PropertyName* EnvironmentCoordinateNameSlow(JSScript* script,
  * NonSyntacticLexicalEnvironmentObject holds lexical variables and
  * NonSyntacticVariablesObject holds qualified variables. JSMs cannot have
  * unqualified names, but if unqualified names are used by subscript, they
- * goes to NonSyntacticVariablesObject (see B.3 and B.4).
+ * goes to NonSyntacticVariablesObject (see C.3 and C.4).
  * They have the following env chain:
  *
  *   SystemGlobal
@@ -232,7 +232,47 @@ extern PropertyName* EnvironmentCoordinateNameSlow(JSScript* script,
  *       |
  *   NonSyntacticLexicalEnvironmentObject[this=nsvo] (lexical vars)
  *
- * B.1 Subscript loading into a target object
+ * B.1. Frame scripts with unique scope
+ *
+ * XUL frame scripts with unique scope are loaded in the same global as
+ * JSMs, with a NonSyntacticVariablesObject as a "polluting global" for
+ * both qualified 'var' variables and unqualified names, and a with
+ * environment wrapping a message manager object, and
+ * NonSyntacticLexicalEnvironmentObject holding the message manager as `this`,
+ * that holds lexical variables.
+ * These environment objects, except for globals, are created for each
+ * execution of js::ExecuteInFrameScriptEnvironment.
+ *
+ *   SystemGlobal
+ *       |
+ *   GlobalLexicalEnvironmentObject[this=global]
+ *       |
+ *   NonSyntacticVariablesObject (qualified 'var's and unqualified names)
+ *       |
+ *   WithEnvironmentObject [SupportUnscopables=No] wrapping messageManager
+ *       |
+ *   NonSyntacticLexicalEnvironmentObject[this=messageManager] (lexical vars)
+ *
+ * B.2. Frame scripts without unique scope
+ *
+ * XUL frame scripts without unique scope are loaded in the same global as
+ * JSMs with JS_ExecuteScript, with a with environment wrapping a message
+ * manager object for qualified 'var' variables, and
+ * NonSyntacticLexicalEnvironmentObject holding the message manager as `this`,
+ * that holds lexical variables.
+ * The environment chain is associated with the message manager object
+ * and cached for subsequent executions.
+ *
+ *   SystemGlobal (unqualified names)
+ *       |
+ *   GlobalLexicalEnvironmentObject[this=global]
+ *       |
+ *   WithEnvironmentObject [SupportUnscopables=No] wrapping messageManager
+ *     (qualified 'var's)
+ *       |
+ *   NonSyntacticLexicalEnvironmentObject[this=messageManager] (lexical vars)
+ *
+ * C.1 Subscript loading into a target object
  *
  * Subscripts may be loaded into a target object and it's associated global.
  * NonSyntacticLexicalEnvironmentObject holds lexical variables and
@@ -249,7 +289,7 @@ extern PropertyName* EnvironmentCoordinateNameSlow(JSScript* script,
  *       |
  *   NonSyntacticLexicalEnvironmentObject[this=target] (lexical vars)
  *
- * B.2 Subscript loading into global this
+ * C.2 Subscript loading into global this
  *
  * Subscript may be loaded into global this. In this case no extra environment
  * object is created.
@@ -258,7 +298,7 @@ extern PropertyName* EnvironmentCoordinateNameSlow(JSScript* script,
  *       |
  *   GlobalLexicalEnvironmentObject[this=global] (lexical vars)
  *
- * B.3 Subscript loading into a target object in JSM
+ * C.3 Subscript loading into a target object in JSM
  *
  * The target object of a subscript load may be in a JSM, in which case we will
  * also have the NonSyntacticVariablesObject on the chain.
@@ -279,7 +319,7 @@ extern PropertyName* EnvironmentCoordinateNameSlow(JSScript* script,
  *       |
  *   NonSyntacticLexicalEnvironmentObject[this=target] (lexical vars)
  *
- * B.4 Subscript loading into per-JSM this
+ * C.4 Subscript loading into per-JSM this
  *
  * Subscript may be loaded into global this.  In this case no extra environment
  * object is created.
@@ -292,17 +332,49 @@ extern PropertyName* EnvironmentCoordinateNameSlow(JSScript* script,
  *       |
  *   NonSyntacticLexicalEnvironmentObject[this=nsvo] (lexical vars)
  *
- * C.1. Frame scripts with unique scope
+ * C.5. Subscript loading into a target object in a frame script with unique
+ *      scope
  *
- * XUL frame scripts with unique scope are loaded in the same global as
- * JSMs, with a NonSyntacticVariablesObject as a "polluting global" for
- * both qualified 'var' variables and unqualified names, and a with
- * environment wrapping a message manager object, and
- * NonSyntacticLexicalEnvironmentObject holding the message manager as `this`,
- * that holds lexical variables.
- * These environment objects except for globals are created for each run and
- * not shared across multiple runs. This is done exclusively in
- * js::ExecuteInFrameScriptEnvironment.
+ * Subscript may be loaded into a target object inside a frame script
+ * environment.  If the frame script has an unique scope, the subscript inherits
+ * the unique scope, with additional WithEnvironmentObject and NSLEO are
+ * created for qualified variables.
+ *
+ *   SystemGlobal
+ *       |
+ *   GlobalLexicalEnvironmentObject[this=global]
+ *       |
+ *   NonSyntacticVariablesObject (unqualified names)
+ *       |
+ *   WithEnvironmentObject [SupportUnscopables=No] wrapping messageManager
+ *       |
+ *   NonSyntacticLexicalEnvironmentObject[this=messageManager]
+ *       |
+ *   WithEnvironmentObject [SupportUnscopables=No] wrapping target
+ *     (qualified 'var's)
+ *       |
+ *   NonSyntacticLexicalEnvironmentObject[this=target] (lexical vars)
+ *
+ * C.6. Subscript loading into a target object in a frame script without unique
+ *      scope
+ *
+ * If the frame script doesn't have an unique scope, the subscript uses the
+ * global scope, with additional WithEnvironmentObject and NSLEO are
+ * created for qualified variables.
+ *
+ *   SystemGlobal (unqualified names)
+ *       |
+ *   GlobalLexicalEnvironmentObject[this=global]
+ *       |
+ *   WithEnvironmentObject [SupportUnscopables=No] wrapping target
+ *     (qualified 'var's)
+ *       |
+ *   NonSyntacticLexicalEnvironmentObject[this=target] (lexical vars)
+ *
+ * C.7. Subscript loading into a frame script with unique scope
+ *
+ * If a subscript doesn't use a target object and the frame script has an
+ * unique scope, the subscript uses the same environment as the frame script.
  *
  *   SystemGlobal
  *       |
@@ -314,23 +386,14 @@ extern PropertyName* EnvironmentCoordinateNameSlow(JSScript* script,
  *       |
  *   NonSyntacticLexicalEnvironmentObject[this=messageManager] (lexical vars)
  *
- * C.2. Frame scripts without unique scope
+ * C.8. Subscript loading into a frame script without unique scope
  *
- * XUL frame scripts without unique scope are loaded in the same global as
- * JSMs, with a with environment wrapping a message manager object for
- * qualified 'var' variables, and NonSyntacticLexicalEnvironmentObject holding
- * the message manager as `this`, that holds lexical variables.
- * The environment chain is associated with the message manager object
- * and cached for subsequent runs.
+ * If a subscript doesn't use a target object and the frame script doesn't have
+ * an unique scope, the subscript uses the global scope.
  *
- *   SystemGlobal (unqualified names)
+ *   SystemGlobal (qualified 'var's and unqualified names)
  *       |
- *   GlobalLexicalEnvironmentObject[this=global]
- *       |
- *   WithEnvironmentObject [SupportUnscopables=No] wrapping messageManager
- *     (qualified 'var's)
- *       |
- *   NonSyntacticLexicalEnvironmentObject[this=messageManager] (lexical vars)
+ *   GlobalLexicalEnvironmentObject[this=global] (lexical vars)
  *
  * D.1. DOM event handlers without direct eval
  *
@@ -555,7 +618,8 @@ class CallObject : public EnvironmentObject {
   static constexpr uint32_t CALLEE_SLOT = 1;
 
   static CallObject* create(JSContext* cx, HandleScript script,
-                            HandleObject enclosing, gc::Heap heap);
+                            HandleObject enclosing, gc::Heap heap,
+                            gc::AllocSite* site = nullptr);
 
  public:
   static const JSClass class_;
@@ -569,12 +633,14 @@ class CallObject : public EnvironmentObject {
    * Construct a bare-bones call object given a shape.
    * The call object must be further initialized to be usable.
    */
-  static CallObject* createWithShape(JSContext* cx, Handle<SharedShape*> shape);
+  static CallObject* createWithShape(JSContext* cx, Handle<SharedShape*> shape,
+                                     gc::Heap heap = gc::Heap::Default);
 
   static CallObject* createTemplateObject(JSContext* cx, HandleScript script,
                                           HandleObject enclosing);
 
-  static CallObject* create(JSContext* cx, AbstractFramePtr frame);
+  static CallObject* createForFrame(JSContext* cx, AbstractFramePtr frame,
+                                    gc::AllocSite* site);
 
   static CallObject* createHollowForDebug(JSContext* cx, HandleFunction callee);
 
@@ -810,8 +876,8 @@ class LexicalEnvironmentObject : public EnvironmentObject {
  protected:
   static LexicalEnvironmentObject* create(JSContext* cx,
                                           Handle<SharedShape*> shape,
-                                          HandleObject enclosing,
-                                          gc::Heap heap);
+                                          HandleObject enclosing, gc::Heap heap,
+                                          gc::AllocSite* site = nullptr);
 
  public:
   // Is this the global lexical scope?
@@ -852,7 +918,8 @@ class BlockLexicalEnvironmentObject : public ScopedLexicalEnvironmentObject {
   static BlockLexicalEnvironmentObject* create(JSContext* cx,
                                                Handle<LexicalScope*> scope,
                                                HandleObject enclosing,
-                                               gc::Heap heap);
+                                               gc::Heap heap,
+                                               gc::AllocSite* site = nullptr);
 
  public:
   static constexpr ObjectFlags OBJECT_FLAGS = {ObjectFlag::NotExtensible};
@@ -887,16 +954,20 @@ class BlockLexicalEnvironmentObject : public ScopedLexicalEnvironmentObject {
 
 class NamedLambdaObject : public BlockLexicalEnvironmentObject {
   static NamedLambdaObject* create(JSContext* cx, HandleFunction callee,
-                                   HandleObject enclosing, gc::Heap heap);
+                                   HandleObject enclosing, gc::Heap heap,
+                                   gc::AllocSite* site = nullptr);
 
  public:
   static NamedLambdaObject* createTemplateObject(JSContext* cx,
                                                  HandleFunction callee);
 
   static NamedLambdaObject* createWithoutEnclosing(JSContext* cx,
-                                                   HandleFunction callee);
+                                                   HandleFunction callee,
+                                                   gc::Heap heap);
 
-  static NamedLambdaObject* create(JSContext* cx, AbstractFramePtr frame);
+  static NamedLambdaObject* createForFrame(JSContext* cx,
+                                           AbstractFramePtr frame,
+                                           gc::AllocSite* site);
 
   // For JITs.
   static size_t lambdaSlot();
@@ -1179,30 +1250,64 @@ class MOZ_RAII EnvironmentIter {
   AbstractFramePtr maybeInitialFrame() const { return frame_; }
 };
 
-// The key in MissingEnvironmentMap. For live frames, maps live frames to
-// their synthesized environments. For completely optimized-out environments,
-// maps the Scope to their synthesized environments. The env we synthesize for
-// Scopes are read-only, and we never use their parent links, so they don't
-// need to be distinct.
+// The key in MissingEnvironmentMap.
 //
-// That is, completely optimized out environments can't be distinguished by
-// frame. Note that even if the frame corresponding to the Scope is live on
-// the stack, it is unsound to synthesize an environment from that live
-// frame. In other words, the provenance of the environment chain is from
-// allocated closures (i.e., allocation sites) and is irrecoverable from
-// simple stack inspection (i.e., call sites).
+//   * For live frames, maps live frames to their synthesized environments.
+//   * For completely optimized-out environments, maps the Scope to their
+//     synthesized environments.
+//
+// The env we synthesize for Scopes are read-only, but the parent links can be
+// used when accessing closed-over bindings held by the enclosing environments.
+// Thus these environments need to be distinct for multiple execution for the
+// same scope.  Otherwise looking up the MissingEnvironmentMap can yield
+// the environment for previous execution, which holds different values in the
+// variables.
+//
+// Completely optimized out environments lack the frame, and they can't be
+// distinguished by the frame pointers. Note that even if the frame
+// corresponding to the Scope is live on the stack, it is unsound to synthesize
+// environment from that live frame.
+//
+// If the frame is missing, the nearestEnvId_ field is used for distinguishing
+// the missing environments across multiple executions.
+// The nearestEnvId_ field holds the ID of environment object that encloses this
+// environment.
+//
+// The goal of distinguishing the environments is to avoid mixing up the
+// variables in these enclosing environments, thus using these environment
+// object pointers should be sufficient.
+// For example, if there's no enclosing local environment which has an
+// environment object, nearestEnvId_ will point to the global environment
+// object, and all executions for the same scope will alias, but there's no need
+// to distinguish between them.
+class DebugEnvironments;
+
 class MissingEnvironmentKey {
   friend class LiveEnvironmentVal;
 
+  // The corresponding frame for the environment.
+  // This can be null for function etc.
   AbstractFramePtr frame_;
+
+  // The corresponding scope for the environment.
+  // This is shared betwen all executions.
   Scope* scope_;
 
+  // The ID of the nearest enclosing environment object's DebugEnvironmentProxy
+  // if any.  Used only if frame_ is null, to distinguish between multiple
+  // execution on the same scope.
+  uint64_t nearestEnvId_;
+
  public:
-  explicit MissingEnvironmentKey(const EnvironmentIter& ei)
-      : frame_(ei.maybeInitialFrame()), scope_(ei.maybeScope()) {}
+  MissingEnvironmentKey()
+      : frame_(NullFramePtr()), scope_(nullptr), nearestEnvId_(0) {}
 
   MissingEnvironmentKey(AbstractFramePtr frame, Scope* scope)
-      : frame_(frame), scope_(scope) {}
+      : frame_(frame), scope_(scope), nearestEnvId_(0) {
+    MOZ_ASSERT(frame);
+  }
+
+  bool initFromEnvironmentIter(JSContext* cx, const EnvironmentIter& ei);
 
   AbstractFramePtr frame() const { return frame_; }
   Scope* scope() const { return scope_; }
@@ -1215,7 +1320,8 @@ class MissingEnvironmentKey {
   static HashNumber hash(MissingEnvironmentKey sk);
   static bool match(MissingEnvironmentKey sk1, MissingEnvironmentKey sk2);
   bool operator!=(const MissingEnvironmentKey& other) const {
-    return frame_ != other.frame_ || scope_ != other.scope_;
+    return frame_ != other.frame_ || nearestEnvId_ != other.nearestEnvId_ ||
+           scope_ != other.scope_;
   }
   static void rekey(MissingEnvironmentKey& k,
                     const MissingEnvironmentKey& newKey) {
@@ -1230,12 +1336,16 @@ class LiveEnvironmentVal {
 
   AbstractFramePtr frame_;
   HeapPtr<Scope*> scope_;
+  // See LiveEnvironmentVal::staticAsserts.
+  uint64_t padding_ = 0;
 
   static void staticAsserts();
 
  public:
   explicit LiveEnvironmentVal(const EnvironmentIter& ei)
-      : frame_(ei.initialFrame()), scope_(ei.maybeScope()) {}
+      : frame_(ei.initialFrame()), scope_(ei.maybeScope()) {
+    (void)padding_;
+  }
 
   AbstractFramePtr frame() const { return frame_; }
 
@@ -1413,8 +1523,9 @@ class DebugEnvironments {
   static bool addDebugEnvironment(JSContext* cx, Handle<EnvironmentObject*> env,
                                   Handle<DebugEnvironmentProxy*> debugEnv);
 
-  static DebugEnvironmentProxy* hasDebugEnvironment(JSContext* cx,
-                                                    const EnvironmentIter& ei);
+  static bool getExistingDebugEnvironment(JSContext* cx,
+                                          const EnvironmentIter& ei,
+                                          DebugEnvironmentProxy** out);
   static bool addDebugEnvironment(JSContext* cx, const EnvironmentIter& ei,
                                   Handle<DebugEnvironmentProxy*> debugEnv);
 

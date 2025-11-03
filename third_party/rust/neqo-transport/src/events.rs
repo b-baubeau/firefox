@@ -81,7 +81,6 @@ pub enum ConnectionEvent {
 }
 
 #[derive(Debug, Default, Clone)]
-#[allow(clippy::module_name_repetitions)]
 pub struct ConnectionEvents {
     events: Rc<RefCell<VecDeque<ConnectionEvent>>>,
 }
@@ -254,7 +253,7 @@ impl EventProvider for ConnectionEvents {
 
 #[cfg(test)]
 mod tests {
-    use neqo_common::event::Provider;
+    use neqo_common::event::Provider as _;
 
     use crate::{CloseReason, ConnectionEvent, ConnectionEvents, Error, State, StreamId};
 
@@ -314,9 +313,7 @@ mod tests {
 
         evts.send_stream_writable(9.into());
         evts.send_stream_stop_sending(10.into(), 55);
-        evts.connection_state_change(State::Closed(CloseReason::Transport(
-            Error::StreamStateError,
-        )));
+        evts.connection_state_change(State::Closed(CloseReason::Transport(Error::StreamState)));
         assert_eq!(evts.events().count(), 1);
     }
 }

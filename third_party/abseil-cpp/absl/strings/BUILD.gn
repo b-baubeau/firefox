@@ -12,11 +12,9 @@ absl_source_set("string_view") {
     "//third_party/abseil-cpp/absl/base",
     "//third_party/abseil-cpp/absl/base:config",
     "//third_party/abseil-cpp/absl/base:core_headers",
+    "//third_party/abseil-cpp/absl/base:nullability",
     "//third_party/abseil-cpp/absl/base:throw_delegate",
   ]
-  if (moz_webrtc_build) {
-    deps -= [ "//third_party/abseil-cpp/absl/base" ]
-  }
 }
 
 absl_source_set("strings") {
@@ -49,7 +47,6 @@ absl_source_set("strings") {
     "escaping.h",
     "has_absl_stringify.h",
     "internal/damerau_levenshtein_distance.h",
-    "internal/has_absl_stringify.h",
     "internal/string_constant.h",
     "match.h",
     "numbers.h",
@@ -76,6 +73,8 @@ absl_source_set("strings") {
     "//third_party/abseil-cpp/absl/base:config",
     "//third_party/abseil-cpp/absl/base:core_headers",
     "//third_party/abseil-cpp/absl/base:endian",
+    "//third_party/abseil-cpp/absl/base:iterator_traits_internal",
+    "//third_party/abseil-cpp/absl/base:nullability",
     "//third_party/abseil-cpp/absl/base:raw_logging_internal",
     "//third_party/abseil-cpp/absl/base:throw_delegate",
     "//third_party/abseil-cpp/absl/memory",
@@ -83,21 +82,6 @@ absl_source_set("strings") {
     "//third_party/abseil-cpp/absl/numeric:bits",
     "//third_party/abseil-cpp/absl/numeric:int128",
   ]
-  if (moz_webrtc_build) {
-    # Removed for unreachable sources.  See Bug 1820869.
-    sources -= [
-      "escaping.cc",
-      "str_cat.cc",
-      "str_replace.cc",
-      "substitute.cc",
-    ]
-    deps -= [
-      ":charset",
-      ":internal", # Removed for unreachable sources.  See Bug 1820869.
-      "//third_party/abseil-cpp/absl/base",
-      "//third_party/abseil-cpp/absl/base:endian",
-    ]
-  }
 }
 
 absl_source_set("internal") {
@@ -123,7 +107,14 @@ absl_source_set("internal") {
 
 absl_source_set("str_format") {
   public = [ "str_format.h" ]
-  deps = [ ":str_format_internal" ]
+  deps = [
+    ":str_format_internal",
+    ":string_view",
+    "//third_party/abseil-cpp/absl/base:config",
+    "//third_party/abseil-cpp/absl/base:core_headers",
+    "//third_party/abseil-cpp/absl/base:nullability",
+    "//third_party/abseil-cpp/absl/types:span",
+  ]
 }
 
 absl_source_set("str_format_internal") {
@@ -151,6 +142,7 @@ absl_source_set("str_format_internal") {
     ":strings",
     "//third_party/abseil-cpp/absl/base:config",
     "//third_party/abseil-cpp/absl/base:core_headers",
+    "//third_party/abseil-cpp/absl/container:fixed_array",
     "//third_party/abseil-cpp/absl/container:inlined_vector",
     "//third_party/abseil-cpp/absl/functional:function_ref",
     "//third_party/abseil-cpp/absl/meta:type_traits",
@@ -163,11 +155,90 @@ absl_source_set("str_format_internal") {
   ]
 }
 
+absl_test("str_format_test") {
+  sources = [ "str_format_test.cc" ]
+  deps = [
+    ":cord",
+    ":str_format",
+    ":strings",
+    "//third_party/abseil-cpp/absl/base:config",
+    "//third_party/abseil-cpp/absl/base:core_headers",
+    "//third_party/abseil-cpp/absl/types:span",
+  ]
+}
+
+absl_test("str_format_extension_test") {
+  sources = [ "internal/str_format/extension_test.cc" ]
+  deps = [
+    ":str_format",
+    ":str_format_internal",
+    ":strings",
+  ]
+}
+
+absl_test("str_format_arg_test") {
+  sources = [ "internal/str_format/arg_test.cc" ]
+  deps = [
+    ":str_format",
+    ":str_format_internal",
+    "//third_party/abseil-cpp/absl/base:config",
+  ]
+}
+
+absl_test("str_format_bind_test") {
+  sources = [ "internal/str_format/bind_test.cc" ]
+  deps = [ ":str_format_internal" ]
+}
+
+absl_test("str_format_checker_test") {
+  sources = [ "internal/str_format/checker_test.cc" ]
+  deps = [ ":str_format" ]
+}
+
+absl_test("str_format_convert_test") {
+  if (is_fuchsia) {
+    # This test fails to compile on fuchsia x64 bot
+    sources = []
+  } else {
+    sources = [ "internal/str_format/convert_test.cc" ]
+  }
+  deps = [
+    ":str_format",
+    ":str_format_internal",
+    ":strings",
+    "//third_party/abseil-cpp/absl/base:config",
+    "//third_party/abseil-cpp/absl/base:core_headers",
+    "//third_party/abseil-cpp/absl/base:raw_logging_internal",
+    "//third_party/abseil-cpp/absl/log",
+    "//third_party/abseil-cpp/absl/numeric:int128",
+    "//third_party/abseil-cpp/absl/types:optional",
+    "//third_party/abseil-cpp/absl/types:span",
+  ]
+}
+
+absl_test("str_format_output_test") {
+  sources = [ "internal/str_format/output_test.cc" ]
+  deps = [
+    ":cord",
+    ":str_format_internal",
+  ]
+}
+
+absl_test("str_format_parser_test") {
+  sources = [ "internal/str_format/parser_test.cc" ]
+  deps = [
+    ":str_format_internal",
+    ":string_view",
+    "//third_party/abseil-cpp/absl/base:config",
+    "//third_party/abseil-cpp/absl/base:core_headers",
+  ]
+}
+
 absl_source_set("charset") {
   public = [ "charset.h" ]
   deps = [
     ":string_view",
-    "//third_party/abseil-cpp/absl/base:core_headers",
+    "//third_party/abseil-cpp/absl/base:config",
   ]
 }
 
@@ -202,19 +273,16 @@ absl_source_set("cord_internal") {
   deps = [
     ":string_view",
     ":strings",
-    "//third_party/abseil-cpp/absl/base:base_internal",
     "//third_party/abseil-cpp/absl/base:config",
     "//third_party/abseil-cpp/absl/base:core_headers",
     "//third_party/abseil-cpp/absl/base:endian",
+    "//third_party/abseil-cpp/absl/base:nullability",
     "//third_party/abseil-cpp/absl/base:raw_logging_internal",
-    "//third_party/abseil-cpp/absl/base:throw_delegate",
     "//third_party/abseil-cpp/absl/container:compressed_tuple",
     "//third_party/abseil-cpp/absl/container:container_memory",
     "//third_party/abseil-cpp/absl/container:inlined_vector",
-    "//third_party/abseil-cpp/absl/container:layout",
     "//third_party/abseil-cpp/absl/crc:crc_cord_state",
     "//third_party/abseil-cpp/absl/functional:function_ref",
-    "//third_party/abseil-cpp/absl/meta:type_traits",
     "//third_party/abseil-cpp/absl/types:span",
   ]
 }
@@ -285,7 +353,6 @@ absl_source_set("cord") {
     "cord.cc",
     "cord_analysis.cc",
     "cord_analysis.h",
-    "cord_buffer.cc",
   ]
   public = [
     "cord.h",
@@ -293,18 +360,16 @@ absl_source_set("cord") {
   ]
   deps = [
     ":cord_internal",
-    ":cordz_functions",
     ":cordz_info",
-    ":cordz_statistics",
     ":cordz_update_scope",
     ":cordz_update_tracker",
     ":internal",
     ":string_view",
     ":strings",
-    "//third_party/abseil-cpp/absl/base",
     "//third_party/abseil-cpp/absl/base:config",
     "//third_party/abseil-cpp/absl/base:core_headers",
     "//third_party/abseil-cpp/absl/base:endian",
+    "//third_party/abseil-cpp/absl/base:nullability",
     "//third_party/abseil-cpp/absl/base:raw_logging_internal",
     "//third_party/abseil-cpp/absl/container:inlined_vector",
     "//third_party/abseil-cpp/absl/crc:crc32c",
@@ -312,6 +377,7 @@ absl_source_set("cord") {
     "//third_party/abseil-cpp/absl/functional:function_ref",
     "//third_party/abseil-cpp/absl/meta:type_traits",
     "//third_party/abseil-cpp/absl/numeric:bits",
+    "//third_party/abseil-cpp/absl/types:compare",
     "//third_party/abseil-cpp/absl/types:optional",
     "//third_party/abseil-cpp/absl/types:span",
   ]
@@ -322,8 +388,8 @@ absl_source_set("cordz_handle") {
   public = [ "internal/cordz_handle.h" ]
   visibility = [ "//third_party/abseil-cpp/*" ]
   deps = [
-    "//third_party/abseil-cpp/absl/base",
     "//third_party/abseil-cpp/absl/base:config",
+    "//third_party/abseil-cpp/absl/base:no_destructor",
     "//third_party/abseil-cpp/absl/base:raw_logging_internal",
     "//third_party/abseil-cpp/absl/synchronization",
   ]
@@ -416,20 +482,19 @@ absl_test("cordz_functions_test") {
   ]
 }
 
-# TODO(b/186638384): Re-enable when random is compilable on win32-archive-rel bot
-# absl_test("cordz_handle_test") {
-#   sources = [ "internal/cordz_handle_test.cc" ]
-#   deps = [
-#     ":cordz_handle",
-#     "//third_party/abseil-cpp/absl/base:config",
-#     "//third_party/abseil-cpp/absl/memory",
-#     "//third_party/abseil-cpp/absl/random",
-#     "//third_party/abseil-cpp/absl/random:distributions",
-#     "//third_party/abseil-cpp/absl/synchronization",
-#     "//third_party/abseil-cpp/absl/synchronization:thread_pool",
-#     "//third_party/abseil-cpp/absl/time",
-#   ]
-# }
+absl_test("cordz_handle_test") {
+  sources = [ "internal/cordz_handle_test.cc" ]
+  deps = [
+    ":cordz_handle",
+    "//third_party/abseil-cpp/absl/base:config",
+    "//third_party/abseil-cpp/absl/memory",
+    "//third_party/abseil-cpp/absl/random",
+    "//third_party/abseil-cpp/absl/random:distributions",
+    "//third_party/abseil-cpp/absl/synchronization",
+    "//third_party/abseil-cpp/absl/synchronization:thread_pool",
+    "//third_party/abseil-cpp/absl/time",
+  ]
+}
 
 absl_test("cordz_info_test") {
   sources = [ "internal/cordz_info_test.cc" ]
@@ -465,23 +530,22 @@ absl_test("cordz_info_statistics_test") {
   ]
 }
 
-# TODO(b/186638384): Re-enable when random is compilable on win32-archive-rel bot
-# absl_test("cordz_sample_token_test") {
-#   sources = [ "internal/cordz_sample_token_test.cc" ]
-#   deps = [
-#     ":cord_internal",
-#     ":cordz_handle",
-#     ":cordz_info",
-#     ":cordz_sample_token",
-#     ":cordz_test_helpers",
-#     "//third_party/abseil-cpp/absl/base:config",
-#     "//third_party/abseil-cpp/absl/memory",
-#     "//third_party/abseil-cpp/absl/random",
-#     "//third_party/abseil-cpp/absl/synchronization",
-#     "//third_party/abseil-cpp/absl/synchronization:thread_pool",
-#     "//third_party/abseil-cpp/absl/time",
-#   ]
-# }
+absl_test("cordz_sample_token_test") {
+  sources = [ "internal/cordz_sample_token_test.cc" ]
+  deps = [
+    ":cord_internal",
+    ":cordz_handle",
+    ":cordz_info",
+    ":cordz_sample_token",
+    ":cordz_test_helpers",
+    "//third_party/abseil-cpp/absl/base:config",
+    "//third_party/abseil-cpp/absl/memory",
+    "//third_party/abseil-cpp/absl/random",
+    "//third_party/abseil-cpp/absl/synchronization",
+    "//third_party/abseil-cpp/absl/synchronization:thread_pool",
+    "//third_party/abseil-cpp/absl/time",
+  ]
+}
 
 absl_source_set("cord_test_helpers") {
   testonly = true
@@ -518,35 +582,38 @@ absl_source_set("cordz_test_helpers") {
     ":strings",
     "//third_party/abseil-cpp/absl/base:config",
     "//third_party/abseil-cpp/absl/base:core_headers",
+    "//third_party/abseil-cpp/absl/base:nullability",
     "//third_party/googletest:gtest",
   ]
 }
 
-# TODO(b/186638384): Re-enable when random is compilable on win32-archive-rel bot
-# absl_test("cord_test") {
-#   public = [ "cord_test.cc" ]
-#   deps = [
-#     ":cord",
-#     ":cord_internal",
-#     ":cord_test_helpers",
-#     ":cordz_functions",
-#     ":cordz_statistics",
-#     ":cordz_test_helpers",
-#     ":cordz_update_tracker",
-#     ":str_format",
-#     ":strings",
-#     "//third_party/abseil-cpp/absl/base:config",
-#     "//third_party/abseil-cpp/absl/base:core_headers",
-#     "//third_party/abseil-cpp/absl/base:endian",
-#     "//third_party/abseil-cpp/absl/container:fixed_array",
-#     "//third_party/abseil-cpp/absl/functional:function_ref",
-#     "//third_party/abseil-cpp/absl/hash",
-#     "//third_party/abseil-cpp/absl/log",
-#     "//third_party/abseil-cpp/absl/log:check",
-#     "//third_party/abseil-cpp/absl/random",
-#     "//third_party/abseil-cpp/absl/types:optional",
-#   ]
-# }
+absl_test("cord_test") {
+  public = [ "cord_test.cc" ]
+  deps = [
+    ":cord",
+    ":cord_internal",
+    ":cord_test_helpers",
+    ":cordz_functions",
+    ":cordz_statistics",
+    ":cordz_test_helpers",
+    ":cordz_update_tracker",
+    ":str_format",
+    ":strings",
+    "//third_party/abseil-cpp/absl/base:config",
+    "//third_party/abseil-cpp/absl/base:core_headers",
+    "//third_party/abseil-cpp/absl/base:endian",
+    "//third_party/abseil-cpp/absl/base:no_destructor",
+    "//third_party/abseil-cpp/absl/container:fixed_array",
+    "//third_party/abseil-cpp/absl/functional:function_ref",
+    "//third_party/abseil-cpp/absl/hash",
+    "//third_party/abseil-cpp/absl/hash:hash_testing",
+    "//third_party/abseil-cpp/absl/log",
+    "//third_party/abseil-cpp/absl/log:check",
+    "//third_party/abseil-cpp/absl/random",
+    "//third_party/abseil-cpp/absl/types:compare",
+    "//third_party/abseil-cpp/absl/types:optional",
+  ]
+}
 
 absl_test("cord_buffer_test") {
   public = [ "cord_buffer_test.cc" ]
@@ -592,6 +659,20 @@ absl_test("has_absl_stringify_test") {
   sources = [ "has_absl_stringify_test.cc" ]
   deps = [
     ":strings",
+    "//third_party/abseil-cpp/absl/types:optional",
+  ]
+}
+
+absl_source_set("has_ostream_operator") {
+  public = [ "has_ostream_operator.h" ]
+  deps = [ "//third_party/abseil-cpp/absl/base:config" ]
+}
+
+absl_test("has_ostream_operator_test") {
+  sources = [ "has_ostream_operator_test.cc" ]
+  deps = [
+    ":has_ostream_operator",
+    "//third_party/abseil-cpp/absl/types:optional",
   ]
 }
 
@@ -625,6 +706,7 @@ absl_test("string_view_test") {
     "//third_party/abseil-cpp/absl/base:config",
     "//third_party/abseil-cpp/absl/base:core_headers",
     "//third_party/abseil-cpp/absl/base:dynamic_annotations",
+    "//third_party/abseil-cpp/absl/meta:type_traits",
   ]
 }
 
@@ -645,5 +727,14 @@ absl_test("char_formatting_test") {
   deps = [
     ":str_format",
     ":strings",
+  ]
+}
+
+absl_test("str_cat_test") {
+  sources = [ "str_cat_test.cc" ]
+  deps = [
+    ":str_format",
+    ":strings",
+    "//third_party/abseil-cpp/absl/base:config",
   ]
 }

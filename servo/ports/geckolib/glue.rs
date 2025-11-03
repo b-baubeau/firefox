@@ -12,7 +12,11 @@ use cssparser::{
 use dom::{DocumentState, ElementState};
 use malloc_size_of::MallocSizeOfOps;
 use nsstring::{nsCString, nsString};
-use selectors::matching::{ElementSelectorFlags, MatchingForInvalidation, SelectorCaches};
+use selectors::context::{MatchingContext, MatchingMode, NeedsSelectorFlags};
+use selectors::matching::{
+    matches_selector_list, ElementSelectorFlags, MatchingForInvalidation, SelectorCaches,
+};
+use selectors::parser::PseudoElement as PseudoElementTrait;
 use selectors::{Element, OpaqueElement};
 use servo_arc::{Arc, ArcBorrow};
 use smallvec::SmallVec;
@@ -22,21 +26,21 @@ use std::iter;
 use std::os::raw::c_void;
 use std::ptr;
 use style::color::mix::ColorInterpolationMethod;
-use style::color::{AbsoluteColor, ColorSpace};
+use style::color::{AbsoluteColor, ColorComponents, ColorSpace};
 use style::computed_value_flags::ComputedValueFlags;
 use style::context::ThreadLocalStyleContext;
 use style::context::{CascadeInputs, QuirksMode, SharedStyleContext, StyleContext};
 use style::counter_style;
 use style::custom_properties::DeferFontRelativeCustomPropertyResolution;
 use style::data::{self, ElementStyles};
-use style::dom::{ShowSubtreeData, TDocument, TElement, TNode};
+use style::dom::{ShowSubtreeData, TDocument, TElement, TNode, TShadowRoot};
 use style::driver;
 use style::error_reporting::{ParseErrorReporter, SelectorWarningKind};
 use style::font_face::{self, FontFaceSourceFormat, FontFaceSourceListComponent, Source};
 use style::gecko::arc_types::{
     LockedCounterStyleRule, LockedCssRules, LockedDeclarationBlock, LockedFontFaceRule,
-    LockedImportRule, LockedKeyframe, LockedKeyframesRule, LockedMediaList, LockedPageRule,
-    LockedPositionTryRule, LockedNestedDeclarationsRule, LockedStyleRule,
+    LockedImportRule, LockedKeyframe, LockedKeyframesRule, LockedMediaList,
+    LockedNestedDeclarationsRule, LockedPageRule, LockedPositionTryRule, LockedStyleRule,
 };
 use style::gecko::data::{
     AuthorStyles, GeckoStyleSheet, PerDocumentStyleData, PerDocumentStyleDataImpl,
@@ -88,21 +92,21 @@ use style::gecko_bindings::structs::StyleRuleInclusion;
 use style::gecko_bindings::structs::StyleSheet as DomStyleSheet;
 use style::gecko_bindings::structs::URLExtraData;
 use style::gecko_bindings::structs::{nsINode as RawGeckoNode, Element as RawGeckoElement};
+use style::gecko_bindings::structs::{AnchorPosOffsetResolutionParams, AnchorPosResolutionParams};
 use style::gecko_bindings::sugar::ownership::Strong;
 use style::gecko_bindings::sugar::refptr::RefPtr;
 use style::global_style_data::{
     GlobalStyleData, PlatformThreadHandle, StyleThreadPool, GLOBAL_STYLE_DATA, STYLE_THREAD_POOL,
 };
 use style::invalidation::element::element_wrapper::{ElementSnapshot, ElementWrapper};
-use style::invalidation::element::invalidation_map::{
-    RelativeSelectorInvalidationMap, TSStateForInvalidation,
-};
+use style::invalidation::element::invalidation_map::{InvalidationMap, TSStateForInvalidation};
 use style::invalidation::element::invalidator::{InvalidationResult, SiblingTraversalMap};
 use style::invalidation::element::relative_selector::{
     DomMutationOperation, RelativeSelectorDependencyCollector, RelativeSelectorInvalidator,
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::invalidation::stylesheets::RuleChangeKind;
+use style::logical_geometry::{PhysicalAxis, PhysicalSide};
 use style::media_queries::MediaList;
 use style::parser::{Parse, ParserContext};
 #[cfg(feature = "gecko_debug")]
@@ -127,6 +131,7 @@ use style::style_adjuster::StyleAdjuster;
 use style::stylesheets::container_rule::ContainerSizeQuery;
 use style::stylesheets::import_rule::{ImportLayer, ImportSheet};
 use style::stylesheets::keyframes_rule::{Keyframe, KeyframeSelector, KeyframesStepValue};
+use style::stylesheets::scope_rule::{ImplicitScopeRoot, ScopeRootCandidate, ScopeSubjectMap};
 use style::stylesheets::supports_rule::parse_condition_or_declaration;
 use style::stylesheets::{
     AllowImportRules, ContainerRule, CounterStyleRule, CssRule, CssRuleType, CssRuleTypes,
@@ -135,27 +140,37 @@ use style::stylesheets::{
     MarginRule, MediaRule, NamespaceRule, NestedDeclarationsRule, Origin, OriginSet,
     PagePseudoClassFlags, PageRule, PositionTryRule, PropertyRule, SanitizationData,
     SanitizationKind, ScopeRule, StartingStyleRule, StyleRule, StylesheetContents,
-    StylesheetLoader as StyleStylesheetLoader, SupportsRule, UrlExtraData,
+    StylesheetInDocument, StylesheetLoader as StyleStylesheetLoader, SupportsRule, UrlExtraData,
 };
-use style::stylist::{add_size_of_ua_cache, AuthorStylesEnabled, RuleInclusion, Stylist};
+use style::stylist::{
+    add_size_of_ua_cache, replace_parent_selector_with_implicit_scope, scope_root_candidates,
+    AuthorStylesEnabled, RuleInclusion, ScopeBoundsWithHashes, ScopeConditionId,
+    ScopeConditionReference, Stylist,
+};
 use style::thread_state;
 use style::traversal::resolve_style;
 use style::traversal::DomTraversal;
 use style::traversal_flags::{self, TraversalFlags};
-use style::use_counters::UseCounters;
+use style::use_counters::{CustomUseCounter, UseCounters};
 use style::values::animated::{Animate, Procedure, ToAnimatedZero};
 use style::values::computed::easing::ComputedTimingFunction;
 use style::values::computed::effects::Filter;
 use style::values::computed::font::{
     FamilyName, FontFamily, FontFamilyList, FontStretch, FontStyle, FontWeight, GenericFontFamily,
 };
-use style::values::computed::{self, Context, ToComputedValue};
-use style::values::distance::ComputeSquaredDistance;
+use style::values::computed::length_percentage::{
+    AllowAnchorPosResolutionInCalcPercentage, Unpacked,
+};
+use style::values::computed::position::AnchorFunction;
+use style::values::computed::{self, ContentVisibility, Context, ToComputedValue};
+use style::values::distance::{ComputeSquaredDistance, SquaredDistance};
 use style::values::generics::color::ColorMixFlags;
 use style::values::generics::easing::BeforeFlag;
+use style::values::generics::length::GenericAnchorSizeFunction;
 use style::values::resolved;
-use style::values::specified::gecko::IntersectionObserverRootMargin;
+use style::values::specified::intersection_observer::IntersectionObserverMargin;
 use style::values::specified::source_size_list::SourceSizeList;
+use style::values::specified::svg_path::PathCommand;
 use style::values::specified::{AbsoluteLength, NoCalcLength};
 use style::values::{specified, AtomIdent, CustomIdent, KeyframesName};
 use style_traits::{CssWriter, ParseError, ParsingMode, ToCss};
@@ -165,6 +180,11 @@ use to_shmem::SharedMemoryBuilder;
 trait ClosureHelper {
     fn invoke(&self, property_id: Option<NonCustomPropertyId>);
 }
+
+const NO_MUTATION_CLOSURE: DeclarationBlockMutationClosure = DeclarationBlockMutationClosure {
+    data: std::ptr::null_mut(),
+    function: None,
+};
 
 impl ClosureHelper for DeclarationBlockMutationClosure {
     #[inline]
@@ -1236,7 +1256,8 @@ pub extern "C" fn Servo_ComputedValues_ShouldTransition(
     let current_value = match (current_start_value, current_end_value, progress) {
         (Some(from), Some(to), Some(p)) => {
             // Compute the current value for the compositor animations.
-            from.animate(to, Procedure::Interpolate { progress: *p }).ok()
+            from.animate(to, Procedure::Interpolate { progress: *p })
+                .ok()
         },
         _ => None,
     };
@@ -1253,8 +1274,8 @@ pub extern "C" fn Servo_ComputedValues_ShouldTransition(
     //    if these two values are not transitionable. In this case, we don't create new transition
     //    and we will cancel the running transition.
     let current_or_old_value = current_value.unwrap_or(old_value);
-    if current_or_old_value == new_value ||
-        matches!(behavior, computed::TransitionBehavior::Normal if !current_or_old_value.interpolable_with(&new_value))
+    if current_or_old_value == new_value
+        || matches!(behavior, computed::TransitionBehavior::Normal if !current_or_old_value.interpolable_with(&new_value))
     {
         return Default::default();
     }
@@ -1498,7 +1519,9 @@ pub extern "C" fn Servo_Element_GetMaybeOutOfDatePseudoStyle(
 // It would be nice to also assert that we're not in the servo traversal, but this function is
 // called at various intermediate checkpoints when managing the traversal on the Gecko side.
 #[cfg(debug_assertions)]
-unsafe fn borrow_assert_main_thread<T>(cell: &atomic_refcell::AtomicRefCell<T>) -> atomic_refcell::AtomicRef<T> {
+unsafe fn borrow_assert_main_thread<T>(
+    cell: &atomic_refcell::AtomicRefCell<T>,
+) -> atomic_refcell::AtomicRef<T> {
     debug_assert!(is_main_thread());
     cell.borrow()
 }
@@ -1579,7 +1602,6 @@ pub extern "C" fn Servo_StyleSheet_Empty(mode: SheetParsingMode) -> Strong<Style
         /* loader = */ None,
         None,
         QuirksMode::NoQuirks,
-        /* use_counters = */ None,
         AllowImportRules::Yes,
         /* sanitization_data = */ None,
     )
@@ -1599,7 +1621,6 @@ pub unsafe extern "C" fn Servo_StyleSheet_FromUTF8Bytes(
     extra_data: *mut URLExtraData,
     quirks_mode: nsCompatibility,
     reusable_sheets: *mut LoaderReusableStyleSheets,
-    use_counters: Option<&UseCounters>,
     allow_import_rules: AllowImportRules,
     sanitization_kind: SanitizationKind,
     sanitized_output: Option<&mut nsAString>,
@@ -1640,7 +1661,6 @@ pub unsafe extern "C" fn Servo_StyleSheet_FromUTF8Bytes(
         loader,
         reporter.as_ref().map(|r| r as &dyn ParseErrorReporter),
         quirks_mode.into(),
-        use_counters,
         allow_import_rules,
         sanitization_data.as_mut(),
     );
@@ -1661,7 +1681,6 @@ pub unsafe extern "C" fn Servo_StyleSheet_FromUTF8BytesAsync(
     bytes: &nsACString,
     mode: SheetParsingMode,
     quirks_mode: nsCompatibility,
-    should_record_use_counters: bool,
     allow_import_rules: AllowImportRules,
 ) {
     let load_data = RefPtr::new(load_data);
@@ -1676,7 +1695,6 @@ pub unsafe extern "C" fn Servo_StyleSheet_FromUTF8BytesAsync(
         sheet_bytes,
         mode_to_origin(mode),
         quirks_mode.into(),
-        should_record_use_counters,
         allow_import_rules,
     );
 
@@ -2032,12 +2050,19 @@ pub extern "C" fn Servo_StyleSheet_HasRules(raw_contents: &StylesheetContents) -
 }
 
 #[no_mangle]
+pub extern "C" fn Servo_StyleSheet_UseCounters(raw_contents: &StylesheetContents) -> &UseCounters {
+    &raw_contents.use_counters
+}
+
+#[no_mangle]
 pub extern "C" fn Servo_StyleSheet_GetRules(sheet: &StylesheetContents) -> Strong<LockedCssRules> {
     sheet.rules.clone().into()
 }
 
 #[no_mangle]
-pub extern "C" fn Servo_StyleSheet_Clone(contents: &StylesheetContents) -> Strong<StylesheetContents> {
+pub extern "C" fn Servo_StyleSheet_Clone(
+    contents: &StylesheetContents,
+) -> Strong<StylesheetContents> {
     use style::shared_lock::DeepCloneWithLock;
     let global_style_data = &*GLOBAL_STYLE_DATA;
     let guard = global_style_data.shared_lock.read();
@@ -2161,7 +2186,10 @@ pub extern "C" fn Servo_CssRules_GetRuleCount(rules: &LockedCssRules) -> usize {
 }
 
 #[no_mangle]
-pub extern "C" fn Servo_CssRules_GetRuleTypeAt(rules: &LockedCssRules, index: usize) -> CssRuleType {
+pub extern "C" fn Servo_CssRules_GetRuleTypeAt(
+    rules: &LockedCssRules,
+    index: usize,
+) -> CssRuleType {
     read_locked_arc(rules, |rules| rules.0[index].rule_type())
 }
 
@@ -2544,7 +2572,9 @@ impl_basic_rule_funcs! { (NestedDeclarations, NestedDeclarationsRule, Locked<Nes
 pub extern "C" fn Servo_NestedDeclarationsRule_GetStyle(
     rule: &LockedNestedDeclarationsRule,
 ) -> Strong<LockedDeclarationBlock> {
-    read_locked_arc(rule, |rule: &NestedDeclarationsRule| rule.block.clone().into())
+    read_locked_arc(rule, |rule: &NestedDeclarationsRule| {
+        rule.block.clone().into()
+    })
 }
 
 #[no_mangle]
@@ -2579,7 +2609,7 @@ pub extern "C" fn Servo_StyleRule_GetSelectorText(rule: &LockedStyleRule, result
     read_locked_arc(rule, |rule| rule.selectors.to_css(result).unwrap());
 }
 
-fn desugared_selector_list(rules: &nsTArray<&LockedStyleRule>) -> SelectorList {
+fn desugared_selector_list(rules: &[&LockedStyleRule]) -> SelectorList {
     let mut selectors: Option<SelectorList> = None;
     for rule in rules.iter().rev() {
         selectors = Some(read_locked_arc(rule, |rule| match selectors {
@@ -2621,22 +2651,129 @@ pub extern "C" fn Servo_StyleRule_GetSelectorCount(rule: &LockedStyleRule) -> u3
     read_locked_arc(rule, |rule| rule.selectors.len() as u32)
 }
 
-#[no_mangle]
-pub extern "C" fn Servo_StyleRule_SelectorMatchesElement(
+struct DesugaredScopeData {
+    conditions: SmallVec<[ScopeConditionReference; 2]>,
+    subject_map: ScopeSubjectMap,
+}
+
+fn desugared_selector_list_with_scope(
+    quirks_mode: QuirksMode,
+    rules: &[&LockedStyleRule],
+    scope_data: &nsTArray<ScopeRuleData>,
+) -> (SelectorList, Option<DesugaredScopeData>) {
+    if scope_data.is_empty() {
+        return (desugared_selector_list(rules), None);
+    }
+
+    fn desugared_scope_rule(
+        quirks_mode: QuirksMode,
+        id: u16,
+        scope_data: &ScopeRuleData,
+        selectors: &[&LockedStyleRule],
+        subject_map: &mut ScopeSubjectMap,
+    ) -> ScopeConditionReference {
+        debug_assert!(id > 0, "ID corresponds to none?");
+        let (start, end) = unsafe {
+            let rule = scope_data
+                .scope_rule
+                .as_ref()
+                .expect("Ill-formed scope data?");
+            (
+                if selectors.is_empty() {
+                    rule.bounds.start.clone()
+                } else {
+                    let desugared = desugared_selector_list(selectors);
+                    rule.bounds
+                        .start
+                        .as_ref()
+                        .map(|s| s.replace_parent_selector(&desugared))
+                },
+                rule.bounds
+                    .end
+                    .as_ref()
+                    .map(|s| replace_parent_selector_with_implicit_scope(s)),
+            )
+        };
+        // Building the subject map is likey worth it, because we traverse up as much as possible to gather all possible candidates.
+        start
+            .as_ref()
+            .map(|s| subject_map.add_bound_start(s, quirks_mode));
+        ScopeConditionReference::new(
+            ScopeConditionId::new(id - 1),
+            // Don't bother with hashing - we don't compute ancestor hashes anyway.
+            Some(ScopeBoundsWithHashes::new_no_hash(start, end)),
+            unsafe { GeckoStyleSheet::new(scope_data.sheet).implicit_scope_root() }
+                .unwrap_or(ImplicitScopeRoot::DocumentElement),
+            false,
+        )
+    }
+
+    let innermost_scope_valid_til = scope_data[0].valid_til;
+    // Take style rules up to the innermost scope rule, and desugar it.
+    let desugared_style = desugared_selector_list(if innermost_scope_valid_til > rules.len() - 1 {
+        &rules[0..]
+    } else {
+        &rules[0..=innermost_scope_valid_til]
+    });
+
+    // Now, desugar the scope rule(s) with any intervening nested style rule(s).
+    let mut conditions = SmallVec::with_capacity(scope_data.len());
+    let mut subject_map = ScopeSubjectMap::default();
+    conditions.push(ScopeConditionReference::none());
+    let mut end_at = rules.len() - 1;
+    for data in scope_data.iter().rev() {
+        conditions.push(desugared_scope_rule(
+            quirks_mode,
+            conditions.len() as u16,
+            data,
+            &rules[data.valid_til + 1..=end_at],
+            &mut subject_map,
+        ));
+        end_at = data.valid_til;
+    }
+
+    (
+        desugared_style,
+        Some(DesugaredScopeData {
+            conditions,
+            subject_map,
+        }),
+    )
+}
+
+/// Additional scope rule data for matching a style rule.
+#[repr(C)]
+pub struct ScopeRuleData {
+    /// Scope rule applicable at this nesting level.
+    pub scope_rule: *const ScopeRule,
+    /// Stylesheet this scope rule comes from.
+    pub sheet: *const DomStyleSheet,
+    /// Index to the last style rule in an array this scope applies to.
+    pub valid_til: usize,
+}
+
+fn selector_matches_element<F, R>(
     rules: &nsTArray<&LockedStyleRule>,
-    element: &RawGeckoElement,
+    scope_rules: &nsTArray<ScopeRuleData>,
+    element: GeckoElement,
     index: u32,
     host: Option<&RawGeckoElement>,
     pseudo_type: PseudoStyleType,
     relevant_link_visited: bool,
-) -> bool {
+    on_match: F,
+) -> Option<R>
+where
+    F: FnOnce(Option<&ScopeRootCandidate>) -> R,
+{
     use selectors::matching::{
         matches_selector, IncludeStartingStyle, MatchingContext, MatchingMode, NeedsSelectorFlags,
         VisitedHandlingMode,
     };
-    let selectors = desugared_selector_list(rules);
+
+    let quirks_mode = element.as_node().owner_doc().quirks_mode();
+    let (selectors, scopes) = desugared_selector_list_with_scope(quirks_mode, rules, scope_rules);
     let Some(selector) = selectors.slice().get(index as usize) else {
-        return false;
+        return None;
     };
     let mut matching_mode = MatchingMode::Normal;
     match PseudoElement::from_pseudo_type(pseudo_type, None) {
@@ -2647,21 +2784,19 @@ pub extern "C" fn Servo_StyleRule_SelectorMatchesElement(
                 Some(selector_pseudo) if *selector_pseudo == pseudo => {
                     matching_mode = MatchingMode::ForStatelessPseudoElement
                 },
-                _ => return false,
+                _ => return None,
             };
         },
         None => {
             // Do not attempt to match if a pseudo element is requested and
             // this is not a pseudo element selector, or vice versa.
             if selector.has_pseudo_element() {
-                return false;
+                return None;
             }
         },
     };
 
-    let element = GeckoElement(element);
     let host = host.map(GeckoElement);
-    let quirks_mode = element.as_node().owner_doc().quirks_mode();
     let mut selector_caches = SelectorCaches::default();
     let visited_mode = if relevant_link_visited {
         VisitedHandlingMode::RelevantLinkVisited
@@ -2678,9 +2813,78 @@ pub extern "C" fn Servo_StyleRule_SelectorMatchesElement(
         NeedsSelectorFlags::No,
         MatchingForInvalidation::No,
     );
-    ctx.with_shadow_host(host, |ctx| {
-        matches_selector(selector, 0, None, &element, ctx)
+    ctx.with_shadow_host(host, |ctx| match scopes.as_ref() {
+        None => matches_selector(selector, 0, None, &element, ctx).then(|| on_match(None)),
+        Some(s) => {
+            let id = ScopeConditionId::new((s.conditions.len() - 1) as u16);
+            let candidates = scope_root_candidates(
+                &s.conditions,
+                id,
+                &element,
+                selector.is_part(),
+                &s.subject_map,
+                ctx,
+            );
+            let scope_root = candidates.candidates.iter().find_map(|candidate| {
+                ctx.nest_for_scope(Some(candidate.root), |ctx| {
+                    matches_selector(selector, 0, None, &element, ctx).then(|| candidate)
+                })
+            });
+            scope_root.map(|root| on_match(Some(root)))
+        },
     })
+}
+
+#[no_mangle]
+pub extern "C" fn Servo_StyleRule_SelectorMatchesElement(
+    rules: &nsTArray<&LockedStyleRule>,
+    scope_rules: &nsTArray<ScopeRuleData>,
+    element: &RawGeckoElement,
+    index: u32,
+    host: Option<&RawGeckoElement>,
+    pseudo_type: PseudoStyleType,
+    relevant_link_visited: bool,
+) -> bool {
+    selector_matches_element(
+        rules,
+        scope_rules,
+        GeckoElement(element),
+        index,
+        host,
+        pseudo_type,
+        relevant_link_visited,
+        |_| true,
+    )
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub extern "C" fn Servo_StyleRule_GetScopeRootFor(
+    rules: &nsTArray<&LockedStyleRule>,
+    scope_rules: &nsTArray<ScopeRuleData>,
+    element: &RawGeckoElement,
+    index: u32,
+    host: Option<&RawGeckoElement>,
+    pseudo_type: PseudoStyleType,
+    relevant_link_visited: bool,
+) -> *const RawGeckoElement {
+    let element = GeckoElement(element);
+    selector_matches_element(
+        rules,
+        scope_rules,
+        element,
+        index,
+        host,
+        pseudo_type,
+        relevant_link_visited,
+        |candidate| {
+            candidate
+                .map(|c| c.get_scope_root_element(element))
+                .flatten()
+        },
+    )
+    .flatten()
+    .map_or(ptr::null(), |e| e.0)
 }
 
 pub type SelectorList = selectors::SelectorList<style::gecko::selector_parser::SelectorImpl>;
@@ -2713,11 +2917,7 @@ pub extern "C" fn Servo_StyleRule_SetSelectorText(
             _ => ParseRelative::No,
         };
         let mut parser_input = ParserInput::new(&value_str);
-        match SelectorList::parse(
-            &parser,
-            &mut Parser::new(&mut parser_input),
-            parse_relative,
-        ) {
+        match SelectorList::parse(&parser, &mut Parser::new(&mut parser_input), parse_relative) {
             Ok(selectors) => {
                 rule.selectors = selectors;
                 true
@@ -2802,6 +3002,75 @@ pub unsafe extern "C" fn Servo_SelectorList_QueryAll(
         &mut result,
         may_use_invalidation,
     );
+
+    if !result.is_empty() {
+        // NOTE(emilio): This relies on a slice of GeckoElement having the same
+        // memory representation than a slice of element pointers.
+        bindings::Gecko_ContentList_AppendAll(
+            content_list,
+            result.as_ptr() as *mut *const _,
+            result.len(),
+        )
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Servo_SelectorList_QueryAllWithScope(
+    node: &RawGeckoNode,
+    rules: &nsTArray<&LockedStyleRule>,
+    scope_rules: &nsTArray<ScopeRuleData>,
+    content_list: *mut structs::nsSimpleContentList,
+) {
+    let root = GeckoNode(node);
+    let quirks_mode = root.owner_doc().quirks_mode();
+    let (selectors, scopes) = desugared_selector_list_with_scope(quirks_mode, rules, scope_rules);
+    // This replicates the slow path of `querySelectorAll`.
+    // TODO(dshin): A tigher integration could be nicer - but it'd be for
+    // a very specific (DevTools-only) use case, since normal `querySelectorAll`
+    // JS calls can't use @scope.
+    let mut selector_caches = SelectorCaches::default();
+    let mut ctx = MatchingContext::new(
+        MatchingMode::Normal,
+        /* bloom_filter = */ None,
+        &mut selector_caches,
+        quirks_mode,
+        NeedsSelectorFlags::No,
+        MatchingForInvalidation::No,
+    );
+    let root_element = root.as_element();
+    ctx.current_host = match root_element {
+        Some(root) => root.containing_shadow_host().map(|host| host.opaque()),
+        None => root.as_shadow_root().map(|root| root.host().opaque()),
+    };
+    let mut result: SmallVec<[GeckoElement; 128]> = Default::default();
+    let may_match_shadow_host_for_part = selectors.slice().iter().any(|s| s.is_part());
+    for node in root.dom_descendants() {
+        let Some(element) = node.as_element() else {
+            continue;
+        };
+        let matches = match scopes.as_ref() {
+            None => matches_selector_list(&selectors, &element, &mut ctx),
+            Some(s) => {
+                let id = ScopeConditionId::new((s.conditions.len() - 1) as u16);
+                let candidates = scope_root_candidates(
+                    &s.conditions,
+                    id,
+                    &element,
+                    may_match_shadow_host_for_part,
+                    &s.subject_map,
+                    &mut ctx,
+                );
+                candidates.candidates.iter().any(|candidate| {
+                    ctx.nest_for_scope(Some(candidate.root), |ctx| {
+                        matches_selector_list(&selectors, &element, ctx)
+                    })
+                })
+            },
+        };
+        if matches {
+            result.push(element);
+        }
+    }
 
     if !result.is_empty() {
         // NOTE(emilio): This relies on a slice of GeckoElement having the same
@@ -3238,6 +3507,19 @@ pub unsafe extern "C" fn Servo_FontFaceRule_Clone(
 ) -> Strong<LockedFontFaceRule> {
     let clone = read_locked_arc_worker(rule, |rule: &FontFaceRule| rule.clone());
     with_maybe_worker_shared_lock(|lock| Arc::new(lock.wrap(clone)).into())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Servo_FontFaceRule_Equals(
+    a: &LockedFontFaceRule,
+    b: &LockedFontFaceRule,
+) -> bool {
+    if a as *const _ == b as *const _ {
+        return true;
+    }
+    read_locked_arc_worker(a, |a: &FontFaceRule| {
+        read_locked_arc_worker(b, |b: &FontFaceRule| a == b)
+    })
 }
 
 #[no_mangle]
@@ -4031,7 +4313,9 @@ pub unsafe extern "C" fn Servo_PositionTryRule_GetName(
     rule: &LockedPositionTryRule,
     result: &mut nsACString,
 ) {
-    read_locked_arc(rule, |rule: &PositionTryRule| rule.name.to_css(&mut CssWriter::new(result)).unwrap());
+    read_locked_arc(rule, |rule: &PositionTryRule| {
+        rule.name.to_css(&mut CssWriter::new(result)).unwrap()
+    });
 }
 
 #[no_mangle]
@@ -4355,8 +4639,8 @@ fn get_pseudo_style(
         PseudoElementCascadeType::Precomputed => unreachable!("No anonymous boxes"),
         PseudoElementCascadeType::Lazy => {
             debug_assert!(
-                inherited_styles.is_none() ||
-                    ptr::eq(inherited_styles.unwrap(), &**styles.primary())
+                inherited_styles.is_none()
+                    || ptr::eq(inherited_styles.unwrap(), &**styles.primary())
             );
             let originating_element_style = styles.primary();
             let guards = StylesheetGuards::same(guard);
@@ -4422,11 +4706,29 @@ pub extern "C" fn Servo_ComputedValues_SpecifiesAnimationsOrTransitions(
     ui.specifies_animations() || ui.specifies_transitions()
 }
 
+#[repr(u8)]
+pub enum MatchingDeclarationBlockOrigin {
+    UserAgent,
+    User,
+    Author,
+    PresHints,
+    Animations,
+    Transitions,
+    SMIL,
+}
+
+#[repr(C)]
+pub struct MatchingDeclarationBlock {
+    block: *const LockedDeclarationBlock,
+    origin: MatchingDeclarationBlockOrigin,
+}
+
 #[no_mangle]
 pub extern "C" fn Servo_ComputedValues_GetMatchingDeclarations(
     values: &ComputedValues,
-    rules: &mut nsTArray<*const LockedDeclarationBlock>,
+    rules: &mut nsTArray<MatchingDeclarationBlock>,
 ) {
+    use style::rule_tree::CascadeLevel;
     let rule_node = match values.rules {
         Some(ref r) => r,
         None => return,
@@ -4441,9 +4743,30 @@ pub extern "C" fn Servo_ComputedValues_GetMatchingDeclarations(
             continue;
         }
 
-        let Some(source) = node.style_source() else { continue };
+        let Some(source) = node.style_source() else {
+            continue;
+        };
 
-        rules.push(&**source.get());
+        let origin = match node.cascade_level() {
+            CascadeLevel::UANormal | CascadeLevel::UAImportant => {
+                MatchingDeclarationBlockOrigin::UserAgent
+            },
+            CascadeLevel::UserNormal | CascadeLevel::UserImportant => {
+                MatchingDeclarationBlockOrigin::User
+            },
+            CascadeLevel::AuthorNormal { .. } | CascadeLevel::AuthorImportant { .. } => {
+                MatchingDeclarationBlockOrigin::Author
+            },
+            CascadeLevel::PresHints => MatchingDeclarationBlockOrigin::PresHints,
+            CascadeLevel::Animations => MatchingDeclarationBlockOrigin::Animations,
+            CascadeLevel::Transitions => MatchingDeclarationBlockOrigin::Transitions,
+            CascadeLevel::SMILOverride => MatchingDeclarationBlockOrigin::SMIL,
+        };
+
+        rules.push(MatchingDeclarationBlock {
+            block: &**source.get(),
+            origin,
+        });
     }
 }
 
@@ -4770,6 +5093,37 @@ pub unsafe extern "C" fn Servo_ParseStyleAttribute(
 }
 
 #[no_mangle]
+pub extern "C" fn Servo_ParsePseudoElement(
+    data: &nsAString,
+    request: &mut structs::PseudoStyleRequest, /* output */
+) -> bool {
+    let string = data.to_string();
+    let mut input = ParserInput::new(&string);
+    let mut parser = Parser::new(&mut input);
+    // This is unspecced, but we'd like to match other browsers' behavior, so we reject the
+    // preceding whitespaces and trailing whitespaces.
+    // FIXME: Bug 1845712. Figure out if it is necessary to reject preceding and trailing
+    // whitespaces.
+    if parser.try_parse(|i| i.expect_whitespace()).is_ok() {
+        return false;
+    }
+    let Ok(pseudo) = PseudoElement::parse_ignore_enabled_state(&mut parser) else {
+        return false;
+    };
+    // The trailing tokens are not allowed, including whitespaces.
+    if parser.next_including_whitespace().is_ok() {
+        return false;
+    }
+
+    let (pseudo_type, name) = pseudo.pseudo_type_and_argument();
+    let name_ptr = name.map_or(std::ptr::null_mut(), |name| name.as_ptr());
+    request.mType = pseudo_type;
+    request.mIdentifier = unsafe { RefPtr::new(name_ptr).forget() };
+
+    true
+}
+
+#[no_mangle]
 pub extern "C" fn Servo_DeclarationBlock_CreateEmpty() -> Strong<LockedDeclarationBlock> {
     let global_style_data = &*GLOBAL_STYLE_DATA;
     Arc::new(
@@ -5024,9 +5378,18 @@ pub unsafe extern "C" fn Servo_DeclarationBlock_SanitizeForCanvas(
     // From canvas spec, force to set line-height property to 'normal' font property.
     // Also, for compat, disable text scaling and CSS zoom.
     write_locked_arc(declarations, |decls: &mut PropertyDeclarationBlock| {
-        decls.push(PropertyDeclaration::LineHeight(LineHeight::Normal), Importance::Normal);
-        decls.push(PropertyDeclaration::Zoom(Zoom::Document), Importance::Normal);
-        decls.push(PropertyDeclaration::XTextScale(XTextScale::None), Importance::Normal);
+        decls.push(
+            PropertyDeclaration::LineHeight(LineHeight::Normal),
+            Importance::Normal,
+        );
+        decls.push(
+            PropertyDeclaration::Zoom(Zoom::Document),
+            Importance::Normal,
+        );
+        decls.push(
+            PropertyDeclaration::XTextScale(XTextScale::None),
+            Importance::Normal,
+        );
     });
 }
 
@@ -5389,7 +5752,7 @@ pub extern "C" fn Servo_DeclarationBlock_SetKeywordValue(
     declarations: &LockedDeclarationBlock,
     property: nsCSSPropertyID,
     value: i32,
-) {
+) -> bool {
     use num_traits::FromPrimitive;
     use style::properties::longhands;
     use style::properties::PropertyDeclaration;
@@ -5424,11 +5787,11 @@ pub extern "C" fn Servo_DeclarationBlock_SetKeywordValue(
             longhands::font_size::SpecifiedValue::from_html_size(value as u8)
         },
         FontStyle => {
-            style::values::specified::FontStyle::Specified(if value == structs::NS_FONT_STYLE_ITALIC {
+            specified::FontStyle::Specified(if value == structs::NS_FONT_STYLE_ITALIC {
                 FontStyle::Italic
             } else {
                 debug_assert_eq!(value, structs::NS_FONT_STYLE_NORMAL);
-                FontStyle::Normal
+                FontStyle::normal()
             })
         },
         FontWeight => longhands::font_weight::SpecifiedValue::from_gecko_keyword(value),
@@ -5446,10 +5809,19 @@ pub extern "C" fn Servo_DeclarationBlock_SetKeywordValue(
             debug_assert_eq!(value, 0);
             TextTransform::NONE
         },
+        WritingMode => get_from_computed::<longhands::writing_mode::SpecifiedValue>(value),
+        ContentVisibility => get_from_computed::<ContentVisibility>(value),
+        TextOrientation => get_from_computed::<longhands::text_orientation::SpecifiedValue>(value),
+        MixBlendMode => get_from_computed::<longhands::mix_blend_mode::SpecifiedValue>(value),
     };
-    write_locked_arc(declarations, |decls: &mut PropertyDeclarationBlock| {
-        decls.push(prop, Importance::Normal);
-    })
+    let mut source_declarations = SourcePropertyDeclaration::with_one(prop);
+    set_property_to_declarations(
+        Some(long.into()),
+        declarations,
+        &mut source_declarations,
+        NO_MUTATION_CLOSURE,
+        Importance::Normal,
+    )
 }
 
 #[no_mangle]
@@ -5593,7 +5965,7 @@ pub extern "C" fn Servo_DeclarationBlock_SetLengthValue(
     property: nsCSSPropertyID,
     value: f32,
     unit: structs::nsCSSUnit,
-) {
+) -> bool {
     use style::properties::PropertyDeclaration;
     use style::values::generics::length::{LengthPercentageOrAuto, Size};
     use style::values::generics::NonNegative;
@@ -5654,7 +6026,7 @@ pub extern "C" fn Servo_DeclarationBlock_SetLengthValue(
         _ => unreachable!("Unknown unit passed to SetLengthValue"),
     };
 
-    let prop = match_wrap_declared! { long,
+    let mut source_declarations = SourcePropertyDeclaration::with_one(match_wrap_declared! { long,
         Width => Size::LengthPercentage(NonNegative(LengthPercentage::Length(nocalc))),
         Height => Size::LengthPercentage(NonNegative(LengthPercentage::Length(nocalc))),
         X =>  LengthPercentage::Length(nocalc),
@@ -5665,10 +6037,14 @@ pub extern "C" fn Servo_DeclarationBlock_SetLengthValue(
         Rx => LengthPercentageOrAuto::LengthPercentage(NonNegative(LengthPercentage::Length(nocalc))),
         Ry => LengthPercentageOrAuto::LengthPercentage(NonNegative(LengthPercentage::Length(nocalc))),
         FontSize => FontSize::Length(LengthPercentage::Length(nocalc)),
-    };
-    write_locked_arc(declarations, |decls: &mut PropertyDeclarationBlock| {
-        decls.push(prop, Importance::Normal);
-    })
+    });
+    set_property_to_declarations(
+        Some(long.into()),
+        declarations,
+        &mut source_declarations,
+        NO_MUTATION_CLOSURE,
+        Importance::Normal,
+    )
 }
 
 #[no_mangle]
@@ -5676,17 +6052,76 @@ pub extern "C" fn Servo_DeclarationBlock_SetTransform(
     declarations: &LockedDeclarationBlock,
     property: nsCSSPropertyID,
     ops: &nsTArray<computed::TransformOperation>,
-) {
-    use style::values::generics::transform::GenericTransform;
+) -> bool {
     use style::properties::PropertyDeclaration;
+    use style::values::generics::transform::GenericTransform;
     let long = get_longhand_from_id!(property);
-    let v = GenericTransform(ops.iter().map(ToComputedValue::from_computed_value).collect());
+    let v = GenericTransform(
+        ops.iter()
+            .map(ToComputedValue::from_computed_value)
+            .collect(),
+    );
     let prop = match_wrap_declared! { long,
         Transform => v,
     };
-    write_locked_arc(declarations, |decls: &mut PropertyDeclarationBlock| {
-        decls.push(prop, Importance::Normal);
-    })
+    let mut source_declarations = SourcePropertyDeclaration::with_one(prop);
+    set_property_to_declarations(
+        Some(long.into()),
+        declarations,
+        &mut source_declarations,
+        NO_MUTATION_CLOSURE,
+        Importance::Normal,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn Servo_DeclarationBlock_SetBackdropFilter(
+    declarations: &LockedDeclarationBlock,
+    property: nsCSSPropertyID,
+    filters: &style::OwnedSlice<Filter>,
+) -> bool {
+    use style::properties::longhands::backdrop_filter::SpecifiedValue as BackdropFilters;
+    use style::properties::PropertyDeclaration;
+    let long = get_longhand_from_id!(property);
+    let v = BackdropFilters(
+        filters
+            .iter()
+            .map(ToComputedValue::from_computed_value)
+            .collect(),
+    );
+    let prop = match_wrap_declared! { long,
+        BackdropFilter => v,
+    };
+    let mut source_declarations = SourcePropertyDeclaration::with_one(prop);
+    set_property_to_declarations(
+        Some(long.into()),
+        declarations,
+        &mut source_declarations,
+        NO_MUTATION_CLOSURE,
+        Importance::Normal,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn Servo_DeclarationBlock_SetColorScheme(
+    declarations: &LockedDeclarationBlock,
+    property: nsCSSPropertyID,
+    color_scheme: &style::values::computed::ColorScheme,
+) -> bool {
+    use style::properties::PropertyDeclaration;
+    use style::values::specified::ColorScheme;
+    let long = get_longhand_from_id!(property);
+    let prop = match_wrap_declared! { long,
+        ColorScheme => ColorScheme::from_computed_value(color_scheme),
+    };
+    let mut source_declarations = SourcePropertyDeclaration::with_one(prop);
+    set_property_to_declarations(
+        Some(long.into()),
+        declarations,
+        &mut source_declarations,
+        NO_MUTATION_CLOSURE,
+        Importance::Normal,
+    )
 }
 
 #[no_mangle]
@@ -5709,30 +6144,59 @@ pub extern "C" fn Servo_DeclarationBlock_SetPathValue(
 }
 
 #[no_mangle]
+pub extern "C" fn Servo_CreatePathDataFromCommands(
+    path_commands: &mut nsTArray<PathCommand>,
+    dest: &mut specified::SVGPathData,
+) {
+    let path = specified::SVGPathData(style_traits::arc_slice::ArcSlice::from_iter(
+        path_commands.drain(..),
+    ));
+    *dest = path;
+}
+
+#[no_mangle]
 pub extern "C" fn Servo_SVGPathData_Add(
     dest: &mut specified::SVGPathData,
     to_add: &specified::SVGPathData,
     count: u32,
 ) -> bool {
-    match dest.animate(to_add, Procedure::Accumulate { count: count as u64 }) {
+    match dest.animate(
+        to_add,
+        Procedure::Accumulate {
+            count: count as u64,
+        },
+    ) {
         Ok(r) => {
             *dest = r;
             true
-        }
+        },
         Err(..) => false,
     }
 }
 
 #[no_mangle]
-pub extern "C" fn Servo_SVGPathData_Parse(input: &nsACString, dest: &mut specified::SVGPathData) -> bool {
+pub extern "C" fn Servo_SVGPathData_Parse(
+    input: &nsACString,
+    dest: &mut specified::SVGPathData,
+) -> bool {
     let (path, ret) = specified::SVGPathData::parse_bytes(input.as_ref());
     *dest = path;
     ret
 }
 
 #[no_mangle]
+pub extern "C" fn Servo_SVGPathData_NormalizeAndReduce(
+    input: &specified::SVGPathData,
+    dest: &mut specified::SVGPathData,
+) {
+    let path = input.normalize(true);
+    *dest = path;
+}
+
+#[no_mangle]
 pub extern "C" fn Servo_SVGPathData_ToString(path: &specified::SVGPathData, dest: &mut nsACString) {
-    path.to_css(&mut CssWriter::new(dest), /* quote = */ false).unwrap();
+    path.to_css(&mut CssWriter::new(dest), /* quote = */ false)
+        .unwrap();
 }
 
 #[no_mangle]
@@ -5751,17 +6215,17 @@ pub extern "C" fn Servo_SVGPathData_Interpolate(
                 Err(..) => {
                     debug_assert!(false, "how?");
                     return false;
-                }
+                },
             };
             &zero
-        }
+        },
     };
 
     match left.animate(right, Procedure::Interpolate { progress }) {
         Ok(r) => {
             *dest = r;
             true
-        }
+        },
         Err(..) => false,
     }
 }
@@ -5922,7 +6386,7 @@ pub unsafe extern "C" fn Servo_DeclarationBlock_SetBackgroundImage(
     use style::properties::PropertyDeclaration;
     use style::stylesheets::CorsMode;
     use style::values::generics::image::Image;
-    use style::values::specified::url::SpecifiedImageUrl;
+    use style::values::specified::url::SpecifiedUrl;
 
     let url_data = UrlExtraData::from_ptr_ref(&raw_extra_data);
     let string = value.as_str_unchecked();
@@ -5936,7 +6400,7 @@ pub unsafe extern "C" fn Servo_DeclarationBlock_SetBackgroundImage(
         None,
         None,
     );
-    let url = SpecifiedImageUrl::parse_from_string(string.into(), &context, CorsMode::None);
+    let url = SpecifiedUrl::parse_from_string(string.into(), &context, CorsMode::None);
     let decl = PropertyDeclaration::BackgroundImage(BackgroundImage(vec![Image::Url(url)].into()));
     write_locked_arc(declarations, |decls: &mut PropertyDeclarationBlock| {
         decls.push(decl, Importance::Normal);
@@ -6140,7 +6604,7 @@ pub extern "C" fn Servo_ResolveStyleLazily(
     );
 
     let matching_fn = |pseudo_selector: &PseudoElement| match pseudo_element {
-        Some(ref p) => p.matches(pseudo_selector),
+        Some(ref p) => p.matches(pseudo_selector, &element),
         _ => false,
     };
 
@@ -6284,8 +6748,12 @@ pub extern "C" fn Servo_ReparentStyle(
     let guard = global_style_data.shared_lock.read();
     let doc_data = raw_data.borrow();
     let inputs = CascadeInputs::new_from_style(style_to_reparent);
-    let pseudo = style_to_reparent.pseudo();
     let element = element.map(GeckoElement);
+    // We need the pseudo-type to reparent stuff like anonymous boxes, but we don't store pseudo
+    // identifiers in the style itself, so if there's no pseudo try the element as well.
+    let pseudo = style_to_reparent
+        .pseudo()
+        .or_else(|| element.and_then(|e| e.implemented_pseudo_element()));
 
     doc_data
         .stylist
@@ -6619,7 +7087,8 @@ pub extern "C" fn Servo_AnimationValue_Compute(
         .next()
     {
         Some((decl, imp)) if imp == Importance::Normal => {
-            let animation = AnimationValue::from_declaration(decl, &mut context, style, default_values);
+            let animation =
+                AnimationValue::from_declaration(decl, &mut context, style, default_values);
             animation.map_or(Strong::null(), |value| Arc::new(value).into())
         },
         _ => Strong::null(),
@@ -6700,18 +7169,16 @@ fn fill_in_missing_keyframe_values(
             )
         },
         Offset::One => unsafe {
-            &mut *bindings::Gecko_GetOrCreateFinalKeyframe(
-                keyframes,
-                timing_function,
-                composition,
-            )
+            &mut *bindings::Gecko_GetOrCreateFinalKeyframe(keyframes, timing_function, composition)
         },
     };
 
     // Append properties that have not been set at this offset.
     for property in all_properties.iter() {
         if !properties_at_offset.contains(property) {
-            keyframe.mPropertyValues.push(property_value_pair_for(&property));
+            keyframe
+                .mPropertyValues
+                .push(property_value_pair_for(&property));
         }
     }
 }
@@ -6798,7 +7265,9 @@ pub unsafe extern "C" fn Servo_StyleSet_GetKeyframesForName(
                         continue;
                     }
                     seen.insert(property);
-                    keyframe.mPropertyValues.push(property_value_pair_for(&property));
+                    keyframe
+                        .mPropertyValues
+                        .push(property_value_pair_for(&property));
                 }
                 if current_offset == 0.0 {
                     has_complete_initial_keyframe = true;
@@ -6820,8 +7289,8 @@ pub unsafe extern "C" fn Servo_StyleSet_GetKeyframesForName(
                     // Skip non-animatable properties, including the 'display' property because
                     // although it is animatable from SMIL, it should not be animatable from CSS
                     // Animations.
-                    if !id.is_animatable() ||
-                        id == PropertyDeclarationId::Longhand(LonghandId::Display)
+                    if !id.is_animatable()
+                        || id == PropertyDeclarationId::Longhand(LonghandId::Display)
                     {
                         continue;
                     }
@@ -7064,8 +7533,8 @@ pub extern "C" fn Servo_StyleSet_MightHaveNthOfIDDependency(
             .filter(|id| !id.is_null())
             .any(|id| unsafe {
                 AtomIdent::with(*id, |atom| data.might_have_nth_of_id_dependency(atom))
-            }) ||
-            data.might_have_nth_of_attribute_dependency(&AtomIdent(atom!("id")))
+            })
+            || data.might_have_nth_of_attribute_dependency(&AtomIdent(atom!("id")))
     })
 }
 
@@ -7081,8 +7550,8 @@ pub extern "C" fn Servo_StyleSet_MightHaveNthOfClassDependency(
     data.stylist.any_applicable_rule_data(element, |data| {
         classes_changed(&element, snapshots)
             .iter()
-            .any(|atom| data.might_have_nth_of_class_dependency(atom)) ||
-            data.might_have_nth_of_attribute_dependency(&AtomIdent(atom!("class")))
+            .any(|atom| data.might_have_nth_of_class_dependency(atom))
+            || data.might_have_nth_of_attribute_dependency(&AtomIdent(atom!("class")))
     })
 }
 
@@ -7161,12 +7630,11 @@ fn relative_selector_invalidated_at(element: GeckoElement, result: &Invalidation
 fn add_relative_selector_attribute_dependency<'a>(
     element: &GeckoElement<'a>,
     scope: &Option<OpaqueElement>,
-    invalidation_map: &'a RelativeSelectorInvalidationMap,
+    invalidation_map: &'a InvalidationMap,
     attribute: &AtomIdent,
     collector: &mut RelativeSelectorDependencyCollector<'a, GeckoElement<'a>>,
 ) {
     match invalidation_map
-        .map
         .other_attribute_affecting_selectors
         .get(attribute)
     {
@@ -7353,7 +7821,6 @@ pub extern "C" fn Servo_StyleSet_MaybeInvalidateRelativeSelectorStateDependency(
         |element, scope, data, quirks_mode, collector| {
             let invalidation_map = data.relative_selector_invalidation_map();
             invalidation_map
-                .map
                 .state_affecting_selectors
                 .lookup_with_additional(*element, quirks_mode, None, &[], state, |dependency| {
                     if !dependency.state.intersects(state) {
@@ -7464,8 +7931,8 @@ fn invalidate_relative_selector_ts_dependency(
     invalidator.invalidate_relative_selectors_for_this(
         stylist,
         |element, scope, data, quirks_mode, collector| {
-            let invalidation_map = data.relative_selector_invalidation_map();
-            invalidation_map
+            let invalidation_map_attributes = data.relative_invalidation_map_attributes();
+            invalidation_map_attributes
                 .ts_state_to_selector
                 .lookup_with_additional(
                     *element,
@@ -7501,7 +7968,7 @@ pub extern "C" fn Servo_StyleSet_MaybeInvalidateRelativeSelectorEmptyDependency(
 #[repr(u8)]
 pub enum RelativeSelectorNthEdgeInvalidateFor {
     First,
-    Last
+    Last,
 }
 
 #[no_mangle]
@@ -7535,7 +8002,11 @@ pub extern "C" fn Servo_StyleSet_MaybeInvalidateRelativeSelectorNthDependencyFro
         if force {
             unsafe { sibling.note_explicit_hints(RestyleHint::restyle_subtree(), nsChangeHint(0)) };
         }
-        invalidate_relative_selector_ts_dependency(&data.stylist, sibling, TSStateForInvalidation::NTH);
+        invalidate_relative_selector_ts_dependency(
+            &data.stylist,
+            sibling,
+            TSStateForInvalidation::NTH,
+        );
         element = sibling.next_sibling_element();
     }
 }
@@ -7680,8 +8151,7 @@ pub extern "C" fn Servo_StyleSet_MaybeInvalidateRelativeSelectorForRemoval(
         return;
     }
     let node = element.as_node();
-    let (prev_sibling, next_sibling) =
-        (node.prev_sibling_element(), node.next_sibling_element());
+    let (prev_sibling, next_sibling) = (node.prev_sibling_element(), node.next_sibling_element());
 
     let inherited =
         inherit_relative_selector_search_direction(element.parent_element(), prev_sibling);
@@ -7798,18 +8268,19 @@ pub extern "C" fn Servo_StyleSet_HasDocumentStateDependency(
 
 fn computed_or_resolved_value(
     style: &ComputedValues,
-    prop: nsCSSPropertyID,
+    prop: NonCustomPropertyId,
     context: Option<&resolved::Context>,
     value: &mut nsACString,
 ) {
-    if let Some(longhand) = LonghandId::from_nscsspropertyid(prop) {
-        return style
-            .computed_or_resolved_value(longhand, context, value)
-            .unwrap();
-    }
+    let shorthand = match prop.longhand_or_shorthand() {
+        Ok(longhand) => {
+            return style
+                .computed_or_resolved_value(longhand, context, value)
+                .unwrap()
+        },
+        Err(shorthand) => shorthand,
+    };
 
-    let shorthand =
-        ShorthandId::from_nscsspropertyid(prop).expect("Not a shorthand nor a longhand?");
     let mut block = PropertyDeclarationBlock::new();
     for longhand in shorthand.longhands() {
         block.push(
@@ -7826,6 +8297,7 @@ pub unsafe extern "C" fn Servo_GetComputedValue(
     prop: nsCSSPropertyID,
     value: &mut nsACString,
 ) {
+    let prop = NonCustomPropertyId::from_nscsspropertyid(prop).unwrap();
     computed_or_resolved_value(style, prop, None, value)
 }
 
@@ -7839,12 +8311,14 @@ pub unsafe extern "C" fn Servo_GetResolvedValue(
 ) {
     let data = raw_data.borrow();
     let device = data.stylist.device();
+    let prop = NonCustomPropertyId::from_nscsspropertyid(prop).unwrap();
     let context = resolved::Context {
         style,
         device,
         element_info: resolved::ResolvedElementInfo {
             element: GeckoElement(element),
         },
+        for_property: prop,
     };
 
     computed_or_resolved_value(style, prop, Some(&context), value)
@@ -7904,7 +8378,7 @@ fn relative_selector_dependencies_for_id<'a>(
     element: &GeckoElement<'a>,
     scope: Option<OpaqueElement>,
     quirks_mode: QuirksMode,
-    invalidation_map: &'a RelativeSelectorInvalidationMap,
+    invalidation_map: &'a InvalidationMap,
     collector: &mut RelativeSelectorDependencyCollector<'a, GeckoElement<'a>>,
 ) {
     [old_id, new_id]
@@ -7912,7 +8386,7 @@ fn relative_selector_dependencies_for_id<'a>(
         .filter(|id| !id.is_null())
         .for_each(|id| unsafe {
             AtomIdent::with(*id, |atom| {
-                match invalidation_map.map.id_to_selector.get(atom, quirks_mode) {
+                match invalidation_map.id_to_selector.get(atom, quirks_mode) {
                     Some(v) => {
                         for dependency in v {
                             collector.add_dependency(dependency, *element, scope);
@@ -7929,15 +8403,11 @@ fn relative_selector_dependencies_for_class<'a>(
     element: &GeckoElement<'a>,
     scope: Option<OpaqueElement>,
     quirks_mode: QuirksMode,
-    invalidation_map: &'a RelativeSelectorInvalidationMap,
+    invalidation_map: &'a InvalidationMap,
     collector: &mut RelativeSelectorDependencyCollector<'a, GeckoElement<'a>>,
 ) {
     classes_changed.iter().for_each(|atom| {
-        match invalidation_map
-            .map
-            .class_to_selector
-            .get(atom, quirks_mode)
-        {
+        match invalidation_map.class_to_selector.get(atom, quirks_mode) {
             Some(v) => {
                 for dependency in v {
                     collector.add_dependency(dependency, *element, scope);
@@ -7952,16 +8422,12 @@ fn relative_selector_dependencies_for_custom_state<'a>(
     state: *const nsAtom,
     element: GeckoElement<'a>,
     scope: Option<OpaqueElement>,
-    invalidation_map: &'a RelativeSelectorInvalidationMap,
+    invalidation_map: &'a InvalidationMap,
     collector: &mut RelativeSelectorDependencyCollector<'a, GeckoElement<'a>>,
 ) {
     unsafe {
         AtomIdent::with(state, |atom| {
-            match invalidation_map
-                .map
-                .custom_state_affecting_selectors
-                .get(atom)
-            {
+            match invalidation_map.custom_state_affecting_selectors.get(atom) {
                 Some(v) => {
                     for dependency in v {
                         collector.add_dependency(dependency, element, scope);
@@ -8038,7 +8504,6 @@ fn process_relative_selector_invalidations(
                 )
             });
             invalidation_map
-                .map
                 .state_affecting_selectors
                 .lookup_with_additional(*element, quirks_mode, None, &[], states, |dependency| {
                     if !dependency.state.intersects(states) {
@@ -8208,15 +8673,17 @@ pub unsafe extern "C" fn Servo_IsValidCSSColor(value: &nsACString) -> bool {
     specified::Color::is_valid(&context, &mut input)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn Servo_ComputeColor(
+struct ComputeColorResult {
+    result_color: AbsoluteColor,
+    was_current_color: bool,
+}
+
+unsafe fn compute_color(
     raw_data: Option<&PerDocumentStyleData>,
-    current_color: structs::nscolor,
+    current_color: &AbsoluteColor,
     value: &nsACString,
-    result_color: &mut structs::nscolor,
-    was_current_color: *mut bool,
     loader: *mut Loader,
-) -> bool {
+) -> Option<ComputeColorResult> {
     let mut input = ParserInput::new(value.as_str_unchecked());
     let mut input = Parser::new(&mut input);
     let reporter = loader.as_mut().and_then(|loader| {
@@ -8244,19 +8711,53 @@ pub unsafe extern "C" fn Servo_ComputeColor(
         None => None,
     };
 
-    let computed = match specified::Color::parse_and_compute(&context, &mut input, device) {
-        Some(c) => c,
-        None => return false,
+    let computed = specified::Color::parse_and_compute(&context, &mut input, device)?;
+
+    let result_color = computed.resolve_to_absolute(current_color);
+    let was_current_color = computed.is_currentcolor();
+
+    Some(ComputeColorResult {
+        result_color,
+        was_current_color,
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Servo_ComputeColor(
+    raw_data: Option<&PerDocumentStyleData>,
+    current_color: structs::nscolor,
+    value: &nsACString,
+    result_color: &mut structs::nscolor,
+    was_current_color: *mut bool,
+    loader: *mut Loader,
+) -> bool {
+    let current_color = style::gecko::values::convert_nscolor_to_absolute_color(current_color);
+    let Some(result) = compute_color(raw_data, &current_color, value, loader) else {
+        return false;
     };
 
-    let current_color = style::gecko::values::convert_nscolor_to_absolute_color(current_color);
+    *result_color = style::gecko::values::convert_absolute_color_to_nscolor(&result.result_color);
     if !was_current_color.is_null() {
-        *was_current_color = computed.is_currentcolor();
+        *was_current_color = result.was_current_color
     }
-
-    let rgba = computed.resolve_to_absolute(&current_color);
-    *result_color = style::gecko::values::convert_absolute_color_to_nscolor(&rgba);
     true
+}
+
+// This implements https://html.spec.whatwg.org/#update-a-color-well-control-color,
+// except the actual serialization steps in step 6 of "serialize a color well control color".
+#[no_mangle]
+pub unsafe extern "C" fn Servo_ComputeColorWellControlColor(
+    raw_data: Option<&PerDocumentStyleData>,
+    value: &nsACString,
+    to_color_space: ColorSpace,
+    result_color: &mut AbsoluteColor,
+) -> bool {
+    if let Some(color) = compute_color(raw_data, &AbsoluteColor::BLACK, value, ptr::null_mut()) {
+        *result_color = color.result_color.to_color_space(to_color_space);
+        true
+    } else {
+        false
+    }
 }
 
 #[no_mangle]
@@ -8343,6 +8844,38 @@ pub extern "C" fn Servo_ResolveCalcLengthPercentage(
     calc.resolve(computed::Length::new(basis)).px()
 }
 
+/// Result of resolving a math function node potentially containing
+/// anchor positioning function.
+#[repr(u8)]
+pub enum CalcAnchorPositioningFunctionResolution {
+    /// Anchor positioning function is used, but at least one of them
+    /// did not resolve to a valid reference - Property using this
+    /// expression is now invalid at computed time.
+    Invalid,
+    /// Anchor positioning function is used, and all of them resolved
+    /// to valid references, or specified a fallback.
+    Valid(computed::LengthPercentage),
+}
+
+#[no_mangle]
+pub extern "C" fn Servo_ResolveAnchorFunctionsInCalcPercentage(
+    calc: &computed::length_percentage::CalcLengthPercentage,
+    allowed: &AllowAnchorPosResolutionInCalcPercentage,
+    params: &AnchorPosOffsetResolutionParams,
+    out: &mut CalcAnchorPositioningFunctionResolution,
+) {
+    let resolved = calc.resolve_anchor(*allowed, params);
+
+    match resolved {
+        Err(()) => *out = CalcAnchorPositioningFunctionResolution::Invalid,
+        Ok((node, clamping_mode)) => {
+            *out = CalcAnchorPositioningFunctionResolution::Valid(
+                computed::LengthPercentage::new_calc(node, clamping_mode),
+            )
+        },
+    };
+}
+
 #[no_mangle]
 pub extern "C" fn Servo_ConvertColorSpace(
     color: &AbsoluteColor,
@@ -8352,9 +8885,9 @@ pub extern "C" fn Servo_ConvertColorSpace(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn Servo_IntersectionObserverRootMargin_Parse(
+pub unsafe extern "C" fn Servo_IntersectionObserverMargin_Parse(
     value: &nsACString,
-    result: *mut IntersectionObserverRootMargin,
+    result: *mut IntersectionObserverMargin,
 ) -> bool {
     let value = value.as_str_unchecked();
     let result = result.as_mut().unwrap();
@@ -8374,7 +8907,7 @@ pub unsafe extern "C" fn Servo_IntersectionObserverRootMargin_Parse(
         None,
     );
 
-    let margin = parser.parse_entirely(|p| IntersectionObserverRootMargin::parse(&context, p));
+    let margin = parser.parse_entirely(|p| IntersectionObserverMargin::parse(&context, p));
     match margin {
         Ok(margin) => {
             *result = margin;
@@ -8385,8 +8918,8 @@ pub unsafe extern "C" fn Servo_IntersectionObserverRootMargin_Parse(
 }
 
 #[no_mangle]
-pub extern "C" fn Servo_IntersectionObserverRootMargin_ToString(
-    root_margin: &IntersectionObserverRootMargin,
+pub extern "C" fn Servo_IntersectionObserverMargin_ToString(
+    root_margin: &IntersectionObserverMargin,
     result: &mut nsACString,
 ) {
     let mut writer = CssWriter::new(result);
@@ -8536,7 +9069,6 @@ pub unsafe extern "C" fn Servo_ParseFontShorthandForMatching(
     };
 
     *style = match *specified_font_style {
-        GenericFontStyle::Normal => FontStyle::NORMAL,
         GenericFontStyle::Italic => FontStyle::ITALIC,
         GenericFontStyle::Oblique(ref angle) => FontStyle::oblique(angle.degrees()),
     };
@@ -8585,9 +9117,9 @@ pub unsafe extern "C" fn Servo_ParseFontShorthandForMatching(
                     .px()
             },
             // smaller, larger not currently supported
-            specified::FontSize::Smaller |
-            specified::FontSize::Larger |
-            specified::FontSize::System(_) => {
+            specified::FontSize::Smaller
+            | specified::FontSize::Larger
+            | specified::FontSize::System(_) => {
                 return false;
             },
         };
@@ -8735,6 +9267,14 @@ pub unsafe extern "C" fn Servo_IsUnknownPropertyRecordedInUseCounter(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Servo_IsCustomUseCounterRecorded(
+    use_counters: &UseCounters,
+    c: CustomUseCounter,
+) -> bool {
+    use_counters.custom.recorded(c)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Servo_IsCssPropertyRecordedInUseCounter(
     use_counters: &UseCounters,
     property: &nsACString,
@@ -8774,7 +9314,6 @@ pub unsafe extern "C" fn Servo_SharedMemoryBuilder_AddStylesheet(
 ) -> *const LockedCssRules {
     // Assert some things we assume when we create a style sheet from shared
     // memory.
-    debug_assert_eq!(contents.origin, Origin::UserAgent);
     debug_assert_eq!(contents.quirks_mode, QuirksMode::NoQuirks);
     debug_assert!(contents.source_map_url.read().is_none());
     debug_assert!(contents.source_url.read().is_none());
@@ -9095,6 +9634,43 @@ pub extern "C" fn Servo_SlowRgbToColorName(r: u8, g: u8, b: u8, result: &mut nsA
 }
 
 #[no_mangle]
+pub extern "C" fn Servo_SlowRgbToNearestColorName(
+    r: f32,
+    g: f32,
+    b: f32,
+    color_space: ColorSpace,
+    result: &mut nsACString,
+) -> bool {
+    let absolute = |r, g, b, color_space| AbsoluteColor {
+        components: ColorComponents(r, g, b),
+        alpha: 1.0,
+        color_space,
+        flags: Default::default(),
+    };
+
+    let input = absolute(r, g, b, color_space).to_color_space(ColorSpace::Oklab);
+
+    let mut nearest = (SquaredDistance::from_sqrt(f64::INFINITY), "black");
+    for (name, color) in cssparser::color::all_named_colors() {
+        let color = absolute(
+            color.0 as f32 / 255.0,
+            color.1 as f32 / 255.0,
+            color.2 as f32 / 255.0,
+            ColorSpace::Srgb,
+        )
+        .to_color_space(ColorSpace::Oklab);
+
+        let distance = input.compute_squared_distance(&color).unwrap();
+        if distance < nearest.0 {
+            // DevTools expect the first alphabetically.
+            nearest = (distance, name);
+        }
+    }
+    result.assign(nearest.1);
+    return nearest.0 == SquaredDistance::from_sqrt(0.0);
+}
+
+#[no_mangle]
 pub extern "C" fn Servo_ColorNameToRgb(name: &nsACString, out: &mut structs::nscolor) -> bool {
     match cssparser::color::parse_named_color(unsafe { name.as_str_unchecked() }) {
         Ok((r, g, b)) => {
@@ -9312,7 +9888,8 @@ pub unsafe extern "C" fn Servo_GetRegisteredCustomProperty(
     }
 
     for (cascade_data, _) in stylist.iter_origins() {
-        if let Some(property_registration) = cascade_data.custom_property_registrations().get(&name) {
+        if let Some(property_registration) = cascade_data.custom_property_registrations().get(&name)
+        {
             *custom_property = PropDef::new(name, property_registration, /* from_js */ false);
             return true;
         }
@@ -9321,19 +9898,15 @@ pub unsafe extern "C" fn Servo_GetRegisteredCustomProperty(
     false
 }
 
-
 #[no_mangle]
 pub unsafe extern "C" fn Servo_Value_Matches_Syntax(
     value: &nsACString,
     syntax: &nsACString,
     extra_data: *mut URLExtraData,
 ) -> bool {
-    use style::properties_and_values::syntax::Descriptor;
-    use style::properties_and_values::value::{
-        AllowComputationallyDependent,
-        SpecifiedValue,
-    };
     use crate::style::properties::CSSWideKeyword;
+    use style::properties_and_values::syntax::Descriptor;
+    use style::properties_and_values::value::{AllowComputationallyDependent, SpecifiedValue};
 
     // Attempt to consume a syntax definition from syntax.
     let syntax = unsafe { syntax.as_str_unchecked() };
@@ -9358,9 +9931,9 @@ pub unsafe extern "C" fn Servo_Value_Matches_Syntax(
         &syntax,
         url_data,
         AllowComputationallyDependent::Yes,
-    ).is_ok()
+    )
+    .is_ok()
 }
-
 
 #[repr(C)]
 pub struct SelectorWarningData {
@@ -9685,10 +10258,10 @@ pub unsafe extern "C" fn Servo_CSSParser_NextToken(
     }
 
     let need_to_parse_nested_block = match *token {
-        Token::Function(_) |
-        Token::ParenthesisBlock |
-        Token::CurlyBracketBlock |
-        Token::SquareBracketBlock => true,
+        Token::Function(_)
+        | Token::ParenthesisBlock
+        | Token::CurlyBracketBlock
+        | Token::SquareBracketBlock => true,
         _ => false,
     };
 
@@ -9719,4 +10292,324 @@ pub unsafe extern "C" fn Servo_CSSParser_NextToken(
     }
 
     return true;
+}
+
+/// Result of resolving an anchor positioning function.
+#[repr(u8)]
+pub enum AnchorPositioningFunctionResolution {
+    /// Anchor function invalid.
+    Invalid,
+    /// Anchor function resolved to a reference to fallback.
+    ResolvedReference(*const computed::LengthPercentage),
+    /// Anchor function resolved to a value.
+    Resolved(computed::LengthPercentage),
+}
+
+fn resolve_anchor_function(
+    func: &AnchorFunction,
+    params: &AnchorPosOffsetResolutionParams,
+    prop_side: PhysicalSide,
+) -> AnchorPositioningFunctionResolution {
+    if !func.valid_for(prop_side, params.mBaseParams.mPosition) {
+        return resolve_inset_fallback(func.fallback.as_ref(), params, prop_side);
+    }
+    let result = AnchorFunction::resolve(&func.target_element, &func.side, prop_side, params);
+    match result {
+        Ok(l) => {
+            AnchorPositioningFunctionResolution::Resolved(computed::LengthPercentage::new_length(l))
+        },
+        Err(()) => resolve_inset_fallback(func.fallback.as_ref(), params, prop_side),
+    }
+}
+
+fn resolve_inset_fallback(
+    fallback: Option<&computed::Inset>,
+    params: &AnchorPosOffsetResolutionParams,
+    prop_side: PhysicalSide,
+) -> AnchorPositioningFunctionResolution {
+    use style::values::computed::length_percentage::Unpacked;
+    let Some(fallback) = fallback else {
+        return AnchorPositioningFunctionResolution::Invalid;
+    };
+    match fallback {
+        computed::Inset::Auto => AnchorPositioningFunctionResolution::Invalid,
+        computed::Inset::LengthPercentage(lp) => {
+            AnchorPositioningFunctionResolution::ResolvedReference(lp as *const _)
+        },
+        computed::Inset::AnchorSizeFunction(f) => do_resolve_anchor_size(
+            f,
+            params,
+            AllowAnchorPosResolutionInCalcPercentage::Both(prop_side),
+        ),
+        computed::Inset::AnchorFunction(f) => resolve_anchor_function(f, params, prop_side),
+        computed::Inset::AnchorContainingCalcFunction(clp) => {
+            let Unpacked::Calc(clp) = clp.unpack() else {
+                unreachable!();
+            };
+            match clp.resolve_anchor(
+                AllowAnchorPosResolutionInCalcPercentage::Both(prop_side),
+                params,
+            ) {
+                Ok((node, clamping_mode)) => AnchorPositioningFunctionResolution::Resolved(
+                    computed::LengthPercentage::new_calc(node, clamping_mode),
+                ),
+                Err(_) => AnchorPositioningFunctionResolution::Invalid,
+            }
+        },
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Servo_ResolveAnchorFunction(
+    func: &AnchorFunction,
+    params: &AnchorPosOffsetResolutionParams,
+    prop_side: PhysicalSide,
+    out: &mut AnchorPositioningFunctionResolution,
+) {
+    *out = resolve_anchor_function(func, params, prop_side);
+}
+
+trait AnchorSizeFallbackResolver {
+    fn resolve_fallback(
+        fallback: Option<&Self>,
+        params: &AnchorPosOffsetResolutionParams,
+        allowed: AllowAnchorPosResolutionInCalcPercentage,
+    ) -> AnchorPositioningFunctionResolution;
+}
+
+impl AnchorSizeFallbackResolver for computed::Inset {
+    fn resolve_fallback(
+        fallback: Option<&Self>,
+        params: &AnchorPosOffsetResolutionParams,
+        allowed: AllowAnchorPosResolutionInCalcPercentage,
+    ) -> AnchorPositioningFunctionResolution {
+        let Some(fallback) = fallback else {
+            return AnchorPositioningFunctionResolution::Invalid;
+        };
+        match fallback {
+            computed::Inset::Auto => AnchorPositioningFunctionResolution::Invalid,
+            computed::Inset::LengthPercentage(lp) => {
+                AnchorPositioningFunctionResolution::ResolvedReference(lp as *const _)
+            },
+            computed::Inset::AnchorFunction(f) => {
+                let side = match allowed {
+                    AllowAnchorPosResolutionInCalcPercentage::Both(s) => s,
+                    AllowAnchorPosResolutionInCalcPercentage::AnchorSizeOnly(_) => {
+                        return AnchorPositioningFunctionResolution::Invalid
+                    },
+                };
+                resolve_anchor_function(f, params, side)
+            },
+            computed::Inset::AnchorSizeFunction(f) => do_resolve_anchor_size(f, params, allowed),
+            computed::Inset::AnchorContainingCalcFunction(clp) => {
+                let Unpacked::Calc(clp) = clp.unpack() else {
+                    unreachable!();
+                };
+                match clp.resolve_anchor(allowed, &params) {
+                    Ok((node, clamping_mode)) => AnchorPositioningFunctionResolution::Resolved(
+                        computed::LengthPercentage::new_calc(node, clamping_mode),
+                    ),
+                    Err(_) => AnchorPositioningFunctionResolution::Invalid,
+                }
+            },
+        }
+    }
+}
+
+impl AnchorSizeFallbackResolver for computed::Margin {
+    fn resolve_fallback(
+        fallback: Option<&Self>,
+        params: &AnchorPosOffsetResolutionParams,
+        allowed: AllowAnchorPosResolutionInCalcPercentage,
+    ) -> AnchorPositioningFunctionResolution {
+        let Some(fallback) = fallback else {
+            return AnchorPositioningFunctionResolution::Invalid;
+        };
+        match fallback {
+            computed::Margin::Auto => AnchorPositioningFunctionResolution::Invalid,
+            computed::Margin::LengthPercentage(lp) => {
+                AnchorPositioningFunctionResolution::ResolvedReference(lp as *const _)
+            },
+            computed::Margin::AnchorSizeFunction(f) => do_resolve_anchor_size(f, params, allowed),
+            computed::Margin::AnchorContainingCalcFunction(clp) => {
+                let Unpacked::Calc(clp) = clp.unpack() else {
+                    unreachable!();
+                };
+                match clp.resolve_anchor(allowed, &params) {
+                    Ok((node, clamping_mode)) => AnchorPositioningFunctionResolution::Resolved(
+                        computed::LengthPercentage::new_calc(node, clamping_mode),
+                    ),
+                    Err(_) => AnchorPositioningFunctionResolution::Invalid,
+                }
+            },
+        }
+    }
+}
+
+impl AnchorSizeFallbackResolver for computed::Size {
+    fn resolve_fallback(
+        fallback: Option<&Self>,
+        params: &AnchorPosOffsetResolutionParams,
+        allowed: AllowAnchorPosResolutionInCalcPercentage,
+    ) -> AnchorPositioningFunctionResolution {
+        let Some(fallback) = fallback else {
+            return AnchorPositioningFunctionResolution::Invalid;
+        };
+        match fallback {
+            computed::Size::Auto
+            | computed::Size::MaxContent
+            | computed::Size::MinContent
+            | computed::Size::FitContent
+            | computed::Size::MozAvailable
+            | computed::Size::WebkitFillAvailable
+            | computed::Size::Stretch
+            | computed::Size::FitContentFunction(_) => AnchorPositioningFunctionResolution::Invalid,
+            computed::Size::LengthPercentage(lp) => {
+                AnchorPositioningFunctionResolution::ResolvedReference(&lp.0 as *const _)
+            },
+            computed::Size::AnchorSizeFunction(f) => do_resolve_anchor_size(f, params, allowed),
+            computed::Size::AnchorContainingCalcFunction(clp) => {
+                let Unpacked::Calc(clp) = clp.0.unpack() else {
+                    unreachable!();
+                };
+                match clp.resolve_anchor(allowed, &params) {
+                    Ok((node, clamping_mode)) => AnchorPositioningFunctionResolution::Resolved(
+                        computed::LengthPercentage::new_calc(node, clamping_mode),
+                    ),
+                    Err(_) => AnchorPositioningFunctionResolution::Invalid,
+                }
+            },
+        }
+    }
+}
+
+impl AnchorSizeFallbackResolver for computed::MaxSize {
+    fn resolve_fallback(
+        fallback: Option<&Self>,
+        params: &AnchorPosOffsetResolutionParams,
+        allowed: AllowAnchorPosResolutionInCalcPercentage,
+    ) -> AnchorPositioningFunctionResolution {
+        let Some(fallback) = fallback else {
+            return AnchorPositioningFunctionResolution::Invalid;
+        };
+        match fallback {
+            computed::MaxSize::None
+            | computed::MaxSize::MaxContent
+            | computed::MaxSize::MinContent
+            | computed::MaxSize::FitContent
+            | computed::MaxSize::MozAvailable
+            | computed::MaxSize::WebkitFillAvailable
+            | computed::MaxSize::Stretch
+            | computed::MaxSize::FitContentFunction(_) => {
+                AnchorPositioningFunctionResolution::Invalid
+            },
+            computed::MaxSize::LengthPercentage(lp) => {
+                AnchorPositioningFunctionResolution::ResolvedReference(&lp.0 as *const _)
+            },
+            computed::MaxSize::AnchorSizeFunction(f) => do_resolve_anchor_size(f, params, allowed),
+            computed::MaxSize::AnchorContainingCalcFunction(clp) => {
+                let Unpacked::Calc(clp) = clp.0.unpack() else {
+                    unreachable!();
+                };
+                match clp.resolve_anchor(allowed, &params) {
+                    Ok((node, clamping_mode)) => AnchorPositioningFunctionResolution::Resolved(
+                        computed::LengthPercentage::new_calc(node, clamping_mode),
+                    ),
+                    Err(_) => AnchorPositioningFunctionResolution::Invalid,
+                }
+            },
+        }
+    }
+}
+
+fn do_resolve_anchor_size<Value: AnchorSizeFallbackResolver>(
+    func: &GenericAnchorSizeFunction<Value>,
+    params: &AnchorPosOffsetResolutionParams,
+    allowed: AllowAnchorPosResolutionInCalcPercentage,
+) -> AnchorPositioningFunctionResolution {
+    use style::values::computed::length::resolve_anchor_size;
+    if !func.valid_for(params.mBaseParams.mPosition) {
+        return Value::resolve_fallback(func.fallback.as_ref(), params, allowed);
+    }
+    let result = resolve_anchor_size(
+        &func.target_element,
+        allowed.to_axis(),
+        func.size,
+        &params.mBaseParams,
+    );
+    match result {
+        Ok(l) => {
+            AnchorPositioningFunctionResolution::Resolved(computed::LengthPercentage::new_length(l))
+        },
+        Err(()) => return Value::resolve_fallback(func.fallback.as_ref(), params, allowed),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Servo_ResolveAnchorSizeFunctionForInset(
+    func: &GenericAnchorSizeFunction<computed::Inset>,
+    params: &AnchorPosOffsetResolutionParams,
+    prop_axis: PhysicalAxis,
+    out: &mut AnchorPositioningFunctionResolution,
+) {
+    *out = do_resolve_anchor_size(
+        func,
+        params,
+        AllowAnchorPosResolutionInCalcPercentage::AnchorSizeOnly(prop_axis),
+    );
+}
+
+fn offset_params_from_base_params(
+    params: &AnchorPosResolutionParams,
+) -> AnchorPosOffsetResolutionParams {
+    AnchorPosOffsetResolutionParams {
+        mCBSize: ptr::null(),
+        mBaseParams: AnchorPosResolutionParams {
+            mFrame: params.mFrame,
+            mPosition: params.mPosition,
+            mReferencedAnchors: params.mReferencedAnchors,
+        },
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Servo_ResolveAnchorSizeFunctionForMargin(
+    func: &GenericAnchorSizeFunction<computed::Margin>,
+    params: &AnchorPosResolutionParams,
+    prop_axis: PhysicalAxis,
+    out: &mut AnchorPositioningFunctionResolution,
+) {
+    *out = do_resolve_anchor_size(
+        func,
+        &offset_params_from_base_params(params),
+        AllowAnchorPosResolutionInCalcPercentage::AnchorSizeOnly(prop_axis),
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn Servo_ResolveAnchorSizeFunctionForSize(
+    func: &GenericAnchorSizeFunction<computed::Size>,
+    params: &AnchorPosResolutionParams,
+    prop_axis: PhysicalAxis,
+    out: &mut AnchorPositioningFunctionResolution,
+) {
+    *out = do_resolve_anchor_size(
+        func,
+        &offset_params_from_base_params(params),
+        AllowAnchorPosResolutionInCalcPercentage::AnchorSizeOnly(prop_axis),
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn Servo_ResolveAnchorSizeFunctionForMaxSize(
+    func: &GenericAnchorSizeFunction<computed::MaxSize>,
+    params: &AnchorPosResolutionParams,
+    prop_axis: PhysicalAxis,
+    out: &mut AnchorPositioningFunctionResolution,
+) {
+    *out = do_resolve_anchor_size(
+        func,
+        &offset_params_from_base_params(params),
+        AllowAnchorPosResolutionInCalcPercentage::AnchorSizeOnly(prop_axis),
+    );
 }

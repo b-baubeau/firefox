@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 import { EventEmitter } from "resource://gre/modules/EventEmitter.sys.mjs";
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
@@ -35,16 +36,9 @@ ChromeUtils.defineLazyGetter(lazy, "logConsole", () =>
 
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
-  "POSTINSTALL_PRIVATEBROWSING_CHECKBOX",
-  "extensions.ui.postInstallPrivateBrowsingCheckbox",
+  "dataCollectionPermissionsEnabled",
+  "extensions.dataCollectionPermissions.enabled",
   false
-);
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "SHOW_FULL_DOMAINS_LIST",
-  "extensions.ui.installDialogFullDomains",
-  true
 );
 
 const DEFAULT_EXTENSION_ICON =
@@ -72,17 +66,9 @@ export var ExtensionsUI = {
 
   pendingNotifications: new WeakMap(),
 
-  get SHOW_FULL_DOMAINS_LIST() {
-    return lazy.SHOW_FULL_DOMAINS_LIST;
-  },
-
-  get POSTINSTALL_PRIVATEBROWSING_CHECKBOX() {
-    return lazy.POSTINSTALL_PRIVATEBROWSING_CHECKBOX;
-  },
-
   async init() {
     Services.obs.addObserver(this, "webextension-permission-prompt");
-    Services.obs.addObserver(this, "webextension-update-permissions");
+    Services.obs.addObserver(this, "webextension-update-permission-prompt");
     Services.obs.addObserver(this, "webextension-install-notify");
     Services.obs.addObserver(this, "webextension-optional-permission-prompt");
     Services.obs.addObserver(this, "webextension-defaultsearch-prompt");
@@ -149,20 +135,21 @@ export var ExtensionsUI = {
     tabbrowser,
     strings,
     icon,
-    addon = undefined,
-    shouldShowIncognitoCheckbox = false
+    {
+      addon = undefined,
+      shouldShowIncognitoCheckbox = false,
+      shouldShowTechnicalAndInteractionCheckbox = false,
+    } = {}
   ) {
     let global = tabbrowser.selectedBrowser.ownerGlobal;
     return global.BrowserAddonUI.openAddonsMgr("addons://list/extension").then(
       aomWin => {
         let aomBrowser = aomWin.docShell.chromeEventHandler;
-        return this.showPermissionsPrompt(
-          aomBrowser,
-          strings,
-          icon,
+        return this.showPermissionsPrompt(aomBrowser, strings, icon, {
           addon,
-          shouldShowIncognitoCheckbox
-        );
+          shouldShowIncognitoCheckbox,
+          shouldShowTechnicalAndInteractionCheckbox,
+        });
       }
     );
   },
@@ -182,28 +169,16 @@ export var ExtensionsUI = {
       num_strings: strings.msgs.length,
     });
 
-    this.showAddonsManager(
-      tabbrowser,
-      strings,
-      addon.iconURL,
+    this.showAddonsManager(tabbrowser, strings, addon.iconURL, {
       addon,
-      true /* shouldShowIncognitoCheckbox */
-    ).then(async answer => {
+      shouldShowIncognitoCheckbox: true,
+      shouldShowTechnicalAndInteractionCheckbox:
+        lazy.dataCollectionPermissionsEnabled,
+    }).then(async answer => {
       if (answer) {
         await addon.enable();
 
         this._updateNotifications();
-
-        // The user has just enabled a sideloaded extension, if the permission
-        // can be changed for the extension, show the post-install panel to
-        // give the user that opportunity.
-        if (
-          ExtensionsUI.POSTINSTALL_PRIVATEBROWSING_CHECKBOX &&
-          addon.permissions &
-            lazy.AddonManager.PERM_CAN_CHANGE_PRIVATEBROWSING_ACCESS
-        ) {
-          this.showInstallNotification(tabbrowser.selectedBrowser, addon);
-        }
       }
       this.emit("sideload-response");
     });
@@ -249,21 +224,31 @@ export var ExtensionsUI = {
 
       info.unsigned =
         info.addon.signedState <= lazy.AddonManager.SIGNEDSTATE_MISSING;
+      // In local builds (or automation), when this pref is set, pretend the
+      // file is correctly signed even if it isn't so that the UI looks like
+      // what users would normally see.
       if (
         info.unsigned &&
-        Cu.isInAutomation &&
+        (Cu.isInAutomation || !AppConstants.MOZILLA_OFFICIAL) &&
         Services.prefs.getBoolPref(
-          "extensions.ui.showAddonIconForUnsigned",
+          "extensions.ui.disableUnsignedWarnings",
           false
         )
       ) {
         info.unsigned = false;
+        lazy.logConsole.warn(
+          `Add-on ${info.addon.id} is unsigned (${info.addon.signedState}), pretending that it *is* signed because of the extensions.ui.disableUnsignedWarnings pref.`
+        );
       }
 
       let strings = this._buildStrings(info);
 
       // If this is an update with no promptable permissions, just apply it
-      if (info.type == "update" && !strings.msgs.length) {
+      if (
+        info.type == "update" &&
+        !strings.msgs.length &&
+        !strings.dataCollectionPermissions?.msg
+      ) {
         info.resolve();
         return;
       }
@@ -283,26 +268,33 @@ export var ExtensionsUI = {
         });
       }
 
-      this.showPermissionsPrompt(
-        browser,
-        strings,
-        icon,
-        info.addon,
-        true /* shouldShowIncognitoCheckbox */
-      ).then(answer => {
+      // We don't want to show the incognito checkbox in the update prompt or
+      // optional prompt (which shouldn't be possible in this case), but it's
+      // fine for installs (including sideload).
+      const isInstallDialog = !info.type || info.type === "sideload";
+      const shouldShowIncognitoCheckbox = isInstallDialog;
+      // Same for the data collection checkbox.
+      const shouldShowTechnicalAndInteractionCheckbox =
+        lazy.dataCollectionPermissionsEnabled && isInstallDialog;
+
+      this.showPermissionsPrompt(browser, strings, icon, {
+        addon: info.addon,
+        shouldShowIncognitoCheckbox,
+        shouldShowTechnicalAndInteractionCheckbox,
+      }).then(answer => {
         if (answer) {
           info.resolve();
         } else {
           info.reject();
         }
       });
-    } else if (topic == "webextension-update-permissions") {
+    } else if (topic == "webextension-update-permission-prompt") {
       let info = subject.wrappedJSObject;
       info.type = "update";
       let strings = this._buildStrings(info);
 
       // If we don't prompt for any new permissions, just apply it
-      if (!strings.msgs.length) {
+      if (!strings.msgs.length && !strings.dataCollectionPermissions?.msg) {
         info.resolve();
         return;
       }
@@ -335,7 +327,7 @@ export var ExtensionsUI = {
       });
 
       // If we don't have any promptable permissions, just proceed
-      if (!strings.msgs.length) {
+      if (!strings.msgs.length && !strings.dataCollectionPermissions?.msg) {
         resolve(true);
         return;
       }
@@ -346,14 +338,11 @@ export var ExtensionsUI = {
         permissions.permissions.length === 1 &&
         permissions.permissions[0] === "userScripts";
       resolve(
-        this.showPermissionsPrompt(
-          browser,
-          strings,
-          icon,
-          /* addon */ undefined,
-          /* shouldShowIncognitoCheckbox */ false,
-          isUserScriptsRequest
-        )
+        this.showPermissionsPrompt(browser, strings, icon, {
+          shouldShowIncognitoCheckbox: false,
+          shouldShowTechnicalAndInteractionCheckbox: false,
+          isUserScriptsRequest,
+        })
       );
     } else if (topic == "webextension-defaultsearch-prompt") {
       let { browser, name, icon, respond, currentEngine, newEngine } =
@@ -398,12 +387,9 @@ export var ExtensionsUI = {
 
   // Create a set of formatted strings for a permission prompt
   _buildStrings(info) {
-    const strings = lazy.ExtensionData.formatPermissionStrings(
-      info,
-      this.SHOW_FULL_DOMAINS_LIST
-        ? { fullDomainsList: true }
-        : { collapseOrigins: true }
-    );
+    const strings = lazy.ExtensionData.formatPermissionStrings(info, {
+      fullDomainsList: true,
+    });
     strings.addonName = info.addon.name;
     return strings;
   },
@@ -412,15 +398,16 @@ export var ExtensionsUI = {
     target,
     strings,
     icon,
-    addon = undefined,
-    shouldShowIncognitoCheckbox = false,
-    isUserScriptsRequest = false
+    {
+      addon = undefined,
+      shouldShowIncognitoCheckbox = false,
+      shouldShowTechnicalAndInteractionCheckbox = false,
+      isUserScriptsRequest = false,
+    } = {}
   ) {
     let { browser, window } = getTabBrowser(target);
 
-    let showIncognitoCheckbox =
-      shouldShowIncognitoCheckbox && !lazy.POSTINSTALL_PRIVATEBROWSING_CHECKBOX;
-
+    let showIncognitoCheckbox = shouldShowIncognitoCheckbox;
     if (showIncognitoCheckbox) {
       showIncognitoCheckbox = !!(
         addon.permissions &
@@ -428,14 +415,27 @@ export var ExtensionsUI = {
       );
     }
 
+    let showTechnicalAndInteractionCheckbox =
+      shouldShowTechnicalAndInteractionCheckbox &&
+      !!strings.dataCollectionPermissions?.collectsTechnicalAndInteractionData;
+
     const incognitoPermissionName = "internal:privateBrowsingAllowed";
     let grantPrivateBrowsingAllowed = false;
-    if (showIncognitoCheckbox) {
-      const { permissions } = await lazy.ExtensionPermissions.get(addon.id);
+    if (
+      showIncognitoCheckbox &&
+      // Usually false, unless the user tries to install a XPI file whose ID
+      // matches an already-installed add-on.
+      (await lazy.AddonManager.getAddonByID(addon.id))
+    ) {
+      let { permissions } = await lazy.ExtensionPermissions.get(addon.id);
       grantPrivateBrowsingAllowed = permissions.includes(
         incognitoPermissionName
       );
     }
+
+    const technicalAndInteractionDataName = "technicalAndInteraction";
+    // This is an opt-out setting.
+    let grantTechnicalAndInteractionDataCollection = true;
 
     // Wait for any pending prompts to complete before showing the next one.
     let pending;
@@ -456,12 +456,15 @@ export var ExtensionsUI = {
         return false;
       }
 
-      // Show the SUMO link already part of the popupnotification by
-      // setting learnMoreURL option if there are permissions to be
-      // granted to the addon being installed (or if the private
-      // browsing checkbox is shown).
+      // Show the SUMO link already part of the popupnotification by setting
+      // learnMoreURL option if there are permissions to be granted to the
+      // addon being installed, or if the private browsing checkbox is shown,
+      // or if the data collection checkbox is shown.
       const learnMoreURL =
-        strings.msgs.length || showIncognitoCheckbox
+        strings.msgs.length ||
+        strings.dataCollectionPermissions?.msg ||
+        showIncognitoCheckbox ||
+        showTechnicalAndInteractionCheckbox
           ? Services.urlFormatter.formatURLPref("app.support.baseURL") +
             "extension-permissions"
           : undefined;
@@ -486,6 +489,11 @@ export var ExtensionsUI = {
           grantPrivateBrowsingAllowed,
           onPrivateBrowsingAllowedChanged(value) {
             grantPrivateBrowsingAllowed = value;
+          },
+          showTechnicalAndInteractionCheckbox,
+          grantTechnicalAndInteractionDataCollection,
+          onTechnicalAndInteractionDataChanged(value) {
+            grantTechnicalAndInteractionDataCollection = value;
           },
           isUserScriptsRequest,
         },
@@ -542,40 +550,53 @@ export var ExtensionsUI = {
     // related test cases (from browser_ext_originControls.js) seem to be hitting a race
     // if the promise returned requires an additional tick to be resolved.
     // Look more into the failure and determine a better option to avoid those failures.
-    if (!showIncognitoCheckbox) {
+    if (!showIncognitoCheckbox && !showTechnicalAndInteractionCheckbox) {
       return promise;
     }
+
     return promise.then(continueInstall => {
       if (!continueInstall) {
         return continueInstall;
       }
-      const incognitoPermission = {
-        permissions: [incognitoPermissionName],
-        origins: [],
-      };
-      let permUpdatePromise;
-      if (grantPrivateBrowsingAllowed) {
-        permUpdatePromise = lazy.ExtensionPermissions.add(
-          addon.id,
-          incognitoPermission
-        ).catch(err =>
-          lazy.logConsole.warn(
-            `Error on adding "${incognitoPermissionName}" permission to addon id "${addon.id}`,
-            err
-          )
-        );
-      } else {
-        permUpdatePromise = lazy.ExtensionPermissions.remove(
-          addon.id,
-          incognitoPermission
-        ).catch(err =>
-          lazy.logConsole.warn(
-            `Error on removing "${incognitoPermissionName}" permission to addon id "${addon.id}`,
-            err
-          )
-        );
+
+      const permsToUpdate = [];
+      if (showIncognitoCheckbox) {
+        permsToUpdate.push([
+          incognitoPermissionName,
+          "permissions",
+          grantPrivateBrowsingAllowed,
+        ]);
       }
-      return permUpdatePromise.then(() => continueInstall);
+      if (showTechnicalAndInteractionCheckbox) {
+        permsToUpdate.push([
+          technicalAndInteractionDataName,
+          "data_collection",
+          grantTechnicalAndInteractionDataCollection,
+        ]);
+      }
+      // We need two update promises because the checkboxes are independent
+      // from each other, and one can add its permission while the other could
+      // remove its corresponding permission.
+      const promises = permsToUpdate.map(([name, key, value]) => {
+        const perms = { permissions: [], origins: [], data_collection: [] };
+        perms[key] = [name];
+
+        if (value) {
+          return lazy.ExtensionPermissions.add(addon.id, perms).catch(err =>
+            lazy.logConsole.warn(
+              `Error on adding "${name}" permission to addon id "${addon.id}`,
+              err
+            )
+          );
+        }
+        return lazy.ExtensionPermissions.remove(addon.id, perms).catch(err =>
+          lazy.logConsole.warn(
+            `Error on removing "${name}" permission from addon id "${addon.id}`,
+            err
+          )
+        );
+      });
+      return Promise.all(promises).then(() => continueInstall);
     });
   },
 
@@ -632,77 +653,80 @@ export var ExtensionsUI = {
       addonName: "<>",
     });
 
-    const hideIncognitoCheckbox = !lazy.POSTINSTALL_PRIVATEBROWSING_CHECKBOX;
-    const permissionName = "internal:privateBrowsingAllowed";
-    const { permissions } = await lazy.ExtensionPermissions.get(addon.id);
-    const hasIncognito = permissions.includes(permissionName);
-
     return new Promise(resolve => {
-      // Show or hide private permission ui based on the pref.
-      function setCheckbox(win) {
-        let checkbox = win.document.getElementById("addon-incognito-checkbox");
-        checkbox.checked = hasIncognito;
-        checkbox.hidden =
-          hideIncognitoCheckbox ||
-          !(
-            addon.permissions &
-            lazy.AddonManager.PERM_CAN_CHANGE_PRIVATEBROWSING_ACCESS
-          );
-      }
-
-      async function actionResolve(win) {
-        let checkbox = win.document.getElementById("addon-incognito-checkbox");
-
-        if (hideIncognitoCheckbox || checkbox.checked == hasIncognito) {
-          resolve();
-          return;
-        }
-
-        let incognitoPermission = {
-          permissions: [permissionName],
-          origins: [],
-        };
-
-        // The checkbox has been changed at this point, otherwise we would
-        // have exited early above.
-        if (checkbox.checked) {
-          await lazy.ExtensionPermissions.add(addon.id, incognitoPermission);
-        } else if (hasIncognito) {
-          await lazy.ExtensionPermissions.remove(addon.id, incognitoPermission);
-        }
-        // Reload the extension if it is already enabled.  This ensures any change
-        // on the private browsing permission is properly handled.
-        if (addon.isActive) {
-          await addon.reload();
-        }
-
-        resolve();
-      }
-
-      let action = {
-        callback: actionResolve,
-      };
-
       let icon = addon.isWebExtension
         ? lazy.AddonManager.getPreferredIconURL(addon, 32, window) ||
           DEFAULT_EXTENSION_ICON
         : "chrome://browser/skin/addons/addon-install-installed.svg";
-      let options = {
-        name: addon.name,
-        message,
-        popupIconURL: icon,
-        onRefresh: setCheckbox,
-        onDismissed: win => {
-          lazy.AppMenuNotifications.removeNotification("addon-installed");
-          actionResolve(win);
-        },
-      };
-      lazy.AppMenuNotifications.showNotification(
-        "addon-installed",
-        action,
-        null,
-        options
-      );
+
+      if (addon.type == "theme") {
+        const { previousActiveThemeID } = addon;
+
+        async function themeActionUndo() {
+          try {
+            // Undoing a theme install means re-enabling the previous active theme
+            // ID, and uninstalling the theme that was just installed
+            const theme = await lazy.AddonManager.getAddonByID(
+              previousActiveThemeID
+            );
+
+            if (theme) {
+              await theme.enable();
+            }
+
+            // `addon` is the theme that was just installed
+            await addon.uninstall();
+          } finally {
+            resolve();
+          }
+        }
+
+        let themePrimaryAction = { callback: resolve };
+
+        // Show the undo button if previousActiveThemeID is set.
+        let themeSecondaryAction = previousActiveThemeID
+          ? { callback: themeActionUndo }
+          : null;
+
+        let options = {
+          name: addon.name,
+          message,
+          popupIconURL: icon,
+          onDismissed: () => {
+            lazy.AppMenuNotifications.removeNotification("theme-installed");
+            resolve();
+          },
+        };
+        lazy.AppMenuNotifications.showNotification(
+          "theme-installed",
+          themePrimaryAction,
+          themeSecondaryAction,
+          options
+        );
+      } else {
+        let action = {
+          callback: resolve,
+        };
+
+        let options = {
+          name: addon.name,
+          message,
+          popupIconURL: icon,
+          onDismissed: () => {
+            lazy.AppMenuNotifications.removeNotification("addon-installed");
+            resolve();
+          },
+          customElementOptions: {
+            addonId: addon.id,
+          },
+        };
+        lazy.AppMenuNotifications.showNotification(
+          "addon-installed",
+          action,
+          null,
+          options
+        );
+      }
     });
   },
 

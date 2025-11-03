@@ -7,34 +7,34 @@
 #ifndef nsLayoutUtils_h__
 #define nsLayoutUtils_h__
 
-#include <limits>
 #include <algorithm>
+#include <limits>
 
-#include "gfxPoint.h"
 #include "LayoutConstants.h"
+#include "Units.h"
+#include "gfxPoint.h"
 #include "mozilla/ArrayUtils.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/layers/LayersTypes.h"
-#include "mozilla/layers/ScrollableLayerGuid.h"
 #include "mozilla/LayoutStructs.h"
 #include "mozilla/LookAndFeel.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/RelativeTo.h"
+#include "mozilla/SVGImageContext.h"
 #include "mozilla/Span.h"
 #include "mozilla/StaticPrefs_nglayout.h"
 #include "mozilla/SurfaceFromElementResult.h"
-#include "mozilla/SVGImageContext.h"
 #include "mozilla/ToString.h"
 #include "mozilla/TypedEnumBits.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/WritingModes.h"
+#include "mozilla/gfx/2D.h"
+#include "mozilla/layers/LayersTypes.h"
+#include "mozilla/layers/ScrollableLayerGuid.h"
 #include "nsBoundingMetrics.h"
 #include "nsCSSPropertyIDSet.h"
 #include "nsFrameList.h"
 #include "nsPoint.h"
 #include "nsThreadUtils.h"
-#include "Units.h"
 // If you're thinking of adding a new include here, please try hard to not.
 // This header file gets included just about everywhere and adding headers here
 // can dramatically increase avoidable build activity. Try instead:
@@ -380,26 +380,31 @@ class nsLayoutUtils {
    *         0 otherwise (meaning they're the same, or they're in
    *           different frame trees)
    */
-  static int32_t CompareTreePosition(nsIFrame* aFrame1, nsIFrame* aFrame2,
-                                     nsIFrame* aCommonAncestor = nullptr) {
+  static int32_t CompareTreePosition(
+      const nsIFrame* aFrame1, const nsIFrame* aFrame2,
+      const nsIFrame* aCommonAncestor = nullptr) {
     return DoCompareTreePosition(aFrame1, aFrame2, aCommonAncestor);
   }
 
-  static int32_t CompareTreePosition(nsIFrame* aFrame1, nsIFrame* aFrame2,
-                                     nsTArray<nsIFrame*>& aFrame2Ancestors,
-                                     nsIFrame* aCommonAncestor = nullptr) {
+  static int32_t CompareTreePosition(
+      const nsIFrame* aFrame1, const nsIFrame* aFrame2,
+      const nsTArray<const nsIFrame*>& aFrame2Ancestors,
+      const nsIFrame* aCommonAncestor = nullptr) {
     return DoCompareTreePosition(aFrame1, aFrame2, aFrame2Ancestors,
                                  aCommonAncestor);
   }
 
-  static nsIFrame* FillAncestors(nsIFrame* aFrame, nsIFrame* aStopAtAncestor,
-                                 nsTArray<nsIFrame*>* aAncestors);
+  static const nsIFrame* FillAncestors(const nsIFrame* aFrame,
+                                       const nsIFrame* aStopAtAncestor,
+                                       nsTArray<const nsIFrame*>* aAncestors);
 
-  static int32_t DoCompareTreePosition(nsIFrame* aFrame1, nsIFrame* aFrame2,
-                                       nsIFrame* aCommonAncestor);
-  static int32_t DoCompareTreePosition(nsIFrame* aFrame1, nsIFrame* aFrame2,
-                                       nsTArray<nsIFrame*>& aFrame2Ancestors,
-                                       nsIFrame* aCommonAncestor);
+  static int32_t DoCompareTreePosition(const nsIFrame* aFrame1,
+                                       const nsIFrame* aFrame2,
+                                       const nsIFrame* aCommonAncestor);
+  static int32_t DoCompareTreePosition(
+      const nsIFrame* aFrame1, const nsIFrame* aFrame2,
+      const nsTArray<const nsIFrame*>& aFrame2Ancestors,
+      const nsIFrame* aCommonAncestor);
 
   /**
    * LastContinuationWithChild gets the last continuation in aFrame's chain
@@ -1006,8 +1011,8 @@ class nsLayoutUtils {
    * Get the border-box of aElement's primary frame, transformed it to be
    * relative to aFrame.
    */
-  static nsRect GetRectRelativeToFrame(mozilla::dom::Element* aElement,
-                                       nsIFrame* aFrame);
+  static nsRect GetRectRelativeToFrame(const mozilla::dom::Element* aElement,
+                                       const nsIFrame* aFrame);
 
   /**
    * Returns true if aRect with border inflation of size aInflateSize contains
@@ -1097,7 +1102,7 @@ class nsLayoutUtils {
    * smaller rect than necessary.
    */
   static nsRegion RoundedRectIntersectRect(const nsRect& aRoundedRect,
-                                           const nscoord aRadii[8],
+                                           const nsRectCornerRadii&,
                                            const nsRect& aContainedRect);
   static nsIntRegion RoundedRectIntersectIntRect(
       const nsIntRect& aRoundedRect, const RectCornerRadii& aCornerRadii,
@@ -1109,7 +1114,7 @@ class nsLayoutUtils {
    * enum HalfCorner constants in gfx/2d/Types.h). This is precise.
    */
   static bool RoundedRectIntersectsRect(const nsRect& aRoundedRect,
-                                        const nscoord aRadii[8],
+                                        const nsRectCornerRadii&,
                                         const nsRect& aTestRect);
 
   enum class PaintFrameFlags : uint32_t {
@@ -1124,6 +1129,7 @@ class nsLayoutUtils {
     ForWebRender = 0x100,
     UseHighQualityScaling = 0x200,
     ResetViewportScrolling = 0x400,
+    CompositeOffscreen = 0x800,
   };
 
   /**
@@ -1391,12 +1397,6 @@ class nsLayoutUtils {
    */
   static nsBlockFrame* FindNearestBlockAncestor(nsIFrame* aFrame);
 
-  /**
-   * Find the nearest ancestor that's not for generated content. Will return
-   * aFrame if aFrame is not for generated content.
-   */
-  static nsIFrame* GetNonGeneratedAncestor(nsIFrame* aFrame);
-
   /*
    * Whether the frame is an nsBlockFrame which is not a wrapper block.
    */
@@ -1463,6 +1463,19 @@ class nsLayoutUtils {
   static bool IsViewportScrollbarFrame(nsIFrame* aFrame);
 
   /**
+   * Use only for paddings / widths / heights, since it clamps negative calc()
+   * to 0.
+   */
+  template <typename LengthPercentageLike>
+  static mozilla::Maybe<nscoord> GetAbsoluteSize(
+      const LengthPercentageLike& aSize) {
+    if (!aSize.ConvertsToLength()) {
+      return mozilla::Nothing();
+    }
+    return mozilla::Some(std::max(0, aSize.ToLength()));
+  }
+
+  /**
    * Get the contribution of aFrame to its containing block's intrinsic
    * size for the given physical axis.  This considers the child's intrinsic
    * width, its 'width', 'min-width', and 'max-width' properties (or 'height'
@@ -1482,7 +1495,6 @@ class nsLayoutUtils {
   enum {
     IGNORE_PADDING = 0x01,
     BAIL_IF_REFLOW_NEEDED = 0x02,  // returns NS_INTRINSIC_ISIZE_UNKNOWN if so
-    MIN_INTRINSIC_ISIZE = 0x04,  // use min-width/height instead of width/height
   };
   static nscoord IntrinsicForAxis(
       mozilla::PhysicalAxis aAxis, gfxContext* aRenderingContext,
@@ -1548,20 +1560,26 @@ class nsLayoutUtils {
   }
 
   static nscoord ComputeCBDependentValue(nscoord aPercentBasis,
-                                         const mozilla::StyleInset& aInset) {
-    if (!aInset.IsLengthPercentage()) {
+                                         const AnchorResolvedInset& aInset) {
+    if (aInset->IsAuto()) {
       // Callers are assumed to have handled other cases already.
       return 0;
     }
-    return ComputeCBDependentValue(aPercentBasis, aInset.AsLengthPercentage());
+    NS_ASSERTION(aPercentBasis != NS_UNCONSTRAINEDSIZE || !aInset->HasPercent(),
+                 "Have unconstrained percentage basis when percentage "
+                 "resolution needed; this should only result from very "
+                 "large sizes, not attempts at intrinsic size calculation");
+    return aInset->AsLengthPercentage().Resolve(aPercentBasis);
   }
 
   static nscoord ComputeCBDependentValue(nscoord aPercentBasis,
-                                         const mozilla::StyleMargin& aMargin) {
-    if (!aMargin.IsLengthPercentage()) {
+                                         const AnchorResolvedMargin& aMargin) {
+    if (!aMargin->IsLengthPercentage()) {
+      MOZ_ASSERT(aMargin->IsAuto(), "Didn't resolve anchor functions first?");
       return 0;
     }
-    return ComputeCBDependentValue(aPercentBasis, aMargin.AsLengthPercentage());
+    return ComputeCBDependentValue(aPercentBasis,
+                                   aMargin->AsLengthPercentage());
   }
 
   static nscoord ComputeBSizeValue(nscoord aContainingBlockBSize,
@@ -1691,10 +1709,6 @@ class nsLayoutUtils {
     return aLength.Resolve(nscoord_MAX) <= 0 && aLength.Resolve(0) <= 0;
   }
 
-  static bool IsMarginZero(const LengthPercentage& aLength) {
-    return aLength.Resolve(nscoord_MAX) == 0 && aLength.Resolve(0) == 0;
-  }
-
   static void MarkDescendantsDirty(nsIFrame* aSubtreeRoot);
 
   static void MarkIntrinsicISizesDirtyIfDependentOnBSize(nsIFrame* aFrame);
@@ -1723,12 +1737,14 @@ class nsLayoutUtils {
   }
 
   // Get a baseline y position in app units that is snapped to device pixels.
-  static gfxFloat GetSnappedBaselineY(nsIFrame* aFrame, gfxContext* aContext,
-                                      nscoord aY, nscoord aAscent);
+  static gfxFloat GetMaybeSnappedBaselineY(nsIFrame* aFrame,
+                                           gfxContext* aContext, nscoord aY,
+                                           nscoord aAscent);
   // Ditto for an x position (for vertical text). Note that for vertical-rl
   // writing mode, the ascent value should be negated by the caller.
-  static gfxFloat GetSnappedBaselineX(nsIFrame* aFrame, gfxContext* aContext,
-                                      nscoord aX, nscoord aAscent);
+  static gfxFloat GetMaybeSnappedBaselineX(nsIFrame* aFrame,
+                                           gfxContext* aContext, nscoord aX,
+                                           nscoord aAscent);
 
   static nscoord AppUnitWidthOfString(char16_t aC, nsFontMetrics& aFontMetrics,
                                       DrawTarget* aDrawTarget) {

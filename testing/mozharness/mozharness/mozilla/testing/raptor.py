@@ -73,9 +73,9 @@ RaptorErrorList = (
 # the users locally cached ffmpeg binary from from when the user
 # ran `./mach browsertime --setup`
 FFMPEG_LOCAL_CACHE = {
-    "mac": "ffmpeg-macos",
-    "linux": "ffmpeg-4.4.1-i686-static",
-    "win": "ffmpeg-4.4.1-full_build",
+    "mac": "ffmpeg-7.1",
+    "linux": "ffmpeg-master-latest-linux64-gpl-shared",
+    "win": "ffmpeg-n7.1-latest-win64-gpl-shared-7.1",
 }
 
 
@@ -284,7 +284,10 @@ class Raptor(
                     "dest": "gecko_profile",
                     "action": "store_true",
                     "default": False,
-                    "help": "Whether to profile the test run and save the profile results.",
+                    "help": (
+                        "Whether to profile the test run and save the profile results. "
+                        "Copy paste the parameters used in this profiling run directly from about:profiling in Nightly."
+                    ),
                 },
             ],
             [
@@ -1079,13 +1082,9 @@ class Raptor(
         if self.config.get("verbose", False):
             options.extend(["--verbose"])
         if self.config.get("extra_prefs"):
-            options.extend(
-                ["--setpref={}".format(i) for i in self.config.get("extra_prefs")]
-            )
+            options.extend([f"--setpref={i}" for i in self.config.get("extra_prefs")])
         if self.config.get("environment"):
-            options.extend(
-                ["--setenv={}".format(i) for i in self.config.get("environment")]
-            )
+            options.extend([f"--setenv={i}" for i in self.config.get("environment")])
         if self.config.get("enable_marionette_trace", False):
             options.extend(["--enable-marionette-trace"])
         if self.config.get("browser_cycles"):
@@ -1099,7 +1098,7 @@ class Raptor(
         if self.config.get("extra_summary_methods"):
             options.extend(
                 [
-                    "--extra-summary-methods={}".format(method)
+                    f"--extra-summary-methods={method}"
                     for method in self.config.get("extra_summary_methods")
                 ]
             )
@@ -1236,7 +1235,8 @@ class Raptor(
 
         modules = ["pip>=1.5"]
 
-        # Add modules required for visual metrics
+        # Add modules required for visual metrics. Packages with non-Python
+        # components are particularly fussy about python version.
         py3_minor = sys.version_info.minor
         if py3_minor <= 7:
             modules.extend(
@@ -1248,7 +1248,7 @@ class Raptor(
                     "opencv-python==4.5.4.60",
                 ]
             )
-        else:  # python version >= 3.8
+        elif py3_minor <= 11:
             modules.extend(
                 [
                     "numpy==1.23.5",
@@ -1256,6 +1256,16 @@ class Raptor(
                     "scipy==1.9.3",
                     "pyssim==0.4",
                     "opencv-python==4.6.0.66",
+                ]
+            )
+        else:  # python version >= 3.12
+            modules.extend(
+                [
+                    "numpy==2.2.3",
+                    "Pillow==11.1.0",
+                    "scipy==1.15.2",
+                    "pyssim==0.7",
+                    "opencv-python==4.11.0.86",
                 ]
             )
 
@@ -1321,7 +1331,11 @@ class Raptor(
                     installer_path = self.installer_path
 
                 self.info(f"Installing APK from: {installer_path}")
-                self.install_android_app(str(installer_path))
+                if self.app == "fenix":
+                    self.info("Installing Fenix APK with baseline profile")
+                    self.device.install_app_baseline_profile(installer_path)
+                else:
+                    self.install_android_app(str(installer_path))
             else:
                 super(Raptor, self).install()
 
@@ -1367,6 +1381,9 @@ class Raptor(
         # mitmproxy needs path to mozharness when installing the cert, and tooltool
         env["SCRIPTSPATH"] = scripts_path
         env["EXTERNALTOOLSPATH"] = external_tools_path
+
+        # xpcshell may come from local build, or fetched from build artifacts in
+        # the case of CI.
         env["XPCSHELL_PATH"] = os.path.join(
             self.query_abs_dirs()["abs_test_install_dir"], "bin", "xpcshell.exe"
         )
@@ -1379,6 +1396,17 @@ class Raptor(
             )
             copyfile(env["XPCSHELL_PATH"], dest)
             env["XPCSHELL_PATH"] = dest
+        if self.run_local and self.obj_path:
+            env["XPCSHELL_PATH"] = os.path.join(
+                self.obj_path, "dist", "bin", "xpcshell.exe"
+            )
+
+        if not self.run_local:
+            env["MOZ_INTERNAL_UPLOAD_DIR"] = os.path.join(
+                os.path.dirname(env["MOZ_UPLOAD_DIR"]), "perftest"
+            )
+            if not os.path.exists(env["MOZ_INTERNAL_UPLOAD_DIR"]):
+                os.makedirs(env["MOZ_INTERNAL_UPLOAD_DIR"])
 
         # Needed to load unsigned Raptor WebExt on release builds
         if self.is_release_build:

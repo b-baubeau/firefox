@@ -19,8 +19,6 @@
 #  include "jit/arm/CodeGenerator-arm.h"
 #elif defined(JS_CODEGEN_ARM64)
 #  include "jit/arm64/CodeGenerator-arm64.h"
-#elif defined(JS_CODEGEN_MIPS32)
-#  include "jit/mips32/CodeGenerator-mips32.h"
 #elif defined(JS_CODEGEN_MIPS64)
 #  include "jit/mips64/CodeGenerator-mips64.h"
 #elif defined(JS_CODEGEN_LOONG64)
@@ -49,43 +47,10 @@ class WarpSnapshot;
 template <typename Fn, Fn fn, class ArgSeq, class StoreOutputTo>
 class OutOfLineCallVM;
 
-enum class SwitchTableType { Inline, OutOfLine };
-
-template <SwitchTableType tableType>
-class OutOfLineSwitch;
 class OutOfLineTestObject;
-class OutOfLineNewArray;
-class OutOfLineNewObject;
-class CheckOverRecursedFailure;
-class OutOfLineUnboxFloatingPoint;
-class OutOfLineStoreElementHole;
-class OutOfLineTypeOfV;
-class OutOfLineTypeOfIsNonPrimitiveV;
-class OutOfLineTypeOfIsNonPrimitiveO;
-class OutOfLineUpdateCache;
 class OutOfLineICFallback;
 class OutOfLineCallPostWriteBarrier;
 class OutOfLineCallPostWriteElementBarrier;
-class OutOfLineElementPostWriteBarrier;
-class OutOfLineIsCallable;
-class OutOfLineIsConstructor;
-class OutOfLineRegExpMatcher;
-class OutOfLineRegExpSearcher;
-class OutOfLineRegExpExecMatch;
-class OutOfLineRegExpExecTest;
-class OutOfLineRegExpPrototypeOptimizable;
-class OutOfLineRegExpInstanceOptimizable;
-class OutOfLineNaNToZero;
-class OutOfLineResumableWasmTrap;
-class OutOfLineAbortingWasmTrap;
-class OutOfLineGuardNumberToIntPtrIndex;
-class OutOfLineBoxNonStrictThis;
-class OutOfLineArrayPush;
-class OutOfLineAtomizeSlot;
-class OutOfLineWasmCallPostWriteBarrierImmediate;
-class OutOfLineWasmCallPostWriteBarrierIndex;
-class OutOfLineWasmNewStruct;
-class OutOfLineWasmNewArray;
 
 class CodeGenerator final : public CodeGeneratorSpecific {
   // Warp snapshot. This is nullptr for Wasm compilations.
@@ -121,7 +86,8 @@ class CodeGenerator final : public CodeGeneratorSpecific {
 
  public:
   CodeGenerator(MIRGenerator* gen, LIRGraph* graph,
-                MacroAssembler* masm = nullptr);
+                MacroAssembler* masm = nullptr,
+                const wasm::CodeMetadata* wasmCodeMeta = nullptr);
   ~CodeGenerator();
 
   [[nodiscard]] bool generate(const WarpSnapshot* snapshot);
@@ -151,35 +117,11 @@ class CodeGenerator final : public CodeGeneratorSpecific {
   void visitOutOfLineCallVM(
       OutOfLineCallVM<Fn, fn, ArgSeq, StoreOutputTo>* ool);
 
-  void visitOutOfLineRegExpMatcher(OutOfLineRegExpMatcher* ool);
-  void visitOutOfLineRegExpSearcher(OutOfLineRegExpSearcher* ool);
-  void visitOutOfLineRegExpExecMatch(OutOfLineRegExpExecMatch* ool);
-  void visitOutOfLineRegExpExecTest(OutOfLineRegExpExecTest* ool);
-  void visitOutOfLineRegExpPrototypeOptimizable(
-      OutOfLineRegExpPrototypeOptimizable* ool);
-  void visitOutOfLineRegExpInstanceOptimizable(
-      OutOfLineRegExpInstanceOptimizable* ool);
+  void emitIsCallableOOL(Register object, Register output);
 
-  void visitOutOfLineTypeOfV(OutOfLineTypeOfV* ool);
-  void visitOutOfLineTypeOfIsNonPrimitiveV(OutOfLineTypeOfIsNonPrimitiveV* ool);
-  void visitOutOfLineTypeOfIsNonPrimitiveO(OutOfLineTypeOfIsNonPrimitiveO* ool);
-
-  template <SwitchTableType tableType>
-  void visitOutOfLineSwitch(OutOfLineSwitch<tableType>* ool);
-
-  void visitOutOfLineIsCallable(OutOfLineIsCallable* ool);
-  void visitOutOfLineIsConstructor(OutOfLineIsConstructor* ool);
-
-  void visitOutOfLineNaNToZero(OutOfLineNaNToZero* ool);
-
-  void visitOutOfLineResumableWasmTrap(OutOfLineResumableWasmTrap* ool);
-  void visitOutOfLineAbortingWasmTrap(OutOfLineAbortingWasmTrap* ool);
-  void visitCheckOverRecursedFailure(CheckOverRecursedFailure* ool);
-
-  void visitOutOfLineUnboxFloatingPoint(OutOfLineUnboxFloatingPoint* ool);
-  void visitOutOfLineStoreElementHole(OutOfLineStoreElementHole* ool);
-
-  void visitOutOfLineBoxNonStrictThis(OutOfLineBoxNonStrictThis* ool);
+  void emitResumableWasmTrapOOL(LInstruction* lir, size_t framePushed,
+                                const wasm::TrapSiteDesc& trapSiteDesc,
+                                wasm::Trap trap);
 
   void visitOutOfLineICFallback(OutOfLineICFallback* ool);
 
@@ -187,34 +129,15 @@ class CodeGenerator final : public CodeGeneratorSpecific {
   void visitOutOfLineCallPostWriteElementBarrier(
       OutOfLineCallPostWriteElementBarrier* ool);
 
-  void visitOutOfLineElementPostWriteBarrier(
-      OutOfLineElementPostWriteBarrier* ool);
-
-  void visitOutOfLineNewArray(OutOfLineNewArray* ool);
-  void visitOutOfLineNewObject(OutOfLineNewObject* ool);
-
-  void visitOutOfLineGuardNumberToIntPtrIndex(
-      OutOfLineGuardNumberToIntPtrIndex* ool);
-
-  void visitOutOfLineArrayPush(OutOfLineArrayPush* ool);
-
-  void visitOutOfLineAtomizeSlot(OutOfLineAtomizeSlot* ool);
-
-  void visitOutOfLineWasmCallPostWriteBarrierImmediate(
-      OutOfLineWasmCallPostWriteBarrierImmediate* ool);
-  void visitOutOfLineWasmCallPostWriteBarrierIndex(
-      OutOfLineWasmCallPostWriteBarrierIndex* ool);
-
   void callWasmStructAllocFun(LInstruction* lir, wasm::SymbolicAddress fun,
-                              Register typeDefData, Register output,
+                              Register typeDefData, Register allocSite,
+                              Register output,
                               const wasm::TrapSiteDesc& trapSiteDesc);
-  void visitOutOfLineWasmNewStruct(OutOfLineWasmNewStruct* ool);
 
   void callWasmArrayAllocFun(LInstruction* lir, wasm::SymbolicAddress fun,
                              Register numElements, Register typeDefData,
-                             Register output,
+                             Register allocSite, Register output,
                              const wasm::TrapSiteDesc& trapSiteDesc);
-  void visitOutOfLineWasmNewArray(OutOfLineWasmNewArray* ool);
 
 #ifdef ENABLE_WASM_JSPI
   void callWasmUpdateSuspenderState(wasm::UpdateSuspenderStateAction kind,
@@ -236,7 +159,7 @@ class CodeGenerator final : public CodeGeneratorSpecific {
 
   void emitElementPostWriteBarrier(MInstruction* mir,
                                    const LiveRegisterSet& liveVolatileRegs,
-                                   Register obj, const LAllocation* index,
+                                   Register obj, Register index,
                                    Register scratch,
                                    const ConstantOrRegister& val,
                                    int32_t indexDiff = 0);
@@ -304,6 +227,18 @@ class CodeGenerator final : public CodeGeneratorSpecific {
 
   static RegisterOrInt32 ToRegisterOrInt32(const LAllocation* allocation);
 
+  using AddressOrBaseIndex = mozilla::Variant<Address, BaseIndex>;
+
+  static AddressOrBaseIndex ToAddressOrBaseIndex(Register elements,
+                                                 const LAllocation* index,
+                                                 Scalar::Type type);
+
+  using AddressOrBaseObjectElementIndex =
+      mozilla::Variant<Address, BaseObjectElementIndex>;
+
+  static AddressOrBaseObjectElementIndex ToAddressOrBaseObjectElementIndex(
+      Register elements, const LAllocation* index);
+
 #ifdef DEBUG
   void emitAssertArgumentsSliceBounds(const RegisterOrInt32& begin,
                                       const RegisterOrInt32& count,
@@ -321,9 +256,6 @@ class CodeGenerator final : public CodeGeneratorSpecific {
                   Register output);
 
   void emitInstanceOf(LInstruction* ins, Register protoReg);
-
-  void loadJSScriptForBlock(MBasicBlock* block, Register reg);
-  void loadOutermostJSScript(Register reg);
 
 #ifdef DEBUG
   void emitAssertResultV(const ValueOperand output, const MDefinition* mir);
@@ -363,21 +295,24 @@ class CodeGenerator final : public CodeGeneratorSpecific {
                         Register output, Register maybeTemp,
                         Register64 maybeTemp64 = Register64::Invalid());
 
+  void emitCallMegamorphicGetter(LInstruction* lir,
+                                 ValueOperand accessorAndOutput, Register obj,
+                                 Register calleeScratch, Register argcScratch,
+                                 Label* nullGetter);
+
   template <size_t NumDefs>
   void emitIonToWasmCallBase(LIonToWasmCallBase<NumDefs>* lir);
 
   IonScriptCounts* maybeCreateScriptCounts();
 
-  void emitWasmCompareAndSelect(LWasmCompareAndSelect* ins);
-
-  template <typename InstructionWithMaybeTrapSite, class AddressOrBaseIndex>
+  template <typename InstructionWithMaybeTrapSite, class AddressOrBaseIndexT>
   void emitWasmValueLoad(InstructionWithMaybeTrapSite* ins, MIRType type,
-                         MWideningOp wideningOp, AddressOrBaseIndex addr,
+                         MWideningOp wideningOp, AddressOrBaseIndexT addr,
                          AnyRegister dst);
-  template <typename InstructionWithMaybeTrapSite, class AddressOrBaseIndex>
+  template <typename InstructionWithMaybeTrapSite, class AddressOrBaseIndexT>
   void emitWasmValueStore(InstructionWithMaybeTrapSite* ins, MIRType type,
                           MNarrowingOp narrowingOp, AnyRegister src,
-                          AddressOrBaseIndex addr);
+                          AddressOrBaseIndexT addr);
 
   void testValueTruthyForType(JSValueType type, ScratchTagScope& tag,
                               const ValueOperand& value, Register tempToUnbox,
@@ -423,12 +358,9 @@ class CodeGenerator final : public CodeGeneratorSpecific {
                                    Label* ifDoesntEmulateUndefined,
                                    Register scratch, OutOfLineTestObject* ool);
 
-  void emitStoreElementTyped(const LAllocation* value, MIRType valueType,
-                             Register elements, const LAllocation* index);
-
   // Bailout if an element about to be written to is a hole.
-  void emitStoreHoleCheck(Register elements, const LAllocation* index,
-                          LSnapshot* snapshot);
+  void emitStoreHoleCheck(Address dest, LSnapshot* snapshot);
+  void emitStoreHoleCheck(BaseObjectElementIndex dest, LSnapshot* snapshot);
 
   void emitAssertRangeI(MIRType type, const Range* r, Register input);
   void emitAssertRangeD(const Range* r, FloatRegister input,
@@ -450,7 +382,21 @@ class CodeGenerator final : public CodeGeneratorSpecific {
     NurseryObjectLabel(CodeOffset offset, uint32_t nurseryIndex)
         : offset(offset), nurseryIndex(nurseryIndex) {}
   };
-  Vector<NurseryObjectLabel, 0, JitAllocPolicy> ionNurseryObjectLabels_;
+  Vector<NurseryObjectLabel, 0, JitAllocPolicy> nurseryObjectLabels_;
+
+  // Like NurseryObjectLabel but for Values. The Values in the IonScript will be
+  // stored in the constants-list so this also stores the constantPoolIndex for
+  // that list.
+  struct NurseryValueLabel {
+    CodeOffset offset;
+    uint32_t nurseryIndex;
+    uint32_t constantPoolIndex = UINT32_MAX;
+    NurseryValueLabel(CodeOffset offset, uint32_t nurseryIndex)
+        : offset(offset), nurseryIndex(nurseryIndex) {}
+  };
+  Vector<NurseryValueLabel, 0, JitAllocPolicy> nurseryValueLabels_;
+
+  Address getNurseryValueAddress(ValueOrNurseryValueIndex val, Register reg);
 
   void branchIfInvalidated(Register temp, Label* invalidated);
 
@@ -458,12 +404,11 @@ class CodeGenerator final : public CodeGeneratorSpecific {
   void emitDebugResultChecks(LInstruction* ins);
   void emitGCThingResultChecks(LInstruction* lir, MDefinition* mir);
   void emitValueResultChecks(LInstruction* lir, MDefinition* mir);
+  void emitWasmAnyrefResultChecks(LInstruction* lir, MDefinition* mir);
 #endif
 
   // Script counts created during code generation.
   IonScriptCounts* scriptCounts_;
-
-  IonPerfSpewer perfSpewer_;
 
   // Total Ion compilation time.
   mozilla::TimeDuration compileTime_;
@@ -486,6 +431,9 @@ class CodeGenerator final : public CodeGeneratorSpecific {
   // Register a dependency on the HasSeenObjectEmulateUndefined fuse.
   bool addHasSeenObjectEmulateUndefinedFuseDependency();
 
+  // Register a dependency on the HasSeenArrayExceedsInt32Length fuse.
+  bool addHasSeenArrayExceedsInt32LengthFuseDependency();
+
   // Return true if the fuse is intact, and if the fuse is intact note the
   // dependency
   bool hasSeenObjectEmulateUndefinedFuseIntactAndDependencyNoted() {
@@ -497,46 +445,14 @@ class CodeGenerator final : public CodeGeneratorSpecific {
     }
     return false;
   }
-};
 
-class OutOfLineResumableWasmTrap : public OutOfLineCodeBase<CodeGenerator> {
-  LInstruction* lir_;
-  size_t framePushed_;
-  wasm::TrapSiteDesc trapSiteDesc_;
-  wasm::Trap trap_;
-
- public:
-  OutOfLineResumableWasmTrap(LInstruction* lir, size_t framePushed,
-                             const wasm::TrapSiteDesc& trapSiteDesc,
-                             wasm::Trap trap)
-      : lir_(lir),
-        framePushed_(framePushed),
-        trapSiteDesc_(trapSiteDesc),
-        trap_(trap) {}
-
-  void accept(CodeGenerator* codegen) override {
-    codegen->visitOutOfLineResumableWasmTrap(this);
+  bool hasSeenArrayExceedsInt32LengthFuseIntactAndDependencyNoted() {
+    bool intact = gen->outerInfo().hasSeenArrayExceedsInt32LengthFuseIntact();
+    if (intact) {
+      return addHasSeenArrayExceedsInt32LengthFuseDependency();
+    }
+    return false;
   }
-  LInstruction* lir() const { return lir_; }
-  size_t framePushed() const { return framePushed_; }
-  const wasm::TrapSiteDesc& trapSiteDesc() const { return trapSiteDesc_; }
-  wasm::Trap trap() const { return trap_; }
-};
-
-class OutOfLineAbortingWasmTrap : public OutOfLineCodeBase<CodeGenerator> {
-  wasm::TrapSiteDesc trapSiteDesc_;
-  wasm::Trap trap_;
-
- public:
-  OutOfLineAbortingWasmTrap(const wasm::TrapSiteDesc& trapSiteDesc,
-                            wasm::Trap trap)
-      : trapSiteDesc_(trapSiteDesc), trap_(trap) {}
-
-  void accept(CodeGenerator* codegen) override {
-    codegen->visitOutOfLineAbortingWasmTrap(this);
-  }
-  const wasm::TrapSiteDesc& trapSiteDesc() const { return trapSiteDesc_; }
-  wasm::Trap trap() const { return trap_; }
 };
 
 }  // namespace jit

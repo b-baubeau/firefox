@@ -10,7 +10,6 @@ import sys
 import time
 
 import mozinfo
-import six
 from mozprocess import ProcessHandler
 
 from mozproxy.backends.base import Playback
@@ -61,7 +60,7 @@ class Mitmproxy(Playback):
                 )
                 raise Exception("Please provide a playback_files list.")
 
-            if not isinstance(self.config.get("recording_file"), six.string_types):
+            if not isinstance(self.config.get("recording_file"), str):
                 LOG.error("recording_file argument type is not str!")
                 raise Exception("recording_file argument type invalid!")
 
@@ -96,6 +95,7 @@ class Mitmproxy(Playback):
         # when running locally it comes from obj_path via mozharness/mach
         if self.config.get("obj_path") is not None:
             self.mozproxy_dir = self.config.get("obj_path")
+            self.upload_dir = os.environ.get("MOZ_UPLOAD_DIR", self.mozproxy_dir)
         else:
             # in production it is ../tasks/task_N/build/, in production that dir
             # is not available as an envvar, however MOZ_UPLOAD_DIR is set as
@@ -104,8 +104,10 @@ class Mitmproxy(Playback):
                 os.path.dirname(os.environ["MOZ_UPLOAD_DIR"])
             )
 
+            # Set the upload dir to the internal storage
+            self.upload_dir = os.environ.get("MOZ_INTERNAL_UPLOAD_DIR")
+
         self.mozproxy_dir = os.path.join(self.mozproxy_dir, "testing", "mozproxy")
-        self.upload_dir = os.environ.get("MOZ_UPLOAD_DIR", self.mozproxy_dir)
 
         LOG.info(
             "mozproxy_dir used for mitmproxy downloads and exe files: %s"
@@ -475,5 +477,5 @@ class Mitmproxy(Playback):
             s.shutdown(socket.SHUT_RDWR)
             s.close()
             return True
-        except socket.error:
+        except OSError:
             return False

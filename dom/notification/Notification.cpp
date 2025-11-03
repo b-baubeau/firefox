@@ -8,191 +8,35 @@
 
 #include <utility>
 
-#include "mozilla/BasePrincipal.h"
-#include "mozilla/Components.h"
+#include "Navigator.h"
+#include "NotificationUtils.h"
 #include "mozilla/Encoding.h"
-#include "mozilla/EventStateManager.h"
 #include "mozilla/HoldDropJSObjects.h"
-#include "mozilla/JSONStringWriteFuncs.h"
 #include "mozilla/OwningNonNull.h"
 #include "mozilla/StaticPrefs_dom.h"
-#include "mozilla/Unused.h"
 #include "mozilla/dom/BindingUtils.h"
-#include "mozilla/dom/ContentChild.h"
 #include "mozilla/dom/Document.h"
-#include "mozilla/dom/Promise.h"
 #include "mozilla/dom/Promise-inl.h"
-#include "mozilla/dom/PromiseWorkerProxy.h"
-#include "mozilla/dom/QMResult.h"
+#include "mozilla/dom/Promise.h"
 #include "mozilla/dom/RootedDictionary.h"
 #include "mozilla/dom/ServiceWorkerGlobalScopeBinding.h"
-#include "mozilla/dom/ServiceWorkerUtils.h"
 #include "mozilla/dom/WorkerRunnable.h"
 #include "mozilla/dom/WorkerScope.h"
-#include "mozilla/dom/quota/ResultExtensions.h"
+#include "mozilla/glean/DomNotificationMetrics.h"
 #include "mozilla/ipc/BackgroundChild.h"
 #include "mozilla/ipc/BackgroundUtils.h"
 #include "mozilla/ipc/PBackgroundChild.h"
-#include "Navigator.h"
-#include "NotificationUtils.h"
 #include "nsContentPermissionHelper.h"
 #include "nsContentUtils.h"
-#include "nsFocusManager.h"
-#include "nsIAlertsService.h"
+#include "nsGlobalWindowInner.h"
 #include "nsIContentPermissionPrompt.h"
-#include "nsILoadContext.h"
-#include "nsINotificationStorage.h"
-#include "nsIPermission.h"
-#include "nsIPermissionManager.h"
 #include "nsIScriptError.h"
-#include "nsIServiceWorkerManager.h"
-#include "nsIUUIDGenerator.h"
 #include "nsNetUtil.h"
-#include "nsProxyRelease.h"
-#include "nsServiceManagerUtils.h"
 #include "nsStructuredCloneContainer.h"
-#include "nsThreadUtils.h"
-#include "nsXULAppAPI.h"
 
 namespace mozilla::dom {
 
 using namespace notification;
-
-struct NotificationStrings {
-  const nsString mID;
-  const nsString mTitle;
-  const nsString mDir;
-  const nsString mLang;
-  const nsString mBody;
-  const nsString mTag;
-  const nsString mIcon;
-  const nsString mData;
-  const nsString mServiceWorkerRegistrationScope;
-};
-
-class ScopeCheckingGetCallback : public nsINotificationStorageCallback {
-  const nsString mScope;
-
- public:
-  explicit ScopeCheckingGetCallback(const nsAString& aScope) : mScope(aScope) {}
-
-  NS_IMETHOD Handle(const nsAString& aID, const nsAString& aTitle,
-                    const nsAString& aDir, const nsAString& aLang,
-                    const nsAString& aBody, const nsAString& aTag,
-                    const nsAString& aIcon, const nsAString& aData,
-                    const nsAString& aServiceWorkerRegistrationScope) final {
-    AssertIsOnMainThread();
-    MOZ_ASSERT(!aID.IsEmpty());
-
-    // Skip scopes that don't match when called from getNotifications().
-    if (!mScope.IsEmpty() && !mScope.Equals(aServiceWorkerRegistrationScope)) {
-      return NS_OK;
-    }
-
-    NotificationStrings strings = {
-        nsString(aID),
-        nsString(aTitle),
-        nsString(aDir),
-        nsString(aLang),
-        nsString(aBody),
-        nsString(aTag),
-        nsString(aIcon),
-        nsString(aData),
-        nsString(aServiceWorkerRegistrationScope),
-    };
-
-    mStrings.AppendElement(std::move(strings));
-    return NS_OK;
-  }
-
-  NS_IMETHOD Done() override = 0;
-
- protected:
-  virtual ~ScopeCheckingGetCallback() = default;
-
-  nsTArray<NotificationStrings> mStrings;
-};
-
-class NotificationStorageCallback final : public ScopeCheckingGetCallback {
- public:
-  NS_DECL_CYCLE_COLLECTING_ISUPPORTS
-  NS_DECL_CYCLE_COLLECTION_CLASS(NotificationStorageCallback)
-
-  NotificationStorageCallback(nsIGlobalObject* aWindow, const nsAString& aScope,
-                              Promise* aPromise)
-      : ScopeCheckingGetCallback(aScope), mWindow(aWindow), mPromise(aPromise) {
-    AssertIsOnMainThread();
-    MOZ_ASSERT(aWindow);
-    MOZ_ASSERT(aPromise);
-  }
-
-  NS_IMETHOD Done() final {
-    AutoTArray<RefPtr<Notification>, 5> notifications;
-
-    for (uint32_t i = 0; i < mStrings.Length(); ++i) {
-      auto result = Notification::ConstructFromFields(
-          mWindow, mStrings[i].mID, mStrings[i].mTitle, mStrings[i].mDir,
-          mStrings[i].mLang, mStrings[i].mBody, mStrings[i].mTag,
-          mStrings[i].mIcon, mStrings[i].mData,
-          mStrings[i].mServiceWorkerRegistrationScope);
-      if (result.isErr()) {
-        continue;
-      }
-      RefPtr<Notification> n = result.unwrap();
-      notifications.AppendElement(n.forget());
-    }
-
-    mPromise->MaybeResolve(notifications);
-    return NS_OK;
-  }
-
- private:
-  virtual ~NotificationStorageCallback() = default;
-
-  nsCOMPtr<nsIGlobalObject> mWindow;
-  RefPtr<Promise> mPromise;
-  const nsString mScope;
-};
-
-NS_IMPL_CYCLE_COLLECTING_ADDREF(NotificationStorageCallback)
-NS_IMPL_CYCLE_COLLECTING_RELEASE(NotificationStorageCallback)
-NS_IMPL_CYCLE_COLLECTION(NotificationStorageCallback, mWindow, mPromise);
-
-NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(NotificationStorageCallback)
-  NS_INTERFACE_MAP_ENTRY(nsINotificationStorageCallback)
-  NS_INTERFACE_MAP_ENTRY(nsISupports)
-NS_INTERFACE_MAP_END
-
-class NotificationGetRunnable final : public Runnable {
-  bool mIsPrivate;
-  const nsString mOrigin;
-  const nsString mTag;
-  nsCOMPtr<nsINotificationStorageCallback> mCallback;
-
- public:
-  NotificationGetRunnable(const nsAString& aOrigin, const nsAString& aTag,
-                          nsINotificationStorageCallback* aCallback,
-                          bool aIsPrivate)
-      : Runnable("NotificationGetRunnable"),
-        mIsPrivate(aIsPrivate),
-        mOrigin(aOrigin),
-        mTag(aTag),
-        mCallback(aCallback) {}
-
-  NS_IMETHOD
-  Run() override {
-    nsCOMPtr<nsINotificationStorage> notificationStorage =
-        GetNotificationStorage(mIsPrivate);
-    if (NS_WARN_IF(!notificationStorage)) {
-      return NS_ERROR_UNEXPECTED;
-    }
-
-    nsresult rv = notificationStorage->Get(mOrigin, mTag, mCallback);
-    // XXXnsm Is it guaranteed mCallback will be called in case of failure?
-    Unused << NS_WARN_IF(NS_FAILED(rv));
-    return rv;
-  }
-};
 
 class NotificationPermissionRequest : public ContentPermissionRequestBase,
                                       public nsIRunnable,
@@ -268,31 +112,6 @@ class GetPermissionRunnable final : public WorkerMainThreadRunnable {
 };
 
 }  // anonymous namespace
-
-// Subclass that can be directly dispatched to child workers from the main
-// thread.
-class NotificationWorkerRunnable : public MainThreadWorkerRunnable {
- protected:
-  explicit NotificationWorkerRunnable(
-      WorkerPrivate* aWorkerPrivate,
-      const char* aName = "NotificationWorkerRunnable")
-      : MainThreadWorkerRunnable(aName) {}
-
-  bool WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override {
-    aWorkerPrivate->AssertIsOnWorkerThread();
-    // WorkerScope might start dying at the moment. And WorkerRunInternal()
-    // should not be executed once WorkerScope is dying, since
-    // WorkerRunInternal() might access resources which already been freed
-    // during WorkerRef::Notify().
-    if (aWorkerPrivate->GlobalScope() &&
-        !aWorkerPrivate->GlobalScope()->IsDying()) {
-      WorkerRunInternal(aWorkerPrivate);
-    }
-    return true;
-  }
-
-  virtual void WorkerRunInternal(WorkerPrivate* aWorkerPrivate) = 0;
-};
 
 NS_IMPL_CYCLE_COLLECTION_INHERITED(NotificationPermissionRequest,
                                    ContentPermissionRequestBase, mCallback)
@@ -410,24 +229,13 @@ bool Notification::PrefEnabled(JSContext* aCx, JSObject* aObj) {
   return StaticPrefs::dom_webnotifications_enabled();
 }
 
-Notification::Notification(nsIGlobalObject* aGlobal, const nsAString& aID,
-                           const nsAString& aTitle, const nsAString& aBody,
-                           NotificationDirection aDir, const nsAString& aLang,
-                           const nsAString& aTag, const nsAString& aIconUrl,
-                           bool aRequireInteraction, bool aSilent,
-                           nsTArray<uint32_t>&& aVibrate)
+Notification::Notification(nsIGlobalObject* aGlobal,
+                           const IPCNotification& aIPCNotification,
+                           const nsAString& aScope)
     : DOMEventTargetHelper(aGlobal),
-      mID(aID),
-      mTitle(aTitle),
-      mBody(aBody),
-      mDir(aDir),
-      mLang(aLang),
-      mTag(aTag),
-      mIconUrl(aIconUrl),
-      mRequireInteraction(aRequireInteraction),
-      mSilent(aSilent),
-      mVibrate(std::move(aVibrate)),
-      mData(JS::NullValue()) {
+      mIPCNotification(aIPCNotification),
+      mData(JS::NullValue()),
+      mScope(aScope) {
   KeepAliveIfHasListenersFor(nsGkAtoms::onclick);
   KeepAliveIfHasListenersFor(nsGkAtoms::onshow);
   KeepAliveIfHasListenersFor(nsGkAtoms::onerror);
@@ -450,8 +258,8 @@ already_AddRefed<Notification> Notification::Constructor(
   }
 
   nsCOMPtr<nsIGlobalObject> global = do_QueryInterface(aGlobal.GetAsSupports());
-  RefPtr<Notification> notification =
-      Create(aGlobal.Context(), global, aTitle, aOptions, u""_ns, aRv);
+  RefPtr<Notification> notification = ValidateAndCreate(
+      aGlobal.Context(), global, aTitle, aOptions, u""_ns, aRv);
   if (NS_WARN_IF(aRv.Failed())) {
     return nullptr;
   }
@@ -481,32 +289,33 @@ already_AddRefed<Notification> Notification::Constructor(
   return notification.forget();
 }
 
+// NOTE(krosylight): Maybe move this check to the parent process?
+Result<Ok, nsresult> ValidateBase64Data(const nsAString& aData) {
+  if (aData.IsEmpty()) {
+    return Ok();
+  }
+
+  // To and from to ensure it is valid base64.
+  RefPtr<nsStructuredCloneContainer> container =
+      new nsStructuredCloneContainer();
+  MOZ_TRY(container->InitFromBase64(aData, JS_STRUCTURED_CLONE_VERSION));
+
+  nsString result;
+  MOZ_TRY(container->GetDataAsBase64(result));
+
+  return Ok();
+}
+
 // static
-Result<already_AddRefed<Notification>, QMResult>
-Notification::ConstructFromFields(
-    nsIGlobalObject* aGlobal, const nsAString& aID, const nsAString& aTitle,
-    const nsAString& aDir, const nsAString& aLang, const nsAString& aBody,
-    const nsAString& aTag, const nsAString& aIcon, const nsAString& aData,
+Result<already_AddRefed<Notification>, nsresult> Notification::ConstructFromIPC(
+    nsIGlobalObject* aGlobal, const IPCNotification& aIPCNotification,
     const nsAString& aServiceWorkerRegistrationScope) {
   MOZ_ASSERT(aGlobal);
 
-  RootedDictionary<NotificationOptions> options(RootingCx());
-  options.mDir = StringToEnum<NotificationDirection>(aDir).valueOr(
-      NotificationDirection::Auto);
-  options.mLang = aLang;
-  options.mBody = aBody;
-  options.mTag = aTag;
-  options.mIcon = aIcon;
-  IgnoredErrorResult rv;
-  RefPtr<Notification> notification =
-      CreateInternal(aGlobal, aID, aTitle, options, rv);
-  if (NS_WARN_IF(rv.Failed())) {
-    return Err(ToQMResult(NS_ERROR_FAILURE));
-  }
+  MOZ_TRY(ValidateBase64Data(aIPCNotification.options().dataSerialized()));
 
-  QM_TRY(notification->InitFromBase64(aData));
-
-  notification->SetScope(aServiceWorkerRegistrationScope);
+  RefPtr<Notification> notification = new Notification(
+      aGlobal, aIPCNotification, aServiceWorkerRegistrationScope);
 
   return notification.forget();
 }
@@ -519,29 +328,39 @@ void Notification::MaybeNotifyClose() {
   DispatchTrustedEvent(u"close"_ns);
 }
 
-// https://notifications.spec.whatwg.org/#create-a-notification
-already_AddRefed<Notification> Notification::CreateInternal(
-    nsIGlobalObject* aGlobal, const nsAString& aID, const nsAString& aTitle,
-    const NotificationOptions& aOptions, ErrorResult& aRv) {
-  nsresult rv;
-  nsString id;
-  if (!aID.IsEmpty()) {
-    id = aID;
-  } else {
-    nsCOMPtr<nsIUUIDGenerator> uuidgen =
-        do_GetService("@mozilla.org/uuid-generator;1");
-    NS_ENSURE_TRUE(uuidgen, nullptr);
-    nsID uuid;
-    rv = uuidgen->GenerateUUIDInPlace(&uuid);
-    NS_ENSURE_SUCCESS(rv, nullptr);
+static Result<nsString, nsresult> SerializeDataAsBase64(
+    JSContext* aCx, JS::Handle<JS::Value> aData) {
+  if (aData.isNull()) {
+    return nsString();
+  }
+  RefPtr<nsStructuredCloneContainer> dataObjectContainer =
+      new nsStructuredCloneContainer();
+  MOZ_TRY(dataObjectContainer->InitFromJSVal(aData, aCx));
 
-    char buffer[NSID_LENGTH];
-    uuid.ToProvidedString(buffer);
-    NS_ConvertASCIItoUTF16 convertedID(buffer);
-    id = convertedID;
+  nsString result;
+  MOZ_TRY(dataObjectContainer->GetDataAsBase64(result));
+
+  return result;
+}
+
+/* static */
+// https://notifications.spec.whatwg.org/#create-a-notification
+already_AddRefed<Notification> Notification::ValidateAndCreate(
+    JSContext* aCx, nsIGlobalObject* aGlobal, const nsAString& aTitle,
+    const NotificationOptions& aOptions, const nsAString& aScope,
+    ErrorResult& aRv) {
+  MOZ_ASSERT(aGlobal);
+
+  // Step 4: Set notification’s data to
+  // StructuredSerializeForStorage(options["data"]).
+  JS::Rooted<JS::Value> data(aCx, aOptions.mData);
+  Result<nsString, nsresult> dataResult = SerializeDataAsBase64(aCx, data);
+  if (dataResult.isErr()) {
+    aRv = dataResult.unwrapErr();
+    return nullptr;
   }
 
-  // Step 20: Set notification’s silent preference to options["silent"].
+  // Step 17: Set notification’s silent preference to options["silent"].
   bool silent = false;
   if (StaticPrefs::dom_webnotifications_silent_enabled()) {
     silent = aOptions.mSilent;
@@ -550,7 +369,7 @@ already_AddRefed<Notification> Notification::CreateInternal(
   nsTArray<uint32_t> vibrate;
   if (StaticPrefs::dom_webnotifications_vibrate_enabled() &&
       aOptions.mVibrate.WasPassed()) {
-    // Step 4: If options["silent"] is true and options["vibrate"] exists, then
+    // Step 2: If options["silent"] is true and options["vibrate"] exists, then
     // throw a TypeError.
     if (silent) {
       aRv.ThrowTypeError(
@@ -558,7 +377,7 @@ already_AddRefed<Notification> Notification::CreateInternal(
       return nullptr;
     }
 
-    // Step 17: If options["vibrate"] exists, then validate and normalize it and
+    // Step 14: If options["vibrate"] exists, then validate and normalize it and
     // set notification’s vibration pattern to the return value.
     const OwningUnsignedLongOrUnsignedLongSequence& value =
         aOptions.mVibrate.Value();
@@ -571,16 +390,43 @@ already_AddRefed<Notification> Notification::CreateInternal(
     }
   }
 
-  // Step 15: If options["icon"] exists, then parse it using baseURL, and if
+  // Step 12: If options["icon"] exists, then parse it using baseURL, and if
   // that does not return failure, set notification’s icon URL to the return
   // value. (Otherwise icon URL is not set.)
-  nsString iconUrl = aOptions.mIcon;
-  ResolveIconURL(aGlobal, iconUrl);
+  nsAutoString iconUrl;
+  ResolveIconURL(aGlobal, aOptions.mIcon, iconUrl);
 
-  RefPtr<Notification> notification = new Notification(
-      aGlobal, id, aTitle, aOptions.mBody, aOptions.mDir, aOptions.mLang,
-      aOptions.mTag, iconUrl, aOptions.mRequireInteraction, silent,
-      std::move(vibrate));
+  // Step 19: Set notification’s actions to « ».
+  nsTArray<IPCNotificationAction> actions;
+  if (StaticPrefs::dom_webnotifications_actions_enabled()) {
+    // Step 20: For each entry in options["actions"], up to the maximum number
+    // of actions supported (skip any excess entries):
+    for (const auto& entry : aOptions.mActions) {
+      // Step 20.1: Let action be a new notification action.
+      IPCNotificationAction action;
+      // Step 20.2: Set action’s name to entry["action"].
+      action.name() = entry.mAction;
+      // Step 20.3: Set action’s title to entry["title"].
+      action.title() = entry.mTitle;
+      // Step 20.4: (Skipping icon support, see
+      // https://github.com/whatwg/notifications/issues/233)
+      // Step 20.5: Append action to notification’s actions.
+      actions.AppendElement(std::move(action));
+      if (actions.Length() == kMaxActions) {
+        break;
+      }
+    }
+  }
+
+  IPCNotification ipcNotification(
+      nsString(), IPCNotificationOptions(
+                      nsString(aTitle), aOptions.mDir, nsString(aOptions.mLang),
+                      nsString(aOptions.mBody), nsString(aOptions.mTag),
+                      iconUrl, aOptions.mRequireInteraction, silent, vibrate,
+                      nsString(dataResult.unwrap()), std::move(actions)));
+
+  RefPtr<Notification> notification =
+      new Notification(aGlobal, ipcNotification, aScope);
   return notification.forget();
 }
 
@@ -621,7 +467,7 @@ bool Notification::RequestPermissionEnabledForScope(JSContext* aCx,
 // static
 already_AddRefed<Promise> Notification::RequestPermission(
     const GlobalObject& aGlobal,
-    const Optional<OwningNonNull<NotificationPermissionCallback> >& aCallback,
+    const Optional<OwningNonNull<NotificationPermissionCallback>>& aCallback,
     ErrorResult& aRv) {
   AssertIsOnMainThread();
 
@@ -711,241 +557,89 @@ NotificationPermission Notification::GetPermissionInternal(
                                    aWindow->IsSecureContext(), aPurpose);
 }
 
+uint32_t Notification::MaxActions(const GlobalObject& aGlobal) {
+  return kMaxActions;
+}
+
 nsresult Notification::ResolveIconURL(nsIGlobalObject* aGlobal,
-                                      nsString& aIconUrl) {
+                                      const nsAString& aIconUrl,
+                                      nsString& aDecodedUrl) {
   nsresult rv = NS_OK;
 
-  nsCOMPtr<nsIURI> baseUri = nullptr;
+  if (aIconUrl.IsEmpty()) {
+    return rv;
+  }
 
-  // XXXnsm If I understand correctly, the character encoding for resolving
-  // URIs in new specs is dictated by the URL spec, which states that unless
-  // the URL parser is passed an override encoding, the charset to be used is
-  // UTF-8. The new Notification icon/sound specification just says to use the
-  // Fetch API, where the Request constructor defers to URL parsing specifying
-  // the API base URL and no override encoding. So we've to use UTF-8 on
-  // workers, but for backwards compat keeping it document charset on main
-  // thread.
+  nsCOMPtr<nsIURI> baseUri = aGlobal->GetBaseURI();
+  if (!baseUri) {
+    return rv;
+  }
+
   auto encoding = UTF_8_ENCODING;
 
-  if (nsCOMPtr<nsPIDOMWindowInner> window = aGlobal->GetAsInnerWindow()) {
-    if (RefPtr<Document> doc = window->GetExtantDoc()) {
-      baseUri = doc->GetBaseURI();
-      encoding = doc->GetDocumentCharacterSet();
-    } else {
-      NS_WARNING("No document found for main thread notification!");
-      return NS_ERROR_FAILURE;
-    }
-  } else if (WorkerPrivate* workerPrivate = GetCurrentThreadWorkerPrivate()) {
-    baseUri = workerPrivate->GetBaseURI();
-  }
-
-  if (baseUri) {
-    if (aIconUrl.Length() > 0) {
-      nsCOMPtr<nsIURI> srcUri;
-      rv = NS_NewURI(getter_AddRefs(srcUri), aIconUrl, encoding, baseUri);
-      if (NS_SUCCEEDED(rv)) {
-        nsAutoCString src;
-        srcUri->GetSpec(src);
-        CopyUTF8toUTF16(src, aIconUrl);
+  // TODO(krosylight): Ultimately we can use UTF8String for icon definition of
+  // Web IDL when we remove this.
+  if (!StaticPrefs::dom_webnotifications_icon_encoding_utf8_enabled()) {
+    if (nsCOMPtr<nsPIDOMWindowInner> window = aGlobal->GetAsInnerWindow()) {
+      if (RefPtr<Document> doc = window->GetExtantDoc()) {
+        encoding = doc->GetDocumentCharacterSet();
+      } else {
+        NS_WARNING("No document found for main thread notification!");
+        return NS_ERROR_FAILURE;
       }
     }
   }
+
+  nsCOMPtr<nsIURI> srcUri;
+  rv = NS_NewURI(getter_AddRefs(srcUri), aIconUrl, encoding, baseUri);
+  if (NS_SUCCEEDED(rv)) {
+    nsAutoCString src;
+    srcUri->GetSpec(src);
+    // XXX(krosylight): We should be able to pass UTF8 as-is, or ideally the URI
+    // object itself.
+    CopyUTF8toUTF16(src, aDecodedUrl);
+  }
+
+  // TODO(krosylight): We should be able to remove the following when removing
+  // the non-UTF8 branch above.
+  if (encoding == UTF_8_ENCODING) {
+    return rv;
+  }
+
+  // If it was not UTF8, let's try UTF8 and see whether the result differs. If
+  // no difference is found then we can just use UTF8 everywhere.
+  // See: https://github.com/whatwg/notifications/issues/209
+  glean::web_notification::IconUrlEncodingLabel label =
+      glean::web_notification::IconUrlEncodingLabel::eNeitherWay;
+
+  nsCOMPtr<nsIURI> srcUriUtf8;
+  nsresult rvUtf8 =
+      NS_NewURI(getter_AddRefs(srcUriUtf8), aIconUrl, UTF_8_ENCODING, baseUri);
+
+  if (NS_SUCCEEDED(rv)) {
+    if (NS_SUCCEEDED(rvUtf8)) {
+      bool equals = false;
+      if (NS_SUCCEEDED(srcUri->Equals(srcUriUtf8, &equals))) {
+        if (equals) {
+          // Okay to be parsed with UTF8
+          label = glean::web_notification::IconUrlEncodingLabel::eUtf8;
+        } else {
+          // Can be parsed either way but with difference, unclear which one is
+          // intended without fetching
+          label = glean::web_notification::IconUrlEncodingLabel::eEitherWay;
+        }
+      }
+    } else {
+      label = glean::web_notification::IconUrlEncodingLabel::eDocumentCharset;
+    }
+  } else if (NS_SUCCEEDED(rvUtf8)) {
+    // Can be only parsed with UTF8
+    label = glean::web_notification::IconUrlEncodingLabel::eUtf8;
+  }
+
+  glean::web_notification::icon_url_encoding.EnumGet(label).Add();
 
   return rv;
-}
-
-already_AddRefed<Promise> Notification::Get(
-    nsPIDOMWindowInner* aWindow, const GetNotificationOptions& aFilter,
-    const nsAString& aScope, ErrorResult& aRv) {
-  AssertIsOnMainThread();
-  MOZ_ASSERT(aWindow);
-
-  nsCOMPtr<Document> doc = aWindow->GetExtantDoc();
-  if (!doc) {
-    aRv.Throw(NS_ERROR_UNEXPECTED);
-    return nullptr;
-  }
-
-  nsString origin;
-  aRv = GetOrigin(doc->NodePrincipal(), origin);
-  if (aRv.Failed()) {
-    return nullptr;
-  }
-
-  RefPtr<Promise> promise = Promise::Create(aWindow->AsGlobal(), aRv);
-  if (aRv.Failed()) {
-    return nullptr;
-  }
-
-  nsCOMPtr<nsINotificationStorageCallback> callback =
-      new NotificationStorageCallback(aWindow->AsGlobal(), aScope, promise);
-
-  RefPtr<NotificationGetRunnable> r = new NotificationGetRunnable(
-      origin, aFilter.mTag, callback, doc->IsInPrivateBrowsing());
-
-  aRv = aWindow->AsGlobal()->Dispatch(r.forget());
-  if (NS_WARN_IF(aRv.Failed())) {
-    return nullptr;
-  }
-
-  return promise.forget();
-}
-
-class WorkerGetResultRunnable final : public NotificationWorkerRunnable {
-  RefPtr<PromiseWorkerProxy> mPromiseProxy;
-  const nsTArray<NotificationStrings> mStrings;
-
- public:
-  WorkerGetResultRunnable(WorkerPrivate* aWorkerPrivate,
-                          PromiseWorkerProxy* aPromiseProxy,
-                          nsTArray<NotificationStrings>&& aStrings)
-      : NotificationWorkerRunnable(aWorkerPrivate, "WorkerGetResultRunnable"),
-        mPromiseProxy(aPromiseProxy),
-        mStrings(std::move(aStrings)) {}
-
-  void WorkerRunInternal(WorkerPrivate* aWorkerPrivate) override {
-    RefPtr<Promise> workerPromise = mPromiseProxy->GetWorkerPromise();
-    // Once Worker had already started shutdown, workerPromise would be nullptr
-    if (!workerPromise) {
-      return;
-    }
-
-    AutoTArray<RefPtr<Notification>, 5> notifications;
-    for (uint32_t i = 0; i < mStrings.Length(); ++i) {
-      auto result = Notification::ConstructFromFields(
-          aWorkerPrivate->GlobalScope(), mStrings[i].mID, mStrings[i].mTitle,
-          mStrings[i].mDir, mStrings[i].mLang, mStrings[i].mBody,
-          mStrings[i].mTag, mStrings[i].mIcon, mStrings[i].mData,
-          /* mStrings[i].mBehavior, not
-           * supported */
-          mStrings[i].mServiceWorkerRegistrationScope);
-      if (result.isErr()) {
-        continue;
-      }
-      RefPtr<Notification> n = result.unwrap();
-      notifications.AppendElement(n.forget());
-    }
-
-    workerPromise->MaybeResolve(notifications);
-    mPromiseProxy->CleanUp();
-  }
-};
-
-class WorkerGetCallback final : public ScopeCheckingGetCallback {
-  RefPtr<PromiseWorkerProxy> mPromiseProxy;
-
- public:
-  NS_DECL_ISUPPORTS
-
-  WorkerGetCallback(PromiseWorkerProxy* aProxy, const nsAString& aScope)
-      : ScopeCheckingGetCallback(aScope), mPromiseProxy(aProxy) {
-    AssertIsOnMainThread();
-    MOZ_ASSERT(aProxy);
-  }
-
-  NS_IMETHOD Done() final {
-    AssertIsOnMainThread();
-    MOZ_ASSERT(mPromiseProxy, "Was Done() called twice?");
-
-    RefPtr<PromiseWorkerProxy> proxy = std::move(mPromiseProxy);
-    MutexAutoLock lock(proxy->Lock());
-    if (proxy->CleanedUp()) {
-      return NS_OK;
-    }
-
-    RefPtr<WorkerGetResultRunnable> r = new WorkerGetResultRunnable(
-        proxy->GetWorkerPrivate(), proxy, std::move(mStrings));
-
-    r->Dispatch(proxy->GetWorkerPrivate());
-    return NS_OK;
-  }
-
- private:
-  ~WorkerGetCallback() = default;
-};
-
-NS_IMPL_ISUPPORTS(WorkerGetCallback, nsINotificationStorageCallback)
-
-class WorkerGetRunnable final : public Runnable {
-  RefPtr<PromiseWorkerProxy> mPromiseProxy;
-  const nsString mTag;
-  const nsString mScope;
-
- public:
-  WorkerGetRunnable(PromiseWorkerProxy* aProxy, const nsAString& aTag,
-                    const nsAString& aScope)
-      : Runnable("WorkerGetRunnable"),
-        mPromiseProxy(aProxy),
-        mTag(aTag),
-        mScope(aScope) {
-    MOZ_ASSERT(mPromiseProxy);
-  }
-
-  NS_IMETHOD
-  Run() override {
-    AssertIsOnMainThread();
-
-    MutexAutoLock lock(mPromiseProxy->Lock());
-    if (mPromiseProxy->CleanedUp()) {
-      return NS_OK;
-    }
-
-    auto* principal = mPromiseProxy->GetWorkerPrivate()->GetPrincipal();
-    auto isPrivate = principal->GetIsInPrivateBrowsing();
-
-    nsCOMPtr<nsINotificationStorageCallback> callback =
-        new WorkerGetCallback(mPromiseProxy, mScope);
-
-    nsCOMPtr<nsINotificationStorage> notificationStorage =
-        GetNotificationStorage(isPrivate);
-    if (NS_WARN_IF(!notificationStorage)) {
-      callback->Done();
-      return NS_ERROR_UNEXPECTED;
-    }
-    nsString origin;
-    nsresult rv = GetOrigin(principal, origin);
-    if (NS_WARN_IF(NS_FAILED(rv))) {
-      callback->Done();
-      return rv;
-    }
-
-    rv = notificationStorage->Get(origin, mTag, callback);
-    if (NS_WARN_IF(NS_FAILED(rv))) {
-      callback->Done();
-      return rv;
-    }
-
-    return NS_OK;
-  }
-
- private:
-  ~WorkerGetRunnable() = default;
-};
-
-// static
-already_AddRefed<Promise> Notification::WorkerGet(
-    WorkerPrivate* aWorkerPrivate, const GetNotificationOptions& aFilter,
-    const nsAString& aScope, ErrorResult& aRv) {
-  MOZ_ASSERT(aWorkerPrivate);
-  aWorkerPrivate->AssertIsOnWorkerThread();
-  RefPtr<Promise> p = Promise::Create(aWorkerPrivate->GlobalScope(), aRv);
-  if (NS_WARN_IF(aRv.Failed())) {
-    return nullptr;
-  }
-
-  RefPtr<PromiseWorkerProxy> proxy =
-      PromiseWorkerProxy::Create(aWorkerPrivate, p);
-  if (!proxy) {
-    aRv.Throw(NS_ERROR_DOM_ABORT_ERR);
-    return nullptr;
-  }
-
-  RefPtr<WorkerGetRunnable> r =
-      new WorkerGetRunnable(proxy, aFilter.mTag, aScope);
-  // Since this is called from script via
-  // ServiceWorkerRegistration::GetNotifications, we can assert dispatch.
-  MOZ_ALWAYS_SUCCEEDS(aWorkerPrivate->DispatchToMainThread(r.forget()));
-  return p.forget();
 }
 
 JSObject* Notification::WrapObject(JSContext* aCx,
@@ -965,21 +659,26 @@ void Notification::Close() {
   }
 }
 
-bool Notification::RequireInteraction() const { return mRequireInteraction; }
+bool Notification::RequireInteraction() const {
+  return mIPCNotification.options().requireInteraction();
+}
 
-bool Notification::Silent() const { return mSilent; }
+bool Notification::Silent() const {
+  return mIPCNotification.options().silent();
+}
 
 void Notification::GetVibrate(nsTArray<uint32_t>& aRetval) const {
-  aRetval = mVibrate.Clone();
+  aRetval = mIPCNotification.options().vibrate().Clone();
 }
 
 void Notification::GetData(JSContext* aCx,
                            JS::MutableHandle<JS::Value> aRetval) {
-  if (mData.isNull() && !mDataAsBase64.IsEmpty()) {
+  const nsString& dataSerialized = mIPCNotification.options().dataSerialized();
+  if (mData.isNull() && !dataSerialized.IsEmpty()) {
     nsresult rv;
     RefPtr<nsStructuredCloneContainer> container =
         new nsStructuredCloneContainer();
-    rv = container->InitFromBase64(mDataAsBase64, JS_STRUCTURED_CLONE_VERSION);
+    rv = container->InitFromBase64(dataSerialized, JS_STRUCTURED_CLONE_VERSION);
     if (NS_WARN_IF(NS_FAILED(rv))) {
       aRetval.setNull();
       return;
@@ -1005,39 +704,15 @@ void Notification::GetData(JSContext* aCx,
   aRetval.set(mData);
 }
 
-void Notification::InitFromJSVal(JSContext* aCx, JS::Handle<JS::Value> aData,
-                                 ErrorResult& aRv) {
-  if (!mDataAsBase64.IsEmpty() || aData.isNull()) {
-    return;
+void Notification::GetActions(nsTArray<NotificationAction>& aRetVal) {
+  aRetVal.Clear();
+  for (const IPCNotificationAction& entry :
+       mIPCNotification.options().actions()) {
+    RootedDictionary<NotificationAction> action(RootingCx());
+    action.mAction = entry.name();
+    action.mTitle = entry.title();
+    aRetVal.AppendElement(action);
   }
-  RefPtr<nsStructuredCloneContainer> dataObjectContainer =
-      new nsStructuredCloneContainer();
-  aRv = dataObjectContainer->InitFromJSVal(aData, aCx);
-  if (NS_WARN_IF(aRv.Failed())) {
-    return;
-  }
-
-  aRv = dataObjectContainer->GetDataAsBase64(mDataAsBase64);
-  if (NS_WARN_IF(aRv.Failed())) {
-    return;
-  }
-}
-
-Result<Ok, QMResult> Notification::InitFromBase64(const nsAString& aData) {
-  MOZ_ASSERT(mDataAsBase64.IsEmpty());
-  if (aData.IsEmpty()) {
-    // No data; skipping
-    return Ok();
-  }
-
-  // To and fro to ensure it is valid base64.
-  RefPtr<nsStructuredCloneContainer> container =
-      new nsStructuredCloneContainer();
-  QM_TRY(QM_TO_RESULT(
-      container->InitFromBase64(aData, JS_STRUCTURED_CLONE_VERSION)));
-  QM_TRY(QM_TO_RESULT(container->GetDataAsBase64(mDataAsBase64)));
-
-  return Ok();
 }
 
 // Steps 2-5 of
@@ -1079,7 +754,7 @@ already_AddRefed<Promise> Notification::ShowPersistentNotification(
   // normalization steps. It would be nice to export that and skip creating
   // object here.
   RefPtr<Notification> notification =
-      Create(aCx, aGlobal, aTitle, aOptions, aScope, aRv);
+      ValidateAndCreate(aCx, aGlobal, aTitle, aOptions, aScope, aRv);
   if (NS_WARN_IF(aRv.Failed())) {
     return nullptr;
   }
@@ -1091,37 +766,9 @@ already_AddRefed<Promise> Notification::ShowPersistentNotification(
   return p.forget();
 }
 
-/* static */
-already_AddRefed<Notification> Notification::Create(
-    JSContext* aCx, nsIGlobalObject* aGlobal, const nsAString& aTitle,
-    const NotificationOptions& aOptions, const nsAString& aScope,
-    ErrorResult& aRv) {
-  MOZ_ASSERT(aGlobal);
-
-  RefPtr<Notification> notification =
-      CreateInternal(aGlobal, u""_ns, aTitle, aOptions, aRv);
-  if (aRv.Failed()) {
-    return nullptr;
-  }
-
-  // Make a structured clone of the aOptions.mData object
-  JS::Rooted<JS::Value> data(aCx, aOptions.mData);
-  notification->InitFromJSVal(aCx, data, aRv);
-  if (NS_WARN_IF(aRv.Failed())) {
-    return nullptr;
-  }
-
-  notification->SetScope(aScope);
-
-  return notification.forget();
-}
-
 bool Notification::CreateActor() {
   mozilla::ipc::PBackgroundChild* backgroundActor =
       mozilla::ipc::BackgroundChild::GetOrCreateForCurrentThread();
-  IPCNotificationOptions options(mTitle, mDir, mLang, mBody, mTag, mIconUrl,
-                                 mRequireInteraction, mSilent, mVibrate,
-                                 mDataAsBase64);
 
   // Note: We are not using the typical PBackground managed actor here as we
   // want the actor to be in the main thread of the main process. Instead we
@@ -1163,8 +810,8 @@ bool Notification::CreateActor() {
 
   (void)backgroundActor->SendCreateNotificationParent(
       std::move(parentEndpoint), WrapNotNull(principal),
-      WrapNotNull(effectiveStoragePrincipal), isSecureContext, mID, mScope,
-      options);
+      WrapNotNull(effectiveStoragePrincipal), isSecureContext, mScope,
+      mIPCNotification);
 
   return true;
 }

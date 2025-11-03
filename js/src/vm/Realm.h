@@ -19,6 +19,8 @@
 #include "builtin/Array.h"
 #include "ds/IdValuePair.h"
 #include "gc/Barrier.h"
+#include "gc/WeakMap.h"
+#include "jit/BaselineCompileQueue.h"
 #include "js/GCVariant.h"
 #include "js/RealmOptions.h"
 #include "js/TelemetryTimers.h"
@@ -27,7 +29,6 @@
 #include "vm/GuardFuse.h"
 #include "vm/InvalidatingFuse.h"
 #include "vm/JSContext.h"
-#include "vm/PromiseLookup.h"  // js::PromiseLookup
 #include "vm/RealmFuses.h"
 #include "vm/SavedStacks.h"
 #include "wasm/WasmRealm.h"
@@ -38,7 +39,12 @@ namespace coverage {
 class LCovRealm;
 }  // namespace coverage
 
+namespace jit {
+class BaselineCompileQueue;
+}  // namespace jit
+
 class AutoRestoreRealmDebugMode;
+class DateTimeInfo;
 class Debugger;
 class GlobalObject;
 class GlobalObjectData;
@@ -225,7 +231,6 @@ struct IteratorHashPolicy {
 
 class DebugEnvironments;
 class NonSyntacticVariablesObject;
-class ObjectWeakMap;
 class WithEnvironmentObject;
 
 // ObjectRealm stores various tables and other state associated with particular
@@ -322,6 +327,8 @@ class JS::Realm : public JS::shadow::Realm {
 
   JSPrincipals* principals_ = nullptr;
 
+  js::jit::BaselineCompileQueue baselineCompileQueue_;
+
   // Bookkeeping information for debug scope objects.
   js::UniquePtr<js::DebugEnvironments> debugEnvs_;
 
@@ -332,6 +339,11 @@ class JS::Realm : public JS::shadow::Realm {
 
   const js::AllocationMetadataBuilder* allocationMetadataBuilder_ = nullptr;
   void* realmPrivate_ = nullptr;
+
+#if JS_HAS_INTL_API
+  // Date-time info for realms with non-default time zones.
+  js::UniquePtr<js::DateTimeInfo> dateTimeInfo_;
+#endif
 
   // There are two ways to enter a realm:
   //
@@ -409,8 +421,6 @@ class JS::Realm : public JS::shadow::Realm {
   js::NewProxyCache newProxyCache;
   js::NewPlainObjectWithPropsCache newPlainObjectWithPropsCache;
   js::PlainObjectAssignCache plainObjectAssignCache;
-  js::ArraySpeciesLookup arraySpeciesLookup;
-  js::PromiseLookup promiseLookup;
 
   // Last time at which an animation was played for this realm.
   js::MainThreadData<mozilla::TimeStamp> lastAnimationTime;
@@ -502,6 +512,10 @@ class JS::Realm : public JS::shadow::Realm {
   void setNonLive() { behaviors_.setNonLive(); }
   void setReduceTimerPrecisionCallerType(JS::RTPCallerTypeToken type) {
     behaviors_.setReduceTimerPrecisionCallerType(type);
+  }
+
+  void setLocaleOverride(const char* locale) {
+    behaviors_.setLocaleOverride(locale);
   }
 
   /* Whether to preserve JIT code on non-shrinking GCs. */
@@ -613,6 +627,9 @@ class JS::Realm : public JS::shadow::Realm {
   }
 
 #ifdef DEBUG
+  bool hasActiveAutoSetNewObjectMetadata() const {
+    return numActiveAutoSetNewObjectMetadata_ > 0;
+  }
   void incNumActiveAutoSetNewObjectMetadata() {
     numActiveAutoSetNewObjectMetadata_++;
   }
@@ -792,6 +809,14 @@ class JS::Realm : public JS::shadow::Realm {
   // Returns the locale for this realm. (Pointer must NOT be freed!)
   const char* getLocale() const;
 
+  // Returns the date-time info for this realm. Returns nullptr unless a time
+  // zone override was specified in the realm creation options.
+  js::DateTimeInfo* getDateTimeInfo();
+
+  // Set the time zone for this realm. Reset to the system default time zone
+  // when the input is |nullptr|.
+  void setTimeZone(const char* timeZone);
+
   // Initializes randomNumberGenerator if needed.
   mozilla::non_crypto::XorShift128PlusRNG& getOrCreateRandomNumberGenerator();
 
@@ -801,6 +826,14 @@ class JS::Realm : public JS::shadow::Realm {
   }
 
   mozilla::HashCodeScrambler randomHashCodeScrambler();
+
+  js::jit::BaselineCompileQueue& baselineCompileQueue() {
+    return baselineCompileQueue_;
+  }
+  static constexpr size_t offsetOfBaselineCompileQueue() {
+    return offsetof(Realm, baselineCompileQueue_);
+  }
+  void removeFromCompileQueue(JSScript* script);
 
   js::DebugEnvironments* debugEnvs() { return debugEnvs_.get(); }
   js::UniquePtr<js::DebugEnvironments>& debugEnvsRef() { return debugEnvs_; }
@@ -848,9 +881,6 @@ class JS::Realm : public JS::shadow::Realm {
   static size_t offsetOfLocalAllocSite() {
     return offsetof(JS::Realm, localAllocSite);
   }
-
- private:
-  void purgeForOfPicChain();
 };
 
 inline js::Handle<js::GlobalObject*> JSContext::global() const {

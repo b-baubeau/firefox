@@ -7,28 +7,27 @@ apply plugin: 'kotlin-android'
 
 android {
     defaultConfig {
-        minSdkVersion config.minSdkVersion
-        compileSdk config.compileSdkVersion
-        targetSdkVersion config.targetSdkVersion
-    }
-
-    lint {
-        warningsAsErrors true
-        abortOnError true
+        minSdkVersion = config.minSdkVersion
+        compileSdk = config.compileSdkVersion
+        targetSdkVersion = config.targetSdkVersion
     }
 
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled = false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
             consumerProguardFiles 'proguard-rules-consumer.pro'
         }
     }
 
-    namespace 'mozilla.components.browser.storage.sync.logins'
+    namespace = 'mozilla.components.browser.storage.sync.logins'
 }
 
 dependencies {
+    // Types defined in concept-sync are part of this module's public API.
+    api project(':components:concept-sync')
+    api project(':components:lib-dataprotect')
+
     // Parts of this dependency are typealiase'd or are otherwise part of this module's public API.
     api (ComponentsDependencies.mozilla_appservices_logins) {
       // Use our own version of the Glean dependency,
@@ -37,15 +36,11 @@ dependencies {
     }
     api ComponentsDependencies.mozilla_appservices_sync15
 
-    // Types defined in concept-sync are part of this module's public API.
-    api project(':concept-sync')
-    api project(':lib-dataprotect')
+    implementation project(':components:concept-storage')
+    implementation project(':components:support-utils')
 
-    implementation project(':concept-storage')
-    implementation project(':support-utils')
-    implementation ComponentsDependencies.mozilla_glean
-
-    implementation ComponentsDependencies.kotlin_coroutines
+    implementation libs.kotlinx.coroutines
+    implementation libs.mozilla.glean
 }
 
 apply from: '../../../android-lint.gradle'

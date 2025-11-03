@@ -5,30 +5,10 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "mozilla/dom/Console.h"
-#include "mozilla/dom/ConsoleInstance.h"
-#include "mozilla/dom/ConsoleBinding.h"
-#include "ConsoleCommon.h"
 
+#include "ConsoleCommon.h"
 #include "js/Array.h"               // JS::GetArrayLength, JS::NewArrayObject
 #include "js/PropertyAndElement.h"  // JS_DefineElement, JS_DefineProperty, JS_GetElement
-#include "mozilla/dom/BlobBinding.h"
-#include "mozilla/dom/BlobImpl.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/ElementBinding.h"
-#include "mozilla/dom/Exceptions.h"
-#include "mozilla/dom/File.h"
-#include "mozilla/dom/FunctionBinding.h"
-#include "mozilla/dom/Performance.h"
-#include "mozilla/dom/PromiseBinding.h"
-#include "mozilla/dom/ScriptSettings.h"
-#include "mozilla/dom/StructuredCloneHolder.h"
-#include "mozilla/dom/ToJSValue.h"
-#include "mozilla/dom/WorkerRunnable.h"
-#include "mozilla/dom/WorkerScope.h"
-#include "mozilla/dom/WorkletGlobalScope.h"
-#include "mozilla/dom/WorkletImpl.h"
-#include "mozilla/dom/WorkletThread.h"
-#include "mozilla/dom/RootedDictionary.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/HoldDropJSObjects.h"
 #include "mozilla/JSObjectHolder.h"
@@ -37,17 +17,31 @@
 #include "mozilla/Preferences.h"
 #include "mozilla/StaticPrefs_devtools.h"
 #include "mozilla/StaticPrefs_dom.h"
+#include "mozilla/dom/BlobBinding.h"
+#include "mozilla/dom/BlobImpl.h"
+#include "mozilla/dom/ConsoleBinding.h"
+#include "mozilla/dom/ConsoleInstance.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/ElementBinding.h"
+#include "mozilla/dom/Exceptions.h"
+#include "mozilla/dom/File.h"
+#include "mozilla/dom/FunctionBinding.h"
+#include "mozilla/dom/Performance.h"
+#include "mozilla/dom/PromiseBinding.h"
+#include "mozilla/dom/RootedDictionary.h"
+#include "mozilla/dom/ScriptSettings.h"
+#include "mozilla/dom/StructuredCloneHolder.h"
+#include "mozilla/dom/ToJSValue.h"
+#include "mozilla/dom/WorkerRunnable.h"
+#include "mozilla/dom/WorkerScope.h"
+#include "mozilla/dom/WorkletGlobalScope.h"
+#include "mozilla/dom/WorkletImpl.h"
+#include "mozilla/dom/WorkletThread.h"
+#include "nsContentUtils.h"
 #include "nsCycleCollectionParticipant.h"
 #include "nsDOMNavigationTiming.h"
-#include "nsGlobalWindowInner.h"
-#include "nsJSUtils.h"
-#include "nsNetUtil.h"
-#include "xpcpublic.h"
-#include "nsContentUtils.h"
 #include "nsDocShell.h"
-#include "nsProxyRelease.h"
-#include "nsReadableUtils.h"
-
+#include "nsGlobalWindowInner.h"
 #include "nsIConsoleAPIStorage.h"
 #include "nsIException.h"  // for nsIStackFrame
 #include "nsIInterfaceRequestorUtils.h"
@@ -56,6 +50,11 @@
 #include "nsISupportsPrimitives.h"
 #include "nsIWebNavigation.h"
 #include "nsIXPConnect.h"
+#include "nsJSUtils.h"
+#include "nsNetUtil.h"
+#include "nsProxyRelease.h"
+#include "nsReadableUtils.h"
+#include "xpcpublic.h"
 
 // The maximum allowed number of concurrent timers per page.
 #define MAX_PAGE_TIMERS 10000
@@ -2046,7 +2045,7 @@ static bool ProcessArguments(JSContext* aCx, const Sequence<JS::Value>& aData,
             output.AppendFloat(v);
           } else {
             nsCString format;
-            MakeFormatString(format, integer, mantissa, 'f');
+            MakeFormatString(format, integer, std::min(mantissa, 15), 'f');
             output.AppendPrintf(format.get(), v);
           }
         }
@@ -2791,6 +2790,18 @@ nsString Console::GetDumpMessage(JSContext* aCx, MethodName aMethodName,
       message.AppendLiteral(" ");
     }
 
+    if (string.EqualsLiteral("({})")) {
+      // ({}) is a generic serialization, possibly from XPC_WN_Shared_ToSource.
+      // Such a serialization is rather unhelpful, so try .toString() instead.
+      // When the input is a Components.Exception instance, the result will
+      // contain the error message, code and stack, which eases debugging.
+      JS::Rooted<JSString*> jsString2(aCx, JS::ToString(aCx, v));
+      nsAutoJSString string2;
+      if (jsString2 && string2.init(aCx, jsString2)) {
+        message.Append(string2);
+        continue;
+      }
+    }
     message.Append(string);
   }
 

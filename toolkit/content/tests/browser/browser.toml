@@ -21,14 +21,20 @@ support-files = [
   "silentAudioTrack.webm",
 ]
 
+["browser_about_glean.js"]
+
 ["browser_about_logging.js"]
 skip-if = [
   "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && tsan", # Bug 1804081 # Bug 1869961
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && tsan", # Bug 1804081 # Bug 1869961
 ]
+support-files = ["browser_about_logging_server.sjs"]
 
 ["browser_about_networking.js"]
 fail-if = ["a11y_checks"] # Bug 1854538 clicked #category-dns may not be focusable
-skip-if = ["os == 'mac' && os_version == '11.20' && arch == 'aarch64' && opt && socketprocess_networking"]
+skip-if = [
+  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && opt && socketprocess_networking",
+]
 
 ["browser_autoscroll_disabled.js"]
 
@@ -41,13 +47,14 @@ fail-if = ["a11y_checks"] # Bug 1854538 clicked browser may not be focusable
 ["browser_bug295977_autoscroll_overflow.js"]
 skip-if = [
   "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && opt && a11y_checks && swgl", # Bug 1710788 # Bug 1869961
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && opt && a11y_checks && swgl", # Bug 1710788 # Bug 1869961
   "os == 'win' && os_version == '11.2009' && processor == 'x86_64'",
+  "os == 'win' && os_version == '11.26100' && processor == 'x86_64' && asan",
+  "os == 'win' && os_version == '11.26100' && processor == 'x86_64' && debug",
 ]
 
 ["browser_bug451286.js"]
 skip-if = ["true"] # bug 1399845 tracks re-enabling this test.
-
-["browser_bug594509.js"]
 
 ["browser_bug982298.js"]
 
@@ -164,11 +171,21 @@ support-files = [
 
 ["browser_moz_support_link_open_links_in_chrome.js"]
 
+["browser_popup_queue_panels.js"]
+
 ["browser_quickfind_editable.js"]
 
 ["browser_remoteness_change_listeners.js"]
 
 ["browser_resume_bkg_video_on_tab_hover.js"]
+skip-if = [
+  "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && tsan", # Bug 1775552
+  "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && asan", # Bug 1775552
+  "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && debug", # Bug 1775552
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && debug && socketprocess_networking", # Bug 1775552
+  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && debug", # Bug 1775552
+  "os == 'win' && os_version == '11.26100' && debug", # Bug 1775552
+]
 
 ["browser_richlistbox_keyboard.js"]
 

@@ -40,11 +40,9 @@ gecko_parameters_schema = {
     Required("signoff_urls"): dict,
     Required("test_manifest_loader"): str,
     Required("try_mode"): Any(None, str),
-    Required("try_options"): Any(None, dict),
     Required("try_task_config"): {
         Optional("tasks"): [str],
         Optional("browsertime"): bool,
-        Optional("chemspill-prio"): bool,
         Optional("disable-pgo"): bool,
         Optional("env"): {str: str},
         Optional("gecko-profile"): bool,
@@ -72,6 +70,7 @@ gecko_parameters_schema = {
             description="Record an rr trace on supported tasks using the Pernosco debugging "
             "service.",
         ): bool,
+        Optional("priority"): Any("lowest", "very-low", "low"),
         Optional("rebuild"): int,
         Optional("tasks-regex"): {
             "include": Any(None, [str]),
@@ -89,11 +88,12 @@ gecko_parameters_schema = {
         Optional("routes"): [str],
     },
     Required("version"): str,
+    Optional("head_git_rev"): str,
 }
 
 
 def get_contents(path):
-    with open(path, "r") as fh:
+    with open(path) as fh:
         contents = fh.readline().rstrip()
     return contents
 
@@ -116,7 +116,7 @@ def get_defaults(repo_root=None):
         "base_repository": "https://hg.mozilla.org/mozilla-unified",
         "build_number": 1,
         "enable_always_target": ["docker-image"],
-        "files_changed": sorted(get_locally_changed_files(repo_root)),
+        "files_changed": lambda: sorted(get_locally_changed_files(repo_root)),
         "head_repository": "https://hg.mozilla.org/mozilla-central",
         "hg_branch": "default",
         "message": "",
@@ -141,7 +141,6 @@ def get_defaults(repo_root=None):
         "signoff_urls": {},
         "test_manifest_loader": "default",
         "try_mode": None,
-        "try_options": None,
         "try_task_config": {},
         "version": get_version(),
     }

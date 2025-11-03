@@ -236,8 +236,8 @@ https://bugzilla.mozilla.org/show_bug.cgi?id=933681
     "setUTCMinutes", "setSeconds", "setUTCSeconds", "setMilliseconds",
     "setUTCMilliseconds", "toUTCString", "toLocaleString",
     "toLocaleDateString", "toLocaleTimeString", "toDateString", "toTimeString",
-    "toISOString", "toJSON", "toSource", "toString", "valueOf", "constructor",
-    "toGMTString", Symbol.toPrimitive];
+    "toISOString", "toJSON", "toSource", "toString", "toTemporalInstant",
+    "valueOf", "constructor", "toGMTString", Symbol.toPrimitive];
   gConstructorProperties.Date = constructorProps(["UTC", "parse", "now"]);
   gPrototypeProperties.Object =
     ["constructor", "toSource", "toString", "toLocaleString", "valueOf",
@@ -274,6 +274,8 @@ https://bugzilla.mozilla.org/show_bug.cgi?id=933681
   if (typeof Error.isError === "function") {
     gConstructorProperties.Error.push("isError");
   }
+
+  gConstructorProperties.Error.push("captureStackTrace");
 
   // toString and toSource only live on the parent proto (Error.prototype).
   gPrototypeProperties.Error.push('toString');
@@ -312,7 +314,7 @@ https://bugzilla.mozilla.org/show_bug.cgi?id=933681
   gStatefulProperties.SharedArrayBuffer = ["transfer", "transferToFixedLength"]
 
   gPrototypeProperties.Map =
-    ["constructor", "size", Symbol.toStringTag, "get", "has", "set", "delete",
+    ["constructor", "size", Symbol.toStringTag, "get", "getOrInsert", "getOrInsertComputed", "has", "set", "delete",
      "keys", "values", "clear", "forEach", "entries", Symbol.iterator];
   gConstructorProperties.Map =
     constructorProps(["groupBy", Symbol.species]);
@@ -326,7 +328,7 @@ https://bugzilla.mozilla.org/show_bug.cgi?id=933681
     constructorProps([Symbol.species]);
 
   gPrototypeProperties.WeakMap =
-    ["constructor", Symbol.toStringTag, "get", "has", "set", "delete"];
+    ["constructor", Symbol.toStringTag, "get", "getOrInsert", "getOrInsertComputed", "has", "set", "delete"];
   gConstructorProperties.WeakMap =
     constructorProps([]);
 
@@ -400,17 +402,28 @@ https://bugzilla.mozilla.org/show_bug.cgi?id=933681
       let local = lookupCallable(localProto);
       is(method.length, local.length, "Function.length identical");
       if (!method.length && !dontCall.includes(name)) {
-        is(method.call(xray) + "", local.call(xray) + "",
-           "Xray and local method results stringify identically");
-
+        try {
+          is(method.call(xray) + "", local.call(xray) + "",
+             "Xray and local method results stringify identically");
+        } catch (e) {
+          let expected = new RegExp(e.toString());
+          checkThrows(function() { method.call(xray) + ""; }, expected, "Xray and local methods both throw when stringified");
+          checkThrows(function() { local.call(xray) + ""; }, expected, "Xray and local methods both throw when stringified");
+        }
         // If invoking this method returns something non-Xrayable (opaque), the
         // stringification is going to return [object Object].
         // This happens for set[@@iterator] and other Iterator objects.
         let callable = lookupCallable(xray.wrappedJSObject);
         if (!Cu.isOpaqueWrapper(method.call(xray)) && callable) {
-          is(method.call(xray) + "",
-             callable.call(xray.wrappedJSObject) + "",
-             "Xray and waived method results stringify identically");
+          try {
+            is(method.call(xray) + "",
+               callable.call(xray.wrappedJSObject) + "",
+               "Xray and waived method results stringify identically");
+          } catch (e) {
+            let expected = new RegExp(e.toString());
+            checkThrows(function() { method.call(xray) + ""; }, expected, "Xray and local methods both throw when stringified");
+            checkThrows(function() { callable.call(xray.wrappedJSObject) + ""; }, expected, "Xray and local methods both throw when stringified");
+          }
         }
       }
     }

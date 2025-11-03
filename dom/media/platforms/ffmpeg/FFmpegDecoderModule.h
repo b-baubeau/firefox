@@ -11,47 +11,133 @@
 #include "FFmpegLibWrapper.h"
 #include "FFmpegUtils.h"
 #include "FFmpegVideoDecoder.h"
+#include "MP4Decoder.h"
 #include "PlatformDecoderModule.h"
-#include "VideoUtils.h"
 #include "VPXDecoder.h"
+#include "VideoUtils.h"
+#include "mozilla/DataMutex.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/gfx/gfxVars.h"
+#include "prenv.h"
+
+#ifdef DEBUG
+#  include "mozilla/AppShutdown.h"
+#endif
 
 namespace mozilla {
 
 template <int V>
 class FFmpegDecoderModule : public PlatformDecoderModule {
  public:
+  const char* Name() const override {
+#ifdef FFVPX_VERSION
+    return "FFmpeg(FFVPX)";
+#else
+    return "FFmpeg(OS library)";
+#endif
+  }
   static void Init(FFmpegLibWrapper* aLib) {
-#if defined(XP_WIN) && !defined(MOZ_FFVPX_AUDIOONLY)
+#if (defined(XP_WIN) || defined(MOZ_WIDGET_GTK) || \
+     defined(MOZ_WIDGET_ANDROID)) &&               \
+    defined(MOZ_USE_HWDECODE) && !defined(MOZ_FFVPX_AUDIOONLY)
+#  ifdef XP_WIN
     if (!XRE_IsGPUProcess()) {
       return;
     }
-    static nsTArray<AVCodecID> kCodecIDs({
-        AV_CODEC_ID_AV1,
-        AV_CODEC_ID_VP9,
-    });
-    for (const auto& codecId : kCodecIDs) {
-      const auto* codec =
-          FFmpegDataDecoder<V>::FindHardwareAVCodec(aLib, codecId);
-      if (!codec) {
-        MOZ_LOG(sPDMLog, LogLevel::Debug,
-                ("No codec or decoder for %s on d3d11va",
-                 AVCodecToString(codecId)));
-        continue;
-      }
-      for (int i = 0; const AVCodecHWConfig* config =
-                          aLib->avcodec_get_hw_config(codec, i);
-           ++i) {
-        if (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) {
-          sSupportedHWCodecs.AppendElement(codecId);
+#  else
+    if (!XRE_IsRDDProcess() && !XRE_IsUtilityProcess() &&
+        !(XRE_IsParentProcess() && PR_GetEnv("MOZ_RUN_GTEST"))) {
+      return;
+    }
+#  endif
+
+    if (!gfx::gfxVars::IsInitialized()) {
+      MOZ_ASSERT(AppShutdown::IsInOrBeyond(ShutdownPhase::XPCOMShutdown));
+      return;
+    }
+
+    const AVHWDeviceType kDeviceTypes[] = {
+#  ifdef XP_WIN
+        AV_HWDEVICE_TYPE_D3D11VA,
+#  endif
+#  ifdef MOZ_WIDGET_GTK
+        AV_HWDEVICE_TYPE_VAAPI,
+        AV_HWDEVICE_TYPE_NONE,  // Placeholder for V4L2.
+#  endif
+#  ifdef MOZ_WIDGET_ANDROID
+        AV_HWDEVICE_TYPE_MEDIACODEC,
+        AV_HWDEVICE_TYPE_NONE,  // Placeholder for audio.
+#  endif
+    };
+
+    struct CodecEntry {
+      AVCodecID mId;
+      bool mHwAllowed;
+    };
+
+    const CodecEntry kCodecIDs[] = {
+    // The following open video codecs can be decoded via hardware by using the
+    // system ffmpeg or ffvpx.
+#  if LIBAVCODEC_VERSION_MAJOR >= 59
+        {AV_CODEC_ID_AV1, gfx::gfxVars::UseAV1HwDecode()},
+#  endif
+#  if LIBAVCODEC_VERSION_MAJOR >= 55
+        {AV_CODEC_ID_VP9, gfx::gfxVars::UseVP9HwDecode()},
+#  endif
+#  if (defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ANDROID)) && \
+      LIBAVCODEC_VERSION_MAJOR >= 54
+        {AV_CODEC_ID_VP8, gfx::gfxVars::UseVP8HwDecode()},
+#  endif
+
+    // These proprietary video codecs can only be decoded via hardware by using
+    // the system ffmpeg, not supported by ffvpx.
+#  if (defined(MOZ_WIDGET_GTK) && !defined(FFVPX_VERSION)) || \
+      defined(MOZ_WIDGET_ANDROID)
+#    if LIBAVCODEC_VERSION_MAJOR >= 55
+        {AV_CODEC_ID_HEVC, gfx::gfxVars::UseHEVCHwDecode()},
+#    endif
+        {AV_CODEC_ID_H264, gfx::gfxVars::UseH264HwDecode()},
+#  endif
+#  ifdef MOZ_WIDGET_ANDROID
+        {AV_CODEC_ID_AAC, true},
+#  endif
+    };
+
+    {
+      // Reset the list of supported hardware codecs and reevaluate them.
+      auto hwCodecs = sSupportedHWCodecs.Lock();
+      hwCodecs->Clear();
+      for (const auto& entry : kCodecIDs) {
+        if (!entry.mHwAllowed) {
           MOZ_LOG(sPDMLog, LogLevel::Debug,
-                  ("Support %s on d3d11va", AVCodecToString(codecId)));
-          break;
+                  ("Hw codec disabled by gfxVars for %s",
+                   AVCodecToString(entry.mId)));
+          continue;
         }
+
+        const AVCodec* codec = nullptr;
+        for (const auto& deviceType : kDeviceTypes) {
+          codec = FFmpegVideoDecoder<V>::FindVideoHardwareAVCodec(
+              aLib, entry.mId, deviceType);
+          if (codec) {
+            break;
+          }
+        }
+
+        if (!codec) {
+          MOZ_LOG(
+              sPDMLog, LogLevel::Debug,
+              ("No hw codec or decoder for %s", AVCodecToString(entry.mId)));
+          continue;
+        }
+
+        hwCodecs->AppendElement(entry.mId);
+        MOZ_LOG(sPDMLog, LogLevel::Debug,
+                ("Support %s for hw decoding", AVCodecToString(entry.mId)));
       }
     }
-#endif
+#endif  // (XP_WIN || MOZ_WIDGET_GTK || MOZ_WIDGET_ANDROID) && MOZ_USE_HWDECODE
+        // && !MOZ_FFVPX_AUDIOONLY
   }
 
   static already_AddRefed<PlatformDecoderModule> Create(
@@ -75,20 +161,25 @@ class FFmpegDecoderModule : public PlatformDecoderModule {
         aParams.mOptions.contains(CreateDecoderParams::Option::LowLatency),
         aParams.mOptions.contains(
             CreateDecoderParams::Option::HardwareDecoderNotAllowed),
-        aParams.mTrackingId);
+        aParams.mOptions.contains(
+            CreateDecoderParams::Option::Output8BitPerChannel),
+        aParams.mTrackingId, aParams.mCDM);
 
     // Ensure that decoding is exclusively performed using HW decoding in
     // the GPU process. If FFmpeg does not support HW decoding, reset the
     // decoder to allow PDMFactory to select an alternative HW-capable decoder
     // module if available. In contrast, in the RDD process, it is acceptable
     // to fallback to SW decoding when HW decoding is not available.
-    if (XRE_IsGPUProcess() &&
-        IsHWDecodingSupported(aParams.mConfig.mMimeType) &&
-        !decoder->IsHardwareAccelerated()) {
-      MOZ_LOG(sPDMLog, LogLevel::Debug,
-              ("FFmpeg video decoder can't perform hw decoding, abort!"));
-      Unused << decoder->Shutdown();
-      decoder = nullptr;
+    if (XRE_IsGPUProcess()) {
+      AVCodecID videoCodec =
+          FFmpegVideoDecoder<V>::GetCodecId(aParams.mConfig.mMimeType);
+      if (IsHWDecodingSupported(videoCodec) &&
+          !decoder->IsHardwareAccelerated()) {
+        MOZ_LOG(sPDMLog, LogLevel::Debug,
+                ("FFmpeg video decoder can't perform hw decoding, abort!"));
+        Unused << decoder->Shutdown();
+        decoder = nullptr;
+      }
     }
     return decoder.forget();
   }
@@ -120,20 +211,12 @@ class FFmpegDecoderModule : public PlatformDecoderModule {
       return media::DecodeSupportSet{};
     }
 
-    const auto& trackInfo = aParams.mConfig;
-    const nsACString& mimeType = trackInfo.mMimeType;
-    if (XRE_IsGPUProcess() && !IsHWDecodingSupported(mimeType)) {
-      MOZ_LOG(
-          sPDMLog, LogLevel::Debug,
-          ("FFmpeg decoder rejects requested type '%s' for hardware decoding",
-           mimeType.BeginReading()));
-      return media::DecodeSupportSet{};
-    }
-
     // Temporary - forces use of VPXDecoder when alpha is present.
     // Bug 1263836 will handle alpha scenario once implemented. It will shift
     // the check for alpha to PDMFactory but not itself remove the need for a
     // check.
+    const auto& trackInfo = aParams.mConfig;
+    const nsACString& mimeType = trackInfo.mMimeType;
     if (VPXDecoder::IsVPX(mimeType) && trackInfo.GetAsVideoInfo()->HasAlpha()) {
       MOZ_LOG(sPDMLog, LogLevel::Debug,
               ("FFmpeg decoder rejects requested type '%s'",
@@ -145,6 +228,18 @@ class FFmpegDecoderModule : public PlatformDecoderModule {
         aParams.mOptions.contains(CreateDecoderParams::Option::LowLatency)) {
       // SVC layers are unsupported, and may be used in low latency use cases
       // (WebRTC).
+      MOZ_LOG(sPDMLog, LogLevel::Debug,
+              ("FFmpeg decoder rejects requested type '%s' due to low latency",
+               mimeType.BeginReading()));
+      return media::DecodeSupportSet{};
+    }
+
+    if (MP4Decoder::IsHEVC(mimeType) && !StaticPrefs::media_hevc_enabled()) {
+      MOZ_LOG(
+          sPDMLog, LogLevel::Debug,
+          ("FFmpeg decoder rejects requested type '%s' due to being disabled "
+           "by the pref",
+           mimeType.BeginReading()));
       return media::DecodeSupportSet{};
     }
 
@@ -160,28 +255,26 @@ class FFmpegDecoderModule : public PlatformDecoderModule {
     }
     AVCodecID codecId =
         audioCodec != AV_CODEC_ID_NONE ? audioCodec : videoCodec;
-    AVCodec* codec = FFmpegDataDecoder<V>::FindAVCodec(mLib, codecId);
-    MOZ_LOG(sPDMLog, LogLevel::Debug,
-            ("FFmpeg decoder %s requested type '%s'",
-             !!codec ? "supports" : "rejects", mimeType.BeginReading()));
-    if (!codec) {
-      return media::DecodeSupportSet{};
+
+    media::DecodeSupportSet supports;
+    if (IsSWDecodingSupported(codecId)) {
+      supports += media::DecodeSupport::SoftwareDecode;
     }
-    // This logic is mirrored in FFmpegDataDecoder<LIBAV_VER>::InitDecoder and
-    // FFmpegVideoDecoder<LIBAV_VER>::InitVAAPIDecoder. We prefer to use our own
-    // OpenH264 decoder through the plugin over ffmpeg by default due to broken
-    // decoding with some versions.
-    if (!strcmp(codec->name, "libopenh264") &&
-        !StaticPrefs::media_ffmpeg_allow_openh264()) {
-      MOZ_LOG(sPDMLog, LogLevel::Debug,
-              ("FFmpeg decoder rejects as openh264 disabled by pref"));
-      return media::DecodeSupportSet{};
+    if (IsHWDecodingSupported(codecId)) {
+      supports += media::DecodeSupport::HardwareDecode;
     }
-    // TODO : note, currently on Linux, hardware decoding is reported in its own
-    // path (in widget/gtk/GfxInfo.cpp) Make it correct on Linux as well in bug
-    // 1935572.
-    return XRE_IsGPUProcess() ? media::DecodeSupport::HardwareDecode
-                              : media::DecodeSupport::SoftwareDecode;
+
+#ifdef XP_WIN
+    // TODO : add this for Android as well in bug 1974849.
+    MOZ_ASSERT_IF(XRE_IsGPUProcess() && IsVideoCodec(codecId),
+                  !supports.contains(media::DecodeSupport::SoftwareDecode));
+#endif
+
+    MOZ_LOG(
+        sPDMLog, LogLevel::Debug,
+        ("FFmpeg decoder %s requested type '%s'",
+         supports.isEmpty() ? "rejects" : "supports", mimeType.BeginReading()));
+    return supports;
   }
 
  protected:
@@ -194,19 +287,32 @@ class FFmpegDecoderModule : public PlatformDecoderModule {
     return true;
   }
 
-  bool IsHWDecodingSupported(const nsACString& aMimeType) const {
-    if (!gfx::gfxVars::IsInitialized() ||
-        !gfx::gfxVars::CanUseHardwareVideoDecoding() ||
-        !StaticPrefs::media_ffvpx_hw_enabled()) {
+  bool IsSWDecodingSupported(const AVCodecID& aCodec) const {
+#ifdef XP_WIN
+    // SW video decoding is not allowed in the GPU process.
+    if (IsVideoCodec(aCodec) && XRE_IsGPUProcess()) {
       return false;
     }
-    AVCodecID videoCodec = FFmpegVideoDecoder<V>::GetCodecId(aMimeType);
-    return sSupportedHWCodecs.Contains(videoCodec);
+#endif
+    return FFmpegDataDecoder<V>::FindSoftwareAVCodec(mLib, aCodec);
+  }
+
+  bool IsHWDecodingSupported(AVCodecID aCodec) const {
+#ifdef FFVPX_VERSION
+    if (!StaticPrefs::media_ffvpx_hw_enabled()) {
+      return false;
+    }
+#endif
+    // We don't need to check the gfxVars again because we check them when we
+    // populated sSupportedHWCodecs.
+    auto hwCodecs = sSupportedHWCodecs.Lock();
+    return hwCodecs->Contains(aCodec);
   }
 
  private:
   FFmpegLibWrapper* mLib;
-  MOZ_RUNINIT static inline nsTArray<AVCodecID> sSupportedHWCodecs;
+  MOZ_RUNINIT static inline StaticDataMutex<nsTArray<AVCodecID>>
+      sSupportedHWCodecs{"sSupportedHWCodecs"};
 };
 
 }  // namespace mozilla

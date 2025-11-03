@@ -18,6 +18,8 @@
 #include "mozilla/dom/BrowsingContextGroup.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/EventTarget.h"
+#include "mozilla/dom/Navigation.h"
+#include "mozilla/dom/NavigationUtils.h"
 #include "mozilla/dom/PBrowserParent.h"
 #include "mozilla/dom/PBackgroundSessionStorageCache.h"
 #include "mozilla/dom/PWindowGlobalParent.h"
@@ -39,7 +41,7 @@
 #include "mozilla/StaticPrefs_browser.h"
 #include "mozilla/StaticPrefs_docshell.h"
 #include "mozilla/StaticPrefs_fission.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/DomMetrics.h"
 #include "nsILayoutHistoryState.h"
 #include "nsIPrintSettings.h"
 #include "nsIPrintSettingsService.h"
@@ -67,6 +69,7 @@
 using namespace mozilla::ipc;
 
 extern mozilla::LazyLogModule gAutoplayPermissionLog;
+extern mozilla::LazyLogModule gNavigationLog;
 extern mozilla::LazyLogModule gSHLog;
 extern mozilla::LazyLogModule gSHIPBFCacheLog;
 
@@ -155,6 +158,8 @@ CanonicalBrowsingContext::~CanonicalBrowsingContext() {
   if (mSessionHistory) {
     mSessionHistory->SetBrowsingContext(nullptr);
   }
+
+  mActiveEntryList.clear();
 }
 
 /* static */
@@ -232,64 +237,6 @@ nsISecureBrowserUI* CanonicalBrowsingContext::GetSecureBrowserUI() {
   return mSecureBrowserUI;
 }
 
-namespace {
-// The DocShellProgressBridge is attached to a root content docshell loaded in
-// the parent process. Notifications are paired up with the docshell which they
-// came from, so that they can be fired to the correct
-// BrowsingContextWebProgress and bubble through this tree separately.
-//
-// Notifications are filtered by a nsBrowserStatusFilter before being received
-// by the DocShellProgressBridge.
-class DocShellProgressBridge : public nsIWebProgressListener {
- public:
-  NS_DECL_ISUPPORTS
-  // NOTE: This relies in the expansion of `NS_FORWARD_SAFE` and all listener
-  // methods accepting an `aWebProgress` argument. If this changes in the
-  // future, this may need to be written manually.
-  NS_FORWARD_SAFE_NSIWEBPROGRESSLISTENER(GetTargetContext(aWebProgress))
-
-  explicit DocShellProgressBridge(uint64_t aTopContextId)
-      : mTopContextId(aTopContextId) {}
-
- private:
-  virtual ~DocShellProgressBridge() = default;
-
-  nsIWebProgressListener* GetTargetContext(nsIWebProgress* aWebProgress) {
-    RefPtr<CanonicalBrowsingContext> context;
-    if (nsCOMPtr<nsIDocShell> docShell = do_QueryInterface(aWebProgress)) {
-      context = docShell->GetBrowsingContext()->Canonical();
-    } else {
-      context = CanonicalBrowsingContext::Get(mTopContextId);
-    }
-    return context && !context->IsDiscarded() ? context->GetWebProgress()
-                                              : nullptr;
-  }
-
-  uint64_t mTopContextId = 0;
-};
-
-NS_IMPL_ISUPPORTS(DocShellProgressBridge, nsIWebProgressListener)
-}  // namespace
-
-void CanonicalBrowsingContext::MaybeAddAsProgressListener(
-    nsIWebProgress* aWebProgress) {
-  // Only add as a listener if the created docshell is a toplevel content
-  // docshell. We'll get notifications for all of our subframes through a single
-  // listener.
-  if (!IsTopContent()) {
-    return;
-  }
-
-  if (!mDocShellProgressBridge) {
-    mDocShellProgressBridge = new DocShellProgressBridge(Id());
-    mStatusFilter = new nsBrowserStatusFilter();
-    mStatusFilter->AddProgressListener(mDocShellProgressBridge,
-                                       nsIWebProgress::NOTIFY_ALL);
-  }
-
-  aWebProgress->AddProgressListener(mStatusFilter, nsIWebProgress::NOTIFY_ALL);
-}
-
 void CanonicalBrowsingContext::ReplacedBy(
     CanonicalBrowsingContext* aNewContext,
     const NavigationIsolationOptions& aRemotenessOptions) {
@@ -323,6 +270,16 @@ void CanonicalBrowsingContext::ReplacedBy(
   txn.SetShouldDelayMediaFromStart(GetShouldDelayMediaFromStart());
   txn.SetForceOffline(GetForceOffline());
   txn.SetTopInnerSizeForRFP(GetTopInnerSizeForRFP());
+  txn.SetIPAddressSpace(GetIPAddressSpace());
+
+  if (!GetLanguageOverride().IsEmpty()) {
+    // Reapply language override to update the corresponding realm.
+    txn.SetLanguageOverride(GetLanguageOverride());
+  }
+  if (!GetTimezoneOverride().IsEmpty()) {
+    // Reapply timezone override to update the corresponding realm.
+    txn.SetTimezoneOverride(GetTimezoneOverride());
+  }
 
   // Propagate some settings on BrowsingContext replacement so they're not lost
   // on bfcached navigations. These are important for GeckoView (see bug
@@ -397,6 +354,10 @@ void CanonicalBrowsingContext::ReplacedBy(
   mLoadingEntries.SwapElements(aNewContext->mLoadingEntries);
   MOZ_ASSERT(!aNewContext->mActiveEntry);
   mActiveEntry.swap(aNewContext->mActiveEntry);
+  if (Navigation::IsAPIEnabled()) {
+    MOZ_ASSERT(aNewContext->mActiveEntryList.isEmpty());
+    aNewContext->mActiveEntryList.extendBack(std::move(mActiveEntryList));
+  }
 
   aNewContext->mPermanentKey = mPermanentKey;
   mPermanentKey.setNull();
@@ -521,6 +482,12 @@ SessionHistoryEntry* CanonicalBrowsingContext::GetActiveSessionHistoryEntry() {
 void CanonicalBrowsingContext::SetActiveSessionHistoryEntry(
     SessionHistoryEntry* aEntry) {
   mActiveEntry = aEntry;
+  if (Navigation::IsAPIEnabled()) {
+    mActiveEntryList.clear();
+    if (mActiveEntry) {
+      mActiveEntryList.insertBack(mActiveEntry);
+    }
+  }
 }
 
 bool CanonicalBrowsingContext::HasHistoryEntry(nsISHEntry* aEntry) {
@@ -531,10 +498,42 @@ bool CanonicalBrowsingContext::HasHistoryEntry(nsISHEntry* aEntry) {
 void CanonicalBrowsingContext::SwapHistoryEntries(nsISHEntry* aOldEntry,
                                                   nsISHEntry* aNewEntry) {
   // XXX Should we check also loading entries?
-  if (mActiveEntry == aOldEntry) {
-    nsCOMPtr<SessionHistoryEntry> newEntry = do_QueryInterface(aNewEntry);
-    mActiveEntry = newEntry.forget();
+  if (mActiveEntry != aOldEntry) {
+    return;
   }
+
+  nsCOMPtr<SessionHistoryEntry> newEntry = do_QueryInterface(aNewEntry);
+  MOZ_LOG(gSHLog, LogLevel::Verbose,
+          ("Swapping History Entries: mActiveEntry=%p, aNewEntry=%p. "
+           "Is in list? mActiveEntry %s, aNewEntry %s. "
+           "Is aNewEntry in current mActiveEntryList? %s.",
+           mActiveEntry.get(), aNewEntry,
+           mActiveEntry && mActiveEntry->isInList() ? "yes" : "no",
+           newEntry && newEntry->isInList() ? "yes" : "no",
+           mActiveEntryList.contains(newEntry) ? "yes" : "no"));
+  if (!newEntry) {
+    mActiveEntryList.clear();
+    mActiveEntry = nullptr;
+    return;
+  }
+  if (Navigation::IsAPIEnabled() && mActiveEntry->isInList()) {
+    RefPtr beforeOldEntry = mActiveEntry->removeAndGetPrevious();
+    if (beforeOldEntry != newEntry) {
+      if (newEntry->isInList()) {
+        newEntry->setNext(mActiveEntry);
+        newEntry->remove();
+      }
+
+      if (beforeOldEntry) {
+        beforeOldEntry->setNext(newEntry);
+      } else {
+        mActiveEntryList.insertFront(newEntry);
+      }
+    } else {
+      newEntry->setPrevious(mActiveEntry);
+    }
+  }
+  mActiveEntry = newEntry.forget();
 }
 
 void CanonicalBrowsingContext::AddLoadingSessionHistoryEntry(
@@ -611,11 +610,11 @@ CanonicalBrowsingContext::CreateLoadingSessionHistoryEntryForLoad(
     entry = mActiveEntry;
   } else {
     entry = new SessionHistoryEntry(aLoadState, aChannel);
-    if (IsTop()) {
-      // Only top level pages care about Get/SetPersist.
-      entry->SetPersist(
-          nsDocShell::ShouldAddToSessionHistory(aLoadState->URI(), aChannel));
-    } else if (mActiveEntry || !mLoadingEntries.IsEmpty()) {
+    if (IsTop() &&
+        !nsDocShell::ShouldAddToSessionHistory(aLoadState->URI(), aChannel)) {
+      entry->SetTransient();
+    }
+    if (!IsTop() && (mActiveEntry || !mLoadingEntries.IsEmpty())) {
       entry->SetIsSubFrame(true);
     }
     entry->SetDocshellID(GetHistoryID());
@@ -633,6 +632,105 @@ CanonicalBrowsingContext::CreateLoadingSessionHistoryEntryForLoad(
         LoadingSessionHistoryEntry{loadingInfo->mLoadId, entry});
   }
 
+  // When adding a new entry we need to make sure that the navigation object
+  // gets it's entries list initialized to the contiguous entries ending in the
+  // new entry.
+  if (Navigation::IsAPIEnabled()) {
+    nsCOMPtr<nsIURI> targetURI = entry->GetURI();
+    bool sessionHistoryLoad =
+        existingLoadingInfo && existingLoadingInfo->mLoadIsFromSessionHistory;
+
+    MOZ_LOG_FMT(gNavigationLog, LogLevel::Debug,
+                "Determining navigation type from loadType={}",
+                aLoadState->LoadType());
+    Maybe<NavigationType> navigationType =
+        NavigationUtils::NavigationTypeFromLoadType(aLoadState->LoadType());
+    if (!navigationType) {
+      MOZ_LOG_FMT(gNavigationLog, LogLevel::Debug,
+                  "Failed to determine navigation type");
+      return loadingInfo;
+    }
+
+    nsCOMPtr<nsIURI> uri = mActiveEntry ? mActiveEntry->GetURI() : nullptr;
+    bool sameOrigin =
+        NS_SUCCEEDED(nsContentUtils::GetSecurityManager()->CheckSameOriginURI(
+            targetURI, uri, false, false));
+    if (entry->isInList() || (mActiveEntry && mActiveEntry->isInList())) {
+      nsCOMPtr<nsIURI> sameOriginURI = entry->GetURI();
+      nsSHistory::WalkContiguousEntriesInOrder(
+          entry->isInList() ? entry : mActiveEntry,
+          [sameOriginURI, activeEntry = mActiveEntry,
+           entries = &loadingInfo->mContiguousEntries,
+           navigationType = *navigationType](auto* aEntry) {
+            if (nsCOMPtr<SessionHistoryEntry> entry = do_QueryObject(aEntry)) {
+              nsCOMPtr candidateURI = entry->GetURI();
+              if (NS_FAILED(
+                      nsContentUtils::GetSecurityManager()->CheckSameOriginURI(
+                          candidateURI, sameOriginURI, false, false))) {
+                return false;
+              }
+
+              if (navigationType == NavigationType::Replace &&
+                  entry == activeEntry) {
+                // In the case of a replace navigation, we end up dropping the
+                // active entry and all following entries.
+                return false;
+              }
+              entries->AppendElement(entry->Info());
+              if (navigationType == NavigationType::Push &&
+                  entry == activeEntry) {
+                // In the case of a push navigation, we end up keeping the
+                // current active entry but drop all following entries.
+                return false;
+              }
+
+              return true;
+            }
+            return false;
+          });
+    }
+
+    if (!sessionHistoryLoad || !sameOrigin) {
+      loadingInfo->mContiguousEntries.AppendElement(entry->Info());
+    }
+
+    if (MOZ_LOG_TEST(gNavigationLog, LogLevel::Debug)) {
+      int32_t index = 0;
+      MOZ_LOG_FMT(gNavigationLog, LogLevel::Debug,
+                  "Preparing contiguous for {} ({}load))",
+                  targetURI->GetSpecOrDefault(),
+                  sessionHistoryLoad ? "history " : "");
+      for (const auto& entry : loadingInfo->mContiguousEntries) {
+        MOZ_LOG_FMT(gNavigationLog, LogLevel::Debug,
+                    "{}+- {} SHI {} {}\n   URL = {}",
+                    (mActiveEntry && entry == mActiveEntry->Info()) ? ">" : " ",
+                    index++, entry.NavigationKey().ToString().get(),
+                    entry.NavigationId().ToString().get(),
+                    entry.GetURI()->GetSpecOrDefault());
+      }
+    }
+
+    loadingInfo->mTriggeringEntry =
+        mActiveEntry ? Some(mActiveEntry->Info()) : Nothing();
+    MOZ_LOG_FMT(gNavigationLog, LogLevel::Verbose, "Triggering entry was {}.",
+                fmt::ptr(loadingInfo->mTriggeringEntry
+                             .map([](auto& entry) { return &entry; })
+                             .valueOr(nullptr)));
+
+    loadingInfo->mTriggeringNavigationType = navigationType;
+    MOZ_LOG_FMT(gNavigationLog, LogLevel::Verbose,
+                "Triggering navigation type was {}.", *navigationType);
+
+    [[maybe_unused]] auto pred = [&](auto& entry) {
+      return entry.NavigationKey() == loadingInfo->mInfo.NavigationKey();
+    };
+    MOZ_DIAGNOSTIC_ASSERT(
+        mozilla::AnyOf(loadingInfo->mContiguousEntries.begin(),
+                       loadingInfo->mContiguousEntries.end(), pred),
+        "The target entry now needs to be a part of the contiguous list of "
+        "entries.");
+  }
+
   MOZ_ASSERT(SessionHistoryEntry::GetByLoadId(loadingInfo->mLoadId)->mEntry ==
              entry);
 
@@ -645,9 +743,10 @@ CanonicalBrowsingContext::ReplaceLoadingSessionHistoryEntryForLoad(
   MOZ_ASSERT(aInfo);
   MOZ_ASSERT(aNewChannel);
 
-  SessionHistoryInfo newInfo = SessionHistoryInfo(
-      aNewChannel, aInfo->mInfo.LoadType(),
-      aInfo->mInfo.GetPartitionedPrincipalToInherit(), aInfo->mInfo.GetCsp());
+  SessionHistoryInfo newInfo =
+      SessionHistoryInfo(aNewChannel, aInfo->mInfo.LoadType(),
+                         aInfo->mInfo.GetPartitionedPrincipalToInherit(),
+                         aInfo->mInfo.GetPolicyContainer());
 
   for (size_t i = 0; i < mLoadingEntries.Length(); ++i) {
     if (mLoadingEntries[i].mLoadId == aInfo->mLoadId) {
@@ -658,14 +757,17 @@ CanonicalBrowsingContext::ReplaceLoadingSessionHistoryEntryForLoad(
         // Only top level pages care about Get/SetPersist.
         nsCOMPtr<nsIURI> uri;
         aNewChannel->GetURI(getter_AddRefs(uri));
-        loadingEntry->SetPersist(
-            nsDocShell::ShouldAddToSessionHistory(uri, aNewChannel));
+        if (!nsDocShell::ShouldAddToSessionHistory(uri, aNewChannel)) {
+          loadingEntry->SetTransient();
+        }
       } else {
         loadingEntry->SetIsSubFrame(aInfo->mInfo.IsSubFrame());
       }
       loadingEntry->SetDocshellID(GetHistoryID());
       loadingEntry->SetIsDynamicallyAdded(CreatedDynamically());
-      return MakeUnique<LoadingSessionHistoryInfo>(loadingEntry, aInfo);
+      auto result = MakeUnique<LoadingSessionHistoryInfo>(loadingEntry, aInfo);
+      result->mContiguousEntries = aInfo->mContiguousEntries;
+      return result;
     }
   }
   return nullptr;
@@ -934,42 +1036,56 @@ RefPtr<PrintPromise> CanonicalBrowsingContext::PrintWithNoContentAnalysis(
 #endif
 }
 
-void CanonicalBrowsingContext::CallOnAllTopDescendants(
+void CanonicalBrowsingContext::CallOnTopDescendants(
     const FunctionRef<CallState(CanonicalBrowsingContext*)>& aCallback,
-    bool aIncludeNestedBrowsers) {
-  MOZ_ASSERT(IsTop(), "Should only call on top BC");
-  MOZ_ASSERT(
-      !aIncludeNestedBrowsers ||
-          (IsChrome() && !GetParentCrossChromeBoundary()),
-      "If aIncludeNestedBrowsers is set, should only call on top chrome BC");
+    TopDescendantKind aKind) {
+  // Calling with All on something other than a chrome root is unlikely to be
+  // what you want, so lacking a use-case for it, we assert against it for now.
+  MOZ_ASSERT_IF(aKind == TopDescendantKind::All,
+                IsChrome() && !GetParentCrossChromeBoundary());
+  // Similarly, calling with {NonNested,All} on a non-top bc is unlikely to be
+  // what you want.
+  MOZ_ASSERT_IF(aKind != TopDescendantKind::ChildrenOnly, IsTop());
 
   if (!IsInProcess()) {
     // We rely on top levels having to be embedded in the parent process, so
-    // we can only have top level descendants if embedded here..
+    // we can only have top level descendants if embedded here...
     return;
   }
+
+  const auto* ourTop = Top();
 
   AutoTArray<RefPtr<BrowsingContextGroup>, 32> groups;
   BrowsingContextGroup::GetAllGroups(groups);
   for (auto& browsingContextGroup : groups) {
-    for (auto& bc : browsingContextGroup->Toplevels()) {
-      if (bc == this) {
-        // Cannot be a descendent of myself so skip.
+    for (auto& topLevel : browsingContextGroup->Toplevels()) {
+      if (topLevel == ourTop) {
+        // A nested toplevel can't be a descendant of our same toplevel.
         continue;
       }
 
-      if (aIncludeNestedBrowsers) {
-        if (this != bc->Canonical()->TopCrossChromeBoundary()) {
-          continue;
+      // Walk up the CanonicalBrowsingContext tree, looking for a match.
+      const bool topLevelIsRelevant = [&] {
+        auto* current = topLevel->Canonical();
+        while (auto* parent = current->GetParentCrossChromeBoundary()) {
+          if (parent == this) {
+            return true;
+          }
+          // If we've reached aKind's stop condition, break out early.
+          if (aKind == TopDescendantKind::ChildrenOnly ||
+              (aKind == TopDescendantKind::NonNested && parent->IsTop())) {
+            return false;
+          }
+          current = parent;
         }
-      } else {
-        auto* parent = bc->Canonical()->GetParentCrossChromeBoundary();
-        if (!parent || this != parent->Top()) {
-          continue;
-        }
+        return false;
+      }();
+
+      if (!topLevelIsRelevant) {
+        continue;
       }
 
-      if (aCallback(bc->Canonical()) == CallState::Stop) {
+      if (aCallback(topLevel->Canonical()) == CallState::Stop) {
         return;
       }
     }
@@ -977,7 +1093,7 @@ void CanonicalBrowsingContext::CallOnAllTopDescendants(
 }
 
 void CanonicalBrowsingContext::SessionHistoryCommit(
-    uint64_t aLoadId, const nsID& aChangeID, uint32_t aLoadType, bool aPersist,
+    uint64_t aLoadId, const nsID& aChangeID, uint32_t aLoadType,
     bool aCloneEntryChildren, bool aChannelExpired, uint32_t aCacheKey) {
   MOZ_LOG(gSHLog, LogLevel::Verbose,
           ("CanonicalBrowsingContext::SessionHistoryCommit %p %" PRIu64, this,
@@ -1030,6 +1146,13 @@ void CanonicalBrowsingContext::SessionHistoryCommit(
             [](nsISHEntry* aEntry) { aEntry->SetName(EmptyString()); });
       }
 
+      MOZ_LOG(gSHLog, LogLevel::Verbose,
+              ("SessionHistoryCommit called with mActiveEntry=%p, "
+               "newActiveEntry=%p, "
+               "active entry list does%s contain the active entry.",
+               mActiveEntry.get(), newActiveEntry.get(),
+               mActiveEntryList.contains(mActiveEntry) ? "" : "n't"));
+
       bool addEntry = ShouldUpdateSessionHistory(aLoadType);
       if (IsTop()) {
         if (mActiveEntry && !mActiveEntry->GetFrameLoader()) {
@@ -1050,17 +1173,59 @@ void CanonicalBrowsingContext::SessionHistoryCommit(
           // If we're trying to replace an inexistant shistory entry then we
           // should append instead.
           addEntry = index < 0;
+          MOZ_LOG_FMT(gSHLog, LogLevel::Verbose,
+                      "IsTop: Replacing history with addEntry={}", addEntry);
+
           if (!addEntry) {
             shistory->ReplaceEntry(index, newActiveEntry);
+            if (Navigation::IsAPIEnabled() && mActiveEntry &&
+                mActiveEntry->isInList()) {
+              RefPtr entry = mActiveEntry;
+              while (entry) {
+                entry = entry->removeAndGetNext();
+              }
+            }
+          }
+          if (Navigation::IsAPIEnabled()) {
+            mActiveEntryList.insertBack(newActiveEntry);
           }
           mActiveEntry = newActiveEntry;
         } else if (LOAD_TYPE_HAS_FLAGS(
                        aLoadType, nsIWebNavigation::LOAD_FLAGS_IS_REFRESH) &&
                    !ShouldAddEntryForRefresh(newActiveEntry) && mActiveEntry) {
+          MOZ_LOG_FMT(gSHLog, LogLevel::Verbose,
+                      "IsTop: Refresh without adding entry");
           addEntry = false;
           mActiveEntry->ReplaceWith(*newActiveEntry);
-        } else {
+        } else if (!loadFromSessionHistory && mActiveEntry) {
+          MOZ_LOG_FMT(gSHLog, LogLevel::Verbose, "IsTop: Adding new entry");
+
+          if (Navigation::IsAPIEnabled() && mActiveEntry->isInList()) {
+            bool isTransient = false;
+            mActiveEntry->IsTransient(&isTransient);
+
+            RefPtr entry =
+                isTransient ? mActiveEntry.get() : mActiveEntry->getNext();
+            while (entry) {
+              entry = entry->removeAndGetNext();
+            }
+            mActiveEntryList.insertBack(newActiveEntry);
+          }
           mActiveEntry = newActiveEntry;
+        } else if (!mActiveEntry) {
+          MOZ_LOG_FMT(gSHLog, LogLevel::Verbose,
+                      "IsTop: No active entry, adding new entry");
+          if (Navigation::IsAPIEnabled()) {
+            mActiveEntryList.insertBack(newActiveEntry);
+          }
+          mActiveEntry = newActiveEntry;
+        } else {
+          MOZ_LOG_FMT(gSHLog, LogLevel::Verbose,
+                      "IsTop: Loading from session history");
+          mActiveEntry = newActiveEntry;
+          if (Navigation::IsAPIEnabled() && !mActiveEntry->isInList()) {
+            mActiveEntryList.insertBack(mActiveEntry);
+          }
         }
 
         if (loadFromSessionHistory) {
@@ -1072,7 +1237,7 @@ void CanonicalBrowsingContext::SessionHistoryCommit(
             mActiveEntry->SetWireframe(Nothing());
           }
         } else if (addEntry) {
-          shistory->AddEntry(mActiveEntry, aPersist);
+          shistory->AddEntry(mActiveEntry);
           shistory->InternalSetRequestedIndex(-1);
         }
       } else {
@@ -1087,7 +1252,12 @@ void CanonicalBrowsingContext::SessionHistoryCommit(
             mActiveEntry->SyncTreesForSubframeNavigation(newActiveEntry, Top(),
                                                          this);
           }
+          MOZ_LOG_FMT(gSHLog, LogLevel::Verbose,
+                      "NotTop: Loading from session history");
           mActiveEntry = newActiveEntry;
+          if (Navigation::IsAPIEnabled() && !mActiveEntry->isInList()) {
+            mActiveEntryList.insertBack(mActiveEntry);
+          }
 
           shistory->InternalSetRequestedIndex(indexOfHistoryLoad);
           // FIXME UpdateIndex() here may update index too early (but even the
@@ -1103,11 +1273,21 @@ void CanonicalBrowsingContext::SessionHistoryCommit(
               // FIXME We need to make sure that when we create the info we
               //       make a copy of the shared state.
               mActiveEntry->ReplaceWith(*newActiveEntry);
+              MOZ_LOG_FMT(gSHLog, LogLevel::Verbose,
+                          "NotTop: replace current active entry");
             } else {
-              // AddChildSHEntryHelper does update the index of the session
+              // AddNestedSHEntry does update the index of the session
               // history!
-              shistory->AddChildSHEntryHelper(mActiveEntry, newActiveEntry,
-                                              Top(), aCloneEntryChildren);
+              MOZ_LOG_FMT(gSHLog, LogLevel::Verbose,
+                          "NotTop: Adding entry with an active entry");
+              shistory->AddNestedSHEntry(mActiveEntry, newActiveEntry, Top(),
+                                         aCloneEntryChildren);
+              if (Navigation::IsAPIEnabled()) {
+                if (!mActiveEntry->isInList()) {
+                  mActiveEntryList.insertBack(mActiveEntry);
+                }
+                mActiveEntry->setNext(newActiveEntry);
+              }
               mActiveEntry = newActiveEntry;
             }
           } else {
@@ -1115,7 +1295,12 @@ void CanonicalBrowsingContext::SessionHistoryCommit(
             // XXX What should happen if parent doesn't have mActiveEntry?
             //     Or can that even happen ever?
             if (parentEntry) {
+              MOZ_LOG_FMT(gSHLog, LogLevel::Verbose,
+                          "NotTop: Adding entry without an active entry");
               mActiveEntry = newActiveEntry;
+              if (Navigation::IsAPIEnabled()) {
+                mActiveEntryList.insertBack(mActiveEntry);
+              }
               // FIXME Using IsInProcess for aUseRemoteSubframes isn't quite
               //       right, but aUseRemoteSubframes should be going away.
               parentEntry->AddChild(
@@ -1225,19 +1410,34 @@ void CanonicalBrowsingContext::SetActiveSessionHistoryEntry(
 
   if (IsTop()) {
     Maybe<int32_t> previousEntryIndex, loadedEntryIndex;
-    shistory->AddToRootSessionHistory(
-        true, oldActiveEntry, this, mActiveEntry, aLoadType,
-        nsDocShell::ShouldAddToSessionHistory(aInfo->GetURI(), nullptr),
-        &previousEntryIndex, &loadedEntryIndex);
+    shistory->AddToRootSessionHistory(true, oldActiveEntry, this, mActiveEntry,
+                                      aLoadType, &previousEntryIndex,
+                                      &loadedEntryIndex);
   } else {
     if (oldActiveEntry) {
-      shistory->AddChildSHEntryHelper(oldActiveEntry, mActiveEntry, Top(),
-                                      true);
+      shistory->AddNestedSHEntry(oldActiveEntry, mActiveEntry, Top(), true);
     } else if (GetParent() && GetParent()->mActiveEntry) {
       GetParent()->mActiveEntry->AddChild(
           mActiveEntry, CreatedDynamically() ? -1 : GetParent()->IndexOf(this),
           UseRemoteSubframes());
     }
+  }
+
+  MOZ_LOG(
+      gSHLog, LogLevel::Verbose,
+      ("SetActiveSessionHistoryEntry called with oldActiveEntry=%p, "
+       "mActiveEntry=%p, active entry list does%s contain the active entry. ",
+       oldActiveEntry.get(), mActiveEntry.get(),
+       mActiveEntryList.contains(mActiveEntry) ? "" : "n't"));
+
+  if (Navigation::IsAPIEnabled() &&
+      (!oldActiveEntry || oldActiveEntry->isInList())) {
+    RefPtr toRemove = oldActiveEntry ? oldActiveEntry->getNext()
+                                     : mActiveEntryList.getFirst();
+    while (toRemove) {
+      toRemove = toRemove->removeAndGetNext();
+    }
+    mActiveEntryList.insertBack(mActiveEntry);
   }
 
   ResetSHEntryHasUserInteractionCache();
@@ -1266,13 +1466,21 @@ void CanonicalBrowsingContext::ReplaceActiveSessionHistoryEntry(
   nsSHistory* shistory = static_cast<nsSHistory*>(GetSessionHistory());
   if (shistory) {
     shistory->NotifyOnHistoryReplaceEntry();
-    shistory->UpdateRootBrowsingContextState();
   }
 
   ResetSHEntryHasUserInteractionCache();
 
   if (IsTop()) {
     mActiveEntry->SetWireframe(Nothing());
+  }
+
+  MOZ_LOG(gSHLog, LogLevel::Verbose,
+          ("Replacing active session history entry"));
+  if (Navigation::IsAPIEnabled() && mActiveEntry->isInList()) {
+    RefPtr toRemove = mActiveEntry->getNext();
+    while (toRemove) {
+      toRemove = toRemove->removeAndGetNext();
+    }
   }
 
   // FIXME Need to do the equivalent of EvictDocumentViewersOrReplaceEntry.
@@ -1313,7 +1521,8 @@ void CanonicalBrowsingContext::RemoveFromSessionHistory(const nsID& aChangeID) {
 
 Maybe<int32_t> CanonicalBrowsingContext::HistoryGo(
     int32_t aOffset, uint64_t aHistoryEpoch, bool aRequireUserInteraction,
-    bool aUserActivation, Maybe<ContentParentId> aContentId) {
+    bool aUserActivation, Maybe<ContentParentId> aContentId,
+    std::function<void(nsresult)>&& aResolver) {
   if (aRequireUserInteraction && aOffset != -1 && aOffset != 1) {
     NS_ERROR(
         "aRequireUserInteraction may only be used with an offset of -1 or 1");
@@ -1381,8 +1590,66 @@ Maybe<int32_t> CanonicalBrowsingContext::HistoryGo(
     shistory->SetEpoch(aHistoryEpoch, aContentId);
   }
   int32_t requestedIndex = shistory->GetRequestedIndex();
-  nsSHistory::LoadURIs(loadResults);
+  RefPtr traversable = Top();
+  nsSHistory::LoadURIs(loadResults, aResolver, traversable);
   return Some(requestedIndex);
+}
+
+// https://html.spec.whatwg.org/#performing-a-navigation-api-traversal
+// Sub-steps for step 12
+void CanonicalBrowsingContext::NavigationTraverse(
+    const nsID& aKey, uint64_t aHistoryEpoch, bool aUserActivation,
+    Maybe<ContentParentId> aContentId,
+    std::function<void(nsresult)>&& aResolver) {
+  MOZ_LOG_FMT(gNavigationLog, LogLevel::Debug, "Traverse navigation to {}",
+              aKey.ToString().get());
+  nsSHistory* shistory = static_cast<nsSHistory*>(GetSessionHistory());
+  if (!shistory) {
+    return aResolver(NS_ERROR_DOM_INVALID_STATE_ERR);
+  }
+
+  RefPtr<SessionHistoryEntry> targetEntry;
+  // 12.1 Let navigableSHEs be the result of getting session history entries
+  //      given navigable.
+  Maybe<int32_t> activeIndex;
+  Maybe<int32_t> targetIndex;
+  uint32_t index = 0;
+  nsSHistory::WalkContiguousEntriesInOrder(
+      mActiveEntry, [&targetEntry, aKey, activeEntry = mActiveEntry,
+                     &activeIndex, &targetIndex, &index](auto* aEntry) {
+        if (nsCOMPtr<SessionHistoryEntry> entry = do_QueryObject(aEntry)) {
+          if (entry->Info().NavigationKey() == aKey) {
+            targetEntry = entry;
+            targetIndex = Some(index);
+          }
+
+          if (entry == activeEntry) {
+            activeIndex = Some(index);
+          }
+        }
+
+        index++;
+        return !targetIndex || !activeIndex;
+      });
+
+  if (!targetEntry) {
+    return aResolver(NS_ERROR_DOM_INVALID_STATE_ERR);
+  }
+
+  if (targetEntry == mActiveEntry) {
+    return aResolver(NS_OK);
+  }
+
+  if (!activeIndex || !targetIndex) {
+    return aResolver(NS_ERROR_DOM_INVALID_STATE_ERR);
+  }
+  int32_t offset = *targetIndex - *activeIndex;
+
+  MOZ_LOG_FMT(gNavigationLog, LogLevel::Debug, "Performing traversal by {}",
+              offset);
+
+  HistoryGo(offset, aHistoryEpoch, false, aUserActivation, aContentId,
+            std::move(aResolver));
 }
 
 JSObject* CanonicalBrowsingContext::WrapObject(
@@ -1484,7 +1751,7 @@ void CanonicalBrowsingContext::RecomputeAppWindowVisibility() {
 
   nsCOMPtr<nsIWidget> widget;
   if (auto* docShell = GetDocShell()) {
-    nsDocShell::Cast(docShell)->GetMainWidget(getter_AddRefs(widget));
+    widget = nsDocShell::Cast(docShell)->GetMainWidget();
   }
 
   Unused << NS_WARN_IF(!widget);
@@ -1897,7 +2164,10 @@ nsresult CanonicalBrowsingContext::PendingRemotenessChange::FinishTopContent() {
     newBrowser->ResumeLoad(mPendingSwitchId);
   }
 
-  mPromise->Resolve(newBrowser, __func__);
+  mPromise->Resolve(
+      std::pair{newBrowser,
+                RefPtr{frameLoader->GetBrowsingContext()->Canonical()}},
+      __func__);
   return NS_OK;
 }
 
@@ -1972,7 +2242,7 @@ nsresult CanonicalBrowsingContext::PendingRemotenessChange::FinishSubframe() {
 
     target->SetCurrentBrowserParent(embedderBrowser);
     Unused << embedderWindow->SendMakeFrameLocal(target, mPendingSwitchId);
-    mPromise->Resolve(embedderBrowser, __func__);
+    mPromise->Resolve(std::pair{embedderBrowser, target}, __func__);
     return NS_OK;
   }
 
@@ -2042,7 +2312,7 @@ nsresult CanonicalBrowsingContext::PendingRemotenessChange::FinishSubframe() {
   }
 
   // We did it! The process switch is complete.
-  mPromise->Resolve(newBrowser, __func__);
+  mPromise->Resolve(std::pair{newBrowser, target}, __func__);
   return NS_OK;
 }
 
@@ -2295,7 +2565,7 @@ CanonicalBrowsingContext::ChangeRemoteness(
                              /* aBrowserId */ BrowserId())
         ->Then(
             GetMainThreadSerialEventTarget(), __func__,
-            [change](UniqueContentParentKeepAlive)
+            [change](UniqueContentParentKeepAlive&&)
                 MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
                   change->ProcessLaunched();
                 },
@@ -2360,18 +2630,18 @@ bool CanonicalBrowsingContext::SupportsLoadingInParent(
   // DocumentChannel currently only supports connecting channels into the
   // content process, so we can only support schemes that will always be loaded
   // there for now. Restrict to just http(s) for simplicity.
-  if (!net::SchemeIsHTTP(aLoadState->URI()) &&
-      !net::SchemeIsHTTPS(aLoadState->URI())) {
+  if (!net::SchemeIsHttpOrHttps(aLoadState->URI())) {
     return false;
   }
 
   if (WindowGlobalParent* global = GetCurrentWindowGlobal()) {
     nsCOMPtr<nsIURI> currentURI = global->GetDocumentURI();
     if (currentURI) {
+      nsCOMPtr<nsIURI> uri = aLoadState->URI();
       bool newURIHasRef = false;
-      aLoadState->URI()->GetHasRef(&newURIHasRef);
+      uri->GetHasRef(&newURIHasRef);
       bool equalsExceptRef = false;
-      aLoadState->URI()->EqualsExceptRef(currentURI, &equalsExceptRef);
+      uri->EqualsExceptRef(currentURI, &equalsExceptRef);
 
       if (equalsExceptRef && newURIHasRef) {
         // This navigation is same-doc WRT the current one, we should pass it
@@ -2385,7 +2655,7 @@ bool CanonicalBrowsingContext::SupportsLoadingInParent(
     // event.
     if (PreOrderWalkFlag([&](BrowsingContext* aBC) {
           WindowContext* wc = aBC->GetCurrentWindowContext();
-          if (wc && wc->HasBeforeUnload()) {
+          if (wc && wc->NeedsBeforeUnload()) {
             // We can stop as soon as we know at least one beforeunload listener
             // exists.
             return WalkFlag::Stop;
@@ -2416,7 +2686,7 @@ bool CanonicalBrowsingContext::LoadInParent(nsDocShellLoadState* aLoadState,
     return false;
   }
 
-  MOZ_ASSERT(!net::SchemeIsJavascript(aLoadState->URI()));
+  MOZ_ASSERT(!aLoadState->URI()->SchemeIs("javascript"));
 
   MOZ_ALWAYS_SUCCEEDS(
       SetParentInitiatedNavigationEpoch(++gParentInitiatedNavigationEpoch));
@@ -2783,7 +3053,7 @@ void CanonicalBrowsingContext::MaybeScheduleSessionStoreUpdate() {
         },
         this, StaticPrefs::browser_sessionstore_interval(),
         nsITimer::TYPE_ONE_SHOT,
-        "CanonicalBrowsingContext::MaybeScheduleSessionStoreUpdate");
+        "CanonicalBrowsingContext::MaybeScheduleSessionStoreUpdate"_ns);
 
     if (result.isErr()) {
       return;
@@ -2949,6 +3219,9 @@ static void LogBFCacheBlockingForDoc(BrowsingContext* aBrowsingContext,
   if (aBFCacheCombo & BFCacheStatus::ACTIVE_LOCK) {
     MOZ_LOG(gSHIPBFCacheLog, LogLevel::Debug, (" * has active Web Locks"));
   }
+  if (aBFCacheCombo & BFCacheStatus::PAGE_LOADING) {
+    MOZ_LOG(gSHIPBFCacheLog, LogLevel::Debug, (" * has page loading"));
+  }
 }
 
 bool CanonicalBrowsingContext::AllowedInBFCache(
@@ -3046,6 +3319,94 @@ bool CanonicalBrowsingContext::AllowedInBFCache(
   return bfcacheCombo == 0;
 }
 
+struct ClearSiteWalkHistoryData {
+  nsIPrincipal* mPrincipal = nullptr;
+  bool mShouldClear = false;
+};
+
+// static
+nsresult CanonicalBrowsingContext::ContainsSameOriginBfcacheEntry(
+    nsISHEntry* aEntry, mozilla::dom::BrowsingContext* aBC, int32_t aChildIndex,
+    void* aData) {
+  if (!aEntry) {
+    return NS_OK;
+  }
+
+  nsCOMPtr<nsIPrincipal> entryPrincipal;
+  nsresult rv =
+      aEntry->GetPartitionedPrincipalToInherit(getter_AddRefs(entryPrincipal));
+
+  if (NS_FAILED(rv) || !entryPrincipal) {
+    return NS_OK;
+  }
+
+  ClearSiteWalkHistoryData* data =
+      static_cast<ClearSiteWalkHistoryData*>(aData);
+  if (data->mPrincipal->OriginAttributesRef() ==
+      entryPrincipal->OriginAttributesRef()) {
+    nsCOMPtr<nsIURI> entryURI = aEntry->GetURI();
+    if (data->mPrincipal->IsSameOrigin(entryURI)) {
+      data->mShouldClear = true;
+    } else {
+      nsSHistory::WalkHistoryEntries(aEntry, aBC,
+                                     ContainsSameOriginBfcacheEntry, aData);
+    }
+  }
+  return NS_OK;
+}
+
+// static
+nsresult CanonicalBrowsingContext::ClearBfcacheByPrincipal(
+    nsIPrincipal* aPrincipal) {
+  NS_ENSURE_ARG_POINTER(aPrincipal);
+  MOZ_DIAGNOSTIC_ASSERT(XRE_IsParentProcess());
+
+  // Allow disabling the feature if unexpected regressions occur
+  if (!StaticPrefs::privacy_clearSiteDataHeader_cache_bfcache_enabled()) {
+    return NS_OK;
+  }
+
+  // Iter through all open tabs by going through all top-level browsing
+  // contexts.
+  AutoTArray<RefPtr<BrowsingContextGroup>, 32> groups;
+  BrowsingContextGroup::GetAllGroups(groups);
+  for (auto& browsingContextGroup : groups) {
+    for (auto& topLevel : browsingContextGroup->Toplevels()) {
+      if (topLevel->IsDiscarded()) {
+        continue;
+      }
+
+      auto* bc = topLevel->Canonical();
+      nsSHistory* sh = static_cast<nsSHistory*>(bc->GetSessionHistory());
+      if (!sh) {
+        continue;
+      }
+
+      AutoTArray<nsCOMPtr<nsISHEntry>, 4> entriesToDelete;
+      // We only need to traverse all top-level history items due to bfcache
+      // only caching top level sites and partitioning origins. If an iframe has
+      // the same origin, we only want to clear it, if the top level has the
+      // same origin.
+      for (nsCOMPtr<nsISHEntry>& entry : sh->Entries()) {
+        // Determine whether this history entry matches the origin, or contains
+        // an iframe with that origin
+        ClearSiteWalkHistoryData data;
+        data.mPrincipal = aPrincipal;
+        CanonicalBrowsingContext::ContainsSameOriginBfcacheEntry(entry, nullptr,
+                                                                 0, &data);
+
+        if (data.mShouldClear) {
+          entriesToDelete.AppendElement(entry);
+        }
+      }
+      for (nsCOMPtr<nsISHEntry>& entry : entriesToDelete) {
+        sh->EvictDocumentViewerForEntry(entry);
+      }
+    }
+  }
+  return NS_OK;
+}
+
 void CanonicalBrowsingContext::SetIsActive(bool aIsActive, ErrorResult& aRv) {
 #ifdef DEBUG
   if (MOZ_UNLIKELY(!ManuallyManagesActiveness())) {
@@ -3095,10 +3456,15 @@ void CanonicalBrowsingContext::CloneDocumentTreeInto(
               GetMainThreadSerialEventTarget(), __func__,
               [source = MaybeDiscardedBrowsingContext{aSource},
                data = std::move(aPrintData)](
-                  BrowserParent* aBp) -> RefPtr<GenericNonExclusivePromise> {
+                  const std::pair<RefPtr<BrowserParent>,
+                                  RefPtr<CanonicalBrowsingContext>>& aResult)
+                  -> RefPtr<GenericNonExclusivePromise> {
+                const auto& [browserParent, browsingContext] = aResult;
+
                 RefPtr<BrowserBridgeParent> bridge =
-                    aBp->GetBrowserBridgeParent();
-                return aBp->SendCloneDocumentTreeIntoSelf(source, data)
+                    browserParent->GetBrowserBridgeParent();
+                return browserParent
+                    ->SendCloneDocumentTreeIntoSelf(source, data)
                     ->Then(
                         GetMainThreadSerialEventTarget(), __func__,
                         [bridge](
@@ -3231,6 +3597,53 @@ CanonicalBrowsingContext::GetBounceTrackingState() {
     return nullptr;
   }
   return mWebProgress->GetBounceTrackingState();
+}
+
+bool CanonicalBrowsingContext::CanOpenModalPicker() {
+  if (!mozilla::StaticPrefs::browser_disable_pickers_background_tabs()) {
+    return true;
+  }
+
+  // Alway allows to open picker from chrome.
+  if (IsChrome()) {
+    return true;
+  }
+
+  if (!IsActive()) {
+    return false;
+  }
+
+  mozilla::dom::Element* topFrameElement = GetTopFrameElement();
+  if (!mozilla::StaticPrefs::
+          browser_disable_pickers_in_hidden_extension_pages() &&
+      Windowless()) {
+    WindowGlobalParent* wgp = GetCurrentWindowGlobal();
+    if (wgp && BasePrincipal::Cast(wgp->DocumentPrincipal())->AddonPolicy()) {
+      // This may be a HiddenExtensionPage, e.g. an extension background page.
+      return true;
+    }
+  }
+
+  RefPtr<Document> chromeDoc = TopCrossChromeBoundary()->GetExtantDocument();
+  if (!chromeDoc || !chromeDoc->HasFocus(mozilla::IgnoreErrors())) {
+    return false;
+  }
+
+  // Only allow web content to open a picker when it has focus. For example, if
+  // the focus is on the URL bar, web content cannot open a picker, even if it
+  // is the foreground tab.
+  // topFrameElement may be a <browser> embedded in another <browser>. In that
+  // case, verify that the full chain of <browser> elements has focus.
+  while (topFrameElement) {
+    RefPtr<Document> doc = topFrameElement->OwnerDoc();
+    if (doc->GetActiveElement() != topFrameElement) {
+      return false;
+    }
+    topFrameElement = doc->GetBrowsingContext()->GetTopFrameElement();
+    // Eventually topFrameElement == nullptr, implying that we have reached the
+    // top browser window (and chromeDoc == doc).
+  }
+  return true;
 }
 
 NS_IMPL_CYCLE_COLLECTION_CLASS(CanonicalBrowsingContext)

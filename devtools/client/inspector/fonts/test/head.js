@@ -11,12 +11,6 @@ Services.scriptloader.loadSubScript(
   this
 );
 
-Services.prefs.setCharPref("devtools.inspector.activeSidebar", "fontinspector");
-registerCleanupFunction(() => {
-  Services.prefs.clearUserPref("devtools.inspector.activeSidebar");
-  Services.prefs.clearUserPref("devtools.inspector.selectedSidebar");
-});
-
 var nodeConstants = require("resource://devtools/shared/dom-node-constants.js");
 
 /**
@@ -109,20 +103,6 @@ async function updatePreviewText(view, text) {
   }
 
   is(input.value, text, `The input now contains "${text}".`);
-}
-
-/**
- *  Get all of the <li> elements for the fonts used on the currently selected element.
- *
- *  NOTE: This method is used by tests which check the old Font Inspector. It, along with
- *  the tests should be removed once the Font Editor reaches Firefox Stable.
- *  @see https://bugzilla.mozilla.org/show_bug.cgi?id=1485324
- *
- * @param  {Document} viewDoc
- * @return {NodeList}
- */
-function getUsedFontsEls_obsolete(viewDoc) {
-  return viewDoc.querySelectorAll("#font-editor .fonts-list li");
 }
 
 /**

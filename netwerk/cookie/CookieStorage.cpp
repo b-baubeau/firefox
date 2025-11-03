@@ -14,7 +14,7 @@
 #include "nsICookieNotification.h"
 #include "CookieStorage.h"
 #include "mozilla/dom/nsMixedContentBlocker.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NetwerkMetrics.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "nsIMutableArray.h"
 #include "nsTPriorityQueue.h"
@@ -35,14 +35,13 @@
 // in order to keep our metrics consistent
 // we only send metrics when the pref hasn't been manipulated from the default
 static const uint32_t kChipsPartitionByteCapacityDefault = 10240;
+static const double kChipsHardLimitFactor = 1.2;
 
 namespace mozilla {
 namespace net {
 
-namespace {
-
 // comparator class for lastaccessed times of cookies.
-class CompareCookiesByAge {
+class CookieStorage::CompareCookiesByAge {
  public:
   static bool Equals(const CookieListIter& a, const CookieListIter& b) {
     return a.Cookie()->LastAccessed() == b.Cookie()->LastAccessed() &&
@@ -63,7 +62,7 @@ class CompareCookiesByAge {
 // Cookie comparator for the priority queue used in FindStaleCookies.
 // Note that the expired cookie has the highest priority.
 // Other non-expired cookies are sorted by their age.
-class CookieIterComparator {
+class CookieStorage::CookieIterComparator {
  private:
   int64_t mCurrentTime;
 
@@ -81,12 +80,12 @@ class CookieIterComparator {
       return false;
     }
 
-    return mozilla::net::CompareCookiesByAge::LessThan(lhs, rhs);
+    return CompareCookiesByAge::LessThan(lhs, rhs);
   }
 };
 
 // comparator class for sorting cookies by entry and index.
-class CompareCookiesByIndex {
+class CookieStorage::CompareCookiesByIndex {
  public:
   static bool Equals(const CookieListIter& a, const CookieListIter& b) {
     NS_ASSERTION(a.entry != b.entry || a.index != b.index,
@@ -103,8 +102,6 @@ class CompareCookiesByIndex {
     return a.index < b.index;
   }
 };
-
-}  // namespace
 
 // ---------------------------------------------------------------------------
 // CookieEntry
@@ -179,6 +176,20 @@ void CookieStorage::GetSessionCookies(
       }
     }
   }
+}
+
+// find an exact cookie specified by host, name, and path that hasn't expired.
+already_AddRefed<Cookie> CookieStorage::FindCookie(
+    const nsACString& aBaseDomain, const OriginAttributes& aOriginAttributes,
+    const nsACString& aHost, const nsACString& aName, const nsACString& aPath) {
+  CookieListIter iter{};
+
+  if (!FindCookie(aBaseDomain, aOriginAttributes, aHost, aName, aPath, iter)) {
+    return nullptr;
+  }
+
+  RefPtr<Cookie> cookie = iter.Cookie();
+  return cookie.forget();
 }
 
 // find an exact cookie specified by host, name, and path that hasn't expired.
@@ -322,13 +333,19 @@ void CookieStorage::RemoveCookie(const nsACString& aBaseDomain,
                                  const OriginAttributes& aOriginAttributes,
                                  const nsACString& aHost,
                                  const nsACString& aName,
-                                 const nsACString& aPath,
+                                 const nsACString& aPath, bool aFromHttp,
                                  const nsID* aOperationID) {
   CookieListIter matchIter{};
   RefPtr<Cookie> cookie;
   if (FindCookie(aBaseDomain, aOriginAttributes, aHost, aName, aPath,
                  matchIter)) {
     cookie = matchIter.Cookie();
+
+    // If the old cookie is httponly, make sure we're not coming from script.
+    if (cookie && !aFromHttp && cookie->IsHttpOnly()) {
+      return;
+    }
+
     RemoveCookieFromList(matchIter);
   }
 
@@ -521,72 +538,106 @@ void CookieStorage::NotifyChanged(nsISupports* aSubject,
   NotifyChangedInternal(notification, aOldCookieIsSession);
 }
 
-// return true if we finish within the partition byte limit
-bool CookieStorage::RemoveCookiesFromBackUntilUnderLimit(
-    nsTArray<CookieListIter>& aCookieListIter, Cookie* aCookie,
-    const nsACString& aBaseDomain, nsCOMPtr<nsIArray>& aPurgedList) {
-  MOZ_ASSERT(aCookie);
-  auto it = aCookieListIter.rbegin();
-  while (it != aCookieListIter.rend()) {
-    RefPtr<Cookie> evictedCookie = (*it).Cookie();
-    COOKIE_LOGEVICTED(evictedCookie,
-                      "Too many cookie bytes for this partition");
+void CookieStorage::RemoveCookiesFromBack(
+    nsTArray<CookieListIter>& aCookieIters, nsCOMPtr<nsIArray>& aPurgedList) {
+  for (auto it = aCookieIters.rbegin(); it != aCookieIters.rend(); ++it) {
+    RefPtr<Cookie> cookie = (*it).Cookie();
+    MOZ_ASSERT(cookie);
+    COOKIE_LOGEVICTED(cookie, "Too many cookie bytes for this partition");
     RemoveCookieFromList(*it);
-    CreateOrUpdatePurgeList(aPurgedList, evictedCookie);
+    CreateOrUpdatePurgeList(aPurgedList, cookie);
+
+    // if a sole cookie is ever removed, we would remove the entire entry
+    // but practically speaking,
+    // we should never be in a scenario when we remove the final cookie
+    // unless a single cookie puts us over the limit
+    // for that to occur a user would have to adjust the CHIPS limit to be < 4
+    // KB
     MOZ_ASSERT((*it).entry);
-    if (PartitionLimitExceededBytes(aCookie, aBaseDomain, false) <= 0) {
-      return true;
-    }
   }
-  return false;
 }
 
-void CookieStorage::RemoveOlderCookiesUntilUnderLimit(
-    CookieEntry* aEntry, Cookie* aCookie, const nsACString& aBaseDomain,
-    nsCOMPtr<nsIArray>& aPurgedList) {
-  MOZ_ASSERT(aEntry);
-  // remove insecure older cookies until we are within the byte limit
-  // so CHIPS-partitioned cookies will not be detected here since they must be
-  // secure
+uint32_t CookieStorage::RemoveOldestCookies(CookieEntry* aEntry, bool aSecure,
+                                            uint32_t aBytesToRemove,
+                                            nsCOMPtr<nsIArray>& aPurgedList) {
   const CookieEntry::ArrayType& cookies = aEntry->GetCookies();
   using MaybePurgeList = nsTArray<CookieListIter>;
-  MaybePurgeList maybePurgeListInsecure(aEntry->GetCookies().Length());
+
+  // note that because the maybePurgeList is populated exclusively by
+  // pre-existing cookie list, we will never remove the cookie that is currently
+  // being added
+  MaybePurgeList maybePurgeList(aEntry->GetCookies().Length());
   for (CookieEntry::IndexType i = 0; i < cookies.Length(); ++i) {
     CookieListIter iter(aEntry, i);
-    if (!iter.Cookie()->IsSecure()) {
-      maybePurgeListInsecure.AppendElement(iter);
-    }
-  }
-  maybePurgeListInsecure.Sort(CompareCookiesByAge());
-  maybePurgeListInsecure.Reverse();
-  bool underLimit = RemoveCookiesFromBackUntilUnderLimit(
-      maybePurgeListInsecure, aCookie, aBaseDomain, aPurgedList);
-
-  // remove secure older cookies until we are within the byte limit
-  if (!underLimit) {
-    MOZ_LOG(gCookieLog, LogLevel::Debug,
-            ("Still too many cookies for partition, purging secure\n"));
-    MaybePurgeList maybePurgeList(aEntry->GetCookies().Length());
-    for (CookieEntry::IndexType i = 0; i < cookies.Length(); ++i) {
-      CookieListIter iter(aEntry, i);
+    // assumes that secure cookie removal will always happen after insecure
+    // cookie removal
+    // Ie. this function will will only be called with aSecure == true
+    // after it has already been called with aSecure == false
+    if (aSecure || !iter.Cookie()->IsSecure()) {
       maybePurgeList.AppendElement(iter);
     }
-    maybePurgeList.Sort(CompareCookiesByAge());
-    maybePurgeList.Reverse();
-    Unused << RemoveCookiesFromBackUntilUnderLimit(maybePurgeList, aCookie,
-                                                   aBaseDomain, aPurgedList);
+  }
+
+  // sort by age to prep oldest cookies first
+  // since the underlying cookie list doesn't guarantee age-order because age
+  // is primarily determined by lastAccessed, not creation time
+  // todo: write test to assert oldest first
+  maybePurgeList.Sort(CompareCookiesByAge());
+
+  // truncate the list if we don't need to remove all cookies
+  uint32_t bytesRemoved = 0;
+  uint32_t count = 0;
+  for (auto iter : maybePurgeList) {
+    bytesRemoved += iter.Cookie()->NameAndValueBytes();
+    count++;
+    if (bytesRemoved >= static_cast<uint32_t>(aBytesToRemove)) {
+      maybePurgeList.SetLength(count);
+      break;
+    }
+  }
+  // sort for safe, orderly removal (by index)
+  // because CookieIters effectively are just pointers to the underlying cookie
+  // list we must remove them from the back (largest index first)
+  maybePurgeList.Sort(CompareCookiesByIndex());
+  RemoveCookiesFromBack(maybePurgeList, aPurgedList);
+  return bytesRemoved;
+}
+
+void CookieStorage::RemoveOlderCookiesByBytes(CookieEntry* aEntry,
+                                              uint32_t removeBytes,
+                                              nsCOMPtr<nsIArray>& aPurgedList) {
+  MOZ_ASSERT(aEntry);
+
+  // remove insecure older cookies until we are within the byte limit
+  // (CHIPS cookies will not be detected here since they must be secure)
+  uint32_t bytesRemoved =
+      RemoveOldestCookies(aEntry, false, removeBytes, aPurgedList);
+
+  // remove secure cookies if we still have cookies to remove
+  if (bytesRemoved <= removeBytes) {
+    // remove secure older cookies until we are within the byte limit
+    MOZ_LOG(gCookieLog, LogLevel::Debug,
+            ("Still too many cookies for partition, purging secure\n"));
+    uint32_t bytesStillToRemove = removeBytes - bytesRemoved;
+    RemoveOldestCookies(aEntry, true, bytesStillToRemove, aPurgedList);
   }
 }
 
-int32_t CookieStorage::PartitionLimitExceededBytes(
-    Cookie* aCookie, const nsACString& aBaseDomain, bool aHardMax) {
-  uint32_t newCount = CountCookieBytesNotMatchingCookie(*aCookie, aBaseDomain) +
-                      aCookie->NameAndValueBytes();
-  double factor = aHardMax ? 1.2 : 1;
+CookieStorage::ChipsLimitExcess CookieStorage::PartitionLimitExceededBytes(
+    Cookie* aCookie, const nsACString& aBaseDomain) {
+  uint32_t newByteCount =
+      CountCookieBytesNotMatchingCookie(*aCookie, aBaseDomain) +
+      aCookie->NameAndValueBytes();
+  ChipsLimitExcess res{.hard = 0, .soft = 0};
+  uint32_t softLimit =
+      StaticPrefs::network_cookie_chips_partitionLimitByteCapacity();
   // shouldn't expect more the 4000 cookies * 4000 bytes/cookie -> 16MB
-  return static_cast<int32_t>(
-      newCount -
-      StaticPrefs::network_cookie_chips_partitionLimitByteCapacity() * factor);
+  uint32_t hardLimit = static_cast<uint32_t>(softLimit * kChipsHardLimitFactor);
+  if (newByteCount > hardLimit) {
+    res.hard = newByteCount - hardLimit;
+    res.soft = newByteCount - softLimit;
+  }
+  return res;
 }
 
 // this is a backend function for adding a cookie to the list, via SetCookie.
@@ -613,7 +664,7 @@ void CookieStorage::AddCookie(CookieParser* aCookieParser,
     return;
   }
 
-  int64_t currentTime = aCurrentTimeInUsec / PR_USEC_PER_SEC;
+  int64_t currentTime = aCurrentTimeInUsec / PR_USEC_PER_MSEC;
 
   CookieListIter exactIter{};
   bool foundCookie = false;
@@ -701,7 +752,6 @@ void CookieStorage::AddCookie(CookieParser* aCookieParser,
           oldCookie->IsSession() == aCookie->IsSession() &&
           oldCookie->IsHttpOnly() == aCookie->IsHttpOnly() &&
           oldCookie->SameSite() == aCookie->SameSite() &&
-          oldCookie->RawSameSite() == aCookie->RawSameSite() &&
           oldCookie->SchemeMap() == aCookie->SchemeMap() &&
           // We don't want to perform this optimization if the cookie is
           // considered stale, since in this case we would need to update the
@@ -742,19 +792,18 @@ void CookieStorage::AddCookie(CookieParser* aCookieParser,
       CookieEntry* entry =
           mHostTable.GetEntry(CookieKey(aBaseDomain, aOriginAttributes));
       if (entry) {
-        int32_t exceededBytes =
-            PartitionLimitExceededBytes(aCookie, aBaseDomain, true);
-        if (exceededBytes > 0) {
+        ChipsLimitExcess exceededBytes =
+            PartitionLimitExceededBytes(aCookie, aBaseDomain);
+        if (exceededBytes.hard > 0) {
           MOZ_LOG(gCookieLog, LogLevel::Debug,
                   ("Partition byte limit exceeded on cookie overwrite\n"));
           if (!StaticPrefs::network_cookie_chips_partitionLimitDryRun()) {
-            RemoveOlderCookiesUntilUnderLimit(entry, aCookie, aBaseDomain,
-                                              purgedList);
+            RemoveOlderCookiesByBytes(entry, exceededBytes.soft, purgedList);
           }
           if (StaticPrefs::network_cookie_chips_partitionLimitByteCapacity() ==
               kChipsPartitionByteCapacityDefault) {
             mozilla::glean::networking::cookie_chips_partition_limit_overflow
-                .AccumulateSingleSample(exceededBytes);
+                .AccumulateSingleSample(exceededBytes.hard);
           }
         }
       }
@@ -770,12 +819,17 @@ void CookieStorage::AddCookie(CookieParser* aCookieParser,
     // check if we have to delete an old cookie.
     CookieEntry* entry =
         mHostTable.GetEntry(CookieKey(aBaseDomain, aOriginAttributes));
-    int32_t partitionLimitExceededBytes = 0;
+    ChipsLimitExcess partitionLimitExceededBytes{};
+    // we haven't yet added the new cookie so we compare cookie list with >=
     if (entry && entry->GetCookies().Length() >= mMaxCookiesPerHost) {
       nsTArray<CookieListIter> removedIterList;
+      // +1 to account for the cookie that we are adding,
+      // to ensure that we end up with mCookieQuotaPerHost cookies.
+      // "excess" should only be > 1 when prefs have been manipulated
+      uint32_t excess = entry->GetCookies().Length() - mMaxCookiesPerHost + 1;
+      uint32_t limit = mMaxCookiesPerHost - mCookieQuotaPerHost + excess;
       // Prioritize evicting insecure cookies.
       // (draft-ietf-httpbis-cookie-alone section 3.3)
-      uint32_t limit = mMaxCookiesPerHost - mCookieQuotaPerHost;
       FindStaleCookies(entry, currentTime, false, removedIterList, limit);
       if (removedIterList.Length() == 0) {
         if (aCookie->IsSecure()) {
@@ -809,18 +863,20 @@ void CookieStorage::AddCookie(CookieParser* aCookieParser,
     } else if (CookieCommons::ChipsLimitEnabledAndChipsCookie(
                    *aCookie, aBrowsingContext) &&
                entry &&
-               (partitionLimitExceededBytes = PartitionLimitExceededBytes(
-                    aCookie, aBaseDomain, true)) > 0) {
+               (partitionLimitExceededBytes =
+                    PartitionLimitExceededBytes(aCookie, aBaseDomain))
+                       .hard > 0) {
       MOZ_LOG(gCookieLog, LogLevel::Debug,
               ("Partition byte limit exceeded on cookie add\n"));
+
       if (!StaticPrefs::network_cookie_chips_partitionLimitDryRun()) {
-        RemoveOlderCookiesUntilUnderLimit(entry, aCookie, aBaseDomain,
-                                          purgedList);
+        RemoveOlderCookiesByBytes(entry, partitionLimitExceededBytes.soft,
+                                  purgedList);
       }
       if (StaticPrefs::network_cookie_chips_partitionLimitByteCapacity() ==
           kChipsPartitionByteCapacityDefault) {
         mozilla::glean::networking::cookie_chips_partition_limit_overflow
-            .AccumulateSingleSample(partitionLimitExceededBytes);
+            .AccumulateSingleSample(partitionLimitExceededBytes.hard);
       }
     } else if (mCookieCount >= ADD_TEN_PERCENT(mMaxNumberOfCookies)) {
       int64_t maxAge = aCurrentTimeInUsec - mCookieOldestTime;
@@ -983,7 +1039,7 @@ already_AddRefed<nsIArray> CookieStorage::PurgeCookiesWithCallbacks(
   nsCOMPtr<nsIMutableArray> removedList =
       do_CreateInstance(NS_ARRAY_CONTRACTID);
 
-  int64_t currentTime = aCurrentTimeInUsec / PR_USEC_PER_SEC;
+  int64_t currentTime = aCurrentTimeInUsec / PR_USEC_PER_MSEC;
   int64_t purgeTime = aCurrentTimeInUsec - aCookiePurgeAge;
   int64_t oldestTime = INT64_MAX;
 
@@ -1100,12 +1156,12 @@ void CookieStorage::PrefChanged(nsIPrefBranch* aPrefBranch) {
 
   if (NS_SUCCEEDED(aPrefBranch->GetIntPref(kPrefCookieQuotaPerHost, &val))) {
     mCookieQuotaPerHost = static_cast<uint16_t> LIMIT(
-        val, 1, mMaxCookiesPerHost - 1, kCookieQuotaPerHost);
+        val, 1, mMaxCookiesPerHost, kCookieQuotaPerHost);
   }
 
   if (NS_SUCCEEDED(aPrefBranch->GetIntPref(kPrefMaxCookiesPerHost, &val))) {
     mMaxCookiesPerHost = static_cast<uint16_t> LIMIT(
-        val, mCookieQuotaPerHost + 1, 0xFFFF, kMaxCookiesPerHost);
+        val, mCookieQuotaPerHost, 0xFFFF, kMaxCookiesPerHost);
   }
 
   if (NS_SUCCEEDED(aPrefBranch->GetIntPref(kPrefCookiePurgeAge, &val))) {

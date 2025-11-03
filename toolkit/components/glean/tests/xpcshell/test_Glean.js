@@ -73,7 +73,7 @@ add_task(async function test_fog_timespan_works() {
   await sleep(10);
   Glean.testOnly.canWeTimeIt.stop();
 
-  Assert.ok(Glean.testOnly.canWeTimeIt.testGetValue("test-ping") > 0);
+  Assert.greater(Glean.testOnly.canWeTimeIt.testGetValue("test-ping"), 0);
 });
 
 add_task(async function test_fog_timespan_throws_on_stop_wout_start() {
@@ -257,6 +257,119 @@ add_task(function test_recursive_testBeforeNextSubmit() {
   GleanPings.onePingOnly.testBeforeNextSubmit(() => {});
 });
 
+add_task(function test_testBeforeNextSubmit_error() {
+  Assert.ok("onePingOnly" in GleanPings);
+
+  let submitted = false;
+  GleanPings.onePingOnly.testBeforeNextSubmit(() => {
+    submitted = true;
+    throw new Error("oh no");
+  });
+
+  Assert.throws(
+    () => GleanPings.onePingOnly.submit(),
+    /oh no/,
+    "testBeforeNextSubmit error thrown from submit"
+  );
+
+  Assert.ok(submitted, "Did submit ping");
+});
+
+add_task(async function test_testSubmission() {
+  Assert.ok("onePingOnly" in GleanPings);
+
+  let submitReason = null;
+  await GleanPings.onePingOnly.testSubmission(
+    reason => (submitReason = reason),
+    () => GleanPings.onePingOnly.submit("raison d'être")
+  );
+
+  Assert.equal(
+    submitReason,
+    "raison d'être",
+    "ping callback called with correct reason"
+  );
+});
+
+add_task(async function test_testSubmission_async() {
+  Assert.ok("onePingOnly" in GleanPings);
+
+  const orderOfOperations = [];
+
+  // We are going to intentionally block submission so that we can delay it
+  // until after testSubmission returns a promise.
+  const blocker = Promise.withResolvers();
+
+  const testPromise = GleanPings.onePingOnly.testSubmission(
+    () => orderOfOperations.push("test-callback"),
+    async () => {
+      orderOfOperations.push("await-blocker");
+      await blocker.promise;
+      orderOfOperations.push("submit");
+      GleanPings.onePingOnly.submit();
+    }
+  );
+  orderOfOperations.push("test-submission-queued");
+
+  blocker.resolve();
+  await testPromise;
+
+  Assert.deepEqual(orderOfOperations, [
+    "await-blocker",
+    "test-submission-queued",
+    "submit",
+    "test-callback",
+  ]);
+});
+
+add_task(async function test_testSubmission_error() {
+  Assert.ok("onePingOnly" in GleanPings);
+
+  await Assert.rejects(
+    GleanPings.onePingOnly.testSubmission(
+      () => {
+        throw new Error("uh oh");
+      },
+      () => GleanPings.onePingOnly.submit()
+    ),
+    /NS_ERROR_XPC_JAVASCRIPT_ERROR_WITH_DETAILS/,
+    "testSubmission callback threw"
+  );
+});
+
+add_task(async function test_testSubmission_unsubmitted() {
+  Assert.ok("onePingOnly" in GleanPings);
+
+  let submitted = false;
+  await Assert.rejects(
+    GleanPings.onePingOnly.testSubmission(
+      () => (submitted = true),
+      () => {}
+    ),
+    /Ping did not submit immediately/,
+    "Threw immediately because the ping did not submit"
+  );
+
+  Assert.ok(!submitted, "callback not called");
+});
+
+add_task(async function test_testSubmission_timeout() {
+  Assert.ok("onePingOnly" in GleanPings);
+
+  let submitted = false;
+  await Assert.rejects(
+    GleanPings.onePingOnly.testSubmission(
+      () => (submitted = true),
+      () => {},
+      1
+    ),
+    /Ping was not submitted after timeout/,
+    "Threw after a timeout"
+  );
+
+  Assert.ok(!submitted, "callback not called");
+});
+
 add_task(async function test_fog_timing_distribution_works() {
   let t1 = Glean.testOnly.whatTimeIsIt.start();
   let t2 = Glean.testOnly.whatTimeIsIt.start();
@@ -321,7 +434,7 @@ add_task(async function test_fog_labels_conform() {
     "wednesday",
     Glean.testOnly.mabelsLabelMaker.camelCase.testGetValue()
   );
-  const veryLong = "1".repeat(72);
+  const veryLong = "1".repeat(112);
   Glean.testOnly.mabelsLabelMaker[veryLong].set("seventy-two");
   Assert.throws(
     () => Glean.testOnly.mabelsLabelMaker[veryLong].testGetValue(),
@@ -358,7 +471,7 @@ add_task(async function test_fog_labeled_boolean_works() {
     undefined,
     Glean.testOnly.mabelsLikeBalloons.__other__.testGetValue()
   );
-  Glean.testOnly.mabelsLikeBalloons["1".repeat(72)].set(true);
+  Glean.testOnly.mabelsLikeBalloons["1".repeat(112)].set(true);
   Assert.throws(
     () => Glean.testOnly.mabelsLikeBalloons.__other__.testGetValue(),
     /DataError/,
@@ -387,7 +500,7 @@ add_task(async function test_fog_labeled_counter_works() {
     undefined,
     Glean.testOnly.mabelsKitchenCounters.__other__.testGetValue()
   );
-  Glean.testOnly.mabelsKitchenCounters["1".repeat(72)].add(1);
+  Glean.testOnly.mabelsKitchenCounters["1".repeat(112)].add(1);
   Assert.throws(
     () => Glean.testOnly.mabelsKitchenCounters.__other__.testGetValue(),
     /DataError/,
@@ -416,7 +529,7 @@ add_task(async function test_fog_labeled_string_works() {
     undefined,
     Glean.testOnly.mabelsBalloonStrings.__other__.testGetValue()
   );
-  Glean.testOnly.mabelsBalloonStrings["1".repeat(72)].set("valid");
+  Glean.testOnly.mabelsBalloonStrings["1".repeat(112)].set("valid");
   Assert.throws(
     () => Glean.testOnly.mabelsBalloonStrings.__other__.testGetValue(),
     /DataError/
@@ -479,12 +592,6 @@ add_task(async function test_fog_text_works_unusual_character() {
 });
 
 add_task(async function test_fog_object_works() {
-  if (!Glean.testOnly.balloons) {
-    // FIXME(bug 1883857): object metric type not available, e.g. in artifact builds.
-    // Skipping this test.
-    return;
-  }
-
   Assert.equal(
     undefined,
     Glean.testOnly.balloons.testGetValue(),
@@ -535,51 +642,60 @@ add_task(async function test_fog_object_works() {
     { colour: "orange" },
   ];
   Assert.deepEqual(expected, result);
-
-  // These values are coerced to null or removed.
-  balloons = [
-    { colour: "inf", diameter: Infinity },
-    { colour: "negative-inf", diameter: -1 / 0 },
-    { colour: "nan", diameter: NaN },
-    { colour: "undef", diameter: undefined },
-  ];
-  Glean.testOnly.balloons.set(balloons);
-  result = Glean.testOnly.balloons.testGetValue();
-  expected = [
-    { colour: "inf" },
-    { colour: "negative-inf" },
-    { colour: "nan" },
-    { colour: "undef" },
-  ];
-  Assert.deepEqual(expected, result);
-
-  // colour != color.
-  let invalid = [{ color: "orange" }, { color: "red", diameter: "small" }];
-  Glean.testOnly.balloons.set(invalid);
-  Assert.throws(
-    () => Glean.testOnly.balloons.testGetValue(),
-    /invalid_value/,
-    "Should throw because last object was invalid."
-  );
-
-  Services.fog.testResetFOG();
-  // set again to ensure it's stored
-  balloons = [
-    { colour: "red", diameter: 5 },
-    { colour: "blue", diameter: 7 },
-  ];
-  Glean.testOnly.balloons.set(balloons);
-  result = Glean.testOnly.balloons.testGetValue();
-  Assert.deepEqual(balloons, result);
-
-  invalid = [{ colour: "red", diameter: 5, extra: "field" }];
-  Glean.testOnly.balloons.set(invalid);
-  Assert.throws(
-    () => Glean.testOnly.balloons.testGetValue(),
-    /invalid_value/,
-    "Should throw because last object was invalid."
-  );
 });
+
+add_task(
+  // FIXME(bug 1947194): JOG object metrics don't do schema validation yet
+  {
+    skip_if: () =>
+      Services.prefs.getBoolPref("telemetry.fog.artifact_build", false),
+  },
+  async function test_fog_object_verifies_structure() {
+    // These values are coerced to null or removed.
+    let balloons = [
+      { colour: "inf", diameter: Infinity },
+      { colour: "negative-inf", diameter: -1 / 0 },
+      { colour: "nan", diameter: NaN },
+      { colour: "undef", diameter: undefined },
+    ];
+    Glean.testOnly.balloons.set(balloons);
+    let result = Glean.testOnly.balloons.testGetValue();
+    let expected = [
+      { colour: "inf" },
+      { colour: "negative-inf" },
+      { colour: "nan" },
+      { colour: "undef" },
+    ];
+    Assert.deepEqual(expected, result);
+
+    // colour != color.
+    let invalid = [{ color: "orange" }, { color: "red", diameter: "small" }];
+    Glean.testOnly.balloons.set(invalid);
+    Assert.throws(
+      () => Glean.testOnly.balloons.testGetValue(),
+      /invalid_value/,
+      "Should throw because last object was invalid."
+    );
+
+    Services.fog.testResetFOG();
+    // set again to ensure it's stored
+    balloons = [
+      { colour: "red", diameter: 5 },
+      { colour: "blue", diameter: 7 },
+    ];
+    Glean.testOnly.balloons.set(balloons);
+    result = Glean.testOnly.balloons.testGetValue();
+    Assert.deepEqual(balloons, result);
+
+    invalid = [{ colour: "red", diameter: 5, extra: "field" }];
+    Glean.testOnly.balloons.set(invalid);
+    Assert.throws(
+      () => Glean.testOnly.balloons.testGetValue(),
+      /invalid_value/,
+      "Should throw because last object was invalid."
+    );
+  }
+);
 
 add_task(async function test_fog_complex_object_works() {
   if (!Glean.testOnly.crashStack) {
@@ -631,20 +747,23 @@ add_task(async function test_fog_complex_object_works() {
   result = Glean.testOnly.crashStack.testGetValue();
   Assert.deepEqual(stack, result);
 
-  stack = {
-    status: "OK",
-    modules: [],
-  };
-  Glean.testOnly.crashStack.set(stack);
-  result = Glean.testOnly.crashStack.testGetValue();
-  Assert.deepEqual({ status: "OK" }, result);
+  // FIXME(bug 1947194): JOG object metrics don't do schema validation yet
+  if (!Services.prefs.getBoolPref("telemetry.fog.artifact_build", false)) {
+    stack = {
+      status: "OK",
+      modules: [],
+    };
+    Glean.testOnly.crashStack.set(stack);
+    result = Glean.testOnly.crashStack.testGetValue();
+    Assert.deepEqual({ status: "OK" }, result);
 
-  stack = {
-    status: "OK",
-  };
-  Glean.testOnly.crashStack.set(stack);
-  result = Glean.testOnly.crashStack.testGetValue();
-  Assert.deepEqual(stack, result);
+    stack = {
+      status: "OK",
+    };
+    Glean.testOnly.crashStack.set(stack);
+    result = Glean.testOnly.crashStack.testGetValue();
+    Assert.deepEqual(stack, result);
+  }
 });
 
 add_task(
@@ -709,7 +828,7 @@ add_task(async function test_fog_labeled_custom_distribution_works() {
     Glean.testOnly.mabelsCustomLabelLengths.__other__.testGetValue()
   );
   Glean.testOnly.mabelsCustomLabelLengths[
-    "1".repeat(72)
+    "1".repeat(112)
   ].accumulateSingleSample(3);
   Assert.throws(
     () => Glean.testOnly.mabelsCustomLabelLengths.__other__.testGetValue(),
@@ -780,7 +899,7 @@ add_task(async function test_fog_labeled_quantity_works() {
   Assert.equal(0, Glean.testOnly.buttonJars.curling.testGetValue());
   // What about invalid/__other__?
   Assert.equal(undefined, Glean.testOnly.buttonJars.__other__.testGetValue());
-  Glean.testOnly.buttonJars["1".repeat(72)].set(0);
+  Glean.testOnly.buttonJars["1".repeat(112)].set(0);
   Assert.throws(
     () => Glean.testOnly.buttonJars.__other__.testGetValue(),
     /DataError/,
@@ -797,5 +916,69 @@ add_task(async function test_submit_throws() {
     () => GleanPings.onePingOnly.submit(),
     /inside callback/,
     "Should throw inside callback"
+  );
+});
+
+add_task(function test_collection_disabled_pings_work() {
+  // This test should work equally for full builds and artifact builds.
+
+  Assert.ok("collectionDisabledPing" in GleanPings);
+
+  // collection-enabled=false pings are disabled by default.
+  // No data is collected for metrics going into that ping.
+  Glean.testOnly.collectionDisabledCounter.add(1);
+  Assert.equal(
+    undefined,
+    Glean.testOnly.collectionDisabledCounter.testGetValue()
+  );
+
+  // After enabling a ping we can record data into it
+  GleanPings.collectionDisabledPing.setEnabled(true);
+  Glean.testOnly.collectionDisabledCounter.add(2);
+  Assert.equal(2, Glean.testOnly.collectionDisabledCounter.testGetValue());
+
+  let submitted = false;
+  GleanPings.collectionDisabledPing.testBeforeNextSubmit(() => {
+    submitted = true;
+    Assert.equal(2, Glean.testOnly.collectionDisabledCounter.testGetValue());
+  });
+  GleanPings.collectionDisabledPing.submit();
+  Assert.ok(submitted, "Ping was submitted, callback was called.");
+  Assert.equal(
+    undefined,
+    Glean.testOnly.collectionDisabledCounter.testGetValue()
+  );
+});
+
+add_task(function test_dual_labeled_counter_works() {
+  Glean.testOnly.keyedCategories.get("to the city", "lasered").add(1);
+  Glean.testOnly.keyedCategories.get("to the city", "cut").add(4);
+  Glean.testOnly.keyedCategories.get("to my heart", "polished").add(1);
+
+  Assert.equal(
+    1,
+    Glean.testOnly.keyedCategories.get("to the city", "lasered").testGetValue()
+  );
+  Assert.equal(
+    4,
+    Glean.testOnly.keyedCategories.get("to the city", "cut").testGetValue()
+  );
+  Assert.equal(
+    1,
+    Glean.testOnly.keyedCategories.get("to my heart", "polished").testGetValue()
+  );
+
+  Assert.equal(
+    undefined,
+    Glean.testOnly.keyedCategories
+      .get("to the city", "__other__")
+      .testGetValue()
+  );
+  Glean.testOnly.keyedCategories.get("to the city", "cryptographic").add(3);
+  Assert.equal(
+    3,
+    Glean.testOnly.keyedCategories
+      .get("to the city", "__other__")
+      .testGetValue()
   );
 });

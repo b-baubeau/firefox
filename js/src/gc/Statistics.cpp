@@ -11,6 +11,7 @@
 #include "mozilla/TimeStamp.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdarg.h>
 #include <stdio.h>
 #include <type_traits>
@@ -86,6 +87,11 @@ JS_PUBLIC_API const char* JS::ExplainGCReason(JS::GCReason reason) {
   }
 }
 
+JS_PUBLIC_API const char* JS::ExplainGCAbortReason(uint32_t val) {
+  GCAbortReason reason = static_cast<GCAbortReason>(val);
+  return js::gcstats::ExplainAbortReason(reason);
+}
+
 JS_PUBLIC_API bool JS::InternalGCReason(JS::GCReason reason) {
   return reason < JS::GCReason::FIRST_FIREFOX_REASON;
 }
@@ -139,7 +145,6 @@ static FILE* MaybeOpenFileFromEnv(const char* env,
 
 struct PhaseKindInfo {
   Phase firstPhase;
-  uint8_t telemetryBucket;
   const char* name;
 };
 
@@ -175,6 +180,12 @@ class PhaseIter {
   Phase get() const { return phase; }
   operator Phase() const { return phase; }
 };
+
+JS_PUBLIC_API const char* JS::GetGCPhaseName(uint32_t val) {
+  PhaseKind kind = static_cast<PhaseKind>(val);
+  MOZ_RELEASE_ASSERT(kind < PhaseKind::LIMIT);
+  return phaseKinds[kind].name;
+}
 
 static double t(TimeDuration duration) { return duration.ToMilliseconds(); }
 
@@ -827,6 +838,9 @@ Statistics::Statistics(GCRuntime* gc)
                      "Report major GCs taking more than N milliseconds for "
                      "all or just the main runtime\n",
                      &enableProfiling_, &profileWorkers_, &profileThreshold_);
+
+  const char* env = getenv("JS_GC_BUFFER_STATS");
+  enableBufferAllocStats_ = env && atoi(env);
 }
 
 Statistics::~Statistics() {
@@ -865,10 +879,6 @@ bool Statistics::initialize() {
   }
   for (auto i : AllPhaseKinds()) {
     MOZ_ASSERT(phases[phaseKinds[i].firstPhase].phaseKind == i);
-    for (auto j : AllPhaseKinds()) {
-      MOZ_ASSERT_IF(i != j, phaseKinds[i].telemetryBucket !=
-                                phaseKinds[j].telemetryBucket);
-    }
   }
 #endif
 
@@ -1170,6 +1180,13 @@ void Statistics::sendGCTelemetry() {
 void Statistics::beginNurseryCollection() {
   count(COUNT_MINOR_GC);
   startingMinorGCNumber = gc->minorGCCount();
+  TimeStamp currentTime = TimeStamp::Now();
+  JSRuntime* runtime = gc->rt;
+
+  if (gc->nursery().lastCollectionEndTime()) {
+    runtime->metrics().GC_TIME_BETWEEN_MINOR_MS(
+        TimeBetween(gc->nursery().lastCollectionEndTime(), currentTime));
+  }
 }
 
 void Statistics::endNurseryCollection() { tenuredAllocsSinceMinorGC = 0; }
@@ -1267,14 +1284,18 @@ void Statistics::endSlice() {
     }
   }
 
-  if (!aborted &&
-      ShouldPrintProfile(gc->rt, enableProfiling_, profileWorkers_,
-                         profileThreshold_, slices_.back().duration())) {
-    printSliceProfile();
-  }
-
-  // Slice callbacks should only fire for the outermost level.
   if (!aborted) {
+    if (ShouldPrintProfile(gc->rt, enableProfiling_, profileWorkers_,
+                           profileThreshold_, slices_.back().duration())) {
+      printSliceProfile();
+    }
+
+    if (enableBufferAllocStats_ && gc->rt->isMainRuntime()) {
+      maybePrintProfileHeaders();
+      BufferAllocator::printStats(gc, creationTime(), true, profileFile());
+    }
+
+    // Slice callbacks should only fire for the outermost level.
     if (sliceCallback) {
       JSContext* cx = context();
       JS::GCDescription desc(!gc->fullGCRequested, last, gcOptions,
@@ -1357,11 +1378,11 @@ void Statistics::sendSliceTelemetry(const SliceData& slice) {
   }
 }
 
-template <typename Fn>
-void Statistics::reportLongestPhaseInMajorGC(PhaseKind longest, Fn reportFn) {
+template <typename GleanFn>
+void Statistics::reportLongestPhaseInMajorGC(PhaseKind longest,
+                                             GleanFn gleanReportFn) {
   if (longest != PhaseKind::NONE) {
-    uint8_t bucket = phaseKinds[longest].telemetryBucket;
-    reportFn(bucket);
+    gleanReportFn(static_cast<uint32_t>(longest));
   }
 }
 
@@ -1541,7 +1562,7 @@ void Statistics::recordParallelPhase(PhaseKind phaseKind,
                                      TimeDuration duration) {
   MOZ_ASSERT(CurrentThreadCanAccessRuntime(gc->rt));
 
-  if (aborted) {
+  if (slices_.empty()) {
     return;
   }
 
@@ -1630,9 +1651,14 @@ double Statistics::computeMMU(TimeDuration window) const {
 void Statistics::maybePrintProfileHeaders() {
   static int printedHeader = 0;
   if ((printedHeader++ % 200) == 0) {
-    printProfileHeader();
+    if (enableProfiling_) {
+      printProfileHeader();
+    }
     if (gc->nursery().enableProfiling()) {
       gc->nursery().printProfileHeader();
+    }
+    if (enableBufferAllocStats_) {
+      BufferAllocator::printStatsHeader(profileFile());
     }
   }
 }
@@ -1661,10 +1687,6 @@ void Statistics::maybePrintProfileHeaders() {
   FOR_EACH_GC_PROFILE_SLICE_METADATA(_)
 
 void Statistics::printProfileHeader() {
-  if (!enableProfiling_) {
-    return;
-  }
-
   Sprinter sprinter;
   if (!sprinter.init()) {
     return;
@@ -1810,8 +1832,12 @@ const char* Statistics::formatBudget(const SliceData& slice) {
 void Statistics::printProfileTimes(const ProfileDurations& times,
                                    Sprinter& sprinter) {
   for (auto time : times) {
-    int64_t millis = int64_t(time.ToMilliseconds());
-    sprinter.printf(" %6" PRIi64, millis);
+    double millis = time.ToMilliseconds();
+    if (millis < 0.001 || millis >= 1.0) {
+      sprinter.printf(" %6ld", std::lround(millis));
+    } else {
+      sprinter.printf(" %6.3f", millis);
+    }
   }
 
   sprinter.put("\n");

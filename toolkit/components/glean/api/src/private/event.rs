@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use inherent::inherent;
 
-use super::{CommonMetricData, MetricId, RecordedEvent};
+use super::{BaseMetricId, ChildMetricMeta, CommonMetricData, RecordedEvent};
 
 use crate::ipc::{need_ipc, with_ipc_payload};
 
@@ -14,12 +14,12 @@ use glean::traits::Event;
 pub use glean::traits::{EventRecordingError, ExtraKeys, NoExtraKeys};
 
 #[cfg(feature = "with_gecko")]
-use super::profiler_utils::{lookup_canonical_metric_name, LookupError, TelemetryProfilerCategory};
+use super::profiler_utils::TelemetryProfilerCategory;
 
 #[cfg(feature = "with_gecko")]
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 struct EventMetricMarker {
-    id: MetricId,
+    id: BaseMetricId,
     extra: HashMap<String, String>,
 }
 
@@ -34,21 +34,19 @@ impl gecko_profiler::ProfilerMarker for EventMetricMarker {
         let mut schema = MarkerSchema::new(&[Location::MarkerChart, Location::MarkerTable]);
         schema.set_tooltip_label("{marker.data.id}");
         schema.set_table_label("{marker.name} - {marker.data.id}: {marker.data.extra}");
-        schema.add_key_label_format_searchable(
+        schema.add_key_label_format_with_flags(
             "id",
             "Metric",
             Format::UniqueString,
-            Searchable::Searchable,
+            PayloadFlags::Searchable,
         );
         schema.add_key_label_format("extra", "Extra", Format::String);
         schema
     }
 
     fn stream_json_marker_data(&self, json_writer: &mut gecko_profiler::JSONWriter) {
-        json_writer.unique_string_property(
-            "id",
-            lookup_canonical_metric_name(&self.id).unwrap_or_else(LookupError::as_str),
-        );
+        let name = self.id.get_name();
+        json_writer.unique_string_property("id", &name);
 
         // Only write our "extra" field if it contains values.
         if !self.extra.is_empty() {
@@ -73,23 +71,21 @@ impl gecko_profiler::ProfilerMarker for EventMetricMarker {
 /// records a timestamp, the event's name and a set of custom values.
 pub enum EventMetric<K> {
     Parent {
-        /// The metric's ID.
-        ///
-        /// **TEST-ONLY** - Do not use unless gated with `#[cfg(test)]`.
-        id: MetricId,
+        /// The metric's ID. Used for testing and profiler markers. Event
+        /// metrics canot be labeled, so we only store a BaseMetricId. If this
+        /// changes, this should be changed to a MetricId to distinguish
+        /// between metrics and sub-metrics.
+        id: BaseMetricId,
         inner: glean::private::EventMetric<K>,
     },
-    Child(EventMetricIpc),
+    Child(ChildMetricMeta),
 }
-
-#[derive(Debug)]
-pub struct EventMetricIpc(MetricId);
 
 impl<K: 'static + ExtraKeys + Send + Sync + Clone> EventMetric<K> {
     /// Create a new event metric.
-    pub fn new(id: MetricId, meta: CommonMetricData) -> Self {
+    pub fn new(id: BaseMetricId, meta: CommonMetricData) -> Self {
         if need_ipc() {
-            EventMetric::Child(EventMetricIpc(id))
+            EventMetric::Child(ChildMetricMeta::from_common_metric_data(id, meta))
         } else {
             let inner = glean::private::EventMetric::new(meta);
             EventMetric::Parent { id, inner }
@@ -97,12 +93,12 @@ impl<K: 'static + ExtraKeys + Send + Sync + Clone> EventMetric<K> {
     }
 
     pub fn with_runtime_extra_keys(
-        id: MetricId,
+        id: BaseMetricId,
         meta: CommonMetricData,
         allowed_extra_keys: Vec<String>,
     ) -> Self {
         if need_ipc() {
-            EventMetric::Child(EventMetricIpc(id))
+            EventMetric::Child(ChildMetricMeta::from_common_metric_data(id, meta))
         } else {
             let inner =
                 glean::private::EventMetric::with_runtime_extra_keys(meta, allowed_extra_keys);
@@ -113,7 +109,9 @@ impl<K: 'static + ExtraKeys + Send + Sync + Clone> EventMetric<K> {
     #[cfg(test)]
     pub(crate) fn child_metric(&self) -> Self {
         match self {
-            EventMetric::Parent { id, .. } => EventMetric::Child(EventMetricIpc(*id)),
+            EventMetric::Parent { id, inner } => {
+                EventMetric::Child(ChildMetricMeta::from_metric_identifier(*id, inner))
+            }
             EventMetric::Child(_) => panic!("Can't get a child metric from a child metric"),
         }
     }
@@ -144,22 +142,22 @@ impl<K: 'static + ExtraKeys + Send + Sync + Clone> EventMetric<K> {
                 );
                 inner.record_with_time(timestamp, extra);
             }
-            EventMetric::Child(c) => {
+            EventMetric::Child(meta) => {
                 #[cfg(feature = "with_gecko")]
                 gecko_profiler::lazy_add_marker!(
                     "Event::record",
                     TelemetryProfilerCategory,
                     EventMetricMarker {
-                        id: c.0,
+                        id: meta.id,
                         extra: extra.clone(),
                     }
                 );
                 with_ipc_payload(move |payload| {
-                    if let Some(v) = payload.events.get_mut(&c.0) {
+                    if let Some(v) = payload.events.get_mut(&meta.id) {
                         v.push((timestamp, extra));
                     } else {
                         let v = vec![(timestamp, extra)];
-                        payload.events.insert(c.0, v);
+                        payload.events.insert(meta.id, v);
                     }
                 });
             }
@@ -202,25 +200,25 @@ impl<K: 'static + ExtraKeys + Send + Sync + Clone> Event for EventMetric<K> {
         }
     }
 
-    pub fn test_get_value<'a, S: Into<Option<&'a str>>>(
-        &self,
-        ping_name: S,
-    ) -> Option<Vec<RecordedEvent>> {
+    pub fn test_get_num_recorded_errors(&self, error: glean::ErrorType) -> i32 {
+        match self {
+            EventMetric::Parent { inner, .. } => inner.test_get_num_recorded_errors(error),
+            EventMetric::Child(meta) => panic!(
+                "Cannot get the number of recorded errors for {:?} in non-main process!",
+                meta.id
+            ),
+        }
+    }
+}
+
+#[inherent]
+impl<K> glean::TestGetValue<Vec<RecordedEvent>> for EventMetric<K> {
+    pub fn test_get_value(&self, ping_name: Option<String>) -> Option<Vec<RecordedEvent>> {
         match self {
             EventMetric::Parent { inner, .. } => inner.test_get_value(ping_name),
             EventMetric::Child(_) => {
                 panic!("Cannot get test value for event metric in non-main process!",)
             }
-        }
-    }
-
-    pub fn test_get_num_recorded_errors(&self, error: glean::ErrorType) -> i32 {
-        match self {
-            EventMetric::Parent { inner, .. } => inner.test_get_num_recorded_errors(error),
-            EventMetric::Child(c) => panic!(
-                "Cannot get the number of recorded errors for {:?} in non-main process!",
-                c.0
-            ),
         }
     }
 }
@@ -235,7 +233,7 @@ mod test {
         let _lock = lock_test();
 
         let metric = EventMetric::<NoExtraKeys>::new(
-            0.into(),
+            BaseMetricId(0),
             CommonMetricData {
                 name: "event_metric".into(),
                 category: "telemetry".into(),
@@ -248,7 +246,7 @@ mod test {
         // No extra keys
         metric.record(None);
 
-        let recorded = metric.test_get_value("test-ping").unwrap();
+        let recorded = metric.test_get_value(Some("test-ping".to_string())).unwrap();
 
         assert!(recorded.iter().any(|e| e.name == "event_metric"));
     }
@@ -288,7 +286,7 @@ mod test {
 
         assert!(ipc::replay_from_buf(&ipc::take_buf().unwrap()).is_ok());
 
-        let events = parent_metric.test_get_value("test-ping").unwrap();
+        let events = parent_metric.test_get_value(Some("test-ping".to_string())).unwrap();
         assert_eq!(events.len(), 4);
 
         // Events from the child process are last, they might get sorted later by Glean.
@@ -313,7 +311,7 @@ mod test {
         };
         event.record(extra);
 
-        let recorded = event.test_get_value("test-ping").unwrap();
+        let recorded = event.test_get_value(Some("test-ping".to_string())).unwrap();
 
         assert_eq!(recorded.len(), 1);
         assert!(recorded[0].extra.as_ref().unwrap().get("extra1").unwrap() == "a-valid-value");

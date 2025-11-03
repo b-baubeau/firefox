@@ -3,9 +3,10 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 ---
 task-defaults:
-    worker-type: b-linux-gcp
+    worker-type: b-linux-amd
     worker:
         max-run-time: 1800
+    use-python: default
 
 linux64-binutils-2.31.1:
     description: "Binutils toolchain build"
@@ -208,6 +209,7 @@ macosx64-xz:
         symbol: TM(xz)
     worker:
         max-run-time: 30000
+    use-python: system  # dependency of taskcluster python
     run:
         script: build-xz.sh
         toolchain-artifact: public/build/xz.tar.zst
@@ -218,6 +220,42 @@ macosx64-xz:
             - macosx64-clang-toolchain
             - macosx64-sdk-toolchain
 
+macosx-custom-car:
+    description: "Custom chromium-as-release build for mac (x64, cross compiled on arm)"
+    worker-type: b-osx-arm64
+    attributes:
+        cached_task: false
+    treeherder:
+        symbol: TM(custom-car)
+        tier: 2
+    worker:
+        max-run-time: 50000
+    use-python: "3.11"
+    run-on-projects: []
+    run:
+        script: build-custom-car.sh
+        arguments: [
+            car_macosx.tar.zst,
+            blink_symbol_level=0,
+            chrome_pgo_phase=2,
+            dcheck_always_on=false,
+            enable_nacl=false,
+            enable_resource_allowlist_generation=false,
+            is_chrome_branded=false,
+            is_clang=true,
+            is_component_build=false,
+            is_debug=false,
+            is_official_build=true,
+            symbol_level=0,
+            target_cpu="x64",
+            use_v8_context_snapshot=false,
+            v8_symbol_level=0
+        ]
+        toolchain-artifact: public/build/car_macosx.tar.zst
+    fetches:
+        toolchain:
+            - MacOSX15.4.sdk
+
 macosx-arm64-custom-car:
     description: "Custom chromium-as-release build for mac (apple silicon)"
     worker-type: b-osx-arm64
@@ -227,8 +265,8 @@ macosx-arm64-custom-car:
         symbol: TM(custom-car-arm)
         tier: 2
     worker:
-        max-run-time: 40000
-    use-python: default
+        max-run-time: 50000
+    use-python: "3.11"
     run-on-projects: []
     run:
         script: build-custom-car.sh
@@ -252,7 +290,7 @@ macosx-arm64-custom-car:
         toolchain-artifact: public/build/car_macosx_arm.tar.zst
     fetches:
         toolchain:
-            - MacOSX15.0.sdk
+            - MacOSX15.4.sdk
 
 android-custom-car:
     description: "Custom chromium-as-release build for Android"
@@ -262,8 +300,8 @@ android-custom-car:
         symbol: TL(custom-car-android)
     worker:
         docker-image: {in-tree: custom-car-android}
-        max-run-time: 25000
-    use-python: default
+        max-run-time: 30000
+    use-python: "3.11"
     run-on-projects: []
     run:
         script: build-custom-car.sh
@@ -296,8 +334,8 @@ linux64-custom-car:
         symbol: TL(custom-car)
     worker:
         docker-image: {in-tree: custom-car-linux}
-        max-run-time: 18000
-    use-python: default
+        max-run-time: 25000
+    use-python: "3.11"
     run-on-projects: []
     run:
         script: build-custom-car.sh
@@ -331,7 +369,7 @@ win64-custom-car:
         max-run-time: 18000
         env:
             MSYSTEM: "MINGW64"
-    use-python: default
+    use-python: "3.11"
     run-on-projects: []
     run:
         script: build-custom-car.sh
@@ -353,7 +391,7 @@ win64-custom-car:
         toolchain-artifact: public/build/car_win64.tar.zst
     fetches:
         toolchain:
-            - win64-vs2022
+            - win64-vs2022-car
 
 browsertime:
     description: "npm install browsertime node_modules"
@@ -371,6 +409,38 @@ browsertime:
         toolchain:
             - linux64-node
 
+aboutwelcome-node-modules:
+    description: "npm install aboutwelcome node_modules"
+    treeherder:
+        symbol: TL(aboutwelcome-node)
+    run:
+        script: generic-node-modules.sh
+        arguments: ['aboutwelcome', 'browser/components/aboutwelcome/']
+        sparse-profile: null
+        resources:
+            - 'browser/components/aboutwelcome/package.json'
+            - 'browser/components/aboutwelcome/package-lock.json'
+        toolchain-artifact: public/build/aboutwelcome-node-modules.tar.zst
+    fetches:
+        toolchain:
+            - linux64-node
+
+asrouter-node-modules:
+    description: "npm install asrouter node_modules"
+    treeherder:
+        symbol: TL(asrouter-node)
+    run:
+        script: generic-node-modules.sh
+        arguments: ['asrouter', 'browser/components/asrouter/']
+        sparse-profile: null
+        resources:
+            - 'browser/components/asrouter/package.json'
+            - 'browser/components/asrouter/package-lock.json'
+        toolchain-artifact: public/build/asrouter-node-modules.tar.zst
+    fetches:
+        toolchain:
+            - linux64-node
+
 eslint-plugin-mozilla:
     description: "npm install eslint-plugin-mozilla node_modules"
     treeherder:
@@ -382,6 +452,37 @@ eslint-plugin-mozilla:
             - 'tools/lint/eslint/eslint-plugin-mozilla/package.json'
             - 'tools/lint/eslint/eslint-plugin-mozilla/package-lock.json'
         toolchain-artifact: public/build/eslint-plugin-mozilla.tar.zst
+    fetches:
+        toolchain:
+            - linux64-node
+
+stylelint-plugin-mozilla:
+    description: "npm install stylelint-plugin-mozilla node_modules"
+    treeherder:
+        symbol: TL(spm)
+    run:
+        script: stylelint-plugin-mozilla.sh
+        sparse-profile: null
+        resources:
+            - 'tools/lint/stylelint/stylelint-plugin-mozilla/package.json'
+            - 'tools/lint/stylelint/stylelint-plugin-mozilla/package-lock.json'
+        toolchain-artifact: public/build/stylelint-plugin-mozilla.tar.zst
+    fetches:
+        toolchain:
+            - linux64-node
+
+newtab-node-modules:
+    description: "npm install newtab node_modules"
+    treeherder:
+        symbol: TL(newtab-node)
+    run:
+        script: generic-node-modules.sh
+        arguments: ['newtab', 'browser/extensions/newtab/']
+        sparse-profile: null
+        resources:
+            - 'browser/extensions/newtab/package.json'
+            - 'browser/extensions/newtab/package-lock.json'
+        toolchain-artifact: public/build/newtab-node-modules.tar.zst
     fetches:
         toolchain:
             - linux64-node
@@ -487,6 +588,26 @@ linux64-makecab:
     fetches:
         fetch:
             - makecab
+        toolchain:
+            - linux64-clang-toolchain
+            - linux64-rust-toolchain
+            - sysroot-x86_64-linux-gnu
+
+linux64-samply:
+    description: "samply toolchain build"
+    treeherder:
+        symbol: TL(samply)
+    worker:
+        env:
+            FETCH: samply/samply
+    run:
+        script: build-rust-based-toolchain.sh
+        arguments: ['x86_64-unknown-linux-gnu']
+        toolchain-artifact: public/build/samply.tar.zst
+    run-on-projects: []
+    fetches:
+        fetch:
+            - samply
         toolchain:
             - linux64-clang-toolchain
             - linux64-rust-toolchain
@@ -638,25 +759,6 @@ linux64-cargo-apk:
             - linux64-rust-toolchain
             - sysroot-x86_64-linux-gnu
 
-windows-rs:
-    # Bootstrap cannot use fetches directly, so we have this task to
-    # expose the corresponding fetch as a toolchain artifact.
-    description: Source of the windows rust crate
-    attributes:
-        local-toolchain: true
-    treeherder:
-        symbol: TW64(windows-rs)
-    run:
-        script: dummy.sh
-        toolchain-artifact: public/build/windows-rs.tar.zst
-    dependencies:
-        fetch-windows-rs: fetch-windows-rs
-    fetches:
-        fetch-windows-rs:
-            - artifact: windows-rs.tar.zst
-              extract: false
-              dest: ../artifacts
-
 win64-cmake:
     description: "cmake toolchain build"
     treeherder:
@@ -667,36 +769,6 @@ win64-cmake:
     fetches:
         fetch:
             - cmake
-        toolchain:
-            - linux64-clang-toolchain
-            - vs-toolchain
-
-win64-libxml2:
-    description: "libxml2 toolchain build"
-    treeherder:
-        symbol: TW64(libxml2)
-    run:
-        script: build-libxml2.sh
-        arguments: ['x86_64-pc-windows-msvc']
-        toolchain-artifact: public/build/libxml2.tar.zst
-    fetches:
-        fetch:
-            - libxml2
-        toolchain:
-            - linux64-clang-toolchain
-            - vs-toolchain
-
-win64-aarch64-libxml2:
-    description: "libxml2 toolchain build"
-    treeherder:
-        symbol: TWA64(libxml2)
-    run:
-        script: build-libxml2.sh
-        arguments: ['aarch64-pc-windows-msvc']
-        toolchain-artifact: public/build/libxml2.tar.zst
-    fetches:
-        fetch:
-            - libxml2
         toolchain:
             - linux64-clang-toolchain
             - vs-toolchain
@@ -718,3 +790,41 @@ talos-pdfs:
     fetches:
         fetch:
             - mozilla-pdf.js
+
+win64-dxc:
+    description: "DirectX Shader Compiler (x86_64)"
+    attributes:
+        local-toolchain: true
+    treeherder:
+        symbol: TW64(dxc)
+    run:
+        script: build-dxc.sh
+        arguments:
+            - "x86_64"
+        toolchain-artifact: public/build/dxc-x86_64-pc-windows-msvc.tar.zst
+        toolchain-alias: dxc-x86_64-pc-windows-msvc
+    fetches:
+        toolchain:
+            - linux64-clang-toolchain
+            - vs-toolchain
+        fetch:
+            - dxc-src
+
+win64-aarch64-dxc:
+    description: "DirectX Shader Compiler (aarch64)"
+    attributes:
+        local-toolchain: true
+    treeherder:
+        symbol: TWA64(dxc)
+    run:
+        script: build-dxc.sh
+        arguments:
+            - "aarch64"
+        toolchain-artifact: public/build/dxc-aarch64-pc-windows-msvc.tar.zst
+        toolchain-alias: dxc-aarch64-pc-windows-msvc
+    fetches:
+        toolchain:
+            - linux64-clang-toolchain
+            - vs-toolchain
+        fetch:
+            - dxc-src

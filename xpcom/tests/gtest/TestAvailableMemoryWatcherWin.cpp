@@ -48,7 +48,8 @@ bool WaitUntil(const ConditionT& aCondition, uint32_t aTimeoutMs) {
       [](nsITimer*, void* isTimeout) {
         *reinterpret_cast<bool*>(isTimeout) = true;
       },
-      &isTimeout, aTimeoutMs, nsITimer::TYPE_ONE_SHOT, __func__);
+      &isTimeout, aTimeoutMs, nsITimer::TYPE_ONE_SHOT,
+      "xpcom-tests:WaitUntil"_ns);
 
   SpinEventLoopUntil("xpcom-tests:WaitUntil"_ns, [&]() -> bool {
     if (isTimeout) {
@@ -534,6 +535,8 @@ TEST_F(AvailableMemoryWatcherFixture, AlwaysActive) {
   telemetryEvent.ValidateLastEvent(cx.GetJSContext());
 }
 
+// skip-if asan, Bug 1940978
+#if !(defined(MOZ_ASAN))
 TEST_F(AvailableMemoryWatcherFixture, InactiveToActive) {
   AutoJSContextWithGlobal cx(mCleanGlobal);
   MemoryWatcherTelemetryEvent telemetryEvent(cx.GetJSContext());
@@ -569,6 +572,7 @@ TEST_F(AvailableMemoryWatcherFixture, InactiveToActive) {
 
   telemetryEvent.ValidateLastEvent(cx.GetJSContext());
 }
+#endif
 
 TEST_F(AvailableMemoryWatcherFixture, HighCommitSpace_AlwaysActive) {
   // Setting a low threshold simulates a high commit space.

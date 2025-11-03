@@ -8,20 +8,23 @@ import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.core.net.toUri
 import org.junit.Rule
 import org.junit.Test
+import org.mozilla.fenix.customannotations.SkipLeaks
 import org.mozilla.fenix.customannotations.SmokeTest
 import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
 import org.mozilla.fenix.helpers.MatcherHelper.itemContainingText
-import org.mozilla.fenix.helpers.TestAssetHelper.waitingTimeLong
 import org.mozilla.fenix.helpers.TestAssetHelper.waitingTimeShort
 import org.mozilla.fenix.helpers.TestHelper.exitMenu
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.clickPageObject
 import org.mozilla.fenix.ui.robots.homeScreen
 import org.mozilla.fenix.ui.robots.navigationToolbar
 
 class SettingsHTTPSOnlyModeTest : TestSetup() {
     private val httpPageUrl = "http://example.com/"
+    private val secondHttpPageUrl = "http://permission.site/"
     private val httpsPageUrl = "https://example.com/"
+    private val secondHttpsPageUrl = "https://permission.site/"
     private val insecureHttpPage = "http.badssl.com"
 
     // "HTTPs not supported" error page contents:
@@ -36,6 +39,9 @@ class SettingsHTTPSOnlyModeTest : TestSetup() {
         AndroidComposeTestRule(
             HomeActivityIntentTestRule.withDefaultSettingsOverrides(),
         ) { it.activity }
+
+    @get:Rule
+    val memoryLeaksRule = DetectMemoryLeaksRule()
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1724825
     @Test
@@ -82,10 +88,10 @@ class SettingsHTTPSOnlyModeTest : TestSetup() {
             exitMenu()
         }
         navigationToolbar {
-        }.enterURLAndEnterToBrowser(httpPageUrl.toUri()) {
-            waitForPageToLoad(pageLoadWaitingTime = waitingTimeLong)
+        }.enterURLAndEnterToBrowser(secondHttpPageUrl.toUri()) {
+            verifyPageContent("permission.site")
         }.openNavigationToolbar {
-            verifyUrl(httpsPageUrl)
+            verifyUrl(secondHttpsPageUrl)
         }.enterURLAndEnterToBrowser(insecureHttpPage.toUri()) {
             verifyPageContent(httpsOnlyErrorTitle)
             verifyPageContent(httpsOnlyErrorMessage)
@@ -97,7 +103,7 @@ class SettingsHTTPSOnlyModeTest : TestSetup() {
             if (itemContainingText(httpsOnlyBackButton).waitForExists(waitingTimeShort)) {
                 clickPageObject(itemContainingText(httpsOnlyBackButton))
             }
-            verifyPageContent("Example Domain")
+            verifyPageContent("permission.site")
         }.openNavigationToolbar {
         }.enterURLAndEnterToBrowser(insecureHttpPage.toUri()) {
             clickPageObject(itemContainingText(httpsOnlyContinueButton))
@@ -107,6 +113,7 @@ class SettingsHTTPSOnlyModeTest : TestSetup() {
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2091057
     @Test
+    @SkipLeaks
     fun httpsOnlyModeExceptionPersistsForCurrentSessionTest() {
         homeScreen {
         }.openThreeDotMenu {
@@ -152,13 +159,13 @@ class SettingsHTTPSOnlyModeTest : TestSetup() {
         navigationToolbar {
         }.enterURLAndEnterToBrowser(insecureHttpPage.toUri()) {
             verifyPageContent("http.badssl.com")
-        }.goToHomescreen {
+        }.goToHomescreen(activityTestRule) {
         }.togglePrivateBrowsingMode()
         navigationToolbar {
-        }.enterURLAndEnterToBrowser(httpPageUrl.toUri()) {
-            verifyPageContent("Example Domain")
+        }.enterURLAndEnterToBrowser(secondHttpPageUrl.toUri()) {
+            verifyPageContent("Notifications")
         }.openNavigationToolbar {
-            verifyUrl(httpsPageUrl)
+            verifyUrl(secondHttpsPageUrl)
         }.enterURLAndEnterToBrowser(insecureHttpPage.toUri()) {
             verifyPageContent(httpsOnlyErrorTitle)
             verifyPageContent(httpsOnlyErrorMessage)
@@ -170,12 +177,13 @@ class SettingsHTTPSOnlyModeTest : TestSetup() {
             if (itemContainingText(httpsOnlyBackButton).waitForExists(waitingTimeShort)) {
                 clickPageObject(itemContainingText(httpsOnlyBackButton))
             }
-            verifyPageContent("Example Domain")
+            verifyPageContent("Notifications")
         }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2091058
     @Test
+    @SkipLeaks
     fun turnOffHttpsOnlyModeTest() {
         homeScreen {
         }.openThreeDotMenu {
@@ -189,10 +197,10 @@ class SettingsHTTPSOnlyModeTest : TestSetup() {
             exitMenu()
         }
         navigationToolbar {
-        }.enterURLAndEnterToBrowser(httpPageUrl.toUri()) {
-            waitForPageToLoad(pageLoadWaitingTime = waitingTimeLong)
+        }.enterURLAndEnterToBrowser(secondHttpPageUrl.toUri()) {
+            verifyPageContent("permission.site")
         }.openNavigationToolbar {
-            verifyUrl(httpsPageUrl)
+            verifyUrl(secondHttpsPageUrl)
         }.enterURLAndEnterToBrowser(insecureHttpPage.toUri()) {
             verifyPageContent(httpsOnlyErrorTitle)
             verifyPageContent(httpsOnlyErrorMessage)
@@ -204,7 +212,7 @@ class SettingsHTTPSOnlyModeTest : TestSetup() {
             if (itemContainingText(httpsOnlyBackButton).waitForExists(waitingTimeShort)) {
                 clickPageObject(itemContainingText(httpsOnlyBackButton))
             }
-            verifyPageContent("Example Domain")
+            verifyPageContent("permission.site")
         }.openNavigationToolbar {
         }.goBackToBrowserScreen {
         }.openThreeDotMenu {

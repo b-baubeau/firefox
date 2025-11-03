@@ -10,8 +10,8 @@ origin:
 
   url: https://github.com/QuantStack/xsimd
 
-  release: 9cb09c4065a9cee34a425a3f48fbb6d823f1ff16 (2024-11-24T18:40:03Z).
-  revision: 9cb09c4065a9cee34a425a3f48fbb6d823f1ff16
+  release: c0a7b5d2666c18303d27aa10ae4d50f00056aaad (2025-02-26T11:05:33Z).
+  revision: c0a7b5d2666c18303d27aa10ae4d50f00056aaad
 
   license: BSD-3-Clause
 

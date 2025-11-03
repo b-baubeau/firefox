@@ -646,11 +646,11 @@ JS::ProfilingFrameIterator::getPhysicalFrameAndEntry(
   if (isWasm()) {
     Frame frame;
     switch (wasmIter().category()) {
-      case wasm::ProfilingFrameIterator::Baseline: {
+      case wasm::ProfilingFrameIterator::Category::Baseline: {
         frame.kind = FrameKind::Frame_WasmBaseline;
         break;
       }
-      case wasm::ProfilingFrameIterator::Ion: {
+      case wasm::ProfilingFrameIterator::Category::Ion: {
         frame.kind = FrameKind::Frame_WasmIon;
         break;
       }
@@ -709,7 +709,7 @@ JS::ProfilingFrameIterator::getPhysicalFrameAndEntry(
   Frame frame;
   if ((*entry)->isBaselineInterpreter()) {
     frame.kind = Frame_BaselineInterpreter;
-  } else if ((*entry)->isBaseline()) {
+  } else if ((*entry)->isBaseline() || (*entry)->isRealmIndependentShared()) {
     frame.kind = Frame_Baseline;
   } else {
     MOZ_ASSERT((*entry)->isIon() || (*entry)->isIonIC());

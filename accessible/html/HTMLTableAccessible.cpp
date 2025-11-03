@@ -62,7 +62,7 @@ role HTMLTableCellAccessible::NativeRole() const {
   // this role to be returned if this is a valid cell. An invalid cell (e.g. if
   // the table has role="none") won't use this class, so it will get a generic
   // role, since the markup map doesn't specify a role.
-  if (mContent->IsMathMLElement(nsGkAtoms::mtd_)) {
+  if (mContent->IsMathMLElement(nsGkAtoms::mtd)) {
     return roles::MATHML_CELL;
   }
   return roles::CELL;
@@ -139,7 +139,7 @@ already_AddRefed<AccAttributes> HTMLTableCellAccessible::NativeAttributes() {
 
 void HTMLTableCellAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
                                                   nsAtom* aAttribute,
-                                                  int32_t aModType,
+                                                  AttrModType aModType,
                                                   const nsAttrValue* aOldValue,
                                                   uint64_t aOldState) {
   HyperTextAccessible::DOMAttributeChanged(aNameSpaceID, aAttribute, aModType,
@@ -332,7 +332,7 @@ ENameValueFlag HTMLTableAccessible::NativeName(nsString& aName) const {
       nsTextEquivUtils::AppendTextEquivFromContent(this, captionContent,
                                                    &aName);
       if (!aName.IsEmpty()) {
-        return eNameOK;
+        return eNameFromRelations;
       }
     }
   }
@@ -344,7 +344,7 @@ ENameValueFlag HTMLTableAccessible::NativeName(nsString& aName) const {
 
 void HTMLTableAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
                                               nsAtom* aAttribute,
-                                              int32_t aModType,
+                                              AttrModType aModType,
                                               const nsAttrValue* aOldValue,
                                               uint64_t aOldState) {
   HyperTextAccessible::DOMAttributeChanged(aNameSpaceID, aAttribute, aModType,
@@ -369,7 +369,7 @@ void HTMLTableAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
 already_AddRefed<AccAttributes> HTMLTableAccessible::NativeAttributes() {
   RefPtr<AccAttributes> attributes = AccessibleWrap::NativeAttributes();
 
-  if (mContent->IsMathMLElement(nsGkAtoms::mtable_)) {
+  if (mContent->IsMathMLElement(nsGkAtoms::mtable)) {
     GetAccService()->MarkupAttributes(this, attributes);
   }
 
@@ -440,7 +440,9 @@ bool HTMLTableAccessible::IsProbablyLayoutTable() {
     }
 #else
 #  define RETURN_LAYOUT_ANSWER(isLayout, heuristic) \
-    { return isLayout; }
+    {                                               \
+      return isLayout;                              \
+    }
 #endif
 
   MOZ_ASSERT(!IsDefunct(), "Table accessible should not be defunct");
@@ -457,7 +459,7 @@ bool HTMLTableAccessible::IsProbablyLayoutTable() {
   }
 
   dom::Element* el = Elm();
-  if (el->IsMathMLElement(nsGkAtoms::mtable_)) {
+  if (el->IsMathMLElement(nsGkAtoms::mtable)) {
     RETURN_LAYOUT_ANSWER(false, "MathML matrix");
   }
 
@@ -655,12 +657,13 @@ bool HTMLTableAccessible::IsProbablyLayoutTable() {
 ////////////////////////////////////////////////////////////////////////////////
 // HTMLTableAccessible: protected implementation
 
-void HTMLTableAccessible::Description(nsString& aDescription) const {
+EDescriptionValueFlag HTMLTableAccessible::Description(
+    nsString& aDescription) const {
   // Helpful for debugging layout vs. data tables
   aDescription.Truncate();
-  LocalAccessible::Description(aDescription);
+  EDescriptionValueFlag descFlag = LocalAccessible::Description(aDescription);
   if (!aDescription.IsEmpty()) {
-    return;
+    return descFlag;
   }
 
   // Use summary as description if it weren't used as a name.
@@ -686,11 +689,13 @@ void HTMLTableAccessible::Description(nsString& aDescription) const {
   }
   printf("\nTABLE: %s\n", NS_ConvertUTF16toUTF8(mLayoutHeuristic).get());
 #endif
+
+  return eDescriptionOK;
 }
 
 nsTableWrapperFrame* HTMLTableAccessible::GetTableWrapperFrame() const {
   nsTableWrapperFrame* tableFrame = do_QueryFrame(mContent->GetPrimaryFrame());
-  if (tableFrame && tableFrame->PrincipalChildList().FirstChild()) {
+  if (tableFrame && tableFrame->InnerTableFrame()) {
     return tableFrame;
   }
 

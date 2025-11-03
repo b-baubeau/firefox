@@ -70,15 +70,8 @@ LayoutDeviceIntSize CompositorWidgetParent::GetClientSize() {
 
 already_AddRefed<gfx::DrawTarget>
 CompositorWidgetParent::StartRemoteDrawingInRegion(
-    const LayoutDeviceIntRegion& aInvalidRegion,
-    layers::BufferMode* aBufferMode) {
+    const LayoutDeviceIntRegion& aInvalidRegion) {
   MOZ_ASSERT(mRemoteBackbufferClient);
-  MOZ_ASSERT(aBufferMode);
-
-  // Because we use remote backbuffering, there is no need to use a local
-  // backbuffer too.
-  (*aBufferMode) = layers::BufferMode::BUFFER_NONE;
-
   return mRemoteBackbufferClient->BorrowDrawTarget();
 }
 
@@ -87,8 +80,6 @@ void CompositorWidgetParent::EndRemoteDrawingInRegion(
   Unused << mRemoteBackbufferClient->PresentDrawTarget(
       aInvalidRegion.ToUnknownRegion());
 }
-
-bool CompositorWidgetParent::NeedsToDeferEndRemoteDrawing() { return false; }
 
 already_AddRefed<gfx::DrawTarget>
 CompositorWidgetParent::GetBackBufferDrawTarget(gfx::DrawTarget* aScreenTarget,
@@ -141,27 +132,6 @@ bool CompositorWidgetParent::GetWindowIsFullyOccluded() const {
 mozilla::ipc::IPCResult CompositorWidgetParent::RecvUpdateTransparency(
     const TransparencyMode& aMode) {
   SetTransparencyMode(aMode);
-  return IPC_OK();
-}
-
-mozilla::ipc::IPCResult CompositorWidgetParent::RecvClearTransparentWindow() {
-  gfx::CriticalSectionAutoEnter lock(&mPresentLock);
-
-  RefPtr<DrawTarget> drawTarget = mRemoteBackbufferClient->BorrowDrawTarget();
-  if (!drawTarget) {
-    return IPC_OK();
-  }
-
-  IntSize size = drawTarget->GetSize();
-  if (size.IsEmpty()) {
-    return IPC_OK();
-  }
-
-  drawTarget->ClearRect(Rect(0, 0, size.width, size.height));
-
-  Unused << mRemoteBackbufferClient->PresentDrawTarget(
-      IntRect(0, 0, size.width, size.height));
-
   return IPC_OK();
 }
 

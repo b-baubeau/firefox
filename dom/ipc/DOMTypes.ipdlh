@@ -7,7 +7,9 @@
 include "mozilla/dom/DomSecurityIPCUtils.h";
 include "mozilla/GfxMessageUtils.h";
 include "mozilla/dom/CSPMessageUtils.h";
+include "mozilla/dom/PolicyContainerMessageUtils.h";
 include "mozilla/dom/DocShellMessageUtils.h";
+include "mozilla/dom/NavigationAPIIPCUtils.h";
 include "mozilla/dom/PermissionMessageUtils.h";
 include "mozilla/dom/PropertyBagUtils.h";
 include "mozilla/dom/ReferrerInfoUtils.h";
@@ -16,6 +18,7 @@ include "mozilla/dom/notification/IPCUtils.h";
 include "mozilla/ipc/URIUtils.h";
 include "mozilla/layers/LayersMessageUtils.h";
 include "mozilla/net/NeckoMessageUtils.h";
+include "mozilla/URLClassifierIPCUtils.h";
 
 include IPCBlob;
 include IPCStream;
@@ -50,7 +53,7 @@ using nsILoadInfo::SchemelessInputType from "nsILoadInfo.h";
 [RefCounted] using class nsIPrincipal from "nsIPrincipal.h";
 using mozilla::dom::MaybeDiscardedBrowsingContext from "mozilla/dom/BrowsingContext.h";
 [RefCounted] using class nsIURI from "nsIURI.h";
-[RefCounted] using class nsIContentSecurityPolicy from "nsIContentSecurityPolicy.h";
+[RefCounted] using class nsIPolicyContainer from "nsIPolicyContainer.h";
 [RefCounted] using class nsIInputStream from "mozilla/ipc/IPCStreamUtils.h";
 [RefCounted] using class nsIReferrerInfo from "nsIReferrerInfo.h";
 [RefCounted] using class nsIVariant from "nsIVariant.h";
@@ -58,6 +61,9 @@ using mozilla::TimeStamp from "mozilla/TimeStamp.h";
 [RefCounted] using class mozilla::RemoteLazyInputStream from "mozilla/RemoteLazyInputStream.h";
 [MoveOnly] using class mozilla::ipc::BigBuffer from "mozilla/ipc/BigBuffer.h";
 using mozilla::dom::NotificationDirection from "mozilla/dom/NotificationBinding.h";
+using mozilla::dom::UserNavigationInvolvement from "mozilla/dom/UserNavigationInvolvement.h";
+using mozilla::net::ClassificationFlags from "nsIClassifiedChannel.h";
+using mozilla::dom::ForceMediaDocument from "mozilla/dom/LoadURIOptionsBinding.h";
 
 namespace mozilla {
 namespace dom {
@@ -160,13 +166,13 @@ struct DocShellLoadStateInit
   nullable nsIPrincipal PrincipalToInherit;
   nullable nsIPrincipal PartitionedPrincipalToInherit;
   nullable nsIURI BaseURI;
-  // The Content Security Policy of the load, that is, the CSP of the entity
-  // responsible for causing the load to occur. Most likely this is the CSP
+  // The Policy Container of the load, that is, the policyContainer of the entity
+  // responsible for causing the load to occur. Most likely this is the policyContainer
   // of the document that started the load. In case the entity starting the
-  // load did not use a CSP, then Csp can be null. Please note that this is
-  // also the CSP that will be applied to the load in case the load
+  // load did not use a policyContainer, then policyContainer can be null. Please note that
+  // this is also the policyContainer that will be applied to the load in case the load
   // encounters a server side redirect.
-  nullable nsIContentSecurityPolicy Csp;
+  nullable nsIPolicyContainer PolicyContainer;
   nullable nsIInputStream PostDataStream;
   nullable nsIInputStream HeadersStream;
   nullable nsIURI UnstrippedURI;
@@ -194,11 +200,15 @@ struct DocShellLoadStateInit
   uint32_t LoadFlags;
   uint32_t InternalLoadFlags;
 
-  // The TriggineringSandboxFlags are the SandboxFlags of the entity
+  // https://html.spec.whatwg.org/#user-navigation-involvement
+  UserNavigationInvolvement userNavigationInvolvement;
+
+  // The TriggeringSandboxFlags are the SandboxFlags of the entity
   // responsible for causing the load to occur.
   uint32_t TriggeringSandboxFlags;
   uint64_t TriggeringWindowId;
   bool TriggeringStorageAccess;
+  ClassificationFlags TriggeringClassificationFlags;
   int32_t? CancelContentJSEpoch;
 
   bool ResultPrincipalURIIsSome;
@@ -217,6 +227,7 @@ struct DocShellLoadStateInit
   bool AllowFocusMove;
   bool IsFromProcessingFrameAttributes;
   SchemelessInputType SchemelessInput;
+  ForceMediaDocument forceMediaDocument;
   HTTPSUpgradeTelemetryType HttpsUpgradeTelemetry;
 
   // Fields missing due to lack of need or serialization
@@ -332,6 +343,11 @@ struct IPCImage {
     ImageIntSize size;
 };
 
+struct IPCNotificationAction {
+  nsString name;
+  nsString title;
+};
+
 // Mostly same as NotificationOptions except:
 // * `title` is included (it's a separate parameter in the Notification constructor)
 // * `data` is serialized to base64 string by StructuredCloneContainer
@@ -347,6 +363,17 @@ struct IPCNotificationOptions {
   bool silent;
   uint32_t[] vibrate;
   nsString dataSerialized;
+  IPCNotificationAction[] actions;
+};
+
+struct IPCNotification {
+  nsString id;
+  IPCNotificationOptions options;
+};
+
+union IPCNotificationsOrError {
+  IPCNotification[];
+  nsresult;
 };
 
 } // namespace dom

@@ -5,11 +5,15 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "mozilla/dom/ImageDecoder.h"
+
 #include <algorithm>
 #include <cstdint>
+
 #include "ImageContainer.h"
 #include "ImageDecoderReadRequest.h"
 #include "MediaResult.h"
+#include "mozilla/Logging.h"
+#include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/dom/ImageTrack.h"
 #include "mozilla/dom/ImageTrackList.h"
 #include "mozilla/dom/Promise.h"
@@ -19,8 +23,6 @@
 #include "mozilla/dom/WebCodecsUtils.h"
 #include "mozilla/image/ImageUtils.h"
 #include "mozilla/image/SourceBuffer.h"
-#include "mozilla/Logging.h"
-#include "mozilla/StaticPrefs_dom.h"
 #include "nsComponentManagerUtils.h"
 #include "nsTHashSet.h"
 
@@ -213,9 +215,14 @@ MessageProcessedResult ImageDecoder::ProcessConfigureMessage(
   //
   // 2. If supported is false, run the Close ImageDecoder algorithm with a
   // NotSupportedError DOMException and return "processed".
+  //
+  // Note that DecoderType::ICON is mostly an internal type that we use for
+  // system icons and shouldn't be exposed for general use on the web. This is
+  // not to be confused with DecoderType::ICO which is for .ico files.
   NS_ConvertUTF16toUTF8 mimeType(mType);
   image::DecoderType type = image::ImageUtils::GetDecoderType(mimeType);
-  if (NS_WARN_IF(type == image::DecoderType::UNKNOWN)) {
+  if (NS_WARN_IF(type == image::DecoderType::UNKNOWN) ||
+      NS_WARN_IF(type == image::DecoderType::ICON)) {
     MOZ_LOG(gWebCodecsLog, LogLevel::Error,
             ("ImageDecoder %p Initialize -- unsupported mime type '%s'", this,
              mimeType.get()));

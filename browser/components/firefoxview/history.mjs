@@ -121,7 +121,7 @@ class HistoryInView extends ViewPage {
     emptyState: "fxview-empty-state",
     lists: { all: "fxview-tab-list" },
     showAllHistoryBtn: ".show-all-history-button",
-    searchTextbox: "fxview-search-textbox",
+    searchTextbox: "moz-input-search",
     sortInputs: { all: "input[name=history-sort-option]" },
     panelList: "panel-list",
   };
@@ -142,21 +142,20 @@ class HistoryInView extends ViewPage {
     Glean.firefoxviewNext.historyVisits.record();
 
     if (this.controller.searchQuery) {
-      const searchesHistogram = Services.telemetry.getKeyedHistogramById(
-        "FIREFOX_VIEW_CUMULATIVE_SEARCHES"
+      Glean.firefoxview.cumulativeSearches.history.accumulateSingleSample(
+        this.cumulativeSearches
       );
-      searchesHistogram.add("history", this.cumulativeSearches);
       this.cumulativeSearches = 0;
     }
   }
 
   onSecondaryAction(e) {
     this.triggerNode = e.originalTarget;
-    e.target.querySelector("panel-list").toggle(e.detail.originalEvent);
+    this.panelList.toggle(e.detail.originalEvent);
   }
 
   deleteFromHistory(e) {
-    this.controller.deleteFromHistory();
+    this.controller.deleteFromHistory().catch(console.error);
     this.recordContextMenuTelemetry("delete-from-history", e);
   }
 
@@ -169,6 +168,11 @@ class HistoryInView extends ViewPage {
   }
 
   onSearchQuery(e) {
+    if (!this.recentBrowsing) {
+      Glean.firefoxviewNext.searchInitiatedSearch.record({
+        page: "history",
+      });
+    }
     this.controller.onSearchQuery(e);
     this.cumulativeSearches = this.controller.searchQuery
       ? this.cumulativeSearches + 1
@@ -295,7 +299,6 @@ class HistoryInView extends ViewPage {
               @fxview-tab-list-primary-action=${this.onPrimaryAction}
               @fxview-tab-list-secondary-action=${this.onSecondaryAction}
             >
-              ${this.panelListTemplate()}
             </fxview-tab-list>
           </card-container>`;
         });
@@ -303,7 +306,7 @@ class HistoryInView extends ViewPage {
       case "site":
         cardsTemplate = this.controller.historyVisits.map(historyItem => {
           return html`<card-container>
-            <h3 slot="header" data-l10n-id="${ifDefined(historyItem.l10nId)}">
+            <h3 slot="header" data-l10n-id=${ifDefined(historyItem.l10nId)}>
               ${historyItem.domain}
             </h3>
             <fxview-tab-list
@@ -316,7 +319,6 @@ class HistoryInView extends ViewPage {
               @fxview-tab-list-primary-action=${this.onPrimaryAction}
               @fxview-tab-list-secondary-action=${this.onSecondaryAction}
             >
-              ${this.panelListTemplate()}
             </fxview-tab-list>
           </card-container>`;
         });
@@ -378,9 +380,9 @@ class HistoryInView extends ViewPage {
           html`<h3
             slot="secondary-header"
             data-l10n-id="firefoxview-search-results-count"
-            data-l10n-args="${JSON.stringify({
+            data-l10n-args=${JSON.stringify({
               count: this.controller.searchResults.length,
-            })}"
+            })}
           ></h3>`
       )}
       <fxview-tab-list
@@ -394,7 +396,6 @@ class HistoryInView extends ViewPage {
         @fxview-tab-list-primary-action=${this.onPrimaryAction}
         @fxview-tab-list-secondary-action=${this.onSecondaryAction}
       >
-        ${this.panelListTemplate()}
       </fxview-tab-list>
     </card-container>`;
   }
@@ -413,17 +414,16 @@ class HistoryInView extends ViewPage {
         href="chrome://browser/content/firefoxview/history.css"
       />
       <dialog id="migrationWizardDialog"></dialog>
+      ${this.panelListTemplate()}
       <div class="sticky-container bottom-fade">
         <h2 class="page-header" data-l10n-id="firefoxview-history-header"></h2>
         <div class="history-sort-options">
           <div class="history-sort-option">
-            <fxview-search-textbox
+            <moz-input-search
               data-l10n-id="firefoxview-search-text-box-history"
               data-l10n-attrs="placeholder"
-              .size=${this.searchTextboxSize}
-              pageName=${this.recentBrowsing ? "recentbrowsing" : "history"}
-              @fxview-search-textbox-query=${this.onSearchQuery}
-            ></fxview-search-textbox>
+              @MozInputSearch:search=${this.onSearchQuery}
+            ></moz-input-search>
           </div>
           <div class="history-sort-option">
             <input

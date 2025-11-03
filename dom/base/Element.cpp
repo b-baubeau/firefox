@@ -11,12 +11,13 @@
  */
 
 #include "mozilla/dom/Element.h"
-#include "mozilla/dom/ElementInlines.h"
+
+#include <inttypes.h>
 
 #include <cstddef>
-#include <inttypes.h>
 #include <initializer_list>
 #include <utility>
+
 #include "DOMMatrix.h"
 #include "ExpandedPrincipal.h"
 #include "PresShellInlines.h"
@@ -42,7 +43,6 @@
 #include "mozilla/FloatingPoint.h"
 #include "mozilla/FullscreenChange.h"
 #include "mozilla/HTMLEditor.h"
-#include "mozilla/InternalMutationEvent.h"
 #include "mozilla/Likely.h"
 #include "mozilla/LinkedList.h"
 #include "mozilla/LookAndFeel.h"
@@ -53,8 +53,8 @@
 #include "mozilla/PointerLockManager.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/PresShellForwards.h"
-#include "mozilla/ReflowOutput.h"
 #include "mozilla/RefPtr.h"
+#include "mozilla/ReflowOutput.h"
 #include "mozilla/RelativeTo.h"
 #include "mozilla/ScrollContainerFrame.h"
 #include "mozilla/ScrollTypes.h"
@@ -77,9 +77,10 @@
 #include "mozilla/dom/Attr.h"
 #include "mozilla/dom/BindContext.h"
 #include "mozilla/dom/BindingDeclarations.h"
+#include "mozilla/dom/CSPViolationData.h"
+#include "mozilla/dom/ChildIterator.h"
 #include "mozilla/dom/CloseWatcher.h"
 #include "mozilla/dom/CustomElementRegistry.h"
-#include "mozilla/dom/CSPViolationData.h"
 #include "mozilla/dom/DOMRect.h"
 #include "mozilla/dom/DirectionalityUtils.h"
 #include "mozilla/dom/Document.h"
@@ -87,6 +88,7 @@
 #include "mozilla/dom/DocumentInlines.h"
 #include "mozilla/dom/DocumentTimeline.h"
 #include "mozilla/dom/ElementBinding.h"
+#include "mozilla/dom/ElementInlines.h"
 #include "mozilla/dom/Flex.h"
 #include "mozilla/dom/FragmentOrElement.h"
 #include "mozilla/dom/FromParser.h"
@@ -102,25 +104,27 @@
 #include "mozilla/dom/KeyframeEffect.h"
 #include "mozilla/dom/MouseEvent.h"
 #include "mozilla/dom/MouseEventBinding.h"
-#include "mozilla/dom/MutationEventBinding.h"
 #include "mozilla/dom/MutationObservers.h"
 #include "mozilla/dom/NodeInfo.h"
-#include "mozilla/dom/nsCSPUtils.h"
 #include "mozilla/dom/PointerEventHandler.h"
+#include "mozilla/dom/PolicyContainer.h"
 #include "mozilla/dom/Promise.h"
-#include "mozilla/dom/Sanitizer.h"
 #include "mozilla/dom/SVGElement.h"
+#include "mozilla/dom/Sanitizer.h"
 #include "mozilla/dom/ScriptLoader.h"
 #include "mozilla/dom/ShadowRoot.h"
+#include "mozilla/dom/StylePropertyMapReadOnly.h"
 #include "mozilla/dom/Text.h"
+#include "mozilla/dom/TreeIterator.h"
 #include "mozilla/dom/TrustedHTML.h"
-#include "mozilla/dom/TrustedTypesConstants.h"
 #include "mozilla/dom/TrustedTypeUtils.h"
+#include "mozilla/dom/TrustedTypesConstants.h"
 #include "mozilla/dom/UnbindContext.h"
 #include "mozilla/dom/ViewTransition.h"
 #include "mozilla/dom/WindowBinding.h"
 #include "mozilla/dom/XULCommandEvent.h"
 #include "mozilla/dom/nsCSPContext.h"
+#include "mozilla/dom/nsCSPUtils.h"
 #include "mozilla/gfx/BasePoint.h"
 #include "mozilla/gfx/BaseRect.h"
 #include "mozilla/gfx/BaseSize.h"
@@ -133,12 +137,12 @@
 #include "nsBaseHashtable.h"
 #include "nsBlockFrame.h"
 #include "nsCOMPtr.h"
-#include "nsContentUtils.h"
 #include "nsCSSPseudoElements.h"
 #include "nsCompatibility.h"
 #include "nsContainerFrame.h"
 #include "nsContentList.h"
 #include "nsContentListDeclarations.h"
+#include "nsContentUtils.h"
 #include "nsCoord.h"
 #include "nsDOMAttributeMap.h"
 #include "nsDOMCSSAttrDeclaration.h"
@@ -154,10 +158,10 @@
 #include "nsGenericHTMLElement.h"
 #include "nsGkAtoms.h"
 #include "nsGridContainerFrame.h"
-#include "nsIContentSecurityPolicy.h"
 #include "nsIAutoCompletePopup.h"
 #include "nsIBrowser.h"
 #include "nsIContentInlines.h"
+#include "nsIContentSecurityPolicy.h"
 #include "nsIDOMXULButtonElement.h"
 #include "nsIDOMXULContainerElement.h"
 #include "nsIDOMXULControlElement.h"
@@ -170,10 +174,12 @@
 #include "nsIDocShell.h"
 #include "nsIFocusManager.h"
 #include "nsIFrame.h"
+#include "nsIFrameInlines.h"
 #include "nsIGlobalObject.h"
 #include "nsIIOService.h"
 #include "nsIInterfaceRequestor.h"
 #include "nsIMemoryReporter.h"
+#include "nsIMutationObserver.h"
 #include "nsIPrincipal.h"
 #include "nsIScriptError.h"
 #include "nsISpeculativeConnect.h"
@@ -200,7 +206,6 @@
 #include "nsThreadUtils.h"
 #include "nsViewManager.h"
 #include "nsWindowSizes.h"
-
 #include "nsXULElement.h"
 
 #ifdef DEBUG
@@ -323,8 +328,10 @@ void Element::SetPointerCapture(int32_t aPointerId, ErrorResult& aError) {
     aError.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
     return;
   }
-  if (!pointerInfo->mActiveState ||
-      pointerInfo->mActiveDocument != OwnerDoc()) {
+  // XXX If pointerInfo->mIsSynthesizedForTests does not match the last
+  // WidgetPointerEvent's mFlags.mIsSynthesizedForTests, should we treat it
+  // as unknown pointerId?
+  if (!pointerInfo->mIsActive || pointerInfo->mActiveDocument != OwnerDoc()) {
     return;
   }
   PointerEventHandler::RequestPointerCaptureById(aPointerId, this);
@@ -805,15 +812,15 @@ void Element::ScrollIntoView(const ScrollIntoViewOptions& aOptions) {
   const auto block = ToWhereToScroll(aOptions.mBlock);
   const auto inline_ = ToWhereToScroll(aOptions.mInline);
 
-  ScrollFlags scrollFlags =
-      ScrollFlags::ScrollOverflowHidden | ScrollFlags::TriggeredByScript;
+  ScrollFlags scrollFlags = ScrollFlags::ScrollOverflowHidden |
+                            ScrollFlags::TriggeredByScript |
+                            ScrollFlags::AxesAreLogical;
   if (aOptions.mBehavior == ScrollBehavior::Smooth) {
     scrollFlags |= ScrollFlags::ScrollSmooth;
   } else if (aOptions.mBehavior == ScrollBehavior::Auto) {
     scrollFlags |= ScrollFlags::ScrollSmoothAuto;
   }
 
-  // TODO: Propagate whether the axes are logical or not down (via scrollflags).
   presShell->ScrollContentIntoView(
       this, ScrollAxis(block, WhenToScroll::Always),
       ScrollAxis(inline_, WhenToScroll::Always), scrollFlags);
@@ -846,14 +853,15 @@ void Element::ScrollTo(const ScrollToOptions& aOptions) {
   if (!sf) {
     return;
   }
-  CSSIntPoint scrollPos = sf->GetRoundedScrollPositionCSSPixels();
+
+  CSSPoint scrollPos = sf->GetScrollPositionCSSPixels();
   if (aOptions.mLeft.WasPassed()) {
-    scrollPos.x = int32_t(mozilla::ToZeroIfNonfinite(
-        frame->Style()->EffectiveZoom().Zoom(aOptions.mLeft.Value())));
+    scrollPos.x = ToZeroIfNonfinite(
+        frame->Style()->EffectiveZoom().Zoom(aOptions.mLeft.Value()));
   }
   if (aOptions.mTop.WasPassed()) {
-    scrollPos.y = int32_t(mozilla::ToZeroIfNonfinite(
-        frame->Style()->EffectiveZoom().Zoom(aOptions.mTop.Value())));
+    scrollPos.y = ToZeroIfNonfinite(
+        frame->Style()->EffectiveZoom().Zoom(aOptions.mTop.Value()));
   }
   ScrollMode scrollMode = sf->IsSmoothScroll(aOptions.mBehavior)
                               ? ScrollMode::SmoothMsd
@@ -875,15 +883,15 @@ void Element::ScrollBy(const ScrollToOptions& aOptions) {
     return;
   }
 
-  CSSIntPoint scrollDelta;
+  CSSPoint scrollDelta;
   if (aOptions.mLeft.WasPassed()) {
-    scrollDelta.x = int32_t(mozilla::ToZeroIfNonfinite(
-        frame->Style()->EffectiveZoom().Zoom(aOptions.mLeft.Value())));
+    scrollDelta.x = ToZeroIfNonfinite(
+        frame->Style()->EffectiveZoom().Zoom(aOptions.mLeft.Value()));
   }
 
   if (aOptions.mTop.WasPassed()) {
-    scrollDelta.y = int32_t(mozilla::ToZeroIfNonfinite(
-        frame->Style()->EffectiveZoom().Zoom(aOptions.mTop.Value())));
+    scrollDelta.y = ToZeroIfNonfinite(
+        frame->Style()->EffectiveZoom().Zoom(aOptions.mTop.Value()));
   }
 
   auto scrollMode = sf->IsSmoothScroll(aOptions.mBehavior)
@@ -892,21 +900,21 @@ void Element::ScrollBy(const ScrollToOptions& aOptions) {
   sf->ScrollByCSSPixels(scrollDelta, scrollMode);
 }
 
-int32_t Element::ScrollTop() {
-  return CSSPixel::FromAppUnitsRounded(GetScrollOrigin().y);
+double Element::ScrollTop() {
+  return CSSPixel::FromAppUnits(GetScrollOrigin().y);
 }
 
-void Element::SetScrollTop(int32_t aScrollTop) {
+void Element::SetScrollTop(double aScrollTop) {
   ScrollToOptions options;
   options.mTop.Construct(aScrollTop);
   ScrollTo(options);
 }
 
-int32_t Element::ScrollLeft() {
-  return CSSPixel::FromAppUnitsRounded(GetScrollOrigin().x);
+double Element::ScrollLeft() {
+  return CSSPixel::FromAppUnits(GetScrollOrigin().x);
 }
 
-void Element::SetScrollLeft(int32_t aScrollLeft) {
+void Element::SetScrollLeft(double aScrollLeft) {
   ScrollToOptions options;
   options.mLeft.Construct(aScrollLeft);
   ScrollTo(options);
@@ -928,20 +936,20 @@ nsRect Element::GetScrollRange() {
   return frame->Style()->EffectiveZoom().Unzoom(sf->GetScrollRange());
 }
 
-int32_t Element::ScrollTopMin() {
-  return CSSPixel::FromAppUnitsRounded(GetScrollRange().Y());
+double Element::ScrollTopMin() {
+  return CSSPixel::FromAppUnits(GetScrollRange().Y());
 }
 
-int32_t Element::ScrollTopMax() {
-  return CSSPixel::FromAppUnitsRounded(GetScrollRange().YMost());
+double Element::ScrollTopMax() {
+  return CSSPixel::FromAppUnits(GetScrollRange().YMost());
 }
 
-int32_t Element::ScrollLeftMin() {
-  return CSSPixel::FromAppUnitsRounded(GetScrollRange().X());
+double Element::ScrollLeftMin() {
+  return CSSPixel::FromAppUnits(GetScrollRange().X());
 }
 
-int32_t Element::ScrollLeftMax() {
-  return CSSPixel::FromAppUnitsRounded(GetScrollRange().XMost());
+double Element::ScrollLeftMax() {
+  return CSSPixel::FromAppUnits(GetScrollRange().XMost());
 }
 
 static nsSize GetScrollRectSizeForOverflowVisibleFrame(nsIFrame* aFrame) {
@@ -1122,10 +1130,10 @@ const DOMTokenListSupportedToken Element::sAnchorAndFormRelValues[] = {
     "noreferrer", "noopener", "opener", nullptr};
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-loading-attribute
-static constexpr nsAttrValue::EnumTable kLoadingTable[] = {
+static constexpr nsAttrValue::EnumTableEntry kLoadingTable[] = {
     {"eager", Element::Loading::Eager},
     {"lazy", Element::Loading::Lazy},
-    {nullptr, 0}};
+};
 
 void Element::GetLoading(nsAString& aValue) const {
   GetEnumAttr(nsGkAtoms::loading, kLoadingTable[0].tag, aValue);
@@ -1134,7 +1142,8 @@ void Element::GetLoading(nsAString& aValue) const {
 bool Element::ParseLoadingAttribute(const nsAString& aValue,
                                     nsAttrValue& aResult) {
   return aResult.ParseEnumValue(aValue, kLoadingTable,
-                                /* aCaseSensitive = */ false, kLoadingTable);
+                                /* aCaseSensitive = */ false,
+                                &kLoadingTable[0]);
 }
 
 Element::Loading Element::LoadingState() const {
@@ -1143,6 +1152,36 @@ Element::Loading Element::LoadingState() const {
     return Loading::Eager;
   }
   return static_cast<Loading>(val->GetEnumValue());
+}
+
+namespace {
+// <https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fetch-priority-attributes>.
+static constexpr nsAttrValue::EnumTableEntry kFetchPriorityEnumTable[] = {
+    {kFetchPriorityAttributeValueHigh, FetchPriority::High},
+    {kFetchPriorityAttributeValueLow, FetchPriority::Low},
+    {kFetchPriorityAttributeValueAuto, FetchPriority::Auto}};
+
+// <https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fetch-priority-attributes>.
+static constexpr const nsAttrValue::EnumTableEntry*
+    kFetchPriorityEnumTableInvalidValueDefault = &kFetchPriorityEnumTable[2];
+}  // namespace
+
+void Element::ParseFetchPriority(const nsAString& aValue,
+                                 nsAttrValue& aResult) {
+  aResult.ParseEnumValue(aValue, kFetchPriorityEnumTable,
+                         false /* aCaseSensitive */,
+                         kFetchPriorityEnumTableInvalidValueDefault);
+}
+
+FetchPriority Element::GetFetchPriority() const {
+  const nsAttrValue* fetchpriorityAttribute =
+      GetParsedAttr(nsGkAtoms::fetchpriority);
+  if (fetchpriorityAttribute) {
+    MOZ_ASSERT(fetchpriorityAttribute->Type() == nsAttrValue::eEnum);
+    return FetchPriority(fetchpriorityAttribute->GetEnumValue());
+  }
+
+  return FetchPriority::Auto;
 }
 
 //----------------------------------------------------------------------
@@ -1310,16 +1349,19 @@ already_AddRefed<ShadowRoot> Element::AttachShadow(const ShadowRootInit& aInit,
     OwnerDoc()->ReportShadowDOMUsage();
   }
 
+  const nsString& referenceTarget = aInit.mReferenceTarget.WasPassed()
+                                        ? aInit.mReferenceTarget.Value()
+                                        : VoidString();
   return AttachShadowWithoutNameChecks(
       aInit.mMode, DelegatesFocus(aInit.mDelegatesFocus), aInit.mSlotAssignment,
       ShadowRootClonable(aInit.mClonable),
-      ShadowRootSerializable(aInit.mSerializable));
+      ShadowRootSerializable(aInit.mSerializable), referenceTarget);
 }
 
 already_AddRefed<ShadowRoot> Element::AttachShadowWithoutNameChecks(
     ShadowRootMode aMode, DelegatesFocus aDelegatesFocus,
     SlotAssignmentMode aSlotAssignment, ShadowRootClonable aClonable,
-    ShadowRootSerializable aSerializable) {
+    ShadowRootSerializable aSerializable, const nsAString& aReferenceTarget) {
   nsAutoScriptBlocker scriptBlocker;
 
   auto* nim = mNodeInfo->NodeInfoManager();
@@ -1346,6 +1388,7 @@ already_AddRefed<ShadowRoot> Element::AttachShadowWithoutNameChecks(
   RefPtr<ShadowRoot> shadowRoot = new (nim)
       ShadowRoot(this, aMode, aDelegatesFocus, aSlotAssignment, aClonable,
                  aSerializable, ShadowRootDeclarative::No, nodeInfo.forget());
+  shadowRoot->SetReferenceTarget(aReferenceTarget);
 
   if (NodeOrAncestorHasDirAuto()) {
     shadowRoot->SetAncestorHasDirAuto();
@@ -1498,7 +1541,7 @@ void Element::UnattachShadow() {
     // can only call ClearFocus when removing iframes and so on...)
     [&]() MOZ_CAN_RUN_SCRIPT_BOUNDARY {
       if (RefPtr<nsFocusManager> fm = nsFocusManager::GetFocusManager()) {
-        fm->ContentRemoved(doc, shadowRoot);
+        fm->ContentRemoved(doc, shadowRoot, {});
       }
     }();
   }
@@ -1602,9 +1645,10 @@ Attr* Element::GetAttributeNode(const nsAString& aName) {
   return Attributes()->GetNamedItem(aName);
 }
 
-already_AddRefed<Attr> Element::SetAttributeNode(Attr& aNewAttr,
-                                                 ErrorResult& aError) {
-  return Attributes()->SetNamedItemNS(aNewAttr, aError);
+already_AddRefed<Attr> Element::SetAttributeNode(
+    Attr& aNewAttr, nsIPrincipal* aSubjectPrincipal, ErrorResult& aError) {
+  RefPtr<nsDOMAttributeMap> attrMap = Attributes();
+  return attrMap->SetNamedItemNS(aNewAttr, aSubjectPrincipal, aError);
 }
 
 already_AddRefed<Attr> Element::RemoveAttributeNode(Attr& aAttribute,
@@ -1664,12 +1708,15 @@ already_AddRefed<nsIPrincipal> Element::CreateDevtoolsPrincipal() {
   RefPtr<ExpandedPrincipal> dtPrincipal = ExpandedPrincipal::Create(
       allowList, NodePrincipal()->OriginAttributesRef());
 
-  if (nsIContentSecurityPolicy* csp = GetCsp()) {
-    RefPtr<nsCSPContext> dtCsp = new nsCSPContext();
-    dtCsp->InitFromOther(static_cast<nsCSPContext*>(csp));
-    dtCsp->SetSkipAllowInlineStyleCheck(true);
+  if (nsIPolicyContainer* policyContainer = GetPolicyContainer()) {
+    if (nsIContentSecurityPolicy* csp =
+            PolicyContainer::Cast(policyContainer)->GetCSP()) {
+      RefPtr<nsCSPContext> dtCsp = new nsCSPContext();
+      dtCsp->InitFromOther(static_cast<nsCSPContext*>(csp));
+      dtCsp->SetSkipAllowInlineStyleCheck(true);
 
-    dtPrincipal->SetCsp(dtCsp);
+      dtPrincipal->SetCsp(dtCsp);
+    }
   }
 
   return dtPrincipal.forget();
@@ -1691,8 +1738,8 @@ void Element::SetAttribute(
     Maybe<nsAutoString> compliantStringHolder;
     const nsAString* compliantString =
         TrustedTypeUtils::GetTrustedTypesCompliantAttributeValue(
-            *this, nameAtom, kNameSpaceID_None, aValue, compliantStringHolder,
-            aError);
+            *this, nameAtom, kNameSpaceID_None, aValue, aTriggeringPrincipal,
+            compliantStringHolder, aError);
     if (aError.Failed()) {
       return;
     }
@@ -1707,7 +1754,7 @@ void Element::SetAttribute(
   const nsAString* compliantString =
       TrustedTypeUtils::GetTrustedTypesCompliantAttributeValue(
           *this, attributeName, name->NamespaceID(), aValue,
-          compliantStringHolder, aError);
+          aTriggeringPrincipal, compliantStringHolder, aError);
   if (aError.Failed()) {
     return;
   }
@@ -1740,7 +1787,7 @@ void Element::SetAttributeNS(
   RefPtr<nsAtom> attributeName = ni->NameAtom();
   const nsAString* compliantString =
       TrustedTypeUtils::GetTrustedTypesCompliantAttributeValue(
-          *this, attributeName, ni->NamespaceID(), aValue,
+          *this, attributeName, ni->NamespaceID(), aValue, aTriggeringPrincipal,
           compliantStringHolder, aError);
   if (aError.Failed()) {
     return;
@@ -1793,9 +1840,10 @@ Attr* Element::GetAttributeNodeNSInternal(const nsAString& aNamespaceURI,
   return Attributes()->GetNamedItemNS(aNamespaceURI, aLocalName);
 }
 
-already_AddRefed<Attr> Element::SetAttributeNodeNS(Attr& aNewAttr,
-                                                   ErrorResult& aError) {
-  return Attributes()->SetNamedItemNS(aNewAttr, aError);
+already_AddRefed<Attr> Element::SetAttributeNodeNS(
+    Attr& aNewAttr, nsIPrincipal* aSubjectPrincipal, ErrorResult& aError) {
+  RefPtr<nsDOMAttributeMap> attrMap = Attributes();
+  return attrMap->SetNamedItemNS(aNewAttr, aSubjectPrincipal, aError);
 }
 
 already_AddRefed<nsIHTMLCollection> Element::GetElementsByTagNameNS(
@@ -2089,11 +2137,10 @@ void Element::GetExplicitlySetAttrElements(
 }
 
 void Element::GetElementsWithGrid(nsTArray<RefPtr<Element>>& aElements) {
-  nsINode* cur = this;
-  while (cur) {
+  dom::TreeIterator<dom::StyleChildrenIterator> iter(*this);
+  while (nsIContent* cur = iter.GetCurrent()) {
     if (cur->IsElement()) {
       Element* elem = cur->AsElement();
-
       if (elem->GetPrimaryFrame()) {
         // See if this has a GridContainerFrame. Use the same method that
         // nsGridContainerFrame uses, which deals with some edge cases.
@@ -2101,17 +2148,19 @@ void Element::GetElementsWithGrid(nsTArray<RefPtr<Element>>& aElements) {
                 elem->GetPrimaryFrame())) {
           aElements.AppendElement(elem);
         }
+      }
 
-        // This element has a frame, so allow the traversal to go through
-        // the children.
-        cur = cur->GetNextNode(this);
+      // Only allow the traversal to go through the children if the element
+      // does have a display.
+      if (elem->HasServoData()) {
+        iter.GetNext();
         continue;
       }
     }
 
-    // Either this isn't an element, or it has no frame. Continue with the
-    // traversal but ignore all the children.
-    cur = cur->GetNextNonChildNode(this);
+    // Either this isn't an element, or it has `display: none`.
+    // Continue with the traversal but ignore all the children.
+    iter.GetNextSkippingChildren();
   }
 }
 
@@ -2156,7 +2205,8 @@ nsresult Element::BindToTree(BindContext& aContext, nsINode& aParent) {
   }
   MOZ_ASSERT(!!GetParent() == aParent.IsContent());
 
-  MOZ_ASSERT(!HasAnyOfFlags(Element::kAllServoDescendantBits));
+  MOZ_ASSERT_IF(!aContext.IsMove(),
+                !HasAnyOfFlags(Element::kAllServoDescendantBits));
 
   // Finally, set the document
   if (aParent.IsInUncomposedDoc() || aParent.IsInShadowTree()) {
@@ -2191,7 +2241,9 @@ nsresult Element::BindToTree(BindContext& aContext, nsINode& aParent) {
     if (CustomElementData* data = GetCustomElementData()) {
       if (data->mState == CustomElementData::State::eCustom) {
         nsContentUtils::EnqueueLifecycleCallback(
-            ElementCallbackType::eConnected, this, {});
+            aContext.IsMove() ? ElementCallbackType::eConnectedMove
+                              : ElementCallbackType::eConnected,
+            this, {});
       } else {
         // Step 7.7.2.2 https://dom.spec.whatwg.org/#concept-node-insert
         nsContentUtils::TryToUpgradeElement(this);
@@ -2310,7 +2362,7 @@ void Element::UnbindFromTree(UnbindContext& aContext) {
   if (HasPointerLock()) {
     PointerLockManager::Unlock("Element::UnbindFromTree");
   }
-  if (mState.HasState(ElementState::FULLSCREEN)) {
+  if (!aContext.IsMove() && mState.HasState(ElementState::FULLSCREEN)) {
     // The element being removed is an ancestor of the fullscreen element,
     // exit fullscreen state.
     nsContentUtils::ReportToConsole(nsIScriptError::warningFlag, "DOM"_ns,
@@ -2321,8 +2373,9 @@ void Element::UnbindFromTree(UnbindContext& aContext) {
   }
 
   MOZ_ASSERT_IF(HasServoData(), document);
-  MOZ_ASSERT_IF(HasServoData(), IsInNativeAnonymousSubtree());
-  if (document) {
+  MOZ_ASSERT_IF(HasServoData() && !aContext.IsMove(),
+                IsInNativeAnonymousSubtree());
+  if (document && !aContext.IsMove()) {
     ClearServoData(document);
   }
 
@@ -2337,8 +2390,10 @@ void Element::UnbindFromTree(UnbindContext& aContext) {
   //
   // FIXME(bug 522599): Need a test for this.
   // FIXME(emilio): Why not clearing the effect set as well?
-  if (auto* data = GetAnimationData()) {
-    data->ClearAllAnimationCollections();
+  if (!aContext.IsMove()) {
+    if (auto* data = GetAnimationData()) {
+      data->ClearAllAnimationCollections();
+    }
   }
 
   if (nullParent) {
@@ -2395,8 +2450,10 @@ void Element::UnbindFromTree(UnbindContext& aContext) {
     // disconnected.
     if (CustomElementData* data = GetCustomElementData()) {
       if (data->mState == CustomElementData::State::eCustom) {
-        nsContentUtils::EnqueueLifecycleCallback(
-            ElementCallbackType::eDisconnected, this, {});
+        if (!aContext.IsMove()) {
+          nsContentUtils::EnqueueLifecycleCallback(
+              ElementCallbackType::eDisconnected, this, {});
+        }
       } else {
         // Remove an unresolved custom element that is a candidate for upgrade
         // when a custom element is disconnected.
@@ -2434,8 +2491,9 @@ void Element::UnbindFromTree(UnbindContext& aContext) {
     shadowRoot->Unbind();
   }
 
-  MOZ_ASSERT(!HasAnyOfFlags(kAllServoDescendantBits));
-  MOZ_ASSERT(!document || document->GetServoRestyleRoot() != this);
+  MOZ_ASSERT_IF(!aContext.IsMove(), !HasAnyOfFlags(kAllServoDescendantBits));
+  MOZ_ASSERT_IF(!aContext.IsMove(),
+                !document || document->GetServoRestyleRoot() != this);
 }
 
 UniquePtr<SMILAttr> Element::GetAnimatedAttr(int32_t aNamespaceID,
@@ -2506,7 +2564,7 @@ nsMapRuleToAttributesFunc Element::GetAttributeMappingFunction() const {
 void Element::MapNoAttributesInto(mozilla::MappedDeclarationsBuilder&) {}
 
 nsChangeHint Element::GetAttributeChangeHint(const nsAtom* aAttribute,
-                                             int32_t aModType) const {
+                                             AttrModType) const {
   return nsChangeHint(0);
 }
 
@@ -2710,36 +2768,27 @@ bool Element::MaybeCheckSameAttrVal(int32_t aNamespaceID, const nsAtom* aName,
                                     const nsAtom* aPrefix,
                                     const nsAttrValueOrString& aValue,
                                     bool aNotify, nsAttrValue& aOldValue,
-                                    uint8_t* aModType, bool* aHasListeners,
-                                    bool* aOldValueSet) {
+                                    AttrModType* aModType, bool* aOldValueSet) {
   bool modification = false;
-  *aHasListeners =
-      aNotify && nsContentUtils::WantMutationEvents(
-                     this, NS_EVENT_BITS_MUTATION_ATTRMODIFIED, this);
   *aOldValueSet = false;
 
   // If we have no listeners and aNotify is false, we are almost certainly
   // coming from the content sink and will almost certainly have no previous
-  // value.  Even if we do, setting the value is cheap when we have no
-  // listeners and don't plan to notify.  The check for aNotify here is an
-  // optimization, the check for *aHasListeners is a correctness issue.
-  if (*aHasListeners || aNotify) {
+  // value.  Even if we do, setting the value is cheap when we don't plan to
+  // notify.  The check for aNotify here is an optimization.
+  if (aNotify) {
     BorrowedAttrInfo info(GetAttrInfo(aNamespaceID, aName));
     if (info.mValue) {
       // Check whether the old value is the same as the new one.  Note that we
-      // only need to actually _get_ the old value if we have listeners or
-      // if the element is a custom element (because it may have an
-      // attribute changed callback).
-      if (*aHasListeners || GetCustomElementData()) {
+      // only need to actually _get_ the old value if the element is a custom
+      // element (because it may have an attribute changed callback).
+      if (GetCustomElementData()) {
         // Need to store the old value.
         //
         // If the current attribute value contains a pointer to some other data
         // structure that gets updated in the process of setting the attribute
         // we'll no longer have the old value of the attribute. Therefore, we
         // should serialize the attribute value now to keep a snapshot.
-        //
-        // We have to serialize the value anyway in order to create the
-        // mutation event so there's no cost in doing it now.
         aOldValue.SetToSerialized(*info.mValue);
         *aOldValueSet = true;
       }
@@ -2750,9 +2799,7 @@ bool Element::MaybeCheckSameAttrVal(int32_t aNamespaceID, const nsAtom* aName,
       modification = true;
     }
   }
-  *aModType = modification
-                  ? static_cast<uint8_t>(MutationEvent_Binding::MODIFICATION)
-                  : static_cast<uint8_t>(MutationEvent_Binding::ADDITION);
+  *aModType = modification ? AttrModType::Modification : AttrModType::Addition;
   return false;
 }
 
@@ -2760,11 +2807,10 @@ bool Element::OnlyNotifySameValueSet(int32_t aNamespaceID, nsAtom* aName,
                                      nsAtom* aPrefix,
                                      const nsAttrValueOrString& aValue,
                                      bool aNotify, nsAttrValue& aOldValue,
-                                     uint8_t* aModType, bool* aHasListeners,
+                                     AttrModType* aModType,
                                      bool* aOldValueSet) {
   if (!MaybeCheckSameAttrVal(aNamespaceID, aName, aPrefix, aValue, aNotify,
-                             aOldValue, aModType, aHasListeners,
-                             aOldValueSet)) {
+                             aOldValue, aModType, aOldValueSet)) {
     return false;
   }
 
@@ -2791,9 +2837,7 @@ nsresult Element::SetClassAttrFromParser(nsAtom* aValue) {
   return SetAttrAndNotify(kNameSpaceID_None, nsGkAtoms::_class,
                           nullptr,  // prefix
                           nullptr,  // old value
-                          value, nullptr,
-                          static_cast<uint8_t>(MutationEvent_Binding::ADDITION),
-                          false,  // hasListeners
+                          value, nullptr, AttrModType::Addition,
                           false,  // notify
                           kCallAfterSetAttr, document, updateBatch);
 }
@@ -2808,16 +2852,14 @@ nsresult Element::SetAttr(int32_t aNamespaceID, nsAtom* aName, nsAtom* aPrefix,
   NS_ASSERTION(aNamespaceID != kNameSpaceID_Unknown,
                "Don't call SetAttr with unknown namespace");
 
-  uint8_t modType;
-  bool hasListeners;
+  AttrModType modType{0};  // NOTE: Initialized with invalid value.
   nsAttrValue oldValue;
   bool oldValueSet;
 
   {
     const nsAttrValueOrString value(aValue);
     if (OnlyNotifySameValueSet(aNamespaceID, aName, aPrefix, value, aNotify,
-                               oldValue, &modType, &hasListeners,
-                               &oldValueSet)) {
+                               oldValue, &modType, &oldValueSet)) {
       OnAttrSetButNotChanged(aNamespaceID, aName, value, aNotify);
       return NS_OK;
     }
@@ -2845,7 +2887,7 @@ nsresult Element::SetAttr(int32_t aNamespaceID, nsAtom* aName, nsAtom* aPrefix,
 
   return SetAttrAndNotify(aNamespaceID, aName, aPrefix,
                           oldValueSet ? &oldValue : nullptr, attrValue,
-                          aSubjectPrincipal, modType, hasListeners, aNotify,
+                          aSubjectPrincipal, modType, aNotify,
                           kCallAfterSetAttr, document, updateBatch);
 }
 
@@ -2858,16 +2900,14 @@ nsresult Element::SetParsedAttr(int32_t aNamespaceID, nsAtom* aName,
   NS_ASSERTION(aNamespaceID != kNameSpaceID_Unknown,
                "Don't call SetAttr with unknown namespace");
 
-  uint8_t modType;
-  bool hasListeners;
+  AttrModType modType{0};  // NOTE: Initialized with invalid value.
   nsAttrValue oldValue;
   bool oldValueSet;
 
   {
     const nsAttrValueOrString value(aParsedValue);
     if (OnlyNotifySameValueSet(aNamespaceID, aName, aPrefix, value, aNotify,
-                               oldValue, &modType, &hasListeners,
-                               &oldValueSet)) {
+                               oldValue, &modType, &oldValueSet)) {
       OnAttrSetButNotChanged(aNamespaceID, aName, value, aNotify);
       return NS_OK;
     }
@@ -2887,15 +2927,15 @@ nsresult Element::SetParsedAttr(int32_t aNamespaceID, nsAtom* aName,
 
   return SetAttrAndNotify(aNamespaceID, aName, aPrefix,
                           oldValueSet ? &oldValue : nullptr, aParsedValue,
-                          nullptr, modType, hasListeners, aNotify,
-                          kCallAfterSetAttr, document, updateBatch);
+                          nullptr, modType, aNotify, kCallAfterSetAttr,
+                          document, updateBatch);
 }
 
 nsresult Element::SetAttrAndNotify(
     int32_t aNamespaceID, nsAtom* aName, nsAtom* aPrefix,
     const nsAttrValue* aOldValue, nsAttrValue& aParsedValue,
-    nsIPrincipal* aSubjectPrincipal, uint8_t aModType, bool aFireMutation,
-    bool aNotify, bool aCallAfterSetAttr, Document* aComposedDocument,
+    nsIPrincipal* aSubjectPrincipal, AttrModType aModType, bool aNotify,
+    bool aCallAfterSetAttr, Document* aComposedDocument,
     const mozAutoDocUpdate& aGuard) {
   nsMutationGuard::DidMutate();
 
@@ -2967,7 +3007,7 @@ nsresult Element::SetAttrAndNotify(
 
       LifecycleCallbackArgs args;
       args.mName = aName;
-      if (aModType == MutationEvent_Binding::ADDITION) {
+      if (aModType == AttrModType::Addition) {
         args.mOldValue = VoidString();
       } else {
         if (oldValue) {
@@ -3003,30 +3043,6 @@ nsresult Element::SetAttrAndNotify(
     MutationObservers::NotifyAttributeChanged(
         this, aNamespaceID, aName, aModType,
         aParsedValue.StoresOwnData() ? &aParsedValue : nullptr);
-  }
-
-  if (aFireMutation) {
-    InternalMutationEvent mutation(true, eLegacyAttrModified);
-
-    nsAutoString ns;
-    nsNameSpaceManager::GetInstance()->GetNameSpaceURI(aNamespaceID, ns);
-    Attr* attrNode =
-        GetAttributeNodeNSInternal(ns, nsDependentAtomString(aName));
-    mutation.mRelatedNode = attrNode;
-
-    mutation.mAttrName = aName;
-    nsAutoString newValue;
-    GetAttr(aNamespaceID, aName, newValue);
-    if (!newValue.IsEmpty()) {
-      mutation.mNewAttrValue = NS_Atomize(newValue);
-    }
-    if (oldValue && !oldValue->IsEmptyString()) {
-      mutation.mPrevAttrValue = oldValue->GetAsAtom();
-    }
-    mutation.mAttrChange = aModType;
-
-    mozAutoSubtreeModified subtree(OwnerDoc(), this);
-    AsyncEventDispatcher::RunDOMEventWhenSafe(*this, mutation);
   }
 
   return NS_OK;
@@ -3246,25 +3262,13 @@ nsresult Element::UnsetAttr(int32_t aNameSpaceID, nsAtom* aName, bool aNotify) {
   mozAutoDocUpdate updateBatch(document, aNotify);
 
   if (aNotify) {
-    MutationObservers::NotifyAttributeWillChange(
-        this, aNameSpaceID, aName, MutationEvent_Binding::REMOVAL);
+    MutationObservers::NotifyAttributeWillChange(this, aNameSpaceID, aName,
+                                                 AttrModType::Removal);
   }
 
   BeforeSetAttr(aNameSpaceID, aName, nullptr, aNotify);
 
-  bool hasMutationListeners =
-      aNotify && nsContentUtils::WantMutationEvents(
-                     this, NS_EVENT_BITS_MUTATION_ATTRMODIFIED, this);
-
   PreIdMaybeChange(aNameSpaceID, aName, nullptr);
-
-  // Grab the attr node if needed before we remove it from the attr map
-  RefPtr<Attr> attrNode;
-  if (hasMutationListeners) {
-    nsAutoString ns;
-    nsNameSpaceManager::GetInstance()->GetNameSpaceURI(aNameSpaceID, ns);
-    attrNode = GetAttributeNodeNSInternal(ns, nsDependentAtomString(aName));
-  }
 
   // Clear the attribute out from attribute map.
   nsDOMSlots* slots = GetExistingDOMSlots();
@@ -3319,27 +3323,12 @@ nsresult Element::UnsetAttr(int32_t aNameSpaceID, nsAtom* aName, bool aNotify) {
   if (aNotify) {
     // We can always pass oldValue here since there is no new value which could
     // have corrupted it.
-    MutationObservers::NotifyAttributeChanged(
-        this, aNameSpaceID, aName, MutationEvent_Binding::REMOVAL, &oldValue);
+    MutationObservers::NotifyAttributeChanged(this, aNameSpaceID, aName,
+                                              AttrModType::Removal, &oldValue);
   }
 
   if (aNameSpaceID == kNameSpaceID_None && aName == nsGkAtoms::dir) {
     OnSetDirAttr(this, nullptr, hadValidDir, hadDirAuto, aNotify);
-  }
-
-  if (hasMutationListeners) {
-    InternalMutationEvent mutation(true, eLegacyAttrModified);
-
-    mutation.mRelatedNode = attrNode;
-    mutation.mAttrName = aName;
-
-    nsAutoString value;
-    oldValue.ToString(value);
-    if (!value.IsEmpty()) mutation.mPrevAttrValue = NS_Atomize(value);
-    mutation.mAttrChange = MutationEvent_Binding::REMOVAL;
-
-    mozAutoSubtreeModified subtree(OwnerDoc(), this);
-    AsyncEventDispatcher::RunDOMEventWhenSafe(*this, mutation);
   }
 
   return NS_OK;
@@ -3522,8 +3511,7 @@ void Element::GetEventTargetParentForLinks(EventChainPreVisitor& aVisitor) {
       if (!focusEvent || !focusEvent->mIsRefocus) {
         nsAutoString target;
         GetLinkTarget(target);
-        nsContentUtils::TriggerLink(this, absURI, target,
-                                    /* click */ false);
+        nsContentUtils::TriggerLinkMouseOver(this, absURI, target);
         // Make sure any ancestor links don't also TriggerLink
         aVisitor.mEvent->mFlags.mMultipleActionsPrevented = true;
       }
@@ -3681,8 +3669,12 @@ nsresult Element::PostHandleEventForLinks(EventChainPostVisitor& aVisitor) {
               // eLegacyDOMActivate.
               nsAutoString target;
               GetLinkTarget(target);
-              nsContentUtils::TriggerLink(this, absURI, target,
-                                          /* click */ true);
+              UserNavigationInvolvement userInvolvement =
+                  mouseEvent->IsTrusted()
+                      ? UserNavigationInvolvement::Activation
+                      : UserNavigationInvolvement::None;
+              nsContentUtils::TriggerLinkClick(this, absURI, target,
+                                               userInvolvement);
             }
             // Since we didn't dispatch DOMActivate because there were no
             // listeners, do still set mEventStatus as if it was dispatched
@@ -3706,7 +3698,12 @@ nsresult Element::PostHandleEventForLinks(EventChainPostVisitor& aVisitor) {
         if (nsCOMPtr<nsIURI> absURI = GetHrefURI()) {
           nsAutoString target;
           GetLinkTarget(target);
-          nsContentUtils::TriggerLink(this, absURI, target, /* click */ true);
+          UserNavigationInvolvement userInvolvement =
+              aVisitor.mEvent->IsTrusted()
+                  ? UserNavigationInvolvement::Activation
+                  : UserNavigationInvolvement::None;
+          nsContentUtils::TriggerLinkClick(this, absURI, target,
+                                           userInvolvement);
           aVisitor.mEventStatus = nsEventStatus_eConsumeNoDefault;
         }
       }
@@ -3836,12 +3833,11 @@ bool Element::Matches(const nsACString& aSelector, ErrorResult& aResult) {
   return Servo_SelectorList_Matches(this, list);
 }
 
-static const nsAttrValue::EnumTable kCORSAttributeTable[] = {
+static constexpr nsAttrValue::EnumTableEntry kCORSAttributeTable[] = {
     // Order matters here
     // See ParseCORSValue
     {"anonymous", CORS_ANONYMOUS},
-    {"use-credentials", CORS_USE_CREDENTIALS},
-    {nullptr, 0}};
+    {"use-credentials", CORS_USE_CREDENTIALS}};
 
 /* static */
 void Element::ParseCORSValue(const nsAString& aValue, nsAttrValue& aResult) {
@@ -4121,13 +4117,14 @@ void Element::GetAnimations(const GetAnimationsOptions& aOptions,
     // be reflected in the flags passed in DocumentOrShadowRoot::GetAnimations
     // too.
     doc->FlushPendingNotifications(
-        ChangesToFlush(FlushType::Style, false /* flush animations */));
+        ChangesToFlush(FlushType::Style, /* aFlushAnimations = */ false,
+                       /* aUpdateRelevancy = */ false));
   }
 
   GetAnimationsWithoutFlush(aOptions, aAnimations);
 }
 
-static void GetAnimationsUnsorted(Element* aElement,
+static void GetAnimationsUnsorted(const Element* aElement,
                                   const PseudoStyleRequest& aPseudoRequest,
                                   nsTArray<RefPtr<Animation>>& aAnimations) {
   MOZ_ASSERT(aPseudoRequest.IsNotPseudo() ||
@@ -4153,11 +4150,44 @@ static void GetAnimationsUnsorted(Element* aElement,
   }
 }
 
+// This traverses all the view transition pseudo-elements and get all of the
+// animations on them.
+static void GetAnimationsOfViewTransitionTree(
+    const Element* aOriginatingElement,
+    nsTArray<RefPtr<Animation>>& aAnimations) {
+  if (!aOriginatingElement->IsRootElement()) {
+    return;
+  }
+
+  const Document* doc = aOriginatingElement->OwnerDoc();
+  const ViewTransition* vt = doc->GetActiveViewTransition();
+  if (!vt) {
+    return;
+  }
+
+  Element* root = vt->GetViewTransitionTreeRoot();
+  if (!root) {
+    return;
+  }
+
+  for (const nsIContent* node = root; node; node = node->GetNextNode(root)) {
+    if (!node->IsElement()) {
+      continue;
+    }
+    const Element* pseudo = node->AsElement();
+    const PseudoStyleRequest request(
+        pseudo->GetPseudoElementType(),
+        pseudo->HasName()
+            ? pseudo->GetParsedAttr(nsGkAtoms::name)->GetAtomValue()
+            : nullptr);
+    GetAnimationsUnsorted(aOriginatingElement, request, aAnimations);
+  }
+}
+
 void Element::GetAnimationsWithoutFlush(
     const GetAnimationsOptions& aOptions,
     nsTArray<RefPtr<Animation>>& aAnimations) {
   Element* elem = this;
-  // FIXME: Bug 1921109. Support getAnimations() for view transitions.
   PseudoStyleRequest pseudoRequest;
   // For animations on generated-content elements, the animations are stored
   // on the parent element.
@@ -4176,8 +4206,10 @@ void Element::GetAnimationsWithoutFlush(
     return;
   }
 
-  if (!aOptions.mSubtree ||
-      AnimationUtils::IsSupportedPseudoForAnimations(pseudoRequest)) {
+  // FIXME: Bug 1935557. Rewrite this to support pseudoElement option.
+  if (!aOptions.mSubtree || (pseudoRequest.mType == PseudoStyleType::before ||
+                             pseudoRequest.mType == PseudoStyleType::after ||
+                             pseudoRequest.mType == PseudoStyleType::marker)) {
     GetAnimationsUnsorted(elem, pseudoRequest, aAnimations);
   } else {
     for (nsIContent* node = this; node; node = node->GetNextNode(this)) {
@@ -4191,6 +4223,7 @@ void Element::GetAnimationsWithoutFlush(
       GetAnimationsUnsorted(element, PseudoStyleRequest::After(), aAnimations);
       GetAnimationsUnsorted(element, PseudoStyleRequest::Marker(), aAnimations);
     }
+    GetAnimationsOfViewTransitionTree(this, aAnimations);
   }
   aAnimations.Sort(AnimationPtrComparator<RefPtr<Animation>>());
 }
@@ -4252,7 +4285,7 @@ void Element::SetInnerHTML(const TrustedHTMLOrNullIsEmptyString& aInnerHTML,
   const nsAString* compliantString =
       TrustedTypeUtils::GetTrustedTypesCompliantString(
           aInnerHTML, sink, kTrustedTypesOnlySinkGroup, *this,
-          compliantStringHolder, aError);
+          aSubjectPrincipal, compliantStringHolder, aError);
 
   if (aError.Failed()) {
     return;
@@ -4272,6 +4305,7 @@ void Element::GetOuterHTML(OwningTrustedHTMLOrNullIsEmptyString& aOuterHTML) {
 }
 
 void Element::SetOuterHTML(const TrustedHTMLOrNullIsEmptyString& aOuterHTML,
+                           nsIPrincipal* aSubjectPrincipal,
                            ErrorResult& aError) {
   constexpr nsLiteralString sink = u"Element outerHTML"_ns;
 
@@ -4279,7 +4313,7 @@ void Element::SetOuterHTML(const TrustedHTMLOrNullIsEmptyString& aOuterHTML,
   const nsAString* compliantString =
       TrustedTypeUtils::GetTrustedTypesCompliantString(
           aOuterHTML, sink, kTrustedTypesOnlySinkGroup, *this,
-          compliantStringHolder, aError);
+          aSubjectPrincipal, compliantStringHolder, aError);
   if (aError.Failed()) {
     return;
   }
@@ -4341,14 +4375,14 @@ enum nsAdjacentPosition { eBeforeBegin, eAfterBegin, eBeforeEnd, eAfterEnd };
 
 void Element::InsertAdjacentHTML(
     const nsAString& aPosition, const TrustedHTMLOrString& aTrustedHTMLOrString,
-    ErrorResult& aError) {
+    nsIPrincipal* aSubjectPrincipal, ErrorResult& aError) {
   constexpr nsLiteralString kSink = u"Element insertAdjacentHTML"_ns;
 
   Maybe<nsAutoString> compliantStringHolder;
   const nsAString* compliantString =
       TrustedTypeUtils::GetTrustedTypesCompliantString(
           aTrustedHTMLOrString, kSink, kTrustedTypesOnlySinkGroup, *this,
-          compliantStringHolder, aError);
+          aSubjectPrincipal, compliantStringHolder, aError);
 
   if (aError.Failed()) {
     return;
@@ -4387,14 +4421,14 @@ void Element::InsertAdjacentHTML(
   mozAutoDocUpdate updateBatch(doc, true);
   nsAutoScriptLoaderDisabler sld(doc);
 
-  // Batch possible DOMSubtreeModified events.
-  mozAutoSubtreeModified subtree(doc, nullptr);
-
   // Parse directly into destination if possible
+  nsIContent* oldLastChild = destination->GetLastChild();
+  bool oldLastChildIsText = oldLastChild && oldLastChild->IsText();
   if (doc->IsHTMLDocument() && !OwnerDoc()->MayHaveDOMMutationObservers() &&
-      (position == eBeforeEnd || (position == eAfterEnd && !GetNextSibling()) ||
+      ((position == eBeforeEnd && !oldLastChildIsText) ||
+       (position == eAfterEnd && !GetNextSibling()) ||
        (position == eAfterBegin && !GetFirstChild()))) {
-    int32_t oldChildCount = destination->GetChildCount();
+    doc->SuspendDOMNotifications();
     int32_t contextNs = destination->GetNameSpaceID();
     nsAtom* contextLocal = destination->NodeInfo()->NameAtom();
     if (contextLocal == nsGkAtoms::html && contextNs == kNameSpaceID_XHTML) {
@@ -4406,9 +4440,12 @@ void Element::InsertAdjacentHTML(
     aError = nsContentUtils::ParseFragmentHTML(
         *compliantString, destination, contextLocal, contextNs,
         doc->GetCompatibilityMode() == eCompatibility_NavQuirks, true);
-    // HTML5 parser has notified, but not fired mutation events.
-    nsContentUtils::FireMutationEventsForDirectParsing(doc, destination,
-                                                       oldChildCount);
+    doc->ResumeDOMNotifications();
+    nsIContent* firstNewChild = oldLastChild ? oldLastChild->GetNextSibling()
+                                             : destination->GetFirstChild();
+    if (firstNewChild) {
+      MutationObservers::NotifyContentAppended(destination, firstNewChild, {});
+    }
     return;
   }
 
@@ -4590,66 +4627,7 @@ static Element* SearchViewTransitionPseudo(const Element* aElement,
     return nullptr;
   }
 
-  Element* root = vt->GetRoot();
-  if (!root) {
-    return nullptr;
-  }
-
-  if (aRequest.mType == PseudoStyleType::viewTransition) {
-    return root;
-  }
-
-  // Linear search ::view-transition-group by |aRequest.mIdentifier|.
-  // Note: perhaps we can add a hashtable to improve the performance if it's
-  // common that there are a lot of view-transition-names.
-  Element* group = root->GetFirstElementChild();
-  for (; group; group = group->GetNextElementSibling()) {
-    MOZ_ASSERT(group->HasName(),
-               "The generated ::view-transition-group() should have a name");
-    nsAtom* name = group->GetParsedAttr(nsGkAtoms::name)->GetAtomValue();
-    if (name == aRequest.mIdentifier) {
-      break;
-    }
-  }
-
-  // No one specifies view-transition-name or we mismatch all names.
-  if (!group) {
-    return nullptr;
-  }
-
-  if (aRequest.mType == PseudoStyleType::viewTransitionGroup) {
-    return group;
-  }
-
-  Element* imagePair = group->GetFirstElementChild();
-  MOZ_ASSERT(imagePair, "::view-transition-image-pair() should exist always");
-  if (aRequest.mType == PseudoStyleType::viewTransitionImagePair) {
-    return imagePair;
-  }
-
-  Element* child = imagePair->GetFirstElementChild();
-  // Neither ::view-transition-old() nor ::view-transition-new() doesn't exist.
-  if (!child) {
-    return nullptr;
-  }
-
-  // Check if the first element matches our request.
-  const PseudoStyleType type = child->GetPseudoElementType();
-  if (type == aRequest.mType) {
-    return child;
-  }
-
-  // Since the second child is either ::view-transition-new() or nullptr, so we
-  // can reject viewTransitionOld request here.
-  if (aRequest.mType == PseudoStyleType::viewTransitionOld) {
-    return nullptr;
-  }
-
-  child = child->GetNextElementSibling();
-  MOZ_ASSERT(aRequest.mType == PseudoStyleType::viewTransitionNew);
-  MOZ_ASSERT(!child || !child->GetNextElementSibling(),
-             "No more psuedo elements in this subtree");
-  return child;
+  return vt->FindPseudo(aRequest);
 }
 
 Element* Element::GetPseudoElement(const PseudoStyleRequest& aRequest) const {
@@ -4717,8 +4695,8 @@ void Element::ClearDataset() {
 
 template <class T>
 void Element::GetCustomInterface(nsGetterAddRefs<T> aResult) {
-  nsCOMPtr<nsISupports> iface = CustomElementRegistry::CallGetCustomInterface(
-      this, NS_GET_TEMPLATE_IID(T));
+  nsCOMPtr<nsISupports> iface =
+      CustomElementRegistry::CallGetCustomInterface(this, NS_GET_IID(T));
   if (iface) {
     if (NS_SUCCEEDED(CallQueryInterface(iface, static_cast<T**>(aResult)))) {
       return;
@@ -4752,6 +4730,26 @@ bool Element::IsAutoPopover() const {
 bool Element::IsPopoverOpen() const {
   const auto* htmlElement = nsGenericHTMLElement::FromNode(this);
   return htmlElement && htmlElement->PopoverOpen();
+}
+
+void Element::SetAssociatedPopover(nsGenericHTMLElement& aPopover) {
+  MOZ_ASSERT(IsHTMLElement());
+  MOZ_ASSERT(aPopover.IsHTMLElement());
+  auto* slots = ExtendedDOMSlots();
+  slots->mAssociatedPopover = do_GetWeakReference(&aPopover);
+}
+
+nsGenericHTMLElement* Element::GetAssociatedPopover() const {
+  if (const nsExtendedDOMSlots* slots = GetExistingExtendedDOMSlots()) {
+    if (nsCOMPtr<nsGenericHTMLElement> popover =
+            do_QueryReferent(slots->mAssociatedPopover)) {
+      if (popover->GetPopoverData() &&
+          popover->GetPopoverData()->GetInvoker() == this) {
+        return popover;
+      }
+    }
+  }
+  return nullptr;
 }
 
 Element* Element::GetTopmostPopoverAncestor(const Element* aInvoker,
@@ -4947,7 +4945,7 @@ already_AddRefed<nsIAutoCompletePopup> Element::AsAutoCompletePopup() {
   return value.forget();
 }
 
-nsPresContext* Element::GetPresContext(PresContextFor aFor) {
+nsPresContext* Element::GetPresContext(PresContextFor aFor) const {
   // Get the document
   Document* doc =
       (aFor == eForComposedDoc) ? GetComposedDoc() : GetUncomposedDoc();
@@ -5303,143 +5301,9 @@ void Element::RegUnRegAccessKey(bool aDoReg) {
   }
 }
 
-void Element::SetHTML(const nsAString& aInnerHTML,
-                      const SetHTMLOptions& aOptions, ErrorResult& aError) {
-  // Throw for disallowed elements
-  if (IsHTMLElement(nsGkAtoms::script)) {
-    aError.ThrowTypeError("This does not work on <script> elements");
-    return;
-  }
-  if (IsHTMLElement(nsGkAtoms::object)) {
-    aError.ThrowTypeError("This does not work on <object> elements");
-    return;
-  }
-  if (IsHTMLElement(nsGkAtoms::iframe)) {
-    aError.ThrowTypeError("This does not work on <iframe> elements");
-    return;
-  }
-
-  // Keep "this" alive should be guaranteed by the caller, and also the content
-  // of a template element (if this is one) should never been released from this
-  // during this call.  Therefore, using raw pointer here is safe.
-  FragmentOrElement* target = this;
-  // Handle template case.
-  if (target->IsTemplateElement()) {
-    DocumentFragment* frag =
-        static_cast<HTMLTemplateElement*>(target)->Content();
-    MOZ_ASSERT(frag);
-    target = frag;
-  }
-
-  // TODO: Avoid parsing and implement a fast-path for non-markup input,
-  // Filed as bug 1731215.
-
-  // mozAutoSubtreeModified keeps the owner document alive.  Therefore, using a
-  // raw pointer here is safe.
-  Document* const doc = target->OwnerDoc();
-
-  // Batch possible DOMSubtreeModified events.
-  mozAutoSubtreeModified subtree(doc, nullptr);
-
-  target->FireNodeRemovedForChildren();
-
-  // Needed when innerHTML is used in combination with contenteditable
-  mozAutoDocUpdate updateBatch(doc, true);
-
-  // Remove childnodes.
-  nsAutoMutationBatch mb(target, true, false);
-  while (target->HasChildren()) {
-    target->RemoveChildNode(target->GetFirstChild(), true);
-  }
-  mb.RemovalDone();
-
-  nsAutoScriptLoaderDisabler sld(doc);
-
-  FragmentOrElement* parseContext = this;
-  if (ShadowRoot* shadowRoot = ShadowRoot::FromNode(parseContext)) {
-    // Fix up the context to be the host of the ShadowRoot.  See
-    // https://w3c.github.io/DOM-Parsing/#dom-innerhtml-innerhtml setter step 1.
-    parseContext = shadowRoot->GetHost();
-  }
-
-  // We MUST NOT cause any requests during parsing, so we'll
-  // create an inert Document and parse into a new DocumentFragment.
-  RefPtr<Document> inertDoc;
-  nsAtom* contextLocalName = parseContext->NodeInfo()->NameAtom();
-  int32_t contextNameSpaceID = parseContext->GetNameSpaceID();
-  ElementCreationOptionsOrString options;
-  RefPtr<DocumentFragment> fragment;
-  if (doc->IsHTMLDocument()) {
-    inertDoc = nsContentUtils::CreateInertHTMLDocument(nullptr);
-    if (!inertDoc) {
-      aError = NS_ERROR_FAILURE;
-      return;
-    }
-    fragment = new (inertDoc->NodeInfoManager())
-        DocumentFragment(inertDoc->NodeInfoManager());
-
-    aError = nsContentUtils::ParseFragmentHTML(aInnerHTML, fragment,
-                                               contextLocalName,
-                                               contextNameSpaceID, false, true);
-
-  } else if (doc->IsXMLDocument()) {
-    inertDoc = nsContentUtils::CreateInertXMLDocument(nullptr);
-    if (!inertDoc) {
-      aError = NS_ERROR_FAILURE;
-      return;
-    }
-    fragment = new (inertDoc->NodeInfoManager())
-        DocumentFragment(inertDoc->NodeInfoManager());
-
-    // TODO(freddyb) `nsContentUtils::CreateContextualFragment` is actually
-    // collecting a ton of stacks to get in an (X)HTMLish state.
-    // I'm afraid we might need that too. Ugh.
-    AutoTArray<nsString, 0> emptyTagStack;
-    aError =
-        nsContentUtils::ParseFragmentXML(aInnerHTML, inertDoc, emptyTagStack,
-                                         true, -1, getter_AddRefs(fragment));
-  }
-
-  if (aError.Failed()) {
-    return;
-  }
-
-  // Suppress assertion about node removal mutation events that can't have
-  // listeners anyway, because no one has had the chance to register
-  // mutation listeners on the fragment that comes from the parser.
-  nsAutoScriptBlockerSuppressNodeRemoved scriptBlocker;
-
-  int32_t oldChildCount = static_cast<int32_t>(target->GetChildCount());
-
-  nsCOMPtr<nsIGlobalObject> global = GetOwnerGlobal();
-  if (!global) {
-    aError.ThrowInvalidStateError("Missing owner global.");
-    return;
-  }
-
-  RefPtr<Sanitizer> sanitizer;
-  if (aOptions.mSanitizer.WasPassed()) {
-    sanitizer = Sanitizer::New(global, aOptions.mSanitizer.Value(), aError);
-  } else {
-    sanitizer = Sanitizer::New(global, {}, aError);
-  }
-  if (aError.Failed()) {
-    return;
-  }
-
-  sanitizer->SanitizeFragment(fragment, aError);
-  if (aError.Failed()) {
-    return;
-  }
-
-  target->AppendChild(*fragment, aError);
-  if (aError.Failed()) {
-    return;
-  }
-
-  mb.NodesAdded();
-  nsContentUtils::FireMutationEventsForDirectParsing(doc, target,
-                                                     oldChildCount);
+void Element::SetHTML(const nsAString& aHTML, const SetHTMLOptions& aOptions,
+                      ErrorResult& aError) {
+  nsContentUtils::SetHTML(this, this, aHTML, aOptions, aError);
 }
 
 void Element::GetHTML(const GetHTMLOptions& aOptions, nsAString& aResult) {
@@ -5454,6 +5318,16 @@ void Element::GetHTML(const GetHTMLOptions& aOptions, nsAString& aResult) {
   }
 }
 
+StylePropertyMapReadOnly* Element::ComputedStyleMap() {
+  nsDOMSlots* slots = DOMSlots();
+
+  if (!slots->mComputedStyleMap) {
+    slots->mComputedStyleMap = MakeRefPtr<StylePropertyMapReadOnly>(this);
+  }
+
+  return slots->mComputedStyleMap;
+}
+
 bool Element::Translate() const {
   if (const auto* parent = Element::FromNodeOrNull(mParent)) {
     return parent->Translate();
@@ -5461,7 +5335,7 @@ bool Element::Translate() const {
   return true;
 }
 
-EditorBase* Element::GetEditorWithoutCreation() const {
+EditorBase* Element::GetExtantEditor() const {
   if (!IsInComposedDoc()) {
     return nullptr;
   }
@@ -5473,8 +5347,7 @@ EditorBase* Element::GetEditorWithoutCreation() const {
   if (!isInDesignMode) {
     if (const auto* textControlElement = TextControlElement::FromNode(this)) {
       if (textControlElement->IsSingleLineTextControlOrTextArea()) {
-        return static_cast<const TextControlElement*>(this)
-            ->GetTextEditorWithoutCreation();
+        return textControlElement->GetExtantTextEditor();
       }
     }
   }
@@ -5483,14 +5356,28 @@ EditorBase* Element::GetEditorWithoutCreation() const {
     return nullptr;
   }
   // FYI: This never creates HTMLEditor immediately.
-  nsDocShell* docShell = nsDocShell::Cast(OwnerDoc()->GetDocShell());
+  nsDocShell* const docShell = nsDocShell::Cast(OwnerDoc()->GetDocShell());
   return docShell ? docShell->GetHTMLEditorInternal() : nullptr;
 }
 
 void Element::SetHTMLUnsafe(const TrustedHTMLOrString& aHTML,
+                            const SetHTMLUnsafeOptions& aOptions,
+                            nsIPrincipal* aSubjectPrincipal,
                             ErrorResult& aError) {
-  nsContentUtils::SetHTMLUnsafe(this, this, aHTML, false /*aIsShadowRoot*/,
+  nsContentUtils::SetHTMLUnsafe(this, this, aHTML, aOptions,
+                                false /*aIsShadowRoot*/, aSubjectPrincipal,
                                 aError);
+}
+
+// https://html.spec.whatwg.org/#event-beforematch
+void Element::FireBeforematchEvent(ErrorResult& aRv) {
+  RefPtr<Event> event = NS_NewDOMEvent(this, nullptr, nullptr);
+  event->InitEvent(u"beforematch"_ns,
+                   /*aCanBubble=*/true,
+                   /*aCancelable=*/false);
+
+  event->SetTrusted(true);
+  DispatchEvent(*event, aRv);
 }
 
 bool Element::BlockingContainsRender() const {
@@ -5501,6 +5388,159 @@ bool Element::BlockingContainsRender() const {
   MOZ_ASSERT(attrValue->Type() == nsAttrValue::eAtomArray,
              "Checking blocking attribute on element that doesn't parse it?");
   return attrValue->Contains(nsGkAtoms::render, eIgnoreCase);
+}
+
+static bool IsOffsetParent(nsIFrame* aFrame) {
+  LayoutFrameType frameType = aFrame->Type();
+
+  if (frameType == LayoutFrameType::TableCell ||
+      frameType == LayoutFrameType::TableWrapper) {
+    // Per the IDL for Element, only td, th, and table are acceptable
+    // offsetParents apart from body or positioned elements; we need to check
+    // the content type as well as the frame type so we ignore anonymous tables
+    // created by an element with display: table-cell with no actual table
+    nsIContent* content = aFrame->GetContent();
+
+    return content->IsAnyOfHTMLElements(nsGkAtoms::table, nsGkAtoms::td,
+                                        nsGkAtoms::th);
+  }
+  return false;
+}
+
+struct OffsetResult {
+  Element* mParent = nullptr;
+  nsRect mRect;
+};
+
+static OffsetResult GetUnretargetedOffsetsFor(const Element& aElement) {
+  nsIFrame* frame = aElement.GetPrimaryFrame();
+  if (!frame) {
+    return {};
+  }
+
+  nsIFrame* styleFrame = nsLayoutUtils::GetStyleFrame(frame);
+
+  nsIFrame* parent = frame->GetParent();
+  nsPoint origin(0, 0);
+
+  nsIContent* offsetParent = nullptr;
+  Element* docElement = aElement.GetComposedDoc()->GetRootElement();
+  nsIContent* content = frame->GetContent();
+  const auto effectiveZoom = frame->Style()->EffectiveZoom();
+
+  if (content &&
+      (content->IsHTMLElement(nsGkAtoms::body) || content == docElement)) {
+    parent = frame;
+  } else {
+    const bool isPositioned = styleFrame->IsAbsPosContainingBlock();
+    const bool isAbsolutelyPositioned = frame->IsAbsolutelyPositioned();
+    origin += frame->GetPositionIgnoringScrolling();
+
+    for (; parent; parent = parent->GetParent()) {
+      content = parent->GetContent();
+
+      // Stop at the first ancestor that is positioned.
+      if (parent->IsAbsPosContainingBlock()) {
+        offsetParent = content;
+        break;
+      }
+
+      // WebKit-ism: offsetParent stops at zoom changes.
+      // See https://github.com/w3c/csswg-drafts/issues/10252
+      if (effectiveZoom != parent->Style()->EffectiveZoom()) {
+        offsetParent = content;
+        break;
+      }
+
+      // Add the parent's origin to our own to get to the
+      // right coordinate system.
+      const bool isOffsetParent = !isPositioned && IsOffsetParent(parent);
+      if (!isOffsetParent) {
+        origin += parent->GetPositionIgnoringScrolling();
+      }
+
+      if (content) {
+        // If we've hit the document element, break here.
+        if (content == docElement) {
+          break;
+        }
+
+        // Break if the ancestor frame type makes it suitable as offset parent
+        // and this element is *not* positioned or if we found the body element.
+        if (isOffsetParent || content->IsHTMLElement(nsGkAtoms::body)) {
+          offsetParent = content;
+          break;
+        }
+      }
+    }
+
+    if (isAbsolutelyPositioned && !offsetParent &&
+        !frame->GetParent()->IsViewportFrame()) {
+      // If this element is absolutely positioned, but we don't have
+      // an offset parent it means this element is an absolutely
+      // positioned child that's not nested inside another positioned
+      // element, in this case the element's frame's parent is the
+      // frame for the HTML element so we fail to find the body in the
+      // parent chain. We want the offset parent in this case to be
+      // the body, so we just get the body element from the document.
+      //
+      // We use GetBodyElement() here, not GetBody(), because we don't want to
+      // end up with framesets here.
+      offsetParent = aElement.GetComposedDoc()->GetBodyElement();
+    }
+  }
+
+  // Make the position relative to the padding edge.
+  if (parent) {
+    const nsStyleBorder* border = parent->StyleBorder();
+    origin.x -= border->GetComputedBorderWidth(eSideLeft);
+    origin.y -= border->GetComputedBorderWidth(eSideTop);
+  }
+
+  // Get the union of all rectangles in this and continuation frames.
+  // It doesn't really matter what we use as aRelativeTo here, since
+  // we only care about the size. We just have to use something non-null.
+  nsRect rcFrame = nsLayoutUtils::GetAllInFlowRectsUnion(frame, frame);
+  rcFrame.MoveTo(origin);
+  return {Element::FromNodeOrNull(offsetParent), rcFrame};
+}
+
+static bool ShouldBeRetargeted(const Element& aReferenceElement,
+                               const Element& aElementToMaybeRetarget) {
+  ShadowRoot* shadow = aElementToMaybeRetarget.GetContainingShadow();
+  if (!shadow) {
+    return false;
+  }
+  for (ShadowRoot* scope = aReferenceElement.GetContainingShadow(); scope;
+       scope = scope->Host()->GetContainingShadow()) {
+    if (scope == shadow) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+Element* Element::GetOffsetRect(CSSIntRect& aRect) {
+  aRect = CSSIntRect();
+
+  nsIFrame* frame = GetPrimaryFrame(FlushType::Layout);
+  if (!frame) {
+    return nullptr;
+  }
+
+  OffsetResult thisResult = GetUnretargetedOffsetsFor(*this);
+  nsRect rect = thisResult.mRect;
+  Element* parent = thisResult.mParent;
+  while (parent && ShouldBeRetargeted(*this, *parent)) {
+    OffsetResult result = GetUnretargetedOffsetsFor(*parent);
+    rect += result.mRect.TopLeft();
+    parent = result.mParent;
+  }
+
+  aRect = CSSIntRect::FromAppUnitsRounded(
+      frame->Style()->EffectiveZoom().Unzoom(rect));
+  return parent;
 }
 
 }  // namespace mozilla::dom

@@ -16,6 +16,9 @@
 #include <algorithm>
 #include <type_traits>
 
+#include "jsmath.h"
+
+#include "gc/BufferAllocator.h"
 #include "gc/GCInternals.h"
 #include "gc/ParallelMarking.h"
 #include "gc/TraceKind.h"
@@ -25,6 +28,7 @@
 #include "util/Poison.h"
 #include "vm/GeneratorObject.h"
 
+#include "gc/BufferAllocator-inl.h"
 #include "gc/GC-inl.h"
 #include "gc/PrivateIterators-inl.h"
 #include "gc/TraceMethods-inl.h"
@@ -137,7 +141,8 @@ void js::CheckTracedThing(JSTracer* trc, T* thing) {
     JS::TracerKind kind = trc->kind();
     MOZ_ASSERT(kind == JS::TracerKind::Tenuring ||
                kind == JS::TracerKind::MinorSweeping ||
-               kind == JS::TracerKind::Moving);
+               kind == JS::TracerKind::Moving ||
+               kind == JS::TracerKind::HeapCheck);
     thing = Forwarded(thing);
   }
 
@@ -1170,7 +1175,7 @@ void js::GCMarker::markAndTraverseEdge(S* source, const T& target) {
 
 template <uint32_t opts>
 MOZ_NEVER_INLINE bool js::GCMarker::markAndTraversePrivateGCThing(
-    JSObject* source, TenuredCell* target) {
+    JSObject* source, Cell* target) {
   JS::TraceKind kind = target->getTraceKind();
   ApplyGCThingTyped(target, kind, [this, source](auto t) {
     this->markAndTraverseEdge<opts>(source, t);
@@ -1218,7 +1223,7 @@ bool js::GCMarker::mark(T* thing) {
       TraceKindCanBeGray<T>::value ? markColor() : MarkColor::Black;
 
   if constexpr (bool(opts & MarkingOptions::ParallelMarking)) {
-    return thing->asTenured().markIfUnmarkedAtomic(color);
+    return thing->asTenured().markIfUnmarkedThreadSafe(color);
   }
 
   return thing->asTenured().markIfUnmarked(color);
@@ -1250,11 +1255,11 @@ static gcstats::PhaseKind GrayMarkingPhaseForCurrentPhase(
   }
 }
 
-void GCMarker::moveWork(GCMarker* dst, GCMarker* src) {
+size_t GCMarker::moveWork(GCMarker* dst, GCMarker* src, bool allowDistribute) {
   MOZ_ASSERT(dst->stack.isEmpty());
   MOZ_ASSERT(src->canDonateWork());
 
-  MarkStack::moveWork(dst->stack, src->stack);
+  return MarkStack::moveWork(src, dst->stack, src->stack, allowDistribute);
 }
 
 bool GCMarker::initStack() {
@@ -1328,16 +1333,6 @@ bool GCMarker::doMarking(SliceBudget& budget, ShouldReportMarkTime reportTime) {
   return true;
 }
 
-class MOZ_RAII gc::AutoUpdateMarkStackRanges {
-  GCMarker& marker_;
-
- public:
-  explicit AutoUpdateMarkStackRanges(GCMarker& marker) : marker_(marker) {
-    marker_.updateRangesAtStartOfSlice();
-  }
-  ~AutoUpdateMarkStackRanges() { marker_.updateRangesAtEndOfSlice(); }
-};
-
 template <uint32_t opts, MarkColor color>
 bool GCMarker::markOneColor(SliceBudget& budget) {
   AutoSetMarkColor setColor(*this, color);
@@ -1352,11 +1347,11 @@ bool GCMarker::markOneColor(SliceBudget& budget) {
   return false;
 }
 
-bool GCMarker::markCurrentColorInParallel(SliceBudget& budget) {
-  AutoUpdateMarkStackRanges updateRanges(*this);
+bool GCMarker::markCurrentColorInParallel(ParallelMarkTask* task,
+                                          SliceBudget& budget) {
+  MOZ_ASSERT(stack.elementsRangesAreValid);
 
-  ParallelMarker::AtomicCount& waitingTaskCount =
-      parallelMarker_->waitingTaskCountRef();
+  ParallelMarkTask::AtomicCount& waitingTaskCount = task->waitingTaskCountRef();
 
   while (processMarkStackTop<MarkingOptions::ParallelMarking>(budget)) {
     if (stack.isEmpty()) {
@@ -1367,7 +1362,7 @@ bool GCMarker::markCurrentColorInParallel(SliceBudget& budget) {
     // combined with the slice budget check. Experiments with giving this its
     // own counter resulted in worse performance.
     if (waitingTaskCount && shouldDonateWork()) {
-      parallelMarker_->donateWorkFrom(this);
+      task->donateWork();
     }
   }
 
@@ -1421,6 +1416,8 @@ static inline size_t NumUsedDynamicSlots(NativeObject* obj) {
 }
 
 void GCMarker::updateRangesAtStartOfSlice() {
+  MOZ_ASSERT(!stack.elementsRangesAreValid);
+
   for (MarkStackIter iter(stack); !iter.done(); iter.next()) {
     if (iter.isSlotsOrElementsRange()) {
       MarkStack::SlotsOrElementsRange range = iter.slotsOrElementsRange();
@@ -1443,12 +1440,13 @@ void GCMarker::updateRangesAtStartOfSlice() {
   }
 
 #ifdef DEBUG
-  MOZ_ASSERT(!stack.elementsRangesAreValid);
   stack.elementsRangesAreValid = true;
 #endif
 }
 
 void GCMarker::updateRangesAtEndOfSlice() {
+  MOZ_ASSERT(stack.elementsRangesAreValid);
+
   for (MarkStackIter iter(stack); !iter.done(); iter.next()) {
     if (iter.isSlotsOrElementsRange()) {
       MarkStack::SlotsOrElementsRange range = iter.slotsOrElementsRange();
@@ -1462,7 +1460,6 @@ void GCMarker::updateRangesAtEndOfSlice() {
   }
 
 #ifdef DEBUG
-  MOZ_ASSERT(stack.elementsRangesAreValid);
   stack.elementsRangesAreValid = false;
 #endif
 }
@@ -1594,8 +1591,8 @@ scan_value_range:
 
     if (v.isString()) {
       markAndTraverseEdge<opts>(obj, v.toString());
-    } else if (v.hasObjectPayload()) {
-      JSObject* obj2 = &v.getObjectPayload();
+    } else if (v.isObject()) {
+      JSObject* obj2 = &v.toObject();
 #ifdef DEBUG
       if (!obj2) {
         fprintf(stderr,
@@ -1621,8 +1618,7 @@ scan_value_range:
       markAndTraverseEdge<opts>(obj, v.toBigInt());
     } else {
       MOZ_ASSERT(v.isPrivateGCThing());
-      if (!markAndTraversePrivateGCThing<opts>(obj,
-                                               &v.toGCThing()->asTenured())) {
+      if (!markAndTraversePrivateGCThing<opts>(obj, v.toGCThing())) {
         return true;
       }
     }
@@ -1654,6 +1650,16 @@ scan_obj: {
   }
 
   unsigned nslots = nobj->slotSpan();
+
+  if (nobj->hasDynamicSlots()) {
+    ObjectSlots* slots = nobj->getSlotsHeader();
+    MarkTenuredBuffer(nobj->zone(), slots);
+  }
+
+  if (nobj->hasDynamicElements()) {
+    void* elements = nobj->getUnshiftedElementsHeader();
+    MarkTenuredBuffer(nobj->zone(), elements);
+  }
 
   if (!nobj->hasEmptyElements()) {
     base = nobj->getDenseElements();
@@ -1895,17 +1901,21 @@ MOZ_ALWAYS_INLINE bool MarkStack::indexIsEntryBase(size_t index) const {
   // startAndKind_ word can be interpreted as such, which is arranged by making
   // SlotsOrElementsRangeTag zero and all SlotsOrElementsKind tags non-zero.
 
-  MOZ_ASSERT(index < position());
-  return (at(index) & TagMask) != SlotsOrElementsRangeTag;
+  MOZ_ASSERT(index < capacity_);
+  return (stack_[index] & TagMask) != SlotsOrElementsRangeTag;
 }
 
 /* static */
-void MarkStack::moveWork(MarkStack& dst, MarkStack& src) {
+size_t MarkStack::moveWork(GCMarker* marker, MarkStack& dst, MarkStack& src,
+                           bool allowDistribute) {
   // Move some work from |src| to |dst|. Assumes |dst| is empty.
   //
   // When this method runs during parallel marking, we are on the thread that
   // owns |src|, and the thread that owns |dst| is blocked waiting on the
   // ParallelMarkTask::resumed condition variable.
+
+  MOZ_ASSERT(dst.isEmpty());
+  MOZ_ASSERT(src.elementsRangesAreValid == dst.elementsRangesAreValid);
 
   // Limit the size of moves to stop threads with work spending too much time
   // donating.
@@ -1913,6 +1923,65 @@ void MarkStack::moveWork(MarkStack& dst, MarkStack& src) {
 
   size_t totalWords = src.position();
   size_t wordsToMove = std::min(totalWords / 2, MaxWordsToMove);
+
+  // Mark stack entries do not represent uniform amounts of marking work (they
+  // are either single GC things or arbitrarily large arrays) and when the mark
+  // stack is small the situation often arises where one thread repeatedly takes
+  // what is in effect a small amount of marking work while leaving the other
+  // thread with a whole lot more. To split the work up more effectively we
+  // randomly distribute stack entries for small stack.
+  //
+  // This works by randomly choosing one of every pair of entries in |src| and
+  // moving it to |dst| (rather than moving half of the stack as a contiguous
+  // region).
+  //
+  // This has the effect of reducing the number of donations between threads. It
+  // does not decrease average marking time but it does decrease variance of
+  // marking time.
+  static constexpr size_t MaxWordsToDistribute = 30;
+  if (allowDistribute && totalWords <= MaxWordsToDistribute) {
+    if (!dst.ensureSpace(totalWords)) {
+      return 0;
+    }
+
+    src.topIndex_ = 0;
+
+    // We will use bits from a single 64-bit random number.
+    static_assert(HowMany(MaxWordsToDistribute, 2) <= 64);
+    uint64_t randomBits = marker->random.ref().next();
+    DebugOnly<size_t> randomBitCount = 64;
+
+    size_t i = 0;    // Entry index.
+    size_t pos = 0;  // Source stack position.
+    uintptr_t* data = src.stack_;
+    while (pos < totalWords) {
+      MOZ_ASSERT(src.indexIsEntryBase(pos));
+
+      // Randomly chose which stack to copy the entry to, with each half of each
+      // pair of entries moving to different stacks.
+      MOZ_ASSERT(randomBitCount != 0);
+      bool whichStack = (randomBits & 1) ^ (i & 1);
+      randomBits <<= i & 1;
+      randomBitCount -= i & 1;
+
+      MarkStack& stack = whichStack ? dst : src;
+
+      bool isRange =
+          pos < totalWords - 1 && TagIsRangeTag(Tag(data[pos + 1] & TagMask));
+      if (isRange) {
+        stack.infalliblePush(
+            SlotsOrElementsRange::fromBits(data[pos], data[pos + 1]));
+        pos += ValueRangeWords;
+      } else {
+        stack.infalliblePush(TaggedPtr::fromBits(data[pos]));
+        pos++;
+      }
+
+      i++;
+    }
+
+    return totalWords;
+  }
 
   size_t targetPos = src.position() - wordsToMove;
 
@@ -1928,7 +1997,7 @@ void MarkStack::moveWork(MarkStack& dst, MarkStack& src) {
   MOZ_ASSERT(wordsToMove == src.position() - targetPos);
 
   if (!dst.ensureSpace(wordsToMove)) {
-    return;
+    return 0;
   }
 
   // TODO: This doesn't have good cache behaviour when moving work between
@@ -1945,6 +2014,7 @@ void MarkStack::moveWork(MarkStack& dst, MarkStack& src) {
   src.poisonUnused();
 #endif
   src.peekPtr().assertValid();
+  return wordsToMove;
 }
 
 void MarkStack::clearAndResetCapacity() {
@@ -1988,12 +2058,16 @@ inline void MarkStack::infalliblePush(const TaggedPtr& ptr) {
 
 inline void MarkStack::infalliblePush(JSObject* obj, SlotsOrElementsKind kind,
                                       size_t start) {
+  SlotsOrElementsRange range(kind, obj, start);
+  infalliblePush(range);
+}
+
+inline void MarkStack::infalliblePush(const SlotsOrElementsRange& range) {
   MOZ_ASSERT(position() + ValueRangeWords <= capacity());
 
-  SlotsOrElementsRange array(kind, obj, start);
-  array.assertValid();
-  end()[0] = array.asBits0();
-  end()[1] = array.asBits1();
+  range.assertValid();
+  end()[0] = range.asBits0();
+  end()[1] = range.asBits1();
   topIndex_ += ValueRangeWords;
   MOZ_ASSERT(TagIsRangeTag(peekTag()));
 }
@@ -2145,7 +2219,8 @@ GCMarker::GCMarker(JSRuntime* rt)
       markColor_(MarkColor::Black),
       state(NotActive),
       incrementalWeakMapMarkingEnabled(
-          TuningDefaults::IncrementalWeakMapMarkingEnabled)
+          TuningDefaults::IncrementalWeakMapMarkingEnabled),
+      random(js::GenerateRandomSeed(), js::GenerateRandomSeed())
 #ifdef DEBUG
       ,
       checkAtomMarking(true),
@@ -2250,18 +2325,13 @@ void GCMarker::setRootMarkingMode(bool newState) {
   }
 }
 
-void GCMarker::enterParallelMarkingMode(ParallelMarker* pm) {
-  MOZ_ASSERT(pm);
-  MOZ_ASSERT(!parallelMarker_);
+void GCMarker::enterParallelMarkingMode() {
   setMarkingStateAndTracer<ParallelMarkingTracer>(RegularMarking,
                                                   ParallelMarking);
-  parallelMarker_ = pm;
 }
 
 void GCMarker::leaveParallelMarkingMode() {
-  MOZ_ASSERT(parallelMarker_);
   setMarkingStateAndTracer<MarkingTracer>(ParallelMarking, RegularMarking);
-  parallelMarker_ = nullptr;
 }
 
 // It may not be worth the overhead of donating very few mark stack entries. For
@@ -2567,7 +2637,13 @@ static inline void CheckIsMarkedThing(T* thing) {
   // Allow any thread access to uncollected things.
   Zone* zone = thing->zoneFromAnyThread();
   if (thing->isPermanentAndMayBeShared()) {
-    MOZ_ASSERT(!zone->wasGCStarted());
+    // Shared things are not collected and should always be marked, except
+    // during shutdown when we've merged shared atoms back into the main atoms
+    // zone.
+    if (zone->wasGCStarted()) {
+      MOZ_ASSERT(!zone->runtimeFromAnyThread()->gc.maybeSharedAtomsZone());
+      return;
+    }
     MOZ_ASSERT(!zone->needsIncrementalBarrier());
     MOZ_ASSERT(thing->isMarkedBlack());
     return;
@@ -2927,6 +3003,10 @@ MarkInfo GetMarkInfo(void* vp) {
                : MarkInfo::NURSERY_TOSPACE;
   }
 
+  if (gc.isPointerWithinBufferAlloc(vp)) {
+    return MarkInfo::BUFFER;
+  }
+
   if (!gc.isPointerWithinTenuredCell(vp)) {
     return MarkInfo::UNKNOWN;
   }
@@ -2950,7 +3030,7 @@ uintptr_t* GetMarkWordAddress(Cell* cell) {
     return nullptr;
   }
 
-  MarkBitmapWord* wordp;
+  AtomicBitmapWord* wordp;
   uintptr_t mask;
   ArenaChunkBase* chunk = gc::detail::GetCellChunkBase(&cell->asTenured());
   chunk->markBits.getMarkWordAndMask(&cell->asTenured(), ColorBit::BlackBit,
@@ -2966,7 +3046,7 @@ uintptr_t GetMarkMask(Cell* cell, uint32_t colorBit) {
   }
 
   ColorBit bit = colorBit == 0 ? ColorBit::BlackBit : ColorBit::GrayOrBlackBit;
-  MarkBitmapWord* wordp;
+  AtomicBitmapWord* wordp;
   uintptr_t mask;
   ArenaChunkBase* chunk = gc::detail::GetCellChunkBase(&cell->asTenured());
   chunk->markBits.getMarkWordAndMask(&cell->asTenured(), bit, &wordp, &mask);

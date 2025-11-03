@@ -8,8 +8,8 @@
 #define DOM_FRAGMENTDIRECTIVE_H_
 
 #include "js/TypeDecls.h"
-#include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/UniquePtr.h"
+#include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/fragmentdirectives_ffi_generated.h"
 #include "nsCycleCollectionParticipant.h"
 #include "nsStringFwd.h"
@@ -20,6 +20,7 @@ class nsIURI;
 class nsRange;
 namespace mozilla::dom {
 class Document;
+class Promise;
 class Text;
 class TextDirectiveFinder;
 
@@ -136,6 +137,14 @@ class FragmentDirective final : public nsISupports, public nsWrapperCache {
    * This is exposed as a Chrome-Only API.
    */
   MOZ_CAN_RUN_SCRIPT void RemoveAllTextDirectives(ErrorResult& aRv);
+
+  /** Creates a text directive string for the current selection.
+   *
+   * @return Returns the created text directive as resolved promise, or a
+   *         rejected promise in case of an error.
+   */
+  already_AddRefed<Promise> CreateTextDirectiveForRanges(
+      const Sequence<OwningNonNull<nsRange>>& aRanges);
 
  private:
   RefPtr<Document> mDocument;

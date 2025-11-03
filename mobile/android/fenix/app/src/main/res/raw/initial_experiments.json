@@ -2,6 +2,215 @@
   "data": [
     {
       "schemaVersion": "1.12.0",
+      "slug": "android-compose-toolbar-refactor",
+      "id": "android-compose-toolbar-refactor",
+      "arguments": {},
+      "application": "org.mozilla.firefox_beta",
+      "appName": "fenix",
+      "appId": "org.mozilla.firefox_beta",
+      "channel": "beta",
+      "userFacingName": "Android Compose Toolbar Refactor",
+      "userFacingDescription": "Android Compose Toolbar Refactor",
+      "isEnrollmentPaused": false,
+      "isRollout": true,
+      "bucketConfig": {
+        "randomizationUnit": "nimbus_id",
+        "namespace": "fenix-composable-toolbar-beta-no_targeting-rollout-1",
+        "start": 0,
+        "count": 10000,
+        "total": 10000
+      },
+      "featureIds": [
+        "composable-toolbar"
+      ],
+      "probeSets": [],
+      "outcomes": [],
+      "branches": [
+        {
+          "slug": "control",
+          "ratio": 1,
+          "feature": {
+            "featureId": "this-is-included-for-mobile-pre-96-support",
+            "enabled": false,
+            "value": {}
+          },
+          "features": [
+            {
+              "featureId": "composable-toolbar",
+              "enabled": true,
+              "value": {
+                "enabled": true
+              }
+            }
+          ]
+        }
+      ],
+      "targeting": "(app_version|versionCompare('144.!') >= 0)",
+      "startDate": "2025-09-18",
+      "enrollmentEndDate": null,
+      "endDate": null,
+      "proposedDuration": 28,
+      "proposedEnrollment": 7,
+      "referenceBranch": "control",
+      "featureValidationOptOut": false,
+      "localizations": null,
+      "locales": null,
+      "publishedDate": "2025-09-18T16:15:54.477642Z",
+      "isFirefoxLabsOptIn": false,
+      "firefoxLabsTitle": "",
+      "firefoxLabsDescription": "",
+      "firefoxLabsDescriptionLinks": null,
+      "firefoxLabsGroup": "",
+      "requiresRestart": false
+    },
+    {
+      "schemaVersion": "1.12.0",
+      "slug": "android-compose-toolbar-refactor-release-experiment",
+      "id": "android-compose-toolbar-refactor-release-experiment",
+      "arguments": {},
+      "application": "org.mozilla.firefox",
+      "appName": "fenix",
+      "appId": "org.mozilla.firefox",
+      "channel": "release",
+      "userFacingName": "Android Compose Toolbar Refactor - Release Experiment",
+      "userFacingDescription": "Android Compose Toolbar Refactor",
+      "isEnrollmentPaused": false,
+      "isRollout": true,
+      "bucketConfig": {
+        "randomizationUnit": "nimbus_id",
+        "namespace": "fenix-composable-toolbar-release-mobile_first_run-rollout-1",
+        "start": 0,
+        "count": 10000,
+        "total": 10000
+      },
+      "featureIds": [
+        "composable-toolbar"
+      ],
+      "probeSets": [],
+      "outcomes": [],
+      "branches": [
+        {
+          "slug": "control",
+          "ratio": 1,
+          "feature": {
+            "featureId": "this-is-included-for-mobile-pre-96-support",
+            "enabled": false,
+            "value": {}
+          },
+          "features": [
+            {
+              "featureId": "composable-toolbar",
+              "enabled": true,
+              "value": {
+                "enabled": true
+              }
+            }
+          ]
+        }
+      ],
+      "targeting": "((is_already_enrolled) || ((isFirstRun == 'true') && (app_version|versionCompare('144.!') >= 0)))",
+      "startDate": "2025-10-08",
+      "enrollmentEndDate": null,
+      "endDate": null,
+      "proposedDuration": 28,
+      "proposedEnrollment": 7,
+      "referenceBranch": "control",
+      "featureValidationOptOut": false,
+      "localizations": null,
+      "locales": null,
+      "publishedDate": "2025-10-08T05:21:37.422405Z",
+      "isFirefoxLabsOptIn": false,
+      "firefoxLabsTitle": "",
+      "firefoxLabsDescription": "",
+      "firefoxLabsDescriptionLinks": null,
+      "firefoxLabsGroup": "",
+      "requiresRestart": false
+    },
+    {
+      "schemaVersion": "1.12.0",
+      "slug": "android-tou-any-users",
+      "id": "android-tou-any-users",
+      "arguments": {},
+      "application": "org.mozilla.firefox",
+      "appName": "fenix",
+      "appId": "org.mozilla.firefox",
+      "channel": "release",
+      "userFacingName": "Android ToU any users",
+      "userFacingDescription": "Test Nimbus advanced targeting for Android users who have already accepted the ToU.",
+      "isEnrollmentPaused": false,
+      "isRollout": false,
+      "bucketConfig": {
+        "randomizationUnit": "nimbus_id",
+        "namespace": "fenix-terms-of-use-prompt-release-1",
+        "start": 4000,
+        "count": 100,
+        "total": 10000
+      },
+      "featureIds": [
+        "terms-of-use-prompt"
+      ],
+      "probeSets": [],
+      "outcomes": [],
+      "branches": [
+        {
+          "slug": "control",
+          "ratio": 1,
+          "feature": {
+            "featureId": "this-is-included-for-mobile-pre-96-support",
+            "enabled": false,
+            "value": {}
+          },
+          "features": [
+            {
+              "featureId": "terms-of-use-prompt",
+              "enabled": true,
+              "value": {
+                "enabled": false,
+                "max-display-count": 0
+              }
+            }
+          ]
+        },
+        {
+          "slug": "treatment-a",
+          "ratio": 1,
+          "feature": {
+            "featureId": "this-is-included-for-mobile-pre-96-support",
+            "enabled": false,
+            "value": {}
+          },
+          "features": [
+            {
+              "featureId": "terms-of-use-prompt",
+              "enabled": true,
+              "value": {
+                "enabled": true,
+                "max-display-count": 2
+              }
+            }
+          ]
+        }
+      ],
+      "targeting": "((is_already_enrolled) || ((user_accepted_tou == false) && (app_version|versionCompare('144.0.1') >= 0) && (('android-tou-no-sponsored-content-opt-outs' in enrollments) == false)))",
+      "startDate": "2025-10-17",
+      "enrollmentEndDate": null,
+      "endDate": null,
+      "proposedDuration": 28,
+      "proposedEnrollment": 14,
+      "referenceBranch": "control",
+      "featureValidationOptOut": false,
+      "localizations": null,
+      "locales": null,
+      "publishedDate": "2025-10-17T22:35:39.913230Z",
+      "isFirefoxLabsOptIn": false,
+      "firefoxLabsTitle": "",
+      "firefoxLabsDescription": "",
+      "firefoxLabsDescriptionLinks": null,
+      "firefoxLabsGroup": "",
+      "requiresRestart": false
+    },
+    {
+      "schemaVersion": "1.12.0",
       "slug": "long-term-holdback-2025-h1-growth-android",
       "id": "long-term-holdback-2025-h1-growth-android",
       "arguments": {},
@@ -79,371 +288,126 @@
     },
     {
       "schemaVersion": "1.12.0",
-      "slug": "onboarding-customisation-options-release",
-      "id": "onboarding-customisation-options-release",
+      "slug": "no-sponsored-tiles-for-14-days-v2",
+      "id": "no-sponsored-tiles-for-14-days-v2",
       "arguments": {},
       "application": "org.mozilla.firefox",
       "appName": "fenix",
       "appId": "org.mozilla.firefox",
       "channel": "release",
-      "userFacingName": "Onboarding customisation options Release",
-      "userFacingDescription": "Test customisation options in Onboarding v2",
+      "userFacingName": "No sponsored tiles for 14 days V2",
+      "userFacingDescription": "Do not show sponsored tiles to new users for 14 days.",
       "isEnrollmentPaused": false,
       "isRollout": false,
       "bucketConfig": {
         "randomizationUnit": "nimbus_id",
-        "namespace": "fenix-juno-onboarding-release-11",
+        "namespace": "fenix-suppress-sponsored-top-sites-release-2",
         "start": 0,
         "count": 10000,
         "total": 10000
       },
       "featureIds": [
-        "juno-onboarding"
+        "suppress-sponsored-top-sites"
       ],
       "probeSets": [],
       "outcomes": [
         {
-          "slug": "onboarding",
-          "priority": "primary"
-        },
-        {
-          "slug": "default-browser",
-          "priority": "secondary"
-        }
-      ],
-      "branches": [
-        {
-          "slug": "control",
-          "ratio": 1,
-          "feature": {
-            "featureId": "this-is-included-for-mobile-pre-96-support",
-            "enabled": false,
-            "value": {}
-          },
-          "features": [
-            {
-              "featureId": "juno-onboarding",
-              "enabled": true,
-              "value": {}
-            }
-          ]
-        },
-        {
-          "slug": "treatment-a",
-          "ratio": 1,
-          "feature": {
-            "featureId": "this-is-included-for-mobile-pre-96-support",
-            "enabled": false,
-            "value": {}
-          },
-          "features": [
-            {
-              "featureId": "juno-onboarding",
-              "enabled": true,
-              "value": {
-                "cards": {
-                  "theme-selection": {
-                    "card-type": "theme-selection",
-                    "title": "onboarding_customize_theme_title",
-                    "body": "onboarding_customize_theme_description",
-                    "image-res": "ic_pick_a_theme",
-                    "ordering": 40,
-                    "primary-button-label": "onboarding_save_and_continue_button",
-                    "extra-data": {
-                      "customization-theme-data": [
-                        {
-                          "theme-type": "theme-system",
-                          "label": "onboarding_customize_theme_system_option",
-                          "image-res": "ic_pick_a_theme_system_auto"
-                        },
-                        {
-                          "theme-type": "theme-light",
-                          "label": "onboarding_customize_theme_light_option",
-                          "image-res": "ic_pick_a_theme_light"
-                        },
-                        {
-                          "theme-type": "theme-dark",
-                          "label": "onboarding_customize_theme_dark_option",
-                          "image-res": "ic_pick_a_theme_dark"
-                        }
-                      ]
-                    }
-                  },
-                  "toolbar-placement": {
-                    "card-type": "toolbar-placement",
-                    "title": "onboarding_customize_toolbar_title",
-                    "body": "onboarding_customize_toolbar_description",
-                    "image-res": "ic_onboarding_customize_toolbar",
-                    "ordering": 50,
-                    "primary-button-label": "onboarding_save_and_start_button",
-                    "extra-data": {
-                      "customization-toolbar-data": [
-                        {
-                          "toolbar-type": "toolbar-top",
-                          "label": "onboarding_customize_toolbar_top_option",
-                          "image-res": "ic_onboarding_top_toolbar"
-                        },
-                        {
-                          "toolbar-type": "toolbar-bottom",
-                          "label": "onboarding_customize_toolbar_bottom_option",
-                          "image-res": "ic_onboarding_bottom_toolbar"
-                        }
-                      ]
-                    }
-                  }
-                }
-              }
-            }
-          ]
-        },
-        {
-          "slug": "treatment-b",
-          "ratio": 1,
-          "feature": {
-            "featureId": "this-is-included-for-mobile-pre-96-support",
-            "enabled": false,
-            "value": {}
-          },
-          "features": [
-            {
-              "featureId": "juno-onboarding",
-              "enabled": true,
-              "value": {
-                "cards": {
-                  "theme-selection": {
-                    "card-type": "theme-selection",
-                    "title": "onboarding_customize_theme_title",
-                    "body": "onboarding_customize_theme_description",
-                    "image-res": "ic_pick_a_theme",
-                    "ordering": 40,
-                    "primary-button-label": "onboarding_save_and_continue_button",
-                    "extra-data": {
-                      "customization-theme-data": [
-                        {
-                          "theme-type": "theme-system",
-                          "label": "onboarding_customize_theme_system_option",
-                          "image-res": "ic_pick_a_theme_system_auto"
-                        },
-                        {
-                          "theme-type": "theme-light",
-                          "label": "onboarding_customize_theme_light_option",
-                          "image-res": "ic_pick_a_theme_light"
-                        },
-                        {
-                          "theme-type": "theme-dark",
-                          "label": "onboarding_customize_theme_dark_option",
-                          "image-res": "ic_pick_a_theme_dark"
-                        }
-                      ]
-                    }
-                  },
-                  "toolbar-placement": {
-                    "card-type": "toolbar-placement",
-                    "title": "onboarding_customize_toolbar_title",
-                    "body": "onboarding_customize_toolbar_description",
-                    "image-res": "ic_onboarding_customize_toolbar",
-                    "ordering": 50,
-                    "primary-button-label": "onboarding_save_and_continue_button",
-                    "extra-data": {
-                      "customization-toolbar-data": [
-                        {
-                          "toolbar-type": "toolbar-top",
-                          "label": "onboarding_customize_toolbar_top_option",
-                          "image-res": "ic_onboarding_top_toolbar"
-                        },
-                        {
-                          "toolbar-type": "toolbar-bottom",
-                          "label": "onboarding_customize_toolbar_bottom_option",
-                          "image-res": "ic_onboarding_bottom_toolbar"
-                        }
-                      ]
-                    }
-                  },
-                  "add-ons": {
-                    "title": "onboarding_add_on_header",
-                    "card-type": "add-ons",
-                    "body": "onboarding_add_on_sub_header",
-                    "image-res": "ic_onboarding_add_ons",
-                    "ordering": 60,
-                    "primary-button-label": "onboarding_add_on_start_browsing_button_2",
-                    "extra-data": {
-                      "add-ons-data": [
-                        {
-                          "id": "jid1-MnnxcxisBPnSXQ@jetpack",
-                          "install-url": "https://addons.mozilla.org/firefox/downloads/file/4321653/privacy_badger17-2024.7.17.xpi",
-                          "name": "onboarding_add_on_privacy_badger_name",
-                          "description": "onboarding_add_on_privacy_badger_description",
-                          "icon-res": "ic_add_on_privacy_badger",
-                          "average-rating": "4.8",
-                          "review-count": "2,545"
-                        },
-                        {
-                          "id": "addon@darkreader.org",
-                          "install-url": "https://addons.mozilla.org/firefox/downloads/file/4359254/darkreader-4.9.94.xpi",
-                          "name": "onboarding_add_on_dark_reader_name",
-                          "description": "onboarding_add_on_dark_reader_description",
-                          "icon-res": "ic_add_on_dark_reader",
-                          "average-rating": "4.50",
-                          "review-count": "5,964"
-                        },
-                        {
-                          "id": "{2e5ff8c8-32fe-46d0-9fc8-6b8986621f3c}",
-                          "install-url": "https://addons.mozilla.org/firefox/downloads/file/4416342/search_by_image-8.1.0.xpi",
-                          "name": "onboarding_add_on_search_by_image_name",
-                          "description": "onboarding_add_on_search_by_image_description",
-                          "icon-res": "ic_add_on_search_by_image",
-                          "average-rating": "4.61",
-                          "review-count": "1,563"
-                        }
-                      ]
-                    }
-                  }
-                }
-              }
-            }
-          ]
-        },
-        {
-          "slug": "treatment-c",
-          "ratio": 1,
-          "feature": {
-            "featureId": "this-is-included-for-mobile-pre-96-support",
-            "enabled": false,
-            "value": {}
-          },
-          "features": [
-            {
-              "featureId": "juno-onboarding",
-              "enabled": true,
-              "value": {
-                "cards": {
-                  "theme-selection": {
-                    "card-type": "theme-selection",
-                    "title": "onboarding_customize_theme_title",
-                    "body": "onboarding_customize_theme_description",
-                    "image-res": "ic_pick_a_theme",
-                    "ordering": 40,
-                    "primary-button-label": "onboarding_save_and_start_button",
-                    "extra-data": {
-                      "customization-theme-data": [
-                        {
-                          "theme-type": "theme-system",
-                          "label": "onboarding_customize_theme_system_option",
-                          "image-res": "ic_pick_a_theme_system_auto"
-                        },
-                        {
-                          "theme-type": "theme-light",
-                          "label": "onboarding_customize_theme_light_option",
-                          "image-res": "ic_pick_a_theme_light"
-                        },
-                        {
-                          "theme-type": "theme-dark",
-                          "label": "onboarding_customize_theme_dark_option",
-                          "image-res": "ic_pick_a_theme_dark"
-                        }
-                      ]
-                    }
-                  }
-                }
-              }
-            }
-          ]
-        },
-        {
-          "slug": "treatment-d",
-          "ratio": 1,
-          "feature": {
-            "featureId": "this-is-included-for-mobile-pre-96-support",
-            "enabled": false,
-            "value": {}
-          },
-          "features": [
-            {
-              "featureId": "juno-onboarding",
-              "enabled": true,
-              "value": {
-                "cards": {
-                  "toolbar-placement": {
-                    "card-type": "toolbar-placement",
-                    "title": "onboarding_customize_toolbar_title",
-                    "body": "onboarding_customize_toolbar_description",
-                    "image-res": "ic_onboarding_customize_toolbar",
-                    "ordering": 40,
-                    "primary-button-label": "onboarding_save_and_start_button",
-                    "extra-data": {
-                      "customization-toolbar-data": [
-                        {
-                          "toolbar-type": "toolbar-top",
-                          "label": "onboarding_customize_toolbar_top_option",
-                          "image-res": "ic_onboarding_top_toolbar"
-                        },
-                        {
-                          "toolbar-type": "toolbar-bottom",
-                          "label": "onboarding_customize_toolbar_bottom_option",
-                          "image-res": "ic_onboarding_bottom_toolbar"
-                        }
-                      ]
-                    }
-                  }
-                }
-              }
-            }
-          ]
-        }
-      ],
-      "targeting": "((is_already_enrolled) || ((isFirstRun == 'true') && (app_version|versionCompare('135.!') >= 0) && (enrollments_map['long-term-holdback-2025-h1-growth-android'] == 'delivery')))",
-      "startDate": "2025-01-24",
-      "enrollmentEndDate": null,
-      "endDate": null,
-      "proposedDuration": 35,
-      "proposedEnrollment": 21,
-      "referenceBranch": "control",
-      "featureValidationOptOut": false,
-      "localizations": null,
-      "locales": null,
-      "publishedDate": "2025-01-24T21:43:57.001480Z",
-      "isFirefoxLabsOptIn": false,
-      "firefoxLabsTitle": null,
-      "firefoxLabsDescription": null,
-      "firefoxLabsDescriptionLinks": null,
-      "firefoxLabsGroup": null,
-      "requiresRestart": false
-    },
-    {
-      "schemaVersion": "1.12.0",
-      "slug": "promote-add-ons-in-onboarding-release",
-      "id": "promote-add-ons-in-onboarding-release",
-      "arguments": {},
-      "application": "org.mozilla.firefox",
-      "appName": "fenix",
-      "appId": "org.mozilla.firefox",
-      "channel": "release",
-      "userFacingName": "Promote Add Ons in Onboarding - Release",
-      "userFacingDescription": "Test Promoting Add Ons in Onboarding v2",
-      "isEnrollmentPaused": true,
-      "isRollout": false,
-      "bucketConfig": {
-        "randomizationUnit": "nimbus_id",
-        "namespace": "fenix-juno-onboarding-release-10",
-        "start": 0,
-        "count": 10000,
-        "total": 10000
-      },
-      "featureIds": [
-        "juno-onboarding"
-      ],
-      "probeSets": [],
-      "outcomes": [
-        {
-          "slug": "onboarding",
+          "slug": "awesomebar",
           "priority": "primary"
         },
         {
           "slug": "sponsored_tiles",
           "priority": "secondary"
+        }
+      ],
+      "branches": [
+        {
+          "slug": "control",
+          "ratio": 1,
+          "feature": {
+            "featureId": "this-is-included-for-mobile-pre-96-support",
+            "enabled": false,
+            "value": {}
+          },
+          "features": [
+            {
+              "featureId": "suppress-sponsored-top-sites",
+              "enabled": true,
+              "value": {
+                "enabled": false
+              }
+            }
+          ]
         },
         {
-          "slug": "default-browser",
+          "slug": "no-sponsored-tiles",
+          "ratio": 1,
+          "feature": {
+            "featureId": "this-is-included-for-mobile-pre-96-support",
+            "enabled": false,
+            "value": {}
+          },
+          "features": [
+            {
+              "featureId": "suppress-sponsored-top-sites",
+              "enabled": true,
+              "value": {
+                "enabled": true
+              }
+            }
+          ]
+        }
+      ],
+      "targeting": "((is_already_enrolled) || ((isFirstRun == 'true') && (app_version|versionCompare('143.3.0') >= 0)))",
+      "startDate": "2025-10-07",
+      "enrollmentEndDate": null,
+      "endDate": null,
+      "proposedDuration": 14,
+      "proposedEnrollment": 14,
+      "referenceBranch": "control",
+      "featureValidationOptOut": false,
+      "localizations": null,
+      "locales": null,
+      "publishedDate": null,
+      "isFirefoxLabsOptIn": false,
+      "firefoxLabsTitle": "",
+      "firefoxLabsDescription": "",
+      "firefoxLabsDescriptionLinks": null,
+      "firefoxLabsGroup": "",
+      "requiresRestart": false
+    },
+    {
+      "schemaVersion": "1.12.0",
+      "slug": "search-middle",
+      "id": "search-middle",
+      "arguments": {},
+      "application": "org.mozilla.firefox",
+      "appName": "fenix",
+      "appId": "org.mozilla.firefox",
+      "channel": "release",
+      "userFacingName": "Search Middle",
+      "userFacingDescription": "Search Middle",
+      "isEnrollmentPaused": true,
+      "isRollout": false,
+      "bucketConfig": {
+        "randomizationUnit": "nimbus_id",
+        "namespace": "fenix-homepage-search-bar-homescreen-release-1",
+        "start": 0,
+        "count": 10000,
+        "total": 10000
+      },
+      "featureIds": [
+        "homepage-search-bar",
+        "homescreen"
+      ],
+      "probeSets": [],
+      "outcomes": [
+        {
+          "slug": "awesomebar",
+          "priority": "primary"
+        },
+        {
+          "slug": "sponsored_tiles",
           "priority": "secondary"
         }
       ],
@@ -458,9 +422,28 @@
           },
           "features": [
             {
-              "featureId": "juno-onboarding",
+              "featureId": "homepage-search-bar",
               "enabled": true,
-              "value": {}
+              "value": {
+                "enabled": false
+              }
+            },
+            {
+              "featureId": "homescreen",
+              "enabled": true,
+              "value": {
+                "sections-enabled": {
+                  "header": true,
+                  "top-sites": true,
+                  "jump-back-in": true,
+                  "bookmarks": true,
+                  "recent-explorations": true,
+                  "pocket": true,
+                  "synced-tabs": true,
+                  "pocket-sponsored-stories": true,
+                  "collections": true
+                }
+              }
             }
           ]
         },
@@ -474,116 +457,35 @@
           },
           "features": [
             {
-              "featureId": "juno-onboarding",
+              "featureId": "homepage-search-bar",
               "enabled": true,
               "value": {
-                "cards": {
-                  "add-ons": {
-                    "title": "onboarding_add_on_header",
-                    "card-type": "add-ons",
-                    "body": "onboarding_add_on_sub_header",
-                    "image-res": "ic_onboarding_add_ons",
-                    "ordering": 40,
-                    "primary-button-label": "onboarding_add_on_start_browsing_button_2",
-                    "extra-data": {
-                      "add-ons-data": [
-                        {
-                          "id": "uBlock0@raymondhill.net",
-                          "install-url": "https://addons.mozilla.org/firefox/downloads/file/4359936/ublock_origin-1.60.0.xpi",
-                          "name": "onboarding_add_on_ublock_name",
-                          "description": "onboarding_add_on_ublock_description",
-                          "icon-res": "ic_add_on_ublock",
-                          "average-rating": "4.79",
-                          "review-count": "18,811"
-                        },
-                        {
-                          "id": "jid1-MnnxcxisBPnSXQ@jetpack",
-                          "install-url": "https://addons.mozilla.org/firefox/downloads/file/4321653/privacy_badger17-2024.7.17.xpi",
-                          "name": "onboarding_add_on_privacy_badger_name",
-                          "description": "onboarding_add_on_privacy_badger_description",
-                          "icon-res": "ic_add_on_privacy_badger",
-                          "average-rating": "4.8",
-                          "review-count": "2,545"
-                        },
-                        {
-                          "id": "{2e5ff8c8-32fe-46d0-9fc8-6b8986621f3c}",
-                          "install-url": "https://addons.mozilla.org/firefox/downloads/file/4309046/search_by_image-7.1.0.xpi",
-                          "name": "onboarding_add_on_search_by_image_name",
-                          "description": "onboarding_add_on_search_by_image_description",
-                          "icon-res": "ic_add_on_search_by_image",
-                          "average-rating": "4.61",
-                          "review-count": "1,563"
-                        }
-                      ]
-                    }
-                  }
-                }
+                "enabled": true
               }
-            }
-          ]
-        },
-        {
-          "slug": "treatment-b",
-          "ratio": 1,
-          "feature": {
-            "featureId": "this-is-included-for-mobile-pre-96-support",
-            "enabled": false,
-            "value": {}
-          },
-          "features": [
+            },
             {
-              "featureId": "juno-onboarding",
+              "featureId": "homescreen",
               "enabled": true,
               "value": {
-                "cards": {
-                  "add-ons": {
-                    "title": "onboarding_add_on_header",
-                    "card-type": "add-ons",
-                    "body": "onboarding_add_on_sub_header",
-                    "image-res": "ic_onboarding_add_ons",
-                    "ordering": 40,
-                    "primary-button-label": "onboarding_add_on_start_browsing_button_2",
-                    "extra-data": {
-                      "add-ons-data": [
-                        {
-                          "id": "jid1-MnnxcxisBPnSXQ@jetpack",
-                          "install-url": "https://addons.mozilla.org/firefox/downloads/file/4321653/privacy_badger17-2024.7.17.xpi",
-                          "name": "onboarding_add_on_privacy_badger_name",
-                          "description": "onboarding_add_on_privacy_badger_description",
-                          "icon-res": "ic_add_on_privacy_badger",
-                          "average-rating": "4.8",
-                          "review-count": "2,545"
-                        },
-                        {
-                          "id": "addon@darkreader.org",
-                          "install-url": "https://addons.mozilla.org/firefox/downloads/file/4359254/darkreader-4.9.94.xpi",
-                          "name": "onboarding_add_on_dark_reader_name",
-                          "description": "onboarding_add_on_dark_reader_description",
-                          "icon-res": "ic_add_on_dark_reader",
-                          "average-rating": "4.50",
-                          "review-count": "5,964"
-                        },
-                        {
-                          "id": "{2e5ff8c8-32fe-46d0-9fc8-6b8986621f3c}",
-                          "install-url": "https://addons.mozilla.org/firefox/downloads/file/4309046/search_by_image-7.1.0.xpi",
-                          "name": "onboarding_add_on_search_by_image_name",
-                          "description": "onboarding_add_on_search_by_image_description",
-                          "icon-res": "ic_add_on_search_by_image",
-                          "average-rating": "4.61",
-                          "review-count": "1,563"
-                        }
-                      ]
-                    }
-                  }
+                "sections-enabled": {
+                  "header": false,
+                  "top-sites": true,
+                  "jump-back-in": false,
+                  "bookmarks": false,
+                  "recent-explorations": false,
+                  "pocket": true,
+                  "synced-tabs": false,
+                  "pocket-sponsored-stories": true,
+                  "collections": false
                 }
               }
             }
           ]
         }
       ],
-      "targeting": "((is_already_enrolled) || ((isFirstRun == 'true') && (app_version|versionCompare('134.!') >= 0) && (enrollments_map['long-term-holdback-2025-h1-growth-android'] == 'delivery')))",
-      "startDate": "2024-12-12",
-      "enrollmentEndDate": "2025-01-16",
+      "targeting": "((is_already_enrolled) || ((isFirstRun == 'true') && (app_version|versionCompare('143.!') >= 0)))",
+      "startDate": "2025-09-03",
+      "enrollmentEndDate": "2025-09-25",
       "endDate": null,
       "proposedDuration": 28,
       "proposedEnrollment": 14,
@@ -591,7 +493,114 @@
       "featureValidationOptOut": false,
       "localizations": null,
       "locales": null,
-      "publishedDate": "2024-12-12T20:37:45.763407Z",
+      "publishedDate": "2025-09-03T21:04:57.809501Z",
+      "isFirefoxLabsOptIn": false,
+      "firefoxLabsTitle": "",
+      "firefoxLabsDescription": "",
+      "firefoxLabsDescriptionLinks": null,
+      "firefoxLabsGroup": "",
+      "requiresRestart": false
+    },
+    {
+      "schemaVersion": "1.12.0",
+      "slug": "setup-checklist-all-users",
+      "id": "setup-checklist-all-users",
+      "arguments": {},
+      "application": "org.mozilla.firefox_beta",
+      "appName": "fenix",
+      "appId": "org.mozilla.firefox_beta",
+      "channel": "beta",
+      "userFacingName": "Setup checklist (all users)",
+      "userFacingDescription": "Android Setup Checklist",
+      "isEnrollmentPaused": true,
+      "isRollout": false,
+      "bucketConfig": {
+        "randomizationUnit": "nimbus_id",
+        "namespace": "fenix-setup-checklist-beta-1",
+        "start": 5000,
+        "count": 5000,
+        "total": 10000
+      },
+      "featureIds": [
+        "setup-checklist"
+      ],
+      "probeSets": [],
+      "outcomes": [
+        {
+          "slug": "onboarding",
+          "priority": "primary"
+        }
+      ],
+      "branches": [
+        {
+          "slug": "control",
+          "ratio": 1,
+          "feature": {
+            "featureId": "this-is-included-for-mobile-pre-96-support",
+            "enabled": false,
+            "value": {}
+          },
+          "features": [
+            {
+              "featureId": "setup-checklist",
+              "enabled": true,
+              "value": {
+                "enabled": false,
+                "setup-checklist-type": "collection-1"
+              }
+            }
+          ]
+        },
+        {
+          "slug": "treatment-a",
+          "ratio": 1,
+          "feature": {
+            "featureId": "this-is-included-for-mobile-pre-96-support",
+            "enabled": false,
+            "value": {}
+          },
+          "features": [
+            {
+              "featureId": "setup-checklist",
+              "enabled": true,
+              "value": {
+                "enabled": true,
+                "setup-checklist-type": "collection-1"
+              }
+            }
+          ]
+        },
+        {
+          "slug": "treatment-b",
+          "ratio": 1,
+          "feature": {
+            "featureId": "this-is-included-for-mobile-pre-96-support",
+            "enabled": false,
+            "value": {}
+          },
+          "features": [
+            {
+              "featureId": "setup-checklist",
+              "enabled": true,
+              "value": {
+                "enabled": true,
+                "setup-checklist-type": "collection-2"
+              }
+            }
+          ]
+        }
+      ],
+      "targeting": "((android_sdk_version|versionCompare('26') >= 0)) && (app_version|versionCompare('139.!') >= 0)",
+      "startDate": "2025-07-24",
+      "enrollmentEndDate": "2025-08-18",
+      "endDate": null,
+      "proposedDuration": 28,
+      "proposedEnrollment": 7,
+      "referenceBranch": "control",
+      "featureValidationOptOut": false,
+      "localizations": null,
+      "locales": null,
+      "publishedDate": "2025-07-24T14:49:39.587775Z",
       "isFirefoxLabsOptIn": false,
       "firefoxLabsTitle": null,
       "firefoxLabsDescription": null,

@@ -95,21 +95,18 @@ add_setup(async function () {
   await gCUITestUtils.addSearchBar();
   registerCleanupFunction(() => {
     gCUITestUtils.removeSearchBar();
+    Services.prefs.clearUserPref("browser.search.widget.lastUsed");
   });
 });
 
 for (let engine of SEARCH_ENGINE_DETAILS) {
   add_task(async function () {
     let previouslySelectedEngine = await Services.search.getDefault();
-
-    registerCleanupFunction(async function () {
-      await Services.search.setDefault(
-        previouslySelectedEngine,
-        Ci.nsISearchService.CHANGE_REASON_UNKNOWN
-      );
-    });
-
     await testSearchEngine(engine);
+    await Services.search.setDefault(
+      previouslySelectedEngine,
+      Ci.nsISearchService.CHANGE_REASON_UNKNOWN
+    );
   });
 }
 
@@ -132,7 +129,7 @@ async function testSearchEngine(engineDetails) {
     base.replace("{code}", engineDetails.codes.submission),
     "Check search URL for 'foo'"
   );
-  let sb = BrowserSearch.searchBar;
+  let sb = document.getElementById("searchbar");
 
   let engineTests = [
     {
@@ -141,13 +138,13 @@ async function testSearchEngine(engineDetails) {
       run() {
         // Simulate a contextmenu search
         // FIXME: This is a bit "low-level"...
-        BrowserSearch._loadSearch(
-          "foo",
-          false,
-          false,
-          "contextmenu",
-          Services.scriptSecurityManager.getSystemPrincipal()
-        );
+        SearchUIUtils._loadSearch({
+          window,
+          searchText: "foo",
+          usePrivate: false,
+          triggeringPrincipal:
+            Services.scriptSecurityManager.getSystemPrincipal(),
+        });
       },
     },
     {

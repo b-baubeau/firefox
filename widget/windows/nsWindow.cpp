@@ -223,7 +223,6 @@
 #include "InputData.h"
 
 #include "mozilla/TaskController.h"
-#include "mozilla/Telemetry.h"
 #include "mozilla/webrender/WebRenderAPI.h"
 #include "mozilla/layers/IAPZCTreeManager.h"
 
@@ -331,10 +330,6 @@ bool nsWindow::sProcessHook = false;
 UINT nsWindow::sRollupMsgId = 0;
 HWND nsWindow::sRollupMsgWnd = nullptr;
 UINT nsWindow::sHookTimerId = 0;
-
-// Used to prevent dispatching mouse events that do not originate from user
-// input.
-POINT nsWindow::sLastMouseMovePoint = {0};
 
 bool nsWindow::sIsRestoringSession = false;
 
@@ -444,6 +439,161 @@ static bool gInitializedVirtualDesktopManager = false;
 // coordinate this many milliseconds:
 #define HITTEST_CACHE_LIFETIME_MS 50
 
+/**
+ * Used to prevent dispatching eMouseMove events that do not originate from user
+ * input.
+ */
+class nsWindow::LastMouseMoveData {
+ public:
+  /**
+   * Return true if eMouseMove whose point is aPoint, input source is
+   * aInputSource and pointerId is aPointerId should not be dispatched to avoid
+   * unexpected behavior in content.
+   *
+   * @param aPoint          The ref-point where the new mouse move occurred.
+   * @param aInputSource    The input source of the mouse move event.
+   * @param aPointerId      The pointerId of the mouse move event.  If there is
+   *                        no specific one because of a mouse input, specify 0
+   *                        which won't be referred anyway.
+   * @return true if the event should not cause eMouseMove event in the content.
+   */
+  template <typename POINTOrLayoutDeviceIntPoint>
+  [[nodiscard]] static bool ShouldIgnoreMouseMoveOf(
+      const POINTOrLayoutDeviceIntPoint& aPoint, uint16_t aInputSource,
+      uint32_t aPointerId) {
+    return sInstance.ShouldIgnoreMouseMoveOfImpl(aPoint, aInputSource,
+                                                 aPointerId);
+  }
+
+  /**
+   * Forget the last mouse move point caused by both mouse and non-mouse.
+   */
+  static void Clear() { sInstance.ClearImpl(); }
+
+  /**
+   * Called when nsWindow will dispatch an eMouseMove event.
+   *
+   * @param aPoint          The ref-point where the native mouse move occurred.
+   * @param aInputSource    The input source of the mouse move event.
+   * @param aPointerId      The pointerId of the mouse move event.  If there is
+   *                        no specific one because of a mouse input, specify 0
+   *                        which won't be referred anyway.
+   */
+  static void WillDispatchMouseMoveOf(const LayoutDeviceIntPoint& aPoint,
+                                      uint16_t aInputSource,
+                                      uint32_t aPointerId) {
+    sInstance.WillDispatchMouseMoveOfImpl(aPoint, aInputSource, aPointerId);
+  }
+
+ private:
+  LastMouseMoveData() = default;
+
+  template <typename POINTOrLayoutDeviceIntPoint>
+  [[nodiscard]] bool ShouldIgnoreMouseMoveOfImpl(
+      const POINTOrLayoutDeviceIntPoint& aPoint, uint16_t aInputSource,
+      uint32_t aPointerId) const {
+    // Suppress mouse moves caused by widget creation which is fired at same
+    // screen position with the last mouse position. And also we should ignore
+    // odd mouse move events which are caused by some tablet drivers. They try
+    // to restore the mouse position and restore the pen position again
+    // continuously. We don't want such events for avoiding the mouse cursor to
+    // flicker, avoiding to dispatching synthesized mouse/pointer boundary
+    // events and avoiding to switch `:hover` state because they waste a lot of
+    // CPU resource.  So, let's ignore native mouse move events which occurs at
+    // the same position of the last point with the same pointer.
+    return PointsEqual(LastPoint(aInputSource, aPointerId), aPoint);
+  }
+
+  void ClearImpl() {
+    mLastPointByMouse.reset();
+    mLastPointAndPointerIdByNonMouse.reset();
+  }
+
+  void WillDispatchMouseMoveOfImpl(const LayoutDeviceIntPoint& aPoint,
+                                   uint16_t aInputSource, uint32_t aPointerId) {
+    POINT& lastPoint = [&]() -> POINT& {
+      if (IsMouse(aInputSource)) {
+        if (mLastPointByMouse.isNothing()) {
+          mLastPointByMouse.emplace();
+        }
+        return mLastPointByMouse.ref();
+      }
+      if (mLastPointAndPointerIdByNonMouse.isNothing()) {
+        mLastPointAndPointerIdByNonMouse.emplace();
+      }
+      mLastPointAndPointerIdByNonMouse->mPointerId = aPointerId;
+      return mLastPointAndPointerIdByNonMouse->mPoint;
+    }();
+    lastPoint.x = aPoint.x.value;
+    lastPoint.y = aPoint.y.value;
+  }
+
+  /**
+   * Return true if aInputSource is "mouse".
+   */
+  [[nodiscard]] static bool IsMouse(uint16_t aInputSource) {
+    return aInputSource == MouseEvent_Binding::MOZ_SOURCE_MOUSE;
+  }
+
+  /**
+   * Return true if aPoint and aOtherPoint are the same point.
+   */
+  template <typename PointType>
+  [[nodiscard]] static bool PointsEqual(const Maybe<POINT>& aPoint,
+                                        const PointType& aOtherPoint);
+
+  /**
+   * Return the last mouse move event position of aPointerId if aInputSource is
+   * not "mouse" or of the mouse if aInputSource is "mouse".
+   */
+  [[nodiscard]] Maybe<POINT> LastPoint(uint16_t aInputSource,
+                                       uint32_t aPointerId) const {
+    return IsMouse(aInputSource)
+               ? mLastPointByMouse
+               : (IsLastNonMousePointerId(aPointerId)
+                      ? Some(mLastPointAndPointerIdByNonMouse->mPoint)
+                      : Nothing());
+  }
+
+  /**
+   * Return true if aPointerId is same as the last non-mouse pointerId.
+   */
+  [[nodiscard]] bool IsLastNonMousePointerId(uint32_t aPointerId) const {
+    return mLastPointAndPointerIdByNonMouse &&
+           mLastPointAndPointerIdByNonMouse->mPointerId == aPointerId;
+  }
+
+  // We don't need to take care of pointerId of mouse because it's ignored by
+  // PresShell, PointerEventHandler and EventStateManager to handle mouse
+  // boundary events and CSS hover state.
+  Maybe<POINT> mLastPointByMouse;
+  // We need to manage the last non-mouse pointer location and pointerId as a
+  // pair because pointerId is meaningful for the non-mouse input sources.
+  struct LastNonMousePointerMoveData {
+    POINT mPoint = {0};
+    uint32_t mPointerId = 0;
+  };
+  Maybe<LastNonMousePointerMoveData> mLastPointAndPointerIdByNonMouse;
+
+  static LastMouseMoveData sInstance;
+};
+
+template <>
+bool nsWindow::LastMouseMoveData::PointsEqual(const Maybe<POINT>& aPoint,
+                                              const POINT& aOtherPoint) {
+  return aPoint.isSome() && aPoint->x == aOtherPoint.x &&
+         aPoint->y == aOtherPoint.y;
+}
+
+template <>
+bool nsWindow::LastMouseMoveData::PointsEqual(
+    const Maybe<POINT>& aPoint, const LayoutDeviceIntPoint& aOtherPoint) {
+  return aPoint.isSome() && aPoint->x == aOtherPoint.x.value &&
+         aPoint->y == aOtherPoint.y.value;
+}
+
+nsWindow::LastMouseMoveData nsWindow::LastMouseMoveData::sInstance;
+
 #if defined(ACCESSIBILITY)
 
 namespace mozilla {
@@ -452,8 +602,8 @@ namespace mozilla {
  * Windows touchscreen code works by setting a global WH_GETMESSAGE hook and
  * injecting tiptsf.dll. The touchscreen process then posts registered messages
  * to our main thread. The tiptsf hook picks up those registered messages and
- * uses them as commands, some of which call into UIA, which then calls into
- * MSAA, which then sends WM_GETOBJECT to us.
+ * uses them as commands, some of which call into UIA, which then sends
+ * WM_GETOBJECT to us.
  *
  * We can get ahead of this by installing our own thread-local WH_GETMESSAGE
  * hook. Since thread-local hooks are called ahead of global hooks, we will
@@ -561,8 +711,10 @@ class TIPMessageHandler {
     // want to block, and the aHwnd is a nsWindow that belongs to the current
     // (i.e., main) thread.
     if (!aMsgResult || aMsgCode != WM_GETOBJECT ||
-        static_cast<LONG>(aLParam) != OBJID_CLIENT || !::NS_IsMainThread() ||
-        !WinUtils::GetNSWindowPtr(aHwnd) || !IsA11yBlocked()) {
+        (static_cast<LONG>(aLParam) != OBJID_CLIENT &&
+         static_cast<LONG>(aLParam) != UiaRootObjectId) ||
+        !::NS_IsMainThread() || !WinUtils::GetNSWindowPtr(aHwnd) ||
+        !IsA11yBlocked()) {
       return sSendMessageTimeoutWStub(aHwnd, aMsgCode, aWParam, aLParam, aFlags,
                                       aTimeout, aMsgResult);
     }
@@ -663,17 +815,14 @@ static bool IsCloaked(HWND hwnd) {
  *
  **************************************************************/
 
-nsWindow::nsWindow(bool aIsChildWindow)
+nsWindow::nsWindow()
     : nsBaseWidget(BorderStyle::Default),
       mFrameState(std::in_place, this),
-      mIsChildWindow(aIsChildWindow),
       mPIPWindow(false),
+      mMicaBackdrop(false),
       mLastPaintEndTime(TimeStamp::Now()),
       mCachedHitTestTime(TimeStamp::Now()),
-      mSizeConstraintsScale(GetDefaultScale().scale),
-      mDesktopId("DesktopIdMutex") {
-  MOZ_ASSERT(mWindowType == WindowType::Child);
-
+      mSizeConstraintsScale(GetDefaultScale().scale) {
   if (!gInitializedVirtualDesktopManager) {
     TaskController::Get()->AddTask(
         MakeAndAddRef<InitializeVirtualDesktopManagerTask>());
@@ -700,8 +849,6 @@ nsWindow::nsWindow(bool aIsChildWindow)
     }
     NS_ASSERTION(sIsOleInitialized, "***** OLE is not initialized!\n");
     MouseScrollHandler::Initialize();
-    // Init theme data
-    nsUXThemeData::UpdateNativeThemeInfo();
     RedirectedKeyDownMessageManager::Forget();
   }  // !sInstanceCount
 
@@ -727,9 +874,15 @@ nsWindow::~nsWindow() {
 
   // Global shutdown
   if (sInstanceCount == 0) {
-    IMEHandler::Terminate();
     sCurrentCursor = {};
     if (sIsOleInitialized) {
+      // When we reach here, IMEHandler::Terminate() should've already been
+      // called because it causes releasing the last nsWindow instance.
+      // However, it **could** occur that we are shutting down without giving
+      // IME focus, but we need to release TSF objects before the following
+      // ::OleUninitialize() call.  Fortunately, it's fine to call the method
+      // twice so that we can always call it here.
+      IMEHandler::Terminate();
       ::OleFlushClipboard();
       ::OleUninitialize();
       sIsOleInitialized = false;
@@ -940,9 +1093,6 @@ nsresult nsWindow::Create(nsIWidget* aParent, const LayoutDeviceIntRect& aRect,
 
       // Skeleton ui is disabled when custom titlebar is off, see bug 1673092.
       SetCustomTitlebar(true);
-      // The skeleton UI already painted over the NC area, so there's no need
-      // to do that again; the effective non-client margins haven't changed.
-      mNeedsNCAreaClear = false;
 
       // Reset the WNDPROC for this window and its whole class, as we had
       // to use our own WNDPROC when creating the the skeleton UI window.
@@ -1068,13 +1218,6 @@ nsresult nsWindow::Create(nsIWidget* aParent, const LayoutDeviceIntRect& aRect,
 
   // Default to the system color scheme unless getting told otherwise.
   SetColorScheme(Nothing());
-
-  if (WinUtils::MicaEnabled() && !IsPopup()) {
-    // Enable Mica Alt Material if available.
-    const DWM_SYSTEMBACKDROP_TYPE tabbedWindow = DWMSBT_TABBEDWINDOW;
-    DwmSetWindowAttribute(mWnd, DWMWA_SYSTEMBACKDROP_TYPE, &tabbedWindow,
-                          sizeof tabbedWindow);
-  }
 
   if (mOpeningAnimationSuppressed) {
     SuppressAnimation(true);
@@ -1316,10 +1459,6 @@ static DWORD WindowStylesRemovedForBorderStyle(BorderStyle aStyle) {
 DWORD nsWindow::WindowStyle() {
   DWORD style;
   switch (mWindowType) {
-    case WindowType::Child:
-      style = WS_OVERLAPPED;
-      break;
-
     case WindowType::Dialog:
       style = WS_OVERLAPPED | WS_BORDER | WS_DLGFRAME | WS_SYSMENU |
               DS_MODALFRAME | WS_CLIPCHILDREN;
@@ -1329,7 +1468,7 @@ DWORD nsWindow::WindowStyle() {
       break;
 
     case WindowType::Popup:
-      style = WS_OVERLAPPED | WS_POPUP;
+      style = WS_OVERLAPPED | WS_POPUP | WS_CLIPCHILDREN;
       break;
 
     default:
@@ -1344,13 +1483,6 @@ DWORD nsWindow::WindowStyle() {
 
   style &= ~WindowStylesRemovedForBorderStyle(mBorderStyle);
 
-  if (mIsChildWindow) {
-    style |= WS_CLIPCHILDREN;
-    if (!(style & WS_POPUP)) {
-      style |= WS_CHILD;  // WS_POPUP and WS_CHILD are mutually exclusive.
-    }
-  }
-
   VERIFY_WINDOW_STYLE(style);
   return style;
 }
@@ -1358,8 +1490,6 @@ DWORD nsWindow::WindowStyle() {
 // Return nsWindow extended styles
 DWORD nsWindow::WindowExStyle() {
   switch (mWindowType) {
-    case WindowType::Child:
-      return 0;
     case WindowType::Popup: {
       DWORD extendedStyle = WS_EX_TOOLWINDOW;
       if (mPopupLevel == PopupLevel::Top) {
@@ -1456,14 +1586,7 @@ static int32_t RoundDown(double aDouble) {
                      : static_cast<int32_t>(ceil(aDouble));
 }
 
-float nsWindow::GetDPI() {
-  float dpi = 96.0f;
-  nsCOMPtr<nsIScreen> screen = GetWidgetScreen();
-  if (screen) {
-    screen->GetDpi(&dpi);
-  }
-  return dpi;
-}
+float nsWindow::GetDPI() { return GetDefaultScaleInternal() * 96.0f; }
 
 double nsWindow::GetDefaultScaleInternal() {
   if (mDefaultScale <= 0.0) {
@@ -1558,15 +1681,8 @@ void nsWindow::Show(bool aState) {
 #endif  // defined(ACCESSIBILITY)
   }
 
-  if (mWindowType == WindowType::Popup) {
-    MOZ_ASSERT(ChooseWindowClass(mWindowType) == kClassNameDropShadow);
-    // WS_EX_COMPOSITED conflicts with the WS_EX_LAYERED style and causes
-    // some popup menus to become invisible.
-    LONG_PTR exStyle = ::GetWindowLongPtrW(mWnd, GWL_EXSTYLE);
-    if (exStyle & WS_EX_LAYERED) {
-      ::SetWindowLongPtrW(mWnd, GWL_EXSTYLE, exStyle & ~WS_EX_COMPOSITED);
-    }
-  }
+  MOZ_ASSERT_IF(mWindowType == WindowType::Popup,
+                ChooseWindowClass(mWindowType) == kClassNameDropShadow);
 
   bool syncInvalidate = false;
 
@@ -1673,6 +1789,13 @@ void nsWindow::Show(bool aState) {
           // background color before uncloaking it to complete the Show().
           ClearWindow(mWnd);
           CloakWindow(mWnd, FALSE);
+          // bug 1833841: Initialize mWorkspaceId asynchronously so that we
+          // don't try to update it synchronously on WM_CLOSE. Calling
+          // GetWindowDesktopId() is very slow and doing it can cause WM_CLOSE
+          // to "timeout" and fail to close other windows. (if the user selected
+          // "Close all windows" in the taskbar)
+          AsyncUpdateWorkspaceID();
+
           mHasBeenShown = true;
         }
 
@@ -1715,13 +1838,6 @@ void nsWindow::Show(bool aState) {
         }
       }
     } else {
-      // Clear contents to avoid ghosting of old content if we display
-      // this window again.
-      if (wasVisible && mTransparencyMode == TransparencyMode::Transparent) {
-        if (mCompositorWidgetDelegate) {
-          mCompositorWidgetDelegate->ClearTransparentWindow();
-        }
-      }
       if (mWindowType != WindowType::Dialog) {
         ::ShowWindow(mWnd, SW_HIDE);
       } else {
@@ -2125,74 +2241,74 @@ void nsWindow::SetSizeMode(nsSizeMode aMode) {
 
 nsSizeMode nsWindow::SizeMode() { return mFrameState->GetSizeMode(); }
 
-void DoGetWorkspaceID(HWND aWnd, nsAString* aWorkspaceID) {
+nsString DoGetWorkspaceID(HWND aWnd) {
+  nsString ret;
   RefPtr<IVirtualDesktopManager> desktopManager = gVirtualDesktopManager;
   if (!desktopManager || !aWnd) {
-    return;
+    return ret;
   }
 
   GUID desktop;
+  MOZ_LOG(gWindowsLog, LogLevel::Debug, ("calling GetWindowDesktopId"));
   HRESULT hr = desktopManager->GetWindowDesktopId(aWnd, &desktop);
+  MOZ_LOG(gWindowsLog, LogLevel::Debug,
+          ("called GetWindowDesktopId, hr=%08lX", hr));
   if (FAILED(hr)) {
-    return;
+    return ret;
   }
 
   RPC_WSTR workspaceIDStr = nullptr;
   if (UuidToStringW(&desktop, &workspaceIDStr) == RPC_S_OK) {
-    aWorkspaceID->Assign((wchar_t*)workspaceIDStr);
+    ret.Assign((wchar_t*)workspaceIDStr);
     RpcStringFreeW(&workspaceIDStr);
   }
+  return ret;
 }
 
 void nsWindow::GetWorkspaceID(nsAString& workspaceID) {
   // If we have a value cached, use that, but also make sure it is
   // scheduled to be updated.  If we don't yet have a value, get
   // one synchronously.
-  auto desktop = mDesktopId.Lock();
-  if (desktop->mID.IsEmpty()) {
-    DoGetWorkspaceID(mWnd, &desktop->mID);
-    desktop->mUpdateIsQueued = false;
+  AssertIsOnMainThread();
+  if (mDesktopId.IsEmpty()) {
+    MOZ_LOG(gWindowsLog, LogLevel::Debug,
+            ("GetWorkspaceId - calling DoGetWorkspaceID() (synchronously)"));
+    mDesktopId = DoGetWorkspaceID(mWnd);
   } else {
-    AsyncUpdateWorkspaceID(*desktop);
+    MOZ_LOG(gWindowsLog, LogLevel::Debug,
+            ("GetWorkspaceId - calling AsyncUpdateWorkspaceID()"));
+    AsyncUpdateWorkspaceID();
   }
-
-  workspaceID = desktop->mID;
+  workspaceID = mDesktopId;
 }
 
-void nsWindow::AsyncUpdateWorkspaceID(Desktop& aDesktop) {
-  struct UpdateWorkspaceIdTask : public Task {
-    explicit UpdateWorkspaceIdTask(nsWindow* aSelf)
-        : Task(Kind::OffMainThreadOnly, EventQueuePriority::Normal),
-          mSelf(aSelf) {}
-
-    TaskResult Run() override {
-      auto desktop = mSelf->mDesktopId.Lock();
-      if (desktop->mUpdateIsQueued) {
-        DoGetWorkspaceID(mSelf->mWnd, &desktop->mID);
-        desktop->mUpdateIsQueued = false;
-      }
-      return TaskResult::Complete;
-    }
-
-#ifdef MOZ_COLLECTING_RUNNABLE_TELEMETRY
-    bool GetName(nsACString& aName) override {
-      aName.AssignLiteral("UpdateWorkspaceIdTask");
-      return true;
-    }
-#endif
-
-    RefPtr<nsWindow> mSelf;
-  };
-
-  if (aDesktop.mUpdateIsQueued) {
-    return;
-  }
-
-  aDesktop.mUpdateIsQueued = true;
-  TaskController::Get()->AddTask(MakeAndAddRef<UpdateWorkspaceIdTask>(this));
+void nsWindow::AsyncUpdateWorkspaceID() {
+  nsWeakPtr weakSelf = do_GetWeakReference(this);
+  // Wrap weak reference in nsMainThreadPtrHandle to resist attempts to
+  // Release() the weak reference off-main-thread (it's not thread safe)
+  // in case of failed task dispatch.
+  nsMainThreadPtrHandle<nsIWeakReference> weakSelfHandle(
+      new nsMainThreadPtrHolder("AsyncUpdateWorkspaceID", weakSelf.forget()));
+  NS_DispatchBackgroundTask(NS_NewRunnableFunction(
+      "BackgroundUpdateWorkspaceID",
+      [hwnd = mWnd, weakSelfHandle = std::move(weakSelfHandle)]() mutable {
+        auto id = DoGetWorkspaceID(hwnd);
+        NS_DispatchToMainThread(NS_NewRunnableFunction(
+            "MainUpdateWorkspaceID",
+            [id = std::move(id),
+             weakSelfHandle = std::move(weakSelfHandle)]() mutable {
+              AssertIsOnMainThread();
+              nsCOMPtr<nsIWidget> widgetSelf = do_QueryReferent(weakSelfHandle);
+              auto* self = static_cast<nsWindow*>(widgetSelf.get());
+              if (self) {
+                self->mDesktopId = id;
+              }
+            }));
+      }));
 }
 
 void nsWindow::MoveToWorkspace(const nsAString& workspaceID) {
+  AssertIsOnMainThread();
   RefPtr<IVirtualDesktopManager> desktopManager = gVirtualDesktopManager;
   if (!desktopManager) {
     return;
@@ -2203,8 +2319,7 @@ void nsWindow::MoveToWorkspace(const nsAString& workspaceID) {
   RPC_WSTR workspaceIDStr = reinterpret_cast<RPC_WSTR>((wchar_t*)flat.get());
   if (UuidFromStringW(workspaceIDStr, &desktop) == RPC_S_OK) {
     if (SUCCEEDED(desktopManager->MoveWindowToDesktop(mWnd, desktop))) {
-      auto desktop = mDesktopId.Lock();
-      desktop->mID = workspaceID;
+      mDesktopId = workspaceID;
     }
   }
 }
@@ -2430,6 +2545,15 @@ LayoutDeviceIntRect nsWindow::GetBounds() {
   return rect;
 }
 
+LayoutDeviceIntSize nsWindow::GetSize() const {
+  if (!mWnd) {
+    return mBounds.Size();
+  }
+  RECT r;
+  VERIFY(::GetWindowRect(mWnd, &r));
+  return {r.right - r.left, r.bottom - r.top};
+}
+
 // Get this component dimension
 LayoutDeviceIntRect nsWindow::GetClientBounds() {
   if (!mWnd) {
@@ -2535,6 +2659,58 @@ void nsWindow::SetColorScheme(const Maybe<ColorScheme>& aScheme) {
                         sizeof dark);
 }
 
+void nsWindow::SetMicaBackdrop(bool aEnabled) {
+  if (aEnabled == mMicaBackdrop) {
+    return;
+  }
+
+  mMicaBackdrop = aEnabled;
+  UpdateMicaBackdrop();
+}
+
+void nsWindow::UpdateMicaBackdrop(bool aForce) {
+  const bool micaEnabled =
+      IsPopup() ? WinUtils::MicaPopupsEnabled() : WinUtils::MicaEnabled();
+  if (!micaEnabled && !aForce) {
+    return;
+  }
+
+  const bool useBackdrop = mMicaBackdrop && micaEnabled;
+
+  const DWM_SYSTEMBACKDROP_TYPE backdrop = [&] {
+    if (!useBackdrop) {
+      return DWMSBT_AUTO;
+    }
+    if (IsPopup()) {
+      return DWMSBT_TRANSIENTWINDOW;
+    }
+    switch (StaticPrefs::widget_windows_mica_toplevel_backdrop()) {
+      case 1:
+        return DWMSBT_MAINWINDOW;
+      case 2:
+        return DWMSBT_TRANSIENTWINDOW;
+      case 3:
+      default:
+        return DWMSBT_TABBEDWINDOW;
+    }
+  }();
+  ::DwmSetWindowAttribute(mWnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop,
+                          sizeof backdrop);
+  if (IsPopup()) {
+    // For popups, we need a couple extra tweaks:
+    //  * We want the native rounded corners and borders (as otherwise we can't
+    //    clip the backdrop).
+    //  * We want to draw as if the window was active all the time (as
+    //    otherwise it'd draw the inactive window backdrop rather than
+    //    acrylic). See also the WM_NCACTIVATE implementation.
+    const DWM_WINDOW_CORNER_PREFERENCE corner =
+        useBackdrop ? DWMWCP_ROUND : DWMWCP_DEFAULT;
+    ::DwmSetWindowAttribute(mWnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner,
+                            sizeof corner);
+    ::PostMessageW(mWnd, WM_NCACTIVATE, TRUE, -1);
+  }
+}
+
 LayoutDeviceIntMargin nsWindow::NormalWindowNonClientOffset() const {
   MOZ_ASSERT(mCustomNonClient);
   // We're dealing with a "normal" window (not maximized, minimized, or
@@ -2571,6 +2747,9 @@ bool nsWindow::UpdateNonClientMargins(bool aReflowWindow) {
   }
 
   const nsSizeMode sizeMode = mFrameState->GetSizeMode();
+  if (sizeMode == nsSizeMode_Minimized) {
+    return false;
+  }
 
   const bool hasCaption =
       bool(mBorderStyle & (BorderStyle::All | BorderStyle::Title |
@@ -2614,9 +2793,7 @@ bool nsWindow::UpdateNonClientMargins(bool aReflowWindow) {
       hasCaption ? WinUtils::GetSystemMetricsForDpi(SM_CYCAPTION, dpi) : 0;
 
   metrics.mOffset = {};
-  if (sizeMode == nsSizeMode_Minimized) {
-    // Use default frame size for minimized windows (so, do nothing).
-  } else if (sizeMode == nsSizeMode_Fullscreen) {
+  if (sizeMode == nsSizeMode_Fullscreen) {
     // Remove the default frame from the top of our fullscreen window.  This
     // makes the whole caption part of our client area, allowing us to draw
     // in the whole caption area.  Additionally remove the default frame from
@@ -2633,17 +2810,6 @@ bool nsWindow::UpdateNonClientMargins(bool aReflowWindow) {
     // frame sizes for left, right and bottom since Windows will automagically
     // position the edges "offscreen" for maximized windows.
     metrics.mOffset.top = metrics.mCaptionHeight;
-
-    if (mozilla::Maybe<UINT> maybeEdge = GetHiddenTaskbarEdge()) {
-      auto edge = maybeEdge.value();
-      if (ABE_LEFT == edge) {
-        metrics.mOffset.left -= kHiddenTaskbarSize;
-      } else if (ABE_RIGHT == edge) {
-        metrics.mOffset.right -= kHiddenTaskbarSize;
-      } else if (ABE_BOTTOM == edge || ABE_TOP == edge) {
-        metrics.mOffset.bottom -= kHiddenTaskbarSize;
-      }
-    }
   } else if (mPIPWindow &&
              !StaticPrefs::widget_windows_pip_decorations_enabled()) {
     metrics.mOffset = metrics.DefaultMargins();
@@ -2652,10 +2818,6 @@ bool nsWindow::UpdateNonClientMargins(bool aReflowWindow) {
   }
 
   UpdateOpaqueRegionInternal();
-  // We probably shouldn't need to clear the NC-area if we're an opaque window,
-  // but we need to in order to work around bug 642851.
-  mNeedsNCAreaClear = true;
-
   if (aReflowWindow) {
     // Force a reflow of content based on the new client
     // dimensions.
@@ -2723,39 +2885,6 @@ void nsWindow::SetCustomTitlebar(bool aCustomTitlebar) {
 
 void nsWindow::SetResizeMargin(mozilla::LayoutDeviceIntCoord aResizeMargin) {
   mCustomResizeMargin = aResizeMargin;
-}
-
-nsAutoRegion nsWindow::ComputeNonClientHRGN() {
-  // +-+-----------------------+-+
-  // | | app non-client chrome | |
-  // | +-----------------------+ |
-  // | |   app client chrome   | | }
-  // | +-----------------------+ | }
-  // | |      app content      | | } area we don't want to invalidate
-  // | +-----------------------+ | }
-  // | |   app client chrome   | | }
-  // | +-----------------------+ |
-  // +---------------------------+ <
-  //  ^                         ^    windows non-client chrome
-  // client area = app *
-  RECT rect;
-  GetWindowRect(mWnd, &rect);
-  MapWindowPoints(nullptr, mWnd, (LPPOINT)&rect, 2);
-  nsAutoRegion winRgn(::CreateRectRgnIndirect(&rect));
-
-  // Subtract app client chrome and app content leaving
-  // windows non-client chrome and app non-client chrome
-  // in winRgn.
-  ::GetWindowRect(mWnd, &rect);
-  rect.top += mCustomNonClientMetrics.mCaptionHeight +
-              mCustomNonClientMetrics.mVertResizeMargin;
-  rect.right -= mCustomNonClientMetrics.mHorResizeMargin;
-  rect.bottom -= mCustomNonClientMetrics.mVertResizeMargin;
-  rect.left += mCustomNonClientMetrics.mHorResizeMargin;
-  ::MapWindowPoints(nullptr, mWnd, (LPPOINT)&rect, 2);
-  nsAutoRegion clientRgn(::CreateRectRgnIndirect(&rect));
-  ::CombineRgn(winRgn, winRgn, clientRgn, RGN_DIFF);
-  return nsAutoRegion(winRgn.out());
 }
 
 /**************************************************************
@@ -2942,30 +3071,6 @@ void nsWindow::SetCursor(const Cursor& aCursor) {
   sCurrentHCursor = cursor;
   sCurrentHCursorIsCustom = custom;
   ::SetCursor(cursor);
-}
-
-/**************************************************************
- *
- * SECTION: nsIWidget::Get/SetTransparencyMode
- *
- * Manage the transparency mode of the window containing this
- * widget.
- *
- **************************************************************/
-
-TransparencyMode nsWindow::GetTransparencyMode() {
-  return GetTopLevelWindow(true)->GetWindowTranslucencyInner();
-}
-
-void nsWindow::SetTransparencyMode(TransparencyMode aMode) {
-  nsWindow* window = GetTopLevelWindow(true);
-  MOZ_ASSERT(window);
-
-  if (!window || window->DestroyCalled()) {
-    return;
-  }
-
-  window->SetWindowTranslucencyInner(aMode);
 }
 
 /**************************************************************
@@ -3446,13 +3551,8 @@ void* nsWindow::GetNativeData(uint32_t aDataType) {
       if (pseudoIMEContext) {
         return pseudoIMEContext;
       }
-      [[fallthrough]];
-    }
-    case NS_NATIVE_TSF_THREAD_MGR:
-    case NS_NATIVE_TSF_CATEGORY_MGR:
-    case NS_NATIVE_TSF_DISPLAY_ATTR_MGR:
       return IMEHandler::GetNativeData(this, aDataType);
-
+    }
     default:
       break;
   }
@@ -3591,7 +3691,7 @@ LayoutDeviceIntPoint nsWindow::WidgetToScreenOffset() {
   return LayoutDeviceIntPoint(point.x, point.y);
 }
 
-LayoutDeviceIntMargin nsWindow::ClientToWindowMargin() {
+LayoutDeviceIntMargin nsWindow::NormalSizeModeClientToWindowMargin() {
   if (mWindowType == WindowType::Popup) {
     return {};
   }
@@ -3894,10 +3994,10 @@ void nsWindow::SetIsEarlyBlankWindow(bool aIsEarlyBlankWindow) {
     return;
   }
   mIsEarlyBlankWindow = aIsEarlyBlankWindow;
-  if (!aIsEarlyBlankWindow && mNeedsNCAreaClear) {
+  if (!aIsEarlyBlankWindow) {
     // We skip processing WM_PAINT messages while we're the blank window;
     // ensure we get one to do any work we might have missed.
-    ::RedrawWindow(mWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_INTERNALPAINT);
+    MaybeInvalidateTranslucentRegion();
   }
 }
 
@@ -4103,7 +4203,7 @@ bool nsWindow::DispatchMouseEvent(EventMessage aEventMessage, WPARAM wParam,
                                   LPARAM lParam, bool aIsContextMenuKey,
                                   int16_t aButton, uint16_t aInputSource,
                                   WinPointerInfo* aPointerInfo,
-                                  bool aIgnoreAPZ) {
+                                  IsNonclient aIsNonclient) {
   ContextMenuPreventer contextMenuPreventer(this);
   bool result = false;
 
@@ -4117,18 +4217,19 @@ bool nsWindow::DispatchMouseEvent(EventMessage aEventMessage, WPARAM wParam,
   LayoutDeviceIntPoint mpScreen = eventPoint + WidgetToScreenOffset();
 
   // Suppress mouse moves caused by widget creation. Make sure to do this early
-  // so that we update sLastMouseMovePoint even for touch-induced mousemove
-  // events.
+  // so that we update sLastMouseMovePointByAnyPointer even for touch-induced
+  // mousemove events.
   if (aEventMessage == eMouseMove) {
-    if ((sLastMouseMovePoint.x == mpScreen.x.value) &&
-        (sLastMouseMovePoint.y == mpScreen.y.value)) {
+    if (LastMouseMoveData::ShouldIgnoreMouseMoveOf(
+            mpScreen, aInputSource,
+            aPointerInfo ? aPointerInfo->pointerId : 0)) {
       return result;
     }
-    sLastMouseMovePoint.x = mpScreen.x;
-    sLastMouseMovePoint.y = mpScreen.y;
+    LastMouseMoveData::WillDispatchMouseMoveOf(
+        mpScreen, aInputSource, aPointerInfo ? aPointerInfo->pointerId : 0);
   }
 
-  if (!aIgnoreAPZ && WinUtils::GetIsMouseFromTouch(aEventMessage)) {
+  if (!bool(aIsNonclient) && WinUtils::GetIsMouseFromTouch(aEventMessage)) {
     if (mTouchWindow) {
       // If mTouchWindow is true, then we must have APZ enabled and be
       // feeding it raw touch events. In that case we only want to
@@ -4150,7 +4251,12 @@ bool nsWindow::DispatchMouseEvent(EventMessage aEventMessage, WPARAM wParam,
 
   switch (aEventMessage) {
     case eMouseDown:
-      CaptureMouse(true);
+      // If the mouse was pressed down in the nonclient region, we do not
+      // capture the mouse. (Doing so would cause Windows to start sending us
+      // client-area mouse messages instead of nonclient-area messages.)
+      if (!bool(aIsNonclient)) {
+        CaptureMouse(true);
+      }
       break;
 
     // eMouseMove and eMouseExitFromWidget are here because we need to make
@@ -4838,10 +4944,7 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
     case WM_THEMECHANGED: {
       // Update non-client margin offsets
       UpdateNonClientMargins();
-      nsUXThemeData::UpdateNativeThemeInfo();
-
-      // Invalidate the window so that the repaint will
-      // pick up the new theme.
+      // Invalidate the window so that the repaint will pick up the new theme.
       Invalidate(true, true, true);
     } break;
 
@@ -5027,18 +5130,10 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
     } break;
 
     case WM_NCPAINT: {
-      /*
-       * ClearType changes often don't send a WM_SETTINGCHANGE message. But they
-       * do seem to always send a WM_NCPAINT message, so let's update on that.
-       */
+      // ClearType changes often don't send a WM_SETTINGCHANGE message. But
+      // they do seem to always send a WM_NCPAINT message, so let's update on
+      // that.
       gfxDWriteFont::UpdateSystemTextVars();
-      if (mCustomNonClient &&
-          mTransparencyMode == TransparencyMode::Transparent) {
-        // We rely on dwm for glass / semi-transparent window painting, so we
-        // just need to make sure to clear the non-client area next time we get
-        // around to doing a main-thread paint.
-        mNeedsNCAreaClear = true;
-      }
     } break;
 
     case WM_POWERBROADCAST:
@@ -5067,7 +5162,7 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
       break;
 
     case WM_PAINT:
-      *aRetValue = (int)OnPaint(0);
+      *aRetValue = (int)OnPaint();
       result = true;
       break;
 
@@ -5126,16 +5221,14 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
       POINT mp;
       mp.x = GET_X_LPARAM(lParamScreen);
       mp.y = GET_Y_LPARAM(lParamScreen);
-      bool userMovedMouse = false;
-      if ((sLastMouseMovePoint.x != mp.x) || (sLastMouseMovePoint.y != mp.y)) {
-        userMovedMouse = true;
-      }
-
-      if (userMovedMouse) {
-        result = DispatchMouseEvent(
-            eMouseMove, wParam, lParam, false, MouseButton::ePrimary,
-            MOUSE_INPUT_SOURCE(),
-            mPointerEvents.GetCachedPointerInfo(msg, wParam));
+      const uint16_t inputSource = MOUSE_INPUT_SOURCE();
+      WinPointerInfo* const pointerInfo =
+          mPointerEvents.GetCachedPointerInfo(msg, wParam);
+      if (!LastMouseMoveData::ShouldIgnoreMouseMoveOf(
+              mp, inputSource, pointerInfo ? pointerInfo->pointerId : 0)) {
+        result =
+            DispatchMouseEvent(eMouseMove, wParam, lParam, false,
+                               MouseButton::ePrimary, inputSource, pointerInfo);
         DispatchPendingEvents();
       }
     } break;
@@ -5213,11 +5306,11 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
       mMousePresent = false;
 
       // Check if the mouse is over the fullscreen transition window, if so
-      // clear sLastMouseMovePoint. This way the WM_MOUSEMOVE we get after the
+      // clear LastMouseMoveData.  This way the WM_MOUSEMOVE we get after the
       // transition window disappears will not be ignored, even if the mouse
       // hasn't moved.
       if (mTransitionWnd && WindowAtMouse() == mTransitionWnd) {
-        sLastMouseMovePoint = {0};
+        LastMouseMoveData::Clear();
       }
 
       // We need to check mouse button states and put them in for
@@ -5539,22 +5632,39 @@ bool nsWindow::ProcessMessageInternal(UINT msg, WPARAM& wParam, LPARAM& lParam,
       break;
 
     case WM_NCLBUTTONDOWN: {
+      // TODO(rkraesig): do we really need this? It should be the same as
+      // wParam, and when it's not we probably don't want it here.
+      auto const hitTest =
+          ClientMarginHitTestPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+
       // Dispatch a custom event when this happens in the draggable region, so
       // that non-popup-based panels can react to it. This doesn't send an
       // actual mousedown event because that would break dragging or interfere
       // with other mousedown handling in the caption area.
-      if (ClientMarginHitTestPoint(GET_X_LPARAM(lParam),
-                                   GET_Y_LPARAM(lParam)) == HTCAPTION) {
+      if (hitTest == HTCAPTION) {
         DispatchCustomEvent(u"draggableregionleftmousedown"_ns);
         mDraggingWindowWithMouse = true;
       }
 
-      if (IsWindowButton(wParam) && mCustomNonClient) {
+      if (IsWindowButton(int32_t(wParam)) && mCustomNonClient) {
         DispatchMouseEvent(eMouseDown, wParamFromGlobalMouseState(),
                            lParamToClient(lParam), false, MouseButton::ePrimary,
-                           MOUSE_INPUT_SOURCE(), nullptr, true);
+                           MOUSE_INPUT_SOURCE(), nullptr, IsNonclient::Yes);
         DispatchPendingEvents();
         result = true;
+      }
+      break;
+    }
+
+    case WM_NCLBUTTONUP: {
+      if (mCustomNonClient) {
+        result = DispatchMouseEvent(eMouseUp, wParamFromGlobalMouseState(),
+                                    lParamToClient(lParam), false,
+                                    MouseButton::ePrimary, MOUSE_INPUT_SOURCE(),
+                                    nullptr, IsNonclient::Yes);
+        DispatchPendingEvents();
+      } else {
+        result = false;
       }
       break;
     }
@@ -6043,46 +6153,48 @@ int32_t nsWindow::ClientMarginHitTestPoint(int32_t aX, int32_t aY) {
     }
   }
 
-  if (!sIsInMouseCapture && allowContentOverride) {
-    {
-      POINT pt = {aX, aY};
-      ::ScreenToClient(mWnd, &pt);
-
-      if (pt.x == mCachedHitTestPoint.x.value &&
-          pt.y == mCachedHitTestPoint.y.value &&
-          TimeStamp::Now() - mCachedHitTestTime <
-              TimeDuration::FromMilliseconds(HITTEST_CACHE_LIFETIME_MS)) {
-        return mCachedHitTestResult;
-      }
-
-      mCachedHitTestPoint = {pt.x, pt.y};
-      mCachedHitTestTime = TimeStamp::Now();
-    }
-
-    auto pt = mCachedHitTestPoint;
-
-    if (mWindowBtnRect[WindowButtonType::Minimize].Contains(pt)) {
-      testResult = HTMINBUTTON;
-    } else if (mWindowBtnRect[WindowButtonType::Maximize].Contains(pt)) {
-#ifdef ACCESSIBILITY
-      a11y::Compatibility::SuppressA11yForSnapLayouts();
-#endif
-      testResult = HTMAXBUTTON;
-    } else if (mWindowBtnRect[WindowButtonType::Close].Contains(pt)) {
-      testResult = HTCLOSE;
-    } else if (!inResizeRegion) {
-      // If we're in the resize region, avoid overriding that with either a
-      // drag or a client result; resize takes priority over either (but not
-      // over the window controls, which is why we check this after those).
-      if (mDraggableRegion.Contains(pt)) {
-        testResult = HTCAPTION;
-      } else {
-        testResult = HTCLIENT;
-      }
-    }
-
-    mCachedHitTestResult = testResult;
+  if (sIsInMouseCapture || !allowContentOverride) {
+    return testResult;
   }
+
+  {
+    POINT pt = {aX, aY};
+    ::ScreenToClient(mWnd, &pt);
+
+    if (pt.x == mCachedHitTestPoint.x.value &&
+        pt.y == mCachedHitTestPoint.y.value &&
+        TimeStamp::Now() - mCachedHitTestTime <
+            TimeDuration::FromMilliseconds(HITTEST_CACHE_LIFETIME_MS)) {
+      return mCachedHitTestResult;
+    }
+
+    mCachedHitTestPoint = {pt.x, pt.y};
+    mCachedHitTestTime = TimeStamp::Now();
+  }
+
+  auto pt = mCachedHitTestPoint;
+
+  if (mWindowBtnRect[WindowButtonType::Minimize].Contains(pt)) {
+    testResult = HTMINBUTTON;
+  } else if (mWindowBtnRect[WindowButtonType::Maximize].Contains(pt)) {
+#ifdef ACCESSIBILITY
+    a11y::Compatibility::SuppressA11yForSnapLayouts();
+#endif
+    testResult = HTMAXBUTTON;
+  } else if (mWindowBtnRect[WindowButtonType::Close].Contains(pt)) {
+    testResult = HTCLOSE;
+  } else if (!inResizeRegion) {
+    // If we're in the resize region, avoid overriding that with either a
+    // drag or a client result; resize takes priority over either (but not
+    // over the window controls, which is why we check this after those).
+    if (mDraggableRegion.Contains(pt)) {
+      testResult = HTCAPTION;
+    } else {
+      testResult = HTCLIENT;
+    }
+  }
+
+  mCachedHitTestResult = testResult;
 
   return testResult;
 }
@@ -6190,8 +6302,9 @@ LRESULT nsWindow::ProcessKeyDownMessage(const MSG& aMsg,
 nsresult nsWindow::SynthesizeNativeKeyEvent(
     int32_t aNativeKeyboardLayout, int32_t aNativeKeyCode,
     uint32_t aModifierFlags, const nsAString& aCharacters,
-    const nsAString& aUnmodifiedCharacters, nsIObserver* aObserver) {
-  AutoObserverNotifier notifier(aObserver, "keyevent");
+    const nsAString& aUnmodifiedCharacters,
+    nsISynthesizedEventCallback* aCallback) {
+  AutoSynthesizedEventCallbackNotifier notifier(aCallback);
 
   KeyboardLayout* keyboardLayout = KeyboardLayout::GetInstance();
   return keyboardLayout->SynthesizeNativeKeyEvent(
@@ -6202,8 +6315,8 @@ nsresult nsWindow::SynthesizeNativeKeyEvent(
 nsresult nsWindow::SynthesizeNativeMouseEvent(
     LayoutDeviceIntPoint aPoint, NativeMouseMessage aNativeMessage,
     MouseButton aButton, nsIWidget::Modifiers aModifierFlags,
-    nsIObserver* aObserver) {
-  AutoObserverNotifier notifier(aObserver, "mouseevent");
+    nsISynthesizedEventCallback* aCallback) {
+  AutoSynthesizedEventCallbackNotifier notifier(aCallback);
 
   INPUT input;
   memset(&input, 0, sizeof(input));
@@ -6218,10 +6331,10 @@ nsresult nsWindow::SynthesizeNativeMouseEvent(
   switch (aNativeMessage) {
     case NativeMouseMessage::Move:
       input.mi.dwFlags = MOUSEEVENTF_MOVE;
-      // Reset sLastMouseMovePoint so that even if we're moving the mouse
-      // to the position it's already at, we still dispatch a mousemove
-      // event, because the callers of this function expect that.
-      sLastMouseMovePoint = {0};
+      // Reset LastMouseMoveData so that even if we're moving the mouse to the
+      // position it's already at, we still dispatch a mousemove event, because
+      // the callers of this function expect that.
+      LastMouseMoveData::Clear();
       break;
     case NativeMouseMessage::ButtonDown:
     case NativeMouseMessage::ButtonUp: {
@@ -6267,8 +6380,8 @@ nsresult nsWindow::SynthesizeNativeMouseEvent(
 nsresult nsWindow::SynthesizeNativeMouseScrollEvent(
     LayoutDeviceIntPoint aPoint, uint32_t aNativeMessage, double aDeltaX,
     double aDeltaY, double aDeltaZ, uint32_t aModifierFlags,
-    uint32_t aAdditionalFlags, nsIObserver* aObserver) {
-  AutoObserverNotifier notifier(aObserver, "mousescrollevent");
+    uint32_t aAdditionalFlags, nsISynthesizedEventCallback* aCallback) {
+  AutoSynthesizedEventCallbackNotifier notifier(aCallback);
   return MouseScrollHandler::SynthesizeNativeMouseScrollEvent(
       this, aPoint, aNativeMessage,
       (aNativeMessage == WM_MOUSEWHEEL || aNativeMessage == WM_VSCROLL)
@@ -6277,12 +6390,11 @@ nsresult nsWindow::SynthesizeNativeMouseScrollEvent(
       aModifierFlags, aAdditionalFlags);
 }
 
-nsresult nsWindow::SynthesizeNativeTouchpadPan(TouchpadGesturePhase aEventPhase,
-                                               LayoutDeviceIntPoint aPoint,
-                                               double aDeltaX, double aDeltaY,
-                                               int32_t aModifierFlags,
-                                               nsIObserver* aObserver) {
-  AutoObserverNotifier notifier(aObserver, "touchpadpanevent");
+nsresult nsWindow::SynthesizeNativeTouchpadPan(
+    TouchpadGesturePhase aEventPhase, LayoutDeviceIntPoint aPoint,
+    double aDeltaX, double aDeltaY, int32_t aModifierFlags,
+    nsISynthesizedEventCallback* aCallback) {
+  AutoSynthesizedEventCallbackNotifier notifier(aCallback);
   DirectManipulationOwner::SynthesizeNativeTouchpadPan(
       this, aEventPhase, aPoint, aDeltaX, aDeltaY, aModifierFlags);
   return NS_OK;
@@ -6938,14 +7050,6 @@ bool nsWindow::ShouldUseOffMainThreadCompositing() {
   if (mWindowType == WindowType::Popup && mPopupType == PopupType::Tooltip) {
     return false;
   }
-
-  // Content rendering of popup is always done by child window.
-  // See nsDocumentViewer::ShouldAttachToTopLevel().
-  if (mWindowType == WindowType::Popup && !mIsChildWindow) {
-    MOZ_ASSERT(!mParent);
-    return false;
-  }
-
   return nsBaseWidget::ShouldUseOffMainThreadCompositing();
 }
 
@@ -6974,10 +7078,14 @@ void nsWindow::OnDPIChanged(int32_t x, int32_t y, int32_t width,
 
   if (mResizeState != RESIZING &&
       mFrameState->GetSizeMode() == nsSizeMode_Normal) {
-    // Limit the position (if not in the middle of a drag-move) & size,
-    // if it would overflow the destination screen
-    nsCOMPtr<nsIScreenManager> sm = do_GetService(sScreenManagerContractID);
-    if (sm) {
+    if (nsCOMPtr<nsIScreenManager> sm =
+            do_GetService(sScreenManagerContractID)) {
+      // Before getting the screen which will contain this window, we need to
+      // refresh the screens because WM_DPICHANGED is sent before
+      // WM_DISPLAYCHANGE.
+      ScreenHelperWin::RefreshScreens();
+      // Limit the position (if not in the middle of a drag-move) & size,
+      // if it would overflow the destination screen
       nsCOMPtr<nsIScreen> screen;
       sm->ScreenForRect(x, y, width, height, getter_AddRefs(screen));
       if (screen) {
@@ -7151,33 +7259,13 @@ a11y::LocalAccessible* nsWindow::GetAccessible() {
 }
 #endif
 
-/**************************************************************
- **************************************************************
- **
- ** BLOCK: Transparency
- **
- ** Window transparency helpers.
- **
- **************************************************************
- **************************************************************/
-
-void nsWindow::SetWindowTranslucencyInner(TransparencyMode aMode) {
-  if (aMode == mTransparencyMode) {
+void nsWindow::SetTransparencyMode(TransparencyMode aMode) {
+  if (aMode == mTransparencyMode || DestroyCalled()) {
     return;
   }
 
   MOZ_ASSERT(WinUtils::GetTopLevelHWND(mWnd, true) == mWnd);
-  if (IsPopup()) {
-    // This can probably go away if we make transparent popups report true in
-    // WidgetTypeSupportsAcceleration(). See there for context.
-    LONG_PTR exStyle = ::GetWindowLongPtr(mWnd, GWL_EXSTYLE);
-    if (aMode == TransparencyMode::Transparent) {
-      exStyle |= WS_EX_LAYERED;
-    } else {
-      exStyle &= ~WS_EX_LAYERED;
-    }
-    ::SetWindowLongPtrW(mWnd, GWL_EXSTYLE, exStyle);
-  }
+  MOZ_ASSERT(GetTopLevelWindow(true) == this);
 
   mTransparencyMode = aMode;
 
@@ -7189,11 +7277,42 @@ void nsWindow::SetWindowTranslucencyInner(TransparencyMode aMode) {
 }
 
 void nsWindow::UpdateOpaqueRegion(const LayoutDeviceIntRegion& aRegion) {
-  if (aRegion == mOpaqueRegion) {
+  if (aRegion == mOpaqueRegion || IsPopup()) {
+    // Popups don't track opaque region changes since our opaque region
+    // tracking is, let's say, suboptimal (see bug 1933952).
     return;
   }
   mOpaqueRegion = aRegion;
   UpdateOpaqueRegionInternal();
+}
+
+LayoutDeviceIntRegion nsWindow::GetTranslucentRegion() {
+  if (mTransparencyMode != TransparencyMode::Transparent) {
+    return {};
+  }
+  const auto clientRect =
+      LayoutDeviceIntRect(LayoutDeviceIntPoint(), GetClientSize());
+  LayoutDeviceIntRegion translucentRegion{clientRect};
+  translucentRegion.SubOut(mOpaqueRegion);
+  return translucentRegion;
+}
+
+void nsWindow::MaybeInvalidateTranslucentRegion() {
+  if (mTransparencyMode != TransparencyMode::Transparent) {
+    return;
+  }
+  const auto translucent = GetTranslucentRegion();
+  if (translucent.IsEmpty() || mClearedRegion.Contains(translucent)) {
+    return;
+  }
+  // We need to clear some part of the window that isn't cleared already, make
+  // sure we trigger a WM_PAINT message.
+  //
+  // NOTE(emilio): we could provide a finer grained region here (i.e., only
+  // invalidate the translucent region, or even only the bits that are not yet
+  // cleared), but we don't do much with that region in OnPaint message so this
+  // seems fine for now.
+  ::RedrawWindow(mWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_INTERNALPAINT);
 }
 
 void nsWindow::UpdateOpaqueRegionInternal() {
@@ -7220,10 +7339,7 @@ void nsWindow::UpdateOpaqueRegionInternal() {
     }
   }
   DwmExtendFrameIntoClientArea(mWnd, &margins);
-  if (mTransparencyMode == TransparencyMode::Transparent) {
-    mNeedsNCAreaClear = true;
-    ::RedrawWindow(mWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_INTERNALPAINT);
-  }
+  MaybeInvalidateTranslucentRegion();
 }
 
 /**************************************************************
@@ -7301,7 +7417,7 @@ LRESULT CALLBACK nsWindow::MozSpecialMsgFilter(int code, WPARAM wParam,
 LRESULT CALLBACK nsWindow::MozSpecialMouseProc(int code, WPARAM wParam,
                                                LPARAM lParam) {
   if (sProcessHook) {
-    switch (WinUtils::GetNativeMessage(wParam)) {
+    switch (wParam) {
       case WM_LBUTTONDOWN:
       case WM_RBUTTONDOWN:
       case WM_MBUTTONDOWN:
@@ -7566,8 +7682,7 @@ bool nsWindow::DealWithPopups(HWND aWnd, UINT aMessage, WPARAM aWParam,
   // advance the refresh driver enough for the animation to finish.
   auto allowAnimations = nsIRollupListener::AllowAnimations::Yes;
   nsWindow* popupWindow = static_cast<nsWindow*>(popup.get());
-  UINT nativeMessage = WinUtils::GetNativeMessage(aMessage);
-  switch (nativeMessage) {
+  switch (aMessage) {
     case WM_TOUCH:
       if (!IsTouchSupportEnabled(aWnd)) {
         // If APZ is disabled, don't allow touch inputs to dismiss popups. The
@@ -7585,7 +7700,7 @@ bool nsWindow::DealWithPopups(HWND aWnd, UINT aMessage, WPARAM aWParam,
     case WM_NCLBUTTONDOWN:
     case WM_NCRBUTTONDOWN:
     case WM_NCMBUTTONDOWN:
-      if (nativeMessage != WM_TOUCH && IsTouchSupportEnabled(aWnd) &&
+      if (aMessage != WM_TOUCH && IsTouchSupportEnabled(aWnd) &&
           MOUSE_INPUT_SOURCE() == MouseEvent_Binding::MOZ_SOURCE_TOUCH) {
         // If any of these mouse events are really compatibility events that
         // Windows is sending for touch inputs, then don't allow them to dismiss
@@ -7604,7 +7719,7 @@ bool nsWindow::DealWithPopups(HWND aWnd, UINT aMessage, WPARAM aWParam,
       return false;
     case WM_POINTERDOWN: {
       WinPointerEvents pointerEvents;
-      if (!pointerEvents.ShouldRollupOnPointerEvent(nativeMessage, aWParam)) {
+      if (!pointerEvents.ShouldRollupOnPointerEvent(aMessage, aWParam)) {
         return false;
       }
       POINT pt;
@@ -7728,10 +7843,10 @@ bool nsWindow::DealWithPopups(HWND aWnd, UINT aMessage, WPARAM aWParam,
       allowAnimations,
   };
 
-  if (nativeMessage == WM_TOUCH || nativeMessage == WM_LBUTTONDOWN ||
-      nativeMessage == WM_POINTERDOWN) {
+  if (aMessage == WM_TOUCH || aMessage == WM_LBUTTONDOWN ||
+      aMessage == WM_POINTERDOWN) {
     LayoutDeviceIntPoint pos;
-    if (nativeMessage == WM_TOUCH) {
+    if (aMessage == WM_TOUCH) {
       pos.x = touchPoint->x;
       pos.y = touchPoint->y;
     } else {
@@ -7739,7 +7854,7 @@ bool nsWindow::DealWithPopups(HWND aWnd, UINT aMessage, WPARAM aWParam,
       pt.x = GET_X_LPARAM(aLParam);
       pt.y = GET_Y_LPARAM(aLParam);
       // POINTERDOWN is already in screen coords.
-      if (nativeMessage == WM_LBUTTONDOWN) {
+      if (aMessage == WM_LBUTTONDOWN) {
         ::ClientToScreen(aWnd, &pt);
       }
       pos = LayoutDeviceIntPoint(pt.x, pt.y);
@@ -7759,7 +7874,7 @@ bool nsWindow::DealWithPopups(HWND aWnd, UINT aMessage, WPARAM aWParam,
   sRollupMsgWnd = nullptr;
 
   // If we are NOT supposed to be consuming events, let it go through
-  if (consumeRollupEvent && nativeMessage != WM_RBUTTONDOWN) {
+  if (consumeRollupEvent && aMessage != WM_RBUTTONDOWN) {
     *aResult = MA_ACTIVATE;
     return true;
   }
@@ -7954,16 +8069,7 @@ void nsWindow::PickerClosed() {
   }
 }
 
-bool nsWindow::WidgetTypeSupportsAcceleration() {
-  if (IsPopup()) {
-    // This transparency+popup checks go back to bug 1150376 and bug 943204,
-    // but removing it causes reproducible timeouts on automation, see bug
-    // 1891063 comment 11.
-    return mTransparencyMode != TransparencyMode::Transparent &&
-           !DeviceManagerDx::Get()->IsWARP();
-  }
-  return true;
-}
+bool nsWindow::WidgetTypeSupportsAcceleration() { return true; }
 
 bool nsWindow::DispatchTouchEventFromWMPointer(
     UINT msg, LPARAM aLParam, const WinPointerInfo& aPointerInfo,
@@ -8006,12 +8112,13 @@ bool nsWindow::DispatchTouchEventFromWMPointer(
   touchInput.mTouches.AppendElement(touchData);
   touchInput.mButton = aButton;
   touchInput.mButtons = aPointerInfo.mButtons;
+  touchInput.mInputSource = MouseEvent_Binding::MOZ_SOURCE_PEN;
 
   // POINTER_INFO.dwKeyStates can't be used as it only supports Shift and Ctrl
   ModifierKeyState modifierKeyState;
   touchInput.modifiers = modifierKeyState.GetModifiers();
 
-  DispatchTouchInput(touchInput, MouseEvent_Binding::MOZ_SOURCE_PEN);
+  DispatchTouchInput(touchInput);
   return true;
 }
 
@@ -8032,23 +8139,92 @@ bool nsWindow::OnPointerEvents(UINT msg, WPARAM aWParam, LPARAM aLParam) {
     // which fallbacks to WM_LBUTTON* and WM_GESTURE, to keep consistency.
     return false;
   }
-  if (!mPointerEvents.ShouldHandleWinPointerMessages(msg, aWParam)) {
+
+  uint32_t pointerId = mPointerEvents.GetPointerId(aWParam);
+  POINTER_INPUT_TYPE pointerType = PT_POINTER;
+  if (!GetPointerType(pointerId, &pointerType)) {
+    MOZ_ASSERT(false, "cannot find PointerType");
     return false;
   }
+
+  if (pointerType == PT_TOUCH) {
+    if (!StaticPrefs::
+            dom_w3c_pointer_events_dispatch_by_pointer_messages_touch()) {
+      return false;
+    }
+    return OnTouchPointerEvents(pointerId, msg, aWParam, aLParam);
+  }
+
+  if (pointerType == PT_PEN) {
+    return OnPenPointerEvents(pointerId, msg, aWParam, aLParam);
+  }
+
+  return false;
+}
+
+bool nsWindow::OnPenPointerEvents(uint32_t aPointerId, UINT aMsg,
+                                  WPARAM aWParam, LPARAM aLParam) {
   if (!mPointerEvents.ShouldFirePointerEventByWinPointerMessages()) {
     // We have to handle WM_POINTER* to fetch and cache pen related information
     // and fire WidgetMouseEvent with the cached information the WM_*BUTTONDOWN
     // handler. This is because Windows doesn't support ::DoDragDrop in the
     // touch or pen message handlers.
-    mPointerEvents.ConvertAndCachePointerInfo(msg, aWParam);
+    mPointerEvents.ConvertAndCachePointerInfo(aMsg, aWParam);
     // Don't consume the Windows WM_POINTER* messages
     return false;
   }
 
-  uint32_t pointerId = mPointerEvents.GetPointerId(aWParam);
   POINTER_PEN_INFO penInfo{};
-  if (!mPointerEvents.GetPointerPenInfo(pointerId, &penInfo)) {
+  if (!mPointerEvents.GetPointerPenInfo(aPointerId, &penInfo)) {
     return false;
+  }
+  // The tiltX, tiltY and twist may require the high-end modes of pen tables.
+  // Allowing testers check whether the given these valures are exposed to the
+  // web, here allows the prefs override the values.
+  if (StaticPrefs::widget_windows_pen_tilt_override_enabled() ||
+      StaticPrefs::widget_windows_pen_twist_override_enabled()) {
+    static uint32_t sPendingToUpdate =
+        StaticPrefs::widget_widnows_pen_override_number_of_preserver_value();
+    if (StaticPrefs::widget_windows_pen_tilt_override_enabled()) {
+      static int32_t sOverrideTiltX = 30;
+      static int32_t sOverrideTiltY = 0;
+      if (sPendingToUpdate) {
+        penInfo.tiltX = sOverrideTiltX;
+        penInfo.tiltY = sOverrideTiltY;
+      } else {
+        const auto GetCurrentOverrideValueWithUpdatingNextValue =
+            [](int32_t& aOverrideTilt) {
+              const int32_t oldValue = aOverrideTilt;
+              aOverrideTilt = aOverrideTilt >= 45 ? -45 : aOverrideTilt + 5;
+              return oldValue;
+            };
+        penInfo.tiltX =
+            GetCurrentOverrideValueWithUpdatingNextValue(sOverrideTiltX);
+        penInfo.tiltY =
+            GetCurrentOverrideValueWithUpdatingNextValue(sOverrideTiltY);
+      }
+    }
+    if (StaticPrefs::widget_windows_pen_twist_override_enabled()) {
+      static uint32_t sOverrideTwist = 0;
+      if (sPendingToUpdate) {
+        penInfo.rotation = sOverrideTwist;
+      } else {
+        const auto GetCurrentOverrideValueWithUpdatingNextValue =
+            [](uint32_t& aOverrideTwist) {
+              const uint32_t oldValue = aOverrideTwist;
+              aOverrideTwist = aOverrideTwist >= 350 ? 0 : aOverrideTwist + 10;
+              return oldValue;
+            };
+        penInfo.rotation =
+            GetCurrentOverrideValueWithUpdatingNextValue(sOverrideTwist);
+      }
+    }
+    if (sPendingToUpdate) {
+      sPendingToUpdate--;
+    } else {
+      sPendingToUpdate =
+          StaticPrefs::widget_widnows_pen_override_number_of_preserver_value();
+    }
   }
 
   // When dispatching mouse events with pen, there may be some
@@ -8067,7 +8243,7 @@ bool nsWindow::OnPointerEvents(UINT msg, WPARAM aWParam, LPARAM aLParam) {
 
   EventMessage message;
   mozilla::MouseButton button = MouseButton::ePrimary;
-  switch (msg) {
+  switch (aMsg) {
     case WM_POINTERDOWN: {
       LayoutDeviceIntPoint eventPoint(GET_X_LPARAM(aLParam),
                                       GET_Y_LPARAM(aLParam));
@@ -8119,8 +8295,8 @@ bool nsWindow::OnPointerEvents(UINT msg, WPARAM aWParam, LPARAM aLParam) {
   float pressure = penInfo.pressure ? (float)penInfo.pressure / 1024 : 0;
   int16_t buttons = sPointerDown
                         ? nsContentUtils::GetButtonsFlagForButton(button)
-                        : MouseButtonsFlag::eNoButtons;
-  WinPointerInfo pointerInfo(pointerId, penInfo.tiltX, penInfo.tiltY, pressure,
+                        : static_cast<int16_t>(MouseButtonsFlag::eNoButtons);
+  WinPointerInfo pointerInfo(aPointerId, penInfo.tiltX, penInfo.tiltY, pressure,
                              buttons);
   // Per
   // https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-pointer_pen_info,
@@ -8131,7 +8307,7 @@ bool nsWindow::OnPointerEvents(UINT msg, WPARAM aWParam, LPARAM aLParam) {
   // Fire touch events but not when the barrel button is pressed.
   if (button != MouseButton::eSecondary &&
       StaticPrefs::dom_w3c_pointer_events_scroll_by_pen_enabled() &&
-      DispatchTouchEventFromWMPointer(msg, aLParam, pointerInfo, button)) {
+      DispatchTouchEventFromWMPointer(aMsg, aLParam, pointerInfo, button)) {
     return true;
   }
 
@@ -8149,6 +8325,71 @@ bool nsWindow::OnPointerEvents(UINT msg, WPARAM aWParam, LPARAM aLParam) {
   }
   // Consume WM_POINTER* to stop Windows fires WM_*BUTTONDOWN / WM_*BUTTONUP
   // WM_MOUSEMOVE.
+  return true;
+}
+
+bool nsWindow::OnTouchPointerEvents(uint32_t aPointerId, UINT aMsg,
+                                    WPARAM aWParam, LPARAM aLParam) {
+  MultiTouchInput::MultiTouchType touchType;
+  switch (aMsg) {
+    case WM_POINTERDOWN:
+      touchType = MultiTouchInput::MULTITOUCH_START;
+      break;
+    case WM_POINTERUPDATE:
+      touchType = MultiTouchInput::MULTITOUCH_MOVE;
+      break;
+    case WM_POINTERUP:
+      touchType = MultiTouchInput::MULTITOUCH_END;
+      break;
+    default:
+      return false;
+  }
+
+  nsTArray<POINTER_TOUCH_INFO> touchInfoArray{};
+  mPointerEvents.GetPointerFrameTouchInfo(aPointerId, touchInfoArray);
+  if (touchInfoArray.IsEmpty()) {
+    return false;
+  }
+
+  MultiTouchInput inputToDispatch;
+  inputToDispatch.mInputType = MULTITOUCH_INPUT;
+  inputToDispatch.mType = touchType;
+  inputToDispatch.mTimeStamp = GetMessageTimeStamp(::GetMessageTime());
+
+  for (const POINTER_TOUCH_INFO& touchInfo : touchInfoArray) {
+    ScreenSize size(static_cast<float>(touchInfo.rcContact.right -
+                                       touchInfo.rcContact.left),
+                    static_cast<float>(touchInfo.rcContact.bottom -
+                                       touchInfo.rcContact.top));
+
+    nsPointWin touchPoint;
+    touchPoint.x = touchInfo.pointerInfo.ptPixelLocation.x;
+    touchPoint.y = touchInfo.pointerInfo.ptPixelLocation.y;
+    touchPoint.ScreenToClient(mWnd);
+
+    // Windows provides orientation info, but the behavior differs from
+    // TouchEvent because TouchEvent's angle rotates the elliptic contact region
+    // while the Windows provided orientation is independent from touch point
+    // rect.
+    //
+    // e.g. For a vertically long touch pointer, Windows would give vertically
+    // long rect and also give a 90 degree orientation, and passing both would
+    // incorrectly represent a horizontal ellipse.
+    //
+    // See also: https://w3c.github.io/touch-events/#dom-touch-rotationangle
+    // "The angle (in degrees) that the ellipse described by radiusX and radiusY
+    // is rotated clockwise about its center; 0 if no value is known."
+    float angle = 0.0f;
+
+    bool hasPressure = !!(touchInfo.touchMask & TOUCH_MASK_PRESSURE);
+    float pressure = hasPressure ? (float)touchInfo.pressure / 1024 : 0;
+    inputToDispatch.mTouches.AppendElement(
+        SingleTouchData(static_cast<int32_t>(touchInfo.pointerInfo.pointerId),
+                        ScreenIntPoint::FromUnknownPoint(touchPoint), size / 2,
+                        angle, pressure));
+  }
+
+  DispatchTouchInput(inputToDispatch);
   return true;
 }
 
@@ -8174,7 +8415,7 @@ already_AddRefed<nsIWidget> nsIWidget::CreateTopLevelWindow() {
 }
 
 already_AddRefed<nsIWidget> nsIWidget::CreateChildWindow() {
-  nsCOMPtr<nsIWidget> window = new nsWindow(true);
+  nsCOMPtr<nsIWidget> window = new nsWindow();
   return window.forget();
 }
 
@@ -8308,8 +8549,8 @@ static Result<POINTER_FLAGS, nsresult> PointerStateToFlag(
 nsresult nsWindow::SynthesizeNativeTouchPoint(
     uint32_t aPointerId, nsIWidget::TouchPointerState aPointerState,
     LayoutDeviceIntPoint aPoint, double aPointerPressure,
-    uint32_t aPointerOrientation, nsIObserver* aObserver) {
-  AutoObserverNotifier notifier(aObserver, "touchpoint");
+    uint32_t aPointerOrientation, nsISynthesizedEventCallback* aCallback) {
+  AutoSynthesizedEventCallbackNotifier notifier(aCallback);
 
   if (StaticPrefs::apz_test_fails_with_native_injection() ||
       !InitTouchInjection()) {
@@ -8370,27 +8611,6 @@ nsresult nsWindow::SynthesizeNativeTouchPoint(
   });
 }
 
-nsresult nsWindow::ClearNativeTouchSequence(nsIObserver* aObserver) {
-  AutoObserverNotifier notifier(aObserver, "cleartouch");
-  if (!sTouchInjectInitialized) {
-    return NS_OK;
-  }
-
-  // cancel all input points
-  for (auto iter = mActivePointers.Iter(); !iter.Done(); iter.Next()) {
-    auto* info = iter.UserData();
-    if (info->mType != PointerInfo::PointerType::TOUCH) {
-      continue;
-    }
-    InjectTouchPoint(info->mPointerId, info->mPosition, POINTER_FLAG_CANCELED);
-    iter.Remove();
-  }
-
-  nsBaseWidget::ClearNativeTouchSequence(nullptr);
-
-  return NS_OK;
-}
-
 #if !defined(NTDDI_WIN10_RS5) || (NTDDI_VERSION < NTDDI_WIN10_RS5)
 static CreateSyntheticPointerDevicePtr CreateSyntheticPointerDevice;
 static DestroySyntheticPointerDevicePtr DestroySyntheticPointerDevice;
@@ -8436,8 +8656,9 @@ static bool InitPenInjection() {
 nsresult nsWindow::SynthesizeNativePenInput(
     uint32_t aPointerId, nsIWidget::TouchPointerState aPointerState,
     LayoutDeviceIntPoint aPoint, double aPressure, uint32_t aRotation,
-    int32_t aTiltX, int32_t aTiltY, int32_t aButton, nsIObserver* aObserver) {
-  AutoObserverNotifier notifier(aObserver, "peninput");
+    int32_t aTiltX, int32_t aTiltY, int32_t aButton,
+    nsISynthesizedEventCallback* aCallback) {
+  AutoSynthesizedEventCallbackNotifier notifier(aCallback);
   if (!InitPenInjection()) {
     return NS_ERROR_UNEXPECTED;
   }
@@ -8706,6 +8927,7 @@ void nsWindow::FrameState::SetSizeModeInternal(nsSizeMode aMode,
   const auto oldSizeMode = mSizeMode;
   const bool fullscreenChange =
       mSizeMode == nsSizeMode_Fullscreen || aMode == nsSizeMode_Fullscreen;
+  const bool maximized = aMode == nsSizeMode_Maximized;
   const bool fullscreen = aMode == nsSizeMode_Fullscreen;
 
   mSizeMode = aMode;
@@ -8720,6 +8942,8 @@ void nsWindow::FrameState::SetSizeModeInternal(nsSizeMode aMode,
 
   if (fullscreenChange) {
     mWindow->OnFullscreenChanged(oldSizeMode, fullscreen);
+  } else if (maximized) {
+    TaskbarConcealer::OnWindowMaximized(mWindow);
   }
 
   mWindow->OnSizeModeChange();

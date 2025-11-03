@@ -13,6 +13,7 @@ import android.view.View
 import android.widget.TextView
 import androidx.annotation.VisibleForTesting
 import androidx.appcompat.widget.SwitchCompat
+import androidx.core.content.edit
 import androidx.core.text.HtmlCompat
 import androidx.core.text.getSpans
 import androidx.recyclerview.widget.RecyclerView
@@ -58,9 +59,9 @@ class StudiesView(
             provideStudiesTitle().text = getSwitchCheckedTitle()
 
             settings.isExperimentationEnabled = isChecked
+            settings.hasUserDisabledExperimentation = !isChecked
             val experimentsKey = context.getPreferenceKey(R.string.pref_key_experimentation_v2)
-            context.settings().preferences.edit().putBoolean(experimentsKey, isChecked)
-                .commit()
+            context.settings().preferences.edit(commit = true) { putBoolean(experimentsKey, isChecked) }
 
             experiments.globalUserParticipation = isChecked
         }
@@ -92,8 +93,7 @@ class StudiesView(
     @VisibleForTesting
     internal fun bindDescription() {
         val sumoUrl = SupportUtils.getGenericSumoURLForTopic(OPT_OUT_STUDIES)
-        val appName = context.getString(R.string.app_name)
-        val description = context.getString(R.string.studies_description_2, appName)
+        val description = context.getString(R.string.studies_description_3)
         val learnMore = context.getString(R.string.studies_learn_more)
         val rawText = "$description <a href=\"$sumoUrl\">$learnMore</a>"
         val text = HtmlCompat.fromHtml(rawText, HtmlCompat.FROM_HTML_MODE_COMPACT)

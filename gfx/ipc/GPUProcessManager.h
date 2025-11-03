@@ -26,7 +26,7 @@ enum class DeviceResetReason;
 
 namespace mozilla {
 class MemoryReportingProcess;
-class PRemoteDecoderManagerChild;
+class PRemoteMediaManagerChild;
 namespace layers {
 class IAPZCTreeManager;
 class CompositorOptions;
@@ -110,7 +110,7 @@ class GPUProcessManager final : public GPUProcessHost::Listener {
       mozilla::ipc::Endpoint<PCompositorManagerChild>* aOutCompositor,
       mozilla::ipc::Endpoint<PImageBridgeChild>* aOutImageBridge,
       mozilla::ipc::Endpoint<PVRManagerChild>* aOutVRBridge,
-      mozilla::ipc::Endpoint<PRemoteDecoderManagerChild>* aOutVideoManager,
+      mozilla::ipc::Endpoint<PRemoteMediaManagerChild>* aOutVideoManager,
       dom::ContentParentId aChildId, nsTArray<uint32_t>* aNamespaces);
 
   // Initialize GPU process with consuming end of PVideoBridge.
@@ -188,6 +188,10 @@ class GPUProcessManager final : public GPUProcessHost::Listener {
   // as well as for tests and diagnostics.
   void KillProcess(bool aGenerateMinidump = false);
 
+  // Invoked when we know we will shutdown (but before shutdown begins), to
+  // avoid races with other shutdown observers.
+  void StopObserving();
+
   // Causes the GPU process to crash. Used for tests and diagnostics
   void CrashProcess();
 
@@ -239,10 +243,10 @@ class GPUProcessManager final : public GPUProcessHost::Listener {
       mozilla::ipc::EndpointProcInfo aOtherProcess,
       dom::ContentParentId aChildId,
       mozilla::ipc::Endpoint<PVRManagerChild>* aOutEndpoint);
-  void CreateContentRemoteDecoderManager(
+  void CreateContentRemoteMediaManager(
       mozilla::ipc::EndpointProcInfo aOtherProcess,
       dom::ContentParentId aChildId,
-      mozilla::ipc::Endpoint<PRemoteDecoderManagerChild>* aOutEndPoint);
+      mozilla::ipc::Endpoint<PRemoteMediaManagerChild>* aOutEndPoint);
 
   // Called from RemoteCompositorSession. We track remote sessions so we can
   // notify their owning widgets that the session must be restarted.
@@ -256,8 +260,6 @@ class GPUProcessManager final : public GPUProcessHost::Listener {
 
   void DestroyRemoteCompositorSessions();
   void DestroyInProcessCompositorSessions();
-
-  void OnBlockingProcessUnexpectedShutdown();
 
   // Returns true if we crossed the threshold such that we should disable
   // acceleration.

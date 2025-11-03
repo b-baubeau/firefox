@@ -4,9 +4,9 @@
  */
 
 /*---
-includes: [sm/non262-shell.js, sm/non262.js]
+includes: [sm/non262.js, sm/non262-shell.js]
 flags:
-- noStrict
+  - noStrict
 description: |
   pending
 esid: pending
@@ -16,9 +16,6 @@ var BUGNUMBER = 449627;
 var summary = 'Crash with JIT in js_FillPropertyCache';
 var actual = 'No Crash';
 var expect = 'No Crash';
-
-printBugNumber(BUGNUMBER);
-printStatus (summary);
 
 
 /************************ BROWSER DETECT (http://www.quirksmode.org/js/detect.html) ************************/

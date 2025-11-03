@@ -492,7 +492,6 @@ void MacroAssemblerX64::boxValue(JSValueType type, Register src,
                                  Register dest) {
   MOZ_ASSERT(src != dest);
 
-  JSValueShiftedTag tag = (JSValueShiftedTag)JSVAL_TYPE_TO_SHIFTED_TAG(type);
 #ifdef DEBUG
   if (type == JSVAL_TYPE_INT32 || type == JSVAL_TYPE_BOOLEAN) {
     Label upper32BitsZeroed;
@@ -502,7 +501,34 @@ void MacroAssemblerX64::boxValue(JSValueType type, Register src,
     bind(&upper32BitsZeroed);
   }
 #endif
-  mov(ImmShiftedTag(tag), dest);
+  mov(ImmShiftedTag(type), dest);
+  orq(src, dest);
+}
+
+void MacroAssemblerX64::boxValue(Register type, Register src, Register dest) {
+  MOZ_ASSERT(src != dest);
+
+#ifdef DEBUG
+  Label check, done;
+  asMasm().branch32(Assembler::Equal, type, Imm32(JSVAL_TYPE_INT32), &check);
+  asMasm().branch32(Assembler::Equal, type, Imm32(JSVAL_TYPE_BOOLEAN), &check);
+  asMasm().branch32(Assembler::Equal, type, Imm32(JSVAL_TYPE_NULL), &check);
+  asMasm().branch32(Assembler::NotEqual, type, Imm32(JSVAL_TYPE_UNDEFINED),
+                    &done);
+  {
+    bind(&check);
+    asMasm().branchPtr(Assembler::BelowOrEqual, src, ImmWord(UINT32_MAX),
+                       &done);
+    breakpoint();
+  }
+  bind(&done);
+#endif
+
+  if (type != dest) {
+    movq(type, dest);
+  }
+  orq(Imm32(JSVAL_TAG_MAX_DOUBLE), dest);
+  shlq(Imm32(JSVAL_TAG_SHIFT), dest);
   orq(src, dest);
 }
 
@@ -906,30 +932,6 @@ void MacroAssembler::callWithABINoProfiler(const Address& fun, ABIType result) {
 // ===============================================================
 // Move instructions
 
-void MacroAssembler::moveValue(const TypedOrValueRegister& src,
-                               const ValueOperand& dest) {
-  if (src.hasValue()) {
-    moveValue(src.valueReg(), dest);
-    return;
-  }
-
-  MIRType type = src.type();
-  AnyRegister reg = src.typedReg();
-
-  if (!IsFloatingPointType(type)) {
-    boxValue(ValueTypeFromMIRType(type), reg.gpr(), dest.valueReg());
-    return;
-  }
-
-  ScratchDoubleScope scratch(*this);
-  FloatRegister freg = reg.fpu();
-  if (type == MIRType::Float32) {
-    convertFloat32ToDouble(freg, scratch);
-    freg = scratch;
-  }
-  boxDouble(freg, dest, freg);
-}
-
 void MacroAssembler::moveValue(const ValueOperand& src,
                                const ValueOperand& dest) {
   if (src == dest) {
@@ -939,6 +941,11 @@ void MacroAssembler::moveValue(const ValueOperand& src,
 }
 
 void MacroAssembler::moveValue(const Value& src, const ValueOperand& dest) {
+  if (!src.isGCThing()) {
+    movePtr(ImmWord(src.asRawBits()), dest.valueReg());
+    return;
+  }
+
   movWithPatch(ImmWord(src.asRawBits()), dest.valueReg());
   writeDataRelocation(src);
 }
@@ -1016,10 +1023,32 @@ void MacroAssembler::branchValueIsNurseryCell(Condition cond,
 void MacroAssembler::branchTestValue(Condition cond, const ValueOperand& lhs,
                                      const Value& rhs, Label* label) {
   MOZ_ASSERT(cond == Equal || cond == NotEqual);
+  MOZ_ASSERT(!rhs.isNaN());
+
+  if (!rhs.isGCThing()) {
+    cmpPtr(lhs.valueReg(), ImmWord(rhs.asRawBits()));
+  } else {
+    ScratchRegisterScope scratch(*this);
+    MOZ_ASSERT(lhs.valueReg() != scratch);
+    moveValue(rhs, ValueOperand(scratch));
+    cmpPtr(lhs.valueReg(), scratch);
+  }
+  j(cond, label);
+}
+
+void MacroAssembler::branchTestNaNValue(Condition cond, const ValueOperand& val,
+                                        Register temp, Label* label) {
+  MOZ_ASSERT(cond == Equal || cond == NotEqual);
   ScratchRegisterScope scratch(*this);
-  MOZ_ASSERT(lhs.valueReg() != scratch);
-  moveValue(rhs, ValueOperand(scratch));
-  cmpPtr(lhs.valueReg(), scratch);
+
+  // When testing for NaN, we want to ignore the sign bit.
+  movq(ImmWord(~mozilla::FloatingPoint<double>::kSignBit), scratch);
+  andq(val.valueReg(), scratch);
+
+  // Compare against a NaN with sign bit 0.
+  static_assert(JS::detail::CanonicalizedNaNSignBit == 0);
+  moveValue(DoubleValue(JS::GenericNaN()), ValueOperand(temp));
+  cmpPtr(scratch, temp);
   j(cond, label);
 }
 
@@ -1260,13 +1289,12 @@ void MacroAssembler::wasmStore(const wasm::MemoryAccessDesc& access,
       movq(value.gpr(), dstAddr);
       break;
     case Scalar::Float32: {
-      FaultingCodeOffset fco =
-          storeUncanonicalizedFloat32(value.fpu(), dstAddr);
+      FaultingCodeOffset fco = storeFloat32(value.fpu(), dstAddr);
       append(access, wasm::TrapMachineInsn::Store32, fco);
       break;
     }
     case Scalar::Float64: {
-      FaultingCodeOffset fco = storeUncanonicalizedDouble(value.fpu(), dstAddr);
+      FaultingCodeOffset fco = storeDouble(value.fpu(), dstAddr);
       append(access, wasm::TrapMachineInsn::Store64, fco);
       break;
     }
@@ -1716,18 +1744,19 @@ void MacroAssembler::patchNearAddressMove(CodeLocationLabel loc,
 }
 
 void MacroAssembler::wasmBoundsCheck64(Condition cond, Register64 index,
-                                       Register64 boundsCheckLimit, Label* ok) {
+                                       Register64 boundsCheckLimit,
+                                       Label* label) {
   cmpPtr(index.reg, boundsCheckLimit.reg);
-  j(cond, ok);
+  j(cond, label);
   if (JitOptions.spectreIndexMasking) {
     cmovCCq(cond, Operand(boundsCheckLimit.reg), index.reg);
   }
 }
 
 void MacroAssembler::wasmBoundsCheck64(Condition cond, Register64 index,
-                                       Address boundsCheckLimit, Label* ok) {
+                                       Address boundsCheckLimit, Label* label) {
   cmpPtr(index.reg, Operand(boundsCheckLimit));
-  j(cond, ok);
+  j(cond, label);
   if (JitOptions.spectreIndexMasking) {
     cmovCCq(cond, Operand(boundsCheckLimit), index.reg);
   }
@@ -1746,6 +1775,8 @@ void MacroAssembler::wasmCheckSlowCallsite(Register ra, Label* notSlow,
   cmp32(Address(ra, 0), Imm32(SlowCallMarker));
   j(Assembler::NotEqual, notSlow);
 }
+
+//}}} check_macroassembler_style
 
 // ========================================================================
 // Integer compare-then-conditionally-load/move operations.
@@ -1893,4 +1924,116 @@ template void MacroAssemblerX64::cmpLoad<64, 64>(Condition cond, Register lhs,
                                                  const Address& falseVal,
                                                  Register trueValAndDest);
 
-//}}} check_macroassembler_style
+void MacroAssemblerX64::minMax32(Register lhs, Register rhs, Register dest,
+                                 bool isMax) {
+  if (rhs == dest) {
+    std::swap(lhs, rhs);
+  }
+
+  auto cond = isMax ? Assembler::GreaterThan : Assembler::LessThan;
+  if (lhs != dest) {
+    movl(lhs, dest);
+  }
+  cmpl(lhs, rhs);
+  cmovCCl(cond, rhs, dest);
+}
+
+void MacroAssemblerX64::minMax32(Register lhs, Imm32 rhs, Register dest,
+                                 bool isMax) {
+  ScratchRegisterScope scratch(asMasm());
+
+  if (rhs.value == 0) {
+    if (isMax) {
+      // dest = ~(lhs >> 31) & lhs
+      if (HasBMI1()) {
+        movl(lhs, scratch);
+        sarl(Imm32(31), scratch);
+        andnl(scratch, lhs, dest);
+      } else {
+        if (lhs != dest) {
+          movl(lhs, dest);
+        }
+        movl(lhs, scratch);
+        sarl(Imm32(31), scratch);
+        notl(scratch);
+        andl(scratch, dest);
+      }
+    } else {
+      // dest = (lhs >> 31) & lhs
+      if (lhs != dest) {
+        movl(lhs, dest);
+      }
+      movl(lhs, scratch);
+      sarl(Imm32(31), scratch);
+      andl(scratch, dest);
+    }
+    return;
+  }
+
+  auto cond = isMax ? Assembler::LessThan : Assembler::GreaterThan;
+  move32(rhs, scratch);
+  if (lhs != dest) {
+    movl(lhs, dest);
+  }
+  cmpl(rhs, lhs);
+  cmovCCl(cond, scratch, dest);
+}
+
+void MacroAssemblerX64::minMaxPtr(Register lhs, Register rhs, Register dest,
+                                  bool isMax) {
+  if (rhs == dest) {
+    std::swap(lhs, rhs);
+  }
+
+  auto cond = isMax ? Assembler::GreaterThan : Assembler::LessThan;
+  if (lhs != dest) {
+    movq(lhs, dest);
+  }
+  cmpq(lhs, rhs);
+  cmovCCq(cond, rhs, dest);
+}
+
+void MacroAssemblerX64::minMaxPtr(Register lhs, ImmWord rhs, Register dest,
+                                  bool isMax) {
+  ScratchRegisterScope scratch(asMasm());
+
+  if (rhs.value == 0) {
+    if (isMax) {
+      // dest = ~(lhs >> 63) & lhs
+      if (HasBMI1()) {
+        movq(lhs, scratch);
+        sarq(Imm32(63), scratch);
+        andnq(scratch, lhs, dest);
+      } else {
+        if (lhs != dest) {
+          movq(lhs, dest);
+        }
+        movq(lhs, scratch);
+        sarq(Imm32(63), scratch);
+        notq(scratch);
+        andq(scratch, dest);
+      }
+    } else {
+      // dest = (lhs >> 63) & lhs
+      if (lhs != dest) {
+        movq(lhs, dest);
+      }
+      movq(lhs, scratch);
+      sarq(Imm32(63), scratch);
+      andq(scratch, dest);
+    }
+    return;
+  }
+
+  auto cond = isMax ? Assembler::LessThan : Assembler::GreaterThan;
+  movePtr(rhs, scratch);
+  if (lhs != dest) {
+    movq(lhs, dest);
+  }
+  if (intptr_t(rhs.value) <= INT32_MAX && intptr_t(rhs.value) >= INT32_MIN) {
+    cmpq(Imm32(int32_t(rhs.value)), lhs);
+  } else {
+    cmpq(scratch, lhs);
+  }
+  cmovCCq(cond, scratch, dest);
+}

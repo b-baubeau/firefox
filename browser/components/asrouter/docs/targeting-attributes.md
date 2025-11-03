@@ -11,6 +11,7 @@ Please note that some targeting attributes require stricter controls on the tele
 * [activeNotifications](#activenotifications)
 * [addonsInfo](#addonsinfo)
 * [addressesSaved](#addressessaved)
+* [alltabsButtonAreaType](#alltabsButtonAreaType)
 * [archBits](#archbits)
 * [attachedFxAOAuthClients](#attachedfxaoauthclients)
 * [attributionData](#attributiondata)
@@ -18,9 +19,12 @@ Please note that some targeting attributes require stricter controls on the tele
 * [blockedCountByType](#blockedcountbytype)
 * [browserIsSelected](#browserisselected)
 * [browserSettings](#browsersettings)
+* [buildId](#buildId)
 * [canCreateSelectableProfiles](#cancreateselectableprofiles)
 * [creditCardsSaved](#creditcardssaved)
 * [currentDate](#currentdate)
+* [currentTabGroups](#currenttabgroups)
+* [currentProfileId](#currentprofileid)
 * [defaultPDFHandler](#defaultpdfhandler)
 * [devToolsOpenedCount](#devtoolsopenedcount)
 * [distributionId](#distributionid)
@@ -56,17 +60,21 @@ Please note that some targeting attributes require stricter controls on the tele
 * [memoryMB](#memorymb)
 * [messageImpressions](#messageimpressions)
 * [needsUpdate](#needsupdate)
+* [newtabAddonVersion](#newtabaddonversion)
 * [newtabSettings](#newtabsettings)
+* [packageFamilyName](#packagefamilyname)
 * [pinnedSites](#pinnedsites)
 * [platformName](#platformname)
 * [previousSessionEnd](#previoussessionend)
 * [primaryResolution](#primaryresolution)
 * [profileAgeCreated](#profileagecreated)
 * [profileAgeReset](#profileagereset)
+* [profileGroupId](#profilegroupid)
 * [profileRestartCount](#profilerestartcount)
 * [providerCohorts](#providercohorts)
 * [recentBookmarks](#recentbookmarks)
 * [region](#region)
+* [savedTabGroups](#savedtabgroups)
 * [screenImpressions](#screenimpressions)
 * [searchEngines](#searchengines)
 * [sync](#sync)
@@ -127,6 +135,8 @@ interface AddonsInfoResponse {
     // When was it installed? e.g. "2018-03-10T03:41:06.000Z"
     installDate: string;
   };
+  // Has the user installed addons beyond the built in and system addons?
+  hasInstalledAddons: boolean;
 }
 ```
 ### `attributionData`
@@ -197,6 +207,24 @@ declare const browserSettings: {
     enabled: boolean;
   }
 }
+```
+
+### `buildId`
+
+The build ID (`MOZ_BUILDID`) parsed as a number to allow for comparisons.
+
+#### Examples
+
+* Is the build from at least Jan 01 2025
+
+```java
+buildId >= 202501010000
+```
+
+#### Definition
+
+```ts
+declare const buildId: number;
 ```
 
 ### `currentDate`
@@ -345,6 +373,21 @@ Does the client have the latest available version installed
 declare const needsUpdate: boolean;
 ```
 
+### `packageFamilyName`
+Provides the package family name as given by the MSIX that Firefox was
+installed from, or the empty string if not installed from MSIX.
+
+#### Examples
+* Is the user running MSIX Nightly?
+```ts
+"MozillaNightly" in packageFamilyName
+```
+
+#### Definition
+```ts
+declare const packageFamilyName: string;
+```
+
 ### `pinnedSites`
 The sites (including search shortcuts) that are pinned on a user's new tab page.
 
@@ -463,7 +506,8 @@ declare const region: string;
 
 ### `searchEngines`
 
-Information about the current and available search engines.
+Information about the current and available search engines. If the user's engine
+is a third party engine, then the value will be ``null``.
 
 #### Examples
 * Is the current default search engine set to google?
@@ -479,7 +523,7 @@ interface SearchEnginesResponse: {
   current: SearchEngineId;
   installed: Array<SearchEngineId>;
 }
-// This is an identifier for a search engine such as "google" or "amazondotcom"
+// This is an identifier for a search engine such as "google" or "ddg"
 type SearchEngineId = string;
 ```
 
@@ -511,9 +555,9 @@ Information about the browser's top 25 frecent sites.
 
 
 #### Examples
-* Is mozilla.com in the user's top frecent sites with a frececy greater than 400?
+* Is `mozilla.com` in the user's top frecent sites and with a last visit date greater than April 4th, 2018(UNIX Epoch timestamp 1522843725924)?
 ```java
-"mozilla.com" in topFrecentSites[.frecency >= 400]|mapToProperty("host")
+"mozilla.com" in topFrecentSites[.lastVisitDate > 1522843725924]|mapToProperty("host")
 ```
 
 #### Definition
@@ -524,6 +568,7 @@ interface TopSite {
   url: string;
   // e.g. foo.mozilla.com
   host: string;
+  // Deprecated property unsupported in Firefox 145+, refer to bug 1987415 for guidance on future options.
   frecency: number;
   lastVisitDate: UnixEpochNumber;
 }
@@ -620,6 +665,13 @@ Pref used by system administrators to disallow add-ons from installed altogether
 ```ts
 declare const xpinstallEnabled: boolean;
 ```
+### `currentTabGroups`
+
+Returns the number of currently open tab groups.
+
+### `savedTabGroups`
+
+Returns the number of tab groups the user has saved.
 
 ### `hasPinnedTabs`
 
@@ -907,6 +959,17 @@ Object {
 }
 ```
 
+### `newtabAddonVersion`
+
+The full version string of the built-in New Tab add-on that is actively in use.
+Comparisons should be done with the `versionCompare` filter expression.
+
+#### Definition
+
+```ts
+declare const newtabAddonVersion: string;
+```
+
 ### `newtabSettings`
 
 An object reflecting the current settings of the browser newtab page (about:newtab)
@@ -1010,6 +1073,10 @@ is no distribution associated with the build.
 
 A string of the name of the container where the Firefox View button is shown, null if the button has been removed.
 
+### `alltabsButtonAreaType`
+
+A string of the name of the container where the Tab Overflow button (or All Tabs button) is shown, null if the button has been removed.
+
 ### `hasMigratedBookmarks`
 
 A boolean. `true` if the user ever used the Migration Wizard to migrate bookmarks since Firefox 113 released. Available in Firefox 113+; will not be true if the user had only ever migrated bookmarks prior to Firefox 113 being released.
@@ -1044,7 +1111,7 @@ A boolean. `true` when the `toolkit.profiles.storeID` pref has a value. Indicate
 
 ### `unhandledCampaignAction`
 
-A string. A special message action to be executed on first-run. For example, `"SET_DEFAULT_BROWSER"` when the user selected to set as default via the [install marketing page](https://www.mozilla.org/firefox/new/) and set default has not yet been automatically triggered, `null` otherwise.
+A string. A special message action to be executed on first-run. For example, `"SET_DEFAULT_BROWSER"` when the user selected to set as default via the [install marketing page](https://www.mozilla.org/firefox/new/) and set default has not yet been automatically triggered, `null` otherwise. Currently supported actions include `"PIN_AND_DEFAULT"`, `"PIN_FIREFOX_TO_TASKBAR"`, and `"SET_DEFAULT_BROWSER"`.
 
 ### `isMSIX`
 
@@ -1076,3 +1143,11 @@ declare const systemArch: string | null;
 ### `totalSearches`
 
 Returns the number of times a user has completed a search in the URL Bar. The number is arbitrarily capped at 100.
+
+### `profileGroupId`
+
+Returns the stable profile group ID used for data reporting.
+
+### `currentProfileId`
+
+The integer-valued identifier of the current selectable profile, as reported by `SelectableProfileService`, converted to a string.

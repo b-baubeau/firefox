@@ -10,25 +10,15 @@ add_setup(async function () {
       ["signon.rememberSignons", true],
     ],
   });
-  registerCleanupFunction(LoginTestUtils.clearData);
+  registerCleanupFunction(() => {
+    LoginTestUtils.clearData();
+    Services.prefs.clearUserPref("sidebar.new-sidebar.has-used");
+  });
 });
 
-function waitForPasswordReveal(passwordLine) {
-  const revealBtnPromise = BrowserTestUtils.waitForMutationCondition(
-    passwordLine.loginLine,
-    {
-      attributeFilter: ["inputtype"],
-    },
-    () => passwordLine.loginLine.getAttribute("inputtype") === "text"
-  );
-  info("click on reveal button");
-  passwordLine.revealBtn.click();
-  return revealBtnPromise;
-}
-
 add_task(async function test_update_login_success() {
-  if (!OSKeyStoreTestUtils.canTestOSKeyStoreLogin()) {
-    ok(true, "Cannot test OSAuth.");
+  const canTestOSAuth = await resetTelemetryIfKeyStoreTestable();
+  if (!canTestOSAuth) {
     return;
   }
 
@@ -40,6 +30,10 @@ add_task(async function test_update_login_success() {
 
   const passwordCard = megalist.querySelector("password-card");
   await waitForReauth(() => passwordCard.editBtn.click());
+  let events = Glean.contextualManager.recordsInteraction.testGetValue();
+  assertCPMGleanEvent(events[0], {
+    interaction_type: "edit",
+  });
   await BrowserTestUtils.waitForCondition(
     () => megalist.querySelector("login-form"),
     "Login form failed to render"
@@ -58,7 +52,14 @@ add_task(async function test_update_login_success() {
   info("Submitting form.");
   saveButton.buttonEl.click();
 
-  await waitForNotification(megalist, "update-login-success");
+  const notifMsgBar = await checkNotificationAndTelemetry(
+    megalist,
+    "update-login-success"
+  );
+  checkNotificationInteractionTelemetry(notifMsgBar, "primary-action", {
+    notification_detail: "update_login_success",
+    action_type: "dismiss",
+  });
   await checkAllLoginsRendered(megalist);
   const updatedPasswordCard = megalist.querySelector("password-card");
 
@@ -71,13 +72,19 @@ add_task(async function test_update_login_success() {
     () => updatedPasswordCard.passwordLine.value === newPassword,
     "Password not updated."
   );
+
+  let updateEvents = Glean.contextualManager.recordsUpdate.testGetValue();
+  Assert.equal(updateEvents.length, 1, "Recorded update password once.");
+  assertCPMGleanEvent(updateEvents[0], {
+    change_type: "edit",
+  });
   LoginTestUtils.clearData();
   SidebarController.hide();
 });
 
 add_task(async function test_update_login_duplicate() {
-  if (!OSKeyStoreTestUtils.canTestOSKeyStoreLogin()) {
-    ok(true, "Cannot test OSAuth.");
+  const canTestOSAuth = await resetTelemetryIfKeyStoreTestable();
+  if (!canTestOSAuth) {
     return;
   }
 
@@ -110,16 +117,135 @@ add_task(async function test_update_login_duplicate() {
   info("Submitting form.");
   saveButton.buttonEl.click();
 
-  await waitForNotification(megalist, "login-already-exists-warning");
+  const notifMsgBar = await checkNotificationAndTelemetry(
+    megalist,
+    "login-already-exists-warning"
+  );
+  checkNotificationInteractionTelemetry(notifMsgBar, "primary-action", {
+    notification_detail: "login_already_exists_warning",
+    action_type: "nav_record",
+  });
   LoginTestUtils.clearData();
   SidebarController.hide();
 });
 
 add_task(async function test_update_login_discard_changes() {
-  if (!OSKeyStoreTestUtils.canTestOSKeyStoreLogin()) {
-    ok(true, "Cannot test OSAuth.");
+  const canTestOSAuth = await resetTelemetryIfKeyStoreTestable();
+  if (!canTestOSAuth) {
     return;
   }
+
+  Services.fog.testResetFOG();
+  await Services.fog.testFlushAllChildren();
+
+  const login = TEST_LOGIN_1;
+  await LoginTestUtils.addLogin(login);
+
+  const megalist = await openPasswordsSidebar();
+  await checkAllLoginsRendered(megalist);
+
+  const passwordCard = megalist.querySelector("password-card");
+  await waitForReauth(() => passwordCard.editBtn.click());
+  await BrowserTestUtils.waitForCondition(
+    () => megalist.querySelector("login-form"),
+    "Login form failed to render"
+  );
+
+  info("Cancelling form.");
+  let loginForm = megalist.querySelector("login-form");
+
+  // Only show the discard changes notification if the login form has been modified.
+  setInputValue(loginForm, "login-username-field", login.username + "added");
+
+  const cancelButton = loginForm.shadowRoot.querySelector(
+    "moz-button[data-l10n-id=login-item-cancel-button]"
+  );
+  cancelButton.buttonEl.click();
+  let notifMsgBar = await checkNotificationAndTelemetry(
+    megalist,
+    "discard-changes"
+  );
+  ok(true, "Got discard changes notification");
+  checkNotificationInteractionTelemetry(notifMsgBar, "secondary-action", {
+    notification_detail: "discard_changes",
+    action_type: "dismiss",
+  });
+  info("Pressing Go Back action on notification");
+  await BrowserTestUtils.waitForCondition(() => {
+    const notificationMsgBar = megalist.querySelector(
+      "notification-message-bar"
+    );
+    return !notificationMsgBar;
+  }, "Notification was not dismissed.");
+  ok(true, "Discard changes notification dismissed.");
+
+  info("Cancelling form again.");
+  cancelButton.buttonEl.click();
+  notifMsgBar = await checkNotificationAndTelemetry(
+    megalist,
+    "discard-changes",
+    1
+  );
+  ok(true, "Got discard changes notification");
+
+  info("Pressing Confirm action on notification");
+  checkNotificationInteractionTelemetry(
+    notifMsgBar,
+    "primary-action",
+    {
+      notification_detail: "discard_changes",
+      action_type: "confirm_discard_changes",
+    },
+    1
+  );
+  await checkAllLoginsRendered(megalist);
+  ok(true, "List view of logins is shown again");
+
+  info("Try closing sidebar while editing a login");
+  await waitForReauth(() => passwordCard.editBtn.click());
+  await BrowserTestUtils.waitForCondition(
+    () => megalist.querySelector("login-form"),
+    "Login form failed to render"
+  );
+
+  loginForm = megalist.querySelector("login-form");
+  setInputValue(loginForm, "login-username-field", login.username + "added");
+
+  SidebarController.hide();
+  notifMsgBar = await checkNotificationAndTelemetry(
+    megalist,
+    "discard-changes",
+    2
+  );
+  ok(true, "Got discard changes notification when closing sidebar");
+
+  info("Sidebar should close if discard changes is confirmed");
+  checkNotificationInteractionTelemetry(
+    notifMsgBar,
+    "primary-action",
+    {
+      notification_detail: "discard_changes",
+      action_type: "confirm_discard_changes",
+    },
+    1
+  );
+
+  await BrowserTestUtils.waitForCondition(() => {
+    return !SidebarController.isOpen;
+  }, "Sidebar did not close.");
+  ok(!SidebarController.isOpen, "Sidebar closed");
+
+  LoginTestUtils.clearData();
+});
+
+add_task(async function test_update_login_without_changes() {
+  const canTestOSAuth = await resetTelemetryIfKeyStoreTestable();
+  if (!canTestOSAuth) {
+    return;
+  }
+
+  Services.fog.testResetFOG();
+  await Services.fog.testFlushAllChildren();
 
   const login = TEST_LOGIN_1;
   await LoginTestUtils.addLogin(login);
@@ -140,34 +266,8 @@ add_task(async function test_update_login_discard_changes() {
     "moz-button[data-l10n-id=login-item-cancel-button]"
   );
   cancelButton.buttonEl.click();
-  await waitForNotification(megalist, "discard-changes");
-  ok(true, "Got discard changes notification");
+  await ensureNoNotifications(megalist, "discard-changes");
 
-  info("Pressing Go Back action on notification");
-  let notificationMsgBar = megalist.querySelector("notification-message-bar");
-  const goBackActionButton = notificationMsgBar.shadowRoot.querySelector(
-    "moz-button[type=default]"
-  );
-  goBackActionButton.click();
-  await BrowserTestUtils.waitForCondition(() => {
-    const notificationMsgBar = megalist.querySelector(
-      "notification-message-bar"
-    );
-    return !notificationMsgBar;
-  }, "Notification was not dismissed.");
-  ok(true, "Discard changes notification dismissed.");
-
-  info("Cancelling form again.");
-  cancelButton.buttonEl.click();
-  await waitForNotification(megalist, "discard-changes");
-  ok(true, "Got discard changes notification");
-
-  info("Pressing Confirm action on notification");
-  notificationMsgBar = megalist.querySelector("notification-message-bar");
-  let confirmButton = notificationMsgBar.shadowRoot.querySelector(
-    "moz-button[type=destructive]"
-  );
-  confirmButton.click();
   await checkAllLoginsRendered(megalist);
   ok(true, "List view of logins is shown again");
 
@@ -178,19 +278,56 @@ add_task(async function test_update_login_discard_changes() {
     "Login form failed to render"
   );
   SidebarController.hide();
-  await waitForNotification(megalist, "discard-changes");
-  ok(true, "Got discard changes notification when closing sidebar");
 
-  info("Sidebar should close if discard changes is confirmed");
-  notificationMsgBar = megalist.querySelector("notification-message-bar");
-  confirmButton = notificationMsgBar.shadowRoot.querySelector(
-    "moz-button[type=destructive]"
-  );
-  confirmButton.click();
   await BrowserTestUtils.waitForCondition(() => {
     return !SidebarController.isOpen;
   }, "Sidebar did not close.");
   ok(!SidebarController.isOpen, "Sidebar closed");
 
   LoginTestUtils.clearData();
+});
+
+add_task(async function test_update_login_username_notification() {
+  if (!OSKeyStoreTestUtils.canTestOSKeyStoreLogin()) {
+    ok(true, "Cannot test OSAuth.");
+    return;
+  }
+
+  SidebarController.hide();
+
+  info("Add login with no username");
+  const login = LoginTestUtils.testData.formLogin({
+    username: "",
+    password: "pass1",
+    origin: "https://blahblah.com",
+  });
+  await LoginTestUtils.addLogin(login);
+
+  const megalist = await openPasswordsSidebar();
+  await checkAllLoginsRendered(megalist);
+
+  const passwordCard = megalist.querySelector("password-card");
+  await waitForReauth(() => passwordCard.editBtn.click());
+
+  await BrowserTestUtils.waitForCondition(
+    () => megalist.querySelector("login-form"),
+    "Login form failed to render"
+  );
+
+  const newUsername = "new_username";
+  const loginForm = megalist.querySelector("login-form");
+  info("Updating login.");
+  setInputValue(loginForm, "login-username-field", newUsername);
+
+  const saveButton = loginForm.shadowRoot.querySelector(
+    "moz-button[type=primary]"
+  );
+  info("Submitting form.");
+  saveButton.buttonEl.click();
+
+  await waitForNotification(megalist, "update-username-success");
+  ok(true, "Got correct username updated notification.");
+
+  LoginTestUtils.clearData();
+  SidebarController.hide();
 });

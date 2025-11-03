@@ -19,10 +19,12 @@
      * Tests that the exposed properties of the component are reflected
      * as expected in the shadow DOM.
      */
-    add_task(async function test_properties() {
+    add_task(async function test_exposed_properties() {
       let message = document.createElement("fxa-menu-message");
       const TEST_IMAGE_URL = "chrome://activity-stream/content/data/content/assets/fox-doodle-waving-static.png";
       message.imageURL = TEST_IMAGE_URL;
+      const TEST_LOGO_URL = "chrome://branding/content/about-logo.svg";
+      message.logoURL = TEST_LOGO_URL;
       const TEST_BUTTON_TEXT = "Howdy, partner! Sign up!";
       message.buttonText = TEST_BUTTON_TEXT;
       const PRIMARY_TEXT = "This is the primary text";
@@ -35,17 +37,28 @@
       await message.updateComplete;
 
       let shadow = message.shadowRoot;
-      let image = shadow.querySelector("img");
-      is(image.src, TEST_IMAGE_URL, "The img element got the expected URL");
+      let image = shadow.querySelector("#illustration");
+      is(image.src, TEST_IMAGE_URL, "The illustration img element got the expected URL");
 
-      let button = shadow.querySelector("#sign-up-button");
-      is(button.textContent, TEST_BUTTON_TEXT, "The sign-up button got the right text.");
+      let logo = shadow.querySelector("#logo");
+      is(logo.src, TEST_LOGO_URL, "The logo element got the expected URL");
+
+      let button = shadow.querySelector("#primary-button");
+      is(button.textContent.trim(), TEST_BUTTON_TEXT, "The primary button got the right text.");
 
       let primaryText = shadow.querySelector("#primary");
       is(primaryText.textContent, PRIMARY_TEXT, "The primary text was correct.");
 
       let secondaryText = shadow.querySelector("#secondary");
       is(secondaryText.textContent, SECONDARY_TEXT, "The secondary text was correct.");
+
+      let container = shadow.querySelector("#container");
+      is(container.getAttribute("layout"), "column", "The layout should default to 'column' when no layout is explicitly set.");
+
+      const TEST_ROW_LAYOUT = "row";
+      message.layout = TEST_ROW_LAYOUT
+      await message.updateComplete;
+      is(container.getAttribute("layout"), TEST_ROW_LAYOUT, "The layout attribute should update to 'row' when set.");
 
       message.remove();
     });
@@ -54,7 +67,7 @@
      * Tests that the buttons exposed by the component emit the expected
      * events.
      */
-    add_task(async function test_properties() {
+    add_task(async function test_button_properties() {
       let message = document.createElement("fxa-menu-message");
       const TEST_BUTTON_TEXT = "Howdy, partner! Sign up!";
       message.buttonText = TEST_BUTTON_TEXT;
@@ -65,26 +78,26 @@
 
       let shadow = message.shadowRoot;
 
-      let signUpEventPromise = BrowserTestUtils.waitForEvent(message, "FxAMenuMessage:SignUp");
-      let signUpButton = shadow.querySelector("#sign-up-button");
-      signUpButton.click();
-      await signUpEventPromise;
-      ok(true, "Got the FxAMenuMessage:SignUp event");
+      let primaryEventPromise = BrowserTestUtils.waitForEvent(message, "MenuMessage:PrimaryButton");
+      let primaryButton = shadow.querySelector("#primary-button");
+      primaryButton.click();
+      await primaryEventPromise;
+      ok(true, "Got the MenuMessage:PrimaryButton event");
 
-      let closeEventPromise = BrowserTestUtils.waitForEvent(message, "FxAMenuMessage:Close");
+      let closeEventPromise = BrowserTestUtils.waitForEvent(message, "MenuMessage:Close");
       let closeButton = shadow.querySelector("#close-button");
       closeButton.click();
       await closeEventPromise;
-      ok(true, "Got the FxAMenuMessage:Close event");
+      ok(true, "Got the MenuMessage:Close event");
 
       message.remove();
     });
 
     /**
-     * Tests that the sign-up button is focused by default, and that focus
+     * Tests that the primary button is focused by default, and that focus
      * can be changed via the keyboard.
      */
-    add_task(async function test_focus() {
+    add_task(async function test_primary_button_focus() {
       let message = document.createElement("fxa-menu-message");
       const TEST_BUTTON_TEXT = "Howdy, partner! Sign up!";
       message.buttonText = TEST_BUTTON_TEXT;
@@ -96,8 +109,8 @@
       message.focus();
 
       let shadow = message.shadowRoot;
-      let signUpButton = shadow.querySelector("#sign-up-button");
-      is(shadow.activeElement, signUpButton, "Sign-up button is focused by default.");
+      let primaryButton = shadow.querySelector("#primary-button");
+      is(shadow.activeElement, primaryButton, "primary button is focused by default.");
 
       let closeButton = shadow.querySelector("#close-button");
       const FOCUS_CHANGING_KEYS = [
@@ -113,9 +126,9 @@
         is(shadow.activeElement, closeButton, "Close button is now focused.");
 
         synthesizeKey(`KEY_${keyName}`);
-        // And pressing the same key should swap focus back to the sign-up
+        // And pressing the same key should swap focus back to the primary
         // button.
-        is(shadow.activeElement, signUpButton, "Sign-up button is now focused.");
+        is(shadow.activeElement, primaryButton, "primary button is now focused.");
       }
 
       message.remove();
@@ -125,7 +138,7 @@
      * Tests that setting no imageURL makes it so that the image element is
      * not visible, and setting one makes it visible.
      */
-    add_task(async function test_focus() {
+    add_task(async function test_image_visibility() {
       let message = document.createElement("fxa-menu-message");
       const TEST_BUTTON_TEXT = "Howdy, partner! Sign up!";
       message.buttonText = TEST_BUTTON_TEXT;
@@ -144,36 +157,170 @@
       message.remove();
     });
 
+    async function testIllustrationOffset({
+      layout,
+      offsetVar,
+      cssProperty,
+      checkContainerOffset = false,
+    }) {
+      const TEST_DEFAULT_VALUE = "0px";
+      const TEST_CONTAINER_OFFSET = "10px";
+      const TEST_ILLUSTRATION_OFFSET = "123px";
+      const TEST_IMAGE_URL =
+        "chrome://activity-stream/content/data/content/assets/fox-doodle-waving-static.png";
+
+      let message = document.createElement("fxa-menu-message");
+      message.imageURL = TEST_IMAGE_URL;
+      if (layout) {
+        message.layout = layout;
+      }
+
+      document.getElementById("content").appendChild(message);
+      await message.updateComplete;
+
+      let illustrationContainer = message.shadowRoot.querySelector(
+        "#illustration-container"
+      );
+      ok(
+        !isHidden(illustrationContainer),
+        "Illustration container should not be hidden."
+      );
+
+      let computedStyle = window.getComputedStyle(illustrationContainer);
+      is(
+        computedStyle[cssProperty],
+        TEST_DEFAULT_VALUE,
+        "Illustration offset should default to 0px"
+      );
+
+      message.style.setProperty(offsetVar, TEST_ILLUSTRATION_OFFSET);
+      computedStyle = window.getComputedStyle(illustrationContainer);
+      is(
+        computedStyle[cssProperty],
+        TEST_ILLUSTRATION_OFFSET,
+        "Illustration offset should have been forwarded to the container."
+      );
+
+      if (checkContainerOffset) {
+        const container = message.shadowRoot.querySelector("#container");
+        let containerStyle = window.getComputedStyle(container);
+        is(
+          containerStyle.marginBlockEnd,
+          TEST_DEFAULT_VALUE,
+          "Container offset should default to 0px."
+        );
+        message.style.setProperty(
+          "--container-margin-block-end-offset",
+          TEST_CONTAINER_OFFSET
+        );
+        containerStyle = window.getComputedStyle(container);
+        is(
+          containerStyle.marginBlockEnd,
+          TEST_CONTAINER_OFFSET,
+          "Container offset should have been applied."
+        );
+      }
+      message.remove();
+    }
+
     /**
-     * Tests that setting the --illustration-margin-block-offset forwards that
-     * offset to the illustration container.
+     * Tests that setting the --illustration-margin-block-start-offset forwards that
+     * offset to the illustration container for 'column' layout.
      */
-     add_task(async function test_focus() {
-       let message = document.createElement("fxa-menu-message");
-       const TEST_IMAGE_URL = "chrome://activity-stream/content/data/content/assets/fox-doodle-waving-static.png";
-       message.imageURL = TEST_IMAGE_URL;
-
-       let content = document.getElementById("content");
-       content.appendChild(message);
-
-       await message.updateComplete;
-
-       let illustrationContainer = message.shadowRoot.querySelector("#illustration-container");
-       ok(!isHidden(illustrationContainer), "Illustration container should not be hidden.");
-       let messageStyle = window.getComputedStyle(illustrationContainer);
-       is(messageStyle.marginBlockStart, "0px", "Illustration offset should default to 0px.");
-
-       const TEST_OFFSET = "123px";
-       message.style.setProperty("--illustration-margin-block-offset", TEST_OFFSET);
-       messageStyle = window.getComputedStyle(illustrationContainer);
-       is(
-         messageStyle.marginBlockStart,
-         TEST_OFFSET,
-         "Illustration offset should have been forwarded to the container."
-       );
-
-       message.remove();
+    add_task(async function test_column_layout_illustration_offset() {
+      await testIllustrationOffset({
+        layout: null,
+        offsetVar: "--illustration-margin-block-start-offset",
+        cssProperty: "marginBlockStart",
+      });
     });
+
+    /**
+     * Tests that setting the --illustration-margin-block-end-offset forwards that
+     * offset to the illustration container for 'row' layout.
+     */
+    add_task(async function test_row_layout_illustration_offset() {
+      await testIllustrationOffset({
+        layout: "row",
+        offsetVar: "--illustration-margin-block-end-offset",
+        cssProperty: "marginBlockEnd",
+        checkContainerOffset: true,
+      });
+    });
+
+    /**
+     * Tests that the primary button supports a 'small' size and defaults to 'default'.
+     */
+     add_task(async function test_primary_button_size() {
+      let message = document.createElement("fxa-menu-message");
+      message.buttonText = "Test button";
+      document.getElementById("content").appendChild(message);
+      await message.updateComplete;
+
+      let shadow = message.shadowRoot;
+      let btn = shadow.querySelector("#primary-button");
+      is(btn.getAttribute("size"), "default", "Button size defaults to 'default'.");
+
+      message.primaryButtonSize = "small";
+      await message.updateComplete;
+      is(btn.getAttribute("size"), "small", "Button size updates to 'small'.");
+
+      message.remove();
+    });
+
+    /**
+     * Tests "simple" layout, which only displays primary text and primary button.
+     */
+    add_task(async function test_simple_layout() {
+      let message = document.createElement("fxa-menu-message");
+      message.layout = "simple";
+      message.buttonText = "Set as default";
+      message.primaryText = "Firefox is not your default browser";
+      message.secondaryText = "You should not see me!";
+      // Provide URLs to ensure imgage exist but are hidden by the CSS
+      message.logoURL =
+        "chrome://branding/content/about-logo.svg";
+      message.imageURL =
+        "chrome://browser/content/asrouter/assets/fox-with-devices.svg";
+
+      document.getElementById("content").appendChild(message);
+      await message.updateComplete;
+      const shadow = message.shadowRoot;
+      const container = shadow.querySelector("#container");
+      is(
+        container.getAttribute("layout"),
+        "simple",
+        "Layout for container is 'simple'."
+      );
+
+      const primary = shadow.querySelector("#primary");
+      ok(!isHidden(primary), "Primary text is visible.");
+      const btn = shadow.querySelector("#primary-button");
+      ok(!isHidden(btn), "Primary button is visible.");
+
+      const closeBtn = shadow.querySelector("#close-button");
+      is(
+        getComputedStyle(closeBtn).display,
+        "none",
+        "Close button is hidden."
+      );
+
+      const secondary = shadow.querySelector("#secondary");
+      is(
+        getComputedStyle(secondary).display,
+        "none",
+        "Secondary text is hidden."
+      );
+
+      for (const img of shadow.querySelectorAll("img")) {
+        is(
+          getComputedStyle(img).display,
+          "none",
+          "Images are hidden."
+        );
+      }
+      message.remove();
+   });
   </script>
 </head>
 <body>

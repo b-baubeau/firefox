@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
@@ -10,9 +8,9 @@ Create a Legacy Telemetry event definition for the provided, named Glean event m
 
 import re
 import sys
+from collections.abc import Sequence
 from os import path
 from pathlib import Path
-from typing import Sequence
 
 import yaml
 from glean_parser import parser, util

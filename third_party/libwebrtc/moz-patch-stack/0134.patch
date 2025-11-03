@@ -1,31 +1,22 @@
 From: Michael Froman <mfroman@mozilla.com>
-Date: Tue, 29 Oct 2024 18:20:00 +0000
-Subject: Bug 1925119 - add dcsctp to libwebrtc build. r=bwc,webrtc-reviewers
+Date: Fri, 7 Feb 2025 16:26:00 -0600
+Subject: Bug 1942428 - (fix-e500d46600) upstream removed p2p:rtc_p2p
 
-Differential Revision: https://phabricator.services.mozilla.com/D225892
-Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/90a33b06e51017d25542a95c2a460bfed41c553b
+Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/0155a8718d5d7f23b8391a1d04b1196e30127dad
 ---
- BUILD.gn | 3 ++-
- 1 file changed, 2 insertions(+), 1 deletion(-)
+ BUILD.gn | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/BUILD.gn b/BUILD.gn
-index b76c638530..3522fe4045 100644
+index f9e571a1f2..4cefd5bb47 100644
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -567,6 +567,7 @@ if (!build_with_chromium) {
-       "call",
-       "common_audio",
-       "common_video",
-+      ":dcsctp",
-       "logging:rtc_event_log_api",
-       "media",
-       "modules",
-@@ -884,7 +885,7 @@ if (rtc_include_tests && !build_with_chromium) {
- # Build target for standalone dcsctp
- rtc_static_library("dcsctp") {
-   # Only the root target should depend on this.
--  visibility = [ "//:default" ]
-+  visibility = [ "//:default", "//libwebrtc:webrtc" ]
-   sources = []
-   complete_static_lib = true
-   suppressed_configs += [ "//chromium/build/config/compiler:thin_archive" ]
+@@ -603,7 +603,7 @@ if (!build_with_chromium) {
+         "api/video_codecs:video_encoder_factory_template_libvpx_vp9_adapter",
+         "api/video_codecs:video_encoder_factory_template_open_h264_adapter",
+         "logging:rtc_event_log_api",
+-        "p2p:rtc_p2p",
++#        "p2p:rtc_p2p",
+         "pc:libjingle_peerconnection",
+         "pc:rtc_pc",
+         "sdk",

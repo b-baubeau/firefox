@@ -129,6 +129,13 @@ void MacroAssembler::andPtr(Register src, Register dest) { andl(src, dest); }
 
 void MacroAssembler::andPtr(Imm32 imm, Register dest) { andl(imm, dest); }
 
+void MacroAssembler::andPtr(Imm32 imm, Register src, Register dest) {
+  if (src != dest) {
+    movl(src, dest);
+  }
+  andl(imm, dest);
+}
+
 void MacroAssembler::and64(Imm64 imm, Register64 dest) {
   if (imm.low().value != int32_t(0xFFFFFFFF)) {
     andl(imm.low(), dest.low);
@@ -160,6 +167,13 @@ void MacroAssembler::orPtr(Register src, Register dest) { orl(src, dest); }
 
 void MacroAssembler::orPtr(Imm32 imm, Register dest) { orl(imm, dest); }
 
+void MacroAssembler::orPtr(Imm32 imm, Register src, Register dest) {
+  if (src != dest) {
+    movl(src, dest);
+  }
+  orl(imm, dest);
+}
+
 void MacroAssembler::and64(Register64 src, Register64 dest) {
   andl(src.low, dest.low);
   andl(src.high, dest.high);
@@ -178,6 +192,13 @@ void MacroAssembler::xor64(Register64 src, Register64 dest) {
 void MacroAssembler::xorPtr(Register src, Register dest) { xorl(src, dest); }
 
 void MacroAssembler::xorPtr(Imm32 imm, Register dest) { xorl(imm, dest); }
+
+void MacroAssembler::xorPtr(Imm32 imm, Register src, Register dest) {
+  if (src != dest) {
+    movl(src, dest);
+  }
+  xorl(imm, dest);
+}
 
 // ===============================================================
 // Swap instructions
@@ -257,6 +278,10 @@ void MacroAssembler::subPtr(Register src, const Address& dest) {
 
 void MacroAssembler::subPtr(Imm32 imm, Register dest) { subl(imm, dest); }
 
+void MacroAssembler::subPtr(ImmWord imm, Register dest) {
+  subl(Imm32(imm.value), dest);
+}
+
 void MacroAssembler::subPtr(const Address& addr, Register dest) {
   subl(Operand(addr), dest);
 }
@@ -310,6 +335,10 @@ void MacroAssembler::mulHighUnsigned32(Imm32 imm, Register src, Register dest) {
 
 void MacroAssembler::mulPtr(Register rhs, Register srcDest) {
   imull(rhs, srcDest);
+}
+
+void MacroAssembler::mulPtr(ImmWord rhs, Register srcDest) {
+  imull(Imm32(rhs.value), srcDest);
 }
 
 // Note: this function clobbers eax and edx.
@@ -425,6 +454,10 @@ void MacroAssembler::lshiftPtr(Imm32 imm, Register dest) {
   lshift32(imm, dest);
 }
 
+void MacroAssembler::lshiftPtr(Imm32 imm, Register src, Register dest) {
+  lshift32(imm, src, dest);
+}
+
 void MacroAssembler::lshiftPtr(Register shift, Register srcDest) {
   lshift32(shift, srcDest);
 }
@@ -469,6 +502,10 @@ void MacroAssembler::rshiftPtr(Imm32 imm, Register dest) {
   rshift32(imm, dest);
 }
 
+void MacroAssembler::rshiftPtr(Imm32 imm, Register src, Register dest) {
+  rshift32(imm, src, dest);
+}
+
 void MacroAssembler::rshiftPtr(Register shift, Register srcDest) {
   rshift32(shift, srcDest);
 }
@@ -511,6 +548,11 @@ void MacroAssembler::rshift64(Register shift, Register64 srcDest) {
 
 void MacroAssembler::rshiftPtrArithmetic(Imm32 imm, Register dest) {
   rshift32Arithmetic(imm, dest);
+}
+
+void MacroAssembler::rshiftPtrArithmetic(Imm32 imm, Register src,
+                                         Register dest) {
+  rshift32Arithmetic(imm, src, dest);
 }
 
 void MacroAssembler::rshiftPtrArithmetic(Register shift, Register srcDest) {
@@ -1039,7 +1081,8 @@ void MacroAssembler::branchTestMagic(Condition cond, const Address& valaddr,
   bind(&notMagic);
 }
 
-void MacroAssembler::branchTestValue(Condition cond, const BaseIndex& lhs,
+template <typename T>
+void MacroAssembler::branchTestValue(Condition cond, const T& lhs,
                                      const ValueOperand& rhs, Label* label) {
   MOZ_ASSERT(cond == Assembler::Equal || cond == Assembler::NotEqual);
 
@@ -1305,6 +1348,38 @@ void MacroAssembler::fallibleUnboxPtr(const Address& src, Register dest,
 void MacroAssembler::fallibleUnboxPtr(const BaseIndex& src, Register dest,
                                       JSValueType type, Label* fail) {
   fallibleUnboxPtrImpl(src, dest, type, fail);
+}
+
+void MacroAssembler::min32(Register lhs, Register rhs, Register dest) {
+  minMax32(lhs, rhs, dest, /* isMax = */ false);
+}
+
+void MacroAssembler::min32(Register lhs, Imm32 rhs, Register dest) {
+  minMax32(lhs, rhs, dest, /* isMax = */ false);
+}
+
+void MacroAssembler::max32(Register lhs, Register rhs, Register dest) {
+  minMax32(lhs, rhs, dest, /* isMax = */ true);
+}
+
+void MacroAssembler::max32(Register lhs, Imm32 rhs, Register dest) {
+  minMax32(lhs, rhs, dest, /* isMax = */ true);
+}
+
+void MacroAssembler::minPtr(Register lhs, Register rhs, Register dest) {
+  minMax32(lhs, rhs, dest, /* isMax = */ false);
+}
+
+void MacroAssembler::minPtr(Register lhs, ImmWord rhs, Register dest) {
+  minMax32(lhs, Imm32(rhs.value), dest, /* isMax = */ false);
+}
+
+void MacroAssembler::maxPtr(Register lhs, Register rhs, Register dest) {
+  minMax32(lhs, rhs, dest, /* isMax = */ true);
+}
+
+void MacroAssembler::maxPtr(Register lhs, ImmWord rhs, Register dest) {
+  minMax32(lhs, Imm32(rhs.value), dest, /* isMax = */ true);
 }
 
 //}}} check_macroassembler_style

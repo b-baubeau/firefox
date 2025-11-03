@@ -4,13 +4,10 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::{
-    mem,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-use neqo_common::{qtrace, Encoder};
-use test_fixture::{now, split_datagram};
+use neqo_common::{qtrace, qwarn, Encoder};
+use test_fixture::now;
 
 use super::{
     super::{Connection, ConnectionParameters, IdleTimeout, Output, State},
@@ -19,10 +16,11 @@ use super::{
     AT_LEAST_PTO, DEFAULT_STREAM_DATA,
 };
 use crate::{
-    packet::PacketBuilder,
+    packet::{self, PACKET_LIMIT},
+    recovery,
     stats::FrameStats,
     stream_id::{StreamId, StreamType},
-    tparams::{self, TransportParameter},
+    tparams::{TransportParameter, TransportParameterId},
     tracking::PacketNumberSpace,
 };
 
@@ -44,10 +42,10 @@ fn test_idle_timeout(client: &mut Connection, server: &mut Connection, timeout: 
     assert_eq!(res, Output::Callback(timeout));
 
     // Still connected after timeout-1 seconds. Idle timer not reset
-    mem::drop(client.process_output(now + timeout.checked_sub(Duration::from_secs(1)).unwrap()));
+    drop(client.process_output(now + timeout.checked_sub(Duration::from_secs(1)).unwrap()));
     assert!(matches!(client.state(), State::Confirmed));
 
-    mem::drop(client.process_output(now + timeout));
+    drop(client.process_output(now + timeout));
 
     // Not connected after timeout.
     assert!(matches!(client.state(), State::Closed(_)));
@@ -99,8 +97,8 @@ fn asymmetric_idle_timeout() {
     server
         .tps
         .borrow_mut()
-        .local
-        .set_integer(tparams::IDLE_TIMEOUT, LOWER_TIMEOUT_MS);
+        .local_mut()
+        .set_integer(TransportParameterId::IdleTimeout, LOWER_TIMEOUT_MS);
     server.idle_timeout = IdleTimeout::new(LOWER_TIMEOUT);
 
     // Now connect and force idleness manually.
@@ -138,7 +136,7 @@ fn tiny_idle_timeout() {
     // Overwrite the default at the server.
     server
         .set_local_tparam(
-            tparams::IDLE_TIMEOUT,
+            TransportParameterId::IdleTimeout,
             TransportParameter::Integer(LOWER_TIMEOUT_MS),
         )
         .unwrap();
@@ -220,10 +218,10 @@ fn idle_send_packet2() {
 
     // First transmission at t=GAP.
     now += GAP;
-    mem::drop(send_something(&mut client, now));
+    drop(send_something(&mut client, now));
 
     // Second transmission at t=2*GAP.
-    mem::drop(send_something(&mut client, now + GAP));
+    drop(send_something(&mut client, now + GAP));
     assert!((GAP * 2 + DELTA) < default_timeout());
 
     // Still connected just before GAP + default_timeout().
@@ -266,16 +264,16 @@ fn idle_recv_packet() {
     assert_eq!(server.stream_send(stream, b"world").unwrap(), 5);
     let out = server.process_output(now);
     assert_ne!(out.as_dgram_ref(), None);
-    mem::drop(client.process(out.dgram(), now));
+    drop(client.process(out.dgram(), now));
     assert!(matches!(client.state(), State::Confirmed));
 
     // Add a little less than the idle timeout and we're still connected.
     now += default_timeout() - FUDGE;
-    mem::drop(client.process_output(now));
+    drop(client.process_output(now));
     assert!(matches!(client.state(), State::Confirmed));
 
     now += FUDGE;
-    mem::drop(client.process_output(now));
+    drop(client.process_output(now));
 
     assert!(matches!(client.state(), State::Closed(_)));
 }
@@ -288,14 +286,16 @@ fn idle_caching() {
     let mut client = default_client();
     let mut server = default_server();
     let start = now();
-    let mut builder = PacketBuilder::short(Encoder::new(), false, None::<&[u8]>);
+    let mut builder = packet::Builder::short(Encoder::new(), false, None::<&[u8]>, PACKET_LIMIT);
 
     // Perform the first round trip, but drop the Initial from the server.
     // The client then caches the Handshake packet.
     let dgram = client.process_output(start).dgram();
-    let dgram = server.process(dgram, start).dgram();
-    let (_, handshake) = split_datagram(&dgram.unwrap());
-    client.process_input(handshake.unwrap(), start);
+    let dgram2 = client.process_output(start).dgram();
+    server.process_input(dgram.unwrap(), start);
+    let server_initial = server.process(dgram2, start).dgram().unwrap();
+    let server_handshake = server.process_output(start).dgram().unwrap();
+    client.process_input(server_handshake, start);
 
     // Perform an exchange and keep the connection alive.
     let middle = start + AT_LEAST_PTO;
@@ -303,21 +303,23 @@ fn idle_caching() {
     let dgram = client.process_output(middle).dgram();
 
     // Get the server to send its first probe and throw that away.
-    mem::drop(server.process_output(middle).dgram());
+    drop(server.process_output(middle).dgram());
     // Now let the server process the RTX'ed client Initial.  This causes the server
     // to send CRYPTO frames again, so manually extract and discard those.
     server.process_input(dgram.unwrap(), middle);
-    let mut tokens = Vec::new();
-    server.crypto.streams.write_frame(
+    let mut tokens = recovery::Tokens::new();
+    server.crypto.streams_mut().write_frame(
         PacketNumberSpace::Initial,
+        server.conn_params.sni_slicing_enabled(),
         &mut builder,
         &mut tokens,
         &mut FrameStats::default(),
     );
     assert_eq!(tokens.len(), 1);
     tokens.clear();
-    server.crypto.streams.write_frame(
+    server.crypto.streams_mut().write_frame(
         PacketNumberSpace::Initial,
+        server.conn_params.sni_slicing_enabled(),
         &mut builder,
         &mut tokens,
         &mut FrameStats::default(),
@@ -327,22 +329,19 @@ fn idle_caching() {
 
     // Now only allow the Initial packet from the server through;
     // it shouldn't contain a CRYPTO frame.
-    let (initial, _) = split_datagram(&dgram.unwrap());
     let crypto_before_c = client.stats().frame_rx.crypto;
     let ack_before = client.stats().frame_rx.ack;
-    client.process_input(initial, middle);
+    client.process_input(dgram.unwrap(), middle);
     assert_eq!(client.stats().frame_rx.crypto, crypto_before_c);
     assert_eq!(client.stats().frame_rx.ack, ack_before + 1);
 
     let end = start + default_timeout() + (AT_LEAST_PTO / 2);
     // Now let the server Initial through, with the CRYPTO frame.
-    let dgram = server.process_output(end).dgram();
-    let (initial, _) = split_datagram(&dgram.unwrap());
-    neqo_common::qwarn!("client ingests initial, finally");
-    mem::drop(client.process(Some(initial), end));
+    qwarn!("client ingests initial, finally");
+    drop(client.process(Some(server_initial), end));
     maybe_authenticate(&mut client);
-    let dgram = client.process_output(end).dgram();
-    let dgram = server.process(dgram, end).dgram();
+    let dgram = client.process_output(end).dgram().unwrap();
+    let dgram = server.process(Some(dgram), end).dgram();
     client.process_input(dgram.unwrap(), end);
     assert_eq!(*client.state(), State::Confirmed);
     assert_eq!(*server.state(), State::Confirmed);
@@ -359,7 +358,7 @@ fn create_stream_idle_rtt(
 ) -> (Instant, StreamId) {
     let check_idle = |endpoint: &mut Connection, now: Instant| {
         let delay = endpoint.process_output(now).callback();
-        qtrace!([endpoint], "idle timeout {:?}", delay);
+        qtrace!("[{endpoint}] idle timeout {delay:?}");
         if rtt < default_timeout() / 4 {
             assert_eq!(default_timeout(), delay);
         } else {
@@ -474,7 +473,7 @@ fn keep_alive_lost() {
     assert!(client.process(out, now).dgram().is_none());
 
     // TODO: if we run server.process with current value of now, the server will
-    // return some small timeout for the recovry although it does not have
+    // return some small timeout for the recovery although it does not have
     // any outstanding data. Therefore we call it after AT_LEAST_PTO.
     now += AT_LEAST_PTO;
     assert_idle(&mut server, now, keep_alive_timeout() - AT_LEAST_PTO);
@@ -640,7 +639,7 @@ fn keep_alive_large_rtt() {
     for endpoint in &mut [client, server] {
         endpoint.stream_keep_alive(stream, true).unwrap();
         let delay = endpoint.process_output(now).callback();
-        qtrace!([endpoint], "new delay {:?}", delay);
+        qtrace!("[{endpoint}] new delay {delay:?}");
         assert!(delay > keep_alive_timeout());
         assert!(delay > rtt);
     }
@@ -662,7 +661,7 @@ fn keep_alive_uni() {
     server.stream_keep_alive(stream, true).unwrap();
 }
 
-/// Test a keep-alive ping is send if there are outstading ack-eliciting packets and that
+/// Test a keep-alive ping is send if there are outstanding ack-eliciting packets and that
 /// the connection is closed after the idle timeout passes.
 #[test]
 fn keep_alive_with_ack_eliciting_packet_lost() {
@@ -672,7 +671,7 @@ fn keep_alive_with_ack_eliciting_packet_lost() {
     // + 2pto) After handshake all packets will be lost. The following steps will happen after
     // the handshake:
     //  - data will be sent on a stream that is marked for keep-alive, (at start time)
-    //  - PTO timer will trigger first, and the data will be retransmited toghether with a PING, (at
+    //  - PTO timer will trigger first, and the data will be retransmitted together with a PING, (at
     //    the start time + pto)
     //  - keep-alive timer will trigger and a keep-alive PING will be sent, (at the start time +
     //    IDLE_TIMEOUT / 2)
@@ -680,7 +679,13 @@ fn keep_alive_with_ack_eliciting_packet_lost() {
     //  - Idle time out  will trigger (at the timeout + IDLE_TIMEOUT)
     const IDLE_TIMEOUT: Duration = Duration::from_millis(6000);
 
-    let mut client = new_client(ConnectionParameters::default().idle_timeout(IDLE_TIMEOUT));
+    // This test makes too many assumptions about single-packet flights and PTOs for multi-packet
+    // MLKEM flights to work.
+    let mut client = new_client(
+        ConnectionParameters::default()
+            .idle_timeout(IDLE_TIMEOUT)
+            .mlkem(false),
+    );
     let mut server = default_server();
     let mut now = connect_rtt_idle(&mut client, &mut server, RTT);
     // connect_rtt_idle increase now by RTT / 2;
@@ -738,6 +743,40 @@ fn keep_alive_with_ack_eliciting_packet_lost() {
     let out = client.process_output(now);
     assert!(matches!(out, Output::None));
     assert!(matches!(client.state(), State::Closed(_)));
+}
+
+#[test]
+fn keep_alive_no_unnecessary_ping() {
+    const RTT: Duration = Duration::from_millis(500); // PTO will be ~1.1125s
+
+    let mut client = default_client();
+    let mut server = default_server();
+    let mut now = connect_rtt_idle(&mut client, &mut server, RTT);
+
+    // Create a stream and send data on it that will be lost.
+    let stream = client.stream_create(StreamType::BiDi).unwrap();
+    client.stream_keep_alive(stream, true).unwrap();
+    _ = client.stream_send(stream, DEFAULT_STREAM_DATA).unwrap();
+    let _lost_packet = client.process_output(now).dgram();
+
+    // Client returns PTO timer.
+    assert!(matches!(client.process_output(now), Output::Callback(_)));
+
+    // Wait for idle timeout. This includes PTO. Thus both PTO and idle timeout
+    // are firing now.
+    now += default_timeout() / 2;
+    let retransmit = client.process_output(now).dgram();
+    assert!(retransmit.is_some());
+    let pings_before = client.stats().frame_tx.ping;
+    let pto_ping = client.process_output(now).dgram();
+    assert!(pto_ping.is_some());
+    assert_eq!(client.stats().frame_tx.ping, pings_before + 1);
+
+    // Expect no additional idle timeout ping, given that a PTO ping was just
+    // sent. I.e. expect idle timer to piggy back on PTO ping.
+    let pings_before = client.stats().frame_tx.ping;
+    assert!(client.process_output(now).dgram().is_none());
+    assert_eq!(client.stats().frame_tx.ping, pings_before);
 }
 
 #[test]

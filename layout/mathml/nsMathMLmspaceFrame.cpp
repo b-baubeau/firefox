@@ -6,11 +6,12 @@
 
 #include "nsMathMLmspaceFrame.h"
 
-#include "mozilla/dom/MathMLElement.h"
+#include <algorithm>
+
 #include "mozilla/PresShell.h"
+#include "mozilla/dom/MathMLElement.h"
 #include "mozilla/gfx/2D.h"
 #include "nsLayoutUtils.h"
-#include <algorithm>
 
 using namespace mozilla;
 
@@ -30,7 +31,7 @@ nsMathMLmspaceFrame::~nsMathMLmspaceFrame() = default;
 
 nsresult nsMathMLmspaceFrame::AttributeChanged(int32_t aNameSpaceID,
                                                nsAtom* aAttribute,
-                                               int32_t aModType) {
+                                               AttrModType aModType) {
   if (aNameSpaceID == kNameSpaceID_None) {
     bool hasDirtyAttributes = false;
     IntrinsicDirty intrinsicDirty = IntrinsicDirty::None;
@@ -41,7 +42,7 @@ nsresult nsMathMLmspaceFrame::AttributeChanged(int32_t aNameSpaceID,
     } else if (aAttribute == nsGkAtoms::height) {
       mHeight.mState = Attribute::ParsingState::Dirty;
       hasDirtyAttributes = true;
-    } else if (aAttribute == nsGkAtoms::depth_) {
+    } else if (aAttribute == nsGkAtoms::depth) {
       mDepth.mState = Attribute::ParsingState::Dirty;
       hasDirtyAttributes = true;
     }
@@ -77,8 +78,7 @@ nscoord nsMathMLmspaceFrame::CalculateAttributeValue(nsAtom* aAtom,
       aAttribute.mValue.GetUnit() == eCSSUnit_Percent) {
     return 0;
   }
-  return CalcLength(PresContext(), mComputedStyle, aAttribute.mValue,
-                    aFontSizeInflation);
+  return CalcLength(aAttribute.mValue, aFontSizeInflation, this);
 }
 
 nsresult nsMathMLmspaceFrame::Place(DrawTarget* aDrawTarget,
@@ -98,7 +98,7 @@ nsresult nsMathMLmspaceFrame::Place(DrawTarget* aDrawTarget,
   nscoord height =
       CalculateAttributeValue(nsGkAtoms::height, mHeight, 0, fontSizeInflation);
   nscoord depth =
-      CalculateAttributeValue(nsGkAtoms::depth_, mDepth, 0, fontSizeInflation);
+      CalculateAttributeValue(nsGkAtoms::depth, mDepth, 0, fontSizeInflation);
 
   mBoundingMetrics = nsBoundingMetrics();
   mBoundingMetrics.width = width;

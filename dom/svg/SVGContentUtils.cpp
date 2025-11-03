@@ -9,33 +9,33 @@
 #include "SVGContentUtils.h"
 
 // Keep others in (case-insensitive) order:
+#include "SVGAnimatedPreserveAspectRatio.h"
+#include "SVGGeometryProperty.h"
+#include "SVGOuterSVGFrame.h"
+#include "SVGPathData.h"
+#include "SVGPathElement.h"
 #include "gfx2DGlue.h"
 #include "gfxMatrix.h"
 #include "gfxPlatform.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/dom/SVGSVGElement.h"
+#include "mozilla/ComputedStyle.h"
+#include "mozilla/FloatingPoint.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/SVGContextPaint.h"
 #include "mozilla/SVGUtils.h"
 #include "mozilla/TextUtils.h"
+#include "mozilla/dom/SVGSVGElement.h"
+#include "mozilla/gfx/2D.h"
+#include "mozilla/gfx/Types.h"
 #include "nsComputedDOMStyle.h"
 #include "nsContainerFrame.h"
+#include "nsContentUtils.h"
 #include "nsFontMetrics.h"
 #include "nsIFrame.h"
 #include "nsIScriptError.h"
 #include "nsLayoutUtils.h"
 #include "nsMathUtils.h"
 #include "nsWhitespaceTokenizer.h"
-#include "SVGAnimatedPreserveAspectRatio.h"
-#include "SVGGeometryProperty.h"
-#include "nsContentUtils.h"
-#include "mozilla/gfx/Types.h"
-#include "mozilla/FloatingPoint.h"
-#include "mozilla/ComputedStyle.h"
-#include "SVGOuterSVGFrame.h"
-#include "SVGPathData.h"
-#include "SVGPathElement.h"
 
 using namespace mozilla;
 using namespace mozilla::dom;
@@ -389,13 +389,16 @@ nsresult SVGContentUtils::ReportToConsole(const Document* doc,
                                          aWarning, aParams);
 }
 
-bool SVGContentUtils::EstablishesViewport(const nsIContent* aContent) {
-  // Although SVG 1.1 states that <image> is an element that establishes a
-  // viewport, this is really only for the document it references, not
-  // for any child content, which is what this function is used for.
-  return aContent &&
-         aContent->IsAnyOfSVGElements(nsGkAtoms::svg, nsGkAtoms::foreignObject,
-                                      nsGkAtoms::symbol);
+static bool EstablishesViewport(const nsIContent* aContent) {
+  MOZ_ASSERT(aContent, "Expecting aContent to be non-null");
+
+  // A symbol element only establishes a viewport if it is instanced by a use
+  // element.
+  if (aContent->IsSVGElement(nsGkAtoms::symbol) &&
+      aContent->IsInSVGUseShadowTree()) {
+    return true;
+  }
+  return aContent->IsSVGElement(nsGkAtoms::svg);
 }
 
 SVGViewportElement* SVGContentUtils::GetNearestViewportElement(
@@ -403,13 +406,10 @@ SVGViewportElement* SVGContentUtils::GetNearestViewportElement(
   nsIContent* element = aContent->GetFlattenedTreeParent();
 
   while (element && element->IsSVGElement()) {
+    if (element->IsSVGElement(nsGkAtoms::foreignObject)) {
+      return nullptr;
+    }
     if (EstablishesViewport(element)) {
-      if (element->IsSVGElement(nsGkAtoms::foreignObject)) {
-        return nullptr;
-      }
-      MOZ_ASSERT(element->IsAnyOfSVGElements(nsGkAtoms::svg, nsGkAtoms::symbol),
-                 "upcoming static_cast is only valid for "
-                 "SVGViewportElement subclasses");
       return static_cast<SVGViewportElement*>(element);
     }
     element = element->GetFlattenedTreeParent();
@@ -462,14 +462,14 @@ static gfx::Matrix GetCTMInternal(SVGElement* aElement, CTMType aCTMType,
       }
     }
     matrix *= getLocalTransformHelper(element, true);
-    if (aCTMType == CTMType::NearestViewport &&
-        SVGContentUtils::EstablishesViewport(element)) {
-      if (!element->IsAnyOfSVGElements(nsGkAtoms::svg, nsGkAtoms::symbol)) {
-        NS_ERROR("New (SVG > 1.1) SVG viewport establishing element?");
+    if (aCTMType == CTMType::NearestViewport) {
+      if (element->IsSVGElement(nsGkAtoms::foreignObject)) {
         return gfx::Matrix(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);  // singular
       }
-      // XXX spec seems to say x,y translation should be undone for IsInnerSVG
-      return gfx::ToMatrix(matrix);
+      if (EstablishesViewport(element)) {
+        // XXX spec seems to say x,y translation should be undone for IsInnerSVG
+        return gfx::ToMatrix(matrix);
+      }
     }
     ancestor = ancestor->GetFlattenedTreeParent();
   }
@@ -499,8 +499,26 @@ static gfx::Matrix GetCTMInternal(SVGElement* aElement, CTMType aCTMType,
   if (frame->IsSVGOuterSVGFrame()) {
     nsMargin bp = frame->GetUsedBorderAndPadding();
     int32_t appUnitsPerCSSPixel = AppUnitsPerCSSPixel();
-    tm.PostTranslate(NSAppUnitsToFloatPixels(bp.left, appUnitsPerCSSPixel),
-                     NSAppUnitsToFloatPixels(bp.top, appUnitsPerCSSPixel));
+    float xOffset = NSAppUnitsToFloatPixels(bp.left, appUnitsPerCSSPixel);
+    float yOffset = NSAppUnitsToFloatPixels(bp.top, appUnitsPerCSSPixel);
+    // See
+    // https://drafts.csswg.org/css-transforms/#valdef-transform-box-fill-box
+    // For elements with associated CSS layout box, the used value for fill-box
+    // is content-box and for stroke-box and view-box is border-box.
+    switch (frame->StyleDisplay()->mTransformBox) {
+      case StyleTransformBox::FillBox:
+      case StyleTransformBox::ContentBox:
+        // Apply border/padding separate from the rest of the transform.
+        // i.e. after it's been transformed
+        tm.PostTranslate(xOffset, yOffset);
+        break;
+      case StyleTransformBox::StrokeBox:
+      case StyleTransformBox::ViewBox:
+      case StyleTransformBox::BorderBox:
+        // Apply border/padding before we transform the surface.
+        tm.PreTranslate(xOffset, yOffset);
+        break;
+    }
   }
 
   if (!ancestor || !ancestor->IsElement()) {

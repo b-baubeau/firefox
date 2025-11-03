@@ -46,11 +46,13 @@
 
 /**
  * NS_INLINE_DECL_IUNKNOWN_REFCOUNTING should be used for defining and
- * implementing AddRef() and Release() of IUnknown interface.
- * This depends on xpcom/base/nsISupportsImpl.h.
+ * implementing AddRef() and Release() of IUnknown interface and mRefCnt.
+ * NS_INLINE_DECL_IUNKNOWN_ADDREF_RELEASE should be used for overriding
+ * AddRef() and Release() of IUnknown interface.
+ * These depend on xpcom/base/nsISupportsImpl.h.
  */
 
-#define NS_INLINE_DECL_IUNKNOWN_REFCOUNTING(_class)                         \
+#define NS_INLINE_DECL_IUNKNOWN_ADDREF_RELEASE(_class)                      \
  public:                                                                    \
   STDMETHODIMP_(ULONG) AddRef() {                                           \
     MOZ_ASSERT_TYPE_OK_FOR_REFCOUNTING(_class)                              \
@@ -73,11 +75,15 @@
       return 0;                                                             \
     }                                                                       \
     return static_cast<ULONG>(mRefCnt.get());                               \
-  }                                                                         \
-                                                                            \
- protected:                                                                 \
-  nsAutoRefCnt mRefCnt;                                                     \
-  NS_DECL_OWNINGTHREAD                                                      \
+  }
+
+#define NS_INLINE_DECL_IUNKNOWN_REFCOUNTING(_class) \
+ public:                                            \
+  NS_INLINE_DECL_IUNKNOWN_ADDREF_RELEASE(_class)    \
+                                                    \
+ protected:                                         \
+  nsAutoRefCnt mRefCnt;                             \
+  NS_DECL_OWNINGTHREAD                              \
  public:
 
 class nsWindow;
@@ -378,19 +384,6 @@ class WinUtils {
   }
 
   /**
-   * GetInternalMessage() converts a native message to an internal message.
-   * If there is no internal message for the given native message, returns
-   * the native message itself.
-   */
-  static UINT GetInternalMessage(UINT aNativeMessage);
-
-  /**
-   * GetNativeMessage() converts an internal message to a native message.
-   * If aInternalMessage is a native message, returns the native message itself.
-   */
-  static UINT GetNativeMessage(UINT aInternalMessage);
-
-  /**
    * GetMouseInputSource() returns a pointing device information.  The value is
    * one of MouseEvent_Binding::MOZ_SOURCE_*.  This method MUST be called during
    * mouse message handling.
@@ -557,7 +550,10 @@ class WinUtils {
 
   static bool GetClassName(HWND aHwnd, nsAString& aName);
 
+  static bool MicaAvailable();
   static bool MicaEnabled();
+  static bool MicaPopupsEnabled();
+  static void UpdateMicaInAllWindows();
 
   static void EnableWindowOcclusion(const bool aEnable);
 
@@ -584,34 +580,6 @@ class WinUtils {
 };
 
 typedef MozPromise<nsString, nsresult, true> ObtainCachedIconFileAsyncPromise;
-
-#ifdef MOZ_PLACES
-class AsyncFaviconDataReady final : public nsIFaviconDataCallback {
- public:
-  NS_DECL_ISUPPORTS
-  NS_DECL_NSIFAVICONDATACALLBACK
-
-  AsyncFaviconDataReady(
-      nsIURI* aNewURI, RefPtr<nsISerialEventTarget> aIOThread,
-      const bool aURLShortcut, already_AddRefed<nsIRunnable> aRunnable,
-      UniquePtr<MozPromiseHolder<ObtainCachedIconFileAsyncPromise>>
-          aPromiseHolder = nullptr);
-  nsresult OnFaviconDataNotAvailable(void);
-
- private:
-  ~AsyncFaviconDataReady() {
-    if (mPromiseHolder) {
-      mPromiseHolder->RejectIfExists(NS_ERROR_FAILURE, __func__);
-    }
-  }
-
-  nsCOMPtr<nsIURI> mNewURI;
-  RefPtr<nsISerialEventTarget> mIOThread;
-  nsCOMPtr<nsIRunnable> mRunnable;
-  UniquePtr<MozPromiseHolder<ObtainCachedIconFileAsyncPromise>> mPromiseHolder;
-  const bool mURLShortcut;
-};
-#endif
 
 /**
  * Asynchronously tries add the list to the build

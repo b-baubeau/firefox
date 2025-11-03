@@ -7,17 +7,19 @@
 //! [calc]: https://drafts.csswg.org/css-values/#calc-notation
 
 use crate::color::parsing::ChannelKeyword;
-use crate::parser::{ParserContext, Parse};
-use crate::values::generics::position::{AnchorSide, AnchorSideKeyword, GenericAnchorFunction};
-use crate::values::generics::length::GenericAnchorSizeFunction;
+use crate::parser::{Parse, ParserContext};
 use crate::values::generics::calc::{
     self as generic, CalcNodeLeaf, CalcUnits, MinMaxOp, ModRemOp, PositivePercentageBasis,
     RoundingStrategy, SortKey,
 };
+use crate::values::generics::length::GenericAnchorSizeFunction;
+use crate::values::generics::position::{
+    AnchorSideKeyword, GenericAnchorFunction, GenericAnchorSide,
+};
 use crate::values::specified::length::{AbsoluteLength, FontRelativeLength, NoCalcLength};
 use crate::values::specified::length::{ContainerRelativeLength, ViewportPercentageLength};
 use crate::values::specified::{self, Angle, Resolution, Time};
-use crate::values::{serialize_number, serialize_percentage, CSSFloat, CSSInteger, DashedIdent};
+use crate::values::{serialize_number, serialize_percentage, CSSFloat, DashedIdent};
 use cssparser::{CowRcStr, Parser, Token};
 use smallvec::SmallVec;
 use std::cmp;
@@ -263,8 +265,8 @@ impl generic::CalcNodeLeaf for Leaf {
             (&ColorComponent(ref one), &ColorComponent(ref other)) => one.partial_cmp(other),
             _ => {
                 match *self {
-                    Length(..) | Percentage(..) | Angle(..) | Time(..) | Number(..) |
-                    Resolution(..) | ColorComponent(..) => {},
+                    Length(..) | Percentage(..) | Angle(..) | Time(..) | Number(..)
+                    | Resolution(..) | ColorComponent(..) => {},
                 }
                 unsafe {
                     debug_unreachable!("Forgot a branch?");
@@ -275,12 +277,12 @@ impl generic::CalcNodeLeaf for Leaf {
 
     fn as_number(&self) -> Option<f32> {
         match *self {
-            Leaf::Length(_) |
-            Leaf::Angle(_) |
-            Leaf::Time(_) |
-            Leaf::Resolution(_) |
-            Leaf::Percentage(_) |
-            Leaf::ColorComponent(_) => None,
+            Leaf::Length(_)
+            | Leaf::Angle(_)
+            | Leaf::Time(_)
+            | Leaf::Resolution(_)
+            | Leaf::Percentage(_)
+            | Leaf::ColorComponent(_) => None,
             Leaf::Number(value) => Some(value),
         }
     }
@@ -362,8 +364,8 @@ impl generic::CalcNodeLeaf for Leaf {
         }
 
         match (self, other) {
-            (&mut Number(ref mut one), &Number(ref other)) |
-            (&mut Percentage(ref mut one), &Percentage(ref other)) => {
+            (&mut Number(ref mut one), &Number(ref other))
+            | (&mut Percentage(ref mut one), &Percentage(ref other)) => {
                 *one += *other;
             },
             (&mut Angle(ref mut one), &Angle(ref other)) => {
@@ -380,8 +382,8 @@ impl generic::CalcNodeLeaf for Leaf {
             },
             _ => {
                 match *other {
-                    Number(..) | Percentage(..) | Angle(..) | Time(..) | Resolution(..) |
-                    Length(..) | ColorComponent(..) => {},
+                    Number(..) | Percentage(..) | Angle(..) | Time(..) | Resolution(..)
+                    | Length(..) | ColorComponent(..) => {},
                 }
                 unsafe {
                     debug_unreachable!();
@@ -458,8 +460,8 @@ impl generic::CalcNodeLeaf for Leaf {
             },
             _ => {
                 match *other {
-                    Number(..) | Percentage(..) | Angle(..) | Time(..) | Length(..) |
-                    Resolution(..) | ColorComponent(..) => {},
+                    Number(..) | Percentage(..) | Angle(..) | Time(..) | Length(..)
+                    | Resolution(..) | ColorComponent(..) => {},
                 }
                 unsafe {
                     debug_unreachable!();
@@ -481,7 +483,7 @@ impl generic::CalcNodeLeaf for Leaf {
     }
 }
 
-impl AnchorSide<Box<CalcNode>> {
+impl GenericAnchorSide<Box<CalcNode>> {
     fn parse_in_calc<'i, 't>(
         context: &ParserContext,
         input: &mut Parser<'i, 't>,
@@ -489,13 +491,18 @@ impl AnchorSide<Box<CalcNode>> {
         if let Ok(k) = input.try_parse(|i| AnchorSideKeyword::parse(i)) {
             return Ok(Self::Keyword(k));
         }
-        Ok(Self::Percentage(Box::new(CalcNode::parse_argument(context, input, AllowParse::new(CalcUnits::PERCENTAGE))?)))
+        Ok(Self::Percentage(Box::new(CalcNode::parse_argument(
+            context,
+            input,
+            AllowParse::new(CalcUnits::PERCENTAGE),
+        )?)))
     }
 }
 
 impl GenericAnchorFunction<Box<CalcNode>, Box<CalcNode>> {
     fn parse_in_calc<'i, 't>(
         context: &ParserContext,
+        additional_functions: AdditionalFunctions,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self, ParseError<'i>> {
         if !static_prefs::pref!("layout.css.anchor-positioning.enabled") {
@@ -503,7 +510,7 @@ impl GenericAnchorFunction<Box<CalcNode>, Box<CalcNode>> {
         }
         input.parse_nested_block(|i| {
             let target_element = i.try_parse(|i| DashedIdent::parse(context, i)).ok();
-            let side = AnchorSide::parse_in_calc(context, i)?;
+            let side = GenericAnchorSide::parse_in_calc(context, i)?;
             let target_element = if target_element.is_none() {
                 i.try_parse(|i| DashedIdent::parse(context, i)).ok()
             } else {
@@ -512,7 +519,14 @@ impl GenericAnchorFunction<Box<CalcNode>, Box<CalcNode>> {
             let fallback = i
                 .try_parse(|i| {
                     i.expect_comma()?;
-                    let node = CalcNode::parse_argument(context, i, AllowParse::new(CalcUnits::LENGTH_PERCENTAGE))?;
+                    let node = CalcNode::parse_argument(
+                        context,
+                        i,
+                        AllowParse {
+                            units: CalcUnits::LENGTH_PERCENTAGE,
+                            additional_functions,
+                        },
+                    )?;
                     Ok::<Box<CalcNode>, ParseError<'i>>(Box::new(node))
                 })
                 .ok();
@@ -533,17 +547,20 @@ impl GenericAnchorSizeFunction<Box<CalcNode>> {
         if !static_prefs::pref!("layout.css.anchor-positioning.enabled") {
             return Err(input.new_custom_error(StyleParseErrorKind::UnspecifiedError));
         }
-        GenericAnchorSizeFunction::parse_inner(
-            context,
-            input,
-            |i| CalcNode::parse_argument(context, i, AllowParse::new(CalcUnits::LENGTH_PERCENTAGE)).map(|r| Box::new(r))
-        )
+        GenericAnchorSizeFunction::parse_inner(context, input, |i| {
+            CalcNode::parse_argument(context, i, AllowParse::new(CalcUnits::LENGTH_PERCENTAGE))
+                .map(|r| Box::new(r))
+        })
     }
 }
 
+/// Specified `anchor()` function in math functions.
+pub type CalcAnchorFunction = generic::GenericCalcAnchorFunction<Leaf>;
+/// Specified `anchor-size()` function in math functions.
+pub type CalcAnchorSizeFunction = generic::GenericCalcAnchorSizeFunction<Leaf>;
+
 /// A calc node representation for specified values.
 pub type CalcNode = generic::GenericCalcNode<Leaf>;
-
 impl CalcNode {
     /// Tries to parse a single element in the expression, that is, a
     /// `<length>`, `<angle>`, `<time>`, `<percentage>`, `<resolution>`, etc.
@@ -583,20 +600,33 @@ impl CalcNode {
                 }
                 return Err(location.new_custom_error(StyleParseErrorKind::UnspecifiedError));
             },
-            &Token::Percentage { unit_value, .. }
-                if allowed.includes(CalcUnits::PERCENTAGE) =>
-            {
+            &Token::Percentage { unit_value, .. } if allowed.includes(CalcUnits::PERCENTAGE) => {
                 Ok(CalcNode::Leaf(Leaf::Percentage(unit_value)))
             },
-            &Token::ParenthesisBlock => input.parse_nested_block(|input| {
-                CalcNode::parse_argument(context, input, allowed)
-            }),
-            &Token::Function(ref name) if allowed.additional_functions.intersects(AdditionalFunctions::ANCHOR) && name.eq_ignore_ascii_case("anchor") => {
-                let anchor_function = GenericAnchorFunction::parse_in_calc(context, input)?;
+            &Token::ParenthesisBlock => {
+                input.parse_nested_block(|input| CalcNode::parse_argument(context, input, allowed))
+            },
+            &Token::Function(ref name)
+                if allowed
+                    .additional_functions
+                    .intersects(AdditionalFunctions::ANCHOR)
+                    && name.eq_ignore_ascii_case("anchor") =>
+            {
+                let anchor_function = GenericAnchorFunction::parse_in_calc(
+                    context,
+                    allowed.additional_functions,
+                    input,
+                )?;
                 Ok(CalcNode::Anchor(Box::new(anchor_function)))
             },
-            &Token::Function(ref name) if allowed.additional_functions.intersects(AdditionalFunctions::ANCHOR_SIZE) && name.eq_ignore_ascii_case("anchor-size") => {
-                let anchor_size_function = GenericAnchorSizeFunction::parse_in_calc(context, input)?;
+            &Token::Function(ref name)
+                if allowed
+                    .additional_functions
+                    .intersects(AdditionalFunctions::ANCHOR_SIZE)
+                    && name.eq_ignore_ascii_case("anchor-size") =>
+            {
+                let anchor_size_function =
+                    GenericAnchorSizeFunction::parse_in_calc(context, input)?;
                 Ok(CalcNode::AnchorSize(Box::new(anchor_size_function)))
             },
             &Token::Function(ref name) => {
@@ -686,10 +716,12 @@ impl CalcNode {
                         Self::parse_argument(context, input, allowed)
                     });
 
+                    let step = step.unwrap_or(Self::Leaf(Leaf::Number(1.0)));
+
                     Ok(Self::Round {
                         strategy: strategy.unwrap_or(RoundingStrategy::Nearest),
                         value: Box::new(value),
-                        step: Box::new(step.unwrap_or(Self::Leaf(Leaf::Number(1.0)))),
+                        step: Box::new(step),
                     })
                 },
                 MathFunction::Mod | MathFunction::Rem => {
@@ -715,7 +747,8 @@ impl CalcNode {
                     // Consider adding an API to cssparser to specify the
                     // initial vector capacity?
                     let arguments = input.parse_comma_separated(|input| {
-                        Self::parse_argument(context, input, allowed)
+                        let result = Self::parse_argument(context, input, allowed)?;
+                        Ok(result)
                     })?;
 
                     let op = match function {
@@ -813,7 +846,8 @@ impl CalcNode {
                 },
                 MathFunction::Hypot => {
                     let arguments = input.parse_comma_separated(|input| {
-                        Self::parse_argument(context, input, allowed)
+                        let result = Self::parse_argument(context, input, allowed)?;
+                        Ok(result)
                     })?;
 
                     Ok(Self::Hypot(arguments.into()))
@@ -847,7 +881,11 @@ impl CalcNode {
                     // The sign of a percentage is dependent on the percentage basis, so if
                     // percentages aren't allowed (so there's no basis) we shouldn't allow them in
                     // sign(). The rest of the units are safe tho.
-                    let node = Self::parse_argument(context, input, allowed.new_including(CalcUnits::ALL - CalcUnits::PERCENTAGE))?;
+                    let node = Self::parse_argument(
+                        context,
+                        input,
+                        allowed.new_including(CalcUnits::ALL - CalcUnits::PERCENTAGE),
+                    )?;
                     Ok(Self::Sign(Box::new(node)))
                 },
             }
@@ -880,8 +918,8 @@ impl CalcNode {
         allowed: AllowParse,
     ) -> Result<Self, ParseError<'i>> {
         let mut sum = SmallVec::<[CalcNode; 1]>::new();
-        sum.push(Self::parse_product(context, input, allowed)?);
-
+        let first = Self::parse_product(context, input, allowed)?;
+        sum.push(first);
         loop {
             let start = input.state();
             match input.next_including_whitespace() {
@@ -938,7 +976,8 @@ impl CalcNode {
         allowed: AllowParse,
     ) -> Result<Self, ParseError<'i>> {
         let mut product = SmallVec::<[CalcNode; 1]>::new();
-        product.push(Self::parse_one(context, input, allowed)?);
+        let first = Self::parse_one(context, input, allowed)?;
+        product.push(first);
 
         loop {
             let start = input.state();
@@ -995,7 +1034,7 @@ impl CalcNode {
                     // already resolve it, then merge it with the last node on the product list.
                     // We can unwrap here, becuase we start the function by adding a node to
                     // the list.
-                    match try_division_in_place(product.last_mut().unwrap(), &rhs) {
+                    match try_division_in_place(&mut product.last_mut().unwrap(), &rhs) {
                         InPlaceDivisionResult::Merged => {},
                         InPlaceDivisionResult::Unchanged => {
                             product.push(Self::Invert(Box::new(rhs)))
@@ -1129,22 +1168,13 @@ impl CalcNode {
         Ok(function)
     }
 
-    /// Convenience parsing function for integers.
-    pub fn parse_integer<'i, 't>(
-        context: &ParserContext,
-        input: &mut Parser<'i, 't>,
-        function: MathFunction,
-    ) -> Result<CSSInteger, ParseError<'i>> {
-        Self::parse_number(context, input, function).map(|n| (n + 0.5).floor() as CSSInteger)
-    }
-
     /// Convenience parsing function for `<length> | <percentage>`, and, optionally, `anchor()`.
     pub fn parse_length_or_percentage<'i, 't>(
         context: &ParserContext,
         input: &mut Parser<'i, 't>,
         clamping_mode: AllowedNumericType,
         function: MathFunction,
-        allow_anchor: AllowAnchorPositioningFunctions
+        allow_anchor: AllowAnchorPositioningFunctions,
     ) -> Result<CalcLengthPercentage, ParseError<'i>> {
         let allowed = if allow_anchor == AllowAnchorPositioningFunctions::No {
             AllowParse::new(CalcUnits::LENGTH_PERCENTAGE)
@@ -1153,8 +1183,12 @@ impl CalcNode {
                 units: CalcUnits::LENGTH_PERCENTAGE,
                 additional_functions: match allow_anchor {
                     AllowAnchorPositioningFunctions::No => unreachable!(),
-                    AllowAnchorPositioningFunctions::AllowAnchorSize => AdditionalFunctions::ANCHOR_SIZE,
-                    AllowAnchorPositioningFunctions::AllowAnchorAndAnchorSize => AdditionalFunctions::ANCHOR | AdditionalFunctions::ANCHOR_SIZE,
+                    AllowAnchorPositioningFunctions::AllowAnchorSize => {
+                        AdditionalFunctions::ANCHOR_SIZE
+                    },
+                    AllowAnchorPositioningFunctions::AllowAnchorAndAnchorSize => {
+                        AdditionalFunctions::ANCHOR | AdditionalFunctions::ANCHOR_SIZE
+                    },
                 },
             }
         };
@@ -1169,10 +1203,15 @@ impl CalcNode {
         input: &mut Parser<'i, 't>,
         function: MathFunction,
     ) -> Result<CSSFloat, ParseError<'i>> {
-        Self::parse(context, input, function, AllowParse::new(CalcUnits::PERCENTAGE))?
-            .to_percentage()
-            .map(crate::values::normalize)
-            .map_err(|()| input.new_custom_error(StyleParseErrorKind::UnspecifiedError))
+        Self::parse(
+            context,
+            input,
+            function,
+            AllowParse::new(CalcUnits::PERCENTAGE),
+        )?
+        .to_percentage()
+        .map(crate::values::normalize)
+        .map_err(|()| input.new_custom_error(StyleParseErrorKind::UnspecifiedError))
     }
 
     /// Convenience parsing function for `<length>`.
@@ -1193,9 +1232,14 @@ impl CalcNode {
         input: &mut Parser<'i, 't>,
         function: MathFunction,
     ) -> Result<CSSFloat, ParseError<'i>> {
-        Self::parse(context, input, function, AllowParse::new(CalcUnits::empty()))?
-            .to_number()
-            .map_err(|()| input.new_custom_error(StyleParseErrorKind::UnspecifiedError))
+        Self::parse(
+            context,
+            input,
+            function,
+            AllowParse::new(CalcUnits::empty()),
+        )?
+        .to_number()
+        .map_err(|()| input.new_custom_error(StyleParseErrorKind::UnspecifiedError))
     }
 
     /// Convenience parsing function for `<angle>`.
@@ -1227,8 +1271,13 @@ impl CalcNode {
         input: &mut Parser<'i, 't>,
         function: MathFunction,
     ) -> Result<Resolution, ParseError<'i>> {
-        Self::parse(context, input, function, AllowParse::new(CalcUnits::RESOLUTION))?
-            .to_resolution()
-            .map_err(|()| input.new_custom_error(StyleParseErrorKind::UnspecifiedError))
+        Self::parse(
+            context,
+            input,
+            function,
+            AllowParse::new(CalcUnits::RESOLUTION),
+        )?
+        .to_resolution()
+        .map_err(|()| input.new_custom_error(StyleParseErrorKind::UnspecifiedError))
     }
 }

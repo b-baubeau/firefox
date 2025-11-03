@@ -22,7 +22,6 @@ module.exports = {
         "../shared/worker-utils.js",
       ],
       presets: [
-        "@babel/preset-react",
         [
           "@babel/preset-env",
           {
@@ -42,6 +41,7 @@ module.exports = {
         "@babel/plugin-proposal-private-methods",
         "@babel/plugin-proposal-private-property-in-object",
         "@babel/plugin-proposal-unicode-sets-regex",
+        "@babel/plugin-syntax-import-attributes",
         [
           "module-resolver",
           {

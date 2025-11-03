@@ -20,14 +20,13 @@ export class NetErrorChild extends RemotePageChild {
     const exportableFunctions = [
       "RPMGetAppBuildID",
       "RPMGetInnerMostURI",
-      "RPMAddToHistogram",
       "RPMRecordGleanEvent",
       "RPMCheckAlternateHostAvailable",
       "RPMGetHttpResponseHeader",
       "RPMIsTRROnlyFailure",
       "RPMIsFirefox",
-      "RPMIsNativeFallbackFailure",
       "RPMOpenPreferences",
+      "RPMHasConnectivity",
       "RPMGetTRRSkipReason",
       "RPMGetTRRDomain",
       "RPMIsSiteSpecificTRRError",
@@ -77,10 +76,6 @@ export class NetErrorChild extends RemotePageChild {
 
   RPMGetAppBuildID() {
     return Services.appinfo.appBuildID;
-  }
-
-  RPMAddToHistogram(histID, bin) {
-    Services.telemetry.getHistogramById(histID).add(bin);
   }
 
   RPMRecordGleanEvent(category, name, extra) {
@@ -135,11 +130,15 @@ export class NetErrorChild extends RemotePageChild {
       },
     };
 
-    Services.uriFixup.checkHost(
-      info.fixedURI,
-      onLookupCompleteListener,
-      this.document.nodePrincipal.originAttributes
-    );
+    try {
+      Services.uriFixup.checkHost(
+        info.fixedURI,
+        onLookupCompleteListener,
+        this.document.nodePrincipal.originAttributes
+      );
+    } catch (ex) {
+      // Ignore errors.
+    }
   }
 
   // Get the header from the http response of the failed channel. This function
@@ -177,45 +176,16 @@ export class NetErrorChild extends RemotePageChild {
     return lazy.AppInfo.isFirefox;
   }
 
+  RPMHasConnectivity() {
+    // Whether the browser has active network interfaces or not.
+    return Services.io.connectivity;
+  }
+
   _getTRRSkipReason() {
     let channel = this.contentWindow?.docShell?.failedChannel?.QueryInterface(
       Ci.nsIHttpChannelInternal
     );
     return channel?.trrSkipReason ?? Ci.nsITRRSkipReason.TRR_UNSET;
-  }
-
-  RPMIsNativeFallbackFailure() {
-    if (!this.contentWindow?.navigator.onLine) {
-      return false;
-    }
-
-    let skipReason = this._getTRRSkipReason();
-
-    if (
-      Services.dns.currentTrrMode === Ci.nsIDNSService.MODE_TRRFIRST &&
-      skipReason === Ci.nsITRRSkipReason.TRR_NOT_CONFIRMED
-    ) {
-      return true;
-    }
-
-    const warningReasons = new Set([
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_GOOGLE_SAFESEARCH,
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_YOUTUBE_SAFESEARCH,
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_ZSCALER_CANARY,
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_CANARY,
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_MODIFIED_ROOTS,
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_PARENTAL_CONTROLS,
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_THIRD_PARTY_ROOTS,
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_ENTERPRISE_POLICY,
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_VPN,
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_PROXY,
-      Ci.nsITRRSkipReason.TRR_HEURISTIC_TRIPPED_NRPT,
-    ]);
-
-    return (
-      Services.dns.currentTrrMode === Ci.nsIDNSService.MODE_NATIVEONLY &&
-      warningReasons.has(skipReason)
-    );
   }
 
   RPMGetTRRSkipReason() {

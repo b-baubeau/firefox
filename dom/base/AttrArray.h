@@ -12,15 +12,14 @@
 #define AttrArray_h___
 
 #include "mozilla/Attributes.h"
+#include "mozilla/BindgenUniquePtr.h"
 #include "mozilla/MemoryReporting.h"
-#include "mozilla/UniquePtr.h"
 #include "mozilla/Span.h"
 #include "mozilla/dom/BorrowedAttrInfo.h"
-
-#include "nscore.h"
 #include "nsAttrName.h"
 #include "nsAttrValue.h"
 #include "nsCaseTreatment.h"
+#include "nscore.h"
 
 namespace mozilla {
 class AttributeStyles;
@@ -83,7 +82,13 @@ class AttrArray {
   // Returns the attribute info at a given position, *not* out-of-bounds safe
   BorrowedAttrInfo AttrInfoAt(uint32_t aPos) const;
 
-  // Returns attribute name at given position or null if aPos is out-of-bounds
+  // If aPos is in bounds, set aResult to the attribute at the given position
+  // without AddRefing it and return true. Otherwise, return false.
+  [[nodiscard]] bool GetSafeAttrNameAt(uint32_t aPos,
+                                       const nsAttrName** aResult) const;
+
+  // If aPos is in bounds, return the attribute at the given position.
+  // Otherwise, crash.
   const nsAttrName* GetSafeAttrNameAt(uint32_t aPos) const;
 
   const nsAttrName* GetExistingAttrNameFromQName(const nsAString& aName) const;
@@ -184,7 +189,7 @@ class AttrArray {
   bool GrowBy(uint32_t aGrowSize);
   bool GrowTo(uint32_t aCapacity);
 
-  void Clear() { mImpl = nullptr; }
+  void Clear() { mImpl.reset(); }
 
  private:
   // Tries to create an attribute, growing the buffer if needed, with the given
@@ -242,7 +247,7 @@ class AttrArray {
     return mImpl ? mImpl->Attrs() : mozilla::Span<const InternalAttr>();
   }
 
-  mozilla::UniquePtr<Impl> mImpl;
+  mozilla::BindgenUniquePtr<Impl> mImpl;
 };
 
 #endif

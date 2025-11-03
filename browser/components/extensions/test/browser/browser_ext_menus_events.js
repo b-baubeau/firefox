@@ -329,6 +329,35 @@ add_task(async function test_show_hide_pageAction() {
   });
 });
 
+add_task(async function test_show_hide_pageAction_v3() {
+  await testShowHideEvent({
+    manifest_version: 3,
+    id: "page-action@mochitest",
+    menuCreateParams: {
+      id: "page_action_item",
+      title: "pageAction item",
+      contexts: ["page_action"],
+    },
+    expectedShownEvent: {
+      contexts: ["page_action", "all"],
+      viewType: undefined,
+      editable: false,
+    },
+    expectedShownEventWithPermissions: {
+      contexts: ["page_action", "all"],
+      viewType: undefined,
+      editable: false,
+      pageUrl: PAGE,
+    },
+    async doOpenMenu(extension) {
+      await openActionContextMenu(extension, "page");
+    },
+    async doCloseMenu() {
+      await closeActionContextMenu(null, "page");
+    },
+  });
+});
+
 add_task(async function test_show_hide_browserAction() {
   await testShowHideEvent({
     menuCreateParams: {
@@ -512,6 +541,15 @@ add_task(async function test_show_hide_tab() {
 // Checks that right-clicking on a tab in the all-tabs panel
 // results in an event that is associated with the expected tab.
 add_task(async function test_show_hide_tab_via_tab_panel() {
+  /**
+   * @see TabsList.sys.mjs#getTabFromRow
+   * @param {XulToolbarItem} row
+   * @returns {MozTabbrowserTab}
+   */
+  function tabOf(row) {
+    return row._tab;
+  }
+
   gTabsPanel.init();
   const allTabsView = document.getElementById("allTabsMenu-allTabsView");
 
@@ -528,7 +566,7 @@ add_task(async function test_show_hide_tab_via_tab_panel() {
       // Find the menu item that is associated with the given tab
       let index = Array.prototype.findIndex.call(
         gTabsPanel.allTabsViewTabs.children,
-        toolbaritem => toolbaritem.tab === contextTab
+        toolbaritem => tabOf(toolbaritem) === contextTab
       );
       Assert.notStrictEqual(
         index,

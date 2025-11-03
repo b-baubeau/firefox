@@ -9,9 +9,7 @@ add_setup(async function setup() {
   });
   await TestUtils.waitForCondition(
     () =>
-      BrowserTestUtils.isVisible(
-        document.getElementById("urlbar-searchmode-switcher")
-      ),
+      BrowserTestUtils.isVisible(gURLBar.querySelector(".searchmode-switcher")),
     "search mode switcher button is visible"
   );
 
@@ -92,7 +90,7 @@ add_task(async function test_picked_settings() {
   let popupHidden = UrlbarTestUtils.searchModeSwitcherPopupClosed(window);
   let pageLoaded = BrowserTestUtils.browserLoaded(window);
   popup
-    .querySelector("#searchmode-switcher-popup-search-settings-button")
+    .querySelector(".searchmode-switcher-popup-search-settings-button")
     .click();
   await Promise.all([pageLoaded, popupHidden]);
   Assert.equal(
@@ -108,19 +106,21 @@ async function testSearchEngine(label, telemetry, expected) {
     `Test search engine for ${JSON.stringify({ label, telemetry, expected })}`
   );
   let popup = await UrlbarTestUtils.openSearchModeSwitcher(window);
+  await BrowserTestUtils.waitForCondition(() =>
+    popup.querySelector(`menuitem[label=${label}]`)
+  );
 
   let popupHidden = UrlbarTestUtils.searchModeSwitcherPopupClosed(window);
-  await BrowserTestUtils.waitForCondition(() =>
-    popup.querySelector(`toolbarbutton[label=${label}]`)
-  );
-  popup.querySelector(`toolbarbutton[label=${label}]`).click();
+  popup.querySelector(`menuitem[label=${label}]`).click();
   await popupHidden;
+
   Assert.equal(
     Glean.urlbarUnifiedsearchbutton.picked[telemetry].testGetValue(),
     expected
   );
 
-  document.querySelector("#searchmode-switcher-close").click();
+  gURLBar.querySelector(".searchmode-switcher-close").click();
+  await UrlbarTestUtils.assertSearchMode(window, null);
 }
 
 async function loadUri(uri) {

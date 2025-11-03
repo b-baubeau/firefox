@@ -25,7 +25,7 @@
 // Protect against max macro inclusion.
 #undef max
 
-namespace rtc {
+namespace webrtc {
 
 namespace {
 
@@ -34,7 +34,7 @@ class SecureRandomGenerator : public RandomGenerator {
  public:
   SecureRandomGenerator() {}
   ~SecureRandomGenerator() override {}
-  bool Init(const void* seed, size_t len) override { return true; }
+  bool Init(const void* /* seed */, size_t /* len */) override { return true; }
   bool Generate(void* buf, size_t len) override {
     return (RAND_bytes(reinterpret_cast<unsigned char*>(buf), len) > 0);
   }
@@ -45,7 +45,7 @@ class TestRandomGenerator : public RandomGenerator {
  public:
   TestRandomGenerator() : seed_(7) {}
   ~TestRandomGenerator() override {}
-  bool Init(const void* seed, size_t len) override { return true; }
+  bool Init(const void* /* seed */, size_t /* len */) override { return true; }
   bool Generate(void* buf, size_t len) override {
     for (size_t i = 0; i < len; ++i) {
       static_cast<uint8_t*>(buf)[i] = static_cast<uint8_t>(GetRandom());
@@ -75,8 +75,8 @@ static const char kUuidDigit17[4] = {'8', '9', 'a', 'b'};
 
 // Lock for the global random generator, only needed to serialize changing the
 // generator.
-webrtc::Mutex& GetRandomGeneratorLock() {
-  static webrtc::Mutex& mutex = *new webrtc::Mutex();
+Mutex& GetRandomGeneratorLock() {
+  static Mutex& mutex = *new Mutex();
   return mutex;
 }
 
@@ -96,17 +96,17 @@ RandomGenerator& Rng() {
 }  // namespace
 
 void SetDefaultRandomGenerator() {
-  webrtc::MutexLock lock(&GetRandomGeneratorLock());
+  MutexLock lock(&GetRandomGeneratorLock());
   GetGlobalRng().reset(new SecureRandomGenerator());
 }
 
 void SetRandomGenerator(std::unique_ptr<RandomGenerator> generator) {
-  webrtc::MutexLock lock(&GetRandomGeneratorLock());
+  MutexLock lock(&GetRandomGeneratorLock());
   GetGlobalRng() = std::move(generator);
 }
 
 void SetRandomTestMode(bool test) {
-  webrtc::MutexLock lock(&GetRandomGeneratorLock());
+  MutexLock lock(&GetRandomGeneratorLock());
   if (!test) {
     GetGlobalRng().reset(new SecureRandomGenerator());
   } else {
@@ -225,4 +225,4 @@ double CreateRandomDouble() {
                              std::numeric_limits<double>::epsilon());
 }
 
-}  // namespace rtc
+}  // namespace webrtc

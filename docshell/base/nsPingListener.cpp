@@ -278,7 +278,7 @@ static void ForEachPing(nsIContent* aContent, ForEachPingCallback aCallback,
       continue;
     }
     // Explicitly not allow loading data: URIs
-    if (!net::SchemeIsData(uri)) {
+    if (!uri->SchemeIs("data")) {
       aCallback(aClosure, aContent, uri, ios);
     }
   }
@@ -318,7 +318,7 @@ nsresult nsPingListener::StartTimeout(DocGroup* aDocGroup) {
 
   return NS_NewTimerWithFuncCallback(
       getter_AddRefs(mTimer), OnPingTimeout, mLoadGroup, PING_TIMEOUT,
-      nsITimer::TYPE_ONE_SHOT, "nsPingListener::StartTimeout",
+      nsITimer::TYPE_ONE_SHOT, "nsPingListener::StartTimeout"_ns,
       GetMainThreadSerialEventTarget());
 }
 

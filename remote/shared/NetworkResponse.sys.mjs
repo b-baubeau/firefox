@@ -9,6 +9,28 @@ ChromeUtils.defineESModuleGetters(lazy, {
 });
 
 /**
+ * Forward the encodedResponseBody built by the NetworkResponse to devtools'
+ * decodeResponseChunks helper.
+ *
+ * @param {object} encodedResponseBody
+ *     A custom "encoded response body" object containing all the properties
+ *     required to decode the body.
+ * @returns {string}
+ *     The decoded response body as a string (either text or base64).
+ */
+async function decodeReponseBody(encodedResponseBody) {
+  return lazy.NetworkUtils.decodeResponseChunks(
+    encodedResponseBody.encodedData,
+    {
+      charset: encodedResponseBody.charset,
+      encoding: encodedResponseBody.encoding,
+      compressionEncodings: encodedResponseBody.compressionEncodings,
+      encodedBodySize: encodedResponseBody.encodedBodySize,
+    }
+  );
+}
+
+/**
  * The NetworkResponse class is a wrapper around the internal channel which
  * provides getters and methods closer to fetch's response concept
  * (https://fetch.spec.whatwg.org/#concept-response).
@@ -19,9 +41,10 @@ export class NetworkResponse {
   #encodedBodySize;
   #fromCache;
   #fromServiceWorker;
-  #isCachedCSS;
+  #isCachedResource;
   #isDataURL;
   #headersTransmittedSize;
+  #responseBodyReady;
   #status;
   #statusMessage;
   #totalTransmittedSize;
@@ -36,8 +59,8 @@ export class NetworkResponse {
    *     Whether the response was read from the cache or not.
    * @param {boolean} params.fromServiceWorker
    *     Whether the response is coming from a service worker or not.
-   * @param {boolean} params.isCachedCSS
-   *     Whether the response is coming from a cached css file.
+   * @param {boolean} params.isCachedResource
+   *     Whether the response is served by the stencil (image/CSS/JS) cache.
    * @param {string=} params.rawHeaders
    *     The response's raw (ie potentially compressed) headers
    */
@@ -46,13 +69,14 @@ export class NetworkResponse {
     const {
       fromCache,
       fromServiceWorker,
-      isCachedCSS,
+      isCachedResource,
       rawHeaders = "",
     } = params;
     this.#fromCache = fromCache;
     this.#fromServiceWorker = fromServiceWorker;
-    this.#isCachedCSS = isCachedCSS;
+    this.#isCachedResource = isCachedResource;
     this.#isDataURL = this.#channel instanceof Ci.nsIDataChannel;
+    this.#responseBodyReady = Promise.withResolvers();
     this.#wrappedChannel = ChannelWrapper.get(channel);
 
     this.#decodedBodySize = 0;
@@ -69,7 +93,7 @@ export class NetworkResponse {
     // between responseStarted and responseCompleted.
     this.#status = this.#isDataURL ? 200 : this.#channel.responseStatus;
     this.#statusMessage =
-      this.#isDataURL || this.#isCachedCSS
+      this.#isDataURL || this.#isCachedResource
         ? "OK"
         : this.#channel.responseStatusText;
   }
@@ -123,6 +147,21 @@ export class NetworkResponse {
   }
 
   /**
+   * Check if this response will lead to a redirect.
+   */
+  get willRedirect() {
+    // See static helper on nsHttpChannel:WillRedirect
+    // https://searchfox.org/mozilla-central/rev/6b4cb595d05ac38e2cfc493e3b81fe4c97a71f12/netwerk/protocol/http/nsHttpChannel.cpp#283-288
+    const isRedirectStatus =
+      this.#status == 301 ||
+      this.#status == 302 ||
+      this.#status == 303 ||
+      this.#status == 307 ||
+      this.#status == 308;
+    return isRedirectStatus && this.#channel.getResponseHeader("Location");
+  }
+
+  /**
    * Clear a response header from the responses's headers list.
    *
    * @param {string} name
@@ -134,6 +173,25 @@ export class NetworkResponse {
       "", // aValue="" as an empty value
       false // aMerge=false to force clearing the header
     );
+  }
+
+  async readResponseBody() {
+    return this.#responseBodyReady.promise;
+  }
+
+  setResponseContent(responseContent) {
+    // Extract the properties necessary to decode the response body later on.
+    const encodedResponseBody = {
+      charset: responseContent.contentCharset,
+      compressionEncodings: responseContent.compressionEncodings,
+      encodedData: responseContent.encodedData,
+      encodedBodySize: responseContent.encodedBodySize,
+      encoding: responseContent.encoding,
+      getDecodedResponseBody: async () =>
+        decodeReponseBody(encodedResponseBody),
+    };
+
+    this.#responseBodyReady.resolve(encodedResponseBody);
   }
 
   /**
@@ -210,6 +268,7 @@ export class NetworkResponse {
       status: this.status,
       statusMessage: this.statusMessage,
       totalTransmittedSize: this.totalTransmittedSize,
+      willRedirect: this.willRedirect,
     };
   }
 
@@ -222,7 +281,7 @@ export class NetworkResponse {
     let mimeType = "";
 
     try {
-      if (this.#isDataURL || this.#isCachedCSS) {
+      if (this.#isDataURL || this.#isCachedResource) {
         mimeType = this.#channel.contentType;
       } else {
         mimeType = this.#wrappedChannel.contentType;

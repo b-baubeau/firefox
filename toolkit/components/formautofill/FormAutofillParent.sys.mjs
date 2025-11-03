@@ -27,10 +27,9 @@
 
 // We expose a singleton from this module. Some tests may import the
 // constructor via the system global.
+import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 import { FormAutofill } from "resource://autofill/FormAutofill.sys.mjs";
 import { FormAutofillUtils } from "resource://gre/modules/shared/FormAutofillUtils.sys.mjs";
-
-const { FIELD_STATES } = FormAutofillUtils;
 
 const lazy = {};
 
@@ -51,7 +50,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   FormAutofillPrompter: "resource://autofill/FormAutofillPrompter.sys.mjs",
   FirefoxRelay: "resource://gre/modules/FirefoxRelay.sys.mjs",
   LoginHelper: "resource://gre/modules/LoginHelper.sys.mjs",
-  MLAutofill: "resource://autofill/MLAutofill.sys.mjs",
+  NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   OSKeyStore: "resource://gre/modules/OSKeyStore.sys.mjs",
 });
 
@@ -62,7 +61,7 @@ ChromeUtils.defineLazyGetter(lazy, "log", () =>
 const { ENABLED_AUTOFILL_ADDRESSES_PREF, ENABLED_AUTOFILL_CREDITCARDS_PREF } =
   FormAutofill;
 
-const { ADDRESSES_COLLECTION_NAME, CREDITCARDS_COLLECTION_NAME } =
+const { ADDRESSES_COLLECTION_NAME, CREDITCARDS_COLLECTION_NAME, FIELD_STATES } =
   FormAutofillUtils;
 
 let gMessageObservers = new Set();
@@ -313,7 +312,7 @@ export class FormAutofillParent extends JSWindowActorParent {
         break;
       }
       case "FormAutofill:GetRecords": {
-        const records = await FormAutofillParent.getRecords(data);
+        const records = await this.getRecords(data);
         return { records };
       }
       case "FormAutofill:OnFormSubmit": {
@@ -328,10 +327,26 @@ export class FormAutofillParent extends JSWindowActorParent {
         break;
 
       case "FormAutofill:OnFieldsDetected":
-        await this.onFieldsDetected(data);
+        await this.onFieldsDetected(
+          data,
+          "FormAutofill:onFieldsDetectedComplete"
+        );
+        break;
+      case "FormAutofill:OnFieldsUpdated":
+        await this.onFieldsDetected(
+          data,
+          "FormAutofill:onFieldsUpdatedComplete"
+        );
         break;
       case "FormAutofill:FieldFilledModified": {
         this.onFieldFilledModified(data);
+        break;
+      }
+      case "FormAutofill:FieldsUpdatedDuringAutofill": {
+        // TODO bug 1953231: The parent should introduce profile ids, so that
+        // the child can simply send a profile id instead of the whole profile data
+        const { elementId, profile } = data;
+        this.onFieldsUpdatedDuringAutofill(elementId, profile);
         break;
       }
 
@@ -383,7 +398,7 @@ export class FormAutofillParent extends JSWindowActorParent {
   }
 
   static getActor(browsingContext) {
-    return browsingContext.currentWindowGlobal?.getActor("FormAutofill");
+    return browsingContext?.currentWindowGlobal?.getActor("FormAutofill");
   }
 
   get formOrigin() {
@@ -419,7 +434,8 @@ export class FormAutofillParent extends JSWindowActorParent {
   async identifyAllSubTreeFields(
     browsingContext,
     focusedBCId,
-    alreadyIdentifiedFields
+    alreadyIdentifiedFields,
+    msg
   ) {
     let identifiedFieldsIncludeIframe = [];
     try {
@@ -427,7 +443,7 @@ export class FormAutofillParent extends JSWindowActorParent {
       if (actor == this) {
         identifiedFieldsIncludeIframe = alreadyIdentifiedFields;
       } else {
-        const msg = "FormAutofill:IdentifyFields";
+        msg ||= "FormAutofill:IdentifyFields";
         identifiedFieldsIncludeIframe = await actor.sendQuery(msg, {
           focusedBCId,
         });
@@ -453,11 +469,33 @@ export class FormAutofillParent extends JSWindowActorParent {
       const [fields] = await this.identifyAllSubTreeFields(
         iframeBC,
         focusedBCId,
-        alreadyIdentifiedFields
+        alreadyIdentifiedFields,
+        msg
       );
       subTreeDetails.push(...fields);
     }
     return [subTreeDetails, rootElementId];
+  }
+
+  /**
+   * After collecting all the fields, we apply heuristics to:
+   * 1. Update field names based on the context of surrounding fields.
+   *    For instance, a field named 'name' might be renamed to 'cc-name' if
+   *    it follows a field named 'cc-number'.
+   * 2. Identify and classify address and credit card sections. Sections
+   *    are used to group fields that should be autofilled together.
+   *
+   * @param {Array<FieldDetail>} fieldDetails
+   *        An array of the identified fields.
+   * @param {object} options
+   *        options to parse to 'classifySections'
+   */
+  static parseAndClassifyFields(fieldDetails, options = {}) {
+    lazy.FormAutofillHeuristics.parseAndUpdateFieldNamesParent(fieldDetails);
+
+    // At this point we have identified all the fields that are under the same
+    // root element. We can run section classification heuristic now.
+    return lazy.FormAutofillSection.classifySections(fieldDetails, options);
   }
 
   /**
@@ -468,8 +506,11 @@ export class FormAutofillParent extends JSWindowActorParent {
    *
    * @param {Array} fieldsIncludeIframe
    *        Array of FieldDetail objects of detected fields (include iframes).
+   * @param {string} message that is sent to the children
+   *                          - On initial fields detection: "FormAutofill:onFieldsDetectedComplete"
+   *                          - On dynamic form change detection:  "FormAutofill:onFieldsUpdatedComplete"
    */
-  async onFieldsDetected(fieldsIncludeIframe) {
+  async onFieldsDetected(fieldsIncludeIframe, message) {
     // If the detected fields are not in the top-level, identify the <iframe> in
     // the top-level that contains the detected fields. This is necessary to determine
     // the root element of this form. For non-top-level frames, the focused <iframe>
@@ -493,11 +534,8 @@ export class FormAutofillParent extends JSWindowActorParent {
 
     // Now we have collected all the fields for the form, run parsing heuristics
     // to update the field name based on surrounding fields.
-    lazy.FormAutofillHeuristics.parseAndUpdateFieldNamesParent(fieldDetails);
+    const sections = FormAutofillParent.parseAndClassifyFields(fieldDetails);
 
-    // At this point we have identified all the fields that are under the same
-    // root element. We can run section classification heuristic now.
-    const sections = lazy.FormAutofillSection.classifySections(fieldDetails);
     this.sectionsByRootId.set(rootElementId, sections);
 
     // Note that 'onFieldsDetected' is not only called when a form is detected,
@@ -505,23 +543,18 @@ export class FormAutofillParent extends JSWindowActorParent {
     // in a form are changed, we treat the "updated" section as a new detected section.
     sections.forEach(section => section.onDetected());
 
-    if (FormAutofill.isMLExperimentEnabled) {
-      const allFieldDetails = sections.flatMap(section => section.fieldDetails);
-      lazy.MLAutofill.runInference(allFieldDetails);
-    }
-
     // Inform all the child actors of the updated 'fieldDetails'
     const detailsByBC =
       lazy.FormAutofillSection.groupFieldDetailsByBrowsingContext(fieldDetails);
     for (const [bcId, fds] of Object.entries(detailsByBC)) {
       try {
         const actor = FormAutofillParent.getActor(BrowsingContext.get(bcId));
-        await actor.sendQuery("FormAutofill:onFieldsDetectedComplete", {
+        await actor.sendQuery(message, {
           fds,
         });
       } catch (e) {
         console.error(
-          "There was an error sending 'onFieldsDetectedComplete' msg",
+          `There was an error sending ${message} message`,
           e.message
         );
       }
@@ -530,6 +563,45 @@ export class FormAutofillParent extends JSWindowActorParent {
     // This is for testing purpose only which sends a notification to indicate that the
     // form has been identified, and ready to open popup.
     this.notifyMessageObservers("fieldsIdentified");
+
+    // This is for testing purposes, to know that the fields were
+    // identified after a form change
+    this.notifyMessageObservers("fieldDetectionCompleted");
+  }
+
+  /**
+   * Re-filling fields after a form change occured
+   * immediately after the last filling process
+   *
+   * @param {string} elementId element id of focused element that triggered
+   *                           the initial autocompletion process
+   * @param {object} profile that was used for the previous autofill action
+   *                         causing the form change
+   */
+  async onFieldsUpdatedDuringAutofill(elementId, profile) {
+    const section = this.getSectionByElementId(elementId);
+    const msg = "FormAutofill:FillFieldsOnFormChange";
+    const fields = section.getAutofillFields();
+    const result = await this.#triggerAutofillActionInChildren(
+      msg,
+      elementId,
+      fields,
+      profile
+    );
+    result.forEach((value, key) => {
+      const filledField = this.filledResult.get(key);
+      const isFilledOnFieldsUpdate =
+        !filledField || filledField.filledState != FIELD_STATES.AUTO_FILLED;
+      this.filledResult.set(key, value);
+      value.isFilledOnFieldsUpdate = isFilledOnFieldsUpdate;
+    });
+    section.onFilledOnFieldsUpdate(result);
+
+    // For testing only
+    Services.obs.notifyObservers(
+      null,
+      "formautofill-fill-after-form-change-complete"
+    );
   }
 
   /**
@@ -612,6 +684,17 @@ export class FormAutofillParent extends JSWindowActorParent {
       }
     }
 
+    try {
+      // The child is ignoring any detected field updates during a form submission.
+      // So we're notifying the child that the form submission is completed. Additionally the child
+      // disconnects any form change observers from the submitted form/fields.
+      this.sendAsyncMessage("FormAutofill:onFormSubmissionComplete", {
+        rootElementId,
+      });
+    } catch (e) {
+      // The child might be destroyed immediately after submission
+    }
+
     const browser = this.manager?.browsingContext.top.embedderElement;
     if (!browser) {
       return;
@@ -659,10 +742,9 @@ export class FormAutofillParent extends JSWindowActorParent {
    * @param  {string} data.collectionName
    *         The name used to specify which collection to retrieve records.
    * @param  {string} data.fieldName
-   *         The field name to search. If not specified, return all records in
-   *         the collection
+   *         The field name to search.
    */
-  static async getRecords({ searchString, collectionName, fieldName }) {
+  async getRecords({ searchString, collectionName, fieldName }) {
     // Derive the collection name from field name if it doesn't exist
     collectionName ||=
       FormAutofillUtils.getCollectionNameFromFieldName(fieldName);
@@ -673,6 +755,10 @@ export class FormAutofillParent extends JSWindowActorParent {
     }
 
     const records = await collection.getAll();
+
+    // Add testing records if exists
+    records.push(...this.#getTemporaryRecordForTab(collectionName));
+
     if (!fieldName || !records.length) {
       return records;
     }
@@ -693,7 +779,6 @@ export class FormAutofillParent extends JSWindowActorParent {
 
       if (
         collectionName == ADDRESSES_COLLECTION_NAME &&
-        record.country &&
         !FormAutofill.isAutofillAddressesAvailableInCountry(record.country)
       ) {
         // Address autofill isn't supported for the record's country so we don't
@@ -865,10 +950,7 @@ export class FormAutofillParent extends JSWindowActorParent {
     }
 
     // Do not save address for regions that we don't support
-    if (
-      FormAutofill._isAutofillAddressesAvailable == "detect" &&
-      !FormAutofill.isAutofillAddressesAvailableInCountry(record.country)
-    ) {
+    if (!FormAutofill.isAutofillAddressesAvailableInCountry(record.country)) {
       lazy.log.debug(
         `Do not show the address capture prompt for unsupported regions - ${record.country}`
       );
@@ -921,6 +1003,11 @@ export class FormAutofillParent extends JSWindowActorParent {
       return null;
     }
 
+    const fieldDetail = section.getFieldDetailByElementId(elementId);
+    if (!section.shouldAutofillField(fieldDetail)) {
+      return null;
+    }
+
     const relayPromise = lazy.FirefoxRelay.autocompleteItemsAsync({
       origin: this.formOrigin,
       scenarioName,
@@ -928,7 +1015,7 @@ export class FormAutofillParent extends JSWindowActorParent {
     });
 
     // Retrieve information for the autocomplete entry
-    const recordsPromise = FormAutofillParent.getRecords({
+    const recordsPromise = this.getRecords({
       searchString,
       fieldName,
     });
@@ -950,7 +1037,9 @@ export class FormAutofillParent extends JSWindowActorParent {
   async onAutoCompleteEntrySelected(message, data) {
     switch (message) {
       case "FormAutofill:OpenPreferences": {
-        const win = lazy.BrowserWindowTracker.getTopWindow();
+        const win = lazy.BrowserWindowTracker.getTopWindow({
+          allowFromInactiveWorkspace: true,
+        });
         win.openPreferences("privacy-form-autofill");
         break;
       }
@@ -1038,17 +1127,19 @@ export class FormAutofillParent extends JSWindowActorParent {
    *        action.
    * @param {string} focusedId
    *        The ID of the element that initially triggers the autofill action.
-   * @param {object} section
-   *        The section that contains fields to be autofilled.
+   * @param {Array<FieldDetails>} fieldDetails
+   *        An array of fieldDetails to be autocompleted/previewed/cleared.
    * @param {object} profile
    *        The profile data used for autofilling the fields.
    */
-  async #triggerAutofillActionInChildren(message, focusedId, section, profile) {
-    const autofillFields = section.getAutofillFields();
+  async #triggerAutofillActionInChildren(
+    message,
+    focusedId,
+    fieldDetails,
+    profile
+  ) {
     const detailsByBC =
-      lazy.FormAutofillSection.groupFieldDetailsByBrowsingContext(
-        autofillFields
-      );
+      lazy.FormAutofillSection.groupFieldDetailsByBrowsingContext(fieldDetails);
 
     const result = new Map();
     const entries = Object.entries(detailsByBC);
@@ -1064,14 +1155,19 @@ export class FormAutofillParent extends JSWindowActorParent {
       entries.push(entry);
     }
 
-    for (const [bcId, fieldDetails] of entries) {
+    for (const [bcId, bcFieldDetails] of entries) {
       const bc = BrowsingContext.get(bcId);
 
       // For sensitive fields, we ONLY fill them when they are same-origin with
       // the triggered frame.
-      const ids = fieldDetails
+      const ids = bcFieldDetails
         .filter(detail => this.shouldAutofill(bc, detail))
         .map(detail => detail.elementId);
+
+      if (!ids.length) {
+        // No elements in this browsing context to trigger the action on
+        continue;
+      }
 
       try {
         const actor = FormAutofillParent.getActor(bc);
@@ -1109,10 +1205,11 @@ export class FormAutofillParent extends JSWindowActorParent {
     }
 
     const msg = "FormAutofill:PreviewFields";
+    const fields = section.getAutofillFields();
     await this.#triggerAutofillActionInChildren(
       msg,
       elementId,
-      section,
+      fields,
       profile
     );
 
@@ -1133,18 +1230,30 @@ export class FormAutofillParent extends JSWindowActorParent {
     const section = this.getSectionByElementId(elementId);
     if (!(await section.prepareFillingProfile(profile))) {
       lazy.log.debug("profile cannot be filled");
+      // For testing only
+      Services.obs.notifyObservers(null, "formautofill-autofill-complete");
       return;
     }
 
+    if (AppConstants.platform !== "android") {
+      lazy.NimbusFeatures["address-autofill-feature"].recordExposureEvent({
+        once: true,
+      });
+    }
+
     const msg = "FormAutofill:FillFields";
+    const fields = section.getAutofillFields();
     const result = await this.#triggerAutofillActionInChildren(
       msg,
       elementId,
-      section,
+      fields,
       profile
     );
 
-    result.forEach((value, key) => this.filledResult.set(key, value));
+    result.forEach((value, key) => {
+      this.filledResult.set(key, value);
+      value.isFilledOnFieldsUpdate = false;
+    });
     section.onFilled(result);
 
     // For testing only
@@ -1162,8 +1271,19 @@ export class FormAutofillParent extends JSWindowActorParent {
 
     section.onCleared(elementId);
 
+    section.fieldDetails.forEach(field => {
+      if (!this.filledResult.has(field.elementId)) {
+        return;
+      }
+      this.filledResult.get(field.elementId).filledState = FIELD_STATES.NORMAL;
+    });
+
     const msg = "FormAutofill:ClearFilledFields";
-    await this.#triggerAutofillActionInChildren(msg, elementId, section);
+    // On a form clearing action, we don't use section.getAutofillFields to retrieve
+    // the elements that are about to be cleared, but we consider all fieldDetails regardless
+    // of their visiblity state in order to also clear invisible but previously autocompleted fields
+    const fields = section.fieldDetails;
+    await this.#triggerAutofillActionInChildren(msg, elementId, fields);
 
     // For testing only
     Services.obs.notifyObservers(null, "formautofill-clear-form-complete");
@@ -1241,6 +1361,122 @@ export class FormAutofillParent extends JSWindowActorParent {
       } catch (ex) {
         console.error(ex);
       }
+    }
+  }
+
+  /**
+   * Autofill Developer Tools Related API.
+   * API Below are used by autofill developer tools.
+   * Do not change the function name or argument unless we are going to update
+   * the autofill developer tool as well.
+   */
+
+  /**
+   * Autofill Developer Tool API to inspect the autofill fields in this
+   * tab.
+   *
+   * @param {Array<object>} overwriteFieldDetails
+   *        A list of FieldDetail object to overwrite the detected result.
+   *        This is used by the developer tool to correct the inspected
+   *        result.
+   * @returns {Array<object>}
+   *        A list of sections representing the inspected result for this page.
+   */
+  async inspectFields(overwriteFieldDetails = []) {
+    // Start with inspecting the fields in the top-level
+    const topBC = this.browsingContext.top;
+    const actor = FormAutofillParent.getActor(topBC);
+    const fields = await actor.sendQuery("FormAutofill:InspectFields");
+
+    if (!fields.length) {
+      return [];
+    }
+
+    // Group fields that belong to the same form.
+    const fieldsByForm = [];
+    const rootElementIdByFormIndex = {};
+    for (const field of fields) {
+      let index = rootElementIdByFormIndex[field.rootElementId];
+      if (index == undefined) {
+        index = fieldsByForm.length;
+        rootElementIdByFormIndex[field.rootElementId] = index;
+        fieldsByForm.push([]);
+      }
+      fieldsByForm[index].push(field);
+    }
+
+    // Use `onFieldsDetected` function to simulate the behavior that when
+    // users click on a field, we will also identify fields that are in an <iframe>
+    const allSections = [];
+    for (const formFields of fieldsByForm) {
+      const msg = "FormAutofill:InspectFields";
+      const [fieldDetails] = await this.identifyAllSubTreeFields(
+        topBC,
+        null,
+        formFields,
+        msg
+      );
+
+      fieldDetails.forEach(field => {
+        const overwriteField = overwriteFieldDetails.find(
+          ow => ow.inspectId == field.inspectId
+        );
+        if (overwriteField) {
+          Object.assign(field, overwriteField);
+        }
+      });
+
+      const formSections = FormAutofillParent.parseAndClassifyFields(
+        fieldDetails,
+        { ignoreUnknownField: false }
+      );
+      if (formSections.length) {
+        allSections.push(formSections);
+      }
+    }
+    return allSections;
+  }
+
+  #getTemporaryRecordForTab(collectionName) {
+    // The temporary record is stored in the top-level actor.
+    const topBC = this.browsingContext.top;
+    const actor = FormAutofillParent.getActor(topBC);
+    return actor?.temporaryRecords?.[collectionName] ?? [];
+  }
+
+  /**
+   * Autofill Developer Tools Related API:
+   * Add test records for this tab.
+   *
+   * @param {Array<object>} records
+   *        A list of address or credit card records
+   */
+  async setTemporaryRecordsForTab(records) {
+    const topBC = this.browsingContext.top;
+    const actor = FormAutofillParent.getActor(topBC);
+    actor.temporaryRecords = {
+      [ADDRESSES_COLLECTION_NAME]: [],
+      [CREDITCARDS_COLLECTION_NAME]: [],
+    };
+
+    for (const record of records) {
+      const fields = Object.keys(record);
+      if (!fields.length) {
+        continue;
+      }
+      const collection = FormAutofillUtils.getCollectionNameFromFieldName(
+        fields[0]
+      );
+      const storage =
+        collection == ADDRESSES_COLLECTION_NAME
+          ? lazy.gFormAutofillStorage.addresses
+          : lazy.gFormAutofillStorage.creditCards;
+      // Since we don't define the pattern for the passed 'record',
+      // we need to normalize it first.
+      storage._normalizeRecord(record);
+      await storage.computeFields(record);
+
+      actor.temporaryRecords[collection]?.push(record);
     }
   }
 }

@@ -4,21 +4,16 @@
 
 package org.mozilla.fenix.onboarding.store
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import mozilla.components.lib.state.Middleware
 import mozilla.components.lib.state.MiddlewareContext
 
 /**
  * [Middleware] that reacts to various [PrivacyPreferencesAction]s and updates any corresponding preferences.
  *
- * @param privacyPreferencesRepository [PrivacyPreferencesRepository] used to access the privacy preferences.
- * @param coroutineScope The coroutine scope used for emitting flows.
+ * @param repository [PrivacyPreferencesRepository] used to access the privacy preferences.
  */
 class PrivacyPreferencesMiddleware(
-    private val privacyPreferencesRepository: PrivacyPreferencesRepository,
-    private val coroutineScope: CoroutineScope = CoroutineScope(Dispatchers.Main),
+    private val repository: PrivacyPreferencesRepository,
 ) : Middleware<PrivacyPreferencesState, PrivacyPreferencesAction> {
 
     override fun invoke(
@@ -29,50 +24,25 @@ class PrivacyPreferencesMiddleware(
         next(action)
 
         when (action) {
-            is PrivacyPreferencesAction.Init -> {
-                coroutineScope.launch {
-                    privacyPreferencesRepository.privacyPreferenceUpdates
-                        .collect { preferenceUpdate ->
-                            val updateAction =
-                                mapPrivacyPreferenceUpdateToStoreAction(preferenceUpdate)
-                            context.store.dispatch(updateAction)
-                        }
-                }
-                privacyPreferencesRepository.init()
-            }
-
             is PrivacyPreferencesAction.CrashReportingPreferenceUpdatedTo -> {
-                privacyPreferencesRepository.updatePrivacyPreference(
-                    PrivacyPreferencesRepository.PrivacyPreferenceUpdate(
-                        preferenceType = PrivacyPreferencesRepository.PrivacyPreference.CrashReporting,
-                        value = action.enabled,
-                    ),
+                repository.setPreference(
+                    type = PreferenceType.CrashReporting,
+                    enabled = action.enabled,
                 )
             }
 
             is PrivacyPreferencesAction.UsageDataPreferenceUpdatedTo -> {
-                privacyPreferencesRepository.updatePrivacyPreference(
-                    PrivacyPreferencesRepository.PrivacyPreferenceUpdate(
-                        preferenceType = PrivacyPreferencesRepository.PrivacyPreference.UsageData,
-                        value = action.enabled,
-                    ),
+                repository.setPreference(
+                    type = PreferenceType.UsageData,
+                    enabled = action.enabled,
                 )
             }
 
             // no-ops
-            is PrivacyPreferencesAction.CrashReportingChecked, is PrivacyPreferencesAction.UsageDataUserChecked -> {}
-        }
-    }
-
-    private fun mapPrivacyPreferenceUpdateToStoreAction(
-        privacyPreferenceUpdate: PrivacyPreferencesRepository.PrivacyPreferenceUpdate,
-    ): PrivacyPreferencesAction {
-        return when (privacyPreferenceUpdate.preferenceType) {
-            PrivacyPreferencesRepository.PrivacyPreference.CrashReporting ->
-                PrivacyPreferencesAction.CrashReportingPreferenceUpdatedTo(privacyPreferenceUpdate.value)
-
-            PrivacyPreferencesRepository.PrivacyPreference.UsageData ->
-                PrivacyPreferencesAction.UsageDataPreferenceUpdatedTo(privacyPreferenceUpdate.value)
+            is PrivacyPreferencesAction.Init,
+            is PrivacyPreferencesAction.CrashReportingLearnMore,
+            is PrivacyPreferencesAction.UsageDataUserLearnMore,
+            -> {}
         }
     }
 }

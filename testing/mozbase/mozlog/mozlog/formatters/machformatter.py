@@ -6,7 +6,6 @@
 import time
 from functools import reduce
 
-import six
 from mozterm import Terminal
 
 from ..handlers import SummaryHandler
@@ -42,7 +41,7 @@ def format_seconds(total):
     return "%2d:%05.2f" % (minutes, seconds)
 
 
-class TerminalColors(object):
+class TerminalColors:
     def __init__(self, term, color_dict):
         for key, value in color_dict.items():
             attribute = getattr(term, value)
@@ -76,7 +75,7 @@ class MachFormatter(base.BaseFormatter):
         summary_on_shutdown=False,
         verbose=False,
         enable_screenshot=False,
-        **kwargs
+        **kwargs,
     ):
         super(MachFormatter, self).__init__(**kwargs)
 
@@ -142,7 +141,7 @@ class MachFormatter(base.BaseFormatter):
         return test_id
 
     def _get_file_name(self, test_id):
-        if isinstance(test_id, (str, six.text_type)):
+        if isinstance(test_id, str):
             return test_id
 
         if isinstance(test_id, tuple):
@@ -151,7 +150,7 @@ class MachFormatter(base.BaseFormatter):
         assert False, "unexpected test_id"
 
     def suite_start(self, data):
-        num_tests = reduce(lambda x, y: x + len(y), six.itervalues(data["tests"]), 0)
+        num_tests = reduce(lambda x, y: x + len(y), data["tests"].values(), 0)
         action = self.color_formatter.action(data["action"].upper())
         name = ""
         if "name" in data:
@@ -221,9 +220,7 @@ class MachFormatter(base.BaseFormatter):
         rv.append(
             "Ran {} checks ({})".format(
                 sum(checks.values()),
-                ", ".join(
-                    ["{} {}s".format(v, k) for k, v in sorted(checks.items()) if v]
-                ),
+                ", ".join([f"{v} {k}s" for k, v in sorted(checks.items()) if v]),
             )
         )
 
@@ -233,33 +230,28 @@ class MachFormatter(base.BaseFormatter):
             "known_intermittent", count, include_skip=False
         )
         intermittents = sum(intermittent_checks.values())
-        known = (
-            " ({} known intermittents)".format(intermittents) if intermittents else ""
-        )
-        rv.append("Expected results: {}{}".format(sum(checks.values()), known))
+        known = f" ({intermittents} known intermittents)" if intermittents else ""
+        rv.append(f"Expected results: {sum(checks.values())}{known}")
 
         # Format skip counts
         skip_tests = count["test"]["expected"]["skip"]
         skip_subtests = count["subtest"]["expected"]["skip"]
         if skip_tests:
-            skipped = "Skipped: {} tests".format(skip_tests)
+            skipped = f"Skipped: {skip_tests} tests"
             if skip_subtests:
-                skipped = "{}, {} subtests".format(skipped, skip_subtests)
+                skipped = f"{skipped}, {skip_subtests} subtests"
             rv.append(skipped)
 
         # Format unexpected counts
         checks = self.summary.aggregate("unexpected", count)
         unexpected_count = sum(checks.values())
-        rv.append("Unexpected results: {}".format(unexpected_count))
+        rv.append(f"Unexpected results: {unexpected_count}")
         if unexpected_count:
             for key in ("test", "subtest", "assert"):
                 if not count[key]["unexpected"]:
                     continue
                 status_str = ", ".join(
-                    [
-                        "{} {}".format(n, s)
-                        for s, n in sorted(count[key]["unexpected"].items())
-                    ]
+                    [f"{n} {s}" for s, n in sorted(count[key]["unexpected"].items())]
                 )
                 rv.append(
                     "  {}: {} ({})".format(
@@ -298,7 +290,7 @@ class MachFormatter(base.BaseFormatter):
             rv.append(self.color_formatter.log_test_status_pass("OK"))
         else:
             # Format test failures
-            heading = "Unexpected Results"
+            heading = "Error Summary"
             rv.extend(
                 [
                     "",
@@ -379,6 +371,9 @@ class MachFormatter(base.BaseFormatter):
             rv += "\n"
             for d in intermittents:
                 rv += self._format_status(data["test"], d)
+
+        if data["status"] == "SKIP" and data.get("message"):
+            rv += f" ({data['message']})"
 
         if "expected" not in data and not bool(subtests["unexpected"]):
             color = self.color_formatter.log_test_status_pass
@@ -588,8 +583,14 @@ class MachFormatter(base.BaseFormatter):
 
     def log(self, data):
         level = data.get("level").upper()
+        message = data["message"]
 
-        if level in ("CRITICAL", "ERROR"):
+        # Handle TEST-EXPECTED-FAIL specially
+        if level == "ERROR" and message.startswith("TEST-EXPECTED-FAIL"):
+            level = self.color_formatter.warning("TODO")
+            # Replace the TEST-EXPECTED-FAIL prefix with empty string
+            message = message[len("TEST-EXPECTED-FAIL") :].strip()
+        elif level in ("CRITICAL", "ERROR"):
             level = self.color_formatter.error(level)
         elif level == "WARNING":
             level = self.color_formatter.warning(level)
@@ -597,9 +598,9 @@ class MachFormatter(base.BaseFormatter):
             level = self.color_formatter.log_process_output(level)
 
         if data.get("component"):
-            rv = " ".join([data["component"], level, data["message"]])
+            rv = " ".join([data["component"], level, message])
         else:
-            rv = "%s %s" % (level, data["message"])
+            rv = "%s %s" % (level, message)
 
         if "stack" in data:
             rv += "\n%s" % data["stack"]

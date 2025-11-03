@@ -11,7 +11,10 @@
 ChromeUtils.defineESModuleGetters(this, {
   BackgroundUpdate: "resource://gre/modules/BackgroundUpdate.sys.mjs",
   UpdateListener: "resource://gre/modules/UpdateListener.sys.mjs",
+  LinkPreview: "moz-src:///browser/components/genai/LinkPreview.sys.mjs",
   MigrationUtils: "resource:///modules/MigrationUtils.sys.mjs",
+  SelectableProfileService:
+    "resource:///modules/profiles/SelectableProfileService.sys.mjs",
   TranslationsParent: "resource://gre/actors/TranslationsParent.sys.mjs",
   WindowsLaunchOnLogin: "resource://gre/modules/WindowsLaunchOnLogin.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
@@ -28,7 +31,6 @@ const PREF_CONTAINERS_EXTENSION = "privacy.userContext.extension";
 // Strings to identify ExtensionSettingsStore overrides
 const CONTAINERS_KEY = "privacy.containers";
 
-const PREF_USE_SYSTEM_COLORS = "browser.display.use_system_colors";
 const PREF_CONTENT_APPEARANCE =
   "layout.css.prefers-color-scheme.content-override";
 const FORCED_COLORS_QUERY = matchMedia("(forced-colors)");
@@ -55,6 +57,7 @@ Preferences.addAll([
 
   // Downloads
   { id: "browser.download.useDownloadDir", type: "bool", inverted: true },
+  { id: "browser.download.deletePrivate", type: "bool" },
   { id: "browser.download.always_ask_before_handling_new_types", type: "bool" },
   { id: "browser.download.folderList", type: "int" },
   { id: "browser.download.dir", type: "file" },
@@ -89,6 +92,10 @@ Preferences.addAll([
   { id: "browser.ctrlTab.sortByRecentlyUsed", type: "bool" },
   { id: "browser.tabs.hoverPreview.enabled", type: "bool" },
   { id: "browser.tabs.hoverPreview.showThumbnails", type: "bool" },
+  { id: "browser.tabs.groups.smart.userEnabled", type: "bool" },
+
+  { id: "sidebar.verticalTabs", type: "bool" },
+  { id: "sidebar.revamp", type: "bool" },
 
   // CFR
   {
@@ -99,6 +106,9 @@ Preferences.addAll([
     id: "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features",
     type: "bool",
   },
+
+  // High Contrast
+  { id: "browser.display.document_color_use", type: "int" },
 
   // Fonts
   { id: "font.language.group", type: "wstring" },
@@ -136,6 +146,9 @@ Preferences.addAll([
   { id: "layout.css.always_underline_links", type: "bool" },
   { id: "layout.spellcheckDefault", type: "int" },
   { id: "accessibility.tabfocus", type: "int" },
+  { id: "browser.ml.linkPreview.enabled", type: "bool" },
+  { id: "browser.ml.linkPreview.optin", type: "bool" },
+  { id: "browser.ml.linkPreview.longPress", type: "bool" },
 
   {
     id: "browser.preferences.defaultPerformanceSettings.enabled",
@@ -192,6 +205,223 @@ if (AppConstants.MOZ_UPDATER) {
 
   if (AppConstants.NIGHTLY_BUILD) {
     Preferences.addAll([{ id: "app.update.suppressPrompts", type: "bool" }]);
+  }
+}
+
+Preferences.addSetting({
+  id: "useAutoScroll",
+  pref: "general.autoScroll",
+});
+Preferences.addSetting({
+  id: "useSmoothScrolling",
+  pref: "general.smoothScroll",
+});
+Preferences.addSetting({
+  id: "useOverlayScrollbars",
+  pref: "widget.gtk.overlay-scrollbars.enabled",
+  visible: () => AppConstants.MOZ_WIDGET_GTK,
+});
+Preferences.addSetting({
+  id: "useOnScreenKeyboard",
+  pref: "ui.osk.enabled",
+  visible: () => AppConstants.platform == "win",
+});
+Preferences.addSetting({
+  id: "useCursorNavigation",
+  pref: "accessibility.browsewithcaret",
+});
+Preferences.addSetting({
+  id: "useFullKeyboardNavigation",
+  pref: "accessibility.tabfocus",
+  visible: () => AppConstants.platform == "macosx",
+  /**
+   * Returns true if any full keyboard nav is enabled and false otherwise, caching
+   * the current value to enable proper pref restoration if the checkbox is
+   * never changed.
+   *
+   * accessibility.tabfocus
+   * - an integer controlling the focusability of:
+   *     1  text controls
+   *     2  form elements
+   *     4  links
+   *     7  all of the above
+   */
+  get(prefVal) {
+    this._storedFullKeyboardNavigation = prefVal;
+    return prefVal == 7;
+  },
+  /**
+   * Returns the value of the full keyboard nav preference represented by UI,
+   * preserving the preference's "hidden" value if the preference is
+   * unchanged and represents a value not strictly allowed in UI.
+   */
+  set(checked) {
+    if (checked) {
+      return 7;
+    }
+    if (this._storedFullKeyboardNavigation != 7) {
+      // 1/2/4 values set via about:config should persist
+      return this._storedFullKeyboardNavigation;
+    }
+    // When the checkbox is unchecked, default to just text controls.
+    return 1;
+  },
+});
+Preferences.addSetting({
+  id: "linkPreviewEnabled",
+  pref: "browser.ml.linkPreview.enabled",
+  visible: () => LinkPreview.canShowPreferences,
+});
+Preferences.addSetting({
+  id: "linkPreviewKeyPoints",
+  pref: "browser.ml.linkPreview.optin",
+  visible: () => LinkPreview.canShowKeyPoints,
+});
+Preferences.addSetting({
+  id: "linkPreviewLongPress",
+  pref: "browser.ml.linkPreview.longPress",
+});
+Preferences.addSetting({
+  id: "alwaysUnderlineLinks",
+  pref: "layout.css.always_underline_links",
+});
+Preferences.addSetting({
+  id: "searchStartTyping",
+  pref: "accessibility.typeaheadfind",
+});
+Preferences.addSetting({
+  id: "pictureInPictureToggleEnabled",
+  pref: "media.videocontrols.picture-in-picture.video-toggle.enabled",
+  visible: () =>
+    Services.prefs.getBoolPref(
+      "media.videocontrols.picture-in-picture.enabled"
+    ),
+  onUserChange(checked) {
+    if (!checked) {
+      Glean.pictureinpictureSettings.disableSettings.record();
+    }
+  },
+});
+Preferences.addSetting({
+  id: "mediaControlToggleEnabled",
+  pref: "media.hardwaremediakeys.enabled",
+  // For media control toggle button, we support it on Windows, macOS and
+  // gtk-based Linux.
+  visible: () =>
+    AppConstants.platform == "win" ||
+    AppConstants.platform == "macosx" ||
+    AppConstants.MOZ_WIDGET_GTK,
+});
+Preferences.addSetting({
+  id: "cfrRecommendations",
+  pref: "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons",
+});
+Preferences.addSetting({
+  id: "cfrRecommendations-features",
+  pref: "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features",
+});
+
+let SETTINGS_CONFIG = {
+  browsing: {
+    l10nId: "browsing-group-label",
+    items: [
+      {
+        id: "useAutoScroll",
+        l10nId: "browsing-use-autoscroll",
+      },
+      {
+        id: "useSmoothScrolling",
+        l10nId: "browsing-use-smooth-scrolling",
+      },
+      {
+        id: "useOverlayScrollbars",
+        l10nId: "browsing-gtk-use-non-overlay-scrollbars",
+      },
+      {
+        id: "useOnScreenKeyboard",
+        l10nId: "browsing-use-onscreen-keyboard",
+      },
+      {
+        id: "useCursorNavigation",
+        l10nId: "browsing-use-cursor-navigation",
+      },
+      {
+        id: "useFullKeyboardNavigation",
+        l10nId: "browsing-use-full-keyboard-navigation",
+      },
+      {
+        id: "alwaysUnderlineLinks",
+        l10nId: "browsing-always-underline-links",
+      },
+      {
+        id: "searchStartTyping",
+        l10nId: "browsing-search-on-start-typing",
+      },
+      {
+        id: "pictureInPictureToggleEnabled",
+        l10nId: "browsing-picture-in-picture-toggle-enabled",
+        supportPage: "picture-in-picture",
+      },
+      {
+        id: "mediaControlToggleEnabled",
+        l10nId: "browsing-media-control",
+        supportPage: "media-keyboard-control",
+      },
+      {
+        id: "cfrRecommendations",
+        l10nId: "browsing-cfr-recommendations",
+        supportPage: "extensionrecommendations",
+        subcategory: "cfraddons",
+      },
+      {
+        id: "cfrRecommendations-features",
+        l10nId: "browsing-cfr-features",
+        supportPage: "extensionrecommendations",
+        subcategory: "cfrfeatures",
+      },
+      {
+        id: "linkPreviewEnabled",
+        l10nId: "link-preview-settings-enable",
+        subcategory: "link-preview",
+        items: [
+          {
+            id: "linkPreviewKeyPoints",
+            l10nId: "link-preview-settings-key-points",
+          },
+          {
+            id: "linkPreviewLongPress",
+            l10nId: "link-preview-settings-long-press",
+          },
+        ],
+      },
+    ],
+  },
+  nonTechnicalPrivacy: {
+    l10nId: "non-technical-privacy-label",
+    items: [
+      {
+        id: "gpcEnabled",
+        l10nId: "global-privacy-control-description",
+        supportPage: "global-privacy-control",
+        controlAttrs: {
+          "search-l10n-ids": "global-privacy-control-search",
+        },
+      },
+      {
+        id: "dntRemoval",
+        l10nId: "do-not-track-removal2",
+        control: "moz-box-link",
+        supportPage: "how-do-i-turn-do-not-track-feature",
+      },
+    ],
+  },
+};
+
+function initSettingGroup(id) {
+  let group = document.querySelector(`setting-group[groupid=${id}]`);
+  if (group && SETTINGS_CONFIG[id]) {
+    group.config = SETTINGS_CONFIG[id];
+    group.getSetting = Preferences.getSetting.bind(Preferences);
   }
 }
 
@@ -333,22 +563,7 @@ var gMainPane = {
 
     gMainPane.initTranslations();
 
-    if (
-      Services.prefs.getBoolPref(
-        "media.videocontrols.picture-in-picture.enabled"
-      )
-    ) {
-      document.getElementById("pictureInPictureBox").hidden = false;
-      setEventListener(
-        "pictureInPictureToggleEnabled",
-        "command",
-        function (event) {
-          if (!event.target.checked) {
-            Glean.pictureinpictureSettings.disableSettings.record();
-          }
-        }
-      );
-    }
+    initSettingGroup("browsing");
 
     if (AppConstants.platform == "win") {
       // Functionality for "Show tabs in taskbar" on Windows 7 and up.
@@ -367,6 +582,14 @@ var gMainPane = {
       (thumbsCheckbox.hidden = !cardPreviewEnabledPref.value);
     cardPreviewEnabledPref.on("change", maybeShowThumbsCheckbox);
     maybeShowThumbsCheckbox();
+
+    const tabGroupSuggestionsCheckbox = document.getElementById(
+      "tabGroupSuggestions"
+    );
+    const smartTabGroupFeatureEnabled =
+      Services.prefs.getBoolPref("browser.tabs.groups.smart.enabled", false) &&
+      Services.locale.appLocaleAsBCP47.startsWith("en");
+    tabGroupSuggestionsCheckbox.hidden = !smartTabGroupFeatureEnabled;
 
     // The "opening multiple tabs might slow down Firefox" warning provides
     // an option for not showing this warning again. When the user disables it,
@@ -487,6 +710,11 @@ var gMainPane = {
     );
     setEventListener("advancedFonts", "command", gMainPane.configureFonts);
     setEventListener("colors", "command", gMainPane.configureColors);
+    Preferences.get("browser.display.document_color_use").on(
+      "change",
+      gMainPane.updateColorsButton.bind(gMainPane)
+    );
+    gMainPane.updateColorsButton();
     Preferences.get("layers.acceleration.disabled").on(
       "change",
       gMainPane.updateHardwareAcceleration.bind(gMainPane)
@@ -511,6 +739,19 @@ var gMainPane = {
       "command",
       gMainPane.onMigrationButtonCommand
     );
+    setEventListener(
+      "deletePrivate",
+      "command",
+      gMainPane.onDeletePrivateChanged
+    );
+
+    document
+      .getElementById("browserLayoutShowSidebar")
+      .addEventListener(
+        "command",
+        gMainPane.onShowSidebarCommand.bind(gMainPane),
+        { capture: true }
+      );
 
     document
       .getElementById("migrationWizardDialog")
@@ -529,14 +770,14 @@ var gMainPane = {
       backupGroup.removeAttribute("data-hidden-from-search");
     }
 
-    // For media control toggle button, we support it on Windows, macOS and
-    // gtk-based Linux.
-    if (
-      AppConstants.platform == "win" ||
-      AppConstants.platform == "macosx" ||
-      AppConstants.MOZ_WIDGET_GTK
-    ) {
-      document.getElementById("mediaControlBox").hidden = false;
+    if (!SelectableProfileService.isEnabled) {
+      // Don't want to rely on .hidden for the toplevel groupbox because
+      // of the pane hiding/showing code potentially interfering:
+      document
+        .getElementById("profilesGroup")
+        .setAttribute("style", "display: none !important");
+    } else {
+      setEventListener("manage-profiles", "command", gMainPane.manageProfiles);
     }
 
     // Initializes the fonts dropdowns displayed in this pane.
@@ -729,7 +970,7 @@ var gMainPane = {
     Services.obs.addObserver(this, AUTO_UPDATE_CHANGED_TOPIC);
     Services.obs.addObserver(this, BACKGROUND_UPDATE_CHANGED_TOPIC);
 
-    setEventListener("filter", "command", gMainPane.filter);
+    setEventListener("filter", "MozInputSearch:search", gMainPane.filter);
     setEventListener("typeColumn", "click", gMainPane.sort);
     setEventListener("actionColumn", "click", gMainPane.sort);
     setEventListener("chooseFolder", "command", gMainPane.chooseFolder);
@@ -779,18 +1020,6 @@ var gMainPane = {
       document.getElementById("defaultFont"),
       element => FontBuilder.readFontSelection(element)
     );
-    if (AppConstants.platform == "macosx") {
-      // We only expose this control on macOS, so don't try
-      // to add listeners if it doesn't exist.
-      Preferences.addSyncFromPrefListener(
-        document.getElementById("useFullKeyboardNavigation"),
-        () => this.readUseFullKeyboardNavigation()
-      );
-      Preferences.addSyncToPrefListener(
-        document.getElementById("useFullKeyboardNavigation"),
-        () => this.writeUseFullKeyboardNavigation()
-      );
-    }
     Preferences.addSyncFromPrefListener(
       document.getElementById("checkSpelling"),
       () => this.readCheckSpelling()
@@ -815,6 +1044,11 @@ var gMainPane = {
       document.getElementById("browserContainersCheckbox"),
       () => this.readBrowserContainersCheckbox()
     );
+
+    if (!Services.prefs.getBoolPref("browser.download.enableDeletePrivate")) {
+      let deletePrivateCheckbox = document.getElementById("deletePrivate");
+      deletePrivateCheckbox.hidden = true;
+    }
 
     this.setInitialized();
   },
@@ -858,6 +1092,21 @@ var gMainPane = {
     }
 
     return false;
+  },
+
+  /**
+   * Handle toggling the "Show sidebar" checkbox to allow SidebarController to know the
+   * origin of this change.
+   */
+  onShowSidebarCommand(event) {
+    // Note: We useCapture so while the checkbox' checked property is already updated,
+    // the pref value has not yet been changed
+    const willEnable = event.target.checked;
+    if (willEnable) {
+      window.browsingContext.topChromeWindow.SidebarController?.enabledViaSettings(
+        true
+      );
+    }
   },
 
   // CONTAINERS
@@ -1028,6 +1277,11 @@ var gMainPane = {
     document.getElementById("zoomBox").hidden = false;
   },
 
+  updateColorsButton() {
+    document.getElementById("colors").disabled =
+      Preferences.get("browser.display.document_color_use").value != 2;
+  },
+
   /**
    * Initialize the translations view.
    */
@@ -1146,6 +1400,12 @@ var gMainPane = {
           "command",
           this.handleDeleteAll
         );
+
+        Services.obs.addObserver(this, "intl:app-locales-changed");
+      }
+
+      destroy() {
+        Services.obs.removeObserver(this, "intl:app-locales-changed");
       }
 
       handleInstallAll = async () => {
@@ -1229,6 +1489,7 @@ var gMainPane = {
         for (const { langTag, displayName } of this.state.languageList) {
           const hboxRow = document.createXULElement("hbox");
           hboxRow.classList.add("translations-manage-language");
+          hboxRow.setAttribute("data-lang-tag", langTag);
 
           const languageLabel = document.createXULElement("label");
           languageLabel.textContent = displayName; // The display name is already localized.
@@ -1267,7 +1528,6 @@ var gMainPane = {
         }
         this.updateAllButtons();
         this.elements.installList.appendChild(listFragment);
-        this.elements.installList.hidden = false;
       }
 
       /**
@@ -1391,11 +1651,41 @@ var gMainPane = {
       hideError() {
         this.elements.error.hidden = true;
       }
+
+      observe(_subject, topic, _data) {
+        if (topic === "intl:app-locales-changed") {
+          this.refreshLanguageListDisplay();
+        }
+      }
+
+      refreshLanguageListDisplay() {
+        try {
+          const languageDisplayNames =
+            TranslationsParent.createLanguageDisplayNames();
+
+          for (const row of this.elements.installList.children) {
+            const rowLangTag = row.getAttribute("data-lang-tag");
+            if (!rowLangTag) {
+              continue;
+            }
+
+            const label = row.querySelector("label");
+            if (label) {
+              const newDisplayName = languageDisplayNames.of(rowLangTag);
+              if (label.textContent !== newDisplayName) {
+                label.textContent = newDisplayName;
+              }
+            }
+          }
+        } catch (error) {
+          console.error(error);
+        }
+      }
     }
 
     TranslationsState.create().then(
       state => {
-        new TranslationsView(state);
+        this._translationsView = new TranslationsView(state);
       },
       error => {
         // This error can happen when a user is not connected to the internet, or
@@ -1782,6 +2072,15 @@ var gMainPane = {
       let setDefaultPane = document.getElementById("setDefaultPane");
       setDefaultPane.classList.toggle("is-default", isDefault);
     }
+  },
+
+  /**
+   *  Shows a subdialog containing the profile selector page.
+   */
+  manageProfiles() {
+    SelectableProfileService.maybeSetupDataStore().then(() => {
+      gSubDialog.open("about:profilemanager");
+    });
   },
 
   /**
@@ -2187,6 +2486,10 @@ var gMainPane = {
     });
   },
 
+  onDeletePrivateChanged() {
+    Services.prefs.setBoolPref("browser.download.deletePrivate.chosen", true);
+  },
+
   /**
    * Displays the migration wizard dialog in an HTML dialog.
    */
@@ -2228,49 +2531,6 @@ var gMainPane = {
     );
 
     migrationWizardDialog.showModal();
-  },
-
-  /**
-   * Stores the original value of the tabfocus preference to enable proper
-   * restoration if unchanged (since we're mapping an int pref onto a checkbox).
-   */
-  _storedFullKeyboardNavigation: Preferences.get("accessibility.tabfocus"),
-
-  /**
-   * Returns true if any full keyboard nav is enabled and false otherwise, caching
-   * the current value to enable proper pref restoration if the checkbox is
-   * never changed.
-   *
-   * accessibility.tabfocus
-   * - an integer controlling the focusability of:
-   *     1  text controls
-   *     2  form elements
-   *     4  links
-   *     7  all of the above
-   */
-  readUseFullKeyboardNavigation() {
-    var pref = Preferences.get("accessibility.tabfocus");
-    this._storedFullKeyboardNavigation = pref.value;
-
-    return pref.value == 7;
-  },
-
-  /**
-   * Returns the value of the full keyboard nav preference represented by UI,
-   * preserving the preference's "hidden" value if the preference is
-   * unchanged and represents a value not strictly allowed in UI.
-   */
-  writeUseFullKeyboardNavigation() {
-    var checkbox = document.getElementById("useFullKeyboardNavigation");
-    if (checkbox.checked) {
-      return 7;
-    }
-    if (this._storedFullKeyboardNavigation != 7) {
-      // 1/2/4 values set via about:config should persist
-      return this._storedFullKeyboardNavigation;
-    }
-    // When the checkbox is unchecked, default to just text controls.
-    return 1;
   },
 
   /**
@@ -2603,6 +2863,13 @@ var gMainPane = {
     Services.prefs.removeObserver(PREF_CONTAINERS_EXTENSION, this);
     Services.obs.removeObserver(this, AUTO_UPDATE_CHANGED_TOPIC);
     Services.obs.removeObserver(this, BACKGROUND_UPDATE_CHANGED_TOPIC);
+
+    // Clean up the TranslationsView instance if it exists
+    if (this._translationsView) {
+      this._translationsView.destroy();
+      this._translationsView = null;
+    }
+
     AppearanceChooser.destroy();
   },
 
@@ -2900,6 +3167,7 @@ var gMainPane = {
         "action",
         Ci.nsIHandlerInfo.handleInternally
       );
+      internalMenuItem.className = "menuitem-iconic";
       document.l10n.setAttributes(internalMenuItem, "applications-open-inapp");
       internalMenuItem.setAttribute(APP_ICON_ATTR_NAME, "handleInternally");
       menuPopup.appendChild(internalMenuItem);
@@ -2907,6 +3175,7 @@ var gMainPane = {
 
     var askMenuItem = document.createXULElement("menuitem");
     askMenuItem.setAttribute("action", Ci.nsIHandlerInfo.alwaysAsk);
+    askMenuItem.className = "menuitem-iconic";
     document.l10n.setAttributes(askMenuItem, "applications-always-ask");
     askMenuItem.setAttribute(APP_ICON_ATTR_NAME, "ask");
     menuPopup.appendChild(askMenuItem);
@@ -2919,6 +3188,7 @@ var gMainPane = {
       saveMenuItem.setAttribute("action", Ci.nsIHandlerInfo.saveToDisk);
       document.l10n.setAttributes(saveMenuItem, "applications-action-save");
       saveMenuItem.setAttribute(APP_ICON_ATTR_NAME, "save");
+      saveMenuItem.className = "menuitem-iconic";
       menuPopup.appendChild(saveMenuItem);
     }
 
@@ -2951,10 +3221,10 @@ var gMainPane = {
             "app-name": handlerInfo.defaultDescription,
           }
         );
-        defaultMenuItem.setAttribute(
-          "image",
-          handlerInfo.iconURLForSystemDefault
-        );
+        let image = handlerInfo.iconURLForSystemDefault;
+        if (image) {
+          defaultMenuItem.setAttribute("image", image);
+        }
       }
 
       menuPopup.appendChild(defaultMenuItem);
@@ -2979,10 +3249,10 @@ var gMainPane = {
       document.l10n.setAttributes(menuItem, "applications-use-app", {
         "app-name": label,
       });
-      menuItem.setAttribute(
-        "image",
-        this._getIconURLForHandlerApp(possibleApp)
-      );
+      let image = this._getIconURLForHandlerApp(possibleApp);
+      if (image) {
+        menuItem.setAttribute("image", image);
+      }
 
       // Attach the handler app object to the menu item so we can use it
       // to make changes to the datastore when the user selects the item.
@@ -3016,10 +3286,11 @@ var gMainPane = {
           document.l10n.setAttributes(menuItem, "applications-use-app", {
             "app-name": handler.name,
           });
-          menuItem.setAttribute(
-            "image",
-            this._getIconURLForHandlerApp(handler)
-          );
+
+          let image = this._getIconURLForHandlerApp(handler);
+          if (image) {
+            menuItem.setAttribute("image", image);
+          }
 
           // Attach the handler app object to the menu item so we can use it
           // to make changes to the datastore when the user selects the item.
@@ -3437,7 +3708,12 @@ var gMainPane = {
    *   True - Save files directly to the folder configured via the
    *   browser.download.folderList preference.
    *   False - Always ask the user where to save a file and default to
-   *   browser.download.lastDir when displaying a folder picker dialog.
+   *  browser.download.lastDir when displaying a folder picker dialog.
+   *  browser.download.deletePrivate - bool
+   *   True - Delete files that were downloaded in a private browsing session
+   *   on close of the session
+   *   False - Keep files that were downloaded in a private browsing
+   *   session
    * browser.download.always_ask_before_handling_new_types - bool
    *   Defines the default behavior for new file handlers.
    *   True - When downloading a file that doesn't match any existing
@@ -3577,8 +3853,7 @@ var gMainPane = {
     }
     // note: downloadFolder.value is not read elsewhere in the code, its only purpose is to display to the user
     downloadFolder.value = folderDisplayName;
-    downloadFolder.style.backgroundImage =
-      "url(moz-icon://" + iconUrlSpec + "?size=16)";
+    downloadFolder.style.backgroundImage = `image-set("moz-icon://${iconUrlSpec}?size=16&scale=1" 1x, "moz-icon://${iconUrlSpec}?size=16&scale=2" 2x, "moz-icon://${iconUrlSpec}?size=16&scale=3" 3x)`;
   },
 
   async _getSystemDownloadFolderDetails(folderIndex) {
@@ -3704,9 +3979,10 @@ var gMainPane = {
     switch (aFolder) {
       case "Desktop":
         return Services.dirsvc.get("Desk", Ci.nsIFile);
-      case "Downloads":
+      case "Downloads": {
         let downloadsDir = await Downloads.getSystemDownloadsDirectory();
         return new FileUtils.File(downloadsDir);
+      }
     }
     throw new Error(
       "ASSERTION FAILED: folder type should be 'Desktop' or 'Downloads'"
@@ -3791,12 +4067,11 @@ function getLocalHandlerApp(aFile) {
 let gHandlerListItemFragment = MozXULElement.parseXULToFragment(`
   <richlistitem>
     <hbox class="typeContainer" flex="1" align="center">
-      <image class="typeIcon" width="16" height="16"
-              src="moz-icon://goat?size=16"/>
+      <html:img class="typeIcon" width="16" height="16" />
       <label class="typeDescription" flex="1" crop="end"/>
     </hbox>
     <hbox class="actionContainer" flex="1" align="center">
-      <image class="actionIcon" width="16" height="16"/>
+      <html:img class="actionIcon" width="16" height="16"/>
       <label class="actionDescription" flex="1" crop="end"/>
     </hbox>
     <hbox class="actionsMenuContainer" flex="1">
@@ -3846,7 +4121,7 @@ class HandlerListItem {
     let typeDescription = this.handlerInfoWrapper.typeDescription;
     this.setOrRemoveAttributes([
       [null, "type", this.handlerInfoWrapper.type],
-      [".typeIcon", "src", this.handlerInfoWrapper.smallIcon],
+      [".typeIcon", "srcset", this.handlerInfoWrapper.iconSrcSet],
     ]);
     localizeElement(
       this.node.querySelector(".typeDescription"),
@@ -3861,8 +4136,8 @@ class HandlerListItem {
       [null, APP_ICON_ATTR_NAME, actionIconClass],
       [
         ".actionIcon",
-        "src",
-        actionIconClass ? null : this.handlerInfoWrapper.actionIcon,
+        "srcset",
+        actionIconClass ? null : this.handlerInfoWrapper.actionIconSrcset,
       ],
     ]);
     const selectedItem = this.node.querySelector("[selected=true]");
@@ -3871,8 +4146,17 @@ class HandlerListItem {
       return;
     }
     const { id, args } = document.l10n.getAttributes(selectedItem);
+    const messageIDs = {
+      "applications-action-save": "applications-action-save-label",
+      "applications-always-ask": "applications-always-ask-label",
+      "applications-open-inapp": "applications-open-inapp-label",
+      "applications-use-app-default": "applications-use-app-default-label",
+      "applications-use-app": "applications-use-app-label",
+      "applications-use-os-default": "applications-use-os-default-label",
+      "applications-use-other": "applications-use-other-label",
+    };
     localizeElement(this.node.querySelector(".actionDescription"), {
-      id: id + "-label",
+      id: messageIDs[id],
       args,
     });
     localizeElement(this.node.querySelector(".actionsMenu"), { id, args });
@@ -3988,17 +4272,31 @@ class HandlerInfoWrapper {
     return "";
   }
 
+  get actionIconSrcset() {
+    let icon = this.actionIcon;
+    if (!icon || !icon.startsWith("moz-icon:")) {
+      return icon;
+    }
+    // We rely on the icon already having the ?size= parameter.
+    let srcset = [];
+    for (let scale of [1, 2, 3]) {
+      let scaledIcon = icon + "&scale=" + scale;
+      srcset.push(`${scaledIcon} ${scale}x`);
+    }
+    return srcset.join(", ");
+  }
+
   get actionIcon() {
     switch (this.preferredAction) {
       case Ci.nsIHandlerInfo.useSystemDefault:
         return this.iconURLForSystemDefault;
 
-      case Ci.nsIHandlerInfo.useHelperApp:
+      case Ci.nsIHandlerInfo.useHelperApp: {
         let preferredApp = this.preferredApplicationHandler;
         if (gMainPane.isValidHandlerApp(preferredApp)) {
           return gMainPane._getIconURLForHandlerApp(preferredApp);
         }
-
+      }
       // This should never happen, but if preferredAction is set to some weird
       // value, then fall back to the generic application icon.
       // Explicit fall-through
@@ -4149,17 +4447,25 @@ class HandlerInfoWrapper {
     gHandlerService.store(this.wrappedHandlerInfo);
   }
 
-  get smallIcon() {
-    return this._getIcon(16);
+  get iconSrcSet() {
+    let srcset = [];
+    for (let scale of [1, 2]) {
+      let icon = this._getIcon(16, scale);
+      if (!icon) {
+        return null;
+      }
+      srcset.push(`${icon} ${scale}x`);
+    }
+    return srcset.join(", ");
   }
 
-  _getIcon(aSize) {
+  _getIcon(aSize, aScale = 1) {
     if (this.primaryExtension) {
-      return "moz-icon://goat." + this.primaryExtension + "?size=" + aSize;
+      return `moz-icon://goat.${this.primaryExtension}?size=${aSize}&scale=${aScale}`;
     }
 
     if (this.wrappedHandlerInfo instanceof Ci.nsIMIMEInfo) {
-      return "moz-icon://goat?size=" + aSize + "&contentType=" + this.type;
+      return `moz-icon://goat?size=${aSize}&scale=${aScale}&contentType=${this.type}`;
     }
 
     // FIXME: consider returning some generic icon when we can't get a URL for
@@ -4249,7 +4555,6 @@ const AppearanceChooser = {
     this.warning = document.getElementById("web-appearance-override-warning");
 
     FORCED_COLORS_QUERY.addEventListener("change", this);
-    Services.prefs.addObserver(PREF_USE_SYSTEM_COLORS, this);
     Services.obs.addObserver(this, "look-and-feel-changed");
     this._update();
   },
@@ -4262,11 +4567,6 @@ const AppearanceChooser = {
   handleEvent(e) {
     if (e.type == "click") {
       switch (e.target.id) {
-        // Forward the click to the "colors" button.
-        case "web-appearance-manage-colors-button":
-          document.getElementById("colors").click();
-          e.preventDefault();
-          break;
         case "web-appearance-manage-themes-link":
           window.browsingContext.topChromeWindow.BrowserAddonUI.openAddonsMgr(
             "addons://list/theme"
@@ -4285,7 +4585,6 @@ const AppearanceChooser = {
   },
 
   destroy() {
-    Services.prefs.removeObserver(PREF_USE_SYSTEM_COLORS, this);
     Services.obs.removeObserver(this, "look-and-feel-changed");
     FORCED_COLORS_QUERY.removeEventListener("change", this);
   },
@@ -4320,10 +4619,6 @@ const AppearanceChooser = {
   },
 
   _updateWarning() {
-    let forcingColorsAndNoColorSchemeSupport =
-      FORCED_COLORS_QUERY.matches &&
-      (AppConstants.platform == "win" ||
-        !Services.prefs.getBoolPref(PREF_USE_SYSTEM_COLORS));
-    this.warning.hidden = !forcingColorsAndNoColorSchemeSupport;
+    this.warning.hidden = !FORCED_COLORS_QUERY.matches;
   },
 };

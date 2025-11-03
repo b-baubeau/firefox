@@ -14,8 +14,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material.SwitchDefaults
-import androidx.compose.material.Text
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,10 +26,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
-import mozilla.components.compose.base.annotation.LightDarkPreview
 import org.mozilla.fenix.theme.FirefoxTheme
-import androidx.compose.material.Switch as MaterialSwitch
+import androidx.compose.material3.Switch as MaterialSwitch
 
 private const val DISABLED_ALPHA = 0.5f
 
@@ -41,6 +42,7 @@ private const val DISABLED_ALPHA = 0.5f
  * @param modifier Modifier to be applied to the switch layout.
  * @param description An optional description text below the label.
  * @param enabled Whether the switch is enabled or grayed out.
+ * @param labelStyle The style to be applied to the label text.
  * @param onCheckedChange Invoked when Switch is being clicked, therefore the change of checked
  * state is requested.
  */
@@ -51,6 +53,7 @@ fun SwitchWithLabel(
     modifier: Modifier = Modifier,
     description: String? = null,
     enabled: Boolean = true,
+    labelStyle: TextStyle = FirefoxTheme.typography.subtitle1,
     onCheckedChange: ((Boolean) -> Unit),
 ) {
     Row(
@@ -80,7 +83,7 @@ fun SwitchWithLabel(
                 } else {
                     FirefoxTheme.colors.textDisabled
                 },
-                style = FirefoxTheme.typography.subtitle1,
+                style = labelStyle,
             )
 
             description?.let {
@@ -146,7 +149,7 @@ private fun Switch(
     )
 }
 
-@LightDarkPreview
+@PreviewLightDark
 @Composable
 private fun SwitchWithLabelPreview() {
     FirefoxTheme {

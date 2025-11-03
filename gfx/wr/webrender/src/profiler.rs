@@ -20,6 +20,8 @@
 //! - A '_' token to start a new row.
 
 use api::{ColorF, ColorU};
+#[cfg(feature = "debugger")]
+use api::debugger::{ProfileCounterUpdate, ProfileCounterId};
 use glyph_rasterizer::profiler::GlyphRasterizeProfiler;
 use crate::renderer::DebugRenderer;
 use crate::device::query::GpuTimer;
@@ -32,7 +34,6 @@ use std::fmt::{Write, Debug};
 use std::f32;
 use std::ops::Range;
 use std::time::Duration;
-use time::precise_time_ns;
 
 macro_rules! set_text {
     ($dst:expr, $($arg:tt)*) => {
@@ -522,7 +523,7 @@ impl Profiler {
             slow_scroll_frames: ProfilerFrameCollection::new(),
 
             counters,
-            start: precise_time_ns(),
+            start: zeitstempel::now(),
             avg_over_period: ONE_SECOND_NS / 2,
             slow_cpu_frame_threshold: 10.0,
 
@@ -630,9 +631,25 @@ impl Profiler {
         }
     }
 
+    #[cfg(feature = "debugger")]
+    pub fn collect_updates_for_debugger(&self) -> Vec<ProfileCounterUpdate> {
+        let mut updates = Vec::new();
+
+        for (i, counter) in self.counters.iter().enumerate() {
+            if let Some(value) = counter.get() {
+                updates.push(ProfileCounterUpdate {
+                    id: ProfileCounterId(i),
+                    value,
+                });
+            }
+        }
+
+        updates
+    }
+
     // Call at the end of every frame, after setting the counter values and before drawing the counters.
     pub fn update(&mut self) {
-        let now = precise_time_ns();
+        let now = zeitstempel::now();
         let update_avg = (now - self.start) > self.avg_over_period;
         if update_avg {
             self.start = now;
@@ -835,6 +852,11 @@ impl Profiler {
         }
     }
 
+    #[cfg(feature = "debugger")]
+    pub fn counters(&self) -> &[Counter] {
+        &self.counters
+    }
+
     pub fn get(&self, id: usize) -> Option<f64> {
         self.counters[id].get()
     }
@@ -1010,25 +1032,27 @@ impl Profiler {
         let color_t2 = ColorU::new(255, 0, 0, 255);
         let color_b2 = ColorU::new(180, 0, 0, 255);
 
-        for (index, sample) in graph.values.iter().enumerate() {
-            if !sample.is_finite() {
-                // NAN means no sample this frame.
-                continue;
+        if stats.max > 0.0 {
+            for (index, sample) in graph.values.iter().enumerate() {
+                if !sample.is_finite() {
+                    // NAN means no sample this frame.
+                    continue;
+                }
+                let sample = *sample as f32;
+                let x1 = bx1 - index as f32 * w;
+                let x0 = x1 - w;
+
+                let y0 = by1 - (sample / stats.max as f32) as f32 * h;
+                let y1 = by1;
+
+                let (color_top, color_bottom) = if counter.is_unexpected_value(sample as f64) {
+                    (color_t2, color_b2)
+                } else {
+                    (color_t0, color_b0)
+                };
+
+                debug_renderer.add_quad(x0, y0, x1, y1, color_top, color_bottom);
             }
-            let sample = *sample as f32;
-            let x1 = bx1 - index as f32 * w;
-            let x0 = x1 - w;
-
-            let y0 = by1 - (sample / stats.max as f32) as f32 * h;
-            let y1 = by1;
-
-            let (color_top, color_bottom) = if counter.is_unexpected_value(sample as f64) {
-                (color_t2, color_b2)
-            } else {
-                (color_t0, color_b0)
-            };
-
-            debug_renderer.add_quad(x0, y0, x1, y1, color_top, color_bottom);
         }
 
         rect
@@ -1799,7 +1823,7 @@ impl TransactionProfile {
     }
 
     pub fn start_time(&mut self, id: usize) {
-        let ns = precise_time_ns();
+        let ns = zeitstempel::now();
         self.events[id] = Event::Start(ns);
     }
 
@@ -1810,7 +1834,7 @@ impl TransactionProfile {
     /// Similar to end_time, but doesn't panic if not matched with start_time.
     pub fn end_time_if_started(&mut self, id: usize) -> Option<f64> {
         if let Event::Start(start) = self.events[id] {
-            let now = precise_time_ns();
+            let now = zeitstempel::now();
             let time_ns = now - start;
 
             let time_ms = ns_to_ms(time_ns);
@@ -1907,7 +1931,7 @@ impl TransactionProfile {
 impl GlyphRasterizeProfiler for TransactionProfile {
     fn start_time(&mut self) {
         let id = GLYPH_RESOLVE_TIME;
-        let ns = precise_time_ns();
+        let ns = zeitstempel::now();
         self.events[id] = Event::Start(ns);
     }
 
@@ -2151,4 +2175,3 @@ enum Item {
     Column,
     Row,
 }
-

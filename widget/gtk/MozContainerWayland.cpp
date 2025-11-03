@@ -99,19 +99,9 @@ static void moz_container_wayland_invalidate(MozContainer* container) {
   gdk_window_invalidate_rect(window, nullptr, true);
 }
 
-// This is called from layout/compositor code only with
-// size equal to GL rendering context.
-
-// Return false if scale factor doesn't match buffer size.
-// We need to skip painting in such case do avoid Wayland compositor freaking.
-bool moz_container_wayland_egl_window_set_size(MozContainer* container,
-                                               nsIntSize aScaledSize) {
-  return MOZ_WL_SURFACE(container)->SetEGLWindowSize(aScaledSize);
-}
-
 void moz_container_wayland_add_or_fire_initial_draw_callback(
     MozContainer* container, const std::function<void(void)>& initial_draw_cb) {
-  MOZ_WL_SURFACE(container)->AddOrFireInitialDrawCallback(initial_draw_cb);
+  MOZ_WL_SURFACE(container)->AddOrFireReadyToDrawCallback(initial_draw_cb);
 }
 
 void moz_container_wayland_unmap(GtkWidget* widget) {
@@ -123,7 +113,18 @@ void moz_container_wayland_unmap(GtkWidget* widget) {
   LOGCONTAINER("%s [%p]\n", __FUNCTION__,
                (void*)moz_container_get_nsWindow(MOZ_CONTAINER(widget)));
 
-  MOZ_WL_SURFACE(widget)->Unmap();
+  WaylandSurface* surface = MOZ_WL_SURFACE(MOZ_CONTAINER(widget));
+  // MozContainer map/unmap is processed on main thread only
+  // so we don't need to lock WaylandSurface here.
+  if (surface->IsMapped()) {
+    surface->RunUnmapCallback();
+  }
+
+  WaylandSurfaceLock lock(surface);
+  if (surface->IsPendingGdkCleanup()) {
+    surface->GdkCleanUpLocked(lock);
+  }
+  surface->UnmapLocked(lock);
 }
 
 gboolean moz_container_wayland_map_event(GtkWidget* widget,
@@ -148,7 +149,7 @@ gboolean moz_container_wayland_map_event(GtkWidget* widget,
   // wayland compositor makes it live.
   MOZ_WL_CONTAINER(widget)->waiting_to_show = true;
   MozContainer* container = MOZ_CONTAINER(widget);
-  MOZ_WL_SURFACE(container)->AddOrFireInitialDrawCallback(
+  MOZ_WL_SURFACE(container)->AddOrFireReadyToDrawCallback(
       [container]() -> void {
         LOGCONTAINER(
             "[%p] moz_container_wayland_add_or_fire_initial_draw_callback set "
@@ -208,8 +209,7 @@ static bool moz_container_wayland_ensure_surface(MozContainer* container,
   // We're already mapped, only move surface and quit.
   if (surface->IsMapped()) {
     if (aPosition) {
-      gfx::IntPoint subsurfacePosition = *aPosition;
-      surface->MoveLocked(lock, subsurfacePosition);
+      surface->MoveLocked(lock, *aPosition);
     }
     moz_container_wayland_invalidate(container);
     return true;
@@ -229,23 +229,24 @@ static bool moz_container_wayland_ensure_surface(MozContainer* container,
   LOGWAYLAND("    gtk wl_surface %p ID %d\n", (void*)parentSurface,
              wl_proxy_get_id((struct wl_proxy*)parentSurface));
 
+  nsWindow* window = moz_container_get_nsWindow(container);
+  MOZ_RELEASE_ASSERT(window);
+
   // Try to guess subsurface offset to avoid potential flickering.
   gfx::IntPoint subsurfacePosition;
   if (aPosition) {
     subsurfacePosition = *aPosition;
   } else {
-    int x = 0, y = 0;
-    moz_container_get_nsWindow(container)->GetCSDDecorationOffset(&x, &y);
-    subsurfacePosition = gfx::IntPoint(x, y);
+    auto gdkPoint = window->GetCsdOffsetInGdkCoords();
+    subsurfacePosition = gfx::IntPoint(gdkPoint.x, gdkPoint.y);
   }
 
-  if (!surface->MapLocked(lock, gdkWindow, parentSurface, subsurfacePosition,
-                          MOZ_WL_CONTAINER(container)->commit_to_parent)) {
+  if (!surface->MapLocked(lock, parentSurface, subsurfacePosition)) {
     return false;
   }
 
-  nsWindow* window = moz_container_get_nsWindow(container);
-  MOZ_RELEASE_ASSERT(window);
+  surface->AddOpaqueSurfaceHandlerLocked(lock, gdkWindow,
+                                         /* aRegisterCommitHandler */ true);
 
   GtkWindow* parent =
       gtk_window_get_transient_for(GTK_WINDOW(window->GetGtkWidget()));
@@ -258,11 +259,12 @@ static bool moz_container_wayland_ensure_surface(MozContainer* container,
   }
 
   bool fractionalScale = false;
-  if (StaticPrefs::widget_wayland_fractional_scale_enabled_AtStartup()) {
+  if (StaticPrefs::widget_wayland_fractional_scale_enabled()) {
     fractionalScale = surface->EnableFractionalScaleLocked(
         lock,
         [win = RefPtr{window}]() {
-          win->RefreshScale(/* aRefreshScreen */ true);
+          win->RefreshScale(/* aRefreshScreen */ true,
+                            /* aForceRefresh */ true);
         },
         /* aManageViewport */ true);
   }
@@ -271,10 +273,8 @@ static bool moz_container_wayland_ensure_surface(MozContainer* container,
     surface->EnableCeiledScaleLocked(lock);
   }
 
-  if (MOZ_WL_CONTAINER(container)->opaque_region_needs_updates) {
-    surface->SetOpaqueRegionLocked(lock,
-                                   window->GetOpaqueRegion().ToUnknownRegion());
-  }
+  surface->SetOpaqueRegionLocked(lock,
+                                 window->GetOpaqueRegion().ToUnknownRegion());
   surface->DisableUserInputLocked(lock);
 
   // Commit eplicitly now as moz_container_wayland_invalidate() initiated
@@ -304,24 +304,6 @@ struct wl_egl_window* moz_container_wayland_get_egl_window(
   return MOZ_WL_SURFACE(container)->GetEGLWindow(unscaledSize);
 }
 
-gboolean moz_container_wayland_has_egl_window(MozContainer* container) {
-  return MOZ_WL_SURFACE(container)->HasEGLWindow();
-}
-
-void moz_container_wayland_update_opaque_region(MozContainer* container) {
-  MOZ_WL_CONTAINER(container)->opaque_region_needs_updates = true;
-
-  // When GL compositor / WebRender is used,
-  // moz_container_wayland_get_egl_window() is called only once when window
-  // is created or resized so update opaque region now.
-  if (MOZ_WL_SURFACE(container)->HasEGLWindow()) {
-    MOZ_WL_CONTAINER(container)->opaque_region_needs_updates = false;
-    nsWindow* window = moz_container_get_nsWindow(container);
-    MOZ_WL_SURFACE(container)->SetOpaqueRegion(
-        window->GetOpaqueRegion().ToUnknownRegion());
-  }
-}
-
 gboolean moz_container_wayland_can_draw(MozContainer* container) {
   return MOZ_WL_SURFACE(container)->IsReadyToDraw();
 }
@@ -329,15 +311,6 @@ gboolean moz_container_wayland_can_draw(MozContainer* container) {
 double moz_container_wayland_get_scale(MozContainer* container) {
   nsWindow* window = moz_container_get_nsWindow(container);
   return window ? window->FractionalScaleFactor() : 1.0;
-}
-
-void moz_container_wayland_set_commit_to_parent(MozContainer* container) {
-  MOZ_DIAGNOSTIC_ASSERT(!MOZ_WL_SURFACE(container)->IsMapped());
-  MOZ_WL_CONTAINER(container)->commit_to_parent = true;
-}
-
-bool moz_container_wayland_is_commiting_to_parent(MozContainer* container) {
-  return MOZ_WL_CONTAINER(container)->commit_to_parent;
 }
 
 bool moz_container_wayland_is_waiting_to_show(MozContainer* container) {

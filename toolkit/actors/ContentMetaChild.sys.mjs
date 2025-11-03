@@ -6,7 +6,7 @@
 // sync script tags that could appear between desired meta tags
 const TIMEOUT_DELAY = 1000;
 
-const ACCEPTED_PROTOCOLS = ["http:", "https:"];
+const ACCEPTED_PROTOCOLS = new Set(["http:", "https:"]);
 
 // Possible description tags, listed in order from least favourable to most favourable
 const DESCRIPTION_RULES = [
@@ -51,7 +51,7 @@ function shouldExtractMetadata(aRules, aTag, aEntry) {
  * @returns {Boolean} true if the preview URL is safe and can be stored, false otherwise
  */
 function checkLoadURIStr(aURL) {
-  if (!ACCEPTED_PROTOCOLS.includes(aURL.protocol)) {
+  if (!ACCEPTED_PROTOCOLS.has(aURL.protocol)) {
     return false;
   }
   try {
@@ -84,7 +84,9 @@ export class ContentMetaChild extends JSWindowActorChild {
 
   didDestroy() {
     for (let entry of this.metaTags.values()) {
-      entry.timeout.cancel();
+      if (entry.timeout) {
+        entry.timeout.cancel();
+      }
     }
   }
 
@@ -128,6 +130,12 @@ export class ContentMetaChild extends JSWindowActorChild {
       timeout: null,
     };
 
+    if (!entry.timeout) {
+      // This is either the first time we get here or our callback did already
+      // run at least once.
+      entry.timeout = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+    }
+
     // Malformed meta tag - do not store it
     const content = metaTag.getAttributeNS(null, "content");
     if (!content) {
@@ -140,13 +148,11 @@ export class ContentMetaChild extends JSWindowActorChild {
       entry.description.currMaxScore = DESCRIPTION_RULES.indexOf(tag);
     } else if (shouldExtractMetadata(PREVIEW_IMAGE_RULES, tag, entry.image)) {
       // Extract the preview image
-      let value;
-      try {
-        value = new URL(content, url);
-      } catch (e) {
+      let value = URL.parse(content, url);
+      if (!value) {
         return;
       }
-      if (value && checkLoadURIStr(value)) {
+      if (checkLoadURIStr(value)) {
         entry.image.value = value.href;
         entry.image.currMaxScore = PREVIEW_IMAGE_RULES.indexOf(tag);
       }
@@ -159,41 +165,27 @@ export class ContentMetaChild extends JSWindowActorChild {
       this.metaTags.set(url, entry);
     }
 
-    if (entry.timeout) {
-      entry.timeout.delay = TIMEOUT_DELAY;
-    } else {
-      // We want to debounce incoming meta tags until we're certain we have the
-      // best one for description and preview image, and only store that one
-      entry.timeout = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
-      entry.timeout.initWithCallback(
-        () => {
-          entry.timeout = null;
-          this.metaTags.delete(url);
-          // We try to cancel the timers when we get destroyed, but if
-          // there's a race, catch it:
-          if (!this.manager || this.manager.isClosed) {
-            return;
-          }
+    // We want to debounce incoming meta tags until we're certain we have the
+    // best one for description and preview image, and only store that one
+    entry.timeout.initWithCallback(
+      () => {
+        entry.timeout = null;
+        this.metaTags.delete(url);
+        // We try to cancel the timers when we get destroyed, but if
+        // there's a race, catch it:
+        if (!this.manager || this.manager.isClosed) {
+          return;
+        }
 
-          // Save description and preview image to moz_places
-          this.sendAsyncMessage("Meta:SetPageInfo", {
-            url,
-            description: entry.description.value,
-            previewImageURL: entry.image.value,
-          });
-
-          // Telemetry for recording the size of page metadata
-          let metadataSize = entry.description.value
-            ? entry.description.value.length
-            : 0;
-          metadataSize += entry.image.value ? entry.image.value.length : 0;
-          Services.telemetry
-            .getHistogramById("PAGE_METADATA_SIZE")
-            .add(metadataSize);
-        },
-        TIMEOUT_DELAY,
-        Ci.nsITimer.TYPE_ONE_SHOT
-      );
-    }
+        // Save description and preview image to moz_places
+        this.sendAsyncMessage("Meta:SetPageInfo", {
+          url,
+          description: entry.description.value,
+          previewImageURL: entry.image.value,
+        });
+      },
+      TIMEOUT_DELAY,
+      Ci.nsITimer.TYPE_ONE_SHOT
+    );
   }
 }

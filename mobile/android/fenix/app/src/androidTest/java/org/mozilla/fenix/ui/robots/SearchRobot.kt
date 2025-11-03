@@ -11,13 +11,19 @@ import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertAny
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.espresso.Espresso.closeSoftKeyboard
 import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.action.ViewActions.replaceText
 import androidx.test.espresso.assertion.PositionAssertions
 import androidx.test.espresso.intent.Intents
 import androidx.test.espresso.intent.matcher.IntentMatchers
@@ -25,6 +31,7 @@ import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
+import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.SEARCH_SELECTOR
 import org.junit.Assert.assertTrue
 import org.mozilla.fenix.R
 import org.mozilla.fenix.helpers.AppAndSystemHelper.grantSystemPermission
@@ -43,6 +50,7 @@ import org.mozilla.fenix.helpers.MatcherHelper.assertUIObjectIsGone
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithDescription
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResId
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdAndText
+import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdContainingText
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithText
 import org.mozilla.fenix.helpers.SessionLoadedIdlingResource
 import org.mozilla.fenix.helpers.TestAssetHelper.waitingTime
@@ -50,7 +58,9 @@ import org.mozilla.fenix.helpers.TestAssetHelper.waitingTimeShort
 import org.mozilla.fenix.helpers.TestHelper.appName
 import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestHelper.packageName
-import org.mozilla.fenix.helpers.TestHelper.waitForObjects
+import mozilla.components.browser.toolbar.R as toolbarR
+import mozilla.components.compose.browser.toolbar.R as composeToolbarR
+import mozilla.components.feature.qr.R as qrR
 
 /**
  * Implementation of Robot Pattern for the search fragment.
@@ -67,8 +77,36 @@ class SearchRobot {
     fun verifyScanButtonVisibility(visible: Boolean = true) =
         assertUIObjectExists(scanButton(), exists = visible)
 
+    fun verifyScanButtonWithComposableToolbar(composeTestRule: ComposeTestRule, isDisplayed: Boolean) {
+        if (isDisplayed) {
+            Log.i(TAG, "verifyScanButtonWithComposableToolbar: Trying to verify that the scan QR button is displayed")
+            composeTestRule.onNodeWithContentDescription(getStringResource(qrR.string.mozac_feature_qr_scanner))
+                .assertIsDisplayed()
+            Log.i(TAG, "verifyScanButtonWithComposableToolbar: Verified that the scan QR button is displayed")
+        } else {
+            Log.i(TAG, "verifyScanButtonWithComposableToolbar: Trying to verify that the scan QR button is not displayed")
+            composeTestRule.onNodeWithContentDescription(getStringResource(qrR.string.mozac_feature_qr_scanner))
+                .assertIsNotDisplayed()
+            Log.i(TAG, "verifyScanButtonWithComposableToolbar: Verified that the scan QR button is not displayed")
+        }
+    }
+
     fun verifyVoiceSearchButtonVisibility(enabled: Boolean) =
         assertUIObjectExists(voiceSearchButton(), exists = enabled)
+
+    fun verifyVoiceSearchButtonWithComposableToolbar(composeTestRule: ComposeTestRule, isDisplayed: Boolean) {
+        if (isDisplayed) {
+            Log.i(TAG, "verifyVoiceSearchButtonWithComposableToolbar: Trying to verify that the voice search button is displayed")
+            composeTestRule.onNodeWithContentDescription(getStringResource(R.string.voice_search_content_description))
+                .assertIsDisplayed()
+            Log.i(TAG, "verifyVoiceSearchButtonWithComposableToolbar: Verified that the voice search button is displayed")
+        } else {
+            Log.i(TAG, "verifyVoiceSearchButtonWithComposableToolbar: Trying to verify that the voice search button is not displayed")
+            composeTestRule.onNodeWithContentDescription(getStringResource(R.string.voice_search_content_description))
+                .assertIsNotDisplayed()
+            Log.i(TAG, "verifyVoiceSearchButtonWithComposableToolbar: Verified that the voice search button is not displayed")
+        }
+    }
 
     // Device or AVD requires a Google Services Android OS installation
     fun startVoiceSearch() {
@@ -85,7 +123,40 @@ class SearchRobot {
         }
     }
 
-    fun verifySearchEngineSuggestionResults(
+    fun startVoiceSearchWithComposableToolbar(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "startVoiceSearchWithComposableToolbar: Trying to click the voice search button button")
+        composeTestRule.onNodeWithContentDescription(getStringResource(R.string.voice_search_content_description)).performClick()
+        Log.i(TAG, "startVoiceSearchWithComposableToolbar: Clicked the voice search button button")
+        grantSystemPermission()
+
+        if (isPackageInstalled(GOOGLE_QUICK_SEARCH)) {
+            Log.i(TAG, "startVoiceSearchWithComposableToolbar: $GOOGLE_QUICK_SEARCH is installed")
+            Log.i(TAG, "startVoiceSearchWithComposableToolbar: Trying to verify the intent to: $GOOGLE_QUICK_SEARCH")
+            Intents.intended(IntentMatchers.hasAction(SPEECH_RECOGNITION))
+            Log.i(TAG, "startVoiceSearchWithComposableToolbar: Verified the intent to: $GOOGLE_QUICK_SEARCH")
+        }
+    }
+
+    fun closeVoiceSearchDialog() {
+        Log.i(TAG, "closeVoiceSearchDialog: Trying to click device back button")
+        mDevice.pressBack()
+        Log.i(TAG, "closeVoiceSearchDialog: Clicked device back button")
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    fun verifyTheSuggestionsHeader(rule: ComposeTestRule, headerText: String) {
+        Log.i(TAG, "verifyTheFirefoxSuggestHeader: Trying to verify the Firefox Suggest header is displayed.")
+        rule.waitUntilExactlyOneExists(hasText(headerText), waitingTime)
+        rule.onNodeWithText(headerText).assertIsDisplayed()
+        Log.i(TAG, "verifyTheFirefoxSuggestHeader: Verified the Firefox Suggest header is displayed.")
+    }
+
+    /**
+     * Verifies that the sponsored suggestions are displayed.
+     * For regular search suggestions, use [verifySearchSuggestionsAreDisplayed].
+     */
+    @OptIn(ExperimentalTestApi::class)
+    fun verifySponsoredSuggestionsResults(
         rule: ComposeTestRule,
         vararg searchSuggestions: String,
         searchTerm: String,
@@ -96,20 +167,20 @@ class SearchRobot {
     ) {
         rule.waitForIdle()
         for (i in 1..RETRY_COUNT) {
-            Log.i(TAG, "verifySearchEngineSuggestionResults: Started try #$i")
+            Log.i(TAG, "verifySponsoredSuggestionsResults: Started try #$i")
             try {
                 for (searchSuggestion in searchSuggestions) {
-                    mDevice.waitForObjects(mDevice.findObject(UiSelector().textContains(searchSuggestion)))
-                    Log.i(TAG, "verifySearchEngineSuggestionResults: Trying to perform scroll action to $searchSuggestion search suggestion")
-                    rule.onNodeWithTag("mozac.awesomebar.suggestions").performScrollToNode(hasText(searchSuggestion))
-                    Log.i(TAG, "verifySearchEngineSuggestionResults: Performed scroll action to $searchSuggestion search suggestion")
-                    Log.i(TAG, "verifySearchEngineSuggestionResults: Trying to verify that $searchSuggestion search suggestion exists")
-                    rule.onNodeWithTag("mozac.awesomebar.suggestions").assertExists()
-                    Log.i(TAG, "verifySearchEngineSuggestionResults: Verified that $searchSuggestion search suggestion exists")
+                    Log.i(TAG, "verifySponsoredSuggestionsResults: Trying to perform \"Close soft keyboard\" action")
+                    closeSoftKeyboard()
+                    Log.i(TAG, "verifySponsoredSuggestionsResults: Performed \"Close soft keyboard\" action")
+                    Log.i(TAG, "verifySponsoredSuggestionsResults: Waiting for $waitingTime ms until $searchSuggestion search suggestion exists")
+                    rule.waitUntilExactlyOneExists(hasText(searchSuggestion), waitingTime)
+                    Log.i(TAG, "verifySponsoredSuggestionsResults: Waited for $waitingTime ms until $searchSuggestion search suggestion exists")
                 }
+
                 break
-            } catch (e: AssertionError) {
-                Log.i(TAG, "verifySearchEngineSuggestionResults: AssertionError caught, executing fallback methods")
+            } catch (e: ComposeTimeoutException) {
+                Log.i(TAG, "verifySponsoredSuggestionsResults: AssertionError caught, executing fallback methods")
                 if (i == RETRY_COUNT) {
                     throw e
                 } else {
@@ -128,6 +199,44 @@ class SearchRobot {
                 }
             }
         }
+        for (searchSuggestion in searchSuggestions) {
+            Log.i(TAG, "verifySponsoredSuggestionsResults: Trying to verify that $searchSuggestion search suggestion exists")
+            rule.onNodeWithText(searchSuggestion).assertIsDisplayed()
+            Log.i(TAG, "verifySponsoredSuggestionsResults: Verified that $searchSuggestion search suggestion exists")
+        }
+    }
+
+    /**
+     * Verifies that the regular search suggestions are displayed.
+     * For sponsored suggestions, use [verifySponsoredSuggestionsResults].
+     */
+    @OptIn(ExperimentalTestApi::class)
+    fun verifySearchSuggestionsAreDisplayed(rule: ComposeTestRule, vararg searchSuggestions: String) {
+        rule.waitForIdle()
+        for (searchSuggestion in searchSuggestions) {
+            Log.i(
+                TAG,
+                "verifySearchSuggestionsAreDisplayed: Trying to perform \"Close soft keyboard\" action.",
+            )
+            closeSoftKeyboard()
+            Log.i(
+                TAG,
+                "verifySearchSuggestionsAreDisplayed: Performed \"Close soft keyboard\" action.",
+            )
+            Log.i(
+                TAG,
+                "verifySearchSuggestionsAreDisplayed: Waiting for $waitingTime ms until $searchSuggestion search suggestion exists.",
+            )
+            rule.waitUntilExactlyOneExists(hasText(searchSuggestion), waitingTime)
+            rule.onAllNodesWithTag("mozac.awesomebar.suggestion")
+                .assertAny(
+                    hasText(searchSuggestion, substring = true),
+                )
+            Log.i(
+                TAG,
+                "verifySearchSuggestionsAreDisplayed: Verified $searchSuggestion search suggestion exists.",
+            )
+        }
     }
 
     fun verifySuggestionsAreNotDisplayed(rule: ComposeTestRule, vararg searchSuggestions: String) {
@@ -143,6 +252,12 @@ class SearchRobot {
                 )
             Log.i(TAG, "verifySuggestionsAreNotDisplayed: Verified that there are no $searchSuggestion related search suggestions")
         }
+    }
+
+    fun verifySuggestionsWithComposableToolbarAreNotDisplayed(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifySuggestionsWithComposableToolbarAreNotDisplayed: Trying to verify that no search suggestions are displayed")
+        composeTestRule.onNodeWithTag("mozac.awesomebar.suggestions").assertIsNotDisplayed()
+        Log.i(TAG, "verifySuggestionsWithComposableToolbarAreNotDisplayed: Verified that no search suggestions are displayed")
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -184,6 +299,24 @@ class SearchRobot {
             itemWithText(getStringResource(R.string.search_suggestions_onboarding_do_not_allow_button)),
         )
 
+    fun verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar: Trying to verify that the private browsing search suggestion title is displayed")
+        composeTestRule.onNodeWithText(getStringResource(R.string.search_suggestions_onboarding_title), useUnmergedTree = true).assertIsDisplayed()
+        Log.i(TAG, "verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar: Verified that the private browsing search suggestion title is displayed")
+        Log.i(TAG, "verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar: Trying to verify that the private browsing search suggestion message is displayed")
+        composeTestRule.onNodeWithText(getStringResource(R.string.search_suggestions_onboarding_text), useUnmergedTree = true).assertIsDisplayed()
+        Log.i(TAG, "verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar: Verified that the private browsing search suggestion message is displayed")
+        Log.i(TAG, "verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar: Trying to verify that the \"Learn more\" link is displayed")
+        composeTestRule.onNodeWithContentDescription("Learn more Links available", useUnmergedTree = true).assertIsDisplayed()
+        Log.i(TAG, "verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar: Verified that the \"Learn more\" link is displayed")
+        Log.i(TAG, "verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar: Trying to verify that the \"Allow\" button is displayed")
+        composeTestRule.onNodeWithText(getStringResource(R.string.search_suggestions_onboarding_allow_button), useUnmergedTree = true).assertIsDisplayed()
+        Log.i(TAG, "verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar: Verified that the \"Allow\" button is displayed")
+        Log.i(TAG, "verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar: Trying to verify that the \"Don't allow\" button is displayed")
+        composeTestRule.onNodeWithText(getStringResource(R.string.search_suggestions_onboarding_do_not_allow_button), useUnmergedTree = true).assertIsDisplayed()
+        Log.i(TAG, "verifyAllowSuggestionsInPrivateModeDialogWithComposableToolbar: Verified that the \"Don't allow\" button is displayed")
+    }
+
     fun denySuggestionsInPrivateMode() {
         Log.i(TAG, "denySuggestionsInPrivateMode: Trying to click the \"Don’t allow\" button")
         mDevice.findObject(
@@ -211,13 +344,34 @@ class SearchRobot {
         Log.i(TAG, "clickSearchSelectorButton: Clicked the search selector button")
     }
 
+    fun clickSearchSelectorButtonWithComposableToolbar(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "clickSearchSelectorButtonWithComposableToolbar: Trying to click the search selector button")
+        composeTestRule.onNodeWithTag(SEARCH_SELECTOR).performClick()
+        Log.i(TAG, "clickSearchSelectorButtonWithComposableToolbar: Clicked the search selector button")
+    }
+
     fun verifySearchEngineIcon(name: String) = assertUIObjectExists(itemWithDescription(name))
+
+    fun verifySearchEngineIconWithComposableToolbar(composeTestRule: ComposeTestRule, name: String) {
+        Log.i(TAG, "verifySearchEngineIconWithComposableToolbar: Trying to verify that search selector icon for: $name search engine is displayed")
+        composeTestRule.onNodeWithContentDescription(getStringResource(R.string.search_engine_selector_content_description, name)).assertIsDisplayed()
+        Log.i(TAG, "verifySearchEngineIconWithComposableToolbar: Verified that search selector icon for: $name search engine is displayed")
+    }
 
     fun verifySearchBarPlaceholder(text: String) {
         Log.i(TAG, "verifySearchBarPlaceholder: Waiting for $waitingTime ms for the edit mode toolbar to exist")
         browserToolbarEditView().waitForExists(waitingTime)
         Log.i(TAG, "verifySearchBarPlaceholder: Waited for $waitingTime ms for the edit mode toolbar to exist")
         assertItemTextEquals(browserToolbarEditView(), expectedText = text)
+    }
+
+    fun verifySearchBarPlaceholderWithComposableToolbar(searchHint: String) {
+        assertUIObjectExists(
+            itemWithResIdContainingText(
+                "$packageName:id/mozac_addressbar_search_query_input",
+                searchHint,
+            ),
+        )
     }
 
     fun verifySearchShortcutListContains(vararg searchEngineName: String, shouldExist: Boolean = true) {
@@ -232,11 +386,25 @@ class SearchRobot {
         }
     }
 
+    fun verifySearchShortcutListWithComposableToolbar(composeTestRule: ComposeTestRule, vararg searchEngineNames: String) {
+        for (searchEngineName in searchEngineNames) {
+            Log.i(TAG, "verifySearchShortcutListWithComposableToolbar: Trying to verify the $searchEngineName search shortcut is displayed")
+            composeTestRule.onNodeWithContentDescription(searchEngineName).assertIsDisplayed()
+            Log.i(TAG, "verifySearchShortcutListWithComposableToolbar: Verified the $searchEngineName search shortcut is displayed")
+        }
+    }
+
     // New unified search UI search selector.
     fun selectTemporarySearchMethod(searchEngineName: String) {
         Log.i(TAG, "selectTemporarySearchMethod: Trying to click the $searchEngineName search shortcut")
         searchShortcutList().getChild(UiSelector().text(searchEngineName)).click()
         Log.i(TAG, "selectTemporarySearchMethod: Clicked the $searchEngineName search shortcut")
+    }
+
+    fun selectTemporarySearchMethodWithComposableToolbar(composeTestRule: ComposeTestRule, searchEngineName: String) {
+        Log.i(TAG, "selectTemporarySearchMethodWithComposableToolbar: Trying to click the $searchEngineName search shortcut")
+        composeTestRule.onNodeWithContentDescription(searchEngineName).performClick()
+        Log.i(TAG, "selectTemporarySearchMethodWithComposableToolbar: Clicked the $searchEngineName search shortcut")
     }
 
     fun clickScanButton() =
@@ -248,6 +416,12 @@ class SearchRobot {
             it.click()
             Log.i(TAG, "clickScanButton: Clicked the scan button")
         }
+
+    fun clickScanButtonWithComposableToolbar(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "clickScanButtonWithComposableToolbar: Trying to click the scan button")
+        composeTestRule.onNodeWithContentDescription(getStringResource(qrR.string.mozac_feature_qr_scanner)).performClick()
+        Log.i(TAG, "clickScanButtonWithComposableToolbar: Clicked the scan button")
+    }
 
     fun clickDismissPermissionRequiredDialog() {
         Log.i(TAG, "clickDismissPermissionRequiredDialog: Waiting for $waitingTime ms for the \"Dismiss\" permission button to exist")
@@ -292,10 +466,25 @@ class SearchRobot {
         Log.i(TAG, "typeSearch: Waited for device to be idle")
     }
 
+    fun typeSearchWithComposableToolbar(searchTerm: String) {
+        Log.i(TAG, "typeSearchWithComposableToolbar: Trying to set the edit mode toolbar text to $searchTerm")
+        onView(withId(composeToolbarR.id.mozac_addressbar_search_query_input)).perform(replaceText(searchTerm))
+        Log.i(TAG, "typeSearchWithComposableToolbar: Edit mode toolbar text was set to $searchTerm")
+    }
+
     fun clickClearButton() {
         Log.i(TAG, "clickClearButton: Trying to click the clear button")
         clearButton().click()
         Log.i(TAG, "clickClearButton: Clicked the clear button")
+    }
+
+    fun clickClearButtonWithComposableToolbar(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "clickClearButtonWithComposableToolbar: Trying to click the clear button")
+        composeTestRule.onNodeWithContentDescription(getStringResource(toolbarR.string.mozac_clear_button_description)).performClick()
+        Log.i(TAG, "clickClearButtonWithComposableToolbar: Clicked the clear button")
+        Log.i(TAG, "clickClearButtonWithComposableToolbar: Waiting for compose test rule to be idle")
+        composeTestRule.waitForIdle()
+        Log.i(TAG, "clickClearButtonWithComposableToolbar: Waited for compose test rule to be idle")
     }
 
     fun tapOutsideToDismissSearchBar() {
@@ -334,6 +523,13 @@ class SearchRobot {
     fun verifyTypedToolbarText(expectedText: String, exists: Boolean) =
         assertUIObjectExists(
             itemWithResIdAndText("$packageName:id/mozac_browser_toolbar_edit_url_view", expectedText),
+            exists = exists,
+            waitingTime = waitingTimeShort,
+        )
+
+    fun verifyTypedToolbarTextWithComposableToolbar(expectedText: String, exists: Boolean) =
+        assertUIObjectExists(
+            itemWithResIdAndText("$packageName:id/mozac_addressbar_search_query_input", expectedText),
             exists = exists,
             waitingTime = waitingTimeShort,
         )
@@ -413,6 +609,18 @@ class SearchRobot {
             registerAndCleanupIdlingResources(sessionLoadedIdlingResource) {
                 assertUIObjectExists(itemWithResId("$packageName:id/browserLayout"))
             }
+
+            BrowserRobot().interact()
+            return BrowserRobot.Transition()
+        }
+
+        fun submitQueryWithComposableToolbar(query: String, interact: BrowserRobot.() -> Unit): BrowserRobot.Transition {
+            Log.i(TAG, "submitQueryWithComposableToolbar: Trying to set toolbar text to: $query")
+            onView(withId(composeToolbarR.id.mozac_addressbar_search_query_input)).perform(replaceText(query))
+            Log.i(TAG, "submitQueryWithComposableToolbar: Toolbar text was set to: $query")
+            Log.i(TAG, "submitQueryWithComposableToolbar: Trying to click device enter button")
+            mDevice.pressEnter()
+            Log.i(TAG, "submitQueryWithComposableToolbar: Clicked device enter button")
 
             BrowserRobot().interact()
             return BrowserRobot.Transition()

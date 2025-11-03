@@ -6,13 +6,14 @@
 
 #include "nsMathMLTokenFrame.h"
 
+#include <algorithm>
+
+#include "gfxContext.h"
 #include "mozilla/PresShell.h"
+#include "nsContentUtils.h"
 #include "nsLayoutUtils.h"
 #include "nsPresContext.h"
-#include "nsContentUtils.h"
 #include "nsTextFrame.h"
-#include "gfxContext.h"
-#include <algorithm>
 
 using namespace mozilla;
 
@@ -35,7 +36,7 @@ nsMathMLTokenFrame::InheritAutomaticData(nsIFrame* aParent) {
 
 eMathMLFrameType nsMathMLTokenFrame::GetMathMLFrameType() {
   // treat everything other than <mi> as ordinary...
-  if (!mContent->IsMathMLElement(nsGkAtoms::mi_)) {
+  if (!mContent->IsMathMLElement(nsGkAtoms::mi)) {
     return eMathMLFrameType_Ordinary;
   }
 
@@ -71,7 +72,7 @@ void nsMathMLTokenFrame::MarkTextFramesAsTokenMathML() {
       }
     }
   }
-  if (mContent->IsMathMLElement(nsGkAtoms::mi_) && childCount == 1) {
+  if (mContent->IsMathMLElement(nsGkAtoms::mi) && childCount == 1) {
     nsAutoString data;
     nsContentUtils::GetNodeTextContent(mContent, false, data);
 

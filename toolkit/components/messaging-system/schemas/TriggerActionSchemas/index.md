@@ -52,6 +52,9 @@ let patterns: string[];
 - [`newtabFeatureCalloutCheck`](#newtabfeaturecalloutcheck)
 - [`nthTabClosed`](#nthtabclosed)
 - [`nthTabOpened`](#nthtabopened)
+- [`tabGroupCreated`](#tabgroupcreated)
+- [`tabGroupSaved`](#tabgroupsaved)
+- [`tabGroupCollapsed`](#tabgroupcollapsed)
 - [`activityAfterIdle`](#activityafteridle)
 - [`cookieBannerDetected`](#cookiebannerdetected)
 - [`cookieBannerHandled`](#cookiebannerhandled)
@@ -60,6 +63,8 @@ let patterns: string[];
 - [`onSearch`](#onsearch)
 - [`sidebarToolOpened`](#sidebartoolopened)
 - [`elementClicked`](#elementclicked)
+- [`ipProtectionReady`](#ipprotectionready)
+- [`selectableProfilesUpdated`](#selectableprofilesupdated)
 
 ### `openArticleURL`
 
@@ -73,9 +78,11 @@ Does not filter by host or patterns.
 
 ### `frequentVisits`
 
-Happens every time a user navigates (or switches tab to) to any of the `hosts` or `patterns` arguments
-provided. Additionally it stores timestamps of these visits that are provided back to the targeting context.
-They can be used inside of the targeting expression:
+Happens every time a user navigates (or switches tab) to any of the `hosts`
+or `patterns` arguments provided. This trigger adds an item to the targeting
+context called `recentVisits`. It is a sorted array of timestamps for recent
+visits to the hosts provided in the `hosts` property.
+This can be used inside of the targeting expression:
 
 ```javascript
 // Has at least 3 visits in the past hour
@@ -105,7 +112,7 @@ visitsCount >= 3
 ### `newSavedLogin`
 
 Happens every time the user saves or updates a login via the login capture doorhanger.
-Provides a `type` to diferentiate between the two events that can be used in targeting.
+Provides a `type` to differentiate between the two events that can be used in targeting.
 
 Does not filter by host or patterns.
 
@@ -141,7 +148,7 @@ Does not filter by host or patterns.
 
 The event it reports back is one of two things:
  * A combination of OR-ed [nsIWebProgressListener](https://searchfox.org/mozilla-central/source/uriloader/base/nsIWebProgressListener.idl) `STATE_BLOCKED_*` flags
- * A string constants, such as [`"ContentBlockingMilestone"`](https://searchfox.org/mozilla-central/rev/8a2d8d26e25ef70c98c6036612aad534b76b9815/toolkit/components/antitracking/TrackingDBService.jsm#327-334)
+ * A string constant, such as [`"ContentBlockingMilestone"`](https://searchfox.org/mozilla-central/rev/8a2d8d26e25ef70c98c6036612aad534b76b9815/toolkit/components/antitracking/TrackingDBService.jsm#327-334)
 
 
 ### `defaultBrowserCheck`
@@ -160,8 +167,10 @@ let willShowDefaultPrompt = boolean | undefined;
 ```
 
 #### Examples
+
 * Only trigger on startup, not on newtab/homepage
 * Don't show if the built-in prompt is going to be shown
+
 ```js
 {
   trigger: { id: "defaultBrowserCheck" },
@@ -251,6 +260,65 @@ Happens when the user opens n or more tabs in a session
 {
   trigger: { id: "nthTabOpened" },
   targeting: "currentTabsOpen >= 4"
+}
+```
+
+### `tabGroupCreated`
+
+Happens whenever a user creates a tab group.
+
+```js
+{
+  trigger: { id: "tabGroupCreated" }
+}
+```
+```js
+// The trigger can also track the number of tab groups created in a
+// session, by including the tabGroupsCreatedCount context variable in targeting.
+// Here, the message triggers once two or more tab groups have been created,
+// even if the tabs were closed in between.
+{
+  trigger: { id: "tabGroupCreated" },
+  targeting: { "tabGroupsCreatedCount >= 2" }
+}
+```
+
+### `tabGroupSaved`
+
+Happens whenever a user uses the "Save and Close" action on a tab group.
+
+```js
+{
+  trigger: { id: "tabGroupSaved" }
+}
+```
+```js
+// The trigger can also track the number of tab groups closed in a
+// session, by including the tabGroupsClosedCount context variable in targeting.
+// Here, the message triggers once two tab groups have been saved and closed.
+{
+  trigger: { id: "tabGroupSaved" },
+  targeting: { "tabGroupsSavedCount >= 2" }
+}
+```
+
+### `tabGroupCollapsed`
+
+Happens whenever a user clicks a tab group label to collapse it. Can be used with the `currentTabGroups` targeting to ensure multiple groups have been collapsed.
+
+```js
+{
+  trigger: { id: "tabGroupCollapsed" }
+}
+```
+```js
+// The trigger can also track the number of tab groups collapsed in a
+// session, by including the tabGroupsCollapsedCount context variable in targeting.
+// Here, the message triggers once four tab groups have been collapsed, or one group
+// has been collapsed four times.
+{
+  trigger: { id: "tabGroupCollapsed" },
+  targeting: { "tabGroupsCollapsedCount >= 4" }
 }
 ```
 
@@ -355,5 +423,32 @@ The `elementId` string context variable is also available in targeting, and will
     params: ["element1-id", "element2-id"]
   },
   targeting: "elementId == 'element1-id'"
+}
+```
+
+### `ipProtectionReady`
+
+Fired once the IP protection widget is created and available. Used as a trigger for the IP protection feature introduction callout, which anchors to the widget.
+
+Targets users with the `browser.ipProtection.enabled` pref set to true, along with frequency caps.
+
+```js
+
+{
+  trigger: { "ipProtectionReady" },
+  targeting: "'browser.ipProtection.enabled' | preferenceValue && !(messageImpressions.IP_PROTECTION_INTRODUCTION_CALLOUT[messageImpressions.IP_PROTECTION_INTRODUCTION_CALLOUT | length - 1] < currentDate|date - (3600000 * 24))",
+
+}
+```
+
+### `selectableProfilesUpdated`
+
+Fires to keep multi-profile feature users informed of changes to data collection settings. Within a profile group, any update to these shared profile settings triggers this event for all other running remote profile instances.
+
+```js
+{
+  trigger: { id: "selectableProfilesUpdated" },
+  template: "infobar",
+  frequency: { lifetime: 1 }
 }
 ```

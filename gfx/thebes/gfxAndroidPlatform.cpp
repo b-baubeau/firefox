@@ -76,15 +76,6 @@ NS_IMPL_ISUPPORTS(FreetypeReporter, nsIMemoryReporter)
 
 static FT_MemoryRec_ sFreetypeMemoryRecord;
 
-void gfxAndroidPlatform::FontAPIInitializeCallback(void* aUnused) {
-  AUTO_PROFILER_REGISTER_THREAD("InitializingFontAPI");
-  PR_SetCurrentThreadName("InitializingFontAPI");
-
-  // Call ASystemFontIterator_open
-  AndroidSystemFontIterator iterator;
-  iterator.Init();
-}
-
 PRThread* gfxAndroidPlatform::sFontAPIInitializeThread = nullptr;
 MOZ_CONSTINIT nsCString gfxAndroidPlatform::sManufacturer;
 
@@ -95,15 +86,16 @@ bool gfxAndroidPlatform::IsFontAPIDisabled(bool aDontCheckPref) {
     return false;
   }
 
-  // OPPO, realme and OnePlus device seem to crash when using font match API
-  // (Bug 1787551).
+  // Some manufacturer devices seem to crash when using font match API
+  // (Bug 1787551 / Bug 1990734).
 
   if (sManufacturer.IsEmpty()) {
     sManufacturer = java::sdk::Build::MANUFACTURER()->ToCString();
   }
   return (sManufacturer.EqualsLiteral("OPPO") ||
           sManufacturer.EqualsLiteral("realme") ||
-          sManufacturer.EqualsLiteral("OnePlus"));
+          sManufacturer.EqualsLiteral("OnePlus") ||
+          sManufacturer.EqualsLiteral("HONOR"));
 }
 
 // static
@@ -124,9 +116,16 @@ void gfxAndroidPlatform::InitializeFontAPI() {
     return;
   }
 
-  sFontAPIInitializeThread = PR_CreateThread(
-      PR_USER_THREAD, FontAPIInitializeCallback, nullptr, PR_PRIORITY_NORMAL,
-      PR_GLOBAL_THREAD, PR_JOINABLE_THREAD, 0);
+  if (__builtin_available(android 29, *)) {
+    auto FontAPIInitializeCallback = [](void* aUnused) {
+      AUTO_PROFILER_REGISTER_THREAD("InitializingFontAPI");
+      PR_SetCurrentThreadName("InitializingFontAPI");
+      AndroidSystemFontIterator::Preload();
+    };
+    sFontAPIInitializeThread = PR_CreateThread(
+        PR_USER_THREAD, FontAPIInitializeCallback, nullptr, PR_PRIORITY_NORMAL,
+        PR_GLOBAL_THREAD, PR_JOINABLE_THREAD, 0);
+  }
 }
 
 // static
@@ -213,7 +212,7 @@ static bool IsJapaneseLocale() {
 }
 
 void gfxAndroidPlatform::GetCommonFallbackFonts(
-    uint32_t aCh, Script aRunScript, eFontPresentation aPresentation,
+    uint32_t aCh, Script aRunScript, FontPresentation aPresentation,
     nsTArray<const char*>& aFontList) {
   static const char kDroidSansJapanese[] = "Droid Sans Japanese";
   static const char kMotoyaLMaru[] = "MotoyaLMaru";

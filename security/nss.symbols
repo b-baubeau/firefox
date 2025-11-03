@@ -309,7 +309,6 @@ PK11_DeriveWithFlags
 PK11_DeriveWithTemplate
 PK11_DestroyContext
 PK11_DestroyGenericObject
-PK11_DestroyGenericObjects
 PK11_DestroyMergeLog
 PK11_DestroyObject
 PK11_DestroyTokenObject
@@ -326,7 +325,6 @@ PK11_FindCertInSlot
 PK11_FindCertsFromEmailAddress
 PK11_FindCertsFromNickname
 PK11_FindEncodedCertInSlot
-PK11_FindGenericObjects
 PK11_FindKeyByAnyCert
 PK11_FindKeyByDERCert
 PK11_FindKeyByKeyID
@@ -362,7 +360,6 @@ PK11_GetLowLevelKeyIDForPrivateKey
 PK11_GetMechanism
 PK11_GetModInfo
 PK11_GetModuleURI
-PK11_GetNextGenericObject
 PK11_GetNextSafe
 PK11_GetNextSymKey
 PK11_GetPadMechanism
@@ -444,12 +441,13 @@ PK11_ReferenceSlot
 PK11_ReferenceSymKey
 PK11_ResetToken
 PK11SDR_Decrypt
-PK11SDR_Encrypt
+PK11SDR_EncryptWithMechanism
 PK11_SetPasswordFunc
 PK11_SetSymKeyNickname
 PK11_Sign
 PK11_SignatureLen
 PK11_SignWithMechanism
+PK11_SignWithSymKey
 PK11_TokenKeyGenWithFlags
 PK11_UnwrapPrivKey
 PK11_UnwrapSymKey
@@ -484,6 +482,7 @@ PORT_NewArena
 PORT_NewArena_Util
 PORT_Realloc_Util
 PORT_RegExpSearch
+PORT_SafeZero
 PORT_SetError
 PORT_SetError_Util
 PORT_SetUCS2_ASCIIConversionFunction
@@ -581,6 +580,7 @@ SECMOD_GetReadLock
 SECMOD_InternaltoPubMechFlags
 SECMOD_LoadModule
 SECMOD_LoadUserModule
+SECMOD_LoadUserModuleWithFunction
 SECMOD_LockedModuleHasRemovableSlots
 SECMOD_OpenUserDB
 SECMOD_PubCipherFlagstoInternal

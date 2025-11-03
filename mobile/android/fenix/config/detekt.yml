@@ -619,14 +619,16 @@ style:
       - '0'
       - '1'
       - '2'
+      - '60' # seconds in minute / minutes in hour
+      - '1000' # millis in second
     ignoreHashCodeFunction: true
     ignorePropertyDeclaration: true # Enabled for Compose in https://github.com/mozilla-mobile/android-components/issues/11864
-    ignoreLocalVariableDeclaration: false
+    ignoreLocalVariableDeclaration: true
     ignoreConstantDeclaration: true
     ignoreCompanionObjectPropertyDeclaration: true
     ignoreAnnotation: false
     ignoreNamedArgument: true
-    ignoreEnums: false
+    ignoreEnums: true
     ignoreRanges: false
     ignoreExtensionFunctions: true
   MandatoryBracesLoops:
@@ -734,7 +736,7 @@ style:
   UntilInsteadOfRangeTo:
     active: false
   UnusedImports:
-    active: false
+    active: true
   UnusedParameter:
     active: true
     allowedNames: 'ignored|expected'
@@ -786,8 +788,6 @@ style:
     ignoreLateinitVar: false
   WildcardImport:
     active: true
-    excludeImports:
-      - 'java.util.*'
 
 # Custom Rules
 
@@ -801,9 +801,11 @@ mozilla-detekt-rules:
     bannedProperties: 'BuildConfig.DEBUG'
   MozillaStrictModeSuppression:
     active: true
-  MozillaCorrectUnitTestRunner:
-    active: true
   MozillaRunBlockingCheck:
     active: true
   MozillaUseLazyMonitored:
+    active: true
+
+mozilla-rules:
+  ForbiddenSuppression:
     active: true

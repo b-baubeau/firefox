@@ -6,16 +6,19 @@
 
 #include "ServiceWorkerRegistrationProxy.h"
 
-#include "mozilla/SchedulerGroup.h"
-#include "mozilla/ScopeExit.h"
-#include "mozilla/ipc/BackgroundParent.h"
 #include "ServiceWorkerManager.h"
 #include "ServiceWorkerRegistrationParent.h"
 #include "ServiceWorkerUnregisterCallback.h"
+#include "mozilla/SchedulerGroup.h"
+#include "mozilla/ScopeExit.h"
+#include "mozilla/dom/notification/NotificationUtils.h"
+#include "mozilla/ipc/BackgroundParent.h"
+#include "nsINotificationStorage.h"
 
 namespace mozilla::dom {
 
 using mozilla::ipc::AssertIsOnBackgroundThread;
+using namespace mozilla::dom::notification;
 
 class ServiceWorkerRegistrationProxy::DelayedUpdate final
     : public nsITimerCallback,
@@ -482,6 +485,31 @@ ServiceWorkerRegistrationProxy::GetNavigationPreloadState() {
   MOZ_ALWAYS_SUCCEEDS(SchedulerGroup::Dispatch(r.forget()));
 
   return promise;
+}
+
+RefPtr<NotificationsPromise> ServiceWorkerRegistrationProxy::GetNotifications(
+    const nsAString& aTag) {
+  AssertIsOnBackgroundThread();
+
+  RefPtr<ServiceWorkerRegistrationProxy> self = this;
+  return InvokeAsync(
+      GetMainThreadSerialEventTarget(), __func__,
+      [self, tag = nsString(aTag)]() {
+        Result<nsCOMPtr<nsIPrincipal>, nsresult> principalResult =
+            self->mListeningClientInfo.GetPrincipal();
+        if (principalResult.isErr()) {
+          return NotificationsPromise::CreateAndReject(
+              NS_ERROR_DOM_INVALID_STATE_ERR, __func__);
+        }
+
+        nsCOMPtr<nsIPrincipal> principal = principalResult.unwrap();
+        nsString origin;
+        GetOrigin(principal, origin);
+
+        RefPtr<NotificationsPromise> promise = GetStoredNotificationsForScope(
+            principal, self->mDescriptor.Scope(), tag);
+        return promise;
+      });
 }
 
 }  // namespace mozilla::dom

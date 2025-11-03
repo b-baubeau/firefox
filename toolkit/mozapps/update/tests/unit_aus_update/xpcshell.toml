@@ -1,11 +1,13 @@
 [DEFAULT]
 tags = "appupdate"
 head = "head_update.js"
-skip-if = ["os == 'win' && (ccov || msix)"] # Our updater is disabled in MSIX builds
+skip-if = [
+  "os == 'win' && ccov",
+  "msix", # Our updater is disabled in MSIX builds
+]
 prefs = [
   "app.update.staging.enabled=false",
   "app.update.langpack.enabled=false",
-  "app.update.multiSessionInstallLockout.enabled=false",
 ]
 support-files = [
   "../data/shared.js",
@@ -66,12 +68,12 @@ reason = "Feature is Firefox-specific and Windows-specific."
 
 ["initWithPendingUpdate.js"]
 
+["initialStateValidation.js"]
+
 ["languagePackUpdates.js"]
 skip-if = ["socketprocess_networking"] # Bug 1759035
 
 ["mixedUnsupported.js"]
-
-["multiSessionInstallLockout.js"]
 
 ["multiUpdate.js"]
 skip-if = ["socketprocess_networking"] # Bug 1759035

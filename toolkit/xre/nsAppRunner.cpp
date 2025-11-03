@@ -31,13 +31,15 @@
 #include "mozilla/StaticPrefs_fission.h"
 #include "mozilla/StaticPrefs_webgl.h"
 #include "mozilla/StaticPrefs_widget.h"
+#include "mozilla/glean/SecuritySandboxMetrics.h"
 #include "mozilla/Telemetry.h"
 #include "mozilla/Try.h"
 #include "mozilla/Utf8.h"
 #include "mozilla/intl/LocaleService.h"
 #include "mozilla/JSONWriter.h"
 #include "mozilla/gfx/gfxVars.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/ToolkitMozappsUpdateSharedMetrics.h"
+#include "mozilla/glean/ToolkitXreMetrics.h"
 #include "mozilla/glean/GleanPings.h"
 #include "mozilla/widget/TextRecognition.h"
 #include "BaseProfiler.h"
@@ -216,12 +218,14 @@
 
 #ifdef DEBUG
 #  include "mozilla/Logging.h"
+#  include "mozilla/StaticPrefs_toolkit.h"
 #endif
 
 #include "nsExceptionHandler.h"
 #include "nsICrashReporter.h"
 #include "nsIPrefService.h"
 #include "nsIMemoryInfoDumper.h"
+#include "js/String.h"
 #if defined(XP_LINUX) && !defined(ANDROID)
 #  include "mozilla/widget/LSBUtils.h"
 #endif
@@ -267,7 +271,6 @@
 #  include "DBusService.h"
 #endif
 
-extern uint32_t gRestartMode;
 extern void InstallSignalHandlers(const char* ProgramName);
 
 #define FILE_COMPATIBILITY_INFO "compatibility.ini"_ns
@@ -388,6 +391,7 @@ using mozilla::dom::quota::QuotaManager;
 using mozilla::intl::LocaleService;
 using mozilla::scache::StartupCache;
 
+#ifndef XP_WIN
 // Save the given word to the specified environment variable.
 static void MOZ_NEVER_INLINE SaveWordToEnv(const char* name,
                                            const nsACString& word) {
@@ -396,6 +400,7 @@ static void MOZ_NEVER_INLINE SaveWordToEnv(const char* name,
   if (expr) PR_SetEnv(expr);
   // We intentionally leak |expr| here since it is required by PR_SetEnv.
 }
+#endif
 
 // Save the path of the given file to the specified environment variable.
 static void SaveFileToEnv(const char* name, nsIFile* file) {
@@ -751,10 +756,6 @@ nsIXULRuntime::ContentWin32kLockdownState GetLiveWin32kLockdownState() {
   mozilla::EnsureWin32kInitialized();
   gfxPlatform::GetPlatform();
 
-  if (gSafeMode) {
-    return nsIXULRuntime::ContentWin32kLockdownState::DisabledBySafeMode;
-  }
-
   if (EnvHasValue("MOZ_ENABLE_WIN32K")) {
     return nsIXULRuntime::ContentWin32kLockdownState::DisabledByEnvVar;
   }
@@ -769,20 +770,6 @@ nsIXULRuntime::ContentWin32kLockdownState GetLiveWin32kLockdownState() {
   if (!IsWin10FallCreatorsUpdateOrLater()) {
     return nsIXULRuntime::ContentWin32kLockdownState::
         OperatingSystemNotSupported;
-  }
-
-  {
-    ConflictingMitigationStatus conflictingMitigationStatus = {};
-    if (!detect_win32k_conflicting_mitigations(&conflictingMitigationStatus)) {
-      return nsIXULRuntime::ContentWin32kLockdownState::
-          IncompatibleMitigationPolicy;
-    }
-    if (conflictingMitigationStatus.caller_check ||
-        conflictingMitigationStatus.sim_exec ||
-        conflictingMitigationStatus.stack_pivot) {
-      return nsIXULRuntime::ContentWin32kLockdownState::
-          IncompatibleMitigationPolicy;
-    }
   }
 
   // Win32k Lockdown requires Remote WebGL, but it may be disabled on
@@ -1561,8 +1548,13 @@ nsXULAppInfo::GetRestartedByOS(bool* aResult) {
 
 NS_IMETHODIMP
 nsXULAppInfo::GetChromeColorSchemeIsDark(bool* aResult) {
-  PreferenceSheet::EnsureInitialized();
   *aResult = PreferenceSheet::ColorSchemeForChrome() == ColorScheme::Dark;
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsXULAppInfo::GetNativeMenubar(bool* aResult) {
+  *aResult = !!LookAndFeel::GetInt(LookAndFeel::IntID::NativeMenubar);
   return NS_OK;
 }
 
@@ -1583,6 +1575,18 @@ nsXULAppInfo::GetPrefersReducedMotion(bool* aResult) {
 NS_IMETHODIMP
 nsXULAppInfo::GetDrawInTitlebar(bool* aResult) {
   *aResult = LookAndFeel::DrawInTitlebar();
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsXULAppInfo::GetCaretBlinkCount(int32_t* aResult) {
+  *aResult = LookAndFeel::CaretBlinkCount();
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsXULAppInfo::GetCaretBlinkTime(int32_t* aResult) {
+  *aResult = LookAndFeel::CaretBlinkTime();
   return NS_OK;
 }
 
@@ -1668,6 +1672,30 @@ nsXULAppInfo::GetUserCanElevate(bool* aUserCanElevate) {
 }
 #endif
 
+// Get the CrashReporter::Annotation referred to by the `aKey` string. This
+// wraps `CrashReporter::AnnotationFromString` to assert the annotation string
+// is valid in debug builds, and otherwise returns an NS_ERROR_INVALID_ARG if
+// it is invalid.
+static Result<CrashReporter::Annotation, nsresult> GetCrashAnnotation(
+    const nsACString& aKey) {
+  auto maybeAnnotation = CrashReporter::AnnotationFromString(aKey);
+#ifdef DEBUG
+  if (!maybeAnnotation.isSome()) {
+    std::string warning = "Annotation identifier not found: \"";
+    warning += aKey.View();
+    warning += "\"";
+    NS_WARNING(warning.c_str());
+  }
+  if (!StaticPrefs::toolkit_crash_annotation_testing_validation()) {
+    MOZ_ASSERT(maybeAnnotation.isSome(),
+               "Invalid annotation identifier; ensure it exists in "
+               "CrashAnnotations.yaml");
+  }
+#endif
+  NS_ENSURE_TRUE(maybeAnnotation.isSome(), Err(NS_ERROR_INVALID_ARG));
+  return maybeAnnotation.extract();
+}
+
 NS_IMETHODIMP
 nsXULAppInfo::GetCrashReporterEnabled(bool* aEnabled) {
   *aEnabled = CrashReporter::GetEnabled();
@@ -1727,7 +1755,7 @@ nsXULAppInfo::GetServerURL(nsIURL** aServerURL) {
 NS_IMETHODIMP
 nsXULAppInfo::SetServerURL(nsIURL* aServerURL) {
   // Only allow https or http URLs
-  if (!aServerURL->SchemeIs("http") && !aServerURL->SchemeIs("https")) {
+  if (!net::SchemeIsHttpOrHttps(aServerURL)) {
     return NS_ERROR_INVALID_ARG;
   }
 
@@ -1780,28 +1808,70 @@ nsXULAppInfo::GetExtraFileForID(const nsAString& aId, nsIFile** aExtraFile) {
 
 NS_IMETHODIMP
 nsXULAppInfo::AnnotateCrashReport(const nsACString& key,
-                                  const nsACString& data) {
-  auto annotation = CrashReporter::AnnotationFromString(key);
-  NS_ENSURE_TRUE(annotation.isSome(), NS_ERROR_INVALID_ARG);
-  CrashReporter::RecordAnnotationNSCString(*annotation, data);
+                                  JS::Handle<JS::Value> data, JSContext* cx) {
+  CrashReporter::Annotation annotation;
+  MOZ_TRY_VAR(annotation, GetCrashAnnotation(key));
+  switch (data.type()) {
+    case JS::ValueType::Int32:
+      CrashReporter::RecordAnnotationU32(annotation, data.toInt32());
+      break;
+    case JS::ValueType::Boolean:
+      CrashReporter::RecordAnnotationBool(annotation, data.toBoolean());
+      break;
+    case JS::ValueType::String: {
+      JSString* value = data.toString();
+      size_t length = (JS_GetStringLength(value) * 3) + 1;
+      nsCString buffer;
+      auto res = JS_EncodeStringToUTF8BufferPartial(
+          cx, value, buffer.GetMutableData(length));
+
+      if (!res) {
+        return NS_ERROR_OUT_OF_MEMORY;
+      }
+
+      size_t written;
+      std::tie(std::ignore, written) = *res;
+
+      buffer.SetLength(written);
+
+      CrashReporter::RecordAnnotationNSCString(annotation, buffer);
+    } break;
+    default:
+      return NS_ERROR_INVALID_ARG;
+  }
   return NS_OK;
 }
 
 NS_IMETHODIMP
 nsXULAppInfo::RemoveCrashReportAnnotation(const nsACString& key) {
-  auto annotation = CrashReporter::AnnotationFromString(key);
-  NS_ENSURE_TRUE(annotation.isSome(), NS_ERROR_INVALID_ARG);
-  CrashReporter::UnrecordAnnotation(*annotation);
+  CrashReporter::Annotation annotation;
+  MOZ_TRY_VAR(annotation, GetCrashAnnotation(key));
+  CrashReporter::UnrecordAnnotation(annotation);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsXULAppInfo::IsAnnotationValid(const nsACString& aValue, bool* aIsValid) {
+  auto annotation = CrashReporter::AnnotationFromString(aValue);
+  *aIsValid = annotation.isSome();
   return NS_OK;
 }
 
 NS_IMETHODIMP
 nsXULAppInfo::IsAnnotationAllowedForPing(const nsACString& aValue,
                                          bool* aIsAllowed) {
-  auto annotation = CrashReporter::AnnotationFromString(aValue);
-  NS_ENSURE_TRUE(annotation.isSome(), NS_ERROR_INVALID_ARG);
-  *aIsAllowed = CrashReporter::IsAnnotationAllowedForPing(*annotation);
+  CrashReporter::Annotation annotation;
+  MOZ_TRY_VAR(annotation, GetCrashAnnotation(aValue));
+  *aIsAllowed = CrashReporter::IsAnnotationAllowedForPing(annotation);
+  return NS_OK;
+}
 
+NS_IMETHODIMP
+nsXULAppInfo::IsAnnotationAllowedForReport(const nsACString& aValue,
+                                           bool* aIsAllowed) {
+  CrashReporter::Annotation annotation;
+  MOZ_TRY_VAR(annotation, GetCrashAnnotation(aValue));
+  *aIsAllowed = CrashReporter::IsAnnotationAllowedForReport(annotation);
   return NS_OK;
 }
 
@@ -2245,7 +2315,11 @@ static void ReflectSkeletonUIPrefToRegistry(const char* aPref, void* aData) {
   Unused << aPref;
   Unused << aData;
 
+  RefPtr<nsToolkitProfileService> mProfileSvc;
+  mProfileSvc = NS_GetToolkitProfileService();
+
   bool shouldBeEnabled =
+      !mProfileSvc->HasShowProfileSelector() &&
       Preferences::GetBool(kPrefPreXulSkeletonUI, false) &&
       Preferences::GetBool(kPrefBrowserStartupBlankWindow, false) &&
       LookAndFeel::DrawInTitlebar();
@@ -2270,6 +2344,31 @@ static void ReflectSkeletonUIPrefToRegistry(const char* aPref, void* aData) {
   }
 }
 
+class ShowProfileSelectorObserver final : public nsIObserver {
+ public:
+  NS_DECL_ISUPPORTS
+  NS_DECL_NSIOBSERVER
+
+  ShowProfileSelectorObserver() {}
+
+ protected:
+  ~ShowProfileSelectorObserver() {}
+};
+
+NS_IMPL_ISUPPORTS(ShowProfileSelectorObserver, nsIObserver);
+
+NS_IMETHODIMP
+ShowProfileSelectorObserver::Observe(nsISupports* aSubject, const char* aTopic,
+                                     const char16_t* aData) {
+  Unused << aSubject;
+  Unused << aData;
+  if (!strcmp(aTopic, "profile-show-selector-changed")) {
+    ReflectSkeletonUIPrefToRegistry(nullptr, nullptr);
+  }
+
+  return NS_OK;
+}
+
 static void SetupSkeletonUIPrefs() {
   ReflectSkeletonUIPrefToRegistry(nullptr, nullptr);
   Preferences::RegisterCallback(&ReflectSkeletonUIPrefToRegistry,
@@ -2280,6 +2379,10 @@ static void SetupSkeletonUIPrefs() {
   Preferences::RegisterCallback(
       &ReflectSkeletonUIPrefToRegistry,
       nsDependentCString(StaticPrefs::GetPrefName_browser_tabs_inTitlebar()));
+  nsCOMPtr<nsIObserverService> obsService =
+      mozilla::services::GetObserverService();
+  nsCOMPtr<nsIObserver> obs = new ShowProfileSelectorObserver();
+  obsService->AddObserver(obs, "profile-show-selector-changed", false);
 }
 
 #  if defined(MOZ_LAUNCHER_PROCESS)
@@ -3821,76 +3924,61 @@ void mozilla::startup::IncreaseDescriptorLimits() {
 }
 
 #ifdef XP_WIN
+// Looks for the current CPU microcode version, returns 0 if it cannot find it
+static uint32_t FindCPUMicrocodeVersion(HKEY key) {
+  // Windows uses different registry values to surface the current microcode
+  // value, and sometimes different update levels of the same version use
+  // different values (e.g. Windows 11 24H2 uses "Current Record Version",
+  // older Windows 11 and Windows 8/10 use "Update Revision", Windows 7 uses
+  // "Update Signature" or sometimes "CurrentPatchLevel" for AMD CPUs.
+  // Microcode version is represented by a 32-bit value but sometimes a 64-bit
+  // value is surfaced instead with only half of it populated (e.g.
+  // "Update Revision" on Windows 8, 10 and 11 pre-24H2). Since in these cases
+  // the other half is zero, we pick the first non-zero 32-bit value we find
+  // starting with the most "modern" registry value.
+  LPCWSTR choices[] = {L"Current Record Version", L"Update Revision",
+                       L"Update Signature", L"CurrentPatchLevel"};
+  for (const auto& oneChoice : choices) {
+    DWORD keyValue[2] = {};
+    DWORD len = sizeof(keyValue);
+    DWORD vtype;
 
-static uint32_t GetMicrocodeVersionByVendor(HKEY key, DWORD upper,
-                                            DWORD lower) {
-  WCHAR data[13];  // The CPUID vendor string is 12 characters long plus null
-  DWORD len = sizeof(data);
-  DWORD vtype;
+    if (RegQueryValueExW(key, oneChoice, nullptr, &vtype,
+                         reinterpret_cast<LPBYTE>(keyValue),
+                         &len) == ERROR_SUCCESS) {
+      if ((vtype == REG_BINARY) || (vtype == REG_DWORD)) {
+        for (size_t i = 0; i < (len / sizeof(DWORD)); i++) {
+          uint32_t value = keyValue[i];
 
-  if (RegQueryValueExW(key, L"VendorIdentifier", nullptr, &vtype,
-                       reinterpret_cast<LPBYTE>(data), &len) == ERROR_SUCCESS) {
-    if (wcscmp(L"GenuineIntel", data) == 0) {
-      // Intel reports the microcode version in the upper 32 bits of the MSR
-      return upper;
+          if (value != 0) {
+            return value;
+          }
+        }
+      }
     }
-
-    if (wcscmp(L"AuthenticAMD", data) == 0) {
-      // AMD reports the microcode version in the lower 32 bits of the MSR
-      return lower;
-    }
-
-    // Unknown CPU vendor, return whatever half is non-zero
-    return lower ? lower : upper;
   }
 
-  return 0;  // No clue
+  return 0;
 }
-
-#endif  // XP_WIN
+#endif
 
 static void MaybeAddCPUMicrocodeCrashAnnotation() {
 #ifdef XP_WIN
   // Add CPU microcode version to the crash report as "CPUMicrocodeVersion".
   // It feels like this code may belong in nsSystemInfo instead.
-  uint32_t cpuUpdateRevision = 0;
   HKEY key;
   static const WCHAR keyName[] =
       L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0";
 
   if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, keyName, 0, KEY_QUERY_VALUE, &key) ==
       ERROR_SUCCESS) {
-    DWORD updateRevision[2];
-    DWORD len = sizeof(updateRevision);
-    DWORD vtype;
+    uint32_t cpuMicrocodeVersion = FindCPUMicrocodeVersion(key);
 
-    // Windows 7 uses "Update Signature", 8 uses "Update Revision".
-    // For AMD CPUs, "CurrentPatchLevel" is sometimes used.
-    // Take the first one we find.
-    LPCWSTR choices[] = {L"Update Signature", L"Update Revision",
-                         L"CurrentPatchLevel"};
-    for (const auto& oneChoice : choices) {
-      if (RegQueryValueExW(key, oneChoice, nullptr, &vtype,
-                           reinterpret_cast<LPBYTE>(updateRevision),
-                           &len) == ERROR_SUCCESS) {
-        if (vtype == REG_BINARY && len == sizeof(updateRevision)) {
-          cpuUpdateRevision = GetMicrocodeVersionByVendor(
-              key, updateRevision[1], updateRevision[0]);
-          break;
-        }
-
-        if (vtype == REG_DWORD && len == sizeof(updateRevision[0])) {
-          cpuUpdateRevision = static_cast<int>(updateRevision[0]);
-          break;
-        }
-      }
+    if (cpuMicrocodeVersion != 0) {
+      CrashReporter::RecordAnnotationNSCString(
+          CrashReporter::Annotation::CPUMicrocodeVersion,
+          nsPrintfCString("0x%" PRIx32, cpuMicrocodeVersion));
     }
-  }
-
-  if (cpuUpdateRevision > 0) {
-    CrashReporter::RecordAnnotationNSCString(
-        CrashReporter::Annotation::CPUMicrocodeVersion,
-        nsPrintfCString("0x%" PRIx32, cpuUpdateRevision));
   }
 #endif
 }
@@ -3931,6 +4019,26 @@ int XREMain::XRE_mainInit(bool* aExitFlag) {
   auto expectedShutdown = mozilla::MakeScopeExit([&] { MozExpectedExit(); });
 
   StartupTimeline::Record(StartupTimeline::MAIN);
+
+  // On Windows, to get working console arrangements so help/version/etc
+  // print something, we need to initialize the native app support.
+  nsresult rv = NS_CreateNativeAppSupport(getter_AddRefs(mNativeApp));
+  if (NS_FAILED(rv)) return 1;
+
+  // Handle --*version arguments early to avoid initializing full XPCOM.
+  // Note: we *cannot* handle --help here, as it requires more components
+  // to be initialized.
+  if (CheckArg("v") || CheckArg("version")) {
+    DumpVersion();
+    *aExitFlag = true;
+    return 0;
+  }
+
+  if (CheckArg("full-version")) {
+    DumpFullVersion();
+    *aExitFlag = true;
+    return 0;
+  }
 
   if (CheckForUserMismatch()) {
     return 1;
@@ -3973,14 +4081,16 @@ int XREMain::XRE_mainInit(bool* aExitFlag) {
   }
 #endif  // ANDROID
 
-  if (PR_GetEnv("MOZ_CHAOSMODE")) {
+  if (auto* featureStr = PR_GetEnv("MOZ_CHAOSMODE")) {
     ChaosFeature feature = ChaosFeature::Any;
-    long featureInt = strtol(PR_GetEnv("MOZ_CHAOSMODE"), nullptr, 16);
+    long featureInt = strtol(featureStr, nullptr, 16);
     if (featureInt) {
       // NOTE: MOZ_CHAOSMODE=0 or a non-hex value maps to Any feature.
       feature = static_cast<ChaosFeature>(featureInt);
     }
     ChaosMode::SetChaosFeature(feature);
+    ChaosMode::enterChaosMode();
+    MOZ_ASSERT(ChaosMode::isActive(ChaosFeature::Any));
   }
 
   if (CheckArgExists("fxr")) {
@@ -4034,7 +4144,6 @@ int XREMain::XRE_mainInit(bool* aExitFlag) {
   }
 #endif
 
-  nsresult rv;
   ArgResult ar;
 
 #ifdef DEBUG
@@ -4228,25 +4337,6 @@ int XREMain::XRE_mainInit(bool* aExitFlag) {
             getter_AddRefs(userAppDataDir)))) {
       CrashReporter::SetupExtraData(userAppDataDir,
                                     nsDependentCString(mAppData->buildID));
-
-      // see if we have a crashreporter-override.ini in the application
-      // directory
-      nsCOMPtr<nsIFile> overrideini;
-      if (NS_SUCCEEDED(
-              mDirProvider.GetAppDir()->Clone(getter_AddRefs(overrideini))) &&
-          NS_SUCCEEDED(
-              overrideini->AppendNative("crashreporter-override.ini"_ns))) {
-#ifdef XP_WIN
-        nsAutoString overridePathW;
-        overrideini->GetPath(overridePathW);
-        NS_ConvertUTF16toUTF8 overridePath(overridePathW);
-#else
-        nsAutoCString overridePath;
-        overrideini->GetNativePath(overridePath);
-#endif
-
-        SaveWordToEnv("MOZ_CRASHREPORTER_STRINGS_OVERRIDE", overridePath);
-      }
     }
   } else {
     // We might have registered a runtime exception module very early in process
@@ -4388,27 +4478,12 @@ int XREMain::XRE_mainInit(bool* aExitFlag) {
     mOriginToForceQUIC.Assign(origin);
   }
 
-  // On Windows, to get working console arrangements so help/version/etc
-  // print something, we need to initialize the native app support.
-  rv = NS_CreateNativeAppSupport(getter_AddRefs(mNativeApp));
-  if (NS_FAILED(rv)) return 1;
-
-  // Handle --help, --full-version and --version command line arguments.
-  // They should return quickly, so we deal with them here.
+  // Handle --help command line argument.
+  // It should return rather quickly, so we deal with it here.
+  // Note: we *cannot* handle the argument as early as --*version because it
+  // requires ScopedXPCOMStartup and other components be registered.
   if (CheckArg("h") || CheckArg("help") || CheckArg("?")) {
     DumpHelp();
-    *aExitFlag = true;
-    return 0;
-  }
-
-  if (CheckArg("v") || CheckArg("version")) {
-    DumpVersion();
-    *aExitFlag = true;
-    return 0;
-  }
-
-  if (CheckArg("full-version")) {
-    DumpFullVersion();
     *aExitFlag = true;
     return 0;
   }
@@ -4429,6 +4504,12 @@ int XREMain::XRE_mainInit(bool* aExitFlag) {
     *aExitFlag = true;
     return 0;
   }
+
+#  ifdef MOZ_WIDGET_GTK
+  if (XRE_IsParentProcess()) {
+    widget::RegisterHostApp();
+  }
+#  endif
 #endif
 
   rv = XRE_InitCommandLine(gArgc, gArgv);
@@ -4474,7 +4555,6 @@ static void ReadAheadDlls(const wchar_t* greDir) {
     // Prefetch the DLLs shipped with firefox
     ReadAheadPackagedDll(L"libegl.dll", greDir);
     ReadAheadPackagedDll(L"libGLESv2.dll", greDir);
-    ReadAheadPackagedDll(L"nssckbi.dll", greDir);
     ReadAheadPackagedDll(L"freebl3.dll", greDir);
     ReadAheadPackagedDll(L"softokn3.dll", greDir);
 
@@ -4504,8 +4584,7 @@ enum struct ShouldNotProcessUpdatesReason {
   DevToolsLaunching,
   NotAnUpdatingTask,
   OtherInstanceRunning,
-  FirstStartup,
-  MultiSessionInstallLockout
+  FirstStartup
 };
 
 const char* ShouldNotProcessUpdatesReasonAsString(
@@ -4517,17 +4596,13 @@ const char* ShouldNotProcessUpdatesReasonAsString(
       return "NotAnUpdatingTask";
     case ShouldNotProcessUpdatesReason::OtherInstanceRunning:
       return "OtherInstanceRunning";
-    case ShouldNotProcessUpdatesReason::FirstStartup:
-      return "FirstStartup";
-    case ShouldNotProcessUpdatesReason::MultiSessionInstallLockout:
-      return "MultiSessionInstallLockout";
     default:
       MOZ_CRASH("impossible value for ShouldNotProcessUpdatesReason");
   }
 }
 
 Maybe<ShouldNotProcessUpdatesReason> ShouldNotProcessUpdates(
-    nsXREDirProvider& aDirProvider, nsIFile* aUpdateRoot) {
+    nsXREDirProvider& aDirProvider) {
   // Don't process updates when launched from the installer.
   // It's possible for a stale update to be present in the case of a paveover;
   // ignore it and leave the update service to discard it.
@@ -4555,33 +4630,6 @@ Maybe<ShouldNotProcessUpdatesReason> ShouldNotProcessUpdates(
     }
   }
 
-  bool otherInstance = false;
-  // At this point we have a dir provider but no XPCOM directory service.  We
-  // launch the update sync manager using that information so that it doesn't
-  // need to ask for (and fail to find) the directory service.
-  nsCOMPtr<nsIFile> anAppFile;
-  bool persistent;
-  nsresult rv = aDirProvider.GetFile(XRE_EXECUTABLE_FILE, &persistent,
-                                     getter_AddRefs(anAppFile));
-  if (NS_SUCCEEDED(rv) && anAppFile) {
-    auto updateSyncManager = new nsUpdateSyncManager(anAppFile);
-    rv = updateSyncManager->IsOtherInstanceRunning(&otherInstance);
-    if (NS_FAILED(rv)) {
-      // Unless we know that there is another instance, we default to assuming
-      // there is not one.
-      otherInstance = false;
-    }
-  }
-
-  if (otherInstance) {
-    bool msilActive = false;
-    rv = IsMultiSessionInstallLockoutActive(aUpdateRoot, msilActive);
-    if (NS_SUCCEEDED(rv) && msilActive) {
-      NS_WARNING("ShouldNotProcessUpdates(): MultiSessionInstallLockout");
-      return Some(ShouldNotProcessUpdatesReason::MultiSessionInstallLockout);
-    }
-  }
-
 #  ifdef MOZ_BACKGROUNDTASKS
   // Do not process updates if we're running a background task mode and another
   // instance is already running.  This avoids periodic maintenance updating
@@ -4605,6 +4653,22 @@ Maybe<ShouldNotProcessUpdatesReason> ShouldNotProcessUpdates(
       return Some(ShouldNotProcessUpdatesReason::NotAnUpdatingTask);
     }
 
+    // At this point we have a dir provider but no XPCOM directory service.  We
+    // launch the update sync manager using that information so that it doesn't
+    // need to ask for (and fail to find) the directory service.
+    nsCOMPtr<nsIFile> anAppFile;
+    bool persistent;
+    nsresult rv = aDirProvider.GetFile(XRE_EXECUTABLE_FILE, &persistent,
+                                       getter_AddRefs(anAppFile));
+    if (NS_FAILED(rv) || !anAppFile) {
+      // Strange, but not a reason to skip processing updates.
+      return Nothing();
+    }
+
+    auto updateSyncManager = new nsUpdateSyncManager(anAppFile);
+
+    bool otherInstance = false;
+    updateSyncManager->IsOtherInstanceRunning(&otherInstance);
     if (otherInstance) {
       NS_WARNING("ShouldNotProcessUpdates(): OtherInstanceRunning");
       return Some(ShouldNotProcessUpdatesReason::OtherInstanceRunning);
@@ -4721,14 +4785,29 @@ int XREMain::XRE_mainStartup(bool* aExitFlag) {
 
   // Initialize GTK here for splash.
 
-#  if defined(MOZ_WIDGET_GTK) && defined(MOZ_X11)
+#  if defined(MOZ_X11)
   // Disable XInput2 multidevice support due to focus bugginess.
   // See bugs 1182700, 1170342.
   // gdk_disable_multidevice() affects Gdk X11 backend only,
   // the multidevice support is always enabled on Wayland backend.
-  const char* useXI2 = PR_GetEnv("MOZ_USE_XINPUT2");
-  if (!useXI2 || (*useXI2 == '0')) gdk_disable_multidevice();
-#  endif
+  int32_t useXI2 = 0;
+  if (const char* useXI2Env = PR_GetEnv("MOZ_USE_XINPUT2")) {
+    useXI2 = (*useXI2Env != '0');
+  } else {
+    // Steam Deck needs multidevice support for touchscreen
+    if (const char* currentDesktop = PR_GetEnv("XDG_CURRENT_DESKTOP")) {
+      useXI2 |= (nsDependentCString(currentDesktop) == "gamescope"_ns);
+    }
+#    ifdef NIGHTLY_BUILD
+    // We tried 3.24.0+ but had problems, let's retry with newer versions. See
+    // bug 1660212.
+    useXI2 |= !gtk_check_version(3, 24, 49);
+#    endif
+  }
+  if (!useXI2) {
+    gdk_disable_multidevice();
+  }
+#  endif /* MOZ_X11 */
 
   // Open the display ourselves instead of using gtk_init, so that we can
   // close it without fear that one day gtk might clean up the display it
@@ -5060,7 +5139,7 @@ int XREMain::XRE_mainStartup(bool* aExitFlag) {
   }
 
   Maybe<ShouldNotProcessUpdatesReason> shouldNotProcessUpdatesReason =
-      ShouldNotProcessUpdates(mDirProvider, updRoot);
+      ShouldNotProcessUpdates(mDirProvider);
   if (shouldNotProcessUpdatesReason.isNothing()) {
     nsCOMPtr<nsIFile> exeFile, exeDir;
     rv = mDirProvider.GetFile(XRE_EXECUTABLE_FILE, &persistent,
@@ -5290,17 +5369,6 @@ int XREMain::XRE_mainStartup(bool* aExitFlag) {
 
   CrashReporter::RecordAnnotationBool(
       CrashReporter::Annotation::StartupCacheValid, cachesOK && versionOK);
-
-#if defined(MOZ_UPDATER) && !defined(MOZ_WIDGET_ANDROID)
-  if (shouldNotProcessUpdatesReason) {
-    nsDependentCString skipStartupReason(ShouldNotProcessUpdatesReasonAsString(
-        shouldNotProcessUpdatesReason.value()));
-    mozilla::glean::update::skip_startup_update_reason.Get(skipStartupReason)
-        .Add(1);
-  } else {
-    mozilla::glean::update::skip_startup_update_reason.Get("none"_ns).Add(1);
-  }
-#endif
 
   // Every time a profile is loaded by a build with a different version,
   // it updates the compatibility.ini file saying what version last wrote
@@ -5556,6 +5624,10 @@ nsresult XREMain::XRE_mainRun() {
     // ready in time for early consumers, such as the component loader.
     mDirProvider.InitializeUserPrefs();
 
+    // Now that preferences are loaded the profile service may be able to
+    // determine the correct startup profile.
+    mProfileSvc->UpdateCurrentProfile();
+
     // Now that all (user) prefs have been loaded we can initialize the main
     // thread's JSContext.
     if (!initializedJSContext) {
@@ -5567,6 +5639,18 @@ nsresult XREMain::XRE_mainRun() {
     // AutoConfig files require JS execution. Note that this means AutoConfig
     // files can't override JS engine start-up prefs.
     mDirProvider.FinishInitializingUserPrefs();
+
+    // Now that the profiler, directory services, and prefs have been
+    // initialized we can find the download directory, where the profiler can
+    // write profiles when user stops the profiler using POSIX signal handling.
+    //
+    // It's possible to start and stop the profiler by sending POSIX signals to
+    // the profiler binary when Firefox is frozen. At the time when stop signal
+    // is handled, Firefox stops the profiler and dumps the profile to disk. But
+    // getting the download directory is not really possible at that time
+    // because main thread will be unresponsive. That's why we are getting this
+    // information right now.
+    profiler_lookup_async_signal_dump_directory();
 
     // Do a canary load of a JS based module here. This will help us detect
     // missing resources during startup and make us react appropriate, that
@@ -5669,7 +5753,11 @@ nsresult XREMain::XRE_mainRun() {
 
     if (!AppShutdown::IsInOrBeyond(ShutdownPhase::AppShutdownConfirmed)) {
 #ifdef XP_MACOSX
-      if (!BackgroundTasks::IsBackgroundTaskMode()) {
+      bool isBackgroundTaskMode = false;
+#  ifdef MOZ_BACKGROUNDTASKS
+      isBackgroundTaskMode = BackgroundTasks::IsBackgroundTaskMode();
+#  endif
+      if (!isBackgroundTaskMode) {
         rv = appStartup->CreateHiddenWindow();
         NS_ENSURE_SUCCESS(rv, NS_ERROR_FAILURE);
       }
@@ -5784,8 +5872,7 @@ nsresult XREMain::XRE_mainRun() {
     // If we're on Linux, we now have information about the OS capabilities
     // available to us.
     SandboxInfo sandboxInfo = SandboxInfo::Get();
-    Telemetry::Accumulate(Telemetry::SANDBOX_HAS_USER_NAMESPACES,
-                          sandboxInfo.Test(SandboxInfo::kHasUserNamespaces));
+    // If we need telemetry probes for sandboxInfo bits, they can go here.
 
     CrashReporter::RecordAnnotationU32(
         CrashReporter::Annotation::ContentSandboxCapabilities,
@@ -6021,6 +6108,11 @@ int XREMain::XRE_main(int argc, char* argv[], const BootstrapConfig& aConfig) {
     return NS_OK;
   });
 
+#if defined(MOZ_WIDGET_ANDROID)
+  CrashReporter::SetCrashHelperPipes(aConfig.crashChildNotificationSocket,
+                                     aConfig.crashHelperSocket);
+#endif  // defined(MOZ_WIDGET_ANDROID)
+
   mozilla::AutoIOInterposer ioInterposerGuard;
   ioInterposerGuard.Init();
 
@@ -6241,6 +6333,13 @@ bool XRE_IsE10sParentProcess() {
 #undef GECKO_PROCESS_TYPE
 
 bool XRE_UseNativeEventProcessing() {
+#if defined(XP_WIN)
+  // If win32k is locked down we can't use native event processing.
+  if (IsWin32kLockedDown()) {
+    return false;
+  }
+#endif
+
   switch (XRE_GetProcessType()) {
 #if defined(XP_MACOSX) || defined(XP_WIN)
     case GeckoProcessType_RDD:
@@ -6301,9 +6400,7 @@ void SetupErrorHandling(const char* progname) {
   SetProcessDEPPolicyFunc _SetProcessDEPPolicy =
       (SetProcessDEPPolicyFunc)GetProcAddress(kernel32, "SetProcessDEPPolicy");
   if (_SetProcessDEPPolicy) _SetProcessDEPPolicy(PROCESS_DEP_ENABLE);
-#endif
 
-#ifdef XP_WIN
   // Suppress the "DLL Foo could not be found" dialog, such that if dependent
   // libraries (such as GDI+) are not preset, we gracefully fail to load those
   // XPCOM components, instead of being ungraceful.

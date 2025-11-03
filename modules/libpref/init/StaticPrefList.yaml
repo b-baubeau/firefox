@@ -202,6 +202,22 @@
 #define IS_NOT_XP_MACOSX true
 #endif
 
+#ifdef XP_IOS
+#define IS_IOS true
+#define IS_NOT_IOS false
+#else
+#define IS_IOS false
+#define IS_NOT_IOS true
+#endif
+
+#if defined(ANDROID) || defined(XP_IOS)
+#define IS_MOBILE true
+#define IS_NOT_MOBILE false
+#else
+#define IS_MOBILE false
+#define IS_NOT_MOBILE true
+#endif
+
 #---------------------------------------------------------------------------
 # Prefs starting with "accessibility."
 #---------------------------------------------------------------------------
@@ -244,7 +260,7 @@
 
 - name: accessibility.ARIAElementReflection.enabled
   type: bool
-  value: @IS_NIGHTLY_BUILD@
+  value: true
   mirror: always
 
 # Whether to enable all accessibility cache domains on startup.
@@ -272,11 +288,19 @@
 #endif
   mirror: always
 
-# Whether to enable support for the UI Automation API on Windows.
+# Whether to enable support for the UI Automation API on Windows. Values:
+# * 0: Never.
+# * 1: Always.
+# * 2: Enable unless incompatible accessibility clients are detected.
 - name: accessibility.uia.enable
-  type: bool
-  value: false
+  type: uint32_t
+#ifdef NIGHTLY_BUILD
+  value: 2
+#else
+  value: 0
+#endif
   mirror: always
+  do_not_use_directly: true
 
 # Whether to avoid accessibility activation on Windows shortly after clipboard
 # copy.
@@ -352,11 +376,6 @@
 - name: apz.doubletapzoom.defaultzoomin
   type: AtomicFloat
   value: 1.2f
-  mirror: always
-
-- name: apz.scrollbarbuttonrepeat.enabled
-  type: RelaxedAtomicBool
-  value: true
   mirror: always
 
 # After a user has executed a pan gesture, we may receive momentum phase pan
@@ -671,12 +690,12 @@
 
 - name: apz.keyboard.enabled
   type: bool
-  value: @IS_NOT_ANDROID@
+  value: @IS_NOT_MOBILE@
   mirror: once
 
 - name: apz.keyboard.passive-listeners
   type: RelaxedAtomicBool
-  value: @IS_NOT_ANDROID@
+  value: @IS_NOT_MOBILE@
   mirror: always
 
 - name: apz.keyboard.focus-optimization
@@ -711,7 +730,7 @@
 
 - name: apz.mousemove_hittest_optimization.enabled
   type: RelaxedAtomicBool
-  value: false
+  value: true
   mirror: always
 
 - name: apz.one_touch_pinch.enabled
@@ -795,7 +814,7 @@
 
 - name: apz.popups_without_remote.enabled
   type: RelaxedAtomicBool
-  value: false
+  value: true
   mirror: always
 
 # Whether to print the APZC tree for debugging.
@@ -1023,7 +1042,7 @@
   mirror: never
 
 # If you change this, you probably also want to change
-# nsXPLookAndFeel::GenericDarkColor for MozNativehyperlinktext.
+# nsXPLookAndFeel::GenericDarkColor for Linktext.
 - name: browser.anchor_color.dark
   type: String
   value: "#8C8CFF"
@@ -1048,7 +1067,7 @@
 # Limit of recent metadata we keep in memory for faster access, in KB.
 - name: browser.cache.disk.metadata_memory_limit
   type: RelaxedAtomicUint32
-  value: 250   # 0.25 MB
+  value: 1024   # 1 MB
   mirror: always
 
 # Does the user want smart-sizing?
@@ -1208,6 +1227,13 @@
   value: false
   mirror: always
 
+# On Windows, whether to bring the foreground window to the front when printing
+# to avoid a DLP agent stealing focus and cancelling the print (bug 1980225)
+- name: browser.contentanalysis.print_set_foreground_window
+  type: bool
+  value: true
+  mirror: always
+
 # What content analysis should return if there is a problem communicating
 # with the agent. (see DefaultResponse enum in ContentAnalysis.h)
 # Make sure these stay in sync with the out-of-range check in Policies.sys.mjs.
@@ -1216,6 +1242,18 @@
 #   1: Warn on all requests (which lets the user decide)
 #   2: Allow all requests
 - name: browser.contentanalysis.default_result
+  type: uint32_t
+  value: 0
+  mirror: always
+
+# What content analysis should return if the agent takes too long to respond
+# to a request. (see DefaultResponse enum in ContentAnalysis.h)
+# Make sure these stay in sync with the out-of-range check in Policies.sys.mjs.
+#
+#   0: Block all requests
+#   1: Warn on all requests (which lets the user decide)
+#   2: Allow all requests
+- name: browser.contentanalysis.timeout_result
   type: uint32_t
   value: 0
   mirror: always
@@ -1257,9 +1295,10 @@
   mirror: always
 
 # Time (secs) after which content analysis operations are considered timed-out
+# A non-positive value indicates a timeout of 25ms, which is used for testing.
 - name: browser.contentanalysis.agent_timeout
-  type: uint32_t
-  value: 30
+  type: int32_t
+  value: 300
   mirror: always
 
 # Should Firefox show a notification or dialog when content analysis blocks
@@ -1276,6 +1315,13 @@
   value: false
   mirror: always
 
+# Max number of concurrent connections to the DLP agent.  For stability
+# reasons, values exceeding 256 will be ignored.
+- name: browser.contentanalysis.max_connections
+  type: uint32_t
+  value: 32
+  mirror: always
+
 # Should Firefox use content analysis for clipboard operations?
 # Note that this has no effect unless browser.contentanalysis.enabled
 # is true.
@@ -1284,10 +1330,40 @@
   value: true
   mirror: always
 
+# Should Firefox only analyze plain text contents of the clipboard?
+# If this is false, all formats on the clipboard will be analyzed.
+# Note that regardless of this setting, files on the clipboard
+# will be analyzed.
+- name: browser.contentanalysis.interception_point.clipboard.plain_text_only
+  type: bool
+  value: true
+  mirror: always
+
+# Should Firefox use content analysis for download operations?
+# Note that this has no effect unless browser.contentanalysis.enabled
+# is true.
+# This defaults to false so as to not break existing content analysis
+# configurations.
+- name: browser.contentanalysis.interception_point.download.enabled
+  type: bool
+  value: false
+  mirror: always
+
 # Should Firefox use content analysis for drag and drop operations?
 # Note that this has no effect unless browser.contentanalysis.enabled
 # is true.
 - name: browser.contentanalysis.interception_point.drag_and_drop.enabled
+  type: bool
+  value: true
+  mirror: always
+
+# Should Firefox only analyze plain text contents for drag and drop
+# operations?
+# If this is false, all formats that are part of the drag and drop
+# operation will be analyzed.
+# Note that regardless of this setting, files that are dragged and dropped
+# will be analyzed.
+- name: browser.contentanalysis.interception_point.drag_and_drop.plain_text_only
   type: bool
   value: true
   mirror: always
@@ -1320,6 +1396,37 @@
 - name: browser.contentblocking.originlog.length
   type: uint32_t
   value: 32
+  mirror: always
+
+# Whether memorytesting is enabled when crash reporter client is launched
+- name: browser.crashReporter.memtest
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
+# Space-separated list of prioritized memory test kinds
+- name: browser.crashReporter.memtestKinds
+  type: DataMutexString
+  value: ""
+  mirror: always
+
+# Control whether we enable the feature of crash pull at all
+# Disabled by default for now until further notice
+- name: browser.crashReports.crashPull
+  type: bool
+  value: false
+  mirror: always
+
+# Should we prompt the user to send targetted crash report requested by devs?
+- name: browser.crashReports.requestedNeverShowAgain
+  type: bool
+  value: false
+  mirror: always
+
+# Do not show crash pull prompt before this unix epoch time to avoid spamming user
+- name: browser.crashReports.dontShowBefore
+  type: uint32_t
+  value: 0
   mirror: always
 
 # Min font device pixel size at which to turn on high quality.
@@ -1504,6 +1611,17 @@
   value: false
   mirror: always
 
+# See bug 1790641
+- name: browser.download.enableDeletePrivate
+  type: bool
+  value: true
+  mirror: always
+
+- name: browser.download.deletePrivate
+  type: bool
+  value: false
+  mirror: always
+
 # See bug 1731668
 - name: browser.download.enable_spam_prevention
   type: bool
@@ -1536,7 +1654,7 @@
 # Image document's click-to-resize.
 - name: browser.enable_click_image_resizing
   type: bool
-  value: @IS_NOT_ANDROID@
+  value: @IS_NOT_MOBILE@
   mirror: always
 
 - name: browser.find.ignore_ruby_annotations
@@ -1578,6 +1696,19 @@
 - name: browser.history.collectWireframes
   type: bool
   value: false
+  mirror: always
+
+# If false, show internal error page for HTTP responses with error
+# codes (4xx, 5xx) and "Content-Length": 0 instead of blank page
+# See https://bugzilla.mozilla.org/show_bug.cgi?id=1325876#c32 for why this
+# is disabled on Android.
+- name: browser.http.blank_page_with_error_response.enabled
+  type: bool
+#if !defined(ANDROID)
+  value: false
+#else
+  value: true
+#endif
   mirror: always
 
 # The minimum area for a rect to be included in a wireframe, in CSS pixels.
@@ -1662,6 +1793,12 @@
   value: false
   mirror: always
 
+# Disable state restoration, allowing the kiosk desktop environment to manage state and position.
+- name: browser.restoreWindowState.disabled
+  type: bool
+  value: false
+  mirror: always
+
 # Communicates the toolbar color to platform (for e.g., prefers-color-scheme).
 #
 # Returns whether the toolbar is dark (0), light (1), or system (2). The
@@ -1713,6 +1850,12 @@
 - name: browser.safebrowsing.prefixset_max_array_size
   type: RelaxedAtomicUint32
   value: 512*1024
+  mirror: always
+
+# Whether to only classify top-level channels for safe browsing.
+- name: browser.safebrowsing.only_top_level
+  type: bool
+  value: true
   mirror: always
 
 # SessionStore prefs
@@ -1956,7 +2099,7 @@
   mirror: never
 
 # If you change this, you probably also want to change
-# nsXPLookAndFeel::GenericDarkColor for MozNativevisitedhyperlinktext.
+# nsXPLookAndFeel::GenericDarkColor for Visitedtext.
 - name: browser.visited_color.dark
   type: String
   value: "#FFADFF"
@@ -1974,6 +2117,19 @@
 - name: browser.zoom.siteSpecific
   type: bool
   value: @IS_NOT_ANDROID@
+  mirror: always
+
+# Whether we block opening pickers from background tabs.
+- name: browser.disable_pickers_background_tabs
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
+# Whether we block opening pickers from hidden extension pages in WebExtensions.
+# This includes background pages and devtools pages, but not background tabs.
+- name: browser.disable_pickers_in_hidden_extension_pages
+  type: RelaxedAtomicBool
+  value: @IS_NIGHTLY_BUILD@
   mirror: always
 
 #---------------------------------------------------------------------------
@@ -1999,18 +2155,34 @@
 #endif
   mirror: always
 
-#ifdef XP_WIN
-  # allow to copy clipboard data to Clipboard History/Cloud
-  # (used on sensitive data in about:logins and Private Browsing)
--   name: clipboard.copyPrivateDataToClipboardCloudOrHistory
-    type: bool
-    value: false
-    mirror: always
+# Allow clipboard data to be copied to the clipboard history/cloud
+# (used for sensitive data from about:logins and Private Browsing)
+# On GTK this controls the usage of the x-kde-passwordManagerHint MIME.
+- name: clipboard.copyPrivateDataToClipboardCloudOrHistory
+  type: bool
+  value: false
+  mirror: always
 
+#ifdef XP_WIN
   # Whether to put a file promise onto the clipboard when copying images on Windows
 -   name: clipboard.imageAsFile.enabled
     type: bool
     value: @IS_NOT_EARLY_BETA_OR_EARLIER@
+    mirror: always
+
+  # On Windows, whether to add PNG before BMP (CF_DIB) in the list of supported
+  # formats when copying an image to the clipboard.
+-   name: clipboard.copy_image.as_png
+    type: RelaxedAtomicBool
+    value: true
+    mirror: always
+
+  # On Windows, whether we encode an image as PNG (instead of the previous
+  # default of BMP) when an application to which we are copying an image
+  # requests that it be provided as a temporary file (CF_HDROP).
+-   name: clipboard.copy_image_file.as_png
+    type: RelaxedAtomicBool
+    value: true
     mirror: always
 #endif
 
@@ -2031,6 +2203,18 @@
 #---------------------------------------------------------------------------
 
 - name: content.cors.disable
+  type: bool
+  value: false
+  mirror: always
+
+# If true, we'll use the triggering principal rather than the loading principal
+# when doing CORS checks.  Doing so is generally not correct, but we shipped
+# with this behavior for a long time, so we're leaving it preffable in case
+# it's needed for testing or if we discover some edge case that requires it.
+#
+# TODO(dholbert): Remove this pref after the 'false' default-value has
+# successfully shipped for a release or two.
+- name: content.cors.use_triggering_principal
   type: bool
   value: false
   mirror: always
@@ -2301,6 +2485,16 @@
   value: true
   mirror: always
 
+- name: docshell.shistory.sameDocumentNavigationOverridesLoadType
+  type: bool
+  value: @IS_NOT_NIGHTLY_BUILD@
+  mirror: always
+
+- name: docshell.shistory.sameDocumentNavigationOverridesLoadType.forceDisable
+  type: String
+  value: ""
+  mirror: never
+
 #---------------------------------------------------------------------------
 # Prefs starting with "dom."
 #---------------------------------------------------------------------------
@@ -2317,6 +2511,12 @@
   value: true
   mirror: always
 
+# Should CommitStyles use the end-point inclusive timing?
+- name: dom.animations.commit-styles-endpoint-inclusive
+  type: bool
+  value: true
+  mirror: always
+
 # Is support for Navigator.getBattery enabled?
 - name: dom.battery.enabled
   type: bool
@@ -2325,12 +2525,6 @@
 
 # Block multiple external protocol URLs in iframes per single event.
 - name: dom.block_external_protocol_in_iframes
-  type: bool
-  value: true
-  mirror: always
-
-# Block sandboxed BrowsingContexts from navigating to external protocols.
-- name: dom.block_external_protocol_navigation_from_sandbox
   type: bool
   value: true
   mirror: always
@@ -2348,13 +2542,7 @@
   value: -1
   mirror: always
 
-# Enable experimental popup blocker changes.
-- name: dom.popup.experimental
-  type: bool
-  value: true
-  mirror: always
-
-  # Enable CacheAPI in private browsing mode with encryption
+# Enable CacheAPI in private browsing mode with encryption
 - name: dom.cache.privateBrowsing.enabled
   type: RelaxedAtomicBool
   value: true
@@ -2382,9 +2570,9 @@
 # HTML specification says the level should be 5
 # https://html.spec.whatwg.org/#timer-initialisation-steps
 - name: dom.clamp.timeout.nesting.level
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 5
-  mirror: once
+  mirror: always
 
 # Skip the security checks for document.cookie.
 - name: dom.cookie.testing.enabled
@@ -2395,13 +2583,29 @@
 # https://whatpr.org/html/10168/interaction.html#closewatcher
 - name: dom.closewatcher.enabled
   type: bool
+#if defined(ANDROID)
   value: false
+#else
+  value: @IS_NIGHTLY_BUILD@
+#endif
+  mirror: always
+
+# https://github.com/whatwg/html/pull/10737
+- name: dom.dialog.light-dismiss.enabled
+  type: bool
+  value: true
+  mirror: always
+
+# Enable relaxed Custom Element names
+- name: dom.custom_elements.relaxed_names.enabled
+  type: bool
+  value: true
   mirror: always
 
 # Disable custom highlight API; implementation pending.
 - name: dom.customHighlightAPI.enabled
   type: RelaxedAtomicBool
-  value: @IS_NIGHTLY_BUILD@
+  value: true
   mirror: always
   rust: true
 
@@ -2415,16 +2619,29 @@
   value: false
   mirror: always
 
-# Compression Streams (CompressionStream/DecompressionStream)
-- name: dom.compression_streams.enabled
+# Compression Streams (zstd) (CompressionStream/DecompressionStream)
+# Whether or not "zstd" is a supported format for these streams.
+- name: dom.compression_streams.zstd.enabled
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# Enable cookie-store API
+- name: dom.cookieStore.enabled
   type: RelaxedAtomicBool
   value: true
   mirror: always
 
-# Disable cookie-store API
-- name: dom.cookieStore.enabled
+# Enable cookie-store manager API
+- name: dom.cookieStore.manager.enabled
   type: RelaxedAtomicBool
-  value: @IS_NIGHTLY_BUILD@
+  value: true
+  mirror: always
+
+# Enable extra cookie-store properties
+- name: dom.cookieStore.extra.enabled
+  type: RelaxedAtomicBool
+  value: false
   mirror: always
 
 # Is support for CSSPseudoElement enabled?
@@ -2478,12 +2695,12 @@
 # Enable/disable Gecko specific edit commands
 - name: dom.document.edit_command.contentReadOnly.enabled
   type: bool
-  value: @IS_NOT_EARLY_BETA_OR_EARLIER@
+  value: false
   mirror: always
 
 - name: dom.document.edit_command.insertBrOnReturn.enabled
   type: bool
-  value: @IS_NOT_EARLY_BETA_OR_EARLIER@
+  value: false
   mirror: always
 
 # Only intended for fuzzing purposes, this will break mozPrintCallback, etc.
@@ -2492,15 +2709,9 @@
   value: false
   mirror: always
 
-# Enable/disable contenteditable="plaintext-only".
-- name: dom.element.contenteditable.plaintext-only.enabled
-  type: bool
-  value: @IS_EARLY_BETA_OR_EARLIER@
-  mirror: always
-
-# Whether Dialog elements emit beforetoggle and toggle events during opening and closing.
-# See https://github.com/whatwg/html/pull/10091
-- name: dom.element.dialog.toggle_events.enabled
+# HTMLDialogElement.prototype.requestClose
+# See https://html.spec.whatwg.org/#dom-dialog-requestclose
+- name: dom.element.dialog.request_close.enabled
   type: bool
   value: true
   mirror: always
@@ -2517,15 +2728,14 @@
   value: false
   mirror: always
 
-# Whether CustomStateSet is enabled
-- name: dom.element.customstateset.enabled
-  type: RelaxedAtomicBool
+# Whether the commandfor attribute implementation is enabled
+- name: dom.element.commandfor.enabled
+  type: bool
   value: true
   mirror: always
-  rust: true
 
-# Whether the invoketarget attribute implementation is enabled
-- name: dom.element.invokers.enabled
+# Whether the commandfor "toggle" and "open" details commands are enabled
+- name: dom.element.commandfor.on_details.enabled
   type: bool
   value: false
   mirror: always
@@ -2572,6 +2782,11 @@
   value: true
   mirror: always
 
+- name: dom.performance.largest_contentful_paint.coarsened_rendertime_enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 # Whether performance.GetEntries* will contain an entry for the active document
 - name: dom.enable_performance_navigation_timing
   type: bool
@@ -2581,7 +2796,7 @@
 # Whether the scheduler interface will be exposed
 - name: dom.enable_web_task_scheduling
   type: RelaxedAtomicBool
-  value: false
+  value: true
   mirror: always
 
 # If this is true, it's allowed to fire "cut", "copy" and "paste" events.
@@ -2626,6 +2841,13 @@
   value: @IS_NOT_EARLY_BETA_OR_EARLIER@
   mirror: always
 
+# Make EventStateManager restore the last "mouseover" target when it's
+# reconnected immediately.  The behavior is similar to Safari and old Chrome.
+- name: dom.event.mouse.boundary.restore_last_over_target_from_temporary_removal
+  type: bool
+  value: false
+  mirror: always
+
 # Whether the result of screenX, screenY, clientX, clientY, offsetX, offsetY,
 # x and y of trusted MouseEvent and subclasses may be fractional values.
 # Enabling this may cause backward compatibility issues.
@@ -2648,10 +2870,23 @@
   value: false
   mirror: always
 
+# Whether pointer boundary events should be dispatched after the element is
+# changed by a layout change or something without pointer move.
+- name: dom.event.pointer.boundary.dispatch_when_layout_change
+  type: bool
+  value: true
+  mirror: always
+
 # Whether the result of screenX, screenY, clientX, clientY, offsetX, offsetY,
 # x and y of PointerEvent may be fractional values (except `click`, `auxclick`
 # and `contextmenu`)
 - name: dom.event.pointer.fractional_coordinates.enabled
+  type: bool
+  value: true
+  mirror: always
+
+# Whether pointerrawupdate event is enabled or disabled.
+- name: dom.event.pointer.rawupdate.enabled
   type: bool
   value: true
   mirror: always
@@ -2696,14 +2931,6 @@
   value: @IS_NIGHTLY_BUILD@
   mirror: always
 #endif
-
-# Whether Gecko keeps store or forgets the last deepest "enter" event target for
-# the next "enter" or "leave" event dispatching when the last "over" event
-# target is removed from the DOM tree.
-- name: dom.events.mouse-pointer-boundary.keep-enter-targets-after-over-target-removed
-  type: bool
-  value: true
-  mirror: always
 
 # Whether .offset{X,Y} for events targeted at SVG nodes returns bounds relative
 # to the outer SVG.
@@ -2789,6 +3016,12 @@
   value: true
   mirror: always
 
+# Whether to dispatch `beforescriptexecute` and `afterscriptexecute` event.
+- name: dom.events.script_execute.enabled
+  type: bool
+  value: false
+  mirror: always
+
 # Whether to expose test interfaces of various sorts
 - name: dom.expose_test_interfaces
   type: bool
@@ -2803,13 +3036,13 @@
 # The maximum number of pending fetch keepalive requests per browser instance
 - name: dom.fetchKeepalive.total_request_limit
   type: RelaxedAtomicUint32
-  value: 500
+  value: 2048
   mirror: always
 
 # The maximum number of pending fetch keepalive requests per origin
 - name: dom.fetchKeepalive.request_limit_per_origin
   type: RelaxedAtomicUint32
-  value: 250
+  value: 256
   mirror: always
 
 - name: dom.fetchObserver.enabled
@@ -2840,7 +3073,7 @@
 # Is support for HTMLElement.autocorrect enabled?
 - name: dom.forms.autocorrect
   type: bool
-  value: @IS_NIGHTLY_BUILD@
+  value: true
   mirror: always
 
 # Only trusted submit event could trigger form submission.
@@ -2855,6 +3088,13 @@
 - name: dom.forms.number.grouping
   type: bool
   value: false
+  mirror: always
+
+# This pref controls whether <input type=search> clears its value on Esc
+# keydown.
+- name: dom.forms.search.esc
+  type: bool
+  value: true
   mirror: always
 
 # The interval in milliseconds between two Escape key events where the second
@@ -3020,6 +3260,15 @@
   value: false
   mirror: always
 
+# Whether dispatch a redundant `input` event before `compositionend`.
+# Its `.isComposing` is `true`, but it might be useful to store the latest
+# composition string before `compositionend` event listeners (although,
+# `.data` of `compositionend` event contains the value.
+- name: dom.input_events.dispatch_before_compositionend
+  type: bool
+  value: true
+  mirror: always
+
 # The minimum number of ticks after page navigation
 # that need to occur before user input events are allowed to be handled.
 - name: dom.input_events.security.minNumTicks
@@ -3053,6 +3302,11 @@
   value: true
   mirror: always
 
+- name: dom.intersection_observer.scroll_margin.enabled
+  type: bool
+  value: true
+  mirror: always
+
 # How often to check for CPOW timeouts (ms). CPOWs are only timed
 # out by the hang monitor.
 - name: dom.ipc.cpow.timeout
@@ -3066,9 +3320,18 @@
 #if defined(MOZ_CODE_COVERAGE) || defined(MOZ_ASAN) || defined(MOZ_TSAN) || defined(MOZ_MSAN) || defined(MOZ_UBSAN)
   value: false
 #else
-  value: @IS_NIGHTLY_BUILD@
+  value: true
 #endif
   mirror: once
+#endif
+
+#if defined(XP_DARWIN)
+# Whether or not to use the mach-based IPC backend on macOS/iOS.
+# Only read once at startup by IOThreadParent's constructor.
+- name: dom.ipc.backend.mach
+  type: bool
+  value: @IS_IOS@
+  mirror: never
 #endif
 
 #ifdef MOZ_WIDGET_GTK
@@ -3136,13 +3399,6 @@
 # This number is fairly arbitrary ... the intention is to put off
 # launching another app process until the last one has finished
 # loading its content, to reduce CPU/memory/IO contention.
-  value: 1000
-  mirror: always
-
-- name: dom.ipc.processPrelaunch.startupDelayMs
-  type: uint32_t
-# delay starting content processes for a short time after browser start
-# to provide time for the UI to come up
   value: 1000
   mirror: always
 
@@ -3249,7 +3505,7 @@
 # Whether a native event loop should be used in the content process.
 - name: dom.ipc.useNativeEventProcessing.content
   type: RelaxedAtomicBool
-#if defined(XP_WIN) || defined(XP_MACOSX)
+#if defined(XP_WIN) || defined(XP_DARWIN)
   value: false
 #else
   value: true
@@ -3325,6 +3581,23 @@
   value: true
   mirror: always
 
+# WebCodecs API - H265
+- name: dom.media.webcodecs.h265.enabled
+  type: RelaxedAtomicBool
+  value: @IS_NIGHTLY_BUILD@
+  mirror: always
+
+# WebCodecs API - Batch encoding size
+- name: dom.media.webcodecs.batch-encoding-size
+  type: RelaxedAtomicUint32
+#if defined(XP_WIN)
+  value: 4294967295 # max value of uint32_t
+#else
+  # Bug 1984936: Batch encoding is not optimized on non-Windows platforms yet.
+  value: 1
+#endif
+  mirror: always
+
 # Number of seconds of very quiet or silent audio before considering the audio
 # inaudible.
 - name: dom.media.silence_duration_for_audibility
@@ -3362,13 +3635,13 @@
 
 # Timeout clamp in ms for background windows.
 - name: dom.min_background_timeout_value
-  type: int32_t
+  type: RelaxedAtomicInt32
   value: 1000
   mirror: always
 
 # Timeout clamp in ms for background windows when throttling isn't enabled.
 - name: dom.min_background_timeout_value_without_budget_throttling
-  type: int32_t
+  type: RelaxedAtomicInt32
   value: 1000
   mirror: always
 
@@ -3378,8 +3651,8 @@
   value: true
   mirror: always
 
-# Whether to dispatch mutation events.
-- name: dom.mutation_events.enabled
+# Enable ParentNode.moveBefore().
+- name: dom.movebefore.enabled
   type: bool
   value: true
   mirror: always
@@ -3428,6 +3701,19 @@
   value: true
   mirror: always
 
+# Whether the codebase attribute in an <object> is used as the base URI.
+- name: dom.object_embed.codebase.enabled
+  type: bool
+  value: false
+  mirror: always
+
+# Whether the type attribute in an <object> is used as a hint for the Content-Type
+# of the loading document.
+- name: dom.object_embed.type_hint.enabled
+  type: bool
+  value: false
+  mirror: always
+
 # Whether origin trials are enabled.
 - name: dom.origin-trials.enabled
   type: bool
@@ -3465,11 +3751,18 @@
 #endif
   mirror: always
 
+# Origin trial state for MLS
+# 0: normal, 1: always-enabled, 2: always-disabled
+- name: dom.origin-trials.mls.state
+  type: RelaxedAtomicInt32
+  value: 0
+  mirror: always
+
 # User pref to control whether Private Attribution
 # information should be collected / submitted.
 - name: dom.private-attribution.submission.enabled
   type: bool
-  value: @IS_NOT_ANDROID@
+  value: false
   mirror: always
 
 # Is support for Window.paintWorklet enabled?
@@ -3525,6 +3818,12 @@
 - name: dom.performance.time_to_non_blank_paint.enabled
   type: bool
   value: false
+  mirror: always
+
+# Whether the interactionId will be computed and returned by performance observer*
+- name: dom.performance.event_timing.enable_interactionid
+  type: RelaxedAtomicBool
+  value: true
   mirror: always
 
 # Is support for Element.requestPointerLock enabled?
@@ -3608,6 +3907,44 @@
   value: true
   mirror: always
 
+# Should we try to load origin information from the secondary cache?
+#
+# When enabled, quota information may be initialized from metadata files
+# instead of scanning origin directories, if the cached data is considered
+# valid.
+#
+# For the L2 quota info cache to work effectively, the following pref must also
+# be enabled:
+#   dom.quotaManager.originInitialization.updateOriginMetadata
+#
+# That pref ensures that cached metadata is written back to disk after full
+# origin initialization. Without it, usable cached info may become outdated or
+# missing, and this pref alone will have limited effect.
+#
+# Expected behavior for various combinations of the two prefs:
+#
+#   update: false, load: false
+#     -> No L2 cache write or read. Full scan is always used.
+#
+#   update: true, load: false
+#     -> Metadata is updated, but not used. Sets up infrastructure without
+#        activating the performance optimization.
+#
+#   update: false, load: true
+#     -> Cache read is enabled, but metadata files are not continuously
+#        updated, reducing cache effectiveness. Useful only for incremental
+#        rollout and testing purposes.
+#
+#   update: true, load: true
+#     -> Full L2 quota info cache functionality is active. Metadata is
+#        maintained and used for optimized quota initialization.
+#
+# See bug 1953860 for background and additional details.
+- name: dom.quotaManager.loadQuotaFromSecondaryCache
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 # Should we check build ID as part of the cache validation?
 # When enabled, the cache is invalidated on any upgrade (or downgrade),
 # ensuring that changes in how quota usage is calculated can't cause
@@ -3642,16 +3979,34 @@
   value: -1
   mirror: always
 
+# Controls whether the quota manager updates the last access time for origins
+# in temporary storage. When enabled, the access time is updated only when an
+# origin is accessed by a quota client for the first time during a session or
+# when the last quota client stops accessing the origin. This allows eviction
+# based on the LRU policy. When disabled, the access time is stored only once
+# when the corresponding origin directory is created for the first time.
+#
+# This setting is currently intended for manual testing purposes only.
+- name: dom.quotaManager.temporaryStorage.updateOriginAccessTime
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 # Should we do lazy initialization of origins ?
 # When enabled, origins for temporary storage are not initialized during
 # temporary storage initialization, they are initialized lazily instead.
 # If there are other origins in the group, they are initialized all together.
 # This feature is currently still in development and experimental, not
 # recommended for normal use yet.
+#
+# Note: If dom.quotaManager.temporaryStorage.incrementalOriginInitialization
+# is set to true, this preference will be overridden, and the individual
+# setting will no longer take effect, regardless of its value.
 - name: dom.quotaManager.temporaryStorage.lazyOriginInitialization
   type: RelaxedAtomicBool
   value: false
   mirror: always
+  do_not_use_directly: true
 
 # Should we trigger initialization of all temporary origins in the background?
 # When enabled, temporary origins collected during temporary storage
@@ -3660,10 +4015,41 @@
 # origins to preserve consistency of quota checks related to the group limit.
 # This feature is currently still in development and experimental, not
 # recommended for normal use yet.
+#
+# Note: If dom.quotaManager.temporaryStorage.incrementalOriginInitialization
+# is set to true, this preference will be overridden, and the individual
+# setting will no longer take effect, regardless of its value.
 - name: dom.quotaManager.temporaryStorage.triggerOriginInitializationInBackground
   type: RelaxedAtomicBool
   value: false
   mirror: always
+  do_not_use_directly: true
+
+# Should we enable incremental initialization of origins? (also known as
+# asynchronous temporary storage initialization)
+# When enabled, this preference acts as an override for the following
+# preferences:
+# - dom.quotaManager.temporaryStorage.lazyOriginInitialization
+# - dom.quotaManager.temporaryStorage.triggerOriginInitializationInBackground
+#
+# Enabling this preference ensures that:
+# 1. Origins for temporary storage are not initialized during temporary storage
+#    initialization but are instead initialized incrementally, either lazily or
+#    in the background, depending on which occurs first.
+# 2. Background initialization of temporary origins is triggered after the
+#    temporary storage initialization. The process is carried out in steps,
+#    with each step being responsible for initializing a group of origins.
+#
+# See also the documentation for those two preferences for more details on
+# their individual behaviors.
+#
+# This feature is currently in development and experimental, not recommended
+# for normal use yet.
+- name: dom.quotaManager.temporaryStorage.incrementalOriginInitialization
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+  do_not_use_directly: true
 
 # A pref that is used to slow down origin operations for testing purposes.
 - name: dom.quotaManager.originOperations.pauseOnIOThreadMs
@@ -3675,6 +4061,23 @@
 - name: dom.quotaManager.storageInitialization.pauseOnIOThreadMs
   type: RelaxedAtomicUint32
   value: 0
+  mirror: always
+
+# A pref that is used to slow down group initialization for testing purposes.
+- name: dom.quotaManager.groupInitialization.pauseOnIOThreadMs
+  type: RelaxedAtomicUint32
+  value: 0
+  mirror: always
+
+# Should we update the origin metadata file after full origin initialization?
+# When enabled, the origin metadata file will be updated after origin
+# initialization to ensure it reflects the most recent state.
+# This feature is essential for the functionality of the L2 quota info cache.
+# The preference may be later removed after a successful full rollout of the
+# L2 cache to all users on all platforms in the release channel.
+- name: dom.quotaManager.originInitialization.updateOriginMetadata
+  type: RelaxedAtomicBool
+  value: true
   mirror: always
 
 # A pref that is used to slow down origin initialization for testing purposes.
@@ -3843,7 +4246,7 @@
 # Enable Screen Orientation lock
 - name: dom.screenorientation.allow-lock
   type: bool
-  value: @IS_NIGHTLY_BUILD@
+  value: true
   mirror: always
 
 # Enable Screen Wake Lock API
@@ -3872,7 +4275,9 @@
 #          seen for the first time, independently of the size or last access
 #          time.
 #   *  0 : (default) The bytecode would be saved in order to minimize the
-#          page-load time.
+#          page-load time.  Cached after 4 reloads.
+#   *  1 : (performance) The bytecode would be saved in order to minimize the
+#          page-load time.  Cached after 2 reloads.
 #
 # Other values might lead to experimental strategies. For more details, have a
 # look at: ScriptLoader::ShouldCacheBytecode function.
@@ -3979,12 +4384,6 @@
   value: false
   mirror: always
 
-# Perform IPC based Principal vetting in ContentParent
-- name: dom.security.enforceIPCBasedPrincipalVetting
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-
 # For testing purposes only: Flipping this pref to true allows
 # to skip the allowlist for about: pages and do not ship with a
 # CSP and NS_ASSERT right away.
@@ -4006,6 +4405,13 @@
 - name: dom.security.skip_html_fragment_assertion
   type: RelaxedAtomicBool
   value: false
+  mirror: always
+
+
+# Serialize < as &lt; and > as &gt; in attribute values for getHTML, innerHTML etc.
+- name: dom.security.html_serialization_escape_lt_gt
+  type: RelaxedAtomicBool
+  value: true
   mirror: always
 
 # For testing purposes only; Flipping this pref to true allows
@@ -4049,7 +4455,7 @@
 # request for HTTPS-Only and HTTPS-First
 - name: dom.security.https_only_fire_http_request_background_timer_ms
   type: RelaxedAtomicUint32
-  value: 3000
+  value: 2200
   mirror: always
 
 # If true, tries to break upgrade downgrade cycles where https-only tries
@@ -4100,13 +4506,25 @@
 # downgraded again if the request failed.
 - name: dom.security.https_first
   type: RelaxedAtomicBool
-  value: @IS_EARLY_BETA_OR_EARLIER@
+  value: true
   mirror: always
 
 # If true, HTTPS-First will upgrade non-default ports
 - name: dom.security.https_first_for_custom_ports
   type: RelaxedAtomicBool
-  value: true
+  value: false
+  mirror: always
+
+# If true, HTTPS-First will upgrade local addresses
+- name: dom.security.https_first_for_local_addresses
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# If true, HTTPS-First will upgrade unknown suffixes
+- name: dom.security.https_first_for_unknown_suffixes
+  type: RelaxedAtomicBool
+  value: false
   mirror: always
 
 # If true, top-level requests in Private Browsing Mode will get
@@ -4139,19 +4557,12 @@
 
 - name: dom.security.unexpected_system_load_telemetry_enabled
   type: bool
-  value: true
+  value: @IS_EARLY_BETA_OR_EARLIER@
   mirror: always
 
 # pref controls `Sanitizer` API being exposed
 # https://wicg.github.io/sanitizer-api/
 - name: dom.security.sanitizer.enabled
-  type: bool
-  value: false
-  mirror: always
-
-# Pref that controls the Element.setHTML API idenpendetly of the sanitizer
-# API.
-- name: dom.security.setHTML.enabled
   type: bool
   value: false
   mirror: always
@@ -4171,18 +4582,6 @@
 
 # pref controls `identity` credentials being exposed
 - name: dom.security.credentialmanagement.identity.enabled
-  type: bool
-  value: false
-  mirror: always
-
-# pref controls "heavyweight" network discoverable `identity` credentials being exposed
-- name: dom.security.credentialmanagement.identity.heavyweight.enabled
-  type: bool
-  value: false
-  mirror: always
-
-# pref controls storable "lightweight" `identity` credentials being exposed
-- name: dom.security.credentialmanagement.identity.lightweight.enabled
   type: bool
   value: false
   mirror: always
@@ -4213,8 +4612,8 @@
   value: 120000
   mirror: always
 
-# Enforce origin check whenever a content process tries to set a document URI
-- name: dom.security.setdocumenturi
+# Restrict top-level navigations from cross-origin frames.
+- name: dom.security.framebusting_intervention.enabled
   type: bool
   value: true
   mirror: always
@@ -4249,6 +4648,11 @@
   type: bool
   value: true
   mirror: once
+
+- name: dom.serviceworkers.loadingCachedScriptOnWorkerThread.enabled
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
 
 - name: dom.serviceWorkers.enabled
   type: RelaxedAtomicBool
@@ -4287,6 +4691,15 @@
   value: 400 * 1024
   mirror: always
 
+# Enable ServiceWorkers in Private Browsing Mode (PBM).  This requires
+# dom.cache.privateBrowsing.enabled to be enabled as well.  Registrations are
+# not persisted to disk; installed scripts are stored in Cache API storage which
+# is encrypted in PBM.
+- name: dom.serviceWorkers.privateBrowsing.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 - name: dom.serviceWorkers.testing.enabled
   type: RelaxedAtomicBool
   value: false
@@ -4307,6 +4720,11 @@
   value: true
   mirror: always
 
+- name: dom.urlpattern.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 - name: dom.workers.pFetch.enabled
   type: RelaxedAtomicBool
   value: true
@@ -4318,9 +4736,9 @@
   mirror: always
 
 - name: dom.workers.throttling.enabled
-  type: RelaxedAtomicBool
-  value: false
-  mirror: always
+  type: bool
+  value: @IS_EARLY_BETA_OR_EARLIER@
+  mirror: once
 
 - name: dom.workers.serialized-sab-access
   type: RelaxedAtomicBool
@@ -4363,10 +4781,22 @@
   value: true
   mirror: always
 
+# Whether to exclude third-party trackers from Storage Access API auto grants.
+- name: dom.storage_access.auto_grants.exclude_third_party_trackers
+  type: bool
+  value: true
+  mirror: always
+
 # Storage-access API.
 - name: dom.storage_access.enabled
   type: bool
   value: true
+  mirror: always
+
+# Enable Storage-Access-Headers
+- name: dom.storage_access.headers.enabled
+  type: bool
+  value: false
   mirror: always
 
 # Forward-Declared Storage-access API.
@@ -4543,11 +4973,31 @@
   value: false
   mirror: always
 
+- name: dom.hidden_until_found.enabled
+  type: bool
+  value: true
+  mirror: always
+
 - name: dom.text_fragments.enabled
   type: RelaxedAtomicBool
   value: true
   mirror: always
   rust: true
+
+- name: dom.text_fragments.create_text_fragment.enabled
+  type: bool
+  value: @IS_NIGHTLY_BUILD@
+  mirror: always
+
+- name: dom.text_fragments.create_text_fragment.timeout_seconds
+  type: uint32_t
+  value: 5
+  mirror: always
+
+- name: dom.text_fragments.create_text_fragment.exact_match_max_length
+  type: uint32_t
+  value: 200
+  mirror: always
 
 - name: dom.textMetrics.actualBoundingBox.enabled
   type: RelaxedAtomicBool
@@ -4609,10 +5059,24 @@
 
 # Should we defer timeouts and intervals while loading a page.  Released
 # on Idle or when the page is loaded.
+# A URI list in dom.timeout.defer_during_load.force-disable can override this
+# and disable this optimization for a site.
 - name: dom.timeout.defer_during_load
   type: bool
   value: true
   mirror: always
+
+# Sites we shouldn't defer timeouts and intervals while loading a page.
+# comma-separated list, see IsURIInPrefList() for format details
+- name: dom.timeout.defer_during_load.force-disable
+  type: String
+  value: >-
+    *.usps.com,
+    *.nvidia.com,
+    *.fedex.com,
+    *.msci.com,
+    *.the-saleroom.com
+  mirror: never
 
 # Maximum amount of time in milliseconds consecutive setTimeout()/setInterval()
 # callback are allowed to run before yielding the event loop.
@@ -4693,7 +5157,7 @@
 # Is support for View Transitions Level 1 enabled?
 - name: dom.viewTransitions.enabled
   type: RelaxedAtomicBool
-  value: false
+  value: true
   mirror: always
   rust: true
 
@@ -4703,6 +5167,12 @@
 - name: dom.viewTransitions.timeout-ms
   type: uint32_t
   value: 10000
+  mirror: always
+
+# Whether view transitions remain active indefinitely. Useful for debugging.
+- name: dom.viewTransitions.remain-active
+  type: bool
+  value: false
   mirror: always
 
 # Is support for WebVR APIs enabled?
@@ -4929,6 +5399,13 @@
     value: true
     mirror: always
 
+  # Control consuming WM_POINTER for touch pointers instead of WM_TOUCH
+-   name: dom.w3c_pointer_events.dispatch_by_pointer_messages.touch
+    type: bool
+    value: false
+    mirror: always
+
+  # Control whether to fire WidgetTouchEvent from pen pointers for APZ to handle scrolling.
 -   name: dom.w3c_pointer_events.scroll_by_pen.enabled
     type: bool
     value: true
@@ -4944,11 +5421,7 @@
 # Maximum value of navigator.hardwareConcurrency.
 - name: dom.maxHardwareConcurrency
   type: RelaxedAtomicUint32
-#ifdef NIGHTLY_BUILD
   value: 128
-#else
-  value: 16
-#endif
   mirror: always
 
 # W3C pointer events draft.
@@ -4959,7 +5432,22 @@
 
 - name: dom.w3c_pointer_events.getcoalescedevents_only_in_securecontext
   type: bool
-  value: @IS_NIGHTLY_BUILD@
+  value: true
+  mirror: always
+
+# `click` event target is defined as overridden by pointer capture target in
+# Pointer Events.  Set this to true if we should conform to it.  Otherwise,
+# consider the target from the pointer position, set this to false.
+- name: dom.w3c_pointer_events.dispatch_click_on_pointer_capturing_element
+  type: bool
+  value: true
+  mirror: always
+
+# If `click` event is caused by a tap, the target should not be the target of
+# the preceding `pointerup`.  This is compatible with Chrome 136.
+- name: dom.w3c_pointer_events.dispatch_click_on_pointer_capturing_element.except_touch
+  type: bool
+  value: true
   mirror: always
 
 # In case Touch API is enabled, this pref controls whether to support
@@ -4991,7 +5479,7 @@
 
 - name: dom.webkitBlink.dirPicker.enabled
   type: RelaxedAtomicBool
-  value: @IS_NOT_ANDROID@
+  value: true
   mirror: always
 
 # Whether allowing selection across the boundary
@@ -4999,7 +5487,13 @@
 # This is based on https://github.com/mfreed7/shadow-dom-selection
 - name: dom.shadowdom.selection_across_boundary.enabled
   type: bool
-  value: @IS_NIGHTLY_BUILD@
+  value: true
+  mirror: always
+
+# Mimic Chrome's window.getSelection().toString() behaviour
+- name: dom.selection.mimic_chrome_tostring.enabled
+  type: bool
+  value: true
   mirror: always
 
 # When this pref is enabled:
@@ -5013,6 +5507,11 @@
   value: @IS_NIGHTLY_BUILD@
   mirror: always
 
+- name: dom.shadowdom.referenceTarget.enabled
+  type: bool
+  value: false
+  mirror: always
+
 # NOTE: This preference is used in unit tests. If it is removed or its default
 # value changes, please update test_sharedMap_static_prefs.js accordingly.
 - name: dom.webcomponents.shadowdom.report_usage
@@ -5020,28 +5519,41 @@
   value: false
   mirror: always
 
-# Is support for Declarative ShadowDOM enabled?
-- name: dom.webcomponents.shadowdom.declarative.enabled
-  type: bool
-  value: true
+# Is the constructed flag error check disabled during adoptedStyleSheets setter?
+# https://github.com/w3c/csswg-drafts/issues/10013
+- name: dom.webcomponents.lift-adoptedstylesheets-restriction.enabled
+  type: RelaxedAtomicBool
+  value: false
   mirror: always
 
-# Is support for the Web GPU API enabled?
+# Is support for the WebGPU API enabled?
+#
+# When this condition changes, be sure to update the `run-if` / `skip-if`
+# conditions in `dom/webgpu/tests/mochitest/*.toml` accordingly.
 - name: dom.webgpu.enabled
   type: RelaxedAtomicBool
-  value: @IS_NIGHTLY_BUILD@
+#ifdef XP_WIN
+  value: true
+#else
+  value: @IS_EARLY_BETA_OR_EARLIER@
+#endif
   mirror: always
 
-# Is support for the Web GPU API enabled on DOM workers?
-- name: dom.webgpu.workers.enabled
-  type: RelaxedAtomicBool
+# Is WebGPU allowed to run in the parent process? This should be false if
+# on a platform that supports the GPU process, else true.
+- name: dom.webgpu.allow-in-parent
+  type: bool
+#if defined(XP_WIN) || defined(ANDROID)
   value: false
-  mirror: always
+#else
+  value: true
+#endif
+  mirror: once
 
-# Are WebGPU indirect draws enabled?
-- name: dom.webgpu.indirect-draw.enabled
+# Is support for the Web GPU API enabled on service workers?
+- name: dom.webgpu.service-workers.enabled
   type: RelaxedAtomicBool
-  value: false
+  value: @IS_EARLY_BETA_OR_EARLIER@
   mirror: always
 
 # Comma-separated list of wgpu backend names to permit in WebGPU adapters.
@@ -5064,12 +5576,22 @@
 
 - name: dom.webgpu.allow-present-without-readback
   type: RelaxedAtomicBool
-#if defined(XP_WIN)
+#if defined(XP_WIN) || defined(XP_MACOSX) || defined(XP_LINUX) && !defined(ANDROID)
   value: true
 #else
   value: false
 #endif
   mirror: always
+
+# Whether WebGPU's GPUExternalTexture API is enabled.
+- name: dom.webgpu.external-texture.enabled
+  type: bool
+#if defined(XP_WIN) || defined(XP_MACOSX)
+  value: true
+#else
+  value: false
+#endif
+  mirror: once
 
 # For testing purposes, crash if we don't get a hardware adapter.
 - name: dom.webgpu.testing.assert-hardware-adapter
@@ -5087,16 +5609,33 @@
   mirror: once
   rust: true
 
+# Domains for which WebGPU is disabled.
+#
+# If `nsIGlobalObject::GetBaseURI` returns a base URI in this list,
+# then `GPU::requestAdapter` always rejects.
+#
+# This is a comma-separated list of domains to block. An entry of the
+# form `*.DOMAIN` blocks all subdomains of `DOMAIN`. It is interpreted
+# by `nsContentUtils::IsURIInList`.
+#
+# Bugs for the current default contents:
+#
+# easyeda.com: 1980392
+- name: dom.webgpu.blocked-domains
+  type: DataMutexString
+  value: "easyeda.com,*.easyeda.com"
+  mirror: always
+
 # Is support for HTMLInputElement.webkitEntries enabled?
 - name: dom.webkitBlink.filesystem.enabled
   type: bool
-  value: @IS_NOT_ANDROID@
+  value: true
   mirror: always
 
 # Whether the WebMIDI API is enabled
 - name: dom.webmidi.enabled
   type: bool
-  value: @IS_NOT_ANDROID@
+  value: @IS_NOT_MOBILE@
   mirror: always
 
 # midi permission is addon-gated
@@ -5108,6 +5647,11 @@
 - name: dom.webnotifications.allowcrossoriginiframe
   type: RelaxedAtomicBool
   value: false
+  mirror: always
+
+- name: dom.webnotifications.forbid_nested_first_party.enabled
+  type: RelaxedAtomicBool
+  value: true
   mirror: always
 
 - name: dom.webnotifications.enabled
@@ -5127,7 +5671,7 @@
 
 - name: dom.webnotifications.requireinteraction.enabled
   type: RelaxedAtomicBool
-#if defined(XP_WIN)
+#if defined(XP_WIN) || defined(XP_LINUX)
   value: true
 #else
   value: @IS_NIGHTLY_BUILD@
@@ -5144,12 +5688,41 @@
   value: false
   mirror: always
 
+- name: dom.webnotifications.actions.enabled
+  type: RelaxedAtomicBool
+  value: @IS_NIGHTLY_BUILD@
+  mirror: always
+
 # Setting log level for notification modules.
 # The value follows the enum ConsoleLogLevel in ConsoleInstance.webidl.
 - name: dom.webnotifications.loglevel
   type: String
   value: Error
   mirror: never
+
+# Allow notificationclick to open window only during the limited timeframe.
+- name: dom.webnotifications.disable_open_click_delay
+  type: RelaxedAtomicUint32
+#if defined(ANDROID)
+  # Allow service workers to open windows for a longer period after a notification
+  # click on mobile. This is to account for some devices being quite slow (bug 1409761)
+  value: 5000
+#else
+  value: 1000
+#endif
+  mirror: always
+
+# Always treat icon URLs as UTF8 instead of document charset
+- name: dom.webnotifications.icon_encoding_utf8.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
+# Forcing all notification requests do storage cleanup.
+- name: dom.webnotifications.testing.force_storage_cleanup.enabled
+  type: bool
+  value: false
+  mirror: always
 
 - name: dom.worker.canceling.timeoutMilliseconds
   type: RelaxedAtomicUint32
@@ -5255,10 +5828,29 @@
   value: false
   mirror: always
 
-# Whether allowing using <tab> to move focus to root elements
-- name: dom.disable_tab_focus_to_root_element
+# Whether or not the `Origin-Agent-Cluster` HTTP header is enabled.
+- name: dom.origin_agent_cluster.enabled
   type: bool
   value: true
+  mirror: always
+
+# Whether or not agent clusters are origin-keyed by default, blocking the use of
+# `document.domain`.
+- name: dom.origin_agent_cluster.default
+  type: bool
+  value: false
+  mirror: always
+
+# Whether to make the document name getter follow the spec.
+- name: dom.document.name_getter_follow_spec.enabled
+  type: bool
+  value: true
+  mirror: always
+
+# Whether to block the shadowing of known document properties.
+- name: dom.document.name_getter_prevent_shadowing.enabled
+  type: bool
+  value: @IS_NIGHTLY_BUILD@
   mirror: always
 
 #---------------------------------------------------------------------------
@@ -5329,13 +5921,6 @@
   value: false
   mirror: always
 
-# Whether enabling blink compatible white-space normalizer or keep using
-# Gecko's traditional white-space normalizer.
-- name: editor.white_space_normalization.blink_compatible
-  type: bool
-  value: false
-  mirror: always
-
 # General prefs for editor, indicating whether Gecko-specific editing UI is
 # enabled by default. Those UIs are not implemented by any other browsers.  So,
 # only Firefox users can change some styles with them. This means that Firefox
@@ -5376,21 +5961,12 @@
   value: false
   mirror: always
 
-# Whether the InstallTrigger implementation should be enabled (or hidden and
-# none of its methods available).
-- name: extensions.InstallTriggerImpl.enabled
-  type: bool
-  value: false
-  mirror: always
-
-# Whether the InstallTrigger implementation should be enabled (or completely
-# hidden), separate from InstallTriggerImpl because InstallTrigger is improperly
-# used also for UA detection.
+# Whether the InstallTrigger global should be enabled (kept for compatibility,
+# as it is still used in the wild as an improper UA detection method)
 - name: extensions.InstallTrigger.enabled
   type: bool
-  value: @IS_NOT_EARLY_BETA_OR_EARLIER@
+  value: true
   mirror: always
-
 
 # Whether the background.service_worker in the extension manifest.json file
 # is enabled.
@@ -5480,14 +6056,18 @@
 # whether fission is enabled by default.
 - name: fission.autostart
   type: bool
-  value: @IS_NOT_ANDROID@
+  value: @IS_NOT_MOBILE@
   mirror: never
 
 # Disable storing the session history in the parent process, and accessing it
 # over IPC from the child processes.
 - name: fission.disableSessionHistoryInParent
   type: bool
-  value: @IS_ANDROID@
+#if defined(MOZ_WIDGET_ANDROID) && !defined(NIGHTLY_BUILD)
+  value: true
+#else
+  value: false
+#endif
   mirror: once
   do_not_use_directly: true
 
@@ -6065,6 +6645,15 @@
 #endif
   mirror: always
 
+- name: gfx.canvas.accelerated.allow-in-parent
+  type: bool
+#if defined(XP_WIN) || defined(ANDROID)
+  value: false
+#else
+  value: true
+#endif
+  mirror: once
+
 # Whether to attempt to enable Accelerated Canvas2D regardless of blocklisting.
 - name: gfx.canvas.accelerated.force-enabled
   type: bool
@@ -6104,6 +6693,16 @@
 - name: gfx.canvas.accelerated.min-size
   type: RelaxedAtomicInt32
   value: 128
+  mirror: always
+
+- name: gfx.canvas.accelerated.max-export-surfaces
+  type: RelaxedAtomicUint32
+  value: 100
+  mirror: always
+
+- name: gfx.canvas.accelerated.max-export-surface-memory
+  type: RelaxedAtomicUint32
+  value: 512 * 1024 * 1024
   mirror: always
 
 - name: gfx.canvas.accelerated.max-surface-size
@@ -6246,7 +6845,7 @@
 
 - name: gfx.canvas.remote.use-draw-image-fast-path-d3d
   type: RelaxedAtomicBool
-  value: false
+  value: true
   mirror: always
 
 - name: gfx.canvas.remote.recycle-used-data-surface
@@ -6258,16 +6857,6 @@
   type: bool
   value: true
   mirror: once
-
-- name: gfx.canvas.willreadfrequently.enabled
-  type: bool
-#if defined(XP_WIN)
-  value: false
-#else
-  value: true
-#endif
-  mirror: once
-
 
 - name: gfx.color_management.display_profile
   type: DataMutexString
@@ -6338,7 +6927,7 @@
   # some issues remain on Intel hardware.
 -   name: gfx.core-animation.specialize-video
     type: RelaxedAtomicBool
-#if defined(MOZ_AARCH64)
+#if defined(MOZ_AARCH64) && defined(XP_MACOSX)
     value: true
 #else
     value: false
@@ -6508,9 +7097,17 @@
   mirror: always
 
 # Whether OTS validation should be applied to OpenType Layout (OTL) tables.
+#   0 - no validation
+#   1 - validate (logging errors to console) but drop table without rejecting
+#       font resource if errors are found
+#   2 (or other) - validate, and reject font if errors are found
 - name: gfx.downloadable_fonts.otl_validation
-  type: RelaxedAtomicBool
-  value: @IS_NOT_RELEASE_OR_BETA@
+  type: RelaxedAtomicUint32
+#if defined(RELEASE_OR_BETA)
+  value: 0
+#else
+  value: 1
+#endif
   mirror: always
 
 - name: gfx.e10s.font-list.shared
@@ -6748,6 +7345,11 @@
   value: false
 #endif
 
+# Enable dithering in DrawTargetSkia
+- name: gfx.skia.dithering
+  type: bool
+  value: false
+  mirror: once
 
 # Log severe performance warnings to the error console and profiles.
 # This should be use to quickly find which slow paths are used by test cases.
@@ -7014,10 +7616,29 @@
   value: false
   mirror: always
 
+- name: gfx.webrender.debug.highlight-backdrop-filters
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
 # When true, we output warning messages when rejecting surface promotion
 # when it has been requested. This is important for color correctness of
 # wide color videos, as well as for GPU performance for all videos.
 - name: gfx.webrender.debug.surface-promotion-logging
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# When true, missing stacking context snapshots will crash the GPU or Parent
+# process.
+- name: gfx.webrender.debug.missing-snapshot-panic
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# When true, missing stacking context snapshots will render as an opaque
+# pink image.
+- name: gfx.webrender.debug.missing-snapshot-pink
   type: RelaxedAtomicBool
   value: false
   mirror: always
@@ -7070,17 +7691,24 @@
 
 - name: gfx.webrender.compositor
   type: bool
-#if defined(XP_WIN) || defined(XP_MACOSX)
+#if defined(XP_WIN) || defined(XP_DARWIN)
   value: true
 #else
   value: false
 #endif
   mirror: once
 
-#ifdef NIGHTLY_BUILD
-  # Keep this pref hidden on non-nightly builds to avoid people accidentally
-  # turning it on.
 - name: gfx.webrender.layer-compositor
+  type: bool
+#if defined(XP_WIN)
+  value: @IS_NIGHTLY_BUILD@
+#else
+  value: false
+#endif
+  mirror: once
+
+#ifdef XP_WIN
+- name: gfx.webrender.layer-compositor-force-composition-surface
   type: bool
   value: false
   mirror: once
@@ -7213,6 +7841,10 @@
     type: RelaxedAtomicBool
     value: true
     mirror: always
+-   name: gfx.webrender.swap-chain-allow-tearing
+    type: bool
+    value: false
+    mirror: once
 #endif
 
 # Whether or not fallback to Software WebRender requires the GPU process.
@@ -7398,11 +8030,7 @@
 # Disable wait of GPU execution completion
 - name: gfx.webrender.wait-gpu-finished.disabled
   type: bool
-#if defined(XP_WIN)
-  value: true
-#else
   value: false
-#endif
   mirror: once
 
 # Enable VideoProcessor Super Resolution for video overlay
@@ -7446,6 +8074,13 @@
   value: true
   mirror: once
 
+# Enable dithering in hardware WebRender
+- name: gfx.webrender.dithering
+  type: bool
+  rust: true
+  value: true
+  mirror: once
+
 # Use vsync events generated by hardware
 - name: gfx.work-around-driver-bugs
   type: bool
@@ -7466,6 +8101,18 @@
   type: RelaxedAtomicBool
   value: false
   mirror: always
+
+#if defined(MOZ_WAYLAND)
+- name: gfx.wayland.hdr
+  type: bool
+  value: false
+  mirror: once
+
+- name: gfx.wayland.hdr.force-enabled
+  type: bool
+  value: false
+  mirror: once
+#endif
 
 #---------------------------------------------------------------------------
 # Prefs starting with "gl." (OpenGL)
@@ -7606,12 +8253,6 @@
   value: true
   mirror: always
 
-# Whether we use EXIF metadata for image density.
-- name: image.exif-density-correction.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-
 # Whether EXIF density metadata is sanity checked against PixelXDimension and PixelYDimension
 - name: image.exif-density-correction.sanity-check.enabled
   type: RelaxedAtomicBool
@@ -7723,6 +8364,14 @@
   value: -1
   mirror: always
 
+# If true, then the HTMLImageElement naturalWidth and naturalHeight APIs will
+# fall back to the default concrete object size (300x150) for images that lack
+# a natural width and/or height.
+- name: image.natural-size-fallback.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 # Whether we record SVG images as blobs or not.
 - name: image.svg.blob-image
   type: RelaxedAtomicBool
@@ -7791,18 +8440,6 @@
 #---------------------------------------------------------------------------
 
 #ifdef XP_WIN
-  # Whether making Gecko TSF-aware or only working with IMM.  TSF is a modern
-  # IME API set of Windows which replaces IMM APIs.  Unless you can avoid the
-  # problem which you see with enabling TSF, you shouldn't change this pref
-  # to false since IMM handler is now not maintained nor tested with latest
-  # Windows.  If you need to change this pref to false, please file a bug to
-  # <https://bugzilla.mozilla.org>.
-  # Restart required to apply this pref change.
--   name: intl.tsf.enabled
-    type: bool
-    value: true
-    mirror: once
-
   # Whether Gecko creates or does not create native caret for legacy ATOK
   # (2011 - 2015).
 -   name: intl.tsf.hack.atok.create_native_caret
@@ -7952,7 +8589,7 @@
   # TSF/TIP requests to select from/by middle of a cluster.
 -   name: intl.tsf.hack.extend_setting_selection_range_to_cluster_boundaries
     type: bool
-    value: @IS_NOT_EARLY_BETA_OR_EARLIER@
+    value: false
     mirror: always
 
   # Whether Gecko supports IMM even if TSF is enabled.  This pref exists
@@ -8089,6 +8726,28 @@
   mirror: always  # LoadStartupJSPrefs
   do_not_use_directly: true
 
+# Select which OMT baseline compilation strategy to use:
+#    0:  None.  Disables OMT baseline compilation entirely.
+#
+#    1:  On-demand only.  Only perform OMT baseline compilation
+#        when needed during execution.
+#
+#    2:  Eager compilation only.  This will perform OMT baseline
+#        compilation eagerly when JitHints and bytecode is available.
+#
+#    3:  Eager and on-demand.  Perform eager compilation when
+#        JitHints and bytecode is available whenever possible,
+#        and also perform on-demand OMT baseline compilation.
+#
+#    4:  Aggressive eager compilation.  This is aggressively
+#        compiling all functions eagerly when bytecode is available,
+#        regardless of JitHints.  Not recommended for normal use.
+#
+- name: javascript.options.baselinejit.offthread_compilation_strategy
+  type: uint32_t
+  value: 2
+  mirror: always  # LoadStartupJSPrefs
+
 # Enable off-main-thread Warp compilation.
 - name: javascript.options.ion.offthread_compilation
   type: bool
@@ -8127,10 +8786,31 @@
   mirror: always
   do_not_use_directly: true
 
+# Whether object fuses are used to optimize constant properties on the global
+# object and its lexical environment object.
+- name: javascript.options.objectfuse_for_global
+  type: bool
+  value: true
+  mirror: always
+  set_spidermonkey_pref: startup
+
 - name: javascript.options.compact_on_user_inactive
   type: bool
   value: true
   mirror: always
+
+# Determines which register allocator will be used by the Ion backend for JS and
+# Wasm code. Possible values:
+#
+#  0: default register allocator (currently always the Backtracking allocator)
+#  1: always use the Backtracking allocator
+#  2: always use the Simple allocator
+#  other values: same as 0
+- name: javascript.options.ion.regalloc
+  type: uint32_t
+  value: 0
+  mirror: always
+  set_spidermonkey_pref: startup
 
 # No-op pref for testing the SpiderMonkey pref system.
 - name: javascript.options.tests.uint32-pref
@@ -8138,13 +8818,6 @@
   value: 1
   mirror: always
   set_spidermonkey_pref: always
-
-# Enable fuse based destructuring
-- name: javascript.options.destructuring_fuse
-  type: bool
-  value: true
-  mirror: always
-  set_spidermonkey_pref: startup
 
 # The default amount of time to wait from the user being idle to starting a
 # shrinking GC. Measured in milliseconds.
@@ -8167,13 +8840,6 @@
 # Use better error message when accessing property of null or undefined.
 - name: javascript.options.property_error_message_fix
   type: bool
-  value: @IS_NIGHTLY_OR_DEV_EDITION@
-  mirror: always
-  set_spidermonkey_pref: startup
-
-# Support for weak references in JavaScript (WeakRef and FinalizationRegistry).
-- name: javascript.options.weakrefs
-  type: bool
   value: true
   mirror: always
   set_spidermonkey_pref: startup
@@ -8195,57 +8861,8 @@
   # Non-startup pref because the WPT test harness sets prefs after startup.
   set_spidermonkey_pref: always
 
-# Support for String.prototype.{is,to}WellFormed in JavaScript.
-- name: javascript.options.well_formed_unicode_strings
-  type: bool
-  value: true
-  mirror: always
-  set_spidermonkey_pref: startup
-
-# Support for Object.groupBy/Map.groupBy in JavaScript.
-- name: javascript.options.array_grouping
-  type: bool
-  value: true
-  mirror: always
-  set_spidermonkey_pref: startup
-
-# Experimental support for ArrayBuffer.prototype.transfer{,ToFixedLength}() in JavaScript.
-- name: javascript.options.arraybuffer_transfer
-  type: bool
-  value: true
-  mirror: always
-  set_spidermonkey_pref: startup
-
-# Experimental support for New Set methods
-- name: javascript.options.experimental.new_set_methods
-  type: bool
-  value: true
-  mirror: always
-  set_spidermonkey_pref: startup
-
-# Experimental support for resizable ArrayBuffers in JavaScript.
-- name: javascript.options.experimental.arraybuffer_resizable
-  type: bool
-  value: true
-  mirror: always
-  set_spidermonkey_pref: startup
-
-# Experimental support for growable SharedArrayBuffers in JavaScript.
-- name: javascript.options.experimental.sharedarraybuffer_growable
-  type: bool
-  value: true
-  mirror: always
-  set_spidermonkey_pref: startup
-
 # Experimental support for Duplicate Named Capture Groups in JavaScript.
 - name: javascript.options.experimental.regexp_duplicate_named_groups
-  type: bool
-  value: true
-  mirror: always
-  set_spidermonkey_pref: startup
-
-# Experimental support for Float16Array in JavaScript.
-- name: javascript.options.experimental.float16array
   type: bool
   value: true
   mirror: always
@@ -8265,15 +8882,36 @@
   mirror: always
   set_spidermonkey_pref: startup
 
-# Experimental support for Promise.try in JavaScript.
-- name: javascript.options.experimental.promise_try
+# Experimental support for Math.sumPrecise in JavaScript.
+- name: javascript.options.experimental.math_sumprecise
   type: bool
   value: true
   mirror: always
   set_spidermonkey_pref: startup
 
-# Experimental support for RegExp.escape in JavaScript.
-- name: javascript.options.experimental.regexp_escape
+  # Experimental support for Atomics.pause in JavaScript.
+- name: javascript.options.experimental.atomics_pause
+  type: bool
+  value: true
+  mirror: always
+  set_spidermonkey_pref: startup
+
+  # Experimental support for Error.isError in JavaScript.
+- name: javascript.options.experimental.error_iserror
+  type: bool
+  value: true
+  mirror: always
+  set_spidermonkey_pref: always
+
+# Support for Atomics.waitAsync in JavaScript.
+- name: javascript.options.atomics_wait_async
+  type: bool
+  value: false
+  mirror: always
+  set_spidermonkey_pref: startup
+
+  # Experimental support for upsert in JavaScript.
+- name: javascript.options.experimental.upsert
   type: bool
   value: true
   mirror: always
@@ -8294,26 +8932,6 @@
     mirror: always
     set_spidermonkey_pref: startup
 
-  # Experimental support for Import Assertions in JavaScript.
--   name: javascript.options.experimental.import_attributes
-    type: bool
-    value: false
-    mirror: always
-
-  # Experimental support for Error.isError in JavaScript.
--   name: javascript.options.experimental.error_iserror
-    type: bool
-    value: false
-    mirror: always
-    set_spidermonkey_pref: startup
-
-  # Experimental support for Math.sumPrecise in JavaScript.
--   name: javascript.options.experimental.math_sumprecise
-    type: bool
-    value: false
-    mirror: always
-    set_spidermonkey_pref: startup
-
   # Experimental support for Iterator.range in JavaScript.
 -   name: javascript.options.experimental.iterator_range
     type: bool
@@ -8328,13 +8946,6 @@
     mirror: always
     set_spidermonkey_pref: startup
 
-  # Experimental support for Atomics.pause in JavaScript.
--   name: javascript.options.experimental.atomics_pause
-    type: bool
-    value: false
-    mirror: always
-    set_spidermonkey_pref: startup
-
   # Experimental support for Iterator Sequencing in JavaScript.
 -   name: javascript.options.experimental.iterator_sequencing
     type: bool
@@ -8342,31 +8953,57 @@
     mirror: always
     set_spidermonkey_pref: startup
 
+  # Experimental support for immutable ArrayBuffers in JavaScript.
+-   name: javascript.options.experimental.arraybuffer_immutable
+    type: bool
+    value: false
+    mirror: always
+    set_spidermonkey_pref: startup
+
 #endif  // NIGHTLY_BUILD
 
-#ifdef JS_HAS_TEMPORAL_API
-  # Experimental support for Temporal in JavaScript.
-- name: javascript.options.experimental.temporal
+# Whether to Baseline-compile self-hosted functions the first time they are
+# used and cache the result.
+- name: javascript.options.experimental.self_hosted_cache
   type: bool
   value: false
   mirror: always
   set_spidermonkey_pref: startup
-#endif  // JS_HAS_TEMPORAL_API
+
+  # Experimental support for Temporal in JavaScript.
+- name: javascript.options.experimental.temporal
+  type: bool
+  value: true
+  mirror: always
+  set_spidermonkey_pref: startup
 
 #ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
   # Experimental support for Explicit Resource Management in JavaScript.
 -   name: javascript.options.experimental.explicit_resource_management
     type: bool
-    value: false
+    value: true
     mirror: always
     set_spidermonkey_pref: always
 #endif  // ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
 
--   name: javascript.options.experimental.json_parse_with_source
-    type: bool
-    value: true
-    mirror: always
-    set_spidermonkey_pref: always
+- name: javascript.options.experimental.error_capture_stack_trace
+  type: bool
+  value: true
+  mirror: always
+  set_spidermonkey_pref: always
+
+- name: javascript.options.experimental.json_parse_with_source
+  type: bool
+  value: true
+  mirror: always
+  set_spidermonkey_pref: always
+
+# Dictionary Teleporting
+- name: javascript.options.experimental.dictionary_teleporting
+  type: bool
+  value: true
+  mirror: always
+  set_spidermonkey_pref: always
 
 - name: javascript.options.wasm_caching
   type: bool
@@ -8450,6 +9087,18 @@
 #endif
   mirror: always
 
+- name: javascript.options.wasm_trace_api
+  type: bool
+  value: false
+  mirror: always
+  set_spidermonkey_pref: always
+
+- name: javascript.options.wasm_exception_force_stack_trace
+  type: bool
+  value: false
+  mirror: always
+  set_spidermonkey_pref: always
+
 - name: javascript.options.wasm_disable_huge_memory
   type: bool
   value: false
@@ -8481,22 +9130,6 @@
     mirror: always
     set_spidermonkey_pref: startup
 
--   name: javascript.options.wasm_exnref
-    type: bool
-    value: true
-    mirror: always
-    set_spidermonkey_pref: startup
-
--   name: javascript.options.wasm_gc
-    type: bool
-#if defined(ENABLE_WASM_GC)
-    value: true
-#else
-    value: false
-#endif
-    mirror: always
-    set_spidermonkey_pref: always
-
 -   name: javascript.options.wasm_memory_control
     type: bool
     value: false
@@ -8525,42 +9158,6 @@
 #endif
 #endif
 
--   name: javascript.options.wasm_memory64
-    type: bool
-#if defined(ENABLE_WASM_MEMORY64)
-    value: true
-#else
-    value: false
-#endif
-    mirror: always
-    set_spidermonkey_pref: always
-
--   name: javascript.options.wasm_multi_memory
-    type: bool
-#if defined(ENABLE_WASM_MULTI_MEMORY)
-    value: true
-#else
-    value: false
-#endif
-    mirror: always
-    set_spidermonkey_pref: always
-
--   name: javascript.options.wasm_js_string_builtins
-    type: bool
-    value: true
-    mirror: always
-    set_spidermonkey_pref: always
-
--   name: javascript.options.wasm_tail_calls
-    type: bool
-#if defined(ENABLE_WASM_TAIL_CALLS)
-    value: true
-#else
-    value: false
-#endif
-    mirror: always
-    set_spidermonkey_pref: always
-
 -   name: javascript.options.wasm_js_promise_integration
     type: bool
     value: false
@@ -8585,7 +9182,7 @@
 # enable this for GC modules.
 -   name: javascript.options.wasm_lazy_tiering
     type: bool
-    value: false
+    value: true
     mirror: always
     set_spidermonkey_pref: always
 
@@ -8639,6 +9236,24 @@
   mirror: always
   set_spidermonkey_pref: always
 
+# Support for wasm loop unrolling and peeling in wasm-via-Ion.  This enables
+# both unrolling and peeling.
+- name: javascript.options.wasm_unroll_loops
+  type: bool
+  value: true
+  mirror: always
+  set_spidermonkey_pref: always
+
+# The number of times a loop is unrolled, not counting the peeled iteration.
+# Minimum is 2 -- otherwise we're not unrolling at all.  From testing with
+# JetStream3 (wasm tests), it's hard to get consistently better performance
+# than simply by unrolling by 3, regardless of loop size.
+- name: javascript.options.wasm_unroll_factor
+  type: uint32_t
+  value: 3
+  mirror: always
+  set_spidermonkey_pref: always
+
 # Support for pretenuring allocations based on their allocation site.
 - name: javascript.options.site_based_pretenuring
   type: bool
@@ -8660,7 +9275,7 @@
   set_spidermonkey_pref: startup
 #endif
 
-#if !defined(JS_CODEGEN_MIPS32) && !defined(JS_CODEGEN_MIPS64) && !defined(JS_CODEGEN_LOONG64)
+#if !defined(JS_CODEGEN_MIPS64) && !defined(JS_CODEGEN_LOONG64)
   # Spectre security vulnerability mitigations for the JS JITs.
   #
   # NOTE: The MIPS and LoongArch backends do not support these mitigations (and generally
@@ -8741,6 +9356,15 @@
   mirror: always
   set_spidermonkey_pref: always
 
+
+# Whether to treat "ducktyped" error objects like `{message: "<message>", fileName: "foo", lineNumber: 1}`
+# as real Error objects during exception handling.
+- name: javascript.options.ducktyped_errors
+  type: bool
+  value: false
+  mirror: always
+  set_spidermonkey_pref: always
+
 # Whether to support parsing '//(#@) source(Mapping)?URL=' pragmas.
 - name: javascript.options.source_pragmas
   type: bool
@@ -8758,6 +9382,13 @@
   type: bool
   value: false
   mirror: always
+
+# Whether to show a warning if asm.js is used.
+- name: javascript.options.warn_asmjs_deprecation
+  type: bool
+  value: true
+  mirror: always
+  set_spidermonkey_pref: always
 
 # Whether to disable the jit within the main process
 - name: javascript.options.main_process_disable_jit
@@ -9142,31 +9773,17 @@
   mirror: always
   rust: true
 
-# Whether to respect align-content on blocks.
-- name: layout.css.align-content.blocks.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-  rust: true
-
-# Whether content-box and stroke-box are enabled for transform-box.
-- name: layout.css.transform-box-content-stroke.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-  rust: true
-
-# Whether transition-behavior property is enabled?
-- name: layout.css.transition-behavior.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-  rust: true
-
 # Whether @starting-style is enabled?
 - name: layout.css.starting-style-at-rules.enabled
   type: RelaxedAtomicBool
   value: true
+  mirror: always
+  rust: true
+
+# Whether style() container queries are enabled
+- name: layout.css.style-queries.enabled
+  type: RelaxedAtomicBool
+  value: false
   mirror: always
   rust: true
 
@@ -9186,12 +9803,18 @@
   mirror: always
   rust: true
 
-# Whether the `-moz-user-input` property is exposed to content.
-- name: layout.css.moz-user-input.enabled
+# Whether the `-moz-appearance` property is exposed to content.
+- name: layout.css.moz-appearance.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+  rust: true
+
+# Whether the `-moz-appearance` property is exposed to CSSStyleProperties.
+- name: layout.css.moz-appearance.webidl.enabled
   type: RelaxedAtomicBool
   value: false
   mirror: always
-  rust: true
 
 # This pref controls whether the `prefers-color-scheme` value of iframes images
 # reacts to the embedder `color-scheme` in content.
@@ -9248,27 +9871,11 @@
   value: 6.0
   mirror: always
 
-# Whether the `animation-composition` in css-animations-2 is enabled.
-- name: layout.css.animation-composition.enabled
-  type: bool
-  value: true
-  mirror: always
-
 # Is the codepath for using cached scrollbar styles enabled?
 - name: layout.css.cached-scrollbar-styles.enabled
   type: bool
   value: true
   mirror: always
-
-# Whether computed local-fragment-only image urls serialize using the same
-# rules as filter/mask/etc (not resolving the URL for local refs).
-#
-# See https://github.com/w3c/csswg-drafts/issues/3195
-- name: layout.css.computed-style.dont-resolve-image-local-refs
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-  rust: true
 
 # Are implicit tracks in computed grid templates serialized?
 - name: layout.css.serialize-grid-implicit-tracks
@@ -9343,13 +9950,6 @@
   mirror: always
   rust: true
 
-# Whether the `contain-intrinsic-size` CSS property is enabled
-- name: layout.css.contain-intrinsic-size.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-  rust: true
-
 # Is support for GeometryUtils.convert*FromNode enabled?
 - name: layout.css.convertFromNode.enabled
   type: bool
@@ -9362,10 +9962,10 @@
   mirror: always
   rust: true
 
-# Is support for light-dark() on content enabled?
-- name: layout.css.light-dark.enabled
+# Is support for light-dark() on images in content enabled?
+- name: layout.css.light-dark.images.enabled
   type: RelaxedAtomicBool
-  value: true
+  value: false
   mirror: always
   rust: true
 
@@ -9406,13 +10006,6 @@
   mirror: always
   rust: true
 
-# Is support for the size-adjust @font-face descriptor enabled?
-- name: layout.css.size-adjust.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-  rust: true
-
 # Is support for the tech() function in the @font-face src descriptor enabled?
 - name: layout.css.font-tech.enabled
   type: RelaxedAtomicBool
@@ -9423,7 +10016,7 @@
 # Is support for font-variant-emoji enabled?
 - name: layout.css.font-variant-emoji.enabled
   type: RelaxedAtomicBool
-  value: @IS_NIGHTLY_BUILD@
+  value: true
   mirror: always
   rust: true
 
@@ -9432,7 +10025,7 @@
 #   2 - also fonts from optional language packs
 #   3 - also user-installed fonts
 - name: layout.css.font-visibility
-  type: int32_t
+  type: RelaxedAtomicInt32
   value: 3
   mirror: always
 
@@ -9459,19 +10052,34 @@
 # Is support for CSS masonry layout enabled?
 - name: layout.css.grid-template-masonry-value.enabled
   type: RelaxedAtomicBool
-  value: @IS_NIGHTLY_BUILD@
+#if defined(NIGHTLY_BUILD) || defined(MOZ_THUNDERBIRD)
+  value: true
+#else
+  value: false
+#endif
   mirror: always
   rust: true
 
-# Is support for :has() enabled?
-- name: layout.css.has-selector.enabled
-  type: RelaxedAtomicBool
+# Perform intrinsic sizing of flexible grid tracks based on grid items that
+# span more than one track.
+- name: layout.css.grid-flex-spanning-items-intrinsic-sizing.enabled
+  type: bool
   value: true
   mirror: always
-  rust: true
 
-# Whether the `:has-slotted` pseudo class is enabled
-- name: layout.css.has-slotted-selector.enabled
+# Enable the new multi-pass grid track sizing algorithm.
+# This features implements two aspects from the CSS Grid Level 2 spec:
+# 1. Percent-valued row track size re-resolution:
+#    https://drafts.csswg.org/css-grid-2/#track-sizes
+# 2. Multi-pass grid sizing algorithm:
+#    https://drafts.csswg.org/css-grid-2/#algo-grid-sizing
+- name: layout.css.grid-multi-pass-track-sizing.enabled
+  type: bool
+  value: true
+  mirror: always
+
+# Is support for :heading and :heading() pseudo classes enabled?
+- name: layout.css.heading-selector.enabled
   type: RelaxedAtomicBool
   value: false
   mirror: always
@@ -9538,28 +10146,9 @@
 # Is support for CSS overflow: -moz-hidden-unscrollable enabled
 - name: layout.css.overflow-moz-hidden-unscrollable.enabled
   type: RelaxedAtomicBool
-  value: @IS_NOT_NIGHTLY_BUILD@
+  value: false
   mirror: always
   rust: true
-
-# Is support for overscroll-behavior enabled?
-- name: layout.css.overscroll-behavior.enabled
-  type: bool
-  value: true
-  mirror: always
-
-# Enables support for the page-orientation  property inside of CSS @page rules.
-- name: layout.css.page-orientation.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-  rust: true
-
-# Enables support for different CSS page sizes on each page when printing.
-- name: layout.css.allow-mixed-page-sizes
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
 
 # Enables support for @margin rules.
 - name: layout.css.margin-rules.enabled
@@ -9578,7 +10167,7 @@
 # Whether @scope rule is enabled
 - name: layout.css.at-scope.enabled
   type: RelaxedAtomicBool
-  value: false
+  value: @IS_NIGHTLY_BUILD@
   mirror: always
   rust: true
 
@@ -9638,7 +10227,7 @@
 # Is support for -moz-prefixed transition properties enabled?
 - name: layout.css.prefixes.transitions
   type: bool
-  value: false
+  value: true
   mirror: always
 
 # Enable relative color syntax: https://drafts.csswg.org/css-color-5/#relative-colors
@@ -9660,6 +10249,21 @@
   value: false
   mirror: always
 
+# Em-height scaling percentage used for ruby positioning:
+# 0 means use legacy behavior (based on line-box height);
+# 100 to use ascent/descent normalized to a total of 1em;
+# larger values will scale the em height accordingly.
+# The used value (if non-zero) is clamped to [100, 200] to
+# avoid sending annotations hugely far away from the base.
+- name: layout.css.ruby.normalize-metrics-factor
+  type: uint32_t
+#ifdef NIGHTLY_BUILD
+  value: 100
+#else
+  value: 0
+#endif
+  mirror: always
+
 - name: layout.css.scroll-behavior.damping-ratio
   type: AtomicFloat
   value: 1.0f
@@ -9677,7 +10281,7 @@
 # also include animation-timeline property.
 - name: layout.css.scroll-driven-animations.enabled
   type: RelaxedAtomicBool
-  value: false
+  value: @IS_NIGHTLY_BUILD@
   mirror: always
   rust: true
 
@@ -9696,6 +10300,13 @@
   type: AtomicFloat
   value: 0.750f
   mirror: always
+
+# Whether container scroll-state queries are enabled.
+- name: layout.css.scroll-state.enabled
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+  rust: true
 
 # Stylo thread-pool size.
 # Negative means auto, 0 disables the thread-pool (main-thread styling), other
@@ -9768,22 +10379,17 @@
   value: 50 # 50%
   mirror: always
 
-# Whether the `hanging` and `each-line` keywords are supported by `text-indent`
-- name: layout.css.text-indent-keywords.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-  rust: true
-
 # Whether the "modern" uppercase mapping of ß to ẞ (rather than SS) is used.
 - name: layout.css.text-transform.uppercase-eszett.enabled
   type: bool
   value: false
   mirror: always
 
-- name: layout.css.text-wrap-balance.enabled
+# Is support for CSS text-autospace property enabled?
+# https://drafts.csswg.org/css-text-4/#text-autospace-property
+- name: layout.css.text-autospace.enabled
   type: bool
-  value: true
+  value: false
   mirror: always
 
 # Maximum number of lines to try balancing.
@@ -9802,6 +10408,12 @@
   value: true
   mirror: always
 
+- name: layout.css.text-decoration-trim.enabled
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+  rust: true
+
 # Support for the css Zoom property.
 - name: layout.css.zoom.enabled
   type: RelaxedAtomicBool
@@ -9809,10 +10421,10 @@
   mirror: always
   rust: true
 
-# UA styles for h1 in article/aside/nav/section. See bug 1883896.
-- name: layout.css.h1-in-section-ua-styles.enabled
+# CSS for android picture-in-picture. See bug 1940052.
+- name: layout.css.android-pip.enabled
   type: RelaxedAtomicBool
-  value: @IS_NOT_NIGHTLY_BUILD@
+  value: true
   mirror: always
 
 # The maximum width or height of the cursor we should allow when intersecting
@@ -9964,12 +10576,11 @@
   value: true
   mirror: always
 
-# On Android, don't synth mouse move events after scrolling, as they cause
-# unexpected user-visible behaviour. Can remove this after bug 1633450 is
-# satisfactorily resolved.
+# Whether synthesize eMouseMove for dispatching mouse boundary events after
+# a layout change or a scroll.
 - name: layout.reflow.synthMouseMove
   type: bool
-  value: @IS_NOT_ANDROID@
+  value: true
   mirror: always
 
 # This pref determines which side vertical scrollbars should be on.
@@ -10028,9 +10639,35 @@
   value: true
   mirror: always
 
+# This will automatically enable inline spellchecking (if it is available) for
+# editable elements in HTML.
+# 0 = spellcheck nothing
+# 1 = check multi-line controls [default]
+# 2 = check multi/single line controls
+- name: layout.spellcheckDefault
+  type: int32_t
+  value: 1
+  mirror: always
+
+# Treat top level pages as always-active for the purpose of refresh driver
+# throttling and such.
+#
+# Intended for testing automation and so forth.
+- name: layout.testing.top-level-always-active
+  type: bool
+  value: false
+  mirror: always
+
 # Pref to stop overlay scrollbars from fading out, for testing purposes.
 - name: layout.testing.overlay-scrollbars.always-visible
   type: bool
+  value: false
+  mirror: always
+
+# Whether we always hide the scrollbars, to avoid them affecting the visual
+# metrics of some performance tests.
+- name: layout.testing.scrollbars.always-hidden
+  type: RelaxedAtomicBool
   value: false
   mirror: always
 
@@ -10060,13 +10697,6 @@
 
 # Pref to control enabling scroll anchoring.
 - name: layout.css.scroll-anchoring.enabled
-  type: bool
-  value: true
-  mirror: always
-
-# Pref to control whether to suspend also RefreshDriver::Tick when the page
-# itself is suspended because of some synchronous operation, like sync XHR.
-- name: layout.skip_ticks_while_page_suspended
   type: bool
   value: true
   mirror: always
@@ -10172,10 +10802,10 @@
   value: false
   mirror: always
 
-# Is 'content:none' supported on (non-pseudo) elements?
-- name: layout.css.element-content-none.enabled
+# Is support for the ::details-content pseudo-element enabled?
+- name: layout.css.details-content.enabled
   type: RelaxedAtomicBool
-  value: false
+  value: true
   mirror: always
   rust: true
 
@@ -10190,13 +10820,6 @@
   type: RelaxedAtomicBool
   value: false
   mirror: always
-
-# Whether supports() conditions in @import is enabled
-- name: layout.css.import-supports.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-  rust: true
 
 # Whether :-moz-broken is supported in content.
 - name: layout.css.moz-broken.content.enabled
@@ -10215,12 +10838,24 @@
 # Is matching video-dynamic-range: high allowed?
 - name: layout.css.video-dynamic-range.allows-high
   type: RelaxedAtomicBool
-#if defined(XP_MACOSX)
+#if defined(XP_MACOSX) || defined(MOZ_WAYLAND)
   value: true
 #else
   value: false
 #endif
   mirror: always
+
+# Is support for CSS Typed Object Model API enabled?
+#
+# Note that this feature is experimental and under active development.
+# Enabling this pref will only expose some interfaces that are already
+# implemented and is intended solely to enable WPT coverage during
+# incremental development.
+- name: layout.css.typed-om.enabled
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+  rust: true
 
 # Whether frame visibility tracking is enabled globally.
 - name: layout.framevisibility.enabled
@@ -10273,18 +10908,6 @@
   value: false
   mirror: always
 
-# Enable/disable overflow/underflow events in content
-- name: layout.overflow-underflow.content.enabled
-  type: bool
-  value: false
-  mirror: always
-
-# Enable/disable overflow/underflow events in addon content
-- name: layout.overflow-underflow.content.enabled_in_addons
-  type: bool
-  value: false
-  mirror: always
-
 - name: layout.visibility.min-recompute-interval-ms
   type: uint32_t
   value: 1000
@@ -10312,12 +10935,6 @@
   value: false
   mirror: always
 
-# Whether to draw images in CSS backgrounds if we only have a partial frame.
-- name: layout.display_partial_background_images
-  type: bool
-  value: true
-  mirror: always
-
 # Controls whether nsRefreshDriver::IsInHighRateMode() may ever return true.
 - name: layout.expose_high_rate_mode_from_refreshdriver
   type: bool
@@ -10325,9 +10942,11 @@
   mirror: always
 
 # Whether <details> is forced to be a block, see bug 1856374
+# The legacy behavior is 'true', i.e. forcing it to be a block.
+# The modern behavior is 'false', i.e. not forcing it to be a block.
 - name: layout.details.force-block-layout
   type: bool
-  value: true
+  value: false
   mirror: always
 
 # Whether table cells can generate scroll boxes.
@@ -10336,10 +10955,20 @@
   value: false
   mirror: always
 
-# Whether to disable layer pixel alignment in scroll related stuff.
-- name: layout.scroll.disable-pixel-alignment
+# Whether to disable layer pixel alignment in layout stuff.
+- name: layout.disable-pixel-alignment
   type: RelaxedAtomicBool
   value: false
+  mirror: always
+
+# Whether scrollIntoView scrolls to `position: fixed` frames visually.
+- name: layout.scroll_fixed_content_into_view_visually
+  type: bool
+#if defined(ANDROID)
+  value: true
+#else
+  value: false
+#endif
   mirror: always
 
 #---------------------------------------------------------------------------
@@ -10354,14 +10983,6 @@
   value: true
   mirror: never
 
-# Allow setting log modules at runtimes easily with a MOZ_LOG string.
-# This preference is empty by default but defined, this makes it easy to use
-# especially on mobile by searching for it in about:config.
-- name: logging.config.modules
-  type: String
-  value: ""
-  mirror: never
-
 #---------------------------------------------------------------------------
 # Prefs starting with "mathml."
 #---------------------------------------------------------------------------
@@ -10373,11 +10994,17 @@
   value: @IS_NIGHTLY_BUILD@
   mirror: always
 
-# Whether to disable support for stretching operators with STIXGeneral fonts.
-# macos still has the deprecated STIXGeneral font pre-installed.
-- name: mathml.stixgeneral_operator_stretching.disabled
+# Whether to render all unknown mathml elements as <mrow>
+- name: mathml.unknown_mrow.enabled
   type: bool
   value: true
+  mirror: always
+
+# Whether to enable character and glyph level mirroring for operators when
+# the writing mode is right to left.
+- name: mathml.rtl_operator_mirroring.enabled
+  type: bool
+  value: @IS_NIGHTLY_BUILD@
   mirror: always
 
 # Whether to disable fallback for mathvariant=italic/bold/bold-italic via
@@ -10390,6 +11017,12 @@
 #else
   value: true
 #endif
+  mirror: always
+
+# Whether to enable support for the math-shift CSS property.
+- name: mathml.math_shift.enabled
+  type: RelaxedAtomicBool
+  value: @IS_NIGHTLY_BUILD@
   mirror: always
 
 # Whether to disable the MathML3 support for the mathvariant attribute. For
@@ -10602,7 +11235,7 @@
 # - A VP9 HW decoder is present.
 - name: media.mediasource.vp9.enabled
   type: RelaxedAtomicBool
-  value: @IS_NOT_ANDROID@
+  value: @IS_NOT_MOBILE@
   mirror: always
 
 # Whether to enable MediaSource v2 support.
@@ -10781,6 +11414,20 @@
   value: false
   mirror: always
 
+# Specifies whether the PEMFactory can create PEMs for remote audio encoding
+# in the RDD or utility processes.
+- name: media.use-remote-encoder.audio
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# Specifies whether the PEMFactory can create PEMs for remote video encoding
+# in the RDD or GPU process.
+- name: media.use-remote-encoder.video
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
 - name: media.gpu-process-decoder
   type: RelaxedAtomicBool
 #if defined(XP_WIN)
@@ -10790,9 +11437,20 @@
 #endif
   mirror: always
 
-- name: media.ffvpx-hw.enabled
+- name: media.gpu-process-encoder
   type: RelaxedAtomicBool
   value: false
+  mirror: always
+
+- name: media.ffvpx-hw.enabled
+  type: RelaxedAtomicBool
+#if defined(MOZ_WIDGET_GTK)
+  value: true
+#elif defined(XP_WIN)
+  value: @IS_NIGHTLY_BUILD@
+#else
+  value: false
+#endif
   mirror: always
 
 # The codecs in the vendored ffmpeg copy are usually prefered to the other
@@ -10964,16 +11622,13 @@
 # using the IPC actor within the Utility process rather than the RDD process.
 # When it is set to true, then the utility process will take precedence over RDD
 # to perform audio decoding.
-# TODO: Enabling for Isolated Processes builds on Android
 - name: media.utility-process.enabled
   type: RelaxedAtomicBool
 #if defined(XP_WIN)
   value: true
 #elif defined(XP_MACOSX)
   value: true
-#elif defined(XP_LINUX) && !defined(ANDROID)
-  value: true
-#elif defined(ANDROID) && !defined(MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS)
+#elif defined(XP_LINUX) || defined(ANDROID)
   value: true
 #elif defined(XP_FREEBSD)
   value: true
@@ -10991,47 +11646,6 @@
 - name: media.utility-process.max-crashes
   type: RelaxedAtomicInt32
   value: 2
-  mirror: always
-
-#ifdef MOZ_FFMPEG
-- name: media.utility-ffmpeg.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-#endif
-
-- name: media.utility-ffvpx.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-
-#ifdef MOZ_WMF
-- name: media.utility-wmf.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-#endif
-
-#ifdef MOZ_APPLEMEDIA
-- name: media.utility-applemedia.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-#endif
-
-- name: media.utility-vorbis.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-
-- name: media.utility-wav.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-
-- name: media.utility-opus.enabled
-  type: RelaxedAtomicBool
-  value: true
   mirror: always
 
 #ifdef ANDROID
@@ -11058,7 +11672,7 @@
 # of Utility.
 -   name: media.allow-audio-non-utility
     type: RelaxedAtomicBool
-    value: false
+    value: @IS_IOS@
     mirror: always
 
 #ifdef MOZ_OMX
@@ -11123,6 +11737,14 @@
     value: 35 # An empirical value for better quality of the video output
     mirror: always
 
+# Set the FFmpeg encoder's cpu-used option, only for the AV1 encoder in quality
+# mode currently. While values from 6 to 9 are generally used for real-time
+# encoding in libaom, we opt to prioritize speed over quality in this case.
+-   name: media.ffmpeg.encoder.cpu-used
+    type: RelaxedAtomicInt32
+    value: 7
+    mirror: always
+
 # Allow using openh264 decoding with ffmpeg
 -   name: media.ffmpeg.allow-openh264
     type: RelaxedAtomicBool
@@ -11130,12 +11752,6 @@
     mirror: always
 
 #ifdef MOZ_WIDGET_GTK
-# Use VA-API for ffmpeg video playback on Linux
-- name: media.ffmpeg.vaapi.enabled
-  type: bool
-  value: false
-  mirror: once
-
 # Force to copy dmabuf video frames
 # Used for debugging/troubleshooting only
 # 0 - force disable
@@ -11296,14 +11912,6 @@
     value: true
     mirror: always
 
-# Enable HEVC support via the windows media foundation
-# 0 : disable, 1 : enable for media engine and MFT,
-# 2 : enable for media engine only
--   name: media.wmf.hevc.enabled
-    type: RelaxedAtomicUint32
-    value: 1
-    mirror: always
-
 # Enable Widevine experiment DRM for EME
 -   name: media.eme.widevine.experiment.enabled
     type: RelaxedAtomicBool
@@ -11311,17 +11919,24 @@
     mirror: always
 
 # Enable origin filter for MFCDM support
-# 0 : disabled, 1 : enabled allowed list, 2 : enabled blocked list
+# 0 : disabled, 1 : enabled allowed list, 2 : enabled blocked list,
+# 3 : enabled allowed by default via Remote Settings
+# 4 : enabled blocked by default via Remote Settings
 -   name: media.eme.mfcdm.origin-filter.enabled
     type: RelaxedAtomicUint32
-#if defined(NIGHTLY_BUILD)
-    value: 2
+#ifdef NIGHTLY_BUILD
+    value: 3
 #else
-    value: 1
+    value: 4
 #endif
     mirror: always
 
 #endif  # MOZ_WMF
+
+- name: media.hevc.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
 
 - name: media.decoder-doctor.testing
   type: bool
@@ -11334,6 +11949,16 @@
   mirror: once
 
 - name: media.hardware-video-decoding.force-enabled
+  type: bool
+  value: false
+  mirror: once
+
+- name: media.hardware-video-encoding.enabled
+  type: bool
+  value: true
+  mirror: once
+
+- name: media.hardware-video-encoding.force-enabled
   type: bool
   value: false
   mirror: once
@@ -11461,6 +12086,7 @@
   value: false
   mirror: always
 
+#ifdef MOZ_WEBSPEECH
 - name: media.webspeech.synth.force_global_queue
   type: bool
   value: false
@@ -11481,19 +12107,11 @@
   value: false
   mirror: always
 
-#ifdef MOZ_WEBSPEECH
 -   name: media.webspeech.recognition.enable
     type: bool
     value: false
     mirror: always
-#endif
 
-- name: media.webspeech.recognition.force_enable
-  type: bool
-  value: false
-  mirror: always
-
-#ifdef MOZ_WEBSPEECH
 -   name: media.webspeech.synth.enabled
     type: bool
     value: true
@@ -11565,6 +12183,12 @@
 - name: media.av1.enabled
   type: RelaxedAtomicBool
   value: true
+  mirror: always
+
+# Matroska
+- name: media.mkv.enabled
+  type: RelaxedAtomicBool
+  value: @IS_NIGHTLY_BUILD@
   mirror: always
 
 - name: media.av1.use-dav1d
@@ -11696,6 +12320,12 @@
   value: true
   mirror: always
 
+# Expose the deprecated method navigator.mozGetUserMedia().
+- name: media.navigator.mozgetusermedia.enabled
+  type: bool
+  value: true
+  mirror: always
+
 # This pref turns off window-focus checks on the navigator.mediaDevices methods,
 # for partner testing frameworks.
 # Prefer "focusmanager.testmode", which is already set by default for
@@ -11722,14 +12352,14 @@
 # Enable tab sharing
 - name: media.getusermedia.browser.enabled
   type: RelaxedAtomicBool
-  value: false
+  value: @IS_NIGHTLY_BUILD@
   mirror: always
 
 # The getDisplayMedia method is always SecureContext regardless of the above two
 # prefs. But it is not implemented on android, and can be turned off elsewhere.
 - name: media.getdisplaymedia.enabled
   type: bool
-  value: @IS_NOT_ANDROID@
+  value: @IS_NOT_MOBILE@
   mirror: always
 
 # The getDisplayMedia prompt uses getDisplayMedia under the hood to show previews.
@@ -11782,6 +12412,14 @@
   type: bool
   value: true
   mirror: once
+
+# When true enables capability enumeration and capture of a fake video capture
+# backend. Platform independent. Note, does not come into effect when the pref
+# `media.navigator.streams.fake` or the `fake` constraint is true.
+- name: media.getusermedia.camera.fake.force
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
 
 # Tell the audio backend to prefer a stream adapted for voice when processing is
 # enabled through constraints (possibly defaults). Whether it has any effect
@@ -11936,12 +12574,6 @@
   value: @IS_NIGHTLY_BUILD@
   mirror: always
 
-# Is support for MediaDevices.ondevicechange enabled?
-- name: media.ondevicechange.enabled
-  type: bool
-  value: true
-  mirror: always
-
 # Is support for HTMLMediaElement.seekToNextFrame enabled?
 - name: media.seekToNextFrame.enabled
   type: bool
@@ -12088,9 +12720,7 @@
 - name: media.webrtc.codec.video.av1.enabled
   type: RelaxedAtomicBool
 #if defined(MOZ_AV1)
-  value: @IS_NIGHTLY_BUILD@
-#else
-  value: false
+  value: true
 #endif
   mirror: always
 
@@ -12101,9 +12731,24 @@
   value: false
   mirror: always
 
+- name: media.webrtc.simulcast.av1.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
+- name: media.webrtc.simulcast.h264.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 - name: media.webrtc.simulcast.vp9.enabled
   type: RelaxedAtomicBool
-  value: false
+  value: @IS_EARLY_BETA_OR_EARLIER@
+  mirror: always
+
+- name: media.peerconnection.video.use_dd
+  type: RelaxedAtomicBool
+  value: true
   mirror: always
 
 - name: media.webrtc.tls_tunnel_for_all_proxy
@@ -12128,7 +12773,7 @@
  # pref works only when enabling the pref `media.geckoview.autoplay.request`.
  # 0=prompt as normal, 1=allow all, 2=deny all, 3=allow audible request,
  # 4=deny audible request, 5=allow inaudible request, 6=deny inaudible request.
- # 7=leave all requests pending.
+ # 7=leave all requests pending, 8=asynchronous allow all
 - name: media.geckoview.autoplay.request.testing
   type: uint32_t
   value: 0
@@ -12261,6 +12906,31 @@
 - name: memory.phc.avg_delay.content.page_reuse
   type: uint32_t
   value: 262144
+  mirror: always
+
+# Tell mozjemalloc and the TaskController to use lazy purge.
+- name: memory.lazypurge.enable
+  type: bool
+  value: true
+  mirror: always
+
+# If lazy purge is enabled, the maximum delay we wait for idle time in MS.
+- name: memory.lazypurge.maximum_delay
+  type: uint32_t
+  value: 5000
+  mirror: always
+
+# If lazy purge is enabled, the minimum idle budget we wait for in MS.
+- name: memory.lazypurge.minimum_idle_budget
+  type: uint32_t
+  value: 5
+  mirror: always
+
+# If lazy purge is enabled, the minimum time we wait with purge after some
+# memory was reused (tracked per arena).
+- name: memory.lazypurge.reuse_grace_period
+  type: uint32_t
+  value: 500
   mirror: always
 
 #---------------------------------------------------------------------------
@@ -12472,6 +13142,13 @@
   value: false
   mirror: always
 
+# When true, the hashing of the certificate will be done with the hashing
+# algorithm specified in the cert instead of SHA256.
+- name: network.auth.sspi_detect_hash
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 # See the full list of values in nsICookieService.idl.
 - name: network.cookie.cookieBehavior
   type: RelaxedAtomicInt32
@@ -12481,7 +13158,7 @@
 # Maximum client-side cookie life-time cap. Measured in seconds, set to 0 to
 # disable.
 - name: network.cookie.maxageCap
-  type: uint32_t
+  type: RelaxedAtomicUint32
   value: 34560000
   mirror: always
 
@@ -12494,27 +13171,27 @@
 # Changes cookieBehavior=5 to block third-party cookies by default
 - name: network.cookie.cookieBehavior.optInPartitioning
   type: bool
-  value: @IS_NIGHTLY_BUILD@
+  value: false
   mirror: always
 
 # Changes cookieBehavior=5 to block third-party cookies in the private browsing
 # mode.
 - name: network.cookie.cookieBehavior.optInPartitioning.pbmode
   type: bool
-  value: @IS_NIGHTLY_BUILD@
+  value: false
   mirror: always
 
 # Whether to block third-party tracker cookie and storage access when
 # cookieBehavior=5.
 - name: network.cookie.cookieBehavior.trackerCookieBlocking
   type: bool
-  value: @IS_NOT_NIGHTLY_BUILD@
+  value: false
   mirror: always
 
 # Whether to support CHIPS(Cookies Having Independent Partitioned State).
 - name: network.cookie.CHIPS.enabled
   type: RelaxedAtomicBool
-  value: @IS_NIGHTLY_BUILD@
+  value: true
   mirror: always
 
 # Updated to match the target count when we migrate the unpartitioned CHIPS
@@ -12528,7 +13205,7 @@
 # This lets us remotely perform a database migration with Nimbus.
 - name: network.cookie.CHIPS.migrateDatabaseTarget
   type: RelaxedAtomicUint32
-  value: 1
+  value: 2
   mirror: always
 
 # Stale threshold for cookies in seconds.
@@ -12548,7 +13225,7 @@
 # but still checks for capacity overflow and reports telemetry
 - name: network.cookie.chips.partitionLimitDryRun
   type: bool
-  value: @IS_NOT_NIGHTLY_BUILD@
+  value: false
   mirror: always
 
 # The actual CHIPS parition limit in bytes
@@ -12631,10 +13308,27 @@
   value: true
   mirror: always
 
+# When true, Firefox will reject nameless cookies that contain `=` in value.
+- name: network.cookie.block_nameless_with_equal_char
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
+# A Enable a workaround for XPCShell tests to avoid setting the cookies via
+# HttpChannelParent actor
+- name: network.cookie.skip_browsing_context_check_in_parent_for_testing
+  type: bool
+  value: false
+  mirror: always
+
 # If we should attempt to race the cache and network.
 - name: network.http.rcwn.enabled
   type: bool
+#if defined(ANDROID)
+  value: false
+#else
   value: true
+#endif
   mirror: always
 
 - name: network.http.rcwn.cache_queue_normal_threshold
@@ -12668,7 +13362,7 @@
   # in response to a Refresh header.
 - name: network.http.referer.sendFromRefresh
   type: bool
-  value: @IS_NIGHTLY_BUILD@
+  value: true
   mirror: always
 
 # false=real referer, true=spoof referer (use target URI as referer).
@@ -12902,6 +13596,16 @@
   value: 393216
   mirror: always
 
+# Whether or not we give more priority to active tab.
+- name: network.http.active_tab_priority
+  type: RelaxedAtomicBool
+#if defined(ANDROID)
+  value: false
+#else
+  value: true
+#endif
+  mirror: always
+
 # Treat all Unicode labels as confusable/unsafe so that they show up
 # as Punycode in the UI.
 - name: network.IDN_show_punycode
@@ -12921,17 +13625,25 @@
   value: false
   mirror: always
 
+# If set to true, Firefox will use the file extension of a URL
+# to sniff its content type. When false, nsUnknownDecoder will
+# use the file extension only for file URLs
+- name: network.sniff.use_extension
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
 # Enables the predictive service.
 - name: network.predictor.enabled
   type: bool
-  value: true
+  value: false
   mirror: always
 
 # Disable requests to 0.0.0.0
 # See Bug 1889130
 - name: network.socket.ip_addr_any.disabled
   type: RelaxedAtomicBool
-  value: @IS_EARLY_BETA_OR_EARLIER@
+  value: true
   mirror: always
 
 # Set true to allow resolving proxy for localhost
@@ -12945,7 +13657,20 @@
 # actually treat localhost as a secure origin.
 - name: network.proxy.testing_localhost_is_secure_when_hijacked
   type: RelaxedAtomicBool
-  value: false
+  value: true
+  mirror: always
+
+# The timeout used when calling DhcpRequestParams. The call may sometimes hang
+# after resuming from suspend.
+- name: network.proxy.dhcp_wpad_timeout_sec
+  type: AtomicFloat
+  value: 5.0
+  mirror: always
+
+# When true, we only allow one outstanding GetPacFromDHCP runnable
+- name: network.proxy.dhcp_wpad_only_one_outstanding
+  type: RelaxedAtomicBool
+  value: true
   mirror: always
 
 # Allow CookieJarSettings to be unblocked for channels without a document.
@@ -12962,7 +13687,7 @@
 
 - name: network.predictor.enable-prefetch
   type: bool
-  value: @IS_EARLY_BETA_OR_EARLIER@
+  value: false
   mirror: always
 
 - name: network.predictor.page-degradation.day
@@ -13353,7 +14078,7 @@
 - name: network.process.enabled
   type: RelaxedAtomicBool
   mirror: always
-#if defined(ANDROID) || defined(MOZ_THUNDERBIRD)
+#if defined(ANDROID) || defined(MOZ_THUNDERBIRD) || defined(XP_IOS)
   value: false # see bug 1641427
 #else
   value: true
@@ -13477,6 +14202,13 @@
   value: 20000
   mirror: always
 
+# When resolving a native HTTPS query with native APIs
+# the MacOS implementation has a max timeout
+- name: network.dns.native_https_timeout_mac_msec
+  type: RelaxedAtomicInt32
+  value: 5000
+  mirror: always
+
 # When this pref is true, we copy the host name to a fresh string before
 # calling into getaddrinfo.
 - name: network.dns.copy_string_before_call
@@ -13500,11 +14232,7 @@
 # every page reload.
 - name: network.dns.only_refresh_on_fresh_connection
   type: RelaxedAtomicBool
-#ifdef EARLY_BETA_OR_EARLIER
-  value: false
-#else
   value: true
-#endif
   mirror: always
 
 # When true, DNS resolutions will downgrade DNS
@@ -13526,7 +14254,7 @@
 # This is the number of dns cache entries allowed
 - name: network.dnsCacheEntries
   type: RelaxedAtomicUint32
-  value: 400
+  value: 800
   mirror: always
 
 # In the absence of OS TTLs, the DNS cache TTL value
@@ -13538,7 +14266,11 @@
 # Get TTL; not supported on all platforms; nop on the unsupported ones.
 - name: network.dns.get-ttl
   type: RelaxedAtomicBool
+#if defined(XP_WIN)
   value: true
+#else
+  value: false
+#endif
   mirror: always
 
 # For testing purposes! Makes the native resolver resolve IPv4 "localhost"
@@ -13552,7 +14284,7 @@
 # a revalidation in the background.
 - name: network.dnsCacheExpirationGracePeriod
   type: RelaxedAtomicUint32
-  value: 60
+  value: 600
   mirror: always
 
 # This preference can be used to turn off DNS prefetch.
@@ -13593,6 +14325,58 @@
 - name: network.dns.resolver-thread-extra-idle-time-seconds
   type: RelaxedAtomicInt32
   value: 60
+  mirror: always
+
+# When true, the DNS code will always set the AI_CANONNAME
+# when calling getaddrinfo
+- name: network.dns.always_ai_canonname
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
+# This preference specifies a comma seperated list of URL/IPAddress:Port that will be treated as public IPAddressSpace.
+- name: network.lna.address_space.public.override
+  type: String
+  type: String
+  value: ""
+  mirror: never
+
+# This preference specifies a comma seperated list of URL/IPAddress:Port that will be treated as private IPAddressSpace.
+- name: network.lna.address_space.private.override
+  type: String
+  value: ""
+  mirror: never
+
+# This preference specifies a comma seperated list of URL/IPAddress:Port that will be treated as local IPAddressSpace.
+- name: network.lna.address_space.local.override
+  type: String
+  value: ""
+  mirror: never
+
+# This preference controls Local Network Access (LNA) feature.
+- name: network.lna.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
+# This preference controls if we need to fail transactions for Local Network Access (LNA) failures.
+- name: network.lna.blocking
+  type: RelaxedAtomicBool
+  value: @IS_NIGHTLY_BUILD@
+  mirror: always
+
+# When this pref is true, loads triggered by scripts classified as trackers
+# will automatically be blocked.
+- name: network.lna.block_trackers
+  type: RelaxedAtomicBool
+  value: @IS_EARLY_BETA_OR_EARLIER@
+  mirror: always
+
+# When this pref is true, top-level document navigation to local network addresses
+# will bypass LNA permission checks.
+- name: network.lna.allow_top_level_navigation
+  type: RelaxedAtomicBool
+  value: true
   mirror: always
 
 # The proxy type. See nsIProtocolProxyService.idl
@@ -13755,6 +14539,12 @@
 - name: network.standard-url.max-length
   type: RelaxedAtomicUint32
   value: 1048576
+  mirror: always
+
+# If true, use the HSTS preload list.
+- name: network.stricttransportsecurity.preloadlist
+  type: RelaxedAtomicBool
+  value: true
   mirror: always
 
 # DNS Trusted Recursive Resolver
@@ -13978,7 +14768,7 @@
 # Whether to use the connection info that is generated asynchronously.
 - name: network.trr.async_connInfo
   type: RelaxedAtomicBool
-  value: false
+  value: @IS_EARLY_BETA_OR_EARLIER@
   mirror: always
 
 # If true, a failed TRR request that contains an extended DNS error
@@ -13993,18 +14783,6 @@
 - name: network.trr_ui.skip_reason_learn_more_url
   type: String
   value: "https://firefox-source-docs.mozilla.org/networking/dns/trr-skip-reasons.html#"
-  mirror: never
-
-# If true, display a warning before fallback to native
-- name: network.trr.display_fallback_warning
-  type: RelaxedAtomicBool
-  value: false
-  mirror: always
-
-# Heuristics in this list will trigger the fallback to native warning
-- name: network.trr.fallback_warning_heuristic_list
-  type: String
-  value: "canary"
   mirror: never
 
 # Use Oblivious HTTP when making TRR requests.
@@ -14030,6 +14808,16 @@
   type: String
   value: ""
   mirror: never
+
+# The idle timeout for the HTTP/3 connection that is used for DoH
+- name: network.trr.idle_timeout_for_http3_conn
+  type: RelaxedAtomicUint32
+#ifdef EARLY_BETA_OR_EARLIER
+  value: 400
+#else
+  value: 30
+#endif
+  mirror: always
 
 # Allow the network changed event to get sent when a network topology or setup
 # change is noticed while running.
@@ -14100,17 +14888,11 @@
   value: ""
   mirror: never
 
-# The maximum allowed length for a URL - 32MB default.
+# The maximum allowed length for a URL - 512MB default.
 # If 0 that means no limit.
 - name: network.url.max-length
   type: RelaxedAtomicUint32
-  value: 32 * 1024 * 1024
-  mirror: always
-
-  # If true, will be more strict with status code parsing
-- name: network.url.strict_data_url_base64_placement
-  type: RelaxedAtomicBool
-  value: true
+  value: 512 * 1024 * 1024
   mirror: always
 
 # When true, if all the cyrillic characters in a label
@@ -14215,11 +14997,6 @@
   value: 0
   mirror: always
 
-- name: network.http.http2.allow-push
-  type: RelaxedAtomicBool
-  value: false
-  mirror: always
-
 # When true, Firefox will send a SETTINGS_MAX_CONCURRENT_STREAMS
 # parameter when push is disabled. Chrome doesn't send this,
 # so some servers misbehave when we do. See Bug 1919750.
@@ -14258,7 +15035,14 @@
   value: false
   mirror: always
 
-- name: network.http.http2.move_to_pending_list_after_network_change
+# According to RFC 9113, the maximum stream ID is 0x80000000.
+# However, we've been using a smaller value since the beginning.
+- name: network.http.http2.max_stream_id
+  type: RelaxedAtomicInt32
+  value: 0x7800000
+  mirror: always
+
+- name: network.http.move_to_pending_list_after_network_change
   type: RelaxedAtomicBool
   value: true
   mirror: always
@@ -14278,9 +15062,11 @@
 # Use NSPR for HTTP3 UDP IO
 - name: network.http.http3.use_nspr_for_io
   type: RelaxedAtomicBool
-  value: @IS_NOT_NIGHTLY_BUILD@
+  value: @IS_NOT_EARLY_BETA_OR_EARLIER@
   mirror: always
+  rust: true
 
+<<<<<<< HEAD
 - name: network.http.http3.defense
   type: RelaxedAtomicUint32
   value: 0
@@ -14304,12 +15090,46 @@
 # Send and receive IP ECN marks. Noop if network.http.http3.use_nspr_for_io is
 # true.
 - name: network.http.http3.ecn
+=======
+# Set IP ECN marks on HTTP3/QUIC UDP datagrams. Noop if
+# network.http.http3.use_nspr_for_io is true.
+- name: network.http.http3.ecn_mark
+>>>>>>> FIREFOX_144_0_2_RELEASE
   type: RelaxedAtomicBool
-# See network.http.http3.use_nspr_for_io above.
-#if defined(ANDROID) && !defined(HAVE_64BIT_BUILD)
-  value: false
+  value: @IS_EARLY_BETA_OR_EARLIER@
+  mirror: always
+  rust: true
+
+# Report IP ECN marks from HTTP3/QUIC UDP datagrams via QUIC ACKs back to the
+# sender. Noop if network.http.http3.use_nspr_for_io is true.
+- name: network.http.http3.ecn_report
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+  rust: true
+
+# Poll UDP socket via PR_POLL_WRITE on WOULD_BLOCK. Noop if
+# network.http.http3.use_nspr_for_io is true.
+#
+# See <https://phabricator.services.mozilla.com/D239162> for details.
+- name: network.http.http3.pr_poll_write
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+  rust: true
+
+# Maximum number of UDP segments in a single UDP GSO send. Noop if
+# network.http.http3.use_nspr_for_io is true.
+- name: network.http.http3.max_gso_segments
+  type: RelaxedAtomicUint32
+#ifdef XP_WIN
+  # Disable GSO on Windows.
+  #
+  # See https://bugzilla.mozilla.org/show_bug.cgi?id=1979279 for details.
+  value: 1
 #else
-  value: @IS_NIGHTLY_BUILD@
+  # Current industry standard. Likely worth tuning.
+  value: 10
 #endif
   mirror: always
   rust: true
@@ -14395,19 +15215,15 @@
   mirror: always
   rust: true
 
-# It represents the maximum duration that we used to accumulate
-# callback timeouts before we set a timer and break out of the loop.
-- name: network.http.http3.max_accumlated_time_ms
-  type: RelaxedAtomicUint32
-  value: 1
-  mirror: always
-  rust: true
-
 # Whether to send an mlkem768x25519 key share in HTTP/3 TLS handshakes.
 # Has no effect unless security.tls.enable_kyber is true.
 - name: network.http.http3.enable_kyber
   type: RelaxedAtomicBool
-  value: @IS_NOT_ANDROID@
+#ifdef ANDROID
+  value: @IS_NIGHTLY_BUILD@
+#else
+  value: true
+#endif
   mirror: always
   rust: true
 
@@ -14429,6 +15245,49 @@
 - name: network.http.http3.force-use-alt-svc-mapping-for-testing
   type: RelaxedAtomicBool
   value: false
+  mirror: always
+
+# When network.http.http3.sni-slicing is set, TLS SNI slicing is enabled.
+- name: network.http.http3.sni-slicing
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+  rust: true
+
+# Whether to enable Zlib for H3/QUIC certificate compression.
+# Has no effect unless security.tls.enable_certificate_compression_zlib is true.
+- name: network.http.http3.enable_certificate_compression_zlib
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+  rust: true
+
+# Whether to enable Zstd for H3/QUIC certificate compression.
+# Has no effect unless security.tls.enable_certificate_compression_zstd is true.
+- name: network.http.http3.enable_certificate_compression_zstd
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+  rust: true
+
+# Whether to enable Brotli for H3/QUIC certificate compression.
+# Has no effect unless security.tls.enable_certificate_compression_brotli is true.
+- name: network.http.http3.enable_certificate_compression_brotli
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+  rust: true
+
+# When true, skip alt-svc validation when the connection is made using HTTPS RR.
+- name: network.http.skip_alt_svc_validation_on_https_rr
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
+# The idle timeout used for HTTP/3 connection.
+- name: network.http.http3.idle_timeout
+  type: RelaxedAtomicUint32
+  value: 30
   mirror: always
 
 # When true, a http request will be upgraded to https when HTTPS RR is
@@ -14458,6 +15317,12 @@
   type: String
   value: ""
   mirror: never
+
+# Whether to wait for idle-startup notification before performing connectivity checks
+- name: network.connectivity-service.wait_for_idle_startup
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
 
 # Whether to enable echconfig.
 - name: network.dns.echconfig.enabled
@@ -14517,7 +15382,7 @@
 # If not, the record will not be used.
 - name: network.dns.https_rr.check_record_with_cname
   type: RelaxedAtomicBool
-  value: @IS_EARLY_BETA_OR_EARLIER@
+  value: true
   mirror: always
 
 # This preference can be used to turn off IPv6 name lookups. See bug 68796.
@@ -14662,10 +15527,23 @@
   value: @IS_EARLY_BETA_OR_EARLIER@
   mirror: always
 
+- name: network.http.basic_http_auth.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
   # If true, HTTP response content-type headers will be parsed using the standards-compliant MimeType parser
 - name: network.standard_content_type_parsing.response_headers
   type: RelaxedAtomicBool
   value: true
+  mirror: always
+
+# If true, it will include extra tags to be sniffed by nsUnknownDecoder
+# These tags were previously sniffed by Firefox for legacy/webcompat but
+# are not part of the MIME sniffing spec.
+- name: network.mimesniff.extra_moz_html_tags
+  type: RelaxedAtomicBool
+  value: false
   mirror: always
 
 # The maximum count that we allow socket prrocess to crash. If this count is
@@ -14721,6 +15599,12 @@
   value: 60000
   mirror: always
 
+# Block synchronous XMLHttpRequests coming from system requests
+- name: network.xhr.block_sync_system_requests
+  type: bool
+  value: true
+  mirror: always
+
 # When the Access-Control-Allow-Headers is wildcard (*), whether to allow
 # CORS-protected requests with the Authorization request header.
 - name: network.cors_preflight.authorization_covered_by_wildcard
@@ -14758,6 +15642,13 @@
 # Used for testing purposes only. When true, it attaches an extra networking
 # layer to simulate different network scenarios.
 - name: network.socket.attach_mock_network_layer
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# Whether to redirect a failing request to an essential domain
+# to a fallback domain that hosts the same content.
+- name: network.essential_domains_fallback
   type: RelaxedAtomicBool
   value: false
   mirror: always
@@ -14842,7 +15733,7 @@
 # addition to importing them from browser/app/permissions.
 - name: permissions.manager.remote.enabled
   type: bool
-  value: @IS_EARLY_BETA_OR_EARLIER@
+  value: true
   mirror: always
 
 #---------------------------------------------------------------------------
@@ -14854,6 +15745,11 @@
 - name: places.frecency.pages.alternative.featureGate
   type: bool
   value: false
+  mirror: once
+
+- name: places.frecency.pages.alternative.veryHighWeight
+  type: uint32_t
+  value: 200
   mirror: once
 
 - name: places.frecency.pages.alternative.highWeight
@@ -14879,6 +15775,30 @@
 - name: places.frecency.pages.alternative.numSampledVisits
   type: uint32_t
   value: 10
+  mirror: once
+
+# Max difference allowed between a visit and an interaction.
+- name: places.frecency.pages.alternative.interactions.maxVisitGapSeconds
+  type: uint32_t
+  value: 2 * 60
+  mirror: once
+
+# Minimum time required to upgrade a visit score.
+- name: places.frecency.pages.alternative.interactions.viewTimeSeconds
+  type: uint32_t
+  value: 60
+  mirror: once
+
+# Minimum time required to upgrade a visit score of a visit
+# provided there is a minimum threshold of keypresses.
+- name: places.frecency.pages.alternative.interactions.viewTimeIfManyKeypressesSeconds
+  type: uint32_t
+  value: 20
+  mirror: once
+
+- name: places.frecency.pages.alternative.interactions.manyKeypresses
+  type: uint32_t
+  value: 50
   mirror: once
 
 # Whether flooding prevention feature is enabled or not.
@@ -14963,6 +15883,14 @@
   value: false
   mirror: always
 
+# Whether we directly use the system print dialog to collect the user's print
+# settings rather than using the tab-modal print preview dialog.
+# Note: `print.always_print_silent` overrides this.
+- name: print.prefer_system_dialog
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
 # Whether we attempt to generate links in Save As PDF output.
 - name: print.save_as_pdf.links.enabled
   type: RelaxedAtomicBool
@@ -15011,6 +15939,13 @@
   value: true
   mirror: always
 
+# Whether simpler monochrome printing set-up is enabled for CUPS.
+# TODO(emilio): remove after a few releases on-by-default
+- name: print.cups.monochrome-gtk-simple.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 # Disabling this will no-op window.print()
 - name: print.enabled
   type: RelaxedAtomicBool
@@ -15041,6 +15976,19 @@
 # Annotate trackers using the strict list in the private browsing mode. If set
 # to false, the basic list will be used instead.
 - name: privacy.annotate_channels.strict_list.pbmode.enabled
+  type: bool
+  value: true
+  mirror: always
+
+# Enable the clearing of cache data using the clear-site-data header. If enabled,
+# header values of "cache" and "*" will clear cached data from the origin
+- name: privacy.clearSiteDataHeader.cache.enabled
+  type: bool
+  value: true
+  mirror: always
+
+# Also enable the clearing the bfcache for "Clear-Site-Data"-Header
+- name: privacy.clearSiteDataHeader.cache.bfcache.enabled
   type: bool
   value: true
   mirror: always
@@ -15134,6 +16082,59 @@
   value: false
   mirror: always
 
+# Annotate channels based on the consent manager list
+# Note: consent manager annotations will be disabled if tracking protection is disabled
+- name: privacy.trackingprotection.consentmanager.annotate_channels
+  type: bool
+  value: true
+  mirror: always
+
+# Skip blocking for consentmanager resources in all modes.
+- name: privacy.trackingprotection.consentmanager.skip.enabled
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# Skip blocking for consentmanager resources in Private Browsing mode.
+- name: privacy.trackingprotection.consentmanager.skip.pbmode.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
+# Annotate channels based on the anti-fraud list
+# Note: anti-fraud annotations will be disabled if tracking protection is disabled
+- name: privacy.trackingprotection.antifraud.annotate_channels
+  type: bool
+  value: true
+  mirror: always
+
+# Skip blocking for anti-fraud resources in all modes.
+- name: privacy.trackingprotection.antifraud.skip.enabled
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# Skip blocking for anti-fraud resources in Private Browsing mode.
+- name: privacy.trackingprotection.antifraud.skip.pbmode.enabled
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
+# Enable the "baseline" allow-list for fixing severe site breakage (e.g. blank
+# page).
+- name: privacy.trackingprotection.allow_list.baseline.enabled
+  type: bool
+  value: true
+  mirror: always
+
+# Enable the "convenience" allow-list for less severe site breakage (e.g. embeds
+# or images missing). "convenience" can only be enabled if "baseline" is
+# enabled. When "baseline" is false this pref is ignored.
+- name: privacy.trackingprotection.allow_list.convenience.enabled
+  type: bool
+  value: true
+  mirror: always
+
 # Whether to spoof user locale to English (used as part of Resist
 # Fingerprinting).
 # 0 - will prompt
@@ -15143,6 +16144,7 @@
   type: RelaxedAtomicUint32
   value: 0
   mirror: always
+  do_not_use_directly: true
 
 # Send "do not track" HTTP header, disabled by default.
 - name: privacy.donottrackheader.enabled
@@ -15235,7 +16237,7 @@
 
 - name: privacy.fingerprintingProtection.pbmode
   type: RelaxedAtomicBool
-  value: false
+  value: true
   mirror: always
   do_not_use_directly: true
 
@@ -15245,6 +16247,23 @@
   type: RelaxedAtomicBool
   value: true
   mirror: always
+
+- name: privacy.fingerprintingProtection.testing
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# Enable/Disable fingerprinting protections that are enabled in
+# Enhanced Tracking Protection Standard mode.
+# bFPP cannot be enabled in only PBM, it is either enabled
+# browser-wide or disabled browser-wide. If FPP is enabled
+# in the same context as bFPP, FPP takes precedence. If
+# RFP is enabled in the same context as FPP, then RFP takes precedence
+- name: privacy.baselineFingerprintingProtection
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+  do_not_use_directly: true
 
 # This pref can be used to disable mozAddonManager entirely for fingerprinting
 # reasons. Someone like Tor browser will use this pref.
@@ -15318,13 +16337,23 @@
 # Enable the heuristic to allow storage access for windows opened using window.open()
 - name: privacy.restrict3rdpartystorage.heuristic.window_open
   type: bool
-  value: @IS_NOT_NIGHTLY_BUILD@
+  value: false
   mirror: always
 
 # Enable the heuristic to allow storage access for windows opened using window.open()
 - name: privacy.restrict3rdpartystorage.heuristic.redirect
   type: bool
   value: false
+  mirror: always
+
+# Enable the heuristic to allow storage access for extended navigations with interaction
+- name: privacy.restrict3rdpartystorage.heuristic.navigation
+  type: bool
+#if defined(ANDROID)
+  value: false
+#else
+  value: true
+#endif
   mirror: always
 
 # Anti-tracking permission expiration.
@@ -15353,6 +16382,12 @@
   value: false
   mirror: always
 
+  # Full isolation (referrer, cookie jar, etc) of resources injected by content-scripts.
+- name: privacy.antitracking.isolateContentScriptResources
+  type: bool
+  value: @IS_NIGHTLY_BUILD@
+  mirror: always
+
 # Controls the anti-tracking webcompat features. This includes:
 # - All URL-Classifier and state partitioning skip lists (prefs and remote
 #   settings)
@@ -15368,13 +16403,23 @@
 # Enable the heuristic to allow storage access for recent visited pages
 - name: privacy.restrict3rdpartystorage.heuristic.recently_visited
   type: bool
+#if defined(ANDROID)
   value: true
+#else
+  value: false
+#endif
   mirror: always
 
 # Valid time gap since last visit
 - name: privacy.restrict3rdpartystorage.heuristic.recently_visited_time
   type: uint32_t
   value: 600    # 10 minutes
+  mirror: always
+
+# Whether to exclude third-party trackers from the storage access heuristics.
+- name: privacy.restrict3rdpartystorage.heuristic.exclude_third_party_trackers
+  type: bool
+  value: true
   mirror: always
 
 # Recent visited pages redirection permission expiration.
@@ -15557,12 +16602,12 @@
 # Whether only bounces that access storage should be considered trackers.
 - name: privacy.bounceTrackingProtection.requireStatefulBounces
   type: bool
-  value: true
+  value: @IS_NOT_NIGHTLY_BUILD@
   mirror: always
 
 # To be used in automated test environments to enable observer messages.
 - name: privacy.bounceTrackingProtection.enableTestMode
-  type: bool
+  type: RelaxedAtomicBool
   value: false
   mirror: always
 
@@ -15573,11 +16618,10 @@
   value: false
   mirror: always
 
-# To be used in automated test environments to enable event telemetry
-# collection.
-- name: privacy.imageInputTelemetry.enableTestMode
-  type: bool
-  value: false
+# Maximum number of pending storage updates before flushing to disk.
+- name: privacy.bounceTrackingProtection.storage.maxPendingUpdates
+  type: uint32_t
+  value: 25
   mirror: always
 
 #---------------------------------------------------------------------------
@@ -15615,6 +16659,19 @@
   value: true
   mirror: always
 
+# When a TLS server asks for a client authentication certificate, the platform
+# will ask the user to select one or opt to not send one. At the same time, the
+# platform will offer a few options for how long to remember the decision at
+# hand. The value of this preference determines which of these three options is
+# selected by default.
+# 0 selects "do not remember the decision"
+# 1 selects "remember the decision permanently"
+# 2 selects "remember the decision for the rest of the session"
+- name: security.client_auth_certificate_default_remember_setting
+  type: uint32_t
+  value: 2
+  mirror: always
+
 - name: security.csp.reporting.script-sample.max-length
   type: int32_t
   value: 40
@@ -15622,7 +16679,7 @@
 
 - name: security.csp.truncate_blocked_uri_for_frame_navigations
   type: bool
-  value: true
+  value: false
   mirror: always
 
 # Limit the number of CSP reports that are send in a specific timespan.
@@ -15631,11 +16688,19 @@
   value: 100
   mirror: always
 
-# Time span in seconds for reporting limit.
-- name: security.csp.reporting.limit.timespan
-  type: uint32_t
-  value: 2
+# Enable/disable CSP reporting (report-uri and report-to)
+- name: security.csp.reporting.enabled
+  type: bool
+  value: true
   mirror: always
+
+#ifdef DEBUG
+# Crash on CSP violations on internal pages (i.e. chrome:)
+- name: security.csp.testing.allow_internal_csp_violation
+  type: bool
+  value: false
+  mirror: always
+#endif
 
 # If true, all toplevel data: URI navigations will be blocked.
 # Please note that manually entering a data: URI in the
@@ -15645,6 +16710,20 @@
   value: true
   mirror: always
 
+# Whether to apply the <meta http="Content-Security-Policy"> to browser.xhtml
+- name: security.browser_xhtml_csp.enabled
+  type: bool
+  value: true
+  mirror: always
+
+# Allow unsafe eval usage with high privileges to. This should
+# not be activated without a very good reason.
+# This pref has to be set before starting Firefox!
+- name: security.allow_unsafe_dangerous_privileged_evil_eval
+  type: bool
+  value: false
+  mirror: once
+
 # Allowed by default so it doesn't affect Thunderbird/SeaMonkey, but
 # not allowed for Firefox Desktop in firefox.js
 - name: security.allow_parent_unrestricted_js_loads
@@ -15652,18 +16731,38 @@
   value: true
   mirror: always
 
-# Allowed by default so it doesn't affect Thunderbird/SeaMonkey, but
-# not allowed for Firefox Desktop in firefox.js
-- name: security.allow_eval_with_system_principal
+# A temporary pref that will be removed when the dialog in 1979341 is removed
+# Needed for early enforcement of a user-initiated block action
+- name: security.block_parent_unrestricted_js_loads.temporary
   type: RelaxedAtomicBool
-  value: true
+  value: false
   mirror: always
 
-# Allowed by default so it doesn't affect Thunderbird/SeaMonkey, but
-# not allowed for Firefox Desktop in firefox.js
+# A temporary pref that will be removed when the dialog in 1979341 is removed
+# Disables the notification bar and dialog
+- name: security.hide_parent_unrestricted_js_loads_warning.temporary
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# A pref needed for testing: xpinstall.signatures.required is disabled
+# for Marionette, which trips the JSHacks detection and disables our script
+# protections, so this pref skips the JSHacks check
+- name: security.parent_unrestricted_js_loads.skip_jshacks
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# Don't enable this! This is only meant for legacy tests.
+- name: security.allow_eval_with_system_principal
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# Don't enable this! This is only meant for legacy tests.
 - name: security.allow_eval_in_parent_process
   type: RelaxedAtomicBool
-  value: true
+  value: false
   mirror: always
 
 # Disallowed by default, ensure not disallowed content is loaded in the parent
@@ -15680,39 +16779,15 @@
   value: @IS_ANDROID@
   mirror: always
 
-# Pref to block sub requests that happen within an object.
-- name: security.mixed_content.block_object_subrequest
-  type: bool
-  value: false
-  mirror: always
-
 # Pref for mixed display content blocking (images, audio, video).
 - name: security.mixed_content.block_display_content
   type: bool
   value: false
   mirror: always
 
-# Prerequisite pref for mixed display content upgrading (images, audio, video).
+# Pref for mixed display content upgrading (images, audio, video).
 - name: security.mixed_content.upgrade_display_content
-  type: bool
-  value: true
-  mirror: always
-
-# Upgrade images when the upgrading is enabled.
-- name: security.mixed_content.upgrade_display_content.image
-  type: bool
-  value: true
-  mirror: always
-
-# Upgrade audio when the upgrading is enabled.
-- name: security.mixed_content.upgrade_display_content.audio
-  type: bool
-  value: true
-  mirror: always
-
-# Upgrade videos when the upgrading is enabled.
-- name: security.mixed_content.upgrade_display_content.video
-  type: bool
+  type: RelaxedAtomicBool
   value: true
   mirror: always
 
@@ -15745,7 +16820,11 @@
 - name: security.sandbox.gpu.level
   type: int32_t
 #if defined(XP_WIN)
+#if defined(NIGHTLY_BUILD)
+  value: 2
+#else
   value: 1
+#endif
 #else
   value: 0
 #endif
@@ -15771,11 +16850,16 @@
     value: true
     mirror: always
 
-  # Note: win32k is currently _not_ disabled for GMP due to intermittent test
-  # failures, where the GMP process fails very early. See bug 1449348.
+  # Whether win32k is disabled for compatible plugins.
 -   name: security.sandbox.gmp.win32k-disable
     type: RelaxedAtomicBool
-    value: false
+    value: true
+    mirror: always
+
+  # Whether ACG is enabled (dynamic code blocked) for compatible plugins.
+-   name: security.sandbox.gmp.acg.enabled
+    type: RelaxedAtomicBool
+    value: true
     mirror: always
 
   # Whether win32k is disabled for socket processes.
@@ -15857,18 +16941,6 @@
 #endif
 
 #if defined(XP_LINUX) && defined(MOZ_SANDBOX)
-  # Run content processes in headless mode and disallow
-  # connections to the X server.  Requires:
-  # * `webgl.out-of-process` (or else WebGL breaks)
-  # Changing it requires a restart because sandbox policy information
-  # dependent on it is cached.  See bug 1640345 for details.
-- name: security.sandbox.content.headless
-  type: bool
-  value: true
-  mirror: once
-#endif
-
-#if defined(XP_LINUX) && defined(MOZ_SANDBOX)
 - name: security.sandbox.warn_unprivileged_namespaces
   type: bool
   value: true
@@ -15929,12 +17001,12 @@
 # Dispatch WebAuthn requests to authenticator-rs
 - name: security.webauth.webauthn_enable_usbtoken
   type: RelaxedAtomicBool
-  value: @IS_NOT_ANDROID@
+  value: @IS_NOT_MOBILE@
   mirror: always
   rust: true
 
-# Skip direct attestation consent prompts (for tests).
-- name: security.webauth.webauthn_testing_allow_direct_attestation
+# Skip direct attestation consent prompts
+- name: security.webauthn.always_allow_direct_attestation
   type: RelaxedAtomicBool
   value: false
   mirror: always
@@ -15960,45 +17032,11 @@
   value: false
   mirror: always
 
-# Cancel outgoing requests from SystemPrincipal:
-# but only with scheme http(s) and contentpolicytype subdocument
-- name: security.disallow_privileged_https_subdocuments_loads
-  type: bool
-  value: true
-  mirror: always
-
-# but only with scheme data and contentpolicytype subdocument
-- name: security.disallow_privileged_data_subdocuments_loads
-  type: bool
-  value: true
-  mirror: always
-
-# Cancel outgoing requests from SystemPrincipal:
-# but only with scheme http(s) and contentpolicytype stylesheet
-- name: security.disallow_privileged_https_stylesheet_loads
-  type: bool
-  value: true
-  mirror: always
-
-# Cancel outgoing requests from SystemPrincipal:
-# but only with scheme http(s) and contentpolicytype script
-- name: security.disallow_privileged_https_script_loads
-  type: bool
-  value: true
-  mirror: always
-
-# Cancel outgoing requests from SystemPrincipal:
-# where there is no finalURI.
-- name: security.disallow_privileged_no_finaluri_loads
-  type: bool
-  value: true
-  mirror: always
-
 # Cancel outgoing requests from privileged about pages:
 # but only with scheme http(s) and contentpolicytype script
 - name: security.disallow_privilegedabout_remote_script_loads
-  type: bool
-  value: true
+  type: RelaxedAtomicBool
+  value: false
   mirror: always
 
 # Enable preloaded static key pins by default.
@@ -16083,35 +17121,9 @@
   value: true
   mirror: always
 
-# If true, assume tokens accessed via osclientcerts implement RSA-PSS. If a
-# given token does not support RSA-PSS, users may see the error
-# 'SEC_ERROR_PKCS11_GENERAL_ERROR' if a server indicates it will accept an
-# RSA-PSS signature in the client's certificate verify message.
-# Setting this to false may allow such connections to succeed, if the server
-# also accepts RSA-PKCS1 signatures.
-- name: security.osclientcerts.assume_rsa_pss_support
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-
 - name: security.pki.cert_short_lifetime_in_days
   type: RelaxedAtomicUint32
   value: 10
-  mirror: always
-
-# security.pki.netscape_step_up_policy controls how the platform handles the
-# id-Netscape-stepUp OID in extended key usage extensions of CA certificates.
-# 0: id-Netscape-stepUp is always considered equivalent to id-kp-serverAuth
-# 1: it is considered equivalent when the notBefore is before 23 August 2016
-# 2: similarly, but for 23 August 2015
-# 3: it is never considered equivalent
-- name: security.pki.netscape_step_up_policy
-  type: RelaxedAtomicUint32
-#ifdef RELEASE_OR_BETA
-  value: 1
-#else
-  value: 2
-#endif
   mirror: always
 
 # Configures Certificate Transparency support mode:
@@ -16147,29 +17159,26 @@
   mirror: never
 
 # 0: Disable CRLite entirely.
-# 1: Consult CRLite but only collect telemetry.
-# 2: Consult CRLite and enforce both "Revoked" and "Not Revoked" results.
-# 3: Consult CRLite and enforce "Not Revoked" results, but defer to OCSP for "Revoked".
+# 1: Enable CRLite but only to collect telemetry.
+# 2: Enable CRLite and enforce its results. Firefox will not fetch OCSP for DV
+#    certificates that chain to the Mozilla root store unless
+#    security.OCSP.require is true. Firefox will, however, fetch OCSP for EV
+#    certificates that chain to the Mozilla root store (unless
+#    security.OCSP.enable is 0).
+# 3: Enable CRLite but only enforce "Not Revoked" results. Firefox will fetch
+#    OCSP for certificates that are not covered by CRLite. Firefox will also
+#    fetch OCSP to confirm CRLite "Revoked" responses.
 - name: security.pki.crlite_mode
   type: RelaxedAtomicUint32
-#ifdef NIGHTLY_BUILD
   value: 2
-#else
-  value: 3
-#endif
   mirror: always
 
 # The CRLite filter channel to which the user is subscribed.
-# - "all" => bloom-filter cascades that contain all revocations. Stash based delta updates.
-# - "experimental" => clubcards that contain all revocations. Stash based delta updates.
-# - "experimental+deltas" => clubcards that contain all revocations. Clubcard based delta updates.
+# - "default" => clubcards that contain all revocations
+# - "compat" => clubcards that contain priority revocations
 - name: security.pki.crlite_channel
   type: String
-#ifdef NIGHTLY_BUILD
-  value: "experimental+deltas"
-#else
-  value: "all"
-#endif
+  value: "default"
   mirror: never
 
 # The number of SCTs that must be "covered" by a CRLite filter before
@@ -16288,7 +17297,11 @@
 
 - name: security.tls.enable_kyber
   type: RelaxedAtomicBool
-  value: @IS_NOT_ANDROID@
+#ifdef ANDROID
+  value: @IS_NIGHTLY_BUILD@
+#else
+  value: true
+#endif
   mirror: always
   rust: true
 
@@ -16302,15 +17315,23 @@
   type: RelaxedAtomicBool
   value: true
   mirror: always
+  rust: true
 
 - name: security.tls.enable_certificate_compression_brotli
   type: RelaxedAtomicBool
   value: true
   mirror: always
+  rust: true
 
 - name: security.tls.enable_certificate_compression_zstd
   type: RelaxedAtomicBool
   value: true
+  mirror: always
+  rust: true
+
+- name: security.tls.enable_certificate_compression_abridged
+  type: RelaxedAtomicBool
+  value: false
   mirror: always
 
 - name: security.ssl.treat_unsafe_negotiation_as_broken
@@ -16438,10 +17459,23 @@
   value: true
   mirror: always
 
-# MLS
-- name: security.mls.enabled
+- name: security.integrity_policy.enabled
+  type: RelaxedAtomicBool
+  value: @IS_NIGHTLY_BUILD@
+  mirror: always
+
+- name: security.integrity_policy.stylesheet.enabled
   type: RelaxedAtomicBool
   value: false
+  mirror: always
+
+# Which mechanism the secret decoder ring should use for encryption. Decryption
+# can always happen with all mechanisms.
+# 0 - DES3_CBC
+# 1 - AES_CBC
+- name: security.sdr.mechanism
+  type: RelaxedAtomicUint32
+  value: 1
   mirror: always
 
 #---------------------------------------------------------------------------
@@ -16487,7 +17521,7 @@
 # Note there's no win32-excl VFS, so this has no effect on Windows.
 - name: storage.sqlite.exclusiveLock.enabled
   type: RelaxedAtomicBool
-  value: @IS_NOT_ANDROID@
+  value: @IS_NOT_MOBILE@
   mirror: always
 
 #---------------------------------------------------------------------------
@@ -16503,13 +17537,6 @@
 - name: svg.context-properties.content.enabled
   type: RelaxedAtomicBool
   value: false
-  mirror: always
-
-# This pref controls whether the `prefers-color-scheme` value of SVG images
-# reacts to the embedder `color-scheme` in content.
-- name: svg.embedder-prefers-color-scheme.content.enabled
-  type: RelaxedAtomicBool
-  value: true
   mirror: always
 
 # Enables the 'context-fill' and 'context-stroke' keywords for particular
@@ -16538,16 +17565,16 @@
   value: @IS_NIGHTLY_BUILD@
   mirror: always
 
-# Whether SVGGraphicsElement.nearestViewportElement and SVGGraphicsElement.farthestViewportElement are enabled.
-- name: svg.nearestAndFarthestViewportElement.enabled
-  type: bool
-  value: false
-  mirror: always
-
 # Whether SVGAElement.text is enabled.
 - name: svg.SVGAElement.text.enabled
   type: bool
   value: false
+  mirror: always
+
+# Whether SVGImageElement loading is forced to be sync.
+- name: svg.image-element.force-sync-load
+  type: bool
+  value: true
   mirror: always
 
 # Tweak which elements are allowed in <svg:use> subtrees, and in which
@@ -16586,12 +17613,6 @@
   value: 8
   mirror: always
 
-# Whether <svg:use> with a data: URL as href is allowed
-- name: svg.use-element.data-url-href.allowed
-  type: bool
-  value: false
-  mirror: always
-
 #---------------------------------------------------------------------------
 # Prefs starting with "telemetry."
 #---------------------------------------------------------------------------
@@ -16624,9 +17645,21 @@
   value: false
   mirror: always
 
+- name: telemetry.fog.init_on_shutdown
+  type: RelaxedAtomicBool
+  value: true
+  mirror: always
+
 #---------------------------------------------------------------------------
 # Prefs starting with "test."
 #---------------------------------------------------------------------------
+
+# A mechanism to make the current time seem later than it is for specific
+# operations. Currently used to test expiration of the HSTS preload list.
+- name: test.currentTimeOffsetSeconds
+  type: RelaxedAtomicUint32
+  value: 0
+  mirror: always
 
 - name: test.events.async.enabled
   type: RelaxedAtomicBool
@@ -16652,7 +17685,11 @@
 # If the service is available, set threads to low-power mode when in the background.
 - name: threads.use_low_power.enabled
   type: RelaxedAtomicBool
+#ifdef XP_MACOSX
+  value: true
+#else
   value: @IS_NIGHTLY_BUILD@
+#endif
   mirror: always
 
 
@@ -16660,7 +17697,11 @@
 # Currently off by default.
 - name: threads.lower_mainthread_priority_in_background.enabled
   type: bool
+#ifdef XP_MACOSX
+  value: true
+#else
   value: @IS_NIGHTLY_BUILD@
+#endif
   mirror: always
 
 #---------------------------------------------------------------------------
@@ -16714,6 +17755,22 @@
 - name: toolkit.background_tasks.remove_directory.testing.sleep_ms
   type: RelaxedAtomicUint32
   value: 0
+  mirror: always
+
+# Indicates whether we are testng crash annotation validation. In DEBUG builds,
+# invalid crash annotations cause an assertion failure, which would prevent us
+# from checking the non-DEBUG behavior.
+#ifdef DEBUG
+- name: toolkit.crash_annotation.testing_validation
+  type: bool
+  value: false
+  mirror: always
+#endif
+
+# Enable the gecko trace system.
+- name: toolkit.gecko-trace.enable
+  type: bool
+  value: false
   mirror: always
 
 # Returns true if BHR is disabled.
@@ -16846,7 +17903,7 @@
 #ifdef XP_WIN
 - name: ui.key.layout.load_when_first_needed
   type: bool
-  value: @IS_EARLY_BETA_OR_EARLIER@
+  value: true
   mirror: always
 #endif
 
@@ -17026,6 +18083,13 @@
 #endif
   mirror: always
 
+# If this pref and ui.touch.radious.enabled are both true, clickable content is
+# also treated as touchable content if and only if a sigle touch.
+- name: ui.touch.radius.single_touch.treat_clickable_as_touchable
+  type: bool
+  value: true
+  mirror: always
+
 - name: ui.touch.radius.visitedWeight
   type: uint32_t
   value: 120
@@ -17125,6 +18189,20 @@
 - name: urlclassifier.update.timeout_ms
   type: uint32_t
   value: 90000
+  mirror: always
+
+# Whether to delay the CRC32 check of prefix files until the update.
+- name: urlclassifier.delay_prefixes_crc32_check
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+# Enable classification for safebrowsing and anti-tracking
+# 0 -> disabled, 1 -> anti-tracking only, 2 -> safe-browsing only, 3 -> enabled
+# see netwerk/base/nsNetUtil.cpp for C++ enum
+- name: urlclassifier.enabled_mode
+  type: RelaxedAtomicUint32
+  value: 3
   mirror: always
 
 #---------------------------------------------------------------------------
@@ -17238,6 +18316,16 @@
   mirror: always
 
 - name: webgl.disable-wgl
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+- name: webgl.porting.strict_readpixels_formats
+  type: RelaxedAtomicBool
+  value: false
+  mirror: always
+
+- name: webgl.porting.strict_readpixels_formats.non_es
   type: RelaxedAtomicBool
   value: false
   mirror: always
@@ -17742,12 +18830,6 @@
   mirror: always
   rust: true
 
-# Whether non-native titlebar buttons are enabled for lightweight themes.
-- name: widget.gtk.non-native-titlebar-buttons.enabled
-  type: RelaxedAtomicBool
-  value: true
-  mirror: always
-
 # Whether selection colors for the non-system theme get passed from the system
 # GTK theme.
 - name: widget.gtk.alt-theme.selection
@@ -17794,6 +18876,12 @@
   value: false
   mirror: always
 
+# Gtk clipboard timeout
+- name: widget.gtk.clipboard_timeout_ms
+  type: RelaxedAtomicUint32
+  value: 1000
+  mirror: always
+
 # Whether to use gtk high contrast themes to disable content styling like on
 # windows high contrast mode.
 - name: widget.content.gtk-high-contrast.enabled
@@ -17805,7 +18893,7 @@
 - name: widget.wayland.fractional-scale.enabled
   type: bool
   value: false
-  mirror: once
+  mirror: always
 
 # Use opaque region for MozContainer wl_surface
 - name: widget.wayland.opaque-region.enabled
@@ -17815,6 +18903,13 @@
 
 # Use frame callback based vsync
 - name: widget.wayland.vsync.enabled
+  type: bool
+  value: true
+  mirror: once
+
+# Whether experimental PiP support for Wayland is enabled via the xx_pip_v1
+# protocol.
+- name: widget.wayland.experimental.pip.enabled
   type: bool
   value: true
   mirror: once
@@ -17844,12 +18939,18 @@
 # Keep those pref hidden on non-nightly builds to avoid people accidentally
 # turning it on.
 
-# Use DMABuf for content textures.
-# For testing purposes only.
-- name: widget.dmabuf-textures.enabled
-  type: RelaxedAtomicBool
+# Override FEATURE_DMABUF_SURFACE_EXPORT for testing
+- name: widget.dmabuf-export.force-enabled
+  type: bool
   value: false
-  mirror: always
+  mirror: once
+
+# Get DMABuf format feedback from compositor.
+# For testing only
+- name: widget.dmabuf-feedback.enabled
+  type: bool
+  value: false
+  mirror: once
 #endif
 
 # Use DMABuf backend for WebGL.
@@ -18006,6 +19107,28 @@
   value: true
   mirror: always
 
+# tiltX and tiltY are supported only by expensive pen tablet devices.  For
+# testing the feature, enabling this pref overrides tiltX and tiltY values to
+# non-zero values.
+- name: widget.windows.pen.tilt_override.enabled
+  type: bool
+  value: false
+  mirror: always
+
+# twist is supported only by expensive pen tablet devices.  For testing the
+# feature, enabling this overrides twist value to non-zero values.
+- name: widget.windows.pen.twist_override.enabled
+  type: bool
+  value: false
+  mirror: always
+
+# How frequently updates the value of tiltX, tiltY and/or twist value of pen
+# input which can be enabled by the above prefs.
+- name: widget.widnows.pen.override.number_of_preserver_value
+  type: RelaxedAtomicUint32
+  value: 75
+  mirror: always
+
 # Whether this device is capable of entering tablet mode. (Win11+ only.)
 #
 # Valid values:
@@ -18017,11 +19140,24 @@
   value: 0
   mirror: always
 
-# Whether to give explorer.exe a delated nudge to recalculate the fullscreenness
-# of a window after maximizing it.
+# Whether to give explorer.exe a delayed nudge to recalculate the fullscreenness
+# of a window after unminimizing it.
 - name: widget.windows.fullscreen_remind_taskbar
   type: RelaxedAtomicBool
   value: true
+  mirror: always
+
+# Mechanism to use to mark fullscreen windows.
+#
+# This value can be fixed once we settle on a version that works universally.
+#
+# * 0: Default. Use Gecko-internal heuristics. May vary between versions.
+# * 1: Use only "NonRudeHWND". Historical default on Win7.
+# * 2: Use only MarkFullscreenWindow. Historical default for Win10+.
+# * 3: Use both. (Never a default; not well-tested.)
+- name: widget.windows.fullscreen_marking_method
+  type: RelaxedAtomicUint32
+  value: 2
   mirror: always
 
 # Whether to open the Windows file and folder pickers "remotely" (in a utility
@@ -18036,6 +19172,17 @@
 - name: widget.windows.utility_process_file_picker
   type: RelaxedAtomicInt32
   value: 0
+  mirror: always
+
+# Whether to follow `.lnk` (etc.) shortcuts in the Windows file-open dialog.
+#
+# Valid values:
+#  * 0: never
+#  * 1: always
+#  * 2: auto
+- name: widget.windows.follow_shortcuts_on_file_open
+  type: RelaxedAtomicInt32
+  value: 1
   mirror: always
 
 # The number of messages of each type to keep for display in
@@ -18076,19 +19223,34 @@
   value: 2
   mirror: always
 
-# Whether to apply a very old hack (reposting and reprocessing scroll-wheel
-# messages under custom message IDs) originally intended to work around
-# plugin-process deadlocks. (See bug 658194.)
-- name: widget.windows.old-scrollwheel-message-hack
+# Whether we use the mica backdrop for top level windows. Off by default for
+# now.
+- name: widget.windows.mica
   type: bool
   value: false
   mirror: always
 
-# Whether we use the mica backdrop. Off by default for now.
-- name: widget.windows.mica
-  type: bool
-  value: false
-  mirror: once
+# Whether we use the mica backdrop for popups when available.
+#  * 0: never
+#  * 1: always
+#  * 2 or others: auto
+- name: widget.windows.mica.popups
+  type: RelaxedAtomicInt32
+  value: 2
+  mirror: always
+
+# What mica backdrop do we use for toplevels. See [1] for the meaning.
+#
+#  * 0 or other values: auto
+#  * 1: MAINWINDOW
+#  * 2: TRANSIENTWINDOW
+#  * 3: TABBEDWINDOW
+#
+# [1]: https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type#constants
+- name: widget.windows.mica.toplevel-backdrop
+  type: RelaxedAtomicInt32
+  value: 0
+  mirror: always
 #endif
 
 # Whether to disable SwipeTracker (e.g. swipe-to-nav).

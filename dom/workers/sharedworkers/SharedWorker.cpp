@@ -10,6 +10,7 @@
 #include "mozilla/AsyncEventDispatcher.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/EventDispatcher.h"
+#include "mozilla/StorageAccess.h"
 #include "mozilla/dom/ClientInfo.h"
 #include "mozilla/dom/Event.h"
 #include "mozilla/dom/MessageChannel.h"
@@ -29,7 +30,6 @@
 #include "mozilla/ipc/PBackgroundChild.h"
 #include "mozilla/ipc/URIUtils.h"
 #include "mozilla/net/CookieJarSettings.h"
-#include "mozilla/StorageAccess.h"
 #include "nsGlobalWindowInner.h"
 #include "nsPIDOMWindow.h"
 
@@ -137,7 +137,7 @@ already_AddRefed<SharedWorker> SharedWorker::Constructor(
   nsCOMPtr<nsIGlobalObject> global = do_QueryInterface(window);
   const nsAString* compliantString =
       TrustedTypeUtils::GetTrustedTypesCompliantString(
-          aScriptURL, sink, kTrustedTypesOnlySinkGroup, *global,
+          aScriptURL, sink, kTrustedTypesOnlySinkGroup, *global, principal,
           compliantStringHolder, aRv);
   if (aRv.Failed()) {
     return nullptr;
@@ -253,10 +253,10 @@ already_AddRefed<SharedWorker> SharedWorker::Constructor(
     return nullptr;
   }
 
-  Maybe<uint64_t> overriddenFingerprintingSettingsArg;
+  Maybe<RFPTargetSet> overriddenFingerprintingSettingsArg;
   if (loadInfo.mOverriddenFingerprintingSettings.isSome()) {
     overriddenFingerprintingSettingsArg.emplace(
-        uint64_t(loadInfo.mOverriddenFingerprintingSettings.ref()));
+        loadInfo.mOverriddenFingerprintingSettings.ref());
   }
 
   RemoteWorkerData remoteWorkerData(
@@ -266,6 +266,7 @@ already_AddRefed<SharedWorker> SharedWorker::Constructor(
       loadInfo.mDomain, isSecureContext, ipcClientInfo, loadInfo.mReferrerInfo,
       storageAllowed, AntiTrackingUtils::IsThirdPartyWindow(window, nullptr),
       loadInfo.mShouldResistFingerprinting, overriddenFingerprintingSettingsArg,
+      loadInfo.mIsOn3PCBExceptionList,
       OriginTrials::FromWindow(nsGlobalWindowInner::Cast(window)),
       void_t() /* OptionalServiceWorkerData */, agentClusterId,
       remoteType.unwrap());

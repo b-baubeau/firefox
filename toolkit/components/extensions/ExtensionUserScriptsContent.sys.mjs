@@ -12,11 +12,9 @@
 
 import { ExtensionUtils } from "resource://gre/modules/ExtensionUtils.sys.mjs";
 import { ExtensionCommon } from "resource://gre/modules/ExtensionCommon.sys.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-/** @type {Lazy} */
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   Schemas: "resource://gre/modules/Schemas.sys.mjs",
 });
 
@@ -24,7 +22,7 @@ const { DefaultMap, DefaultWeakMap, ExtensionError } = ExtensionUtils;
 const { BaseContext, redefineGetter } = ExtensionCommon;
 
 class WorldConfigHolder {
-  /** @type {Map<ExtensionChild,WorldConfigHolder>} */
+  /** @type {WeakMap<ExtensionChild,WorldConfigHolder>} */
   static allMaps = new DefaultWeakMap(ext => new WorldConfigHolder(ext));
 
   constructor(extension) {
@@ -64,6 +62,8 @@ class WorldConfigHolder {
  * all user script worlds and a content script for a document (and extension)
  * share the same lifetime, we delegate to the only ContentScriptContextChild
  * that exists for the document+extension.
+ *
+ * @typedef {import("./ExtensionContent.sys.mjs").ContentScriptContextChild} ContentScriptContextChild
  */
 class UserScriptContext extends BaseContext {
   /**

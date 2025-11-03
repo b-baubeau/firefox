@@ -7,16 +7,13 @@ import { RootBiDiModule } from "chrome://remote/content/webdriver-bidi/modules/R
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  action: "chrome://remote/content/shared/webdriver/Actions.sys.mjs",
+  actions: "chrome://remote/content/shared/webdriver/Actions.sys.mjs",
   assert: "chrome://remote/content/shared/webdriver/Assert.sys.mjs",
   error: "chrome://remote/content/shared/webdriver/Errors.sys.mjs",
+  event: "chrome://remote/content/shared/webdriver/Event.sys.mjs",
   pprint: "chrome://remote/content/shared/Format.sys.mjs",
   TabManager: "chrome://remote/content/shared/TabManager.sys.mjs",
 });
-
-ChromeUtils.defineLazyGetter(lazy, "prefAsyncEventsEnabled", () =>
-  Services.prefs.getBoolPref("remote.events.async.enabled", false)
-);
 
 class InputModule extends RootBiDiModule {
   #actionsOptions;
@@ -40,6 +37,7 @@ class InputModule extends RootBiDiModule {
       dispatchEvent: this.#dispatchEvent.bind(this),
       getClientRects: this.#getClientRects.bind(this),
       getInViewCentrePoint: this.#getInViewCentrePoint.bind(this),
+      toBrowserWindowCoordinates: this.#toBrowserWindowCoordinates.bind(this),
     };
   }
 
@@ -79,11 +77,37 @@ class InputModule extends RootBiDiModule {
    * @returns {Promise}
    *     Promise that resolves once the event is dispatched.
    */
-  #dispatchEvent(eventName, context, details) {
-    return this._forwardToWindowGlobal("_dispatchEvent", context.id, {
-      eventName,
-      details,
-    });
+  async #dispatchEvent(eventName, context, details) {
+    if (
+      eventName === "synthesizeWheelAtPoint" &&
+      lazy.actions.useAsyncWheelEvents
+    ) {
+      details.eventData.asyncEnabled = true;
+    }
+
+    // TODO: Call the _dispatchEvent method of the windowglobal module once
+    // chrome support was added for the message handler.
+    if (details.eventData.asyncEnabled) {
+      switch (eventName) {
+        case "synthesizeWheelAtPoint":
+          await lazy.event.synthesizeWheelAtPoint(
+            details.x,
+            details.y,
+            details.eventData,
+            context.topChromeWindow
+          );
+          break;
+        default:
+          throw new Error(
+            `${eventName} is not a supported type for dispatching`
+          );
+      }
+    } else {
+      await this._forwardToWindowGlobal("_dispatchEvent", context.id, {
+        eventName,
+        details,
+      });
+    }
   }
 
   /**
@@ -147,7 +171,7 @@ class InputModule extends RootBiDiModule {
     let inputState = this.#inputStates.get(context);
 
     if (inputState === undefined) {
-      inputState = new lazy.action.State();
+      inputState = new lazy.actions.State();
       this.#inputStates.set(context, inputState);
     }
 
@@ -200,6 +224,41 @@ class InputModule extends RootBiDiModule {
     }
   }
 
+  /**
+   * Convert a position or rect in browser coordinates of CSS units.
+   *
+   * @param {object} position - Object with the coordinates to convert.
+   * @param {number} position.x - X coordinate.
+   * @param {number} position.y - Y coordinate.
+   * @param {BrowsingContext} context - The Browsing Context to convert the
+   *     coordinates for.
+   */
+  #toBrowserWindowCoordinates(position, context) {
+    return this._forwardToWindowGlobal(
+      "_toBrowserWindowCoordinates",
+      context.id,
+      { position }
+    );
+  }
+
+  /**
+   * Perform a series of grouped actions at the specified points in time.
+   *
+   * @param {object} options
+   * @param {Array<?>} options.actions
+   *     Array of objects that each represent an action sequence.
+   * @param {string} options.context
+   *     Id of the browsing context to reset the input state.
+   *
+   * @throws {InvalidArgumentError}
+   *     If <var>context</var> is not valid type.
+   * @throws {MoveTargetOutOfBoundsError}
+   *     If target is outside the viewport.
+   * @throws {NoSuchFrameError}
+   *     If the browsing context cannot be found.
+   * @throws {NoSuchElementError}
+   *     If an element that is used as part of the action chain is unknown.
+   */
   async performActions(options = {}) {
     const { actions, context: contextId } = options;
 
@@ -215,20 +274,11 @@ class InputModule extends RootBiDiModule {
       );
     }
 
-    if (!lazy.prefAsyncEventsEnabled) {
-      // Bug 1920959: Remove if we no longer need to dispatch in content.
-      await this._forwardToWindowGlobal("performActions", context.id, {
-        actions,
-      });
-
-      return;
-    }
-
     // Bug 1821460: Fetch top-level browsing context.
     const inputState = this.#getInputState(context);
     const actionsOptions = { ...this.#actionsOptions, context };
 
-    const actionChain = await lazy.action.Chain.fromJSON(
+    const actionChain = await lazy.actions.Chain.fromJSON(
       inputState,
       actions,
       actionsOptions
@@ -268,13 +318,6 @@ class InputModule extends RootBiDiModule {
       throw new lazy.error.NoSuchFrameError(
         `Browsing context with id ${contextId} not found`
       );
-    }
-
-    if (!lazy.prefAsyncEventsEnabled) {
-      // Bug 1920959: Remove if we no longer need to dispatch in content.
-      await this._forwardToWindowGlobal("releaseActions", context.id);
-
-      return;
     }
 
     // Bug 1821460: Fetch top-level browsing context.

@@ -44,6 +44,20 @@ ScriptFetchOptions::ScriptFetchOptions(
       mParserMetadata(aParserMetadata),
       mTriggeringPrincipal(aTriggeringPrincipal) {}
 
+void ScriptFetchOptions::SetTriggeringPrincipal(
+    nsIPrincipal* aTriggeringPrincipal) {
+  MOZ_ASSERT(!mTriggeringPrincipal);
+  mTriggeringPrincipal = aTriggeringPrincipal;
+}
+
+// static
+already_AddRefed<ScriptFetchOptions> ScriptFetchOptions::CreateDefault() {
+  RefPtr<ScriptFetchOptions> options = new ScriptFetchOptions(
+      mozilla::CORS_NONE, /* aNonce = */ u""_ns,
+      mozilla::dom::RequestPriority::Auto, ParserMetadata::NotParserInserted);
+  return options.forget();
+}
+
 ScriptFetchOptions::~ScriptFetchOptions() = default;
 
 //////////////////////////////////////////////////////////////
@@ -60,10 +74,10 @@ NS_IMPL_CYCLE_COLLECTING_RELEASE(ScriptLoadRequest)
 NS_IMPL_CYCLE_COLLECTION_CLASS(ScriptLoadRequest)
 
 NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(ScriptLoadRequest)
-  NS_IMPL_CYCLE_COLLECTION_UNLINK(mFetchOptions, mCacheInfo, mLoadContext,
-                                  mLoadedScript)
-  tmp->mScriptForBytecodeEncoding = nullptr;
-  tmp->DropBytecodeCacheReferences();
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mFetchOptions, mOriginPrincipal, mBaseURL,
+                                  mLoadedScript, mCacheInfo, mLoadContext)
+  tmp->mScriptForCache = nullptr;
+  tmp->DropCacheReferences();
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(ScriptLoadRequest)
@@ -72,7 +86,7 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(ScriptLoadRequest)
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 
 NS_IMPL_CYCLE_COLLECTION_TRACE_BEGIN(ScriptLoadRequest)
-  NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mScriptForBytecodeEncoding)
+  NS_IMPL_CYCLE_COLLECTION_TRACE_JS_MEMBER_CALLBACK(mScriptForCache)
 NS_IMPL_CYCLE_COLLECTION_TRACE_END
 
 ScriptLoadRequest::ScriptLoadRequest(
@@ -83,6 +97,7 @@ ScriptLoadRequest::ScriptLoadRequest(
     : mKind(aKind),
       mState(State::CheckingCache),
       mFetchSourceOnly(false),
+      mHasSourceMapURL_(false),
       mReferrerPolicy(aReferrerPolicy),
       mFetchOptions(aFetchOptions),
       mIntegrity(aIntegrity),
@@ -110,10 +125,7 @@ void ScriptLoadRequest::Cancel() {
   }
 }
 
-void ScriptLoadRequest::DropBytecodeCacheReferences() {
-  mCacheInfo = nullptr;
-  DropJSObjects(this);
-}
+void ScriptLoadRequest::DropCacheReferences() { mCacheInfo = nullptr; }
 
 bool ScriptLoadRequest::HasScriptLoadContext() const {
   return HasLoadContext() && mLoadContext->IsWindowContext();
@@ -171,23 +183,43 @@ void ScriptLoadRequest::CacheEntryFound(LoadedScript* aLoadedScript) {
   MOZ_ASSERT(IsCheckingCache());
   MOZ_ASSERT(mURI);
 
-  mLoadedScript = aLoadedScript;
-
-  MOZ_ASSERT(mFetchOptions->IsCompatible(mLoadedScript->GetFetchOptions()));
+  MOZ_ASSERT(mFetchOptions->IsCompatible(aLoadedScript->GetFetchOptions()));
 
   switch (mKind) {
     case ScriptKind::eClassic:
     case ScriptKind::eImportMap:
-      MOZ_ASSERT(mLoadedScript->IsClassicScript());
+      MOZ_ASSERT(aLoadedScript->IsClassicScript());
+
+      mLoadedScript = aLoadedScript;
+
+      // Classic scripts can be set ready once the script itself is ready.
+      mState = State::Ready;
       break;
     case ScriptKind::eModule:
-      MOZ_ASSERT(mLoadedScript->IsModuleScript());
+      // NOTE: The cache entry has "module" kind, but it's not ModuleScript
+      //       instance, given ModuleScript has GC pointers.
+      MOZ_ASSERT(aLoadedScript->IsModuleScript());
+
+      mLoadedScript = ModuleScript::FromCache(*aLoadedScript);
+
+#ifdef DEBUG
+      {
+        bool equals = false;
+        mURI->Equals(mLoadedScript->GetURI(), &equals);
+        MOZ_ASSERT(equals);
+      }
+#endif
+
+      mBaseURL = mLoadedScript->BaseURL();
+
+      // Modules need to wait for fetching dependencies before setting to
+      // Ready.
+      mState = State::Fetching;
       break;
     case ScriptKind::eEvent:
       MOZ_ASSERT_UNREACHABLE("EventScripts are not using ScriptLoadRequest");
       break;
   }
-  mState = State::Ready;
 }
 
 void ScriptLoadRequest::NoCacheEntryFound() {
@@ -216,17 +248,17 @@ void ScriptLoadRequest::SetPendingFetchingError() {
   mState = State::PendingFetchingError;
 }
 
-void ScriptLoadRequest::MarkScriptForBytecodeEncoding(JSScript* aScript) {
+void ScriptLoadRequest::MarkScriptForCache(JSScript* aScript) {
   MOZ_ASSERT(!IsModuleRequest());
-  MOZ_ASSERT(!mScriptForBytecodeEncoding);
-  MarkForBytecodeEncoding();
-  mScriptForBytecodeEncoding = aScript;
+  MOZ_ASSERT(!mScriptForCache);
+  MarkForCache();
+  mScriptForCache = aScript;
   HoldJSObjects(this);
 }
 
 static bool IsInternalURIScheme(nsIURI* uri) {
   return uri->SchemeIs("moz-extension") || uri->SchemeIs("resource") ||
-         uri->SchemeIs("chrome");
+         uri->SchemeIs("moz-src") || uri->SchemeIs("chrome");
 }
 
 void ScriptLoadRequest::SetBaseURLFromChannelAndOriginalURI(
@@ -239,31 +271,5 @@ void ScriptLoadRequest::SetBaseURLFromChannelAndOriginalURI(
     aChannel->GetURI(getter_AddRefs(mBaseURL));
   }
 }
-
-//////////////////////////////////////////////////////////////
-// ScriptLoadRequestList
-//////////////////////////////////////////////////////////////
-
-ScriptLoadRequestList::~ScriptLoadRequestList() { CancelRequestsAndClear(); }
-
-void ScriptLoadRequestList::CancelRequestsAndClear() {
-  while (!isEmpty()) {
-    RefPtr<ScriptLoadRequest> first = StealFirst();
-    first->Cancel();
-    // And just let it go out of scope and die.
-  }
-}
-
-#ifdef DEBUG
-bool ScriptLoadRequestList::Contains(ScriptLoadRequest* aElem) const {
-  for (const ScriptLoadRequest* req = getFirst(); req; req = req->getNext()) {
-    if (req == aElem) {
-      return true;
-    }
-  }
-
-  return false;
-}
-#endif  // DEBUG
 
 }  // namespace JS::loader

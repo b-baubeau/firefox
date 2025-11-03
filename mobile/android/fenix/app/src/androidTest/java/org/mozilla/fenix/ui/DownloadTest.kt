@@ -9,23 +9,26 @@ import android.os.Build.VERSION.SDK_INT
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.core.net.toUri
 import androidx.test.espresso.intent.rule.IntentsRule
+import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.mozilla.fenix.customannotations.SmokeTest
 import org.mozilla.fenix.helpers.AppAndSystemHelper.assertExternalAppOpens
+import org.mozilla.fenix.helpers.AppAndSystemHelper.assertNativeAppOpens
 import org.mozilla.fenix.helpers.AppAndSystemHelper.deleteDownloadedFileOnStorage
 import org.mozilla.fenix.helpers.AppAndSystemHelper.setNetworkEnabled
+import org.mozilla.fenix.helpers.Constants.PackageName.GMAIL_APP
 import org.mozilla.fenix.helpers.Constants.PackageName.GOOGLE_APPS_PHOTOS
 import org.mozilla.fenix.helpers.Constants.PackageName.GOOGLE_DOCS
 import org.mozilla.fenix.helpers.HomeActivityTestRule
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdAndText
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithText
 import org.mozilla.fenix.helpers.TestAssetHelper
-import org.mozilla.fenix.helpers.TestAssetHelper.waitingTimeLong
 import org.mozilla.fenix.helpers.TestHelper.clickSnackbarButton
-import org.mozilla.fenix.helpers.TestHelper.exitMenu
 import org.mozilla.fenix.helpers.TestHelper.mDevice
+import org.mozilla.fenix.helpers.TestHelper.verifySnackBarText
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.browserScreen
 import org.mozilla.fenix.ui.robots.clickPageObject
 import org.mozilla.fenix.ui.robots.downloadRobot
@@ -42,7 +45,7 @@ import org.mozilla.fenix.ui.robots.notificationShade
  *  - Verifies managing downloads inside the Downloads listing.
  **/
 class DownloadTest : TestSetup() {
-    /* Remote test page managed by Mozilla Mobile QA team at https://github.com/mozilla-mobile/testapp */
+    // Remote test page managed by Mozilla Mobile QA team at https://github.com/mozilla-mobile/testapp
     private val downloadTestPage =
         "https://storage.googleapis.com/mobile_test_assets/test_app/downloads.html"
     private var downloadFile: String = ""
@@ -56,33 +59,45 @@ class DownloadTest : TestSetup() {
     @get:Rule
     val intentsTestRule = IntentsRule()
 
+    @get:Rule
+    val memoryLeaksRule = DetectMemoryLeaksRule()
+
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/243844
     @Test
     fun verifyTheDownloadPromptsTest() {
         downloadRobot {
             openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "web_icon.png")
-            verifyDownloadCompleteNotificationPopup()
-        }.clickOpen("image/png") {}
-        downloadRobot {
+            verifyDownloadCompleteSnackbar(fileName = "web_icon.png")
+            clickSnackbarButton(composeTestRule = activityTestRule, "OPEN")
             verifyPhotosAppOpens()
         }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2299405
+    @Ignore("Failing, see https://bugzilla.mozilla.org/show_bug.cgi?id=1987355")
     @Test
     fun verifyTheDownloadFailedNotificationsTest() {
         downloadRobot {
             openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "1GB.zip")
             setNetworkEnabled(enabled = false)
-            verifyDownloadFailedPrompt("1GB.zip")
-            setNetworkEnabled(enabled = true)
-            clickTryAgainButton()
+            verifyDownloadFailedSnackbar(activityTestRule, fileName = "1GB.zip")
+            clickSnackbarButton(composeTestRule = activityTestRule, "DETAILS")
+        }.openNotificationShade {
+            verifySystemNotificationExists("Download failed")
+        }.closeNotificationTray {
         }
-        mDevice.openNotification()
-        notificationShade {
-            verifySystemNotificationDoesNotExist("Download failed")
-            verifySystemNotificationExists("1GB.zip")
-        }.closeNotificationTray {}
+        downloadRobot {
+            verifyDownloadFileFailedMessage(activityTestRule, "1GB.zip")
+            setNetworkEnabled(enabled = true)
+            clickTryAgainDownloadMenuButton(activityTestRule)
+            verifyPauseDownloadMenuButtonButton(activityTestRule)
+        }
+        downloadRobot {
+        }.openNotificationShade {
+            expandNotificationMessage("1GB.zip")
+            clickDownloadNotificationControlButton("CANCEL")
+            verifySystemNotificationDoesNotExist("1GB.zip")
+        }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2298616
@@ -90,7 +105,8 @@ class DownloadTest : TestSetup() {
     fun verifyDownloadCompleteNotificationTest() {
         downloadRobot {
             openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "web_icon.png")
-            verifyDownloadCompleteNotificationPopup()
+            verifyDownloadCompleteSnackbar(fileName = "web_icon.png")
+            waitUntilDownloadSnackbarGone()
         }
         mDevice.openNotification()
         notificationShade {
@@ -116,6 +132,8 @@ class DownloadTest : TestSetup() {
     fun pauseResumeCancelDownloadTest() {
         downloadRobot {
             openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "3GB.zip")
+            verifySnackBarText("Download in progress")
+            waitUntilDownloadSnackbarGone()
         }
         mDevice.openNotification()
         notificationShade {
@@ -129,7 +147,7 @@ class DownloadTest : TestSetup() {
         }
         browserScreen {
         }.openThreeDotMenu {
-        }.openDownloadsManager() {
+        }.openDownloadsManager {
             verifyEmptyDownloadsList(activityTestRule)
         }
     }
@@ -139,11 +157,11 @@ class DownloadTest : TestSetup() {
     fun openDownloadedFileFromDownloadsMenuTest() {
         downloadRobot {
             openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "web_icon.png")
-            verifyDownloadCompleteNotificationPopup()
+            verifyDownloadCompleteSnackbar(fileName = "web_icon.png")
         }
         browserScreen {
         }.openThreeDotMenu {
-        }.openDownloadsManager() {
+        }.openDownloadsManager {
             verifyDownloadedFileExistsInDownloadsList(activityTestRule, "web_icon.png")
             clickDownloadedItem(activityTestRule, "web_icon.png")
             verifyPhotosAppOpens()
@@ -159,11 +177,13 @@ class DownloadTest : TestSetup() {
         }
         browserScreen {
         }.openThreeDotMenu {
-        }.openDownloadsManager() {
+        }.openDownloadsManager {
             verifyDownloadedFileExistsInDownloadsList(activityTestRule, "smallZip.zip")
+            clickDownloadItemMenuIcon(activityTestRule, "smallZip.zip")
             deleteDownloadedItem(activityTestRule, "smallZip.zip")
-            clickSnackbarButton(activityTestRule, "UNDO")
+            clickSnackbarButton(activityTestRule, "Undo")
             verifyDownloadedFileExistsInDownloadsList(activityTestRule, "smallZip.zip")
+            clickDownloadItemMenuIcon(activityTestRule, "smallZip.zip")
             deleteDownloadedItem(activityTestRule, "smallZip.zip")
             verifyEmptyDownloadsList(activityTestRule)
         }
@@ -177,29 +197,31 @@ class DownloadTest : TestSetup() {
 
         downloadRobot {
             openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = firstDownloadedFile)
-            verifyDownloadedFileName(firstDownloadedFile)
-        }.closeDownloadPrompt {
+            verifyDownloadCompleteSnackbar(fileName = firstDownloadedFile)
+        }
+        browserScreen {
         }.clickDownloadLink(secondDownloadedFile) {
-            verifyDownloadPrompt(secondDownloadedFile)
         }.clickDownload {
-            verifyDownloadedFileName(secondDownloadedFile)
+            verifyDownloadCompleteSnackbar(fileName = secondDownloadedFile)
         }
         browserScreen {
         }.openThreeDotMenu {
-        }.openDownloadsManager() {
+        }.openDownloadsManager {
             verifyDownloadedFileExistsInDownloadsList(activityTestRule, firstDownloadedFile)
             verifyDownloadedFileExistsInDownloadsList(activityTestRule, secondDownloadedFile)
             longClickDownloadedItem(activityTestRule, firstDownloadedFile)
             clickDownloadedItem(activityTestRule, secondDownloadedFile)
-            openMultiSelectMoreOptionsMenu()
-            clickMultiSelectRemoveButton()
-            clickSnackbarButton(activityTestRule, "UNDO")
+            openMultiSelectMoreOptionsMenu(activityTestRule)
+            clickMultiSelectRemoveButton(activityTestRule)
+            clickMultiSelectDeleteDialogButton(activityTestRule)
+            clickSnackbarButton(activityTestRule, "Undo")
             verifyDownloadedFileExistsInDownloadsList(activityTestRule, firstDownloadedFile)
             verifyDownloadedFileExistsInDownloadsList(activityTestRule, secondDownloadedFile)
             longClickDownloadedItem(activityTestRule, firstDownloadedFile)
             clickDownloadedItem(activityTestRule, secondDownloadedFile)
-            openMultiSelectMoreOptionsMenu()
-            clickMultiSelectRemoveButton()
+            openMultiSelectMoreOptionsMenu(activityTestRule)
+            clickMultiSelectRemoveButton(activityTestRule)
+            clickMultiSelectDeleteDialogButton(activityTestRule)
             verifyEmptyDownloadsList(activityTestRule)
         }
     }
@@ -209,27 +231,27 @@ class DownloadTest : TestSetup() {
     fun fileDeletedFromStorageIsDeletedEverywhereTest() {
         downloadRobot {
             openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "smallZip.zip")
-            verifyDownloadCompleteNotificationPopup()
+            verifyDownloadCompleteSnackbar(fileName = "smallZip.zip")
         }
         browserScreen {
         }.openThreeDotMenu {
-        }.openDownloadsManager() {
+        }.openDownloadsManager {
             verifyDownloadedFileExistsInDownloadsList(activityTestRule, "smallZip.zip")
             deleteDownloadedFileOnStorage("smallZip.zip")
-        }.exitDownloadsManagerToBrowser {
+        }.exitDownloadsManagerToBrowser(activityTestRule) {
         }.openThreeDotMenu {
-        }.openDownloadsManager() {
+        }.openDownloadsManager {
             verifyEmptyDownloadsList(activityTestRule)
-            exitMenu()
+        }.exitDownloadsManagerToBrowser(activityTestRule) {
         }
 
         downloadRobot {
             openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "smallZip.zip")
-            verifyDownloadCompleteNotificationPopup()
+            verifyDownloadCompleteSnackbar(fileName = "smallZip.zip")
         }
         browserScreen {
         }.openThreeDotMenu {
-        }.openDownloadsManager() {
+        }.openDownloadsManager {
             verifyDownloadedFileExistsInDownloadsList(activityTestRule, "smallZip.zip")
         }
     }
@@ -257,14 +279,14 @@ class DownloadTest : TestSetup() {
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2299297
+    @Ignore("Failing, see https://bugzilla.mozilla.org/show_bug.cgi?id=1987355")
     @Test
     fun notificationCanBeDismissedIfDownloadIsInterruptedTest() {
         downloadRobot {
             openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "1GB.zip")
             setNetworkEnabled(enabled = false)
-            verifyDownloadFailedPrompt("1GB.zip")
+            verifyDownloadFailedSnackbar(activityTestRule, fileName = "1GB.zip")
         }
-
         browserScreen {
         }.openNotificationShade {
             verifySystemNotificationExists("Download failed")
@@ -275,11 +297,6 @@ class DownloadTest : TestSetup() {
                 notificationItem = "1GB.zip",
             )
             verifySystemNotificationDoesNotExist("Firefox Fenix")
-        }.closeNotificationTray {}
-
-        downloadRobot {
-        }.closeDownloadPrompt {
-            verifyDownloadPromptIsDismissed()
         }
     }
 
@@ -347,33 +364,104 @@ class DownloadTest : TestSetup() {
         }.openThreeDotMenu {
         }.clickShareButton {
         }.clickSaveAsPDF {
-            verifyDownloadPrompt("pdfForm.pdf")
+           verifyDownloadPrompt(downloadFile)
         }.clickDownload {
-        }.clickOpen("application/pdf") {
+            verifyDownloadCompleteSnackbar(fileName = downloadFile)
+            clickSnackbarButton(composeTestRule = activityTestRule, "OPEN")
             assertExternalAppOpens(GOOGLE_DOCS)
         }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/244125
+    @Ignore("Failing, see https://bugzilla.mozilla.org/show_bug.cgi?id=1983769")
     @Test
     fun restartDownloadFromAppNotificationAfterConnectionIsInterruptedTest() {
         downloadFile = "3GB.zip"
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(downloadTestPage.toUri()) {
-            waitForPageToLoad(pageLoadWaitingTime = waitingTimeLong)
-        }.clickDownloadLink(downloadFile) {
-            verifyDownloadPrompt(downloadFile)
+        downloadRobot {
+            openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "3GB.zip")
             setNetworkEnabled(false)
-        }.clickDownload {
-            verifyDownloadFailedPrompt(downloadFile)
+            verifyDownloadFailedSnackbar(activityTestRule, fileName = "3GB.zip")
             setNetworkEnabled(true)
-            clickTryAgainButton()
+            clickSnackbarButton(composeTestRule = activityTestRule, "DETAILS")
+            verifyDownloadFileFailedMessage(activityTestRule, "3GB.zip")
+            setNetworkEnabled(enabled = true)
+            clickTryAgainDownloadMenuButton(activityTestRule)
+            verifyPauseDownloadMenuButtonButton(activityTestRule)
         }
-        browserScreen {
+        downloadRobot {
         }.openNotificationShade {
             expandNotificationMessage("3GB.zip")
             clickDownloadNotificationControlButton("CANCEL")
+            verifySystemNotificationDoesNotExist("3GB.zip")
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2981843
+    @Test
+    fun verifyTheDownloadFiltersTest() {
+        val firstDownloadedFile = "smallZip.zip"
+        val secondDownloadedFile = "web_icon.png"
+
+        downloadRobot {
+            openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = firstDownloadedFile)
+            verifyDownloadCompleteSnackbar(fileName = firstDownloadedFile)
+        }
+        browserScreen {
+        }.clickDownloadLink(secondDownloadedFile) {
+        }.clickDownload {
+            verifyDownloadCompleteSnackbar(fileName = secondDownloadedFile)
+        }
+        browserScreen {
+        }.openThreeDotMenu {
+        }.openDownloadsManager {
+            clickDownloadsFilter("Images", composeTestRule = activityTestRule)
+            verifyDownloadedFileExistsInDownloadsList(activityTestRule, secondDownloadedFile)
+            verifyDownloadFileIsNotDisplayed(activityTestRule, firstDownloadedFile)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2987000
+    @Test
+    fun shareDownloadedFileTest() {
+        downloadRobot {
+            openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "web_icon.png")
+            verifyDownloadCompleteSnackbar(fileName = "web_icon.png")
+        }
+        browserScreen {
+        }.openThreeDotMenu {
+        }.openDownloadsManager {
+            verifyDownloadedFileExistsInDownloadsList(activityTestRule, "web_icon.png")
+            clickDownloadItemMenuIcon(activityTestRule, "web_icon.png")
+        }.shareDownloadedItem(activityTestRule, "web_icon.png") {
+            verifyAndroidShareLayout()
+            clickSharingApp("Gmail", GMAIL_APP)
+            assertNativeAppOpens(GMAIL_APP)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/457111
+    @Ignore("Failing, see https://bugzilla.mozilla.org/show_bug.cgi?id=1983769")
+    @Test
+    fun downloadRestartAfterConnectionIsReestablishedTest() {
+        downloadFile = "3GB.zip"
+
+        downloadRobot {
+            openPageAndDownloadFile(url = downloadTestPage.toUri(), downloadFile = "3GB.zip")
+            downloadRobot {
+            }.openNotificationShade {
+                expandNotificationMessage("3GB.zip")
+                clickDownloadNotificationControlButton("PAUSE")
+                setNetworkEnabled(false)
+                verifySystemNotificationExists("Download paused")
+                clickDownloadNotificationControlButton("RESUME")
+                verifySystemNotificationExists("Download failed")
+                setNetworkEnabled(enabled = true)
+                clickDownloadNotificationControlButton("TRY AGAIN")
+                expandNotificationMessage("3GB.zip")
+                clickDownloadNotificationControlButton("CANCEL")
+                verifySystemNotificationDoesNotExist("3GB.zip")
+            }
         }
     }
 }

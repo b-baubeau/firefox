@@ -194,10 +194,21 @@ export class SpecialPowersParent extends JSWindowActorParent {
         esModuleURI: "resource://testing-common/SpecialPowersParent.sys.mjs",
       },
     });
+    ChromeUtils.registerProcessActor("SpecialPowersProcessActor", {
+      child: {
+        esModuleURI:
+          "resource://testing-common/SpecialPowersProcessActor.sys.mjs",
+      },
+      parent: {
+        esModuleURI:
+          "resource://testing-common/SpecialPowersProcessActor.sys.mjs",
+      },
+    });
   }
 
   static unregisterActor() {
     ChromeUtils.unregisterWindowActor("SpecialPowers");
+    ChromeUtils.unregisterProcessActor("SpecialPowersProcessActor");
   }
 
   init() {
@@ -678,6 +689,11 @@ export class SpecialPowersParent extends JSWindowActorParent {
       }
     });
 
+    if (failures.length) {
+      // Because we can't reset prefs on the default branch, reset our baseline.
+      this.getBaselinePrefs();
+    }
+
     if (ignorePrefs.length > 1) {
       return failures;
     }
@@ -809,6 +825,8 @@ export class SpecialPowersParent extends JSWindowActorParent {
       { imports }
     );
 
+    // If more variables are made available, don't forget to update
+    // tools/lint/eslint/eslint-plugin-mozilla/lib/rules/import-content-task-globals.js.
     for (let [global, prop] of Object.entries({
       windowGlobalParent: "manager",
       browsingContext: "browsingContext",
@@ -830,7 +848,9 @@ export class SpecialPowersParent extends JSWindowActorParent {
    **/
   // eslint-disable-next-line complexity
   async receiveMessage(aMessage) {
-    let startTime = Cu.now();
+    // This newtab train-hop compatibility shim can be removed once Firefox 144
+    // makes it to the release channel.
+    let startTime = ChromeUtils.now?.() || Cu.now();
     // Try block so we can use a finally statement to add a profiler marker
     // despite all the return statements.
     try {
@@ -1145,6 +1165,7 @@ export class SpecialPowersParent extends JSWindowActorParent {
               }
             },
             actorParent: this.manager,
+            console,
           });
 
           // Evaluate the chrome script
@@ -1258,6 +1279,9 @@ export class SpecialPowersParent extends JSWindowActorParent {
           extension.on("test-eq", resultListener);
           extension.on("test-log", resultListener);
           extension.on("test-done", resultListener);
+          // Web Platform Test subtest started and finished events.
+          extension.on("test-task-start", resultListener);
+          extension.on("test-task-done", resultListener);
 
           extension.on("test-message", messageListener);
 

@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+include CrashReporterInitArgs;
 include GraphicsMessages;
 include MemoryReportTypes;
 include HangTypes;
@@ -16,7 +17,7 @@ include protocol PVRManager;
 include protocol PVideoBridge;
 include protocol PVsyncBridge;
 include protocol PUiCompositorController;
-include protocol PRemoteDecoderManager;
+include protocol PRemoteMediaManager;
 
 #if defined(MOZ_SANDBOX) && defined(MOZ_DEBUG) && defined(ENABLE_TESTS)
 include protocol PSandboxTesting;
@@ -79,7 +80,7 @@ parent:
   // Forward GPU process its endpoints to the VR process.
   async InitVR(Endpoint<PVRGPUChild> endpoint);
   // Called to update a gfx variable.
-  async UpdateVar(GfxVarUpdate var);
+  async UpdateVar(GfxVarUpdate[] var);
 
   async PreferenceUpdate(Pref pref);
   async ScreenInformationChanged();
@@ -89,7 +90,7 @@ parent:
   async NewContentCompositorManager(Endpoint<PCompositorManagerParent> endpoint, ContentParentId childId, uint32_t aNamespace);
   async NewContentImageBridge(Endpoint<PImageBridgeParent> endpoint, ContentParentId childId);
   async NewContentVRManager(Endpoint<PVRManagerParent> endpoint, ContentParentId childId);
-  async NewContentRemoteDecoderManager(Endpoint<PRemoteDecoderManagerParent> endpoint, ContentParentId childId);
+  async NewContentRemoteMediaManager(Endpoint<PRemoteMediaManagerParent> endpoint, ContentParentId childId);
 
   // Called to notify the GPU process of who owns a layersId.
   sync AddLayerTreeIdMapping(LayerTreeIdMapping mapping);
@@ -147,7 +148,7 @@ child:
   // Graphics errors, analogous to PContent::GraphicsError
   async GraphicsError(nsCString aError);
 
-  async InitCrashReporter(NativeThreadId threadId);
+  async InitCrashReporter(CrashReporterInitArgs aInitArgs);
 
   async CreateVRProcess();
   async ShutdownVRProcess();

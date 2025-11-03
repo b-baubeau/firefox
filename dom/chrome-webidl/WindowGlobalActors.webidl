@@ -8,6 +8,7 @@ interface URI;
 interface nsIDocShell;
 interface RemoteTab;
 interface nsIDOMProcessParent;
+interface nsIRFPTargetSetIDL;
 
 [Exposed=Window, ChromeOnly]
 interface WindowContext {
@@ -26,11 +27,18 @@ interface WindowContext {
   // True if this WindowContext is currently frozen in the BFCache.
   readonly attribute boolean isInBFCache;
 
-  // True if this window has registered a "beforeunload" event handler.
+  // True if this window has registered a "beforeunload" event handler, and/or
+  // if this context is top level and has registered a "navigate" event handler.
   readonly attribute boolean hasBeforeUnload;
 
   // True if the principal of this window is for a local ip address.
   readonly attribute boolean isLocalIP;
+
+  // True if the principal of this window has an active CloseWatcher
+  readonly attribute boolean hasActiveCloseWatcher;
+
+  // Request the windows CloseWatcher manager to close the top-most CloseWatcher
+  undefined processCloseRequest();
 
   readonly attribute boolean shouldResistFingerprinting;
 
@@ -43,7 +51,7 @@ interface WindowContext {
   // null, which means we are using default fingerprinting protection in the
   // context.
   [BinaryName="OverriddenFingerprintingSettingsWebIDL"]
-  readonly attribute unsigned long long? overriddenFingerprintingSettings;
+  readonly attribute nsIRFPTargetSetIDL? overriddenFingerprintingSettings;
 
   /**
    * Partially determines whether script execution is allowed in this
@@ -177,6 +185,7 @@ interface WindowGlobalChild {
   readonly attribute boolean isInProcess;
   readonly attribute BrowsingContext browsingContext;
   readonly attribute WindowContext windowContext;
+  readonly attribute WindowProxy? contentWindow;
 
   readonly attribute boolean isCurrentGlobal;
 

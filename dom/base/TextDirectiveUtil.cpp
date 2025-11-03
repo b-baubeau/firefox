@@ -4,6 +4,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 #include "TextDirectiveUtil.h"
+
+#include "ContentIterator.h"
+#include "Document.h"
+#include "Text.h"
+#include "fragmentdirectives_ffi_generated.h"
+#include "mozilla/ContentIterator.h"
+#include "mozilla/ResultVariant.h"
+#include "mozilla/SelectionMovementUtils.h"
+#include "mozilla/intl/WordBreaker.h"
 #include "nsComputedDOMStyle.h"
 #include "nsDOMAttributeMap.h"
 #include "nsFind.h"
@@ -15,14 +24,41 @@
 #include "nsRange.h"
 #include "nsString.h"
 #include "nsTArray.h"
-#include "Document.h"
-#include "fragmentdirectives_ffi_generated.h"
-#include "Text.h"
-#include "mozilla/intl/WordBreaker.h"
-#include "mozilla/SelectionMovementUtils.h"
+#include "nsUnicharUtils.h"
 
 namespace mozilla::dom {
-LazyLogModule sFragmentDirectiveLog("FragmentDirective");
+LazyLogModule gFragmentDirectiveLog("FragmentDirective");
+
+/* static */
+Result<nsString, ErrorResult> TextDirectiveUtil::RangeContentAsString(
+    AbstractRange* aRange) {
+  nsString content;
+  if (!aRange || aRange->Collapsed()) {
+    return content;
+  }
+  UnsafePreContentIterator iter;
+  nsresult rv = iter.Init(aRange);
+  if (NS_FAILED(rv)) {
+    return Err(ErrorResult(rv));
+  }
+  for (; !iter.IsDone(); iter.Next()) {
+    nsINode* current = iter.GetCurrentNode();
+    if (!TextDirectiveUtil::NodeIsVisibleTextNode(*current) ||
+        TextDirectiveUtil::NodeIsPartOfNonSearchableSubTree(*current)) {
+      continue;
+    }
+    const uint32_t startOffset =
+        current == aRange->GetStartContainer() ? aRange->StartOffset() : 0;
+    const uint32_t endOffset =
+        std::min(current == aRange->GetEndContainer() ? aRange->EndOffset()
+                                                      : current->Length(),
+                 current->Length());
+    const Text* text = Text::FromNode(current);
+    text->DataBuffer().AppendTo(content, startOffset, endOffset - startOffset);
+  }
+  content.CompressWhitespace();
+  return content;
+}
 
 /* static */ bool TextDirectiveUtil::NodeIsVisibleTextNode(
     const nsINode& aNode) {
@@ -35,53 +71,29 @@ LazyLogModule sFragmentDirectiveLog("FragmentDirective");
 }
 
 /* static */ RefPtr<nsRange> TextDirectiveUtil::FindStringInRange(
-    nsRange* aSearchRange, const nsAString& aQuery, bool aWordStartBounded,
-    bool aWordEndBounded) {
-  MOZ_ASSERT(aSearchRange);
-  TEXT_FRAGMENT_LOG("query='%s', wordStartBounded='%d', wordEndBounded='%d'.\n",
-                    NS_ConvertUTF16toUTF8(aQuery).Data(), aWordStartBounded,
+    nsFind* aFinder, const RangeBoundary& aSearchStart,
+    const RangeBoundary& aSearchEnd, const nsAString& aQuery,
+    bool aWordStartBounded, bool aWordEndBounded) {
+  MOZ_DIAGNOSTIC_ASSERT(aFinder);
+  TEXT_FRAGMENT_LOG("query='{}', wordStartBounded='{}', wordEndBounded='{}'.\n",
+                    NS_ConvertUTF16toUTF8(aQuery), aWordStartBounded,
                     aWordEndBounded);
-  RefPtr<nsFind> finder = new nsFind();
-  finder->SetWordStartBounded(aWordStartBounded);
-  finder->SetWordEndBounded(aWordEndBounded);
-  finder->SetCaseSensitive(false);
-  RefPtr<nsRange> searchRangeStart = nsRange::Create(
-      aSearchRange->StartRef(), aSearchRange->StartRef(), IgnoreErrors());
-  RefPtr<nsRange> searchRangeEnd = nsRange::Create(
-      aSearchRange->EndRef(), aSearchRange->EndRef(), IgnoreErrors());
-  RefPtr<nsRange> result;
-  Unused << finder->Find(aQuery, aSearchRange, searchRangeStart, searchRangeEnd,
-                         getter_AddRefs(result));
+  aFinder->SetWordStartBounded(aWordStartBounded);
+  aFinder->SetWordEndBounded(aWordEndBounded);
+  aFinder->SetCaseSensitive(false);
+  RefPtr<nsRange> result =
+      aFinder->FindFromRangeBoundaries(aQuery, aSearchStart, aSearchEnd);
   if (!result || result->Collapsed()) {
-    TEXT_FRAGMENT_LOG("Did not find query '%s'",
-                      NS_ConvertUTF16toUTF8(aQuery).Data());
+    TEXT_FRAGMENT_LOG("Did not find query '{}'", NS_ConvertUTF16toUTF8(aQuery));
   } else {
     auto rangeToString = [](nsRange* range) -> nsCString {
       nsString rangeString;
       range->ToString(rangeString, IgnoreErrors());
       return NS_ConvertUTF16toUTF8(rangeString);
     };
-    TEXT_FRAGMENT_LOG("find returned '%s'", rangeToString(result).Data());
+    TEXT_FRAGMENT_LOG("find returned '{}'", rangeToString(result));
   }
   return result;
-}
-
-/* static */ RangeBoundary TextDirectiveUtil::MoveRangeBoundaryOneWord(
-    const RangeBoundary& aRangeBoundary, TextScanDirection aDirection) {
-  MOZ_ASSERT(aRangeBoundary.IsSetAndValid());
-  PeekOffsetOptions options = {PeekOffsetOption::JumpLines,
-                               PeekOffsetOption::StopAtScroller,
-                               PeekOffsetOption::IsKeyboardSelect};
-  Result<RangeBoundary, nsresult> newBoundary =
-      SelectionMovementUtils::MoveRangeBoundaryToSomewhere(
-          aRangeBoundary,
-          aDirection == TextScanDirection::Left ? nsDirection::eDirPrevious
-                                                : nsDirection::eDirNext,
-          aDirection == TextScanDirection::Left ? CaretAssociationHint::Before
-                                                : CaretAssociationHint::After,
-          intl::BidiEmbeddingLevel::DefaultLTR(),
-          nsSelectionAmount::eSelectWord, options);
-  return newBoundary.unwrapOr({});
 }
 
 /* static */ bool TextDirectiveUtil::IsWhitespaceAtPosition(const Text* aText,
@@ -89,14 +101,14 @@ LazyLogModule sFragmentDirectiveLog("FragmentDirective");
   if (!aText || aText->Length() == 0 || aPos >= aText->Length()) {
     return false;
   }
-  const nsTextFragment& frag = aText->TextFragment();
+  const CharacterDataBuffer& characterDataBuffer = aText->DataBuffer();
   const char NBSP_CHAR = char(0xA0);
-  if (frag.Is2b()) {
-    const char16_t* content = frag.Get2b();
+  if (characterDataBuffer.Is2b()) {
+    const char16_t* content = characterDataBuffer.Get2b();
     return IsSpaceCharacter(content[aPos]) ||
            content[aPos] == char16_t(NBSP_CHAR);
   }
-  const char* content = frag.Get1b();
+  const char* content = characterDataBuffer.Get1b();
   return IsSpaceCharacter(content[aPos]) || content[aPos] == NBSP_CHAR;
 }
 
@@ -144,6 +156,7 @@ LazyLogModule sFragmentDirectiveLog("FragmentDirective");
   const StyleDisplay& styleDisplay = computedStyle->StyleDisplay()->mDisplay;
   return styleDisplay == StyleDisplay::Block ||
          styleDisplay == StyleDisplay::Table ||
+         styleDisplay == StyleDisplay::TableCell ||
          styleDisplay == StyleDisplay::FlowRoot ||
          styleDisplay == StyleDisplay::Grid ||
          styleDisplay == StyleDisplay::Flex || styleDisplay.IsListItem();
@@ -176,37 +189,6 @@ LazyLogModule sFragmentDirectiveLog("FragmentDirective");
     }
   } while ((node = node->GetParentOrShadowHostNode()));
   return false;
-}
-
-/* static */ bool TextDirectiveUtil::IsAtWordBoundary(const nsAString& aText,
-                                                      uint32_t aPosition) {
-  const intl::WordRange wordRange =
-      intl::WordBreaker::FindWord(aText, aPosition);
-  return wordRange.mBegin == aPosition || wordRange.mEnd == aPosition;
-}
-
-/* static */ RangeBoundary TextDirectiveUtil::GetBoundaryPointAtIndex(
-    uint32_t aIndex, const nsTArray<RefPtr<Text>>& aTextNodeList,
-    IsEndIndex aIsEndIndex) {
-  // 1. Let counted be 0.
-  uint32_t counted = 0;
-  // 2. For each curNode of nodes:
-  for (Text* curNode : aTextNodeList) {
-    // 2.1. Let nodeEnd be counted + curNode’s length.
-    uint32_t nodeEnd = counted + curNode->Length();
-    // 2.2. If isEnd is true, add 1 to nodeEnd.
-    if (aIsEndIndex == IsEndIndex::Yes) {
-      ++nodeEnd;
-    }
-    // 2.3. If nodeEnd is greater than index then:
-    if (nodeEnd > aIndex) {
-      // 2.3.1. Return the boundary point (curNode, index − counted).
-      return RangeBoundary(curNode->AsNode(), aIndex - counted);
-    }
-    // 2.4. Increment counted by curNode’s length.
-    counted += curNode->Length();
-  }
-  return {};
 }
 
 /* static */ void TextDirectiveUtil::AdvanceStartToNextNonWhitespacePosition(
@@ -250,6 +232,39 @@ LazyLogModule sFragmentDirectiveLog("FragmentDirective");
 
     aRange.SetStart(node, offset + 1);
   }
+}
+// https://wicg.github.io/scroll-to-text-fragment/#find-a-range-from-a-text-directive
+// Steps 2.2.3, 2.3.4
+/* static */
+RangeBoundary TextDirectiveUtil::MoveToNextBoundaryPoint(
+    const RangeBoundary& aPoint) {
+  MOZ_DIAGNOSTIC_ASSERT(aPoint.IsSetAndValid());
+  Text* node = Text::FromNode(aPoint.GetContainer());
+  MOZ_ASSERT(node);
+  uint32_t pos =
+      *aPoint.Offset(RangeBoundary::OffsetFilter::kValidOrInvalidOffsets);
+  if (!node) {
+    return RangeBoundary{};
+  }
+  ++pos;
+  if (pos < node->Length() &&
+      node->GetCharacterDataBuffer()->IsLowSurrogateFollowingHighSurrogateAt(
+          pos)) {
+    ++pos;
+  }
+  return {node, pos};
+}
+
+/* static */ bool TextDirectiveUtil::WordIsJustWhitespaceOrPunctuation(
+    const nsAString& aString, uint32_t aWordBegin, uint32_t aWordEnd) {
+  MOZ_ASSERT(aWordEnd <= aString.Length());
+  MOZ_ASSERT(aWordBegin < aWordEnd);
+
+  auto word = aString.View().substr(aWordBegin, aWordEnd - aWordBegin);
+  return std::all_of(word.cbegin(), word.cend(), [](const char16_t ch) {
+    return nsContentUtils::IsHTMLWhitespaceOrNBSP(ch) ||
+           mozilla::IsPunctuationForWordSelect(ch);
+  });
 }
 
 }  // namespace mozilla::dom

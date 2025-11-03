@@ -141,7 +141,9 @@ def split_raptor_subtests(config, tests):
         # test job for every subtest (i.e. split out each page-load URL into its own job)
         subtests = test["raptor"].pop("subtests", None)
         if not subtests:
-            if "macosx1400" not in test["test-platform"]:
+            if all(
+                p not in test["test-platform"] for p in ("macosx1400", "macosx1500")
+            ):
                 yield test
             continue
 
@@ -175,6 +177,7 @@ def handle_keyed_by(config, tests):
         "run-on-projects",
         "target",
         "tier",
+        "mozharness.extra-options",
     ]
     for test in tests:
         for field in fields:
@@ -361,10 +364,15 @@ def add_extra_options(config, tests):
                     "--test-url-params={}".format(param.replace(" ", ""))
                 )
 
-        if "android-hw-p6" in test_platform or "android-hw-s24" in test_platform:
-            if "--power-test" not in extra_options:
-                extra_options.append("--power-test")
-        elif "android-hw-a55" in test_platform and "tp6" in test["test-name"]:
+        if (
+            ("android-hw-p6" in test_platform or "android-hw-s24" in test_platform)
+            and "speedometer-" not in test["test-name"]
+            # Bug 1943674 resolve why --power-test causes permafails on certain mobile platforms and browsers
+        ) or (
+            "android-hw-a55" in test_platform
+            and any(t in test["test-name"] for t in ("tp6", "speedometer3"))
+            # Bug 1919024 remove tp6 and sp3 restrictions once benchmark parsing is done in the support scripts
+        ):
             if "--power-test" not in extra_options:
                 extra_options.append("--power-test")
         elif "windows" in test_platform and any(
@@ -440,4 +448,78 @@ def setup_lull_schedule(config, tasks):
             # so that it can be accessible through mozci
             lull_schedule = attrs.pop("lull-schedule")
             task.setdefault("extra", {})["lull-schedule"] = lull_schedule
+        yield task
+
+
+@task_transforms.add
+def setup_internal_artifacts(config, tasks):
+    for task in tasks:
+        if (
+            task["worker"]["os"] == "linux-bitbar"
+            or task["worker"]["os"] == "linux-lambda"
+        ):
+            task["worker"].setdefault("artifacts", []).append(
+                {
+                    "name": "perftest",
+                    "path": "workspace/build/perftest",
+                    "type": "directory",
+                }
+            )
+        else:
+            task["worker"].setdefault("artifacts", []).append(
+                {
+                    "name": "perftest",
+                    "path": "build/perftest",
+                    "type": "directory",
+                }
+            )
+        yield task
+
+
+@task_transforms.add
+def select_tasks_to_lambda(config, tasks):
+    """
+    all motionmark tests
+    unity-webgl test
+    all non-power-testing youtube-playback tests
+    all vpl (video-playback-latency) tests
+    all pageload tests (ideally fenix/CaR/ChR)
+
+    """
+    tests_to_run_at_lambdatest = [
+        "motionmark-1-3",
+        "motionmark-htmlsuite-1-3",
+        "unity-webgl",
+        "video-playback-latency",
+        "youtube-playback-av1-sfr",
+        "youtube-playback-hfr",
+        "youtube-playback-vp9-sfr",
+        "tp6m",
+    ]
+
+    for task in tasks:
+        if "android" in task["label"] and "a55" in task["label"]:
+            if any([t in task["label"] for t in tests_to_run_at_lambdatest]):
+                if task["worker-type"] == "t-bitbar-gw-perf-a55":
+                    task["tags"]["os"] = "linux-lambda"
+                    task["worker"]["os"] = "linux-lambda"
+                    task["worker-type"] = "t-lambda-perf-a55"
+                    task["worker"]["env"][
+                        "TASKCLUSTER_WORKER_TYPE"
+                    ] = "t-lambda-perf-a55"
+                    cmds = []
+                    for cmd in task["worker"]["command"]:
+                        # Bug 1981862 - issues with condprof setup @ lambdatest
+                        cmds.append(
+                            [
+                                c.replace(
+                                    "/builds/taskcluster/script.py",
+                                    "/home/ltuser/taskcluster/script.py",
+                                )
+                                for c in cmd
+                                if not c.startswith("--conditioned-profile")
+                            ]
+                        )
+                    task["worker"]["command"] = cmds
+                    task["worker"]["env"]["DISABLE_USB_POWER_METER_RESET"] = "1"
         yield task

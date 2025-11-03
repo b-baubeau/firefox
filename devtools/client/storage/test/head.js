@@ -4,7 +4,7 @@
 
 "use strict";
 
-/* eslint no-unused-vars: [2, {"vars": "local"}] */
+/* eslint no-unused-vars: [2, {"vars": "local", caughtErrors: "none"}] */
 /* import-globals-from ../../shared/test/shared-head.js */
 
 // Sometimes HTML pages have a `clear` function that cleans up the storage they
@@ -13,34 +13,34 @@
 // do this registration before importing `shared-head`, since declaration
 // order matters.
 registerCleanupFunction(async () => {
-  const browser = gBrowser.selectedBrowser;
-  const contexts = browser.browsingContext.getAllBrowsingContextsInSubtree();
-  for (const context of contexts) {
-    await SpecialPowers.spawn(context, [], async () => {
-      const win = content.wrappedJSObject;
-
-      // Some windows (e.g., about: URLs) don't have storage available
-      try {
-        win.localStorage.clear();
-        win.sessionStorage.clear();
-      } catch (ex) {
-        // ignore
-      }
-
-      if (win.clear) {
-        // Do not get hung into win.clear() forever
-        await Promise.race([
-          new Promise(r => win.setTimeout(r, 10000)),
-          win.clear(),
-        ]);
-      }
-    });
-  }
-
   Services.cookies.removeAll();
 
   // Close tabs and force memory collection to happen
   while (gBrowser.tabs.length > 1) {
+    const browser = gBrowser.selectedBrowser;
+    const contexts = browser.browsingContext.getAllBrowsingContextsInSubtree();
+    for (const context of contexts) {
+      await SpecialPowers.spawn(context, [], async () => {
+        const win = content.wrappedJSObject;
+
+        // Some windows (e.g., about: URLs) don't have storage available
+        try {
+          win.localStorage.clear();
+          win.sessionStorage.clear();
+        } catch (ex) {
+          // ignore
+        }
+
+        if (win.clear) {
+          // Do not get hung into win.clear() forever
+          await Promise.race([
+            new Promise(r => win.setTimeout(r, 10000)),
+            win.clear(),
+          ]);
+        }
+      });
+    }
+
     await closeTabAndToolbox(gBrowser.selectedTab);
   }
   forceCollections();
@@ -595,6 +595,21 @@ function getRowValues(id, includeHidden = false) {
 }
 
 /**
+ * Get the row element for a given id
+ *
+ * @param  {String}  id
+ *         The uniqueId of the given row.
+ * @returns {Element|null}
+ */
+function getRowItem(id) {
+  const doc = gPanelWindow.document;
+  const table = gUI.table;
+  return doc.querySelector(
+    `.table-widget-column#${table.uniqueId} .table-widget-cell[value='${id}']`
+  );
+}
+
+/**
  * Get cells for a row.
  *
  * @param  {String}  id
@@ -606,15 +621,8 @@ function getRowValues(id, includeHidden = false) {
  *         An object of column names to cells for the given row.
  */
 function getRowCells(id, includeHidden = false) {
-  const doc = gPanelWindow.document;
   const table = gUI.table;
-  const item = doc.querySelector(
-    ".table-widget-column#" +
-      table.uniqueId +
-      " .table-widget-cell[value='" +
-      id +
-      "']"
-  );
+  const item = getRowItem(id);
 
   if (!item) {
     ok(
@@ -1008,13 +1016,13 @@ function sidebarToggleVisible() {
 function sidebarParseTreeVisible(state) {
   if (state) {
     Assert.greater(
-      gUI.view._currHierarchy.size,
+      gUI.view._testOnlyHierarchy.size,
       2,
       "Parse tree should be visible."
     );
   } else {
     Assert.lessOrEqual(
-      gUI.view._currHierarchy.size,
+      gUI.view._testOnlyHierarchy.size,
       2,
       "Parse tree should not be visible."
     );

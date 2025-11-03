@@ -45,28 +45,24 @@ Atomic<size_t> MappingReporter::mapped;
 
 NS_IMPL_ISUPPORTS(MappingReporter, nsIMemoryReporter)
 
-static void RegisterMemoryReporter() {
+static void RegisterMappingMemoryReporter() {
   static Atomic<bool> registered;
   if (registered.compareExchange(false, true)) {
     RegisterStrongMemoryReporter(new MappingReporter());
   }
 }
 
-MappingBase::MappingBase() { RegisterMemoryReporter(); }
+MappingBase::MappingBase() = default;
 
-MappingBase::~MappingBase() {
-  if (IsValid()) {
-    Platform::Unmap(mMemory, mSize);
-
-    MOZ_ASSERT(MappingReporter::mapped >= mSize,
-               "Can't unmap more than mapped");
-    MappingReporter::mapped -= mSize;
-    mMemory = nullptr;
-    mSize = 0;
-  }
+MappingBase& MappingBase::operator=(MappingBase&& aOther) {
+  // Swap members with `aOther`, and unmap that mapping.
+  std::swap(aOther.mMemory, mMemory);
+  std::swap(aOther.mSize, mSize);
+  aOther.Unmap();
+  return *this;
 }
 
-void* MappingBase::Data() const {
+void* MappingBase::Address() const {
 #ifdef FUZZING
   return SharedMemoryFuzzer::MutateSharedMemory(mMemory, mSize);
 #else
@@ -74,54 +70,109 @@ void* MappingBase::Data() const {
 #endif
 }
 
-LeakedMapping MappingBase::release() && {
-  // NOTE: this doesn't reduce gShmemMapped since it _is_ still mapped memory
-  // (and will be until the process terminates).
-  return LeakedMapping{static_cast<uint8_t*>(std::exchange(mMemory, nullptr)),
-                       std::exchange(mSize, 0)};
-}
-
 bool MappingBase::Map(const HandleBase& aHandle, void* aFixedAddress,
                       bool aReadOnly) {
+  // Invalid handles will fail and result in an invalid mapping.
+  if (!aHandle) {
+    return false;
+  }
   // Verify that the handle size can be stored as a mapping size first
   // (otherwise it won't be possible to map in the address space and the Map
   // call will fail).
   CheckedInt<size_t> checkedSize(aHandle.Size());
   if (!checkedSize.isValid()) {
-    MOZ_LOG_FMT(gSharedMemoryLog, LogLevel::Warning,
+    MOZ_LOG_FMT(gSharedMemoryLog, LogLevel::Error,
                 "handle size to map exceeds address space size");
     return false;
   }
 
-  if (auto mem = Platform::Map(aHandle, aFixedAddress, aReadOnly)) {
+  return MapSubregion(aHandle, /* aOffset */ 0, checkedSize.value(),
+                      aFixedAddress, aReadOnly);
+}
+
+bool MappingBase::MapSubregion(const HandleBase& aHandle, uint64_t aOffset,
+                               size_t aSize, void* aFixedAddress,
+                               bool aReadOnly) {
+  CheckedInt<uint64_t> endOffset(aOffset);
+  endOffset += aSize;
+  if (!endOffset.isValid() || endOffset.value() > aHandle.Size()) {
+    MOZ_LOG_FMT(gSharedMemoryLog, LogLevel::Error,
+                "cannot map region exceeding aHandle.Size()");
+    return false;
+  }
+
+  RegisterMappingMemoryReporter();
+
+  if (auto mem =
+          Platform::Map(aHandle, aOffset, aSize, aFixedAddress, aReadOnly)) {
     mMemory = *mem;
-    mSize = checkedSize.value();
+    mSize = aSize;
     MappingReporter::mapped += mSize;
     return true;
   }
   return false;
 }
 
-Mapping::Mapping(const Handle& aHandle, void* aFixedAddress) {
+void MappingBase::Unmap() {
+  if (IsValid()) {
+    Platform::Unmap(mMemory, mSize);
+
+    MOZ_ASSERT(MappingReporter::mapped >= mSize,
+               "Can't unmap more than mapped");
+    MappingReporter::mapped -= mSize;
+  }
+  mMemory = nullptr;
+  mSize = 0;
+}
+
+std::tuple<void*, size_t> MappingBase::Release() && {
+  // NOTE: this doesn't reduce gShmemMapped since it _is_ still mapped memory
+  // (and will be until the process terminates).
+  return std::make_tuple(std::exchange(mMemory, nullptr),
+                         std::exchange(mSize, 0));
+}
+
+MutableOrReadOnlyMapping::Mapping(const MutableHandle& aHandle,
+                                  void* aFixedAddress)
+    : mReadOnly(false) {
   Map(aHandle, aFixedAddress, false);
 }
 
-ReadOnlyMapping::ReadOnlyMapping(const ReadOnlyHandle& aHandle,
-                                 void* aFixedAddress) {
+MutableOrReadOnlyMapping::Mapping(const ReadOnlyHandle& aHandle,
+                                  void* aFixedAddress)
+    : mReadOnly(true) {
   Map(aHandle, aFixedAddress, true);
 }
 
-FreezableMapping::FreezableMapping(FreezableHandle&& aHandle,
-                                   void* aFixedAddress) {
-  if (Map(aHandle, aFixedAddress, false)) {
-    mHandle = std::move(aHandle);
-  }
+MutableOrReadOnlyMapping::Mapping(MutableMapping&& aMapping)
+    : MappingData(std::move(aMapping)), mReadOnly(false) {}
+
+MutableOrReadOnlyMapping::Mapping(ReadOnlyMapping&& aMapping)
+    : MappingData(std::move(aMapping)), mReadOnly(true) {}
+
+// We still store the handle if `Map` fails: the user may want to get it back
+// (for instance, if fixed-address mapping doesn't work they may try mapping
+// without one).
+FreezableMapping::Mapping(FreezableHandle&& aHandle, void* aFixedAddress)
+    : mHandle(std::move(aHandle)) {
+  Map(mHandle, aFixedAddress, false);
 }
 
-std::tuple<Mapping, ReadOnlyHandle> FreezableMapping::Freeze() && {
+FreezableMapping::Mapping(FreezableHandle&& aHandle, uint64_t aOffset,
+                          size_t aSize, void* aFixedAddress)
+    : mHandle(std::move(aHandle)) {
+  MapSubregion(mHandle, aOffset, aSize, aFixedAddress, false);
+}
+
+ReadOnlyHandle FreezableMapping::Freeze() && {
+  return std::move(*this).Unmap().Freeze();
+}
+
+std::tuple<ReadOnlyHandle, MutableMapping>
+FreezableMapping::FreezeWithMutableMapping() && {
   auto handle = std::move(mHandle);
-  return std::make_tuple(std::move(*this).ConvertTo<Mapping>(),
-                         std::move(handle).Freeze());
+  return std::make_tuple(std::move(handle).Freeze(),
+                         ConvertMappingTo<Type::Mutable>(std::move(*this)));
 }
 
 FreezableHandle FreezableMapping::Unmap() && {
@@ -130,20 +181,24 @@ FreezableHandle FreezableMapping::Unmap() && {
   return handle;
 }
 
+bool LocalProtect(char* aAddr, size_t aSize, Access aAccess) {
+  return Platform::Protect(aAddr, aSize, aAccess);
+}
+
 void* FindFreeAddressSpace(size_t aSize) {
   return Platform::FindFreeAddressSpace(aSize);
 }
 
 size_t SystemPageSize() { return Platform::PageSize(); }
 
+size_t SystemAllocationGranularity() {
+  return Platform::AllocationGranularity();
+}
+
 size_t PageAlignedSize(size_t aMinimum) {
   const size_t pageSize = Platform::PageSize();
   size_t nPagesNeeded = size_t(ceil(double(aMinimum) / double(pageSize)));
   return pageSize * nPagesNeeded;
-}
-
-bool Protect(char* aAddr, size_t aSize, Access aAccess) {
-  return Platform::Protect(aAddr, aSize, aAccess);
 }
 
 }  // namespace mozilla::ipc::shared_memory

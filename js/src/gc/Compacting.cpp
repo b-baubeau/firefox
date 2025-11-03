@@ -275,19 +275,18 @@ static void RelocateCell(Zone* zone, TenuredCell* src, AllocKind thingKind,
   dst->copyMarkBitsFrom(src);
 
   // Poison the source cell contents except for the forwarding flag and pointer
-  // which will be stored in the first word. We can't do this for native object
-  // with fixed elements because this would overwrite the element flags and
-  // these are needed when updating COW elements referred to by other objects.
+  // which will be stored in the first word. We can't do this for buffer
+  // allocations as these can be used as native object dynamic elements and this
+  // would overwrite the elements flags which are needed when updating the
+  // dynamic elements pointer.
 #ifdef DEBUG
-  JSObject* srcObj = IsObjectAllocKind(thingKind)
-                         ? static_cast<JSObject*>(static_cast<Cell*>(src))
-                         : nullptr;
-  bool doNotPoison =
-      srcObj && ((srcObj->is<NativeObject>() &&
-                  srcObj->as<NativeObject>().hasFixedElements()) ||
-                 (srcObj->is<WasmArrayObject>() &&
-                  srcObj->as<WasmArrayObject>().isDataInline()));
-  if (!doNotPoison) {
+  bool poison = true;
+  if (IsObjectAllocKind(thingKind)) {
+    JSObject* srcObj = static_cast<JSObject*>(static_cast<Cell*>(src));
+    poison = !(srcObj->is<WasmArrayObject>() &&
+               srcObj->as<WasmArrayObject>().isDataInline());
+  }
+  if (poison) {
     AlwaysPoison(reinterpret_cast<uint8_t*>(src) + sizeof(uintptr_t),
                  JS_MOVED_TENURED_PATTERN, thingSize - sizeof(uintptr_t),
                  MemCheckKind::MakeNoAccess);
@@ -387,7 +386,7 @@ bool ArenaLists::relocateArenas(Arena*& relocatedListOut, JS::GCReason reason,
   clearFreeLists();
 
   if (ShouldRelocateAllArenas(reason)) {
-    zone_->prepareForCompacting();
+    zone_->prepareForMovingGC();
     for (auto kind : allocKindsToRelocate) {
       ArenaList& al = arenaList(kind);
       Arena* allArenas = al.release();
@@ -408,7 +407,7 @@ bool ArenaLists::relocateArenas(Arena*& relocatedListOut, JS::GCReason reason,
       return false;
     }
 
-    zone_->prepareForCompacting();
+    zone_->prepareForMovingGC();
     for (auto kind : allocKindsToRelocate) {
       if (rangeToRelocate[kind].first) {
         ArenaList& al = arenaList(kind);
@@ -431,7 +430,7 @@ bool GCRuntime::relocateArenas(Zone* zone, JS::GCReason reason,
   MOZ_ASSERT(!zone->isPreservingCode());
   MOZ_ASSERT(canRelocateZone(zone));
 
-  js::CancelOffThreadIonCompile(rt, JS::Zone::Compact);
+  js::CancelOffThreadCompile(rt, JS::Zone::Compact);
 
   if (!zone->arenas.relocateArenas(relocatedListOut, reason, sliceBudget,
                                    stats())) {
@@ -464,14 +463,10 @@ MovingTracer::MovingTracer(JSRuntime* rt)
 template <typename T>
 inline void MovingTracer::onEdge(T** thingp, const char* name) {
   T* thing = *thingp;
-  if (thing->runtimeFromAnyThread() == runtime() && IsForwarded(thing)) {
+  if (IsForwarded(thing)) {
+    MOZ_ASSERT(thing->runtimeFromAnyThread() == runtime());
     *thingp = Forwarded(thing);
   }
-}
-
-void Zone::prepareForCompacting() {
-  JS::GCContext* gcx = runtimeFromMainThread()->gcContext();
-  discardJitCode(gcx);
 }
 
 void GCRuntime::sweepZoneAfterCompacting(MovingTracer* trc, Zone* zone) {
@@ -480,6 +475,7 @@ void GCRuntime::sweepZoneAfterCompacting(MovingTracer* trc, Zone* zone) {
   zone->traceWeakMaps(trc);
   zone->sweepObjectsWithWeakPointers(trc);
 
+  // Must happen after tracing weak maps above.
   traceWeakFinalizationObserverEdges(trc, zone);
 
   for (auto* cache : zone->weakCaches()) {
@@ -747,20 +743,26 @@ static constexpr AllocKinds UpdatePhaseOne{AllocKind::SCRIPT,
 static constexpr AllocKinds UpdatePhaseTwo{AllocKind::FUNCTION,
                                            AllocKind::FUNCTION_EXTENDED,
                                            AllocKind::OBJECT0,
+                                           AllocKind::OBJECT0_FOREGROUND,
                                            AllocKind::OBJECT0_BACKGROUND,
                                            AllocKind::OBJECT2,
+                                           AllocKind::OBJECT2_FOREGROUND,
                                            AllocKind::OBJECT2_BACKGROUND,
                                            AllocKind::ARRAYBUFFER4,
                                            AllocKind::OBJECT4,
+                                           AllocKind::OBJECT4_FOREGROUND,
                                            AllocKind::OBJECT4_BACKGROUND,
                                            AllocKind::ARRAYBUFFER8,
                                            AllocKind::OBJECT8,
+                                           AllocKind::OBJECT8_FOREGROUND,
                                            AllocKind::OBJECT8_BACKGROUND,
                                            AllocKind::ARRAYBUFFER12,
                                            AllocKind::OBJECT12,
+                                           AllocKind::OBJECT12_FOREGROUND,
                                            AllocKind::OBJECT12_BACKGROUND,
                                            AllocKind::ARRAYBUFFER16,
                                            AllocKind::OBJECT16,
+                                           AllocKind::OBJECT16_FOREGROUND,
                                            AllocKind::OBJECT16_BACKGROUND};
 
 void GCRuntime::updateAllCellPointers(MovingTracer* trc, Zone* zone) {
@@ -900,11 +902,14 @@ void GCRuntime::clearRelocatedArenasWithoutUnlocking(Arena* arenaList,
     //  - if they were allocated since the start of the GC.
     bool allArenasRelocated = ShouldRelocateAllArenas(reason);
     bool updateRetainedSize = !allArenasRelocated && !arena->isNewlyCreated();
-    arena->zone()->gcHeapSize.removeBytes(ArenaSize, updateRetainedSize,
-                                          heapSize);
+    Zone* zone = arena->zone();
+    zone->gcHeapSize.removeBytes(ArenaSize, updateRetainedSize, heapSize);
+
+    // There is no atom marking bitmap index to free.
+    MOZ_ASSERT(!zone->isAtomsZone());
 
     // Release the arena but don't return it to the chunk yet.
-    arena->release(this, &lock);
+    arena->release();
   }
 }
 

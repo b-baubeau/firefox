@@ -10,10 +10,12 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   ASRouterTargeting: "resource:///modules/asrouter/ASRouterTargeting.sys.mjs",
+  ContentAnalysisUtils: "resource://gre/modules/ContentAnalysisUtils.sys.mjs",
   EveryWindow: "resource:///modules/EveryWindow.sys.mjs",
-  ExperimentAPI: "resource://nimbus/ExperimentAPI.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
   PrefUtils: "resource://normandy/lib/PrefUtils.sys.mjs",
+  SidebarManager:
+    "moz-src:///browser/components/sidebar/SidebarManager.sys.mjs",
 });
 ChromeUtils.defineLazyGetter(
   lazy,
@@ -29,23 +31,17 @@ XPCOMUtils.defineLazyPreferenceGetter(
 );
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
-  "chatHideFromLabs",
-  "browser.ml.chat.hideFromLabs",
-  false
-);
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "chatHideLabsShortcuts",
-  "browser.ml.chat.hideLabsShortcuts",
-  false
-);
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
   "chatHideLocalhost",
   "browser.ml.chat.hideLocalhost",
   null,
   reorderChatProviders
 );
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "chatMaxLength",
+  "browser.ml.chat.maxLength"
+);
+XPCOMUtils.defineLazyPreferenceGetter(lazy, "chatMenu", "browser.ml.chat.menu");
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
   "chatNimbus",
@@ -56,6 +52,12 @@ XPCOMUtils.defineLazyPreferenceGetter(
   "chatOpenSidebarOnProviderChange",
   "browser.ml.chat.openSidebarOnProviderChange",
   true
+);
+XPCOMUtils.defineLazyPreferenceGetter(lazy, "chatPage", "browser.ml.chat.page");
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "chatPageMenuBadge",
+  "browser.ml.chat.page.menuBadge"
 );
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
@@ -73,7 +75,7 @@ XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
   "chatProviders",
   "browser.ml.chat.providers",
-  "claude,chatgpt,gemini,huggingchat,lechat",
+  "claude,chatgpt,copilot,gemini,lechat",
   reorderChatProviders
 );
 XPCOMUtils.defineLazyPreferenceGetter(
@@ -118,14 +120,8 @@ export const GenAI = {
     [
       "https://claude.ai/new",
       {
-        choiceIds: [
-          "genai-onboarding-claude-generate",
-          "genai-onboarding-claude-analyze",
-          "genai-onboarding-claude-price",
-        ],
+        iconUrl: "chrome://browser/content/genai/assets/brands/claude.svg",
         id: "claude",
-        learnId: "genai-onboarding-claude-learn",
-        learnLink: "https://www.anthropic.com/claude",
         link1:
           "https://www.anthropic.com/legal/archive/6370fb23-12ed-41d9-a4a2-28866dee3105",
         link2:
@@ -133,106 +129,77 @@ export const GenAI = {
         link3:
           "https://www.anthropic.com/legal/archive/628feec9-7df9-4d38-bc69-fbf104df47b0",
         linksId: "genai-settings-chat-claude-links",
+        maxLength: 14150,
         name: "Anthropic Claude",
-        maxLength: 15020,
         tooltipId: "genai-onboarding-claude-tooltip",
       },
     ],
     [
       "https://chatgpt.com",
       {
-        choiceIds: [
-          "genai-onboarding-chatgpt-generate",
-          "genai-onboarding-chatgpt-analyze",
-          "genai-onboarding-chatgpt-price",
-        ],
+        iconUrl: "chrome://browser/content/genai/assets/brands/chatgpt.svg",
         id: "chatgpt",
-        learnId: "genai-onboarding-chatgpt-learn",
-        learnLink: "https://help.openai.com/articles/6783457-what-is-chatgpt",
         link1: "https://openai.com/terms",
         link2: "https://openai.com/privacy",
         linksId: "genai-settings-chat-chatgpt-links",
+        maxLength: 9350,
         name: "ChatGPT",
-        maxLength: 14140,
         tooltipId: "genai-onboarding-chatgpt-tooltip",
       },
     ],
     [
-      "https://copilot.microsoft.com",
+      "https://copilot.microsoft.com/?form=MOZCMC",
       {
-        choiceIds: [
-          "genai-onboarding-copilot-generate",
-          "genai-onboarding-copilot-analyze",
-          "genai-onboarding-copilot-price",
-        ],
+        iconUrl: "chrome://browser/content/genai/assets/brands/copilot.svg",
         id: "copilot",
-        learnId: "genai-onboarding-copilot-learn",
-        learnLink: "https://www.microsoft.com/microsoft-copilot/learn/",
         link1: "https://www.bing.com/new/termsofuse",
         link2: "https://go.microsoft.com/fwlink/?LinkId=521839",
         linksId: "genai-settings-chat-copilot-links",
-        name: "Copilot",
         maxLength: 3260,
+        name: "Copilot",
         tooltipId: "genai-onboarding-copilot-tooltip",
       },
     ],
     [
       "https://gemini.google.com",
       {
-        choiceIds: [
-          "genai-onboarding-gemini-generate",
-          "genai-onboarding-gemini-analyze",
-          "genai-onboarding-gemini-price",
-        ],
         header: "X-Firefox-Gemini",
+        iconUrl: "chrome://browser/content/genai/assets/brands/gemini.svg",
         id: "gemini",
-        learnId: "genai-onboarding-gemini-learn",
-        learnLink: "https://gemini.google.com/faq",
         link1: "https://policies.google.com/terms",
         link2: "https://policies.google.com/terms/generative-ai/use-policy",
         link3: "https://support.google.com/gemini?p=privacy_notice",
         linksId: "genai-settings-chat-gemini-links",
-        name: "Google Gemini",
         // Max header length is around 55000, but spaces are encoded with %20
         // for header instead of + for query parameter
         maxLength: 45000,
+        name: "Google Gemini",
         tooltipId: "genai-onboarding-gemini-tooltip",
       },
     ],
     [
       "https://huggingface.co/chat",
       {
-        choiceIds: [
-          "genai-onboarding-huggingchat-generate",
-          "genai-onboarding-huggingchat-switch",
-          "genai-onboarding-huggingchat-price-2",
-        ],
+        iconUrl: "chrome://browser/content/genai/assets/brands/huggingchat.svg",
         id: "huggingchat",
-        learnId: "genai-onboarding-huggingchat-learn",
-        learnLink: "https://huggingface.co/chat/privacy/",
         link1: "https://huggingface.co/chat/privacy",
         link2: "https://huggingface.co/privacy",
         linksId: "genai-settings-chat-huggingchat-links",
-        name: "HuggingChat",
         maxLength: 8192,
+        name: "HuggingChat",
         tooltipId: "genai-onboarding-huggingchat-tooltip",
       },
     ],
     [
       "https://chat.mistral.ai/chat",
       {
-        choiceIds: [
-          "genai-onboarding-lechat-generate",
-          "genai-onboarding-lechat-price",
-        ],
+        iconUrl: "chrome://browser/content/genai/assets/brands/lechat.svg",
         id: "lechat",
-        learnId: "genai-onboarding-lechat-learn",
-        learnLink: "https://help.mistral.ai/collections/272960-le-chat",
         link1: "https://mistral.ai/terms/#terms-of-service-le-chat",
         link2: "https://mistral.ai/terms/#privacy-policy",
         linksId: "genai-settings-chat-lechat-links",
+        maxLength: 13350,
         name: "Le Chat Mistral",
-        maxLength: 3680,
         tooltipId: "genai-onboarding-lechat-tooltip",
       },
     ],
@@ -242,11 +209,26 @@ export const GenAI = {
         id: "localhost",
         link1: "https://llamafile.ai",
         linksId: "genai-settings-chat-localhost-links",
-        name: "localhost",
         maxLength: 8192,
+        name: "localhost",
       },
     ],
   ]),
+
+  /**
+   * Retrieves the current chat provider information based on the
+   * preference setting
+   *
+   * @returns {object} An object containing the current chat provider's
+   *                   information, such as name, iconUrl, etc. If no
+   *                   provider is set, returns an empty object.
+   */
+  get currentChatProviderInfo() {
+    return {
+      iconUrl: "chrome://global/skin/icons/highlights.svg",
+      ...this.chatProviders.get(lazy.chatProvider),
+    };
+  },
 
   /**
    * Determine if chat entrypoints can be shown
@@ -285,13 +267,9 @@ export const GenAI = {
     updateIgnoredInputs();
 
     // Handle nimbus feature pref setting
-    const featureId = "chatbot";
-    lazy.NimbusFeatures[featureId].onUpdate(() => {
-      // Prefer experiments over rollouts
-      const feature = { featureId };
-      const enrollment =
-        lazy.ExperimentAPI.getExperimentMetaData(feature) ??
-        lazy.ExperimentAPI.getRolloutMetaData(feature);
+    const feature = lazy.NimbusFeatures.chatbot;
+    feature.onUpdate(() => {
+      const enrollment = feature.getEnrollmentMetadata();
       if (!enrollment) {
         return;
       }
@@ -303,7 +281,7 @@ export const GenAI = {
           // Support betas, e.g., 132.0b1, instead of MOZ_APP_VERSION
           AppConstants.MOZ_APP_VERSION_DISPLAY,
           // Check configured version or compare with unset handled as 0
-          lazy.NimbusFeatures[featureId].getVariable("minVersion")
+          feature.getVariable("minVersion")
         ) < 0
       ) {
         return;
@@ -311,31 +289,40 @@ export const GenAI = {
 
       // Set prefs on any branch if we have a new enrollment slug, otherwise
       // only set default branch as those only last for the session
-      const slug = enrollment.slug + ":" + enrollment.branch.slug;
-      const anyBranch = slug != lazy.chatNimbus;
+      const slug = enrollment.slug + ":" + enrollment.branch;
+      const newEnroll = slug != lazy.chatNimbus;
       const setPref = ([pref, { branch = "user", value = null }]) => {
-        if (anyBranch || branch == "default") {
+        if (newEnroll || branch == "default") {
           lazy.PrefUtils.setPref("browser.ml.chat." + pref, value, { branch });
         }
       };
       setPref(["nimbus", { value: slug }]);
-      Object.entries(
-        lazy.NimbusFeatures[featureId].getVariable("prefs")
-      ).forEach(setPref);
-    });
+      Object.entries(feature.getVariable("prefs") ?? {}).forEach(setPref);
 
-    // Detect about:preferences to add controls
-    Services.obs.addObserver(this, "experimental-pane-loaded");
-    // Check existing windows that might have preferences before init
-    lazy.EveryWindow.readyWindows.forEach(window => {
-      const content = window.gBrowser.selectedBrowser.contentWindow;
-      if (content?.location.href.startsWith("about:preferences")) {
-        this.buildPreferences(content);
+      // Show sidebar badge on new enrollment
+      if (feature.getVariable("badgeSidebar") && newEnroll) {
+        Services.prefs.setBoolPref("sidebar.notification.badge.aichat", true);
       }
     });
 
     // Record glean metrics after applying nimbus prefs
+    Glean.genaiChatbot.badges.set(
+      Object.entries({
+        footer: "browser.ml.chat.page.footerBadge",
+        menu: "browser.ml.chat.page.menuBadge",
+        sidebar: "sidebar.notification.badge.aichat",
+      })
+        .reduce((acc, [key, pref]) => {
+          if (Services.prefs.getBoolPref(pref)) {
+            acc.push(key);
+          }
+          return acc;
+        }, [])
+        .join(",")
+    );
     Glean.genaiChatbot.enabled.set(lazy.chatEnabled);
+    Glean.genaiChatbot.menu.set(lazy.chatMenu);
+    Glean.genaiChatbot.page.set(lazy.chatPage);
     Glean.genaiChatbot.provider.set(this.getProviderId());
     Glean.genaiChatbot.shortcuts.set(lazy.chatShortcuts);
     Glean.genaiChatbot.shortcutsCustom.set(lazy.chatShortcutsCustom);
@@ -366,79 +353,80 @@ export const GenAI = {
   async addAskChatItems(browser, extraContext, itemAdder, entry, cleanup) {
     // Prepare context used for both targeting and handling prompts
     const window = browser.ownerGlobal;
-    const tab = window.gBrowser.getTabForBrowser(browser);
+    const tab = window?.gBrowser?.getTabForBrowser(browser);
     const uri = browser.currentURI;
     const context = {
       ...extraContext,
       entry,
       provider: lazy.chatProvider,
-      tabTitle: (tab._labelIsContentTitle && tab.label) || "",
-      url: uri.asciiHost + uri.filePath,
+      tabTitle: (tab?._labelIsContentTitle && tab?.label) || "",
+      url: uri?.asciiHost + uri?.filePath,
       window,
     };
 
     // Add items that pass along context for handling
-    (await this.getContextualPrompts(context)).forEach(promptObj =>
-      itemAdder(promptObj).addEventListener("command", () => {
+    (await this.getContextualPrompts(context)).forEach(promptObj => {
+      const item = itemAdder(promptObj, context);
+      item?.addEventListener("command", () => {
         this.handleAskChat(promptObj, context);
-        cleanup?.();
-      })
-    );
+        cleanup?.(item);
+      });
+    });
+
     return context;
   },
+
   /**
-   * Handle messages from content to show or hide shortcuts.
+   * Setup helpers and callbacks for ai shortcut button.
    *
-   * @param {string} name of message
-   * @param {{
-      inputType: string,
-      selection: string,
-      delay: number,
-      x: number,
-      y: number,
-   }} data for the message
-   * @param {MozBrowser} browser that provided the message
+   * @param {MozButton} aiActionButton instance for the browser window
    */
-  handleShortcutsMessage(name, data, browser) {
-    if (!lazy.chatEnabled || !lazy.chatShortcuts || lazy.chatProvider == "") {
+  initializeAIShortcut(aiActionButton) {
+    if (aiActionButton.initialized) {
       return;
     }
-    const stack = browser?.closest(".browserStack");
-    if (!stack) {
-      return;
-    }
+    aiActionButton.initialized = true;
 
-    let shortcuts = stack.querySelector(".content-shortcuts");
-    const window = browser.ownerGlobal;
-    const { document } = window;
-    const popup = document.getElementById("ask-chat-shortcuts");
-    const hide = () => {
-      if (shortcuts) {
-        shortcuts.removeAttribute("shown");
-      }
-      popup.hidePopup();
+    const document = aiActionButton.ownerDocument;
+    const buttonActiveState = "icon";
+    const buttonDefaultState = "icon ghost";
+    const chatShortcutsOptionsPanel = document.getElementById(
+      "chat-shortcuts-options-panel"
+    );
+    const selectionShortcutActionPanel = document.getElementById(
+      "selection-shortcut-action-panel"
+    );
+    aiActionButton.hide = () => {
+      chatShortcutsOptionsPanel.hidePopup();
+      selectionShortcutActionPanel.hidePopup();
     };
+    aiActionButton.iconSrc = "chrome://global/skin/icons/highlights.svg";
+    aiActionButton.setAttribute("type", buttonDefaultState);
+    chatShortcutsOptionsPanel.addEventListener("popuphidden", () =>
+      aiActionButton.setAttribute("type", buttonDefaultState)
+    );
+    chatShortcutsOptionsPanel.firstChild.id = "ask-chat-shortcuts";
 
+    // Helper to show rounded warning numbers
     const roundDownToNearestHundred = number => {
       return Math.floor(number / 100) * 100;
     };
 
     /**
-    * Create a warning message bar.
-    *
-    * @param {{
-      name: string,
-      maxLength: number,
-    }} chatProvider attributes for the warning
-    * @returns { mozMessageBarEl } MozMessageBar warning message bar
-    */
+     * Create a warning message bar.
+     *
+     * @param {{
+     *   name: string,
+     *   maxLength: number,
+     * }} chatProvider attributes for the warning
+     * @returns { mozMessageBarEl } MozMessageBar warning message bar
+     */
     const createMessageBarWarning = chatProvider => {
-      const mozMessageBarEl = document.createElement("moz-message-bar");
-
-      // Create MozMessageBar
-      mozMessageBarEl.dataset.l10nAttrs = "heading,message";
-      mozMessageBarEl.setAttribute("type", "warning");
-      mozMessageBarEl.className = "ask-chat-shortcut-warning";
+      const mozMessageBarEl = this.createWarningEl(
+        document,
+        "ask-chat-shortcut-warning",
+        null
+      );
 
       // If provider is not defined, use generic warning message
       const translationId = chatProvider?.name
@@ -451,141 +439,158 @@ export const GenAI = {
           this.estimateSelectionLimit(chatProvider?.maxLength)
         ),
         selectionLength: roundDownToNearestHundred(
-          shortcuts.data.selection.length
+          aiActionButton.data.selection.length
         ),
       });
 
       return mozMessageBarEl;
     };
 
+    // Detect hover to build and open the popup
+    aiActionButton.addEventListener("mouseover", async () => {
+      if (chatShortcutsOptionsPanel.state != "closed") {
+        return;
+      }
+
+      aiActionButton.setAttribute("type", buttonActiveState);
+      const vbox = chatShortcutsOptionsPanel.querySelector("vbox");
+      vbox.innerHTML = "";
+
+      const chatProvider = this.chatProviders.get(lazy.chatProvider);
+      const showWarning = this.isContextTooLong(aiActionButton.data.selection);
+
+      // Show warning if selection is too long
+      if (showWarning) {
+        vbox.appendChild(createMessageBarWarning(chatProvider));
+      }
+
+      const addItem = () => {
+        const button = vbox.appendChild(
+          document.createXULElement("toolbarbutton")
+        );
+        button.className = "subviewbutton";
+        button.setAttribute("tabindex", "0");
+        return button;
+      };
+
+      const browser = document.ownerGlobal.gBrowser.selectedBrowser;
+      const context = await this.addAskChatItems(
+        browser,
+        aiActionButton.data,
+        promptObj => {
+          const button = addItem();
+          button.textContent = promptObj.label;
+          return button;
+        },
+        "shortcuts",
+        aiActionButton.hide
+      );
+
+      // Add custom textarea box if configured
+      if (lazy.chatShortcutsCustom) {
+        const textAreaEl = vbox.appendChild(document.createElement("textarea"));
+        document.l10n.setAttributes(
+          textAreaEl,
+          chatProvider?.name
+            ? "genai-input-ask-provider"
+            : "genai-input-ask-generic",
+          { provider: chatProvider?.name }
+        );
+
+        textAreaEl.className = "ask-chat-shortcuts-custom-prompt";
+        textAreaEl.addEventListener("mouseover", () => textAreaEl.focus());
+        textAreaEl.addEventListener("keydown", event => {
+          if (event.key == "Enter" && !event.shiftKey) {
+            this.handleAskChat({ value: textAreaEl.value }, context);
+            aiActionButton.hide();
+          }
+        });
+
+        // For Content Analysis, we need to specify the URL that the data is being sent to.
+        // In this case it's not the URL in the browsingContext (like it is in other cases),
+        // but the URL of the chatProvider is close enough to where the content will eventually
+        // be sent.
+        lazy.ContentAnalysisUtils.setupContentAnalysisEventsForTextElement(
+          textAreaEl,
+          browser.browsingContext,
+          Services.io.newURI(lazy.chatProvider)
+        );
+
+        const resetHeight = () => {
+          textAreaEl.style.height = "auto";
+          textAreaEl.style.height = textAreaEl.scrollHeight + "px";
+        };
+
+        textAreaEl.addEventListener("input", resetHeight);
+        chatShortcutsOptionsPanel.addEventListener("popupshown", resetHeight, {
+          once: true,
+        });
+      }
+
+      // Allow hiding these shortcuts
+      vbox.appendChild(document.createXULElement("toolbarseparator"));
+      const hider = addItem();
+      document.l10n.setAttributes(hider, "genai-shortcuts-hide");
+      hider.addEventListener("command", () => {
+        Services.prefs.setBoolPref("browser.ml.chat.shortcuts", false);
+        Glean.genaiChatbot.shortcutsHideClick.record({
+          selection: aiActionButton.data.selection.length,
+        });
+      });
+
+      chatShortcutsOptionsPanel.openPopup(
+        selectionShortcutActionPanel,
+        "after_start",
+        0,
+        10
+      );
+      Glean.genaiChatbot.shortcutsExpanded.record({
+        selection: aiActionButton.data.selection.length,
+        provider: this.getProviderId(),
+        warning: showWarning,
+      });
+    });
+  },
+
+  /**
+   * Handle messages from content to show or hide shortcuts.
+   *
+   * @param {string} name of message
+   * @param {{
+   *   inputType: string,
+   *   selection: string,
+   *   delay: number,
+   *   x: number,
+   *   y: number,
+   * }} data for the message
+   * @param {MozBrowser} browser that provided the message
+   */
+  handleShortcutsMessage(name, data, browser) {
+    const isInBrowserStack = browser?.closest(".browserStack");
+
+    if (
+      !isInBrowserStack ||
+      !browser ||
+      this.ignoredInputs.has(data.inputType) ||
+      !lazy.chatShortcuts ||
+      !this.canShowChatEntrypoint
+    ) {
+      return;
+    }
+
+    const window = browser.ownerGlobal;
+    const { document, devicePixelRatio } = window;
+    const aiActionButton = document.getElementById("ai-action-button");
+    this.initializeAIShortcut(aiActionButton);
+
     switch (name) {
       case "GenAI:HideShortcuts":
-        hide();
+        aiActionButton.hide();
         break;
       case "GenAI:ShowShortcuts": {
-        // Ignore some input field selection to avoid showing shortcuts
-        if (
-          this.ignoredInputs.has(data.inputType) ||
-          !this.canShowChatEntrypoint
-        ) {
-          return;
-        }
-
-        // Add shortcuts to the current tab's brower stack if it doesn't exist
-        if (!shortcuts) {
-          shortcuts = stack.appendChild(document.createElement("div"));
-          shortcuts.className = "content-shortcuts";
-
-          // Detect hover to build and open the popup
-          shortcuts.addEventListener("mouseover", async () => {
-            if (shortcuts.hasAttribute("active")) {
-              return;
-            }
-
-            shortcuts.toggleAttribute("active");
-            const vbox = popup.querySelector("vbox");
-            vbox.innerHTML = "";
-
-            const chatProvider = this.chatProviders.get(lazy.chatProvider);
-            const selectionLength = shortcuts.data.selection.length;
-            const showWarning =
-              this.estimateSelectionLimit(chatProvider?.maxLength) <
-              selectionLength;
-
-            // Show warning if selection is too long
-            if (showWarning) {
-              vbox.appendChild(createMessageBarWarning(chatProvider));
-            }
-
-            const addItem = () => {
-              const button = vbox.appendChild(
-                document.createXULElement("toolbarbutton")
-              );
-              button.className = "subviewbutton";
-              button.setAttribute("tabindex", "0");
-              return button;
-            };
-
-            const context = await this.addAskChatItems(
-              browser,
-              shortcuts.data,
-              promptObj => {
-                const button = addItem();
-                button.textContent = promptObj.label;
-                return button;
-              },
-              "shortcuts",
-              hide
-            );
-
-            // Add custom textarea box if configured
-            if (lazy.chatShortcutsCustom) {
-              const textAreaEl = vbox.appendChild(
-                document.createElement("textarea")
-              );
-              document.l10n.setAttributes(
-                textAreaEl,
-                chatProvider?.name
-                  ? "genai-input-ask-provider"
-                  : "genai-input-ask-generic",
-                { provider: chatProvider?.name }
-              );
-
-              textAreaEl.className = "ask-chat-shortcuts-custom-prompt";
-              textAreaEl.addEventListener("mouseover", () =>
-                textAreaEl.focus()
-              );
-              textAreaEl.addEventListener("keydown", event => {
-                if (event.key == "Enter" && !event.shiftKey) {
-                  this.handleAskChat({ value: textAreaEl.value }, context);
-                  hide();
-                }
-              });
-
-              const resetHeight = () => {
-                textAreaEl.style.height = "auto";
-                textAreaEl.style.height = textAreaEl.scrollHeight + "px";
-              };
-
-              textAreaEl.addEventListener("input", resetHeight);
-              popup.addEventListener("popupshown", resetHeight, {
-                once: true,
-              });
-            }
-
-            // Allow hiding these shortcuts
-            vbox.appendChild(document.createXULElement("toolbarseparator"));
-            const hider = addItem();
-            document.l10n.setAttributes(hider, "genai-shortcuts-hide");
-            hider.addEventListener("command", () => {
-              Services.prefs.setBoolPref("browser.ml.chat.shortcuts", false);
-              Glean.genaiChatbot.shortcutsHideClick.record({
-                selection: shortcuts.data.selection.length,
-              });
-            });
-
-            popup.openPopup(shortcuts);
-            popup.addEventListener(
-              "popuphidden",
-              () => shortcuts.removeAttribute("active"),
-              { once: true }
-            );
-
-            Glean.genaiChatbot.shortcutsExpanded.record({
-              selection: shortcuts.data.selection.length,
-              provider: this.getProviderId(),
-              warning: showWarning,
-            });
-          });
-        }
-
         // Save the latest selection so it can be used by popup
-        shortcuts.data = data;
-        if (shortcuts.hasAttribute("shown")) {
-          return;
-        }
+        aiActionButton.data = data;
 
-        shortcuts.toggleAttribute("shown");
         Glean.genaiChatbot.shortcutsDisplayed.record({
           delay: data.delay,
           inputType: data.inputType,
@@ -593,45 +598,254 @@ export const GenAI = {
         });
 
         // Position the shortcuts relative to the browser's top-left corner
-        const rect = browser.getBoundingClientRect();
-        shortcuts.style.setProperty(
-          "--shortcuts-x",
-          data.x - window.screenX - rect.x + "px"
-        );
-        shortcuts.style.setProperty(
-          "--shortcuts-y",
-          data.y - window.screenY - rect.y + "px"
-        );
+        const screenYBase = data.screenYDevPx / devicePixelRatio;
+        const safeSpace = window.outerHeight - 40;
+        // Remove padding if the popup would be offscreen
+        const bottomPadding = screenYBase > safeSpace ? 0 : 40;
+        const screenX = data.screenXDevPx / devicePixelRatio;
+        const screenY = screenYBase + bottomPadding;
+
+        aiActionButton
+          .closest("panel")
+          .openPopup(
+            browser,
+            "before_start",
+            screenX - browser.screenX,
+            screenY - browser.screenY
+          );
         break;
       }
     }
   },
 
   /**
+   * Determine whether a warning should be shown depending on provider max length
+   *
+   * @param {string} selection selected text from context
+   */
+  isContextTooLong(selection) {
+    const chatProvider = this.chatProviders.get(lazy.chatProvider);
+    const selectionLength = selection.length;
+
+    return (
+      this.estimateSelectionLimit(chatProvider?.maxLength) < selectionLength
+    );
+  },
+
+  /**
+   * Create <moz-message-bar> warning element
+   *
+   * @param {Document} document the element
+   * @param {string | null} className css class to apply
+   * @param {string | null} dismissable attribute setting
+   */
+  createWarningEl(document, className, dismissable) {
+    const mozMessageBarEl = document.createElement("moz-message-bar");
+
+    mozMessageBarEl.dataset.l10nAttrs = "heading,message";
+    mozMessageBarEl.setAttribute("type", "warning");
+    if (dismissable) {
+      mozMessageBarEl.setAttribute("dismissable", true);
+    }
+
+    if (className) {
+      mozMessageBarEl.className = className;
+    }
+
+    return mozMessageBarEl;
+  },
+
+  /**
    * Build prompts menu to ask chat for context menu.
    *
    * @param {MozMenu} menu element to update
-   * @param {nsContextMenu} nsContextMenu helpers for context menu
+   * @param {object} contextMenu object containing utility and states for building the context menu
    */
-  async buildAskChatMenu(menu, nsContextMenu) {
-    nsContextMenu.showItem(menu, false);
-    if (!this.canShowChatEntrypoint) {
+  async buildAskChatMenu(menu, contextMenu) {
+    const {
+      browser,
+      selectionInfo,
+      showItem = this.showItem,
+      source,
+      contextTabs = null,
+    } = contextMenu;
+
+    showItem(menu, false);
+
+    // DO NOT show menu when inside an extension panel
+    const uri = browser.browsingContext.currentURI.spec;
+    if (uri.startsWith("moz-extension:")) {
       return;
     }
+
+    // Page feature can be shown without provider unless disabled via menu
+    // or revamp sidebar excludes chatbot
+    const isPageFeatureAllowed =
+      lazy.chatPage &&
+      (lazy.chatProvider != "" || lazy.chatMenu) &&
+      (!lazy.sidebarRevamp || lazy.sidebarTools.includes("aichat"));
+
+    let canShow = false;
+    switch (source) {
+      case "page":
+        canShow = this.canShowChatEntrypoint || isPageFeatureAllowed;
+        break;
+      case "tab":
+        canShow = isPageFeatureAllowed && contextTabs?.length === 1;
+        break;
+      case "tool":
+        canShow = lazy.chatPage;
+        break;
+    }
+    if (!canShow) {
+      return;
+    }
+
     const provider = this.chatProviders.get(lazy.chatProvider)?.name;
-    menu.ownerDocument.l10n.setAttributes(
-      menu,
-      provider ? "genai-menu-ask-provider" : "genai-menu-ask-generic",
+    const doc = menu.ownerDocument;
+
+    // Only "page" and "tab" contexts need a <menu> submenu
+    if (source !== "tool") {
+      if (provider) {
+        doc.l10n.setAttributes(menu, "genai-menu-ask-provider-2", { provider });
+      } else {
+        doc.l10n.setAttributes(
+          menu,
+          lazy.chatProvider
+            ? "genai-menu-ask-generic-2"
+            : "genai-menu-no-provider-2"
+        );
+      }
+      menu.menupopup?.remove();
+    }
+
+    // Determine if we have selection or should use page content
+    const context = {
+      contentType: "selection",
+      selection: selectionInfo?.fullText ?? "",
+    };
+    if (lazy.chatPage && !context.selection) {
+      // Get page content for prompts when no selection
+      await this.addPageContext(browser, context);
+    }
+    const addItem = () =>
+      source === "tool"
+        ? menu.appendChild(doc.createXULElement("menuitem"))
+        : menu.appendItem("");
+    await this.addAskChatItems(
+      browser,
+      context,
+      promptObj => {
+        const { contentType, selection } = context;
+        const item = addItem();
+        item.setAttribute("label", promptObj.label);
+
+        // Disabled menu if page is invalid
+        if (contentType === "page" && !selection) {
+          item.disabled = true;
+        }
+        if (promptObj.badge && lazy.chatPageMenuBadge) {
+          item.setAttribute("badge", promptObj.badge);
+        }
+
+        return item;
+      },
+      source,
+      item => {
+        // Currently only summarize page shows a badge, so remove when clicked
+        if (item.hasAttribute("badge")) {
+          Services.prefs.setBoolPref("browser.ml.chat.page.menuBadge", false);
+        }
+      }
+    );
+
+    // For page which currently only shows 1 prompt, make it less empty with an
+    // Open or Choose options depending on provider
+    if (context.contentType == "page") {
+      const openItem = addItem();
+      if (provider) {
+        doc.l10n.setAttributes(openItem, "genai-menu-open-provider", {
+          provider,
+        });
+      } else {
+        doc.l10n.setAttributes(
+          openItem,
+          lazy.chatProvider
+            ? "genai-menu-open-generic"
+            : "genai-menu-choose-chatbot"
+        );
+      }
+      openItem.addEventListener("command", () => {
+        const window = browser.ownerGlobal;
+        window.SidebarController.show("viewGenaiChatSidebar");
+        Glean.genaiChatbot.contextmenuChoose.record({
+          provider: this.getProviderId(),
+        });
+      });
+    }
+
+    // Add remove provider option
+    const popup = source === "tool" ? menu : menu.menupopup;
+    popup.appendChild(doc.createXULElement("menuseparator"));
+    const removeItem = addItem();
+    doc.l10n.setAttributes(
+      removeItem,
+      provider ? "genai-menu-remove-provider" : "genai-menu-remove-generic",
       { provider }
     );
-    menu.menupopup?.remove();
-    await this.addAskChatItems(
-      nsContextMenu.browser,
-      { selection: nsContextMenu.selectionInfo.fullText ?? "" },
-      promptObj => menu.appendItem(promptObj.label),
-      "menu"
-    );
-    nsContextMenu.showItem(menu, menu.itemCount > 0);
+    removeItem.addEventListener("command", () => {
+      Glean.genaiChatbot.contextmenuRemove.record({
+        provider: this.getProviderId(),
+      });
+      if (lazy.chatProvider) {
+        Services.prefs.clearUserPref("browser.ml.chat.provider");
+      } else if (source === "tool") {
+        // When there's no provider set this menu should remove chatbot as a tool
+        lazy.SidebarManager.updateToolsPref("aichat", true);
+      } else {
+        Services.prefs.setBoolPref("browser.ml.chat.menu", false);
+      }
+    });
+
+    showItem(menu, true);
+  },
+
+  /**
+   *
+   * Build the buildAskChatMenu item for the tab context menu
+   *
+   * @param {MozMenu} menu the tab menu to update
+   * @param {object} tabContextMenu the tab context menu instance
+   * @returns {promise} resolve when the menu item is configured
+   */
+  async buildTabMenu(menu, tabContextMenu) {
+    const { contextTab, contextTabs } = tabContextMenu;
+
+    const browser = contextTab?.linkedBrowser;
+    await this.buildAskChatMenu(menu, {
+      browser,
+      selectionInfo: null,
+      showItem: (item, shouldShow) => {
+        const separator = item.nextElementSibling;
+        this.showItem(item, shouldShow);
+
+        if (separator && separator.localName === "menuseparator") {
+          this.showItem(separator, shouldShow);
+        }
+      },
+      source: "tab",
+      contextTabs,
+    });
+  },
+
+  /**
+   * Toggle the visibility of the chatbot menu item
+   *
+   * @param {MozMenu} item the chatbot menu item element
+   * @param {boolean} shouldShow whether to show or hide the item
+   */
+  showItem(item, shouldShow) {
+    item.hidden = !shouldShow;
   },
 
   /**
@@ -675,6 +889,20 @@ export const GenAI = {
         msg?.attributes.forEach(attr => (toFormat[idx][attr.name] = attr.value))
     );
 
+    // Specially handle page summarization prompt
+    if (context.contentType == "page") {
+      for (const promptObj of toFormat) {
+        if (promptObj.id == "summarize") {
+          const [badge, label] = await lazy.l10n.formatValues([
+            "genai-menu-new-badge",
+            "genai-menu-summarize-page",
+          ]);
+          promptObj.badge = badge;
+          promptObj.label = label;
+        }
+      }
+    }
+
     return lazy.ASRouterTargeting.findMatchingMessage({
       messages,
       returnAll: true,
@@ -690,7 +918,7 @@ export const GenAI = {
    * @param {number} maxLength optional of the provider request URI
    * @returns {number} adjusted length estimate
    */
-  estimateSelectionLimit(maxLength = 8000) {
+  estimateSelectionLimit(maxLength = lazy.chatMaxLength) {
     // Could try to be smarter including the selected text with URI encoding,
     // base URI length, other parts of the prompt (especially for custom)
     return Math.round(maxLength * 0.85) - 500;
@@ -712,10 +940,11 @@ export const GenAI = {
             {
               id: prefixObj.l10nId,
               args: {
-                tabTitle: "%tabTitle%",
                 selection: `%selection|${this.estimateSelectionLimit(
                   this.chatProviders.get(lazy.chatProvider)?.maxLength
                 )}%`,
+                tabTitle: "%tabTitle%",
+                url: "%url%",
               },
             },
           ])
@@ -752,27 +981,103 @@ export const GenAI = {
   },
 
   /**
+   * Update context with page content.
+   *
+   * @param {MozBrowser} browser for the tab to get content
+   * @param {object} context optional existing context to update
+   * @returns {object} updated context
+   */
+  async addPageContext(browser, context = {}) {
+    context.contentType = "page";
+    try {
+      Object.assign(
+        context,
+        await browser?.browsingContext?.currentWindowContext
+          .getActor("GenAI")
+          .sendQuery("GetReadableText")
+      );
+    } catch (ex) {
+      console.warn("Failed to get page content", ex);
+    }
+    return context;
+  },
+
+  /**
+   * Summarize the current page content.
+   *
+   * @param {Window} window chrome window with tabs
+   * @param {string} entry name
+   */
+  async summarizeCurrentPage(window, entry) {
+    const browser = window.gBrowser.selectedBrowser;
+    await this.addAskChatItems(
+      browser,
+      await this.addPageContext(browser),
+      (promptObj, context) => {
+        if (promptObj.id === "summarize") {
+          this.handleAskChat(promptObj, context);
+        }
+      },
+      entry
+    );
+  },
+
+  /**
    * Handle selected prompt by opening tab or sidebar.
    *
    * @param {object} promptObj to convert to string
    * @param {object} context of how the prompt should be handled
    */
   async handleAskChat(promptObj, context) {
-    Glean.genaiChatbot[
-      context.entry == "menu"
-        ? "contextmenuPromptClick"
-        : "shortcutsPromptClick"
-    ].record({
+    // Record up to 3 types of event telemetry for backwards compatibility
+    const isPageSummarizeRequest =
+      promptObj.id == "summarize" && context.contentType == "page";
+    if (isPageSummarizeRequest) {
+      Glean.genaiChatbot.summarizePage.record({
+        provider: this.getProviderId(),
+        reader_mode: context.readerMode,
+        selection: context.selection?.length ?? 0,
+        source: context.entry,
+      });
+    }
+    if (["page", "shortcuts"].includes(context.entry)) {
+      Glean.genaiChatbot[
+        context.entry == "page"
+          ? "contextmenuPromptClick"
+          : "shortcutsPromptClick"
+      ].record({
+        prompt: promptObj.id ?? "custom",
+        provider: this.getProviderId(),
+        selection: context.selection?.length ?? 0,
+      });
+    }
+    Glean.genaiChatbot.promptClick.record({
+      content_type: context.contentType,
       prompt: promptObj.id ?? "custom",
       provider: this.getProviderId(),
+      reader_mode: context.readerMode,
       selection: context.selection?.length ?? 0,
+      source: context.entry,
     });
 
+    // If no provider is configured, open sidebar and wait once for onboarding
+    const { SidebarController } = context.window;
+
+    if (!lazy.chatProvider) {
+      await SidebarController.show("viewGenaiChatSidebar");
+      await SidebarController.browser.contentWindow.onboardingPromise;
+      if (!lazy.chatProvider) {
+        return;
+      }
+    }
+
+    // Build prompt after provider is confirmed to use correct length limits
     await this.prepareChatPromptPrefix();
     const prompt = this.buildChatPrompt(promptObj, context);
 
     // Pass the prompt via GET url ?q= param or request header
-    const { header } = this.chatProviders.get(lazy.chatProvider) ?? {};
+    const { header, queryParam = "q" } =
+      this.chatProviders.get(lazy.chatProvider) ?? {};
     const url = new URL(lazy.chatProvider);
     const options = {
       inBackground: false,
@@ -781,6 +1086,7 @@ export const GenAI = {
         {}
       ),
     };
+
     if (header) {
       options.headers = Cc[
         "@mozilla.org/io/string-input-stream;1"
@@ -789,144 +1095,28 @@ export const GenAI = {
         `${header}: ${encodeURIComponent(prompt)}\r\n`
       );
     } else {
-      url.searchParams.set("q", prompt);
+      url.searchParams.set(queryParam, prompt);
     }
 
     // Get the desired browser to handle the prompt url request
     let browser;
     if (lazy.chatSidebar) {
-      const { SidebarController } = context.window;
       await SidebarController.show("viewGenaiChatSidebar");
       browser = await SidebarController.browser.contentWindow.browserPromise;
+      const showWarning =
+        isPageSummarizeRequest && this.isContextTooLong(context.selection);
+
+      await SidebarController.browser.contentWindow.onNewPrompt({
+        show: showWarning,
+        ...(showWarning
+          ? { contextLength: context.selection?.length ?? 0 }
+          : {}),
+      });
     } else {
       browser = context.window.gBrowser.addTab("", options).linkedBrowser;
     }
+
     browser.fixupAndLoadURIString(url, options);
-  },
-
-  /**
-   * Build preferences for chat such as handling providers.
-   *
-   * @param {Window} window for about:preferences
-   */
-  buildPreferences({ document, Preferences }) {
-    // Section can be hidden by featuregate targeting
-    const providerEl = document.getElementById("genai-chat-provider");
-    if (!providerEl) {
-      return;
-    }
-
-    // Some experiments might want to hide shortcuts
-    const shortcutsEl = document.getElementById("genai-chat-shortcuts");
-    if (lazy.chatHideLabsShortcuts || lazy.chatHideFromLabs) {
-      shortcutsEl.remove();
-    }
-
-    // Page can load (restore at startup) just before default prefs apply
-    if (lazy.chatHideFromLabs) {
-      providerEl.parentNode.remove();
-      document.getElementById("genai-chat").remove();
-      return;
-    }
-
-    const enabled = Preferences.get("browser.ml.chat.enabled");
-    const onEnabledChange = () => {
-      providerEl.disabled = !enabled.value;
-      shortcutsEl.disabled = !enabled.value;
-
-      // Update enabled telemetry
-      Glean.genaiChatbot.enabled.set(enabled.value);
-      if (onEnabledChange.canChange) {
-        Glean.genaiChatbot.experimentCheckboxClick.record({
-          enabled: enabled.value,
-        });
-      }
-      onEnabledChange.canChange = true;
-    };
-    onEnabledChange();
-    enabled.on("change", onEnabledChange);
-
-    // Populate providers and hide from list if necessary
-    this.chatProviders.forEach((data, url) => {
-      providerEl.appendItem(data.name, url).hidden = data.hidden ?? false;
-    });
-    const provider = Preferences.add({
-      id: "browser.ml.chat.provider",
-      type: "string",
-    });
-    let customItem;
-    const onProviderChange = () => {
-      // Add/update the Custom entry if it's not a default provider entry
-      if (provider.value && !this.chatProviders.has(provider.value)) {
-        if (!customItem) {
-          customItem = providerEl.appendItem();
-        }
-        customItem.label = `Custom (${provider.value})`;
-        customItem.value = provider.value;
-
-        // Select the item if the preference changed not via menu
-        providerEl.selectedItem = customItem;
-      }
-
-      // Update potentially multiple links for the provider
-      const links = document.getElementById("genai-chat-links");
-      const providerData = this.chatProviders.get(provider.value);
-      for (let i = 1; i <= 3; i++) {
-        const name = `link${i}`;
-        let link = links.querySelector(`[data-l10n-name=${name}]`);
-        const href = providerData?.[name];
-        if (href) {
-          if (!link) {
-            link = links.appendChild(document.createElement("a"));
-            link.dataset.l10nName = name;
-            link.target = "_blank";
-          }
-          link.href = href;
-        } else {
-          link?.remove();
-        }
-      }
-      document.l10n.setAttributes(
-        links,
-        providerData?.linksId ?? "genai-settings-chat-links"
-      );
-
-      // Update provider telemetry
-      const providerId = this.getProviderId(provider.value);
-      Glean.genaiChatbot.provider.set(providerId);
-      if (onProviderChange.lastId && document.hasFocus()) {
-        Glean.genaiChatbot.providerChange.record({
-          current: providerId,
-          previous: onProviderChange.lastId,
-          surface: "settings",
-        });
-      }
-      onProviderChange.lastId = providerId;
-    };
-    onProviderChange();
-    provider.on("change", onProviderChange);
-
-    const shortcuts = Preferences.add({
-      id: "browser.ml.chat.shortcuts",
-      type: "bool",
-    });
-    const onShortcutsChange = () => {
-      // Update shortcuts telemetry
-      Glean.genaiChatbot.shortcuts.set(shortcuts.value);
-      if (onShortcutsChange.canChange) {
-        Glean.genaiChatbot.shortcutsCheckboxClick.record({
-          enabled: shortcuts.value,
-        });
-      }
-      onShortcutsChange.canChange = true;
-    };
-    onShortcutsChange();
-    shortcuts.on("change", onShortcutsChange);
-  },
-
-  // nsIObserver
-  observe(window) {
-    this.buildPreferences(window);
   },
 };
 
@@ -962,6 +1152,11 @@ function onChatProviderChange(value) {
 
   // Recalculate query limit on provider change
   GenAI.chatLastPrefix = null;
+
+  // Refreshes the sidebar icon and label for all open windows
+  lazy.EveryWindow.readyWindows.forEach(window => {
+    window.SidebarController.addOrUpdateExtension("viewGenaiChatSidebar", {});
+  });
 }
 
 /**
@@ -971,11 +1166,13 @@ function onChatProviderChange(value) {
  */
 function onChatShortcutsChange(value) {
   if (!value) {
-    lazy.EveryWindow.readyWindows.forEach(window =>
-      window.document
-        .querySelectorAll(".content-shortcuts")
-        .forEach(shortcuts => shortcuts.removeAttribute("shown"))
-    );
+    lazy.EveryWindow.readyWindows.forEach(window => {
+      const selectionShortcutActionPanel = window.document.getElementById(
+        "selection-shortcut-action-panel"
+      );
+
+      selectionShortcutActionPanel.hidePopup();
+    });
   }
 }
 

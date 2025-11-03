@@ -1,14 +1,14 @@
+use alloc::sync::Arc;
+
+use wgt::{BufferAddress, BufferSize, Color};
+
+use super::{DrawCommandFamily, Rect, RenderBundle};
 use crate::{
     binding_model::BindGroup,
     id,
     pipeline::RenderPipeline,
     resource::{Buffer, QuerySet},
 };
-use wgt::{BufferAddress, BufferSize, Color};
-
-use std::{num::NonZeroU32, sync::Arc};
-
-use super::{Rect, RenderBundle};
 
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
@@ -82,12 +82,16 @@ pub enum RenderCommand {
         base_vertex: i32,
         first_instance: u32,
     },
-    MultiDrawIndirect {
+    DrawMeshTasks {
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    },
+    DrawIndirect {
         buffer_id: id::BufferId,
         offset: BufferAddress,
-        /// Count of `None` represents a non-multi call.
-        count: Option<NonZeroU32>,
-        indexed: bool,
+        count: u32,
+        family: DrawCommandFamily,
     },
     MultiDrawIndirectCount {
         buffer_id: id::BufferId,
@@ -95,7 +99,7 @@ pub enum RenderCommand {
         count_buffer_id: id::BufferId,
         count_buffer_offset: BufferAddress,
         max_count: u32,
-        indexed: bool,
+        family: DrawCommandFamily,
     },
     PushDebugGroup {
         color: u32,
@@ -128,8 +132,9 @@ impl RenderCommand {
     pub fn resolve_render_command_ids(
         hub: &crate::hub::Hub,
         commands: &[RenderCommand],
-    ) -> Result<Vec<ArcRenderCommand>, super::RenderPassError> {
+    ) -> Result<alloc::vec::Vec<ArcRenderCommand>, super::RenderPassError> {
         use super::{DrawKind, PassErrorScope, RenderPassError};
+        use alloc::vec::Vec;
 
         let buffers_guard = hub.buffers.read();
         let bind_group_guard = hub.bind_groups.read();
@@ -310,29 +315,41 @@ impl RenderCommand {
                             base_vertex,
                             first_instance,
                         },
+                        RenderCommand::DrawMeshTasks {
+                            group_count_x,
+                            group_count_y,
+                            group_count_z,
+                        } => ArcRenderCommand::DrawMeshTasks {
+                            group_count_x,
+                            group_count_y,
+                            group_count_z,
+                        },
 
-                        RenderCommand::MultiDrawIndirect {
+                        RenderCommand::DrawIndirect {
                             buffer_id,
                             offset,
                             count,
-                            indexed,
-                        } => ArcRenderCommand::MultiDrawIndirect {
+                            family,
+                        } => ArcRenderCommand::DrawIndirect {
                             buffer: buffers_guard.get(buffer_id).get().map_err(|e| {
                                 RenderPassError {
                                     scope: PassErrorScope::Draw {
-                                        kind: if count.is_some() {
+                                        kind: if count != 1 {
                                             DrawKind::MultiDrawIndirect
                                         } else {
                                             DrawKind::DrawIndirect
                                         },
-                                        indexed,
+                                        family,
                                     },
                                     inner: e.into(),
                                 }
                             })?,
                             offset,
                             count,
-                            indexed,
+                            family,
+
+                            vertex_or_index_limit: 0,
+                            instance_limit: 0,
                         },
 
                         RenderCommand::MultiDrawIndirectCount {
@@ -341,11 +358,11 @@ impl RenderCommand {
                             count_buffer_id,
                             count_buffer_offset,
                             max_count,
-                            indexed,
+                            family,
                         } => {
                             let scope = PassErrorScope::Draw {
                                 kind: DrawKind::MultiDrawIndirectCount,
-                                indexed,
+                                family,
                             };
                             ArcRenderCommand::MultiDrawIndirectCount {
                                 buffer: buffers_guard.get(buffer_id).get().map_err(|e| {
@@ -363,7 +380,7 @@ impl RenderCommand {
                                 )?,
                                 count_buffer_offset,
                                 max_count,
-                                indexed,
+                                family,
                             }
                         }
 
@@ -389,6 +406,17 @@ impl RenderCommand {
 }
 
 /// Equivalent to `RenderCommand` with the Ids resolved into resource Arcs.
+///
+/// In a render pass, commands are stored in this format between when they are
+/// added to the pass, and when the pass is `end()`ed and the commands are
+/// replayed to the HAL encoder. Validation occurs when the pass is ended, which
+/// means that parameters stored in an `ArcRenderCommand` for a pass operation
+/// have generally not been validated.
+///
+/// In a render bundle, commands are stored in this format between when the bundle
+/// is `finish()`ed and when the bundle is executed. Validation occurs when the
+/// bundle is finished, which means that parameters stored in an `ArcRenderCommand`
+/// for a render bundle operation must have been validated.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub enum ArcRenderCommand {
@@ -459,12 +487,21 @@ pub enum ArcRenderCommand {
         base_vertex: i32,
         first_instance: u32,
     },
-    MultiDrawIndirect {
+    DrawMeshTasks {
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    },
+    DrawIndirect {
         buffer: Arc<Buffer>,
         offset: BufferAddress,
-        /// Count of `None` represents a non-multi call.
-        count: Option<NonZeroU32>,
-        indexed: bool,
+        count: u32,
+        family: DrawCommandFamily,
+
+        /// This limit is only populated for commands in a [`RenderBundle`].
+        vertex_or_index_limit: u64,
+        /// This limit is only populated for commands in a [`RenderBundle`].
+        instance_limit: u64,
     },
     MultiDrawIndirectCount {
         buffer: Arc<Buffer>,
@@ -472,16 +509,16 @@ pub enum ArcRenderCommand {
         count_buffer: Arc<Buffer>,
         count_buffer_offset: BufferAddress,
         max_count: u32,
-        indexed: bool,
+        family: DrawCommandFamily,
     },
     PushDebugGroup {
-        #[cfg_attr(target_os = "emscripten", allow(dead_code))]
+        #[cfg_attr(not(any(feature = "serde", feature = "replay")), allow(dead_code))]
         color: u32,
         len: usize,
     },
     PopDebugGroup,
     InsertDebugMarker {
-        #[cfg_attr(target_os = "emscripten", allow(dead_code))]
+        #[cfg_attr(not(any(feature = "serde", feature = "replay")), allow(dead_code))]
         color: u32,
         len: usize,
     },

@@ -1,4 +1,5 @@
-use std::fmt;
+use alloc::vec::Vec;
+use core::fmt;
 
 use bit_set::BitSet;
 use parking_lot::Mutex;
@@ -95,7 +96,7 @@ impl GeneralHeap {
 
     pub(super) fn allocate_slice(&self, count: u64) -> Result<DescriptorIndex, crate::DeviceError> {
         let range = self.ranges.lock().allocate_range(count).map_err(|err| {
-            log::error!("Unable to allocate descriptors: {:?}", err);
+            log::error!("Unable to allocate descriptors: {err:?}");
             crate::DeviceError::OutOfMemory
         })?;
         Ok(range.start)
@@ -284,6 +285,11 @@ impl CpuHeap {
     }
 
     pub(super) fn at(&self, index: u32) -> Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(
+            index < self.total,
+            "Index ({index}) out of bounds {total}",
+            total = self.total
+        );
         Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.start.ptr + (self.handle_size * index) as usize,
         }

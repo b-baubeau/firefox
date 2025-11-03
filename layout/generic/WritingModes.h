@@ -9,9 +9,9 @@
 
 #include <ostream>
 
-#include "mozilla/intl/BidiEmbeddingLevel.h"
 #include "mozilla/ComputedStyle.h"
 #include "mozilla/EnumSet.h"
+#include "mozilla/intl/BidiEmbeddingLevel.h"
 #include "nsRect.h"
 #include "nsStyleStruct.h"
 
@@ -541,6 +541,58 @@ class WritingMode {
     return myStartSide == otherWMStartSide;
   }
 
+  /**
+   * Determine a writing mode for determining the line-over/line-under side of a
+   * box to use for baseline alignment, based on the container and item's
+   * writing modes and the alignment axis.
+   *
+   * See: https://drafts.csswg.org/css-align-3/#baseline-export
+   *
+   * @param aContainerWM writing mode of the container (alignment context).
+   * @param aItemWM writing mode of the item being aligned.
+   * @param aAlignmentAxis axis of alignment, in the container’s writing mode.
+   *        LogicalAxis::Inline (rows) for align-{items,self}:[last] baseline.
+   *        LogicalAxis::Block (columns) for justify-{items,self}:[last]
+   *        baseline.
+   */
+  static WritingMode DetermineWritingModeForBaselineSynthesis(
+      const WritingMode& aContainerWM, const WritingMode& aItemWM,
+      LogicalAxis aAlignmentAxis) {
+    // Use the physical alignment axis for comparison:
+    auto physicalAlignmentAxis = aContainerWM.PhysicalAxis(aAlignmentAxis);
+
+    // If the item's block flow direction is orthogonal to the alignment axis,
+    // use its writing mode.
+    auto itemAxis = aItemWM.PhysicalAxis(LogicalAxis::Block);
+    if (itemAxis != physicalAlignmentAxis) {
+      return aItemWM;
+    }
+
+    // If the container's block flow direction is orthogonal to the alignment
+    // axis, use its writing mode.
+    auto containerAxis = aContainerWM.PhysicalAxis(LogicalAxis::Block);
+    if (containerAxis != physicalAlignmentAxis) {
+      return aContainerWM;
+    }
+
+    // If not using the item or container writing mode, synthesize an
+    // axis-compatible writing mode based on the container's writing mode.
+    //
+    // From https://drafts.csswg.org/css-align-3/#baseline-export:
+    //
+    // - If the box’s own writing mode is vertical, assume `horizontal-tb`.
+    // - If the box’s own writing mode is horizontal, assume `vertical-lr` if
+    //   direction is `ltr` and `vertical-rl` if direction is `rtl`.
+
+    if (aContainerWM.IsVertical()) {
+      return WritingMode{StyleWritingMode::WRITING_MODE_HORIZONTAL_TB._0};
+    }
+
+    return (aContainerWM.IsBidiLTR())
+               ? WritingMode{StyleWritingMode::WRITING_MODE_VERTICAL_LR._0}
+               : WritingMode{StyleWritingMode::WRITING_MODE_VERTICAL_RL._0};
+  }
+
   uint8_t GetBits() const { return mWritingMode._0; }
 
  private:
@@ -749,6 +801,47 @@ class LogicalPoint {
                : LogicalPoint(aToMode,
                               GetPhysicalPoint(aFromMode, aContainerSize),
                               aContainerSize);
+  }
+
+  /**
+   * Considering 'this' LogicalPoint as the origin of some rect, as expressed
+   * in writing mode aFromMode: this method returns the origin of that same
+   * rect, as expressed in writing mode aToMode.
+   *
+   * The two points ('this' and the return value) may correspond to *different*
+   * physical corners of the rect.  Each point is using its own writing-mode
+   * to determine which corner is the origin.
+   *
+   * @param aToMode The writing mode to use for the return value.
+   * @param aFromMode The writing mode for 'this' LogicalPoint.
+   * @param aRectSize The physical size of the rectangle whose origin
+   *                  is being requested.
+   * @param aContainerSize The physical size of the container that defines the
+   *                       local coordinate space.  (Our points' coordinates are
+   *                       relative to the bounds of this container.)
+   */
+  LogicalPoint ConvertRectOriginTo(WritingMode aToMode, WritingMode aFromMode,
+                                   const nsSize& aRectSize,
+                                   const nsSize& aContainerSize) const {
+    CHECK_WRITING_MODE(aFromMode);
+    if (aFromMode == aToMode) {
+      return *this;
+    }
+
+    // Note: this might *look* like it's abusing ConvertTo(), since the last
+    // param to ConvertTo() is named as if it's just a container-size rather
+    // than the difference-in-sizes that we're passing here.  But this calling
+    // pattern is actually correct for what we're trying to do here.
+    //
+    // Conceptually, ConvertTo()'s aContainerSize param just represents how
+    // much extra space the container has *around* the converted thing in each
+    // physical axis. When we're just converting a LogicalPoint with zero
+    // thickness -- the way ConvertTo() expects to be called -- the extra space
+    // around it in its container is simply the container size. But here, we're
+    // converting the origin of a *rect*, and the rect has some
+    // potentially-nonzero-thickness; so here, the extra space is the
+    // container's size *minus* the rect's size.
+    return ConvertTo(aToMode, aFromMode, aContainerSize - aRectSize);
   }
 
   bool operator==(const LogicalPoint& aOther) const {
@@ -2090,51 +2183,70 @@ inline bool StyleMaxSize::BehavesLikeInitialValue(LogicalAxis aAxis) const {
 
 // Definitions of inline methods for nsStylePosition, declared in
 // nsStyleStruct.h but not defined there because they need WritingMode.
-inline const mozilla::StyleSize& nsStylePosition::ISize(WritingMode aWM) const {
-  return aWM.IsVertical() ? GetHeight() : GetWidth();
-}
-inline const mozilla::StyleSize& nsStylePosition::MinISize(
-    WritingMode aWM) const {
-  return aWM.IsVertical() ? GetMinHeight() : GetMinWidth();
-}
-inline const mozilla::StyleMaxSize& nsStylePosition::MaxISize(
-    WritingMode aWM) const {
-  return aWM.IsVertical() ? GetMaxHeight() : GetMaxWidth();
-}
-inline const mozilla::StyleSize& nsStylePosition::BSize(WritingMode aWM) const {
-  return aWM.IsVertical() ? GetWidth() : GetHeight();
-}
-inline const mozilla::StyleSize& nsStylePosition::MinBSize(
-    WritingMode aWM) const {
-  return aWM.IsVertical() ? GetMinWidth() : GetMinHeight();
-}
-inline const mozilla::StyleMaxSize& nsStylePosition::MaxBSize(
-    WritingMode aWM) const {
-  return aWM.IsVertical() ? GetMaxWidth() : GetMaxHeight();
-}
-inline const mozilla::StyleSize& nsStylePosition::Size(
-    mozilla::LogicalAxis aAxis, WritingMode aWM) const {
-  return aAxis == mozilla::LogicalAxis::Inline ? ISize(aWM) : BSize(aWM);
-}
-inline const mozilla::StyleSize& nsStylePosition::MinSize(
-    mozilla::LogicalAxis aAxis, WritingMode aWM) const {
-  return aAxis == mozilla::LogicalAxis::Inline ? MinISize(aWM) : MinBSize(aWM);
-}
-inline const mozilla::StyleMaxSize& nsStylePosition::MaxSize(
-    mozilla::LogicalAxis aAxis, WritingMode aWM) const {
-  return aAxis == mozilla::LogicalAxis::Inline ? MaxISize(aWM) : MaxBSize(aWM);
+inline AnchorResolvedInset nsStylePosition::GetAnchorResolvedInset(
+    mozilla::LogicalSide aSide, WritingMode aWM,
+    const AnchorPosOffsetResolutionParams& aParams) const {
+  return GetAnchorResolvedInset(aWM.PhysicalSide(aSide), aParams);
 }
 
-inline const mozilla::StyleInset& nsStylePosition::GetInset(
-    mozilla::LogicalSide aSide, mozilla::WritingMode aWM) const {
-  return GetInset(aWM.PhysicalSide(aSide));
+inline AnchorResolvedSize nsStylePosition::ISize(
+    WritingMode aWM, const AnchorPosResolutionParams& aParams) const {
+  return aWM.IsVertical() ? GetHeight(aParams) : GetWidth(aParams);
 }
 
-inline bool nsStylePosition::ISizeDependsOnContainer(WritingMode aWM) const {
-  const auto& iSize = ISize(aWM);
-  return iSize.IsAuto() || ISizeCoordDependsOnContainer(iSize);
+inline AnchorResolvedSize nsStylePosition::MinISize(
+    WritingMode aWM, const AnchorPosResolutionParams& aParams) const {
+  return aWM.IsVertical() ? GetMinHeight(aParams) : GetMinWidth(aParams);
 }
-inline bool nsStylePosition::MinISizeDependsOnContainer(WritingMode aWM) const {
+
+inline AnchorResolvedMaxSize nsStylePosition::MaxISize(
+    WritingMode aWM, const AnchorPosResolutionParams& aParams) const {
+  return aWM.IsVertical() ? GetMaxHeight(aParams) : GetMaxWidth(aParams);
+}
+
+inline AnchorResolvedSize nsStylePosition::BSize(
+    WritingMode aWM, const AnchorPosResolutionParams& aParams) const {
+  return aWM.IsVertical() ? GetWidth(aParams) : GetHeight(aParams);
+}
+
+inline AnchorResolvedSize nsStylePosition::MinBSize(
+    WritingMode aWM, const AnchorPosResolutionParams& aParams) const {
+  return aWM.IsVertical() ? GetMinWidth(aParams) : GetMinHeight(aParams);
+}
+
+inline AnchorResolvedMaxSize nsStylePosition::MaxBSize(
+    WritingMode aWM, const AnchorPosResolutionParams& aParams) const {
+  return aWM.IsVertical() ? GetMaxWidth(aParams) : GetMaxHeight(aParams);
+}
+
+inline AnchorResolvedSize nsStylePosition::Size(
+    mozilla::LogicalAxis aAxis, WritingMode aWM,
+    const AnchorPosResolutionParams& aParams) const {
+  return aAxis == mozilla::LogicalAxis::Inline ? ISize(aWM, aParams)
+                                               : BSize(aWM, aParams);
+}
+
+inline AnchorResolvedSize nsStylePosition::MinSize(
+    mozilla::LogicalAxis aAxis, WritingMode aWM,
+    const AnchorPosResolutionParams& aParams) const {
+  return aAxis == mozilla::LogicalAxis::Inline ? MinISize(aWM, aParams)
+                                               : MinBSize(aWM, aParams);
+}
+
+inline AnchorResolvedMaxSize nsStylePosition::MaxSize(
+    mozilla::LogicalAxis aAxis, mozilla::WritingMode aWM,
+    const AnchorPosResolutionParams& aParams) const {
+  return aAxis == mozilla::LogicalAxis::Inline ? MaxISize(aWM, aParams)
+                                               : MaxBSize(aWM, aParams);
+}
+
+inline bool nsStylePosition::ISizeDependsOnContainer(
+    const AnchorResolvedSize& aSize) {
+  return aSize->IsAuto() || ISizeCoordDependsOnContainer(*aSize);
+}
+
+inline bool nsStylePosition::MinISizeDependsOnContainer(
+    const AnchorResolvedSize& aSize) {
   // NOTE: For a flex item, "min-inline-size:auto" is supposed to behave like
   // "min-content", which does depend on the container, so you might think we'd
   // need a special case for "flex item && min-inline-size:auto" here. However,
@@ -2143,50 +2255,61 @@ inline bool nsStylePosition::MinISizeDependsOnContainer(WritingMode aWM) const {
   // it's 0) until the flex container explicitly considers it. So -- since the
   // flex container doesn't rely on this method, we don't need to worry about
   // special behavior for flex items' "min-inline-size:auto" values here.
-  return ISizeCoordDependsOnContainer(MinISize(aWM));
+  return ISizeCoordDependsOnContainer(*aSize);
 }
-inline bool nsStylePosition::MaxISizeDependsOnContainer(WritingMode aWM) const {
+
+inline bool nsStylePosition::MaxISizeDependsOnContainer(
+    const AnchorResolvedMaxSize& aSize) {
   // NOTE: The comment above MinISizeDependsOnContainer about flex items
   // applies here, too.
-  return ISizeCoordDependsOnContainer(MaxISize(aWM));
+  return ISizeCoordDependsOnContainer(*aSize);
 }
+
 // Note that these functions count `auto` as depending on the container
 // since that's the case for absolutely positioned elements.
 // However, some callers do not care about this case and should check
 // for it, since it is the most common case.
 // FIXME: We should probably change the assumption to be the other way
 // around.
-inline bool nsStylePosition::BSizeDependsOnContainer(WritingMode aWM) const {
-  const auto& bSize = BSize(aWM);
-  return bSize.BehavesLikeInitialValueOnBlockAxis() ||
-         BSizeCoordDependsOnContainer(bSize);
-}
-inline bool nsStylePosition::MinBSizeDependsOnContainer(WritingMode aWM) const {
-  return BSizeCoordDependsOnContainer(MinBSize(aWM));
-}
-inline bool nsStylePosition::MaxBSizeDependsOnContainer(WritingMode aWM) const {
-  return BSizeCoordDependsOnContainer(MaxBSize(aWM));
+inline bool nsStylePosition::BSizeDependsOnContainer(
+    const AnchorResolvedSize& aSize) {
+  return aSize->BehavesLikeInitialValueOnBlockAxis() ||
+         BSizeCoordDependsOnContainer(*aSize);
 }
 
-inline bool nsStyleMargin::HasBlockAxisAuto(mozilla::WritingMode aWM) const {
-  return GetMargin(mozilla::LogicalSide::BStart, aWM).IsAuto() ||
-         GetMargin(mozilla::LogicalSide::BEnd, aWM).IsAuto();
+inline bool nsStylePosition::MinBSizeDependsOnContainer(
+    const AnchorResolvedSize& aSize) {
+  return BSizeCoordDependsOnContainer(*aSize);
 }
 
-inline bool nsStyleMargin::HasInlineAxisAuto(mozilla::WritingMode aWM) const {
-  return GetMargin(mozilla::LogicalSide::IStart, aWM).IsAuto() ||
-         GetMargin(mozilla::LogicalSide::IEnd, aWM).IsAuto();
+inline bool nsStylePosition::MaxBSizeDependsOnContainer(
+    const AnchorResolvedMaxSize& aSize) {
+  return BSizeCoordDependsOnContainer(*aSize);
 }
 
-inline bool nsStyleMargin::HasAuto(mozilla::LogicalAxis aAxis,
-                                   mozilla::WritingMode aWM) const {
-  return aAxis == mozilla::LogicalAxis::Inline ? HasInlineAxisAuto(aWM)
-                                               : HasBlockAxisAuto(aWM);
+inline bool nsStyleMargin::HasBlockAxisAuto(
+    mozilla::WritingMode aWM, const AnchorPosResolutionParams& aParams) const {
+  return GetMargin(mozilla::LogicalSide::BStart, aWM, aParams)->IsAuto() ||
+         GetMargin(mozilla::LogicalSide::BEnd, aWM, aParams)->IsAuto();
 }
 
-inline const mozilla::StyleMargin& nsStyleMargin::GetMargin(
-    mozilla::LogicalSide aSide, mozilla::WritingMode aWM) const {
-  return GetMargin(aWM.PhysicalSide(aSide));
+inline bool nsStyleMargin::HasInlineAxisAuto(
+    mozilla::WritingMode aWM, const AnchorPosResolutionParams& aParams) const {
+  return GetMargin(mozilla::LogicalSide::IStart, aWM, aParams)->IsAuto() ||
+         GetMargin(mozilla::LogicalSide::IEnd, aWM, aParams)->IsAuto();
+}
+
+inline bool nsStyleMargin::HasAuto(
+    mozilla::LogicalAxis aAxis, mozilla::WritingMode aWM,
+    const AnchorPosResolutionParams& aParams) const {
+  return aAxis == mozilla::LogicalAxis::Inline ? HasInlineAxisAuto(aWM, aParams)
+                                               : HasBlockAxisAuto(aWM, aParams);
+}
+
+inline AnchorResolvedMargin nsStyleMargin::GetMargin(
+    mozilla::LogicalSide aSide, mozilla::WritingMode aWM,
+    const AnchorPosResolutionParams& aParams) const {
+  return GetMargin(aWM.PhysicalSide(aSide), aParams);
 }
 
 inline mozilla::StyleAlignFlags nsStylePosition::UsedSelfAlignment(

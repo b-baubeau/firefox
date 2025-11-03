@@ -8,7 +8,6 @@
 
 #include "ARefBase.h"
 #include "EventTokenBucket.h"
-#include "Http2Push.h"
 #include "HttpTransactionShell.h"
 #include "TimingStruct.h"
 #include "mozilla/StaticPrefs_security.h"
@@ -17,6 +16,7 @@
 #include "nsAHttpConnection.h"
 #include "nsAHttpTransaction.h"
 #include "nsCOMPtr.h"
+#include "nsContentPermissionHelper.h"
 #include "nsHttp.h"
 #include "nsIAsyncOutputStream.h"
 #include "nsIClassOfService.h"
@@ -91,6 +91,7 @@ class nsHttpTransaction final : public nsAHttpTransaction,
   void RemoveConnection();
   void SetIsHttp2Websocket(bool h2ws) override { mIsHttp2Websocket = h2ws; }
   bool IsHttp2Websocket() override { return mIsHttp2Websocket; }
+  bool Closed() { return mClosed; }
 
   void SetTRRInfo(nsIRequest::TRRMode aMode,
                   TRRSkippedReason aSkipReason) override {
@@ -144,13 +145,6 @@ class nsHttpTransaction final : public nsAHttpTransaction,
 
   nsHttpTransaction* QueryHttpTransaction() override { return this; }
 
-  already_AddRefed<Http2PushedStreamWrapper> GetPushedStream() {
-    return do_AddRef(mPushedStream);
-  }
-  already_AddRefed<Http2PushedStreamWrapper> TakePushedStream() {
-    return mPushedStream.forget();
-  }
-
   uint32_t InitialRwin() const { return mInitialRwin; };
   bool ChannelPipeFull() { return mWaitingOnPipeOut; }
 
@@ -179,11 +173,6 @@ class nsHttpTransaction final : public nsAHttpTransaction,
   void OnProxyConnectComplete(int32_t aResponseCode) override;
   void SetFlat407Headers(const nsACString& aHeaders);
 
-  // This is only called by Http2PushedStream::TryOnPush when a new pushed
-  // stream is available. The newly added stream will be taken by another
-  // transaction.
-  void OnPush(Http2PushedStreamWrapper* aStream);
-
   void UpdateConnectionInfo(nsHttpConnectionInfo* aConnInfo);
 
   void SetClassOfService(ClassOfService cos);
@@ -194,7 +183,11 @@ class nsHttpTransaction final : public nsAHttpTransaction,
 
   void GetHashKeyOfConnectionEntry(nsACString& aResult);
 
-  bool IsForWebTransport() { return mIsForWebTransport; }
+  bool IsForWebTransport() override { return mIsForWebTransport; }
+  bool IsResettingForTunnelConn() override { return mIsResettingForTunnelConn; }
+  void SetResettingForTunnelConn(bool aValue) override {
+    mIsResettingForTunnelConn = aValue;
+  }
 
   nsAutoCString GetUrl() { return mUrl; }
 
@@ -261,8 +254,7 @@ class nsHttpTransaction final : public nsAHttpTransaction,
   void MaybeReportFailedSVCDomain(nsresult aReason,
                                   nsHttpConnectionInfo* aFailedConnInfo);
 
-  already_AddRefed<Http2PushedStreamWrapper> TakePushedStreamById(
-      uint32_t aStreamId);
+  void FinalizeConnInfo();
 
   // IMPORTANT: when adding new values, always add them to the end, otherwise
   // it will mess up telemetry.
@@ -387,7 +379,6 @@ class nsHttpTransaction final : public nsAHttpTransaction,
   // so far been skipped.
   uint32_t mInvalidResponseBytesRead{0};
 
-  RefPtr<Http2PushedStreamWrapper> mPushedStream;
   uint32_t mInitialRwin{0};
 
   nsHttpChunkedDecoder* mChunkedDecoder{nullptr};
@@ -488,6 +479,11 @@ class nsHttpTransaction final : public nsAHttpTransaction,
 
   uint64_t mBrowserId{0};
 
+  // IP address space of the browsing context that triggered this request
+  nsILoadInfo::IPAddressSpace mParentIPAddressSpace{
+      nsILoadInfo::IPAddressSpace::Unknown};
+  struct LNAPerms mLnaPermissionStatus{};
+
   // For Rate Pacing via an EventTokenBucket
  public:
   // called by the connection manager to run this transaction through the
@@ -516,6 +512,9 @@ class nsHttpTransaction final : public nsAHttpTransaction,
   // class has been set while Leader, Unblocked, DontThrottle has not.
   bool EligibleForThrottling() const;
 
+  bool AllowedToConnectToIpAddressSpace(
+      nsILoadInfo::IPAddressSpace aTargetIpAddressSpace) override;
+
  private:
   bool mSubmittedRatePacing{false};
   bool mPassedRatePacing{false};
@@ -542,6 +541,8 @@ class nsHttpTransaction final : public nsAHttpTransaction,
   TransactionObserverFunc mTransactionObserver;
   NetAddr mSelfAddr;
   NetAddr mPeerAddr;
+  nsILoadInfo::IPAddressSpace mTargetIpAddressSpace{
+      nsILoadInfo::IPAddressSpace::Unknown};
   bool mResolvedByTRR{false};
   Atomic<nsIRequest::TRRMode, Relaxed> mEffectiveTRRMode{
       nsIRequest::TRR_DEFAULT_MODE};
@@ -560,9 +561,6 @@ class nsHttpTransaction final : public nsAHttpTransaction,
   HttpTrafficCategory mTrafficCategory{HttpTrafficCategory::eInvalid};
   Atomic<int32_t> mProxyConnectResponseCode{0};
 
-  OnPushCallback mOnPushCallback;
-  nsTHashMap<uint32_t, RefPtr<Http2PushedStreamWrapper>> mIDToStreamMap;
-
   nsCOMPtr<nsICancelable> mDNSRequest;
   Atomic<uint32_t, Relaxed> mHTTPSSVCReceivedStage{HTTPSSVC_NOT_USED};
   bool m421Received = false;
@@ -574,13 +572,23 @@ class nsHttpTransaction final : public nsAHttpTransaction,
   nsCOMPtr<nsITimer> mFastFallbackTimer;
   nsCOMPtr<nsITimer> mHttp3BackupTimer;
   RefPtr<nsHttpConnectionInfo> mBackupConnInfo;
+  // A clone of mConnInfo taken when this transaction is activated.
+  // Describes the server that the associated connection is connected to.
+  RefPtr<nsHttpConnectionInfo> mFinalizedConnInfo;
   RefPtr<HTTPSRecordResolver> mResolver;
   TRANSACTION_RESTART_REASON mRestartReason = TRANSACTION_RESTART_NONE;
 
+  enum TRANSACTION_ECH_RETRY_COUNT : uint32_t {
+    TRANSACTION_ECH_RETRY_OTHERS_COUNT = 0,
+    TRANSACTION_ECH_RETRY_WITH_ECH_COUNT = 1,
+    TRANSACTION_ECH_RETRY_WITHOUT_ECH_COUNT = 2,
+    TRANSACTION_ECH_RETRY_ECH_FAILED_COUNT = 3,
+  };
   nsTHashMap<nsUint32HashKey, uint32_t> mEchRetryCounterMap;
 
   bool mSupportsHTTP3 = false;
   Atomic<bool, Relaxed> mIsForWebTransport{false};
+  bool mIsResettingForTunnelConn = false;
 
   bool mEarlyDataWasAvailable = false;
   bool ShouldRestartOn0RttError(nsresult reason);
@@ -594,6 +602,7 @@ class nsHttpTransaction final : public nsAHttpTransaction,
   nsCString mHashKeyOfConnectionEntry;
   // The CNAME of the host, or empty if none.
   nsCString mCname;
+  nsCString mServerHeader;
 
   nsCOMPtr<WebTransportSessionEventListener> mWebTransportSessionEventListener;
 

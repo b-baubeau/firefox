@@ -15,11 +15,11 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.Button
-import androidx.compose.material.ButtonDefaults
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.Text
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +43,7 @@ import org.mozilla.focus.R
 import org.mozilla.focus.ui.theme.FocusTheme
 import org.mozilla.focus.ui.theme.focusColors
 import org.mozilla.focus.ui.theme.focusTypography
+import mozilla.components.ui.icons.R as iconsR
 
 @Composable
 @Preview
@@ -160,15 +161,11 @@ private fun ComponentAddWidgetButton(
             .padding(24.dp),
         shape = RoundedCornerShape(8.dp),
         colors = ButtonDefaults.textButtonColors(
-            backgroundColor = colorResource(R.color.promote_search_widget_dialog_add_widget_button_background),
+            containerColor = colorResource(R.color.promote_search_widget_dialog_add_widget_button_background),
         ),
     ) {
         Text(
-            text = AnnotatedString(
-                LocalContext.current.resources.getString(
-                    R.string.promote_search_widget_button_text,
-                ),
-            ),
+            text = AnnotatedString(stringResource(id = R.string.promote_search_widget_button_text)),
             color = PhotonColors.White,
         )
     }
@@ -193,7 +190,7 @@ private fun CloseButton(
             .padding(10.dp),
     ) {
         Icon(
-            painter = painterResource(R.drawable.mozac_ic_cross_24),
+            painter = painterResource(iconsR.drawable.mozac_ic_cross_24),
             contentDescription = stringResource(id = R.string.promote_search_widget_dialog_content_description),
             tint = focusColors.closeIcon,
         )

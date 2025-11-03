@@ -57,12 +57,9 @@
 #ifdef HAVE_MAKENSISU
 @BINPATH@/uninstall/helper.exe
 #endif
+@RESPATH@/default.locale
 #ifdef MOZ_UPDATER
-@RESPATH@/update.locale
 @RESPATH@/updater.ini
-#endif
-#if defined(MOZ_UPDATE_AGENT)
-@RESPATH@/locale.ini
 #endif
 
 [xpcom]
@@ -91,6 +88,8 @@
 #endif
 #ifdef XP_WIN
 @BINPATH@/@MOZ_CHILD_PROCESS_NAME@
+@BINPATH@/@DLL_PREFIX@InstallationDirLayout@DLL_SUFFIX@
+@BINPATH@/installation_dir_layout/versioned/@DLL_PREFIX@InstallationDirLayout@DLL_SUFFIX@
 #if MOZ_PACKAGE_MSVC_DLLS
 @BINPATH@/@MSVC_C_RUNTIME_DLL@
 #ifdef MSVC_C_RUNTIME_1_DLL
@@ -130,6 +129,10 @@
 @BINPATH@/libGLESv2.dll
 #endif
 
+#ifdef ONNX_RUNTIME
+@BINPATH@/@DLL_PREFIX@onnxruntime@DLL_SUFFIX@
+#endif
+
 [browser]
 ; [Base Browser Files]
 #ifndef XP_UNIX
@@ -162,6 +165,7 @@
 @BINPATH@/@DLL_PREFIX@gkcodecs@DLL_SUFFIX@
 @BINPATH@/@DLL_PREFIX@mozavutil@DLL_SUFFIX@
 @BINPATH@/@DLL_PREFIX@mozavcodec@DLL_SUFFIX@
+@BINPATH@/@DLL_PREFIX@mozinference@DLL_SUFFIX@
 
 ; [Components]
 #ifdef ACCESSIBILITY
@@ -171,24 +175,8 @@
 #endif
 
 ; JavaScript components
-@RESPATH@/browser/components/BrowserComponents.manifest
-@RESPATH@/components/extensions.manifest
-#ifdef MOZ_UPDATER
-@RESPATH@/components/nsUpdateService.manifest
-#endif
-@RESPATH@/components/ProcessSingleton.manifest
-@RESPATH@/components/SyncComponents.manifest
-@RESPATH@/components/servicesComponents.manifest
-@RESPATH@/components/servicesSettings.manifest
-@RESPATH@/components/cryptoComponents.manifest
-@RESPATH@/components/TelemetryStartup.manifest
-
-@RESPATH@/components/Push.manifest
-
-@RESPATH@/components/antitracking.manifest
-
-@RESPATH@/components/l10n-registry.manifest
-@RESPATH@/browser/components/l10n-registry.manifest
+@RESPATH@/browser/components/*.manifest
+@RESPATH@/components/*.manifest
 
 ; WebDriver (Marionette, Remote Agent) remote protocols
 #ifdef ENABLE_WEBDRIVER
@@ -196,13 +184,10 @@
 @RESPATH@/chrome/remote.manifest
 #endif
 
-; [Extensions]
-@RESPATH@/components/extensions-toolkit.manifest
-@RESPATH@/browser/components/extensions-browser.manifest
-
 ; Modules
 @RESPATH@/browser/modules/*
 @RESPATH@/modules/*
+@RESPATH@/moz-src/*
 @RESPATH@/browser/actors/*
 @RESPATH@/actors/*
 
@@ -214,7 +199,6 @@
 
 #ifdef MOZ_DXCOMPILER
 @BINPATH@/@MOZ_DXC_DLL_NAME@
-@BINPATH@/@MOZ_DXIL_DLL_NAME@
 #endif
 
 ; [Browser Chrome Files]
@@ -230,7 +214,6 @@
 @RESPATH@/browser/chrome/icons/default/default64.png
 @RESPATH@/browser/chrome/icons/default/default128.png
 #endif
-@RESPATH@/browser/features/*
 
 ; [DevTools Startup Files]
 @RESPATH@/browser/chrome/devtools-startup@JAREXT@
@@ -317,6 +300,7 @@
 @RESPATH@/res/locale/layout/MediaDocument.properties
 @RESPATH@/res/locale/layout/xmlparser.properties
 @RESPATH@/res/locale/dom/dom.properties
+@RESPATH@/res/locale/necko/necko.properties
 #ifdef XP_MACOSX
 @RESPATH@/res/MainMenu.nib/
 #endif
@@ -348,7 +332,6 @@ bin/libfreebl_64int_3.so
 @BINPATH@/@DLL_PREFIX@freebl3@DLL_SUFFIX@
 #endif
 @BINPATH@/@DLL_PREFIX@nss3@DLL_SUFFIX@
-@BINPATH@/@DLL_PREFIX@nssckbi@DLL_SUFFIX@
 #ifndef MOZ_FOLD_LIBS
 @BINPATH@/@DLL_PREFIX@nssutil3@DLL_SUFFIX@
 @BINPATH@/@DLL_PREFIX@smime3@DLL_SUFFIX@
@@ -358,16 +341,6 @@ bin/libfreebl_64int_3.so
 #endif
 @RESPATH@/chrome/pippki@JAREXT@
 @RESPATH@/chrome/pippki.manifest
-
-; preprocessor.py doesn't handle parentheses, so while the following could be
-; expressed in a single line, it's more clear to break them up.
-#if defined(XP_WIN) || defined(XP_MACOSX)
-#if !defined(_ARM64_)
-@BINPATH@/@DLL_PREFIX@osclientcerts@DLL_SUFFIX@
-#endif
-#endif
-
-@BINPATH@/@DLL_PREFIX@ipcclientcerts@DLL_SUFFIX@
 
 ; For process sandboxing
 #if defined(MOZ_SANDBOX)
@@ -406,6 +379,12 @@ bin/libfreebl_64int_3.so
 #endif
 #endif
 
+; [ crashhelper ]
+;
+#ifdef MOZ_CRASHREPORTER
+@BINPATH@/crashhelper@BIN_SUFFIX@
+#endif
+
 ; [ Ping Sender ]
 ;
 @BINPATH@/pingsender@BIN_SUFFIX@
@@ -421,9 +400,6 @@ bin/libfreebl_64int_3.so
 #if defined(MOZ_NOTIFICATION_SERVER)
 @BINPATH@/@DLL_PREFIX@notificationserver@DLL_SUFFIX@
 #endif
-
-; Shutdown Terminator
-@RESPATH@/components/terminator.manifest
 
 #ifdef LLVM_SYMBOLIZER
 @BINPATH@/@LLVM_SYMBOLIZER@
@@ -451,4 +427,8 @@ bin/libfreebl_64int_3.so
 #ifdef MOZ_ARTIFACT_BUILDS
 ; Test workers unpack artifact build packages and need `jogfile.json`
 @RESPATH@/jogfile.json
+#endif
+
+#if defined(DESKTOP_LAUNCHER_ENABLED)
+@BINPATH@/desktop-launcher/desktop-launcher@BIN_SUFFIX@
 #endif

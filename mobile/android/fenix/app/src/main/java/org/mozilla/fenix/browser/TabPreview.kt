@@ -5,39 +5,54 @@
 package org.mozilla.fenix.browser
 
 import android.content.Context
-import android.content.res.Configuration
 import android.util.AttributeSet
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import androidx.appcompat.content.res.AppCompatResources
 import androidx.compose.foundation.layout.Column
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.coordinatorlayout.widget.CoordinatorLayout
-import androidx.core.content.ContextCompat
 import androidx.core.view.doOnNextLayout
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
-import mozilla.components.browser.menu.view.MenuButton
+import kotlinx.coroutines.launch
 import mozilla.components.browser.state.selector.getNormalOrPrivateTabs
 import mozilla.components.browser.state.selector.selectedTab
+import mozilla.components.browser.state.state.TabSessionState
 import mozilla.components.browser.thumbnails.loader.ThumbnailLoader
-import mozilla.components.compose.base.theme.AcornWindowSize
+import mozilla.components.compose.browser.toolbar.BrowserToolbar
+import mozilla.components.compose.browser.toolbar.NavigationBar
+import mozilla.components.compose.browser.toolbar.concept.Action
+import mozilla.components.compose.browser.toolbar.concept.Action.ActionButton
+import mozilla.components.compose.browser.toolbar.concept.Action.ActionButtonRes
+import mozilla.components.compose.browser.toolbar.concept.Action.TabCounterAction
+import mozilla.components.compose.browser.toolbar.concept.PageOrigin
+import mozilla.components.compose.browser.toolbar.store.BrowserDisplayToolbarAction
+import mozilla.components.compose.browser.toolbar.store.BrowserDisplayToolbarAction.PageOriginUpdated
+import mozilla.components.compose.browser.toolbar.store.BrowserToolbarAction
+import mozilla.components.compose.browser.toolbar.store.BrowserToolbarInteraction.BrowserToolbarEvent
+import mozilla.components.compose.browser.toolbar.store.BrowserToolbarStore
+import mozilla.components.compose.browser.toolbar.store.ToolbarGravity
 import mozilla.components.concept.base.images.ImageLoadRequest
-import mozilla.components.ui.tabcounter.TabCounterMenu
+import mozilla.components.support.ktx.android.view.toScope
+import mozilla.components.support.ktx.kotlin.applyRegistrableDomainSpan
+import mozilla.components.support.ktx.kotlin.isContentUrl
+import mozilla.components.support.ktx.util.URLStringUtils
 import org.mozilla.fenix.R
-import org.mozilla.fenix.components.toolbar.BottomToolbarContainerView
-import org.mozilla.fenix.components.toolbar.NewTabMenu
+import org.mozilla.fenix.components.appstate.OrientationMode
 import org.mozilla.fenix.components.toolbar.ToolbarPosition
-import org.mozilla.fenix.components.toolbar.navbar.BrowserNavBar
-import org.mozilla.fenix.components.toolbar.navbar.shouldAddNavigationBar
-import org.mozilla.fenix.components.toolbar.navbar.updateNavBarForConfigurationChange
 import org.mozilla.fenix.databinding.TabPreviewBinding
 import org.mozilla.fenix.ext.components
+import org.mozilla.fenix.ext.isLargeWindow
 import org.mozilla.fenix.ext.settings
 import org.mozilla.fenix.theme.FirefoxTheme
 import org.mozilla.fenix.theme.ThemeManager
 import kotlin.math.min
+import mozilla.components.browser.toolbar.R as toolbarR
+import mozilla.components.ui.icons.R as iconsR
+import mozilla.components.ui.tabcounter.R as tabcounterR
 
 /**
  * A 'dummy' view of a tab used by [ToolbarGestureHandler] to support switching tabs by swiping the address bar.
@@ -52,10 +67,137 @@ class TabPreview @JvmOverloads constructor(
 
     private val binding = TabPreviewBinding.inflate(LayoutInflater.from(context), this)
     private val thumbnailLoader = ThumbnailLoader(context.components.core.thumbnailStorage)
-    private val browserStore = context.components.core.store
 
-    private var bottomToolbarContainerView: BottomToolbarContainerView? = null
-    private var mockToolbarView: View = binding.fakeToolbar
+    private lateinit var mockToolbarView: View
+    private val browserToolbarStore: BrowserToolbarStore by lazy(LazyThreadSafetyMode.NONE) {
+        BrowserToolbarStore()
+    }
+
+    private enum class ToolbarAction {
+        NewTab,
+        Back,
+        Forward,
+        RefreshOrStop,
+        Menu,
+        TabCounter,
+        SiteInfo,
+        Bookmark,
+        EditBookmark,
+        Share,
+    }
+
+    private data class ToolbarActionConfig(
+        val action: ToolbarAction,
+        val isVisible: () -> Boolean = { true },
+    )
+
+    @Suppress("LongMethod")
+    private fun buildAction(
+        toolbarAction: ToolbarAction,
+        tab: TabSessionState?,
+    ): Action {
+        val tabsCount = currentOpenedTabsCount
+        val isPrivateMode = context.components.appStore.state.mode.isPrivate
+
+        return when (toolbarAction) {
+            ToolbarAction.NewTab -> ActionButtonRes(
+                drawableResId = iconsR.drawable.mozac_ic_plus_24,
+                contentDescription = if (isPrivateMode) {
+                    R.string.home_screen_shortcut_open_new_private_tab_2
+                } else {
+                    R.string.home_screen_shortcut_open_new_tab_2
+                },
+                onClick = object : BrowserToolbarEvent {},
+            )
+
+            ToolbarAction.Back -> ActionButtonRes(
+                drawableResId = iconsR.drawable.mozac_ic_back_24,
+                contentDescription = R.string.browser_menu_back,
+                state = if (tab?.content?.canGoBack == true) {
+                    ActionButton.State.DEFAULT
+                } else {
+                    ActionButton.State.DISABLED
+                },
+                onClick = object : BrowserToolbarEvent {},
+            )
+
+            ToolbarAction.Forward -> ActionButtonRes(
+                drawableResId = iconsR.drawable.mozac_ic_forward_24,
+                contentDescription = R.string.browser_menu_forward,
+                state = if (tab?.content?.canGoForward == true) {
+                    ActionButton.State.DEFAULT
+                } else {
+                    ActionButton.State.DISABLED
+                },
+                onClick = object : BrowserToolbarEvent {},
+            )
+
+            ToolbarAction.RefreshOrStop -> ActionButtonRes(
+                drawableResId = iconsR.drawable.mozac_ic_arrow_clockwise_24,
+                contentDescription = R.string.browser_menu_refresh,
+                onClick = object : BrowserToolbarEvent {},
+            )
+
+            ToolbarAction.Menu -> ActionButtonRes(
+                drawableResId = iconsR.drawable.mozac_ic_ellipsis_vertical_24,
+                contentDescription = R.string.content_description_menu,
+                onClick = object : BrowserToolbarEvent {},
+            )
+
+            ToolbarAction.TabCounter -> {
+                TabCounterAction(
+                    count = tabsCount,
+                    contentDescription = "",
+                    showPrivacyMask = isPrivateMode,
+                    onClick = object : BrowserToolbarEvent {},
+                )
+            }
+
+            ToolbarAction.Bookmark -> {
+                ActionButtonRes(
+                    drawableResId = iconsR.drawable.mozac_ic_bookmark_24,
+                    contentDescription = R.string.browser_menu_bookmark_this_page_2,
+                    onClick = object : BrowserToolbarEvent {},
+                )
+            }
+
+            ToolbarAction.EditBookmark -> {
+                ActionButtonRes(
+                    drawableResId = iconsR.drawable.mozac_ic_bookmark_fill_24,
+                    contentDescription = R.string.browser_menu_edit_bookmark,
+                    onClick = object : BrowserToolbarEvent {},
+                )
+            }
+
+            ToolbarAction.Share -> ActionButtonRes(
+                drawableResId = iconsR.drawable.mozac_ic_share_android_24,
+                contentDescription = R.string.browser_menu_share,
+                onClick = object : BrowserToolbarEvent {},
+            )
+
+            ToolbarAction.SiteInfo -> {
+                if (tab?.content?.url?.isContentUrl() == true) {
+                    ActionButtonRes(
+                        drawableResId = iconsR.drawable.mozac_ic_page_portrait_24,
+                        contentDescription = toolbarR.string.mozac_browser_toolbar_content_description_site_info,
+                        onClick = object : BrowserToolbarEvent {},
+                    )
+                } else if (tab?.content?.securityInfo?.secure == true) {
+                    ActionButtonRes(
+                        drawableResId = iconsR.drawable.mozac_ic_shield_checkmark_24,
+                        contentDescription = toolbarR.string.mozac_browser_toolbar_content_description_site_info,
+                        onClick = object : BrowserToolbarEvent {},
+                    )
+                } else {
+                    ActionButtonRes(
+                        drawableResId = iconsR.drawable.mozac_ic_shield_slash_24,
+                        contentDescription = toolbarR.string.mozac_browser_toolbar_content_description_site_info,
+                        onClick = object : BrowserToolbarEvent {},
+                    )
+                }
+            }
+        }
+    }
 
     init {
         initializeView()
@@ -63,101 +205,23 @@ class TabPreview @JvmOverloads constructor(
 
     @Suppress("LongMethod")
     private fun initializeView() {
-        val isNavBarVisible = context.shouldAddNavigationBar()
-        val isNavBarEnabled = context.settings().navigationToolbarEnabled
-        val isLargeWindow = (AcornWindowSize.getWindowSize(context).isNotSmall())
+        bindToolbar()
+
         val isToolbarAtTop = context.settings().toolbarPosition == ToolbarPosition.TOP
-
-        binding.fakeToolbar.isVisible = !isNavBarEnabled
-        binding.fakeToolbarTwo.isVisible = isNavBarEnabled
-        mockToolbarView = if (isNavBarEnabled) binding.fakeToolbarTwo else binding.fakeToolbar
-        initNavBarLandscapeChanges(isNavBarEnabled && isLargeWindow)
-
         if (isToolbarAtTop) {
             mockToolbarView.updateLayoutParams<LayoutParams> {
                 gravity = Gravity.TOP
             }
-            mockToolbarView.background = AppCompatResources.getDrawable(
-                context,
-                ThemeManager.resolveAttribute(R.attr.bottomBarBackgroundTop, context),
-            )
         }
-
-        if (isNavBarVisible) {
-            bottomToolbarContainerView = BottomToolbarContainerView(
-                context = context,
-                parent = this,
-                content = {
-                    FirefoxTheme {
-                        Column {
-                            if (!isToolbarAtTop) {
-                                // before adding fake navigation bar in the preview, remove fake toolbar
-                                removeView(mockToolbarView)
-                                AndroidView(factory = { _ -> mockToolbarView })
-                            }
-
-                            BrowserNavBar(
-                                isPrivateMode = browserStore.state.selectedTab?.content?.private ?: false,
-                                showDivider = isToolbarAtTop,
-                                browserStore = browserStore,
-                                menuButton = MenuButton(context).apply {
-                                    setColorFilter(
-                                        ContextCompat.getColor(
-                                            context,
-                                            ThemeManager.resolveAttribute(R.attr.textPrimary, context),
-                                        ),
-                                    )
-                                },
-                                newTabMenu = NewTabMenu(context, onItemTapped = {}),
-                                tabsCounterMenu = lazy { TabCounterMenu(context, onItemTapped = {}) },
-                                onBackButtonClick = {
-                                    // no-op
-                                },
-                                onBackButtonLongPress = {
-                                    // no-op
-                                },
-                                onForwardButtonClick = {
-                                    // no-op
-                                },
-                                onForwardButtonLongPress = {
-                                    // no-op
-                                },
-                                onNewTabButtonClick = {
-                                    // no-op
-                                },
-                                onNewTabButtonLongPress = {
-                                    // no-op
-                                },
-                                onTabsButtonClick = {
-                                    // no-op
-                                },
-                                onTabsButtonLongPress = {
-                                    // no-op
-                                },
-                                onMenuButtonClick = {
-                                    // no-op
-                                },
-                                onVisibilityUpdated = {
-                                    // no-op
-                                },
-                            )
-                        }
-                    }
-                },
-            )
-        }
-
-        // Change view properties to avoid confusing the UI tests
-        binding.tabButton.findViewById<View>(R.id.counter_box)?.id = View.NO_ID
-        binding.tabButton.findViewById<View>(R.id.counter_text)?.id = View.NO_ID
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
 
-        currentOpenedTabsCount?.let {
-            binding.tabButton.setCount(it)
-        }
+        updateToolbar(
+            new = {},
+            old = { binding.tabButton.setCount(currentOpenedTabsCount) },
+        )
 
         binding.previewThumbnail.translationY = if (context.settings().toolbarPosition == ToolbarPosition.TOP) {
             mockToolbarView.height.toFloat()
@@ -166,65 +230,267 @@ class TabPreview @JvmOverloads constructor(
         }
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        if (context.settings().navigationToolbarEnabled) {
-            val isLargeWindow = (AcornWindowSize.getWindowSize(context).isNotSmall())
-
-            initNavBarLandscapeChanges(isLargeWindow)
-
-            updateNavBarForConfigurationChange(
-                context = context,
-                parent = this,
-                toolbarView = mockToolbarView,
-                bottomToolbarContainerView = bottomToolbarContainerView?.toolbarContainerView,
-                reinitializeNavBar = ::initializeView,
-                reinitializeMicrosurveyPrompt = {},
-            )
-        }
-    }
-
-    /**
-     * Changes the visibility of the landscape changes to the Toolbar if Navigation Toolbar
-     * is active based on layout.
-     */
-    private fun initNavBarLandscapeChanges(isLargeWindow: Boolean) {
-        val isFeltPrivacyEnabled = context.settings().feltPrivateBrowsingEnabled
-        val isInPrivateMode = browserStore.state.selectedTab?.content?.private ?: false
-        binding.fakeClearDataButton.isVisible = isFeltPrivacyEnabled && isLargeWindow && isInPrivateMode
-
-        binding.fakeBackButton.isVisible = isLargeWindow
-        binding.fakeForwardButton.isVisible = isLargeWindow
-        binding.fakeNewTabButton.isVisible = isLargeWindow
-        binding.fakeTabCounter.isVisible = isLargeWindow
-        binding.fakeMenuButton.isVisible = isLargeWindow
-
-        if (isLargeWindow) {
-            currentOpenedTabsCount?.let {
-                binding.fakeTabCounter.setCount(it)
-            }
-        }
-    }
-
     /**
      * Load a preview for a thumbnail.
      */
-    fun loadPreviewThumbnail(thumbnailId: String, isPrivate: Boolean) {
+    fun loadDestinationPreview(destination: TabSessionState) {
         doOnNextLayout {
             val previewThumbnail = binding.previewThumbnail
             val thumbnailSize = min(previewThumbnail.height, previewThumbnail.width)
             thumbnailLoader.loadIntoView(
                 previewThumbnail,
-                ImageLoadRequest(thumbnailId, thumbnailSize, isPrivate),
+                ImageLoadRequest(destination.id, thumbnailSize, destination.content.private),
+            )
+
+            updateToolbar(
+                new = {
+                    toScope().launch {
+                        browserToolbarStore.dispatch(
+                            BrowserToolbarAction.ToolbarGravityUpdated(
+                                when (context.settings().toolbarPosition) {
+                                    ToolbarPosition.TOP -> ToolbarGravity.Top
+                                    ToolbarPosition.BOTTOM -> ToolbarGravity.Bottom
+                                },
+                            ),
+                        )
+
+                        browserToolbarStore.dispatch(
+                           BrowserDisplayToolbarAction.BrowserActionsStartUpdated(
+                               buildComposableToolbarBrowserStartActions(destination),
+                           ),
+                        )
+                        browserToolbarStore.dispatch(
+                            BrowserDisplayToolbarAction.BrowserActionsEndUpdated(
+                                buildComposableToolbarBrowserEndActions(destination),
+                            ),
+                        )
+                        browserToolbarStore.dispatch(
+                            BrowserDisplayToolbarAction.PageActionsStartUpdated(
+                                buildComposableToolbarPageStartActions(destination),
+                            ),
+                        )
+                        browserToolbarStore.dispatch(
+                            BrowserDisplayToolbarAction.PageActionsEndUpdated(
+                                buildComposableToolbarPageEndActions(destination),
+                            ),
+                        )
+                        browserToolbarStore.dispatch(
+                            BrowserDisplayToolbarAction.NavigationActionsUpdated(
+                                buildNavigationActions(destination),
+                            ),
+                        )
+                        browserToolbarStore.dispatch(
+                            PageOriginUpdated(
+                                buildComposableToolbarPageOrigin(destination),
+                            ),
+                        )
+
+                        bindToolbar()
+                    }
+                },
+                old = {},
             )
         }
     }
 
-    private val currentOpenedTabsCount: Int?
+    private val currentOpenedTabsCount: Int
         get() {
             val store = context.components.core.store
             return store.state.selectedTab?.let {
                 store.state.getNormalOrPrivateTabs(it.content.private).size
+            } ?: store.state.tabs.size
+        }
+
+    private fun bindToolbar() {
+        mockToolbarView = updateToolbar(
+            new = {
+                buildBottomComposableToolbar()
+                buildTopComposableToolbar()
+            },
+            old = { buildToolbarView() },
+        )
+    }
+
+    private fun buildToolbarView(): View {
+        // Change view properties to avoid confusing the UI tests
+        binding.tabButton.findViewById<View>(tabcounterR.id.counter_box)?.id = NO_ID
+        binding.tabButton.findViewById<View>(tabcounterR.id.counter_text)?.id = NO_ID
+
+        binding.fakeToolbar.isVisible = true
+        binding.fakeToolbar.background = AppCompatResources.getDrawable(
+            context,
+            ThemeManager.resolveAttribute(R.attr.bottomBarBackgroundTop, context),
+        )
+
+        return binding.fakeToolbar
+    }
+
+     private fun buildTopComposableToolbar(): ComposeView {
+         return binding.composableTopToolbar.apply {
+             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+
+             setContent {
+                     FirefoxTheme {
+                         Column {
+                             if (context.settings().toolbarPosition == ToolbarPosition.TOP) {
+                                 BrowserToolbar(
+                                     store = browserToolbarStore,
+                                 )
+                             }
+                         }
+                     }
+                 }.apply {
+                     isVisible = true
+                 }
+             }
+     }
+
+     private fun buildBottomComposableToolbar(): ComposeView {
+         return binding.composableBottomToolbar.apply {
+             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+
+             setContent {
+                 FirefoxTheme {
+                     Column {
+                         if (context.settings().toolbarPosition == ToolbarPosition.BOTTOM) {
+                             BrowserToolbar(
+                                 store = browserToolbarStore,
+                             )
+                         }
+
+                         if (browserToolbarStore.state.displayState.navigationActions.isNotEmpty()) {
+                             NavigationBar(
+                                 actions = browserToolbarStore.state.displayState.navigationActions,
+                                 toolbarGravity =
+                                     when (context.settings().shouldUseBottomToolbar) {
+                                         true -> ToolbarGravity.Bottom
+                                         false -> ToolbarGravity.Top
+                                     },
+                                 onInteraction = { },
+                             )
+                         }
+                     }
+                 }
+            }.apply {
+                isVisible = true
             }
         }
+    }
+
+    private fun buildComposableToolbarPageStartActions(tab: TabSessionState?): List<Action> {
+        return listOf(
+            ToolbarActionConfig(ToolbarAction.SiteInfo),
+        ).filter { config ->
+            config.isVisible()
+        }.map { config ->
+            buildAction(config.action, tab)
+        }
+    }
+
+    private fun buildComposableToolbarPageEndActions(tab: TabSessionState?): List<Action> {
+        val isLargeWindowOrLandscape = context?.isLargeWindow() == true ||
+                context.components.appStore.state.orientation == OrientationMode.Landscape
+
+        return listOf(
+            ToolbarActionConfig(ToolbarAction.Share) {
+                isLargeWindowOrLandscape && !context.settings().isTabStripEnabled &&
+                        !context.settings().shouldUseExpandedToolbar
+            },
+        ).filter { config ->
+            config.isVisible()
+        }.map { config ->
+            buildAction(config.action, tab)
+        }
+    }
+
+    private fun buildComposableToolbarBrowserStartActions(tab: TabSessionState?): List<Action> {
+        val isLargeWindow = context.isLargeWindow()
+        val isLandscape = context.components.appStore.state.orientation == OrientationMode.Landscape
+        val shouldNavigationButtonBeVisible = isLargeWindow ||
+                (context.settings().shouldUseExpandedToolbar && isLandscape)
+
+        return listOf(
+            ToolbarActionConfig(ToolbarAction.Back) { shouldNavigationButtonBeVisible },
+            ToolbarActionConfig(ToolbarAction.Forward) { shouldNavigationButtonBeVisible },
+            ToolbarActionConfig(ToolbarAction.RefreshOrStop) { shouldNavigationButtonBeVisible },
+        ).filter { config ->
+            config.isVisible()
+        }.map { config ->
+            buildAction(config.action, tab)
+        }
+    }
+
+    private fun buildComposableToolbarBrowserEndActions(tab: TabSessionState?): List<Action> {
+        val isLargeWindowOrLandscape = context.isLargeWindow() ||
+                context.components.appStore.state.orientation == OrientationMode.Landscape
+        val isExpandedAndPortrait = context.settings().shouldUseExpandedToolbar &&
+                context.components.appStore.state.orientation == OrientationMode.Portrait
+
+        return listOf(
+            ToolbarActionConfig(ToolbarAction.NewTab) {
+                !context.settings().isTabStripEnabled && !isExpandedAndPortrait
+            },
+            ToolbarActionConfig(ToolbarAction.TabCounter) {
+                !context.settings().isTabStripEnabled && !isExpandedAndPortrait
+            },
+            ToolbarActionConfig(ToolbarAction.Share) {
+                isLargeWindowOrLandscape && context.settings().isTabStripEnabled &&
+                        !context.settings().shouldUseExpandedToolbar
+            },
+            ToolbarActionConfig(ToolbarAction.Menu) { !isExpandedAndPortrait },
+        ).filter { config ->
+            config.isVisible()
+        }.map { config ->
+            buildAction(config.action, tab)
+        }
+    }
+
+    private suspend fun buildNavigationActions(tab: TabSessionState): List<Action> {
+        val isBookmarked =
+            context.components.core.bookmarksStorage.getBookmarksWithUrl(tab.content.url).isNotEmpty()
+
+        val isExpandedAndPortrait = context.settings().shouldUseExpandedToolbar &&
+                context.components.appStore.state.orientation == OrientationMode.Portrait
+
+        return listOf(
+            ToolbarActionConfig(ToolbarAction.Bookmark) {
+                isExpandedAndPortrait && !isBookmarked
+            },
+            ToolbarActionConfig(ToolbarAction.EditBookmark) {
+                isExpandedAndPortrait && isBookmarked
+            },
+            ToolbarActionConfig(ToolbarAction.Share) { isExpandedAndPortrait },
+            ToolbarActionConfig(ToolbarAction.NewTab) { isExpandedAndPortrait },
+            ToolbarActionConfig(ToolbarAction.TabCounter) { isExpandedAndPortrait },
+            ToolbarActionConfig(ToolbarAction.Menu) { isExpandedAndPortrait },
+        ).filter { config ->
+            config.isVisible()
+        }.map { config ->
+            buildAction(config.action, tab)
+        }
+    }
+
+    private suspend fun buildComposableToolbarPageOrigin(tab: TabSessionState): PageOrigin {
+        val url = tab.content.url.applyRegistrableDomainSpan(context.components.publicSuffixList)
+        val displayUrl = URLStringUtils.toDisplayUrl(url)
+
+        return PageOrigin(
+            hint = R.string.search_hint,
+            title = null,
+            url = displayUrl,
+            onClick = object : BrowserToolbarEvent {},
+        )
+    }
+
+    /**
+     * Pass in the desired configuration for both the `new` composable toolbar and the `old` toolbar View
+     * with this method then deciding what to use depending on the actual toolbar currently is use.
+     */
+    private inline fun <T> updateToolbar(
+        new: () -> T,
+        old: () -> T,
+    ): T = when (context.settings().shouldUseComposableToolbar) {
+        true -> new()
+        false -> old()
+    }
 }

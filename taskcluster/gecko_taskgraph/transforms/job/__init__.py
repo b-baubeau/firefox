@@ -9,14 +9,14 @@ the job at a higher level, using a "run" field that can be interpreted by
 run-using handlers in `taskcluster/gecko_taskgraph/transforms/job`.
 """
 
-
-import json
 import logging
+import os
 
 import mozpack.path as mozpath
 from packaging.version import Version
 from taskgraph.transforms.base import TransformSequence
 from taskgraph.transforms.run import rewrite_when_to_optimization
+from taskgraph.util import json
 from taskgraph.util.copy import deepcopy
 from taskgraph.util.python_path import import_sibling_modules
 from taskgraph.util.schema import Schema, validate_schema
@@ -65,6 +65,8 @@ job_description_schema = Schema(
         ],
         Optional("use-sccache"): task_description_schema["use-sccache"],
         Optional("use-python"): Any("system", "default", Coerce(Version)),
+        # Fetch uv binary and add it to PATH
+        Optional("use-uv"): bool,
         Optional("priority"): task_description_schema["priority"],
         # The "when" section contains descriptions of the circumstances under which
         # this task should be included in the task graph.  This will be converted
@@ -184,6 +186,20 @@ def get_attribute(dict, key, attributes, attribute_name):
         dict[key] = value
 
 
+def get_platform(job):
+    if "win" in job["worker"]["os"]:
+        return "win64"
+    elif "linux" in job["worker"]["os"]:
+        platform = "linux64"
+        if "aarch64" in job["worker-type"] or "arm64" in job["worker-type"]:
+            return f"{platform}-aarch64"
+        return platform
+    elif "macosx" in job["worker"]["os"]:
+        return "macosx64"
+    else:
+        raise ValueError(f"unexpected worker.os value {job['worker']['os']}")
+
+
 @transforms.add
 def use_system_python(config, jobs):
     for job in jobs:
@@ -198,14 +214,7 @@ def use_system_python(config, jobs):
 
             fetches = job.setdefault("fetches", {})
             toolchain = fetches.setdefault("toolchain", [])
-            if "win" in job["worker"]["os"]:
-                platform = "win64"
-            elif "linux" in job["worker"]["os"]:
-                platform = "linux64"
-            elif "macosx" in job["worker"]["os"]:
-                platform = "macosx64"
-            else:
-                raise ValueError("unexpected worker.os value {}".format(platform))
+            platform = get_platform(job)
 
             toolchain.append(f"{platform}-{python_version}")
 
@@ -215,6 +224,26 @@ def use_system_python(config, jobs):
             moz_fetches_dir = env.get("MOZ_FETCHES_DIR", "fetches")
             moz_python_home = mozpath.join(moz_fetches_dir, "python")
             env["MOZ_PYTHON_HOME"] = moz_python_home
+
+            yield job
+
+
+@transforms.add
+def use_uv(config, jobs):
+    for job in jobs:
+        if not job.pop("use-uv", False):
+            yield job
+        else:
+            fetches = job.setdefault("fetches", {})
+            toolchain = fetches.setdefault("toolchain", [])
+            platform = get_platform(job)
+
+            toolchain.append(f"{platform}-uv")
+
+            worker = job.setdefault("worker", {})
+            env = worker.setdefault("env", {})
+            moz_fetches_dir = env.get("MOZ_FETCHES_DIR", "fetches")
+            env["MOZ_UV_HOME"] = os.path.join(moz_fetches_dir, "uv")
 
             yield job
 
@@ -279,9 +308,7 @@ def use_fetches(config, jobs):
                     label = aliases.get(label, label)
                     if label not in artifact_names:
                         raise Exception(
-                            "Missing fetch job for {kind}-{name}: {fetch}".format(
-                                kind=config.kind, name=name, fetch=fetch_name
-                            )
+                            f"Missing fetch job for {config.kind}-{name}: {fetch_name}"
                         )
                     if label in extra_env:
                         env.update(extra_env[label])
@@ -302,8 +329,8 @@ def use_fetches(config, jobs):
             else:
                 if kind not in dependencies:
                     raise Exception(
-                        "{name} can't fetch {kind} artifacts because "
-                        "it has no {kind} dependencies!".format(name=name, kind=kind)
+                        f"{name} can't fetch {kind} artifacts because "
+                        f"it has no {kind} dependencies!"
                     )
                 dep_label = dependencies[kind]
                 if dep_label in artifact_prefixes:
@@ -311,12 +338,8 @@ def use_fetches(config, jobs):
                 else:
                     if dep_label not in config.kind_dependencies_tasks:
                         raise Exception(
-                            "{name} can't fetch {kind} artifacts because "
-                            "there are no tasks with label {label} in kind dependencies!".format(
-                                name=name,
-                                kind=kind,
-                                label=dependencies[kind],
-                            )
+                            f"{name} can't fetch {kind} artifacts because "
+                            f"there are no tasks with label {dependencies[kind]} in kind dependencies!"
                         )
 
                     prefix = get_artifact_prefix(
@@ -383,6 +406,7 @@ def use_fetches(config, jobs):
                 sorted(job_fetches, key=lambda x: sorted(x.items())), sort_keys=True
             )
         }
+
         # The path is normalized to an absolute path in run-task
         env.setdefault("MOZ_FETCHES_DIR", "fetches")
 
@@ -406,11 +430,7 @@ def run_job_using(worker_implementation, run_using, schema=None, defaults={}):
         for_run_using = registry.setdefault(run_using, {})
         if worker_implementation in for_run_using:
             raise Exception(
-                "run_job_using({!r}, {!r}) already exists: {!r}".format(
-                    run_using,
-                    worker_implementation,
-                    for_run_using[worker_implementation],
-                )
+                f"run_job_using({run_using!r}, {worker_implementation!r}) already exists: {for_run_using[worker_implementation]!r}"
             )
         for_run_using[worker_implementation] = (func, schema, defaults)
         return func
@@ -439,9 +459,7 @@ def configure_taskdesc_for_run(config, job, taskdesc, worker_implementation):
 
     if worker_implementation not in registry[run_using]:
         raise Exception(
-            "no functions for run.using {!r} on {!r}".format(
-                run_using, worker_implementation
-            )
+            f"no functions for run.using {run_using!r} on {worker_implementation!r}"
         )
 
     func, schema, defaults = registry[run_using][worker_implementation]

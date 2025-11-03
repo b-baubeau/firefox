@@ -37,7 +37,7 @@ class CodeGeneratorShared : public LElementVisitor {
 
   MacroAssembler& ensureMasm(MacroAssembler* masm, TempAllocator& alloc,
                              CompileRealm* realm);
-  mozilla::Maybe<IonHeapMacroAssembler> maybeMasm_;
+  mozilla::Maybe<OffThreadMacroAssembler> maybeMasm_;
 
  public:
   MacroAssembler& masm;
@@ -45,6 +45,7 @@ class CodeGeneratorShared : public LElementVisitor {
  protected:
   MIRGenerator* gen;
   LIRGraph& graph;
+  const wasm::CodeMetadata* wasmCodeMeta_;
   LBlock* current;
   SnapshotWriter snapshots_;
   RecoverWriter recovers_;
@@ -142,8 +143,7 @@ class CodeGeneratorShared : public LElementVisitor {
   inline Address ToAddress(const LInt64Allocation& a) const;
 
   static inline Address ToAddress(Register elements, const LAllocation* index,
-                                  Scalar::Type type,
-                                  int32_t offsetAdjustment = 0);
+                                  Scalar::Type type);
 
   uint32_t frameSize() const { return frameDepth_; }
 
@@ -154,6 +154,8 @@ class CodeGeneratorShared : public LElementVisitor {
 
  public:
   MIRGenerator& mirGen() const { return *gen; }
+  const wasm::CodeMetadata* wasmCodeMeta() const { return wasmCodeMeta_; }
+  IonPerfSpewer& perfSpewer() const { return mirGen().perfSpewer(); }
 
   // When appending to runtimeData_, the vector might realloc, leaving pointers
   // int the origianl vector stale and unusable. DataPtr acts like a pointer,
@@ -237,13 +239,12 @@ class CodeGeneratorShared : public LElementVisitor {
 
   OutOfLineCode* oolTruncateDouble(
       FloatRegister src, Register dest, MInstruction* mir,
-      wasm::BytecodeOffset callOffset = wasm::BytecodeOffset(),
-      bool preserveInstance = false);
+      wasm::BytecodeOffset callOffset = wasm::BytecodeOffset());
   void emitTruncateDouble(FloatRegister src, Register dest, MInstruction* mir);
   void emitTruncateFloat32(FloatRegister src, Register dest, MInstruction* mir);
 
-  void emitPreBarrier(Register elements, const LAllocation* index);
   void emitPreBarrier(Address address);
+  void emitPreBarrier(BaseObjectElementIndex address);
 
   // We don't emit code for trivial blocks, so if we want to branch to the
   // given block, and it's trivial, return the ultimate block we should
@@ -382,7 +383,7 @@ class CodeGeneratorShared : public LElementVisitor {
   void jumpToBlock(MBasicBlock* mir);
 
 // This function is not used for MIPS. MIPS has branchToBlock.
-#if !defined(JS_CODEGEN_MIPS32) && !defined(JS_CODEGEN_MIPS64)
+#if !defined(JS_CODEGEN_MIPS64)
   void jumpToBlock(MBasicBlock* mir, Assembler::Condition cond);
 #endif
 
@@ -390,7 +391,8 @@ class CodeGeneratorShared : public LElementVisitor {
   void generateInvalidateEpilogue();
 
  public:
-  CodeGeneratorShared(MIRGenerator* gen, LIRGraph* graph, MacroAssembler* masm);
+  CodeGeneratorShared(MIRGenerator* gen, LIRGraph* graph, MacroAssembler* masm,
+                      const wasm::CodeMetadata* wasmCodeMeta);
 
  public:
   void visitOutOfLineTruncateSlow(OutOfLineTruncateSlow* ool);
@@ -421,6 +423,19 @@ class OutOfLineCode : public TempObject,
   uint32_t framePushed() const { return framePushed_; }
   void setBytecodeSite(const BytecodeSite* site) { site_ = site; }
   const BytecodeSite* bytecodeSite() const { return site_; }
+};
+
+// An implementation of OutOfLineCode for quick and simple cases. The lambda
+// should have the signature (OutOfLineCode& ool) -> void.
+template <typename Func>
+class LambdaOutOfLineCode : public OutOfLineCode {
+  Func generateFunc_;
+
+ public:
+  explicit LambdaOutOfLineCode(Func generateFunc)
+      : generateFunc_(std::move(generateFunc)) {}
+
+  void generate(CodeGeneratorShared*) override { generateFunc_(*this); }
 };
 
 // For OOL paths that want a specific-typed code generator.

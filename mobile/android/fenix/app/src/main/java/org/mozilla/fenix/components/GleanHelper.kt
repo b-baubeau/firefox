@@ -41,12 +41,12 @@ fun initializeGlean(applicationContext: Context, logger: Logger, isTelemetryUplo
         channel = BuildConfig.BUILD_TYPE,
         httpClient = ConceptFetchHttpUploader(
             lazy(LazyThreadSafetyMode.NONE) { client },
+            supportsOhttp = true,
         ),
         enableEventTimestamps = FxNimbus.features.glean.value().enableEventTimestamps,
         delayPingLifetimeIo = FxNimbus.features.glean.value().delayPingLifetimeIo,
         pingLifetimeThreshold = FxNimbus.features.glean.value().pingLifetimeThreshold,
         pingLifetimeMaxTime = FxNimbus.features.glean.value().pingLifetimeMaxTime,
-        pingSchedule = mapOf("baseline" to listOf("usage-reporting")),
     )
 
     // Since Glean v63.0.0, custom pings need to be registered prior to Glean init
@@ -55,7 +55,7 @@ fun initializeGlean(applicationContext: Context, logger: Logger, isTelemetryUplo
     Glean.registerPings(Pings)
 
     // Set the metric configuration from Nimbus.
-    Glean.applyServerKnobsConfig(FxNimbus.features.glean.value().metricsEnabled.toString())
+    Glean.applyServerKnobsConfig(FxNimbus.features.glean.value().gleanMetricConfiguration.toJSONObject().toString())
 
     Glean.initialize(
         applicationContext = applicationContext,

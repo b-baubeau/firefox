@@ -4,9 +4,6 @@
 #ifndef _mozilla_dom_FetchService_h
 #define _mozilla_dom_FetchService_h
 
-#include "nsIChannel.h"
-#include "nsIObserver.h"
-#include "nsTHashMap.h"
 #include "mozilla/ErrorResult.h"
 #include "mozilla/MozPromise.h"
 #include "mozilla/RefPtr.h"
@@ -16,6 +13,9 @@
 #include "mozilla/dom/SafeRefPtr.h"
 #include "mozilla/ipc/PBackgroundSharedTypes.h"
 #include "mozilla/net/NeckoChannelParams.h"
+#include "nsIChannel.h"
+#include "nsIObserver.h"
+#include "nsTHashMap.h"
 
 class nsILoadGroup;
 class nsIPrincipal;
@@ -47,6 +47,12 @@ class FetchServicePromises final {
   RefPtr<FetchServiceResponseTimingPromise> GetResponseTimingPromise();
   RefPtr<FetchServiceResponseEndPromise> GetResponseEndPromise();
 
+  bool IsResponseAvailablePromiseResolved() {
+    return mAvailablePromiseResolved;
+  }
+  bool IsResponseTimingPromiseResolved() { return mTimingPromiseResolved; }
+  bool IsResponseEndPromiseResolved() { return mEndPromiseResolved; }
+
   void ResolveResponseAvailablePromise(FetchServiceResponse&& aResponse,
                                        StaticString aMethodName);
   void RejectResponseAvailablePromise(const CopyableErrorResult&& aError,
@@ -66,6 +72,13 @@ class FetchServicePromises final {
   RefPtr<FetchServiceResponseAvailablePromise::Private> mAvailablePromise;
   RefPtr<FetchServiceResponseTimingPromise::Private> mTimingPromise;
   RefPtr<FetchServiceResponseEndPromise::Private> mEndPromise;
+
+  // The MozPromise interface intentionally does not expose synchronous access
+  // to the internal resolved/rejected state. Instead, we track whether or not
+  // we've called Resolve on the FetchServicePromises.
+  bool mAvailablePromiseResolved = false;
+  bool mTimingPromiseResolved = false;
+  bool mEndPromiseResolved = false;
 };
 
 /**
@@ -107,6 +120,7 @@ class FetchService final : public nsIObserver {
     MozPromiseRequestHolder<FetchServiceResponseEndPromise>
         mResponseEndPromiseHolder;
     RefPtr<GenericPromise::Private> mFetchParentPromise;
+    bool mIsOn3PCBExceptionList;
   };
 
   // Used for content process main thread fetch()
@@ -123,6 +137,7 @@ class FetchService final : public nsIObserver {
     uint64_t mAssociatedBrowsingContextID;
     nsCOMPtr<nsISerialEventTarget> mEventTarget;
     nsID mActorID;
+    bool mIsThirdPartyContext{false};
   };
 
   struct UnknownArgs {};
@@ -211,7 +226,7 @@ class FetchService final : public nsIObserver {
     SafeRefPtr<InternalResponse> mResponse;
     RefPtr<FetchServicePromises> mPromises;
     FetchArgsType mArgsType;
-    Atomic<bool, Relaxed> mActorDying{false};
+    Atomic<bool> mActorDying{false};
   };
 
   ~FetchService();

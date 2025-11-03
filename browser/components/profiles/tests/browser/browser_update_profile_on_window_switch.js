@@ -34,13 +34,29 @@ add_task(async function test_updateDefaultProfileOnWindowSwitch() {
   gProfileService.currentProfile.rootDir = "bad";
 
   let w = await BrowserTestUtils.openNewBrowserWindow();
-  w.focus();
-  // Focus the original window so we get an "activate" event and update the toolkitProfile rootDir
-  window.focus();
+  await SimpleTest.promiseFocus(w);
 
-  await BrowserTestUtils.waitForCondition(() => {
-    return gProfileService.currentProfile.rootDir.path === profileRootDir.path;
-  }, `Waited for gProfileService.currentProfile.rootDir.path to be updated to ${profileRootDir.path}, instead got ${gProfileService.currentProfile.rootDir.path}`);
+  // Focus the original window so we get an "activate" event and update the toolkitProfile rootDir
+  let asyncFlushResolver = Promise.withResolvers();
+  gProfileService.asyncFlush = () => asyncFlushResolver.resolve();
+  await SimpleTest.promiseFocus(window);
+  await asyncFlushResolver.promise;
+
+  asyncFlushResolver = Promise.withResolvers();
+  await SimpleTest.promiseFocus(w);
+  await asyncFlushResolver.promise;
+
+  gProfileService.asyncFlush = () => {
+    throw new Error("Failed");
+  };
+
+  let asyncFlushCurrentProfileResolver = Promise.withResolvers();
+  gProfileService.asyncFlushCurrentProfile = () =>
+    asyncFlushCurrentProfileResolver.resolve();
+
+  await SimpleTest.promiseFocus(window);
+
+  await asyncFlushCurrentProfileResolver.promise;
 
   is(
     gProfileService.currentProfile.rootDir.path,
@@ -50,14 +66,21 @@ add_task(async function test_updateDefaultProfileOnWindowSwitch() {
 
   let testEvents = Glean.profilesDefault.updated.testGetValue();
   Assert.equal(
-    1,
+    3,
     testEvents.length,
-    "Should have recorded the default profile updated event exactly once"
+    "Should have recorded the default profile updated event exactly three times"
   );
-  TelemetryTestUtils.assertEvents([["profiles", "default", "updated"]], {
-    category: "profiles",
-    method: "default",
-  });
+  TelemetryTestUtils.assertEvents(
+    [
+      ["profiles", "default", "updated"],
+      ["profiles", "default", "updated"],
+      ["profiles", "default", "updated"],
+    ],
+    {
+      category: "profiles",
+      method: "default",
+    }
+  );
 
   await BrowserTestUtils.closeWindow(w);
   await SelectableProfileService.uninit();

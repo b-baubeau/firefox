@@ -8,50 +8,70 @@ import subprocess
 import sys
 import time
 
+from mozperftest.utils import ON_TRY
+
 # Add the python packages installed by mozperftest
 sys.path.insert(0, os.environ["PYTHON_PACKAGES"])
 
 import cv2
 import numpy as np
 from mozdevice import ADBDevice
+from mozperftest.profiler import ProfilingMediator
 
-APP_LINK_STARTUP_WEBSITE = "https://theme-crave-demo.myshopify.com/"
-PROD_FENIX = "fenix"
-PROD_CHRM = "chrome-m"
+"""
+homeview:
+~0.39 error indicates 1 icon has not loaded yet, anything with < 0.1 error indicates a completed startup with all 4 icons
+newssite(cvne):
+~0.14 error indicates a completed image with refresh icon not loaded yet, < 0.1 error indicates completed startup
+shopify (cvne):
+~0.14 error indicates a completed image with refresh icon not loaded yet, < 0.1 error indicates completed startup
+tab-restore:
+~1.4 error indicates a completed image with a loading bar not fully loaded yet, < 0.4 error indicates startup has completed
+"""
+ACCEPTABLE_ERROR = {
+    "homeview_startup": 0.1,
+    "cold_view_nav_end": 0.1,
+    "mobile_restore": 0.4,
+}
 BACKGROUND_TABS = [
     "https://www.google.com/search?q=toronto+weather",
     "https://en.m.wikipedia.org/wiki/Anemone_hepatica",
-    "https://www.amazon.ca/gp/aw/gb?ref_=navm_cs_gb&discounts-widget",
+    "https://www.temu.com",
     "https://www.espn.com/nfl/game/_/gameId/401671793/chiefs-falcons",
 ]
 ITERATIONS = 5
+PROD_CHRM = "chrome-m"
+PROD_FENIX = "fenix"
 
 
 class ImageAnalzer:
-    def __init__(self, browser, test):
+    def __init__(self, browser, test, test_url):
         self.video = None
         self.browser = browser
         self.test = test
+        self.acceptable_error = ACCEPTABLE_ERROR[test]
+        self.test_url = test_url
         self.width = 0
         self.height = 0
         self.video_name = ""
         self.package_name = os.environ["BROWSER_BINARY"]
         self.device = ADBDevice()
+        self.profiler = ProfilingMediator()
         self.cpu_data = {"total": {"time": []}}
         if self.browser == PROD_FENIX:
-            self.intent = "org.mozilla.fenix/org.mozilla.fenix.IntentReceiverActivity"
+            self.package_and_activity = (
+                "org.mozilla.fenix/org.mozilla.fenix.IntentReceiverActivity"
+            )
         elif self.browser == PROD_CHRM:
-            self.intent = (
+            self.package_and_activity = (
                 "com.android.chrome/com.google.android.apps.chrome.IntentDispatcher"
             )
         else:
             raise Exception("Bad browser name")
-        self.nav_start_command = (
-            f"am start-activity -W -n {self.intent} -a "
-            f"android.intent.action.VIEW -d "
-        )
+        self.nav_start_command = f"am start-activity -W -n {self.package_and_activity} -a android.intent.action.VIEW -d "
         self.view_intent_command = (
-            f"am start-activity -W -n {self.intent} -a " f"android.intent.action.VIEW"
+            f"am start-activity -W -n {self.package_and_activity} -a "
+            f"android.intent.action.VIEW"
         )
 
         self.device.shell("mkdir -p /sdcard/Download")
@@ -60,13 +80,15 @@ class ImageAnalzer:
         self.device.shell("settings put global animator_duration_scale 1")
 
     def app_setup(self):
-        self.device.shell(f"pm clear {self.package_name}")
+        if ON_TRY:
+            self.device.shell(f"pm clear {self.package_name}")
         time.sleep(3)
         self.skip_onboarding()
-        self.device.shell(
-            f"pm grant {self.package_name} android.permission.POST_NOTIFICATIONS"
-        )  # enabling notifications
-        self.create_background_tabs()
+        self.device.enable_notifications(
+            self.package_name
+        )  # enabling notifications for android
+        if self.test != "homeview_startup":
+            self.create_background_tabs()
         self.device.shell(f"am force-stop {self.package_name}")
 
     def skip_onboarding(self):
@@ -109,10 +131,17 @@ class ImageAnalzer:
             ]
         )
 
+        # Start Profilers if enabled.
+        self.profiler.start()
+
         if self.test == "cold_view_nav_end":
             self.load_page_to_test_startup()
-        elif self.test == "mobile_restore":
+        elif self.test in ["mobile_restore", "homeview_startup"]:
             self.open_browser_with_view_intent()
+
+        # Stop Profilers if enabled.
+        self.profiler.stop(os.environ["TESTING_DIR"], run)
+
         self.process_cpu_info(run)
         recording.kill()
         time.sleep(5)
@@ -128,24 +157,27 @@ class ImageAnalzer:
         self.height = self.video.get(cv2.CAP_PROP_FRAME_HEIGHT)
         self.device.shell(f"am force-stop {self.package_name}")
 
-    def get_image(self, frame_position):
+    def get_image(self, frame_position, cropped=True):
         self.video.set(cv2.CAP_PROP_POS_FRAMES, frame_position)
         ret, frame = self.video.read()
         if not ret:
             raise Exception("Frame not read")
         # We crop out the top 100 pixels in each image as when we have --bug-report in the
         # screen-recording command it displays a timestamp which interferes with the image comparisons
-        return frame[100 : int(self.height), 0 : int(self.width)]
+        # We crop out the right 20 pixels to remove the scroll bar as it interferes with startup accuracy
+        if cropped:
+            return frame[100 : int(self.height), 0 : int(self.width) - 20]
+        return frame
 
     def error(self, img1, img2):
         h = img1.shape[0]
         w = img1.shape[1]
-        diff = cv2.subtract(img1, img2)
+        diff = cv2.absdiff(img1, img2)
         err = np.sum(diff**2)
         mse = err / (float(h * w))
         return mse
 
-    def get_page_loaded_time(self):
+    def get_page_loaded_time(self, iteration):
         """
         Returns the index of the frame where the main image on the shopify demo page is displayed
         for the first time.
@@ -155,18 +187,26 @@ class ImageAnalzer:
         """
         final_frame_index = self.video.get(cv2.CAP_PROP_FRAME_COUNT) - 1
         final_frame = self.get_image(final_frame_index)
+        compare_to_end_frame = final_frame_index
+        diff = 0
 
-        lo = 0
-        hi = final_frame_index
+        while diff <= self.acceptable_error:
+            compare_to_end_frame -= 1
+            if compare_to_end_frame < 0:
+                raise Exception(
+                    "Could not find the initial pageload frame, all possible images compared"
+                )
+            diff = self.error(self.get_image(compare_to_end_frame), final_frame)
 
-        while lo < hi:
-            mid = (lo + hi) // 2
-            diff = self.error(self.get_image(mid), final_frame)
-            if diff <= 20:
-                hi = mid
-            else:
-                lo = mid + 1
-        return lo
+        compare_to_end_frame += 1
+        save_image_location = pathlib.Path(
+            os.environ["TESTING_DIR"],
+            f"vid{iteration}_{self.browser}_startup_done.jpg",
+        )
+        cv2.imwrite(
+            save_image_location, self.get_image(compare_to_end_frame, cropped=False)
+        )
+        return compare_to_end_frame
 
     def get_time_from_frame_num(self, frame_num):
         self.video.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
@@ -175,7 +215,7 @@ class ImageAnalzer:
 
     def load_page_to_test_startup(self):
         # Navigate to the page we want to use for testing startup
-        self.device.shell(self.nav_start_command + APP_LINK_STARTUP_WEBSITE)
+        self.device.shell(self.nav_start_command + self.test_url)
         time.sleep(5)
 
     def open_browser_with_view_intent(self):
@@ -224,21 +264,24 @@ class ImageAnalzer:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 4:
         raise Exception("Didn't pass the args properly :(")
     start_video_timestamp = []
     browser = sys.argv[1]
     test = sys.argv[2]
+    test_url = sys.argv[3]
+
     perfherder_names = {
         "cold_view_nav_end": "applink_startup",
         "mobile_restore": "tab_restore",
+        "homeview_startup": "homeview_startup",
     }
 
-    ImageObject = ImageAnalzer(browser, test)
+    ImageObject = ImageAnalzer(browser, test, test_url)
     for iteration in range(ITERATIONS):
         ImageObject.app_setup()
         ImageObject.get_video(iteration)
-        nav_done_frame = ImageObject.get_page_loaded_time()
+        nav_done_frame = ImageObject.get_page_loaded_time(iteration)
         start_video_timestamp += [ImageObject.get_time_from_frame_num(nav_done_frame)]
     print(
         'perfMetrics: {"values": '

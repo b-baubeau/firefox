@@ -6,7 +6,7 @@
 import os
 import subprocess
 import tempfile
-from argparse import SUPPRESS, ArgumentParser
+from argparse import ArgumentParser
 
 from .task_config import all_task_configs
 
@@ -28,14 +28,6 @@ COMMON_ARGUMENT_GROUPS = {
                 "action": "store_true",
                 "default": False,
                 "help": "Push despite a closed try tree",
-            },
-        ],
-        [
-            ["--push-to-lando"],
-            {
-                "action": "store_true",
-                "default": False,
-                "help": SUPPRESS,
             },
         ],
         [
@@ -123,8 +115,8 @@ NO_PUSH_ARGUMENT_GROUP = [
             "dest": "dry_run",
             "action": "store_true",
             "help": "Do not push to try as a result of running this command (if "
-            "specified this command will only print calculated try "
-            "syntax and selection info and not change files).",
+            "specified this command will only print calculated task "
+            "selection info and not change files).",
         },
     ],
 ]
@@ -139,12 +131,12 @@ class BaseTryParser(ArgumentParser):
     def __init__(self, *args, **kwargs):
         ArgumentParser.__init__(self, *args, **kwargs)
 
-        group = self.add_argument_group("{} arguments".format(self.name))
+        group = self.add_argument_group(f"{self.name} arguments")
         for cli, kwargs in self.arguments:
             group.add_argument(*cli, **kwargs)
 
         for name in self.common_groups:
-            group = self.add_argument_group("{} arguments".format(name))
+            group = self.add_argument_group(f"{name} arguments")
             arguments = COMMON_ARGUMENT_GROUPS[name]
 
             # Preset arguments are all mutually exclusive.

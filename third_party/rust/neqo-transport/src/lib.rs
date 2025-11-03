@@ -4,7 +4,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-#![allow(clippy::module_name_repetitions)] // This lint doesn't work here.
+use std::fmt::{self, Display, Formatter};
 
 use neqo_common::qwarn;
 use neqo_crypto::Error as CryptoError;
@@ -15,7 +15,7 @@ mod cc;
 mod cid;
 mod connection;
 mod crypto;
-mod ecn;
+pub mod ecn;
 mod events;
 mod fc;
 #[cfg(fuzzing)]
@@ -35,17 +35,19 @@ mod quic_datagrams;
 pub mod recovery;
 #[cfg(not(feature = "bench"))]
 mod recovery;
-#[cfg(feature = "bench")]
+mod saved;
+// #[cfg(feature = "bench")]
 pub mod recv_stream;
-#[cfg(not(feature = "bench"))]
-mod recv_stream;
+// #[cfg(not(feature = "bench"))]
+// mod recv_stream;
 mod rtt;
-#[cfg(feature = "bench")]
+// #[cfg(feature = "bench")]
 pub mod send_stream;
-#[cfg(not(feature = "bench"))]
-mod send_stream;
+// #[cfg(not(feature = "bench"))]
+// mod send_stream;
 mod sender;
 pub mod server;
+mod sni;
 mod stats;
 pub mod stream_id;
 pub mod streams;
@@ -60,16 +62,16 @@ pub use self::{
         EmptyConnectionIdGenerator, RandomConnectionIdGenerator,
     },
     connection::{
-        params::{ConnectionParameters, ACK_RATIO_SCALE},
-        Connection, Output, State, ZeroRttState,
+        params::ConnectionParameters, Connection, Output, OutputBatch, State, ZeroRttState,
     },
     events::{ConnectionEvent, ConnectionEvents},
     frame::CloseError,
     packet::MIN_INITIAL_PACKET_SIZE,
     pmtud::Pmtud,
     quic_datagrams::DatagramTracking,
-    recv_stream::{RecvStreamStats, RECV_BUFFER_SIZE},
-    send_stream::{SendStreamStats, SEND_BUFFER_SIZE},
+    recv_stream::INITIAL_RECV_WINDOW_SIZE,
+    rtt::DEFAULT_INITIAL_RTT,
+    sni::find_sni,
     stats::Stats,
     stream_id::{StreamId, StreamType},
     version::Version,
@@ -82,23 +84,23 @@ const ERROR_AEAD_LIMIT_REACHED: TransportError = 15;
 
 #[derive(Clone, Debug, PartialEq, PartialOrd, Ord, Eq)]
 pub enum Error {
-    NoError,
+    None,
     // Each time this error is returned a different parameter is supplied.
-    // This will be used to distinguish each occurance of this error.
-    InternalError,
+    // This will be used to distinguish each occurrence of this error.
+    Internal,
     ConnectionRefused,
-    FlowControlError,
-    StreamLimitError,
-    StreamStateError,
-    FinalSizeError,
-    FrameEncodingError,
-    TransportParameterError,
+    FlowControl,
+    StreamLimit,
+    StreamState,
+    FinalSize,
+    FrameEncoding,
+    TransportParameter,
     ProtocolViolation,
     InvalidToken,
-    ApplicationError,
+    Application,
     CryptoBufferExceeded,
-    CryptoError(CryptoError),
-    QlogError,
+    Crypto(CryptoError),
+    Qlog,
     CryptoAlert(u8),
     EchRetry(Vec<u8>),
 
@@ -107,8 +109,7 @@ pub enum Error {
     ConnectionIdLimitExceeded,
     ConnectionIdsExhausted,
     ConnectionState,
-    DecodingFrame,
-    DecryptError,
+    Decrypt,
     DisabledVersion,
     IdleTimeout,
     IntegerOverflow,
@@ -118,12 +119,12 @@ pub enum Error {
     InvalidResumptionToken,
     InvalidRetry,
     InvalidStreamId,
-    KeysDiscarded(crypto::CryptoSpace),
+    KeysDiscarded(crypto::Epoch),
     /// Packet protection keys are exhausted.
     /// Also used when too many key updates have happened.
     KeysExhausted,
     /// Packet protection keys aren't available yet for the identified space.
-    KeysPending(crypto::CryptoSpace),
+    KeysPending(crypto::Epoch),
     /// An attempt to update keys can be blocked if
     /// a packet sent with the current keys hasn't been acknowledged.
     KeyUpdateBlocked,
@@ -132,8 +133,8 @@ pub enum Error {
     NotAvailable,
     NotConnected,
     PacketNumberOverlap,
-    PeerApplicationError(AppError),
-    PeerError(TransportError),
+    PeerApplication(AppError),
+    Peer(TransportError),
     StatelessReset,
     TooMuchData,
     UnexpectedMessage,
@@ -141,27 +142,25 @@ pub enum Error {
     UnknownFrameType,
     VersionNegotiation,
     WrongRole,
+    UnknownTransportParameter,
 }
 
 impl Error {
     #[must_use]
     pub fn code(&self) -> TransportError {
         match self {
-            Self::NoError
-            | Self::IdleTimeout
-            | Self::PeerError(_)
-            | Self::PeerApplicationError(_) => 0,
+            Self::None | Self::IdleTimeout | Self::Peer(_) | Self::PeerApplication(_) => 0,
             Self::ConnectionRefused => 2,
-            Self::FlowControlError => 3,
-            Self::StreamLimitError => 4,
-            Self::StreamStateError => 5,
-            Self::FinalSizeError => 6,
-            Self::FrameEncodingError => 7,
-            Self::TransportParameterError => 8,
+            Self::FlowControl => 3,
+            Self::StreamLimit => 4,
+            Self::StreamState => 5,
+            Self::FinalSize => 6,
+            Self::FrameEncoding => 7,
+            Self::TransportParameter => 8,
             Self::ProtocolViolation => 10,
             Self::InvalidToken => 11,
             Self::KeysExhausted => ERROR_AEAD_LIMIT_REACHED,
-            Self::ApplicationError => ERROR_APPLICATION_CLOSE,
+            Self::Application => ERROR_APPLICATION_CLOSE,
             Self::NoAvailablePath => 16,
             Self::CryptoBufferExceeded => ERROR_CRYPTO_BUFFER_EXCEEDED,
             Self::CryptoAlert(a) => 0x100 + u64::from(*a),
@@ -177,17 +176,11 @@ impl Error {
 
 impl From<CryptoError> for Error {
     fn from(err: CryptoError) -> Self {
-        qwarn!("Crypto operation failed {:?}", err);
+        qwarn!("Crypto operation failed {err:?}");
         match err {
             CryptoError::EchRetry(config) => Self::EchRetry(config),
-            _ => Self::CryptoError(err),
+            _ => Self::Crypto(err),
         }
-    }
-}
-
-impl From<::qlog::Error> for Error {
-    fn from(_err: ::qlog::Error) -> Self {
-        Self::QlogError
     }
 }
 
@@ -200,14 +193,14 @@ impl From<std::num::TryFromIntError> for Error {
 impl ::std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::CryptoError(e) => Some(e),
+            Self::Crypto(e) => Some(e),
             _ => None,
         }
     }
 }
 
-impl ::std::fmt::Display for Error {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "Transport error: {self:?}")
     }
 }
@@ -225,29 +218,12 @@ pub enum CloseReason {
 }
 
 impl CloseReason {
-    #[must_use]
-    pub const fn app_code(&self) -> Option<AppError> {
-        match self {
-            Self::Application(e) => Some(*e),
-            Self::Transport(_) => None,
-        }
-    }
-
-    /// Checks enclosed error for [`Error::NoError`] and
+    /// Checks enclosed error for [`Error::None`] and
     /// [`CloseReason::Application(0)`].
     #[must_use]
     pub const fn is_error(&self) -> bool {
-        !matches!(self, Self::Transport(Error::NoError) | Self::Application(0),)
+        !matches!(self, Self::Transport(Error::None) | Self::Application(0),)
     }
 }
 
-impl From<CloseError> for CloseReason {
-    fn from(err: CloseError) -> Self {
-        match err {
-            CloseError::Transport(c) => Self::Transport(Error::PeerError(c)),
-            CloseError::Application(c) => Self::Application(c),
-        }
-    }
-}
-
-pub type Res<T> = std::result::Result<T, Error>;
+pub type Res<T> = Result<T, Error>;

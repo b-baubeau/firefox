@@ -116,7 +116,9 @@ void RDDChild::OnCompositorUnexpectedShutdown() {
   }
 }
 
-void RDDChild::OnVarChanged(const GfxVarUpdate& aVar) { SendUpdateVar(aVar); }
+void RDDChild::OnVarChanged(const nsTArray<GfxVarUpdate>& aVar) {
+  SendUpdateVar(aVar);
+}
 
 mozilla::ipc::IPCResult RDDChild::RecvAddMemoryReport(
     const MemoryReport& aReport) {
@@ -152,7 +154,7 @@ mozilla::ipc::IPCResult RDDChild::RecvUpdateMediaCodecsSupported(
   }
 #endif
   dom::ContentParent::BroadcastMediaCodecsSupportedUpdate(
-      RemoteDecodeIn::RddProcess, aSupported);
+      RemoteMediaIn::RddProcess, aSupported);
   return IPC_OK();
 }
 
@@ -202,7 +204,7 @@ mozilla::ipc::IPCResult RDDChild::RecvFOGData(ByteBuf&& aBuf) {
 
 void RDDChild::ActorDestroy(ActorDestroyReason aWhy) {
   if (aWhy == AbnormalShutdown) {
-    GenerateCrashReport(OtherPid());
+    GenerateCrashReport();
   }
 
   auto* gpm = gfx::GPUProcessManager::Get();

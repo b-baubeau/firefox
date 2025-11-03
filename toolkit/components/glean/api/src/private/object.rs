@@ -2,22 +2,21 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::{CommonMetricData, MetricId};
+use inherent::inherent;
+
+use super::{BaseMetricId, CommonMetricData};
 
 use crate::ipc::need_ipc;
 
 use glean::traits::ObjectSerialize;
 
 #[cfg(feature = "with_gecko")]
-use super::profiler_utils::{
-    lookup_canonical_metric_name, truncate_string_for_marker, LookupError,
-    TelemetryProfilerCategory,
-};
+use super::profiler_utils::{truncate_string_for_marker, TelemetryProfilerCategory};
 
 #[cfg(feature = "with_gecko")]
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 struct ObjectMetricMarker {
-    id: MetricId,
+    id: BaseMetricId,
     value: String,
 }
 
@@ -32,29 +31,51 @@ impl gecko_profiler::ProfilerMarker for ObjectMetricMarker {
         let mut schema = MarkerSchema::new(&[Location::MarkerChart, Location::MarkerTable]);
         schema.set_tooltip_label("{marker.data.id}");
         schema.set_table_label("{marker.name} - {marker.data.id}: {marker.data.value}");
-        schema.add_key_label_format_searchable(
+        schema.add_key_label_format_with_flags(
             "id",
             "Metric",
             Format::UniqueString,
-            Searchable::Searchable,
+            PayloadFlags::Searchable,
         );
         schema.add_key_label_format("value", "Value", Format::String);
         schema
     }
 
     fn stream_json_marker_data(&self, json_writer: &mut gecko_profiler::JSONWriter) {
-        json_writer.unique_string_property(
-            "id",
-            lookup_canonical_metric_name(&self.id).unwrap_or_else(LookupError::as_str),
-        );
+        let name = self.id.get_name();
+        json_writer.unique_string_property("id", &name);
         json_writer.string_property("value", self.value.as_str());
+    }
+}
+
+/// A dynamic object at runtime.
+///
+/// Does not do any schema validation
+/// and just passes through the JSON string unmodified.
+#[derive(Clone)]
+pub struct RuntimeObject(serde_json::Value);
+
+impl ObjectSerialize for RuntimeObject {
+    fn from_str(obj: &str) -> Result<Self, glean::traits::ObjectError>
+    where
+        Self: Sized,
+    {
+        Ok(RuntimeObject(serde_json::Value::from_str(obj)?))
+    }
+
+    fn into_serialized_object(self) -> Result<serde_json::Value, glean::traits::ObjectError> {
+        Ok(self.0)
     }
 }
 
 /// An object metric.
 pub enum ObjectMetric<K> {
     Parent {
-        id: MetricId,
+        /// The metric's ID. Used for testing and profiler markers. Object
+        /// metrics canot be labeled, so we only store a BaseMetricId. If this
+        /// changes, this should be changed to a MetricId to distinguish
+        /// between metrics and sub-metrics.
+        id: BaseMetricId,
         inner: glean::private::ObjectMetric<K>,
     },
     Child,
@@ -62,7 +83,7 @@ pub enum ObjectMetric<K> {
 
 impl<K: ObjectSerialize + Clone> ObjectMetric<K> {
     /// Create a new object metric.
-    pub fn new(id: MetricId, meta: CommonMetricData) -> Self {
+    pub fn new(id: BaseMetricId, meta: CommonMetricData) -> Self {
         if need_ipc() {
             ObjectMetric::Child
         } else {
@@ -130,22 +151,7 @@ impl<K: ObjectSerialize + Clone> ObjectMetric<K> {
         };
     }
 
-    pub fn test_get_value<'a, S: Into<Option<&'a str>>>(
-        &self,
-        ping_name: S,
-    ) -> Option<serde_json::Value> {
-        match self {
-            ObjectMetric::Parent { inner, .. } => inner.test_get_value(ping_name),
-            ObjectMetric::Child => {
-                panic!("Cannot get test value for object metric in non-parent process!",)
-            }
-        }
-    }
-
-    pub fn test_get_value_as_str<'a, S: Into<Option<&'a str>>>(
-        &self,
-        ping_name: S,
-    ) -> Option<String> {
+    pub fn test_get_value_as_str(&self, ping_name: Option<String>) -> Option<String> {
         self.test_get_value(ping_name)
             .map(|val| serde_json::to_string(&val).unwrap())
     }
@@ -155,6 +161,18 @@ impl<K: ObjectSerialize + Clone> ObjectMetric<K> {
             ObjectMetric::Parent { inner, .. } => inner.test_get_num_recorded_errors(error),
             ObjectMetric::Child => {
                 panic!("Cannot get the number of recorded errors in non-parent process!")
+            }
+        }
+    }
+}
+
+#[inherent]
+impl<K> glean::TestGetValue<serde_json::Value> for ObjectMetric<K> {
+    pub fn test_get_value(&self, ping_name: Option<String>) -> Option<serde_json::Value> {
+        match self {
+            ObjectMetric::Parent { inner, .. } => inner.test_get_value(ping_name),
+            ObjectMetric::Child => {
+                panic!("Cannot get test value for object metric in non-parent process!",)
             }
         }
     }

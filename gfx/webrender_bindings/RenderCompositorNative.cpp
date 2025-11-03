@@ -15,6 +15,7 @@
 #include "mozilla/layers/CompositionRecorder.h"
 #include "mozilla/layers/GpuFence.h"
 #include "mozilla/layers/NativeLayer.h"
+#include "mozilla/layers/ProfilerScreenshots.h"
 #include "mozilla/layers/SurfacePool.h"
 #include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/webrender/RenderThread.h"
@@ -31,6 +32,8 @@ RenderCompositorNative::RenderCompositorNative(
     : RenderCompositor(aWidget),
       mNativeLayerRoot(GetWidget()->GetNativeLayerRoot()) {
   LOG("RenderCompositorNative::RenderCompositorNative()");
+
+  MOZ_ASSERT(mNativeLayerRoot);
 
 #if defined(XP_DARWIN) || defined(MOZ_WAYLAND)
   auto pool = RenderThread::Get()->SharedSurfacePool();
@@ -197,7 +200,8 @@ bool RenderCompositorNative::MaybeRecordFrame(
 
 bool RenderCompositorNative::MaybeGrabScreenshot(
     const gfx::IntSize& aWindowSize) {
-  if (!ShouldUseNativeCompositor()) {
+  if (!ShouldUseNativeCompositor() ||
+      !mozilla::layers::ProfilerScreenshots::IsEnabled()) {
     return false;
   }
 
@@ -243,28 +247,33 @@ void RenderCompositorNative::CompositorBeginFrame() {
 void RenderCompositorNative::CompositorEndFrame() {
   if (profiler_thread_is_being_profiled_for_markers()) {
     auto bufferSize = GetBufferSize();
-    [[maybe_unused]] uint64_t windowPixelCount =
-        uint64_t(bufferSize.width) * bufferSize.height;
-    int nativeLayerCount = 0;
-    for (const auto& it : mSurfaces) {
-      nativeLayerCount += int(it.second.mNativeLayers.size());
+    uint64_t windowPixelCount = uint64_t(bufferSize.width) * bufferSize.height;
+    if (windowPixelCount) {
+      int nativeLayerCount = 0;
+      for (const auto& it : mSurfaces) {
+        nativeLayerCount += int(it.second.mNativeLayers.size());
+      }
+      PROFILER_MARKER_TEXT(
+          "WR OS Compositor frame", GRAPHICS,
+          MarkerTiming::IntervalUntilNowFrom(mBeginFrameTimeStamp),
+          nsPrintfCString(
+              "%d%% painting, %d%% overdraw, %d used "
+              "layers (%d%% memory) + %d unused layers (%d%% memory)",
+              int(mDrawnPixelCount * 100 / windowPixelCount),
+              int(mAddedClippedPixelCount * 100 / windowPixelCount),
+              int(mAddedLayers.Length()),
+              int(mAddedTilePixelCount * 100 / windowPixelCount),
+              int(nativeLayerCount - mAddedLayers.Length()),
+              int((mTotalTilePixelCount - mAddedTilePixelCount) * 100 /
+                  windowPixelCount)));
     }
-    PROFILER_MARKER_TEXT(
-        "WR OS Compositor frame", GRAPHICS,
-        MarkerTiming::IntervalUntilNowFrom(mBeginFrameTimeStamp),
-        nsPrintfCString("%d%% painting, %d%% overdraw, %d used "
-                        "layers (%d%% memory) + %d unused layers (%d%% memory)",
-                        int(mDrawnPixelCount * 100 / windowPixelCount),
-                        int(mAddedClippedPixelCount * 100 / windowPixelCount),
-                        int(mAddedLayers.Length()),
-                        int(mAddedTilePixelCount * 100 / windowPixelCount),
-                        int(nativeLayerCount - mAddedLayers.Length()),
-                        int((mTotalTilePixelCount - mAddedTilePixelCount) *
-                            100 / windowPixelCount)));
   }
   mDrawnPixelCount = 0;
 
+#if defined(XP_DARWIN)
+  // MacOS fails rendering without the flush here.
   DoFlush();
+#endif
 
   mNativeLayerRoot->SetLayers(mAddedLayers);
   mNativeLayerRoot->CommitToScreen();
@@ -406,7 +415,8 @@ gfx::SamplingFilter ToSamplingFilter(wr::ImageRendering aImageRendering) {
 
 void RenderCompositorNative::AddSurface(
     wr::NativeSurfaceId aId, const wr::CompositorSurfaceTransform& aTransform,
-    wr::DeviceIntRect aClipRect, wr::ImageRendering aImageRendering) {
+    wr::DeviceIntRect aClipRect, wr::ImageRendering aImageRendering,
+    wr::DeviceIntRect aRoundedClipRect, wr::ClipRadius aClipRadius) {
   MOZ_RELEASE_ASSERT(!mCurrentlyBoundNativeLayer);
 
   auto surfaceCursor = mSurfaces.find(aId);
@@ -430,6 +440,14 @@ void RenderCompositorNative::AddSurface(
     gfx::IntRect clipRect(aClipRect.min.x, aClipRect.min.y, aClipRect.width(),
                           aClipRect.height());
     layer->SetClipRect(Some(clipRect));
+    gfx::Rect roundedClipRect(aRoundedClipRect.min.x, aRoundedClipRect.min.y,
+                              aRoundedClipRect.width(),
+                              aRoundedClipRect.height());
+    gfx::RectCornerRadii clipRadius(aClipRadius.top_left, aClipRadius.top_right,
+                                    aClipRadius.bottom_right,
+                                    aClipRadius.bottom_left);
+    gfx::RoundedRect roundedClip(roundedClipRect, clipRadius);
+    layer->SetRoundedClipRect(Some(roundedClip));
     layer->SetTransform(transform);
     layer->SetSamplingFilter(ToSamplingFilter(aImageRendering));
     mAddedLayers.AppendElement(layer);

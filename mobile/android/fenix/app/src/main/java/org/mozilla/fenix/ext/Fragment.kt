@@ -6,15 +6,18 @@ package org.mozilla.fenix.ext
 
 import android.app.Activity
 import android.content.Intent
+import android.content.res.Resources
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.DimenRes
 import androidx.annotation.IdRes
 import androidx.annotation.StringRes
 import androidx.appcompat.app.AppCompatActivity
 import androidx.fragment.app.Fragment
+import androidx.navigation.NavController
 import androidx.navigation.NavDirections
 import androidx.navigation.NavOptions
 import androidx.navigation.fragment.findNavController
@@ -24,6 +27,9 @@ import org.mozilla.fenix.NavHostActivity
 import org.mozilla.fenix.R
 import org.mozilla.fenix.components.Components
 import org.mozilla.fenix.components.toolbar.ToolbarContainerView
+import org.mozilla.fenix.navigation.DefaultNavControllerProvider
+import org.mozilla.fenix.navigation.NavControllerProvider
+import org.mozilla.fenix.utils.isLargeScreenSize
 
 /**
  * Get the requireComponents of this application.
@@ -31,8 +37,25 @@ import org.mozilla.fenix.components.toolbar.ToolbarContainerView
 val Fragment.requireComponents: Components
     get() = requireContext().components
 
-fun Fragment.nav(@IdRes id: Int?, directions: NavDirections, options: NavOptions? = null) {
-    findNavController().nav(id, directions, options)
+/**
+ * Navigates from the given [Fragment] to a specified destination using the provided [NavDirections].
+ *
+ * @param id The ID of the current destination.
+ * @param directions The [NavDirections] that define the navigation action and arguments.
+ * @param options Optional [NavOptions] to customize the navigation behavior (e.g., animations, pop behavior).
+ * @param navControllerProvider The [NavControllerProvider] used to retrieve the [NavController].
+ * Defaults to [.DefaultNavControllerProvider].
+ *
+ * @throws IllegalStateException if the [NavController] cannot be found for the current [Fragment].
+ */
+fun Fragment.nav(
+    @IdRes id: Int?,
+    directions: NavDirections,
+    options: NavOptions? = null,
+    navControllerProvider: NavControllerProvider = DefaultNavControllerProvider(),
+) {
+    val navController = navControllerProvider.getNavController(this)
+    navController.nav(id, directions, options)
 }
 
 fun Fragment.getPreferenceKey(@StringRes resourceId: Int): String = getString(resourceId)
@@ -44,7 +67,7 @@ fun Fragment.getPreferenceKey(@StringRes resourceId: Int): String = getString(re
 fun Fragment.showToolbar(title: String) {
     (requireActivity() as AppCompatActivity).title = title
     activity?.setNavigationIcon(R.drawable.ic_back_button)
-    (activity as NavHostActivity).getSupportActionBarAndInflateIfNecessary().show()
+    (activity as? NavHostActivity)?.getSupportActionBarAndInflateIfNecessary()?.show()
 }
 
 /**
@@ -147,10 +170,17 @@ fun Fragment.registerForActivityResult(
 }
 
 /**
- *  Checks whether the current fragment is running on a tablet.
+ *  Checks whether the current fragment is running on a large window.
  */
 fun Fragment.isLargeWindow(): Boolean {
     return requireContext().isLargeWindow()
+}
+
+/**
+ * Checks whether the current fragment is running on a tablet.
+ */
+fun Fragment.isLargeScreenSize(): Boolean {
+    return requireContext().isLargeScreenSize()
 }
 
 /**
@@ -178,3 +208,14 @@ fun Fragment.updateMicrosurveyPromptForConfigurationChange(
         reinitializeMicrosurveyPrompt()
     }
 }
+
+/**
+ * Returns the pixel size for the given dimension resource ID.
+ *
+ * This is a wrapper around [Resources.getDimensionPixelSize], reducing verbosity when accessing
+ * dimension values from a [Fragment].
+ *
+ * @param resId Resource ID of the dimension.
+ * @return The pixel size corresponding to the given dimension resource.
+ */
+fun Fragment.pixelSizeFor(@DimenRes resId: Int) = resources.getDimensionPixelSize(resId)

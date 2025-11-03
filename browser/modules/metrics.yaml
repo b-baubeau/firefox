@@ -43,9 +43,11 @@ browser.engagement:
       - baseline
       - metrics
       - usage-reporting
+      - events
     telemetry_mirror: BROWSER_ENGAGEMENT_ACTIVE_TICKS
     no_lint:
       - BASELINE_PING
+      - METRIC_ON_EVENTS_LIFETIME
 
   uri_count:
     type: counter
@@ -76,8 +78,10 @@ browser.engagement:
       - baseline
       - metrics
       - usage-reporting
+      - events
     no_lint:
       - BASELINE_PING
+      - METRIC_ON_EVENTS_LIFETIME
     telemetry_mirror: BROWSER_ENGAGEMENT_TOTAL_URI_COUNT_NORMAL_AND_PRIVATE_MODE
 
   uri_count_normal_mode:
@@ -140,6 +144,11 @@ browser.engagement:
       - rweiss@mozilla.com
     expires: never
     unit: tabs
+    send_in_pings:
+      - metrics
+      - events
+    no_lint:
+      - METRIC_ON_EVENTS_LIFETIME
     telemetry_mirror: BROWSER_ENGAGEMENT_MAX_CONCURRENT_TAB_COUNT
 
   max_concurrent_vertical_tab_count:
@@ -229,6 +238,11 @@ browser.engagement:
     notification_emails:
       - vsabino@mozilla.com
     expires: never
+    send_in_pings:
+      - metrics
+      - events
+    no_lint:
+      - METRIC_ON_EVENTS_LIFETIME
     telemetry_mirror: BROWSER_ENGAGEMENT_TAB_OPEN_EVENT_COUNT
 
   vertical_tab_open_event_count:
@@ -337,6 +351,56 @@ browser.engagement:
     expires: never
     unit: domains
     telemetry_mirror: BROWSER_ENGAGEMENT_UNIQUE_DOMAINS_COUNT
+
+  tab_count:
+    type: custom_distribution
+    description: >
+      Number of tabs opened across all windows, collected at most every 5
+      minutes whenever the user interacts with the browser in the following
+      ways: open tab/window, page load.
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram TAB_COUNT.
+    range_min: 1
+    range_max: 1000
+    bucket_count: 100
+    histogram_type: exponential
+    unit: tabs
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1361855
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1488945
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1361855
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1488945
+    notification_emails:
+      - gijs@mozilla.com
+    expires: never
+    telemetry_mirror: TAB_COUNT
+
+  loaded_tab_count:
+    type: custom_distribution
+    description: >
+      Number of fully loaded (i.e., not pending from session restore) tabs
+      opened across all windows, collected at most every 5 minutes whenever the
+      user interacts with the browser in the following ways: open tab/window,
+      page load, restoring a pending tab.
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram LOADED_TAB_COUNT.
+    range_min: 1
+    range_max: 1000
+    bucket_count: 100
+    histogram_type: exponential
+    unit: tabs
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1634508
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1634508
+    notification_emails:
+      - beth@mozilla.com
+      - perf-telemetry-alerts@mozilla.com
+    expires: never
+    telemetry_mirror: LOADED_TAB_COUNT
 
 installation.first_seen:
   failure_reason:
@@ -605,15 +669,17 @@ browser.ui:
       for how widget ids and positions are determined.
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1913362
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1940641
     data_reviews:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1913362
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1940641
     data_sensitivity:
       - interaction
     notification_emails:
       - shong@mozilla.com
       - dtownsend@mozilla.com
       - chutten@mozilla.com
-    expires: 137
+    expires: never
     structure:
       type: array
       items:
@@ -1349,3 +1415,285 @@ timestamps:
     expires: never
     unit: ms
     telemetry_mirror: TIMESTAMPS_ABOUT_HOME_TOPSITES_FIRST_PAINT
+
+browser.sanitizer:
+  total:
+    type: timing_distribution
+    description: >
+      Sanitize: Total time it takes to sanitize (ms)
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram FX_SANITIZE_TOTAL.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    notification_emails:
+      - mbonardo@mozilla.com
+    expires: never
+    telemetry_mirror: FX_SANITIZE_TOTAL
+
+  cache:
+    type: timing_distribution
+    description: >
+      Sanitize: Time it takes to sanitize the cache (ms)
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram FX_SANITIZE_CACHE.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    notification_emails:
+      - mbonardo@mozilla.com
+    expires: never
+    telemetry_mirror: FX_SANITIZE_CACHE
+
+  cookies:
+    type: timing_distribution
+    description: >
+      Sanitize: Time it takes to sanitize firefox cookies (ms). A subset of
+      FX_SANITIZE_COOKIES.
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram FX_SANITIZE_COOKIES_2.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    notification_emails:
+      - mbonardo@mozilla.com
+    expires: never
+    telemetry_mirror: FX_SANITIZE_COOKIES_2
+
+  history:
+    type: timing_distribution
+    description: >
+      Sanitize: Time it takes to sanitize history (ms)
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram FX_SANITIZE_HISTORY.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    notification_emails:
+      - mbonardo@mozilla.com
+    expires: never
+    telemetry_mirror: FX_SANITIZE_HISTORY
+
+  formdata:
+    type: timing_distribution
+    description: >
+      Sanitize: Time it takes to sanitize stored form data (ms)
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram FX_SANITIZE_FORMDATA.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    notification_emails:
+      - mbonardo@mozilla.com
+    expires: never
+    telemetry_mirror: FX_SANITIZE_FORMDATA
+
+  downloads:
+    type: timing_distribution
+    description: >
+      Sanitize: Time it takes to sanitize recent downloads (ms)
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram FX_SANITIZE_DOWNLOADS.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    notification_emails:
+      - mbonardo@mozilla.com
+    expires: never
+    telemetry_mirror: FX_SANITIZE_DOWNLOADS
+
+  sessions:
+    type: timing_distribution
+    description: >
+      Sanitize: Time it takes to sanitize saved sessions (ms)
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram FX_SANITIZE_SESSIONS.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    notification_emails:
+      - mbonardo@mozilla.com
+    expires: never
+    telemetry_mirror: FX_SANITIZE_SESSIONS
+
+  sitesettings:
+    type: timing_distribution
+    description: >
+      Sanitize: Time it takes to sanitize site-specific settings (ms)
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram FX_SANITIZE_SITESETTINGS.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    notification_emails:
+      - mbonardo@mozilla.com
+    expires: never
+    telemetry_mirror: FX_SANITIZE_SITESETTINGS
+
+  openwindows:
+    type: timing_distribution
+    description: >
+      Sanitize: Time it takes to sanitize the open windows list (ms). On
+      Android, this is the time it takes to close all open tabs (ms).
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram FX_SANITIZE_OPENWINDOWS.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    notification_emails:
+      - mbonardo@mozilla.com
+    expires: never
+    telemetry_mirror: FX_SANITIZE_OPENWINDOWS
+
+glam_experiment:
+  active_ticks:
+    type: counter
+    disabled: true
+    description: |
+      Duplicate of:
+      `browser.engagement.active_ticks`
+
+      Intended for the purpose of testing client side sampling of data. This
+      metric is disabled by default and will be enabled only for the purpose
+      of the experiment. See Bug 1947604 for more information.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1947604
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1545172#c8
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1781578
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1811152#c5
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1921440
+    data_sensitivity:
+      - interaction
+    notification_emails:
+      - tlong@mozilla.com
+      - efilho@mozilla.com
+    expires: 146
+
+browser.content_crash:
+  dump_unavailable:
+    type: counter
+    description: >
+      Counts the number of times that about:tabcrashed was unable to find a
+      crash dump.
+
+      This metric was generated to correspond to the Legacy Telemetry count
+      histogram FX_CONTENT_CRASH_DUMP_UNAVAILABLE.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1269961
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1269961
+    notification_emails:
+      - wmccloskey@mozilla.com
+    expires: never
+    telemetry_mirror: h#FX_CONTENT_CRASH_DUMP_UNAVAILABLE
+
+  not_submitted:
+    type: counter
+    description: >
+      Counts the number of times that about:tabcrashed was unloaded without
+      submitting.
+
+      This metric was generated to correspond to the Legacy Telemetry count
+      histogram FX_CONTENT_CRASH_NOT_SUBMITTED.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1269961
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1269961
+    notification_emails:
+      - wmccloskey@mozilla.com
+    expires: never
+    telemetry_mirror: h#FX_CONTENT_CRASH_NOT_SUBMITTED
+
+link_icon_sizes_attr:
+  usage:
+    type: custom_distribution
+    description: >
+      The possible types of the 'sizes' attribute for <link rel=icon>. 0:
+      Attribute not specified, 1: 'any', 2: Integer dimensions, 3: Invalid
+      value.
+
+      This metric was generated to correspond to the Legacy Telemetry enumerated
+      histogram LINK_ICON_SIZES_ATTR_USAGE.
+    range_min: 0
+    range_max: 4
+    bucket_count: 5
+    histogram_type: linear
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1053467
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1053467
+    notification_emails:
+      - fx-search-telemetry@mozilla.com
+    expires: never
+    telemetry_mirror: LINK_ICON_SIZES_ATTR_USAGE
+
+  dimension:
+    type: custom_distribution
+    description: >
+      The width dimension of the 'sizes' attribute for <link rel=icon>.
+
+      This metric was generated to correspond to the Legacy Telemetry linear
+      histogram LINK_ICON_SIZES_ATTR_DIMENSION.
+    range_min: 1
+    range_max: 513
+    bucket_count: 64
+    histogram_type: linear
+    unit: pixel
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1053467
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1053467
+    notification_emails:
+      - fx-search-telemetry@mozilla.com
+    expires: never
+    telemetry_mirror: LINK_ICON_SIZES_ATTR_DIMENSION
+
+contextual_services:
+  context_id:
+    type: uuid
+    description: >
+      An identifier for Contextual Services user interaction pings. This is
+      used internally for counting unique users as well as for anti-fraud. It
+      is shared with other Contextual Services.
+
+      Does not need to be sent in the Glean "deletion-request" ping. It is sent
+      in its own "context-id-deletion-request" ping.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1952316
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1952316
+    data_sensitivity:
+      - technical
+    notification_emails:
+      - mconley@mozilla.com
+    expires: never
+    send_in_pings:
+      - context-id-deletion-request

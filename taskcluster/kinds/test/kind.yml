@@ -14,6 +14,7 @@ kind-dependencies:
     - repackage
     - fetch
     - toolchain
+    - build-extensions
 
 transforms:
     - gecko_taskgraph.transforms.test:transforms
@@ -37,7 +38,6 @@ tasks-from:
     - firefox-ui.yml
     - marionette.yml
     - misc.yml
-    - mochitest.yml
     - reftest.yml
     - talos.yml
     - web-platform.yml
@@ -47,6 +47,7 @@ task-defaults:
     attributes:
         retrigger: true
     use-python: default
+    use-uv: true
     require-signed-extensions:
         by-release-type:
             release|esr.*: true
@@ -58,33 +59,39 @@ task-defaults:
     mozharness:
         requires-signed-builds:
             by-test-platform:
-                macosx1100.*: true
                 windows1.*:
                     by-variant:
                         msix: true
                         default: false
                 default: false
+    docker-image:
+        by-test-platform:
+            linux1804.*:
+                in-tree: ubuntu1804-test
+            default:
+                in-tree: ubuntu2404-test
     fetches:
         toolchain:
             by-test-platform:
                 win.*:
                     - win32-minidump-stackwalk
                     - win32-fix-stacks
-                macosx1015.*:
+                macosx.*-64.*:
                     - macosx64-minidump-stackwalk
                     - macosx64-fix-stacks
-                macosx1470.*:
-                    - macosx64-minidump-stackwalk
-                    - macosx64-fix-stacks
-                macosx1100.*:
-                    - macosx64-aarch64-minidump-stackwalk
-                    - macosx64-aarch64-fix-stacks
-                macosx1400.*:
+                macosx.*-aarch64.*:
                     - macosx64-aarch64-minidump-stackwalk
                     - macosx64-aarch64-fix-stacks
                 android-em-7.*:
                     - android-system-image-x86_64-linux
                     - android-avd-x86_64-linux
+                    - android-emulator-linux
+                    - linux64-minidump-stackwalk
+                    - linux64-fix-stacks
+                    - linux64-hostutils
+                android-em-14.*:
+                    - android34-system-image-x86_64-linux
+                    - android34-avd-x86_64-linux
                     - android-emulator-linux
                     - linux64-minidump-stackwalk
                     - linux64-fix-stacks

@@ -112,6 +112,7 @@ include = [
   "FontVariantEastAsian",
   "FontVariantLigatures",
   "FontVariantNumeric",
+  "ComputedMozPrefFeatureValue",
   "ComputedFontStretchRange",
   "ComputedFontStyleDescriptor",
   "ComputedFontWeightRange",
@@ -140,6 +141,7 @@ include = [
   "FontFaceSourceTechFlags",
   "FontLanguageOverride",
   "FontSynthesis",
+  "FontSynthesisStyle",
   "GenericFontFamily",
   "FontFamily",
   "FontFamilyNameSyntax",
@@ -151,7 +153,6 @@ include = [
   "OffsetRotate",
   "RayFunction",
   "UnicodeRange",
-  "UserInput",
   "UserFocus",
   "UserSelect",
   "PointerEvents",
@@ -173,6 +174,7 @@ include = [
   "Overflow",
   "LengthPercentage",
   "LetterSpacing",
+  "NonLocalUriDependency",
   "NonNegativeLengthPercentage",
   "LengthPercentageOrAuto",
   "LineHeight",
@@ -182,10 +184,11 @@ include = [
   "NonNegativeLengthOrAuto",
   "TextDecorationSkipInk",
   "TextDecorationLength",
+  "TextDecorationTrim",
   "Time",
   "Rect",
   "InitialLetter",
-  "IntersectionObserverRootMargin",
+  "IntersectionObserverMargin",
   "Size",
   "MaxSize",
   "FlexBasis",
@@ -257,7 +260,6 @@ include = [
   "Translate",
   "BorderImageWidth",
   "ComputedUrl",
-  "ComputedImageUrl",
   "UrlOrNone",
   "Filter",
   "Gradient",
@@ -279,6 +281,7 @@ include = [
   "CounterSet",
   "CounterIncrement",
   "WritingMode",
+  "WritingModeProperty",
   "Content",
   "ContentItem",
   "AlignSelf",
@@ -299,6 +302,7 @@ include = [
   "SVGWidth",
   "TextAlign",
   "TextAlignLast",
+  "TextAutospace",
   "FontSizeKeyword",
   "AspectRatio",
   "DefaultFontSizes",
@@ -314,6 +318,8 @@ include = [
   "ScrollbarGutter",
   "ScrollDirection",
   "HyphenateCharacter",
+  "HyphenateLimitChars",
+  "NumberOrAuto",
   "ComputedLinearStop",
   "PiecewiseLinearFunction",
   "BeforeFlag",
@@ -321,11 +327,18 @@ include = [
   "XTextScale",
   "Zoom",
   "TransitionProperty",
+  "ViewTransitionClass",
   "ViewTransitionName",
   "Inset",
   "AnchorFunction",
+  "AnchorSide",
   "AnchorSizeFunction",
   "Margin",
+  "PositionProperty",
+  "PhysicalAxis",
+  "PhysicalSide",
+  "QueryFontMetricsFlags",
+  "AllowAnchorPosResolutionInCalcPercentage",
 ]
 item_types = [
   "enums",
@@ -392,6 +405,9 @@ renaming_overrides_prefixing = true
 "ThinVec" = "CopyableTArray"
 "RawPthread" = "pthread_t"
 "RawHandle" = "void*"
+"PseudoStyleRequest" = "PseudoStyleRequest"
+"AnchorPosResolutionParams" = "AnchorPosResolutionParams"
+"AnchorPosOffsetResolutionParams" = "AnchorPosOffsetResolutionParams"
 
 [export.body]
 "CSSPixelLength" = """
@@ -503,6 +519,8 @@ renaming_overrides_prefixing = true
   inline bool BehavesLikeStretchOnBlockAxis() const;
   inline bool BehavesLikeInitialValueOnBlockAxis() const;
   inline bool BehavesLikeInitialValue(LogicalAxis) const;
+  inline bool HasAnchorPositioningFunction() const;
+  inline explicit StyleGenericSize(const LengthPercent &);
 """
 
 "GenericFlexBasis" = """
@@ -520,6 +538,8 @@ renaming_overrides_prefixing = true
   inline bool BehavesLikeStretchOnBlockAxis() const;
   inline bool BehavesLikeInitialValueOnBlockAxis() const;
   inline bool BehavesLikeInitialValue(LogicalAxis) const;
+  inline bool HasAnchorPositioningFunction() const;
+  inline explicit StyleGenericMaxSize(const LengthPercent &);
 """
 
 "GenericPosition" = """
@@ -763,6 +783,16 @@ renaming_overrides_prefixing = true
   inline nsAtom* AsAtom() const;
 """
 
+"GenericHyphenateLimitChars" = """
+  static StyleGenericHyphenateLimitChars Auto() {
+    return StyleGenericHyphenateLimitChars{
+      StyleNumberOrAuto<Integer>::Auto(),
+      StyleNumberOrAuto<Integer>::Auto(),
+      StyleNumberOrAuto<Integer>::Auto(),
+    };
+  };
+"""
+
 "Atom" = """
   StyleAtom(size_t) = delete;
   StyleAtom() = delete;
@@ -873,8 +903,6 @@ renaming_overrides_prefixing = true
   inline bool IsLocalRef() const;
   inline bool HasRef() const;
   inline StyleCorsMode CorsMode() const;
-  already_AddRefed<nsIURI> ResolveLocalRef(nsIURI* aBase) const;
-  already_AddRefed<nsIURI> ResolveLocalRef(const nsIContent* aContent) const;
 
   // Only relevant for images.
   inline bool IsImageResolved() const;
@@ -938,7 +966,9 @@ renaming_overrides_prefixing = true
   //
   // The resolution is in dppx, and should be used to impact the intrinsic
   // size of the image.
-  ImageResolution GetResolution(const ComputedStyle&) const;
+  //
+  // @param aStyleForZoom a style, if CSS zoom should be considered as well.
+  ImageResolution GetResolution(const ComputedStyle* aStyleForZoom) const;
 
   // If this is an image-set(), the final image we've selected, otherwise it
   // returns *this.
@@ -948,7 +978,7 @@ renaming_overrides_prefixing = true
   bool IsImageRequestType() const;
 
   // Gets the image request URL.
-  const StyleComputedImageUrl* GetImageRequestURLValue() const;
+  const StyleComputedUrl* GetImageRequestURLValue() const;
 
   // Gets the image data of this image if it has any image request.
   imgRequestProxy* GetImageRequest() const;
@@ -1012,8 +1042,7 @@ renaming_overrides_prefixing = true
  SERVO_FIXED_POINT_HELPERS(StyleFontStyle, int16_t, StyleFONT_STYLE_FRACTION_BITS);
  bool IsNormal() const { return *this == NORMAL; }
  inline bool IsItalic() const;
- inline bool IsOblique() const;
- inline float ObliqueAngle() const;  // Only for use when IsOblique() is true
+ inline float ObliqueAngle() const;  // Not for use when IsItalic() is true
  inline float SlantAngle() const;  // Returns angle for any font-style, including
                                    // normal/italic as well as explicit oblique
 """
@@ -1024,7 +1053,7 @@ renaming_overrides_prefixing = true
 """
 
 "Zoom" = """
- SERVO_FIXED_POINT_HELPERS(StyleZoom, uint16_t, StyleZOOM_FRACTION_BITS);
+ float ToFloat() const { return _0; }
  inline float Zoom(float) const;
  inline float Unzoom(float) const;
  inline nscoord ZoomCoord(nscoord) const;
@@ -1053,14 +1082,15 @@ renaming_overrides_prefixing = true
   inline StyleGenericViewTimelineInset();
 """
 
-"ViewTransitionName" = """
- public:
-  StyleViewTransitionName() : _0(nsGkAtoms::_empty) {}
-"""
-
 "Time" = """
  float ToSeconds() const { return seconds; }
  float ToMilliseconds() const { return seconds * 1000.0f; }
+"""
+
+"ComputedFontStyleDescriptor" = """
+  inline static StyleComputedFontStyleDescriptor Normal() {
+    return StyleComputedFontStyleDescriptor::Oblique(0, 0);
+  }
 """
 
 "FontFaceSourceTechFlags" = """
@@ -1151,10 +1181,11 @@ renaming_overrides_prefixing = true
   inline bool HasPercent() const;
   inline bool ConvertsToLength() const;
   inline bool HasLengthAndPercentage() const;
-  inline bool IsAnchorPositioningFunction() const;
+  inline bool HasAnchorPositioningFunction() const;
   inline nscoord ToLength() const;
   inline bool ConvertsToPercentage() const;
   inline float ToPercentage() const;
+  inline explicit StyleGenericInset(const LP &);
 """
 
 "GenericMargin" = """
@@ -1164,4 +1195,10 @@ renaming_overrides_prefixing = true
   inline nscoord ToLength() const;
   inline bool ConvertsToPercentage() const;
   inline float ToPercentage() const;
+  inline bool HasAnchorPositioningFunction() const;
+  inline explicit StyleGenericMargin(const LP &);
+"""
+
+"PositionArea" = """
+  inline bool IsNone() const;
 """

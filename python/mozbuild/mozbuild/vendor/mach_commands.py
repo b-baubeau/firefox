@@ -52,6 +52,12 @@ from mozbuild.vendor.moz_yaml import MozYamlVerifyError, load_moz_yaml
     "'only' imports patches and skips library vendoring.",
     default="",
 )
+@CommandArgument(
+    "--new-files-only",
+    action="store_true",
+    help="Vendor files for the current revision that don't exist in the vendor directory.",
+    default=False,
+)
 @CommandArgument("library", nargs=1, help="The moz.yaml file of the library to vendor.")
 def vendor(
     command_context,
@@ -63,6 +69,7 @@ def vendor(
     force=False,
     verify=False,
     patch_mode=None,
+    new_files_only=False,
 ):
     """
     Vendor third-party dependencies into the source repository.
@@ -92,6 +99,16 @@ def vendor(
             "Cannot perform update actions if we don't have a 'vendoring' section in the moz.yaml"
         )
 
+    if new_files_only:
+        if manifest["vendoring"].get("flavor") != "individual-files":
+            print("--new-files-only can only be used with individual-files flavor")
+            sys.exit(1)
+
+        # New files only implies current revision, ignore modified and patch mode of none.
+        revision = manifest["origin"]["revision"]
+        ignore_modified = True
+        patch_mode = "none"
+
     patch_modes = "none", "only", "check"
     if patch_mode and patch_mode not in patch_modes:
         print(
@@ -115,7 +132,7 @@ def vendor(
 
     if not ignore_modified and not check_for_update:
         check_modified_files(command_context)
-    elif ignore_modified and not check_for_update:
+    elif ignore_modified and not check_for_update and not new_files_only:
         print(
             "Because you passed --ignore-modified we will not be "
             + "able to detect spurious upstream updates."
@@ -137,6 +154,7 @@ def vendor(
         force,
         add_to_exports,
         patch_mode,
+        new_files_only,
     )
 
     sys.exit(0)
@@ -216,7 +234,7 @@ def vendor_rust(command_context, **kwargs):
     "Some extra files like docs and tests will automatically be excluded."
     "Downloads the packages listed in third_party/python/pyproject.toml, along "
     "with their transitive dependencies, and adds them to version control.",
-    virtualenv_name="vendor",
+    virtualenv_name="uv",
 )
 @CommandArgument(
     "--keep-extra-files",
@@ -261,7 +279,7 @@ def vendor_python(
 ):
     from mozbuild.vendor.vendor_python import VendorPython
 
-    if upgrade or upgrade_package and add or remove:
+    if (upgrade or upgrade_package) and (add or remove):
         command_context.log(
             logging.ERROR,
             "vendor-python-upgrade-and-add-or-remove",
@@ -271,6 +289,17 @@ def vendor_python(
         return 1
 
     vendor_command = command_context._spawn(VendorPython)
-    vendor_command.vendor(
+    changes_made = vendor_command.vendor(
         keep_extra_files, add, remove, upgrade, upgrade_package, force
+    )
+
+    if not changes_made:
+        return 0
+
+    print(
+        "\nVendoring python dependencies finished successfully."
+        "\nPlease review and update any affected <site>.txt files, then run "
+        '"./mach generate-python-lockfiles" to verify no incompatibilities were introduced.'
+        "\n\nNote: If there are incompatibilities, it may be useful to re-run with the "
+        '"--keep-lockfiles" flag and inspect the lockfiles manually to determine the culprit(s).'
     )

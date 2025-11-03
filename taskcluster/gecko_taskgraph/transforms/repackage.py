@@ -10,7 +10,7 @@ from taskgraph.util.copy import deepcopy
 from taskgraph.util.dependencies import get_primary_dependency
 from taskgraph.util.schema import Schema, optionally_keyed_by, resolve_keyed_by
 from taskgraph.util.taskcluster import get_artifact_prefix
-from voluptuous import Extra, Optional, Required
+from voluptuous import Any, Extra, Optional, Required
 
 from gecko_taskgraph.transforms.job import job_description_schema
 from gecko_taskgraph.util.attributes import copy_attributes_from_dependent_job
@@ -79,6 +79,22 @@ packaging_description_schema = Schema(
             ),
             Optional("vendor"): str,
         },
+        Optional("flatpak"): {
+            Required("name"): optionally_keyed_by(
+                "level",
+                "build-platform",
+                "release-type",
+                "shipping-product",
+                str,
+            ),
+            Required("branch"): optionally_keyed_by(
+                "level",
+                "build-platform",
+                "release-type",
+                "shipping-product",
+                str,
+            ),
+        },
         # All l10n jobs use mozharness
         Required("mozharness"): {
             Extra: object,
@@ -91,7 +107,7 @@ packaging_description_schema = Schema(
             # gecko checkout
             Optional("comm-checkout"): bool,
             Optional("run-as-root"): bool,
-            Optional("use-caches"): bool,
+            Optional("use-caches"): Any(bool, [str]),
         },
         Optional("task-from"): job_description_schema["task-from"],
     }
@@ -198,24 +214,6 @@ PACKAGE_FORMATS = {
         "output": "target.store.msix",
     },
     "dmg": {
-        "args": ["dmg"],
-        "inputs": {
-            "input": "target{archive_format}",
-        },
-        "output": "target.dmg",
-    },
-    "dmg-attrib": {
-        "args": [
-            "dmg",
-            "--attribution_sentinel",
-            "__MOZCUSTOM__",
-        ],
-        "inputs": {
-            "input": "target{archive_format}",
-        },
-        "output": "target.dmg",
-    },
-    "dmg-lzma": {
         "args": [
             "dmg",
             "--compression",
@@ -226,7 +224,7 @@ PACKAGE_FORMATS = {
         },
         "output": "target.dmg",
     },
-    "dmg-attrib-lzma": {
+    "dmg-attrib": {
         "args": [
             "dmg",
             "--compression",
@@ -286,8 +284,8 @@ PACKAGE_FORMATS = {
             "{version_display}",
             "--build-number",
             "{build_number}",
-            "--release-product",
-            "{release_product}",
+            "--product",
+            "{shipping_product}",
             "--release-type",
             "{release_type}",
         ],
@@ -305,8 +303,8 @@ PACKAGE_FORMATS = {
             "{build_number}",
             "--templates",
             "{deb-l10n-templates}",
-            "--release-product",
-            "{release_product}",
+            "--product",
+            "{shipping_product}",
         ],
         "inputs": {
             "input-xpi-file": "target.langpack.xpi",
@@ -314,18 +312,53 @@ PACKAGE_FORMATS = {
         },
         "output": "target.langpack.deb",
     },
-    "desktop-file": {
+    "rpm": {
         "args": [
-            "desktop-file",
-            "--flavor",
-            "flatpak",
-            "--release-product",
-            "firefox",
+            "rpm",
+            "--arch",
+            "{architecture}",
+            "--templates",
+            "{rpm-templates}",
+            "--version",
+            "{version_display}",
+            "--build-number",
+            "{build_number}",
+            "--product",
+            "{shipping_product}",
             "--release-type",
             "{release_type}",
+            "--input-xpi-dir",
+            "{fetch-dir}/extensions",
         ],
-        "inputs": {},
-        "output": "target.flatpak.desktop",
+        "inputs": {
+            "input": "target{archive_format}",
+        },
+        "output": "target.rpm",
+    },
+    "flatpak": {
+        "args": [
+            "flatpak",
+            "--name",
+            "{flatpak-name}",
+            "--arch",
+            "{architecture}",
+            "--version",
+            "{version_display}",
+            "--product",
+            "{package-name}",
+            "--release-type",
+            "{release_type}",
+            "--flatpak-branch",
+            "{flatpak-branch}",
+            "--template-dir",
+            "{flatpak-templates}",
+            "--langpack-pattern",
+            "{fetch-dir}/extensions/*/target.langpack.xpi",
+        ],
+        "inputs": {
+            "input": "target{archive_format}",
+        },
+        "output": "target.flatpak.tar.xz",
     },
 }
 MOZHARNESS_EXPANSIONS = [
@@ -334,9 +367,11 @@ MOZHARNESS_EXPANSIONS = [
     "fetch-dir",
     "stub-installer-tag",
     "deb-templates",
+    "rpm-templates",
     "deb-l10n-templates",
     "sfx-stub",
     "wsx-stub",
+    "flatpak-templates",
 ]
 
 transforms = TransformSequence()
@@ -375,6 +410,8 @@ def handle_keyed_by(config, jobs):
         "mozharness.config",
         "package-formats",
         "worker.max-run-time",
+        "flatpak.name",
+        "flatpak.branch",
     ]
     for job in jobs:
         job = deepcopy(job)  # don't overwrite dict values here
@@ -502,16 +539,66 @@ def make_job_description(config, jobs):
                     }
                 )
 
-        elif config.kind == "repackage-deb":
-            attributes["repackage_type"] = "repackage-deb"
+        elif config.kind in ("repackage-deb", "repackage-rpm"):
+            attributes["repackage_type"] = config.kind
             description = (
                 "Repackaging the '{build_platform}/{build_type}' "
-                "{version} build into a '.deb' package"
+                "{version} build into a '.{package}' package"
             ).format(
                 build_platform=attributes.get("build_platform"),
                 build_type=attributes.get("build_type"),
                 version=config.params["version"],
+                package=config.kind.split("-")[1],
             )
+
+        if config.kind in ("repackage-flatpak", "repackage-rpm"):
+            assert not locale
+
+            if attributes.get("l10n_chunk") or attributes.get("chunk_locales"):
+                # We don't want to produce flatpaks for single-locale repack builds.
+                continue
+
+            fetches = job.setdefault("fetches", {})
+            # The keys are unique, like `shippable-l10n-signing-linux64-shippable-1/opt`, so we
+            # can't ask for the tasks directly, we must filter for them.
+            for t in config.kind_dependencies_tasks.values():
+                # Filter out tasks that are either not the wrong kind, not the
+                # right product or not the right platform to keep one langpack
+                # per locale
+                if attributes.get("shippable"):
+                    if t.kind != "shippable-l10n-signing":
+                        continue
+                    if t.attributes["shipping_product"] != job["shipping-product"]:
+                        continue
+                    if t.attributes["build_platform"] not in (
+                        "linux64-shippable",
+                        "linux64-devedition",
+                    ):
+                        continue
+                elif t.kind != "l10n" or t.attributes["build_platform"] != "linux64":
+                    continue
+                if t.attributes["build_type"] != "opt":
+                    continue
+
+                locales = t.attributes.get(
+                    "chunk_locales", t.attributes.get("all_locales")
+                )
+
+                dependencies.update({t.label: t.label})
+
+                fetches.update(
+                    {
+                        t.label: [
+                            {
+                                "artifact": f"{loc}/target.langpack.xpi",
+                                "extract": False,
+                                # Otherwise we can't disambiguate locales!
+                                "dest": f"extensions/{loc}",
+                            }
+                            for loc in locales
+                        ]
+                    }
+                )
 
         _fetch_subst_locale = "en-US"
         if locale:
@@ -536,8 +623,10 @@ def make_job_description(config, jobs):
                 "version_display": config.params["version"],
                 "mar-channel-id": attributes["mar-channel-id"],
                 "build_number": config.params["build_number"],
-                "release_product": config.params["release_product"],
+                "shipping_product": job["shipping-product"],
                 "release_type": config.params["release_type"],
+                "flatpak-name": job.get("flatpak", {}).get("name"),
+                "flatpak-branch": job.get("flatpak", {}).get("branch"),
             }
             # Allow us to replace `args` as well, but specifying things expanded in mozharness
             # without breaking .format and without allowing unknown through.
@@ -592,7 +681,6 @@ def make_job_description(config, jobs):
                     "repackage_config": repackage_config,
                 },
                 "run-as-root": run.get("run-as-root", False),
-                "use-caches": run.get("use-caches", True),
             }
         )
 
@@ -687,9 +775,7 @@ def _generate_download_config(
     elif build_platform.startswith("linux") or build_platform.startswith("macosx"):
         signing_fetch = [
             {
-                "artifact": "{}target{}".format(
-                    locale_path, archive_format(build_platform)
-                ),
+                "artifact": f"{locale_path}target{archive_format(build_platform)}",
                 "extract": False,
             },
         ]

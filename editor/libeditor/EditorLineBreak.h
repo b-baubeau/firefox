@@ -21,7 +21,6 @@
 #include "nsDebug.h"
 #include "nsGkAtoms.h"
 #include "nsIContent.h"
-#include "nsTextFragment.h"
 
 namespace mozilla {
 
@@ -142,7 +141,15 @@ class EditorLineBreakBase {
   [[nodiscard]] bool CharAtOffsetIsLineBreak() const {
     MOZ_DIAGNOSTIC_ASSERT(IsPreformattedLineBreak());
     return *mOffsetInText < TextRef().TextDataLength() &&
-           TextRef().TextFragment().CharAt(*mOffsetInText) == '\n';
+           TextRef().DataBuffer().CharAt(*mOffsetInText) == '\n';
+  }
+
+  [[nodiscard]] bool IsDeletableFromComposedDoc() const {
+    if (IsPreformattedLineBreak()) {
+      return TextRef().IsEditable();
+    }
+    const nsIContent* const parent = BRElementRef().GetParent();
+    return parent && parent->IsEditable();
   }
 
  private:
@@ -268,6 +275,9 @@ class CreateLineBreakResult final : public CaretPoint {
                         EditorDOMPoint&& aCaretPoint)
       : CaretPoint(std::move(aCaretPoint)),
         mLineBreak(Some(std::move(aLineBreak))) {}
+  explicit CreateLineBreakResult(CreateElementResult&& aCreateElementResult)
+      : CaretPoint(aCreateElementResult.UnwrapCaretPoint()),
+        mLineBreak(Some(aCreateElementResult.UnwrapNewNode())) {}
 
   [[nodiscard]] static CreateLineBreakResult NotHandled() {
     return CreateLineBreakResult();

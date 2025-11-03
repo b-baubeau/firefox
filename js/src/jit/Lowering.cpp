@@ -103,8 +103,7 @@ void LIRGenerator::visitTableSwitch(MTableSwitch* tableswitch) {
 
   // If we don't know the type.
   if (opd->type() == MIRType::Value) {
-    LTableSwitchV* lir = newLTableSwitchV(tableswitch);
-    add(lir);
+    add(newLTableSwitchV(useBox(opd)), tableswitch);
     return;
   }
 
@@ -124,9 +123,9 @@ void LIRGenerator::visitTableSwitch(MTableSwitch* tableswitch) {
     tempInt = tempCopy(opd, 0);
   } else {
     index = useRegister(opd);
-    tempInt = temp(LDefinition::GENERAL);
+    tempInt = temp();
   }
-  add(newLTableSwitch(index, tempInt, tableswitch));
+  add(newLTableSwitch(index, tempInt), tableswitch);
 }
 
 void LIRGenerator::visitCheckOverRecursed(MCheckOverRecursed* ins) {
@@ -158,9 +157,16 @@ void LIRGenerator::visitNewIterator(MNewIterator* ins) {
 }
 
 void LIRGenerator::visitNewTypedArray(MNewTypedArray* ins) {
-  LNewTypedArray* lir = new (alloc()) LNewTypedArray(temp(), temp());
-  define(lir, ins);
-  assignSafepoint(lir, ins);
+  size_t nbytes = ins->templateObject()->byteLength();
+  if (nbytes <= FixedLengthTypedArrayObject::INLINE_BUFFER_LIMIT) {
+    auto* lir = new (alloc()) LNewTypedArrayInline(temp());
+    define(lir, ins);
+    assignSafepoint(lir, ins);
+  } else {
+    auto* lir = new (alloc()) LNewTypedArray(temp(), temp(), temp());
+    define(lir, ins);
+    assignSafepoint(lir, ins);
+  }
 }
 
 void LIRGenerator::visitNewTypedArrayDynamicLength(
@@ -168,8 +174,8 @@ void LIRGenerator::visitNewTypedArrayDynamicLength(
   MDefinition* length = ins->length();
   MOZ_ASSERT(length->type() == MIRType::Int32);
 
-  LNewTypedArrayDynamicLength* lir =
-      new (alloc()) LNewTypedArrayDynamicLength(useRegister(length), temp());
+  auto* lir = new (alloc())
+      LNewTypedArrayDynamicLength(useRegister(length), temp(), temp());
   define(lir, ins);
   assignSafepoint(lir, ins);
 }
@@ -396,11 +402,11 @@ void LIRGenerator::visitGetInlinedArgument(MGetInlinedArgument* ins) {
 }
 
 void LIRGenerator::visitGetInlinedArgumentHole(MGetInlinedArgumentHole* ins) {
-#if defined(JS_CODEGEN_X64) || defined(JS_CODEGEN_MIPS64)
-  // On some 64-bit architectures, we don't support boxing a typed
-  // register in-place without using a scratch register, so the result
-  // register can't be the same as any of the inputs. Fortunately,
-  // those architectures have registers to spare.
+#if defined(JS_PUNBOX64)
+  // On 64-bit architectures, we don't support boxing a typed register
+  // in-place without using a scratch register, so the result register
+  // can't be the same as any of the inputs. Fortunately, those
+  // architectures have registers to spare.
   const bool useAtStart = false;
 #else
   const bool useAtStart = true;
@@ -514,6 +520,16 @@ void LIRGenerator::visitGuardArgumentsObjectFlags(
   assignSnapshot(lir, ins->bailoutKind());
   add(lir, ins);
   redefine(ins, argsObj);
+}
+
+void LIRGenerator::visitGuardObjectHasSameRealm(MGuardObjectHasSameRealm* ins) {
+  MDefinition* obj = ins->object();
+  MOZ_ASSERT(obj->type() == MIRType::Object);
+
+  auto* lir = new (alloc()) LGuardObjectHasSameRealm(useRegister(obj), temp());
+  assignSnapshot(lir, ins->bailoutKind());
+  add(lir, ins);
+  redefine(ins, obj);
 }
 
 void LIRGenerator::visitBoundFunctionNumArgs(MBoundFunctionNumArgs* ins) {
@@ -953,7 +969,7 @@ void LIRGenerator::visitTest(MTest* test) {
   // Objects are truthy, except if it might emulate undefined.
   if (opd->type() == MIRType::Object) {
     add(new (alloc())
-            LTestOAndBranch(useRegister(opd), ifTrue, ifFalse, temp()),
+            LTestOAndBranch(ifTrue, ifFalse, useRegister(opd), temp()),
         test);
     return;
   }
@@ -1020,7 +1036,7 @@ void LIRGenerator::visitTest(MTest* test) {
           auto lhs = useInt64RegisterAtStart(bitAndL);
           auto rhs = useInt64RegisterOrConstantAtStart(bitAndR);
           auto* lir = new (alloc())
-              LBitAnd64AndBranch(lhs, rhs, ifTrue, ifFalse, compCond);
+              LBitAnd64AndBranch(ifTrue, ifFalse, lhs, rhs, compCond);
           add(lir, test);
           return;
         }
@@ -1028,7 +1044,7 @@ void LIRGenerator::visitTest(MTest* test) {
         LAllocation lhs = useRegisterAtStart(bitAndL);
         LAllocation rhs = useRegisterOrConstantAtStart(bitAndR);
         auto* lir =
-            new (alloc()) LBitAndAndBranch(lhs, rhs, ifTrue, ifFalse, compCond);
+            new (alloc()) LBitAndAndBranch(ifTrue, ifFalse, lhs, rhs, compCond);
         add(lir, test);
         return;
       }
@@ -1059,27 +1075,27 @@ void LIRGenerator::visitTest(MTest* test) {
         comp->compareType() == MCompare::Compare_Undefined) {
       if (left->type() == MIRType::Object) {
         auto* lir = new (alloc()) LIsNullOrLikeUndefinedAndBranchT(
-            comp, useRegister(left), ifTrue, ifFalse, temp());
+            ifTrue, ifFalse, useRegister(left), temp(), comp);
         add(lir, test);
         return;
       }
 
       if (IsLooseEqualityOp(comp->jsop())) {
         auto* lir = new (alloc()) LIsNullOrLikeUndefinedAndBranchV(
-            comp, ifTrue, ifFalse, useBox(left), temp(), tempToUnbox());
+            ifTrue, ifFalse, useBox(left), temp(), tempToUnbox(), comp);
         add(lir, test);
         return;
       }
 
       if (comp->compareType() == MCompare::Compare_Null) {
         auto* lir =
-            new (alloc()) LIsNullAndBranch(comp, ifTrue, ifFalse, useBox(left));
+            new (alloc()) LIsNullAndBranch(ifTrue, ifFalse, useBox(left), comp);
         add(lir, test);
         return;
       }
 
       auto* lir = new (alloc())
-          LIsUndefinedAndBranch(comp, ifTrue, ifFalse, useBox(left));
+          LIsUndefinedAndBranch(ifTrue, ifFalse, useBox(left), comp);
       add(lir, test);
       return;
     }
@@ -1103,8 +1119,8 @@ void LIRGenerator::visitTest(MTest* test) {
       } else {
         rhs = useAny(right);
       }
-      LCompareAndBranch* lir =
-          new (alloc()) LCompareAndBranch(comp, op, lhs, rhs, ifTrue, ifFalse);
+      auto* lir =
+          new (alloc()) LCompareAndBranch(ifTrue, ifFalse, lhs, rhs, comp, op);
       add(lir, test);
       return;
     }
@@ -1116,7 +1132,7 @@ void LIRGenerator::visitTest(MTest* test) {
       LInt64Allocation lhs = useInt64Register(left);
       LInt64Allocation rhs = useInt64OrConstant(right);
       auto* lir = new (alloc())
-          LCompareI64AndBranch(comp, op, lhs, rhs, ifTrue, ifFalse);
+          LCompareI64AndBranch(ifTrue, ifFalse, lhs, rhs, comp, op);
       add(lir, test);
       return;
     }
@@ -1125,8 +1141,8 @@ void LIRGenerator::visitTest(MTest* test) {
     if (comp->isDoubleComparison()) {
       LAllocation lhs = useRegister(left);
       LAllocation rhs = useRegister(right);
-      LCompareDAndBranch* lir =
-          new (alloc()) LCompareDAndBranch(comp, lhs, rhs, ifTrue, ifFalse);
+      auto* lir =
+          new (alloc()) LCompareDAndBranch(ifTrue, ifFalse, lhs, rhs, comp);
       add(lir, test);
       return;
     }
@@ -1135,8 +1151,8 @@ void LIRGenerator::visitTest(MTest* test) {
     if (comp->isFloat32Comparison()) {
       LAllocation lhs = useRegister(left);
       LAllocation rhs = useRegister(right);
-      LCompareFAndBranch* lir =
-          new (alloc()) LCompareFAndBranch(comp, lhs, rhs, ifTrue, ifFalse);
+      auto* lir =
+          new (alloc()) LCompareFAndBranch(ifTrue, ifFalse, lhs, rhs, comp);
       add(lir, test);
       return;
     }
@@ -1148,7 +1164,7 @@ void LIRGenerator::visitTest(MTest* test) {
       LDefinition temp1 = temp();
       LDefinition temp2 = !rhs.isConstant() ? temp() : LDefinition::BogusTemp();
       auto* lir = new (alloc()) LCompareBigIntInt32AndBranch(
-          comp, lhs, rhs, temp1, temp2, ifTrue, ifFalse);
+          ifTrue, ifFalse, lhs, rhs, temp1, temp2, comp);
       add(lir, test);
       return;
     }
@@ -1164,7 +1180,8 @@ void LIRGenerator::visitTest(MTest* test) {
       ReorderCommutative(&left, &right, test);
       LAllocation lhs = useRegisterAtStart(left);
       LAllocation rhs = useRegisterOrConstantAtStart(right);
-      auto* lir = new (alloc()) LBitAndAndBranch(lhs, rhs, ifTrue, ifFalse);
+      auto* lir = new (alloc())
+          LBitAndAndBranch(ifTrue, ifFalse, lhs, rhs, Assembler::NonZero);
       add(lir, test);
       return;
     }
@@ -1183,7 +1200,7 @@ void LIRGenerator::visitTest(MTest* test) {
       js::wasm::ReportSimdAnalysis("simd128-to-scalar-and-branch -> folded");
 #  endif
       auto* lir = new (alloc()) LWasmReduceAndBranchSimd128(
-          useRegister(node->input()), node->simdOp(), ifTrue, ifFalse);
+          ifTrue, ifFalse, useRegister(node->input()), node->simdOp());
       add(lir, test);
       return;
     }
@@ -1200,30 +1217,28 @@ void LIRGenerator::visitTest(MTest* test) {
     return;
   }
 
-  if (opd->isWasmRefIsSubtypeOfAbstract() && opd->isEmittedAtUses()) {
-    MWasmRefIsSubtypeOfAbstract* isSubTypeOf =
-        opd->toWasmRefIsSubtypeOfAbstract();
+  if (opd->isWasmRefTestAbstract() && opd->isEmittedAtUses()) {
+    MWasmRefTestAbstract* refTest = opd->toWasmRefTestAbstract();
 
-    LAllocation ref = useRegister(isSubTypeOf->ref());
+    LAllocation ref = useRegister(refTest->ref());
     WasmRefIsSubtypeDefs regs =
-        useWasmRefIsSubtype(isSubTypeOf->destType(), /*superSTV=*/nullptr);
-    add(new (alloc()) LWasmRefIsSubtypeOfAbstractAndBranch(
-            ifTrue, ifFalse, isSubTypeOf->sourceType(), isSubTypeOf->destType(),
-            ref, regs.scratch1),
+        useWasmRefIsSubtype(refTest->destType(), /*superSTV=*/nullptr);
+    add(new (alloc()) LWasmRefTestAbstractAndBranch(
+            ifTrue, ifFalse, ref, regs.scratch1, refTest->ref()->wasmRefType(),
+            refTest->destType()),
         test);
     return;
   }
 
-  if (opd->isWasmRefIsSubtypeOfConcrete() && opd->isEmittedAtUses()) {
-    MWasmRefIsSubtypeOfConcrete* isSubTypeOf =
-        opd->toWasmRefIsSubtypeOfConcrete();
+  if (opd->isWasmRefTestConcrete() && opd->isEmittedAtUses()) {
+    MWasmRefTestConcrete* refTest = opd->toWasmRefTestConcrete();
 
-    LAllocation ref = useRegister(isSubTypeOf->ref());
+    LAllocation ref = useRegister(refTest->ref());
     WasmRefIsSubtypeDefs regs =
-        useWasmRefIsSubtype(isSubTypeOf->destType(), isSubTypeOf->superSTV());
-    add(new (alloc()) LWasmRefIsSubtypeOfConcreteAndBranch(
-            ifTrue, ifFalse, isSubTypeOf->sourceType(), isSubTypeOf->destType(),
-            ref, regs.superSTV, regs.scratch1, regs.scratch2),
+        useWasmRefIsSubtype(refTest->destType(), refTest->superSTV());
+    add(new (alloc()) LWasmRefTestConcreteAndBranch(
+            ifTrue, ifFalse, ref, regs.superSTV, regs.scratch1, regs.scratch2,
+            refTest->ref()->wasmRefType(), refTest->destType()),
         test);
     return;
   }
@@ -1233,13 +1248,33 @@ void LIRGenerator::visitTest(MTest* test) {
     MDefinition* input = isNullOrUndefined->value();
 
     if (input->type() == MIRType::Value) {
-      auto* lir = new (alloc()) LIsNullOrUndefinedAndBranch(
-          isNullOrUndefined, ifTrue, ifFalse, useBoxAtStart(input));
+      auto* lir = new (alloc())
+          LIsNullOrUndefinedAndBranch(ifTrue, ifFalse, useBoxAtStart(input));
       add(lir, test);
     } else {
       auto* target = IsNullOrUndefined(input->type()) ? ifTrue : ifFalse;
       add(new (alloc()) LGoto(target));
     }
+    return;
+  }
+
+  if (opd->isStrictConstantCompareInt32() && opd->isEmittedAtUses()) {
+    auto* comp = opd->toStrictConstantCompareInt32();
+    auto* value = comp->value();
+
+    auto* lir = new (alloc()) LStrictConstantCompareInt32AndBranch(
+        ifTrue, ifFalse, useBoxAtStart(value), comp);
+    add(lir, test);
+    return;
+  }
+
+  if (opd->isStrictConstantCompareBoolean() && opd->isEmittedAtUses()) {
+    auto* comp = opd->toStrictConstantCompareBoolean();
+    auto* value = comp->value();
+
+    auto* lir = new (alloc()) LStrictConstantCompareBooleanAndBranch(
+        ifTrue, ifFalse, useBoxAtStart(value), comp);
+    add(lir, test);
     return;
   }
 
@@ -1269,24 +1304,24 @@ void LIRGenerator::visitTest(MTest* test) {
 
   switch (opd->type()) {
     case MIRType::Double:
-      add(new (alloc()) LTestDAndBranch(useRegister(opd), ifTrue, ifFalse));
+      add(new (alloc()) LTestDAndBranch(ifTrue, ifFalse, useRegister(opd)));
       break;
     case MIRType::Float32:
-      add(new (alloc()) LTestFAndBranch(useRegister(opd), ifTrue, ifFalse));
+      add(new (alloc()) LTestFAndBranch(ifTrue, ifFalse, useRegister(opd)));
       break;
     case MIRType::Int32:
     case MIRType::Boolean:
-      add(new (alloc()) LTestIAndBranch(useRegister(opd), ifTrue, ifFalse));
+      add(new (alloc()) LTestIAndBranch(ifTrue, ifFalse, useRegister(opd)));
       break;
     case MIRType::IntPtr:
-      add(new (alloc()) LTestIPtrAndBranch(useRegister(opd), ifTrue, ifFalse));
+      add(new (alloc()) LTestIPtrAndBranch(ifTrue, ifFalse, useRegister(opd)));
       break;
     case MIRType::Int64:
       add(new (alloc())
-              LTestI64AndBranch(useInt64Register(opd), ifTrue, ifFalse));
+              LTestI64AndBranch(ifTrue, ifFalse, useInt64Register(opd)));
       break;
     case MIRType::BigInt:
-      add(new (alloc()) LTestBIAndBranch(useRegister(opd), ifTrue, ifFalse));
+      add(new (alloc()) LTestBIAndBranch(ifTrue, ifFalse, useRegister(opd)));
       break;
     default:
       MOZ_CRASH("Bad type");
@@ -1348,11 +1383,11 @@ void LIRGenerator::visitCompare(MCompare* comp) {
     }
 
     if (constant) {
-      JSLinearString* linear = &constant->toString()->asLinear();
+      JSOffThreadAtom* str = constant->toString();
 
       if (IsEqualityOp(comp->jsop())) {
-        if (MacroAssembler::canCompareStringCharsInline(linear)) {
-          auto* lir = new (alloc()) LCompareSInline(useRegister(input), linear);
+        if (MacroAssembler::canCompareStringCharsInline(str)) {
+          auto* lir = new (alloc()) LCompareSInline(useRegister(input), str);
           define(lir, comp);
           assignSafepoint(lir, comp);
           return;
@@ -1360,7 +1395,7 @@ void LIRGenerator::visitCompare(MCompare* comp) {
       } else {
         MOZ_ASSERT(IsRelationalOp(comp->jsop()));
 
-        if (linear->length() == 1) {
+        if (str->length() == 1) {
           // Move the constant value into the right-hand side operand.
           JSOp op = comp->jsop();
           if (left == constant) {
@@ -1368,7 +1403,7 @@ void LIRGenerator::visitCompare(MCompare* comp) {
           }
 
           auto* lir = new (alloc())
-              LCompareSSingle(useRegister(input), temp(), op, linear);
+              LCompareSSingle(useRegister(input), temp(), op, str);
           define(lir, comp);
           return;
         }
@@ -1461,7 +1496,7 @@ void LIRGenerator::visitCompare(MCompare* comp) {
     } else {
       rhs = useAny(right);
     }
-    define(new (alloc()) LCompare(op, lhs, rhs), comp);
+    define(new (alloc()) LCompare(lhs, rhs, op), comp);
     return;
   }
 
@@ -1469,8 +1504,8 @@ void LIRGenerator::visitCompare(MCompare* comp) {
   if (comp->compareType() == MCompare::Compare_Int64 ||
       comp->compareType() == MCompare::Compare_UInt64) {
     JSOp op = ReorderComparison(comp->jsop(), &left, &right);
-    define(new (alloc()) LCompareI64(op, useInt64Register(left),
-                                     useInt64OrConstant(right)),
+    define(new (alloc()) LCompareI64(useInt64Register(left),
+                                     useInt64OrConstant(right), op),
            comp);
     return;
   }
@@ -1501,6 +1536,34 @@ void LIRGenerator::visitCompare(MCompare* comp) {
   }
 
   MOZ_CRASH("Unrecognized compare type.");
+}
+
+void LIRGenerator::visitStrictConstantCompareInt32(
+    MStrictConstantCompareInt32* ins) {
+  // Prefer to emit fused compare-and-branch if possible.
+  if (CanEmitCompareAtUses(ins)) {
+    emitAtUses(ins);
+    return;
+  }
+
+  MDefinition* value = ins->value();
+
+  auto* lir = new (alloc()) LStrictConstantCompareInt32(useBox(value), temp());
+  define(lir, ins);
+}
+
+void LIRGenerator::visitStrictConstantCompareBoolean(
+    MStrictConstantCompareBoolean* ins) {
+  // Prefer to emit fused compare-and-branch if possible.
+  if (CanEmitCompareAtUses(ins)) {
+    emitAtUses(ins);
+    return;
+  }
+
+  MDefinition* value = ins->value();
+
+  auto* lir = new (alloc()) LStrictConstantCompareBoolean(useBox(value));
+  define(lir, ins);
 }
 
 void LIRGenerator::visitSameValueDouble(MSameValueDouble* ins) {
@@ -1607,10 +1670,6 @@ void LIRGenerator::visitTypeOfIs(MTypeOfIs* ins) {
       return;
     }
 
-#ifdef ENABLE_RECORD_TUPLE
-    case JSTYPE_RECORD:
-    case JSTYPE_TUPLE:
-#endif
     case JSTYPE_LIMIT:
       break;
   }
@@ -1751,6 +1810,13 @@ void LIRGenerator::lowerShiftOp(JSOp op, MShiftInstruction* ins) {
     return;
   }
 
+  if (ins->type() == MIRType::IntPtr) {
+    MOZ_ASSERT(lhs->type() == MIRType::IntPtr);
+    MOZ_ASSERT(rhs->type() == MIRType::IntPtr);
+    lowerForShift(new (alloc()) LShiftIntPtr(op), ins, lhs, rhs);
+    return;
+  }
+
   MOZ_CRASH("Unhandled integer specialization");
 }
 
@@ -1876,17 +1942,36 @@ void LIRGenerator::visitNearbyInt(MNearbyInt* ins) {
   define(lir, ins);
 }
 
+void LIRGenerator::visitRoundToDouble(MRoundToDouble* ins) {
+  MIRType inputType = ins->input()->type();
+  MOZ_ASSERT(IsFloatingPointType(inputType));
+  MOZ_ASSERT(ins->type() == inputType);
+
+  LInstructionHelper<1, 1, 0>* lir;
+  if (inputType == MIRType::Double) {
+    lir = new (alloc()) LRoundToDouble(useRegister(ins->input()));
+  } else {
+    lir = new (alloc()) LRoundToFloat32(useRegister(ins->input()));
+  }
+
+  define(lir, ins);
+}
+
 void LIRGenerator::visitMinMax(MMinMax* ins) {
   MDefinition* first = ins->getOperand(0);
   MDefinition* second = ins->getOperand(1);
 
   ReorderCommutative(&first, &second, ins);
 
-  LMinMaxBase* lir;
+  LInstructionHelper<1, 2, 0>* lir;
   switch (ins->type()) {
     case MIRType::Int32:
       lir = new (alloc())
           LMinMaxI(useRegisterAtStart(first), useRegisterOrConstant(second));
+      break;
+    case MIRType::IntPtr:
+      lir = new (alloc()) LMinMaxIntPtr(useRegisterAtStart(first),
+                                        useRegisterOrConstant(second));
       break;
     case MIRType::Float32:
       lir = new (alloc())
@@ -2087,22 +2172,25 @@ void LIRGenerator::visitPow(MPow* ins) {
 }
 
 void LIRGenerator::visitSign(MSign* ins) {
-  if (ins->type() == ins->input()->type()) {
-    LInstructionHelper<1, 1, 0>* lir;
-    if (ins->type() == MIRType::Int32) {
-      lir = new (alloc()) LSignI(useRegister(ins->input()));
-    } else {
-      MOZ_ASSERT(ins->type() == MIRType::Double);
-      lir = new (alloc()) LSignD(useRegister(ins->input()));
-    }
-    define(lir, ins);
-  } else {
-    MOZ_ASSERT(ins->type() == MIRType::Int32);
-    MOZ_ASSERT(ins->input()->type() == MIRType::Double);
+  MOZ_ASSERT(ins->type() == MIRType::Int32 || ins->type() == MIRType::Double);
+  MOZ_ASSERT(ins->input()->type() == MIRType::Int32 ||
+             ins->input()->type() == MIRType::Double);
 
-    auto* lir = new (alloc()) LSignDI(useRegister(ins->input()), tempDouble());
-    assignSnapshot(lir, ins->bailoutKind());
-    define(lir, ins);
+  if (ins->type() == ins->input()->type()) {
+    if (ins->type() == MIRType::Int32) {
+      define(new (alloc()) LSignI(useRegister(ins->input())), ins);
+    } else {
+      define(new (alloc()) LSignD(useRegister(ins->input())), ins);
+    }
+  } else {
+    if (ins->type() == MIRType::Int32) {
+      auto* lir =
+          new (alloc()) LSignDI(useRegister(ins->input()), tempDouble());
+      assignSnapshot(lir, ins->bailoutKind());
+      define(lir, ins);
+    } else {
+      define(new (alloc()) LSignID(useRegister(ins->input()), temp()), ins);
+    }
   }
 }
 
@@ -2185,6 +2273,15 @@ void LIRGenerator::visitAdd(MAdd* ins) {
     return;
   }
 
+  if (ins->type() == MIRType::IntPtr) {
+    MOZ_ASSERT(lhs->type() == MIRType::IntPtr);
+    ReorderCommutative(&lhs, &rhs, ins);
+
+    auto* lir = new (alloc()) LAddIntPtr;
+    lowerForALU(lir, ins, lhs, rhs);
+    return;
+  }
+
   if (ins->type() == MIRType::Double) {
     MOZ_ASSERT(lhs->type() == MIRType::Double);
     ReorderCommutative(&lhs, &rhs, ins);
@@ -2244,6 +2341,14 @@ void LIRGenerator::visitSub(MSub* ins) {
     return;
   }
 
+  if (ins->type() == MIRType::IntPtr) {
+    MOZ_ASSERT(lhs->type() == MIRType::IntPtr);
+
+    auto* lir = new (alloc()) LSubIntPtr;
+    lowerForALU(lir, ins, lhs, rhs);
+    return;
+  }
+
   if (ins->type() == MIRType::Double) {
     MOZ_ASSERT(lhs->type() == MIRType::Double);
     lowerForFPU(new (alloc()) LMathD(JSOp::Sub), ins, lhs, rhs);
@@ -2293,6 +2398,15 @@ void LIRGenerator::visitMul(MMul* ins) {
 
     LMulI64* lir = new (alloc()) LMulI64;
     lowerForMulInt64(lir, ins, lhs, rhs);
+    return;
+  }
+
+  if (ins->type() == MIRType::IntPtr) {
+    MOZ_ASSERT(lhs->type() == MIRType::IntPtr);
+    ReorderCommutative(&lhs, &rhs, ins);
+
+    auto* lir = new (alloc()) LMulIntPtr;
+    lowerForALU(lir, ins, lhs, rhs);
     return;
   }
 
@@ -2948,8 +3062,8 @@ void LIRGenerator::visitStringIncludes(MStringIncludes* ins) {
   MOZ_ASSERT(searchStr->type() == MIRType::String);
 
   if (searchStr->isConstant()) {
-    JSLinearString* linear = &searchStr->toConstant()->toString()->asLinear();
-    size_t length = linear->length();
+    JSOffThreadAtom* str = searchStr->toConstant()->toString();
+    size_t length = str->length();
     if (length == 1 || length == 2) {
       LDefinition tempDef = LDefinition::BogusTemp();
       if (length > 1) {
@@ -2957,7 +3071,7 @@ void LIRGenerator::visitStringIncludes(MStringIncludes* ins) {
       }
 
       auto* lir = new (alloc()) LStringIncludesSIMD(useRegister(string), temp(),
-                                                    temp(), tempDef, linear);
+                                                    temp(), tempDef, str);
       define(lir, ins);
       assignSafepoint(lir, ins);
       return;
@@ -2978,16 +3092,16 @@ void LIRGenerator::visitStringIndexOf(MStringIndexOf* ins) {
   MOZ_ASSERT(searchStr->type() == MIRType::String);
 
   if (searchStr->isConstant()) {
-    JSLinearString* linear = &searchStr->toConstant()->toString()->asLinear();
-    size_t length = linear->length();
+    JSOffThreadAtom* str = searchStr->toConstant()->toString();
+    size_t length = str->length();
     if (length == 1 || length == 2) {
       LDefinition tempDef = LDefinition::BogusTemp();
       if (length > 1) {
         tempDef = temp();
       }
 
-      auto* lir = new (alloc()) LStringIndexOfSIMD(useRegister(string), temp(),
-                                                   temp(), tempDef, linear);
+      auto* lir = new (alloc())
+          LStringIndexOfSIMD(useRegister(string), temp(), temp(), tempDef, str);
       define(lir, ins);
       assignSafepoint(lir, ins);
       return;
@@ -3021,11 +3135,11 @@ void LIRGenerator::visitStringStartsWith(MStringStartsWith* ins) {
   MOZ_ASSERT(searchStr->type() == MIRType::String);
 
   if (searchStr->isConstant()) {
-    JSLinearString* linear = &searchStr->toConstant()->toString()->asLinear();
+    JSOffThreadAtom* str = searchStr->toConstant()->toString();
 
-    if (MacroAssembler::canCompareStringCharsInline(linear)) {
+    if (MacroAssembler::canCompareStringCharsInline(str)) {
       auto* lir = new (alloc())
-          LStringStartsWithInline(useRegister(string), temp(), linear);
+          LStringStartsWithInline(useRegister(string), temp(), str);
       define(lir, ins);
       assignSafepoint(lir, ins);
       return;
@@ -3046,11 +3160,11 @@ void LIRGenerator::visitStringEndsWith(MStringEndsWith* ins) {
   MOZ_ASSERT(searchStr->type() == MIRType::String);
 
   if (searchStr->isConstant()) {
-    JSLinearString* linear = &searchStr->toConstant()->toString()->asLinear();
+    JSOffThreadAtom* str = searchStr->toConstant()->toString();
 
-    if (MacroAssembler::canCompareStringCharsInline(linear)) {
-      auto* lir = new (alloc())
-          LStringEndsWithInline(useRegister(string), temp(), linear);
+    if (MacroAssembler::canCompareStringCharsInline(str)) {
+      auto* lir =
+          new (alloc()) LStringEndsWithInline(useRegister(string), temp(), str);
       define(lir, ins);
       assignSafepoint(lir, ins);
       return;
@@ -3357,13 +3471,9 @@ void LIRGenerator::visitToNumberInt32(MToNumberInt32* convert) {
 
   switch (opd->type()) {
     case MIRType::Value: {
-      auto* lir = new (alloc()) LValueToInt32(useBox(opd), tempDouble(), temp(),
-                                              LValueToInt32::NORMAL);
+      auto* lir = new (alloc()) LValueToNumberInt32(useBox(opd), tempDouble());
       assignSnapshot(lir, convert->bailoutKind());
       define(lir, convert);
-      if (lir->mode() == LValueToInt32::TRUNCATE) {
-        assignSafepoint(lir, convert);
-      }
       break;
     }
 
@@ -3420,8 +3530,8 @@ void LIRGenerator::visitTruncateToInt32(MTruncateToInt32* truncate) {
 
   switch (opd->type()) {
     case MIRType::Value: {
-      LValueToInt32* lir = new (alloc()) LValueToInt32(
-          useBox(opd), tempDouble(), temp(), LValueToInt32::TRUNCATE);
+      auto* lir = new (alloc())
+          LValueTruncateToInt32(useBox(opd), tempDouble(), temp());
       assignSnapshot(lir, truncate->bailoutKind());
       define(lir, truncate);
       assignSafepoint(lir, truncate);
@@ -3545,18 +3655,18 @@ void LIRGenerator::visitWasmWrapU32Index(MWasmWrapU32Index* ins) {
   // be a sign/zero extension).  On 32-bit, it returns the low register of the
   // input, and should generate no code.
 
-  // If this assertion does not hold then using "input" unadorned as an alias
-  // for the low register will not work.
-#if defined(JS_NUNBOX32)
-  static_assert(INT64LOW_INDEX == 0);
+#ifdef JS_64BIT
+  LAllocation index = useRegisterAtStart(input);
+#else
+  LAllocation index = useLowWordRegisterAtStart(input);
 #endif
 
-  auto* lir = new (alloc()) LWasmWrapU32Index(useRegisterAtStart(input));
+  auto* lir = new (alloc()) LWasmWrapU32Index(index);
   defineReuseInput(lir, ins, 0);
 }
 
 void LIRGenerator::visitWasmClampTable64Address(MWasmClampTable64Address* ins) {
-  MDefinition* input = ins->input();
+  MDefinition* input = ins->address();
   MOZ_ASSERT(input->type() == MIRType::Int64);
   MOZ_ASSERT(ins->type() == MIRType::Int32);
 
@@ -3907,25 +4017,6 @@ void LIRGenerator::visitRegExpHasCaptureGroups(MRegExpHasCaptureGroups* ins) {
   assignSafepoint(lir, ins);
 }
 
-void LIRGenerator::visitRegExpPrototypeOptimizable(
-    MRegExpPrototypeOptimizable* ins) {
-  MOZ_ASSERT(ins->object()->type() == MIRType::Object);
-  MOZ_ASSERT(ins->type() == MIRType::Boolean);
-  LRegExpPrototypeOptimizable* lir = new (alloc())
-      LRegExpPrototypeOptimizable(useRegister(ins->object()), temp());
-  define(lir, ins);
-}
-
-void LIRGenerator::visitRegExpInstanceOptimizable(
-    MRegExpInstanceOptimizable* ins) {
-  MOZ_ASSERT(ins->object()->type() == MIRType::Object);
-  MOZ_ASSERT(ins->proto()->type() == MIRType::Object);
-  MOZ_ASSERT(ins->type() == MIRType::Boolean);
-  LRegExpInstanceOptimizable* lir = new (alloc()) LRegExpInstanceOptimizable(
-      useRegister(ins->object()), useRegister(ins->proto()), temp());
-  define(lir, ins);
-}
-
 void LIRGenerator::visitGetFirstDollarIndex(MGetFirstDollarIndex* ins) {
   MOZ_ASSERT(ins->str()->type() == MIRType::String);
   MOZ_ASSERT(ins->type() == MIRType::Int32);
@@ -4118,22 +4209,22 @@ void LIRGenerator::visitWasmTrap(MWasmTrap* ins) {
   add(new (alloc()) LWasmTrap, ins);
 }
 
-void LIRGenerator::visitWasmTrapIfNull(MWasmTrapIfNull* ins) {
-  auto* lir = new (alloc()) LWasmTrapIfNull(useRegister(ins->ref()));
-  add(lir, ins);
+void LIRGenerator::visitWasmRefAsNonNull(MWasmRefAsNonNull* ins) {
+  defineReuseInput(
+      new (alloc()) LWasmRefAsNonNull(useRegisterAtStart(ins->ref())), ins, 0);
 }
 
-void LIRGenerator::visitWasmReinterpret(MWasmReinterpret* ins) {
+void LIRGenerator::visitReinterpretCast(MReinterpretCast* ins) {
   if (ins->type() == MIRType::Int64) {
     defineInt64(new (alloc())
-                    LWasmReinterpretToI64(useRegisterAtStart(ins->input())),
+                    LReinterpretCastToI64(useRegisterAtStart(ins->input())),
                 ins);
   } else if (ins->input()->type() == MIRType::Int64) {
     define(new (alloc())
-               LWasmReinterpretFromI64(useInt64RegisterAtStart(ins->input())),
+               LReinterpretCastFromI64(useInt64RegisterAtStart(ins->input())),
            ins);
   } else {
-    define(new (alloc()) LWasmReinterpret(useRegisterAtStart(ins->input())),
+    define(new (alloc()) LReinterpretCast(useRegisterAtStart(ins->input())),
            ins);
   }
 }
@@ -4398,6 +4489,17 @@ void LIRGenerator::visitArrayBufferViewElements(MArrayBufferViewElements* ins) {
          ins);
 }
 
+void LIRGenerator::visitArrayBufferViewElementsWithOffset(
+    MArrayBufferViewElementsWithOffset* ins) {
+  MOZ_ASSERT(ins->offset()->type() == MIRType::IntPtr);
+  MOZ_ASSERT(ins->type() == MIRType::Elements);
+
+  define(new (alloc()) LArrayBufferViewElementsWithOffset(
+             useRegister(ins->object()),
+             useRegisterOrIndexConstant(ins->offset(), ins->elementType())),
+         ins);
+}
+
 void LIRGenerator::visitTypedArrayElementSize(MTypedArrayElementSize* ins) {
   MOZ_ASSERT(ins->object()->type() == MIRType::Object);
   define(new (alloc())
@@ -4413,16 +4515,6 @@ void LIRGenerator::visitResizableTypedArrayLength(
   auto sync = SynchronizeLoad(ins->requiresMemoryBarrier());
   auto* lir = new (alloc())
       LResizableTypedArrayLength(useRegister(ins->object()), temp(), sync);
-  define(lir, ins);
-}
-
-void LIRGenerator::visitResizableTypedArrayByteOffsetMaybeOutOfBounds(
-    MResizableTypedArrayByteOffsetMaybeOutOfBounds* ins) {
-  MOZ_ASSERT(ins->object()->type() == MIRType::Object);
-  MOZ_ASSERT(ins->type() == MIRType::IntPtr);
-
-  auto* lir = new (alloc()) LResizableTypedArrayByteOffsetMaybeOutOfBounds(
-      useRegister(ins->object()), temp());
   define(lir, ins);
 }
 
@@ -4480,6 +4572,71 @@ void LIRGenerator::visitGuardHasAttachedArrayBuffer(
   redefine(ins, ins->object());
 }
 
+void LIRGenerator::visitGuardTypedArraySetOffset(
+    MGuardTypedArraySetOffset* ins) {
+  auto* lir = new (alloc()) LGuardTypedArraySetOffset(
+      useRegister(ins->offset()), useRegister(ins->targetLength()),
+      useRegister(ins->sourceLength()), temp());
+  assignSnapshot(lir, ins->bailoutKind());
+  add(lir, ins);
+  redefine(ins, ins->offset());
+}
+
+void LIRGenerator::visitTypedArrayFill(MTypedArrayFill* ins) {
+  if (ins->isBigIntWrite()) {
+    auto* lir = new (alloc()) LTypedArrayFill64(
+        useRegisterAtStart(ins->object()),
+        useInt64RegisterAtStart(ins->value()), useRegisterAtStart(ins->start()),
+        useRegisterAtStart(ins->end()));
+    add(lir, ins);
+  } else {
+    auto* lir = new (alloc()) LTypedArrayFill(
+        useRegisterAtStart(ins->object()), useRegisterAtStart(ins->value()),
+        useRegisterAtStart(ins->start()), useRegisterAtStart(ins->end()));
+    add(lir, ins);
+  }
+}
+
+void LIRGenerator::visitTypedArraySet(MTypedArraySet* ins) {
+  auto* lir = new (alloc()) LTypedArraySet(useRegisterAtStart(ins->target()),
+                                           useRegisterAtStart(ins->source()),
+                                           useRegisterAtStart(ins->offset()));
+  add(lir, ins);
+  if (!ins->canUseBitwiseCopy()) {
+    assignSafepoint(lir, ins);
+  }
+}
+
+void LIRGenerator::visitTypedArraySetFromSubarray(
+    MTypedArraySetFromSubarray* ins) {
+  auto* lir = new (alloc()) LTypedArraySetFromSubarray(
+      useRegisterAtStart(ins->target()), useRegisterAtStart(ins->source()),
+      useRegisterAtStart(ins->offset()),
+      useRegisterAtStart(ins->sourceOffset()),
+      useRegisterAtStart(ins->sourceLength()));
+  add(lir, ins);
+  if (!ins->canUseBitwiseCopy()) {
+    assignSafepoint(lir, ins);
+  }
+}
+
+void LIRGenerator::visitTypedArraySubarray(MTypedArraySubarray* ins) {
+  auto* lir = new (alloc()) LTypedArraySubarray(
+      useRegisterAtStart(ins->object()), useRegisterAtStart(ins->start()),
+      useRegisterAtStart(ins->length()));
+  defineReturn(lir, ins);
+  assignSafepoint(lir, ins);
+}
+
+void LIRGenerator::visitToIntegerIndex(MToIntegerIndex* ins) {
+  MOZ_ASSERT(ins->index()->type() == MIRType::IntPtr);
+  MOZ_ASSERT(ins->length()->type() == MIRType::IntPtr);
+
+  auto* lir = new (alloc())
+      LToIntegerIndex(useRegister(ins->index()), useRegister(ins->length()));
+  define(lir, ins);
+}
+
 void LIRGenerator::visitGuardNumberToIntPtrIndex(
     MGuardNumberToIntPtrIndex* ins) {
   MDefinition* input = ins->input();
@@ -4524,7 +4681,7 @@ void LIRGenerator::visitNot(MNot* ins) {
   // - object: false if it never emulates undefined, else LNotO(x)
   switch (op->type()) {
     case MIRType::Boolean: {
-      MConstant* cons = MConstant::New(alloc(), Int32Value(1));
+      MConstant* cons = MConstant::NewInt32(alloc(), 1);
       ins->block()->insertBefore(ins, cons);
       lowerForALU(new (alloc()) LBitOpI(JSOp::BitXor), ins, op, cons);
       break;
@@ -4646,7 +4803,9 @@ void LIRGenerator::visitLoadElement(MLoadElement* ins) {
 
   auto* lir = new (alloc()) LLoadElementV(useRegister(ins->elements()),
                                           useRegisterOrConstant(ins->index()));
-  assignSnapshot(lir, ins->bailoutKind());
+  if (ins->needsHoleCheck()) {
+    assignSnapshot(lir, ins->bailoutKind());
+  }
   defineBox(lir, ins);
 }
 
@@ -4742,10 +4901,14 @@ void LIRGenerator::visitStoreElementHole(MStoreElementHole* ins) {
   assignSafepoint(lir, ins);
 }
 
-void LIRGenerator::visitEffectiveAddress(MEffectiveAddress* ins) {
-  define(new (alloc()) LEffectiveAddress(useRegister(ins->base()),
-                                         useRegister(ins->index())),
+void LIRGenerator::visitEffectiveAddress3(MEffectiveAddress3* ins) {
+  define(new (alloc()) LEffectiveAddress3(useRegister(ins->base()),
+                                          useRegister(ins->index())),
          ins);
+}
+
+void LIRGenerator::visitEffectiveAddress2(MEffectiveAddress2* ins) {
+  define(new (alloc()) LEffectiveAddress2(useRegister(ins->index())), ins);
 }
 
 void LIRGenerator::visitArrayPopShift(MArrayPopShift* ins) {
@@ -4856,11 +5019,11 @@ void LIRGenerator::visitNormalizeSliceTerm(MNormalizeSliceTerm* ins) {
 void LIRGenerator::visitArrayJoin(MArrayJoin* ins) {
   MOZ_ASSERT(ins->type() == MIRType::String);
   MOZ_ASSERT(ins->array()->type() == MIRType::Object);
-  MOZ_ASSERT(ins->sep()->type() == MIRType::String);
+  MOZ_ASSERT(ins->separator()->type() == MIRType::String);
 
   auto* lir = new (alloc())
       LArrayJoin(useRegisterAtStart(ins->array()),
-                 useRegisterAtStart(ins->sep()), tempFixed(CallTempReg0));
+                 useRegisterAtStart(ins->separator()), tempFixed(CallTempReg0));
   defineReturn(lir, ins);
   assignSafepoint(lir, ins);
 }
@@ -4908,8 +5071,8 @@ void LIRGenerator::visitLoadUnboxedScalar(MLoadUnboxedScalar* ins) {
   }
 
   const LUse elements = useRegister(ins->elements());
-  const LAllocation index = useRegisterOrIndexConstant(
-      ins->index(), ins->storageType(), ins->offsetAdjustment());
+  const LAllocation index =
+      useRegisterOrIndexConstant(ins->index(), ins->storageType());
 
   if (Scalar::isBigIntType(ins->storageType())) {
     MOZ_ASSERT(ins->type() == MIRType::Int64);
@@ -4963,9 +5126,9 @@ void LIRGenerator::visitLoadDataViewElement(MLoadDataViewElement* ins) {
 
   MOZ_ASSERT(IsNumberType(ins->type()));
 
-  const LUse elements = useRegister(ins->elements());
-  const LUse index = useRegister(ins->index());
-  const LAllocation littleEndian = useRegisterOrConstant(ins->littleEndian());
+  LUse elements = useRegister(ins->elements());
+  LAllocation index = useRegisterOrIndexConstant(ins->index(), Scalar::Uint8);
+  LAllocation littleEndian = useRegisterOrConstant(ins->littleEndian());
 
   if (Scalar::isBigIntType(ins->storageType())) {
     auto* lir =
@@ -5013,10 +5176,6 @@ void LIRGenerator::visitClampToUint8(MClampToUint8* ins) {
   MDefinition* in = ins->input();
 
   switch (in->type()) {
-    case MIRType::Boolean:
-      redefine(ins, in);
-      break;
-
     case MIRType::Int32:
       defineReuseInput(new (alloc()) LClampIToUint8(useRegisterAtStart(in)),
                        ins, 0);
@@ -5115,7 +5274,7 @@ void LIRGenerator::visitStoreUnboxedScalar(MStoreUnboxedScalar* ins) {
       useRegisterOrIndexConstant(ins->index(), ins->writeType());
 
   if (ins->isBigIntWrite()) {
-    LInt64Allocation value = useInt64Register(ins->value());
+    LInt64Allocation value = useInt64RegisterOrConstant(ins->value());
     add(new (alloc()) LStoreUnboxedInt64(elements, index, value), ins);
     return;
   }
@@ -5179,17 +5338,18 @@ void LIRGenerator::visitStoreDataViewElement(MStoreDataViewElement* ins) {
   }
 
   LUse elements = useRegister(ins->elements());
-  LUse index = useRegister(ins->index());
+  LAllocation index = useRegisterOrIndexConstant(ins->index(), Scalar::Uint8);
   LAllocation littleEndian = useRegisterOrConstant(ins->littleEndian());
 
   if (ins->isBigIntWrite()) {
-    LInt64Allocation value = useInt64Register(ins->value());
 #ifdef JS_CODEGEN_X86
+    LInt64Allocation value = useInt64Register(ins->value());
     LInt64Definition temp = LInt64Definition::BogusTemp();
     if (littleEndian.isConstant()) {
       temp = tempInt64();
     }
 #else
+    LInt64Allocation value = useInt64RegisterOrConstant(ins->value());
     LInt64Definition temp = tempInt64();
 #endif
 
@@ -5242,7 +5402,7 @@ void LIRGenerator::visitStoreTypedArrayElementHole(
   LAllocation index = useRegister(ins->index());
 
   if (ins->isBigIntWrite()) {
-    LInt64Allocation value = useInt64Register(ins->value());
+    LInt64Allocation value = useInt64RegisterOrConstant(ins->value());
     LDefinition spectreTemp =
         BoundsCheckNeedsSpectreTemp() ? temp() : LDefinition::BogusTemp();
 
@@ -5375,14 +5535,21 @@ void LIRGenerator::visitLoadElementAndUnbox(MLoadElementAndUnbox* ins) {
 void LIRGenerator::visitAddAndStoreSlot(MAddAndStoreSlot* ins) {
   MOZ_ASSERT(ins->object()->type() == MIRType::Object);
 
-  LDefinition maybeTemp = LDefinition::BogusTemp();
-  if (ins->kind() != MAddAndStoreSlot::Kind::FixedSlot) {
-    maybeTemp = temp();
+  if (ins->preserveWrapper()) {
+    auto* lir = new (alloc()) LAddAndStoreSlotPreserveWrapper(
+        useRegister(ins->object()), useBox(ins->value()), temp(), temp());
+    assignSnapshot(lir, ins->bailoutKind());
+    add(lir, ins);
+    assignSafepoint(lir, ins);
+  } else {
+    LDefinition maybeTemp = LDefinition::BogusTemp();
+    if (ins->kind() != MAddAndStoreSlot::Kind::FixedSlot) {
+      maybeTemp = temp();
+    }
+    auto* lir = new (alloc()) LAddAndStoreSlot(useRegister(ins->object()),
+                                               useBox(ins->value()), maybeTemp);
+    add(lir, ins);
   }
-
-  auto* lir = new (alloc()) LAddAndStoreSlot(useRegister(ins->object()),
-                                             useBox(ins->value()), maybeTemp);
-  add(lir, ins);
 }
 
 void LIRGenerator::visitAllocateAndStoreSlot(MAllocateAndStoreSlot* ins) {
@@ -5481,11 +5648,11 @@ void LIRGenerator::visitGetPropertyCache(MGetPropertyCache* ins) {
 }
 
 void LIRGenerator::visitBindNameCache(MBindNameCache* ins) {
-  MOZ_ASSERT(ins->envChain()->type() == MIRType::Object);
+  MOZ_ASSERT(ins->environmentChain()->type() == MIRType::Object);
   MOZ_ASSERT(ins->type() == MIRType::Object);
 
-  LBindNameCache* lir =
-      new (alloc()) LBindNameCache(useRegister(ins->envChain()), temp());
+  LBindNameCache* lir = new (alloc())
+      LBindNameCache(useRegister(ins->environmentChain()), temp());
   define(lir, ins);
   assignSafepoint(lir, ins);
 }
@@ -5748,11 +5915,16 @@ void LIRGenerator::visitMegamorphicLoadSlot(MMegamorphicLoadSlot* ins) {
 void LIRGenerator::visitMegamorphicLoadSlotPermissive(
     MMegamorphicLoadSlotPermissive* ins) {
   MOZ_ASSERT(ins->object()->type() == MIRType::Object);
+  static_assert(IonGenericCallCalleeReg == CallTempReg1);
+  static_assert(IonGenericCallArgcReg == CallTempReg2);
+
   auto* lir = new (alloc()) LMegamorphicLoadSlotPermissive(
       useRegisterAtStart(ins->object()), tempFixed(CallTempReg0),
-      tempFixed(CallTempReg1), tempFixed(CallTempReg2));
+      tempFixed(IonGenericCallCalleeReg), tempFixed(IonGenericCallArgcReg),
+      tempFixed(CallTempReg4));
   defineReturn(lir, ins);
   assignSafepoint(lir, ins);
+  lirGraph_.addExtraSafepointUses(1);
 }
 
 void LIRGenerator::visitMegamorphicLoadSlotByValue(
@@ -5771,12 +5943,25 @@ void LIRGenerator::visitMegamorphicLoadSlotByValuePermissive(
     MMegamorphicLoadSlotByValuePermissive* ins) {
   MOZ_ASSERT(ins->object()->type() == MIRType::Object);
   MOZ_ASSERT(ins->idVal()->type() == MIRType::Value);
+#ifdef JS_CODEGEN_X86
   auto* lir = new (alloc()) LMegamorphicLoadSlotByValuePermissive(
       useRegisterAtStart(ins->object()), useBoxAtStart(ins->idVal()),
-      tempFixed(CallTempReg0), tempFixed(CallTempReg1),
-      tempFixed(CallTempReg2));
+      tempFixed(CallTempReg0), tempFixed(IonGenericCallCalleeReg),
+      tempFixed(IonGenericCallArgcReg));
   defineReturn(lir, ins);
   assignSafepoint(lir, ins);
+#else
+  static_assert(IonGenericCallCalleeReg == CallTempReg1);
+  static_assert(IonGenericCallArgcReg == CallTempReg2);
+
+  auto* lir = new (alloc()) LMegamorphicLoadSlotByValuePermissive(
+      useRegisterAtStart(ins->object()), useBoxAtStart(ins->idVal()),
+      tempFixed(CallTempReg0), tempFixed(IonGenericCallCalleeReg),
+      tempFixed(IonGenericCallArgcReg), tempFixed(CallTempReg4));
+  defineReturn(lir, ins);
+  assignSafepoint(lir, ins);
+  lirGraph_.addExtraSafepointUses(1);
+#endif
 }
 
 void LIRGenerator::visitMegamorphicStoreSlot(MMegamorphicStoreSlot* ins) {
@@ -5819,6 +6004,25 @@ void LIRGenerator::visitSmallObjectVariableKeyHasProp(
   assignSafepoint(lir, ins);
 }
 
+void LIRGenerator::visitGuardToArrayBuffer(MGuardToArrayBuffer* ins) {
+  MOZ_ASSERT(ins->object()->type() == MIRType::Object);
+
+  auto* lir = new (alloc())
+      LGuardToArrayBuffer(useRegisterAtStart(ins->object()), temp());
+  assignSnapshot(lir, ins->bailoutKind());
+  defineReuseInput(lir, ins, 0);
+}
+
+void LIRGenerator::visitGuardToSharedArrayBuffer(
+    MGuardToSharedArrayBuffer* ins) {
+  MOZ_ASSERT(ins->object()->type() == MIRType::Object);
+
+  auto* lir = new (alloc())
+      LGuardToSharedArrayBuffer(useRegisterAtStart(ins->object()), temp());
+  assignSnapshot(lir, ins->bailoutKind());
+  defineReuseInput(lir, ins, 0);
+}
+
 void LIRGenerator::visitGuardIsNotArrayBufferMaybeShared(
     MGuardIsNotArrayBufferMaybeShared* ins) {
   MOZ_ASSERT(ins->object()->type() == MIRType::Object);
@@ -5840,12 +6044,12 @@ void LIRGenerator::visitGuardIsTypedArray(MGuardIsTypedArray* ins) {
   redefine(ins, ins->object());
 }
 
-void LIRGenerator::visitGuardIsFixedLengthTypedArray(
-    MGuardIsFixedLengthTypedArray* ins) {
+void LIRGenerator::visitGuardIsNonResizableTypedArray(
+    MGuardIsNonResizableTypedArray* ins) {
   MOZ_ASSERT(ins->object()->type() == MIRType::Object);
 
   auto* lir = new (alloc())
-      LGuardIsFixedLengthTypedArray(useRegister(ins->object()), temp());
+      LGuardIsNonResizableTypedArray(useRegister(ins->object()), temp());
   assignSnapshot(lir, ins->bailoutKind());
   add(lir, ins);
   redefine(ins, ins->object());
@@ -5880,7 +6084,11 @@ void LIRGenerator::visitNurseryObject(MNurseryObject* ins) {
 
 void LIRGenerator::visitGuardValue(MGuardValue* ins) {
   MOZ_ASSERT(ins->value()->type() == MIRType::Value);
-  auto* lir = new (alloc()) LGuardValue(useBox(ins->value()));
+  LDefinition tempDef = LDefinition::BogusTemp();
+  if (!ins->expected().isValue() || ins->expected().toValue().isNaN()) {
+    tempDef = temp();
+  }
+  auto* lir = new (alloc()) LGuardValue(useBox(ins->value()), tempDef);
   assignSnapshot(lir, ins->bailoutKind());
   add(lir, ins);
   redefine(ins, ins->value());
@@ -6393,20 +6601,17 @@ void LIRGenerator::visitHasClass(MHasClass* ins) {
   define(new (alloc()) LHasClass(useRegister(ins->object())), ins);
 }
 
+void LIRGenerator::visitHasShape(MHasShape* ins) {
+  MOZ_ASSERT(ins->object()->type() == MIRType::Object);
+  MOZ_ASSERT(ins->type() == MIRType::Boolean);
+  define(new (alloc()) LHasShape(useRegister(ins->object())), ins);
+}
+
 void LIRGenerator::visitGuardToClass(MGuardToClass* ins) {
   MOZ_ASSERT(ins->object()->type() == MIRType::Object);
   MOZ_ASSERT(ins->type() == MIRType::Object);
   LGuardToClass* lir =
       new (alloc()) LGuardToClass(useRegisterAtStart(ins->object()), temp());
-  assignSnapshot(lir, ins->bailoutKind());
-  defineReuseInput(lir, ins, 0);
-}
-
-void LIRGenerator::visitGuardToEitherClass(MGuardToEitherClass* ins) {
-  MOZ_ASSERT(ins->object()->type() == MIRType::Object);
-  MOZ_ASSERT(ins->type() == MIRType::Object);
-  auto* lir = new (alloc())
-      LGuardToEitherClass(useRegisterAtStart(ins->object()), temp());
   assignSnapshot(lir, ins->bailoutKind());
   defineReuseInput(lir, ins, 0);
 }
@@ -6450,7 +6655,33 @@ void LIRGenerator::visitWasmAddOffset(MWasmAddOffset* ins) {
   }
 }
 
+// When MWasmLoadInstance is used with MWasmBoundsCheck, it can be used as a
+// memory operand instead of being allocated to a register.
+static bool CanEmitWasmLoadInstanceAtUses(MWasmLoadInstance* ins) {
+  if (!ins->canEmitAtUses()) {
+    return false;
+  }
+
+  if (!ins->hasOneUse()) {
+    return false;
+  }
+
+  MUseIterator iter(ins->usesBegin());
+  MNode* node = iter->consumer();
+  if (!node->isDefinition() || !node->toDefinition()->isInstruction()) {
+    return false;
+  }
+
+  MInstruction* use = node->toDefinition()->toInstruction();
+  return use->isWasmBoundsCheck();
+}
+
 void LIRGenerator::visitWasmLoadInstance(MWasmLoadInstance* ins) {
+  if (CanEmitWasmLoadInstanceAtUses(ins)) {
+    emitAtUses(ins);
+    return;
+  }
+
   if (ins->type() == MIRType::Int64) {
 #ifdef JS_PUNBOX64
     LAllocation instance = useRegisterAtStart(ins->instance());
@@ -6509,27 +6740,64 @@ void LIRGenerator::visitWasmBoundsCheck(MWasmBoundsCheck* ins) {
 
   MOZ_ASSERT(boundsCheckLimit->type() == index->type());
 
+  // Fold the instance load into the bounds check as a memory operand,
+  // if possible
+  if (boundsCheckLimit->isWasmLoadInstance() &&
+      boundsCheckLimit->isEmittedAtUses()) {
+    MWasmLoadInstance* lengthFromInstance =
+        boundsCheckLimit->toWasmLoadInstance();
+    if (index->type() == MIRType::Int64) {
+      if (JitOptions.spectreIndexMasking) {
+        auto* lir = new (alloc()) LWasmBoundsCheckInstanceField64(
+            useRegister(lengthFromInstance->instance()),
+            useInt64RegisterAtStart(index), lengthFromInstance->offset());
+        defineInt64ReuseInput(lir, ins, 1);
+      } else {
+        auto* lir = new (alloc()) LWasmBoundsCheckInstanceField64(
+            useRegisterAtStart(lengthFromInstance->instance()),
+            useInt64RegisterAtStart(index), lengthFromInstance->offset());
+        add(lir, ins);
+      }
+    } else {
+      MOZ_ASSERT(index->type() == MIRType::Int32);
+
+      if (JitOptions.spectreIndexMasking) {
+        auto* lir = new (alloc()) LWasmBoundsCheckInstanceField(
+            useRegister(lengthFromInstance->instance()),
+            useRegisterAtStart(index), lengthFromInstance->offset());
+        defineReuseInput(lir, ins, 1);
+      } else {
+        auto* lir = new (alloc()) LWasmBoundsCheckInstanceField(
+            useRegisterAtStart(lengthFromInstance->instance()),
+            useRegisterAtStart(index), lengthFromInstance->offset());
+        add(lir, ins);
+      }
+    }
+  }
+
   if (index->type() == MIRType::Int64) {
     if (JitOptions.spectreIndexMasking) {
-      auto* lir = new (alloc()) LWasmBoundsCheck64(
-          useInt64RegisterAtStart(index), useInt64Register(boundsCheckLimit));
-      defineInt64ReuseInput(lir, ins, 0);
-    } else {
       auto* lir = new (alloc())
           LWasmBoundsCheck64(useInt64RegisterAtStart(index),
-                             useInt64RegisterAtStart(boundsCheckLimit));
+                             useInt64RegisterOrConstant(boundsCheckLimit));
+      defineInt64ReuseInput(lir, ins, 0);
+    } else {
+      auto* lir = new (alloc()) LWasmBoundsCheck64(
+          useInt64RegisterAtStart(index),
+          useInt64RegisterOrConstantAtStart(boundsCheckLimit));
       add(lir, ins);
     }
   } else {
     MOZ_ASSERT(index->type() == MIRType::Int32);
 
     if (JitOptions.spectreIndexMasking) {
-      auto* lir = new (alloc()) LWasmBoundsCheck(useRegisterAtStart(index),
-                                                 useRegister(boundsCheckLimit));
+      auto* lir = new (alloc()) LWasmBoundsCheck(
+          useRegisterAtStart(index), useRegisterOrConstant(boundsCheckLimit));
       defineReuseInput(lir, ins, 0);
     } else {
-      auto* lir = new (alloc()) LWasmBoundsCheck(
-          useRegisterAtStart(index), useRegisterAtStart(boundsCheckLimit));
+      auto* lir = new (alloc())
+          LWasmBoundsCheck(useRegisterAtStart(index),
+                           useRegisterOrConstantAtStart(boundsCheckLimit));
       add(lir, ins);
     }
   }
@@ -6662,14 +6930,11 @@ void LIRGenerator::visitWasmStoreStackResult(MWasmStoreStackResult* ins) {
   size_t offs = ins->offset();
   LInstruction* lir;
   if (value->type() == MIRType::Int64) {
-    lir = new (alloc())
-        LWasmStoreSlotI64(useInt64Register(value), useRegister(stackResultArea),
-                          offs, mozilla::Nothing());
+    lir = new (alloc()) LWasmStoreStackResultI64(
+        useInt64Register(value), useRegister(stackResultArea), offs);
   } else {
-    MOZ_ASSERT(value->type() != MIRType::WasmAnyRef);
-    lir = new (alloc())
-        LWasmStoreSlot(useRegister(value), useRegister(stackResultArea), offs,
-                       value->type(), MNarrowingOp::None, mozilla::Nothing());
+    lir = new (alloc()) LWasmStoreStackResult(
+        useRegister(value), useRegister(stackResultArea), offs, value->type());
   }
   add(lir, ins);
 }
@@ -6696,23 +6961,23 @@ void LIRGenerator::visitWasmStoreRef(MWasmStoreRef* ins) {
       ins);
 }
 
-void LIRGenerator::visitWasmPostWriteBarrierImmediate(
-    MWasmPostWriteBarrierImmediate* ins) {
-  LWasmPostWriteBarrierImmediate* lir =
-      new (alloc()) LWasmPostWriteBarrierImmediate(
-          useFixed(ins->instance(), InstanceReg), useRegister(ins->object()),
-          useRegister(ins->valueBase()), useRegister(ins->value()), temp(),
-          ins->valueOffset());
+void LIRGenerator::visitWasmPostWriteBarrierWholeCell(
+    MWasmPostWriteBarrierWholeCell* ins) {
+  LWasmPostWriteBarrierWholeCell* lir = new (alloc())
+      LWasmPostWriteBarrierWholeCell(useFixed(ins->instance(), InstanceReg),
+                                     useRegister(ins->object()),
+                                     useRegister(ins->value()), temp());
   add(lir, ins);
   assignWasmSafepoint(lir);
 }
 
-void LIRGenerator::visitWasmPostWriteBarrierIndex(
-    MWasmPostWriteBarrierIndex* ins) {
-  LWasmPostWriteBarrierIndex* lir = new (alloc()) LWasmPostWriteBarrierIndex(
-      useFixed(ins->instance(), InstanceReg), useRegister(ins->object()),
-      useRegister(ins->valueBase()), useRegister(ins->index()),
-      useRegister(ins->value()), temp(), ins->elemSize());
+void LIRGenerator::visitWasmPostWriteBarrierEdgeAtIndex(
+    MWasmPostWriteBarrierEdgeAtIndex* ins) {
+  LWasmPostWriteBarrierEdgeAtIndex* lir =
+      new (alloc()) LWasmPostWriteBarrierEdgeAtIndex(
+          useFixed(ins->instance(), InstanceReg), useRegister(ins->object()),
+          useRegister(ins->valueBase()), useRegister(ins->index()),
+          useRegister(ins->value()), temp(), ins->elemSize());
   add(lir, ins);
   assignWasmSafepoint(lir);
 }
@@ -6837,6 +7102,16 @@ void LIRGenerator::visitWasmFloatRegisterResult(MWasmFloatRegisterResult* ins) {
   add(lir, ins);
 }
 
+void LIRGenerator::visitWasmBuiltinFloatRegisterResult(
+    MWasmBuiltinFloatRegisterResult* ins) {
+  auto* lir = new (alloc()) LWasmBuiltinFloatRegisterResult();
+  uint32_t vreg = getVirtualRegister();
+  auto type = LDefinition::TypeFrom(ins->type());
+  lir->setDef(0, LDefinition(vreg, type, LFloatReg(ins->loc())));
+  ins->setVirtualRegister(vreg);
+  add(lir, ins);
+}
+
 void LIRGenerator::visitWasmRegister64Result(MWasmRegister64Result* ins) {
   MOZ_ASSERT(ins->type() == MIRType::Int64);
   uint32_t vreg = getVirtualRegister();
@@ -6947,28 +7222,7 @@ void LIRGenerator::visitWasmStackContinueOnSuspendable(
 
 template <class MWasmCallT>
 void LIRGenerator::visitWasmCall(MWasmCallT ins) {
-  bool needsBoundsCheck = true;
-  mozilla::Maybe<uint32_t> tableSize;
-
-  if (ins->callee().isTable()) {
-    MDefinition* index = ins->getOperand(ins->numArgs());
-
-    if (ins->callee().which() == wasm::CalleeDesc::WasmTable) {
-      uint64_t minLength = ins->callee().wasmTableMinLength();
-      mozilla::Maybe<uint64_t> maxLength = ins->callee().wasmTableMaxLength();
-      if (index->isConstant() &&
-          uint32_t(index->toConstant()->toInt32()) < minLength) {
-        needsBoundsCheck = false;
-      }
-      if (minLength <= UINT32_MAX && maxLength.isSome() &&
-          *maxLength == minLength) {
-        tableSize = maxLength;
-      }
-    }
-  }
-
-  auto* lir = allocateVariadic<LWasmCall>(ins->numOperands(), needsBoundsCheck,
-                                          tableSize);
+  auto* lir = allocateVariadic<LWasmCall>(ins->numOperands());
   if (!lir) {
     abort(AbortReason::Alloc, "OOM: LIRGenerator::lowerWasmCall");
     return;
@@ -7038,10 +7292,10 @@ void LIRGenerator::visitSetDOMProperty(MSetDOMProperty* ins) {
   mozilla::DebugOnly<bool> ok = GetTempRegForIntArg(5, 0, &tempReg2);
   MOZ_ASSERT(ok, "How can we not have six temp registers?");
 
-  LSetDOMProperty* lir = new (alloc())
-      LSetDOMProperty(tempFixed(cxReg), useFixedAtStart(ins->object(), objReg),
-                      useBoxFixedAtStart(val, tempReg1, tempReg2),
-                      tempFixed(privReg), tempFixed(valueReg));
+  auto* lir = new (alloc()) LSetDOMProperty(
+      useFixedAtStart(ins->object(), objReg),
+      useBoxFixedAtStart(val, tempReg1, tempReg2), tempFixed(cxReg),
+      tempFixed(privReg), tempFixed(valueReg));
   add(lir, ins);
   assignSafepoint(lir, ins);
 }
@@ -7053,8 +7307,8 @@ void LIRGenerator::visitGetDOMProperty(MGetDOMProperty* ins) {
   GetTempRegForIntArg(2, 0, &privReg);
   mozilla::DebugOnly<bool> ok = GetTempRegForIntArg(3, 0, &valueReg);
   MOZ_ASSERT(ok, "How can we not have four temp registers?");
-  LGetDOMProperty* lir = new (alloc())
-      LGetDOMProperty(tempFixed(cxReg), useFixedAtStart(ins->object(), objReg),
+  auto* lir = new (alloc())
+      LGetDOMProperty(useFixedAtStart(ins->object(), objReg), tempFixed(cxReg),
                       tempFixed(privReg), tempFixed(valueReg));
 
   defineReturn(lir, ins);
@@ -7316,6 +7570,15 @@ void LIRGenerator::visitGuardArrayIsPacked(MGuardArrayIsPacked* ins) {
   redefine(ins, ins->array());
 }
 
+void LIRGenerator::visitGuardElementsArePacked(MGuardElementsArePacked* ins) {
+  MOZ_ASSERT(ins->elements()->type() == MIRType::Elements);
+
+  auto* lir =
+      new (alloc()) LGuardElementsArePacked(useRegister(ins->elements()));
+  assignSnapshot(lir, ins->bailoutKind());
+  add(lir, ins);
+}
+
 void LIRGenerator::visitGetPrototypeOf(MGetPrototypeOf* ins) {
   MOZ_ASSERT(ins->target()->type() == MIRType::Object);
   MOZ_ASSERT(ins->type() == MIRType::Value);
@@ -7421,6 +7684,18 @@ void LIRGenerator::visitLoadWrapperTarget(MLoadWrapperTarget* ins) {
   define(lir, ins);
 }
 
+void LIRGenerator::visitLoadGetterSetterFunction(
+    MLoadGetterSetterFunction* ins) {
+  MDefinition* getterSetter = ins->getterSetter();
+
+  LDefinition classGuardTemp =
+      ins->needsClassGuard() ? temp() : LDefinition::BogusTemp();
+  auto* lir = new (alloc())
+      LLoadGetterSetterFunction(useBoxAtStart(getterSetter), classGuardTemp);
+  assignSnapshot(lir, ins->bailoutKind());
+  define(lir, ins);
+}
+
 void LIRGenerator::visitGuardHasGetterSetter(MGuardHasGetterSetter* ins) {
   MDefinition* object = ins->object();
   MOZ_ASSERT(object->type() == MIRType::Object);
@@ -7448,6 +7723,17 @@ void LIRGenerator::visitGuardInt32IsNonNegative(MGuardInt32IsNonNegative* ins) {
   MOZ_ASSERT(index->type() == MIRType::Int32);
 
   auto* guard = new (alloc()) LGuardInt32IsNonNegative(useRegister(index));
+  assignSnapshot(guard, ins->bailoutKind());
+  add(guard, ins);
+  redefine(ins, index);
+}
+
+void LIRGenerator::visitGuardIntPtrIsNonNegative(
+    MGuardIntPtrIsNonNegative* ins) {
+  MDefinition* index = ins->index();
+  MOZ_ASSERT(index->type() == MIRType::IntPtr);
+
+  auto* guard = new (alloc()) LGuardIntPtrIsNonNegative(useRegister(index));
   assignSnapshot(guard, ins->bailoutKind());
   add(guard, ins);
   redefine(ins, index);
@@ -7645,43 +7931,43 @@ void LIRGenerator::visitHashBigInt(MHashBigInt* ins) {
 }
 
 void LIRGenerator::visitHashObject(MHashObject* ins) {
-  auto* lir =
-      new (alloc()) LHashObject(useRegister(ins->set()), useBox(ins->input()),
-                                temp(), temp(), temp(), temp());
+  auto* lir = new (alloc())
+      LHashObject(useRegister(ins->setObject()), useBox(ins->input()), temp(),
+                  temp(), temp(), temp());
   define(lir, ins);
 }
 
 void LIRGenerator::visitHashValue(MHashValue* ins) {
-  auto* lir =
-      new (alloc()) LHashValue(useRegister(ins->set()), useBox(ins->input()),
-                               temp(), temp(), temp(), temp());
+  auto* lir = new (alloc())
+      LHashValue(useRegister(ins->setObject()), useBox(ins->input()), temp(),
+                 temp(), temp(), temp());
   define(lir, ins);
 }
 
 void LIRGenerator::visitSetObjectHasNonBigInt(MSetObjectHasNonBigInt* ins) {
-  auto* lir = new (alloc())
-      LSetObjectHasNonBigInt(useRegister(ins->set()), useBox(ins->value()),
-                             useRegister(ins->hash()), temp(), temp());
+  auto* lir = new (alloc()) LSetObjectHasNonBigInt(
+      useRegister(ins->setObject()), useBox(ins->value()),
+      useRegister(ins->hash()), temp(), temp());
   define(lir, ins);
 }
 
 void LIRGenerator::visitSetObjectHasBigInt(MSetObjectHasBigInt* ins) {
   auto* lir = new (alloc()) LSetObjectHasBigInt(
-      useRegister(ins->set()), useBox(ins->value()), useRegister(ins->hash()),
-      temp(), temp(), temp(), temp());
+      useRegister(ins->setObject()), useBox(ins->value()),
+      useRegister(ins->hash()), temp(), temp(), temp(), temp());
   define(lir, ins);
 }
 
 void LIRGenerator::visitSetObjectHasValue(MSetObjectHasValue* ins) {
   auto* lir = new (alloc()) LSetObjectHasValue(
-      useRegister(ins->set()), useBox(ins->value()), useRegister(ins->hash()),
-      temp(), temp(), temp(), temp());
+      useRegister(ins->setObject()), useBox(ins->value()),
+      useRegister(ins->hash()), temp(), temp(), temp(), temp());
   define(lir, ins);
 }
 
 void LIRGenerator::visitSetObjectHasValueVMCall(MSetObjectHasValueVMCall* ins) {
   auto* lir = new (alloc()) LSetObjectHasValueVMCall(
-      useRegisterAtStart(ins->set()), useBoxAtStart(ins->value()));
+      useRegisterAtStart(ins->setObject()), useBoxAtStart(ins->value()));
   defineReturn(lir, ins);
   assignSafepoint(lir, ins);
 }
@@ -7701,62 +7987,63 @@ void LIRGenerator::visitSetObjectAdd(MSetObjectAdd* ins) {
 }
 
 void LIRGenerator::visitSetObjectSize(MSetObjectSize* ins) {
-  auto* lir = new (alloc()) LSetObjectSize(useRegisterAtStart(ins->set()));
+  auto* lir =
+      new (alloc()) LSetObjectSize(useRegisterAtStart(ins->setObject()));
   define(lir, ins);
 }
 
 void LIRGenerator::visitMapObjectHasNonBigInt(MMapObjectHasNonBigInt* ins) {
-  auto* lir = new (alloc())
-      LMapObjectHasNonBigInt(useRegister(ins->map()), useBox(ins->value()),
-                             useRegister(ins->hash()), temp(), temp());
+  auto* lir = new (alloc()) LMapObjectHasNonBigInt(
+      useRegister(ins->mapObject()), useBox(ins->value()),
+      useRegister(ins->hash()), temp(), temp());
   define(lir, ins);
 }
 
 void LIRGenerator::visitMapObjectHasBigInt(MMapObjectHasBigInt* ins) {
   auto* lir = new (alloc()) LMapObjectHasBigInt(
-      useRegister(ins->map()), useBox(ins->value()), useRegister(ins->hash()),
-      temp(), temp(), temp(), temp());
+      useRegister(ins->mapObject()), useBox(ins->value()),
+      useRegister(ins->hash()), temp(), temp(), temp(), temp());
   define(lir, ins);
 }
 
 void LIRGenerator::visitMapObjectHasValue(MMapObjectHasValue* ins) {
   auto* lir = new (alloc()) LMapObjectHasValue(
-      useRegister(ins->map()), useBox(ins->value()), useRegister(ins->hash()),
-      temp(), temp(), temp(), temp());
+      useRegister(ins->mapObject()), useBox(ins->value()),
+      useRegister(ins->hash()), temp(), temp(), temp(), temp());
   define(lir, ins);
 }
 
 void LIRGenerator::visitMapObjectHasValueVMCall(MMapObjectHasValueVMCall* ins) {
   auto* lir = new (alloc()) LMapObjectHasValueVMCall(
-      useRegisterAtStart(ins->map()), useBoxAtStart(ins->value()));
+      useRegisterAtStart(ins->mapObject()), useBoxAtStart(ins->value()));
   defineReturn(lir, ins);
   assignSafepoint(lir, ins);
 }
 
 void LIRGenerator::visitMapObjectGetNonBigInt(MMapObjectGetNonBigInt* ins) {
-  auto* lir = new (alloc())
-      LMapObjectGetNonBigInt(useRegister(ins->map()), useBox(ins->value()),
-                             useRegister(ins->hash()), temp(), temp());
+  auto* lir = new (alloc()) LMapObjectGetNonBigInt(
+      useRegister(ins->mapObject()), useBox(ins->value()),
+      useRegister(ins->hash()), temp(), temp());
   defineBox(lir, ins);
 }
 
 void LIRGenerator::visitMapObjectGetBigInt(MMapObjectGetBigInt* ins) {
   auto* lir = new (alloc()) LMapObjectGetBigInt(
-      useRegister(ins->map()), useBox(ins->value()), useRegister(ins->hash()),
-      temp(), temp(), temp(), temp());
+      useRegister(ins->mapObject()), useBox(ins->value()),
+      useRegister(ins->hash()), temp(), temp(), temp(), temp());
   defineBox(lir, ins);
 }
 
 void LIRGenerator::visitMapObjectGetValue(MMapObjectGetValue* ins) {
   auto* lir = new (alloc()) LMapObjectGetValue(
-      useRegister(ins->map()), useBox(ins->value()), useRegister(ins->hash()),
-      temp(), temp(), temp(), temp());
+      useRegister(ins->mapObject()), useBox(ins->value()),
+      useRegister(ins->hash()), temp(), temp(), temp(), temp());
   defineBox(lir, ins);
 }
 
 void LIRGenerator::visitMapObjectGetValueVMCall(MMapObjectGetValueVMCall* ins) {
   auto* lir = new (alloc()) LMapObjectGetValueVMCall(
-      useRegisterAtStart(ins->map()), useBoxAtStart(ins->value()));
+      useRegisterAtStart(ins->mapObject()), useBoxAtStart(ins->value()));
   defineReturn(lir, ins);
   assignSafepoint(lir, ins);
 }
@@ -7777,8 +8064,28 @@ void LIRGenerator::visitMapObjectSet(MMapObjectSet* ins) {
 }
 
 void LIRGenerator::visitMapObjectSize(MMapObjectSize* ins) {
-  auto* lir = new (alloc()) LMapObjectSize(useRegisterAtStart(ins->map()));
+  auto* lir =
+      new (alloc()) LMapObjectSize(useRegisterAtStart(ins->mapObject()));
   define(lir, ins);
+}
+
+void LIRGenerator::visitWeakMapGetObject(MWeakMapGetObject* ins) {
+  auto* lir = new (alloc()) LWeakMapGetObject(
+      useFixedAtStart(ins->weakMap(), CallTempReg0),
+      useFixedAtStart(ins->object(), CallTempReg1), tempFixed(CallTempReg2));
+  defineReturn(lir, ins);
+}
+
+void LIRGenerator::visitWeakMapHasObject(MWeakMapHasObject* ins) {
+  auto* lir = new (alloc()) LWeakMapHasObject(
+      useRegisterAtStart(ins->weakMap()), useRegisterAtStart(ins->object()));
+  defineReturn(lir, ins);
+}
+
+void LIRGenerator::visitWeakSetHasObject(MWeakSetHasObject* ins) {
+  auto* lir = new (alloc()) LWeakSetHasObject(
+      useRegisterAtStart(ins->weakSet()), useRegisterAtStart(ins->object()));
+  defineReturn(lir, ins);
 }
 
 void LIRGenerator::visitDateFillLocalTimeSlots(MDateFillLocalTimeSlots* ins) {
@@ -7814,6 +8121,22 @@ void LIRGenerator::visitPostIntPtrConversion(MPostIntPtrConversion* ins) {
   redefine(ins, ins->input());
 }
 
+void LIRGenerator::visitCanonicalizeNaN(MCanonicalizeNaN* ins) {
+  MOZ_ASSERT(ins->type() == ins->input()->type());
+
+  auto input = useRegisterAtStart(ins->input());
+  switch (ins->type()) {
+    case MIRType::Double:
+      defineReuseInput(new (alloc()) LCanonicalizeNaND(input), ins, 0);
+      return;
+    case MIRType::Float32:
+      defineReuseInput(new (alloc()) LCanonicalizeNaNF(input), ins, 0);
+      return;
+    default:
+      MOZ_CRASH("unexpected floating point type");
+  }
+}
+
 void LIRGenerator::visitConstant(MConstant* ins) {
   if (!IsFloatingPointType(ins->type()) && ins->canEmitAtUses()) {
     emitAtUses(ins);
@@ -7844,7 +8167,7 @@ void LIRGenerator::visitConstant(MConstant* ins) {
 #endif
       break;
     case MIRType::String:
-      define(new (alloc()) LPointer(ins->toString()), ins);
+      define(new (alloc()) LPointer(ins->toString()->raw()), ins);
       break;
     case MIRType::Symbol:
       define(new (alloc()) LPointer(ins->toSymbol()), ins);
@@ -8025,6 +8348,9 @@ bool LIRGenerator::visitBlock(MBasicBlock* block) {
   MOZ_ASSERT_IF(block->unreachable(), !mir()->optimizationInfo().gvnEnabled());
   for (MInstructionIterator iter = block->begin(); *iter != block->lastIns();
        iter++) {
+    if (gen->shouldCancel("Lowering (instruction loop)")) {
+      return false;
+    }
     if (!visitInstruction(*iter)) {
       return false;
     }
@@ -8153,7 +8479,7 @@ void LIRGenerator::visitIonToWasmCall(MIonToWasmCall* ins) {
     return;
   }
 
-  ABIArgGenerator abi;
+  ABIArgGenerator abi(ABIKind::Wasm);
   for (unsigned i = 0; i < ins->numOperands(); i++) {
     MDefinition* argDef = ins->getOperand(i);
     ABIArg arg = abi.next(ToMIRType(argDef->type()));
@@ -8215,37 +8541,24 @@ void LIRGenerator::visitWasmFence(MWasmFence* ins) {
 }
 
 void LIRGenerator::visitWasmLoadField(MWasmLoadField* ins) {
-  uint32_t offs = ins->offset();
-  LAllocation obj = useRegister(ins->obj());
+  uint32_t offset = ins->offset();
+  LAllocation data = useRegisterAtStart(ins->base());
   MWideningOp wideningOp = ins->wideningOp();
   if (ins->type() == MIRType::Int64) {
     MOZ_RELEASE_ASSERT(wideningOp == MWideningOp::None);
-    defineInt64(new (alloc()) LWasmLoadSlotI64(obj, offs, ins->maybeTrap()),
+    defineInt64(new (alloc()) LWasmLoadSlotI64(data, offset, ins->maybeTrap()),
                 ins);
   } else {
-    define(new (alloc()) LWasmLoadSlot(obj, offs, ins->type(), wideningOp,
+    define(new (alloc()) LWasmLoadSlot(data, offset, ins->type(), wideningOp,
                                        ins->maybeTrap()),
            ins);
   }
-}
-
-void LIRGenerator::visitWasmLoadFieldKA(MWasmLoadFieldKA* ins) {
-  uint32_t offs = ins->offset();
-  LAllocation obj = useRegister(ins->obj());
-  MWideningOp wideningOp = ins->wideningOp();
-  if (ins->type() == MIRType::Int64) {
-    MOZ_RELEASE_ASSERT(wideningOp == MWideningOp::None);
-    defineInt64(new (alloc()) LWasmLoadSlotI64(obj, offs, ins->maybeTrap()),
-                ins);
-  } else {
-    define(new (alloc()) LWasmLoadSlot(obj, offs, ins->type(), wideningOp,
-                                       ins->maybeTrap()),
-           ins);
+  if (ins->keepAlive() != ins->base()) {
+    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->keepAlive())), ins);
   }
-  add(new (alloc()) LKeepAliveObject(useKeepalive(ins->ka())), ins);
 }
 
-void LIRGenerator::visitWasmLoadElementKA(MWasmLoadElementKA* ins) {
+void LIRGenerator::visitWasmLoadElement(MWasmLoadElement* ins) {
   LAllocation base = useRegister(ins->base());
   LAllocation index = useRegister(ins->index());
   MWideningOp wideningOp = ins->wideningOp();
@@ -8261,40 +8574,46 @@ void LIRGenerator::visitWasmLoadElementKA(MWasmLoadElementKA* ins) {
                                           wideningOp, scale, ins->maybeTrap()),
            ins);
   }
-  add(new (alloc()) LKeepAliveObject(useKeepalive(ins->ka())), ins);
+  if (ins->keepAlive() != ins->base()) {
+    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->keepAlive())), ins);
+  }
 }
 
-void LIRGenerator::visitWasmStoreFieldKA(MWasmStoreFieldKA* ins) {
+void LIRGenerator::visitWasmStoreField(MWasmStoreField* ins) {
   MDefinition* value = ins->value();
   uint32_t offs = ins->offset();
   MNarrowingOp narrowingOp = ins->narrowingOp();
-  LAllocation obj = useRegister(ins->obj());
+  LAllocation base = useRegister(ins->base());
   LInstruction* lir;
   if (value->type() == MIRType::Int64) {
     MOZ_RELEASE_ASSERT(narrowingOp == MNarrowingOp::None);
-    lir = new (alloc())
-        LWasmStoreSlotI64(useInt64Register(value), obj, offs, ins->maybeTrap());
+    lir = new (alloc()) LWasmStoreSlotI64(useInt64Register(value), base, offs,
+                                          ins->maybeTrap());
   } else {
     lir = new (alloc())
-        LWasmStoreSlot(useRegister(value), obj, offs, value->type(),
+        LWasmStoreSlot(useRegister(value), base, offs, value->type(),
                        narrowingOp, ins->maybeTrap());
   }
   add(lir, ins);
-  add(new (alloc()) LKeepAliveObject(useKeepalive(ins->ka())), ins);
+  if (ins->keepAlive() != ins->base()) {
+    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->keepAlive())), ins);
+  }
 }
 
-void LIRGenerator::visitWasmStoreFieldRefKA(MWasmStoreFieldRefKA* ins) {
+void LIRGenerator::visitWasmStoreFieldRef(MWasmStoreFieldRef* ins) {
   LAllocation instance = useRegister(ins->instance());
-  LAllocation obj = useFixed(ins->obj(), PreBarrierReg);
+  LAllocation base = useFixed(ins->base(), PreBarrierReg);
   LAllocation value = useRegister(ins->value());
   uint32_t offset = ins->offset();
-  add(new (alloc()) LWasmStoreRef(instance, obj, value, temp(), offset,
+  add(new (alloc()) LWasmStoreRef(instance, base, value, temp(), offset,
                                   ins->maybeTrap(), ins->preBarrierKind()),
       ins);
-  add(new (alloc()) LKeepAliveObject(useKeepalive(ins->ka())), ins);
+  if (ins->keepAlive() != ins->base()) {
+    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->keepAlive())), ins);
+  }
 }
 
-void LIRGenerator::visitWasmStoreElementKA(MWasmStoreElementKA* ins) {
+void LIRGenerator::visitWasmStoreElement(MWasmStoreElement* ins) {
   LAllocation base = useRegister(ins->base());
   LAllocation index = useRegister(ins->index());
   MDefinition* value = ins->value();
@@ -8313,10 +8632,12 @@ void LIRGenerator::visitWasmStoreElementKA(MWasmStoreElementKA* ins) {
                           narrowingOp, scale, ins->maybeTrap());
   }
   add(lir, ins);
-  add(new (alloc()) LKeepAliveObject(useKeepalive(ins->ka())), ins);
+  if (ins->keepAlive() != ins->base()) {
+    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->keepAlive())), ins);
+  }
 }
 
-void LIRGenerator::visitWasmStoreElementRefKA(MWasmStoreElementRefKA* ins) {
+void LIRGenerator::visitWasmStoreElementRef(MWasmStoreElementRef* ins) {
   LAllocation instance = useRegister(ins->instance());
   LAllocation base = useFixed(ins->base(), PreBarrierReg);
   LAllocation index = useRegister(ins->index());
@@ -8328,7 +8649,9 @@ void LIRGenerator::visitWasmStoreElementRefKA(MWasmStoreElementRefKA* ins) {
           LWasmStoreElementRef(instance, base, index, value, temp0, temp1,
                                ins->maybeTrap(), ins->preBarrierKind()),
       ins);
-  add(new (alloc()) LKeepAliveObject(useKeepalive(ins->ka())), ins);
+  if (ins->keepAlive() != ins->base()) {
+    add(new (alloc()) LKeepAliveObject(useKeepalive(ins->keepAlive())), ins);
+  }
 }
 
 WasmRefIsSubtypeDefs LIRGenerator::useWasmRefIsSubtype(wasm::RefType destType,
@@ -8342,8 +8665,7 @@ WasmRefIsSubtypeDefs LIRGenerator::useWasmRefIsSubtype(wasm::RefType destType,
   };
 }
 
-void LIRGenerator::visitWasmRefIsSubtypeOfAbstract(
-    MWasmRefIsSubtypeOfAbstract* ins) {
+void LIRGenerator::visitWasmRefTestAbstract(MWasmRefTestAbstract* ins) {
   if (CanEmitAtUseForSingleTest(ins)) {
     emitAtUses(ins);
     return;
@@ -8352,11 +8674,10 @@ void LIRGenerator::visitWasmRefIsSubtypeOfAbstract(
   LAllocation ref = useRegister(ins->ref());
   WasmRefIsSubtypeDefs regs =
       useWasmRefIsSubtype(ins->destType(), /*superSTV=*/nullptr);
-  define(new (alloc()) LWasmRefIsSubtypeOfAbstract(ref, regs.scratch1), ins);
+  define(new (alloc()) LWasmRefTestAbstract(ref, regs.scratch1), ins);
 }
 
-void LIRGenerator::visitWasmRefIsSubtypeOfConcrete(
-    MWasmRefIsSubtypeOfConcrete* ins) {
+void LIRGenerator::visitWasmRefTestConcrete(MWasmRefTestConcrete* ins) {
   if (CanEmitAtUseForSingleTest(ins)) {
     emitAtUses(ins);
     return;
@@ -8365,15 +8686,37 @@ void LIRGenerator::visitWasmRefIsSubtypeOfConcrete(
   LAllocation ref = useRegister(ins->ref());
   WasmRefIsSubtypeDefs regs =
       useWasmRefIsSubtype(ins->destType(), ins->superSTV());
-  define(new (alloc()) LWasmRefIsSubtypeOfConcrete(
-             ref, regs.superSTV, regs.scratch1, regs.scratch2),
+  define(new (alloc()) LWasmRefTestConcrete(ref, regs.superSTV, regs.scratch1,
+                                            regs.scratch2),
          ins);
 }
 
+void LIRGenerator::visitWasmRefCastAbstract(MWasmRefCastAbstract* ins) {
+  LAllocation ref = useRegisterAtStart(ins->ref());
+  WasmRefIsSubtypeDefs regs =
+      useWasmRefIsSubtype(ins->destType(), /*superSTV=*/nullptr);
+  defineReuseInput(new (alloc()) LWasmRefCastAbstract(ref, regs.scratch1), ins,
+                   0);
+}
+
+void LIRGenerator::visitWasmRefCastConcrete(MWasmRefCastConcrete* ins) {
+  LAllocation ref = useRegisterAtStart(ins->ref());
+  WasmRefIsSubtypeDefs regs =
+      useWasmRefIsSubtype(ins->destType(), ins->superSTV());
+  defineReuseInput(new (alloc()) LWasmRefCastConcrete(
+                       ref, regs.superSTV, regs.scratch1, regs.scratch2),
+                   ins, 0);
+}
+
+void LIRGenerator::visitWasmRefConvertAnyExtern(MWasmRefConvertAnyExtern* ins) {
+  // Because any and extern have the same representation, this is a no-op.
+  return redefine(ins, ins->ref());
+}
+
 void LIRGenerator::visitWasmNewStructObject(MWasmNewStructObject* ins) {
-  LWasmNewStructObject* lir = new (alloc())
-      LWasmNewStructObject(useFixed(ins->instance(), InstanceReg),
-                           useRegister(ins->typeDefData()), temp(), temp());
+  LWasmNewStructObject* lir =
+      new (alloc()) LWasmNewStructObject(useFixed(ins->instance(), InstanceReg),
+                                         useRegister(ins->allocSite()), temp());
   define(lir, ins);
   assignWasmSafepoint(lir);
 }
@@ -8382,7 +8725,7 @@ void LIRGenerator::visitWasmNewArrayObject(MWasmNewArrayObject* ins) {
   LWasmNewArrayObject* lir = new (alloc())
       LWasmNewArrayObject(useFixed(ins->instance(), InstanceReg),
                           useRegisterOrConstant(ins->numElements()),
-                          useRegister(ins->typeDefData()), temp(), temp());
+                          useRegister(ins->allocSite()), temp(), temp());
   define(lir, ins);
   assignWasmSafepoint(lir);
 }

@@ -9,13 +9,17 @@ const SCREENSHOTS_LAST_SCREENSHOT_METHOD_PREF =
   "screenshots.browser.component.last-screenshot-method";
 const SCREENSHOTS_LAST_SAVED_METHOD_PREF =
   "screenshots.browser.component.last-saved-method";
+const SCREENSHOTS_ENABLED_PREF = "screenshots.browser.component.enabled";
 
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
+  CustomizableUI:
+    "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   Downloads: "resource://gre/modules/Downloads.sys.mjs",
   FileUtils: "resource://gre/modules/FileUtils.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+  NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
 });
 
 XPCOMUtils.defineLazyServiceGetters(lazy, {
@@ -34,6 +38,14 @@ XPCOMUtils.defineLazyPreferenceGetter(
   "SCREENSHOTS_LAST_SCREENSHOT_METHOD",
   SCREENSHOTS_LAST_SCREENSHOT_METHOD_PREF,
   "visible"
+);
+
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "SCREENSHOTS_ENABLED",
+  SCREENSHOTS_ENABLED_PREF,
+  true,
+  () => ScreenshotsUtils.monitorScreenshotsPref()
 );
 
 ChromeUtils.defineLazyGetter(lazy, "screenshotsLocalization", () => {
@@ -165,16 +177,22 @@ export var ScreenshotsUtils = {
     this.methodsUsed = { fullpage: 0, visible: 0 };
   },
 
+  monitorScreenshotsPref() {
+    if (lazy.SCREENSHOTS_ENABLED) {
+      this.initialize();
+    } else {
+      this.uninitialize();
+    }
+
+    this.screenshotsEnabled = lazy.SCREENSHOTS_ENABLED;
+  },
+
   initialize() {
     if (!this.initialized) {
-      if (
-        !Services.prefs.getBoolPref(
-          "screenshots.browser.component.enabled",
-          false
-        )
-      ) {
+      if (!lazy.SCREENSHOTS_ENABLED) {
         return;
       }
+      ScreenshotsCustomizableWidget.init();
       this.resetMethodsUsed();
       Services.obs.addObserver(this, "menuitem-screenshot");
       this.initialized = true;
@@ -186,8 +204,20 @@ export var ScreenshotsUtils = {
 
   uninitialize() {
     if (this.initialized) {
+      ScreenshotsCustomizableWidget.uninit();
       Services.obs.removeObserver(this, "menuitem-screenshot");
+      for (let browser of ChromeUtils.nondeterministicGetWeakMapKeys(
+        this.browserToScreenshotsState
+      )) {
+        this.exit(browser);
+      }
       this.initialized = false;
+      if (Cu.isInAutomation) {
+        Services.obs.notifyObservers(
+          null,
+          "screenshots-component-uninitialized"
+        );
+      }
     }
   },
 
@@ -422,19 +452,11 @@ export var ScreenshotsUtils = {
    * @param type The type of screenshot taken. Used for telemetry.
    */
   notify(window, type) {
-    if (Services.prefs.getBoolPref("screenshots.browser.component.enabled")) {
-      Services.obs.notifyObservers(
-        window.event.currentTarget.ownerGlobal,
-        "menuitem-screenshot",
-        type
-      );
-    } else {
-      Services.obs.notifyObservers(
-        null,
-        "menuitem-screenshot-extension",
-        type.toLowerCase()
-      );
-    }
+    Services.obs.notifyObservers(
+      window.event.currentTarget.ownerGlobal,
+      "menuitem-screenshot",
+      type
+    );
   },
 
   /**
@@ -490,6 +512,8 @@ export var ScreenshotsUtils = {
     this.closeOverlay(browser);
     this.resetMethodsUsed();
     this.attemptToRestoreFocus(browser);
+
+    this.revokeBlobURL(browser);
 
     browser.removeEventListener("SwapDocShells", this);
     const gBrowser = browser.getTabBrowser();
@@ -946,6 +970,32 @@ export var ScreenshotsUtils = {
   },
 
   /**
+   * Revoke the object url of the current browsers screenshot.
+   *
+   * @param {browser} browser The current browser
+   */
+  revokeBlobURL(browser) {
+    let browserState = this.browserToScreenshotsState.get(browser);
+    if (browserState?.blobURL) {
+      URL.revokeObjectURL(browserState.blobURL);
+    }
+  },
+
+  /**
+   * Set the blob url on the browser state so we can revoke on exit.
+   *
+   * @param {browser} browser The current browser
+   * @param {string} blobURL The object url for the screenshot
+   */
+  setBlobURL(browser, blobURL) {
+    // We shouldn't already have a blob URL on the browser
+    // but let's revoke just in case.
+    this.revokeBlobURL(browser);
+
+    this.setPerBrowserState(browser, { blobURL });
+  },
+
+  /**
    * The max dimension of any side of a canvas is 32767 and the max canvas area is
    * 124925329. If the width or height is greater or equal to 32766 we will crop the
    * screenshot to the max width. If the area is still too large for the canvas
@@ -1013,7 +1063,7 @@ export var ScreenshotsUtils = {
     }
 
     let canvas = await this.createCanvas(rect, browser);
-    let url = canvas.toDataURL();
+    let blob = await canvas.convertToBlob();
 
     let dialog = await this.openPreviewDialog(browser);
     await dialog._dialogReady;
@@ -1021,7 +1071,10 @@ export var ScreenshotsUtils = {
       "screenshots-preview"
     );
 
-    screenshotsPreviewEl.previewImg.src = url;
+    let blobURL = URL.createObjectURL(blob);
+    this.setBlobURL(browser, blobURL);
+    screenshotsPreviewEl.previewImg.src = blobURL;
+
     screenshotsPreviewEl.focusButton(lazy.SCREENSHOTS_LAST_SAVED_METHOD);
 
     Services.prefs.setStringPref(
@@ -1056,14 +1109,11 @@ export var ScreenshotsUtils = {
 
     let browsingContext = BrowsingContext.get(browser.browsingContext.id);
 
-    let canvas = browser.ownerDocument.createElementNS(
-      "http://www.w3.org/1999/xhtml",
-      "html:canvas"
+    let canvas = new OffscreenCanvas(
+      region.width * devicePixelRatio,
+      region.height * devicePixelRatio
     );
     let context = canvas.getContext("2d");
-
-    canvas.width = region.width * devicePixelRatio;
-    canvas.height = region.height * devicePixelRatio;
 
     const snapshotSize = Math.floor(MAX_SNAPSHOT_DIMENSION * devicePixelRatio);
 
@@ -1123,21 +1173,26 @@ export var ScreenshotsUtils = {
    */
   async copyScreenshotFromRegion(region, browser) {
     let canvas = await this.createCanvas(region, browser);
-    let url = canvas.toDataURL();
+    let blob = await canvas.convertToBlob();
 
-    await this.copyScreenshot(url, browser, "OverlayCopy");
+    await this.copyScreenshot(blob, browser, "OverlayCopy");
+  },
+
+  async copyScreenshotFromBlobURL(blobURL, browser, eventName) {
+    let blob = await fetch(blobURL).then(r => r.blob());
+    await this.copyScreenshot(blob, browser, eventName);
   },
 
   /**
    * Copy the image to the clipboard
    * This is called from the preview dialog
-   * @param dataUrl The image data
+   * @param blob The image data
    * @param browser The current browser
    * @param eventName For telemetry
    */
-  async copyScreenshot(dataUrl, browser, eventName) {
+  async copyScreenshot(blob, browser, eventName) {
     // Guard against missing image data.
-    if (!dataUrl) {
+    if (!blob) {
       return;
     }
 
@@ -1145,12 +1200,9 @@ export var ScreenshotsUtils = {
       Ci.imgITools
     );
 
-    const base64Data = dataUrl.replace("data:image/png;base64,", "");
-
-    const image = atob(base64Data);
-    const imgDecoded = imageTools.decodeImageFromBuffer(
-      image,
-      image.length,
+    let buffer = await blob.arrayBuffer();
+    const imgDecoded = imageTools.decodeImageFromArrayBuffer(
+      buffer,
       "image/png"
     );
 
@@ -1204,28 +1256,29 @@ export var ScreenshotsUtils = {
    */
   async downloadScreenshotFromRegion(title, region, browser) {
     let canvas = await this.createCanvas(region, browser);
-    let dataUrl = canvas.toDataURL();
+    let blob = await canvas.convertToBlob();
+    let blobURL = URL.createObjectURL(blob);
+    this.setBlobURL(browser, blobURL);
 
-    await this.downloadScreenshot(title, dataUrl, browser, "OverlayDownload");
+    await this.downloadScreenshot(title, blobURL, browser, "OverlayDownload");
   },
 
   /**
    * Download the screenshot
    * This is called from the preview dialog
    * @param title The title of the current page or null and getFilename will get the title
-   * @param dataUrl The image data
+   * @param blobURL The image data
    * @param browser The current browser
    * @param eventName For telemetry
    * @returns true if the download succeeds, otherwise false
    */
-  async downloadScreenshot(title, dataUrl, browser, eventName) {
+  async downloadScreenshot(title, blobURL, browser, eventName) {
     // Guard against missing image data.
-    if (!dataUrl) {
+    if (!blobURL) {
       return false;
     }
 
     let { filename, accepted } = await getFilename(title, browser);
-
     if (!accepted) {
       return false;
     }
@@ -1235,7 +1288,7 @@ export var ScreenshotsUtils = {
     // Create download and track its progress.
     try {
       const download = await lazy.Downloads.createDownload({
-        source: dataUrl,
+        source: blobURL,
         target: targetFile,
       });
 
@@ -1279,5 +1332,75 @@ export var ScreenshotsUtils = {
 
   recordTelemetryEvent(name, args) {
     Glean.screenshots[name].record(args);
+  },
+};
+
+export const ScreenshotsCustomizableWidget = {
+  init() {
+    // In testing, we might call init more than once
+    const widgetId = "screenshot-button";
+    lazy.CustomizableUI.createWidget({
+      id: widgetId,
+      shortcutId: "key_screenshot",
+      l10nId: "screenshot-toolbar-button",
+      onCommand(aEvent) {
+        Services.obs.notifyObservers(
+          aEvent.currentTarget.ownerGlobal,
+          "menuitem-screenshot",
+          "ToolbarButton"
+        );
+      },
+    });
+    const maybePlaceToolbarButton = () => {
+      // If Nimbus tells us the widget should be placed and visible by default, first check we
+      // didn't already handle this
+      const buttonPlacedByNimbus = Services.prefs.getBoolPref(
+        "screenshots.browser.component.buttonOnToolbarByDefault.handled",
+        false
+      );
+      if (
+        !buttonPlacedByNimbus &&
+        !lazy.CustomizableUI.getPlacementOfWidget(widgetId)?.area &&
+        lazy.NimbusFeatures.screenshots.getVariable("buttonOnToolbarByDefault")
+      ) {
+        // We'll place the button after the urlbar if its in the nav-bar
+        let buttonPosition = 0;
+        const AREA_NAVBAR = lazy.CustomizableUI.AREA_NAVBAR;
+        const urlbarPlacement =
+          lazy.CustomizableUI.getPlacementOfWidget("urlbar-container");
+        if (urlbarPlacement?.area == AREA_NAVBAR) {
+          buttonPosition = urlbarPlacement.position + 1;
+          const widgetIds = lazy.CustomizableUI.getWidgetIdsInArea(AREA_NAVBAR);
+          // we want to go after the spring widget when there's one directly after the urlbar
+          if (widgetIds[buttonPosition].includes("special-spring")) {
+            buttonPosition++;
+          }
+        }
+        lazy.CustomizableUI.addWidgetToArea(
+          widgetId,
+          AREA_NAVBAR,
+          buttonPosition
+        );
+        Services.prefs.setBoolPref(
+          "screenshots.browser.component.buttonOnToolbarByDefault.handled",
+          true
+        );
+      }
+    };
+    // Check now and handle future Nimbus updates
+    maybePlaceToolbarButton();
+
+    lazy.NimbusFeatures.screenshots.onUpdate(() => {
+      const enrollment =
+        lazy.NimbusFeatures.screenshots.getEnrollmentMetadata();
+      if (!enrollment) {
+        return;
+      }
+      maybePlaceToolbarButton();
+    });
+  },
+
+  uninit() {
+    lazy.CustomizableUI.destroyWidget("screenshot-button");
   },
 };

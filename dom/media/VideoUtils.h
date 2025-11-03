@@ -8,8 +8,8 @@
 #define VideoUtils_h
 
 #include "AudioSampleFormat.h"
-#include "MediaInfo.h"
 #include "MediaCodecsSupport.h"
+#include "MediaInfo.h"
 #include "VideoLimits.h"
 #include "mozilla/AbstractThread.h"
 #include "mozilla/Attributes.h"
@@ -128,12 +128,6 @@ CheckedInt64 UsecsToFrames(int64_t aUsecs, uint32_t aRate);
 
 // Format TimeUnit as number of frames at given rate.
 CheckedInt64 TimeUnitToFrames(const media::TimeUnit& aTime, uint32_t aRate);
-
-// Converts milliseconds to seconds.
-#define MS_TO_SECONDS(ms) ((double)(ms) / (PR_MSEC_PER_SEC))
-
-// Converts seconds to milliseconds.
-#define SECONDS_TO_MS(s) ((int)((s) * (PR_MSEC_PER_SEC)))
 
 // Converts from seconds to microseconds. Returns failure if the resulting
 // integer is too big to fit in an int64_t.
@@ -325,6 +319,7 @@ bool ParseCodecsString(const nsAString& aCodecs,
                        nsTArray<nsString>& aOutCodecs);
 
 bool IsH264CodecString(const nsAString& aCodec);
+bool IsAllowedH264Codec(const nsAString& aCodec);
 
 bool IsH265CodecString(const nsAString& aCodec);
 

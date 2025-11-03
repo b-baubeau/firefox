@@ -31,6 +31,7 @@ import mozilla.components.browser.state.selector.selectedTab
 import mozilla.components.browser.state.store.BrowserStore
 import mozilla.components.concept.engine.translate.Language
 import mozilla.components.concept.engine.translate.TranslationError
+import mozilla.components.feature.downloads.FileSizeFormatter
 import mozilla.components.lib.state.ext.observeAsComposableState
 import mozilla.components.support.base.feature.ViewBoundFeatureWrapper
 import org.mozilla.fenix.BrowserDirection
@@ -49,6 +50,7 @@ import org.mozilla.fenix.theme.FirefoxTheme
 import org.mozilla.fenix.translations.preferences.downloadlanguages.DownloadLanguageFileDialog
 import org.mozilla.fenix.translations.preferences.downloadlanguages.DownloadLanguageFileDialogType
 import org.mozilla.fenix.translations.preferences.downloadlanguages.DownloadLanguagesFeature
+import com.google.android.material.R as materialR
 
 // Friction should be increased, since peek height on this dialog is to fill the screen.
 private const val DIALOG_FRICTION = .65f
@@ -84,12 +86,14 @@ class TranslationsDialogFragment : BottomSheetDialogFragment() {
         super.onCreateDialog(savedInstanceState).apply {
             setOnShowListener {
                 runIfFragmentIsAttached {
-                    val bottomSheet = findViewById<View?>(R.id.design_bottom_sheet)
-                    bottomSheet?.setBackgroundResource(android.R.color.transparent)
-                    behavior = BottomSheetBehavior.from(bottomSheet)
-                    behavior?.peekHeight = resources.displayMetrics.heightPixels
-                    behavior?.state = BottomSheetBehavior.STATE_EXPANDED
-                    behavior?.hideFriction = DIALOG_FRICTION
+                    val bottomSheet = findViewById<View?>(materialR.id.design_bottom_sheet)
+                    bottomSheet?.let {
+                        it.setBackgroundResource(android.R.color.transparent)
+                        behavior = BottomSheetBehavior.from(it)
+                        behavior?.peekHeight = resources.displayMetrics.heightPixels
+                        behavior?.state = BottomSheetBehavior.STATE_EXPANDED
+                        behavior?.hideFriction = DIALOG_FRICTION
+                    }
                 }
             }
         }
@@ -221,6 +225,7 @@ class TranslationsDialogFragment : BottomSheetDialogFragment() {
                         translationsDialogState?.translationDownloadSize?.size?.let { fileSize ->
                             DownloadLanguageFileDialog(
                                 fileSize = fileSize,
+                                fileSizeFormatter = requireComponents.core.fileSizeFormatter,
                                 onConfirmDownload = {
                                     showDownloadLanguageFileDialog = false
                                 },
@@ -300,6 +305,7 @@ class TranslationsDialogFragment : BottomSheetDialogFragment() {
             },
             onNegativeButtonClicked = {
                 if (translationsDialogState.isTranslated || translationsDialogState.isTranslationInProgress) {
+                    @Suppress("DEPRECATION")
                     localView.announceForAccessibility(
                         requireContext().getString(
                             R.string.translations_bottom_sheet_restore_accessibility_announcement,
@@ -366,12 +372,14 @@ class TranslationsDialogFragment : BottomSheetDialogFragment() {
     @Composable
     private fun DownloadLanguageFileDialog(
         fileSize: Long,
+        fileSizeFormatter: FileSizeFormatter,
         onConfirmDownload: () -> Unit,
         onCancel: () -> Unit,
     ) {
         var checkBoxEnabled by remember { mutableStateOf(false) }
         DownloadLanguageFileDialog(
             downloadLanguageDialogType = DownloadLanguageFileDialogType.TranslationRequest,
+            fileSizeFormatter = fileSizeFormatter,
             fileSize = fileSize,
             isCheckBoxEnabled = checkBoxEnabled,
             onSavingModeStateChange = { checkBoxEnabled = it },
@@ -427,6 +435,7 @@ class TranslationsDialogFragment : BottomSheetDialogFragment() {
                 )
 
                 if (checked) {
+                    @Suppress("DEPRECATION")
                     localView.announceForAccessibility(type.descriptionId?.let { getString(it) })
                 }
             },

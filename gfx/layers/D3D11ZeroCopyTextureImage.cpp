@@ -12,6 +12,7 @@
 #include "D3D11TextureWrapper.h"
 #include "WMF.h"
 #include "mozilla/gfx/SourceSurfaceRawData.h"
+#include "mozilla/layers/FenceD3D11.h"
 #include "mozilla/layers/KnowsCompositor.h"
 #include "mozilla/layers/TextureForwarder.h"
 
@@ -48,11 +49,19 @@ D3D11ZeroCopyTextureImage::D3D11ZeroCopyTextureImage(
   MOZ_ASSERT(XRE_IsGPUProcess());
 }
 
+D3D11ZeroCopyTextureImage::~D3D11ZeroCopyTextureImage() {
+  // XXX add shutdown check for fence?
+}
+
 void D3D11ZeroCopyTextureImage::AllocateTextureClient(
-    KnowsCompositor* aKnowsCompositor, RefPtr<ZeroCopyUsageInfo> aUsageInfo) {
+    KnowsCompositor* aKnowsCompositor, RefPtr<ZeroCopyUsageInfo> aUsageInfo,
+    const RefPtr<FenceD3D11> aWriteFence) {
+  if (aWriteFence) {
+    aWriteFence->IncrementAndSignal();
+  }
   mTextureClient = D3D11TextureData::CreateTextureClient(
       mTexture, mArrayIndex, mSize, gfx::SurfaceFormat::NV12, mColorSpace,
-      mColorRange, aKnowsCompositor, aUsageInfo);
+      mColorRange, aKnowsCompositor, aUsageInfo, aWriteFence);
   MOZ_ASSERT(mTextureClient);
 }
 
@@ -73,8 +82,8 @@ D3D11ZeroCopyTextureImage::GetAsSourceSurface() {
   }
 
   RefPtr<gfx::SourceSurface> sourceSurface =
-      gfx::Factory::CreateBGRA8DataSourceSurfaceForD3D11Texture(src,
-                                                                mArrayIndex);
+      gfx::Factory::CreateBGRA8DataSourceSurfaceForD3D11Texture(
+          src, mArrayIndex, mColorSpace, mColorRange);
 
   // There is a case that mSize and size of mTexture are different. In this
   // case, size of sourceSurface is different from mSize.
@@ -107,8 +116,15 @@ nsresult D3D11ZeroCopyTextureImage::BuildSurfaceDescriptorBuffer(
     return NS_ERROR_FAILURE;
   }
 
-  return gfx::Factory::CreateSdbForD3D11Texture(src, mSize, aSdBuffer,
-                                                aAllocate);
+  nsresult rv =
+      gfx::Factory::CreateSdbForD3D11Texture(src, mSize, aSdBuffer, aAllocate);
+  if (rv != NS_ERROR_NOT_IMPLEMENTED) {
+    // TODO(aosmond): We only support BGRA on this path, but depending on
+    // aFlags, we may be able to return a YCbCr format without conversion.
+    return rv;
+  }
+
+  return Image::BuildSurfaceDescriptorBuffer(aSdBuffer, aFlags, aAllocate);
 }
 
 ID3D11Texture2D* D3D11ZeroCopyTextureImage::GetTexture() const {

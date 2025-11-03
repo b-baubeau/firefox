@@ -106,7 +106,7 @@ add_task(async () => {
     // Set a store ID on the profile. Flushing will succeed because the profile path hasn't changed.
     service.currentProfile.storeID = "7126354jdf";
 
-    await service.asyncFlushGroupProfile();
+    await service.asyncFlushCurrentProfile();
 
     profileData = readProfilesIni();
     Assert.equal(profileData.profiles.length, 3, "Should have three profiles.");
@@ -133,7 +133,7 @@ add_task(async () => {
     // Change the profile path. Flushing will succeed because the store ID now matches.
     service.currentProfile.rootDir = newProfileDir;
 
-    await service.asyncFlushGroupProfile();
+    await service.asyncFlushCurrentProfile();
 
     profileData = readProfilesIni();
     Assert.equal(profileData.profiles.length, 3, "Should have three profiles.");
@@ -156,5 +156,29 @@ add_task(async () => {
     installData = readInstallsIni();
     Assert.equal(profileData.installs[hash].default, newProfileDir.leafName);
     Assert.equal(installData.installs[hash].default, newProfileDir.leafName);
+
+    // Modify the on-disk data
+    writeProfilesIni({
+      profiles: [
+        {
+          name: "some other name",
+          path: "some other directory",
+          storeID: "7126354jdf",
+        },
+      ],
+      installs: {
+        [hash]: { default: "some other directory" },
+      },
+    });
+
+    await service.asyncFlushCurrentProfile();
+
+    profileData = readProfilesIni();
+    Assert.equal(profileData.profiles.length, 1, "Should have one profile.");
+
+    found = profileData.profiles[0];
+    Assert.ok(found, "Should have found the current profile.");
+    Assert.equal(found.path, newProfileDir.leafName);
+    Assert.equal(found.storeID, "7126354jdf");
   }
 });

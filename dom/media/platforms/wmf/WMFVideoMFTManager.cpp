@@ -8,7 +8,9 @@
 
 #include <cguid.h>
 #include <psapi.h>
+
 #include <algorithm>
+
 #include "DXVA2Manager.h"
 #include "GMPUtils.h"  // For SplitAt. TODO: Move SplitAt to a central place.
 #include "IMFYCbCrImage.h"
@@ -27,9 +29,10 @@
 #include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/SyncRunnable.h"
-#include "mozilla/Telemetry.h"
 #include "mozilla/gfx/DeviceManagerDx.h"
 #include "mozilla/gfx/gfxVars.h"
+#include "mozilla/glean/DomMediaPlatformsWmfMetrics.h"
+#include "mozilla/layers/FenceD3D11.h"
 #include "mozilla/layers/LayersTypes.h"
 #include "nsPrintfCString.h"
 #include "nsThreadUtils.h"
@@ -191,6 +194,7 @@ MediaResult WMFVideoMFTManager::ValidateVideoInfo() {
 }
 
 MediaResult WMFVideoMFTManager::Init() {
+  AUTO_PROFILER_LABEL("WMFVideoMFTManager::Init", MEDIA_PLAYBACK);
   MediaResult result = ValidateVideoInfo();
   if (NS_FAILED(result)) {
     return result;
@@ -310,8 +314,8 @@ MediaResult WMFVideoMFTManager::InitInternal() {
           RESULT_DETAIL("Use VP8/VP9/AV1 MFT only if HW acceleration "
                         "is available."));
     }
-    Telemetry::Accumulate(Telemetry::MEDIA_DECODER_BACKEND_USED,
-                          uint32_t(media::MediaDecoderBackend::WMFSoftware));
+    glean::media::decoder_backend_used.AccumulateSingleSample(
+        uint32_t(media::MediaDecoderBackend::WMFSoftware));
   }
 
   LOG("Created a video decoder, useDxva=%s, streamType=%s, outputSubType=%s",
@@ -668,10 +672,18 @@ WMFVideoMFTManager::CreateBasicVideoFrame(IMFSample* aSample,
     return S_OK;
   }
 
-  RefPtr<layers::PlanarYCbCrImage> image =
-      new IMFYCbCrImage(buffer, twoDBuffer, mKnowsCompositor, mImageContainer);
-
-  VideoData::SetVideoDataToImage(image, mVideoInfo, b, pictureRegion, false);
+  RefPtr<layers::PlanarYCbCrImage> image;
+  RefPtr<ID3D11Device> device = gfx::DeviceManagerDx::Get()->GetImageDevice();
+  if (XRE_IsGPUProcess() && layers::FenceD3D11::IsSupported(device)) {
+    // Store YCbCr to 3 ID3D11Texture2Ds
+    image = new IMFYCbCrImage(buffer, twoDBuffer, mKnowsCompositor,
+                              mImageContainer);
+    VideoData::SetVideoDataToImage(image, mVideoInfo, b, pictureRegion, false);
+  } else {
+    // Store YCbCr to shmem
+    image = mImageContainer->CreatePlanarYCbCrImage();
+    VideoData::SetVideoDataToImage(image, mVideoInfo, b, pictureRegion, true);
+  }
 
   RefPtr<VideoData> v = VideoData::CreateFromImage(
       mVideoInfo.mDisplay, aStreamOffset, pts, duration, image.forget(), false,

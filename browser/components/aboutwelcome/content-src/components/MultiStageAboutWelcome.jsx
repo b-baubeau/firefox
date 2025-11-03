@@ -199,11 +199,12 @@ export const MultiStageAboutWelcome = props => {
   // multi select screen.
   const [activeMultiSelects, setActiveMultiSelects] = useState({});
 
-  // Save the active single select state for each screen as string value keyed
+  // Save the active single select state for each screen as an object keyed
   // by screen id. Similar to above, this allows us to remember the state of
   // each screen's single select picker when navigating back and forth between
-  // screens.
-  const [activeSingleSelects, setActiveSingleSelects] = useState({});
+  // screens, and allows us to have multiple single selects on a screen.
+  const [activeSingleSelectSelections, setActiveSingleSelectSelections] =
+    useState({});
 
   // Get the active theme so the rendering code can make it selected
   // by default.
@@ -249,31 +250,59 @@ export const MultiStageAboutWelcome = props => {
           const totalNumberOfScreens = screens.length;
           const isSingleScreen = totalNumberOfScreens === 1;
 
-          const setActiveMultiSelect = valueOrFn =>
-            setActiveMultiSelects(prevState => ({
-              ...prevState,
-              [currentScreen.id]:
-                typeof valueOrFn === "function"
-                  ? valueOrFn(prevState[currentScreen.id])
-                  : valueOrFn,
-            }));
-          const setScreenMultiSelects = valueOrFn =>
-            setMultiSelects(prevState => ({
-              ...prevState,
-              [currentScreen.id]:
-                typeof valueOrFn === "function"
-                  ? valueOrFn(prevState[currentScreen.id])
-                  : valueOrFn,
-            }));
+          const setActiveMultiSelect = (valueOrFn, multiSelectId) => {
+            setActiveMultiSelects(prevState => {
+              const currentScreenSelections = prevState[currentScreen.id] || {};
 
-          const setActiveSingleSelect = valueOrFn =>
-            setActiveSingleSelects(prevState => ({
-              ...prevState,
-              [currentScreen.id]:
-                typeof valueOrFn === "function"
-                  ? valueOrFn(prevState[currentScreen.id])
-                  : valueOrFn,
-            }));
+              return {
+                ...prevState,
+                [currentScreen.id]: {
+                  ...currentScreenSelections,
+                  [multiSelectId]:
+                    typeof valueOrFn === "function"
+                      ? valueOrFn(currentScreenSelections[multiSelectId])
+                      : valueOrFn,
+                },
+              };
+            });
+          };
+
+          const setScreenMultiSelects = (valueOrFn, multiSelectId) => {
+            setMultiSelects(prevState => {
+              const currentMultiSelects = prevState[currentScreen.id] || {};
+
+              return {
+                ...prevState,
+                [currentScreen.id]: {
+                  ...currentMultiSelects,
+                  [multiSelectId]:
+                    typeof valueOrFn === "function"
+                      ? valueOrFn(currentMultiSelects[multiSelectId])
+                      : valueOrFn,
+                },
+              };
+            });
+          };
+
+          const setActiveSingleSelectSelection = (
+            valueOrFn,
+            singleSelectId
+          ) => {
+            setActiveSingleSelectSelections(prevState => {
+              const currentScreenSelections = prevState[currentScreen.id] || {};
+
+              return {
+                ...prevState,
+                [currentScreen.id]: {
+                  ...currentScreenSelections,
+                  [singleSelectId]:
+                    typeof valueOrFn === "function"
+                      ? valueOrFn(prevState[currentScreen.id])
+                      : valueOrFn,
+                },
+              };
+            });
+          };
 
           return index === order ? (
             <WelcomeScreen
@@ -299,8 +328,10 @@ export const MultiStageAboutWelcome = props => {
               activeMultiSelect={activeMultiSelects[currentScreen.id]}
               setActiveMultiSelect={setActiveMultiSelect}
               autoAdvance={currentScreen.auto_advance}
-              activeSingleSelect={activeSingleSelects[currentScreen.id]}
-              setActiveSingleSelect={setActiveSingleSelect}
+              activeSingleSelectSelections={
+                activeSingleSelectSelections[currentScreen.id]
+              }
+              setActiveSingleSelectSelection={setActiveSingleSelectSelection}
               negotiatedLanguage={negotiatedLanguage}
               langPackInstallPhase={langPackInstallPhase}
               forceHideStepsIndicator={currentScreen.force_hide_steps_indicator}
@@ -310,6 +341,13 @@ export const MultiStageAboutWelcome = props => {
               }
               installedAddons={installedAddons}
               setInstalledAddons={setInstalledAddons}
+              addonId={props.addonId}
+              addonType={props.addonType}
+              addonName={props.addonName}
+              addonURL={props.addonURL}
+              addonIconURL={props.addonIconURL}
+              themeScreenshots={props.themeScreenshots}
+              isRtamo={currentScreen.content.isRtamo}
             />
           ) : null;
         })}
@@ -318,33 +356,53 @@ export const MultiStageAboutWelcome = props => {
   );
 };
 
-export const SecondaryCTA = props => {
-  const targetElement = props.position
-    ? `secondary_button_${props.position}`
-    : `secondary_button`;
-  let buttonStyling = props.content.secondary_button?.has_arrow_icon
+const renderSingleSecondaryCTAButton = ({
+  content,
+  button,
+  targetElement,
+  position,
+  handleAction,
+  activeMultiSelect,
+  isArrayItem,
+  index = null,
+}) => {
+  let buttonStyling = button?.has_arrow_icon
     ? `secondary arrow-icon`
     : `secondary`;
-  const isPrimary = props.content.secondary_button?.style === "primary";
+  const isPrimary = button?.style === "primary";
   const isTextLink =
-    !["split", "callout"].includes(props.content.position) &&
-    props.content.tiles?.type !== "addons-picker" &&
+    !["split", "callout"].includes(content.position) &&
+    content.tiles?.type !== "addons-picker" &&
     !isPrimary;
-  const isSplitButton =
-    props.content.submenu_button?.attached_to === targetElement;
+  const isSplitButton = content.submenu_button?.attached_to === targetElement;
+
   let className = "secondary-cta";
-  if (props.position) {
-    className += ` ${props.position}`;
+  if (position) {
+    className += ` ${position}`;
   }
   if (isSplitButton) {
     className += " split-button-container";
   }
+
   const isDisabled = React.useCallback(
-    disabledValue =>
-      disabledValue === "hasActiveMultiSelect"
-        ? !(props.activeMultiSelect?.length > 0)
-        : disabledValue,
-    [props.activeMultiSelect?.length]
+    disabledValue => {
+      if (disabledValue === "hasActiveMultiSelect") {
+        if (!activeMultiSelect) {
+          return true;
+        }
+
+        for (const key in activeMultiSelect) {
+          if (activeMultiSelect[key]?.length > 0) {
+            return false;
+          }
+        }
+
+        return true;
+      }
+
+      return disabledValue;
+    },
+    [activeMultiSelect]
   );
 
   if (isTextLink) {
@@ -352,32 +410,86 @@ export const SecondaryCTA = props => {
   }
 
   if (isPrimary) {
-    buttonStyling = props.content.secondary_button?.has_arrow_icon
-      ? `primary arrow-icon`
-      : `primary`;
+    buttonStyling = button?.has_arrow_icon ? `primary arrow-icon` : `primary`;
   }
 
+  // We have to provide handleAction with the expected action here,
+  // since the data doesn't actually exist in JSON content
+  const shimmedHandleAction = event => {
+    if (isArrayItem && button?.action) {
+      return handleAction(event, button.action);
+    }
+    return handleAction(event);
+  };
+
+  let buttonId = "secondary_button";
+  buttonId += index !== null ? `_${index}` : "";
+
   return (
-    <div className={className}>
-      <Localized text={props.content[targetElement].text}>
+    <div className={className} key={targetElement}>
+      <Localized text={button?.text}>
         <span />
       </Localized>
-      <Localized text={props.content[targetElement].label}>
+      <Localized text={button?.label}>
         <button
+          id={buttonId}
           className={buttonStyling}
           value={targetElement}
-          disabled={isDisabled(props.content.secondary_button?.disabled)}
-          onClick={props.handleAction}
+          disabled={isDisabled(button?.disabled)}
+          onClick={shimmedHandleAction}
         />
       </Localized>
       {isSplitButton ? (
-        <SubmenuButton
-          content={props.content}
-          handleAction={props.handleAction}
-        />
+        <SubmenuButton content={content} handleAction={handleAction} />
       ) : null}
     </div>
   );
+};
+
+export const SecondaryCTA = props => {
+  const { content, position } = props;
+
+  const targetElement = position
+    ? `secondary_button_${position}`
+    : "secondary_button";
+  const buttonData = content[targetElement];
+
+  if (!buttonData) {
+    return null;
+  }
+
+  if (Array.isArray(buttonData)) {
+    if (buttonData.length === 0) {
+      return null;
+    }
+
+    return (
+      <div className="secondary-buttons-top-container">
+        {buttonData.map((button, index) =>
+          renderSingleSecondaryCTAButton({
+            content,
+            button,
+            targetElement: `${targetElement}_${index}`,
+            position,
+            handleAction: props.handleAction,
+            activeMultiSelect: props.activeMultiSelect,
+            isArrayItem: true,
+            index,
+          })
+        )}
+      </div>
+    );
+  }
+
+  return renderSingleSecondaryCTAButton({
+    content,
+    button: buttonData,
+    targetElement,
+    position,
+    handleAction: props.handleAction,
+    activeMultiSelect: props.activeMultiSelect,
+    isArrayItem: false,
+  });
 };
 
 export const StepsIndicator = props => {
@@ -430,7 +542,10 @@ export class WelcomeScreen extends React.PureComponent {
           ...flowParams,
         };
       }
-      data = { ...data, extraParams: params };
+      data = {
+        ...data,
+        extraParams: { ...params, ...data?.extraParams },
+      };
     } else if (type === "OPEN_URL") {
       let url = new URL(data.args);
       addUtmParams(url, `${UTMTerm}-screen`);
@@ -444,24 +559,7 @@ export class WelcomeScreen extends React.PureComponent {
     return AboutWelcomeUtils.handleUserAction({ type, data });
   }
 
-  async handleAction(event) {
-    let { props } = this;
-    const value =
-      event.currentTarget.value ?? event.currentTarget.getAttribute("value");
-    const source = event.source || value;
-    let targetContent =
-      props.content[value] ||
-      props.content.tiles ||
-      props.content.languageSwitcher;
-
-    if (value === "submenu_button" && event.action) {
-      targetContent = { action: event.action };
-    }
-
-    if (!(targetContent && targetContent.action)) {
-      return;
-    }
-    // Send telemetry before waiting on actions
+  logTelemetry({ value, event, source, props }) {
     AboutWelcomeUtils.sendActionTelemetry(props.messageId, source, event.name);
 
     // Send additional telemetry if a messaging surface like feature callout is
@@ -470,8 +568,95 @@ export class WelcomeScreen extends React.PureComponent {
     if (value === "dismiss_button" && !event.name) {
       AboutWelcomeUtils.sendDismissTelemetry(props.messageId, source);
     }
+  }
 
-    let { action } = targetContent;
+  async handleMigrationIfNeeded(action, props) {
+    const hasMigrate = a =>
+      a.type === "SHOW_MIGRATION_WIZARD" ||
+      (a.type === "MULTI_ACTION" && a.data?.actions?.some(hasMigrate));
+
+    if (hasMigrate(action)) {
+      await window.AWWaitForMigrationClose();
+      AboutWelcomeUtils.sendActionTelemetry(props.messageId, "migrate_close");
+    }
+  }
+
+  applyThemeIfNeeded(action, event) {
+    if (!action.theme) {
+      return;
+    }
+
+    const themeToUse =
+      action.theme === "<event>"
+        ? event.currentTarget.value
+        : this.props.initialTheme || action.theme;
+
+    this.props.setActiveTheme(themeToUse);
+    window.AWSelectTheme(themeToUse);
+  }
+
+  handlePickerAction(value) {
+    const tileGroups = Array.isArray(this.props.content.tiles)
+      ? this.props.content.tiles
+      : [this.props.content.tiles];
+
+    for (const tile of tileGroups) {
+      if (!tile?.data) {
+        continue;
+      }
+
+      for (const opt of tile.data) {
+        if (opt.id === value) {
+          AboutWelcomeUtils.handleUserAction(opt.action);
+          return;
+        }
+      }
+    }
+  }
+
+  resolveActionFromContent(value, event, props) {
+    if (value === "submenu_button" && event.action) {
+      return event.action;
+    }
+
+    const { content } = props;
+    const targetContent =
+      content[value] || content.tiles || content.languageSwitcher;
+
+    if (!targetContent) {
+      return null;
+    }
+
+    if (Array.isArray(targetContent)) {
+      for (const tile of targetContent) {
+        const matchedTile = tile.data.find(t => t.id === value);
+        if (matchedTile?.action) {
+          return matchedTile.action;
+        }
+      }
+      return null;
+    }
+
+    return targetContent.action ?? null;
+  }
+
+  async handleAction(event, providedAction = null) {
+    const { props } = this;
+    const value =
+      event.currentTarget.value ?? event.currentTarget.getAttribute("value");
+    const source = event.source || value;
+
+    let action =
+      providedAction || this.resolveActionFromContent(value, event, props);
+
+    if (!action) {
+      console.error("Failed to resolve action");
+      return;
+    }
+
+    // Send telemetry before waiting on actions
+    this.logTelemetry({ value, event, source, props });
+
     action = JSON.parse(JSON.stringify(action));
 
     if (action.collectSelect) {
@@ -480,15 +665,12 @@ export class WelcomeScreen extends React.PureComponent {
 
     let actionResult;
     if (["OPEN_URL", "SHOW_FIREFOX_ACCOUNTS"].includes(action.type)) {
-      actionResult = this.handleOpenURL(
-        action,
-        props.flowParams,
-        props.UTMTerm
-      );
+      this.handleOpenURL(action, props.flowParams, props.UTMTerm);
     } else if (action.type) {
-      actionResult = action.needsAwait
-        ? await AboutWelcomeUtils.handleUserAction(action)
-        : AboutWelcomeUtils.handleUserAction(action);
+      let actionPromise = AboutWelcomeUtils.handleUserAction(action);
+      if (action.needsAwait) {
+        actionResult = await actionPromise;
+      }
       if (action.type === "FXA_SIGNIN_FLOW") {
         AboutWelcomeUtils.sendActionTelemetry(
           props.messageId,
@@ -496,46 +678,26 @@ export class WelcomeScreen extends React.PureComponent {
           "FXA_SIGNIN_FLOW"
         );
       }
-      // Wait until migration closes to complete the action
-      const hasMigrate = a =>
-        a.type === "SHOW_MIGRATION_WIZARD" ||
-        (a.type === "MULTI_ACTION" && a.data?.actions?.some(hasMigrate));
-      if (hasMigrate(action)) {
-        await window.AWWaitForMigrationClose();
-        AboutWelcomeUtils.sendActionTelemetry(props.messageId, "migrate_close");
+
+      if (action.type === "INSTALL_ADDON_FROM_URL") {
+        const url = props.addonURL;
+        if (!action.data) {
+          return;
+        }
+        // Set add-on url in action.data.url property from JSON
+        action.data = { ...action.data, url };
+
+        AboutWelcomeUtils.handleUserAction(action);
       }
+      // Wait until migration closes to complete the action
+      await this.handleMigrationIfNeeded(action, props);
     }
 
     // A special tiles.action.theme value indicates we should use the event's value vs provided value.
-    if (action.theme) {
-      let themeToUse =
-        action.theme === "<event>"
-          ? event.currentTarget.value
-          : this.props.initialTheme || action.theme;
-      this.props.setActiveTheme(themeToUse);
-      if (props.content.tiles?.category?.type === "wallpaper") {
-        const theme = themeToUse.split("-")?.[1];
-        let actionWallpaper = { ...props.content.tiles.category.action };
-        actionWallpaper.data.actions.forEach(async wpAction => {
-          if (wpAction.data.pref.name?.includes("dark")) {
-            wpAction.data.pref.value = `dark-${theme}`;
-          } else {
-            wpAction.data.pref.value = `light-${theme}`;
-          }
-          AboutWelcomeUtils.handleUserAction(actionWallpaper);
-        });
-      } else {
-        window.AWSelectTheme(themeToUse);
-      }
-    }
+    this.applyThemeIfNeeded(action, event);
 
     if (action.picker) {
-      let options = props.content.tiles.data;
-      options.forEach(opt => {
-        if (opt.id === value) {
-          AboutWelcomeUtils.handleUserAction(opt.action);
-        }
-      });
+      this.handlePickerAction(value);
     }
 
     // If the action has persistActiveTheme: true, we set the initial theme to the currently active theme
@@ -564,6 +726,15 @@ export class WelcomeScreen extends React.PureComponent {
 
     if (shouldDoBehavior(action.navigate)) {
       props.navigate();
+    }
+
+    // Used by FeatureCallout to advance screens by re-rendering the whole
+    // wrapper, updating anchor, page_event_listeners, etc. `navigate` only
+    // updates the inner content. Only implemented by FeatureCallout.
+    if (action.advance_screens) {
+      if (shouldDoBehavior(action.advance_screens.behavior ?? true)) {
+        window.AWAdvanceScreens?.(action.advance_screens);
+      }
     }
 
     if (shouldDoBehavior(action.dismiss)) {
@@ -595,27 +766,55 @@ export class WelcomeScreen extends React.PureComponent {
     // 2. checkbox action 2
     // 3. radio action
     // 4. CTA action (which perhaps depends on the radio action)
+    // Note, this order is only guaranteed if action.data has the
+    // `orderedExecution` flag set to true.
     let multiSelectActions = [];
-    for (const checkbox of props.content?.tiles?.data ?? []) {
-      let checkboxAction;
-      if (props.activeMultiSelect?.includes(checkbox.id)) {
-        checkboxAction = checkbox.checkedAction ?? checkbox.action;
-      } else {
-        checkboxAction = checkbox.uncheckedAction;
+
+    const processTile = (tile, tileIndex) => {
+      if (tile?.type !== "multiselect" || !Array.isArray(tile.data)) {
+        return;
       }
 
-      if (checkboxAction) {
-        multiSelectActions.push(checkboxAction);
+      const multiSelectId = `tile-${tileIndex}`;
+
+      const activeSelections = props.activeMultiSelect[multiSelectId] || [];
+
+      for (const checkbox of tile.data) {
+        let checkboxAction;
+        if (activeSelections.includes(checkbox.id)) {
+          checkboxAction = checkbox.checkedAction ?? checkbox.action;
+        } else {
+          checkboxAction = checkbox.uncheckedAction;
+        }
+
+        if (checkboxAction) {
+          multiSelectActions.push(checkboxAction);
+        }
+      }
+    };
+
+    // Process tiles (this may be a single tile object or an array consisting of
+    // tile objects)
+    if (props.content?.tiles) {
+      if (Array.isArray(props.content.tiles)) {
+        props.content.tiles.forEach(processTile);
+      } else {
+        // Handle case where tiles is a single tile object
+        processTile(props.content.tiles, 0);
       }
     }
+
+    // Prepend the collected multi-select actions to the CTA's actions array
     action.data.actions.unshift(...multiSelectActions);
 
-    // Send telemetry with selected checkbox ids
-    AboutWelcomeUtils.sendActionTelemetry(
-      props.messageId,
-      props.activeMultiSelect,
-      "SELECT_CHECKBOX"
-    );
+    for (const value of Object.values(props.activeMultiSelect)) {
+      // Send telemetry with selected checkbox ids
+      AboutWelcomeUtils.sendActionTelemetry(
+        props.messageId,
+        value.flat(),
+        "SELECT_CHECKBOX"
+      );
+    }
   }
 
   render() {
@@ -631,8 +830,10 @@ export class WelcomeScreen extends React.PureComponent {
         setScreenMultiSelects={this.props.setScreenMultiSelects}
         activeMultiSelect={this.props.activeMultiSelect}
         setActiveMultiSelect={this.props.setActiveMultiSelect}
-        activeSingleSelect={this.props.activeSingleSelect}
-        setActiveSingleSelect={this.props.setActiveSingleSelect}
+        activeSingleSelectSelections={this.props.activeSingleSelectSelections}
+        setActiveSingleSelectSelection={
+          this.props.setActiveSingleSelectSelection
+        }
         totalNumberOfScreens={this.props.totalNumberOfScreens}
         appAndSystemLocaleInfo={this.props.appAndSystemLocaleInfo}
         negotiatedLanguage={this.props.negotiatedLanguage}
@@ -647,6 +848,13 @@ export class WelcomeScreen extends React.PureComponent {
         forceHideStepsIndicator={this.props.forceHideStepsIndicator}
         ariaRole={this.props.ariaRole}
         aboveButtonStepsIndicator={this.props.aboveButtonStepsIndicator}
+        addonId={this.props.addonId}
+        addonType={this.props.addonType}
+        addonName={this.props.addonName}
+        addonURL={this.props.addonURL}
+        addonIconURL={this.props.addonIconURL}
+        themeScreenshots={this.props.themeScreenshots}
+        isRtamo={this.props.content.isRtamo}
       />
     );
   }

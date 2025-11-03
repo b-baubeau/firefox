@@ -11,18 +11,17 @@
 #include "js/loader/LoadedScript.h"          // JS::loader::LoadedScript
 #include "js/loader/ScriptKind.h"            // JS::loader::ScriptKind
 #include "js/loader/ScriptLoadRequest.h"     // JS::loader::ScriptLoadRequest
-#include "mozilla/RefPtr.h"                  // RefPtr
-#include "mozilla/WeakPtr.h"                 // SupportsWeakPtr
 #include "mozilla/CORSMode.h"                // mozilla::CORSMode
 #include "mozilla/MemoryReporting.h"         // MallocSizeOf
+#include "mozilla/RefPtr.h"                  // RefPtr
 #include "mozilla/SharedSubResourceCache.h"  // SharedSubResourceCache, SharedSubResourceCacheLoadingValueBase, SubResourceNetworkMetadataHolder
+#include "mozilla/WeakPtr.h"                 // SupportsWeakPtr
 #include "mozilla/dom/CacheExpirationTime.h"  // CacheExpirationTime
+#include "mozilla/dom/SRIMetadata.h"          // mozilla::dom::SRIMetadata
 #include "nsIMemoryReporter.h"  // nsIMemoryReporter, NS_DECL_NSIMEMORYREPORTER
-#include "nsIObserver.h"        // nsIObserver, NS_DECL_NSIOBSERVER
 #include "nsIPrincipal.h"       // nsIPrincipal
 #include "nsISupports.h"        // nsISupports, NS_DECL_ISUPPORTS
 #include "nsStringFwd.h"        // nsACString
-#include "mozilla/dom/SRIMetadata.h"  // mozilla::dom::SRIMetadata
 
 namespace mozilla {
 namespace dom {
@@ -38,7 +37,6 @@ class ScriptHashKey : public PLDHashEntryHdr {
   explicit ScriptHashKey(const ScriptHashKey& aKey)
       : PLDHashEntryHdr(),
         mURI(aKey.mURI),
-        mPrincipal(aKey.mPrincipal),
         mLoaderPrincipal(aKey.mLoaderPrincipal),
         mPartitionPrincipal(aKey.mPartitionPrincipal),
         mCORSMode(aKey.mCORSMode),
@@ -55,7 +53,6 @@ class ScriptHashKey : public PLDHashEntryHdr {
   ScriptHashKey(ScriptHashKey&& aKey)
       : PLDHashEntryHdr(),
         mURI(std::move(aKey.mURI)),
-        mPrincipal(std::move(aKey.mPrincipal)),
         mLoaderPrincipal(std::move(aKey.mLoaderPrincipal)),
         mPartitionPrincipal(std::move(aKey.mPartitionPrincipal)),
         mCORSMode(std::move(aKey.mCORSMode)),
@@ -87,15 +84,15 @@ class ScriptHashKey : public PLDHashEntryHdr {
     return nsURIHashKey::HashKey(aKey->mURI);
   }
 
-  nsIPrincipal* Principal() const { return mPrincipal; }
   nsIPrincipal* LoaderPrincipal() const { return mLoaderPrincipal; }
   nsIPrincipal* PartitionPrincipal() const { return mPartitionPrincipal; }
+
+  nsIURI* URI() const { return mURI; }
 
   enum { ALLOW_MEMMOVE = true };
 
  protected:
   const nsCOMPtr<nsIURI> mURI;
-  const nsCOMPtr<nsIPrincipal> mPrincipal;
   const nsCOMPtr<nsIPrincipal> mLoaderPrincipal;
   const nsCOMPtr<nsIPrincipal> mPartitionPrincipal;
   const CORSMode mCORSMode;
@@ -122,7 +119,7 @@ class ScriptLoadData final
       public nsISupports,
       public SharedSubResourceCacheLoadingValueBase<ScriptLoadData> {
  protected:
-  virtual ~ScriptLoadData() {}
+  ~ScriptLoadData() {}
 
  public:
   ScriptLoadData(ScriptLoader* aLoader,
@@ -179,15 +176,13 @@ struct SharedScriptCacheTraits {
 
 class SharedScriptCache final
     : public SharedSubResourceCache<SharedScriptCacheTraits, SharedScriptCache>,
-      public nsIMemoryReporter,
-      public nsIObserver {
+      public nsIMemoryReporter {
  public:
   using Base =
       SharedSubResourceCache<SharedScriptCacheTraits, SharedScriptCache>;
 
   NS_DECL_ISUPPORTS
   NS_DECL_NSIMEMORYREPORTER
-  NS_DECL_NSIOBSERVER
 
   SharedScriptCache();
   void Init();
@@ -196,9 +191,13 @@ class SharedScriptCache final
   // a sheet cache (loaders that are not owned by a document).
   static void LoadCompleted(SharedScriptCache*, ScriptLoadData&);
   using Base::LoadCompleted;
-  static void Clear(const Maybe<nsCOMPtr<nsIPrincipal>>& aPrincipal = Nothing(),
+  static void Clear(const Maybe<bool>& aChrome = Nothing(),
+                    const Maybe<nsCOMPtr<nsIPrincipal>>& aPrincipal = Nothing(),
                     const Maybe<nsCString>& aSchemelessSite = Nothing(),
-                    const Maybe<OriginAttributesPattern>& aPattern = Nothing());
+                    const Maybe<OriginAttributesPattern>& aPattern = Nothing(),
+                    const Maybe<nsCString>& aURL = Nothing());
+
+  static void PrepareForLastCC();
 
  protected:
   ~SharedScriptCache();

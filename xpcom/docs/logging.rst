@@ -174,7 +174,7 @@ preset. If no preset is selected, then a generic profiling preset is used,
 
 will profile the threads in the ``Media`` profiler preset, but will only log
 specific log modules (instead of the `long list
-<https://searchfox.org/mozilla-central/search?q="media-playback"&path=toolkit%2Fcontent%2FaboutLogging.js>`_
+<https://searchfox.org/mozilla-central/search?q="media-playback"&path=toolkit%2Fcontent%2FaboutLogging.mjs>`_
 in the ``media-playback`` preset). In addition, it disallows logging to a file.
 
 Enabling logging using environment variables
@@ -251,10 +251,6 @@ Enabling logging using preferences
 To adjust the logging after Firefox has started, you can set prefs under the
 ``logging.`` prefix. For example, setting ``logging.foo`` to ``3`` will set the log
 module ``foo`` to start logging at level 3.
-
-The MOZ_LOG syntax can be used directly as well, by setting the preference
-``logging.config.modules``. All modules can be used but only the special string
-`profilerstacks` is supported.
 
 A number of special prefs can be set as well, described in the table below:
 
@@ -560,6 +556,17 @@ So that ``console.shouldLog()`` only consider the level set by
 
   logger.debug("some debug info");
 
+
+Logging web page errors and warnings
+++++++++++++++++++++++++++++++++++++
+
+Any error or warning message sent to the ``nsConsoleService`` C++ class can be
+logged via the ``PageMessages`` module name.
+
+These messages are typically emitted via ``nsContentUtils::ReportToConsole*()``
+or ``nsContentUtils::LogMessageToConsole()`` methods.
+
+They includes any JavaScript exception and most DOM API warnings and errors.
 
 Console API levels
 ------------------

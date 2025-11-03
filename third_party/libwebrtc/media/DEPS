@@ -25,6 +25,9 @@ specific_include_rules = {
   ".*webrtc_video_engine\.h": [
     "+video/config",
   ],
+  ".*webrtc_video_engine\.cc": [
+    "+video/config",
+  ],
   ".*media_channel\.h": [
     "+video/config",
   ],
@@ -39,5 +42,5 @@ specific_include_rules = {
   ],
   ".*codec\.h": [
     "+absl/strings/str_format.h",
-  ]
+  ],
 }

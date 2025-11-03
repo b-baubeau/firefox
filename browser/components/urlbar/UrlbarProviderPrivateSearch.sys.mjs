@@ -23,26 +23,13 @@ ChromeUtils.defineESModuleGetters(lazy, {
 /**
  * Class used to create the provider.
  */
-class ProviderPrivateSearch extends UrlbarProvider {
+export class UrlbarProviderPrivateSearch extends UrlbarProvider {
   constructor() {
     super();
-    // Maps the open tabs by userContextId.
-    this.openTabs = new Map();
   }
 
   /**
-   * Returns the name of this provider.
-   *
-   * @returns {string} the name of this provider.
-   */
-  get name() {
-    return "PrivateSearch";
-  }
-
-  /**
-   * Returns the type of this provider.
-   *
-   * @returns {integer} one of the types from UrlbarUtils.PROVIDER_TYPE.*
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.PROFILE;
@@ -54,13 +41,12 @@ class ProviderPrivateSearch extends UrlbarProvider {
    * with this provider, to save on resources.
    *
    * @param {UrlbarQueryContext} queryContext The query context object
-   * @returns {boolean} Whether this provider should be invoked for the search.
    */
-  isActive(queryContext) {
+  async isActive(queryContext) {
     return (
       lazy.UrlbarSearchUtils.separatePrivateDefaultUIEnabled &&
       !queryContext.isPrivate &&
-      queryContext.tokens.length
+      !!queryContext.tokens.length
     );
   }
 
@@ -130,5 +116,3 @@ class ProviderPrivateSearch extends UrlbarProvider {
     addCallback(this, result);
   }
 }
-
-export var UrlbarProviderPrivateSearch = new ProviderPrivateSearch();

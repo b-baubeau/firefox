@@ -31,8 +31,9 @@ system there are two kind of writes:
 
  */
 
+use core::{fmt, iter, ops::Range};
+
 use smallvec::SmallVec;
-use std::{fmt, iter, ops::Range};
 
 mod buffer;
 mod texture;
@@ -220,7 +221,7 @@ where
     }
 
     // Returns an iterator over the uninitialized ranges in a query range.
-    pub(crate) fn uninitialized(&mut self, drain_range: Range<Idx>) -> UninitializedIter<Idx> {
+    pub(crate) fn uninitialized(&mut self, drain_range: Range<Idx>) -> UninitializedIter<'_, Idx> {
         let index = self
             .uninitialized_ranges
             .partition_point(|r| r.end <= drain_range.start);
@@ -232,7 +233,7 @@ where
     }
 
     // Drains uninitialized ranges in a query range.
-    pub(crate) fn drain(&mut self, drain_range: Range<Idx>) -> InitTrackerDrain<Idx> {
+    pub(crate) fn drain(&mut self, drain_range: Range<Idx>) -> InitTrackerDrain<'_, Idx> {
         let index = self
             .uninitialized_ranges
             .partition_point(|r| r.end <= drain_range.start);
@@ -280,7 +281,8 @@ impl InitTracker<u32> {
 
 #[cfg(test)]
 mod test {
-    use std::ops::Range;
+    use alloc::{vec, vec::Vec};
+    use core::ops::Range;
 
     type Tracker = super::InitTracker<u32>;
 

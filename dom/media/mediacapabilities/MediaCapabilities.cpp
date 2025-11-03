@@ -11,21 +11,20 @@
 #include <utility>
 
 #include "AllocationPolicy.h"
-#include "Benchmark.h"
-#include "DecoderBenchmark.h"
 #include "DecoderTraits.h"
+#include "MP4Decoder.h"
 #include "MediaInfo.h"
 #include "MediaRecorder.h"
-#include "MP4Decoder.h"
 #include "PDMFactory.h"
 #include "VPXDecoder.h"
+#include "WindowRenderer.h"
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/EMEUtils.h"
 #include "mozilla/SchedulerGroup.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/TaskQueue.h"
-#include "mozilla/dom/Document.h"
 #include "mozilla/dom/DOMMozPromiseRequestHolder.h"
+#include "mozilla/dom/Document.h"
 #include "mozilla/dom/MediaCapabilitiesBinding.h"
 #include "mozilla/dom/MediaKeySystemAccess.h"
 #include "mozilla/dom/MediaSource.h"
@@ -36,7 +35,6 @@
 #include "mozilla/dom/WorkerRef.h"
 #include "mozilla/layers/KnowsCompositor.h"
 #include "nsContentUtils.h"
-#include "WindowRenderer.h"
 
 static mozilla::LazyLogModule sMediaCapabilitiesLog("MediaCapabilities");
 
@@ -422,22 +420,6 @@ void MediaCapabilities::CreateMediaCapabilitiesDecodingInfo(
       continue;
     }
 
-// Early return for non-encrypted HEVC if the pref is off.
-#ifdef MOZ_WMF
-    if (MP4Decoder::IsHEVC(config->mMimeType) &&
-        StaticPrefs::media_wmf_hevc_enabled() != 1) {
-      MediaCapabilitiesDecodingInfo info;
-      info.mSupported = false;
-      info.mSmooth = false;
-      info.mPowerEfficient = false;
-      LOG("Pref is disabled : %s -> %s",
-          MediaDecodingConfigurationToStr(aConfiguration).get(),
-          MediaCapabilitiesInfoToStr(info).get());
-      aPromise->MaybeResolve(std::move(info));
-      return;
-    }
-#endif
-
     // On Windows, the MediaDataDecoder expects to be created on a thread
     // supporting MTA, which the main thread doesn't. So we use our task queue
     // to create such decoder and perform initialization.
@@ -479,7 +461,7 @@ void MediaCapabilities::CreateMediaCapabilitiesDecodingInfo(
           return AllocationWrapper::CreateDecoder(params, sVideoAllocPolicy)
               ->Then(
                   taskQueue, __func__,
-                  [taskQueue, frameRate, shouldResistFingerprinting,
+                  [taskQueue, shouldResistFingerprinting,
                    config = std::move(config)](
                       AllocationWrapper::AllocateDecoderPromise::
                           ResolveOrRejectValue&& aValue) mutable {
@@ -493,7 +475,7 @@ void MediaCapabilities::CreateMediaCapabilitiesDecodingInfo(
                     // efficient.
                     RefPtr<CapabilitiesPromise> p = decoder->Init()->Then(
                         taskQueue, __func__,
-                        [taskQueue, decoder, frameRate,
+                        [taskQueue, decoder,
                          shouldResistFingerprinting,
                          config = std::move(config)](
                             MediaDataDecoder::InitPromise::
@@ -510,39 +492,7 @@ void MediaCapabilities::CreateMediaCapabilitiesDecodingInfo(
                             p = CapabilitiesPromise::CreateAndResolve(std::move(info), __func__);
                           } else {
                             MOZ_ASSERT(config->IsVideo());
-                            if (StaticPrefs::media_mediacapabilities_from_database()) {
-                              nsAutoCString reason;
-                              bool powerEfficient =
-                                  decoder->IsHardwareAccelerated(reason);
-
-                              int32_t videoFrameRate = std::clamp<int32_t>(frameRate, 1, INT32_MAX);
-
-                              DecoderBenchmarkInfo benchmarkInfo{
-                                  config->mMimeType,
-                                  config->GetAsVideoInfo()->mImage.width,
-                                  config->GetAsVideoInfo()->mImage.height,
-                                  videoFrameRate, 8};
-
-                              p = DecoderBenchmark::Get(benchmarkInfo)->Then(
-                                  GetMainThreadSerialEventTarget(),
-                                  __func__,
-                                  [powerEfficient](int32_t score) {
-                                    // score < 0 means no entry found.
-                                    bool smooth = score < 0 || score >
-                                      StaticPrefs::
-                                        media_mediacapabilities_drop_threshold();
-                                    MediaCapabilitiesDecodingInfo info;
-                                    info.mSupported = true;
-                                    info.mSmooth = smooth;
-                                    info.mPowerEfficient = powerEfficient;
-                                    return CapabilitiesPromise::
-                                        CreateAndResolve(std::move(info), __func__);
-                                  },
-                                  [](nsresult rv) {
-                                    return CapabilitiesPromise::
-                                        CreateAndReject(rv, __func__);
-                                  });
-                            } else if (config->GetAsVideoInfo()->mImage.height < 480) {
+                            if (config->GetAsVideoInfo()->mImage.height < 480) {
                               // Assume that we can do stuff at 480p or less in
                               // a power efficient manner and smoothly. If
                               // greater than 480p we assume that if the video
@@ -559,28 +509,6 @@ void MediaCapabilities::CreateMediaCapabilitiesDecodingInfo(
                               bool smooth = true;
                               bool powerEfficient =
                                   decoder->IsHardwareAccelerated(reason);
-                              if (!powerEfficient &&
-                                  VPXDecoder::IsVP9(config->mMimeType)) {
-                                smooth = VP9Benchmark::IsVP9DecodeFast(
-                                    true /* default */);
-                                uint32_t fps =
-                                    VP9Benchmark::MediaBenchmarkVp9Fps();
-                                if (!smooth && fps > 0) {
-                                  // The VP9 estimizer decode a 1280x720 video.
-                                  // Let's adjust the result for the resolution
-                                  // and frame rate of what we actually want. If
-                                  // the result is twice that we need we assume
-                                  // it will be smooth.
-                                  const auto& videoConfig =
-                                      *config->GetAsVideoInfo();
-                                  double needed = ((1280.0 * 720.0) /
-                                                   (videoConfig.mImage.width *
-                                                    videoConfig.mImage.height) *
-                                                   fps) /
-                                                  frameRate;
-                                  smooth = needed > 2;
-                                }
-                              }
                               MediaCapabilitiesDecodingInfo info;
                               info.mSupported = true;
                               info.mSmooth = smooth;

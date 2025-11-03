@@ -14,6 +14,8 @@
 #include <tuple>
 
 #include "ds/LifoAlloc.h"
+#include "ds/SlimLinkedList.h"
+#include "gc/Allocator.h"
 #include "gc/GCEnum.h"
 #include "gc/GCProbes.h"
 #include "gc/Heap.h"
@@ -69,26 +71,19 @@ struct NurseryChunk;
 class HeapSlot;
 class JSONPrinter;
 class MapObject;
+class NurseryDecommitTask;
+class NurserySweepTask;
 class SetObject;
 class JS_PUBLIC_API Sprinter;
 
 namespace gc {
+
 class AutoGCSession;
 struct Cell;
 class GCSchedulingTunables;
+struct LargeBuffer;
 class StoreBuffer;
 class TenuringTracer;
-
-// A set of cells that need to be swept at the end of a minor GC,
-// represented as a linked list of ArenaCellSet structs extracted from a
-// WholeCellBuffer.
-struct CellSweepSet {
-  UniquePtr<LifoAlloc> storage_;
-  ArenaCellSet* head_ = nullptr;
-
-  // Fixup the tenured dependent strings stored in the ArenaCellSet list.
-  void sweep();
-};
 
 }  // namespace gc
 
@@ -148,18 +143,21 @@ class Nursery {
   // needed. Returns false in |isMalloced| if the allocation fails.
   //
   // Use the following API if the owning Cell is already known.
-  std::tuple<void*, bool> allocateBuffer(JS::Zone* zone, size_t nbytes,
-                                         arena_id_t arenaId);
+  std::tuple<void*, bool> allocNurseryOrMallocBuffer(JS::Zone* zone,
+                                                     size_t nbytes,
+                                                     arena_id_t arenaId);
+  void* allocateInternalBuffer(JS::Zone* zone, size_t nbytes);
 
-  // Like allocateBuffer, but returns nullptr if the buffer can't be allocated
-  // in the nursery.
+  // Like allocNurseryOrMallocBuffer, but returns nullptr if the buffer can't
+  // be allocated in the nursery.
   void* tryAllocateNurseryBuffer(JS::Zone* zone, size_t nbytes,
                                  arena_id_t arenaId);
 
   // Allocate a buffer for a given Cell, using the nursery if possible and
   // owner is in the nursery.
-  void* allocateBuffer(JS::Zone* zone, gc::Cell* owner, size_t nbytes,
-                       arena_id_t arenaId);
+  void* allocNurseryOrMallocBuffer(JS::Zone* zone, gc::Cell* owner,
+                                   size_t nbytes, arena_id_t arenaId);
+  void* allocateBuffer(JS::Zone* zone, gc::Cell* owner, size_t nbytes);
 
   // Allocate a zero-initialized buffer for a given zone, using the nursery if
   // possible. If the buffer isn't allocated in the nursery, the given arena is
@@ -174,11 +172,16 @@ class Nursery {
   void* allocateZeroedBuffer(gc::Cell* owner, size_t nbytes, arena_id_t arena);
 
   // Resize an existing buffer.
-  void* reallocateBuffer(JS::Zone* zone, gc::Cell* cell, void* oldBuffer,
-                         size_t oldBytes, size_t newBytes, arena_id_t arena);
+  void* reallocNurseryOrMallocBuffer(JS::Zone* zone, gc::Cell* cell,
+                                     void* oldBuffer, size_t oldBytes,
+                                     size_t newBytes, arena_id_t arena);
 
-  // Free an object buffer.
-  void freeBuffer(void* buffer, size_t nbytes);
+  // Resize an existing buffer.
+  void* reallocateBuffer(JS::Zone* zone, gc::Cell* cell, void* oldBuffer,
+                         size_t oldBytes, size_t newBytes);
+
+  // Free an existing buffer.
+  void freeBuffer(JS::Zone* zone, gc::Cell* cell, void* buffer, size_t bytes);
 
   // The maximum number of bytes allowed to reside in nursery buffers.
   static const size_t MaxNurseryBufferSize = 1024;
@@ -202,46 +205,51 @@ class Nursery {
 
   // Handle an external buffer when a cell is promoted. Updates the pointer to
   // the (possibly moved) buffer and returns whether it was moved.
+  // bytesUsed can be less than bytesCapacity if not all bytes need to be copied
+  // when the buffer is moved.
   enum WasBufferMoved : bool { BufferNotMoved = false, BufferMoved = true };
-  WasBufferMoved maybeMoveRawBufferOnPromotion(void** bufferp, gc::Cell* owner,
-                                               size_t nbytes, MemoryUse use,
-                                               arena_id_t arena);
+  WasBufferMoved maybeMoveRawNurseryOrMallocBufferOnPromotion(
+      void** bufferp, gc::Cell* owner, size_t bytesUsed, size_t bytesCapacity,
+      MemoryUse use, arena_id_t arena);
   template <typename T>
-  WasBufferMoved maybeMoveBufferOnPromotion(T** bufferp, gc::Cell* owner,
-                                            size_t nbytes, MemoryUse use,
-                                            arena_id_t arena) {
-    return maybeMoveRawBufferOnPromotion(reinterpret_cast<void**>(bufferp),
-                                         owner, nbytes, use, arena);
+  WasBufferMoved maybeMoveNurseryOrMallocBufferOnPromotion(
+      T** bufferp, gc::Cell* owner, size_t bytesUsed, size_t bytesCapacity,
+      MemoryUse use, arena_id_t arena) {
+    return maybeMoveRawNurseryOrMallocBufferOnPromotion(
+        reinterpret_cast<void**>(bufferp), owner, bytesUsed, bytesCapacity, use,
+        arena);
   }
   template <typename T>
+  WasBufferMoved maybeMoveNurseryOrMallocBufferOnPromotion(T** bufferp,
+                                                           gc::Cell* owner,
+                                                           size_t nbytes,
+                                                           MemoryUse use) {
+    return maybeMoveNurseryOrMallocBufferOnPromotion(bufferp, owner, nbytes,
+                                                     nbytes, use, MallocArena);
+  }
+
+  WasBufferMoved maybeMoveRawBufferOnPromotion(void** bufferp, gc::Cell* owner,
+                                               size_t nbytes);
+  template <typename T>
   WasBufferMoved maybeMoveBufferOnPromotion(T** bufferp, gc::Cell* owner,
-                                            size_t nbytes, MemoryUse use) {
-    return maybeMoveBufferOnPromotion(bufferp, owner, nbytes, use, MallocArena);
+                                            size_t nbytes) {
+    return maybeMoveRawBufferOnPromotion(reinterpret_cast<void**>(bufferp),
+                                         owner, nbytes);
   }
 
   // Register a malloced buffer that is held by a nursery object, which
   // should be freed at the end of a minor GC. Buffers are unregistered when
   // their owning objects are tenured.
   [[nodiscard]] bool registerMallocedBuffer(void* buffer, size_t nbytes);
+  void registerBuffer(void* buffer, size_t nbytes);
 
   // Mark a malloced buffer as no longer needing to be freed.
-  void removeMallocedBuffer(void* buffer, size_t nbytes) {
-    MOZ_ASSERT(!JS::RuntimeHeapIsMinorCollecting());
-    MOZ_ASSERT(toSpace.mallocedBuffers.has(buffer));
-    MOZ_ASSERT(nbytes > 0);
-    MOZ_ASSERT(toSpace.mallocedBufferBytes >= nbytes);
-    toSpace.mallocedBuffers.remove(buffer);
-    toSpace.mallocedBufferBytes -= nbytes;
-  }
+  inline void removeMallocedBuffer(void* buffer, size_t nbytes);
 
   // Mark a malloced buffer as no longer needing to be freed during minor
   // GC. There's no need to account for the size here since all remaining
   // buffers will soon be freed.
-  void removeMallocedBufferDuringMinorGC(void* buffer) {
-    MOZ_ASSERT(JS::RuntimeHeapIsMinorCollecting());
-    MOZ_ASSERT(fromSpace.mallocedBuffers.has(buffer));
-    fromSpace.mallocedBuffers.remove(buffer);
-  }
+  inline void removeMallocedBufferDuringMinorGC(void* buffer);
 
   [[nodiscard]] bool addedUniqueIdToCell(gc::Cell* cell) {
     MOZ_ASSERT(IsInsideNursery(cell));
@@ -338,7 +346,12 @@ class Nursery {
     return setsWithNurseryIterators_.append(obj);
   }
 
+  void joinSweepTask();
   void joinDecommitTask();
+
+#ifdef DEBUG
+  bool sweepTaskIsIdle();
+#endif
 
   mozilla::TimeStamp collectionStartTime() {
     return startTimes_[ProfileKey::Total];
@@ -355,11 +368,12 @@ class Nursery {
 
   bool shouldTenureEverything(JS::GCReason reason);
 
-  inline bool inCollectedRegion(gc::Cell* cell) const;
+  inline bool inCollectedRegion(const gc::Cell* cell) const;
   inline bool inCollectedRegion(void* ptr) const;
 
   void trackMallocedBufferOnPromotion(void* buffer, gc::Cell* owner,
                                       size_t nbytes, MemoryUse use);
+  void trackBufferOnPromotion(void* buffer, gc::Cell* owner, size_t nbytes);
   void trackTrailerOnPromotion(void* buffer, gc::Cell* owner, size_t nbytes,
                                size_t overhead, MemoryUse use);
 
@@ -371,6 +385,8 @@ class Nursery {
   size_t sizeOfMallocedBlockCache(mozilla::MallocSizeOf mallocSizeOf) const {
     return mallocedBlockCache_.sizeOfExcludingThis(mallocSizeOf);
   }
+
+  inline void addMallocedBufferBytes(size_t nbytes);
 
   mozilla::TimeStamp lastCollectionEndTime() const;
 
@@ -420,8 +436,6 @@ class Nursery {
            (maxChunkCount() - currentChunk() - 1) * gc::ChunkSize;
   }
 
-  inline void addMallocedBufferBytes(size_t nbytes);
-
   // Calculate the promotion rate of the most recent minor GC.
   // The valid_for_tenuring parameter is used to return whether this
   // promotion rate is accurate enough (the nursery was full enough) to be
@@ -460,7 +474,8 @@ class Nursery {
   const js::gc::GCSchedulingTunables& tunables() const;
 
   void getAllocFlagsForZone(JS::Zone* zone, bool* allocObjectsOut,
-                            bool* allocStringsOut, bool* allocBigIntsOut);
+                            bool* allocStringsOut, bool* allocBigIntsOut,
+                            bool* allocGetterSettersOut);
   void updateAllZoneAllocFlags();
   void updateAllocFlagsForZone(JS::Zone* zone);
   void discardCodeAndSetJitFlagsForZone(JS::Zone* zone);
@@ -504,8 +519,7 @@ class Nursery {
   bool checkForwardingPointerInsideNursery(void* ptr);
 #endif
 
-  // Updates pointers to nursery objects that have been tenured and discards
-  // pointers to objects that have been freed.
+  // Discard pointers to objects that have been freed.
   void sweep();
 
   // In a minor GC, resets the start and end positions, the current chunk and
@@ -520,8 +534,7 @@ class Nursery {
 
   void sweepStringsWithBuffer();
 
-  // Allocate a buffer for a given zone, using the nursery if possible.
-  void* allocateBuffer(JS::Zone* zone, size_t nbytes);
+  void sweepBuffers();
 
   // Get per-space size limits.
   size_t maxSpaceSize() const;
@@ -539,6 +552,9 @@ class Nursery {
   // vector. Shrinks the vector but does not update maxChunkCount().
   void freeChunksFrom(Space& space, unsigned firstFreeChunk);
 
+  // During a semispace nursery collection, return whether a cell in fromspace
+  // was in the tospace of the previous collection, meaning that it should be
+  // tenured in this collection.
   inline bool shouldTenure(gc::Cell* cell);
 
   void sendTelemetry(JS::GCReason reason, mozilla::TimeDuration totalTime,
@@ -585,7 +601,7 @@ class Nursery {
     uint32_t startChunk_ = 0;
     uintptr_t startPosition_ = 0;
 
-    // The set of malloced-allocated buffers owned by nursery objects. Any
+    // The set of malloc-allocated buffers owned by nursery objects. Any
     // buffers that do not belong to a promoted thing at the end of a minor GC
     // must be freed.
     BufferSet mallocedBuffers;
@@ -707,8 +723,6 @@ class Nursery {
       HashMap<void*, void*, PointerHasher<void*>, SystemAllocPolicy>;
   ForwardedBufferMap forwardedBuffers;
 
-  gc::CellSweepSet cellsToSweep;
-
   // When we assign a unique id to cell in the nursery, that almost always
   // means that the cell will be in a hash table, and thus, held live,
   // automatically moving the uid from the nursery to its new home in
@@ -751,6 +765,7 @@ class Nursery {
       Vector<mozilla::StringBuffer*, 8, SystemAllocPolicy>;
   StringBufferVector stringBuffersToReleaseAfterMinorGC_;
 
+  UniquePtr<NurserySweepTask> sweepTask;
   UniquePtr<NurseryDecommitTask> decommitTask;
 
   // A cache of small C++-heap allocated blocks associated with this Nursery.

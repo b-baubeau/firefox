@@ -141,7 +141,7 @@ function getPingMarkerString(aPing) {
  * @return {Promise} A promise resolved when the ping is saved.
  */
 function savePing(aPing) {
-  let startTime = Cu.now();
+  let startTime = ChromeUtils.now();
   let promise = lazy.TelemetryStorage.savePendingPing(aPing);
   promise.then(() => {
     ChromeUtils.addProfilerMarker(
@@ -896,9 +896,7 @@ export var TelemetrySendImpl = {
       const ageInDays = Utils.millisecondsToDays(
         Math.abs(now.getTime() - pingInfo.lastModificationDate)
       );
-      Services.telemetry
-        .getHistogramById("TELEMETRY_PENDING_PINGS_AGE")
-        .add(ageInDays);
+      Glean.telemetry.pendingPingsAge.accumulateSingleSample(ageInDays);
     }
   },
 
@@ -1262,12 +1260,13 @@ export var TelemetrySendImpl = {
         isPersisted
     );
 
-    let sendId = success ? "TELEMETRY_SEND_SUCCESS" : "TELEMETRY_SEND_FAILURE";
-    let hsend = Services.telemetry.getHistogramById(sendId);
-    let hsuccess = Services.telemetry.getHistogramById("TELEMETRY_SUCCESS");
-
-    hsend.add(Utils.monotonicNow() - startTime);
-    hsuccess.add(success);
+    let time = Utils.monotonicNow() - startTime;
+    if (success) {
+      Glean.telemetry.sendSuccess.accumulateSingleSample(time);
+    } else {
+      Glean.telemetry.sendFailure.accumulateSingleSample(time);
+    }
+    Glean.telemetry.success[success ? "true" : "false"].add();
 
     if (!success) {
       // Let the scheduler know about send failures for triggering backoff timeouts.
@@ -1357,9 +1356,9 @@ export var TelemetrySendImpl = {
       JSON.stringify(networkPayload)
     );
 
-    Services.telemetry
-      .getHistogramById("TELEMETRY_STRINGIFY")
-      .add(Utils.monotonicNow() - startTime);
+    Glean.telemetry.stringify.accumulateSingleSample(
+      Utils.monotonicNow() - startTime
+    );
 
     let payloadStream = Cc[
       "@mozilla.org/io/string-input-stream;1"
@@ -1377,12 +1376,10 @@ export var TelemetrySendImpl = {
         "_doPing - submitted ping exceeds the size limit, size: " +
           compressedPingSizeBytes
       );
-      Services.telemetry
-        .getHistogramById("TELEMETRY_PING_SIZE_EXCEEDED_SEND")
-        .add();
-      Services.telemetry
-        .getHistogramById("TELEMETRY_DISCARDED_SEND_PINGS_SIZE_MB")
-        .add(Math.floor(compressedPingSizeBytes / 1024 / 1024));
+      Glean.telemetry.pingSizeExceededSend.add(1);
+      Glean.telemetry.discardedSendPingsSize.accumulate(
+        Math.floor(compressedPingSizeBytes / 1024 / 1024)
+      );
       // We don't need to call |request.abort()| as it was not sent yet.
       this._pendingPingRequests.delete(id);
 
@@ -1390,16 +1387,16 @@ export var TelemetrySendImpl = {
       return { promise: lazy.TelemetryStorage.removePendingPing(id) };
     }
 
-    Services.telemetry
-      .getHistogramById("TELEMETRY_COMPRESS")
-      .add(Utils.monotonicNow() - startTime);
+    Glean.telemetry.compress.accumulateSingleSample(
+      Utils.monotonicNow() - startTime
+    );
     request.sendInputStream(payloadStream);
 
     return { payloadStream };
   },
 
   _doPing(ping, id, isPersisted) {
-    let startTime = Cu.now();
+    let startTime = ChromeUtils.now();
 
     if (!this.sendingEnabled(ping)) {
       // We can't send the pings to the server, so don't try to.
@@ -1410,12 +1407,8 @@ export var TelemetrySendImpl = {
     if (this._tooLateToSend) {
       // Too late to send now. Reject so we pend the ping to send it next time.
       this._log.trace("_doPing - Too late to send ping " + ping.id);
-      Services.telemetry
-        .getHistogramById("TELEMETRY_SEND_FAILURE_TYPE")
-        .add("eTooLate");
-      Services.telemetry
-        .getKeyedHistogramById("TELEMETRY_SEND_FAILURE_TYPE_PER_PING")
-        .add(ping.type, "eTooLate");
+      Glean.telemetry.sendFailureType.eTooLate.add(1);
+      Glean.telemetry.sendFailureTypePerPing.get(ping.type, "eTooLate").add(1);
       return Promise.reject();
     }
 
@@ -1504,12 +1497,8 @@ export var TelemetrySendImpl = {
 
       lazy.TelemetryHealthPing.recordSendFailure(failure);
 
-      Services.telemetry
-        .getHistogramById("TELEMETRY_SEND_FAILURE_TYPE")
-        .add(failure);
-      Services.telemetry
-        .getKeyedHistogramById("TELEMETRY_SEND_FAILURE_TYPE_PER_PING")
-        .add(ping.type, failure);
+      Glean.telemetry.sendFailureType[failure].add(1);
+      Glean.telemetry.sendFailureTypePerPing.get(ping.type, failure).add(1);
 
       this._log.error(
         "_doPing - error making request to " + url + ": " + failure
@@ -1536,9 +1525,7 @@ export var TelemetrySendImpl = {
             status +
             " - ping request broken?"
         );
-        Services.telemetry
-          .getHistogramById("TELEMETRY_PING_EVICTED_FOR_SERVER_ERRORS")
-          .add();
+        Glean.telemetry.pingEvictedForServerErrors.add(1);
         // TODO: we should handle this better, but for now we should avoid resubmitting
         // broken requests by pretending success.
         success = true;

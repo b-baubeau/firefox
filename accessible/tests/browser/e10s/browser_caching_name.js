@@ -25,7 +25,7 @@ const ARIARule = [{ attr: "aria-labelledby" }, { attr: "aria-label" }];
 const HTMLControlHeadRule = [...ARIARule, { elm: "label" }];
 const rules = {
   CSSContent: [{ elm: "style" }, { fromsubtree: true }],
-  HTMLARIAGridCell: [...ARIARule, { fromsubtree: true }, { attr: "title" }],
+  HTMLCell: [...ARIARule, { fromsubtree: true }, { attr: "title" }],
   HTMLControl: [
     ...HTMLControlHeadRule,
     { fromsubtree: true },
@@ -227,7 +227,7 @@ const markupTests = [
   },
   {
     id: "tc",
-    ruleset: "HTMLElm",
+    ruleset: "HTMLCell",
     markup: `
     <span id="l1">test2</span>
     <span id="l2">test3</span>
@@ -246,11 +246,16 @@ const markupTests = [
         </td>
       </tr>
     </table>`,
-    expected: ["test2 test3", "test1", "test5"],
+    expected: [
+      "test2 test3",
+      "test1",
+      "This is a paragraph This is a link \u2022 This is a list",
+      "test5",
+    ],
   },
   {
     id: "gc",
-    ruleset: "HTMLARIAGridCell",
+    ruleset: "HTMLCell",
     markup: `
     <span id="l1">test2</span>
     <span id="l2">test3</span>
@@ -515,7 +520,7 @@ addAccessibleTask(
  */
 addAccessibleTask(
   `
-<button id="button" aria-labelledby="label">
+<button id="button" aria-labelledby="label"></button>
 <div id="label" hidden>a</div>
   `,
   async function (browser, docAcc) {
@@ -528,6 +533,13 @@ addAccessibleTask(
     });
     await nameChanged;
     testName(button, "c");
+    info("Change label text node's data");
+    nameChanged = waitForEvent(EVENT_NAME_CHANGE, button);
+    await invokeContentTask(browser, [], () => {
+      content.document.getElementById("label").firstChild.data = "d";
+    });
+    await nameChanged;
+    testName(button, "d");
     info("Prepending text node to label");
     nameChanged = waitForEvent(EVENT_NAME_CHANGE, button);
     await invokeContentTask(browser, [], () => {
@@ -536,7 +548,7 @@ addAccessibleTask(
         .prepend(content.document.createTextNode("b"));
     });
     await nameChanged;
-    testName(button, "bc");
+    testName(button, "bd");
   },
   { chrome: true, topLevel: true, iframe: true, remoteIframe: true }
 );

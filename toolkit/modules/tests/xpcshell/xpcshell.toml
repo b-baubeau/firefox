@@ -40,6 +40,7 @@ skip-if = [
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64'", # osx: Bug 1550141
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # osx: Bug 1550141
   "os == 'mac' && os_version == '14.70' && processor == 'x86_64'", # Bug 1929423
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # osx: Bug 1550141
 ]
 
 ["test_E10SUtils_getRemoteTypeForURIObject.js"]
@@ -86,8 +87,6 @@ skip-if = ["os == 'android'"]
 
 ["test_ObjectUtils.js"]
 
-["test_ObjectUtils_strict.js"]
-
 ["test_PermissionsUtils.js"]
 
 ["test_Preferences.js"]
@@ -119,7 +118,10 @@ tags = "os_integration"
 ["test_jsesc.js"]
 
 ["test_osKeyStore.js"]
-skip-if = ["os == 'mac' && os_version == '11.20' && arch == 'aarch64'"] # bug 1729538
+skip-if = [
+  "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # bug 1729538
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # bug 1729538
+]
 tags = "os_integration"
 
 ["test_propertyListsUtils.js"]

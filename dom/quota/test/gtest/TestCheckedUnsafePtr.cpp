@@ -2,13 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "mozilla/dom/quota/CheckedUnsafePtr.h"
-
-#include "gtest/gtest.h"
-
 #include <memory>
 #include <type_traits>
 #include <utility>
+
+#include "gtest/gtest.h"
+#include "mozilla/dom/quota/CheckedUnsafePtr.h"
 #include "mozilla/fallible.h"
 
 using namespace mozilla;
@@ -56,7 +55,9 @@ class CheckedUnsafePtrTest : public ::testing::Test {
 };
 
 TEST_F(CheckedUnsafePtrTest, PointeeWithNoCheckedUnsafePtrs) {
-  { DerivedPointee pointee{mPassedCheck}; }
+  {
+    DerivedPointee pointee{mPassedCheck};
+  }
   ASSERT_TRUE(mPassedCheck);
 }
 
@@ -86,6 +87,23 @@ TYPED_TEST_P(TypedCheckedUnsafePtrTest, CheckedUnsafePtrCopyAssigned) {
   {
     DerivedPointee pointee{this->mPassedCheck};
     CheckedUnsafePtr<TypeParam> ptr1 = &pointee;
+    CheckedUnsafePtr<TypeParam> ptr2;
+    ptr2 = ptr1;
+  }
+  ASSERT_TRUE(this->mPassedCheck);
+}
+
+TYPED_TEST_P(TypedCheckedUnsafePtrTest, CheckedUnsafePtrNullptrAssigned) {
+  {
+    CheckedUnsafePtr<TypeParam> ptr = nullptr;
+  }
+  ASSERT_TRUE(this->mPassedCheck);
+}
+
+TYPED_TEST_P(TypedCheckedUnsafePtrTest,
+             CheckedUnsafePtrNullCheckedUnsafePtrAssigned) {
+  {
+    CheckedUnsafePtr<TypeParam> ptr1(nullptr);
     CheckedUnsafePtr<TypeParam> ptr2;
     ptr2 = ptr1;
   }
@@ -136,6 +154,8 @@ REGISTER_TYPED_TEST_SUITE_P(TypedCheckedUnsafePtrTest,
                             PointeeWithOneCheckedUnsafePtr,
                             CheckedUnsafePtrCopyConstructed,
                             CheckedUnsafePtrCopyAssigned,
+                            CheckedUnsafePtrNullptrAssigned,
+                            CheckedUnsafePtrNullCheckedUnsafePtrAssigned,
                             PointeeWithOneDanglingCheckedUnsafePtr,
                             PointeeWithOneCopiedDanglingCheckedUnsafePtr,
                             PointeeWithOneCopyAssignedDanglingCheckedUnsafePtr);

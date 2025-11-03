@@ -28,6 +28,7 @@
 #include "js/AllocationRecording.h"
 #include "js/BuildId.h"  // JS::BuildIdOp
 #include "js/Context.h"
+#include "js/DOMEventDispatch.h"
 #include "js/experimental/CTypes.h"     // JS::CTypesActivityCallback
 #include "js/friend/StackLimits.h"      // js::ReportOverRecursed
 #include "js/friend/UsageStatistics.h"  // JSAccumulateTelemetryDataCallback
@@ -311,6 +312,17 @@ class HasSeenObjectEmulateUndefinedFuse : public js::InvalidatingRuntimeFuse {
   virtual void popFuse(JSContext* cx) override;
 };
 
+class HasSeenArrayExceedsInt32LengthFuse : public js::InvalidatingRuntimeFuse {
+  virtual const char* name() override {
+    return "HasSeenArrayExceedsInt32LengthFuse";
+  }
+
+  virtual bool checkInvariant(JSContext* cx) override { return true; }
+
+ public:
+  virtual void popFuse(JSContext* cx) override;
+};
+
 }  // namespace js
 
 struct JSRuntime {
@@ -469,6 +481,9 @@ struct JSRuntime {
   js::MainThreadData<JSSizeOfIncludingThisCompartmentCallback>
       sizeOfIncludingThisCompartmentCallback;
 
+  /* DOM event dispatch callback for testing. */
+  js::MainThreadData<JS::DispatchDOMEventCallback> dispatchDOMEventCallback;
+
   /* Callback for creating ubi::Nodes representing DOM node objects. Set by
    * JS::ubi::SetConstructUbiNodeForDOMObjectCallback. Refer to
    * js/public/UbiNode.h.
@@ -524,6 +539,39 @@ struct JSRuntime {
                     js::DefaultHasher<JSAtom*>, js::SystemAllocPolicy>>
       selfHostScriptMap;
 
+  struct JitCacheKey {
+    JitCacheKey(JSAtom* name, bool isDebuggee)
+        : name(name), isDebuggee(isDebuggee) {}
+
+    js::PreBarriered<JSAtom*> name;
+    bool isDebuggee;
+
+    void trace(JSTracer* trc) {
+      TraceNullableEdge(trc, &name, "JitCacheKey::name");
+    }
+  };
+
+  struct JitCacheKeyHasher : public js::DefaultHasher<JitCacheKey> {
+    using PreBarrieredAtomHasher = DefaultHasher<js::PreBarriered<JSAtom*>>;
+
+    static js::HashNumber hash(const Lookup& key) {
+      return mozilla::HashGeneric(key.name->hash(), key.isDebuggee);
+    }
+
+    static bool match(const JitCacheKey& key, const Lookup& lookup) {
+      return PreBarrieredAtomHasher::match(key.name, lookup.name) &&
+             key.isDebuggee == lookup.isDebuggee;
+    }
+  };
+
+  // A cache for a self-hosted function's JitCode (managed through a
+  // BaselineScript) keyed by script name and debuggee status.
+  js::MainThreadData<js::GCHashMap<JitCacheKey, js::jit::BaselineScript*,
+                                   JitCacheKeyHasher, js::SystemAllocPolicy>>
+      selfHostJitCache;
+
+  void clearSelfHostedJitCache();
+
  private:
   /* Gecko profiling metadata */
   js::UnprotectedData<js::GeckoProfilerRuntime> geckoProfiler_;
@@ -548,6 +596,9 @@ struct JSRuntime {
  public:
   void setTrustedPrincipals(const JSPrincipals* p) { trustedPrincipals_ = p; }
   const JSPrincipals* trustedPrincipals() const { return trustedPrincipals_; }
+
+  void commitPendingWrapperPreservations();
+  void commitPendingWrapperPreservations(JS::Zone* zone);
 
   js::MainThreadData<const JSWrapObjectCallbacks*> wrapObjectCallbacks;
   js::MainThreadData<js::PreserveWrapperCallback> preserveWrapperCallback;
@@ -959,26 +1010,31 @@ struct JSRuntime {
  private:
   // Settings for how helper threads can be used.
   mozilla::Atomic<bool, mozilla::SequentiallyConsistent>
-      offthreadIonCompilationEnabled_;
+      offthreadBaselineCompilationEnabled_;
   mozilla::Atomic<bool, mozilla::SequentiallyConsistent>
-      parallelParsingEnabled_;
+      offthreadIonCompilationEnabled_;
 
   js::MainThreadData<bool> autoWritableJitCodeActive_;
 
  public:
   // Note: these values may be toggled dynamically (in response to about:config
   // prefs changing).
+  void setOffthreadBaselineCompilationEnabled(bool value) {
+    offthreadBaselineCompilationEnabled_ = value;
+  }
+  bool canUseOffthreadBaselineCompilation() const {
+    return offthreadBaselineCompilationEnabled_;
+  }
   void setOffthreadIonCompilationEnabled(bool value) {
     offthreadIonCompilationEnabled_ = value;
+  }
+  void setOffthreadCompilationEnabled(bool value) {
+    setOffthreadBaselineCompilationEnabled(value);
+    setOffthreadIonCompilationEnabled(value);
   }
   bool canUseOffthreadIonCompilation() const {
     return offthreadIonCompilationEnabled_;
   }
-  void setParallelParsingEnabled(bool value) {
-    parallelParsingEnabled_ = value;
-  }
-  bool canUseParallelParsing() const { return parallelParsingEnabled_; }
-
   void toggleAutoWritableJitCodeActive(bool b) {
     MOZ_ASSERT(autoWritableJitCodeActive_ != b,
                "AutoWritableJitCode should not be nested.");
@@ -1043,17 +1099,12 @@ struct JSRuntime {
   // for use.
   js::MainThreadData<uint32_t> moduleAsyncEvaluatingPostOrder;
 
-  // The implementation-defined abstract operation HostResolveImportedModule.
-  js::MainThreadData<JS::ModuleResolveHook> moduleResolveHook;
+  // The implementation-defined abstract operation HostLoadImportedModule.
+  js::MainThreadData<JS::ModuleLoadHook> moduleLoadHook;
 
   // A hook that implements the abstract operations
   // HostGetImportMetaProperties and HostFinalizeImportMeta.
   js::MainThreadData<JS::ModuleMetadataHook> moduleMetadataHook;
-
-  // A hook that implements the abstract operation
-  // HostImportModuleDynamically. This is also used to enable/disable dynamic
-  // module import and can accessed by off-thread parsing.
-  mozilla::Atomic<JS::ModuleDynamicImportHook> moduleDynamicImportHook;
 
   // Hooks called when script private references are created and destroyed.
   js::MainThreadData<JS::ScriptPrivateReferenceHook> scriptPrivateAddRefHook;
@@ -1109,6 +1160,9 @@ struct JSRuntime {
 
   js::MainThreadData<js::HasSeenObjectEmulateUndefinedFuse>
       hasSeenObjectEmulateUndefinedFuse;
+
+  js::MainThreadData<js::HasSeenArrayExceedsInt32LengthFuse>
+      hasSeenArrayExceedsInt32LengthFuse;
 };
 
 namespace js {

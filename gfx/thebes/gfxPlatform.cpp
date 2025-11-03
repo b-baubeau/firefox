@@ -36,8 +36,7 @@
 #include "mozilla/StaticPrefs_privacy.h"
 #include "mozilla/StaticPrefs_webgl.h"
 #include "mozilla/StaticPrefs_widget.h"
-#include "mozilla/Telemetry.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/GfxMetrics.h"
 #include "mozilla/TimeStamp.h"
 #include "mozilla/Unused.h"
 #include "mozilla/IntegerPrintfMacros.h"
@@ -78,6 +77,7 @@
 
 #if defined(XP_WIN)
 #  include "gfxWindowsPlatform.h"
+#  include "mozilla/layers/CompositeProcessD3D11FencesHolderMap.h"
 #  include "mozilla/widget/WinWindowOcclusionTracker.h"
 #elif defined(XP_DARWIN)
 #  include "gfxPlatformMac.h"
@@ -88,7 +88,7 @@
 #  include "gfxAndroidPlatform.h"
 #endif
 #if defined(MOZ_WIDGET_ANDROID)
-#  include "mozilla/jni/Utils.h"  // for IsFennec
+#  include "mozilla/java/HardwareCodecCapabilityUtilsWrappers.h"
 #endif
 
 #ifdef XP_WIN
@@ -354,7 +354,7 @@ class CrashTelemetryEvent : public Runnable {
 
   NS_IMETHOD Run() override {
     MOZ_ASSERT(NS_IsMainThread());
-    Telemetry::Accumulate(Telemetry::GFX_CRASH, mReason);
+    glean::gfx::crash.AccumulateSingleSample(mReason);
     return NS_OK;
   }
 
@@ -377,7 +377,7 @@ void CrashStatsLogForwarder::CrashAction(LogReason aReason) {
     // The callers need to assure that aReason is in the range
     // that the telemetry call below supports.
     if (NS_IsMainThread()) {
-      Telemetry::Accumulate(Telemetry::GFX_CRASH, (uint32_t)aReason);
+      glean::gfx::crash.AccumulateSingleSample((uint32_t)aReason);
     } else {
       nsCOMPtr<nsIRunnable> r1 = new CrashTelemetryEvent((uint32_t)aReason);
       NS_DispatchToMainThread(r1);
@@ -556,6 +556,12 @@ static void WebRenderDebugPrefChangeCallback(const char* aPrefName, void*) {
   GFX_WEBRENDER_DEBUG(".restrict-blob-size", wr::DebugFlags::RESTRICT_BLOB_SIZE)
   GFX_WEBRENDER_DEBUG(".surface-promotion-logging",
                       wr::DebugFlags::SURFACE_PROMOTION_LOGGING)
+  GFX_WEBRENDER_DEBUG(".missing-snapshot-panic",
+                      wr::DebugFlags::MISSING_SNAPSHOT_PANIC)
+  GFX_WEBRENDER_DEBUG(".missing-snapshot-pink",
+                      wr::DebugFlags::MISSING_SNAPSHOT_PINK)
+  GFX_WEBRENDER_DEBUG(".highlight-backdrop-filters",
+                      wr::DebugFlags::HIGHLIGHT_BACKDROP_FILTERS)
 #undef GFX_WEBRENDER_DEBUG
   gfx::gfxVars::SetWebRenderDebugFlags(flags._0);
 
@@ -915,6 +921,15 @@ void gfxPlatform::Init() {
   gPlatform->InitBackdropFilterConfig();
   gPlatform->InitAcceleratedCanvas2DConfig();
 
+  if (XRE_IsParentProcess()) {
+    // Monitor for sanity test changes.
+    Preferences::RegisterCallbackAndCall(
+        VideoDecodingFailedChangedCallback,
+        "media.hardware-video-decoding.failed");
+    Preferences::RegisterCallbackAndCall(HWDRMFailedChangedCallback,
+                                         "media.eme.hwdrm.failed");
+  }
+
 #if defined(XP_WIN)
   // When using WebRender, we defer initialization of the D3D11 devices until
   // the (rare) cases where they're used. Note that the GPU process where
@@ -1039,6 +1054,13 @@ void gfxPlatform::Init() {
   if (obs) {
     obs->NotifyObservers(nullptr, "gfx-features-ready", nullptr);
   }
+}
+
+void gfxPlatform::InitMemoryReportersForGPUProcess() {
+  MOZ_RELEASE_ASSERT(XRE_IsGPUProcess());
+
+  RegisterStrongMemoryReporter(new GfxMemoryImageReporter());
+  RegisterStrongMemoryReporter(new SkMemoryReporter());
 }
 
 void gfxPlatform::ReportTelemetry() {
@@ -1326,6 +1348,9 @@ void gfxPlatform::InitLayersIPC() {
     }
 #endif
     if (!gfxConfig::IsEnabled(Feature::GPU_PROCESS)) {
+#if defined(XP_WIN)
+      CompositeProcessD3D11FencesHolderMap::Init();
+#endif
       RemoteTextureMap::Init();
       wr::RenderThread::Start(GPUProcessManager::Get()->AllocateNamespace());
       image::ImageMemoryReporter::InitForWebRender();
@@ -1381,6 +1406,7 @@ void gfxPlatform::ShutdownLayersIPC() {
               StaticPrefs::GetPrefName_gfx_webrender_blob_tile_size()));
     }
 #if defined(XP_WIN)
+    CompositeProcessD3D11FencesHolderMap::Shutdown();
     widget::WinWindowOcclusionTracker::ShutDown();
 #endif
   } else {
@@ -1883,13 +1909,12 @@ bool gfxPlatform::IsKnownIconFontFamily(const nsAtom* aFamilyName) const {
       aFamilyName);
 }
 
-gfxFontEntry* gfxPlatform::LookupLocalFont(nsPresContext* aPresContext,
-                                           const nsACString& aFontName,
-                                           WeightRange aWeightForEntry,
-                                           StretchRange aStretchForEntry,
-                                           SlantStyleRange aStyleForEntry) {
+gfxFontEntry* gfxPlatform::LookupLocalFont(
+    FontVisibilityProvider* aFontVisibilityProvider,
+    const nsACString& aFontName, WeightRange aWeightForEntry,
+    StretchRange aStretchForEntry, SlantStyleRange aStyleForEntry) {
   return gfxPlatformFontList::PlatformFontList()->LookupLocalFont(
-      aPresContext, aFontName, aWeightForEntry, aStretchForEntry,
+      aFontVisibilityProvider, aFontName, aWeightForEntry, aStretchForEntry,
       aStyleForEntry);
 }
 
@@ -2244,10 +2269,9 @@ void gfxPlatform::FlushFontAndWordCaches() {
 }
 
 /* static */
-void gfxPlatform::ForceGlobalReflow(NeedsReframe aNeedsReframe,
-                                    BroadcastToChildren aBroadcastToChildren) {
+void gfxPlatform::ForceGlobalReflow(GlobalReflowFlags aFlags) {
   MOZ_ASSERT(NS_IsMainThread());
-  const bool reframe = aNeedsReframe == NeedsReframe::Yes;
+  bool reframe = !!(aFlags & GlobalReflowFlags::NeedsReframe);
   // Send a notification that will be observed by PresShells in this process
   // only.
   if (nsCOMPtr<nsIObserverService> obs = services::GetObserverService()) {
@@ -2255,11 +2279,11 @@ void gfxPlatform::ForceGlobalReflow(NeedsReframe aNeedsReframe,
     obs->NotifyObservers(nullptr, "font-info-updated", needsReframe);
   }
   if (XRE_IsParentProcess() &&
-      aBroadcastToChildren == BroadcastToChildren::Yes) {
+      aFlags & GlobalReflowFlags::BroadcastToChildren) {
     // Propagate the change to child processes.
     for (auto* process :
          dom::ContentParent::AllProcesses(dom::ContentParent::eLive)) {
-      Unused << process->SendForceGlobalReflow(reframe);
+      Unused << process->SendForceGlobalReflow(aFlags);
     }
   }
 }
@@ -2383,19 +2407,21 @@ gfxImageFormat gfxPlatform::OptimalFormatForContent(gfxContentType aContent) {
  * and remember the values.  Changing these preferences during the run will
  * not have any effect until we restart.
  */
-static mozilla::Atomic<bool> sLayersSupportsHardwareVideoDecoding(false);
-static bool sLayersHardwareVideoDecodingFailed = false;
-
 static mozilla::Atomic<bool> sLayersAccelerationPrefsInitialized(false);
 
-static void VideoDecodingFailedChangedCallback(const char* aPref, void*) {
-  sLayersHardwareVideoDecodingFailed = Preferences::GetBool(aPref, false);
-  gfxPlatform::GetPlatform()->UpdateCanUseHardwareVideoDecoding();
+/* static */
+void gfxPlatform::VideoDecodingFailedChangedCallback(const char* aPref, void*) {
+  MOZ_ASSERT(XRE_IsParentProcess());
+  if (gPlatform) {
+    gPlatform->InitHardwareVideoConfig();
+  }
 }
 
-void gfxPlatform::UpdateCanUseHardwareVideoDecoding() {
-  if (XRE_IsParentProcess()) {
-    gfxVars::SetCanUseHardwareVideoDecoding(CanUseHardwareVideoDecoding());
+/* static */
+void gfxPlatform::HWDRMFailedChangedCallback(const char* aPref, void*) {
+  MOZ_ASSERT(XRE_IsParentProcess());
+  if (gPlatform) {
+    gPlatform->InitPlatformHardwarDRMConfig();
   }
 }
 
@@ -2418,18 +2444,15 @@ void gfxPlatform::InitAcceleration() {
   // explicit.
   MOZ_ASSERT(NS_IsMainThread(), "can only initialize prefs on the main thread");
 
-#ifndef MOZ_WIDGET_GTK
-  nsCOMPtr<nsIGfxInfo> gfxInfo = components::GfxInfo::Service();
-  nsCString discardFailureId;
-  int32_t status;
-#endif
-
   if (XRE_IsParentProcess()) {
     gfxVars::SetBrowserTabsRemoteAutostart(BrowserTabsRemoteAutostart());
     gfxVars::SetOffscreenFormat(GetOffscreenFormat());
     gfxVars::SetRequiresAcceleratedGLContextForCompositorOGL(
         RequiresAcceleratedGLContextForCompositorOGL());
 #ifdef XP_WIN
+    nsCOMPtr<nsIGfxInfo> gfxInfo = components::GfxInfo::Service();
+    nsCString discardFailureId;
+    int32_t status;
     if (NS_SUCCEEDED(
             gfxInfo->GetFeatureStatus(nsIGfxInfo::FEATURE_D3D11_KEYED_MUTEX,
                                       discardFailureId, &status))) {
@@ -2446,42 +2469,9 @@ void gfxPlatform::InitAcceleration() {
 #endif
   }
 
-  if (StaticPrefs::media_hardware_video_decoding_enabled_AtStartup()) {
-#ifdef MOZ_WIDGET_GTK
-    sLayersSupportsHardwareVideoDecoding =
-        gfxPlatformGtk::GetPlatform()->InitVAAPIConfig(
-            StaticPrefs::
-                media_hardware_video_decoding_force_enabled_AtStartup() ||
-            StaticPrefs::media_ffmpeg_vaapi_enabled_AtStartup());
-#else
-    if (
-#  ifdef XP_WIN
-        Preferences::GetBool("media.wmf.dxva.enabled", true) &&
-#  endif
-        NS_SUCCEEDED(gfxInfo->GetFeatureStatus(
-            nsIGfxInfo::FEATURE_HARDWARE_VIDEO_DECODING, discardFailureId,
-            &status))) {
-      if (status == nsIGfxInfo::FEATURE_STATUS_OK ||
-          StaticPrefs::
-              media_hardware_video_decoding_force_enabled_AtStartup()) {
-        sLayersSupportsHardwareVideoDecoding = true;
-      }
-    }
-#endif
-  } else if (XRE_IsParentProcess()) {
-    FeatureState& feature =
-        gfxConfig::GetFeature(Feature::HARDWARE_VIDEO_DECODING);
-    feature.EnableByDefault();
-    feature.UserDisable("User disabled via pref",
-                        "FEATURE_HARDWARE_VIDEO_DECODING_PREF_DISABLED"_ns);
-  }
-
   sLayersAccelerationPrefsInitialized = true;
 
   if (XRE_IsParentProcess()) {
-    Preferences::RegisterCallbackAndCall(
-        VideoDecodingFailedChangedCallback,
-        "media.hardware-video-decoding.failed");
     InitGPUProcessPrefs();
 
     FeatureState& feature = gfxConfig::GetFeature(Feature::REMOTE_CANVAS);
@@ -2971,6 +2961,9 @@ void gfxPlatform::InitWebRenderConfig() {
   gfxVars::SetUseWebRenderScissoredCacheClears(gfx::gfxConfig::IsEnabled(
       gfx::Feature::WEBRENDER_SCISSORED_CACHE_CLEARS));
 
+  gfxVars::SetAllowGLNorm16Textures(
+      gfx::gfxConfig::IsEnabled(gfx::Feature::GL_NORM16_TEXTURES));
+
   // The RemoveShaderCacheFromDiskIfNecessary() needs to be called after
   // WebRenderConfig initialization.
   gfxUtils::RemoveShaderCacheFromDiskIfNecessary();
@@ -2981,54 +2974,144 @@ void gfxPlatform::InitHardwareVideoConfig() {
     return;
   }
 
-#ifdef MOZ_WIDGET_GTK
-  // We don't want to expose codec info if whole HW decoding is disabled.
-  if (!sLayersSupportsHardwareVideoDecoding) {
-    return;
+  // Collect the gfxVar updates into a single message.
+  gfxVarsCollectUpdates collect;
+
+  FeatureState& featureDec =
+      gfxConfig::GetFeature(Feature::HARDWARE_VIDEO_DECODING);
+  featureDec.Reset();
+  featureDec.EnableByDefault();
+
+  if (!StaticPrefs::media_hardware_video_decoding_enabled_AtStartup()) {
+    featureDec.UserDisable(
+        "User disabled via media.hardware-video-decoding.enabled pref",
+        "FEATURE_HARDWARE_VIDEO_DECODING_PREF_1_DISABLED"_ns);
+  }
+#ifdef XP_WIN
+  else if (!StaticPrefs::media_wmf_dxva_d3d11_enabled()) {
+    featureDec.UserDisable(
+        "User disabled via media.wmf.dxva.d3d11.enabled pref",
+        "FEATURE_HARDWARE_VIDEO_DECODING_PREF_2_DISABLED"_ns);
   }
 #endif
+  else if (StaticPrefs::
+               media_hardware_video_decoding_force_enabled_AtStartup()) {
+    featureDec.UserForceEnable("Force enabled by pref");
+  }
+
+  int32_t status = nsIGfxInfo::FEATURE_STATUS_UNKNOWN;
+  nsCOMPtr<nsIGfxInfo> gfxInfo = components::GfxInfo::Service();
+  nsCString failureId;
+  if (NS_FAILED(gfxInfo->GetFeatureStatus(
+          nsIGfxInfo::FEATURE_HARDWARE_VIDEO_DECODING, failureId, &status))) {
+    featureDec.Disable(FeatureStatus::BlockedNoGfxInfo, "gfxInfo is broken",
+                       "FEATURE_FAILURE_NO_GFX_INFO"_ns);
+  } else if (status != nsIGfxInfo::FEATURE_STATUS_OK) {
+    featureDec.Disable(FeatureStatus::Blocklisted, "Blocklisted by gfxInfo",
+                       failureId);
+  }
+
+  if (status == nsIGfxInfo::FEATURE_BLOCKED_PLATFORM_TEST) {
+    featureDec.ForceDisable(FeatureStatus::Unavailable,
+                            "Force disabled by gfxInfo", failureId);
+  } else if (Preferences::GetBool("media.hardware-video-decoding.failed",
+                                  false)) {
+    featureDec.ForceDisable(FeatureStatus::Unavailable,
+                            "Force disabled by failed sanity test",
+                            "FEATURE_FAILURE_SANITY_TEST_FAILED"_ns);
+  }
+
+  FeatureState& featureEnc =
+      gfxConfig::GetFeature(Feature::HARDWARE_VIDEO_ENCODING);
+  featureEnc.Reset();
+  featureEnc.EnableByDefault();
+
+  if (!StaticPrefs::media_hardware_video_encoding_enabled_AtStartup()) {
+    featureDec.UserDisable(
+        "User disabled via media.hardware-video-encoding.enabled pref",
+        "FEATURE_HARDWARE_VIDEO_ENCODING_PREF_1_DISABLED"_ns);
+  }
+#ifdef XP_WIN
+  else if (!StaticPrefs::media_wmf_dxva_d3d11_enabled()) {
+    featureDec.UserDisable(
+        "User disabled via media.wmf.dxva.d3d11.enabled pref",
+        "FEATURE_HARDWARE_VIDEO_ENCODING_PREF_2_DISABLED"_ns);
+  }
+#endif
+  else if (StaticPrefs::
+               media_hardware_video_encoding_force_enabled_AtStartup()) {
+    featureEnc.UserForceEnable("Force enabled by pref");
+  }
+
+  status = nsIGfxInfo::FEATURE_STATUS_UNKNOWN;
+  if (NS_FAILED(gfxInfo->GetFeatureStatus(
+          nsIGfxInfo::FEATURE_HARDWARE_VIDEO_ENCODING, failureId, &status))) {
+    featureEnc.Disable(FeatureStatus::BlockedNoGfxInfo, "gfxInfo is broken",
+                       "FEATURE_FAILURE_NO_GFX_INFO"_ns);
+  } else if (status != nsIGfxInfo::FEATURE_STATUS_OK) {
+    featureEnc.Disable(FeatureStatus::Blocklisted, "Blocklisted by gfxInfo",
+                       failureId);
+  }
+
+  if (status == nsIGfxInfo::FEATURE_BLOCKED_PLATFORM_TEST) {
+    featureEnc.ForceDisable(FeatureStatus::Unavailable,
+                            "Force disabled by gfxInfo", failureId);
+  } else if (Preferences::GetBool("media.hardware-video-decoding.failed",
+                                  false)) {
+    featureEnc.ForceDisable(FeatureStatus::Unavailable,
+                            "Force disabled by failed sanity test",
+                            "FEATURE_FAILURE_SANITY_TEST_FAILED"_ns);
+  }
+
+  InitPlatformHardwareVideoConfig();
+  InitPlatformHardwarDRMConfig();
 
   nsCString message;
-  nsCString failureId;
+  gfxVars::SetCanUseHardwareVideoDecoding(featureDec.IsEnabled());
+  gfxVars::SetCanUseHardwareVideoEncoding(featureEnc.IsEnabled());
 
-  FeatureState& featureVP8 = gfxConfig::GetFeature(Feature::VP8_HW_DECODE);
-  featureVP8.EnableByDefault();
+#define CODEC_HW_FEATURE_SETUP(name)                                           \
+  FeatureState& featureDec##name =                                             \
+      gfxConfig::GetFeature(Feature::name##_HW_DECODE);                        \
+  featureDec##name.Reset();                                                    \
+  if (featureDec.IsEnabled()) {                                                \
+    featureDec##name.EnableByDefault();                                        \
+    if (!IsGfxInfoStatusOkay(nsIGfxInfo::FEATURE_##name##_HW_DECODE, &message, \
+                             failureId)) {                                     \
+      featureDec##name.Disable(FeatureStatus::Blocklisted, message.get(),      \
+                               failureId);                                     \
+    }                                                                          \
+  }                                                                            \
+  gfxVars::SetUse##name##HwDecode(featureDec##name.IsEnabled());               \
+  FeatureState& featureEnc##name =                                             \
+      gfxConfig::GetFeature(Feature::name##_HW_ENCODE);                        \
+  featureEnc##name.Reset();                                                    \
+  if (featureEnc.IsEnabled()) {                                                \
+    featureEnc##name.EnableByDefault();                                        \
+    if (!IsGfxInfoStatusOkay(nsIGfxInfo::FEATURE_##name##_HW_ENCODE, &message, \
+                             failureId)) {                                     \
+      featureEnc##name.Disable(FeatureStatus::Blocklisted, message.get(),      \
+                               failureId);                                     \
+    }                                                                          \
+  }                                                                            \
+  gfxVars::SetUse##name##HwEncode(featureEnc##name.IsEnabled());
 
-  if (!IsGfxInfoStatusOkay(nsIGfxInfo::FEATURE_VP8_HW_DECODE, &message,
-                           failureId)) {
-    featureVP8.Disable(FeatureStatus::Blocklisted, message.get(), failureId);
-  }
-  gfxVars::SetUseVP8HwDecode(featureVP8.IsEnabled());
+  CODEC_HW_FEATURE_SETUP(AV1)
+  CODEC_HW_FEATURE_SETUP(VP8)
+  CODEC_HW_FEATURE_SETUP(VP9)
 
-  FeatureState& featureVP9 = gfxConfig::GetFeature(Feature::VP9_HW_DECODE);
-  featureVP9.EnableByDefault();
-
-  if (!IsGfxInfoStatusOkay(nsIGfxInfo::FEATURE_VP9_HW_DECODE, &message,
-                           failureId)) {
-    featureVP9.Disable(FeatureStatus::Blocklisted, message.get(), failureId);
-  }
-  gfxVars::SetUseVP9HwDecode(featureVP9.IsEnabled());
-
-  // H264_HW_DECODE/AV1_HW_DECODE is used on Linux only right now.
-#ifdef MOZ_WIDGET_GTK
-  FeatureState& featureH264 = gfxConfig::GetFeature(Feature::H264_HW_DECODE);
-  featureH264.EnableByDefault();
-
-  if (!IsGfxInfoStatusOkay(nsIGfxInfo::FEATURE_H264_HW_DECODE, &message,
-                           failureId)) {
-    featureH264.Disable(FeatureStatus::Blocklisted, message.get(), failureId);
-  }
-  gfxVars::SetUseH264HwDecode(featureH264.IsEnabled());
-
-  FeatureState& featureAV1 = gfxConfig::GetFeature(Feature::AV1_HW_DECODE);
-  featureAV1.EnableByDefault();
-
-  if (!IsGfxInfoStatusOkay(nsIGfxInfo::FEATURE_AV1_HW_DECODE, &message,
-                           failureId)) {
-    featureAV1.Disable(FeatureStatus::Blocklisted, message.get(), failureId);
-  }
-  gfxVars::SetUseAV1HwDecode(featureAV1.IsEnabled());
+  // H264/HEVC_HW_DECODE/ENCODE are used on Linux, Android, and Windows.
+#if defined(MOZ_WIDGET_GTK) || defined(MOZ_WIDGET_ANDROID) || defined(XP_WIN)
+  CODEC_HW_FEATURE_SETUP(H264)
+  CODEC_HW_FEATURE_SETUP(HEVC)
 #endif
+
+#ifdef MOZ_WIDGET_ANDROID
+  gfxVars::SetVP9HwDecodeIsAccelerated(
+      java::HardwareCodecCapabilityUtils::HasHWVP9(false /* aIsEncoder */));
+#endif
+
+#undef CODEC_HW_FEATURE_SETUP
 }
 
 void gfxPlatform::InitWebGLConfig() {
@@ -3128,8 +3211,15 @@ void gfxPlatform::InitWebGLConfig() {
             gfxInfo->GetFeatureStatus(nsIGfxInfo::FEATURE_DMABUF_SURFACE_EXPORT,
                                       discardFailureId, &status)) ||
         status != nsIGfxInfo::FEATURE_STATUS_OK) {
-      feature.Disable(FeatureStatus::Blocked, "Blocklisted by gfxInfo",
-                      discardFailureId);
+#  ifdef NIGHTLY_BUILD
+      if (StaticPrefs::widget_dmabuf_export_force_enabled_AtStartup()) {
+        feature.UserForceEnable("Force-enabled by pref");
+      } else
+#  endif
+      {
+        feature.Disable(FeatureStatus::Blocked, "Blocklisted by gfxInfo",
+                        discardFailureId);
+      }
     }
     gfxVars::SetUseDMABufSurfaceExport(feature.IsEnabled());
   }
@@ -3159,28 +3249,28 @@ void gfxPlatform::InitWebGPUConfig() {
     return;
   }
 
-  FeatureState& feature = gfxConfig::GetFeature(Feature::WEBGPU);
-  feature.EnableByDefault();
+  FeatureState& featureWebGPU = gfxConfig::GetFeature(Feature::WEBGPU);
+  featureWebGPU.EnableByDefault();
+
+  if (!gfxConfig::IsEnabled(Feature::GPU_PROCESS) &&
+      !StaticPrefs::dom_webgpu_allow_in_parent_AtStartup()) {
+    featureWebGPU.Disable(FeatureStatus::UnavailableNoGpuProcess,
+                          "Disabled without GPU process",
+                          "FEATURE_WEBGPU_NO_GPU_PROCESS"_ns);
+  }
 
   nsCString message;
   nsCString failureId;
   if (!IsGfxInfoStatusOkay(nsIGfxInfo::FEATURE_WEBGPU, &message, failureId)) {
     if (StaticPrefs::gfx_webgpu_ignore_blocklist_AtStartup()) {
-      feature.UserForceEnable(
+      featureWebGPU.UserForceEnable(
           "Ignoring blocklist entry because gfx.webgpu.ignore-blocklist is "
           "true.");
     }
-
-    feature.Disable(FeatureStatus::Blocklisted, message.get(), failureId);
+    featureWebGPU.Disable(FeatureStatus::Blocklisted, message.get(), failureId);
   }
 
-#ifdef RELEASE_OR_BETA
-  feature.ForceDisable(FeatureStatus::Blocked,
-                       "WebGPU cannot be enabled in release or beta",
-                       "WEBGPU_DISABLE_RELEASE_OR_BETA"_ns);
-#endif
-
-  gfxVars::SetAllowWebGPU(feature.IsEnabled());
+  gfxVars::SetAllowWebGPU(featureWebGPU.IsEnabled());
 
   if (StaticPrefs::dom_webgpu_allow_present_without_readback()
 #if XP_WIN
@@ -3189,6 +3279,24 @@ void gfxPlatform::InitWebGPUConfig() {
   ) {
     gfxVars::SetAllowWebGPUPresentWithoutReadback(true);
   }
+
+  FeatureState& featureExternalTexture =
+      gfxConfig::GetFeature(Feature::WEBGPU_EXTERNAL_TEXTURE);
+  featureExternalTexture.SetDefaultFromPref(
+      StaticPrefs::GetPrefName_dom_webgpu_external_texture_enabled(), true,
+      StaticPrefs::GetPrefDefault_dom_webgpu_external_texture_enabled());
+  if (!IsGfxInfoStatusOkay(nsIGfxInfo::FEATURE_WEBGPU_EXTERNAL_TEXTURE,
+                           &message, failureId)) {
+    featureExternalTexture.Disable(FeatureStatus::Blocklisted, message.get(),
+                                   failureId);
+  }
+#if !defined(XP_WIN) && !defined(XP_MACOSX)
+  featureExternalTexture.ForceDisable(
+      FeatureStatus::Blocked,
+      "WebGPU external textures are not supported on this Operating System",
+      "WEBGPU_EXTERNAL_TEXTURE_UNSUPPORTED_OS"_ns);
+#endif
+  gfxVars::SetAllowWebGPUExternalTexture(featureExternalTexture.IsEnabled());
 }
 
 #ifdef XP_WIN
@@ -3313,7 +3421,8 @@ static void AcceleratedCanvas2DPrefChangeCallback(const char*, void*) {
     feature.UserForceEnable("Force-enabled by pref");
   }
 
-  if (kIsAndroid && !gfxConfig::IsEnabled(Feature::GPU_PROCESS)) {
+  if (!StaticPrefs::gfx_canvas_accelerated_allow_in_parent_AtStartup() &&
+      !gfxConfig::IsEnabled(Feature::GPU_PROCESS)) {
     feature.Disable(FeatureStatus::Blocked, "Disabled by GPU Process disabled",
                     "FEATURE_FAILURE_DISABLED_BY_GPU_PROCESS_DISABLED"_ns);
   } else if (!gfxConfig::IsEnabled(Feature::WEBRENDER)) {
@@ -3355,14 +3464,6 @@ void gfxPlatform::InitAcceleratedCanvas2DConfig() {
       AcceleratedCanvas2DPrefChangeCallback,
       nsDependentCString(
           StaticPrefs::GetPrefName_gfx_canvas_accelerated_force_enabled()));
-}
-
-bool gfxPlatform::CanUseHardwareVideoDecoding() {
-  // this function is called from the compositor thread, so it is not
-  // safe to init the prefs etc. from here.
-  MOZ_ASSERT(sLayersAccelerationPrefsInitialized);
-  return sLayersSupportsHardwareVideoDecoding &&
-         !sLayersHardwareVideoDecodingFailed;
 }
 
 bool gfxPlatform::AccelerateLayersByDefault() {
@@ -3905,6 +4006,10 @@ bool gfxPlatform::FallbackFromAcceleration(FeatureStatus aStatus,
       swglFallbackAllowed && !gfxVars::UseSoftwareWebRender()) {
     // Fallback from WebRender to Software WebRender.
     gfxCriticalNote << "Fallback WR to SW-WR";
+    DisableAcceleratedCanvasForFallback(
+        FeatureStatus::UnavailableNoHwCompositing,
+        "Disabled by fallback to Software WebRender",
+        "FEATURE_FAILURE_DISABLED_BY_FALLBACK_SOFTWARE_WEBRENDER"_ns);
     gfxVars::SetUseSoftwareWebRender(true);
     return true;
   }
@@ -3916,7 +4021,31 @@ bool gfxPlatform::FallbackFromAcceleration(FeatureStatus aStatus,
     // otherwise get stuck with WebRender. As such, force a switch to Software
     // WebRender in this case.
     gfxCriticalNoteOnce << "Fallback WR to SW-WR, forced";
+    DisableAcceleratedCanvasForFallback(
+        FeatureStatus::UnavailableNoHwCompositing,
+        "Disabled by fallback to Software WebRender",
+        "FEATURE_FAILURE_DISABLED_BY_FALLBACK_SOFTWARE_WEBRENDER"_ns);
     gfxVars::SetUseSoftwareWebRender(true);
+    return true;
+  }
+
+  if ((gfxVars::RemoteCanvasEnabled() &&
+       !StaticPrefs::dom_webgpu_allow_in_parent_AtStartup()) ||
+      (gfxVars::UseAcceleratedCanvas2D() &&
+       !StaticPrefs::gfx_canvas_accelerated_allow_in_parent_AtStartup()) ||
+      (gfxVars::AllowWebGPU() &&
+       !StaticPrefs::gfx_canvas_remote_allow_in_parent_AtStartup()) ||
+      (kIsAndroid && gfxVars::AllowWebglOop())) {
+    // Because content has a lot of control over inputs to remote canvas, we
+    // try to disable it as part of our final fallback step before disabling
+    // the GPU process. We don't actually support remote canvas in the parent
+    // process anyways, so this is not meaningfully worse from just
+    // switching directly to the parent process.
+    gfxCriticalNoteOnce << "Fallback SW-WR, disable remote canvas";
+    DisableAllCanvasForFallback(
+        FeatureStatus::UnavailableNoGpuProcess,
+        "Disabled by fallback to GPU Process disabled",
+        "FEATURE_FAILURE_DISABLED_BY_FALLBACK_GPU_PROCESS_DISABLED"_ns);
     return true;
   }
 
@@ -3930,26 +4059,50 @@ bool gfxPlatform::FallbackFromAcceleration(FeatureStatus aStatus,
 }
 
 /* static */
-void gfxPlatform::DisableGPUProcess() {
+void gfxPlatform::DisableAcceleratedCanvasForFallback(
+    FeatureStatus aStatus, const char* aMessage, const nsACString& aFailureId) {
+  if (gfxVars::UseAcceleratedCanvas2D() &&
+      !StaticPrefs::gfx_canvas_accelerated_allow_in_parent_AtStartup()) {
+    gfxConfig::Disable(Feature::ACCELERATED_CANVAS2D, aStatus, aMessage,
+                       aFailureId);
+    gfxVars::SetUseAcceleratedCanvas2D(false);
+  }
+}
+
+/* static */
+void gfxPlatform::DisableAllCanvasForFallback(FeatureStatus aStatus,
+                                              const char* aMessage,
+                                              const nsACString& aFailureId) {
+  DisableAcceleratedCanvasForFallback(aStatus, aMessage, aFailureId);
+
+  if (gfxVars::AllowWebGPU() &&
+      !StaticPrefs::dom_webgpu_allow_in_parent_AtStartup()) {
+    gfxConfig::Disable(Feature::WEBGPU, aStatus, aMessage, aFailureId);
+    gfxVars::SetAllowWebGPU(false);
+  }
+
   if (gfxVars::RemoteCanvasEnabled() &&
       !StaticPrefs::gfx_canvas_remote_allow_in_parent_AtStartup()) {
-    gfxConfig::Disable(
-        Feature::REMOTE_CANVAS, FeatureStatus::UnavailableNoGpuProcess,
-        "Disabled by GPU process disabled",
-        "FEATURE_REMOTE_CANVAS_DISABLED_BY_GPU_PROCESS_DISABLED"_ns);
+    gfxConfig::Disable(Feature::REMOTE_CANVAS, aStatus, aMessage, aFailureId);
     gfxVars::SetRemoteCanvasEnabled(false);
   }
 
   if (kIsAndroid) {
     // On android, enable out-of-process WebGL only when GPU process exists.
     gfxVars::SetAllowWebglOop(false);
-    // On android, enable accelerated canvas only when GPU process exists.
-    gfxVars::SetUseAcceleratedCanvas2D(false);
-    gfxConfig::Disable(Feature::ACCELERATED_CANVAS2D, FeatureStatus::Blocked,
-                       "Disabled by GPU Process disabled",
-                       "FEATURE_FAILURE_DISABLED_BY_GPU_PROCESS_DISABLED"_ns);
   }
+}
 
+/* static */
+void gfxPlatform::DisableGPUProcess() {
+  DisableAllCanvasForFallback(
+      FeatureStatus::UnavailableNoGpuProcess,
+      "Disabled by fallback to GPU Process disabled",
+      "FEATURE_FAILURE_DISABLED_BY_FALLBACK_GPU_PROCESS_DISABLED"_ns);
+
+#if defined(XP_WIN)
+  CompositeProcessD3D11FencesHolderMap::Init();
+#endif
   RemoteTextureMap::Init();
   // We need to initialize the parent process to prepare for WebRender if we
   // did not end up disabling it, despite losing the GPU process.

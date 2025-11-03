@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.annotation.VisibleForTesting
 import androidx.annotation.VisibleForTesting.Companion.PRIVATE
+import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentManager
 import kotlinx.coroutines.CoroutineScope
@@ -18,6 +19,7 @@ import mozilla.components.browser.state.action.ContentAction
 import mozilla.components.browser.state.selector.findTabOrCustomTab
 import mozilla.components.browser.state.selector.findTabOrCustomTabOrSelectedTab
 import mozilla.components.browser.state.selector.selectedTab
+import mozilla.components.browser.state.state.ContentState
 import mozilla.components.browser.state.state.SessionState
 import mozilla.components.browser.state.store.BrowserStore
 import mozilla.components.concept.engine.prompt.Choice
@@ -25,10 +27,13 @@ import mozilla.components.concept.engine.prompt.PromptRequest
 import mozilla.components.concept.engine.prompt.PromptRequest.Alert
 import mozilla.components.concept.engine.prompt.PromptRequest.Authentication
 import mozilla.components.concept.engine.prompt.PromptRequest.BeforeUnload
+import mozilla.components.concept.engine.prompt.PromptRequest.CertificateRequest
 import mozilla.components.concept.engine.prompt.PromptRequest.Color
 import mozilla.components.concept.engine.prompt.PromptRequest.Confirm
 import mozilla.components.concept.engine.prompt.PromptRequest.Dismissible
 import mozilla.components.concept.engine.prompt.PromptRequest.File
+import mozilla.components.concept.engine.prompt.PromptRequest.Folder
+import mozilla.components.concept.engine.prompt.PromptRequest.FolderUploadPrompt
 import mozilla.components.concept.engine.prompt.PromptRequest.MenuChoice
 import mozilla.components.concept.engine.prompt.PromptRequest.MultipleChoice
 import mozilla.components.concept.engine.prompt.PromptRequest.Popup
@@ -52,6 +57,7 @@ import mozilla.components.concept.storage.LoginValidationDelegate
 import mozilla.components.feature.prompts.address.AddressDelegate
 import mozilla.components.feature.prompts.address.AddressPicker
 import mozilla.components.feature.prompts.address.DefaultAddressDelegate
+import mozilla.components.feature.prompts.certificate.CertificatePicker
 import mozilla.components.feature.prompts.creditcard.CreditCardDelegate
 import mozilla.components.feature.prompts.creditcard.CreditCardPicker
 import mozilla.components.feature.prompts.creditcard.CreditCardSaveDialogFragment
@@ -129,7 +135,8 @@ internal const val FRAGMENT_TAG = "mozac_feature_prompt_dialog"
  * to [onActivityResult].
  *
  * This feature will subscribe to the currently selected session and display
- * a suitable native dialog based on [Session.Observer.onPromptRequested] events.
+ * a suitable native dialog based on the [SessionState.content] state
+ * [ContentState.promptRequests] events.
  * Once the dialog is closed or the user selects an item from the dialog
  * the related [PromptRequest] will be consumed.
  *
@@ -156,8 +163,6 @@ internal const val FRAGMENT_TAG = "mozac_feature_prompt_dialog"
  * the user does not want to see a save login dialog for.
  * @property loginDelegate Delegate for login picker.
  * @property suggestStrongPasswordDelegate Delegate for strong password generator.
- * @property isSuggestStrongPasswordEnabled Feature flag denoting whether the suggest strong password
- * feature is enabled or not. If this resolves to 'false', the feature will be hidden.
  * @property onSaveLoginWithStrongPassword A callback invoked to save a new login that uses the
  * generated strong password
  * @property shouldAutomaticallyShowSuggestedPassword A callback invoked to check whether the user
@@ -229,6 +234,10 @@ class PromptFeature private constructor(
     @VisibleForTesting(otherwise = PRIVATE)
     internal val activePromptsToDismiss =
         Collections.newSetFromMap(WeakHashMap<PromptDialogFragment, Boolean>())
+
+    @VisibleForTesting(otherwise = PRIVATE)
+    internal var previousPromptRequest: PromptRequest? = null
+    private var lastPromptRequest: PromptRequest? = null
 
     constructor(
         activity: Activity,
@@ -365,6 +374,9 @@ class PromptFeature private constructor(
     )
 
     @VisibleForTesting(otherwise = PRIVATE)
+    internal var certificatePicker = CertificatePicker(container)
+
+    @VisibleForTesting(otherwise = PRIVATE)
     internal var loginPicker =
         with(loginDelegate) {
             loginPickerView?.let {
@@ -467,7 +479,7 @@ class PromptFeature private constructor(
                                 is MenuChoice,
                                 -> {
                                     (activePrompt?.get() as? ChoiceDialogFragment)?.let { dialog ->
-                                        if (dialog.isAdded) {
+                                        if (dialog.isStateSaved) {
                                             dialog.dismissAllowingStateLoss()
                                         } else {
                                             activePromptsToDismiss.remove(dialog)
@@ -484,7 +496,7 @@ class PromptFeature private constructor(
                             onPromptRequested(state)
                         } else if (!content.loading) {
                             promptAbuserDetector.resetJSAlertAbuseState()
-                        } else if (content.loading) {
+                        } else {
                             dismissSelectPrompts()
                         }
 
@@ -504,16 +516,27 @@ class PromptFeature private constructor(
                 dismissSelectPrompts()
 
                 val prompt = activePrompt?.get()
-
+                // When showing folder upload confirm prompt, this is next of folder chooser prompt immediately.
                 store.consumeAllSessionPrompts(
                     sessionId = prompt?.sessionId,
-                    activePrompt,
-                    predicate = { it.shouldDismissOnLoad && it !is File },
-                    consume = { prompt?.dismiss() },
+                    activePrompt = activePrompt,
+                    predicate = {
+                        it.shouldDismissOnLoad && it !is File &&
+                            (it !is FolderUploadPrompt || previousPromptRequest !is Folder)
+                    },
+                    consume = {
+                        if (prompt?.isStateSaved == true) {
+                            prompt.dismiss()
+                        }
+                    },
                 )
 
-                // Let's make sure we do not leave anything behind..
-                activePromptsToDismiss.forEach { fragment -> fragment.dismiss() }
+                // Let's make sure we do not leave anything behind.
+                activePromptsToDismiss.forEach { fragment ->
+                    if (fragment.isStateSaved) {
+                        fragment.dismiss()
+                    }
+                }
             }
         }
 
@@ -605,7 +628,7 @@ class PromptFeature private constructor(
         }
     }
 
-    @Suppress("NestedBlockDepth")
+    @Suppress("NestedBlockDepth", "CyclomaticComplexMethod")
     @VisibleForTesting(otherwise = PRIVATE)
     internal fun processPromptRequest(
         promptRequest: PromptRequest,
@@ -615,10 +638,22 @@ class PromptFeature private constructor(
             promptRequest.executeIfWindowedPrompt { exitFullscreenUsecase(it.id) }
         }
 
+        previousPromptRequest = lastPromptRequest
+        lastPromptRequest = promptRequest
+
         when (promptRequest) {
+            is CertificateRequest -> {
+                certificatePicker.handleCertificateRequest(promptRequest)
+            }
+
             is File -> {
                 emitPromptDisplayedFact(promptName = "FilePrompt")
                 filePicker.handleFileRequest(promptRequest)
+            }
+
+            is Folder -> {
+                emitPromptDisplayedFact(promptName = "FolderPrompt")
+                filePicker.handleFolderRequest()
             }
 
             is Share -> handleShareRequest(promptRequest, session)
@@ -633,6 +668,11 @@ class PromptFeature private constructor(
                 if (!isLoginAutofillEnabled()) {
                     return
                 }
+
+                if (previousPromptRequest is SaveLoginPrompt) {
+                    return
+                }
+
                 if (promptRequest.generatedPassword != null) {
                     if (shouldAutomaticallyShowSuggestedPassword.invoke()) {
                         onFirstTimeEngagedWithSignup.invoke()
@@ -762,6 +802,7 @@ class PromptFeature private constructor(
                 is PromptRequest.IdentityCredential.SelectAccount -> it.onConfirm(value as Account)
                 is PromptRequest.IdentityCredential.PrivacyPolicy -> it.onConfirm(value as Boolean)
                 is SelectLoginPrompt -> it.onConfirm(value as Login)
+                is FolderUploadPrompt -> it.onConfirm()
                 else -> {
                     // no-op
                 }
@@ -793,7 +834,7 @@ class PromptFeature private constructor(
      */
     private fun reattachFragment(fragment: PromptDialogFragment) {
         val session = store.state.findTabOrCustomTab(fragment.sessionId)
-        if (session?.content?.promptRequests?.isEmpty() != false) {
+        if (session == null || session.content.promptRequests.isEmpty()) {
             fragmentManager.beginTransaction()
                 .remove(fragment)
                 .commitAllowingStateLoss()
@@ -904,7 +945,6 @@ class PromptFeature private constructor(
 
                     return
                 }
-
                 SaveLoginDialogFragment.newInstance(
                     sessionId = session.id,
                     promptRequestUID = promptRequest.uid,
@@ -913,7 +953,6 @@ class PromptFeature private constructor(
                     // For v1, we only handle a single login and drop all others on the floor
                     entry = promptRequest.logins[0],
                     icon = session.content.icon,
-                    onShowSnackbarAfterLoginChange = onSaveLogin,
                 )
             }
 
@@ -1095,6 +1134,29 @@ class PromptFeature private constructor(
                 )
             }
 
+            is FolderUploadPrompt -> {
+                val title = container.context.getString(R.string.mozac_feature_prompt_folder_upload_confirm_title)
+                val message =
+                    container.getString(
+                        R.string.mozac_feature_prompt_folder_upload_confirm_message,
+                        promptRequest.folderName,
+                    )
+                val positiveAction =
+                    container.getString(R.string.mozac_feature_prompt_folder_upload_confirm_positive_button_text)
+                val negativeAction =
+                    container.getString(R.string.mozac_feature_prompt_folder_upload_confirm_negative_button_text)
+
+                ConfirmDialogFragment.newInstance(
+                    sessionId = session.id,
+                    promptRequestUID = promptRequest.uid,
+                    shouldDismissOnLoad = true,
+                    title = title,
+                    message = message,
+                    positiveButtonText = positiveAction,
+                    negativeButtonText = negativeAction,
+                )
+            }
+
             is PromptRequest.IdentityCredential.SelectProvider -> {
                 SelectProviderDialogFragment.newInstance(
                     sessionId = session.id,
@@ -1146,22 +1208,7 @@ class PromptFeature private constructor(
         dialog.feature = this
 
         if (canShowThisPrompt(promptRequest)) {
-            // If the ChoiceDialogFragment's choices data were updated,
-            // we need to dismiss the previous dialog
-            activePrompt?.get()?.let { promptDialog ->
-                // ChoiceDialogFragment could update their choices data,
-                // and we need to dismiss the previous UI dialog,
-                // without consuming the engine callbacks, and allow to create a new dialog with the
-                // updated data.
-                if (promptDialog is ChoiceDialogFragment &&
-                    !session.content.promptRequests.any { it.uid == promptDialog.promptRequestUID }
-                ) {
-                    // We want to avoid consuming the engine callbacks and allow a new dialog
-                    // to be created with the updated data.
-                    promptDialog.feature = null
-                    promptDialog.dismiss()
-                }
-            }
+            maybeDismissPreviousDialog(session)
 
             emitPromptDisplayedFact(promptName = dialog::class.simpleName.ifNullOrEmpty { "" })
             dialog.show(fragmentManager, FRAGMENT_TAG)
@@ -1177,6 +1224,29 @@ class PromptFeature private constructor(
     }
 
     /**
+     * If the ChoiceDialogFragment's choices data were updated, we need to dismiss the previous
+     * dialog.
+     */
+    private fun maybeDismissPreviousDialog(session: SessionState) {
+        activePrompt?.get()?.let { promptDialog ->
+            // ChoiceDialogFragment could update their choices data,
+            // and we need to dismiss the previous UI dialog,
+            // without consuming the engine callbacks, and allow to create a new dialog with the
+            // updated data.
+            if (promptDialog is ChoiceDialogFragment &&
+                !session.content.promptRequests.any { it.uid == promptDialog.promptRequestUID }
+            ) {
+                // We want to avoid consuming the engine callbacks and allow a new dialog
+                // to be created with the updated data.
+                promptDialog.feature = null
+                if (promptDialog.isStateSaved) {
+                    promptDialog.dismiss()
+                }
+            }
+        }
+    }
+
+    /**
      * Dismiss and consume the given prompt request for the session.
      */
     @VisibleForTesting
@@ -1186,16 +1256,26 @@ class PromptFeature private constructor(
         emitPromptDismissedFact(promptName = promptRequest::class.simpleName.ifNullOrEmpty { "" })
     }
 
+    @VisibleForTesting
+    internal fun redirectDialogFragmentIsActive() =
+        (fragmentManager.findFragmentByTag("SHOULD_OPEN_APP_LINK_PROMPT_DIALOG") as? DialogFragment) != null
+
     private fun canShowThisPrompt(promptRequest: PromptRequest): Boolean {
+        if (redirectDialogFragmentIsActive()) {
+            return false
+        }
+
         return when (promptRequest) {
             is SingleChoice,
             is MultipleChoice,
             is MenuChoice,
             is TimeSelection,
             is File,
+            is Folder,
             is Color,
             is Authentication,
             is BeforeUnload,
+            is CertificateRequest,
             is SaveLoginPrompt,
             is SelectLoginPrompt,
             is SelectCreditCard,
@@ -1207,7 +1287,8 @@ class PromptFeature private constructor(
             is PromptRequest.IdentityCredential.PrivacyPolicy,
             -> true
 
-            is Alert, is TextPrompt, is Confirm, is Repost, is Popup -> promptAbuserDetector.shouldShowMoreDialogs
+            is Alert, is TextPrompt, is Confirm, is Repost, is Popup, is FolderUploadPrompt,
+            -> promptAbuserDetector.shouldShowMoreDialogs
         }
     }
 
@@ -1262,7 +1343,7 @@ class PromptFeature private constructor(
     /**
      * Handles the result received from the Android photo picker.
      *
-     * @param listOf An array of [Uri] objects representing the selected photos.
+     * @param uriList An array of [Uri] objects representing the selected photos.
      */
 
     fun onAndroidPhotoPickerResult(uriList: Array<Uri>) {
@@ -1279,7 +1360,7 @@ class PromptFeature private constructor(
  * Removes the [PromptRequest] indicated by [promptRequestUID] from the current Session if it it exists
  * and offers a [consume] callback for other optional side effects.
  *
- * @param sessionId Session id of the tab or custom tab in which to try consuming [PromptRequests].
+ * @param sessionId Session id of the tab or custom tab in which to try consuming [PromptRequest]s.
  * If the id is not provided or a tab with that id is not found the method will act on the current tab.
  * @param promptRequestUID Id of the [PromptRequest] to be consumed.
  * @param activePrompt The current active Prompt if known. If provided it will always be cleared,
@@ -1305,10 +1386,10 @@ internal fun BrowserStore.consumePromptFrom(
  * Removes the most recent [PromptRequest] of type [P] from the current Session if it it exists
  * and offers a [consume] callback for other optional side effects.
  *
- * @param sessionId Session id of the tab or custom tab in which to try consuming [PromptRequests].
+ * @param sessionId Session id of the tab or custom tab in which to try consuming [PromptRequest]s.
  * If the id is not provided or a tab with that id is not found the method will act on the current tab.
  * @param activePrompt The current active Prompt if known. If provided it will always be cleared,
- * irrespective of if [PromptRequest] indicated by [promptRequestUID] is found and removed or not.
+ * irrespective of if [PromptRequest] indicated by [PromptRequest.uid] is found and removed or not.
  * @param consume callback with the [PromptRequest] if found, before being removed from the Session.
  */
 internal inline fun <reified P : PromptRequest> BrowserStore.consumePromptFrom(
@@ -1329,10 +1410,10 @@ internal inline fun <reified P : PromptRequest> BrowserStore.consumePromptFrom(
  * Filters and removes all [PromptRequest]s from the current Session if it it exists
  * and offers a [consume] callback for other optional side effects on each filtered [PromptRequest].
  *
- * @param sessionId Session id of the tab or custom tab in which to try consuming [PromptRequests].
+ * @param sessionId Session id of the tab or custom tab in which to try consuming [PromptRequest]s.
  * If the id is not provided or a tab with that id is not found the method will act on the current tab.
  * @param activePrompt The current active Prompt if known. If provided it will always be cleared,
- * irrespective of if [PromptRequest] indicated by [promptRequestUID] is found and removed or not.
+ * irrespective of if [PromptRequest] indicated by [PromptRequest.uid] is found and removed or not.
  * @param predicate function allowing matching only specific [PromptRequest]s from all contained in the Session.
  * @param consume callback with the [PromptRequest] if found, before being removed from the Session.
  */

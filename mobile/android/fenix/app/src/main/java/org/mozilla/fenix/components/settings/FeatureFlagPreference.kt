@@ -4,6 +4,7 @@
 
 package org.mozilla.fenix.components.settings
 
+import androidx.core.content.edit
 import mozilla.components.support.ktx.android.content.PreferencesHolder
 import mozilla.components.support.ktx.android.content.booleanPreference
 import kotlin.properties.ReadWriteProperty
@@ -16,6 +17,10 @@ private class DummyProperty : ReadWriteProperty<PreferencesHolder, Boolean> {
 
 /**
  * Property delegate for getting and setting a boolean shared preference gated by a feature flag.
+ *
+ * @param key Key for the shared preference.
+ * @param default Default value to return.
+ * @param featureFlag If true, returns the shared preference value. If false, returns false.
  */
 fun featureFlagPreference(key: String, default: Boolean, featureFlag: Boolean) =
     if (featureFlag) {
@@ -31,11 +36,15 @@ private class LazyPreference(val key: String, val default: () -> Boolean) :
         thisRef.preferences.getBoolean(key, default())
 
     override fun setValue(thisRef: PreferencesHolder, property: KProperty<*>, value: Boolean) =
-        thisRef.preferences.edit().putBoolean(key, value).apply()
+        thisRef.preferences.edit { putBoolean(key, value) }
 }
 
 /**
  * Property delegate for getting and setting lazily a boolean shared preference gated by a feature flag.
+ *
+ * @param key Key for the shared preference.
+ * @param featureFlag If true, returns the shared preference value. If false, returns false.
+ * @param default Default value to return.
  */
 fun lazyFeatureFlagPreference(key: String, featureFlag: Boolean, default: () -> Boolean) =
     if (featureFlag) {

@@ -320,25 +320,22 @@ add_task(async function testSourceTreeOnTheIntegrationTestPage() {
     .getAllThreads()
     .find(thread => thread.name == "Main Thread");
 
-  // When EFT is disabled the iframe's source is meld into the main target.
-  const expectedSameUrlSources = isEveryFrameTargetEnabled() ? 3 : 4;
+  const expectedSameUrlSources = 3;
   is(
     sourceActors.filter(actor => actor.thread == mainThread.actor).length,
     expectedSameUrlSources,
     `same-url.js is loaded ${expectedSameUrlSources} times in the main thread`
   );
 
-  if (isEveryFrameTargetEnabled()) {
-    const iframeThread = dbg.selectors
-      .getAllThreads()
-      .find(thread => thread.name == testServer.urlFor("iframe.html"));
+  const iframeThread = dbg.selectors
+    .getAllThreads()
+    .find(thread => thread.name == testServer.urlFor("iframe.html"));
 
-    is(
-      sourceActors.filter(actor => actor.thread == iframeThread.actor).length,
-      1,
-      "same-url.js is loaded one time in the iframe thread"
-    );
-  }
+  is(
+    sourceActors.filter(actor => actor.thread == iframeThread.actor).length,
+    1,
+    "same-url.js is loaded one time in the iframe thread"
+  );
 
   const workerThread = dbg.selectors
     .getAllThreads()
@@ -377,8 +374,14 @@ add_task(async function testSourceTreeOnTheIntegrationTestPage() {
   await resume(dbg);
   await onResumed;
 
+  info("Select an original source while bundle should be opened by default");
+  // The setting should be ignored when selecting a source from the source tree
+  await dbg.actions.setDefaultSelectedLocation(false);
+  await selectSourceFromSourceTree(dbg, "original.js");
+  assertTextContentOnLine(dbg, 1, `window.bar = function bar() {`);
+
   info("Verify blackbox source icon");
-  await selectSource(dbg, "script.js");
+  await selectSourceFromSourceTree(dbg, "script.js");
   await clickElement(dbg, "blackbox");
   await waitForDispatch(dbg.store, "BLACKBOX_WHOLE_SOURCES");
   assertSourceIcon(dbg, "script.js", "blackBox");
@@ -387,7 +390,7 @@ add_task(async function testSourceTreeOnTheIntegrationTestPage() {
   assertSourceIcon(dbg, "script.js", "javascript");
 
   info("Assert the content of the named eval");
-  await selectSource(dbg, "named-eval.js");
+  await selectSourceFromSourceTree(dbg, "named-eval.js");
   assertTextContentOnLine(dbg, 3, `console.log("named-eval");`);
 
   info("Assert that nameless eval don't show up in the source tree");
@@ -397,7 +400,7 @@ add_task(async function testSourceTreeOnTheIntegrationTestPage() {
   await resume(dbg);
 
   info("Assert the content of sources with query string");
-  await selectSource(dbg, "query.js?x=1");
+  await selectSourceFromSourceTree(dbg, "query.js?x=1");
   const tab = findElement(dbg, "activeTab");
   is(tab.innerText, "query.js?x=1", "Tab label is query.js?x=1");
   assertTextContentOnLine(
@@ -409,14 +412,10 @@ add_task(async function testSourceTreeOnTheIntegrationTestPage() {
   assertBreakpointHeading(dbg, "query.js?x=1", 0);
 
   // pretty print the source and check the tab text
-  clickElement(dbg, "prettyPrintButton");
-  await waitForSource(dbg, "query.js?x=1:formatted");
-  await waitForSelectedSource(dbg, "query.js?x=1:formatted");
-  assertSourceIcon(dbg, "query.js?x=1", "prettyPrint");
+  await togglePrettyPrint(dbg);
 
   const prettyTab = findElement(dbg, "activeTab");
   is(prettyTab.innerText, "query.js?x=1", "Tab label is query.js?x=1");
-  ok(prettyTab.querySelector(".img.prettyPrint"));
   assertBreakpointHeading(dbg, "query.js?x=1", 0);
   assertTextContentOnLine(dbg, 1, `function query() {`);
   // Note the replacements of " by ' here:
@@ -472,7 +471,7 @@ add_task(async function testSourceTreeWithWebExtensionContentScript() {
     "doc-strict.html",
     "content_script.js",
   ]);
-  await selectSource(dbg, "content_script.js");
+  await selectSourceFromSourceTree(dbg, "content_script.js");
   ok(
     findElementWithSelector(dbg, ".sources-list .focused"),
     "Source is focused"

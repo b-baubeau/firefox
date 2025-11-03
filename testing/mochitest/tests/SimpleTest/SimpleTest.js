@@ -1274,15 +1274,35 @@ SimpleTest.promiseClipboardChange = async function (
  * @param {String} aErrorMsg
  *        The message displayed when the condition failed to pass
  *        before timeout.
+ * @param interval
+ *        The time interval to poll the condition function. Defaults
+ *        to 100ms.
+ * @param maxTries
+ *        The number of times to poll before giving up and rejecting
+ *        if the condition has not yet returned true. Defaults to 30
+ *        (~3 seconds for 100ms intervals)
  */
-SimpleTest.waitForCondition = function (aCond, aCallback, aErrorMsg) {
-  this.promiseWaitForCondition(aCond, aErrorMsg).then(() => aCallback());
+SimpleTest.waitForCondition = function (
+  aCond,
+  aCallback,
+  aErrorMsg,
+  interval = 100,
+  maxTries = 30
+) {
+  this.promiseWaitForCondition(aCond, aErrorMsg, interval, maxTries).then(() =>
+    aCallback()
+  );
 };
-SimpleTest.promiseWaitForCondition = async function (aCond, aErrorMsg) {
-  for (let tries = 0; tries < 30; ++tries) {
+SimpleTest.promiseWaitForCondition = async function (
+  aCond,
+  aErrorMsg,
+  interval = 100,
+  maxTries = 30
+) {
+  for (let tries = 0; tries < maxTries; ++tries) {
     // Wait 100ms between checks.
     await new Promise(resolve => {
-      SimpleTest._originalSetTimeout.apply(window, [resolve, 100]);
+      SimpleTest._originalSetTimeout.apply(window, [resolve, interval]);
     });
 
     let conditionPassed;
@@ -1701,35 +1721,6 @@ SimpleTest.monitorConsole = function (
     }
   }
   SpecialPowers.registerConsoleListener(listener);
-};
-
-/**
- * Enter this window to legacy unpartitioned storage mode.
- * This disables Storage and cookie partitioning for this frame.
- * This is useful where the test utilized BroadcastChannels
- * to coordinate with opened windows and aren't validating
- * storage partitioning behavior.
- */
-SimpleTest.enableLegacyUnpartitionedStorage = async function () {
-  if (isXOrigin) {
-    await SpecialPowers.pushPrefEnv({
-      set: [
-        [
-          "privacy.partition.always_partition_third_party_non_cookie_storage",
-          false,
-        ],
-      ],
-    });
-    SpecialPowers.wrap(window.document).notifyUserGestureActivation();
-    await SpecialPowers.pushPermissions([
-      {
-        type: "storageAccessAPI",
-        allow: true,
-        context: window.document,
-      },
-    ]);
-    await SpecialPowers.wrap(window.document).requestStorageAccess();
-  }
 };
 
 /**
@@ -2278,6 +2269,12 @@ var add_task = (function () {
 function add_setup(generatorFunction) {
   return add_task(generatorFunction, { isSetup: true });
 }
+
+// Import Mochia methods in the test scope
+SpecialPowers.Services.scriptloader.loadSubScript(
+  "resource://testing-common/Mochia.js",
+  this
+);
 
 // Request complete log when using failure patterns so that failure info
 // from infra can be useful.

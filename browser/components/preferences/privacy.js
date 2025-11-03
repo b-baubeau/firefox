@@ -23,14 +23,14 @@ const CONTENT_BLOCKING_PREFS = [
   "privacy.trackingprotection.emailtracking.pbmode.enabled",
   "privacy.fingerprintingProtection",
   "privacy.fingerprintingProtection.pbmode",
+  "privacy.trackingprotection.allow_list.baseline.enabled",
+  "privacy.trackingprotection.allow_list.convenience.enabled",
 ];
 
 const PREF_OPT_OUT_STUDIES_ENABLED = "app.shield.optoutstudies.enabled";
 const PREF_NORMANDY_ENABLED = "app.normandy.enabled";
 
 const PREF_ADDON_RECOMMENDATIONS_ENABLED = "browser.discovery.enabled";
-const PREF_PRIVATE_ATTRIBUTION_ENABLED =
-  "dom.private-attribution.submission.enabled";
 
 const PREF_PASSWORD_GENERATION_AVAILABLE = "signon.generation.available";
 const { BEHAVIOR_REJECT_TRACKER_AND_PARTITION_FOREIGN } = Ci.nsICookieService;
@@ -54,11 +54,12 @@ ChromeUtils.defineLazyGetter(lazy, "AboutLoginsL10n", () => {
   return new Localization(["branding/brand.ftl", "browser/aboutLogins.ftl"]);
 });
 
-XPCOMUtils.defineLazyServiceGetter(
-  lazy,
-  "gParentalControlsService",
-  "@mozilla.org/parental-controls-service;1",
-  "nsIParentalControlsService"
+ChromeUtils.defineLazyGetter(lazy, "gParentalControlsService", () =>
+  "@mozilla.org/parental-controls-service;1" in Cc
+    ? Cc["@mozilla.org/parental-controls-service;1"].getService(
+        Ci.nsIParentalControlsService
+      )
+    : null
 );
 
 XPCOMUtils.defineLazyPreferenceGetter(
@@ -76,8 +77,10 @@ XPCOMUtils.defineLazyPreferenceGetter(
 );
 
 ChromeUtils.defineESModuleGetters(this, {
-  DoHConfigController: "resource:///modules/DoHConfig.sys.mjs",
+  DoHConfigController: "moz-src:///toolkit/components/doh/DoHConfig.sys.mjs",
   Sanitizer: "resource:///modules/Sanitizer.sys.mjs",
+  SelectableProfileService:
+    "resource:///modules/profiles/SelectableProfileService.sys.mjs",
 });
 
 const SANITIZE_ON_SHUTDOWN_MAPPINGS = {
@@ -104,7 +107,7 @@ const SANITIZE_ON_SHUTDOWN_PREFS_ONLY = [
 ];
 
 const SANITIZE_ON_SHUTDOWN_PREFS_ONLY_V2 = [
-  "privacy.clearOnShutdown_v2.historyFormDataAndDownloads",
+  "privacy.clearOnShutdown_v2.browsingHistoryAndDownloads",
   "privacy.clearOnShutdown_v2.siteSettings",
 ];
 
@@ -117,6 +120,14 @@ Preferences.addAll([
   { id: "privacy.trackingprotection.emailtracking.enabled", type: "bool" },
   {
     id: "privacy.trackingprotection.emailtracking.pbmode.enabled",
+    type: "bool",
+  },
+  {
+    id: "privacy.trackingprotection.allow_list.baseline.enabled",
+    type: "bool",
+  },
+  {
+    id: "privacy.trackingprotection.allow_list.convenience.enabled",
     type: "bool",
   },
 
@@ -152,8 +163,6 @@ Preferences.addAll([
   { id: "browser.urlbar.suggest.quicksuggest.nonsponsored", type: "bool" },
   { id: "browser.urlbar.suggest.quicksuggest.sponsored", type: "bool" },
   { id: "browser.urlbar.quicksuggest.dataCollection.enabled", type: "bool" },
-  { id: PREF_URLBAR_QUICKSUGGEST_BLOCKLIST, type: "string" },
-  { id: PREF_URLBAR_WEATHER_USER_ENABLED, type: "bool" },
 
   // History
   { id: "places.history.enabled", type: "bool" },
@@ -177,7 +186,7 @@ Preferences.addAll([
   { id: "privacy.clearOnShutdown.offlineApps", type: "bool" },
   { id: "privacy.clearOnShutdown.history", type: "bool" },
   {
-    id: "privacy.clearOnShutdown_v2.historyFormDataAndDownloads",
+    id: "privacy.clearOnShutdown_v2.browsingHistoryAndDownloads",
     type: "bool",
   },
   { id: "privacy.clearOnShutdown.downloads", type: "bool" },
@@ -186,8 +195,9 @@ Preferences.addAll([
   { id: "privacy.clearOnShutdown.siteSettings", type: "bool" },
   { id: "privacy.clearOnShutdown_v2.siteSettings", type: "bool" },
 
-  // Do not track
+  // Do not track and Global Privacy Control
   { id: "privacy.donottrackheader.enabled", type: "bool" },
+  { id: "privacy.globalprivacycontrol.functionality.enabled", type: "bool" },
 
   // Global Privacy Control
   { id: "privacy.globalprivacycontrol.enabled", type: "bool" },
@@ -268,9 +278,10 @@ Preferences.addAll([
   { id: "network.trr.uri", type: "string" },
   { id: "network.trr.default_provider_uri", type: "string" },
   { id: "network.trr.custom_uri", type: "string" },
-  { id: "network.trr_ui.show_fallback_warning_option", type: "bool" },
-  { id: "network.trr.display_fallback_warning", type: "bool" },
   { id: "doh-rollout.disable-heuristics", type: "bool" },
+
+  // Local Network Access
+  { id: "network.lna.blocking", type: "bool" },
 ]);
 
 // Study opt out
@@ -280,6 +291,7 @@ if (AppConstants.MOZ_DATA_REPORTING) {
     { id: PREF_OPT_OUT_STUDIES_ENABLED, type: "bool" },
     { id: PREF_ADDON_RECOMMENDATIONS_ENABLED, type: "bool" },
     { id: PREF_UPLOAD_ENABLED, type: "bool" },
+    { id: "datareporting.usage.uploadEnabled", type: "bool" },
     { id: "dom.private-attribution.submission.enabled", type: "bool" },
   ]);
 }
@@ -296,6 +308,30 @@ if (AppConstants.MOZ_CRASHREPORTER) {
     type: "bool",
   });
 }
+
+Preferences.addSetting({
+  id: "gpcFunctionalityEnabled",
+  pref: "privacy.globalprivacycontrol.functionality.enabled",
+});
+Preferences.addSetting({
+  id: "gpcEnabled",
+  pref: "privacy.globalprivacycontrol.enabled",
+  deps: ["gpcFunctionalityEnabled"],
+  visible: ({ gpcFunctionalityEnabled }) => {
+    return gpcFunctionalityEnabled.value;
+  },
+});
+Preferences.addSetting({
+  id: "dntHeaderEnabled",
+  pref: "privacy.donottrackheader.enabled",
+});
+Preferences.addSetting({
+  id: "dntRemoval",
+  deps: ["dntHeaderEnabled"],
+  visible: ({ dntHeaderEnabled }) => {
+    return dntHeaderEnabled.value;
+  },
+});
 
 function setEventListener(aId, aEventType, aCallback) {
   document
@@ -437,21 +473,6 @@ var gPrivacyPane = {
   },
 
   /**
-   * Hide the "Change Block List" link for trackers/tracking content in the
-   * custom Content Blocking/ETP panel. By default, it will not be visible.
-   */
-  _showCustomBlockList() {
-    let prefValue = Services.prefs.getBoolPref(
-      "browser.contentblocking.customBlockList.preferences.ui.enabled"
-    );
-    if (!prefValue) {
-      document.getElementById("changeBlockListLink").style.display = "none";
-    } else {
-      setEventListener("changeBlockListLink", "click", this.showBlockLists);
-    }
-  },
-
-  /**
    * Set up handlers for showing and hiding controlling extension info
    * for tracking protection.
    */
@@ -479,6 +500,30 @@ var gPrivacyPane = {
         Services.prefs.removeObserver(pref, trackingProtectionObserver);
       }
     });
+  },
+
+  /**
+   * Ensure the tracking protection exception list is migrated before the privacy
+   * preferences UI is shown.
+   * If the migration has already been run, this is a no-op.
+   */
+  _ensureTrackingProtectionExceptionListMigration() {
+    // Let's check the migration pref here as well to avoid the extra xpcom call
+    // for the common case where we've already migrated.
+    if (
+      Services.prefs.getBoolPref(
+        "privacy.trackingprotection.allow_list.hasMigratedCategoryPrefs",
+        false
+      )
+    ) {
+      return;
+    }
+
+    let exceptionListService = Cc[
+      "@mozilla.org/url-classifier/exception-list-service;1"
+    ].getService(Ci.nsIUrlClassifierExceptionListService);
+
+    exceptionListService.maybeMigrateCategoryPrefs();
   },
 
   _initThirdPartyCertsToggle() {
@@ -511,15 +556,6 @@ var gPrivacyPane = {
     let httpsOnlyExceptionButton = document.getElementById(
       "httpsOnlyExceptionButton"
     );
-    let httpsOnlyRadioEnabled = document.getElementById(
-      "httpsOnlyRadioEnabled"
-    );
-    let httpsOnlyRadioEnabledPBM = document.getElementById(
-      "httpsOnlyRadioEnabledPBM"
-    );
-    let httpsOnlyRadioDisabled = document.getElementById(
-      "httpsOnlyRadioDisabled"
-    );
 
     if (httpsOnlyOnPref) {
       httpsOnlyRadioGroup.value = "enabled";
@@ -541,23 +577,6 @@ var gPrivacyPane = {
     ) {
       httpsOnlyRadioGroup.disabled = true;
     }
-
-    document.l10n.setAttributes(
-      httpsOnlyRadioEnabled,
-      httpsFirstOnPref ? "httpsonly-radio-enabled2" : "httpsonly-radio-enabled"
-    );
-    document.l10n.setAttributes(
-      httpsOnlyRadioEnabledPBM,
-      httpsFirstOnPref
-        ? "httpsonly-radio-enabled-pbm2"
-        : "httpsonly-radio-enabled-pbm"
-    );
-    document.l10n.setAttributes(
-      httpsOnlyRadioDisabled,
-      httpsFirstOnPref
-        ? "httpsonly-radio-disabled2"
-        : "httpsonly-radio-disabled"
-    );
   },
 
   syncToHttpsOnlyPref() {
@@ -581,11 +600,7 @@ var gPrivacyPane = {
 
     // Create event listener for when the user clicks
     // on one of the radio buttons
-    setEventListener(
-      "httpsOnlyRadioGroup",
-      "command",
-      this.syncToHttpsOnlyPref
-    );
+    setEventListener("httpsOnlyRadioGroup", "change", this.syncToHttpsOnlyPref);
     // Update radio-value when the pref changes
     Preferences.get("dom.security.https_only_mode").on("change", () =>
       this.syncFromHttpsOnlyPref()
@@ -708,10 +723,8 @@ var gPrivacyPane = {
 
   async updateDoHStatus() {
     let trrURI = Services.dns.currentTrrURI;
-    let hostname = "";
-    try {
-      hostname = new URL(trrURI).hostname;
-    } catch (e) {
+    let hostname = URL.parse(trrURI)?.hostname;
+    if (!hostname) {
       hostname = await document.l10n.formatValue("preferences-doh-bad-url");
     }
 
@@ -740,7 +753,7 @@ var gPrivacyPane = {
         mode == Ci.nsIDNSService.MODE_TRRFIRST ||
         mode == Ci.nsIDNSService.MODE_TRRONLY
       ) {
-        if (lazy.gParentalControlsService.parentalControlsEnabled) {
+        if (lazy.gParentalControlsService?.parentalControlsEnabled) {
           return "preferences-doh-status-not-active";
         }
         let confirmationState = Services.dns.currentTrrConfirmationState;
@@ -763,7 +776,7 @@ var gPrivacyPane = {
     if (
       (mode == Ci.nsIDNSService.MODE_TRRFIRST ||
         mode == Ci.nsIDNSService.MODE_TRRONLY) &&
-      lazy.gParentalControlsService.parentalControlsEnabled
+      lazy.gParentalControlsService?.parentalControlsEnabled
     ) {
       errReason = Services.dns.getTRRSkipReasonName(
         Ci.nsITRRSkipReason.TRR_PARENTAL_CONTROL
@@ -903,15 +916,6 @@ var gPrivacyPane = {
     setEventListener("dohStrictRadio", "command", modeButtonPressed);
     setEventListener("dohOffRadio", "command", modeButtonPressed);
 
-    function warnCheckboxClicked(e) {
-      Glean.securityDohSettings.warnCheckboxCheckbox.record({
-        value: e.target.checked,
-      });
-    }
-
-    setEventListener("dohWarnCheckbox1", "command", warnCheckboxClicked);
-    setEventListener("dohWarnCheckbox2", "command", warnCheckboxClicked);
-
     this.populateDoHResolverList("dohEnabled");
     this.populateDoHResolverList("dohStrict");
 
@@ -938,11 +942,6 @@ var gPrivacyPane = {
     };
     window.addEventListener("unload", unload, { once: true });
 
-    if (Preferences.get("network.trr_ui.show_fallback_warning_option").value) {
-      document.getElementById("dohWarningBox1").hidden = false;
-      document.getElementById("dohWarningBox2").hidden = false;
-    }
-
     let uriPref = Services.prefs.getStringPref("network.trr.uri");
     // If the value isn't one of the providers, we need to update the
     // custom_uri pref to make sure the input box contains the correct URL.
@@ -968,10 +967,49 @@ var gPrivacyPane = {
   },
 
   /**
+   * Hides non technical privacy section when all controls within are hidden.
+   */
+  updateNonTechnicalPrivacySectionVisibility() {
+    let allDisabled =
+      !Preferences.get("privacy.globalprivacycontrol.functionality.enabled")
+        .value && !Preferences.get("privacy.donottrackheader.enabled").value;
+    let nonTechnicalPrivacyGroup = document.getElementById(
+      "nonTechnicalPrivacyGroup"
+    );
+    if (allDisabled) {
+      nonTechnicalPrivacyGroup.style.display = "none";
+    } else {
+      nonTechnicalPrivacyGroup.style.display = "";
+    }
+  },
+
+  /**
+   * Sets up listeners to control non technical privacy section visibility.
+   */
+  initNonTechnicalPrivacySection() {
+    // When prefs change that can cause all settings in the section to be hidden
+    // update visibility state of the entire section.
+    Preferences.get("privacy.globalprivacycontrol.functionality.enabled").on(
+      "change",
+      gPrivacyPane.updateNonTechnicalPrivacySectionVisibility.bind(gPrivacyPane)
+    );
+    Preferences.get("privacy.donottrackheader.enabled").on(
+      "change",
+      gPrivacyPane.updateNonTechnicalPrivacySectionVisibility.bind(gPrivacyPane)
+    );
+    // Initial visiblity state.
+    gPrivacyPane.updateNonTechnicalPrivacySectionVisibility();
+  },
+
+  /**
    * Sets up the UI for the number of days of history to keep, and updates the
    * label of the "Clear Now..." button.
    */
   init() {
+    initSettingGroup("nonTechnicalPrivacy");
+
+    this.initNonTechnicalPrivacySection();
+
     this._updateSanitizeSettingsButton();
     this.initDeleteOnCloseBox();
     this.syncSanitizationPrefsWithDeleteOnClose();
@@ -983,12 +1021,13 @@ var gPrivacyPane = {
     /* Initialize Content Blocking */
     this.initContentBlocking();
 
-    this._showCustomBlockList();
     this.trackingProtectionReadPrefs();
     this.fingerprintingProtectionReadPrefs();
     this.networkCookieBehaviorReadPrefs();
     this._initTrackingProtectionExtensionControl();
+    this._ensureTrackingProtectionExceptionListMigration();
     this._initThirdPartyCertsToggle();
+    this._initProfilesInfo();
 
     Preferences.get("privacy.trackingprotection.enabled").on(
       "change",
@@ -1107,7 +1146,6 @@ var gPrivacyPane = {
 
     this._pane = document.getElementById("panePrivacy");
 
-    this._initGlobalPrivacyControlUI();
     this._initPasswordGenerationUI();
     this._initRelayIntegrationUI();
     this._initMasterPasswordUI();
@@ -1131,6 +1169,16 @@ var gPrivacyPane = {
       "locationSettingsButton",
       "command",
       gPrivacyPane.showLocationExceptions
+    );
+    setEventListener(
+      "localHostSettingsButton",
+      "command",
+      gPrivacyPane.showLocalHostExceptions
+    );
+    setEventListener(
+      "localNetworkSettingsButton",
+      "command",
+      gPrivacyPane.showLocalNetworkExceptions
     );
     setEventListener(
       "xrSettingsButton",
@@ -1212,7 +1260,7 @@ var gPrivacyPane = {
 
     let onNimbus = () => this._updateFirefoxSuggestToggle();
     NimbusFeatures.urlbar.onUpdate(onNimbus);
-    this._updateFirefoxSuggestToggle(true);
+    this._updateFirefoxSuggestToggle();
     window.addEventListener("unload", () => {
       NimbusFeatures.urlbar.offUpdate(onNimbus);
     });
@@ -1234,20 +1282,20 @@ var gPrivacyPane = {
     this.initDataCollection();
 
     if (AppConstants.MOZ_DATA_REPORTING) {
-      if (AppConstants.MOZ_CRASHREPORTER) {
-        this.initSubmitCrashes();
-      }
-      this.initSubmitHealthReport();
+      this.updateSubmitHealthReportFromPref();
+      Preferences.get(PREF_UPLOAD_ENABLED).on(
+        "change",
+        gPrivacyPane.updateSubmitHealthReportFromPref
+      );
       setEventListener(
         "submitHealthReportBox",
         "command",
-        gPrivacyPane.updateSubmitHealthReport
+        gPrivacyPane.updateSubmitHealthReportToPref
       );
       if (AppConstants.MOZ_NORMANDY) {
         this.initOptOutStudyCheckbox();
       }
       this.initAddonRecommendationsCheckbox();
-      this.initPrivateAttributionCheckbox();
     }
 
     let signonBundle = document.getElementById("signonBundle");
@@ -1280,12 +1328,42 @@ var gPrivacyPane = {
         privateBrowsingPref.value;
     }
 
+    setEventListener(
+      "contentBlockingBaselineExceptionsStrict",
+      "change",
+      gPrivacyPane.onBaselineCheckboxChange
+    );
+
+    setEventListener(
+      "contentBlockingBaselineExceptionsCustom",
+      "change",
+      gPrivacyPane.onBaselineCheckboxChange
+    );
+
+    setEventListener(
+      "contentBlockingConvenienceExceptionsStrict",
+      "change",
+      gPrivacyPane.maybeNotifyUserToReload
+    );
+
+    setEventListener(
+      "contentBlockingConvenienceExceptionsCustom",
+      "change",
+      gPrivacyPane.maybeNotifyUserToReload
+    );
+
     /* init HTTPS-Only mode */
     this.initHttpsOnly();
 
     this.initDoH();
 
     this.initWebAuthn();
+
+    Preferences.get("network.lna.blocking").on(
+      "change",
+      this.setUpLocalNetworkAccessPermissionUI
+    );
+    this.setUpLocalNetworkAccessPermissionUI();
 
     // Notify observers that the UI is now ready
     Services.obs.notifyObservers(window, "privacy-pane-loaded");
@@ -1364,6 +1442,15 @@ var gPrivacyPane = {
     // If any relevant content blocking pref changes, show a warning that the changes will
     // not be implemented until they refresh their tabs.
     for (let pref of CONTENT_BLOCKING_PREFS) {
+      // Skip registering change listeners for baseline and convenience allow list prefs.
+      // Their UI is handled in gPrivacyPane.onBaselineCheckboxChange to prevent redundant reload
+      // warnings when user toggles the checkboxes.
+      if (
+        pref == "privacy.trackingprotection.allow_list.baseline.enabled" ||
+        pref == "privacy.trackingprotection.allow_list.convenience.enabled"
+      ) {
+        continue;
+      }
       Preferences.get(pref).on("change", gPrivacyPane.maybeNotifyUserToReload);
       // If the value changes, run populateCategoryContents, since that change might have been
       // triggered by a default value changing in the standard category.
@@ -1518,8 +1605,8 @@ var gPrivacyPane = {
           defaults.getBoolPref(
             "privacy.trackingprotection.cryptomining.enabled"
           )
-            ? "cm"
-            : "-cm"
+            ? "cryptoTP"
+            : "-cryptoTP"
         );
         rulesArray.push(
           defaults.getBoolPref(
@@ -1593,15 +1680,15 @@ var gPrivacyPane = {
               selector + " .fingerprinters-option"
             ).hidden = true;
             break;
-          case "cm":
+          case "cryptoTP":
             document.querySelector(selector + " .cryptominers-option").hidden =
               false;
             break;
-          case "-cm":
+          case "-cryptoTP":
             document.querySelector(selector + " .cryptominers-option").hidden =
               true;
             break;
-          case "stp":
+          case "stp": {
             // Store social tracking cookies pref
             const STP_COOKIES_PREF =
               "privacy.socialtracking.block_cookies.enabled";
@@ -1612,6 +1699,7 @@ var gPrivacyPane = {
               ).hidden = false;
             }
             break;
+          }
           case "-stp":
             // Store social tracking cookies pref
             document.querySelector(selector + " .social-media-option").hidden =
@@ -1760,7 +1848,8 @@ var gPrivacyPane = {
       fppMenu.value = "never";
       fppCheckbox.checked = false;
     }
-    fppMenu.disabled = !fppCheckbox.checked;
+    fppMenu.disabled = !fppCheckbox.checked || enabledPref.locked;
+    fppCheckbox.disabled = enabledPref.locked;
   },
 
   /**
@@ -2386,15 +2475,6 @@ var gPrivacyPane = {
     );
   },
 
-  /**
-   * Displays the available block lists for tracking protection.
-   */
-  showBlockLists() {
-    gSubDialog.open(
-      "chrome://browser/content/preferences/dialogs/blocklists.xhtml"
-    );
-  },
-
   // COOKIES AND SITE DATA
 
   /*
@@ -2480,7 +2560,7 @@ var gPrivacyPane = {
    * tabs, tabs with beforeunload listeners), are reloaded.
    */
   reloadAllOtherTabs() {
-    let ourTab = BrowserWindowTracker.getTopWindow().gBrowser.selectedTab;
+    let ourTab = window.browsingContext.topChromeWindow.gBrowser.selectedTab;
     BrowserWindowTracker.orderedWindows.forEach(win => {
       let otherGBrowser = win.gBrowser;
       for (let tab of otherGBrowser.tabs) {
@@ -2511,7 +2591,7 @@ var gPrivacyPane = {
     if (window.BrowserWindowTracker.orderedWindows.length > 1) {
       shouldShow = true;
     } else {
-      let tabbrowser = window.BrowserWindowTracker.getTopWindow().gBrowser;
+      let tabbrowser = window.browsingContext.topChromeWindow.gBrowser;
       if (tabbrowser.tabs.length > 1) {
         shouldShow = true;
       }
@@ -2705,21 +2785,14 @@ var gPrivacyPane = {
   /**
    * Updates the visibility of the Firefox Suggest Privacy Container
    * based on the user's Quick Suggest settings.
-   *
-   * @param {boolean} [onInit]
-   *   Pass true when calling this when initializing the pane.
    */
-  _updateFirefoxSuggestToggle(onInit = false) {
-    let container = document.getElementById("firefoxSuggestPrivacyContainer");
-
-    if (
-      UrlbarPrefs.get("quickSuggestEnabled") &&
-      !UrlbarPrefs.get("quickSuggestHideSettingsUI")
-    ) {
-      container.removeAttribute("hidden");
-    } else if (!onInit) {
-      container.setAttribute("hidden", "true");
-    }
+  _updateFirefoxSuggestToggle() {
+    document.getElementById(
+      "firefoxSuggestDataCollectionPrivacyToggle"
+    ).hidden =
+      !UrlbarPrefs.get("quickSuggestEnabled") ||
+      UrlbarPrefs.get("quickSuggestSettingsUi") !=
+        QuickSuggest.SETTINGS_UI.FULL;
   },
 
   // GEOLOCATION
@@ -2730,6 +2803,38 @@ var gPrivacyPane = {
    */
   showLocationExceptions() {
     let params = { permissionType: "geo" };
+
+    gSubDialog.open(
+      "chrome://browser/content/preferences/dialogs/sitePermissions.xhtml",
+      { features: "resizable=yes" },
+      params
+    );
+  },
+
+  // LOCALHOST
+
+  /**
+   * Displays the localhost exceptions dialog where specific site localhost
+   * preferences can be set.
+   */
+  showLocalHostExceptions() {
+    let params = { permissionType: "localhost" };
+
+    gSubDialog.open(
+      "chrome://browser/content/preferences/dialogs/sitePermissions.xhtml",
+      { features: "resizable=yes" },
+      params
+    );
+  },
+
+  // LOCAL-NETWORK
+
+  /**
+   * Displays the local network exceptions dialog where specific site local network
+   * preferences can be set.
+   */
+  showLocalNetworkExceptions() {
+    let params = { permissionType: "local-network" };
 
     gSubDialog.open(
       "chrome://browser/content/preferences/dialogs/sitePermissions.xhtml",
@@ -2967,10 +3072,7 @@ var gPrivacyPane = {
   async changeMasterPassword() {
     // Require OS authentication before the user can set a Primary Password.
     // OS reauthenticate functionality is not available on Linux yet (bug 1527745)
-    if (
-      !LoginHelper.isPrimaryPasswordSet() &&
-      LoginHelper.getOSAuthEnabled(LoginHelper.OS_AUTH_FOR_PASSWORDS_PREF)
-    ) {
+    if (!LoginHelper.isPrimaryPasswordSet() && LoginHelper.getOSAuthEnabled()) {
       // Uses primary-password-os-auth-dialog-message-win and
       // primary-password-os-auth-dialog-message-macosx via concatenation:
       let messageId =
@@ -2984,12 +3086,23 @@ var gPrivacyPane = {
         },
       ]);
       let win = Services.wm.getMostRecentBrowserWindow();
+
+      // Note on Glean collection: because OSKeyStore.ensureLoggedIn() is not wrapped in
+      // verifyOSAuth(), it will be documenting "success" for unsupported platforms
+      // and won't record "fail_error", only "fail_user_canceled"
       let loggedIn = await OSKeyStore.ensureLoggedIn(
         messageText.value,
         captionText.value,
         win,
         false
       );
+
+      const result = loggedIn.authenticated ? "success" : "fail_user_canceled";
+      Glean.pwmgr.promptShownOsReauth.record({
+        trigger: "toggle_pref_primary_password",
+        result,
+      });
+
       if (!loggedIn.authenticated) {
         return;
       }
@@ -2999,34 +3112,6 @@ var gPrivacyPane = {
       features: "resizable=no",
       closingCallback: this._initMasterPasswordUI.bind(this),
     });
-  },
-
-  /**
-   * Set up the initial state for the GPC/DNT UI.
-   * The GPC part should only appear if the functionality is
-   * enabled.
-   */
-  _initGlobalPrivacyControlUI() {
-    let gpcEnabledPrefValue = Services.prefs.getBoolPref(
-      "privacy.globalprivacycontrol.functionality.enabled",
-      false
-    );
-    let dntEnabledPrefValue = Services.prefs.getBoolPref(
-      "privacy.donottrackheader.enabled",
-      false
-    );
-    document.getElementById("doNotTrackBox").hidden = !dntEnabledPrefValue;
-    // We can't rely on the hidden attribute for groupboxes because the pane
-    // hiding/showing code can interfere (and fires after this).
-    if (gpcEnabledPrefValue) {
-      document
-        .getElementById("nonTechnicalPrivacyGroup")
-        .removeAttribute("style");
-    } else {
-      document
-        .getElementById("nonTechnicalPrivacyGroup")
-        .setAttribute("style", "display: none !important");
-    }
   },
 
   /**
@@ -3091,20 +3176,31 @@ var gPrivacyPane = {
       osReauthCheckbox.ownerGlobal.docShell.chromeEventHandler.ownerGlobal;
 
     // Calling OSKeyStore.ensureLoggedIn() instead of LoginHelper.verifyOSAuth()
-    // since we want to authenticate user each time this stting is changed.
+    // since we want to authenticate user each time this setting is changed.
+
+    // Note on Glean collection: because OSKeyStore.ensureLoggedIn() is not wrapped in
+    // verifyOSAuth(), it will be documenting "success" for unsupported platforms
+    // and won't record "fail_error", only "fail_user_canceled"
     let isAuthorized = (
       await OSKeyStore.ensureLoggedIn(messageText, captionText, win, false)
     ).authenticated;
+
+    Glean.pwmgr.promptShownOsReauth.record({
+      trigger: "toggle_pref_os_auth",
+      result: isAuthorized ? "success" : "fail_user_canceled",
+    });
+
     if (!isAuthorized) {
       osReauthCheckbox.checked = !osReauthCheckbox.checked;
       return;
     }
 
     // If osReauthCheckbox is checked enable osauth.
-    LoginHelper.setOSAuthEnabled(
-      LoginHelper.OS_AUTH_FOR_PASSWORDS_PREF,
-      osReauthCheckbox.checked
-    );
+    LoginHelper.setOSAuthEnabled(osReauthCheckbox.checked);
+
+    Glean.pwmgr.requireOsReauthToggle.record({
+      toggle_state: osReauthCheckbox.checked,
+    });
   },
 
   _initOSAuthentication() {
@@ -3117,10 +3213,7 @@ var gPrivacyPane = {
       return;
     }
 
-    osReauthCheckbox.setAttribute(
-      "checked",
-      LoginHelper.getOSAuthEnabled(LoginHelper.OS_AUTH_FOR_PASSWORDS_PREF)
-    );
+    osReauthCheckbox.setAttribute("checked", LoginHelper.getOSAuthEnabled());
 
     setEventListener(
       "osReauthCheckbox",
@@ -3402,13 +3495,6 @@ var gPrivacyPane = {
     this.initPrivacySegmentation();
   },
 
-  initSubmitCrashes() {
-    this._setupLearnMoreLink(
-      "toolkit.crashreporter.infoURL",
-      "crashReporterLearnMore"
-    );
-  },
-
   initPrivacySegmentation() {
     // Section visibility
     let section = document.getElementById("privacySegmentationSection");
@@ -3449,15 +3535,11 @@ var gPrivacyPane = {
   },
 
   /**
-   * Initialize the health report service reference and checkbox.
+   * Update the health report service checkbox from preference.
    */
-  initSubmitHealthReport() {
-    this._setupLearnMoreLink(
-      "datareporting.healthreport.infoURL",
-      "FHRLearnMore"
-    );
-
+  updateSubmitHealthReportFromPref() {
     let checkbox = document.getElementById("submitHealthReportBox");
+    let telemetryContainer = document.getElementById("telemetry-container");
 
     // Telemetry is only sending data if MOZ_TELEMETRY_REPORTING is defined.
     // We still want to display the preferences panel if that's not the case, but
@@ -3473,12 +3555,13 @@ var gPrivacyPane = {
     checkbox.checked =
       Services.prefs.getBoolPref(PREF_UPLOAD_ENABLED) &&
       AppConstants.MOZ_TELEMETRY_REPORTING;
+    telemetryContainer.hidden = checkbox.checked;
   },
 
   /**
    * Update the health report preference with state from checkbox.
    */
-  updateSubmitHealthReport() {
+  updateSubmitHealthReportToPref() {
     let checkbox = document.getElementById("submitHealthReportBox");
     let telemetryContainer = document.getElementById("telemetry-container");
 
@@ -3539,19 +3622,6 @@ var gPrivacyPane = {
     });
   },
 
-  initPrivateAttributionCheckbox() {
-    dataCollectionCheckboxHandler({
-      checkbox: document.getElementById("privateAttribution"),
-      pref: PREF_PRIVATE_ATTRIBUTION_ENABLED,
-      matchPref() {
-        return AppConstants.MOZ_TELEMETRY_REPORTING;
-      },
-      isDisabled() {
-        return !AppConstants.MOZ_TELEMETRY_REPORTING;
-      },
-    });
-  },
-
   observe(aSubject, aTopic) {
     switch (aTopic) {
       case "sitedatamanager:updating-sites":
@@ -3571,6 +3641,100 @@ var gPrivacyPane = {
       case "network:trr-confirmation":
         gPrivacyPane.updateDoHStatus();
         break;
+    }
+  },
+
+  _initProfilesInfo() {
+    setEventListener(
+      "dataCollectionViewProfiles",
+      "click",
+      gMainPane.manageProfiles
+    );
+
+    let listener = () => gPrivacyPane.updateProfilesPrivacyInfo();
+    SelectableProfileService.on("enableChanged", listener);
+    window.addEventListener("unload", () =>
+      SelectableProfileService.off("enableChanged", listener)
+    );
+    this.updateProfilesPrivacyInfo();
+  },
+
+  setUpLocalNetworkAccessPermissionUI() {
+    const isLNADisabled = !Preferences.get("network.lna.blocking").value;
+    document.getElementById("localHostSettingsRow").hidden = isLNADisabled;
+    document.getElementById("localNetworkSettingsRow").hidden = isLNADisabled;
+  },
+
+  updateProfilesPrivacyInfo() {
+    let profilesInfo = document.getElementById("preferences-privacy-profiles");
+    profilesInfo.hidden = !SelectableProfileService.isEnabled;
+  },
+
+  /**
+   * Handles change events on baseline and convenience exception checkboxes for content blocking preferences.
+   *
+   * - For baseline checkboxes: If the user attempts to uncheck, shows a confirmation dialog.
+   *   If confirmed, disables the baseline allow list preference.
+   * - For other cases: Toggles the checkbox and updates the corresponding preference.
+   *
+   * @param {Event} event - The change event triggered by the checkbox.
+   */
+  async onBaselineCheckboxChange(event) {
+    // Ignore events from nested checkboxes
+    if (event.target.slot === "nested") {
+      return;
+    }
+
+    // If the user is checking the checkbox, don't show a confirmation prompt.
+    if (event.target.checked) {
+      this.maybeNotifyUserToReload();
+      return;
+    }
+
+    let [title, body, okButtonText, cancelButtonText] =
+      await document.l10n.formatValues([
+        { id: "content-blocking-baseline-uncheck-warning-dialog-title" },
+        { id: "content-blocking-baseline-uncheck-warning-dialog-body" },
+        { id: "content-blocking-baseline-uncheck-warning-dialog-ok-button" },
+        {
+          id: "content-blocking-baseline-uncheck-warning-dialog-cancel-button",
+        },
+      ]);
+
+    let flags =
+      Services.prompt.BUTTON_TITLE_IS_STRING * Services.prompt.BUTTON_POS_1 +
+      Services.prompt.BUTTON_TITLE_IS_STRING * Services.prompt.BUTTON_POS_0 +
+      Services.prompt.BUTTON_POS_0_DEFAULT;
+
+    const result = await Services.prompt.asyncConfirmEx(
+      window.browsingContext,
+      Services.prompt.MODAL_TYPE_CONTENT,
+      title,
+      body,
+      flags,
+      cancelButtonText,
+      okButtonText,
+      null,
+      null,
+      false,
+      {
+        useTitle: true,
+      }
+    );
+
+    const propertyBag = result.QueryInterface(Ci.nsIPropertyBag2);
+
+    if (propertyBag.get("buttonNumClicked") == 1) {
+      // User confirmed, set the checkbox to false.
+      event.target.checked = false;
+      this.maybeNotifyUserToReload();
+    } else {
+      // User cancelled, set the checkbox and the baseline pref to true.
+      event.target.checked = true;
+      Services.prefs.setBoolPref(
+        "privacy.trackingprotection.allow_list.baseline.enabled",
+        true
+      );
     }
   },
 };

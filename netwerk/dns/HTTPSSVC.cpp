@@ -4,7 +4,7 @@
 
 #include "HTTPSSVC.h"
 #include "mozilla/net/DNS.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "nsHttp.h"
 #include "nsHttpHandler.h"
@@ -151,7 +151,7 @@ SvcParam::GetODoHConfig(nsACString& aODoHConfig) {
 }
 
 bool SVCB::operator<(const SVCB& aOther) const {
-  if (gHttpHandler->EchConfigEnabled()) {
+  if (nsHttpHandler::EchConfigEnabled()) {
     if (mHasEchConfig && !aOther.mHasEchConfig) {
       return true;
     }
@@ -214,13 +214,18 @@ class AlpnComparator {
   }
 };
 
-nsTArray<std::tuple<nsCString, SupportedAlpnRank>> SVCB::GetAllAlpn() const {
+nsTArray<std::tuple<nsCString, SupportedAlpnRank>> SVCB::GetAllAlpn(
+    bool& aHasNoDefaultAlpn) const {
+  aHasNoDefaultAlpn = false;
   nsTArray<std::tuple<nsCString, SupportedAlpnRank>> alpnList;
   for (const auto& value : mSvcFieldValue) {
     if (value.mValue.is<SvcParamAlpn>()) {
       for (const auto& alpn : value.mValue.as<SvcParamAlpn>().mValue) {
         alpnList.AppendElement(std::make_tuple(alpn, IsAlpnSupported(alpn)));
       }
+    } else if (value.mValue.is<SvcParamKeyNoDefaultAlpn>()) {
+      // Found "no-default-alpn".
+      aHasNoDefaultAlpn = true;
     }
   }
   alpnList.Sort(AlpnComparator());
@@ -342,18 +347,60 @@ static bool CheckAlpnIsUsable(SupportedAlpnRank aAlpnType, bool aNoHttp2,
   return true;
 }
 
-static nsTArray<SVCBWrapper> FlattenRecords(const nsTArray<SVCB>& aRecords) {
+static nsTArray<SVCBWrapper> FlattenRecords(const nsACString& aHost,
+                                            const nsTArray<SVCB>& aRecords,
+                                            uint32_t& aH3RecordCount) {
   nsTArray<SVCBWrapper> result;
+  aH3RecordCount = 0;
   for (const auto& record : aRecords) {
+    bool hasNoDefaultAlpn = false;
     nsTArray<std::tuple<nsCString, SupportedAlpnRank>> alpnList =
-        record.GetAllAlpn();
+        record.GetAllAlpn(hasNoDefaultAlpn);
     if (alpnList.IsEmpty()) {
       result.AppendElement(SVCBWrapper(record));
     } else {
+      bool h1AlpnAdded = false;
+      if (!hasNoDefaultAlpn) {
+        // Consider two scenarios when "no-default-alpn" is not found:
+        // 1. If echConfig is present in the record:
+        //    - Firefox should always attempt to connect using echConfig without
+        //    fallback.
+        //    - Therefore, we add an additional record with an empty ALPN to
+        //    allow Firefox to retry using HTTP/1.1 or h2 with echConfig.
+        //
+        // 2. If echConfig is not present in the record::
+        //    - We allow fallback to connections that do not use HTTPS RR.
+        //    - In this case, adding another record with the same target name as
+        //    the host name is unnecessary.
+        if (!aHost.Equals(record.mSvcDomainName) || record.mHasEchConfig) {
+          alpnList.AppendElement(
+              std::make_tuple(""_ns, SupportedAlpnRank::HTTP_1_1));
+          h1AlpnAdded = true;
+        }
+      }
       for (const auto& alpn : alpnList) {
+        const auto alpnRank = std::get<1>(alpn);
+        if (IsHttp3(alpnRank)) {
+          aH3RecordCount++;
+        }
+
+        // Skip explicit h2 if h1 is already present.
+        if (alpnRank == SupportedAlpnRank::HTTP_2 && h1AlpnAdded) {
+          continue;
+        }
+
+        // For h2, normalize the tuple to use an empty ALPN. If both h1 and h2
+        // are available, the ALPN negotiation will automatically select h2 when
+        // the server supports it, otherwise it will fall back to h1.
+        // However, if `no-default-alpn` is present, fallback to h1 is not
+        // possible, so we must explicitly set h2.
+        auto chosen =
+            (alpnRank == SupportedAlpnRank::HTTP_2 && !hasNoDefaultAlpn)
+                ? std::make_tuple(""_ns, alpnRank)
+                : alpn;
         SVCBWrapper wrapper(record);
-        wrapper.mAlpn = Some(alpn);
-        result.AppendElement(wrapper);
+        wrapper.mAlpn = Some(chosen);
+        result.AppendElement(std::move(wrapper));
       }
     }
   }
@@ -379,8 +426,9 @@ DNSHTTPSSVCRecordBase::GetServiceModeRecordInternal(
   aRecordsAllExcluded = false;
   nsCOMPtr<nsIDNSService> dns = do_GetService(NS_DNSSERVICE_CONTRACTID);
   uint32_t h3ExcludedCount = 0;
-
-  nsTArray<SVCBWrapper> records = FlattenRecords(aRecords);
+  uint32_t h3RecordCount = 0;
+  nsTArray<SVCBWrapper> records =
+      FlattenRecords(mHost, aRecords, h3RecordCount);
   for (const auto& record : records) {
     if (record.mRecord.mSvcFieldPriority == 0) {
       // In ServiceMode, the SvcPriority should never be 0.
@@ -415,8 +463,8 @@ DNSHTTPSSVCRecordBase::GetServiceModeRecordInternal(
         // echConfig. If yes, we'll use the non-h3 record with echConfig
         // to connect. If not, we'll use h3 to connect without echConfig.
         if (record.mRecord.mHasEchConfig &&
-            (gHttpHandler->EchConfigEnabled() &&
-             !gHttpHandler->EchConfigEnabled(true))) {
+            (nsHttpHandler::EchConfigEnabled() &&
+             !nsHttpHandler::EchConfigEnabled(true))) {
           if (!h3RecordWithEchConfig) {
             // Save this h3 record for later use.
             h3RecordWithEchConfig =
@@ -454,7 +502,8 @@ DNSHTTPSSVCRecordBase::GetServiceModeRecordInternal(
 
     // If all records are in http3 excluded list, try again without checking the
     // excluded list. This is better than returning nothing.
-    if (h3ExcludedCount == records.Length() && aCheckHttp3ExcludedList) {
+    if (h3ExcludedCount && h3ExcludedCount == h3RecordCount &&
+        aCheckHttp3ExcludedList) {
       return GetServiceModeRecordInternal(aNoHttp2, aNoHttp3, aRecords,
                                           aRecordsAllExcluded, false, aCname);
     }
@@ -477,11 +526,11 @@ DNSHTTPSSVCRecordBase::GetServiceModeRecordInternal(
   return selectedRecord.forget();
 }
 
-void DNSHTTPSSVCRecordBase::GetAllRecordsWithEchConfigInternal(
+void DNSHTTPSSVCRecordBase::GetAllRecordsInternal(
     bool aNoHttp2, bool aNoHttp3, const nsACString& aCname,
-    const nsTArray<SVCB>& aRecords, bool* aAllRecordsHaveEchConfig,
-    bool* aAllRecordsInH3ExcludedList, nsTArray<RefPtr<nsISVCBRecord>>& aResult,
-    bool aCheckHttp3ExcludedList) {
+    const nsTArray<SVCB>& aRecords, bool aOnlyRecordsWithECH,
+    bool* aAllRecordsHaveEchConfig, bool* aAllRecordsInH3ExcludedList,
+    nsTArray<RefPtr<nsISVCBRecord>>& aResult, bool aCheckHttp3ExcludedList) {
   if (aRecords.IsEmpty()) {
     return;
   }
@@ -489,15 +538,17 @@ void DNSHTTPSSVCRecordBase::GetAllRecordsWithEchConfigInternal(
   *aAllRecordsHaveEchConfig = aRecords[0].mHasEchConfig;
   *aAllRecordsInH3ExcludedList = false;
   // The first record should have echConfig.
-  if (!(*aAllRecordsHaveEchConfig)) {
+  if (aOnlyRecordsWithECH && !(*aAllRecordsHaveEchConfig)) {
     return;
   }
 
   uint32_t h3ExcludedCount = 0;
-  nsTArray<SVCBWrapper> records = FlattenRecords(aRecords);
+  uint32_t h3RecordCount = 0;
+  nsTArray<SVCBWrapper> records =
+      FlattenRecords(mHost, aRecords, h3RecordCount);
   for (const auto& record : records) {
     if (record.mRecord.mSvcFieldPriority == 0) {
-      // This should not happen, since GetAllRecordsWithEchConfigInternal()
+      // This should not happen, since GetAllRecordsInternal()
       // should be called only if GetServiceModeRecordInternal() returns a
       // non-null record.
       MOZ_ASSERT(false);
@@ -507,7 +558,7 @@ void DNSHTTPSSVCRecordBase::GetAllRecordsWithEchConfigInternal(
     // Records with echConfig are in front of records without echConfig, so we
     // don't have to continue.
     *aAllRecordsHaveEchConfig &= record.mRecord.mHasEchConfig;
-    if (!(*aAllRecordsHaveEchConfig)) {
+    if (aOnlyRecordsWithECH && !(*aAllRecordsHaveEchConfig)) {
       aResult.Clear();
       return;
     }
@@ -537,10 +588,11 @@ void DNSHTTPSSVCRecordBase::GetAllRecordsWithEchConfigInternal(
 
   // If all records are in http3 excluded list, try again without checking the
   // excluded list. This is better than returning nothing.
-  if (h3ExcludedCount == records.Length() && aCheckHttp3ExcludedList) {
-    GetAllRecordsWithEchConfigInternal(
-        aNoHttp2, aNoHttp3, aCname, aRecords, aAllRecordsHaveEchConfig,
-        aAllRecordsInH3ExcludedList, aResult, false);
+  if (h3ExcludedCount && h3ExcludedCount == h3RecordCount &&
+      aCheckHttp3ExcludedList) {
+    GetAllRecordsInternal(aNoHttp2, aNoHttp3, aCname, aRecords,
+                          aOnlyRecordsWithECH, aAllRecordsHaveEchConfig,
+                          aAllRecordsInH3ExcludedList, aResult, false);
     *aAllRecordsInH3ExcludedList = true;
   }
 }

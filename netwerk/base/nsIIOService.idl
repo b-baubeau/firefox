@@ -13,6 +13,7 @@ interface nsIFile;
 interface nsIPrincipal;
 interface nsILoadInfo;
 interface nsIWebTransport;
+interface nsISuspendableChannelWrapper;
 
 webidl Node;
 
@@ -142,7 +143,6 @@ interface nsIIOService : nsISupports
                                                       in unsigned long aSecurityFlags,
                                                       in nsContentPolicyType aContentPolicyType,
                                                       in unsigned long aSandboxFlags,
-                                                      in boolean aSkipCheckForBrokenURLOrZeroSized,
                                                       out nsIChannel aResult);
 
     /**
@@ -162,6 +162,14 @@ interface nsIIOService : nsISupports
                           in nsIPrincipal aTriggeringPrincipal,
                           in unsigned long aSecurityFlags,
                           in nsContentPolicyType aContentPolicyType);
+
+    /**
+     * Creates a channel that wraps an innerChannel. The
+     * nsISuspendableChannelWrapper can be suspended before asyncOpen is called
+     * on it. Beyond suspend(), resume() and asyncOpen(), all other calls are
+     * forwarded to the innerChannel.
+     */
+    nsISuspendableChannelWrapper newSuspendableChannelWrapper(in nsIChannel innerChannel);
 
     /**
      * Creates a WebTransport.
@@ -191,6 +199,11 @@ interface nsIIOService : nsISupports
      * Returns false if there are no interfaces for a network request
      */
     readonly attribute boolean connectivity;
+
+    /**
+     * This is a method to set connectivity for testing purposes
+     */
+    void setConnectivityForTesting(in boolean connectivity);
 
     /**
      * Checks if a port number is banned. This involves consulting a list of
@@ -362,6 +375,26 @@ interface nsIIOService : nsISupports
      * should use SimpleURI parser instead of defaultURI parser.
      */
     [noscript] Array<ACString> getSimpleURIUnknownRemoteSchemes();
+
+    /**
+     * When a failure is encountered connecting to an essential domain
+     * with a system-principal channel, we may attempt to retry the load
+     * with a fallback domain.
+     */
+     void addEssentialDomainMapping(in ACString aFrom, in ACString aTo);
+
+    /**
+     * Clears the essential domain mapping.
+     */
+    void clearEssentialDomainMapping();
+
+    /**
+     * Runs a string through the CacheControlParser and attempts to extract
+     * and return relevant parsed values. The structure that is returned is
+     * a HTTPCacheControlParseResult dictionary (see ChromeUtils.webidl).
+     */
+    [implicit_jscontext]
+    jsval parseCacheControlHeader(in ACString aCacheControlHeader);
 };
 
 %{C++

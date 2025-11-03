@@ -23,13 +23,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
-import mozilla.components.compose.base.annotation.LightDarkPreview
 import org.mozilla.fenix.R
 import org.mozilla.fenix.compose.InfoCard
 import org.mozilla.fenix.compose.InfoType
 import org.mozilla.fenix.compose.list.TextListItem
 import org.mozilla.fenix.theme.FirefoxTheme
+import mozilla.components.ui.icons.R as iconsR
 
 /**
  * Never Translate Site preference screen.
@@ -90,7 +91,7 @@ fun NeverTranslateSitesPreference(
                             .defaultMinSize(minHeight = 56.dp)
                             .wrapContentHeight(),
                         onClick = { onItemClick(item) },
-                        iconPainter = painterResource(R.drawable.mozac_ic_delete_24),
+                        iconPainter = painterResource(iconsR.drawable.mozac_ic_delete_24),
                         onIconClick = { onItemClick(item) },
                     )
                 }
@@ -125,7 +126,7 @@ internal fun getNeverTranslateSitesList(): List<String> {
 }
 
 @Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun NeverTranslateSitePreferencePreview() {
     FirefoxTheme {
         NeverTranslateSitesPreference(

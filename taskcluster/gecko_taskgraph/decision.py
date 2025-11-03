@@ -2,8 +2,6 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-
-import json
 import logging
 import os
 import shutil
@@ -25,6 +23,7 @@ from taskgraph.decision import (
 from taskgraph.generator import TaskGraphGenerator
 from taskgraph.parameters import Parameters
 from taskgraph.taskgraph import TaskGraph
+from taskgraph.util import json
 from taskgraph.util.python_path import find_object
 from taskgraph.util.taskcluster import get_artifact
 from taskgraph.util.vcs import get_repository
@@ -34,11 +33,10 @@ from . import GECKO
 from .actions import render_actions_json
 from .files_changed import get_changed_files
 from .parameters import get_app_version, get_version
-from .try_option_syntax import parse_message
 from .util.backstop import ANDROID_PERFTEST_BACKSTOP_INDEX, BACKSTOP_INDEX, is_backstop
 from .util.bugbug import push_schedules
 from .util.chunking import resolver
-from .util.hg import get_hg_commit_message, get_hg_revision_branch
+from .util.hg import get_hg_commit_message, get_hg_revision_branch, get_hg_revision_info
 from .util.partials import populate_release_history
 from .util.taskcluster import insert_index
 from .util.taskgraph import find_decision_task, find_existing_tasks_from_previous_kinds
@@ -92,13 +90,18 @@ PER_PROJECT_PARAMETERS = {
         "target_tasks_method": "mozilla_release_tasks",
         "release_type": "release",
     },
-    "mozilla-esr128": {
-        "target_tasks_method": "mozilla_esr128_tasks",
-        "release_type": "esr128",
+    "mozilla-esr140": {
+        "target_tasks_method": "mozilla_esr140_tasks",
+        "release_type": "esr140",
     },
     "pine": {
         "target_tasks_method": "pine_tasks",
         "release_type": "nightly-pine",
+    },
+    "maple": {
+        # Prevent it from running everything - For now just use "Add New Jobs"
+        "target_tasks_method": "nothing",
+        "release_type": "release",
     },
     "cypress": {
         "target_tasks_method": "cypress_tasks",
@@ -234,6 +237,7 @@ def taskgraph_decision(options, parameters=None):
     # cache run-task, misc/fetch-content & robustcheckout.py
     scripts_root_dir = os.path.join(GECKO, "taskcluster/scripts")
     run_task_file_path = os.path.join(scripts_root_dir, "run-task")
+    test_linux_file_path = os.path.join(scripts_root_dir, "tester", "test-linux.sh")
     fetch_content_file_path = os.path.join(
         GECKO,
         "third_party",
@@ -248,6 +252,7 @@ def taskgraph_decision(options, parameters=None):
         "testing/mozharness/external_tools/robustcheckout.py",
     )
     shutil.copy2(run_task_file_path, ARTIFACTS_DIR)
+    shutil.copy2(test_linux_file_path, ARTIFACTS_DIR)
     shutil.copy2(fetch_content_file_path, ARTIFACTS_DIR)
     shutil.copy2(robustcheckout_path, ARTIFACTS_DIR)
 
@@ -310,6 +315,11 @@ def get_decision_parameters(graph_config, options):
         env_prefix=_get_env_prefix(graph_config),
     )
 
+    if head_git_rev := get_hg_revision_info(
+        GECKO, revision=parameters["head_rev"], info="extras.git_commit"
+    ):
+        parameters["head_git_rev"] = head_git_rev
+
     # Define default filter list, as most configurations shouldn't need
     # custom filters.
     parameters["filters"] = [
@@ -346,7 +356,6 @@ def get_decision_parameters(graph_config, options):
     parameters["test_manifest_loader"] = "default"
     parameters["try_mode"] = None
     parameters["try_task_config"] = {}
-    parameters["try_options"] = None
 
     # owner must be an email, but sometimes (e.g., for ffxbld) it is not, in which
     # case, fake it
@@ -365,9 +374,9 @@ def get_decision_parameters(graph_config, options):
         parameters.update(PER_PROJECT_PARAMETERS[project])
     except KeyError:
         logger.warning(
-            "using default project parameters; add {} to "
-            "PER_PROJECT_PARAMETERS in {} to customize behavior "
-            "for this project".format(project, __file__)
+            f"using default project parameters; add {project} to "
+            f"PER_PROJECT_PARAMETERS in {__file__} to customize behavior "
+            "for this project"
         )
         parameters.update(PER_PROJECT_PARAMETERS["default"])
 
@@ -466,12 +475,6 @@ def set_try_config(parameters, task_config_file):
                 f"Unknown `try_task_config.json` version: {task_config_version}"
             )
 
-    if "try:" in parameters["message"]:
-        parameters["try_mode"] = "try_option_syntax"
-        parameters.update(parse_message(parameters["message"]))
-    else:
-        parameters["try_options"] = None
-
 
 def set_decision_indexes(decision_task_id, params, graph_config):
     index_paths = []
@@ -501,7 +504,7 @@ def write_artifact(filename, data):
             yaml.safe_dump(data, f, allow_unicode=True, default_flow_style=False)
     elif filename.endswith(".json"):
         with open(path, "w") as f:
-            json.dump(data, f, sort_keys=True, indent=2, separators=(",", ": "))
+            json.dump(data, f)
     elif filename.endswith(".json.gz"):
         import gzip
 
@@ -522,7 +525,7 @@ def read_artifact(filename):
         import gzip
 
         with gzip.open(path, "rb") as f:
-            return json.load(f.decode("utf-8"))
+            return json.load(f)
     else:
         raise TypeError(f"Don't know how to read {filename}")
 

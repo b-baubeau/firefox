@@ -96,40 +96,23 @@ class CfrToolsPreferencesMiddlewareTest {
 
         preferenceUpdates.forEach {
             when (it.preferenceType) {
-                CfrPreferencesRepository.CfrPreference.HomepageSync -> {
-                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.HomepageSyncCfrUpdated
+                CfrPreferencesRepository.CfrPreference.HomepageSearchBar -> {
+                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.HomepageSearchbarCfrLoaded
                     val actualValue = !actual.newValue
-                    assertEquals(it.value, actualValue)
-                }
-                CfrPreferencesRepository.CfrPreference.HomepageNavToolbar -> {
-                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.HomepageNavToolbarCfrUpdated
-                    val actualValue = !actual.newValue
-                    assertEquals(it.value, actualValue)
-                }
-                CfrPreferencesRepository.CfrPreference.NavButtons -> {
-                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.NavButtonsCfrUpdated
-                    val actualValue = !actual.newValue
-                    assertEquals(it.value, actualValue)
-                }
-                CfrPreferencesRepository.CfrPreference.AddPrivateTabToHome -> {
-                    // Note that the new value is not inverted in this CFR because of the different
-                    // logic for the pref key
-                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.AddPrivateTabToHomeCfrUpdated
-                    val actualValue = actual.newValue
                     assertEquals(it.value, actualValue)
                 }
                 CfrPreferencesRepository.CfrPreference.TabAutoCloseBanner -> {
-                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.TabAutoCloseBannerCfrUpdated
+                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.TabAutoCloseBannerCfrLoaded
                     val actualValue = !actual.newValue
                     assertEquals(it.value, actualValue)
                 }
                 CfrPreferencesRepository.CfrPreference.InactiveTabs -> {
-                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.InactiveTabsCfrUpdated
+                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.InactiveTabsCfrLoaded
                     val actualValue = !actual.newValue
                     assertEquals(it.value, actualValue)
                 }
                 CfrPreferencesRepository.CfrPreference.OpenInApp -> {
-                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.OpenInAppCfrUpdated
+                    val actual = middleware.mapRepoUpdateToStoreAction(it) as CfrToolsAction.OpenInAppCfrLoaded
                     val actualValue = !actual.newValue
                     assertEquals(it.value, actualValue)
                 }
@@ -138,20 +121,20 @@ class CfrToolsPreferencesMiddlewareTest {
     }
 
     @Test
-    fun `GIVEN the homepage sync CFR should not be shown WHEN the toggle homepage sync CFR action is dispatched THEN its preference is set to should be shown`() {
+    fun `GIVEN the homepage searchbar CFR should not be shown WHEN the toggle homepage searchbar CFR action is dispatched THEN its preference is set to should be shown`() {
         val store = CfrToolsStore(
             initialState = CfrToolsState(
-                homepageSyncShown = true,
+                homepageSearchBarShown = true,
             ),
             middlewares = listOf(
                 middleware,
             ),
         )
-        store.dispatch(CfrToolsAction.HomepageSyncShownToggled)
+        store.dispatch(CfrToolsAction.HomepageSearchBarShownToggled)
         verify {
             cfrPreferencesRepository.updateCfrPreference(
                 CfrPreferencesRepository.CfrPreferenceUpdate(
-                    preferenceType = CfrPreferencesRepository.CfrPreference.HomepageSync,
+                    preferenceType = CfrPreferencesRepository.CfrPreference.HomepageSearchBar,
                     value = false,
                 ),
             )
@@ -159,104 +142,20 @@ class CfrToolsPreferencesMiddlewareTest {
     }
 
     @Test
-    fun `GIVEN the homepage sync CFR should be shown WHEN the toggle homepage sync CFR action is dispatched THEN its preference is set to should not be shown`() {
+    fun `GIVEN the homepage searchbar CFR should be shown WHEN the toggle homepage searchbar CFR action is dispatched THEN its preference is set to should not be shown`() {
         val store = CfrToolsStore(
             initialState = CfrToolsState(
-                homepageSyncShown = false,
+                homepageSearchBarShown = false,
             ),
             middlewares = listOf(
                 middleware,
             ),
         )
-        store.dispatch(CfrToolsAction.HomepageSyncShownToggled)
+        store.dispatch(CfrToolsAction.HomepageSearchBarShownToggled)
         verify {
             cfrPreferencesRepository.updateCfrPreference(
                 CfrPreferencesRepository.CfrPreferenceUpdate(
-                    preferenceType = CfrPreferencesRepository.CfrPreference.HomepageSync,
-                    value = true,
-                ),
-            )
-        }
-    }
-
-    @Test
-    fun `GIVEN the homepage nav toolbar CFR should not be shown WHEN the toggle homepage nav toolbar CFR action is dispatched THEN its preference is set to should be shown`() {
-        val store = CfrToolsStore(
-            initialState = CfrToolsState(
-                homepageNavToolbarShown = true,
-            ),
-            middlewares = listOf(
-                middleware,
-            ),
-        )
-        store.dispatch(CfrToolsAction.HomepageNavToolbarShownToggled)
-        verify {
-            cfrPreferencesRepository.updateCfrPreference(
-                CfrPreferencesRepository.CfrPreferenceUpdate(
-                    preferenceType = CfrPreferencesRepository.CfrPreference.HomepageNavToolbar,
-                    value = false,
-                ),
-            )
-        }
-    }
-
-    @Test
-    fun `GIVEN the homepage nav toolbar CFR should be shown WHEN the toggle homepage nav toolbar CFR action is dispatched THEN its preference is set to should not be shown`() {
-        val store = CfrToolsStore(
-            initialState = CfrToolsState(
-                homepageNavToolbarShown = false,
-            ),
-            middlewares = listOf(
-                middleware,
-            ),
-        )
-        store.dispatch(CfrToolsAction.HomepageNavToolbarShownToggled)
-        verify {
-            cfrPreferencesRepository.updateCfrPreference(
-                CfrPreferencesRepository.CfrPreferenceUpdate(
-                    preferenceType = CfrPreferencesRepository.CfrPreference.HomepageNavToolbar,
-                    value = true,
-                ),
-            )
-        }
-    }
-
-    @Test
-    fun `GIVEN the nav buttons CFR should not be shown WHEN the toggle nav buttons CFR action is dispatched THEN its preference is set to should be shown`() {
-        val store = CfrToolsStore(
-            initialState = CfrToolsState(
-                navButtonsShown = true,
-            ),
-            middlewares = listOf(
-                middleware,
-            ),
-        )
-        store.dispatch(CfrToolsAction.NavButtonsShownToggled)
-        verify {
-            cfrPreferencesRepository.updateCfrPreference(
-                CfrPreferencesRepository.CfrPreferenceUpdate(
-                    preferenceType = CfrPreferencesRepository.CfrPreference.NavButtons,
-                    value = false,
-                ),
-            )
-        }
-    }
-
-    @Test
-    fun `GIVEN the nav buttons CFR should be shown WHEN the toggle nav buttons CFR action is dispatched THEN its preference is set to should not be shown`() {
-        val store = CfrToolsStore(
-            initialState = CfrToolsState(
-                navButtonsShown = false,
-            ),
-            middlewares = listOf(
-                middleware,
-            ),
-        )
-        store.dispatch(CfrToolsAction.NavButtonsShownToggled)
-        verify {
-            cfrPreferencesRepository.updateCfrPreference(
-                CfrPreferencesRepository.CfrPreferenceUpdate(
-                    preferenceType = CfrPreferencesRepository.CfrPreference.NavButtons,
+                    preferenceType = CfrPreferencesRepository.CfrPreference.HomepageSearchBar,
                     value = true,
                 ),
             )

@@ -42,6 +42,7 @@
 #include "nsIDOMXULButtonElement.h"
 #include "nsIDOMXULSelectCntrlEl.h"
 #include "nsIDOMXULSelectCntrlItemEl.h"
+#include "nsIMutationObserver.h"
 #include "nsINodeList.h"
 
 #include "mozilla/dom/Document.h"
@@ -69,6 +70,7 @@
 #include "mozilla/BasicEvents.h"
 #include "mozilla/ErrorResult.h"
 #include "mozilla/FloatingPoint.h"
+#include "mozilla/PerfStats.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/ScrollContainerFrame.h"
@@ -79,7 +81,6 @@
 #include "mozilla/dom/KeyboardEventBinding.h"
 #include "mozilla/dom/TreeWalker.h"
 #include "mozilla/dom/UserActivation.h"
-#include "mozilla/dom/MutationEventBinding.h"
 
 using namespace mozilla;
 using namespace mozilla::a11y;
@@ -126,10 +127,10 @@ ENameValueFlag LocalAccessible::Name(nsString& aName) const {
 
   if (!HasOwnContent()) return eNameOK;
 
-  ARIAName(aName);
-  if (!aName.IsEmpty()) return eNameOK;
+  ENameValueFlag nameFlag = ARIAName(aName);
+  if (!aName.IsEmpty()) return nameFlag;
 
-  ENameValueFlag nameFlag = NativeName(aName);
+  nameFlag = NativeName(aName);
   if (!aName.IsEmpty()) return nameFlag;
 
   // In the end get the name from tooltip.
@@ -165,16 +166,24 @@ ENameValueFlag LocalAccessible::Name(nsString& aName) const {
   return nameFlag;
 }
 
-void LocalAccessible::Description(nsString& aDescription) const {
+EDescriptionValueFlag LocalAccessible::Description(
+    nsString& aDescription) const {
   // There are 4 conditions that make an accessible have no accDescription:
   // 1. it's a text node; or
   // 2. It has no ARIA describedby or description property
   // 3. it doesn't have an accName; or
   // 4. its title attribute already equals to its accName nsAutoString name;
 
-  if (!HasOwnContent() || mContent->IsText()) return;
+  EDescriptionValueFlag descFlag = eDescriptionOK;
+  aDescription.Truncate();
 
-  ARIADescription(aDescription);
+  if (!HasOwnContent() || mContent->IsText()) {
+    return descFlag;
+  }
+
+  if (ARIADescription(aDescription)) {
+    descFlag = eDescriptionFromARIA;
+  }
 
   if (aDescription.IsEmpty()) {
     NativeDescription(aDescription);
@@ -205,6 +214,8 @@ void LocalAccessible::Description(nsString& aDescription) const {
     // Don't expose a description if it is the same as the name.
     if (aDescription.Equals(name)) aDescription.Truncate();
   }
+
+  return descFlag;
 }
 
 KeyBinding LocalAccessible::AccessKey() const {
@@ -866,13 +877,25 @@ nsresult LocalAccessible::HandleAccEvent(AccEvent* aEvent) {
     if (ipcDoc) {
       uint64_t id = aEvent->GetAccessible()->ID();
 
+      auto getCaretRect = [aEvent] {
+        HyperTextAccessible* ht = aEvent->GetAccessible()->AsHyperText();
+        if (ht) {
+          auto [rect, widget] = ht->GetCaretRect();
+          // Remove doc offset and reapply in parent.
+          LayoutDeviceIntRect docBounds = ht->Document()->Bounds();
+          rect.MoveBy(-docBounds.X(), -docBounds.Y());
+          return rect;
+        }
+        return LayoutDeviceIntRect();
+      };
+
       switch (aEvent->GetEventType()) {
         case nsIAccessibleEvent::EVENT_SHOW:
           ipcDoc->ShowEvent(downcast_accEvent(aEvent));
           break;
 
         case nsIAccessibleEvent::EVENT_HIDE:
-          ipcDoc->AppendMutationEventData(
+          ipcDoc->PushMutationEventData(
               HideEventData{id, aEvent->IsFromUserInput()});
           break;
 
@@ -899,7 +922,7 @@ nsresult LocalAccessible::HandleAccEvent(AccEvent* aEvent) {
           // reorder events on the application acc aren't necessary to tell the
           // parent about new top level documents.
           if (!aEvent->GetAccessible()->IsApplication()) {
-            ipcDoc->AppendMutationEventData(
+            ipcDoc->PushMutationEventData(
                 ReorderEventData{id, aEvent->GetEventType()});
           }
           break;
@@ -912,15 +935,15 @@ nsresult LocalAccessible::HandleAccEvent(AccEvent* aEvent) {
         case nsIAccessibleEvent::EVENT_TEXT_CARET_MOVED: {
           AccCaretMoveEvent* event = downcast_accEvent(aEvent);
           ipcDoc->SendCaretMoveEvent(
-              id, event->GetCaretOffset(), event->IsSelectionCollapsed(),
-              event->IsAtEndOfLine(), event->GetGranularity(),
-              event->IsFromUserInput());
+              id, getCaretRect(), event->GetCaretOffset(),
+              event->IsSelectionCollapsed(), event->IsAtEndOfLine(),
+              event->GetGranularity(), event->IsFromUserInput());
           break;
         }
         case nsIAccessibleEvent::EVENT_TEXT_INSERTED:
         case nsIAccessibleEvent::EVENT_TEXT_REMOVED: {
           AccTextChangeEvent* event = downcast_accEvent(aEvent);
-          ipcDoc->AppendMutationEventData(TextChangeEventData{
+          ipcDoc->PushMutationEventData(TextChangeEventData{
               id, event->ModifiedText(), event->GetStartOffset(),
               event->GetLength(), event->IsTextInserted(),
               event->IsFromUserInput()});
@@ -935,7 +958,7 @@ nsresult LocalAccessible::HandleAccEvent(AccEvent* aEvent) {
           break;
         }
         case nsIAccessibleEvent::EVENT_FOCUS:
-          ipcDoc->SendFocusEvent(id);
+          ipcDoc->SendFocusEvent(id, getCaretRect());
           break;
         case nsIAccessibleEvent::EVENT_SCROLLING_END:
         case nsIAccessibleEvent::EVENT_SCROLLING: {
@@ -1004,14 +1027,30 @@ nsresult LocalAccessible::HandleAccEvent(AccEvent* aEvent) {
 
   LocalAccessible* target = aEvent->GetAccessible();
   switch (aEvent->GetEventType()) {
-    case nsIAccessibleEvent::EVENT_SHOW:
+    case nsIAccessibleEvent::EVENT_SHOW: {
+      // Scope for PerfStats
+      AUTO_PROFILER_MARKER_TEXT("a11y::PlatformShowHideEvent", A11Y, {}, ""_ns);
+      PerfStats::AutoMetricRecording<
+          PerfStats::Metric::A11Y_PlatformShowHideEvent>
+          autoRecording;
+      // WITHIN THIS SCOPE, DO NOT ADD CODE ABOVE THIS BLOCK:
+      // THIS CODE IS MEASURING TIMINGS.
       PlatformShowHideEvent(target, target->LocalParent(), true,
                             aEvent->IsFromUserInput());
       break;
-    case nsIAccessibleEvent::EVENT_HIDE:
+    }
+    case nsIAccessibleEvent::EVENT_HIDE: {
+      // Scope for PerfStats
+      AUTO_PROFILER_MARKER_TEXT("a11y::PlatformShowHideEvent", A11Y, {}, ""_ns);
+      PerfStats::AutoMetricRecording<
+          PerfStats::Metric::A11Y_PlatformShowHideEvent>
+          autoRecording;
+      // WITHIN THIS SCOPE, DO NOT ADD CODE ABOVE THIS BLOCK:
+      // THIS CODE IS MEASURING TIMINGS.
       PlatformShowHideEvent(target, target->LocalParent(), false,
                             aEvent->IsFromUserInput());
       break;
+    }
     case nsIAccessibleEvent::EVENT_STATE_CHANGE: {
       AccStateChangeEvent* event = downcast_accEvent(aEvent);
       PlatformStateChangeEvent(target, event->GetState(),
@@ -1020,16 +1059,9 @@ nsresult LocalAccessible::HandleAccEvent(AccEvent* aEvent) {
     }
     case nsIAccessibleEvent::EVENT_TEXT_CARET_MOVED: {
       AccCaretMoveEvent* event = downcast_accEvent(aEvent);
-      LayoutDeviceIntRect rect;
-      // The caret rect is only used on Windows, so just pass an empty rect on
-      // other platforms.
-      // XXX We pass an empty rect on Windows as well because
-      // AccessibleWrap::UpdateSystemCaretFor currently needs to call
-      // HyperTextAccessible::GetCaretRect again to get the widget and there's
-      // no point calling it twice.
-      PlatformCaretMoveEvent(
-          target, event->GetCaretOffset(), event->IsSelectionCollapsed(),
-          event->GetGranularity(), rect, event->IsFromUserInput());
+      PlatformCaretMoveEvent(target, event->GetCaretOffset(),
+                             event->IsSelectionCollapsed(),
+                             event->GetGranularity(), event->IsFromUserInput());
       break;
     }
     case nsIAccessibleEvent::EVENT_TEXT_INSERTED:
@@ -1050,16 +1082,7 @@ nsresult LocalAccessible::HandleAccEvent(AccEvent* aEvent) {
       break;
     }
     case nsIAccessibleEvent::EVENT_FOCUS: {
-      LayoutDeviceIntRect rect;
-      // The caret rect is only used on Windows, so just pass an empty rect on
-      // other platforms.
-#ifdef XP_WIN
-      if (HyperTextAccessible* text = target->AsHyperText()) {
-        nsIWidget* widget = nullptr;
-        rect = text->GetCaretRect(&widget);
-      }
-#endif
-      PlatformFocusEvent(target, rect);
+      PlatformFocusEvent(target);
       break;
     }
 #if defined(ANDROID)
@@ -1247,9 +1270,10 @@ already_AddRefed<AccAttributes> LocalAccessible::NativeAttributes() {
   auto GetMargin = [&](mozilla::Side aSide) -> CSSCoord {
     // This is here only to guarantee that we do the same as getComputedStyle
     // does, so that we don't hit precision errors in tests.
-    const auto& margin = f->StyleMargin()->GetMargin(aSide);
-    if (margin.ConvertsToLength()) {
-      return margin.AsLengthPercentage().ToLengthInCSSPixels();
+    const auto margin =
+        f->StyleMargin()->GetMargin(aSide, AnchorPosResolutionParams::From(f));
+    if (margin->ConvertsToLength()) {
+      return margin->AsLengthPercentage().ToLengthInCSSPixels();
     }
 
     nscoord coordVal = f->GetUsedMargin().Side(aSide);
@@ -1298,12 +1322,15 @@ bool LocalAccessible::AttributeChangesState(nsAtom* aAttribute) {
          aAttribute == nsGkAtoms::aria_busy ||
          aAttribute == nsGkAtoms::aria_multiline ||
          aAttribute == nsGkAtoms::aria_multiselectable ||
+         // We track this for focusable state update
+         aAttribute == nsGkAtoms::commandfor ||
          aAttribute == nsGkAtoms::contenteditable ||
          aAttribute == nsGkAtoms::popovertarget;
 }
 
 void LocalAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
-                                          nsAtom* aAttribute, int32_t aModType,
+                                          nsAtom* aAttribute,
+                                          AttrModType aModType,
                                           const nsAttrValue* aOldValue,
                                           uint64_t aOldState) {
   // Fire accessible event after short timer, because we need to wait for
@@ -1412,9 +1439,9 @@ void LocalAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
   }
 
   // Fire name change and description change events.
-  if (aAttribute == nsGkAtoms::aria_label) {
-    // A valid aria-labelledby would take precedence so an aria-label change
-    // won't change the name.
+  if (aAttribute == nsGkAtoms::aria_label || aAttribute == nsGkAtoms::label) {
+    // A valid aria-labelledby would take precedence over an aria-label or a xul
+    // label attribute. So if that relation exists the name won't change.
     AssociatedElementsIterator iter(mDoc, elm, nsGkAtoms::aria_labelledby);
     if (!iter.NextElem()) {
       mDoc->FireDelayedEvent(nsIAccessibleEvent::EVENT_NAME_CHANGE, this);
@@ -1436,8 +1463,7 @@ void LocalAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
   if (aAttribute == nsGkAtoms::aria_describedby) {
     mDoc->QueueCacheUpdate(this, CacheDomain::Relations);
     mDoc->FireDelayedEvent(nsIAccessibleEvent::EVENT_DESCRIPTION_CHANGE, this);
-    if (aModType == dom::MutationEvent_Binding::MODIFICATION ||
-        aModType == dom::MutationEvent_Binding::ADDITION) {
+    if (IsAdditionOrModification(aModType)) {
       // The subtrees of the new aria-describedby targets might be used to
       // compute the description for this. Therefore, we need to set
       // the eHasDescriptionDependent flag on all Accessibles in these subtrees.
@@ -1455,8 +1481,7 @@ void LocalAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
     // document itself.
     mDoc->QueueCacheUpdate(this, CacheDomain::Relations);
     mDoc->FireDelayedEvent(nsIAccessibleEvent::EVENT_NAME_CHANGE, this);
-    if (aModType == dom::MutationEvent_Binding::MODIFICATION ||
-        aModType == dom::MutationEvent_Binding::ADDITION) {
+    if (IsAdditionOrModification(aModType)) {
       // The subtrees of the new aria-labelledby targets might be used to
       // compute the name for this. Therefore, we need to set
       // the eHasNameDependent flag on all Accessibles in these subtrees.
@@ -1470,8 +1495,7 @@ void LocalAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
 
   if ((aAttribute == nsGkAtoms::aria_expanded ||
        aAttribute == nsGkAtoms::href) &&
-      (aModType == dom::MutationEvent_Binding::ADDITION ||
-       aModType == dom::MutationEvent_Binding::REMOVAL)) {
+      IsAdditionOrRemoval(aModType)) {
     // The presence of aria-expanded adds an expand/collapse action.
     mDoc->QueueCacheUpdate(this, CacheDomain::Actions);
   }
@@ -1488,6 +1512,11 @@ void LocalAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
   }
 
   if (aAttribute == nsGkAtoms::popovertarget) {
+    mDoc->QueueCacheUpdate(this, CacheDomain::Relations);
+    return;
+  }
+
+  if (aAttribute == nsGkAtoms::commandfor) {
     mDoc->QueueCacheUpdate(this, CacheDomain::Relations);
     return;
   }
@@ -1583,26 +1612,14 @@ void LocalAccessible::ARIAGroupPosition(int32_t* aLevel, int32_t* aSetSize,
   }
 }
 
-uint64_t LocalAccessible::State() {
+uint64_t LocalAccessible::ExplicitState() const {
   if (IsDefunct()) return states::DEFUNCT;
 
   uint64_t state = NativeState();
   // Apply ARIA states to be sure accessible states will be overridden.
   ApplyARIAState(&state);
 
-  const uint32_t kExpandCollapseStates = states::COLLAPSED | states::EXPANDED;
-  if ((state & kExpandCollapseStates) == kExpandCollapseStates) {
-    // Cannot be both expanded and collapsed -- this happens in ARIA expanded
-    // combobox because of limitation of ARIAMap.
-    // XXX: Perhaps we will be able to make this less hacky if we support
-    // extended states in ARIAMap, e.g. derive COLLAPSED from
-    // EXPANDABLE && !EXPANDED.
-    state &= ~states::COLLAPSED;
-  }
-
   if (!(state & states::UNAVAILABLE)) {
-    state |= states::ENABLED | states::SENSITIVE;
-
     // If the object is a current item of container widget then mark it as
     // ACTIVE. This allows screen reader virtual buffer modes to know which
     // descendant is the current one that would get focus if the user navigates
@@ -1611,9 +1628,11 @@ uint64_t LocalAccessible::State() {
     if (widget && widget->CurrentItem() == this) state |= states::ACTIVE;
   }
 
-  if ((state & states::COLLAPSED) || (state & states::EXPANDED)) {
-    state |= states::EXPANDABLE;
-  }
+  return state;
+}
+
+uint64_t LocalAccessible::State() {
+  uint64_t state = ExplicitState();
 
   ApplyImplicitState(state);
   return state;
@@ -1656,18 +1675,7 @@ void LocalAccessible::ApplyARIAState(uint64_t* aState) const {
     }
   }
 
-  if (*aState & states::FOCUSABLE) {
-    // Propogate aria-disabled from ancestors down to any focusable descendant.
-    const LocalAccessible* ancestor = this;
-    while ((ancestor = ancestor->LocalParent()) && !ancestor->IsDoc()) {
-      dom::Element* el = ancestor->Elm();
-      if (el && nsAccUtils::ARIAAttrValueIs(el, nsGkAtoms::aria_disabled,
-                                            nsGkAtoms::_true, eCaseMatters)) {
-        *aState |= states::UNAVAILABLE;
-        break;
-      }
-    }
-  } else {
+  if (!(*aState & states::FOCUSABLE)) {
     // Sometimes, we use aria-activedescendant targeting something which isn't
     // actually a descendant. This is technically a spec violation, but it's a
     // useful hack which makes certain things much easier. For example, we use
@@ -2071,10 +2079,10 @@ void LocalAccessible::ActionNameAt(uint8_t aIndex, nsAString& aName) {
       return;
 
     case eOpenCloseAction:
-      if (State() & states::COLLAPSED) {
-        aName.AssignLiteral("open");
-      } else {
+      if (State() & states::EXPANDED) {
         aName.AssignLiteral("close");
+      } else {
+        aName.AssignLiteral("open");
       }
       return;
 
@@ -2091,10 +2099,10 @@ void LocalAccessible::ActionNameAt(uint8_t aIndex, nsAString& aName) {
       return;
 
     case eExpandAction:
-      if (State() & states::COLLAPSED) {
-        aName.AssignLiteral("expand");
-      } else {
+      if (State() & states::EXPANDED) {
         aName.AssignLiteral("collapse");
+      } else {
+        aName.AssignLiteral("expand");
       }
       return;
   }
@@ -2131,6 +2139,34 @@ nsIContent* LocalAccessible::GetAtomicRegion() const {
   }
 
   return atomic.EqualsLiteral("true") ? loopContent : nullptr;
+}
+
+LocalAccessible* LocalAccessible::GetCommandForDetailsRelation() const {
+  dom::Element* targetEl = mContent->GetEffectiveCommandForElement();
+  if (!targetEl) {
+    return nullptr;
+  }
+  LocalAccessible* targetAcc = mDoc->GetAccessible(targetEl);
+  if (!targetAcc) {
+    return nullptr;
+  }
+  // Relations on Command/CommandFor should only be for ShowPopover &
+  // TogglePopover commands.
+  if (const nsAttrValue* actionVal = Elm()->GetParsedAttr(nsGkAtoms::command)) {
+    if (actionVal && actionVal->Type() != nsAttrValue::eEnum) {
+      return nullptr;
+    }
+    auto command =
+        static_cast<dom::Element::Command>(actionVal->GetEnumValue());
+    if (command != dom::Element::Command::ShowPopover &&
+        command != dom::Element::Command::TogglePopover) {
+      return nullptr;
+    }
+  }
+  if (targetAcc->NextSibling() == this || targetAcc->PrevSibling() == this) {
+    return nullptr;
+  }
+  return targetAcc;
 }
 
 LocalAccessible* LocalAccessible::GetPopoverTargetDetailsRelation() const {
@@ -2280,14 +2316,32 @@ Relation LocalAccessible::RelationByType(RelationType aType) const {
       return Relation();
     }
 
-    case RelationType::CONTROLLED_BY:
-      return Relation(new RelatedAccIterator(Document(), mContent,
-                                             nsGkAtoms::aria_controls));
+    case RelationType::CONTROLLED_BY: {
+      Relation rel(new RelatedAccIterator(Document(), mContent,
+                                          nsGkAtoms::aria_controls));
 
+      RelatedAccIterator owners(Document(), mContent, nsGkAtoms::aria_owns);
+      if (LocalAccessible* owner = owners.Next()) {
+        if (nsAccUtils::IsEditableARIACombobox(owner)) {
+          MOZ_ASSERT(!IsRelocated(),
+                     "Child is not relocated to editable combobox");
+          rel.AppendTarget(owner);
+        }
+      }
+
+      return rel;
+    }
     case RelationType::CONTROLLER_FOR: {
       Relation rel(new AssociatedElementsIterator(mDoc, mContent,
                                                   nsGkAtoms::aria_controls));
       rel.AppendIter(new HTMLOutputIterator(Document(), mContent));
+      if (nsAccUtils::IsEditableARIACombobox(this)) {
+        AssociatedElementsIterator iter(mDoc, mContent, nsGkAtoms::aria_owns);
+        while (Accessible* owned_child = iter.Next()) {
+          MOZ_ASSERT(!owned_child->AsLocal()->IsRelocated());
+          rel.AppendTarget(owned_child->AsLocal());
+        }
+      }
       return rel;
     }
 
@@ -2448,6 +2502,9 @@ Relation LocalAccessible::RelationByType(RelationType aType) const {
         return Relation(new AssociatedElementsIterator(
             mDoc, mContent, nsGkAtoms::aria_details));
       }
+      if (LocalAccessible* target = GetCommandForDetailsRelation()) {
+        return Relation(target);
+      }
       if (LocalAccessible* target = GetPopoverTargetDetailsRelation()) {
         return Relation(target);
       }
@@ -2457,15 +2514,27 @@ Relation LocalAccessible::RelationByType(RelationType aType) const {
     case RelationType::DETAILS_FOR: {
       Relation rel(
           new RelatedAccIterator(mDoc, mContent, nsGkAtoms::aria_details));
-      RelatedAccIterator invokers(mDoc, mContent, nsGkAtoms::popovertarget);
-      while (Accessible* invoker = invokers.Next()) {
+      RelatedAccIterator popover_invokers(mDoc, mContent,
+                                          nsGkAtoms::popovertarget);
+      while (Accessible* invoker = popover_invokers.Next()) {
         // We should only expose DETAILS_FOR if DETAILS was exposed on the
         // invoker. However, DETAILS exposure on popover invokers is
         // conditional.
-        LocalAccessible* popoverTarget =
-            invoker->AsLocal()->GetPopoverTargetDetailsRelation();
-        if (popoverTarget) {
-          MOZ_ASSERT(popoverTarget == this);
+        if (invoker->AsLocal()->GetPopoverTargetDetailsRelation()) {
+          MOZ_ASSERT(invoker->AsLocal()->GetPopoverTargetDetailsRelation() ==
+                     this);
+          rel.AppendTarget(invoker);
+        }
+      }
+      RelatedAccIterator command_invokers(mDoc, mContent,
+                                          nsGkAtoms::commandfor);
+      while (Accessible* invoker = command_invokers.Next()) {
+        // We should only expose DETAILS_FOR if DETAILS was exposed on the
+        // invoker. However, DETAILS exposure on popover invokers is
+        // conditional.
+        if (invoker->AsLocal()->GetCommandForDetailsRelation()) {
+          MOZ_ASSERT(invoker->AsLocal()->GetCommandForDetailsRelation() ==
+                     this);
           rel.AppendTarget(invoker);
         }
       }
@@ -2537,10 +2606,9 @@ void LocalAccessible::DispatchClickEvent(uint32_t aActionIndex) const {
   nsCoreUtils::DispatchTouchEvent(eTouchStart, x, y, mContent, frame, presShell,
                                   widget);
 
-  if (StaticPrefs::dom_popup_experimental()) {
-    // This isn't needed once bug 1924790 is fixed.
-    mContent->OwnerDoc()->NotifyUserGestureActivation();
-  }
+  // This isn't needed once bug 1924790 is fixed.
+  mContent->OwnerDoc()->NotifyUserGestureActivation();
+
   nsCoreUtils::DispatchMouseEvent(eMouseDown, x, y, mContent, frame, presShell,
                                   widget);
   nsCoreUtils::DispatchTouchEvent(eTouchEnd, x, y, mContent, frame, presShell,
@@ -2613,10 +2681,10 @@ void LocalAccessible::Shutdown() {
 }
 
 // LocalAccessible protected
-void LocalAccessible::ARIAName(nsString& aName) const {
+ENameValueFlag LocalAccessible::ARIAName(nsString& aName) const {
   // 'slot' elements should ignore aria-label and aria-labelledby.
   if (mContent->IsHTMLElement(nsGkAtoms::slot)) {
-    return;
+    return eNameOK;
   }
   // aria-labelledby now takes precedence over aria-label
   nsresult rv = nsTextEquivUtils::GetTextEquivFromIDRefs(
@@ -2625,15 +2693,21 @@ void LocalAccessible::ARIAName(nsString& aName) const {
     aName.CompressWhitespace();
   }
 
-  if (aName.IsEmpty() && mContent->IsElement() &&
+  if (!aName.IsEmpty()) {
+    return eNameFromRelations;
+  }
+
+  if (mContent->IsElement() &&
       nsAccUtils::GetARIAAttr(mContent->AsElement(), nsGkAtoms::aria_label,
                               aName)) {
     aName.CompressWhitespace();
   }
+
+  return eNameOK;
 }
 
 // LocalAccessible protected
-void LocalAccessible::ARIADescription(nsString& aDescription) const {
+bool LocalAccessible::ARIADescription(nsString& aDescription) const {
   // aria-describedby takes precedence over aria-description
   nsresult rv = nsTextEquivUtils::GetTextEquivFromIDRefs(
       this, nsGkAtoms::aria_describedby, aDescription);
@@ -2646,6 +2720,8 @@ void LocalAccessible::ARIADescription(nsString& aDescription) const {
                               nsGkAtoms::aria_description, aDescription)) {
     aDescription.CompressWhitespace();
   }
+
+  return !aDescription.IsEmpty();
 }
 
 // LocalAccessible protected
@@ -2659,7 +2735,9 @@ ENameValueFlag LocalAccessible::NativeName(nsString& aName) const {
       aName.CompressWhitespace();
     }
 
-    if (!aName.IsEmpty()) return eNameOK;
+    if (!aName.IsEmpty()) {
+      return eNameFromRelations;
+    }
 
     NameFromAssociatedXULLabel(mDoc, mContent, aName);
     if (!aName.IsEmpty()) {
@@ -3154,42 +3232,16 @@ LocalAccessible* LocalAccessible::ContainerWidget() const {
   return nullptr;
 }
 
-bool LocalAccessible::IsActiveDescendantId(LocalAccessible** aWidget) const {
-  if (!HasOwnContent() || !mContent->HasID()) {
-    return false;
+bool LocalAccessible::IsActiveDescendant(LocalAccessible** aWidget) const {
+  RelatedAccIterator widgets(mDoc, mContent, nsGkAtoms::aria_activedescendant);
+  if (LocalAccessible* widget = widgets.Next()) {
+    if (aWidget) {
+      *aWidget = widget;
+    }
+    return true;
   }
 
-  dom::DocumentOrShadowRoot* docOrShadowRoot =
-      mContent->GetUncomposedDocOrConnectedShadowRoot();
-  if (!docOrShadowRoot) {
-    return false;
-  }
-
-  nsAutoCString selector;
-  selector.AppendPrintf(
-      "[aria-activedescendant=\"%s\"]",
-      NS_ConvertUTF16toUTF8(mContent->GetID()->GetUTF16String()).get());
-  IgnoredErrorResult er;
-
-  dom::Element* widgetElm =
-      docOrShadowRoot->AsNode().QuerySelector(selector, er);
-
-  if (!widgetElm || er.Failed()) {
-    return false;
-  }
-
-  if (widgetElm->IsInclusiveDescendantOf(mContent)) {
-    // Don't want a cyclical descendant relationship. That would be bad.
-    return false;
-  }
-
-  LocalAccessible* widget = mDoc->GetAccessible(widgetElm);
-
-  if (aWidget) {
-    *aWidget = widget;
-  }
-
-  return !!widget;
+  return false;
 }
 
 void LocalAccessible::Announce(const nsAString& aAnnouncement,
@@ -3322,6 +3374,10 @@ AccGroupInfo* LocalAccessible::GetOrCreateGroupInfo() {
 void LocalAccessible::SendCache(uint64_t aCacheDomain,
                                 CacheUpdateType aUpdateType,
                                 bool aAppendEventData) {
+  PerfStats::AutoMetricRecording<PerfStats::Metric::A11Y_SendCache>
+      autoRecording;
+  // DO NOT ADD CODE ABOVE THIS BLOCK: THIS CODE IS MEASURING TIMINGS.
+
   if (!IPCAccessibilityActive() || !Document()) {
     return;
   }
@@ -3352,7 +3408,7 @@ void LocalAccessible::SendCache(uint64_t aCacheDomain,
   nsTArray<CacheData> data;
   data.AppendElement(CacheData(ID(), fields));
   if (aAppendEventData) {
-    ipcDoc->AppendMutationEventData(
+    ipcDoc->PushMutationEventData(
         CacheEventData{std::move(aUpdateType), std::move(data)});
   } else {
     ipcDoc->SendCache(aUpdateType, data);
@@ -3420,11 +3476,17 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
     }
 
     nsString description;
-    Description(description);
+    int32_t descFlag = Description(description);
     if (!description.IsEmpty()) {
       fields->SetAttribute(CacheKey::Description, std::move(description));
     } else if (IsUpdatePush(CacheDomain::NameAndDescription)) {
       fields->SetAttribute(CacheKey::Description, DeleteEntry());
+    }
+
+    if (descFlag != eDescriptionOK) {
+      fields->SetAttribute(CacheKey::DescriptionValueFlag, descFlag);
+    } else if (IsUpdatePush(CacheDomain::NameAndDescription)) {
+      fields->SetAttribute(CacheKey::DescriptionValueFlag, DeleteEntry());
     }
   }
 
@@ -3513,6 +3575,18 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
       // have on-screen cells.
       LocalAccessible* prevParentRow = nullptr;
       for (nsIFrame* frame : frames) {
+        if (frame->IsInlineFrame() && !frame->IsPrimaryFrame()) {
+          // This is a line other than the first line in an inline element. Even
+          // though there are multiple frames for this element (one per line),
+          // there is only a single Accessible with bounds encompassing all the
+          // frames. We don't have any additional information about the
+          // individual continuation frames in our cache. Thus, we don't want
+          // this Accessible to appear before leaves on other lines which are
+          // later in the `frames` array. Otherwise, when hit testing, this
+          // Accessible will match instead of those leaves. We will add this
+          // Accessible when we get to its primary frame later.
+          continue;
+        }
         nsIContent* content = frame->GetContent();
         if (!content) {
           continue;
@@ -3586,9 +3660,10 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
         }
       }
 
-      if (viewportCache.Length()) {
-        fields->SetAttribute(CacheKey::Viewport, std::move(viewportCache));
-      }
+      // Always send the viewport cache, even if we have no accessibles
+      // in it. We don't want to send a delete entry because the viewport
+      // cache _does_ exist, it is simply representing an empty screen.
+      fields->SetAttribute(CacheKey::Viewport, std::move(viewportCache));
     }
   }
 
@@ -3785,8 +3860,9 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
                 // this character isn't in the rendered text. We do have
                 // a way to convert between content and rendered offsets, but
                 // doing this for every character is expensive.
-                const char16_t contentChar = mContent->GetText()->CharAt(
-                    charData.Length() / kNumbersInRect);
+                const char16_t contentChar =
+                    mContent->GetCharacterDataBuffer()->CharAt(
+                        charData.Length() / kNumbersInRect);
                 if (contentChar == u' ' || contentChar == u'\t' ||
                     contentChar == u'\n') {
                   continue;
@@ -3885,7 +3961,7 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
     if (IsInitialPush(CacheDomain::State)) {
       // Most states are updated using state change events, so we only send
       // these for the initial cache push.
-      uint64_t state = State();
+      uint64_t state = ExplicitState();
       // Exclude states which must be calculated by RemoteAccessible.
       state &= ~kRemoteCalculatedStates;
       fields->SetAttribute(CacheKey::State, state);
@@ -3951,6 +4027,13 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
       fields->SetAttribute(CacheKey::Opacity, opacity);
     } else if (IsUpdatePush(CacheDomain::Style)) {
       fields->SetAttribute(CacheKey::Opacity, DeleteEntry());
+    }
+
+    WritingMode wm = GetWritingMode();
+    if (wm.GetBits()) {
+      fields->SetAttribute(CacheKey::WritingMode, wm);
+    } else if (IsUpdatePush(CacheDomain::Style)) {
+      fields->SetAttribute(CacheKey::WritingMode, DeleteEntry());
     }
 
     if (frame &&
@@ -4066,11 +4149,17 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
                 dom::HTMLLabelElement::FromNode(mContent)) {
           rel.AppendTarget(mDoc, labelEl->GetControl());
         }
-      } else if (data.mType == RelationType::DETAILS) {
+      } else if (data.mType == RelationType::DETAILS ||
+                 data.mType == RelationType::CONTROLLER_FOR) {
         // We need to use RelationByType for details because it might include
         // popovertarget. Nothing exposes an implicit reverse details
         // relation, so using RelationByType here is fine.
-        rel = RelationByType(RelationType::DETAILS);
+        //
+        // We need to use RelationByType for controls because it might include
+        // failed aria-owned relocations or it may be an output element.
+        // Nothing exposes an implicit reverse controls relation, so using
+        // RelationByType here is fine.
+        rel = RelationByType(data.mType);
       } else {
         // We use an AssociatedElementsIterator here instead of calling
         // RelationByType directly because we only want to cache explicit
@@ -4174,7 +4263,8 @@ already_AddRefed<AccAttributes> LocalAccessible::BundleFieldsForCache(
     }
   }
 
-  if ((aCacheDomain & (CacheDomain::Text | CacheDomain::ScrollPosition) ||
+  if ((aCacheDomain & (CacheDomain::Text | CacheDomain::ScrollPosition |
+                       CacheDomain::APZ) ||
        boundsChanged) &&
       mDoc) {
     mDoc->SetViewportCacheDirty(true);
@@ -4301,20 +4391,6 @@ nsAtom* LocalAccessible::TagName() const {
                                            : nullptr;
 }
 
-already_AddRefed<nsAtom> LocalAccessible::InputType() const {
-  if (!IsTextField() && !IsDateTimeField()) {
-    return nullptr;
-  }
-
-  dom::Element* el = mContent->AsElement();
-  if (const nsAttrValue* attr = el->GetParsedAttr(nsGkAtoms::type)) {
-    RefPtr<nsAtom> inputType = attr->GetAsAtom();
-    return inputType.forget();
-  }
-
-  return nullptr;
-}
-
 already_AddRefed<nsAtom> LocalAccessible::DisplayStyle() const {
   dom::Element* elm = Elm();
   if (!elm) {
@@ -4352,6 +4428,14 @@ float LocalAccessible::Opacity() const {
   }
 
   return 1.0f;
+}
+
+WritingMode LocalAccessible::GetWritingMode() const {
+  if (nsIFrame* frame = GetFrame()) {
+    return WritingMode(frame->Style());
+  }
+
+  return WritingMode();
 }
 
 void LocalAccessible::DOMNodeID(nsString& aID) const {
@@ -4443,4 +4527,12 @@ Maybe<int32_t> LocalAccessible::GetIntARIAAttr(nsAtom* aAttrName) const {
     // XXX Handle attributes that allow -1; e.g. aria-row/colcount.
   }
   return Nothing();
+}
+
+bool LocalAccessible::GetStringARIAAttr(nsAtom* aAttrName,
+                                        nsAString& aAttrValue) const {
+  if (dom::Element* elm = Elm()) {
+    return nsAccUtils::GetARIAAttr(elm, aAttrName, aAttrValue);
+  }
+  return false;
 }

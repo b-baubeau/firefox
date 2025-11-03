@@ -24,9 +24,9 @@
 #include "mozilla/Components.h"
 #include "mozilla/InputStreamLengthHelper.h"
 #include "mozilla/IntegerPrintfMacros.h"
-#include "mozilla/Preferences.h"
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/ProfilerMarkers.h"
+#include "mozilla/StaticPrefs_network.h"
 #include "mozilla/StoragePrincipalHelper.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/Unused.h"
@@ -86,8 +86,7 @@ struct ChannelMarker {
     using MS = MarkerSchema;
     MS schema(MS::Location::MarkerChart, MS::Location::MarkerTable);
     schema.SetTableLabel("{marker.name} - {marker.data.url}");
-    schema.AddKeyFormatSearchable("url", MS::Format::Url,
-                                  MS::Searchable::Searchable);
+    schema.AddKeyFormat("url", MS::Format::Url, MS::PayloadFlags::Searchable);
     schema.AddStaticLabelValue(
         "Description",
         "Timestamp capturing various phases of a network channel's lifespan.");
@@ -171,8 +170,8 @@ bool HttpChannelParent::Init(const HttpChannelCreationArgs& aArgs) {
           a.requestContextID(), a.preflightArgs(), a.initialRwin(),
           a.blockAuthPrompt(), a.allowStaleCacheContent(),
           a.preferCacheLoadOverBypass(), a.contentTypeHint(), a.requestMode(),
-          a.redirectMode(), a.channelId(), a.integrityMetadata(),
-          a.contentWindowId(), a.preferredAlternativeTypes(), a.browserId(),
+          a.redirectMode(), a.channelId(), a.contentWindowId(),
+          a.preferredAlternativeTypes(), a.browserId(),
           a.launchServiceWorkerStart(), a.launchServiceWorkerEnd(),
           a.dispatchFetchEventStart(), a.dispatchFetchEventEnd(),
           a.handleFetchEventStart(), a.handleFetchEventEnd(),
@@ -433,7 +432,7 @@ bool HttpChannelParent::DoAsyncOpen(
     const bool& aAllowStaleCacheContent, const bool& aPreferCacheLoadOverBypass,
     const nsCString& aContentTypeHint, const dom::RequestMode& aRequestMode,
     const uint32_t& aRedirectMode, const uint64_t& aChannelId,
-    const nsString& aIntegrityMetadata, const uint64_t& aContentWindowId,
+    const uint64_t& aContentWindowId,
     const nsTArray<PreferredAlternativeDataTypeParams>&
         aPreferredAlternativeTypes,
     const uint64_t& aBrowserId, const TimeStamp& aLaunchServiceWorkerStart,
@@ -484,12 +483,6 @@ bool HttpChannelParent::DoAsyncOpen(
                   aURI->GetSpecOrDefault(), aChannelId);
 
   nsresult rv;
-
-  nsCOMPtr<nsIIOService> ios(do_GetIOService(&rv));
-  if (NS_FAILED(rv)) {
-    return SendFailedAsyncOpen(rv);
-  }
-
   nsAutoCString remoteType;
   rv = GetRemoteType(remoteType);
   if (NS_FAILED(rv)) {
@@ -504,8 +497,8 @@ bool HttpChannelParent::DoAsyncOpen(
   }
 
   nsCOMPtr<nsIChannel> channel;
-  rv = NS_NewChannelInternal(getter_AddRefs(channel), aURI, loadInfo, nullptr,
-                             nullptr, nullptr, aLoadFlags, ios);
+  rv = mHttpHandler->NewProxiedChannel(aURI, nullptr, 0, nullptr, loadInfo,
+                                       getter_AddRefs(channel));
   if (NS_FAILED(rv)) {
     return SendFailedAsyncOpen(rv);
   }
@@ -523,8 +516,6 @@ bool HttpChannelParent::DoAsyncOpen(
   httpChannel->SetChannelId(aChannelId);
   httpChannel->SetTopLevelContentWindowId(aContentWindowId);
   httpChannel->SetBrowserId(aBrowserId);
-
-  httpChannel->SetIntegrityMetadata(aIntegrityMetadata);
 
   RefPtr<nsHttpChannel> httpChannelImpl = do_QueryObject(httpChannel);
   if (httpChannelImpl) {
@@ -1200,6 +1191,7 @@ HttpChannelParent::OnStartRequest(nsIRequest* aRequest) {
 
   if (httpChannelImpl) {
     httpChannelImpl->IsFromCache(&args.isFromCache());
+    httpChannelImpl->GetCacheDisposition(&args.cacheDisposition());
     httpChannelImpl->IsRacing(&args.isRacing());
     httpChannelImpl->GetCacheEntryId(&args.cacheEntryId());
     httpChannelImpl->GetCacheTokenFetchCount(&args.cacheFetchCount());
@@ -1297,7 +1289,7 @@ HttpChannelParent::OnStartRequest(nsIRequest* aRequest) {
   if (mOverrideReferrerInfo) {
     args.overrideReferrerInfo() = ToRefPtr(std::move(mOverrideReferrerInfo));
   }
-  args.cookieHeaders().SwapElements(mCookieHeaders);
+  args.cookieChanges().SwapElements(mCookieChanges);
 
   nsHttpRequestHead* requestHead = chan->GetRequestHead();
   // !!! We need to lock headers and please don't forget to unlock them !!!
@@ -1369,9 +1361,8 @@ HttpChannelParent::OnStartRequest(nsIRequest* aRequest) {
     ClassOfService::ToString(classOfServiceFlags, cosString);
     nsAutoCString key(
         nsPrintfCString("%s_%s", protocolVersion.get(), cosString.get()));
-    Telemetry::AccumulateTimeDelta(
-        Telemetry::NETWORK_DNS_END_TO_CONNECT_START_EXP_MS, key,
-        args.timing().domainLookupEnd(), args.timing().connectStart());
+    glean::network::dns_end_to_connect_start_exp.Get(key).AccumulateRawDuration(
+        args.timing().connectStart() - args.timing().domainLookupEnd());
   }
 
   return rv;
@@ -1435,29 +1426,32 @@ HttpChannelParent::OnStopRequest(nsIRequest* aRequest, nsresult aStatusCode) {
 
     if (!isLocal) {
       if (!mHasSuspendedByBackPressure) {
-        AccumulateCategorical(
-            Telemetry::LABELS_NETWORK_BACK_PRESSURE_SUSPENSION_RATE_V2::
-                NotSuspended);
+        glean::network::back_pressure_suspension_rate
+            .EnumGet(
+                glean::network::BackPressureSuspensionRateLabel::eNotsuspended)
+            .Add();
       } else {
-        AccumulateCategorical(
-            Telemetry::LABELS_NETWORK_BACK_PRESSURE_SUSPENSION_RATE_V2::
-                Suspended);
+        glean::network::back_pressure_suspension_rate
+            .EnumGet(
+                glean::network::BackPressureSuspensionRateLabel::eSuspended)
+            .Add();
 
         // Only analyze non-local suspended cases, which we are interested in.
         nsCOMPtr<nsILoadInfo> loadInfo = mChannel->LoadInfo();
-        Telemetry::Accumulate(
-            Telemetry::NETWORK_BACK_PRESSURE_SUSPENSION_CP_TYPE,
+        glean::network::back_pressure_suspension_cp_type.AccumulateSingleSample(
             loadInfo->InternalContentPolicyType());
       }
     } else {
       if (!mHasSuspendedByBackPressure) {
-        AccumulateCategorical(
-            Telemetry::LABELS_NETWORK_BACK_PRESSURE_SUSPENSION_RATE_V2::
-                NotSuspendedLocal);
+        glean::network::back_pressure_suspension_rate
+            .EnumGet(glean::network::BackPressureSuspensionRateLabel::
+                         eNotsuspendedlocal)
+            .Add();
       } else {
-        AccumulateCategorical(
-            Telemetry::LABELS_NETWORK_BACK_PRESSURE_SUSPENSION_RATE_V2::
-                SuspendedLocal);
+        glean::network::back_pressure_suspension_rate
+            .EnumGet(glean::network::BackPressureSuspensionRateLabel::
+                         eSuspendedlocal)
+            .Add();
       }
     }
   }
@@ -1548,9 +1542,8 @@ HttpChannelParent::OnDataAvailable(nsIRequest* aRequest,
       mHasSuspendedByBackPressure = true;
     } else if (!mResumedTimestamp.IsNull()) {
       // Calculate the delay when the first packet arrived after resume
-      Telemetry::AccumulateTimeDelta(
-          Telemetry::NETWORK_BACK_PRESSURE_SUSPENSION_DELAY_TIME_MS,
-          mResumedTimestamp);
+      glean::network::back_pressure_suspension_delay_time.AccumulateRawDuration(
+          TimeStamp::Now() - mResumedTimestamp);
       mResumedTimestamp = TimeStamp();
     }
     mSendWindowSize -= count;
@@ -2191,23 +2184,22 @@ void HttpChannelParent::SetHttpChannelFromEarlyHintPreloader(
   mChannel = aChannel;
 }
 
-void HttpChannelParent::SetCookieHeaders(
-    const nsTArray<nsCString>& aCookieHeaders) {
+void HttpChannelParent::SetCookieChanges(nsTArray<CookieChange>&& aChanges) {
   LOG(("HttpChannelParent::SetCookie [this=%p]", this));
   MOZ_ASSERT(!mAfterOnStartRequestBegun);
-  MOZ_ASSERT(mCookieHeaders.IsEmpty());
+  MOZ_ASSERT(mCookieChanges.IsEmpty());
 
   // The loadGroup of the channel in the parent process could be null in the
   // XPCShell content process test, see test_cookiejars_wrap.js. In this case,
   // we cannot explicitly set the loadGroup for the parent channel because it's
   // created from the content process. To workaround this, we add a testing pref
   // to skip this check.
-  if (!Preferences::GetBool(
-          "network.cookie.skip_browsing_context_check_in_parent_for_testing") &&
+  if (!StaticPrefs::
+          network_cookie_skip_browsing_context_check_in_parent_for_testing() &&
       mChannel->IsBrowsingContextDiscarded()) {
     return;
   }
-  mCookieHeaders.AppendElements(aCookieHeaders);
+  mCookieChanges.AppendElements(aChanges);
 }
 
 }  // namespace mozilla::net

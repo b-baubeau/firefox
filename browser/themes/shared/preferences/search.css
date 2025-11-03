@@ -5,6 +5,10 @@
 #defaultEngine,
 #defaultPrivateEngine {
   margin-inline-start: 0;
+  &,
+  & menupopup {
+    max-width: var(--search-engine-name-max-width);
+  }
 }
 
 #defaultEngine::part(icon),
@@ -13,13 +17,8 @@
   width: 16px;
 }
 
-/* work around a display: none in Linux's menu.css, see bug 1112310 */
-.searchengine-menuitem > .menu-iconic-left {
-  display: flex;
-}
-
 #engineList {
-  margin: .5em 0;
+  margin: 0.5em 0;
 }
 
 #engineList treechildren::-moz-tree-image(engineName) {
@@ -71,7 +70,10 @@
   margin-bottom: 1em;
 }
 
-#removeEngineButton,
+#removeEngineButton {
+  margin-inline-end: 0;
+}
+
 #restoreDefaultSearchEngines {
-  margin-inline: 0;
+  margin-inline-start: 0;
 }

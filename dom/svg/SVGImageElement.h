@@ -7,12 +7,12 @@
 #ifndef DOM_SVG_SVGIMAGEELEMENT_H_
 #define DOM_SVG_SVGIMAGEELEMENT_H_
 
-#include "nsImageLoadingContent.h"
 #include "mozilla/dom/SVGAnimatedLength.h"
+#include "mozilla/dom/SVGAnimatedPreserveAspectRatio.h"
 #include "mozilla/dom/SVGAnimatedString.h"
 #include "mozilla/dom/SVGGeometryElement.h"
-#include "mozilla/dom/SVGAnimatedPreserveAspectRatio.h"
 #include "mozilla/gfx/2D.h"
+#include "nsImageLoadingContent.h"
 
 nsresult NS_NewSVGImageElement(
     nsIContent** aResult, already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo);
@@ -71,7 +71,7 @@ class SVGImageElement final : public SVGImageElementBase,
 
   nsresult Clone(dom::NodeInfo*, nsINode** aResult) const override;
 
-  void MaybeLoadSVGImage();
+  void NodeInfoChanged(Document* aOldDoc) override;
 
   // WebIDL
   already_AddRefed<DOMSVGAnimatedLength> X();
@@ -90,6 +90,11 @@ class SVGImageElement final : public SVGImageElementBase,
     SetOrRemoveNullableStringAttr(nsGkAtoms::crossorigin, aCrossOrigin, aError);
   }
 
+  void GetFetchPriority(nsAString& aFetchPriority) const;
+  void SetFetchPriority(const nsAString& aFetchPriority) {
+    SetAttr(nsGkAtoms::fetchpriority, aFetchPriority, IgnoreErrors());
+  }
+
   void SetDecoding(const nsAString& aDecoding, ErrorResult& aError) {
     SetAttr(nsGkAtoms::decoding, aDecoding, aError);
   }
@@ -104,8 +109,9 @@ class SVGImageElement final : public SVGImageElementBase,
  protected:
   void DidAnimateAttribute(int32_t aNameSpaceID, nsAtom* aAttribute) override;
 
-  nsresult LoadSVGImage(bool aForce, bool aNotify);
-  bool ShouldLoadImage() const;
+  void UpdateSrcURI();
+
+  void LoadSelectedImage(bool aAlwaysLoad, bool aStopLazyLoading) override;
 
   LengthAttributesInfo GetLengthInfo() override;
   SVGAnimatedPreserveAspectRatio* GetAnimatedPreserveAspectRatio() override;
@@ -113,6 +119,12 @@ class SVGImageElement final : public SVGImageElementBase,
 
   // Override for nsImageLoadingContent.
   nsIContent* AsContent() override { return this; }
+
+  FetchPriority GetFetchPriorityForImage() const override {
+    return Element::GetFetchPriority();
+  }
+
+  nsCOMPtr<nsIURI> mSrcURI;
 
   enum { ATTR_X, ATTR_Y, ATTR_WIDTH, ATTR_HEIGHT };
   SVGAnimatedLength mLengthAttributes[4];

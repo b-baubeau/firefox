@@ -46,7 +46,7 @@ class DataRate final : public rtc_units_impl::RelativeUnit<DataRate> {
   }
   static constexpr DataRate Infinity() { return PlusInfinity(); }
 
-  DataRate() = delete;
+  constexpr DataRate() = default;
 
   template <typename Sink>
   friend void AbslStringify(Sink& sink, DataRate value);
@@ -139,9 +139,6 @@ inline constexpr DataRate operator*(const Frequency frequency,
 }
 
 RTC_EXPORT std::string ToString(DataRate value);
-inline std::string ToLogString(DataRate value) {
-  return ToString(value);
-}
 
 template <typename Sink>
 void AbslStringify(Sink& sink, DataRate value) {

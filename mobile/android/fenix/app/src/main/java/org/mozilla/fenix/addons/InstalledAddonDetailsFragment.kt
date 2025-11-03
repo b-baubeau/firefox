@@ -12,7 +12,6 @@ import androidx.annotation.VisibleForTesting
 import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
-import androidx.navigation.Navigation
 import androidx.navigation.findNavController
 import androidx.navigation.fragment.findNavController
 import kotlinx.coroutines.CoroutineDispatcher
@@ -32,11 +31,11 @@ import mozilla.components.support.ktx.android.content.appVersionName
 import org.mozilla.fenix.BrowserDirection
 import org.mozilla.fenix.BuildConfig
 import org.mozilla.fenix.HomeActivity
-import org.mozilla.fenix.R
 import org.mozilla.fenix.databinding.FragmentInstalledAddOnDetailsBinding
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.ext.runIfFragmentIsAttached
 import org.mozilla.fenix.ext.showToolbar
+import mozilla.components.feature.addons.R as addonsR
 
 /**
  * An activity to show the details of a installed add-on.
@@ -106,26 +105,22 @@ class InstalledAddonDetailsFragment : Fragment() {
             // Only needed in case we are not able to find the add-on.
             var breadcrumb: Breadcrumb? = null
             try {
-                val addons = provideAddonManager().getAddons()
+                val latestAddon = provideAddonManager().getAddonByID(addon.id)
                 runIfFragmentIsAttached {
-                    addons.find { addon.id == it.id }.let {
-                        if (it == null) {
-                            val addonsStringList = addons.joinToString { item -> item.id }
-                            breadcrumb = Breadcrumb(
-                                "Addon ${addon.id} not found, isInstalled: ${addon.isInstalled()}," +
-                                    " add-ons: $addonsStringList",
-                            )
-                            throw AddonManagerException(Exception("Addon ${addon.id} not found"))
-                        } else {
-                            withContext(Dispatchers.Main) {
-                                addon = it
-                                bindUI()
-                            }
-                        }
+                    if (latestAddon == null) {
+                        breadcrumb = Breadcrumb(
+                            "Addon ${addon.id} not found, isInstalled: ${addon.isInstalled()}",
+                        )
+                        throw AddonManagerException(Exception("Addon ${addon.id} not found"))
+                    } else {
                         withContext(Dispatchers.Main) {
-                            binding.addOnProgressBar.isVisible = false
-                            binding.addonContainer.isVisible = true
+                            addon = latestAddon
+                            bindUI()
                         }
+                    }
+                    withContext(Dispatchers.Main) {
+                        binding.addOnProgressBar.isVisible = false
+                        binding.addonContainer.isVisible = true
                     }
                 }
             } catch (e: AddonManagerException) {
@@ -147,7 +142,7 @@ class InstalledAddonDetailsFragment : Fragment() {
         runIfFragmentIsAttached {
             showSnackBar(
                 binding.root,
-                getString(R.string.mozac_feature_addons_failed_to_query_extensions),
+                getString(addonsR.string.mozac_feature_addons_failed_to_query_extensions),
             )
             findNavController().popBackStack()
         }
@@ -164,9 +159,9 @@ class InstalledAddonDetailsFragment : Fragment() {
         bindReportButton()
         context?.let {
             val messageBarWarningView =
-                binding.root.findViewById<View>(mozilla.components.feature.addons.R.id.add_on_messagebar_warning)
+                binding.root.findViewById<View>(addonsR.id.add_on_messagebar_warning)
             val messageBarErrorView =
-                binding.root.findViewById<View>(mozilla.components.feature.addons.R.id.add_on_messagebar_error)
+                binding.root.findViewById<View>(addonsR.id.add_on_messagebar_error)
 
             AddonsManagerAdapter.bindMessageBars(
                 it,
@@ -226,15 +221,6 @@ class InstalledAddonDetailsFragment : Fragment() {
                                 it.incognito != Addon.Incognito.NOT_ALLOWED && it.isAllowedInPrivateBrowsing()
                             binding.settings.isVisible = shouldSettingsBeVisible()
                             enableButtons()
-                            context?.let {
-                                showSnackBar(
-                                    binding.root,
-                                    getString(
-                                        R.string.mozac_feature_addons_successfully_enabled,
-                                        addon.translateName(it),
-                                    ),
-                                )
-                            }
                         }
                     },
                     onError = {
@@ -246,7 +232,7 @@ class InstalledAddonDetailsFragment : Fragment() {
                                 showSnackBar(
                                     binding.root,
                                     getString(
-                                        R.string.mozac_feature_addons_failed_to_enable,
+                                        addonsR.string.mozac_feature_addons_failed_to_enable,
                                         addon.translateName(it),
                                     ),
                                 )
@@ -264,15 +250,6 @@ class InstalledAddonDetailsFragment : Fragment() {
                             switch.isClickable = true
                             privateBrowsingSwitch.isVisible = it.isEnabled()
                             enableButtons()
-                            context?.let {
-                                showSnackBar(
-                                    binding.root,
-                                    getString(
-                                        R.string.mozac_feature_addons_successfully_disabled,
-                                        addon.translateName(it),
-                                    ),
-                                )
-                            }
                         }
                     },
                     onError = {
@@ -284,7 +261,7 @@ class InstalledAddonDetailsFragment : Fragment() {
                                 showSnackBar(
                                     binding.root,
                                     getString(
-                                        R.string.mozac_feature_addons_failed_to_disable,
+                                        addonsR.string.mozac_feature_addons_failed_to_disable,
                                         addon.translateName(it),
                                     ),
                                 )
@@ -326,7 +303,9 @@ class InstalledAddonDetailsFragment : Fragment() {
         if (addon.incognito == Addon.Incognito.NOT_ALLOWED) {
             switch.isChecked = false
             switch.isEnabled = false
-            switch.text = requireContext().getString(R.string.mozac_feature_addons_not_allowed_in_private_browsing)
+            switch.text = requireContext().getString(
+                addonsR.string.mozac_feature_addons_not_allowed_in_private_browsing,
+                )
             return
         }
 
@@ -368,7 +347,7 @@ class InstalledAddonDetailsFragment : Fragment() {
             )
 
             // Send user to the newly open tab.
-            Navigation.findNavController(it).navigate(
+            it.findNavController().navigate(
                 InstalledAddonDetailsFragmentDirections.actionGlobalBrowser(null),
             )
         }
@@ -396,7 +375,7 @@ class InstalledAddonDetailsFragment : Fragment() {
                     InstalledAddonDetailsFragmentDirections
                         .actionInstalledAddonFragmentToAddonInternalSettingsFragment(addon)
                 }
-                Navigation.findNavController(this).navigate(directions)
+                this.findNavController().navigate(directions)
             }
         }
     }
@@ -407,7 +386,7 @@ class InstalledAddonDetailsFragment : Fragment() {
                 InstalledAddonDetailsFragmentDirections.actionInstalledAddonFragmentToAddonDetailsFragment(
                     addon,
                 )
-            Navigation.findNavController(binding.root).navigate(directions)
+            binding.root.findNavController().navigate(directions)
         }
     }
 
@@ -417,7 +396,7 @@ class InstalledAddonDetailsFragment : Fragment() {
                 InstalledAddonDetailsFragmentDirections.actionInstalledAddonFragmentToAddonPermissionsDetailsFragment(
                     addon,
                 )
-            Navigation.findNavController(binding.root).navigate(directions)
+            binding.root.findNavController().navigate(directions)
         }
     }
 
@@ -429,15 +408,6 @@ class InstalledAddonDetailsFragment : Fragment() {
                 onSuccess = {
                     runIfFragmentIsAttached {
                         setAllInteractiveViewsClickable(binding, true)
-                        context?.let {
-                            showSnackBar(
-                                binding.root,
-                                getString(
-                                    R.string.mozac_feature_addons_successfully_uninstalled,
-                                    addon.translateName(it),
-                                ),
-                            )
-                        }
                         binding.root.findNavController().popBackStack()
                     }
                 },
@@ -448,7 +418,7 @@ class InstalledAddonDetailsFragment : Fragment() {
                             showSnackBar(
                                 binding.root,
                                 getString(
-                                    R.string.mozac_feature_addons_failed_to_uninstall,
+                                    addonsR.string.mozac_feature_addons_failed_to_uninstall,
                                     addon.translateName(it),
                                 ),
                             )

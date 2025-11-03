@@ -4,8 +4,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "TCPServerSocket.h"
 #include "TCPSocket.h"
+
+#include "TCPServerSocket.h"
 #include "TCPSocketChild.h"
 #include "TCPSocketParent.h"
 #include "mozilla/BasePrincipal.h"
@@ -470,8 +471,10 @@ void TCPSocket::ActivateTLS() {
     return;
   }
 
-  auto CallActivateTLS = [sock = RefPtr{this}]() mutable {
-    sock->ActivateTLSHelper();
+  // Since we use mozilla::SyncRunnable::DispatchToThread, it is unnecessary to
+  // AddRef/Release TCPSocket in CallActivateTLS.
+  auto CallActivateTLS = [&self = *this]() mutable {
+    self.ActivateTLSHelper();
   };
   mozilla::SyncRunnable::DispatchToThread(
       socketThread,

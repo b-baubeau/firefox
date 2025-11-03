@@ -5,13 +5,14 @@
 #include "FOGFixture.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/GleanTestsTestMetrics.h"
 #include "mozilla/glean/GleanPings.h"
 #include "mozilla/glean/fog_ffi_generated.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/Result.h"
 #include "mozilla/ResultVariant.h"
 #include "mozilla/TimeStamp.h"
+#include "../../bindings/private/Common.h"
 
 #include "nsTArray.h"
 
@@ -211,17 +212,33 @@ TEST_F(FOGFixture, TestCppCustomDistWorks) {
 }
 
 TEST_F(FOGFixture, TestCppPings) {
-  test_only::one_ping_one_bool.Set(false);
   const auto& ping = mozilla::glean_pings::OnePingOnly;
-  bool submitted = false;
-  ping.TestBeforeNextSubmit([&submitted](const nsACString& aReason) {
-    submitted = true;
-    ASSERT_EQ(false,
-              test_only::one_ping_one_bool.TestGetValue().unwrap().ref());
-  });
-  ping.Submit();
-  ASSERT_TRUE(submitted)
-  << "Must have actually called the lambda.";
+
+  test_only::one_ping_one_bool.Set(false);
+
+  {
+    bool submitted = false;
+
+    ping.TestBeforeNextSubmit([&submitted](const nsACString& aReason) {
+      submitted = true;
+      ASSERT_EQ(false,
+                test_only::one_ping_one_bool.TestGetValue().unwrap().ref());
+    });
+    ping.Submit();
+
+    ASSERT_TRUE(submitted)
+    << "Must have actually called the lambda.";
+  }
+
+  test_only::one_ping_one_bool.Set(false);
+
+  ASSERT_TRUE(ping.TestSubmission(
+      [](const nsACString& aReason) {
+        ASSERT_EQ(false,
+                  test_only::one_ping_one_bool.TestGetValue().unwrap().ref());
+      },
+      [&]() { ping.Submit(); }))
+  << "Must submit ping";
 }
 
 TEST_F(FOGFixture, TestCppStringLists) {
@@ -287,6 +304,42 @@ TEST_F(FOGFixture, TestCppTimingDistNegativeDuration) {
 
   ASSERT_EQ(mozilla::Nothing(),
             test_only::what_time_is_it.TestGetValue().unwrap());
+}
+
+TEST_F(FOGFixture, TestCppTimingDistMeasure) {
+  // Let's test Measure and its RAII AutoTimer
+  {
+    auto t1 = test_only::what_time_is_it.Measure();
+    auto t2 = test_only::what_time_is_it.Measure();
+    PR_Sleep(PR_MillisecondsToInterval(5));
+    {
+      auto t3 = test_only::what_time_is_it.Measure();
+      t1.Cancel();
+      PR_Sleep(PR_MillisecondsToInterval(5));
+    }
+  }
+  DistributionData data =
+      test_only::what_time_is_it.TestGetValue().unwrap().ref();
+
+  // Cancelled timers should not increase count.
+  ASSERT_EQ(data.count, 2UL);
+
+  const uint64_t NANOS_IN_MILLIS = 1e6;
+
+  // bug 1701847 - Sleeps don't necessarily round up as you'd expect.
+  // Give ourselves a 200000ns (0.2ms) window to be off on fast machines.
+  const uint64_t EPSILON = 200000;
+
+  // We don't know exactly how long those sleeps took, only that it was at
+  // least 15ms total.
+  ASSERT_GT(data.sum, (uint64_t)(15 * NANOS_IN_MILLIS) - EPSILON);
+
+  // We also can't guarantee the buckets, but we can guarantee two samples.
+  uint64_t sampleCount = 0;
+  for (const auto& value : data.values.Values()) {
+    sampleCount += value;
+  }
+  ASSERT_EQ(sampleCount, (uint64_t)2);
 }
 
 TEST_F(FOGFixture, TestLabeledBooleanWorks) {
@@ -572,6 +625,41 @@ TEST_F(FOGFixture, TestLabeledTimingDistWorks) {
   ASSERT_EQ(sampleCount, (uint64_t)2);
 }
 
+TEST_F(FOGFixture, TestLabeledTimingDistTruncateGet) {
+  auto longKey =
+      "this is a label that is longer than the new label limit of 111 characters introduced in bug 1959696 in April of 2025."_ns;
+
+  auto sec = TimeDuration::FromMilliseconds(1);
+  test_only::where_has_the_time_gone.MaybeTruncateAndGet(longKey)
+      .AccumulateRawDuration(sec);
+
+  DistributionData data =
+      test_only::where_has_the_time_gone.MaybeTruncateAndGet(longKey)
+          .TestGetValue()
+          .unwrap()
+          .ref();
+
+  const uint64_t NANOS_IN_MILLIS = 1e6;
+  ASSERT_EQ(data.sum, (uint64_t)(1 * NANOS_IN_MILLIS));
+
+  // Double-check that short labels aren't transformed.
+  auto shortKey = "some key"_ns;
+  test_only::where_has_the_time_gone.MaybeTruncateAndGet(shortKey)
+      .AccumulateRawDuration(sec);
+
+  data = test_only::where_has_the_time_gone.Get(shortKey)
+             .TestGetValue()
+             .unwrap()
+             .ref();
+  ASSERT_EQ(data.sum, (uint64_t)(1 * NANOS_IN_MILLIS));
+
+  // Let's make sure the long key correctly errors.
+  test_only::where_has_the_time_gone.Get(longKey).AccumulateRawDuration(sec);
+  ASSERT_TRUE(test_only::where_has_the_time_gone.MaybeTruncateAndGet(longKey)
+                  .TestGetValue()
+                  .isErr());
+}
+
 TEST_F(FOGFixture, TestLabeledQuantityWorks) {
   ASSERT_EQ(mozilla::Nothing(),
             test_only::button_jars.Get("shirt"_ns).TestGetValue().unwrap());
@@ -583,8 +671,62 @@ TEST_F(FOGFixture, TestLabeledQuantityWorks) {
       0, test_only::button_jars.Get("push"_ns).TestGetValue().unwrap().ref());
 }
 
+TEST_F(FOGFixture, TestObjectWorks) {
+  ASSERT_EQ(mozilla::Nothing(),
+            test_only::balloons.TestGetValueAsJSONString().unwrap());
+  test_only::BalloonsObject balloons;
+  balloons.EmplaceBack(test_only::BalloonsObjectItem{
+      .colour = Some("blorange"_ns),
+      .diameter = Some(42),
+  });
+  test_only::balloons.Set(balloons);
+
+  // TODO(bug 1881023): Check the full obj, not just JSON substr.
+  nsCString json =
+      test_only::balloons.TestGetValueAsJSONString().unwrap().ref();
+  ASSERT_THAT(json.get(), testing::HasSubstr("blorange"));
+}
+
+TEST_F(FOGFixture, TestComplexObjectWorks) {
+  ASSERT_EQ(mozilla::Nothing(),
+            test_only::crash_stack.TestGetValueAsJSONString().unwrap());
+  test_only::CrashStackObject crash_obj{
+      .status = Some("failure"_ns),
+      .main_module = Some(17),
+      .crash_info = mozilla::Nothing(),
+      .modules = mozilla::Nothing(),
+  };
+
+  test_only::crash_stack.Set(crash_obj);
+
+  // TODO(bug 1881023): Check the full obj, not just JSON substr.
+  nsCString json =
+      test_only::crash_stack.TestGetValueAsJSONString().unwrap().ref();
+  ASSERT_THAT(json.get(), testing::HasSubstr("failure"));
+}
+
+TEST_F(FOGFixture, TestDualLabeledCounterWorks) {
+  ASSERT_EQ(mozilla::Nothing(),
+            test_only_ipc::a_dual_labeled_counter.Get("key"_ns, "category"_ns)
+                .TestGetValue()
+                .unwrap());
+}
+
 extern "C" void Rust_TestRustInGTest();
 TEST_F(FOGFixture, TestRustInGTest) { Rust_TestRustInGTest(); }
 
 extern "C" void Rust_TestJogfile();
 TEST_F(FOGFixture, TestJogfile) { Rust_TestJogfile(); }
+
+TEST_F(FOGFixture, IsCamelCaseWorks) {
+  ASSERT_TRUE(IsCamelCase(u"someName"_ns));
+  ASSERT_TRUE(IsCamelCase(u"s1234"_ns));
+  ASSERT_TRUE(IsCamelCase(u"some"_ns));
+
+  ASSERT_FALSE(IsCamelCase(u""_ns));
+  ASSERT_FALSE(IsCamelCase(u"SomeName"_ns));
+  ASSERT_FALSE(IsCamelCase(u"some_name"_ns));
+  ASSERT_FALSE(IsCamelCase(u"SOMENAME"_ns));
+  ASSERT_FALSE(IsCamelCase(u"1234"_ns));
+  ASSERT_FALSE(IsCamelCase(u"some#Name"_ns));
+}

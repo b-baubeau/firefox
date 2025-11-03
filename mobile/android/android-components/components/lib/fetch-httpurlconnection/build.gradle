@@ -7,32 +7,32 @@ apply plugin: 'kotlin-android'
 
 android {
     defaultConfig {
-        minSdkVersion config.minSdkVersion
-        compileSdk config.compileSdkVersion
-        targetSdkVersion config.targetSdkVersion
+        minSdkVersion = config.minSdkVersion
+        compileSdk = config.compileSdkVersion
+        targetSdkVersion = config.targetSdkVersion
     }
 
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled = false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
     }
 
-    namespace 'mozilla.components.lib.fetch.httpurlconnection'
+    namespace = 'mozilla.components.lib.fetch.httpurlconnection'
 }
 
 dependencies {
-    implementation ComponentsDependencies.kotlin_coroutines
+    implementation project(':components:concept-fetch')
 
-    implementation project(':concept-fetch')
+    implementation libs.kotlinx.coroutines
 
-    testImplementation ComponentsDependencies.androidx_test_core
-    testImplementation ComponentsDependencies.androidx_test_junit
-    testImplementation ComponentsDependencies.testing_robolectric
-    testImplementation ComponentsDependencies.testing_mockito
+    testImplementation project(':components:tooling-fetch-tests')
 
-    testImplementation project(':tooling-fetch-tests')
+    testImplementation libs.androidx.test.core
+    testImplementation libs.androidx.test.junit
+    testImplementation libs.mockito
+    testImplementation libs.robolectric
 }
 
 apply from: '../../../android-lint.gradle'

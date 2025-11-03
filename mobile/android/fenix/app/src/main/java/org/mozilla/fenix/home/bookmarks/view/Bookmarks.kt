@@ -4,7 +4,6 @@
 
 package org.mozilla.fenix.home.bookmarks.view
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -21,15 +20,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.Card
-import androidx.compose.material.Text
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -38,10 +37,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
 import mozilla.components.browser.icons.compose.Loader
 import mozilla.components.browser.icons.compose.Placeholder
-import mozilla.components.compose.base.annotation.LightDarkPreview
 import mozilla.components.compose.base.utils.inComposePreview
 import mozilla.components.ui.colors.PhotonColors
 import org.mozilla.fenix.components.components
@@ -68,7 +67,6 @@ private val imageModifier = Modifier
  * @param backgroundColor The background [Color] of each bookmark.
  * @param onBookmarkClick Invoked when the user clicks on a bookmark.
  */
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun Bookmarks(
     bookmarks: List<Bookmark>,
@@ -103,10 +101,6 @@ fun Bookmarks(
  * @param backgroundColor The background [Color] of the bookmark item.
  * @param onBookmarkClick Invoked when the user clicks on the bookmark item.
  */
-@OptIn(
-    ExperimentalFoundationApi::class,
-    ExperimentalComposeUiApi::class,
-)
 @Composable
 @Suppress("Deprecation") // https://bugzilla.mozilla.org/show_bug.cgi?id=1927718
 private fun BookmarkItem(
@@ -126,8 +120,8 @@ private fun BookmarkItem(
                 onLongClick = { isMenuExpanded = true },
             ),
         shape = cardShape,
-        backgroundColor = backgroundColor,
-        elevation = 6.dp,
+        colors = CardDefaults.cardColors(containerColor = backgroundColor),
+        elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
     ) {
         Column(
             modifier = Modifier
@@ -221,7 +215,7 @@ private fun FallbackBookmarkFaviconImage(
 }
 
 @Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun BookmarksPreview() {
     FirefoxTheme {
         Bookmarks(

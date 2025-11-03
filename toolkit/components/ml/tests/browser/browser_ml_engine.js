@@ -7,8 +7,23 @@
 
 requestLongerTimeout(2);
 
-const RAW_PIPELINE_OPTIONS = { taskName: "moz-echo" };
-const PIPELINE_OPTIONS = new PipelineOptions({ taskName: "moz-echo" });
+const { BACKENDS } = ChromeUtils.importESModule(
+  "chrome://global/content/ml/EngineProcess.sys.mjs"
+);
+
+const { sinon } = ChromeUtils.importESModule(
+  "resource://testing-common/Sinon.sys.mjs"
+);
+
+const { MLUtils } = ChromeUtils.importESModule(
+  "chrome://global/content/ml/Utils.sys.mjs"
+);
+
+const RAW_PIPELINE_OPTIONS = { taskName: "moz-echo", timeoutMS: -1 };
+const PIPELINE_OPTIONS = new PipelineOptions({
+  taskName: "moz-echo",
+  timeoutMS: -1,
+});
 
 async function checkForRemoteType(remoteType) {
   let procinfo3 = await ChromeUtils.requestProcInfo();
@@ -19,6 +34,544 @@ async function checkForRemoteType(remoteType) {
   }
   return false;
 }
+
+/**
+ * End to End test that the engine is indeed initialized with wllama when it is the
+ * best-llama.
+ */
+add_task(async function test_e2e_choose_backend_best_wllama() {
+  // Allow any url
+  Services.env.set("MOZ_ALLOW_EXTERNAL_ML_HUB", "true");
+
+  const originalWorkerConfig = MLEngineParent.getWorkerConfig();
+
+  const backendData = new Uint8Array([10, 20, 30]);
+
+  const expectedBackendData = JSON.stringify(backendData);
+
+  // Mocking function used in the workers or child doesn't work.
+  // So we are stubbing the code run by the worker.
+  const workerCode = `
+  // Import the original worker code
+
+  importScripts("${originalWorkerConfig.url}");
+
+  // Stub
+  ChromeUtils.defineESModuleGetters(
+  lazy,
+  {
+    createFileUrl: "chrome://global/content/ml/Utils.sys.mjs",
+
+  },
+  { global: "current" }
+);
+
+  // Change the getBackend to a mocked version that doesn't actually do inference
+  // but does initiate model downloads and engine initialization
+
+  lazy.getBackend = async function (
+    mlEngineWorker,
+    backendData,
+    {
+      modelHubUrlTemplate,
+      modelHubRootUrl,
+      modelId,
+      modelRevision,
+      modelFile,
+      engineId,
+    } = {}
+  ) {
+
+
+    const receivedBackendData = JSON.stringify(backendData);
+    if (receivedBackendData !== '${expectedBackendData}'){
+      throw new Error("BackendData not equal Received: ".concat(receivedBackendData, " Expected: ", '${expectedBackendData}'));
+    }
+
+    return {
+      run: () => {},
+    };
+  };
+`;
+
+  const blob = new Blob([workerCode], { type: "application/javascript" });
+  const blobURL = URL.createObjectURL(blob);
+
+  await EngineProcess.destroyMLEngine();
+  await IndexedDBCache.init({ reset: true });
+
+  let promiseStub = sinon
+    .stub(MLEngineParent, "getWorkerConfig")
+    .callsFake(function () {
+      return { url: blobURL, options: {} };
+    });
+
+  let wasmBufferStub = sinon
+    .stub(MLEngineParent, "getWasmArrayBuffer")
+    .returns(backendData);
+
+  let chooseBestBackendStub = sinon
+    .stub(MLEngineParent, "chooseBestBackend")
+    .returns(BACKENDS.wllama);
+
+  try {
+    await createEngine({
+      engineId: "main",
+      taskName: "real-wllama-text-generation",
+      featureId: "link-preview",
+      backend: BACKENDS.bestLlama,
+      modelId: "acme/bert",
+      modelHubUrlTemplate: "{model}/resolve/{revision}",
+      modelRevision: "v0.4",
+      modelHubRootUrl:
+        "chrome://mochitests/content/browser/toolkit/components/ml/tests/browser/data",
+      modelFile: "onnx/config.json",
+    });
+  } finally {
+    await EngineProcess.destroyMLEngine();
+    await IndexedDBCache.init({ reset: true });
+    wasmBufferStub.restore();
+    promiseStub.restore();
+    chooseBestBackendStub.restore();
+  }
+});
+
+/**
+ * End to End test that the engine can indeed fail if it doesn't use best-llama.
+ */
+add_task(async function test_e2e_choose_backend_can_detect_failure() {
+  // Allow any url
+  Services.env.set("MOZ_ALLOW_EXTERNAL_ML_HUB", "true");
+
+  const originalWorkerConfig = MLEngineParent.getWorkerConfig();
+
+  const backendData = new Uint8Array([10, 20, 30]);
+
+  const expectedBackendData = JSON.stringify("data so no matches");
+
+  // Mocking function used in the workers or child doesn't work.
+  // So we are stubbing the code run by the worker.
+  const workerCode = `
+  // Import the original worker code
+
+  importScripts("${originalWorkerConfig.url}");
+
+  // Stub
+  ChromeUtils.defineESModuleGetters(
+  lazy,
+  {
+    createFileUrl: "chrome://global/content/ml/Utils.sys.mjs",
+
+  },
+  { global: "current" }
+);
+
+  // Change the getBackend to a mocked version that doesn't actually do inference
+  // but does initiate model downloads and engine initialization
+
+  lazy.getBackend = async function (
+    mlEngineWorker,
+    backendData,
+    {
+      modelHubUrlTemplate,
+      modelHubRootUrl,
+      modelId,
+      modelRevision,
+      modelFile,
+      engineId,
+    } = {}
+  ) {
+
+
+    const receivedBackendData = JSON.stringify(backendData);
+    if (receivedBackendData !== '${expectedBackendData}'){
+      throw new Error("BackendData not equal Received: ".concat(receivedBackendData, " Expected: ", '${expectedBackendData}'));
+    }
+
+    return {
+      run: () => {},
+    };
+  };
+`;
+
+  const blob = new Blob([workerCode], { type: "application/javascript" });
+  const blobURL = URL.createObjectURL(blob);
+
+  await EngineProcess.destroyMLEngine();
+  await IndexedDBCache.init({ reset: true });
+
+  let promiseStub = sinon
+    .stub(MLEngineParent, "getWorkerConfig")
+    .callsFake(function () {
+      return { url: blobURL, options: {} };
+    });
+
+  let wasmBufferStub = sinon
+    .stub(MLEngineParent, "getWasmArrayBuffer")
+    .returns(backendData);
+
+  let chooseBestBackendStub = sinon
+    .stub(MLEngineParent, "chooseBestBackend")
+    .returns(BACKENDS.wllama);
+
+  try {
+    await Assert.rejects(
+      createEngine({
+        engineId: "main",
+        taskName: "real-wllama-text-generation",
+        featureId: "link-preview",
+        backend: BACKENDS.bestLlama,
+        modelId: "acme/bert",
+        modelHubUrlTemplate: "{model}/resolve/{revision}",
+        modelRevision: "v0.4",
+        modelHubRootUrl:
+          "chrome://mochitests/content/browser/toolkit/components/ml/tests/browser/data",
+        modelFile: "onnx/config.json",
+      }),
+      /BackendData not equal Received:/,
+      "The call should be rejected because it used the wrong backend"
+    );
+  } finally {
+    await EngineProcess.destroyMLEngine();
+    await IndexedDBCache.init({ reset: true });
+    wasmBufferStub.restore();
+    promiseStub.restore();
+    chooseBestBackendStub.restore();
+  }
+});
+
+/**
+ * End to End test that the engine is indeed initialized with llama.cpp when it is the
+ * best-llama.
+ */
+add_task(async function test_e2e_choose_backend_best_llamma_cpp() {
+  // Allow any url
+  Services.env.set("MOZ_ALLOW_EXTERNAL_ML_HUB", "true");
+
+  const originalWorkerConfig = MLEngineParent.getWorkerConfig();
+
+  const backendData = new Uint8Array([10, 20, 30]);
+
+  const expectedBackendData = JSON.stringify(null);
+
+  // Mocking function used in the workers or child doesn't work.
+  // So we are stubbing the code run by the worker.
+  const workerCode = `
+  // Import the original worker code
+
+  importScripts("${originalWorkerConfig.url}");
+
+  // Stub
+  ChromeUtils.defineESModuleGetters(
+  lazy,
+  {
+    createFileUrl: "chrome://global/content/ml/Utils.sys.mjs",
+
+  },
+  { global: "current" }
+);
+
+  // Change the getBackend to a mocked version that doesn't actually do inference
+  // but does initiate model downloads and engine initialization
+
+  lazy.getBackend = async function (
+    mlEngineWorker,
+    backendData,
+    {
+      modelHubUrlTemplate,
+      modelHubRootUrl,
+      modelId,
+      modelRevision,
+      modelFile,
+      engineId,
+    } = {}
+  ) {
+
+
+    const receivedBackendData = JSON.stringify(backendData);
+    if (receivedBackendData !== '${expectedBackendData}'){
+      throw new Error("BackendData not equal Received: ".concat(receivedBackendData, " Expected: ", '${expectedBackendData}'));
+    }
+
+    return {
+      run: () => {},
+    };
+  };
+`;
+
+  const blob = new Blob([workerCode], { type: "application/javascript" });
+  const blobURL = URL.createObjectURL(blob);
+
+  await EngineProcess.destroyMLEngine();
+  await IndexedDBCache.init({ reset: true });
+
+  let promiseStub = sinon
+    .stub(MLEngineParent, "getWorkerConfig")
+    .callsFake(function () {
+      return { url: blobURL, options: {} };
+    });
+
+  let wasmBufferStub = sinon
+    .stub(MLEngineParent, "getWasmArrayBuffer")
+    .returns(backendData);
+
+  let chooseBestBackendStub = sinon
+    .stub(MLEngineParent, "chooseBestBackend")
+    .returns(BACKENDS.llamaCpp);
+
+  try {
+    await createEngine({
+      engineId: "main",
+      taskName: "real-wllama-text-generation",
+      featureId: "link-preview",
+      backend: BACKENDS.bestLlama,
+      modelId: "acme/bert",
+      modelHubUrlTemplate: "{model}/resolve/{revision}",
+      modelRevision: "v0.4",
+      modelHubRootUrl:
+        "chrome://mochitests/content/browser/toolkit/components/ml/tests/browser/data",
+      modelFile: "onnx/config.json",
+    });
+  } finally {
+    await EngineProcess.destroyMLEngine();
+    await IndexedDBCache.init({ reset: true });
+    wasmBufferStub.restore();
+    promiseStub.restore();
+    chooseBestBackendStub.restore();
+  }
+});
+
+/**
+ * End to End test that the engine can be cancelled.
+ */
+add_task(async function test_e2e_engine_can_be_cancelled() {
+  // Allow any url
+  Services.env.set("MOZ_ALLOW_EXTERNAL_ML_HUB", "true");
+
+  const originalWorkerConfig = MLEngineParent.getWorkerConfig();
+
+  const backendData = new Uint8Array([10, 20, 30]);
+
+  // Mocking function used in the workers or child doesn't work.
+  // So we are stubbing the code run by the worker.
+  const workerCode = `
+  // Import the original worker code
+
+  importScripts("${originalWorkerConfig.url}");
+
+  // Stub
+  ChromeUtils.defineESModuleGetters(
+  lazy,
+  {
+    createFileUrl: "chrome://global/content/ml/Utils.sys.mjs",
+
+  },
+  { global: "current" }
+);
+
+  // Change the getBackend to a mocked version that doesn't actually do inference
+  // but does initiate model downloads and engine initialization
+
+  lazy.getBackend = async function (
+    mlEngineWorker,
+    backendData,
+    {
+      modelHubUrlTemplate,
+      modelHubRootUrl,
+      modelId,
+      modelRevision,
+      modelFile,
+      engineId,
+    } = {}
+  ) {
+
+    const url = lazy.createFileUrl({
+      model: modelId,
+      revision: modelRevision,
+      file: modelFile,
+      urlTemplate: modelHubUrlTemplate,
+      rootUrl: modelHubRootUrl,
+    });
+
+    await mlEngineWorker.getModelFile({url});
+
+    return {
+      run: () => {},
+    };
+  };
+`;
+
+  const blob = new Blob([workerCode], { type: "application/javascript" });
+  const blobURL = URL.createObjectURL(blob);
+
+  await EngineProcess.destroyMLEngine();
+  await IndexedDBCache.init({ reset: true });
+
+  let promiseStub = sinon
+    .stub(MLEngineParent, "getWorkerConfig")
+    .callsFake(function () {
+      return { url: blobURL, options: {} };
+    });
+
+  let wasmBufferStub = sinon
+    .stub(MLEngineParent, "getWasmArrayBuffer")
+    .returns(backendData);
+
+  const controller = new AbortController();
+  const { signal } = controller;
+  controller.abort();
+
+  try {
+    await Assert.rejects(
+      createEngine(
+        {
+          engineId: "main5",
+          taskName: "real-wllama-text-generation",
+          featureId: "link-preview",
+          backend: BACKENDS.llamaCpp,
+          modelId: "acme/bert",
+          modelHubUrlTemplate: "{model}/resolve/{revision}",
+          modelRevision: "v0.1",
+          modelHubRootUrl:
+            "chrome://mochitests/content/browser/toolkit/components/ml/tests/browser/data",
+          modelFile: "onnx/config.json",
+        },
+        null,
+        signal
+      ),
+      /AbortError:/,
+      "The call should be cancelled"
+    );
+  } catch (err) {
+    Assert.ok(false, `Expected AbortError. Got ${err}`);
+  } finally {
+    await EngineProcess.destroyMLEngine();
+    await IndexedDBCache.init({ reset: true });
+    wasmBufferStub.restore();
+    promiseStub.restore();
+  }
+});
+
+/**
+ * End to End test that the engine can be cancelled after fetch success.
+ */
+add_task(async function test_e2e_engine_can_be_cancelled_after_fetch() {
+  // Allow any url
+  Services.env.set("MOZ_ALLOW_EXTERNAL_ML_HUB", "true");
+
+  const originalWorkerConfig = MLEngineParent.getWorkerConfig();
+
+  const backendData = new Uint8Array([10, 20, 30]);
+
+  // Mocking function used in the workers or child doesn't work.
+  // So we are stubbing the code run by the worker.
+  const workerCode = `
+  // Import the original worker code
+
+  importScripts("${originalWorkerConfig.url}");
+
+  // Stub
+  ChromeUtils.defineESModuleGetters(
+  lazy,
+  {
+    createFileUrl: "chrome://global/content/ml/Utils.sys.mjs",
+
+  },
+  { global: "current" }
+);
+
+  // Change the getBackend to a mocked version that doesn't actually do inference
+  // but does initiate model downloads and engine initialization
+
+  lazy.getBackend = async function (
+    mlEngineWorker,
+    backendData,
+    {
+      modelHubUrlTemplate,
+      modelHubRootUrl,
+      modelId,
+      modelRevision,
+      modelFile,
+      engineId,
+    } = {}
+  ) {
+
+    const url = lazy.createFileUrl({
+      model: modelId,
+      revision: modelRevision,
+      file: modelFile,
+      urlTemplate: modelHubUrlTemplate,
+      rootUrl: modelHubRootUrl,
+    });
+
+    await mlEngineWorker.getModelFile({url});
+
+    return {
+      run: () => {},
+    };
+  };
+`;
+
+  const blob = new Blob([workerCode], { type: "application/javascript" });
+  const blobURL = URL.createObjectURL(blob);
+
+  await EngineProcess.destroyMLEngine();
+  await IndexedDBCache.init({ reset: true });
+
+  let promiseStub = sinon
+    .stub(MLEngineParent, "getWorkerConfig")
+    .callsFake(function () {
+      return { url: blobURL, options: {} };
+    });
+
+  let wasmBufferStub = sinon
+    .stub(MLEngineParent, "getWasmArrayBuffer")
+    .returns(backendData);
+
+  const controller = new AbortController();
+  const { signal } = controller;
+
+  const fetchUrlStub = sinon
+    .stub(MLUtils, "fetchUrl")
+    .callsFake((url, { signal: _, ...rest } = {}) => {
+      const p = fetch(url, rest);
+
+      controller.abort();
+
+      return p;
+    });
+
+  try {
+    await Assert.rejects(
+      createEngine(
+        {
+          engineId: "main5",
+          taskName: "real-wllama-text-generation",
+          featureId: "link-preview",
+          backend: BACKENDS.llamaCpp,
+          modelId: "acme/bert",
+          modelHubUrlTemplate: "{model}/resolve/{revision}",
+          modelRevision: "v0.1",
+          modelHubRootUrl:
+            "chrome://mochitests/content/browser/toolkit/components/ml/tests/browser/data",
+          modelFile: "onnx/config.json",
+        },
+        null,
+        signal
+      ),
+      /AbortError:/,
+      "The call should be cancelled"
+    );
+  } catch (err) {
+    Assert.ok(false, `Expected AbortError. Got ${err}`);
+  } finally {
+    await EngineProcess.destroyMLEngine();
+    await IndexedDBCache.init({ reset: true });
+    wasmBufferStub.restore();
+    promiseStub.restore();
+    fetchUrlStub.restore();
+  }
+});
 
 add_task(async function test_ml_engine_basics() {
   const { cleanup, remoteClients } = await setup();
@@ -139,6 +692,7 @@ add_task(async function test_ml_engine_wasm_rejection() {
   } catch (e) {
     error = e;
   }
+
   is(
     error?.message,
     "Intentionally rejecting downloads.",
@@ -188,11 +742,8 @@ add_task(async function test_ml_engine_model_error() {
 add_task(async function test_ml_engine_destruction() {
   const { cleanup, remoteClients } = await setup();
 
-  info("Get the engine process");
-  const mlEngineParent = await EngineProcess.getMLEngineParent();
-
   info("Get engineInstance");
-  const engineInstance = await mlEngineParent.getEngine(PIPELINE_OPTIONS);
+  const engineInstance = await createEngine(PIPELINE_OPTIONS);
 
   info("Run the inference");
   const inferencePromise = engineInstance.run({ data: "This gets echoed." });
@@ -257,9 +808,6 @@ add_task(async function test_pref_is_off() {
 add_task(async function test_ml_generic_pipeline() {
   const { cleanup, remoteClients } = await setup();
 
-  info("Get the engine process");
-  const mlEngineParent = await EngineProcess.getMLEngineParent();
-
   info("Get engineInstance");
 
   const options = new PipelineOptions({
@@ -268,7 +816,7 @@ add_task(async function test_ml_generic_pipeline() {
     modelRevision: "main",
   });
 
-  const engineInstance = await mlEngineParent.getEngine(options);
+  const engineInstance = await createEngine(options);
 
   info("Run the inference");
   const inferencePromise = engineInstance.run({
@@ -472,9 +1020,6 @@ add_task(async function test_ml_engine_override_options() {
 add_task(async function test_ml_custom_hub() {
   const { cleanup, remoteClients } = await setup();
 
-  info("Get the engine process");
-  const mlEngineParent = await EngineProcess.getMLEngineParent();
-
   info("Get engineInstance");
 
   const options = new PipelineOptions({
@@ -485,7 +1030,7 @@ add_task(async function test_ml_custom_hub() {
     modelHubUrlTemplate: "models/{model}/{revision}",
   });
 
-  const engineInstance = await mlEngineParent.getEngine(options);
+  const engineInstance = await createEngine(options);
 
   info("Run the inference");
   const inferencePromise = engineInstance.run({
@@ -581,9 +1126,6 @@ add_task(async function test_ml_engine_parallel() {
 add_task(async function test_ml_threading_support() {
   const { cleanup, remoteClients } = await setup();
 
-  info("Get the engine process");
-  const mlEngineParent = await EngineProcess.getMLEngineParent();
-
   info("Get engineInstance");
 
   const options = new PipelineOptions({
@@ -592,7 +1134,7 @@ add_task(async function test_ml_threading_support() {
     modelRevision: "main",
   });
 
-  const engineInstance = await mlEngineParent.getEngine(options);
+  const engineInstance = await createEngine(options);
 
   info("Run the inference");
   const inferencePromise = engineInstance.run({
@@ -613,7 +1155,7 @@ add_task(async function test_ml_engine_get_status() {
   const { cleanup, remoteClients } = await setup();
 
   info("Get the engine");
-  const engineInstance = await createEngine(RAW_PIPELINE_OPTIONS);
+  const engineInstance = await createEngine({ taskName: "moz-echo" });
 
   info("Check the inference process is running");
   Assert.equal(await checkForRemoteType("inference"), true);
@@ -635,6 +1177,7 @@ add_task(async function test_ml_engine_get_status() {
     "default-engine": {
       status: "IDLING",
       options: {
+        useExternalDataFormat: false,
         engineId: "default-engine",
         featureId: null,
         taskName: "moz-echo",
@@ -652,8 +1195,18 @@ add_task(async function test_ml_engine_get_status() {
         runtimeFilename: "ort-wasm-simd-threaded.jsep.wasm",
         device: null,
         dtype: "q8",
-        numThreads: null,
+        numThreads: "NOT_COMPARED",
         executionPriority: null,
+        kvCacheDtype: null,
+        numContext: 1024,
+        numBatch: 1024,
+        numUbatch: 1024,
+        flashAttn: false,
+        useMmap: false,
+        useMlock: true,
+        numThreadsDecoding: null,
+        modelFile: null,
+        backend: null,
         modelHub: null,
       },
       engineId: "default-engine",
@@ -662,6 +1215,8 @@ add_task(async function test_ml_engine_get_status() {
 
   let status = await engineInstance.mlEngineParent.getStatus();
   status = JSON.parse(JSON.stringify(Object.fromEntries(status)));
+
+  status["default-engine"].options.numThreads = "NOT_COMPARED";
   Assert.deepEqual(status, expected);
 
   await ok(
@@ -675,27 +1230,24 @@ add_task(async function test_ml_engine_get_status() {
 });
 
 add_task(async function test_ml_engine_not_enough_memory() {
-  const { cleanup, remoteClients } = await setup({
-    prefs: [["browser.ml.checkForMemory", true]],
+  const { cleanup } = await setup({
+    prefs: [
+      ["browser.ml.checkForMemory", true],
+      ["browser.ml.minimumPhysicalMemory", 99999],
+    ],
   });
 
   info("Get the greedy engine");
-  const engineInstance = await createEngine({
-    modelId: "testing/greedy",
-    taskName: "summarization",
-    dtype: "q8",
-    numThreads: 1,
-    device: "wasm",
-  });
-  info("Run the inference");
-  const inferencePromise = engineInstance.run({ data: "This gets echoed." });
-
-  info("Wait for the pending downloads.");
-  await remoteClients["ml-onnx-runtime"].resolvePendingDownloads(1);
 
   await Assert.rejects(
-    inferencePromise,
-    /Timeout reached while waiting for enough memory/,
+    createEngine({
+      modelId: "testing/greedy",
+      taskName: "moz-echo",
+      dtype: "q8",
+      numThreads: 1,
+      device: "wasm",
+    }),
+    /Not enough physical memory/,
     "The call should be rejected because of a lack of memory"
   );
 
@@ -1067,5 +1619,305 @@ add_task(async function test_ml_engine_blessed_model() {
 
   await EngineProcess.destroyMLEngine();
 
+  await cleanup();
+});
+
+add_task(async function test_ml_engine_two_tasknames_in_rs() {
+  // RS has two records with the same taskName
+  // we should use the modelId match in that case
+  const records = [
+    {
+      taskName: "moz-echo",
+      modelId: "mozilla/anothermodel",
+      processorId: "mozilla/distilvit",
+      tokenizerId: "mozilla/distilvit",
+      modelRevision: "main",
+      processorRevision: "main",
+      tokenizerRevision: "main",
+      dtype: "q8",
+      id: "74a71cfd-1734-44e6-85c0-69cf3e874138",
+    },
+    {
+      taskName: "moz-echo",
+      modelId: "mozilla/distilvit",
+      processorId: "mozilla/distilvit",
+      tokenizerId: "mozilla/distilvit",
+      modelRevision: "v1.0",
+      processorRevision: "v1.0",
+      tokenizerRevision: "v1.0",
+      dtype: "fp16",
+      id: "74a71cfd-1734-44e6-85c0-69cf3e874138",
+    },
+  ];
+
+  const { cleanup, remoteClients } = await setup({ records });
+
+  info("Get the engine");
+  const engineInstance = await createEngine({
+    featureId: "pdfjs-alt-text",
+    taskName: "moz-echo",
+  });
+
+  info("Check the inference process is running");
+  Assert.equal(await checkForRemoteType("inference"), true);
+
+  info("Run the inference");
+  const inferencePromise = engineInstance.run({ data: "This gets echoed." });
+
+  info("Wait for the pending downloads.");
+  await remoteClients["ml-onnx-runtime"].resolvePendingDownloads(1);
+
+  const res = await inferencePromise;
+  Assert.equal(
+    res.output.echo,
+    "This gets echoed.",
+    "The text get echoed exercising the whole flow."
+  );
+
+  Assert.equal(
+    res.output.dtype,
+    "fp16",
+    "The config was enriched by RS - using a feature Id"
+  );
+  ok(
+    !EngineProcess.areAllEnginesTerminated(),
+    "The engine process is still active."
+  );
+
+  await EngineProcess.destroyMLEngine();
+
+  await cleanup();
+});
+
+add_task(
+  async function test_override_ml_engine_pipeline_options_in_allow_list() {
+    const { cleanup, remoteClients } = await setup();
+    await SpecialPowers.pushPrefEnv({
+      set: [
+        [
+          "browser.ml.overridePipelineOptions",
+          '{"about-inference": {"modelRevision": "v0.2.0"}}',
+        ],
+      ],
+    });
+
+    info("Get the engine");
+    const engineInstance = await createEngine({
+      taskName: "moz-echo",
+      featureId: "about-inference",
+    });
+
+    info("Check the inference process is running");
+    Assert.equal(await checkForRemoteType("inference"), true);
+
+    info("Run the inference");
+    const inferencePromise = engineInstance.run({ data: "This gets echoed." });
+
+    info("Wait for the pending downloads.");
+    await remoteClients["ml-onnx-runtime"].resolvePendingDownloads(1);
+
+    Assert.equal(
+      (await inferencePromise).output.echo,
+      "This gets echoed.",
+      "The text get echoed exercising the whole flow."
+    );
+
+    Assert.equal(
+      (await inferencePromise).output.modelRevision,
+      "v0.2.0",
+      "The config options goes through and overrides."
+    );
+
+    ok(
+      !EngineProcess.areAllEnginesTerminated(),
+      "The engine process is still active."
+    );
+
+    await EngineProcess.destroyMLEngine();
+    await cleanup();
+  }
+);
+
+add_task(async function test_override_ml_pipeline_options_not_in_allow_list() {
+  const { cleanup, remoteClients } = await setup();
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      [
+        "browser.ml.overridePipelineOptions",
+        '{"about-inferences": {"modelRevision": "v0.2.0"}}',
+      ],
+    ],
+  });
+
+  info("Get the engine");
+  const engineInstance = await createEngine({
+    taskName: "moz-echo",
+    featureId: "about-inference",
+  });
+  info("Check the inference process is running");
+  Assert.equal(await checkForRemoteType("inference"), true);
+
+  info("Run the inference");
+  const inferencePromise = engineInstance.run({ data: "This gets echoed." });
+
+  info("Wait for the pending downloads.");
+  await remoteClients["ml-onnx-runtime"].resolvePendingDownloads(1);
+
+  Assert.equal(
+    (await inferencePromise).output.echo,
+    "This gets echoed.",
+    "The text get echoed exercising the whole flow."
+  );
+
+  Assert.equal(
+    (await inferencePromise).output.modelRevision,
+    "main",
+    "The config options goes through and overrides."
+  );
+
+  ok(
+    !EngineProcess.areAllEnginesTerminated(),
+    "The engine process is still active."
+  );
+
+  await EngineProcess.destroyMLEngine();
+  await cleanup();
+});
+
+add_task(async function test_override_ml_pipeline_options_unsafe_options() {
+  const { cleanup, remoteClients } = await setup();
+  await SpecialPowers.pushPrefEnv({
+    set: [
+      [
+        "browser.ml.overridePipelineOptions",
+        '{"about-inference": {"modelRevision": "v0.2.0", "modelId": "unsafe-model-id"}}',
+      ],
+    ],
+  });
+
+  info("Get the engine");
+  const engineInstance = await createEngine({
+    taskName: "moz-echo",
+    featureId: "about-inference",
+  });
+
+  info("Check the inference process is running");
+  Assert.equal(await checkForRemoteType("inference"), true);
+
+  info("Run the inference");
+  const inferencePromise = engineInstance.run({ data: "This gets echoed." });
+
+  info("Wait for the pending downloads.");
+  await remoteClients["ml-onnx-runtime"].resolvePendingDownloads(1);
+
+  Assert.equal(
+    (await inferencePromise).output.echo,
+    "This gets echoed.",
+    "The text get echoed exercising the whole flow."
+  );
+
+  Assert.equal(
+    (await inferencePromise).output.modelRevision,
+    "v0.2.0",
+    "The config options goes through and overrides."
+  );
+
+  Assert.equal(
+    (await inferencePromise).output.modelId,
+    "mozilla/distilvit",
+    "The config should not override."
+  );
+
+  ok(
+    !EngineProcess.areAllEnginesTerminated(),
+    "The engine process is still active."
+  );
+
+  await EngineProcess.destroyMLEngine();
+  await cleanup();
+});
+
+add_task(async function test_q8_by_default() {
+  const { cleanup, remoteClients } = await setup();
+
+  info("Get the engine");
+  const engineInstance = await createEngine({
+    taskName: "moz-echo",
+    modelId: "Xenova/distilbart-cnn-6-6",
+    modelHub: "huggingface",
+  });
+
+  info("Run the inference");
+  const inferencePromise = engineInstance.run({ data: "This gets echoed." });
+
+  info("Wait for the pending downloads.");
+  await remoteClients["ml-onnx-runtime"].resolvePendingDownloads(1);
+
+  Assert.equal(
+    (await inferencePromise).output.echo,
+    "This gets echoed.",
+    "The text gets echoed exercising the whole flow."
+  );
+
+  Assert.equal(
+    (await inferencePromise).output.dtype,
+    "q8",
+    "dtype should be set to q8"
+  );
+
+  // the model hub sets the revision
+  Assert.equal(
+    (await inferencePromise).output.modelRevision,
+    "main",
+    "modelRevision should be main"
+  );
+
+  ok(
+    !EngineProcess.areAllEnginesTerminated(),
+    "The engine process is still active."
+  );
+
+  await EngineProcess.destroyMLEngine();
+  await cleanup();
+});
+
+add_task(async function test_hub_by_default() {
+  const { cleanup, remoteClients } = await setup();
+
+  info("Get the engine");
+  const engineInstance = await createEngine({
+    taskName: "moz-echo",
+  });
+
+  info("Run the inference");
+  const inferencePromise = engineInstance.run({ data: "This gets echoed." });
+
+  info("Wait for the pending downloads.");
+  await remoteClients["ml-onnx-runtime"].resolvePendingDownloads(1);
+
+  Assert.equal(
+    (await inferencePromise).output.echo,
+    "This gets echoed.",
+    "The text gets echoed exercising the whole flow."
+  );
+
+  Assert.equal(
+    (await inferencePromise).output.modelHubUrlTemplate,
+    "{model}/{revision}",
+    "Default template should be model/revision"
+  );
+
+  Assert.equal(
+    (await inferencePromise).output.modelRevision,
+    "main",
+    "modelRevision should be main"
+  );
+
+  ok(
+    !EngineProcess.areAllEnginesTerminated(),
+    "The engine process is still active."
+  );
+
+  await EngineProcess.destroyMLEngine();
   await cleanup();
 });

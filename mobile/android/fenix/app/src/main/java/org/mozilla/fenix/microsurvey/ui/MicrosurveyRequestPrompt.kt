@@ -17,9 +17,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.Text
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,13 +31,14 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import mozilla.components.compose.base.annotation.FlexibleWindowLightDarkPreview
+import mozilla.components.compose.base.button.PrimaryButton
 import org.mozilla.fenix.HomeActivity
 import org.mozilla.fenix.R
-import org.mozilla.fenix.compose.button.PrimaryButton
 import org.mozilla.fenix.compose.utils.KeyboardState
 import org.mozilla.fenix.compose.utils.keyboardAsState
 import org.mozilla.fenix.microsurvey.ui.ext.MicrosurveyUIData
 import org.mozilla.fenix.theme.FirefoxTheme
+import mozilla.components.ui.icons.R as iconsR
 
 private const val TABLET_WIDTH_FRACTION = 0.5f
 private const val NON_TABLET_WIDTH_FRACTION = 1.0f
@@ -88,7 +89,10 @@ fun MicrosurveyRequestPrompt(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                PrimaryButton(text = stringResource(id = R.string.micro_survey_continue_button_label)) {
+                PrimaryButton(
+                    text = stringResource(id = R.string.micro_survey_continue_button_label),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     onStartSurveyClicked()
                 }
             }
@@ -138,7 +142,7 @@ private fun MicrosurveyRequestPromptPreview() {
             microsurvey = MicrosurveyUIData(
                 id = "",
                 promptTitle = "Help make printing in Firefox better. It only takes a sec.",
-                icon = R.drawable.mozac_ic_lightbulb_24,
+                icon = iconsR.drawable.mozac_ic_lightbulb_24,
                 question = "",
                 answers = emptyList(),
             ),

@@ -1,10 +1,7 @@
 const CHROME_ONLY_TOGGLES = [
   "-moz-is-glyph",
+  "-moz-in-android-pip-mode",
   "-moz-print-preview",
-  "-moz-scrollbar-start-backward",
-  "-moz-scrollbar-start-forward",
-  "-moz-scrollbar-end-backward",
-  "-moz-scrollbar-end-forward",
   "-moz-overlay-scrollbars",
   "-moz-mac-big-sur-theme",
   "-moz-menubar-drag",

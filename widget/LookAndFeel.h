@@ -33,6 +33,7 @@ class Document;
 
 namespace widget {
 class FullLookAndFeel;
+class LookAndFeelFont;
 }  // namespace widget
 
 enum class StyleSystemColor : uint8_t;
@@ -107,19 +108,14 @@ class LookAndFeel {
     /* Whether Windows mica effect is enabled and available */
     WindowsMica,
 
+    /* Whether Windows mica effect is enabled and available on popups */
+    WindowsMicaPopups,
+
     /*
      * A Boolean value to determine whether the macOS Big Sur-specific
      * theming should be used.
      */
     MacBigSurTheme,
-
-    /*
-     * A Boolean value to determine whether macOS is in RTL mode or not.
-     */
-    MacRTL,
-
-    /* Native macOS titlebar height. */
-    MacTitlebarHeight,
 
     /*
      * AlertNotificationOrigin indicates from which corner of the
@@ -298,8 +294,8 @@ class LookAndFeel {
     /** GTK titlebar radius */
     TitlebarRadius,
 
-    /** GTK button-to-button spacing in the inline axis */
-    TitlebarButtonSpacing,
+    /** GTK tooltip radius */
+    TooltipRadius,
 
     /**
      * Corresponding to dynamic-range.
@@ -327,6 +323,12 @@ class LookAndFeel {
     // Note that PrimaryPointerCapabilities may not be replaceable as it has a
     // bit more system specific heuristic, e.g. IsTabletMode on Windows.
     PointingDeviceKinds,
+
+    /* Whether the menubar is native / outside the application */
+    NativeMenubar,
+
+    // The system's hour cycle, either 0 if unknown, 12, or 24.
+    HourCycle,
 
     /*
      * Not an ID; used to define the range of valid IDs.  Must be last.
@@ -503,6 +505,7 @@ class LookAndFeel {
    * @param aStyle Styling to apply to the font.
    */
   static bool GetFont(FontID aID, nsString& aName, gfxFontStyle& aStyle);
+  static void GetFont(FontID, widget::LookAndFeelFont&);
 
   /**
    * GetPasswordCharacter() returns a unicode character which should be used
@@ -517,10 +520,14 @@ class LookAndFeel {
    */
   static bool GetEchoPassword();
 
-  /**
-   * Whether we should be drawing in the titlebar by default.
-   */
+  /** Whether we should be drawing in the titlebar by default. */
   static bool DrawInTitlebar();
+
+  static int32_t CaretBlinkCount() {
+    return GetInt(IntID::CaretBlinkCount, -1);
+  }
+
+  static int32_t CaretBlinkTime() { return GetInt(IntID::CaretBlinkTime, 500); }
 
   enum class TitlebarAction {
     None,
@@ -560,14 +567,10 @@ class LookAndFeel {
   static void Refresh();
 
   /**
-   * GTK's initialization code can't be run off main thread, call this
-   * if you plan on using LookAndFeel off main thread later.
-   *
-   * This initialized state may get reset due to theme changes, so it
-   * must be called prior to each potential off-main-thread LookAndFeel
-   * call, not just once.
+   * LookAndFeel initialization must be done on the main thread. If you need
+   * LookAndFeel to be initialized OMT then you need to call this first.
    */
-  static void NativeInit();
+  static void EnsureInit();
 
   static void SetData(widget::FullLookAndFeel&& aTables);
   static void NotifyChangedAllWindows(widget::ThemeChangeKind);

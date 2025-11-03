@@ -61,7 +61,7 @@ impl SelfEncrypt {
         self.old_key = Some(mem::replace(&mut self.key, new_key));
         let (kid, _) = self.key_id.overflowing_add(1);
         self.key_id = kid;
-        qinfo!(["SelfEncrypt"], "Rotated keys to {}", self.key_id);
+        qinfo!("[SelfEncrypt] Rotated keys to {}", self.key_id);
         Ok(())
     }
 
@@ -84,7 +84,7 @@ impl SelfEncrypt {
         // AAD covers the entire header, plus the value of the AAD parameter that is provided.
         let salt = random::<{ Self::SALT_LENGTH }>();
         let cipher = self.make_aead(&self.key, &salt)?;
-        let encoded_len = 2 + salt.len() + plaintext.len() + cipher.expansion();
+        let encoded_len = 2 + salt.len() + plaintext.len() + Aead::expansion();
 
         let mut enc = Encoder::with_capacity(encoded_len);
         enc.encode_byte(Self::VERSION);
@@ -99,8 +99,7 @@ impl SelfEncrypt {
         output.resize(encoded_len, 0);
         cipher.encrypt(0, extended_aad.as_ref(), plaintext, &mut output[offset..])?;
         qtrace!(
-            ["SelfEncrypt"],
-            "seal {} {} -> {}",
+            "[SelfEncrypt] seal {} {} -> {}",
             hex(aad),
             hex(plaintext),
             hex(&output)
@@ -127,13 +126,13 @@ impl SelfEncrypt {
     ///
     /// Returns an error when the self-encrypted object is invalid;
     /// when the keys have been rotated; or when NSS fails.
-    #[allow(clippy::similar_names)] // aad is similar to aead
+    #[expect(clippy::similar_names, reason = "aad is similar to aead.")]
     pub fn open(&self, aad: &[u8], ciphertext: &[u8]) -> Res<Vec<u8>> {
         if ciphertext[0] != Self::VERSION {
-            return Err(Error::SelfEncryptFailure);
+            return Err(Error::SelfEncrypt);
         }
         let Some(key) = self.select_key(ciphertext[1]) else {
-            return Err(Error::SelfEncryptFailure);
+            return Err(Error::SelfEncrypt);
         };
         let offset = 2 + Self::SALT_LENGTH;
 
@@ -150,8 +149,7 @@ impl SelfEncrypt {
         let final_len = decrypted.len();
         output.truncate(final_len);
         qtrace!(
-            ["SelfEncrypt"],
-            "open {} {} -> {}",
+            "[SelfEncrypt] open {} {} -> {}",
             hex(aad),
             hex(ciphertext),
             hex(&output)

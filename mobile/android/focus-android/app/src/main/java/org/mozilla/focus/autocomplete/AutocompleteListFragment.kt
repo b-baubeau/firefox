@@ -10,12 +10,12 @@ import android.view.LayoutInflater
 import android.view.Menu
 import android.view.MenuInflater
 import android.view.MenuItem
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CheckBox
 import android.widget.CompoundButton
 import android.widget.TextView
+import androidx.annotation.LayoutRes
 import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import androidx.recyclerview.widget.ItemTouchHelper
@@ -78,7 +78,7 @@ open class AutocompleteListFragment : BaseSettingsLikeFragment(), CoroutineScope
 
             override fun getMovementFlags(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder): Int {
                 if (viewHolder is AddActionViewHolder) {
-                    return ItemTouchHelper.Callback.makeMovementFlags(0, 0)
+                    return makeMovementFlags(0, 0)
                 }
 
                 return super.getMovementFlags(recyclerView, viewHolder)
@@ -281,6 +281,7 @@ open class AutocompleteListFragment : BaseSettingsLikeFragment(), CoroutineScope
         val handleView: View = itemView.findViewById(R.id.handleView)
 
         companion object {
+            @LayoutRes
             val LAYOUT_ID = R.layout.item_custom_domain
         }
 
@@ -306,11 +307,9 @@ open class AutocompleteListFragment : BaseSettingsLikeFragment(), CoroutineScope
             }
 
             handleView.isVisible = !isSelectionMode
-            handleView.setOnTouchListener { _, event ->
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    itemTouchHelper.startDrag(this)
-                }
-                false
+            handleView.setOnLongClickListener {
+                itemTouchHelper.startDrag(this)
+                true
             }
 
             if (isSelectionMode) {
@@ -345,6 +344,7 @@ open class AutocompleteListFragment : BaseSettingsLikeFragment(), CoroutineScope
         }
 
         companion object {
+            @LayoutRes
             val LAYOUT_ID = R.layout.item_add_custom_domain
         }
     }

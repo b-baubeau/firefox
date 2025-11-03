@@ -11,7 +11,6 @@ import android.os.Looper.getMainLooper
 import android.os.Message
 import android.view.WindowManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import mozilla.components.browser.engine.gecko.ext.geckoTrackingProtectionPermission
 import mozilla.components.browser.engine.gecko.ext.isExcludedForTrackingProtection
 import mozilla.components.browser.engine.gecko.permission.geckoContentPermission
@@ -112,9 +111,6 @@ typealias GeckoAntiTracking = ContentBlocking.AntiTracking
 typealias GeckoSafeBrowsing = ContentBlocking.SafeBrowsing
 typealias GeckoCookieBehavior = ContentBlocking.CookieBehavior
 
-private const val AID = "AID"
-
-@ExperimentalCoroutinesApi
 @RunWith(AndroidJUnit4::class)
 class GeckoEngineSessionTest {
 
@@ -317,10 +313,6 @@ class GeckoEngineSessionTest {
                 override fun onCookieBannerChange(status: CookieBannerHandlingStatus) {
                     cookieBanner = status
                 }
-                override fun onProductUrlChange(isProductUrl: Boolean) {
-                    displaysProduct = isProductUrl
-                }
-
                 override fun onTranslatePageChange() {
                     translationsProcessing = false
                 }
@@ -370,6 +362,46 @@ class GeckoEngineSessionTest {
         verify(observer).onExternalResource(
             url = eq("https://download.mozilla.org/image%20name.png"),
             fileName = eq("image name.png"),
+            contentLength = eq(42),
+            contentType = eq("image/png"),
+            cookie = eq(null),
+            userAgent = eq(null),
+            isPrivate = eq(true),
+            skipConfirmation = eq(true),
+            openInApp = eq(true),
+            response = captor.capture(),
+        )
+
+        assertNotNull(captor.value)
+    }
+
+    @Test
+    fun contentDelegateNotifiesObserverAboutDownloadsWithContentDisposition() {
+        val engineSession = GeckoEngineSession(
+            mock(),
+            geckoSessionProvider = geckoSessionProvider,
+            privateMode = true,
+        )
+
+        val observer: EngineSession.Observer = mock()
+        engineSession.register(observer)
+
+        val response = WebResponse.Builder("https://download.mozilla.org/anyfile.txt")
+            .addHeader(Headers.Names.CONTENT_TYPE, "image/png")
+            .addHeader(Headers.Names.CONTENT_LENGTH, "42")
+            .addHeader(Headers.Names.CONTENT_DISPOSITION, "attachment; filename=\"image%0Aimage.png\"\n")
+            .skipConfirmation(true)
+            .requestExternalApp(true)
+            .body(mock())
+            .build()
+
+        val captor = argumentCaptor<Response>()
+        captureDelegates()
+        contentDelegate.value.onExternalResponse(mock(), response)
+
+        verify(observer).onExternalResource(
+            url = eq("https://download.mozilla.org/anyfile.txt"),
+            fileName = eq("image image.png"),
             contentLength = eq(42),
             contentType = eq("image/png"),
             cookie = eq(null),
@@ -622,6 +654,11 @@ class GeckoEngineSessionTest {
             GeckoSession.Loader().uri("http://www.mozilla.org").additionalHeaders(extraHeaders)
                 .headerFilter(GeckoSession.HEADER_FILTER_CORS_SAFELISTED),
         )
+
+        engineSession.loadUrl("http://mozilla.org", textDirectiveUserActivation = true)
+        verify(geckoSession).load(
+            GeckoSession.Loader().uri("http://mozilla.org").textDirectiveUserActivation(true),
+        )
     }
 
     @Test
@@ -637,6 +674,11 @@ class GeckoEngineSessionTest {
         engineSession.loadUrl("RESOURCE://package/test.text")
         verify(geckoSession, never()).load(GeckoSession.Loader().uri("resource://package/test.text"))
         verify(geckoSession, never()).load(GeckoSession.Loader().uri("RESOURCE://package/test.text"))
+
+        engineSession.loadUrl("fido:/12345678")
+        engineSession.loadUrl("FIDO:/12345678")
+        verify(geckoSession, never()).load(GeckoSession.Loader().uri("fido:/12345678"))
+        verify(geckoSession, never()).load(GeckoSession.Loader().uri("FIDO:/12345678"))
     }
 
     @Test
@@ -1879,6 +1921,19 @@ class GeckoEngineSessionTest {
     }
 
     @Test
+    fun `onPipModeChanged sets same enabled value`() {
+        whenever(geckoSession.compositorController).thenReturn(mock())
+        val engineSession = GeckoEngineSession(
+            mock(),
+            geckoSessionProvider = geckoSessionProvider,
+        )
+        engineSession.onPipModeChanged(true)
+        verify(geckoSession.compositorController).onPipModeChanged(true)
+        engineSession.onPipModeChanged(false)
+        verify(geckoSession.compositorController).onPipModeChanged(false)
+    }
+
+    @Test
     fun unsupportedSettings() {
         val settings = GeckoEngineSession(
             runtime,
@@ -2480,9 +2535,23 @@ class GeckoEngineSessionTest {
         val nonMobileUrl = "https://example.com"
         val engineSession = spy(GeckoEngineSession(runtime, geckoSessionProvider = geckoSessionProvider))
         engineSession.currentUrl = mobileUrl
+        engineSession.pageLoadingUrl = "https://before-redirection.com"
 
         engineSession.toggleDesktopMode(true, reload = true)
         verify(engineSession, atLeastOnce()).loadUrl(nonMobileUrl, null, LoadUrlFlags.select(LoadUrlFlags.LOAD_FLAGS_REPLACE_HISTORY), null)
+
+        engineSession.toggleDesktopMode(false, reload = true)
+        verify(engineSession, atLeastOnce()).reload()
+    }
+
+    @Test
+    fun `toggleDesktopMode should reload a pageLoadingUrl when set to desktop mode if it is different from currentUrl`() {
+        val engineSession = spy(GeckoEngineSession(runtime, geckoSessionProvider = geckoSessionProvider))
+        engineSession.currentUrl = "https://redirected.com"
+        engineSession.pageLoadingUrl = "https://example.com"
+
+        engineSession.toggleDesktopMode(true, reload = true)
+        verify(engineSession, atLeastOnce()).loadUrl("https://example.com", null, LoadUrlFlags.select(LoadUrlFlags.LOAD_FLAGS_REPLACE_HISTORY), null)
 
         engineSession.toggleDesktopMode(false, reload = true)
         verify(engineSession, atLeastOnce()).reload()
@@ -2620,339 +2689,36 @@ class GeckoEngineSessionTest {
     }
 
     @Test
-    fun `WHEN session requestProductAnalysis is successful with analysis object THEN notify of completion`() {
+    fun `sendMoreWebCompatInfo should correctly process a GV response`() {
         val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
         var onResultCalled = false
         var onExceptionCalled = false
 
-        val ruleResult = GeckoResult<GeckoSession.ReviewAnalysis>()
-        whenever(geckoSession.requestAnalysis("mozilla.com")).thenReturn(ruleResult)
+        val testInfo = JSONObject().apply {
+            put("reason", "test-reason")
+            put("description", "test-description")
+            put("endpointUrl", "https://webcompat.com/issues/new")
+            put("reportUrl", "https://example.com")
+        }
 
-        engineSession.requestProductAnalysis(
-            "mozilla.com",
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
+        val ruleResult = GeckoResult<Void>()
+        whenever(geckoSession.sendMoreWebCompatInfo(any())).thenReturn(ruleResult)
+
+        engineSession.sendMoreWebCompatInfo(
+            info = testInfo,
+            onResult = {
+                onResultCalled = true
+            },
+            onException = {
+                onExceptionCalled = true
+            },
         )
 
-        val productId = "banana"
-        val grade = "A"
-        val adjustedRating = 4.5
-        val lastAnalysisTime = 12345.toLong()
-        val analysisURL = "https://analysis.com"
-        val analysisObject = GeckoSession.ReviewAnalysis.Builder(productId)
-            .grade(grade)
-            .adjustedRating(adjustedRating)
-            .analysisUrl(analysisURL)
-            .needsAnalysis(true)
-            .pageNotSupported(false)
-            .notEnoughReviews(false)
-            .highlights(null)
-            .lastAnalysisTime(lastAnalysisTime)
-            .deletedProductReported(true)
-            .deletedProduct(true)
-            .build()
-
-        ruleResult.complete(analysisObject)
+        ruleResult.complete(null)
         shadowOf(getMainLooper()).idle()
 
         assertTrue(onResultCalled)
         assertFalse(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN requestProductAnalysis is not successful THEN onException callback for error is called`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val ruleResult = GeckoResult<GeckoSession.ReviewAnalysis>()
-        whenever(geckoSession.requestAnalysis("mozilla.com")).thenReturn(ruleResult)
-
-        engineSession.requestProductAnalysis(
-            "mozilla.com",
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        ruleResult.completeExceptionally(IOException())
-        shadowOf(getMainLooper()).idle()
-
-        assertFalse(onResultCalled)
-        assertTrue(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN session requestProductRecommendations is successful with empty list THEN notify of completion`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val ruleResult = GeckoResult<List<GeckoSession.Recommendation>>()
-        whenever(geckoSession.requestRecommendations("mozilla.com")).thenReturn(ruleResult)
-
-        engineSession.requestProductRecommendations(
-            "mozilla.com",
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        ruleResult.complete(emptyList())
-        shadowOf(getMainLooper()).idle()
-
-        assertTrue(onResultCalled)
-        assertFalse(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN session requestProductRecommendations is successful with Recommendation THEN notify of completion`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val ruleResult = GeckoResult<List<GeckoSession.Recommendation>>()
-        whenever(geckoSession.requestRecommendations("mozilla.com")).thenReturn(ruleResult)
-
-        engineSession.requestProductRecommendations(
-            "mozilla.com",
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        val recommendationUrl = "https://recommendation.com"
-        val adjustedRating = 3.5
-        val imageUrl = "http://image.com"
-        val aid = "banana"
-        val name = "apple"
-        val grade = "C"
-        val price = "450"
-        val currency = "USD"
-
-        val recommendationObject = GeckoSession.Recommendation.Builder(recommendationUrl)
-            .adjustedRating(adjustedRating)
-            .sponsored(true)
-            .imageUrl(imageUrl)
-            .aid(aid)
-            .name(name)
-            .grade(grade)
-            .price(price)
-            .currency(currency)
-            .build()
-
-        ruleResult.complete(listOf(recommendationObject))
-        shadowOf(getMainLooper()).idle()
-
-        assertTrue(onResultCalled)
-        assertFalse(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN requestProductRecommendations is not successful THEN onException callback for error is called`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val ruleResult = GeckoResult<List<GeckoSession.Recommendation>>()
-        whenever(geckoSession.requestRecommendations("mozilla.com")).thenReturn(ruleResult)
-
-        engineSession.requestProductRecommendations(
-            "mozilla.com",
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        ruleResult.completeExceptionally(IOException())
-        shadowOf(getMainLooper()).idle()
-
-        assertFalse(onResultCalled)
-        assertTrue(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN session reanalyzeProduct is successful THEN notify of completion`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val mUrl = "https://m.example.com"
-        val geckoResult = GeckoResult<String?>()
-        geckoResult.complete("COMPLETED")
-        whenever(geckoSession.requestCreateAnalysis(mUrl))
-            .thenReturn(geckoResult)
-
-        engineSession.reanalyzeProduct(
-            mUrl,
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        shadowOf(getMainLooper()).idle()
-        assertTrue(onResultCalled)
-        assertFalse(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN session requestAnalysisStatus is successful THEN notify of completion`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val mUrl = "https://m.example.com"
-        val geckoResult = GeckoResult<GeckoSession.AnalysisStatusResponse>()
-
-        val status = "in_progress"
-        val progress = 90.9
-        val analysisObject = GeckoSession.AnalysisStatusResponse.Builder(status)
-            .progress(progress)
-            .build()
-
-        geckoResult.complete(analysisObject)
-        whenever(geckoSession.requestAnalysisStatus(mUrl))
-            .thenReturn(geckoResult)
-
-        engineSession.requestAnalysisStatus(
-            mUrl,
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        shadowOf(getMainLooper()).idle()
-        assertTrue(onResultCalled)
-        assertFalse(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN session sendClickAttributionEvent is successful THEN notify of completion`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val geckoResult = GeckoResult<Boolean?>()
-        geckoResult.complete(true)
-        whenever(geckoSession.sendClickAttributionEvent(AID))
-            .thenReturn(geckoResult)
-
-        engineSession.sendClickAttributionEvent(
-            aid = AID,
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        shadowOf(getMainLooper()).idle()
-        assertTrue(onResultCalled)
-        assertFalse(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN session sendClickAttributionEvent is not successful THEN onException callback for error is called`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val geckoResult = GeckoResult<Boolean?>()
-        whenever(geckoSession.sendClickAttributionEvent(AID))
-            .thenReturn(geckoResult)
-
-        engineSession.sendClickAttributionEvent(
-            aid = AID,
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        geckoResult.completeExceptionally(IOException())
-        shadowOf(getMainLooper()).idle()
-
-        assertFalse(onResultCalled)
-        assertTrue(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN session sendImpressionAttributionEvent is successful THEN notify of completion`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val geckoResult = GeckoResult<Boolean?>()
-        geckoResult.complete(true)
-        whenever(geckoSession.sendImpressionAttributionEvent(AID))
-            .thenReturn(geckoResult)
-
-        engineSession.sendImpressionAttributionEvent(
-            aid = AID,
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        shadowOf(getMainLooper()).idle()
-        assertTrue(onResultCalled)
-        assertFalse(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN session sendImpressionAttributionEvent is not successful THEN onException callback for error is called`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val geckoResult = GeckoResult<Boolean?>()
-        whenever(geckoSession.sendImpressionAttributionEvent(AID))
-            .thenReturn(geckoResult)
-
-        engineSession.sendImpressionAttributionEvent(
-            aid = AID,
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        geckoResult.completeExceptionally(IOException())
-        shadowOf(getMainLooper()).idle()
-
-        assertFalse(onResultCalled)
-        assertTrue(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN session sendPlacementAttributionEvent is successful THEN notify of completion`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val geckoResult = GeckoResult<Boolean?>()
-        geckoResult.complete(true)
-        whenever(geckoSession.sendPlacementAttributionEvent(AID))
-            .thenReturn(geckoResult)
-
-        engineSession.sendPlacementAttributionEvent(
-            aid = AID,
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        shadowOf(getMainLooper()).idle()
-        assertTrue(onResultCalled)
-        assertFalse(onExceptionCalled)
-    }
-
-    @Test
-    fun `WHEN session sendPlacementAttributionEvent is not successful THEN onException callback for error is called`() {
-        val engineSession = GeckoEngineSession(mock(), geckoSessionProvider = geckoSessionProvider)
-        var onResultCalled = false
-        var onExceptionCalled = false
-
-        val geckoResult = GeckoResult<Boolean?>()
-        whenever(geckoSession.sendPlacementAttributionEvent(AID))
-            .thenReturn(geckoResult)
-
-        engineSession.sendPlacementAttributionEvent(
-            aid = AID,
-            onResult = { onResultCalled = true },
-            onException = { onExceptionCalled = true },
-        )
-
-        geckoResult.completeExceptionally(IOException())
-        shadowOf(getMainLooper()).idle()
-
-        assertFalse(onResultCalled)
-        assertTrue(onExceptionCalled)
     }
 
     @Test
@@ -3646,6 +3412,8 @@ class GeckoEngineSessionTest {
 
         var observedUrl: String? = null
         var observedIntent: Intent? = null
+        var observedFallbackUrl: String? = null
+        var observedAppName: String? = null
 
         var observedLoadUrl: String? = null
         var observedTriggeredByRedirect: Boolean? = null
@@ -3665,7 +3433,7 @@ class GeckoEngineSessionTest {
                 isSubframeRequest: Boolean,
             ): RequestInterceptor.InterceptionResponse? {
                 return when (uri) {
-                    "sample:about" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result")
+                    "sample:about" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result", "fallback", "app")
                     else -> null
                 }
             }
@@ -3676,9 +3444,13 @@ class GeckoEngineSessionTest {
                 override fun onLaunchIntentRequest(
                     url: String,
                     appIntent: Intent?,
+                    fallbackUrl: String?,
+                    appName: String?,
                 ) {
                     observedUrl = url
                     observedIntent = appIntent
+                    observedFallbackUrl = fallbackUrl
+                    observedAppName = appName
                 }
 
                 override fun onLoadRequest(url: String, triggeredByRedirect: Boolean, triggeredByWebContent: Boolean) {
@@ -3702,6 +3474,8 @@ class GeckoEngineSessionTest {
         assertEquals(result!!.poll(0), AllowOrDeny.DENY)
         assertNotNull(observedIntent)
         assertEquals("result", observedUrl)
+        assertNotNull(observedFallbackUrl)
+        assertNotNull(observedAppName)
         assertNull(observedLoadUrl)
         assertNull(observedTriggeredByRedirect)
         assertNull(observedTriggeredByWebContent)
@@ -3735,6 +3509,8 @@ class GeckoEngineSessionTest {
 
         var observedUrl: String? = null
         var observedIntent: Intent? = null
+        var observedFallbackUrl: String? = null
+        var observedAppName: String? = null
 
         var observedLoadUrl: String? = null
         var observedTriggeredByRedirect: Boolean? = null
@@ -3754,7 +3530,7 @@ class GeckoEngineSessionTest {
                 isSubframeRequest: Boolean,
             ): RequestInterceptor.InterceptionResponse? {
                 return when (uri) {
-                    "sample:about" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result")
+                    "sample:about" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result", "fallback", "app")
                     else -> null
                 }
             }
@@ -3765,9 +3541,13 @@ class GeckoEngineSessionTest {
                 override fun onLaunchIntentRequest(
                     url: String,
                     appIntent: Intent?,
+                    fallbackUrl: String?,
+                    appName: String?,
                 ) {
                     observedUrl = url
                     observedIntent = appIntent
+                    observedFallbackUrl = fallbackUrl
+                    observedAppName = appName
                 }
 
                 override fun onLoadRequest(url: String, triggeredByRedirect: Boolean, triggeredByWebContent: Boolean) {
@@ -3792,6 +3572,8 @@ class GeckoEngineSessionTest {
         assertNull(observedIntent)
         assertNull(observedUrl)
         assertNull(observedLoadUrl)
+        assertNull(observedFallbackUrl)
+        assertNull(observedAppName)
         assertNull(observedTriggeredByRedirect)
         assertNull(observedTriggeredByWebContent)
 
@@ -3809,6 +3591,8 @@ class GeckoEngineSessionTest {
         assertNull(observedIntent)
         assertNull(observedUrl)
         assertNull(observedLoadUrl)
+        assertNull(observedFallbackUrl)
+        assertNull(observedAppName)
         assertNull(observedTriggeredByRedirect)
         assertNull(observedTriggeredByWebContent)
     }
@@ -3840,7 +3624,7 @@ class GeckoEngineSessionTest {
                 isSubframeRequest: Boolean,
             ): RequestInterceptor.InterceptionResponse? {
                 return when (uri) {
-                    "sample:about" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result")
+                    "sample:about" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result", null, null)
                     else -> null
                 }
             }
@@ -3968,7 +3752,7 @@ class GeckoEngineSessionTest {
     }
 
     @Test
-    fun `onLoadRequest will notify onLaunchIntent observers if request on non-direct navigation was intercepted with app intent`() {
+    fun `onLoadRequest will notify onLaunchIntent observers if request was intercepted with app intent`() {
         val engineSession = GeckoEngineSession(
             mock(),
             geckoSessionProvider = geckoSessionProvider,
@@ -3990,29 +3774,37 @@ class GeckoEngineSessionTest {
                 isSubframeRequest: Boolean,
             ): RequestInterceptor.InterceptionResponse? {
                 return when (uri) {
-                    "sample:triggeredByRedirect" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result1")
-                    "sample:NotTriggeredByRedirect" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result2")
-                    "sample:isDirectNavigation" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result3")
+                    "sample:triggeredByRedirect" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result1", "fallback1", "app1")
+                    "sample:NotTriggeredByRedirect" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result2", "fallback2", "app2")
+                    "sample:isDirectNavigation" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result3", "fallback3", "app3")
                     else -> null
                 }
             }
         }
 
         val observer = object : EngineSession.Observer {
-            var url: String? = null
-            var intent: Intent? = null
+            var observedUrl: String? = null
+            var observedIntent: Intent? = null
+            var observedFallbackUrl: String? = null
+            var observedAppName: String? = null
 
             override fun onLaunchIntentRequest(
                 url: String,
                 appIntent: Intent?,
+                fallbackUrl: String?,
+                appName: String?,
             ) {
-                this.url = url
-                intent = appIntent
+                observedUrl = url
+                observedIntent = appIntent
+                observedFallbackUrl = fallbackUrl
+                observedAppName = appName
             }
 
             fun reset() {
-                url = null
-                intent = null
+                observedUrl = null
+                observedIntent = null
+                observedFallbackUrl = null
+                observedAppName = null
             }
         }
 
@@ -4023,8 +3815,10 @@ class GeckoEngineSessionTest {
             mockLoadRequest("sample:triggeredByRedirect", triggeredByRedirect = true, isDirectNavigation = false),
         )
 
-        assertNotNull(observer.intent)
-        assertEquals("result1", observer.url)
+        assertNotNull(observer.observedIntent)
+        assertEquals("result1", observer.observedUrl)
+        assertEquals("fallback1", observer.observedFallbackUrl)
+        assertEquals("app1", observer.observedAppName)
 
         observer.reset()
         navigationDelegate.value.onLoadRequest(
@@ -4032,8 +3826,10 @@ class GeckoEngineSessionTest {
             mockLoadRequest("sample:NotTriggeredByRedirect", triggeredByRedirect = false, isDirectNavigation = false),
         )
 
-        assertNotNull(observer.intent)
-        assertEquals("result2", observer.url)
+        assertNotNull(observer.observedIntent)
+        assertEquals("result2", observer.observedUrl)
+        assertEquals("fallback2", observer.observedFallbackUrl)
+        assertEquals("app2", observer.observedAppName)
 
         observer.reset()
         navigationDelegate.value.onLoadRequest(
@@ -4041,8 +3837,10 @@ class GeckoEngineSessionTest {
             mockLoadRequest("sample:isDirectNavigation", triggeredByRedirect = false, isDirectNavigation = true),
         )
 
-        assertNull(observer.intent)
-        assertNull(observer.url)
+        assertNotNull(observer.observedIntent)
+        assertEquals("result3", observer.observedUrl)
+        assertEquals("fallback3", observer.observedFallbackUrl)
+        assertEquals("app3", observer.observedAppName)
     }
 
     @Test
@@ -4095,6 +3893,8 @@ class GeckoEngineSessionTest {
 
         var observedUrl: String? = null
         var observedIntent: Intent? = null
+        var observedFallbackUrl: String? = null
+        var observedAppName: String? = null
         var observedIsSubframe = false
 
         engineSession.settings.requestInterceptor = object : RequestInterceptor {
@@ -4112,7 +3912,7 @@ class GeckoEngineSessionTest {
             ): RequestInterceptor.InterceptionResponse? {
                 observedIsSubframe = isSubframeRequest
                 return when (uri) {
-                    "sample:about" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result")
+                    "sample:about" -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), "result", "fallback", "app")
                     else -> null
                 }
             }
@@ -4123,9 +3923,13 @@ class GeckoEngineSessionTest {
                 override fun onLaunchIntentRequest(
                     url: String,
                     appIntent: Intent?,
+                    fallbackUrl: String?,
+                    appName: String?,
                 ) {
                     observedUrl = url
                     observedIntent = appIntent
+                    observedFallbackUrl = fallbackUrl
+                    observedAppName = appName
                 }
             },
         )
@@ -4137,8 +3941,14 @@ class GeckoEngineSessionTest {
 
         assertNotNull(observedIntent)
         assertEquals("result", observedUrl)
+        assertEquals("fallback", observedFallbackUrl)
+        assertEquals("app", observedAppName)
         assertEquals(true, observedIsSubframe)
 
+        observedUrl = null
+        observedIntent = null
+        observedFallbackUrl = null
+        observedAppName = null
         navigationDelegate.value.onSubframeLoadRequest(
             mock(),
             mockLoadRequest("sample:about", triggeredByRedirect = false),
@@ -4146,6 +3956,8 @@ class GeckoEngineSessionTest {
 
         assertNotNull(observedIntent)
         assertEquals("result", observedUrl)
+        assertEquals("fallback", observedFallbackUrl)
+        assertEquals("app", observedAppName)
         assertEquals(true, observedIsSubframe)
     }
 
@@ -4158,8 +3970,10 @@ class GeckoEngineSessionTest {
 
         captureDelegates()
 
-        var observedLaunchIntentUrl: String? = null
-        var observedLaunchIntent: Intent? = null
+        var observedUrl: String? = null
+        var observedIntent: Intent? = null
+        var observedFallbackUrl: String? = null
+        var observedAppName: String? = null
         var observedOnLoadRequestUrl: String? = null
         var observedTriggeredByRedirect: Boolean? = null
         var observedTriggeredByWebContent: Boolean? = null
@@ -4189,9 +4003,13 @@ class GeckoEngineSessionTest {
                 override fun onLaunchIntentRequest(
                     url: String,
                     appIntent: Intent?,
+                    fallbackUrl: String?,
+                    appName: String?,
                 ) {
-                    observedLaunchIntentUrl = url
-                    observedLaunchIntent = appIntent
+                    observedUrl = url
+                    observedIntent = appIntent
+                    observedFallbackUrl = fallbackUrl
+                    observedAppName = appName
                 }
 
                 override fun onLoadRequest(
@@ -4211,8 +4029,10 @@ class GeckoEngineSessionTest {
             mockLoadRequest("sample:about", triggeredByRedirect = true),
         )
 
-        assertNull(observedLaunchIntentUrl)
-        assertNull(observedLaunchIntent)
+        assertNull(observedUrl)
+        assertNull(observedIntent)
+        assertNull(observedFallbackUrl)
+        assertNull(observedAppName)
         assertNull(observedTriggeredByRedirect)
         assertNull(observedTriggeredByWebContent)
         assertNull(observedOnLoadRequestUrl)
@@ -4222,8 +4042,10 @@ class GeckoEngineSessionTest {
             mockLoadRequest("sample:about", triggeredByRedirect = false),
         )
 
-        assertNull(observedLaunchIntentUrl)
-        assertNull(observedLaunchIntent)
+        assertNull(observedUrl)
+        assertNull(observedIntent)
+        assertNull(observedFallbackUrl)
+        assertNull(observedAppName)
         assertNull(observedTriggeredByRedirect)
         assertNull(observedTriggeredByWebContent)
         assertNull(observedOnLoadRequestUrl)
@@ -4238,8 +4060,10 @@ class GeckoEngineSessionTest {
 
         captureDelegates()
 
-        var observedLaunchIntentUrl: String? = null
-        var observedLaunchIntent: Intent? = null
+        var observedUrl: String? = null
+        var observedIntent: Intent? = null
+        var observedFallbackUrl: String? = null
+        var observedAppName: String? = null
         var observedOnLoadRequestUrl: String? = null
         var observedTriggeredByRedirect: Boolean? = null
         var observedTriggeredByWebContent: Boolean? = null
@@ -4250,9 +4074,13 @@ class GeckoEngineSessionTest {
                 override fun onLaunchIntentRequest(
                     url: String,
                     appIntent: Intent?,
+                    fallbackUrl: String?,
+                    appName: String?,
                 ) {
-                    observedLaunchIntentUrl = url
-                    observedLaunchIntent = appIntent
+                    observedUrl = url
+                    observedIntent = appIntent
+                    observedFallbackUrl = fallbackUrl
+                    observedAppName = appName
                 }
 
                 override fun onLoadRequest(
@@ -4272,8 +4100,10 @@ class GeckoEngineSessionTest {
             mockLoadRequest("sample:about", triggeredByRedirect = true),
         )
 
-        assertNull(observedLaunchIntentUrl)
-        assertNull(observedLaunchIntent)
+        assertNull(observedUrl)
+        assertNull(observedIntent)
+        assertNull(observedFallbackUrl)
+        assertNull(observedAppName)
         assertNotNull(observedTriggeredByRedirect)
         assertTrue(observedTriggeredByRedirect!!)
         assertNotNull(observedTriggeredByWebContent)
@@ -4285,8 +4115,10 @@ class GeckoEngineSessionTest {
             mockLoadRequest("sample:about", triggeredByRedirect = false),
         )
 
-        assertNull(observedLaunchIntentUrl)
-        assertNull(observedLaunchIntent)
+        assertNull(observedUrl)
+        assertNull(observedIntent)
+        assertNull(observedFallbackUrl)
+        assertNull(observedAppName)
         assertNotNull(observedTriggeredByRedirect)
         assertFalse(observedTriggeredByRedirect!!)
         assertNotNull(observedTriggeredByWebContent)
@@ -4320,7 +4152,7 @@ class GeckoEngineSessionTest {
             ): RequestInterceptor.InterceptionResponse? {
                 return when (uri) {
                     fakeUrl -> null
-                    else -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), fakeUrl)
+                    else -> RequestInterceptor.InterceptionResponse.AppIntent(mock(), fakeUrl, null, null)
                 }
             }
         }
@@ -4874,7 +4706,8 @@ class GeckoEngineSessionTest {
             }
 
             override fun onPrintException(isPrint: Boolean, throwable: Throwable) {
-                assert(false) { "We should not notify of an exception." } }
+                assert(false) { "We should not notify of an exception." }
+            }
         })
         engineSession.requestPrintContent()
         shadowOf(getMainLooper()).idle()

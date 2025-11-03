@@ -9,7 +9,7 @@ import mozilla.components.browser.state.state.content.DownloadState
 import mozilla.components.browser.state.state.content.FindResultState
 import mozilla.components.browser.state.state.content.HistoryState
 import mozilla.components.browser.state.state.content.PermissionHighlightsState
-import mozilla.components.browser.state.state.content.ShareInternetResourceState
+import mozilla.components.browser.state.state.content.ShareResourceState
 import mozilla.components.concept.engine.HitResult
 import mozilla.components.concept.engine.manifest.WebAppManifest
 import mozilla.components.concept.engine.media.RecordingDevice
@@ -66,7 +66,6 @@ import mozilla.components.concept.engine.window.WindowRequest
  * @property previewImageUrl The preview image of the page (e.g. the hero image), if available.
  * @property isSearch Whether or not the last url load request is the result of a search.
  * @property hasFormData Whether or not the content has filled out form data.
- * @property isProductUrl Indicates if the [url] is a supported product page.
  */
 data class ContentState(
     val url: String,
@@ -78,8 +77,8 @@ data class ContentState(
     val securityInfo: SecurityInfoState = SecurityInfoState(),
     val icon: Bitmap? = null,
     val download: DownloadState? = null,
-    val share: ShareInternetResourceState? = null,
-    val copy: ShareInternetResourceState? = null,
+    val share: ShareResourceState? = null,
+    val copy: ShareResourceState.InternetResource? = null,
     val hitResult: HitResult? = null,
     val promptRequests: List<PromptRequest> = emptyList(),
     val findResults: List<FindResultState> = emptyList(),
@@ -106,5 +105,4 @@ data class ContentState(
     val isSearch: Boolean = false,
     val isPdf: Boolean = false,
     val hasFormData: Boolean = false,
-    val isProductUrl: Boolean = false,
 )

@@ -3,10 +3,11 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 ---
 task-defaults:
+    worker-type: b-linux-amd
     run:
         using: mozharness
     fetches:
-        toolchain:
+        fetch:
             - windows-rs
 
 win32/debug:
@@ -21,7 +22,6 @@ win32/debug:
         platform: windows2012-32/debug
         symbol: B
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -55,6 +55,7 @@ win32/debug:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - onnxruntime-i686-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -70,7 +71,6 @@ win32/opt:
         platform: windows2012-32/opt
         symbol: B
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -88,6 +88,7 @@ win32/opt:
             mozconfig_platform: win32
     run-on-projects: ['integration']
     use-sccache: true
+    use-python: "3.11"
     fetches:
         toolchain:
             - linux64-clang
@@ -104,6 +105,7 @@ win32/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - onnxruntime-i686-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -118,7 +120,6 @@ win32-fuzzing/debug:
         platform: windows2012-32/debug
         symbol: Bf
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -154,6 +155,7 @@ win32-fuzzing/debug:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - onnxruntime-i686-windows-msvc
         fetch:
             - upx-3.95-win
     optimization:
@@ -171,7 +173,6 @@ win64/debug:
         platform: windows2012-64/debug
         symbol: B
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -189,6 +190,7 @@ win64/debug:
         extra-config:
             mozconfig_platform: win64
     use-sccache: true
+    use-python: "3.11"
     fetches:
         toolchain:
             - linux64-clang
@@ -205,6 +207,8 @@ win64/debug:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -217,10 +221,10 @@ win64-non-unified/plain:
         platform: windows2012-64/debug
         symbol: Bp-nu
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
+            MOZ_AUTOMATION_BUILD_SYMBOLS: '0'
             PERFHERDER_EXTRA_OPTIONS: non-unified
     run:
         options: [append-env-variables-from-configs]
@@ -230,9 +234,11 @@ win64-non-unified/plain:
         config:
             - builds/releng_base_firefox.py
             - builds/releng_base_linux_64_builds.py
-        mozconfig-variant: non-unified
+        mozconfig-variant: nightly
         extra-config:
             mozconfig_platform: win64
+            extra_mozconfig_content:
+                - ac_add_options --disable-unified-build
     use-sccache: true
     run-on-projects: ['integration']
     fetches:
@@ -251,6 +257,8 @@ win64-non-unified/plain:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -265,7 +273,6 @@ win64-fuzzing/debug:
         platform: windows2012-64/debug
         symbol: Bf
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -300,6 +307,8 @@ win64-fuzzing/debug:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
     optimization:
@@ -345,6 +354,8 @@ win64-plain/debug:
             - vs
             - nsis
             - sysroot-wasm32-wasi
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
     optimization:
         skip-unless-expanded: null
 
@@ -360,7 +371,6 @@ win64/opt:
         platform: windows2012-64/opt
         symbol: B
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -394,6 +404,8 @@ win64/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -437,6 +449,8 @@ win64-plain/opt:
             - vs
             - nsis
             - sysroot-wasm32-wasi
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
     optimization:
         skip-unless-expanded: null
 
@@ -468,7 +482,6 @@ win32-shippable/opt:
         symbol: Bpgo(B)
         tier: 1
     run-on-projects: ['release']
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 10800
         env:
@@ -500,6 +513,7 @@ win32-shippable/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - onnxruntime-i686-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -520,7 +534,7 @@ win64-shippable/opt:
         symbol: Bpgo(B)
         tier: 1
     run-on-projects: ['release']
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         max-run-time: 10800
         env:
@@ -553,6 +567,8 @@ win64-shippable/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -567,7 +583,7 @@ win64-nightlyasrelease/opt:
     treeherder:
         platform: win64-nightlyasrelease/opt
         symbol: Bpgo(Bnar)
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         max-run-time: 10800
         env:
@@ -603,6 +619,8 @@ win64-nightlyasrelease/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -615,7 +633,6 @@ win32-add-on-devel/opt:
         platform: windows2012-32-add-on-devel/opt
         symbol: B
         tier: 2
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 10800
     run:
@@ -648,6 +665,7 @@ win32-add-on-devel/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - onnxruntime-i686-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -660,7 +678,6 @@ win64-add-on-devel/opt:
         platform: windows2012-64-add-on-devel/opt
         symbol: B
         tier: 2
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 10800
     run:
@@ -693,6 +710,8 @@ win64-add-on-devel/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -705,7 +724,6 @@ win64-noopt/debug:
         platform: windows2012-64-noopt/debug
         symbol: B
         tier: 2
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
     run:
@@ -738,6 +756,8 @@ win64-noopt/debug:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -750,7 +770,6 @@ win32-noopt/debug:
         platform: windows2012-32-noopt/debug
         symbol: B
         tier: 2
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
     run:
@@ -783,6 +802,7 @@ win32-noopt/debug:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - onnxruntime-i686-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -909,6 +929,7 @@ win64-rusttests/opt:
             - win64-mozmake
             - win64-dump_syms
             - vs
+            - dxc-x86_64-pc-windows-msvc
     optimization:
         test-inclusive: [rusttests]
 
@@ -949,6 +970,7 @@ win64-rusttests/debug:
             - win64-mozmake
             - win64-dump_syms
             - vs
+            - dxc-x86_64-pc-windows-msvc
     optimization:
         test-inclusive: [rusttests]
 
@@ -988,7 +1010,7 @@ win64-ccov/opt:
     fetches:
         toolchain:
             - win64-clang
-            - win64-rust
+            - win64-rust-1.83
             - win64-rust-size
             - win64-cbindgen
             - win64-grcov
@@ -1001,6 +1023,8 @@ win64-ccov/opt:
             - vs
             - nsis
             - sysroot-wasm32-wasi
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
 
 win64-fuzzing-ccov/opt:
     description: "Win64 Fuzzing Opt w/ Coverage"
@@ -1038,7 +1062,7 @@ win64-fuzzing-ccov/opt:
     fetches:
         toolchain:
             - win64-clang
-            - win64-rust
+            - win64-rust-1.83
             - win64-rust-size
             - win64-cbindgen
             - win64-grcov
@@ -1051,6 +1075,8 @@ win64-fuzzing-ccov/opt:
             - vs
             - nsis
             - sysroot-wasm32-wasi
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
 
 win64-asan/debug:
     description: "Win64 Debug ASAN"
@@ -1061,7 +1087,6 @@ win64-asan/debug:
         platform: windows2012-64/asan
         symbol: Bd
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -1096,6 +1121,8 @@ win64-asan/debug:
             - sysroot-wasm32-wasi
             - win64-llvm-symbolizer
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
     optimization:
@@ -1110,7 +1137,6 @@ win64-asan/opt:
         platform: windows2012-64/asan
         symbol: Bo
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -1146,6 +1172,8 @@ win64-asan/opt:
             - sysroot-wasm32-wasi
             - win64-llvm-symbolizer
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -1164,7 +1192,7 @@ win64-asan-reporter-shippable/opt:
     treeherder:
         platform: win64-asan-reporter/opt
         symbol: BoR
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         max-run-time: 7200
         env:
@@ -1206,6 +1234,8 @@ win64-asan-reporter-shippable/opt:
             - sysroot-wasm32-wasi
             - win64-llvm-symbolizer
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -1217,7 +1247,6 @@ win64-asan-fuzzing/opt:
     treeherder:
         platform: windows2012-64/asan
         symbol: Bof
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -1252,6 +1281,8 @@ win64-asan-fuzzing/opt:
             - sysroot-wasm32-wasi
             - win64-llvm-symbolizer
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
     optimization:
@@ -1283,7 +1314,6 @@ win32-devedition/opt:
         platform: windows2012-32-devedition/opt
         symbol: B
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 10800
         env:
@@ -1317,6 +1347,7 @@ win32-devedition/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - onnxruntime-i686-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -1336,7 +1367,7 @@ win64-devedition/opt:
         platform: windows2012-64-devedition/opt
         symbol: B
         tier: 1
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         max-run-time: 10800
         env:
@@ -1371,6 +1402,8 @@ win64-devedition/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-x86_64-pc-windows-msvc
+            - onnxruntime-x86_64-windows-msvc
         fetch:
             - upx-3.95-win
 
@@ -1385,7 +1418,6 @@ win64-aarch64/debug:
         platform: windows2012-aarch64/debug
         symbol: B
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -1419,6 +1451,7 @@ win64-aarch64/debug:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-aarch64-pc-windows-msvc
         fetch:
             - upx-3.95-win
     optimization:
@@ -1436,7 +1469,6 @@ win64-aarch64/opt:
         platform: windows2012-aarch64/opt
         symbol: B
         tier: 1
-    worker-type: b-linux-gcp
     worker:
         max-run-time: 7200
         env:
@@ -1470,6 +1502,7 @@ win64-aarch64/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-aarch64-pc-windows-msvc
         fetch:
             - upx-3.95-win
     optimization:
@@ -1492,7 +1525,7 @@ win64-aarch64-shippable/opt:
         symbol: Bpgo(B)
         tier: 1
     run-on-projects: ['release']
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         max-run-time: 10800
         env:
@@ -1525,12 +1558,13 @@ win64-aarch64-shippable/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-aarch64-pc-windows-msvc
         fetch:
             - upx-3.95-win
 
 win64-aarch64-devedition/opt:
     description: "AArch64 Win64 Dev Edition (shippable)"
-    use-pgo: win64-shippable/opt
+    use-pgo: win64-aarch64-shippable/opt
     index:
         product: devedition
         job-name: win64-aarch64-opt
@@ -1544,7 +1578,7 @@ win64-aarch64-devedition/opt:
         platform: windows2012-aarch64-devedition/opt
         symbol: Bpgo(B)
         tier: 1
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         max-run-time: 10800
         env:
@@ -1579,5 +1613,6 @@ win64-aarch64-devedition/opt:
             - sysroot-x86_64-linux-gnu
             - sysroot-wasm32-wasi
             - vs
+            - dxc-aarch64-pc-windows-msvc
         fetch:
             - upx-3.95-win

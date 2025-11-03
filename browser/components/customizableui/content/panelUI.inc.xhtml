@@ -199,7 +199,23 @@
       </popupnotificationcontent>
     </popupnotification>
 
+    <popupnotification id="appMenu-update-other-instance-notification"
+                       popupid="update-other-instance"
+                       data-lazy-l10n-id="appmenu-update-other-instance"
+                       data-l10n-attrs="buttonlabel, buttonaccesskey, secondarybuttonlabel, secondarybuttonaccesskey"
+                       closebuttonhidden="true"
+                       dropmarkerhidden="true"
+                       checkboxhidden="true"
+                       buttonhighlight="true"
+                       hasicon="true"
+                       hidden="true">
+      <popupnotificationcontent id="update-other-instance-notification-content" orient="vertical">
+        <description id="update-other-instance-description" data-lazy-l10n-id="appmenu-update-other-instance-message"></description>
+      </popupnotificationcontent>
+    </popupnotification>
+
     <popupnotification id="appMenu-addon-installed-notification"
+                       is="addon-installed-notification"
                        popupid="addon-installed"
                        closebuttonhidden="true"
                        secondarybuttonhidden="true"
@@ -208,9 +224,23 @@
                        buttonhighlight="true"
                        hidden="true">
       <popupnotificationcontent class="addon-installed-notification-content" orient="vertical">
-        <description id="addon-install-description" data-lazy-l10n-id="appmenu-addon-post-install-message3"/>
-        <checkbox id="addon-incognito-checkbox"
-                  data-lazy-l10n-id="appmenu-addon-post-install-incognito-checkbox"/>
+        <description id="addon-install-description"></description>
+        <checkbox id="addon-pin-toolbarbutton-checkbox"
+                  data-lazy-l10n-id="appmenu-addon-post-install-pin-toolbarbutton-checkbox"/>
+      </popupnotificationcontent>
+    </popupnotification>
+
+    <popupnotification id="appMenu-theme-installed-notification"
+                       popupid="theme-installed"
+                       closebuttonhidden="true"
+                       data-lazy-l10n-id="appmenu-theme-installed"
+                       data-l10n-attrs="secondarybuttonlabel, secondarybuttonaccesskey"
+                       dropmarkerhidden="true"
+                       checkboxhidden="true"
+                       buttonhighlight="true"
+                       hidden="true">
+      <popupnotificationcontent class="addon-installed-notification-content" orient="vertical">
+        <description id="theme-install-description" data-lazy-l10n-id="appmenu-addon-post-install-message3"/>
       </popupnotificationcontent>
     </popupnotification>
   </panel>

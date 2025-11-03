@@ -8,15 +8,15 @@
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  SearchUIUtils: "resource:///modules/SearchUIUtils.sys.mjs",
-  SearchUtils: "resource://gre/modules/SearchUtils.sys.mjs",
-  UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
-  CustomizableUI: "resource:///modules/CustomizableUI.sys.mjs",
+  AddonSearchEngine:
+    "moz-src:///toolkit/components/search/AddonSearchEngine.sys.mjs",
+  CustomizableUI:
+    "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
+  SearchUIUtils: "moz-src:///browser/components/search/SearchUIUtils.sys.mjs",
+  SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
+  UserSearchEngine:
+    "moz-src:///toolkit/components/search/UserSearchEngine.sys.mjs",
 });
-
-const PREF_URLBAR_QUICKSUGGEST_BLOCKLIST =
-  "browser.urlbar.quicksuggest.blockedDigests";
-const PREF_URLBAR_WEATHER_USER_ENABLED = "browser.urlbar.suggest.weather";
 
 Preferences.addAll([
   { id: "browser.search.suggest.enabled", type: "bool" },
@@ -31,6 +31,7 @@ Preferences.addAll([
   { id: "browser.urlbar.recentsearches.featureGate", type: "bool" },
   { id: "browser.urlbar.suggest.recentsearches", type: "bool" },
   { id: "browser.urlbar.scotchBonnet.enableOverride", type: "bool" },
+  { id: "browser.urlbar.update2.engineAliasRefresh", type: "bool" },
 ]);
 
 const ENGINE_FLAVOR = "text/x-moz-search-engine";
@@ -73,15 +74,22 @@ var gSearchPane = {
 
     Services.obs.addObserver(this, "browser-search-engine-modified");
     Services.obs.addObserver(this, "intl:app-locales-changed");
+    Services.obs.addObserver(this, "quicksuggest-dismissals-changed");
     window.addEventListener("unload", () => {
       Services.obs.removeObserver(this, "browser-search-engine-modified");
       Services.obs.removeObserver(this, "intl:app-locales-changed");
+      Services.obs.removeObserver(this, "quicksuggest-dismissals-changed");
     });
 
     let suggestsPref = Preferences.get("browser.search.suggest.enabled");
     let urlbarSuggestsPref = Preferences.get("browser.urlbar.suggest.searches");
     let privateSuggestsPref = Preferences.get(
       "browser.search.suggest.enabled.private"
+    );
+
+    Preferences.get("browser.urlbar.update2.engineAliasRefresh").on(
+      "change",
+      () => gEngineView.updateUserEngineButtonVisibility()
     );
 
     let updateSuggestionCheckboxes =
@@ -169,7 +177,7 @@ var gSearchPane = {
     let checkbox = document.getElementById("searchShowSearchTermCheckbox");
     let updateCheckboxHidden = () => {
       checkbox.hidden =
-        !UrlbarPrefs.get("showSearchTermsFeatureGate") ||
+        !UrlbarPrefs.getScotchBonnetPref("showSearchTerms.featureGate") ||
         !!lazy.CustomizableUI.getPlacementOfWidget("search-container");
     };
 
@@ -183,13 +191,11 @@ var gSearchPane = {
       },
     };
     lazy.CustomizableUI.addListener(customizableUIListener);
-    NimbusFeatures.urlbar.onUpdate(updateCheckboxHidden);
 
     // Fire once to initialize.
     updateCheckboxHidden();
 
     window.addEventListener("unload", () => {
-      NimbusFeatures.urlbar.offUpdate(updateCheckboxHidden);
       lazy.CustomizableUI.removeListener(customizableUIListener);
     });
   },
@@ -315,19 +321,6 @@ var gSearchPane = {
       NimbusFeatures.urlbar.offUpdate(onNimbus);
     });
 
-    // The Firefox Suggest info box potentially needs updating when any of the
-    // toggles change.
-    let infoBoxPrefs = [
-      "browser.urlbar.suggest.quicksuggest.nonsponsored",
-      "browser.urlbar.suggest.quicksuggest.sponsored",
-      "browser.urlbar.quicksuggest.dataCollection.enabled",
-    ];
-    for (let pref of infoBoxPrefs) {
-      Preferences.get(pref).on("change", () =>
-        this._updateFirefoxSuggestInfoBox()
-      );
-    }
-
     document.getElementById("clipboardSuggestion").hidden = !UrlbarPrefs.get(
       "clipboard.featureGate"
     );
@@ -348,7 +341,7 @@ var gSearchPane = {
 
     if (
       UrlbarPrefs.get("quickSuggestEnabled") &&
-      !UrlbarPrefs.get("quickSuggestHideSettingsUI")
+      UrlbarPrefs.get("quickSuggestSettingsUi") != QuickSuggest.SETTINGS_UI.NONE
     ) {
       // Update the l10n IDs of text elements.
       let l10nIdByElementId = {
@@ -361,26 +354,33 @@ var gSearchPane = {
         element.dataset.l10nId = l10nId;
       }
 
-      // Show the container.
-      this._updateFirefoxSuggestInfoBox();
+      // Update the learn more link in the section's description.
+      document
+        .getElementById("locationBarSuggestionLabel")
+        .classList.add("tail-with-learn-more");
+      document.getElementById("firefoxSuggestLearnMore").hidden = false;
+
+      document.getElementById(
+        "firefoxSuggestDataCollectionSearchToggle"
+      ).hidden =
+        UrlbarPrefs.get("quickSuggestSettingsUi") !=
+        QuickSuggest.SETTINGS_UI.FULL;
 
       this._updateDismissedSuggestionsStatus();
-      Preferences.get(PREF_URLBAR_QUICKSUGGEST_BLOCKLIST).on("change", () =>
-        this._updateDismissedSuggestionsStatus()
-      );
-      Preferences.get(PREF_URLBAR_WEATHER_USER_ENABLED).on("change", () =>
-        this._updateDismissedSuggestionsStatus()
-      );
       setEventListener("restoreDismissedSuggestions", "command", () =>
-        this.restoreDismissedSuggestions()
+        QuickSuggest.clearDismissedSuggestions()
       );
 
-      container.removeAttribute("hidden");
+      container.hidden = false;
     } else if (!onInit) {
       // Firefox Suggest is not enabled. This is the default, so to avoid
       // accidentally messing anything up, only modify the doc if we're being
       // called due to a change in the rollout-enabled status (!onInit).
-      container.setAttribute("hidden", "true");
+      document
+        .getElementById("locationBarSuggestionLabel")
+        .classList.remove("tail-with-learn-more");
+      document.getElementById("firefoxSuggestLearnMore").hidden = true;
+      container.hidden = true;
       let elementIds = ["locationBarGroupHeader", "locationBarSuggestionLabel"];
       for (let id of elementIds) {
         let element = document.getElementById(id);
@@ -389,59 +389,6 @@ var gSearchPane = {
           delete element.dataset.l10nIdOriginal;
         }
       }
-    }
-  },
-
-  /**
-   * Updates the Firefox Suggest info box (in the address bar section) depending
-   * on the states of the Firefox Suggest toggles.
-   */
-  _updateFirefoxSuggestInfoBox() {
-    let nonsponsored = Preferences.get(
-      "browser.urlbar.suggest.quicksuggest.nonsponsored"
-    ).value;
-    let sponsored = Preferences.get(
-      "browser.urlbar.suggest.quicksuggest.sponsored"
-    ).value;
-    let dataCollection = Preferences.get(
-      "browser.urlbar.quicksuggest.dataCollection.enabled"
-    ).value;
-
-    // Get the l10n ID of the appropriate text based on the values of the three
-    // prefs.
-    let l10nId;
-    if (nonsponsored && sponsored && dataCollection) {
-      l10nId = "addressbar-firefox-suggest-info-all";
-    } else if (nonsponsored && sponsored && !dataCollection) {
-      l10nId = "addressbar-firefox-suggest-info-nonsponsored-sponsored";
-    } else if (nonsponsored && !sponsored && dataCollection) {
-      l10nId = "addressbar-firefox-suggest-info-nonsponsored-data";
-    } else if (nonsponsored && !sponsored && !dataCollection) {
-      l10nId = "addressbar-firefox-suggest-info-nonsponsored";
-    } else if (!nonsponsored && sponsored && dataCollection) {
-      l10nId = "addressbar-firefox-suggest-info-sponsored-data";
-    } else if (!nonsponsored && sponsored && !dataCollection) {
-      l10nId = "addressbar-firefox-suggest-info-sponsored";
-    } else if (!nonsponsored && !sponsored && dataCollection) {
-      l10nId = "addressbar-firefox-suggest-info-data";
-    }
-
-    let instance = (this._firefoxSuggestInfoBoxInstance = {});
-    let infoBox = document.getElementById("firefoxSuggestInfoBox");
-    if (!l10nId) {
-      infoBox.hidden = true;
-    } else {
-      let infoText = document.getElementById("firefoxSuggestInfoText");
-      infoText.dataset.l10nId = l10nId;
-
-      // If the info box is currently hidden and we unhide it immediately, it
-      // will show its old text until the new text is asyncly fetched and shown.
-      // That's ugly, so wait for the fetch to finish before unhiding it.
-      document.l10n.translateElements([infoText]).then(() => {
-        if (instance == this._firefoxSuggestInfoBoxInstance) {
-          infoBox.hidden = false;
-        }
-      });
     }
   },
 
@@ -463,21 +410,9 @@ var gSearchPane = {
    * Enables/disables the "Restore" button for dismissed Firefox Suggest
    * suggestions.
    */
-  _updateDismissedSuggestionsStatus() {
+  async _updateDismissedSuggestionsStatus() {
     document.getElementById("restoreDismissedSuggestions").disabled =
-      !Services.prefs.prefHasUserValue(PREF_URLBAR_QUICKSUGGEST_BLOCKLIST) &&
-      !(
-        Services.prefs.prefHasUserValue(PREF_URLBAR_WEATHER_USER_ENABLED) &&
-        !Services.prefs.getBoolPref(PREF_URLBAR_WEATHER_USER_ENABLED)
-      );
-  },
-
-  /**
-   * Restores Firefox Suggest suggestions dismissed by the user.
-   */
-  restoreDismissedSuggestions() {
-    Services.prefs.clearUserPref(PREF_URLBAR_QUICKSUGGEST_BLOCKLIST);
-    Services.prefs.clearUserPref(PREF_URLBAR_WEATHER_USER_ENABLED);
+      !(await QuickSuggest.canClearDismissedSuggestions());
   },
 
   handleEvent(aEvent) {
@@ -530,7 +465,11 @@ var gSearchPane = {
           default:
             this._engineStore.browserSearchEngineModified(engine, data);
         }
+        break;
       }
+      case "quicksuggest-dismissals-changed":
+        this._updateDismissedSuggestionsStatus();
+        break;
     }
   },
 
@@ -572,14 +511,6 @@ class EngineStore {
   engines = [];
 
   /**
-   * A list of application provided engines used when restoring the list of
-   * engines to the default set and order.
-   *
-   * @type {nsISearchEngine[]}
-   */
-  #appProvidedEngines = [];
-
-  /**
    * A list of listeners to be notified when the engine list changes.
    *
    * @type {Object[]}
@@ -587,19 +518,17 @@ class EngineStore {
   #listeners = [];
 
   async init() {
-    let visibleEngines = await Services.search.getVisibleEngines();
+    let engines = await Services.search.getEngines();
+
+    let visibleEngines = engines.filter(e => !e.hidden);
     for (let engine of visibleEngines) {
       this.addEngine(engine);
     }
-
-    let appProvidedEngines = await Services.search.getAppProvidedEngines();
-    this.#appProvidedEngines = appProvidedEngines.map(this._cloneEngine, this);
-
     this.notifyRowCountChanged(0, visibleEngines.length);
 
-    // check if we need to disable the restore defaults button
-    var someHidden = this.#appProvidedEngines.some(e => e.hidden);
-    gSearchPane.showRestoreDefaults(someHidden);
+    gSearchPane.showRestoreDefaults(
+      engines.some(e => e.isAppProvided && e.hidden)
+    );
   }
 
   /**
@@ -669,13 +598,26 @@ class EngineStore {
     return this.engines.find(engine => engine.name == aName);
   }
 
+  /**
+   * Converts an nsISearchEngine object into an Engine Store
+   * search engine object.
+   *
+   * @param {nsISearchEngine} aEngine
+   *   The search engine to convert.
+   * @returns {object}
+   *   The EngineStore search engine object.
+   */
   _cloneEngine(aEngine) {
     var clonedObj = {
       iconURL: null,
     };
-    for (let i of ["id", "name", "alias", "hidden"]) {
+    for (let i of ["id", "name", "alias", "hidden", "isAppProvided"]) {
       clonedObj[i] = aEngine[i];
     }
+    clonedObj.isAddonEngine =
+      aEngine.wrappedJSObject instanceof lazy.AddonSearchEngine;
+    clonedObj.isUserEngine =
+      aEngine.wrappedJSObject instanceof lazy.UserSearchEngine;
     clonedObj.originalEngine = aEngine;
 
     // Trigger getting the iconURL for this engine.
@@ -734,13 +676,19 @@ class EngineStore {
     return Services.search.moveEngine(aEngine.originalEngine, aNewIndex);
   }
 
+  /**
+   * Called when a search engine is removed.
+   *
+   * @param {nsISearchEngine} aEngine
+   *   The Engine being removed. Note that this is an nsISearchEngine object.
+   */
   removeEngine(aEngine) {
     if (this.engines.length == 1) {
       throw new Error("Cannot remove last engine!");
     }
 
-    let engineName = aEngine.name;
-    let index = this.engines.findIndex(element => element.name == engineName);
+    let engineId = aEngine.id;
+    let index = this.engines.findIndex(element => element.id == engineId);
 
     if (index == -1) {
       throw new Error("invalid engine?");
@@ -790,9 +738,14 @@ class EngineStore {
 
   async restoreDefaultEngines() {
     var added = 0;
+    // _cloneEngine is necessary here because all functions in
+    // this file work on EngineStore search engine objects.
+    let appProvidedEngines = (
+      await Services.search.getAppProvidedEngines()
+    ).map(this._cloneEngine, this);
 
-    for (var i = 0; i < this.#appProvidedEngines.length; ++i) {
-      var e = this.#appProvidedEngines[i];
+    for (var i = 0; i < appProvidedEngines.length; ++i) {
+      var e = appProvidedEngines[i];
 
       // If the engine is already in the list, just move it.
       if (this.engines.some(this._isSameEngine, e)) {
@@ -820,7 +773,10 @@ class EngineStore {
       let engine = Services.search.getEngineByName(engineName);
       if (engine) {
         try {
-          await Services.search.removeEngine(engine);
+          await Services.search.removeEngine(
+            engine,
+            Ci.nsISearchService.CHANGE_REASON_ENTERPRISE
+          );
         } catch (ex) {
           // Engine might not exist
         }
@@ -848,10 +804,13 @@ class EngineStore {
  * Manages the view of the Search Shortcuts tree on the search pane of preferences.
  */
 class EngineView {
-  _engineStore = null;
+  _engineStore;
   _engineList = null;
   tree = null;
 
+  /**
+   * @param {EngineStore} aEngineStore
+   */
   constructor(aEngineStore) {
     this._engineStore = aEngineStore;
     this._engineList = document.getElementById("engineList");
@@ -862,7 +821,7 @@ class EngineView {
 
     this.loadL10nNames();
     this.#addListeners();
-    this.#showAddEngineButton();
+    this.updateUserEngineButtonVisibility();
   }
 
   async loadL10nNames() {
@@ -917,17 +876,15 @@ class EngineView {
   }
 
   /**
-   * Shows the "Add Search Engine" button if the pref is enabled.
+   * Shows the Add and Edit Search Engines buttons if the pref is enabled.
    */
-  #showAddEngineButton() {
+  updateUserEngineButtonVisibility() {
     let aliasRefresh = Services.prefs.getBoolPref(
       "browser.urlbar.update2.engineAliasRefresh",
       false
     );
-    if (aliasRefresh) {
-      let addButton = document.getElementById("addEngineButton");
-      addButton.hidden = false;
-    }
+    document.getElementById("addEngineButton").hidden = !aliasRefresh;
+    document.getElementById("editEngineButton").hidden = !aliasRefresh;
   }
 
   get lastEngineIndex() {
@@ -1005,6 +962,61 @@ class EngineView {
   }
 
   /**
+   * Removes a search engine from the search service.
+   *
+   * Application provided engines are removed without confirmation since they
+   * can easily be restored. Addon engines are not removed (see comment).
+   * For other engine types, the user is prompted for confirmation.
+   *
+   * @param {object} engine
+   *   The search engine object from EngineStore to remove.
+   */
+  async promptAndRemoveEngine(engine) {
+    if (engine.isAppProvided) {
+      Services.search.removeEngine(
+        this.selectedEngine.originalEngine,
+        Ci.nsISearchService.CHANGE_REASON_USER
+      );
+      return;
+    }
+
+    if (engine.isAddonEngine) {
+      // Addon engines will re-appear after restarting, see Bug 1546652.
+      // This should ideally prompt the user if they want to remove the addon.
+      let msg = await document.l10n.formatValue("remove-addon-engine-alert");
+      alert(msg);
+      return;
+    }
+
+    let [body, removeLabel] = await document.l10n.formatValues([
+      "remove-engine-confirmation",
+      "remove-engine-remove",
+    ]);
+
+    let button = Services.prompt.confirmExBC(
+      window.browsingContext,
+      Services.prompt.MODAL_TYPE_CONTENT,
+      null,
+      body,
+      (Services.prompt.BUTTON_TITLE_IS_STRING * Services.prompt.BUTTON_POS_0) |
+        (Services.prompt.BUTTON_TITLE_CANCEL * Services.prompt.BUTTON_POS_1),
+      removeLabel,
+      null,
+      null,
+      null,
+      {}
+    );
+
+    // Button 0 is the remove button.
+    if (button == 0) {
+      Services.search.removeEngine(
+        this.selectedEngine.originalEngine,
+        Ci.nsISearchService.CHANGE_REASON_USER
+      );
+    }
+  }
+
+  /**
    * Returns the local shortcut corresponding to a tree row, or null if the row
    * is not a local shortcut.
    *
@@ -1075,12 +1087,25 @@ class EngineView {
             this.#onRestoreDefaults();
             break;
           case "removeEngineButton":
-            Services.search.removeEngine(this.selectedEngine.originalEngine);
+            if (this.isEngineSelectedAndRemovable()) {
+              this.promptAndRemoveEngine(this.selectedEngine);
+            }
+            break;
+          case "editEngineButton":
+            if (this.selectedEngine.isUserEngine) {
+              let engine = this.selectedEngine.originalEngine.wrappedJSObject;
+              gSubDialog.open(
+                "chrome://browser/content/search/addEngine.xhtml",
+                { features: "resizable=no, modal=yes" },
+                { engine, mode: "EDIT" }
+              );
+            }
             break;
           case "addEngineButton":
             gSubDialog.open(
-              "chrome://browser/content/preferences/dialogs/addEngine.xhtml",
-              { features: "resizable=no, modal=yes" }
+              "chrome://browser/content/search/addEngine.xhtml",
+              { features: "resizable=no, modal=yes" },
+              { mode: "NEW" }
             );
             break;
         }
@@ -1132,6 +1157,8 @@ class EngineView {
   #onTreeSelect() {
     document.getElementById("removeEngineButton").disabled =
       !this.isEngineSelectedAndRemovable();
+    document.getElementById("editEngineButton").disabled =
+      !this.selectedEngine?.isUserEngine;
   }
 
   #onTreeKeyPress(aEvent) {
@@ -1165,11 +1192,12 @@ class EngineView {
         aEvent.keyCode == KeyEvent.DOM_VK_DELETE ||
         (isMac &&
           aEvent.shiftKey &&
-          aEvent.keyCode == KeyEvent.DOM_VK_BACK_SPACE &&
-          this.isEngineSelectedAndRemovable())
+          aEvent.keyCode == KeyEvent.DOM_VK_BACK_SPACE)
       ) {
         // Delete and Shift+Backspace (Mac) removes selected engine.
-        Services.search.removeEngine(this.selectedEngine.originalEngine);
+        if (this.isEngineSelectedAndRemovable()) {
+          this.promptAndRemoveEngine(this.selectedEngine);
+        }
       }
     }
   }
@@ -1185,17 +1213,35 @@ class EngineView {
       return;
     }
 
-    let tree = document.getElementById("engineList");
     let engine = this._engineStore.engines[index];
-    tree.startEditing(index, tree.columns.getLastColumn());
-    tree.inputField.value = engine.alias || "";
-    tree.inputField.select();
+    this.tree.startEditing(index, this.tree.columns.getLastColumn());
+    this.tree.inputField.value = engine.alias || "";
+    this.tree.inputField.select();
+  }
+
+  /**
+   * Triggers editing of an engine name in the tree.
+   *
+   * @param {number} index
+   */
+  #startEditingName(index) {
+    let engine = this._engineStore.engines[index];
+    if (!engine.isUserEngine) {
+      return;
+    }
+
+    this.tree.startEditing(
+      index,
+      this.tree.columns.getNamedColumn("engineName")
+    );
+    this.tree.inputField.value = engine.name;
+    this.tree.inputField.select();
   }
 
   // nsITreeView
   get rowCount() {
     let localModes = UrlbarUtils.LOCAL_SEARCH_MODES;
-    if (!lazy.UrlbarPrefs.get("scotchBonnet.enableOverride")) {
+    if (!UrlbarPrefs.get("scotchBonnet.enableOverride")) {
       localModes = localModes.filter(
         mode => mode.source != UrlbarUtils.RESULT_SOURCE.ACTIONS
       );
@@ -1227,9 +1273,7 @@ class EngineView {
       let shortcut = this._getLocalShortcut(index);
       if (shortcut) {
         if (
-          lazy.UrlbarPrefs.getScotchBonnetPref(
-            "searchRestrictKeywords.featureGate"
-          )
+          UrlbarPrefs.getScotchBonnetPref("searchRestrictKeywords.featureGate")
         ) {
           let keywords = this._localShortcutL10nNames
             .get(shortcut.source)
@@ -1346,8 +1390,10 @@ class EngineView {
   cycleCell() {}
   isEditable(index, column) {
     return (
-      column.id != "engineName" &&
-      (column.id == "engineShown" || !this._getLocalShortcut(index))
+      column.id == "engineShown" ||
+      (column.id == "engineKeyword" && !this._getLocalShortcut(index)) ||
+      (column.id == "engineName" &&
+        this._engineStore.engines[index].isUserEngine)
     );
   }
   setCellValue(index, column, value) {
@@ -1363,15 +1409,18 @@ class EngineView {
       this.invalidate();
     }
   }
-  setCellText(index, column, value) {
+  async setCellText(index, column, value) {
+    let engine = this._engineStore.engines[index];
     if (column.id == "engineKeyword") {
-      this.#changeKeyword(this._engineStore.engines[index], value).then(
-        valid => {
-          if (!valid) {
-            this.#startEditingAlias(index);
-          }
-        }
-      );
+      let valid = await this.#changeKeyword(engine, value);
+      if (!valid) {
+        this.#startEditingAlias(index);
+      }
+    } else if (column.id == "engineName" && engine.isUserEngine) {
+      let valid = await this.#changeName(engine, value);
+      if (!valid) {
+        this.#startEditingName(index);
+      }
     }
   }
 
@@ -1389,48 +1438,55 @@ class EngineView {
   async #changeKeyword(aEngine, aNewKeyword) {
     let keyword = aNewKeyword.trim();
     if (keyword) {
-      let eduplicate = false;
-      let dupName = "";
+      let isBookmarkDuplicate = !!(await PlacesUtils.keywords.fetch(keyword));
 
-      // Check for duplicates in Places keywords.
-      let bduplicate = !!(await PlacesUtils.keywords.fetch(keyword));
-
-      // Check for duplicates in changes we haven't committed yet
-      let engines = this._engineStore.engines;
-      let lc_keyword = keyword.toLocaleLowerCase();
-      for (let engine of engines) {
-        if (
-          engine.alias &&
-          engine.alias.toLocaleLowerCase() == lc_keyword &&
-          engine.name != aEngine.name
-        ) {
-          eduplicate = true;
-          dupName = engine.name;
-          break;
-        }
-      }
+      let dupEngine = await Services.search.getEngineByAlias(keyword);
+      let isEngineDuplicate = dupEngine !== null && dupEngine.id != aEngine.id;
 
       // Notify the user if they have chosen an existing engine/bookmark keyword
-      if (eduplicate || bduplicate) {
-        let msgids = [{ id: "search-keyword-warning-title" }];
-        if (eduplicate) {
-          msgids.push({
+      if (isEngineDuplicate || isBookmarkDuplicate) {
+        let msgid;
+        if (isEngineDuplicate) {
+          msgid = {
             id: "search-keyword-warning-engine",
-            args: { name: dupName },
-          });
+            args: { name: dupEngine.name },
+          };
         } else {
-          msgids.push({ id: "search-keyword-warning-bookmark" });
+          msgid = { id: "search-keyword-warning-bookmark" };
         }
 
-        let [dtitle, msg] = await document.l10n.formatValues(msgids);
-
-        Services.prompt.alert(window, dtitle, msg);
+        let msg = await document.l10n.formatValue(msgid.id, msgid.args);
+        alert(msg);
         return false;
       }
     }
 
     this._engineStore.changeEngine(aEngine, "alias", keyword);
     this.invalidate();
+    return true;
+  }
+
+  /**
+   * Handles changing the name for a user engine. This will check for
+   * duplicate names and warn the user if necessary.
+   *
+   * @param {object} aEngine
+   *   The user search engine to change.
+   * @param {string} aNewName
+   *   The new name.
+   * @returns {Promise<boolean>}
+   *   Resolves to true if the name was changed.
+   */
+  async #changeName(aEngine, aNewName) {
+    let valid = aEngine.originalEngine.wrappedJSObject.rename(aNewName);
+    if (!valid) {
+      let msg = await document.l10n.formatValue(
+        "edit-engine-name-warning-duplicate",
+        { name: aNewName }
+      );
+      alert(msg);
+      return false;
+    }
     return true;
   }
 }

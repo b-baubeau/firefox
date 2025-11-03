@@ -574,21 +574,6 @@
     "releaseChannelCollection": "opt-out",
     "description": "GPU Device Reset Reason (ok, hung, removed, reset, internal error, invalid call, out of memory)"
   },
-  "FINGERPRINTING_PROTECTION_CANVAS_NOISE_CALCULATE_TIME_MS": {
-    "record_in_processes": ["content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "tihuang@mozilla.com",
-      "tom@mozilla.com",
-      "tschuster@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "bug_numbers": [1838856],
-    "kind": "exponential",
-    "high": 600000,
-    "n_buckets": 100,
-    "description": "Counts how long to generate canvas random noises."
-  },
   "FIREFOX_VIEW_CUMULATIVE_SEARCHES": {
     "record_in_processes": ["main"],
     "products": ["firefox"],
@@ -678,70 +663,6 @@
     "bug_numbers": [1271160],
     "description": "The time content uses to enter/exit fullscreen regardless of fullscreen transition timeout"
   },
-  "GC_REASON_2": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 100,
-    "bug_numbers": [677411, 764184],
-    "description": "Reason (enum value) for initiating a GC"
-  },
-  "GC_IS_COMPARTMENTAL": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "bug_numbers": [677411, 1297026],
-    "description": "Is it a zone GC?"
-  },
-  "GC_ZONE_COUNT": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 100,
-    "n_buckets": 20,
-    "bug_numbers": [1790630],
-    "description": "Total number of GC zones"
-  },
-  "GC_ZONES_COLLECTED": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 100,
-    "n_buckets": 20,
-    "bug_numbers": [1790630],
-    "description": "Number of zones collected in a zone GC"
-  },
-  "GC_MS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 50,
-    "bug_numbers": [1636419],
-    "description": "Time spent running JS GC (ms)"
-  },
   "GC_IN_PROGRESS_MS": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox"],
@@ -757,312 +678,6 @@
     "bug_numbers": [1545093],
     "description": "Time from the beginning of the first slice to the end of the last slice (ms)"
   },
-  "GC_BUDGET_MS_2": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 200,
-    "n_buckets": 50,
-    "description": "Requested GC slice budget (ms)",
-    "bug_numbers": [1637318]
-  },
-  "GC_BUDGET_WAS_INCREASED": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "boolean",
-    "description": "Whether the budget was increased due to taking too long or approaching the incremental limit",
-    "bug_numbers": [1697526]
-  },
-  "GC_SLICE_WAS_LONG": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "boolean",
-    "description": "Whether a GC slice took 1.5 times or 5ms more than its budget",
-    "bug_numbers": [1697526]
-  },
-  "GC_ANIMATION_MS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com",
-      "sdetar@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 50,
-    "bug_numbers": [1489524],
-    "description": "Time spent running JS GC when animating (ms)"
-  },
-  "GC_MAX_PAUSE_MS_2": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "bug_numbers": [1364503],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 50,
-    "releaseChannelCollection": "opt-out",
-    "description": "Longest GC slice in a GC (ms)"
-  },
-  "GC_PREPARE_MS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "Time spent running JS GC preparation phase (ms)",
-    "bug_numbers": [1637642]
-  },
-  "GC_MARK_MS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 50,
-    "bug_numbers": [677411],
-    "description": "Time spent running JS GC mark phase (ms)"
-  },
-  "GC_SWEEP_MS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 50,
-    "bug_numbers": [677411],
-    "description": "Time spent running JS GC sweep phase (ms)"
-  },
-  "GC_COMPACT_MS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 50,
-    "bug_numbers": [1247955],
-    "description": "Time spent running JS GC compact phase (ms)"
-  },
-  "GC_MARK_ROOTS_US": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 150000,
-    "n_buckets": 50,
-    "description": "Time spent marking GC roots (us)",
-    "bug_numbers": [1637318]
-  },
-  "GC_MARK_GRAY_MS_2": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 50,
-    "description": "Time spent marking gray GC objects (ms)",
-    "bug_numbers": [1637318]
-  },
-  "GC_MARK_WEAK_MS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 50,
-    "description": "Time spent marking GC objects held live through weakmaps (ms)",
-    "bug_numbers": [1637642]
-  },
-  "GC_SLICE_MS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 50,
-    "bug_numbers": [641025],
-    "description": "Time spent running a JS GC slice (ms)"
-  },
-  "GC_SLOW_PHASE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 75,
-    "bug_numbers": [1052728],
-    "description": "The longest phase in any slice that goes over 2x the budget. The phase values are defined in js/src/gc/GenerateStatsPhases.py."
-  },
-  "GC_SLOW_TASK": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 75,
-    "description": "The longest parallel task in any slice that goes over 2x the budget. The phase values are defined in js/src/gc/GenerateStatsPhases.py.",
-    "bug_numbers": [1309651]
-  },
-  "GC_MMU_50": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "linear",
-    "high": 100,
-    "n_buckets": 20,
-    "bug_numbers": [641025],
-    "description": "Minimum percentage of time spent outside GC over any 50ms window"
-  },
-  "GC_RESET": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "bug_numbers": [641025],
-    "description": "Was an incremental GC canceled?"
-  },
-  "GC_RESET_REASON": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 20,
-    "description": "Reason for cancelling an ongoing GC (see js::gc::AbortReason)",
-    "bug_numbers": [1308116]
-  },
-  "GC_NON_INCREMENTAL": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "bug_numbers": [731052],
-    "description": "Was the GC non-incremental?"
-  },
-  "GC_NON_INCREMENTAL_REASON": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 20,
-    "description": "Reason for performing a non-incremental GC (see js::gc::AbortReason)",
-    "bug_numbers": [1308116]
-  },
-  "GC_MINOR_REASON": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 100,
-    "bug_numbers": [1052716],
-    "description": "Reason (enum value) for initiating a minor GC"
-  },
-  "GC_MINOR_REASON_LONG": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 100,
-    "bug_numbers": [1052716],
-    "description": "Reason (enum value) that caused a long (>1ms) minor GC"
-  },
-  "GC_MINOR_US": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["dev-telemetry-gc-alerts@mozilla.org"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 1000000,
-    "n_buckets": 100,
-    "bug_numbers": [1052716],
-    "description": "Time spent running JS minor GC (us)"
-  },
-  "GC_NURSERY_BYTES_2": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "pbone@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "low": 16384,
-    "high": 16777216,
-    "n_buckets": 24,
-    "bug_numbers": [1528867],
-    "description": "Size of the GC nursery (bytes)"
-  },
-  "GC_PRETENURE_COUNT_2": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 100,
-    "n_buckets": 20,
-    "bug_numbers": [1293262, 1637318],
-    "description": "How many objects groups were selected for pretenuring by a minor GC"
-  },
   "GC_SLICE_DURING_IDLE": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox"],
@@ -1073,259 +688,6 @@
     "n_buckets": 50,
     "bug_numbers": [1372042],
     "description": "Percent of GC slice done during idle time"
-  },
-  "GC_BUDGET_OVERRUN": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 100000,
-    "n_buckets": 100,
-    "bug_numbers": [1381777],
-    "description": "How long a GC slice ran over its budget in microseconds"
-  },
-  "GC_NURSERY_PROMOTION_RATE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "high": 100,
-    "n_buckets": 50,
-    "bug_numbers": [1485299],
-    "description": "The percentage of nursery objects that were promoted to tenured heap."
-  },
-  "GC_TENURED_SURVIVAL_RATE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "high": 100,
-    "n_buckets": 50,
-    "bug_numbers": [1563755],
-    "description": "The percentage of tenured GC things that survived a collection."
-  },
-  "GC_MARK_RATE_2": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "low": 1000,
-    "high": 300000,
-    "n_buckets": 50,
-    "bug_numbers": [1475896, 1637318],
-    "description": "The number of objects marked per ms during GC."
-  },
-  "GC_TIME_BETWEEN_S": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 120,
-    "n_buckets": 50,
-    "bug_numbers": [1556467],
-    "description": "Time spent in between garbage collections for the main runtime (seconds)"
-  },
-  "GC_TIME_BETWEEN_SLICES_MS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 2000,
-    "n_buckets": 50,
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1556467],
-    "description": "Time spent in between garbage collections slice for the main runtime (ms)"
-  },
-  "GC_SLICE_COUNT": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 200,
-    "n_buckets": 50,
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1556467],
-    "description": "The number of slices in an incremental GC for the main runtime"
-  },
-  "GC_EFFECTIVENESS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "low": 1,
-    "high": 50000,
-    "n_buckets": 100,
-    "bug_numbers": [1580227],
-    "description": "GC 'effectiveness', the amount of memory freed divided by main-thread collection time (MB/s)"
-  },
-  "GC_PARALLEL_MARK": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "bug_numbers": [1861942],
-    "description": "Whether parallel marking was used for this collection"
-  },
-  "GC_PARALLEL_MARK_SPEEDUP": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "low": 50,
-    "high": 800,
-    "n_buckets": 50,
-    "bug_numbers": [1817741],
-    "description": "Ratio of total helper thread time spent marking to main thread time for parallel marking, scaled by 100."
-  },
-  "GC_PARALLEL_MARK_UTILIZATION": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "low": 1,
-    "high": 100,
-    "n_buckets": 50,
-    "bug_numbers": [1817741],
-    "description": "Ratio of helper thread time spent marking to total helper thread time for parallel marking."
-  },
-  "GC_PARALLEL_MARK_INTERRUPTIONS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "low": 1,
-    "high": 500,
-    "n_buckets": 50,
-    "bug_numbers": [1817741],
-    "description": "Number of interruptions/donations per slice during parallel marking."
-  },
-  "GC_TASK_START_DELAY_US": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dev-telemetry-gc-alerts@mozilla.org",
-      "jcoppeard@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "low": 1,
-    "high": 2000,
-    "n_buckets": 50,
-    "bug_numbers": [1817965],
-    "description": "Delay between queuing a GC task and the task starting."
-  },
-  "DESERIALIZE_BYTES": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1717631],
-    "low": 16,
-    "high": 2147483646,
-    "n_buckets": 100,
-    "description": "Size of deserialized data, in bytes",
-    "alert_emails": ["sfink@mozilla.com"]
-  },
-  "DESERIALIZE_ITEMS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1717631],
-    "kind": "exponential",
-    "high": 2147483646,
-    "n_buckets": 50,
-    "description": "Size of deserialized data, in items",
-    "alert_emails": ["sfink@mozilla.com"]
-  },
-  "DESERIALIZE_US": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1717631],
-    "high": 150000000,
-    "n_buckets": 100,
-    "description": "Time spent deserializing structured data",
-    "alert_emails": ["sfink@mozilla.com"]
-  },
-  "GEOLOCATION_ACCURACY_EXPONENTIAL": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "145",
-    "kind": "exponential",
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1507925],
-    "high": 100000,
-    "n_buckets": 50,
-    "description": "Geolocation results' accuracy radius in meters. Smaller radius is more accurate.",
-    "alert_emails": ["shong@mozilla.com"]
-  },
-  "GEOLOCATION_WIN8_SOURCE_IS_MLS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "145",
-    "kind": "boolean",
-    "releaseChannelCollection": "opt-out",
-    "description": "Geolocation on Win8 is either MLS or native"
-  },
-  "GEOLOCATION_OSX_SOURCE_IS_MLS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "145",
-    "kind": "boolean",
-    "releaseChannelCollection": "opt-out",
-    "description": "Geolocation on OS X is either MLS or CoreLocation"
   },
   "GPU_PROCESS_LAUNCH_TIME_MS_2": {
     "record_in_processes": ["main", "content"],
@@ -1603,17 +965,6 @@
     "n_buckets": 10,
     "description": "Time(ms) to purge dirty heap pages."
   },
-  "LOW_MEMORY_EVENTS_VIRTUAL": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["memshrink-telemetry-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1024,
-    "n_buckets": 21,
-    "description": "Number of low-virtual-memory events fired since last ping",
-    "bug_numbers": [711490, 1451005]
-  },
   "LOW_MEMORY_EVENTS_PHYSICAL": {
     "record_in_processes": ["main"],
     "products": ["firefox", "fennec"],
@@ -1624,17 +975,6 @@
     "n_buckets": 21,
     "description": "Number of low-physical-memory events fired since last ping",
     "bug_numbers": [711490, 1451005]
-  },
-  "LOW_MEMORY_EVENTS_COMMIT_SPACE": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["memshrink-telemetry-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1024,
-    "n_buckets": 21,
-    "description": "Number of low-commit-space events fired since last ping",
-    "bug_numbers": [1451005]
   },
   "PAGE_FAULTS_HARD": {
     "record_in_processes": ["main", "content"],
@@ -1653,8 +993,8 @@
       "memshrink-telemetry-alerts@mozilla.com",
       "pbone@mozilla.com"
     ],
-    "bug_numbers": [1829127, 1892149],
-    "expires_in_version": "142",
+    "bug_numbers": [1829127, 1892149, 1969170],
+    "expires_in_version": "152",
     "kind": "exponential",
     "low": 4096,
     "high": 8388608,
@@ -1669,8 +1009,8 @@
       "memshrink-telemetry-alerts@mozilla.com",
       "pbone@mozilla.com"
     ],
-    "bug_numbers": [1829127, 1892149],
-    "expires_in_version": "142",
+    "bug_numbers": [1829127, 1892149, 1969170],
+    "expires_in_version": "152",
     "kind": "exponential",
     "high": 16384,
     "n_buckets": 64,
@@ -1684,25 +1024,12 @@
       "memshrink-telemetry-alerts@mozilla.com",
       "pbone@mozilla.com"
     ],
-    "bug_numbers": [1829127, 1892149],
-    "expires_in_version": "142",
+    "bug_numbers": [1829127, 1892149, 1969170],
+    "expires_in_version": "152",
     "kind": "exponential",
     "high": 16384,
     "n_buckets": 64,
     "description": "Number of PHC slots allocated-then-freed",
-    "releaseChannelCollection": "opt-out"
-  },
-  "PROCESS_LIFETIME": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["pbone@mozilla.com"],
-    "bug_numbers": [1897060],
-    "expires_in_version": "142",
-    "kind": "exponential",
-    "low": 15,
-    "high": 86400,
-    "n_buckets": 24,
-    "description": "Average lifetime of a content process in seconds",
     "releaseChannelCollection": "opt-out"
   },
   "FONTLIST_INITOTHERFAMILYNAMES": {
@@ -1778,15 +1105,6 @@
     "n_values": 8,
     "description": "DirectWrite system fontlist initialization problem (1=GDI interop, 2=system font collection, 3=no fonts)"
   },
-  "GDI_INITFONTLIST_TOTAL": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 30000,
-    "n_buckets": 10,
-    "description": "gfxGDIFontList::InitFontList Total (ms)"
-  },
   "MAC_INITFONTLIST_TOTAL": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec"],
@@ -1813,14 +1131,6 @@
     "high": 40000,
     "n_buckets": 20,
     "description": "System font fallback, first call (ms)"
-  },
-  "SYSTEM_FONT_FALLBACK_SCRIPT": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 110,
-    "description": "System font fallback script"
   },
   "FONT_CACHE_HIT": {
     "record_in_processes": ["main", "content"],
@@ -1945,342 +1255,6 @@
     "description": "AVIF image decode speed (Kbytes/sec)",
     "bug_numbers": [1294490]
   },
-  "AVIF_DECODE_RESULT": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": [
-      "success",
-      "parse_error",
-      "no_primary_item",
-      "decode_error",
-      "size_overflow",
-      "out_of_memory",
-      "pipe_init_error",
-      "write_buffer_error",
-      "alpha_y_sz_mismatch",
-      "alpha_y_bpc_mismatch",
-      "ispe_mismatch",
-      "render_size_mismatch",
-      "frame_size_changed",
-      "invalid_cicp",
-      "no_samples",
-      "invalid_parse_status",
-      "missing_brand",
-      "ftyp_not_first",
-      "no_image",
-      "multiple_moov",
-      "no_moov",
-      "lsel_no_essential",
-      "a1op_no_essential",
-      "a1lx_essential",
-      "txform_no_essential",
-      "image_item_type",
-      "item_type_missing",
-      "construction_method",
-      "item_loc_not_found",
-      "no_item_data_box",
-      "ConvertYCbCr_failure",
-      "uncategorized"
-    ],
-    "description": "Decode result of AVIF image",
-    "bug_numbers": [1670827]
-  },
-  "AVIF_AOM_DECODE_ERROR": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": [
-      "error",
-      "mem_error",
-      "abi_mismatch",
-      "incapable",
-      "unsup_bitstream",
-      "unsup_feature",
-      "corrupt_frame",
-      "invalid_param"
-    ],
-    "description": "Error code from aom_codec_decode when decoding AVIF image",
-    "bug_numbers": [1690406]
-  },
-  "AVIF_DECODER": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["dav1d", "aom"],
-    "description": "Decoder of AVIF image",
-    "bug_numbers": [1670827]
-  },
-  "AVIF_YUV_COLOR_SPACE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["BT601", "BT709", "BT2020", "identity", "unknown"],
-    "description": "YUV color space of AVIF image",
-    "bug_numbers": [1670827]
-  },
-  "AVIF_BIT_DEPTH": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["color_8", "color_10", "color_12", "color_16", "unknown"],
-    "description": "Bits per pixel of AVIF image",
-    "bug_numbers": [1670827]
-  },
-  "AVIF_ALPHA": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["absent", "present"],
-    "description": "AVIF alpha plane",
-    "bug_numbers": [1696045]
-  },
-  "AVIF_COLR": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["nclx", "icc", "absent", "both"],
-    "description": "AVIF colour information type",
-    "bug_numbers": [1696045]
-  },
-  "AVIF_CICP_CP": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": [
-      "RESERVED",
-      "BT709",
-      "UNSPECIFIED",
-      "RESERVED_3",
-      "BT470M",
-      "BT470BG",
-      "BT601",
-      "SMPTE240",
-      "GENERIC_FILM",
-      "BT2020",
-      "XYZ",
-      "SMPTE431",
-      "SMPTE432",
-      "RESERVED_13",
-      "RESERVED_14",
-      "RESERVED_15",
-      "RESERVED_16",
-      "RESERVED_17",
-      "RESERVED_18",
-      "RESERVED_19",
-      "RESERVED_20",
-      "RESERVED_21",
-      "EBU3213",
-      "RESERVED_REST"
-    ],
-    "description": "AVIF CICP colour primaries",
-    "bug_numbers": [1696045]
-  },
-  "AVIF_CICP_TC": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": [
-      "RESERVED",
-      "BT709",
-      "UNSPECIFIED",
-      "RESERVED_3",
-      "BT470M",
-      "BT470BG",
-      "BT601",
-      "SMPTE240",
-      "LINEAR",
-      "LOG_100",
-      "LOG_100_SQRT10",
-      "IEC61966",
-      "BT_1361",
-      "SRGB",
-      "BT2020_10BIT",
-      "BT2020_12BIT",
-      "SMPTE2084",
-      "SMPTE428",
-      "HLG",
-      "RESERVED_REST"
-    ],
-    "description": "AVIF CICP transfer characteristics",
-    "bug_numbers": [1696045]
-  },
-  "AVIF_CICP_MC": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": [
-      "IDENTITY",
-      "BT709",
-      "UNSPECIFIED",
-      "RESERVED",
-      "FCC",
-      "BT470BG",
-      "BT601",
-      "SMPTE240",
-      "YCGCO",
-      "BT2020_NCL",
-      "BT2020_CL",
-      "SMPTE2085",
-      "CHROMAT_NCL",
-      "CHROMAT_CL",
-      "ICTCP",
-      "RESERVED_REST"
-    ],
-    "description": "AVIF CICP matrix coefficients",
-    "bug_numbers": [1696045]
-  },
-  "AVIF_ISPE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["valid", "absent", "bitstream_mismatch"],
-    "description": "AVIF spatial extents (image size)",
-    "bug_numbers": [1696045]
-  },
-  "AVIF_PIXI": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["valid", "absent", "bitstream_mismatch"],
-    "description": "AVIF pixel information (bits per channel)",
-    "bug_numbers": [1696045]
-  },
-  "AVIF_PASP": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["absent", "square", "nonsquare", "invalid"],
-    "description": "AVIF pixel aspect ratio",
-    "bug_numbers": [1745608]
-  },
-  "AVIF_MAJOR_BRAND": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["avif", "avis", "other"],
-    "description": "AVIF major brand",
-    "bug_numbers": [1745608]
-  },
-  "AVIF_SEQUENCE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["present", "absent"],
-    "description": "AVIF image sequence",
-    "bug_numbers": [1745608]
-  },
-  "AVIF_A1LX": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["present", "absent"],
-    "description": "AVIF AV1LayeredImageIndexingProperty (a1lx)",
-    "bug_numbers": [1745608]
-  },
-  "AVIF_A1OP": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["present", "absent"],
-    "description": "AVIF OperatingPointSelectorProperty (a1op)",
-    "bug_numbers": [1745608]
-  },
-  "AVIF_CLAP": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["present", "absent"],
-    "description": "AVIF CleanApertureBox (clap)",
-    "bug_numbers": [1745608]
-  },
-  "AVIF_GRID": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["present", "absent"],
-    "description": "AVIF AVIF grid-based image",
-    "bug_numbers": [1745608]
-  },
-  "AVIF_IPRO": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["present", "absent"],
-    "description": "AVIF ItemProtectionBox (ipro)",
-    "bug_numbers": [1745608]
-  },
-  "AVIF_LSEL": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["present", "absent"],
-    "description": "AVIF LayerSelectorProperty (lsel)",
-    "bug_numbers": [1745608]
-  },
   "KEYPRESS_PRESENT_LATENCY": {
     "record_in_processes": ["all"],
     "products": ["firefox"],
@@ -2381,24 +1355,24 @@
     "record_in_processes": ["main"],
     "products": ["firefox", "fennec"],
     "alert_emails": ["seceng-telemetry@mozilla.com"],
-    "expires_in_version": "138",
+    "expires_in_version": "150",
     "keyed": true,
-    "keys": ["known_text", "unknown"],
+    "keys": ["known_text", "unknown", "unknown_matched", "known_text_matched"],
     "kind": "enumerated",
     "n_values": 8,
     "releaseChannelCollection": "opt-out",
     "description": "Type of canvas fingerprinter detected (keyed by known_fingerprinting_text or unknown), 0 = none",
-    "bug_numbers": [1847990, 1912169]
+    "bug_numbers": [1847990, 1912169, 1946406]
   },
   "FONT_FINGERPRINTING_PER_TAB": {
     "record_in_processes": ["main"],
     "products": ["firefox", "fennec"],
     "alert_emails": ["seceng-telemetry@mozilla.com"],
-    "expires_in_version": "138",
+    "expires_in_version": "150",
     "kind": "boolean",
     "releaseChannelCollection": "opt-out",
     "description": "Whether a probable font fingerprinting attempt was detected",
-    "bug_numbers": [1847990, 1912169]
+    "bug_numbers": [1847990, 1912169, 1946406]
   },
   "TOTAL_CONTENT_PAGE_LOAD_TIME": {
     "record_in_processes": ["main", "content"],
@@ -2852,14 +1826,6 @@
     "keyed": true,
     "description": "The time between navigationStart and the first contentful paint of a foreground http or https root content document, in milliseconds. The contentful paint timestamp is taken during display list building and does not include rasterization or compositing of that paint. This is collected only on page load where the main document uses HTTP3. It is keyed based on whether a \"priority\" header has been received."
   },
-  "HTTP_PROXY_TYPE": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 8,
-    "description": "HTTP Proxy Type (none, http, socks)"
-  },
   "HTTP_TRANSACTION_IS_SSL": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec"],
@@ -2887,16 +1853,6 @@
     "kind": "boolean",
     "description": "Whether a HTTP transaction was routed via Alt-Svc or not."
   },
-  "HTTP_ALTSVC_ENTRIES_PER_HEADER": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "bug_numbers": [1499149],
-    "alert_emails": ["necko@mozilla.com", "ddamjanovic@mozilla.com"],
-    "kind": "enumerated",
-    "n_values": 5,
-    "description": "How many alt-svc productions were seen in a single Alt-Svc header"
-  },
   "HTTP_ALTSVC_MAPPING_CHANGED_TARGET": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec"],
@@ -2905,16 +1861,6 @@
     "alert_emails": ["necko@mozilla.com", "ddamjanovic@mozilla.com"],
     "kind": "boolean",
     "description": "Whether or not a new alt-svc mapping would change the target hostname of the existing mapping"
-  },
-  "HTTP_RESPONSE_STATUS_CODE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["smayya@mozilla.com"],
-    "bug_numbers": [1896350],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 12,
-    "description": "Http response status (0=200, 1=301, 2=302, 3=304, 4=307, 5=308, 6=400, 7=401, 8=403, 9=404, 10=500, 11=other)"
   },
   "HTTP_ONSTART_SUSPEND_TOTAL_TIME": {
     "record_in_processes": ["main", "content"],
@@ -3120,23 +2066,6 @@
     "bug_numbers": [1866739, 1858256],
     "description": "The upload throughput for http/3 requests larger than 100MB. Measured in megabits per second, Mbps."
   },
-  "NETWORK_RACE_CACHE_WITH_NETWORK_USAGE_2": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "alert_emails": ["necko@mozilla.com", "mnovotny@mozilla.com"],
-    "bug_numbers": [1377340],
-    "kind": "categorical",
-    "labels": [
-      "NetworkNoRace",
-      "CacheNoRace",
-      "NetworkRace",
-      "CacheRace",
-      "NetworkDelayedRace",
-      "CacheDelayedRace"
-    ],
-    "description": "Whether we raced network with the cache."
-  },
   "NETWORK_RACE_CACHE_WITH_NETWORK_SAVED_TIME": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec"],
@@ -3240,18 +2169,6 @@
     "high": 60000,
     "n_buckets": 100,
     "description": "The delay caused by the e10s back pressure suspension(ms)"
-  },
-  "NETWORK_HTTP_REDIRECT_TO_SCHEME": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1413512, 1567462],
-    "expires_in_version": "never",
-    "kind": "categorical",
-    "releaseChannelCollection": "opt-out",
-    "keyed": true,
-    "description": "Count of the HTTP redirection that triggered by top-level document or by subresource, keyed by the URL scheme redirected to.",
-    "labels": ["topLevel", "subresource"]
   },
   "NETWORK_ASYNC_OPEN_CHILD_TO_TRANSACTION_PENDING_EXP_MS": {
     "record_in_processes": ["content"],
@@ -3628,58 +2545,6 @@
     "n_buckets": 250,
     "description": "SPDY: Streams recevied per connection"
   },
-  "SPDY_CHUNK_RECVD": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["necko@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 100,
-    "description": "SPDY: Recvd Chunk Size (rounded to KB)"
-  },
-  "SPDY_SYN_SIZE": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["necko@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "low": 20,
-    "high": 20000,
-    "n_buckets": 50,
-    "description": "SPDY: SYN Frame Header Size"
-  },
-  "SPDY_SYN_RATIO": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["necko@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "high": 99,
-    "n_buckets": 20,
-    "description": "SPDY: SYN Frame Header Ratio (lower better)"
-  },
-  "SPDY_SYN_REPLY_SIZE": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["necko@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "low": 16,
-    "high": 20000,
-    "n_buckets": 50,
-    "description": "SPDY: SYN Reply Header Size"
-  },
-  "SPDY_SYN_REPLY_RATIO": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["necko@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "high": 99,
-    "n_buckets": 20,
-    "description": "SPDY: SYN Reply Header Ratio (lower better)"
-  },
   "SPDY_KBREAD_PER_CONN2": {
     "record_in_processes": ["main", "socket"],
     "products": ["firefox", "fennec"],
@@ -3701,16 +2566,6 @@
     "high": 5000,
     "n_buckets": 100,
     "description": "H2: Settings Max Streams parameter"
-  },
-  "SPDY_SETTINGS_IW": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["necko@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "H2: Settings Initial Window (rounded to KB)"
   },
   "SPDY_GOAWAY_LOCAL": {
     "record_in_processes": ["main", "socket"],
@@ -3741,116 +2596,6 @@
     "n_buckets": 75,
     "releaseChannelCollection": "opt-out",
     "description": "Size of continued H2 headers in bytes."
-  },
-  "HPACK_ELEMENTS_EVICTED_DECOMPRESSOR": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 256,
-    "n_buckets": 50,
-    "description": "HPACK: Number of items removed from dynamic table to make room for 1 new item",
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1296280]
-  },
-  "HPACK_BYTES_EVICTED_DECOMPRESSOR": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 8192,
-    "n_buckets": 50,
-    "description": "HPACK: Number of bytes removed from dynamic table to make room for 1 new item",
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1296280]
-  },
-  "HPACK_BYTES_EVICTED_RATIO_DECOMPRESSOR": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 256,
-    "n_buckets": 50,
-    "description": "HPACK: Ratio of bytes evicted to bytes added (* 100)",
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1296280]
-  },
-  "HPACK_PEAK_COUNT_DECOMPRESSOR": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1024,
-    "n_buckets": 50,
-    "description": "HPACK: peak number of items in the dynamic table",
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1296280]
-  },
-  "HPACK_PEAK_SIZE_DECOMPRESSOR": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 16384,
-    "n_buckets": 100,
-    "description": "HPACK: peak size in bytes of the table",
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1296280]
-  },
-  "HPACK_ELEMENTS_EVICTED_COMPRESSOR": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 256,
-    "n_buckets": 50,
-    "description": "HPACK: Number of items removed from dynamic table to make room for 1 new item",
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1296280]
-  },
-  "HPACK_BYTES_EVICTED_COMPRESSOR": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 8192,
-    "n_buckets": 50,
-    "description": "HPACK: Number of bytes removed from dynamic table to make room for 1 new item",
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1296280]
-  },
-  "HPACK_BYTES_EVICTED_RATIO_COMPRESSOR": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 256,
-    "n_buckets": 50,
-    "description": "HPACK: Ratio of bytes evicted to bytes added (* 100)",
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1296280]
-  },
-  "HPACK_PEAK_COUNT_COMPRESSOR": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1024,
-    "n_buckets": 50,
-    "description": "HPACK: peak number of items in the dynamic table",
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1296280]
-  },
-  "HPACK_PEAK_SIZE_COMPRESSOR": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 16384,
-    "n_buckets": 100,
-    "description": "HPACK: peak size in bytes of the table",
-    "alert_emails": ["necko@mozilla.com"],
-    "bug_numbers": [1296280]
   },
   "HTTP2_FAIL_BEFORE_SETTINGS": {
     "record_in_processes": ["main"],
@@ -4030,17 +2775,6 @@
     "n_buckets": 100,
     "description": "Time from submission to dispatch of HTTP2 transaction that has received a respone from a server that addretizes HTTP3 support (ms)"
   },
-  "HTTP_SAW_QUIC_ALT_PROTOCOL_2": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["necko@mozilla.com", "ddamjanovic@mozilla.com"],
-    "bug_numbers": [1605099],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "enumerated",
-    "n_values": 3,
-    "description": "Does a response has a h3(1), other quic(2) or non(0) alt-protocol advertisement."
-  },
   "HTTP3_CONNECTION_CLOSE_CODE_3": {
     "record_in_processes": ["main", "socket"],
     "products": ["firefox"],
@@ -4073,6 +2807,7 @@
     "record_in_processes": ["main", "socket"],
     "products": ["firefox", "fennec"],
     "expires_in_version": "never",
+    "releaseChannelCollection": "opt-in",
     "alert_emails": ["necko@mozilla.com", "ddamjanovic@mozilla.com"],
     "kind": "exponential",
     "high": 60000,
@@ -4730,19 +3465,6 @@
     "high": 1000,
     "n_buckets": 50
   },
-  "PAINT_BUILD_DISPLAYLIST_TIME": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": [
-      "gfx-telemetry-alerts@mozilla.com",
-      "mwoodrow@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "description": "Time spent in building displaylists in milliseconds",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50
-  },
   "PAINT_RASTERIZE_TIME": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec"],
@@ -5003,42 +3725,6 @@
     "n_buckets": 100,
     "releaseChannelCollection": "opt-out",
     "description": "Number of fully loaded (i.e., not pending from session restore) tabs opened across all windows, collected at most every 5 minutes whenever the user interacts with the browser in the following ways: open tab/window, page load, restoring a pending tab."
-  },
-  "STS_POLL_AND_EVENTS_CYCLE": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 60000,
-    "n_buckets": 1000,
-    "description": "The duraion of a socketThread cycle, including polls and pending events. (ms)"
-  },
-  "STS_POLL_CYCLE": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 60000,
-    "n_buckets": 1000,
-    "description": "The duration of poll. (ms)"
-  },
-  "STS_POLL_AND_EVENT_THE_LAST_CYCLE": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 60000,
-    "n_buckets": 1000,
-    "description": "The duraion of the socketThread cycle during shutdown, including polls and pending events. (ms)"
-  },
-  "STS_POLL_BLOCK_TIME": {
-    "record_in_processes": ["main", "socket"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 60000,
-    "n_buckets": 1000,
-    "description": "Time spent blocked on poll (ms)."
   },
   "PRCONNECT_BLOCKING_TIME_NORMAL": {
     "record_in_processes": ["main", "socket"],
@@ -5682,17 +4368,6 @@
     "keyed": true,
     "description": "What content type did we upgrade, and did it load successfully?"
   },
-  "PLACES_DATABASE_CORRUPTION_HANDLING_STAGE": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["mbonardo@mozilla.com", "fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 6,
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1356812],
-    "description": "PLACES: stage reached when trying to fix a database corruption , see Places::Database::eCorruptDBReplaceStatus"
-  },
   "PLACES_PAGES_COUNT": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec", "thunderbird"],
@@ -5804,17 +4479,6 @@
     "alert_emails": ["fx-search-telemetry@mozilla.com"],
     "bug_numbers": [1053467],
     "description": "The width dimension of the 'sizes' attribute for <link rel=icon>."
-  },
-  "PAGE_METADATA_SIZE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "high": 500,
-    "n_buckets": 10,
-    "alert_emails": ["najiang@mozilla.com", "activity-stream@mozilla.com"],
-    "bug_numbers": [1399880],
-    "description": "The size of the description and preview image url for page metadata (Bytes)"
   },
   "PLACES_SORTED_BOOKMARKS_PERC": {
     "record_in_processes": ["main", "content"],
@@ -6979,24 +5643,6 @@
     "bug_numbers": [1656994],
     "description": "Update: How much longer langpacks took to download than the app update in seconds."
   },
-  "THUNDERBIRD_GLODA_SIZE_MB": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "high": 1000,
-    "n_buckets": 40,
-    "description": "Gloda: size of global-messages-db.sqlite (MB)"
-  },
-  "THUNDERBIRD_INDEXING_RATE_MSG_PER_S": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "high": 100,
-    "n_buckets": 20,
-    "description": "Gloda: indexing rate (message/s)"
-  },
   "FX_TAB_CLOSE_TIME_ANIM_MS": {
     "record_in_processes": ["main"],
     "products": ["firefox", "fennec"],
@@ -7111,19 +5757,6 @@
     "bug_numbers": [1156592],
     "releaseChannelCollection": "opt-out",
     "description": "Firefox: If the spinner interstitial displays during tab switching, records the time in ms the graphic is visible"
-  },
-  "FX_TAB_SWITCH_SPINNER_VISIBLE_LONG_MS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["mconley@mozilla.com", "dothayer@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "low": 1000,
-    "high": 64000,
-    "n_buckets": 7,
-    "bug_numbers": [1301104],
-    "releaseChannelCollection": "opt-out",
-    "description": "Firefox: If the spinner interstitial displays during tab switching, records the time in ms the graphic is visible. This probe is similar to FX_TAB_SWITCH_SPINNER_VISIBLE_MS, but is for truly degenerate cases."
   },
   "FX_TAB_SWITCH_SPINNER_VISIBLE_TRIGGER": {
     "record_in_processes": ["main"],
@@ -7407,9 +6040,9 @@
   "PWMGR_IMPORT_LOGINS_FROM_FILE_CATEGORICAL": {
     "record_in_processes": ["main"],
     "products": ["firefox"],
-    "bug_numbers": [1688653, 1749882, 1777397, 1850888],
+    "bug_numbers": [1688653, 1749882, 1777397, 1850888, 1978988],
     "alert_emails": ["passwords-dev@mozilla.org"],
-    "expires_in_version": "144",
+    "expires_in_version": "150",
     "kind": "categorical",
     "labels": ["added", "modified", "error", "no_change"],
     "releaseChannelCollection": "opt-out",
@@ -7644,124 +6277,16 @@
     "n_values": 50,
     "description": "Session restore: Number of tabs restored eagerly in the session that has just been restored."
   },
-  "FX_URLBAR_MERINO_LATENCY_MS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com", "adw@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 30000,
-    "n_buckets": 50,
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1727799],
-    "description": "Firefox: Latency of the Merino source for quick suggest (ms)"
-  },
-  "FX_URLBAR_MERINO_LATENCY_WEATHER_MS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 30000,
-    "n_buckets": 50,
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1804536],
-    "description": "Firefox: Latency of Merino weather suggestions (ms)"
-  },
-  "FX_URLBAR_MERINO_RESPONSE": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com", "adw@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "categorical",
-    "labels": [
-      "success",
-      "timeout",
-      "network_error",
-      "http_error",
-      "no_suggestion"
-    ],
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1737923],
-    "description": "Firefox: Records whether each Merino fetch was successful or not. 'success' (0): The fetch completed without any error before the timeout elapsed. 'timeout' (1): The timeout elapsed before the fetch completed or otherwise failed. 'network_error' (2): The fetch failed due to a network error before the timeout elapsed. e.g., the user's network or the Merino server was down. 'http_error' (3): The fetch completed before the timeout elapsed but the server returned an error."
-  },
-  "FX_URLBAR_MERINO_RESPONSE_WEATHER": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "categorical",
-    "labels": [
-      "success",
-      "timeout",
-      "network_error",
-      "http_error",
-      "no_suggestion"
-    ],
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1804536],
-    "description": "For weather suggestions, this histogram is updated in addition to FX_URLBAR_MERINO_RESPONSE. The categories are the same."
-  },
-  "FX_URLBAR_ZERO_PREFIX_DWELL_TIME_MS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 60000,
-    "n_buckets": 50,
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1806765],
-    "description": "Firefox: Records how long the user is exposed to the zero-prefix results panel (ms)"
-  },
-  "FX_URLBAR_SELECTED_RESULT_METHOD": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["dzeber@mozilla.com", "fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": [
-      "enter",
-      "enterSelection",
-      "click",
-      "arrowEnterSelection",
-      "tabEnterSelection",
-      "rightClickEnter"
-    ],
-    "bug_numbers": [1334615],
-    "description": "The input method the user used to select a result in the urlbar. 'enter' => The user hit the Enter key on the heuristic result at index 0. 'enterSelection' => The user chose a non-heuristic result (in exotic ways) and then hit the Enter key. 'click' => The user clicked a result with the mouse. 'arrowEnterSelection' => The user chose a non-heuristic result using arrow keys and then hit the Enter key. 'tabEnterSelection' => The user chose a non-heuristic result using tab at least once and then hit the Enter key. 'rightClickEnter' => The user chose a non-heuristic result using right click and then hit the Enter key."
-  },
   "FX_SEARCHBAR_SELECTED_RESULT_METHOD": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec"],
-    "alert_emails": ["dzeber@mozilla.com"],
+    "alert_emails": ["fx-search-telemetry@mozilla.com"],
     "expires_in_version": "never",
     "releaseChannelCollection": "opt-out",
     "kind": "categorical",
     "labels": ["enter", "enterSelection", "click"],
     "bug_numbers": [1334615],
     "description": "The input method the user used to select a result in the searchbar. 'enter' => The user hit the Enter key without choosing a result in the popup. 'enterSelection' => The user chose a result and then hit the Enter key. 'click' => The user clicked a result with the mouse."
-  },
-  "FX_URLBAR_PROVIDER_CLIPBOARD_READ_TIME_MS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "137",
-    "kind": "exponential",
-    "low": 16,
-    "high": 5000,
-    "n_buckets": 8,
-    "bug_numbers": [1866710],
-    "releaseChannelCollection": "opt-out",
-    "description": "Time taken to read data from the clipboard (ms)"
-  },
-  "INNERWINDOWS_WITH_MUTATION_LISTENERS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "description": "Deleted or to-be-reused innerwindow which has had mutation event listeners."
   },
   "HTMLEDITORS_WITH_BEFOREINPUT_LISTENERS": {
     "record_in_processes": ["content"],
@@ -7782,16 +6307,6 @@
     "kind": "boolean",
     "releaseChannelCollection": "opt-out",
     "description": "Number of HTML editors whose dispatching beforeinput events are canceled"
-  },
-  "HTMLEDITORS_WITH_MUTATION_LISTENERS_WITHOUT_BEFOREINPUT_LISTENERS": {
-    "record_in_processes": ["content"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["mnakano.birchill@mozilla.com"],
-    "bug_numbers": [1668134, 1665530],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "releaseChannelCollection": "opt-out",
-    "description": "Number of HTML editors whose window or a node in it has had mutation event listeners, but has not had beforeinput event listeners"
   },
   "HTMLEDITORS_WITH_MUTATION_OBSERVERS_WITHOUT_BEFOREINPUT_LISTENERS": {
     "record_in_processes": ["content"],
@@ -7832,16 +6347,6 @@
     "expires_in_version": "default",
     "kind": "boolean",
     "description": "True when we had to wait for a pending preload on first access to localStorage data, false otherwise"
-  },
-  "RANGE_CHECKSUM_ERRORS": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["perf-telemetry-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 3000,
-    "n_buckets": 10,
-    "description": "Number of histograms with range checksum errors"
   },
   "TELEMETRY_ARCHIVE_DIRECTORIES_COUNT": {
     "record_in_processes": ["main"],
@@ -8228,14 +6733,6 @@
     "labels": ["UnknownEvent", "Expired", "ExtraKey", "Value", "Extra"],
     "description": "Number of event recording failures, by type of failure"
   },
-  "TELEMETRY_TEST_FLAG": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["telemetry-client-dev@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "flag",
-    "description": "a testing histogram; not meant to be touched"
-  },
   "TELEMETRY_TEST_COUNT": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec", "thunderbird"],
@@ -8302,15 +6799,6 @@
     "keyed": true,
     "description": "a testing histogram; not meant to be touched - initially not recording"
   },
-  "TELEMETRY_TEST_KEYED_FLAG": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["telemetry-client-dev@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "flag",
-    "keyed": true,
-    "description": "a testing histogram; not meant to be touched"
-  },
   "TELEMETRY_TEST_KEYED_COUNT": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec", "thunderbird"],
@@ -8376,44 +6864,6 @@
     "keyed": true,
     "labels": ["CommonLabel", "Label2", "Label3"],
     "bug_numbers": [1347216],
-    "description": "a testing histogram; not meant to be touched"
-  },
-  "TELEMETRY_TEST_RELEASE_OPTOUT": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["telemetry-client-dev@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "flag",
-    "releaseChannelCollection": "opt-out",
-    "description": "a testing histogram; not meant to be touched"
-  },
-  "TELEMETRY_TEST_RELEASE_OPTIN": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["telemetry-client-dev@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "flag",
-    "releaseChannelCollection": "opt-in",
-    "description": "a testing histogram; not meant to be touched"
-  },
-  "TELEMETRY_TEST_KEYED_RELEASE_OPTIN": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["telemetry-client-dev@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "flag",
-    "keyed": true,
-    "releaseChannelCollection": "opt-in",
-    "description": "a testing histogram; not meant to be touched"
-  },
-  "TELEMETRY_TEST_KEYED_RELEASE_OPTOUT": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["telemetry-client-dev@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "flag",
-    "keyed": true,
-    "releaseChannelCollection": "opt-out",
     "description": "a testing histogram; not meant to be touched"
   },
   "TELEMETRY_TEST_EXPONENTIAL": {
@@ -8522,24 +6972,6 @@
     "high": 10000,
     "n_buckets": 10,
     "keyed": true,
-    "bug_numbers": [1335343],
-    "description": "a testing histogram; not meant to be touched"
-  },
-  "TELEMETRY_TEST_FLAG_CONTENT_PROCESS": {
-    "record_in_processes": ["content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["telemetry-client-dev@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "flag",
-    "bug_numbers": [1335343],
-    "description": "a testing histogram; not meant to be touched"
-  },
-  "TELEMETRY_TEST_FLAG_MAIN_PROCESS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["telemetry-client-dev@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "flag",
     "bug_numbers": [1335343],
     "description": "a testing histogram; not meant to be touched"
   },
@@ -8710,6 +7142,29 @@
     "bug_numbers": [1907945],
     "description": "a testing histogram; not meant to be touched"
   },
+  "TELEMETRY_TEST_MIRROR_FOR_DUAL_LABELED_COUNTER": {
+    "record_in_processes": ["all"],
+    "products": ["firefox", "thunderbird"],
+    "releaseChannelCollection": "opt-out",
+    "alert_emails": ["telemetry-client-dev@mozilla.com"],
+    "expires_in_version": "never",
+    "kind": "categorical",
+    "keyed": true,
+    "labels": ["CommonLabel", "Label2", "Label3"],
+    "bug_numbers": [1973102],
+    "description": "a testing histogram; not meant to be touched"
+  },
+  "TELEMETRY_TEST_ANOTHER_MIRROR_FOR_DUAL_LABELED_COUNTER": {
+    "record_in_processes": ["all"],
+    "products": ["firefox", "thunderbird"],
+    "releaseChannelCollection": "opt-out",
+    "alert_emails": ["telemetry-client-dev@mozilla.com"],
+    "expires_in_version": "never",
+    "kind": "boolean",
+    "keyed": true,
+    "bug_numbers": [1973102],
+    "description": "a testing histogram; not meant to be touched"
+  },
   "SAFE_MODE_USAGE": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec"],
@@ -8750,13 +7205,6 @@
       "worklet_load"
     ],
     "description": "Whether the script load has a MIME type of ...?  (unknown, javaScript, image, audio, video, text_plain, text_csv, text_xml, app_octet_stream, app_xml, app_json, text_json, text_html, empty). Whether the script load is from ...?  (serviceworker_load, worker_load, importSript_load, script_load). Whether the script load is of ...?  (same_origin, CORS_origin, cross_origin)"
-  },
-  "NEWTAB_PAGE_ENABLED": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "default",
-    "kind": "boolean",
-    "description": "New tab page is enabled."
   },
   "NEWTAB_PAGE_PINNED_SITES_COUNT": {
     "record_in_processes": ["main", "content"],
@@ -8839,18 +7287,6 @@
     "description": "Records search counts for search access points. The format is: <engine-name>.<search-access-point>. For the urlbar when in search mode, the format is <engine name>.urlbar-searchmode. For the urlbar when an internal @engine shortcut is used, the format is: <engine-name>.alias.",
     "record_into_store": ["main", "account-ecosystem"]
   },
-  "SEARCH_SERVICE_INIT2_MS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 50,
-    "bug_numbers": [1832509],
-    "description": "Time (ms) it takes to initialize the search service"
-  },
   "SEARCH_SERVICE_COUNTRY_FETCH_TIME_MS": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec", "thunderbird"],
@@ -8869,54 +7305,6 @@
     "kind": "enumerated",
     "n_values": 8,
     "description": "Result of XHR request fetching the country-code. 0=SUCCESS, 1=SUCCESS_WITHOUT_DATA, 2=XHRTIMEOUT, 3=ERROR (rest reserved for finer-grained error codes later)"
-  },
-  "SEARCH_SERVICE_US_COUNTRY_MISMATCHED_TIMEZONE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "flag",
-    "description": "Set if the fetched country-code indicates US but the time-zone heuristic doesn't"
-  },
-  "SEARCH_SERVICE_US_TIMEZONE_MISMATCHED_COUNTRY": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "flag",
-    "description": "Set if the time-zone heuristic indicates US but the fetched country code doesn't"
-  },
-  "SEARCH_SERVICE_US_COUNTRY_MISMATCHED_PLATFORM_OSX": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "description": "If we are on OSX and either the OSX countryCode or the geoip countryCode indicates we are in the US, set to false if they both do or true otherwise"
-  },
-  "SEARCH_SERVICE_NONUS_COUNTRY_MISMATCHED_PLATFORM_OSX": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "description": "If we are on OSX and neither the OSX countryCode nor the geoip countryCode indicates we are in the US, set to false if they both agree on the value or true otherwise"
-  },
-  "SEARCH_SERVICE_US_COUNTRY_MISMATCHED_PLATFORM_WIN": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "description": "If we are on Windows and either the Windows countryCode or the geoip countryCode indicates we are in the US, set to false if they both do or true otherwise"
-  },
-  "SEARCH_SERVICE_NONUS_COUNTRY_MISMATCHED_PLATFORM_WIN": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "alert_emails": ["fx-search-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "description": "If we are on Windows and neither the Windows countryCode nor the geoip countryCode indicates we are in the US, set to false if they both agree on the value or true otherwise"
   },
   "SEARCH_SUGGESTIONS_LATENCY_MS": {
     "record_in_processes": ["main"],
@@ -9035,22 +7423,6 @@
     "n_buckets": 100,
     "description": "Time taken (in ms) to update the inspector during a page reload, starting from new-root event."
   },
-  "MEDIA_GMP_UPDATE_XML_FETCH_RESULT": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": [
-      "cert_pinning_ok",
-      "cert_pinning_fail",
-      "content_sig_ok",
-      "content_sig_fail"
-    ],
-    "description": "Reports if a Firefox succeeded or failed in fetching the GMP update.xml from balrog, and which method was used to verify the download.",
-    "bug_numbers": [1714621]
-  },
   "MEDIA_MP4_PARSE_SAMPLE_DESCRIPTION_ENTRIES_HAVE_MULTIPLE_CODECS": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec"],
@@ -9078,43 +7450,6 @@
     "kind": "enumerated",
     "n_values": 5,
     "description": "Counts the number of entries in the sample description box (stsd) for a track in an mp4. Recorded each time we process a track's metadata while parsing mp4s."
-  },
-  "MEDIA_AUDIO_INIT_FAILURE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": ["first", "other"],
-    "description": "Failure occurs when initializing the audio stream",
-    "bug_numbers": [1671714]
-  },
-  "MEDIA_AUDIO_BACKEND": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox"],
-    "alert_emails": ["media-alerts@mozilla.com"],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "categorical",
-    "labels": [
-      "unknown",
-      "audiounit",
-      "audiounit_rust",
-      "aaudio",
-      "opensl",
-      "wasapi",
-      "winmm",
-      "alsa",
-      "jack",
-      "oss",
-      "pulse",
-      "pulse_rust",
-      "sndio",
-      "sunaudio"
-    ],
-    "description": "The operating system audio backend",
-    "bug_numbers": [1671714, 1679745]
   },
   "MEDIA_SNIFFER_MP4_BRAND_PATTERN": {
     "record_in_processes": ["main", "content"],
@@ -10237,16 +8572,6 @@
     "n_buckets": 10000,
     "description": "The number of edges serialized into a heap snapshot."
   },
-  "DEVTOOLS_JAVASCRIPT_ERROR_DISPLAYED": {
-    "alert_emails": ["nicolas.b.pierron@mozilla.com"],
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "bug_numbers": [1255133, 1378449],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "keyed": true,
-    "description": "Records the key-identifiers of error messages when they are displayed in the webconsole of the debugger. Nothing should be recorded unless they are visible on the user screen."
-  },
   "DEVTOOLS_TOOLBOX_HOST": {
     "record_in_processes": ["main", "content"],
     "products": ["firefox", "fennec"],
@@ -10483,29 +8808,6 @@
     "kind": "enumerated",
     "n_values": 20,
     "description": "What was the result of the content signature verification? 0=valid, 1=invalid, 2=noCertChain, 3=createContextFailedWithOtherError, 4=expiredCert, 5=certNotValidYet, 6=buildCertChainFailed, 7=eeCertForWrongHost, 8=extractKeyError, 9=vfyContextError"
-  },
-  "CONTENT_SIGNATURE_VERIFICATION_ERRORS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["seceng-telemetry@mozilla.com"],
-    "bug_numbers": [1435713, 1862062],
-    "releaseChannelCollection": "opt-out",
-    "expires_in_version": "never",
-    "kind": "categorical",
-    "keyed": true,
-    "labels": [
-      "err0",
-      "err1",
-      "err2",
-      "err3",
-      "err4",
-      "err5",
-      "err6",
-      "err7",
-      "err8",
-      "err9"
-    ],
-    "description": "Result of the content signature verification keyed by application (certificate fingerprint). 0=valid, 1=invalid, 2=noCertChain, 3=createContextFailedWithOtherError, 4=expiredCert, 5=certNotValidYet, 6=buildCertChainFailed, 7=eeCertForWrongHost, 8=extractKeyError, 9=vfyContextError"
   },
   "NTLM_MODULE_USED_2": {
     "record_in_processes": ["main", "content"],
@@ -10910,17 +9212,6 @@
     "releaseChannelCollection": "opt-out",
     "description": "If certificate verification failed in a TLS handshake, what was the error? (see MapCertErrorToProbeValue in security/manager/ssl/SSLServerCertVerification.cpp and the values in security/pkix/include/pkix/Result.h)"
   },
-  "SSL_CT_POLICY_NON_COMPLIANT_CONNECTIONS_BY_CA_2": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["seceng-telemetry@mozilla.com", "dkeeler@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 256,
-    "bug_numbers": [1320567, 1909978],
-    "releaseChannelCollection": "opt-out",
-    "description": "Number of successfully established TLS connections NOT compliant with the Certificate Transparency Policy, by CA. See https://searchfox.org/mozilla-central/source/security/manager/ssl/RootHashes.inc for names of CAs. Bucket zero holds CAs not present in the list."
-  },
   "SSL_PERMANENT_CERT_ERROR_OVERRIDES": {
     "record_in_processes": ["main"],
     "products": ["firefox"],
@@ -10955,33 +9246,6 @@
     "releaseChannelCollection": "opt-out",
     "description": "Histogram of Signed Certificate Timestamps per SSL connection, from all sources (embedded / OCSP Stapling / TLS handshake). Bucket 0 counts the cases when no SCTs were received, or none were extracted due to parsing errors."
   },
-  "SSL_SCTS_VERIFICATION_STATUS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["seceng-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 10,
-    "bug_numbers": [1293231],
-    "releaseChannelCollection": "opt-out",
-    "description": "Verification status of Signed Certificate Timestamps received (0=Decoding error, 1=Valid SCT, 2=SCT from unknown log, 3=Invalid SCT signature, 4=SCT timestamp is in the future, 5=Valid SCT from a disqualified log)"
-  },
-  "CERT_OCSP_ENABLED": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["seceng-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "description": "Is OCSP fetching enabled? (pref security.OCSP.enabled)"
-  },
-  "CERT_OCSP_REQUIRED": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["seceng-telemetry@mozilla.com"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "description": "Is OCSP required when the cert has an OCSP URI? (pref security.OCSP.require)"
-  },
   "CERT_EV_STATUS": {
     "record_in_processes": ["main"],
     "products": ["firefox"],
@@ -10992,28 +9256,6 @@
     "kind": "enumerated",
     "n_values": 10,
     "description": "EV status of a certificate, recorded on each TLS connection. 0=invalid, 1=DV, 2=EV"
-  },
-  "CERT_VALIDATION_SUCCESS_BY_CA_2": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "expires_in_version": "never",
-    "alert_emails": ["seceng-telemetry@mozilla.com", "dkeeler@mozilla.com"],
-    "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1364159, 1369747, 1441550, 1909978],
-    "kind": "enumerated",
-    "n_values": 256,
-    "description": "Successful SSL server cert validations by CA (see RootHashes.inc for names of CAs)"
-  },
-  "CERT_PINNING_FAILURES_BY_CA_2": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": ["pinning@mozilla.org", "dkeeler@mozilla.com"],
-    "bug_numbers": [1862062, 1909978],
-    "releaseChannelCollection": "opt-out",
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 256,
-    "description": "Pinning failures by CA (see RootHashes.inc for names of CAs)"
   },
   "CERT_PINNING_RESULTS": {
     "record_in_processes": ["main"],
@@ -11067,24 +9309,6 @@
     "kind": "enumerated",
     "n_values": 4,
     "description": "Does enforcing a larger minimum RSA key size cause verification failures? 1 = no, 2 = yes, 3 = another error prevented finding a verified chain"
-  },
-  "WEAVE_START_COUNT": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "default",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 10,
-    "description": "The number of times a sync started in this session"
-  },
-  "WEAVE_COMPLETE_SUCCESS_COUNT": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "default",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 10,
-    "description": "The number of times a sync successfully completed in this session"
   },
   "WEBCRYPTO_EXTRACTABLE_IMPORT": {
     "record_in_processes": ["main", "content"],
@@ -11287,16 +9511,20 @@
       "StorageAccessAPI",
       "OpenerAfterUI",
       "Opener",
-      "Redirect"
+      "Redirect",
+      "RedirectTracker",
+      "Navigation",
+      "StorageGranted_CT",
+      "StorageAccessAPI_CT",
+      "OpenerAfterUI_CT",
+      "Opener_CT",
+      "Redirect_CT",
+      "RedirectTracker_CT",
+      "Navigation_CT"
     ],
-    "description": "A count of the granted storage access. ('StorageGranted' = There was a storage access granted, 'StorageAccessAPI' = the storage access was granted by the storage access API, 'OpenerAfterUserInteraction' = the storage access was granted due to the heuristic 'OpenerAfterUserInteraction', 'Opener' = the storage access was granted due to the heuristic 'Opener', 'Redirect' = the storage access was granted due to the heuristic 'Redirect'.) Note, StorageGranted is used as a baseline measurement.",
-    "alert_emails": [
-      "tihuang@mozilla.com",
-      "aedelstein@mozilla.com",
-      "senglehardt@mozilla.com",
-      "seceng-telemetry@mozilla.com"
-    ],
-    "bug_numbers": [1668199]
+    "description": "A count of the granted storage access. ('StorageGranted' = There was a storage access granted, 'StorageAccessAPI' = the storage access was granted by the storage access API, 'OpenerAfterUserInteraction' = the storage access was granted due to the heuristic 'OpenerAfterUserInteraction', 'Opener' = the storage access was granted due to the heuristic 'Opener', 'Redirect' = the storage access was granted due to the heuristic 'Redirect', 'RedirectTracker' = the storage access was granted due to the heuristic 'RedirectTracker'.) Note, StorageGranted is used as a baseline measurement, which should be the sum of all other measurements.",
+    "alert_emails": ["tihuang@mozilla.com", "seceng-telemetry@mozilla.com"],
+    "bug_numbers": [1668199, 1918127, 1940904]
   },
   "STORAGE_ACCESS_REMAINING_DAYS": {
     "record_in_processes": ["main"],
@@ -11844,44 +10072,6 @@
     "n_buckets": 20,
     "description": "Sanitize: Time it takes to sanitize the open windows list (ms). On Android, this is the time it takes to close all open tabs (ms)."
   },
-  "PWMGR_BLOCKLIST_NUM_SITES": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 100,
-    "n_buckets": 10,
-    "description": "The number of sites for which the user has explicitly rejected saving logins",
-    "alert_emails": ["loines@mozilla.com"],
-    "bug_numbers": [1454733, 1545172],
-    "releaseChannelCollection": "opt-out",
-    "record_into_store": ["main"]
-  },
-  "PWMGR_FORM_AUTOFILL_RESULT": {
-    "record_in_processes": ["content"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["seceng-telemetry@mozilla.com", "loines@mozilla.com"],
-    "bug_numbers": [1340021, 1545172],
-    "releaseChannelCollection": "opt-out",
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 20,
-    "description": "The result of auto-filling a login form. See http://mzl.la/1Mbs6jL for bucket descriptions.",
-    "record_into_store": ["main"]
-  },
-  "PWMGR_LOGIN_LAST_USED_DAYS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 750,
-    "n_buckets": 40,
-    "description": "Time in days each saved login was last used",
-    "alert_emails": ["loines@mozilla.com"],
-    "bug_numbers": [1454733, 1545172],
-    "releaseChannelCollection": "opt-out",
-    "record_into_store": ["main"]
-  },
   "PWMGR_LOGIN_PAGE_SAFETY": {
     "record_in_processes": ["content"],
     "products": ["firefox", "fennec"],
@@ -11902,41 +10092,6 @@
     "description": "The number of passwords generated when 'signon.improvedPasswordRules.enabled' is true. 0 = Password generated by default rules, 1 = Password generated by custom rules",
     "alert_emails": ["tgiles@mozilla.com", "passwords-dev@mozilla.com"],
     "bug_numbers": [1686071]
-  },
-  "PWMGR_NUM_PASSWORDS_PER_HOSTNAME": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec"],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "high": 21,
-    "n_buckets": 20,
-    "description": "The number of passwords per hostname",
-    "alert_emails": ["loines@mozilla.com"],
-    "bug_numbers": [1454733, 1545172],
-    "releaseChannelCollection": "opt-out",
-    "record_into_store": ["main"]
-  },
-  "PWMGR_NUM_SAVED_PASSWORDS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 750,
-    "n_buckets": 50,
-    "description": "Total number of saved logins, including those that cannot be decrypted",
-    "alert_emails": ["loines@mozilla.com"],
-    "bug_numbers": [1454733, 1545172],
-    "releaseChannelCollection": "opt-out",
-    "record_into_store": ["main"]
-  },
-  "PWMGR_NUM_HTTPAUTH_PASSWORDS": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 750,
-    "n_buckets": 50,
-    "description": "Number of HTTP Auth logins"
   },
   "PWMGR_PROMPT_REMEMBER_ACTION": {
     "record_in_processes": ["main"],
@@ -11962,17 +10117,6 @@
     "releaseChannelCollection": "opt-out",
     "record_into_store": ["main"]
   },
-  "PWMGR_SAVING_ENABLED": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "description": "Number of users who have password saving on globally",
-    "alert_emails": ["loines@mozilla.com"],
-    "bug_numbers": [1454733, 1545172],
-    "releaseChannelCollection": "opt-out",
-    "record_into_store": ["main"]
-  },
   "PWMGR_IS_USERNAME_ONLY_FORM": {
     "record_in_processes": ["content"],
     "products": ["firefox", "fennec"],
@@ -11994,13 +10138,6 @@
     "alert_emails": ["passwords-dev@mozilla.org"],
     "releaseChannelCollection": "opt-out",
     "description": "Elapsed time to detect whether a <form> element is a signup form."
-  },
-  "PWMGR_USERNAME_PRESENT": {
-    "record_in_processes": ["main"],
-    "products": ["firefox", "fennec", "thunderbird"],
-    "expires_in_version": "never",
-    "kind": "boolean",
-    "description": "Whether a saved login has a username"
   },
   "SLOW_SCRIPT_NOTICE_COUNT": {
     "record_in_processes": ["main", "content"],
@@ -12267,111 +10404,6 @@
     "n_values": 50,
     "description": "Compression ratio of WOFF2 data (%)"
   },
-  "JS_PAGELOAD_EXECUTION_MS": {
-    "record_in_processes": ["content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dpalmeiro@mozilla.com",
-      "perf-telemetry-alerts@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 60000,
-    "n_buckets": 100,
-    "bug_numbers": [1709139],
-    "description": "Time spent during page load executing Javascript in ms."
-  },
-  "JS_PAGELOAD_DELAZIFICATION_MS": {
-    "record_in_processes": ["content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dpalmeiro@mozilla.com",
-      "perf-telemetry-alerts@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 100,
-    "bug_numbers": [1709139],
-    "description": "Time spent during page load delazifying Javascript in ms."
-  },
-  "JS_PAGELOAD_XDR_ENCODING_MS": {
-    "record_in_processes": ["content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dpalmeiro@mozilla.com",
-      "perf-telemetry-alerts@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 100,
-    "bug_numbers": [1709139],
-    "description": "Time spent during page load XDR encoding Javascript in ms."
-  },
-  "JS_PAGELOAD_BASELINE_COMPILE_MS": {
-    "record_in_processes": ["content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dpalmeiro@mozilla.com",
-      "perf-telemetry-alerts@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 100,
-    "bug_numbers": [1709139],
-    "description": "Time spent during page load baseline compiling Javascript in ms."
-  },
-  "JS_PAGELOAD_GC_MS": {
-    "record_in_processes": ["content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dpalmeiro@mozilla.com",
-      "perf-telemetry-alerts@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 100,
-    "bug_numbers": [1709139],
-    "description": "Time spent during page load in the GC in ms."
-  },
-  "JS_PAGELOAD_PROTECT_MS": {
-    "record_in_processes": ["content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dpalmeiro@mozilla.com",
-      "perf-telemetry-alerts@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 100,
-    "bug_numbers": [1709139],
-    "description": "Time spent during page load protecting JIT executable memory."
-  },
-  "JS_PAGELOAD_PARSE_MS": {
-    "record_in_processes": ["content"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "dpalmeiro@mozilla.com",
-      "perf-telemetry-alerts@mozilla.com"
-    ],
-    "expires_in_version": "never",
-    "releaseChannelCollection": "opt-out",
-    "kind": "exponential",
-    "high": 10000,
-    "n_buckets": 100,
-    "bug_numbers": [1709139],
-    "description": "Time spent during page load syntax parsing JS scripts on the main thread in ms."
-  },
   "DOM_SCRIPT_LOADING_SOURCE": {
     "record_in_processes": ["content"],
     "products": ["firefox", "fennec"],
@@ -12450,20 +10482,6 @@
     "kind": "enumerated",
     "n_values": 10,
     "description": "Media decoder backend (0=WMF Software, 1=DXVA2D3D9, 2=DXVA2D3D11)"
-  },
-  "SANDBOX_HAS_USER_NAMESPACES": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "gcp@mozilla.com",
-      "jld@mozilla.com",
-      "alissy@mozilla.com"
-    ],
-    "bug_numbers": [1098428, 1370578, 1461546, 1464220, 1885704],
-    "expires_in_version": "145",
-    "releaseChannelCollection": "opt-out",
-    "kind": "boolean",
-    "description": "Whether our process succedeed in creating a user namespace"
   },
   "SANDBOX_REJECTED_SYSCALLS": {
     "record_in_processes": ["main", "content"],
@@ -12664,28 +10682,6 @@
     "high": 5000,
     "n_buckets": 50,
     "description": "The time, in percentage of a vsync interval, spent from beginning a paint in the content process until that frame is presented in the compositor by WebRender, excluding time spent uploading any content"
-  },
-  "CONTENT_FRAME_TIME_REASON": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "gfx-telemetry-alerts@mozilla.com",
-      "mwoodrow@mozilla.com"
-    ],
-    "bug_numbers": [1510853, 1584109],
-    "expires_in_version": "never",
-    "kind": "categorical",
-    "description": "The reason that CONTENT_FRAME_TIME recorded a slow (>200) result, if any.",
-    "labels": [
-      "OnTime",
-      "NoVsync",
-      "MissedComposite",
-      "SlowComposite",
-      "MissedCompositeMid",
-      "MissedCompositeLong",
-      "MissedCompositeLow",
-      "NoVsyncNoId"
-    ]
   },
   "CONTENT_SMALL_PAINT_PHASE_WEIGHT_PARTIAL": {
     "record_in_processes": ["main", "content"],
@@ -13009,9 +11005,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1483002, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958154
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 60000,
@@ -13025,9 +11021,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1297167, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958168
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 50000,
@@ -13040,9 +11036,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1483002, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958154
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 50000,
@@ -13056,9 +11052,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1297167, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958168
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "categorical",
     "labels": ["popupShown", "clearAfterHover", "clearAfterMousedown"],
     "releaseChannelCollection": "opt-out",
@@ -13070,9 +11066,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1483002, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958168
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "categorical",
     "labels": ["popupShown", "clearAfterHover", "clearAfterMousedown"],
     "releaseChannelCollection": "opt-out",
@@ -13083,8 +11079,8 @@
     "record_in_processes": ["main"],
     "products": ["firefox"],
     "alert_emails": ["addons-dev-internal@mozilla.com"],
-    "bug_numbers": [1803363, 1850890, 1881406],
-    "expires_in_version": "138",
+    "bug_numbers": [1803363, 1850890, 1881406, 1946276, 1984461],
+    "expires_in_version": "155",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 100000,
@@ -13095,8 +11091,8 @@
     "record_in_processes": ["main"],
     "products": ["firefox"],
     "alert_emails": ["addons-dev-internal@mozilla.com"],
-    "bug_numbers": [1803363, 1850890, 1881406],
-    "expires_in_version": "138",
+    "bug_numbers": [1803363, 1850890, 1881406, 1946276, 1984461],
+    "expires_in_version": "155",
     "kind": "exponential",
     "high": 50000000,
     "n_buckets": 50,
@@ -13106,8 +11102,8 @@
     "record_in_processes": ["main"],
     "products": ["firefox"],
     "alert_emails": ["addons-dev-internal@mozilla.com"],
-    "bug_numbers": [1803363, 1850890, 1881406],
-    "expires_in_version": "138",
+    "bug_numbers": [1803363, 1850890, 1881406, 1946276, 1984461],
+    "expires_in_version": "155",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 100000,
@@ -13118,8 +11114,8 @@
     "record_in_processes": ["main"],
     "products": ["firefox"],
     "alert_emails": ["addons-dev-internal@mozilla.com"],
-    "bug_numbers": [1803363, 1850890, 1881406],
-    "expires_in_version": "138",
+    "bug_numbers": [1803363, 1850890, 1881406, 1946276, 1984461],
+    "expires_in_version": "155",
     "kind": "exponential",
     "high": 50000000,
     "n_buckets": 50,
@@ -13129,8 +11125,8 @@
     "record_in_processes": ["main"],
     "products": ["firefox"],
     "alert_emails": ["addons-dev-internal@mozilla.com"],
-    "bug_numbers": [1803363, 1850890, 1881406],
-    "expires_in_version": "138",
+    "bug_numbers": [1803363, 1850890, 1881406, 1946276, 1984461],
+    "expires_in_version": "155",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 100000,
@@ -13141,8 +11137,8 @@
     "record_in_processes": ["main"],
     "products": ["firefox"],
     "alert_emails": ["addons-dev-internal@mozilla.com"],
-    "bug_numbers": [1803363, 1850890, 1881406],
-    "expires_in_version": "138",
+    "bug_numbers": [1803363, 1850890, 1881406, 1946276, 1984461],
+    "expires_in_version": "155",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 100000,
@@ -13165,8 +11161,8 @@
     "record_in_processes": ["main"],
     "products": ["firefox"],
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
-    "bug_numbers": [1787940, 1817103, 1861303, 1912170],
-    "expires_in_version": "140",
+    "bug_numbers": [1787940, 1817103, 1861303, 1912170, 1958154],
+    "expires_in_version": "147",
     "kind": "exponential",
     "keyed": true,
     "releaseChannelCollection": "opt-out",
@@ -13178,8 +11174,8 @@
     "record_in_processes": ["main"],
     "products": ["firefox"],
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
-    "bug_numbers": [1787940, 1817103, 1861303, 1912170],
-    "expires_in_version": "140",
+    "bug_numbers": [1787940, 1817103, 1861303, 1912170, 1958168],
+    "expires_in_version": "147",
     "kind": "categorical",
     "labels": [
       "suspend",
@@ -13199,8 +11195,8 @@
     "record_in_processes": ["main"],
     "products": ["firefox"],
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
-    "bug_numbers": [1787940, 1817103, 1861303, 1912170],
-    "expires_in_version": "140",
+    "bug_numbers": [1787940, 1817103, 1861303, 1912170, 1958168],
+    "expires_in_version": "147",
     "kind": "categorical",
     "labels": [
       "suspend",
@@ -13235,9 +11231,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1483002, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958154
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 50000,
@@ -13263,9 +11259,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1483002, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958154
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 50000,
@@ -13279,9 +11275,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1297167, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958168
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 50000,
@@ -13294,9 +11290,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1483002, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958154
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 50000,
@@ -13310,9 +11306,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1465120, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958168
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 50000,
@@ -13325,9 +11321,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1483002, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958154
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 50000,
@@ -13341,9 +11337,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1465120, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958168
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 50000,
@@ -13356,9 +11352,9 @@
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
     "bug_numbers": [
       1483002, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958154
     ],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "exponential",
     "releaseChannelCollection": "opt-out",
     "high": 50000,
@@ -13371,10 +11367,10 @@
     "products": ["firefox", "fennec"],
     "bug_numbers": [
       1465129, 1513556, 1578225, 1623315, 1666980, 1706839, 1745271, 1777402,
-      1811155, 1861303, 1912170
+      1811155, 1861303, 1912170, 1958154
     ],
     "alert_emails": ["addons-dev-internal@mozilla.com", "lgreco@mozilla.com"],
-    "expires_in_version": "140",
+    "expires_in_version": "147",
     "kind": "categorical",
     "labels": ["success", "failure"],
     "releaseChannelCollection": "opt-out",
@@ -13423,88 +11419,6 @@
     "kind": "enumerated",
     "n_values": 20,
     "description": "Cumulative no. bookmark of searches performed before selecting a link."
-  },
-  "WEBVR_USERS_VIEW_IN": {
-    "record_in_processes": ["main", "gpu", "content"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["dmu@mozilla.com"],
-    "bug_numbers": [1306156],
-    "expires_in_version": "never",
-    "kind": "enumerated",
-    "n_values": 3,
-    "releaseChannelCollection": "opt-out",
-    "description": "The amount of sessions who view VR content in: 2D=0, Oculus=1, OpenVR=2."
-  },
-  "WEBVR_TIME_SPENT_VIEWING_IN_2D": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["dmu@mozilla.com"],
-    "bug_numbers": [1306156],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1200000,
-    "n_buckets": 100,
-    "releaseChannelCollection": "opt-out",
-    "description": "The amount of time spent(ms) of a session for viewing VR content in 2D."
-  },
-  "WEBVR_TIME_SPENT_VIEWING_IN_OCULUS": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["dmu@mozilla.com"],
-    "bug_numbers": [1306156],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1200000,
-    "n_buckets": 100,
-    "releaseChannelCollection": "opt-out",
-    "description": "The amount of time spent(ms) of a session for viewing content in Oculus."
-  },
-  "WEBVR_TIME_SPENT_VIEWING_IN_OPENVR": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["dmu@mozilla.com"],
-    "bug_numbers": [1306156],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1200000,
-    "n_buckets": 100,
-    "releaseChannelCollection": "opt-out",
-    "description": "The amount of time spent(ms) of a session for viewing content in OpenVR."
-  },
-  "WEBVR_DROPPED_FRAMES_IN_OCULUS": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["dmu@mozilla.com"],
-    "bug_numbers": [1392476],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "high": 200,
-    "n_buckets": 100,
-    "releaseChannelCollection": "opt-out",
-    "description": "The average number of dropped frames per sec in Oculus, sent when user exits WebVR content."
-  },
-  "WEBVR_DROPPED_FRAMES_IN_OPENVR": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["dmu@mozilla.com"],
-    "bug_numbers": [1392476],
-    "expires_in_version": "never",
-    "kind": "linear",
-    "high": 200,
-    "n_buckets": 100,
-    "releaseChannelCollection": "opt-out",
-    "description": "The average number of dropped frames per sec in OpenVR, sent when user exits WebVR content."
-  },
-  "WEBXR_API_MODE": {
-    "record_in_processes": ["main", "content"],
-    "products": ["firefox", "fennec"],
-    "alert_emails": ["fxr-telemetry@mozilla.com", "dmu@mozilla.com"],
-    "bug_numbers": [1635872],
-    "expires_in_version": "never",
-    "kind": "categorical",
-    "releaseChannelCollection": "opt-out",
-    "labels": ["WebXR", "WebVR"],
-    "description": "Determine what API users use to enter the web immersive mode."
   },
   "URLCLASSIFIER_UI_EVENTS": {
     "record_in_processes": ["main", "content"],
@@ -13572,141 +11486,6 @@
     "releaseChannelCollection": "opt-out",
     "description": "Whether bfcache is used when loading a page from session history"
   },
-  "WR_GPU_WAIT_TIME": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": ["gfx-telemetry-alerts@mozilla.com"],
-    "bug_numbers": [1772216],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "The time spent waiting for the GPU to complete previously issued drawing commands in milliseconds"
-  },
-  "WR_RENDERER_TIME": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": ["gfx-telemetry-alerts@mozilla.com"],
-    "bug_numbers": [1772223],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "releaseChannelCollection": "opt-out",
-    "n_buckets": 50,
-    "description": "The time spent by WebRender in the Renderer in milliseconds."
-  },
-  "WR_RENDERER_TIME_NO_SC_MS": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": ["gfx-telemetry-alerts@mozilla.com"],
-    "bug_numbers": [1784286],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "releaseChannelCollection": "opt-out",
-    "n_buckets": 50,
-    "description": "The time spent by WebRender in the Renderer in milliseconds for frames with no shader compilation."
-  },
-  "WR_SCENEBUILD_TIME": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "gfx-telemetry-alerts@mozilla.com",
-      "jmuizelaar@mozilla.com"
-    ],
-    "bug_numbers": [1470901, 1584109],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "WebRender scene build time in milliseconds"
-  },
-  "WR_SCENESWAP_TIME": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "gfx-telemetry-alerts@mozilla.com",
-      "jmuizelaar@mozilla.com"
-    ],
-    "bug_numbers": [1470901, 1584109],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "WebRender scene swap time in miliseconds"
-  },
-  "WR_FRAMEBUILD_TIME": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "gfx-telemetry-alerts@mozilla.com",
-      "jmuizelaar@mozilla.com"
-    ],
-    "bug_numbers": [1470901, 1584109],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "WebRender render time in milliseconds"
-  },
-  "WR_RASTERIZE_GLYPHS_TIME": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": [
-      "gfx-telemetry-alerts@mozilla.com",
-      "jmuizelaar@mozilla.com"
-    ],
-    "bug_numbers": [],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 500,
-    "n_buckets": 50,
-    "description": "Time taken by WebRender to rasterize a set of glyphs"
-  },
-  "WR_RASTERIZE_BLOBS_TIME": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": ["gfx-telemetry-alerts@mozilla.com"],
-    "bug_numbers": [1770974],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 500,
-    "n_buckets": 50,
-    "description": "Time taken by WebRender to rasterize blobs"
-  },
-  "WR_TEXTURE_CACHE_UPDATE_TIME": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": ["gfx-telemetry-alerts@mozilla.com"],
-    "bug_numbers": [1772223],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "Time taken by WebRender to update the texture cache in milliseconds."
-  },
-  "WR_TIME_TO_FRAME_BUILD_MS": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": ["gfx-telemetry-alerts@mozilla.com"],
-    "bug_numbers": [1778395],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "Time elapsed (in milliseconds) between the construction of a transaction and the associated frame build beginning."
-  },
-  "WR_TIME_TO_RENDER_START_MS": {
-    "record_in_processes": ["main", "gpu"],
-    "products": ["firefox"],
-    "alert_emails": ["gfx-telemetry-alerts@mozilla.com"],
-    "bug_numbers": [1778395],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "Time elapsed (in milliseconds) between the construction of a frame and the start of rendering."
-  },
   "QM_QUOTA_INFO_LOAD_TIME_V0": {
     "record_in_processes": ["main"],
     "products": ["firefox", "fennec"],
@@ -13717,7 +11496,7 @@
     "high": 180000,
     "n_buckets": 60,
     "releaseChannelCollection": "opt-out",
-    "alert_emails": ["ttung@mozilla.com", "storage-telemetry@mozilla.com"],
+    "alert_emails": ["jan.varga@gmail.com", "storage-telemetry@mozilla.com"],
     "description": "Time (ms) for the QuotaManager to load quota information. Keyed by conditions during quota info loading, see RecordTimeDeltaHelper::Run in https://searchfox.org/mozilla-central/source/dom/quota/ActorsParent.cpp"
   },
   "QM_FIRST_INITIALIZATION_ATTEMPT": {
@@ -13728,7 +11507,7 @@
     "kind": "boolean",
     "keyed": true,
     "releaseChannelCollection": "opt-out",
-    "alert_emails": ["ttung@mozilla.com", "storage-telemetry@mozilla.com"],
+    "alert_emails": ["jan.varga@gmail.com", "storage-telemetry@mozilla.com"],
     "description": "True if the first initialization attempt succeeded, keyed by the initialization type."
   },
   "QM_SHUTDOWN_TIME_V0": {
@@ -13741,7 +11520,7 @@
     "high": 60000,
     "n_buckets": 60,
     "releaseChannelCollection": "opt-out",
-    "alert_emails": ["jvarga@mozilla.com", "storage-telemetry@mozilla.com"],
+    "alert_emails": ["jan.varga@gmail.com", "storage-telemetry@mozilla.com"],
     "description": "Time (ms) for the QuotaManager to shutdown. Keyed by conditions during shutdown, see RecordTimeDeltaHelper::Run in https://searchfox.org/mozilla-central/source/dom/quota/ActorsParent.cpp"
   },
   "GV_PAGE_LOAD_PROGRESS_MS": {
@@ -13949,32 +11728,6 @@
     "description": "Input device that triggered the zoom gesture (InputData::PinchGestureSource)",
     "releaseChannelCollection": "opt-out"
   },
-  "AUTOFILL_PROFILE_NUM_USES": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "How many times each saved autofill profile(address or credit card) has ever been autofilled. Rewritten after each autofill; always contains one entry per each count of uses. Example: If user has 3 cards, and he used 2 of them 5 times, and one of them 3 times, the value will be: `{3: 1, 5: 2}.",
-    "alert_emails": ["autofill@lists.mozilla.org", "passwords-dev@mozilla.org"],
-    "bug_numbers": [1653073, 1656355],
-    "releaseChannelCollection": "opt-out",
-    "keyed": true,
-    "keys": ["credit_card", "address"]
-  },
-  "CREDITCARD_NUM_USES": {
-    "record_in_processes": ["main"],
-    "products": ["firefox"],
-    "expires_in_version": "never",
-    "kind": "exponential",
-    "high": 1000,
-    "n_buckets": 50,
-    "description": "How many times each saved credit card has ever been autofilled. Rewritten after each autofill; always contains one entry per each count of uses. Example: If user has 3 cards, and he used 2 of them 5 times, and one of them 3 times, the value will be: `{3: 1, 5: 2}.",
-    "alert_emails": ["jmathies@mozilla.com", "chsiang@mozilla.com"],
-    "bug_numbers": [1653073, 1656355],
-    "releaseChannelCollection": "opt-out"
-  },
   "SQLITE_STORE_OPEN": {
     "record_in_processes": ["main"],
     "products": ["firefox"],
@@ -13983,10 +11736,9 @@
     "kind": "categorical",
     "keyed": true,
     "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1635489],
+    "bug_numbers": [1635489, 1977614],
     "description": "The result of attempting to open a sqlite file.",
     "labels": [
-      "success",
       "failure",
       "access",
       "diskio",
@@ -14004,10 +11756,9 @@
     "kind": "categorical",
     "keyed": true,
     "releaseChannelCollection": "opt-out",
-    "bug_numbers": [1635489],
+    "bug_numbers": [1635489, 1977614],
     "description": "The result of attempting to query a sqlite file.",
     "labels": [
-      "success",
       "failure",
       "access",
       "diskio",
@@ -14277,6 +12028,7 @@
       "OTHER",
       "FILTERED_FETCH",
       "BLOCKED_FETCH",
+      "JSON",
       "SCRIPT",
       "IMAGE",
       "STYLESHEET",

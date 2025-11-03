@@ -2,10 +2,9 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import json
-
 from marionette_driver.by import By
 from marionette_harness import MarionetteTestCase
+from mozfile import json
 
 vertical_parent_id = "vertical-tabs"
 horizontal_parent_id = "TabsToolbar-customization-target"
@@ -56,12 +55,12 @@ class TestInitializeVerticalTabs(MarionetteTestCase):
         if orientation == "vertical":
             self.assertEqual(
                 h_collapsed,
-                "true",
+                "",
                 "Horizontal tab strip has expected collapsed attribute value",
             )
             self.assertEqual(
                 v_collapsed,
-                "false",
+                None,
                 "Vertical tab strip has expected collapsed attribute value",
             )
 
@@ -78,7 +77,7 @@ class TestInitializeVerticalTabs(MarionetteTestCase):
         else:
             self.assertEqual(
                 v_collapsed,
-                "true",
+                "",
                 "Vertical tab strip has expected collapsed attribute value",
             )
 
@@ -216,3 +215,50 @@ class TestInitializeVerticalTabs(MarionetteTestCase):
             "panic-button",
             msg="The customization was preserved after restarting in horizontal tabs mode",
         )
+
+    def test_preserve_visibility_pref_after_restart(self):
+        fixture_prefs = {
+            "sidebar.revamp": True,
+            "sidebar.verticalTabs": True,
+            "sidebar.visibility": "hide-sidebar",
+        }
+        self.restart_with_prefs(
+            {
+                **fixture_prefs,
+                customization_pref: None,
+                snapshot_pref: None,
+            }
+        )
+
+        pref_value = self.marionette.execute_script(
+            """
+            return Services.prefs.getStringPref("sidebar.visibility", null);
+        """
+        )
+        self.assertEqual(pref_value, "hide-sidebar")
+
+        # Restart with no user visibility pref. We should get the default for vertical tabs
+        # which is always-show
+        fixture_prefs["sidebar.visibility"] = None
+        self.restart_with_prefs(fixture_prefs)
+
+        pref_value = self.marionette.execute_script(
+            """
+            return Services.prefs.getStringPref("sidebar.visibility", null);
+        """
+        )
+        self.assertEqual(pref_value, "always-show")
+
+        # Restart with vertical tabs disabled. We should get the default for horizontal tabs
+        # which is hide-sidebar
+
+        fixture_prefs["sidebar.visibility"] = None
+        fixture_prefs["sidebar.verticalTabs"] = False
+        self.restart_with_prefs(fixture_prefs)
+
+        pref_value = self.marionette.execute_script(
+            """
+            return Services.prefs.getStringPref("sidebar.visibility", null);
+        """
+        )
+        self.assertEqual(pref_value, "hide-sidebar")

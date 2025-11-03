@@ -13,15 +13,17 @@
 #include "gfxFontConstants.h"
 #include "gfxPlatformMac.h"
 #include "nsCSSColorUtils.h"
+#include "nsAppShell.h"
 #include "mozilla/FontPropertyTypes.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/StaticPrefs_widget.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/AccessibleMetrics.h"
 #include "mozilla/widget/WidgetMessageUtils.h"
 #include "mozilla/MacStringHelpers.h"
 
 #import <Cocoa/Cocoa.h>
 #import <Carbon/Carbon.h>
+#import <Accessibility/Accessibility.h>
 #import <AppKit/NSColor.h>
 
 // This must be included last:
@@ -47,16 +49,10 @@ void nsLookAndFeel::EnsureInit() {
   NS_OBJC_BEGIN_TRY_ABORT_BLOCK
 
   mInitialized = true;
-  NSWindow* window =
-      [[NSWindow alloc] initWithContentRect:NSZeroRect
-                                  styleMask:NSWindowStyleMaskTitled
-                                    backing:NSBackingStoreBuffered
-                                      defer:NO];
-  auto release = MakeScopeExit([&] { [window release]; });
-
-  mRtl = window.windowTitlebarLayoutDirection ==
-         NSUserInterfaceLayoutDirectionRightToLeft;
-  mTitlebarHeight = std::ceil(window.frame.size.height);
+  // Ensure GeckoNSApplication is instantiated before creating a window,
+  // otherwise we might instantiate the wrong application class, causing
+  // exceptions to be thrown elsewhere.
+  [GeckoNSApplication sharedApplication];
 
   RecordTelemetry();
 
@@ -263,7 +259,6 @@ nsresult nsLookAndFeel::NativeGetColor(ColorID aID, ColorScheme aScheme,
                                             : NS_RGB(0xF0, 0xF0, 0xF0);
       break;
     case ColorID::Threedlightshadow:
-    case ColorID::Buttonborder:
     case ColorID::MozDisabledfield:
       aColor = aScheme == ColorScheme::Dark ? *GenericDarkColor(aID)
                                             : NS_RGB(0xDA, 0xDA, 0xDA);
@@ -320,7 +315,6 @@ nsresult nsLookAndFeel::NativeGetColor(ColorID aID, ColorScheme aScheme,
       break;
     case ColorID::MozColheader:
     case ColorID::MozColheaderhover:
-    case ColorID::MozEventreerow:
       // Background color of even list rows.
       aColor =
           GetColorFromNSColor(NSColor.controlAlternatingRowBackgroundColors[0]);
@@ -330,10 +324,10 @@ nsresult nsLookAndFeel::NativeGetColor(ColorID aID, ColorScheme aScheme,
       aColor =
           GetColorFromNSColor(NSColor.controlAlternatingRowBackgroundColors[1]);
       break;
-    case ColorID::MozNativehyperlinktext:
+    case ColorID::Linktext:
       aColor = GetColorFromNSColor(NSColor.linkColor);
       break;
-    case ColorID::MozNativevisitedhyperlinktext:
+    case ColorID::Visitedtext:
       aColor = GetColorFromNSColor(NSColor.systemPurpleColor);
       break;
     case ColorID::MozHeaderbartext:
@@ -351,6 +345,7 @@ nsresult nsLookAndFeel::NativeGetColor(ColorID aID, ColorScheme aScheme,
       // This has better contrast than the stand-in colors.
       aColor = GetColorFromNSColor(NSColor.windowBackgroundColor);
       return NS_OK;
+    case ColorID::Activetext:
     case ColorID::Marktext:
     case ColorID::Mark:
     case ColorID::SpellCheckerUnderline:
@@ -359,6 +354,10 @@ nsresult nsLookAndFeel::NativeGetColor(ColorID aID, ColorScheme aScheme,
     case ColorID::MozAutofillBackground:
     case ColorID::TargetTextBackground:
     case ColorID::TargetTextForeground:
+    case ColorID::Buttonborder:
+    case ColorID::MozButtonhoverborder:
+    case ColorID::MozButtonactiveborder:
+    case ColorID::MozButtondisabledborder:
       aColor = GetStandinForNativeColor(aID, aScheme);
       return NS_OK;
     default:
@@ -380,6 +379,13 @@ static bool SystemWantsDarkTheme() {
   return [aquaOrDarkAqua isEqualToString:NSAppearanceNameDarkAqua];
 }
 
+static bool PrefersNonBlinkingTextInsertionIndicator() {
+  if (@available(macOS 15.0, *)) {
+    return AXPrefersNonBlinkingTextInsertionIndicator();
+  }
+  return false;
+}
+
 nsresult nsLookAndFeel::NativeGetInt(IntID aID, int32_t& aResult) {
   NS_OBJC_BEGIN_TRY_BLOCK_RETURN;
 
@@ -394,7 +400,7 @@ nsresult nsLookAndFeel::NativeGetInt(IntID aID, int32_t& aResult) {
       aResult = 3;
       break;
     case IntID::CaretBlinkTime:
-      aResult = 567;
+      aResult = PrefersNonBlinkingTextInsertionIndicator() ? -1 : 567;
       break;
     case IntID::CaretWidth:
       aResult = 1;
@@ -452,14 +458,6 @@ nsresult nsLookAndFeel::NativeGetInt(IntID aID, int32_t& aResult) {
     case IntID::MacBigSurTheme:
       aResult = nsCocoaFeatures::OnBigSurOrLater();
       break;
-    case IntID::MacRTL:
-      EnsureInit();
-      aResult = mRtl;
-      break;
-    case IntID::MacTitlebarHeight:
-      EnsureInit();
-      aResult = mTitlebarHeight;
-      break;
     case IntID::AlertNotificationOrigin:
       aResult = NS_ALERT_TOP;
       break;
@@ -515,6 +513,9 @@ nsresult nsLookAndFeel::NativeGetInt(IntID aID, int32_t& aResult) {
       break;
     case IntID::FullKeyboardAccess:
       aResult = NSApp.isFullKeyboardAccessEnabled;
+      break;
+    case IntID::NativeMenubar:
+      aResult = 1;
       break;
     default:
       aResult = 0;
@@ -583,7 +584,7 @@ nsresult nsLookAndFeel::GetKeyboardLayoutImpl(nsACString& aLayout) {
   nsAutoString layout;
 
   CFStringRef layoutName = static_cast<CFStringRef>(
-      ::TISGetInputSourceProperty(source, kTISPropertyLocalizedName));
+      ::TISGetInputSourceProperty(source, kTISPropertyInputSourceID));
   CopyNSStringToXPCOMString((const NSString*)layoutName, layout);
   aLayout.Assign(NS_ConvertUTF16toUTF8(layout));
 
@@ -602,6 +603,15 @@ nsresult nsLookAndFeel::GetKeyboardLayoutImpl(nsACString& aLayout) {
 
 - (instancetype)init {
   self = [super init];
+
+  if (@available(macOS 15.0, *)) {
+    [NSNotificationCenter.defaultCenter
+        addObserver:self
+           selector:@selector(cachedValuesChanged)
+               name:
+                   AXPrefersNonBlinkingTextInsertionIndicatorDidChangeNotification
+             object:nil];
+  }
 
   [NSNotificationCenter.defaultCenter
       addObserver:self

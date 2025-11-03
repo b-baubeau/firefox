@@ -6,24 +6,24 @@
 
 #include "Worker.h"
 
+#include "EventWithOptionsRunnable.h"
 #include "MessageEventRunnable.h"
-#include "mozilla/dom/WorkerBinding.h"
+#include "WorkerPrivate.h"
+#include "js/RootingAPI.h"
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/ProfilerMarkers.h"
-#include "mozilla/Unused.h"
-#include "nsContentUtils.h"
-#include "nsGlobalWindowInner.h"
-#include "WorkerPrivate.h"
-#include "EventWithOptionsRunnable.h"
-#include "js/RootingAPI.h"
-#include "mozilla/dom/BindingDeclarations.h"
-#include "nsISupports.h"
-#include "nsDebug.h"
-#include "mozilla/dom/WorkerStatus.h"
 #include "mozilla/RefPtr.h"
+#include "mozilla/Unused.h"
+#include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/TrustedScriptURL.h"
 #include "mozilla/dom/TrustedTypeUtils.h"
 #include "mozilla/dom/TrustedTypesConstants.h"
+#include "mozilla/dom/WorkerBinding.h"
+#include "mozilla/dom/WorkerStatus.h"
+#include "nsContentUtils.h"
+#include "nsDebug.h"
+#include "nsGlobalWindowInner.h"
+#include "nsISupports.h"
 
 #ifdef XP_WIN
 #  undef PostMessage
@@ -47,6 +47,9 @@ already_AddRefed<Worker> Worker::Constructor(
     return nullptr;
   }
 
+  // TODO(Bug 1963277) This doen't work for content scripts.
+  nsCOMPtr<nsIPrincipal> principal = aGlobal.GetSubjectPrincipal();
+
   // The spec only mentions Window and WorkerGlobalScope global objects, but
   // Gecko can actually call the constructor with other ones, so we just skip
   // trusted types handling in that case.
@@ -62,7 +65,7 @@ already_AddRefed<Worker> Worker::Constructor(
   if (performTrustedTypeConversion) {
     constexpr nsLiteralString sink = u"Worker constructor"_ns;
     compliantString = TrustedTypeUtils::GetTrustedTypesCompliantString(
-        aScriptURL, sink, kTrustedTypesOnlySinkGroup, *globalObject,
+        aScriptURL, sink, kTrustedTypesOnlySinkGroup, *globalObject, principal,
         compliantStringHolder, aRv);
     if (aRv.Failed()) {
       return nullptr;

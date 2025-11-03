@@ -264,7 +264,7 @@ add_task(async function test_setDefaultEngine() {
 
   await setDefaultEngine(false, "engine1", "engine2");
 
-  let snapshot = await Glean.searchEngineDefault.changed.testGetValue();
+  let snapshot = Glean.searchEngineDefault.changed.testGetValue();
   delete snapshot[0].timestamp;
   Assert.deepEqual(
     snapshot[0],
@@ -272,7 +272,7 @@ add_task(async function test_setDefaultEngine() {
       category: "search.engine.default",
       name: "changed",
       extra: {
-        change_source: "user",
+        change_reason: "user",
         previous_engine_id: engine1.telemetryId,
         new_engine_id: "other-engine2",
         new_display_name: "engine2",
@@ -310,7 +310,7 @@ add_task(async function test_setPrivateDefaultEngine() {
 
   await setDefaultEngine(true, "engine2", "engine1");
 
-  let snapshot = await Glean.searchEnginePrivate.changed.testGetValue();
+  let snapshot = Glean.searchEnginePrivate.changed.testGetValue();
   delete snapshot[0].timestamp;
   console.log(snapshot);
   Assert.deepEqual(
@@ -319,7 +319,7 @@ add_task(async function test_setPrivateDefaultEngine() {
       category: "search.engine.private",
       name: "changed",
       extra: {
-        change_source: "user",
+        change_reason: "user",
         previous_engine_id: engine2.telemetryId,
         new_engine_id: "other-engine1",
         new_display_name: "engine1",

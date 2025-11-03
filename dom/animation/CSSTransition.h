@@ -7,11 +7,11 @@
 #ifndef mozilla_dom_CSSTransition_h
 #define mozilla_dom_CSSTransition_h
 
-#include "mozilla/ComputedTiming.h"
-#include "mozilla/dom/Animation.h"
-#include "mozilla/AnimatedPropertyID.h"
-#include "mozilla/StyleAnimationValue.h"
 #include "AnimationCommon.h"
+#include "mozilla/AnimatedPropertyID.h"
+#include "mozilla/ComputedTiming.h"
+#include "mozilla/StyleAnimationValue.h"
+#include "mozilla/dom/Animation.h"
 
 class nsIGlobalObject;
 
@@ -81,9 +81,11 @@ class CSSTransition final : public Animation {
   const AnimatedPropertyID& TransitionProperty() const;
   AnimationValue ToValue() const;
 
-  bool HasLowerCompositeOrderThan(
-      const Maybe<EventContext>& aContext, const CSSTransition& aOther,
-      const Maybe<EventContext>& aOtherContext) const;
+  int32_t CompareCompositeOrder(const Maybe<EventContext>& aContext,
+                                const CSSTransition& aOther,
+                                const Maybe<EventContext>& aOtherContext,
+                                nsContentUtils::NodeIndexCache&) const;
+
   EffectCompositor::CascadeLevel CascadeLevel() const override {
     return IsTiedToMarkup() ? EffectCompositor::CascadeLevel::Transitions
                             : EffectCompositor::CascadeLevel::Animations;

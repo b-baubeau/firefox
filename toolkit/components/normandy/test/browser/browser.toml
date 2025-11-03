@@ -18,7 +18,6 @@ head = "head.js"
 ["browser_AddonRollouts.js"]
 
 ["browser_AddonStudies.js"]
-skip-if = ["verify && os == 'linux'"]
 
 ["browser_BaseAction.js"]
 
@@ -65,8 +64,6 @@ https_first_disabled = true
 ["browser_actions_BranchedAddonStudyAction.js"]
 
 ["browser_actions_ConsoleLogAction.js"]
-
-["browser_actions_MessagingExperimentAction.js"]
 
 ["browser_actions_PreferenceExperimentAction.js"]
 

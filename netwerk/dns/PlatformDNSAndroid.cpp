@@ -5,7 +5,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "GetAddrInfo.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NetwerkMetrics.h"
 #include "mozilla/net/DNSPacket.h"
 #include "nsIDNSService.h"
 #include "mozilla/Maybe.h"
@@ -18,7 +18,6 @@
 #include <netinet/in.h>
 #include <resolv.h>
 #include <poll.h>
-#include <dlfcn.h>
 #include <android/multinetwork.h>
 
 namespace mozilla::net {
@@ -52,18 +51,11 @@ nsresult ResolveHTTPSRecordImpl(const nsACString& aHost,
 
   if (!sLibLoading.exchange(true)) {
     // We're the first call here, load the library and symbols.
-    void* handle = dlopen("libandroid.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!handle) {
-      LOG("Error loading libandroid_net %s", dlerror());
-      return NS_ERROR_UNKNOWN_HOST;
-    }
-
-    auto x = dlsym(handle, "android_res_nquery");
-    if (!x) {
+    if (__builtin_available(android 29, *)) {
+      sAndroidResNQuery = android_res_nquery;  // API 29
+    } else {
       LOG("No android_res_nquery symbol");
     }
-
-    sAndroidResNQuery = (android_res_nquery_ptr)x;
   }
 
   if (!sAndroidResNQuery) {

@@ -5,17 +5,17 @@
 package org.mozilla.fenix.ui
 
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
-import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.mozilla.fenix.customannotations.SmokeTest
 import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
-import org.mozilla.fenix.helpers.TestAssetHelper
+import org.mozilla.fenix.helpers.MockBrowserDataHelper
 import org.mozilla.fenix.helpers.TestAssetHelper.getGenericAsset
-import org.mozilla.fenix.helpers.TestHelper.clickSnackbarButton
 import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestHelper.verifySnackBarText
+import org.mozilla.fenix.helpers.TestHelper.waitUntilSnackbarGone
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.browserScreen
 import org.mozilla.fenix.ui.robots.collectionRobot
 import org.mozilla.fenix.ui.robots.composeTabDrawer
@@ -28,15 +28,13 @@ import org.mozilla.fenix.ui.robots.navigationToolbar
  */
 
 class CollectionTest : TestSetup() {
-    private val firstCollectionName = "testcollection_1"
-    private val secondCollectionName = "testcollection_2"
     private val collectionName = "First Collection"
+    private val secondCollectionName = "testcollection_2"
 
     @get:Rule
     val composeTestRule =
         AndroidComposeTestRule(
             HomeActivityIntentTestRule(
-                isHomeOnboardingDialogEnabled = false,
                 isRecentTabsFeatureEnabled = false,
                 isRecentlyVisitedFeatureEnabled = false,
                 isPocketEnabled = false,
@@ -46,6 +44,9 @@ class CollectionTest : TestSetup() {
                 shouldUseBottomToolbar = true,
             ),
         ) { it.activity }
+
+    @get:Rule
+    val memoryLeaksRule = DetectMemoryLeaksRule()
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/353823
     @SmokeTest
@@ -61,35 +62,38 @@ class CollectionTest : TestSetup() {
         }.openNewTab {
         }.submitQuery(secondWebPage.url.toString()) {
             mDevice.waitForIdle()
-        }.goToHomescreen {
+        }.goToHomescreen(composeTestRule) {
         }.clickSaveTabsToCollectionButton(composeTestRule) {
             longClickTab(firstWebPage.title)
             selectTab(secondWebPage.title, numberOfSelectedTabs = 2)
             verifyTabsMultiSelectionCounter(2)
+        }.openThreeDotMenu {
         }.clickSaveCollection {
             typeCollectionNameAndSave(collectionName)
         }
 
         composeTabDrawer(composeTestRule) {
-            verifySnackBarText("Collection saved!")
-            clickSnackbarButton(composeTestRule, "VIEW")
+            verifySnackBarText("Collection saved")
+        }.closeTabDrawer {
         }
 
         homeScreen {
-            verifyCollectionIsDisplayed(collectionName)
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
         }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2283299
     @Test
     fun createFirstCollectionFromMainMenuTest() {
-        val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
+        val defaultWebPage = getGenericAsset(mockWebServer, 1)
 
         navigationToolbar {
         }.enterURLAndEnterToBrowser(defaultWebPage.url) {
         }.openThreeDotMenu {
         }.openSaveToCollection {
             verifyCollectionNameTextField()
+        }.typeCollectionNameAndSave(collectionName) {
+            verifySnackBarText("Collection saved")
         }
     }
 
@@ -98,48 +102,49 @@ class CollectionTest : TestSetup() {
     @Test
     fun verifyExpandedCollectionItemsTest() {
         val webPage = getGenericAsset(mockWebServer, 1)
+        val webPage2 = getGenericAsset(mockWebServer, 2)
         val webPageUrl = webPage.url.host.toString()
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(webPage.url) {
-        }.openTabDrawer(composeTestRule) {
-            createCollection(webPage.title, collectionName = collectionName)
-            clickSnackbarButton(composeTestRule, "VIEW")
-        }
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(webPage.url.toString(), webPage.title),
+                Pair(webPage2.url.toString(), webPage2.title),
+                title = collectionName,
+            )
 
         homeScreen {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-            verifyTabSavedInCollection(webPage.title)
-            verifyCollectionTabUrl(true, webPageUrl)
-            verifyShareCollectionButtonIsVisible(true)
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
+            verifyTabSavedInCollection(composeTestRule, webPage.title)
+            verifyTabSavedInCollection(composeTestRule, webPage2.title)
+            verifyShareCollectionButtonIsVisible(composeTestRule, true)
             verifyCollectionMenuIsVisible(true, composeTestRule)
             verifyCollectionItemRemoveButtonIsVisible(webPage.title, true)
-        }.collapseCollection(collectionName) {}
+        }.collapseCollection(composeTestRule, collectionName) {}
 
         collectionRobot {
-            verifyTabSavedInCollection(webPage.title, false)
-            verifyShareCollectionButtonIsVisible(false)
+            verifyTabSavedInCollection(composeTestRule, webPage.title, false)
+            verifyShareCollectionButtonIsVisible(composeTestRule, false)
             verifyCollectionMenuIsVisible(false, composeTestRule)
-            verifyCollectionTabUrl(false, webPageUrl)
+            verifyCollectionTabUrl(composeTestRule, false, webPageUrl)
             verifyCollectionItemRemoveButtonIsVisible(webPage.title, false)
         }
 
         homeScreen {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-            verifyTabSavedInCollection(webPage.title)
-            verifyCollectionTabUrl(true, webPageUrl)
-            verifyShareCollectionButtonIsVisible(true)
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
+            verifyTabSavedInCollection(composeTestRule, webPage.title)
+            verifyCollectionTabUrl(composeTestRule, true, webPageUrl)
+            verifyShareCollectionButtonIsVisible(composeTestRule, true)
             verifyCollectionMenuIsVisible(true, composeTestRule)
             verifyCollectionItemRemoveButtonIsVisible(webPage.title, true)
-        }.collapseCollection(collectionName) {}
+        }.collapseCollection(composeTestRule, collectionName) {}
 
         collectionRobot {
-            verifyTabSavedInCollection(webPage.title, false)
-            verifyShareCollectionButtonIsVisible(false)
+            verifyTabSavedInCollection(composeTestRule, webPage.title, false)
+            verifyShareCollectionButtonIsVisible(composeTestRule, false)
             verifyCollectionMenuIsVisible(false, composeTestRule)
-            verifyCollectionTabUrl(false, webPageUrl)
+            verifyCollectionTabUrl(composeTestRule, false, webPageUrl)
             verifyCollectionItemRemoveButtonIsVisible(webPage.title, false)
         }
     }
@@ -151,26 +156,16 @@ class CollectionTest : TestSetup() {
         val firstTestPage = getGenericAsset(mockWebServer, 1)
         val secondTestPage = getGenericAsset(mockWebServer, 2)
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(firstTestPage.url) {
-            waitForPageToLoad()
-        }.openTabDrawer(composeTestRule) {
-        }.openNewTab {
-        }.submitQuery(secondTestPage.url.toString()) {
-            waitForPageToLoad()
-        }.openTabDrawer(composeTestRule) {
-            createCollection(
-                firstTestPage.title,
-                secondTestPage.title,
-                collectionName = collectionName,
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(firstTestPage.url.toString(), firstTestPage.title),
+                Pair(secondTestPage.url.toString(), secondTestPage.title),
+                title = collectionName,
             )
-        }.openThreeDotMenu {
-        }.closeAllTabs {
-        }
 
         homeScreen {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
             clickCollectionThreeDotButton(composeTestRule)
             selectOpenTabs(composeTestRule)
         }
@@ -188,20 +183,17 @@ class CollectionTest : TestSetup() {
         val sharingApp = "Gmail"
         val urlString = "${secondWebsite.url}\n\n${firstWebsite.url}"
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(firstWebsite.url) {
-        }.openTabDrawer(composeTestRule) {
-        }.openNewTab {
-        }.submitQuery(secondWebsite.url.toString()) {
-            waitForPageToLoad()
-        }.openTabDrawer(composeTestRule) {
-            createCollection(firstWebsite.title, secondWebsite.title, collectionName = collectionName)
-            verifySnackBarText("Collection saved!")
-        }.openThreeDotMenu {
-        }.closeAllTabs {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-        }.clickShareCollectionButton {
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(firstWebsite.url.toString(), firstWebsite.title),
+                Pair(secondWebsite.url.toString(), secondWebsite.title),
+                title = collectionName,
+            )
+
+        homeScreen {
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
+        }.clickShareCollectionButton(composeTestRule) {
             verifyShareTabsOverlay(firstWebsite.title, secondWebsite.title)
             verifySharingWithSelectedApp(sharingApp, urlString, collectionName)
         }
@@ -210,42 +202,25 @@ class CollectionTest : TestSetup() {
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/343428
     // Test running on beta/release builds in CI:
     // caution when making changes to it, so they don't block the builds
-    @Ignore("Disabled: https://bugzilla.mozilla.org/show_bug.cgi?id=1932862")
     @SmokeTest
     @Test
     fun deleteCollectionTest() {
         val webPage = getGenericAsset(mockWebServer, 1)
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(webPage.url) {
-        }.openTabDrawer(composeTestRule) {
-            createCollection(webPage.title, collectionName = collectionName)
-            clickSnackbarButton(composeTestRule, "VIEW")
-        }
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(webPage.url.toString(), webPage.title),
+                title = collectionName,
+            )
 
         homeScreen {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
             clickCollectionThreeDotButton(composeTestRule)
             selectDeleteCollection(composeTestRule)
         }
-
         homeScreen {
-            verifySnackBarText("Collection deleted")
-            clickSnackbarButton(composeTestRule, "UNDO")
-            verifyCollectionIsDisplayed(collectionName, true)
-        }
-
-        homeScreen {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-            clickCollectionThreeDotButton(composeTestRule)
-            selectDeleteCollection(composeTestRule)
-        }
-
-        homeScreen {
-            verifySnackBarText("Collection deleted")
-            verifyNoCollectionsText()
+            verifyNoCollectionsText(composeTestRule)
         }
     }
 
@@ -256,12 +231,11 @@ class CollectionTest : TestSetup() {
         val firstWebPage = getGenericAsset(mockWebServer, 1)
         val secondWebPage = getGenericAsset(mockWebServer, 2)
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(firstWebPage.url) {
-        }.openTabDrawer(composeTestRule) {
-            createCollection(firstWebPage.title, collectionName = collectionName)
-            verifySnackBarText("Collection saved!")
-        }.closeTabDrawer {}
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(firstWebPage.url.toString(), firstWebPage.title),
+                title = collectionName,
+            )
 
         navigationToolbar {
         }.enterURLAndEnterToBrowser(secondWebPage.url) {
@@ -270,11 +244,11 @@ class CollectionTest : TestSetup() {
         }.openSaveToCollection {
         }.selectExistingCollection(collectionName) {
             verifySnackBarText("Tab saved!")
-        }.goToHomescreen {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-            verifyTabSavedInCollection(firstWebPage.title)
-            verifyTabSavedInCollection(secondWebPage.title)
+        }.goToHomescreen(composeTestRule) {
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
+            verifyTabSavedInCollection(composeTestRule, firstWebPage.title)
+            verifyTabSavedInCollection(composeTestRule, secondWebPage.title)
         }
     }
 
@@ -284,25 +258,23 @@ class CollectionTest : TestSetup() {
         val firstWebPage = getGenericAsset(mockWebServer, 1)
         val secondWebPage = getGenericAsset(mockWebServer, 2)
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(firstWebPage.url) {
-        }.openTabDrawer(composeTestRule) {
-            createCollection(firstWebPage.title, collectionName = collectionName)
-            verifySnackBarText("Collection saved!")
-            closeTab()
-        }
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(firstWebPage.url.toString(), firstWebPage.title),
+                title = collectionName,
+            )
 
         navigationToolbar {
         }.enterURLAndEnterToBrowser(secondWebPage.url) {
-        }.goToHomescreen {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
+        }.goToHomescreen(composeTestRule) {
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
             clickCollectionThreeDotButton(composeTestRule)
             selectAddTabToCollection(composeTestRule)
             verifyTabsSelectedCounterText(1)
             saveTabsSelectedForCollection()
             verifySnackBarText("Tab saved!")
-            verifyTabSavedInCollection(secondWebPage.title)
+            verifyTabSavedInCollection(composeTestRule, secondWebPage.title)
         }
     }
 
@@ -311,21 +283,21 @@ class CollectionTest : TestSetup() {
     fun renameCollectionTest() {
         val webPage = getGenericAsset(mockWebServer, 1)
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(webPage.url) {
-        }.openTabDrawer(composeTestRule) {
-            createCollection(webPage.title, collectionName = firstCollectionName)
-            verifySnackBarText("Collection saved!")
-        }.closeTabDrawer {
-        }.goToHomescreen {
-            verifyCollectionIsDisplayed(firstCollectionName)
-        }.expandCollection(firstCollectionName) {
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(webPage.url.toString(), webPage.title),
+                title = collectionName,
+            )
+
+        homeScreen {
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
             clickCollectionThreeDotButton(composeTestRule)
             selectRenameCollection(composeTestRule)
         }.typeCollectionNameAndSave(secondCollectionName) {}
 
         homeScreen {
-            verifyCollectionIsDisplayed(secondCollectionName)
+            verifyCollectionIsDisplayed(composeTestRule, secondCollectionName)
         }
     }
 
@@ -343,12 +315,13 @@ class CollectionTest : TestSetup() {
         }.openTabDrawer(composeTestRule) {
             createCollection(
                 tabTitles = arrayOf(firstWebPage.title, secondWebPage.title),
-                collectionName = firstCollectionName,
+                collectionName = collectionName,
             )
-            verifySnackBarText("Collection saved!")
+            verifySnackBarText("Collection saved")
+            waitUntilSnackbarGone()
         }.closeTabDrawer {
-        }.goToHomescreen {
-            verifyCollectionIsDisplayed(firstCollectionName)
+        }.goToHomescreen(composeTestRule) {
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
         }
     }
 
@@ -357,96 +330,89 @@ class CollectionTest : TestSetup() {
     fun removeTabFromCollectionUsingTheCloseButtonTest() {
         val webPage = getGenericAsset(mockWebServer, 1)
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(webPage.url) {
-        }.openTabDrawer(composeTestRule) {
-            createCollection(webPage.title, collectionName = collectionName)
-            closeTab()
-        }
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(webPage.url.toString(), webPage.title),
+                title = collectionName,
+            )
 
         homeScreen {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-            verifyTabSavedInCollection(webPage.title, true)
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
+            verifyTabSavedInCollection(composeTestRule, webPage.title, true)
             removeTabFromCollection(webPage.title)
         }
         homeScreen {
-            verifySnackBarText("Collection deleted")
-            clickSnackbarButton(composeTestRule, "UNDO")
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-            verifyTabSavedInCollection(webPage.title, true)
-            removeTabFromCollection(webPage.title)
-            verifyTabSavedInCollection(webPage.title, false)
-        }
-        homeScreen {
-            verifyCollectionIsDisplayed(collectionName, false)
+            verifyCollectionIsDisplayed(composeTestRule, collectionName, false)
         }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/343427
     @Test
     fun removeTabFromCollectionUsingSwipeLeftActionTest() {
-        val testPage = getGenericAsset(mockWebServer, 1)
+        val testPage1 = getGenericAsset(mockWebServer, 1)
+        val testPage2 = getGenericAsset(mockWebServer, 2)
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(testPage.url) {
-            waitForPageToLoad()
-        }.openTabDrawer(composeTestRule) {
-            createCollection(
-                testPage.title,
-                collectionName = collectionName,
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(testPage1.url.toString(), testPage1.title),
+                Pair(testPage2.url.toString(), testPage2.title),
+                title = collectionName,
             )
-            closeTab()
-        }
 
         homeScreen {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-            swipeTabLeft(testPage.title, composeTestRule)
-            verifyTabSavedInCollection(testPage.title, false)
-        }
-        homeScreen {
-            verifySnackBarText("Collection deleted")
-            clickSnackbarButton(composeTestRule, "UNDO")
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-            verifyTabSavedInCollection(testPage.title, true)
-            swipeTabLeft(testPage.title, composeTestRule)
-            verifyTabSavedInCollection(testPage.title, false)
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
+            verifyTabSavedInCollection(composeTestRule, testPage1.title, true)
+            verifyTabSavedInCollection(composeTestRule, testPage2.title, true)
+            swipeTabLeft(testPage2.title)
+            verifyTabSavedInCollection(composeTestRule, testPage2.title, false)
         }
     }
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/991278
     @Test
     fun removeTabFromCollectionUsingSwipeRightActionTest() {
+        val testPage1 = getGenericAsset(mockWebServer, 1)
+        val testPage2 = getGenericAsset(mockWebServer, 2)
+
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(testPage1.url.toString(), testPage1.title),
+                Pair(testPage2.url.toString(), testPage2.title),
+                title = collectionName,
+            )
+
+        homeScreen {
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
+            verifyTabSavedInCollection(composeTestRule, testPage1.title, true)
+            verifyTabSavedInCollection(composeTestRule, testPage2.title, true)
+            swipeTabRight(testPage2.title)
+            verifyTabSavedInCollection(composeTestRule, testPage2.title, false)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3080080
+    @Test
+    fun removeLastTabFromCollectionUsingSwipeActionTest() {
         val testPage = getGenericAsset(mockWebServer, 1)
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(testPage.url) {
-            waitForPageToLoad()
-        }.openTabDrawer(composeTestRule) {
-            createCollection(
-                testPage.title,
-                collectionName = collectionName,
+        MockBrowserDataHelper
+            .createCollection(
+                Pair(testPage.url.toString(), testPage.title),
+                title = collectionName,
             )
-            closeTab()
-        }
 
         homeScreen {
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-            swipeTabRight(testPage.title, composeTestRule)
-            verifyTabSavedInCollection(testPage.title, false)
+            verifyCollectionIsDisplayed(composeTestRule, collectionName)
+        }.expandCollection(composeTestRule, collectionName) {
+            verifyTabSavedInCollection(composeTestRule, testPage.title, true)
+            swipeTabLeft(testPage.title)
+            verifyTabSavedInCollection(composeTestRule, testPage.title, false)
         }
         homeScreen {
-            verifySnackBarText("Collection deleted")
-            clickSnackbarButton(composeTestRule, "UNDO")
-            verifyCollectionIsDisplayed(collectionName)
-        }.expandCollection(collectionName) {
-            verifyTabSavedInCollection(testPage.title, true)
-            swipeTabRight(testPage.title, composeTestRule)
-            verifyTabSavedInCollection(testPage.title, false)
+            verifyCollectionIsDisplayed(composeTestRule, collectionName, false)
         }
     }
 
@@ -469,17 +435,19 @@ class CollectionTest : TestSetup() {
             verifyTabsMultiSelectionCounter(1)
             selectTab(secondWebPage.title, numberOfSelectedTabs = 2)
             verifyTabsMultiSelectionCounter(2)
+        }.openThreeDotMenu {
         }.clickSaveCollection {
             typeCollectionNameAndSave(collectionName)
-            verifySnackBarText("Collection saved!")
+            verifySnackBarText("Collection saved")
+            waitUntilSnackbarGone()
         }
 
         composeTabDrawer(composeTestRule) {
         }.closeTabDrawer {
-        }.goToHomescreen {
-        }.expandCollection(collectionName) {
-            verifyTabSavedInCollection(firstWebPage.title)
-            verifyTabSavedInCollection(secondWebPage.title)
+        }.goToHomescreen(composeTestRule) {
+        }.expandCollection(composeTestRule, collectionName) {
+            verifyTabSavedInCollection(composeTestRule, firstWebPage.title)
+            verifyTabSavedInCollection(composeTestRule, secondWebPage.title)
         }
     }
 
@@ -492,7 +460,8 @@ class CollectionTest : TestSetup() {
         }.enterURLAndEnterToBrowser(webPage.url) {
         }.openTabDrawer(composeTestRule) {
             createCollection(webPage.title, collectionName = collectionName)
-            verifySnackBarText("Collection saved!")
+            verifySnackBarText("Collection saved")
+            waitUntilSnackbarGone()
         }.closeTabDrawer {
         }.openThreeDotMenu {
         }.openSaveToCollection {

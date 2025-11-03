@@ -75,11 +75,11 @@ add_setup(async function () {
     rps.testAllowedPermissionValues
   );
 
-  // Initialize remote permission service
-  Services.prefs.setBoolPref("permissions.manager.remote.enabled", true);
-  let permObserver = Services.perms.QueryInterface(Ci.nsIObserver);
-  permObserver.observe(null, "profile-after-change", "");
   await rps.isInitialized;
+
+  // Make sure we start off "empty". Any RemoteSettings values must be
+  // purged now to comply with test expectations.
+  Services.obs.notifyObservers(null, "testonly-reload-permissions-from-disk");
 
   registerCleanupFunction(async () => {
     info("Cleaning up");

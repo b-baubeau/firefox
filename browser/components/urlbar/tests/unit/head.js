@@ -65,6 +65,8 @@ SearchTestUtils.init(this);
 const SUGGESTIONS_ENGINE_NAME = "Suggestions";
 const TAIL_SUGGESTIONS_ENGINE_NAME = "Tail Suggestions";
 
+const SEARCH_GLASS_ICON = "chrome://global/skin/icons/search-glass.svg";
+
 /**
  * Gets the database connection.  If the Places connection is invalid it will
  * try to create a new connection.
@@ -143,7 +145,7 @@ function promiseControllerNotification(
         get: (target, name) => {
           if (name == notification) {
             return (...args) => {
-              controller.removeQueryListener(proxifiedObserver);
+              controller.removeListener(proxifiedObserver);
               if (expected) {
                 resolve(args);
               } else {
@@ -155,7 +157,7 @@ function promiseControllerNotification(
         },
       }
     );
-    controller.addQueryListener(proxifiedObserver);
+    controller.addListener(proxifiedObserver);
   });
 }
 
@@ -328,21 +330,33 @@ function defaultRichSuggestionsFn(searchStr) {
   ];
 }
 
-async function addOpenPages(uri, count = 1, userContextId = 0) {
+async function addOpenPages(
+  uri,
+  count = 1,
+  userContextId = 0,
+  tabGroupId = null
+) {
   for (let i = 0; i < count; i++) {
     await UrlbarProviderOpenTabs.registerOpenTab(
       uri.spec,
       userContextId,
+      tabGroupId,
       false
     );
   }
 }
 
-async function removeOpenPages(aUri, aCount = 1, aUserContextId = 0) {
+async function removeOpenPages(
+  aUri,
+  aCount = 1,
+  aUserContextId = 0,
+  tabGroupId = null
+) {
   for (let i = 0; i < aCount; i++) {
     await UrlbarProviderOpenTabs.unregisterOpenTab(
       aUri.spec,
       aUserContextId,
+      tabGroupId,
       false
     );
   }
@@ -512,9 +526,6 @@ function makeOmniboxResult(
     keyword: [keyword, UrlbarUtils.HIGHLIGHT.TYPED],
     icon: [UrlbarUtils.ICON.EXTENSION],
   };
-  if (!heuristic) {
-    payload.blockL10n = { id: "urlbar-result-menu-dismiss-firefox-suggest" };
-  }
   let result = new UrlbarResult(
     UrlbarUtils.RESULT_TYPE.OMNIBOX,
     UrlbarUtils.RESULT_SOURCE.ADDON,
@@ -539,12 +550,14 @@ function makeOmniboxResult(
  * @param {string} [options.iconUri]
  *   A URI for the page icon.
  * @param {number} [options.userContextId]
- *   A id of the userContext in which the tab is located.
+ *   An id of the userContext in which the tab is located.
+ * @param {string} [options.tabGroup]
+ *   An id of the tab group in which the tab is located.
  * @returns {UrlbarResult}
  */
 function makeTabSwitchResult(
   queryContext,
-  { uri, title, iconUri, userContextId }
+  { uri, title, iconUri, userContextId, tabGroup }
 ) {
   return new UrlbarResult(
     UrlbarUtils.RESULT_TYPE.TAB_SWITCH,
@@ -555,6 +568,7 @@ function makeTabSwitchResult(
       // Check against undefined so consumers can pass in the empty string.
       icon: typeof iconUri != "undefined" ? iconUri : `page-icon:${uri}`,
       userContextId: [userContextId || 0],
+      tabGroup: [tabGroup || null],
     })
   );
 }
@@ -770,7 +784,7 @@ function makeSearchResult(
   if (uri) {
     payload.url = uri;
   }
-  if (providerName == "TabToSearch") {
+  if (providerName == "UrlbarProviderTabToSearch") {
     if (searchUrlDomainWithoutSuffix.startsWith("www.")) {
       searchUrlDomainWithoutSuffix = searchUrlDomainWithoutSuffix.substring(4);
     }
@@ -779,7 +793,7 @@ function makeSearchResult(
     payload.isGeneralPurposeEngine = false;
   }
 
-  if (providerName == "TokenAliasEngines") {
+  if (providerName == "UrlbarProviderTokenAliasEngines") {
     payload.keywords = alias?.toLowerCase();
   }
 
@@ -863,8 +877,7 @@ function makeVisitResult(
 
   if (
     !heuristic &&
-    providerName != "AboutPages" &&
-    providerName != "PreloadedSites" &&
+    providerName != "UrlbarProviderAboutPages" &&
     source == UrlbarUtils.RESULT_SOURCE.HISTORY
   ) {
     payload.isBlockable = true;
@@ -898,6 +911,79 @@ function makeVisitResult(
   }
 
   result.heuristic = heuristic;
+  return result;
+}
+
+/**
+ * Creates a UrlbarResult for a calculator result.
+ *
+ * @param {UrlbarQueryContext} queryContext
+ *   The context that this result will be displayed in.
+ * @param {object} options
+ *   Options for the result.
+ * @param {string} options.value
+ *   The value of the calculator result.
+ * @returns {UrlbarResult}
+ */
+function makeCalculatorResult(queryContext, { value }) {
+  const result = new UrlbarResult(
+    UrlbarUtils.RESULT_TYPE.DYNAMIC,
+    UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL,
+    {
+      value,
+      input: queryContext.searchString,
+      dynamicType: "calculator",
+    }
+  );
+  return result;
+}
+
+/**
+ * Creates a UrlbarResult for a global action result.
+ *
+ * @param {object} options
+ * @param {Array} [options.actionsResults]
+ *   An array of action descriptors.
+ * @param {string} [options.query]
+ *  The query passed to actions when they run.
+ *  It is "" for contextual search, otherwise it is queryContext.searchString.
+ * @param {number} [options.inputLength]
+ *  Original input length.
+ * @param {boolean} [options.showOnboardingLabel]
+ *   Whether the “press Tab” hint should appear.
+ * @param {boolean} [options.providesSearchMode]
+ *   Whether selecting an action enters a search mode.
+ * @param {string | null} [options.engine]
+ *   The engine name, if providesSearchMode is true.
+ * @returns {UrlbarResult}
+ */
+function makeGlobalActionsResult({
+  actionsResults,
+  query,
+  inputLength,
+  showOnboardingLabel = false,
+  providesSearchMode = false,
+  engine,
+}) {
+  const payload = {
+    actionsResults,
+    dynamicType: "actions",
+    query,
+    input: query,
+    inputLength,
+    showOnboardingLabel,
+    providesSearchMode,
+    engine,
+  };
+
+  const result = new UrlbarResult(
+    UrlbarUtils.RESULT_TYPE.DYNAMIC,
+    UrlbarUtils.RESULT_SOURCE.ACTIONS,
+    payload
+  );
+
+  result.providerName = "UrlbarProviderGlobalActions";
+
   return result;
 }
 
@@ -938,6 +1024,7 @@ async function check_results({
 
   const controller = UrlbarTestUtils.newMockController({
     input: {
+      isAddressbar: true,
       isPrivate: context.isPrivate,
       onFirstResult() {
         return false;
@@ -1010,7 +1097,22 @@ async function check_results({
     richSuggestionIconVariation: { optional: true },
   };
 
-  let optionalPayloadProperties = new Set(["lastVisit"]);
+  // Payload properties to conditionally check. Properties not specified here
+  // will always be checked.
+  //
+  // ignore:
+  //   Always ignore the property.
+  // optional:
+  //   Ignore the property if it's not in the expected result.
+  let conditionalPayloadProperties = {
+    frecency: { optional: true },
+    lastVisit: { optional: true },
+    // `suggestionObject` is only used for dismissing Suggest Rust results, and
+    // important properties in this object are reflected in the top-level
+    // payload object, so ignore it. There are Suggest tests specifically for
+    // dismissals that indirectly test the important aspects of this property.
+    suggestionObject: { ignore: true },
+  };
 
   for (let i = 0; i < matches.length; i++) {
     let actual = context.results[i];
@@ -1024,7 +1126,7 @@ async function check_results({
     );
 
     for (let [key, { optional, map }] of Object.entries(propertiesToCheck)) {
-      if (!optional || expected.hasOwnProperty(key)) {
+      if (!optional || expected[key] !== undefined) {
         map ??= v => v;
         Assert.equal(
           map(actual[key]),
@@ -1034,13 +1136,41 @@ async function check_results({
       }
     }
 
-    if (expected.payload) {
-      let expectedEntries = new Set(Object.keys(expected.payload));
-      let actualEntries = new Set(Object.keys(actual.payload)).difference(
-        optionalPayloadProperties
-      );
+    if (
+      actual.type == UrlbarUtils.RESULT_TYPE.SEARCH &&
+      actual.source == UrlbarUtils.RESULT_SOURCE.SEARCH &&
+      actual.providerName == "UrlbarProviderHeuristicFallback"
+    ) {
+      expected.payload.icon = SEARCH_GLASS_ICON;
+    }
 
-      for (let key of actualEntries.union(expectedEntries)) {
+    if (actual.payload?.url) {
+      try {
+        const payloadUrlProtocol = new URL(actual.payload.url).protocol;
+        if (
+          !UrlbarUtils.PROTOCOLS_WITH_ICONS.includes(payloadUrlProtocol) &&
+          actual.source != UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL
+        ) {
+          expected.payload.icon = UrlbarUtils.ICON.DEFAULT;
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    if (expected.payload) {
+      let expectedKeys = new Set(Object.keys(expected.payload));
+      let actualKeys = new Set(Object.keys(actual.payload));
+
+      for (let key of actualKeys.union(expectedKeys)) {
+        let condition = conditionalPayloadProperties[key];
+        if (
+          condition?.ignore ||
+          (condition?.optional && !expected.hasOwnProperty(key))
+        ) {
+          continue;
+        }
+
         Assert.deepEqual(
           actual.payload[key],
           expected.payload[key],

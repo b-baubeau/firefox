@@ -43,7 +43,7 @@ document.addEventListener(
     function onCommand(event) {
       let element = event.target.closest(`
         #firefox-view-button,
-        #content-analysis-indicator,
+        .content-analysis-indicator,
         #bookmarks-toolbar-button,
         #PlacesToolbar,
         #import-button,
@@ -59,10 +59,6 @@ document.addEventListener(
       switch (element.id) {
         case "firefox-view-button":
           FirefoxViewHandler.openTab();
-          break;
-
-        case "content-analysis-indicator":
-          ContentAnalysis.showPanel(element, PanelUI);
           break;
 
         case "bookmarks-toolbar-button":
@@ -97,7 +93,11 @@ document.addEventListener(
           break;
 
         default:
-          throw new Error(`Missing case for #${element.id}`);
+          if (element.classList.contains("content-analysis-indicator")) {
+            ContentAnalysis.showPanel(element, PanelUI);
+          } else {
+            throw new Error(`Missing case for #${element.id}`);
+          }
       }
     }
     navigatorToolbox.addEventListener("command", onCommand);
@@ -188,13 +188,13 @@ document.addEventListener(
         #urlbar-go-button,
         #reader-mode-button,
         #picture-in-picture-button,
-        #shopping-sidebar-button,
         #urlbar-zoom-button,
         #star-button-box,
         #personal-toolbar-empty-description,
         #home-button,
         #PlacesToolbar,
         #BMB_bookmarksPopup,
+        #trust-icon-container,
         #tracking-protection-icon-container,
         #identity-icon-box,
         #identity-permission-box,
@@ -233,12 +233,6 @@ document.addEventListener(
           }
           break;
 
-        case "shopping-sidebar-button":
-          if (isLeftClick) {
-            ShoppingSidebarParent.urlbarButtonClick(event);
-          }
-          break;
-
         case "urlbar-zoom-button":
           if (isLeftClick) {
             FullZoom.resetFromURLBar();
@@ -271,11 +265,19 @@ document.addEventListener(
           BookmarksEventHandler.onClick(event, element.parentNode._placesView);
           break;
 
+        case "trust-icon-container":
+          gTrustPanelHandler.handleProtectionsButtonEvent(event);
+          break;
+
         case "tracking-protection-icon-container":
           gProtectionsHandler.handleProtectionsButtonEvent(event);
           break;
 
         case "identity-icon-box":
+          if (UrlbarPrefs.get("trustPanel.featureGate")) {
+            gTrustPanelHandler.handleProtectionsButtonEvent(event);
+            break;
+          }
           gIdentityHandler.handleIdentityButtonEvent(event);
           PageProxyClickHandler(event);
           break;
@@ -303,7 +305,6 @@ document.addEventListener(
       let element = event.target.closest(`
         #reader-mode-button,
         #picture-in-picture-button,
-        #shopping-sidebar-button,
         #urlbar-zoom-button,
         #star-button-box,
         #personal-toolbar-empty-description,
@@ -333,12 +334,6 @@ document.addEventListener(
         case "picture-in-picture-button":
           if (isLikeLeftClick) {
             PictureInPicture.toggleUrlbar(event);
-          }
-          break;
-
-        case "shopping-sidebar-button":
-          if (isLikeLeftClick) {
-            ShoppingSidebarParent.urlbarButtonClick(event);
           }
           break;
 
@@ -434,9 +429,9 @@ document.addEventListener(
       switch (element.id) {
         case "new-tab-button":
           if (event.type === "dragenter" || event.type === "dragover") {
-            newTabButtonObserver.onDragOver(event);
+            ToolbarDropHandler.onDragOver(event);
           } else if (event.type === "drop") {
-            newTabButtonObserver.onDrop(event);
+            ToolbarDropHandler.onDropNewTabButtonObserver(event);
           }
           break;
 
@@ -450,9 +445,9 @@ document.addEventListener(
 
         case "new-window-button":
           if (event.type === "dragenter" || event.type === "dragover") {
-            newWindowButtonObserver.onDragOver(event);
+            ToolbarDropHandler.onDragOver(event);
           } else if (event.type === "drop") {
-            newWindowButtonObserver.onDrop(event);
+            ToolbarDropHandler.onDropNewWindowButtonObserver(event);
           }
           break;
 
@@ -475,9 +470,13 @@ document.addEventListener(
 
         case "home-button":
           if (event.type === "dragenter" || event.type === "dragover") {
-            homeButtonObserver.onDragOver(event);
+            if (HomePage.locked) {
+              return;
+            }
+            ToolbarDropHandler.onDragOver(event);
+            event.dropEffect = "link";
           } else if (event.type == "drop") {
-            homeButtonObserver.onDrop(event);
+            ToolbarDropHandler.onDropHomeButtonObserver(event);
           }
           break;
 

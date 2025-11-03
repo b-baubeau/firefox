@@ -51,7 +51,7 @@ NS_IMETHODIMP nsSystemAlertsService::ShowAlert(nsIAlertNotification* aAlert,
   NS_ENSURE_SUCCESS(rv, rv);
 
   RefPtr<nsAlertsIconListener> alertListener =
-      new nsAlertsIconListener(this, alertName);
+      new nsAlertsIconListener(this, aAlert, alertName);
   if (!alertListener) return NS_ERROR_OUT_OF_MEMORY;
 
   if (mSuppressForScreenSharing) {
@@ -73,6 +73,15 @@ NS_IMETHODIMP nsSystemAlertsService::CloseAlert(const nsAString& aAlertName,
   return listener->Close();
 }
 
+NS_IMETHODIMP nsSystemAlertsService::GetHistory(nsTArray<nsString>& aResult) {
+  // Neither org.freedesktop.Notifications nor
+  // org.freedesktop.portal.Notification supports getting the previous
+  // notifications
+  // https://specifications.freedesktop.org/notification-spec/latest/protocol.html
+  // https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html
+  return NS_ERROR_NOT_AVAILABLE;
+}
+
 NS_IMETHODIMP nsSystemAlertsService::GetManualDoNotDisturb(bool* aRetVal) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
@@ -92,6 +101,19 @@ NS_IMETHODIMP nsSystemAlertsService::SetSuppressForScreenSharing(
     bool aSuppress) {
   mSuppressForScreenSharing = aSuppress;
   return NS_OK;
+}
+
+NS_IMETHODIMP nsSystemAlertsService::Teardown() {
+  for (auto iter = mActiveListeners.Iter(); !iter.Done(); iter.Next()) {
+    RefPtr<nsAlertsIconListener> listener = iter.Data().forget();
+    iter.Remove();
+    listener->Disconnect();
+  }
+  return NS_OK;
+}
+
+NS_IMETHODIMP nsSystemAlertsService::PbmTeardown() {
+  return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 bool nsSystemAlertsService::IsActiveListener(const nsAString& aAlertName,

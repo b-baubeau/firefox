@@ -21,9 +21,6 @@
 #include "vm/Realm.h"
 #include "vm/StaticStrings.h"
 #include "vm/ThrowMsgKind.h"
-#ifdef ENABLE_RECORD_TUPLE
-#  include "vm/RecordTupleShared.h"
-#endif
 
 #include "vm/GlobalObject-inl.h"
 #include "vm/JSAtomUtils-inl.h"  // PrimitiveValueToId, TypeName
@@ -42,7 +39,7 @@ namespace js {
  * uninitialized let declaration, represented by the magic value
  * JS_UNINITIALIZED_LEXICAL.
  */
-static inline bool IsUninitializedLexical(const Value& val) {
+static inline bool IsUninitializedLexical(Value val) {
   // Use whyMagic here because JS_OPTIMIZED_OUT could flow into here.
   return val.isMagic() && val.whyMagic() == JS_UNINITIALIZED_LEXICAL;
 }
@@ -263,6 +260,9 @@ inline void InitGlobalLexicalOperation(
   MOZ_ASSERT(prop.isSome());
   MOZ_ASSERT(IsUninitializedLexical(lexicalEnv->getSlot(prop->slot())));
 
+  // Note: we don't have to call Watchtower::watchPropertyValueChange because
+  // this is an initialization instead of a mutation. We don't optimize loads of
+  // uninitialized lexicals in the JIT.
   lexicalEnv->setSlot(prop->slot(), value);
 }
 
@@ -402,19 +402,6 @@ static MOZ_ALWAYS_INLINE bool GetObjectElementOperation(
 static MOZ_ALWAYS_INLINE bool GetPrimitiveElementOperation(
     JSContext* cx, JS::HandleValue receiver, int receiverIndex, HandleValue key,
     MutableHandleValue res) {
-#ifdef ENABLE_RECORD_TUPLE
-  if (receiver.isExtendedPrimitive()) {
-    RootedId id(cx);
-    if (!ToPropertyKey(cx, key, &id)) {
-      return false;
-    }
-    RootedObject obj(cx, &receiver.toExtendedPrimitive());
-    if (!ExtendedPrimitiveGetProperty(cx, obj, receiver, id, res)) {
-      return false;
-    }
-  }
-#endif
-
   // FIXME: Bug 1234324 We shouldn't be boxing here.
   RootedObject boxed(
       cx, ToObjectFromStackForPropertyAccess(cx, receiver, receiverIndex, key));
@@ -516,10 +503,6 @@ static MOZ_ALWAYS_INLINE bool InitElemOperation(JSContext* cx, jsbytecode* pc,
   }
 
   unsigned flags = GetInitDataPropAttrs(JSOp(*pc));
-  if (id.isPrivateName()) {
-    // Clear enumerate flag off of private names.
-    flags &= ~JSPROP_ENUMERATE;
-  }
   return DefineDataProperty(cx, obj, id, val, flags);
 }
 

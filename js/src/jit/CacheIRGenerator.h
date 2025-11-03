@@ -37,9 +37,11 @@ namespace js {
 
 class BoundFunctionObject;
 class NativeObject;
+class ObjectFuse;
 class PropertyResult;
 class ProxyObject;
 enum class UnaryMathFunction : uint8_t;
+enum class SetSlotOptimizable;
 
 namespace jit {
 
@@ -55,6 +57,14 @@ enum class InlinableNative : uint16_t;
 // zone, which refer to the actual shape via a reserved slot.
 void LoadShapeWrapperContents(MacroAssembler& masm, Register obj, Register dst,
                               Label* failure);
+
+enum class NativeGetPropKind {
+  None,
+  Missing,
+  Slot,
+  NativeGetter,
+  ScriptedGetter,
+};
 
 class MOZ_RAII IRGenerator {
  protected:
@@ -98,6 +108,34 @@ class MOZ_RAII IRGenerator {
 
   void emitOptimisticClassGuard(ObjOperandId objId, JSObject* obj,
                                 GuardClassKind kind);
+
+  enum class AccessorKind { Getter, Setter };
+  void emitGuardGetterSetterSlot(NativeObject* holder, PropertyInfo prop,
+                                 ObjOperandId holderId, AccessorKind kind,
+                                 bool holderIsConstant = false);
+  void emitCallGetterResultNoGuards(NativeGetPropKind kind, NativeObject* obj,
+                                    NativeObject* holder, PropertyInfo prop,
+                                    ValOperandId receiverId);
+  void emitCallDOMGetterResultNoGuards(NativeObject* holder, PropertyInfo prop,
+                                       ObjOperandId objId);
+
+  void emitCallAccessorGuards(NativeObject* obj, NativeObject* holder,
+                              HandleId id, PropertyInfo prop,
+                              ObjOperandId objId, AccessorKind accessorKind);
+
+  bool canOptimizeConstantDataProperty(NativeObject* holder, PropertyInfo prop,
+                                       ObjectFuse** objFuse);
+  void emitConstantDataPropertyResult(NativeObject* holder,
+                                      ObjOperandId holderId, PropertyKey key,
+                                      PropertyInfo prop, ObjectFuse* objFuse);
+
+  bool canOptimizeConstantAccessorProperty(NativeObject* holder,
+                                           PropertyInfo prop,
+                                           ObjectFuse** objFuse);
+  void emitGuardConstantAccessorProperty(NativeObject* holder,
+                                         ObjOperandId holderId, PropertyKey key,
+                                         PropertyInfo prop,
+                                         ObjectFuse* objFuse);
 
   gc::AllocSite* maybeCreateAllocSite();
 
@@ -233,6 +271,17 @@ class MOZ_RAII GetPropIRGenerator : public IRGenerator {
   // matches |id|.
   void maybeEmitIdGuard(jsid id);
 
+  void emitCallGetterResultGuards(NativeObject* obj, NativeObject* holder,
+                                  HandleId id, PropertyInfo prop,
+                                  ObjOperandId objId);
+  void emitCallGetterResult(NativeGetPropKind kind, NativeObject* obj,
+                            NativeObject* holder, HandleId id,
+                            PropertyInfo prop, ObjOperandId objId,
+                            ValOperandId receiverId);
+  void emitCallDOMGetterResult(NativeObject* obj, NativeObject* holder,
+                               HandleId id, PropertyInfo prop,
+                               ObjOperandId objId);
+
   void trackAttached(const char* name /* must be a C string literal */);
 
  public:
@@ -309,6 +358,9 @@ class MOZ_RAII SetPropIRGenerator : public IRGenerator {
   // matches |id|.
   void maybeEmitIdGuard(jsid id);
 
+  SetSlotOptimizable canAttachNativeSetSlot(JSObject* obj, PropertyKey id,
+                                            mozilla::Maybe<PropertyInfo>* prop);
+
   AttachDecision tryAttachNativeSetSlot(HandleObject obj, ObjOperandId objId,
                                         HandleId id, ValOperandId rhsId);
   AttachDecision tryAttachMegamorphicSetSlot(HandleObject obj,
@@ -363,6 +415,12 @@ class MOZ_RAII SetPropIRGenerator : public IRGenerator {
                                                 ValOperandId rhsId);
 
   bool canAttachAddSlotStub(HandleObject obj, HandleId id);
+
+  void emitCallSetterNoGuards(NativeObject* obj, NativeObject* holder,
+                              PropertyInfo prop, ObjOperandId receiverId,
+                              ValOperandId rhsId);
+  void emitCallDOMSetterNoGuards(NativeObject* holder, PropertyInfo prop,
+                                 ObjOperandId objId, ValOperandId rhsId);
 
  public:
   SetPropIRGenerator(JSContext* cx, HandleScript script, jsbytecode* pc,
@@ -569,6 +627,11 @@ class MOZ_RAII CallIRGenerator : public IRGenerator {
   AttachDecision tryAttachCallNative(HandleFunction calleeFunc);
   AttachDecision tryAttachCallHook(HandleObject calleeObj);
   AttachDecision tryAttachBoundFunction(Handle<BoundFunctionObject*> calleeObj);
+  AttachDecision tryAttachBoundNative(Handle<BoundFunctionObject*> calleeObj);
+  AttachDecision tryAttachBoundFunCall(Handle<BoundFunctionObject*> calleeObj);
+  AttachDecision tryAttachBoundFunApply(Handle<BoundFunctionObject*> calleeObj);
+  AttachDecision tryAttachFunCallBound(Handle<JSFunction*> callee);
+  AttachDecision tryAttachFunApplyBound(Handle<JSFunction*> callee);
 
   void trackAttached(const char* name /* must be a C string literal */);
 
@@ -586,18 +649,26 @@ class MOZ_RAII InlinableNativeIRGenerator {
   CacheIRWriter& writer;
   JSContext* cx_;
 
-  HandleFunction callee_;
+  HandleFunction target_;
   HandleValue newTarget_;
   HandleValue thisval_;
   HandleValueArray args_;
-  uint32_t argc_;
   CallFlags flags_;
 
   HandleScript script() const { return generator_.script_; }
+  JSObject* callee() const { return &generator_.callee_.toObject(); }
   bool isFirstStub() const { return generator_.isFirstStub_; }
   bool ignoresResult() const { return generator_.op_ == JSOp::CallIgnoresRv; }
+  JSOp op() const { return generator_.op_; }
+  uint32_t stackArgc() const { return generator_.argc_; }
 
-  void emitNativeCalleeGuard();
+  bool isCalleeBoundFunction() const;
+  BoundFunctionObject* boundCallee() const;
+
+  bool isTargetBoundFunction() const;
+  BoundFunctionObject* boundTarget() const;
+
+  ObjOperandId emitNativeCalleeGuard(Int32OperandId argcId);
   void emitOptimisticClassGuard(ObjOperandId objId, JSObject* obj,
                                 GuardClassKind kind) {
     generator_.emitOptimisticClassGuard(objId, obj, kind);
@@ -605,13 +676,23 @@ class MOZ_RAII InlinableNativeIRGenerator {
 
   ObjOperandId emitLoadArgsArray();
 
-  void initializeInputOperand() {
-    // The input operand is already initialized for FunCall and FunApplyArray.
-    if (flags_.getArgFormat() == CallFlags::FunCall ||
-        flags_.getArgFormat() == CallFlags::FunApplyArray) {
-      return;
-    }
-    (void)writer.setInputOperandId(0);
+  ValOperandId loadBoundArgument(ObjOperandId calleeId, size_t argIndex);
+
+  ValOperandId loadThis(ObjOperandId calleeId);
+
+  ValOperandId loadArgument(ObjOperandId calleeId, ArgumentKind kind);
+
+  ValOperandId loadArgumentIntrinsic(ArgumentKind kind) {
+    // Intrinsics can't be called through bound functions
+    MOZ_ASSERT(target_->isIntrinsic());
+    MOZ_ASSERT(flags_.getArgFormat() == CallFlags::Standard);
+    return writer.loadArgumentFixedSlot(kind, stackArgc(), flags_);
+  }
+
+  bool hasBoundArguments() const;
+
+  Int32OperandId initializeInputOperand() {
+    return Int32OperandId(writer.setInputOperandId(0));
   }
 
   auto emitToStringGuard(ValOperandId id, const Value& v) {
@@ -668,10 +749,10 @@ class MOZ_RAII InlinableNativeIRGenerator {
   AttachDecision tryAttachIsCallable();
   AttachDecision tryAttachIsConstructor();
   AttachDecision tryAttachIsCrossRealmArrayConstructor();
+  AttachDecision tryAttachCanOptimizeArraySpecies();
+  AttachDecision tryAttachCanOptimizeStringProtoSymbolLookup();
   AttachDecision tryAttachGuardToClass(InlinableNative native);
   AttachDecision tryAttachGuardToClass(GuardClassKind kind);
-  AttachDecision tryAttachGuardToEitherClass(GuardClassKind kind1,
-                                             GuardClassKind kind2);
   AttachDecision tryAttachGuardToArrayBuffer();
   AttachDecision tryAttachGuardToSharedArrayBuffer();
   AttachDecision tryAttachHasClass(const JSClass* clasp,
@@ -679,13 +760,12 @@ class MOZ_RAII InlinableNativeIRGenerator {
   AttachDecision tryAttachRegExpMatcherSearcher(InlinableNative native);
   AttachDecision tryAttachRegExpSearcherLastLimit();
   AttachDecision tryAttachRegExpHasCaptureGroups();
-  AttachDecision tryAttachRegExpPrototypeOptimizable();
-  AttachDecision tryAttachRegExpInstanceOptimizable();
+  AttachDecision tryAttachIsRegExpPrototypeOptimizable();
+  AttachDecision tryAttachIsOptimizableRegExpObject();
   AttachDecision tryAttachIntrinsicRegExpBuiltinExec(InlinableNative native);
   AttachDecision tryAttachIntrinsicRegExpExec(InlinableNative native);
   AttachDecision tryAttachGetFirstDollarIndex();
   AttachDecision tryAttachSubstringKernel();
-  AttachDecision tryAttachObjectHasPrototype();
   AttachDecision tryAttachString();
   AttachDecision tryAttachStringConstructor();
   AttachDecision tryAttachStringToStringValueOf();
@@ -726,13 +806,12 @@ class MOZ_RAII InlinableNativeIRGenerator {
   AttachDecision tryAttachMathPow();
   AttachDecision tryAttachMathMinMax(bool isMax);
   AttachDecision tryAttachSpreadMathMinMax(bool isMax);
+  AttachDecision tryAttachTypedArrayFill();
+  AttachDecision tryAttachTypedArraySet();
+  AttachDecision tryAttachTypedArraySubarray();
   AttachDecision tryAttachIsTypedArray(bool isPossiblyWrapped);
   AttachDecision tryAttachIsTypedArrayConstructor();
-  AttachDecision tryAttachTypedArrayByteOffset();
-  AttachDecision tryAttachTypedArrayElementSize();
-  AttachDecision tryAttachTypedArrayLength(bool isPossiblyWrapped,
-                                           bool allowOutOfBounds);
-  AttachDecision tryAttachArrayBufferByteLength(bool isPossiblyWrapped);
+  AttachDecision tryAttachTypedArrayLength(bool isPossiblyWrapped);
   AttachDecision tryAttachIsConstructing();
   AttachDecision tryAttachGetNextMapSetEntryForIterator(bool isMap);
   AttachDecision tryAttachNewArrayIterator();
@@ -743,6 +822,9 @@ class MOZ_RAII InlinableNativeIRGenerator {
   AttachDecision tryAttachObjectConstructor();
   AttachDecision tryAttachArrayConstructor();
   AttachDecision tryAttachTypedArrayConstructor();
+  AttachDecision tryAttachTypedArrayConstructorFromLength();
+  AttachDecision tryAttachTypedArrayConstructorFromArrayBuffer();
+  AttachDecision tryAttachTypedArrayConstructorFromArray();
   AttachDecision tryAttachMapSetConstructor(InlinableNative native);
   AttachDecision tryAttachNumber();
   AttachDecision tryAttachNumberParseInt();
@@ -778,8 +860,11 @@ class MOZ_RAII InlinableNativeIRGenerator {
   AttachDecision tryAttachMapGet();
   AttachDecision tryAttachMapDelete();
   AttachDecision tryAttachMapSet();
-  AttachDecision tryAttachDateGetTime(InlinableNative native);
+  AttachDecision tryAttachDateGetTime();
   AttachDecision tryAttachDateGet(DateComponent component);
+  AttachDecision tryAttachWeakMapHas();
+  AttachDecision tryAttachWeakMapGet();
+  AttachDecision tryAttachWeakSetHas();
 #ifdef FUZZING_JS_FUZZILLI
   AttachDecision tryAttachFuzzilliHash();
 #endif
@@ -789,17 +874,16 @@ class MOZ_RAII InlinableNativeIRGenerator {
   }
 
  public:
-  InlinableNativeIRGenerator(CallIRGenerator& generator, HandleFunction callee,
+  InlinableNativeIRGenerator(CallIRGenerator& generator, HandleFunction target,
                              HandleValue newTarget, HandleValue thisValue,
                              HandleValueArray args, CallFlags flags)
       : generator_(generator),
         writer(generator.writer),
         cx_(generator.cx_),
-        callee_(callee),
+        target_(target),
         newTarget_(newTarget),
         thisval_(thisValue),
         args_(args),
-        argc_(args.length()),
         flags_(flags) {}
 
   AttachDecision tryAttachStub();
@@ -999,7 +1083,7 @@ inline bool BytecodeCallOpCanHaveInlinableNative(JSOp op) {
 inline bool BytecodeOpCanHaveAllocSite(JSOp op) {
   return BytecodeCallOpCanHaveInlinableNative(op) || op == JSOp::NewArray ||
          op == JSOp::NewObject || op == JSOp::NewInit || op == JSOp::CallIter ||
-         op == JSOp::CallContentIter;
+         op == JSOp::CallContentIter || op == JSOp::Lambda;
 }
 
 class MOZ_RAII CloseIterIRGenerator : public IRGenerator {
@@ -1015,6 +1099,17 @@ class MOZ_RAII CloseIterIRGenerator : public IRGenerator {
   AttachDecision tryAttachStub();
   AttachDecision tryAttachNoReturnMethod();
   AttachDecision tryAttachScriptedReturn();
+};
+
+class MOZ_RAII GetImportIRGenerator : public IRGenerator {
+  void trackAttached(const char* name /* must be a C string literal */);
+
+ public:
+  GetImportIRGenerator(JSContext* cx, HandleScript script, jsbytecode* pc,
+                       ICState state);
+
+  AttachDecision tryAttachStub();
+  AttachDecision tryAttachInitialized();
 };
 
 // Retrieve Xray JIT info set by the embedder.

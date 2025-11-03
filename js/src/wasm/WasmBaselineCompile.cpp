@@ -475,7 +475,7 @@ bool BaseCompiler::beginFunction() {
   // add entries to machineStackTracker as appropriate.
 
   ArgTypeVector args(funcType());
-  size_t inboundStackArgBytes = StackArgAreaSizeUnaligned(args);
+  size_t inboundStackArgBytes = StackArgAreaSizeUnaligned(args, ABIKind::Wasm);
   MOZ_ASSERT(inboundStackArgBytes % sizeof(void*) == 0);
   stackMapGenerator_.numStackArgBytes = inboundStackArgBytes;
 
@@ -486,7 +486,7 @@ bool BaseCompiler::beginFunction() {
   }
 
   // Identify GC-managed pointers passed on the stack.
-  for (WasmABIArgIter i(args); !i.done(); i++) {
+  for (ABIArgIter i(args, ABIKind::Wasm); !i.done(); i++) {
     ABIArg argLoc = *i;
     if (argLoc.kind() == ABIArg::Stack &&
         args[i.index()] == MIRType::WasmAnyRef) {
@@ -498,6 +498,9 @@ bool BaseCompiler::beginFunction() {
     }
   }
 
+  perfSpewer_.startRecording();
+  perfSpewer_.markStartOffset(masm.currentOffset());
+  perfSpewer_.recordOffset(masm, "Prologue");
   GenerateFunctionPrologue(
       masm, CallIndirectId::forFunc(codeMeta_, func_.index),
       compilerEnv_.mode() != CompileMode::Once ? Some(func_.index) : Nothing(),
@@ -571,7 +574,7 @@ bool BaseCompiler::beginFunction() {
   }
 
   // Copy arguments from registers to stack.
-  for (WasmABIArgIter i(args); !i.done(); i++) {
+  for (ABIArgIter i(args, ABIKind::Wasm); !i.done(); i++) {
     if (args.isSyntheticStackResultPointerArg(i.index())) {
       // If there are stack results and the pointer to stack results
       // was passed in a register, store it to the stack.
@@ -711,6 +714,7 @@ bool BaseCompiler::endFunction() {
   // baseline can clobber it.
   fr.loadInstancePtr(InstanceReg);
 #endif
+  perfSpewer_.recordOffset(masm, "Epilogue");
   GenerateFunctionEpilogue(masm, fr.fixedAllocSize(), &offsets_);
 
 #if defined(JS_ION_PERF)
@@ -722,6 +726,7 @@ bool BaseCompiler::endFunction() {
   JitSpew(JitSpew_Codegen, "# endFunction: end of function epilogue");
 
   JitSpew(JitSpew_Codegen, "# endFunction: start of OOL code");
+  perfSpewer_.recordOffset(masm, "OOLCode");
   if (!generateOutOfLineCode()) {
     return false;
   }
@@ -738,6 +743,8 @@ bool BaseCompiler::endFunction() {
   if (!fr.checkStackHeight()) {
     return decoder_.fail(decoder_.beginOffset(), "stack frame is too large");
   }
+
+  perfSpewer_.endRecording();
 
   JitSpew(JitSpew_Codegen, "# endFunction: end of OOL code for index %d",
           (int)func_.index);
@@ -1185,6 +1192,7 @@ void BaseCompiler::patchHotnessCheck(CodeOffset offset, uint32_t step) {
   // Zero makes the hotness check pointless.  Above 127 is not representable in
   // the short-form Intel encoding.
   MOZ_RELEASE_ASSERT(step > 0 && step <= 127);
+  MOZ_ASSERT(!masm.oom());
   masm.patchSub32FromMemAndBranchIfNegative(offset, Imm32(step));
 }
 
@@ -1610,29 +1618,7 @@ bool BaseCompiler::insertDebugCollapseFrame() {
 //
 // Function calls.
 
-void BaseCompiler::beginCall(
-    FunctionCall& call, UseABI useABI,
-    RestoreRegisterStateAndRealm restoreRegisterStateAndRealm) {
-  MOZ_ASSERT_IF(
-      useABI == UseABI::Builtin,
-      restoreRegisterStateAndRealm == RestoreRegisterStateAndRealm::False);
-
-  call.restoreRegisterStateAndRealm =
-      restoreRegisterStateAndRealm == RestoreRegisterStateAndRealm::True;
-  call.usesSystemAbi = useABI == UseABI::System;
-
-  if (call.usesSystemAbi) {
-    // Call-outs need to use the appropriate system ABI.
-#if defined(JS_CODEGEN_ARM)
-    call.hardFP = ARMFlags::UseHardFpABI();
-    call.abi.setUseHardFp(call.hardFP);
-#endif
-  } else {
-#if defined(JS_CODEGEN_ARM)
-    MOZ_ASSERT(call.hardFP, "All private ABIs pass FP arguments in registers");
-#endif
-  }
-
+void BaseCompiler::beginCall(FunctionCall& call) {
   // Use masm.framePushed() because the value we want here does not depend
   // on the height of the frame's stack area, but the actual size of the
   // allocated frame.
@@ -1647,19 +1633,12 @@ void BaseCompiler::endCall(FunctionCall& call, size_t stackSpace) {
   MOZ_ASSERT(stackMapGenerator_.framePushedExcludingOutboundCallArgs.isSome());
   stackMapGenerator_.framePushedExcludingOutboundCallArgs.reset();
 
-  if (call.restoreRegisterStateAndRealm) {
-    // The instance has been clobbered, so always reload
+  if (call.restoreState == RestoreState::All) {
     fr.loadInstancePtr(InstanceReg);
     masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
     masm.switchToWasmInstanceRealm(ABINonArgReturnReg0, ABINonArgReturnReg1);
-  } else if (call.usesSystemAbi) {
-    // On x86 there are no pinned registers, so don't waste time
-    // reloading the instance.
-#ifndef JS_CODEGEN_X86
-    // The instance has been clobbered, so always reload
-    fr.loadInstancePtr(InstanceReg);
+  } else if (call.restoreState == RestoreState::PinnedRegs) {
     masm.loadWasmPinnedRegsFromInstance(mozilla::Nothing());
-#endif
   }
 }
 
@@ -1857,6 +1836,170 @@ void BaseCompiler::passArg(ValType type, const Stk& arg, FunctionCall* call) {
   }
 }
 
+template <typename T>
+bool BaseCompiler::emitCallArgs(const ValTypeVector& argTypes, T results,
+                                FunctionCall* baselineCall,
+                                CalleeOnStack calleeOnStack) {
+  MOZ_ASSERT(!deadCode_);
+
+  ArgTypeVector args(argTypes, results.stackResults());
+  uint32_t naturalArgCount = argTypes.length();
+  uint32_t abiArgCount = args.lengthWithStackResults();
+  startCallArgs(StackArgAreaSizeUnaligned(args, baselineCall->abiKind),
+                baselineCall);
+
+  // Args are deeper on the stack than the stack result area, if any.
+  size_t argsDepth = results.onStackCount();
+  // They're deeper than the callee too, for callIndirect.
+  if (calleeOnStack == CalleeOnStack::True) {
+    argsDepth++;
+  }
+
+  for (size_t i = 0; i < abiArgCount; ++i) {
+    if (args.isNaturalArg(i)) {
+      size_t naturalIndex = args.naturalIndex(i);
+      size_t stackIndex = naturalArgCount - 1 - naturalIndex + argsDepth;
+      passArg(argTypes[naturalIndex], peek(stackIndex), baselineCall);
+    } else {
+      // The synthetic stack result area pointer.
+      ABIArg argLoc = baselineCall->abi.next(MIRType::Pointer);
+      if (argLoc.kind() == ABIArg::Stack) {
+        ScratchPtr scratch(*this);
+        results.getStackResultArea(fr, scratch);
+        masm.storePtr(scratch, Address(masm.getStackPointer(),
+                                       argLoc.offsetFromArgBase()));
+      } else {
+        results.getStackResultArea(fr, RegPtr(argLoc.gpr()));
+      }
+    }
+  }
+
+#ifndef RABALDR_PIN_INSTANCE
+  fr.loadInstancePtr(InstanceReg);
+#endif
+  return true;
+}
+
+bool BaseCompiler::pushStackResultsForWasmCall(const ResultType& type,
+                                               RegPtr temp,
+                                               StackResultsLoc* loc) {
+  if (!ABIResultIter::HasStackResults(type)) {
+    return true;
+  }
+
+  // This method can increase stk_.length() by an unbounded amount, so we need
+  // to perform an allocation here to accomodate the variable number of values.
+  // There is enough headroom for any fixed number of values.  The general case
+  // is handled in emitBody.
+  if (!stk_.reserve(stk_.length() + type.length())) {
+    return false;
+  }
+
+  // Measure stack results.
+  ABIResultIter i(type);
+  size_t count = 0;
+  for (; !i.done(); i.next()) {
+    if (i.cur().onStack()) {
+      count++;
+    }
+  }
+  uint32_t bytes = i.stackBytesConsumedSoFar();
+
+  // Reserve space for the stack results.
+  StackHeight resultsBase = fr.stackHeight();
+  uint32_t height = fr.prepareStackResultArea(resultsBase, bytes);
+
+  // Push Stk values onto the value stack, and zero out Ref values.
+  for (i.switchToPrev(); !i.done(); i.prev()) {
+    const ABIResult& result = i.cur();
+    if (result.onStack()) {
+      Stk v = captureStackResult(result, resultsBase, bytes);
+      push(v);
+      if (v.kind() == Stk::MemRef) {
+        stackMapGenerator_.memRefsOnStk++;
+        fr.storeImmediatePtrToStack(intptr_t(0), v.offs(), temp);
+      }
+    }
+  }
+
+  *loc = StackResultsLoc(bytes, count, height);
+
+  return true;
+}
+
+// After a call, some results may be written to the stack result locations that
+// are pushed on the machine stack after any stack args.  If there are stack
+// args and stack results, these results need to be shuffled down, as the args
+// are "consumed" by the call.
+void BaseCompiler::popStackResultsAfterWasmCall(const StackResultsLoc& results,
+                                                uint32_t stackArgBytes) {
+  if (results.bytes() != 0) {
+    popValueStackBy(results.count());
+    if (stackArgBytes != 0) {
+      uint32_t srcHeight = results.height();
+      MOZ_ASSERT(srcHeight >= stackArgBytes + results.bytes());
+      uint32_t destHeight = srcHeight - stackArgBytes;
+
+      fr.shuffleStackResultsTowardFP(srcHeight, destHeight, results.bytes(),
+                                     ABINonArgReturnVolatileReg);
+    }
+  }
+}
+
+void BaseCompiler::pushBuiltinCallResult(const FunctionCall& call,
+                                         MIRType type) {
+  MOZ_ASSERT(call.abiKind == ABIKind::System);
+  switch (type) {
+    case MIRType::Int32: {
+      RegI32 rv = captureReturnedI32();
+      pushI32(rv);
+      break;
+    }
+    case MIRType::Int64: {
+      RegI64 rv = captureReturnedI64();
+      pushI64(rv);
+      break;
+    }
+    case MIRType::Float32: {
+      RegF32 rv = captureReturnedF32(call);
+      pushF32(rv);
+      break;
+    }
+    case MIRType::Double: {
+      RegF64 rv = captureReturnedF64(call);
+      pushF64(rv);
+      break;
+    }
+#ifdef ENABLE_WASM_SIMD
+    case MIRType::Simd128: {
+      RegV128 rv = captureReturnedV128(call);
+      pushV128(rv);
+      break;
+    }
+#endif
+    case MIRType::WasmAnyRef: {
+      RegRef rv = captureReturnedRef();
+      pushRef(rv);
+      break;
+    }
+    default:
+      // In particular, passing |type| as MIRType::Void or MIRType::Pointer to
+      // this function is an error.
+      MOZ_CRASH("Function return type");
+  }
+}
+
+bool BaseCompiler::pushWasmCallResults(const FunctionCall& call,
+                                       ResultType type,
+                                       const StackResultsLoc& loc) {
+  // pushResults currently bypasses special case code in captureReturnedFxx()
+  // that converts GPR results to FPR results for the system ABI when using
+  // softFP.  If we ever start using that combination for calls we need more
+  // code.
+  MOZ_ASSERT(call.abiKind == ABIKind::Wasm);
+  return pushResults(type, fr.stackResultsBase(loc.bytes()));
+}
+
 CodeOffset BaseCompiler::callDefinition(uint32_t funcIndex,
                                         const FunctionCall& call) {
   CallSiteDesc desc(bytecodeOffset(), CallSiteKind::Func);
@@ -1888,8 +2031,8 @@ class OutOfLineAbortingTrap : public OutOfLineCode {
 static ReturnCallAdjustmentInfo BuildReturnCallAdjustmentInfo(
     const FuncType& callerType, const FuncType& calleeType) {
   return ReturnCallAdjustmentInfo(
-      StackArgAreaSizeUnaligned(ArgTypeVector(calleeType)),
-      StackArgAreaSizeUnaligned(ArgTypeVector(callerType)));
+      StackArgAreaSizeUnaligned(ArgTypeVector(calleeType), ABIKind::Wasm),
+      StackArgAreaSizeUnaligned(ArgTypeVector(callerType), ABIKind::Wasm));
 }
 
 bool BaseCompiler::callIndirect(uint32_t funcTypeIndex, uint32_t tableIndex,
@@ -1901,9 +2044,6 @@ bool BaseCompiler::callIndirect(uint32_t funcTypeIndex, uint32_t tableIndex,
   MOZ_ASSERT(callIndirectId.kind() != CallIndirectIdKind::AsmJS);
 
   const TableDesc& table = codeMeta_.tables[tableIndex];
-
-  loadI32(indexVal, RegI32(WasmTableCallIndexReg));
-
   CallSiteDesc desc(bytecodeOffset(), CallSiteKind::Indirect);
   CalleeDesc callee =
       CalleeDesc::wasmTable(codeMeta_, table, tableIndex, callIndirectId);
@@ -1912,6 +2052,31 @@ bool BaseCompiler::callIndirect(uint32_t funcTypeIndex, uint32_t tableIndex,
   if (!oob) {
     return false;
   }
+
+  if (table.addressType() == AddressType::I64) {
+#ifdef JS_PUNBOX64
+    RegI64 indexReg = RegI64(Register64(WasmTableCallIndexReg));
+#else
+    RegI64 indexReg =
+        RegI64(Register64(WasmTableCallScratchReg0, WasmTableCallIndexReg));
+#endif
+    loadI64(indexVal, indexReg);
+    masm.branch64(
+        Assembler::Condition::BelowOrEqual,
+        Address(InstanceReg, wasm::Instance::offsetInData(
+                                 callee.tableLengthInstanceDataOffset())),
+        indexReg, oob->entry());
+    // From this point forward, the callee index is known to fit in 32 bits and
+    // therefore we only need WasmTableCallIndexReg.
+  } else {
+    loadI32(indexVal, RegI32(WasmTableCallIndexReg));
+    masm.branch32(
+        Assembler::Condition::BelowOrEqual,
+        Address(InstanceReg, wasm::Instance::offsetInData(
+                                 callee.tableLengthInstanceDataOffset())),
+        WasmTableCallIndexReg, oob->entry());
+  }
+
   Label* nullCheckFailed = nullptr;
 #ifndef WASM_HAS_HEAPREG
   OutOfLineCode* nullref = addOutOfLineCode(new (alloc_) OutOfLineAbortingTrap(
@@ -1922,13 +2087,12 @@ bool BaseCompiler::callIndirect(uint32_t funcTypeIndex, uint32_t tableIndex,
   nullCheckFailed = nullref->entry();
 #endif
   if (!tailCall) {
-    masm.wasmCallIndirect(desc, callee, oob->entry(), nullCheckFailed,
-                          mozilla::Nothing(), fastCallOffset, slowCallOffset);
+    masm.wasmCallIndirect(desc, callee, nullCheckFailed, fastCallOffset,
+                          slowCallOffset);
   } else {
     ReturnCallAdjustmentInfo retCallInfo = BuildReturnCallAdjustmentInfo(
         this->funcType(), (*codeMeta_.types)[funcTypeIndex].funcType());
-    masm.wasmReturnCallIndirect(desc, callee, oob->entry(), nullCheckFailed,
-                                mozilla::Nothing(), retCallInfo);
+    masm.wasmReturnCallIndirect(desc, callee, nullCheckFailed, retCallInfo);
   }
   return true;
 }
@@ -2081,20 +2245,8 @@ CodeOffset BaseCompiler::builtinInstanceMethodCall(
 #endif
   CallSiteDesc desc(bytecodeOffset(), CallSiteKind::Symbolic);
   return masm.wasmCallBuiltinInstanceMethod(desc, instanceArg, builtin.identity,
-                                            builtin.failureMode);
-}
-
-bool BaseCompiler::pushCallResults(const FunctionCall& call, ResultType type,
-                                   const StackResultsLoc& loc) {
-#if defined(JS_CODEGEN_ARM)
-  // pushResults currently bypasses special case code in captureReturnedFxx()
-  // that converts GPR results to FPR results for systemABI+softFP.  If we
-  // ever start using that combination for calls we need more code.  This
-  // assert is stronger than we need - we only care about results in return
-  // registers - but that's OK.
-  MOZ_ASSERT(!call.usesSystemAbi || call.hardFP);
-#endif
-  return pushResults(type, fr.stackResultsBase(loc.bytes()));
+                                            builtin.failureMode,
+                                            builtin.failureTrap);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -3600,7 +3752,7 @@ bool BaseCompiler::jumpConditionalWithResults(BranchState* b, Cond cond,
 }
 
 bool BaseCompiler::jumpConditionalWithResults(BranchState* b, RegRef object,
-                                              RefType sourceType,
+                                              MaybeRefType sourceType,
                                               RefType destType,
                                               bool onSuccess) {
   // Temporarily take the result registers so that branchIfRefSubtype
@@ -3849,8 +4001,8 @@ bool BaseCompiler::emitBranchPerform(BranchState* b) {
 //  - The exit value is always in a designated join register (type dependent).
 
 bool BaseCompiler::emitBlock() {
-  ResultType params;
-  if (!iter_.readBlock(&params)) {
+  BlockType type;
+  if (!iter_.readBlock(&type)) {
     return false;
   }
 
@@ -3858,7 +4010,7 @@ bool BaseCompiler::emitBlock() {
     sync();  // Simplifies branching out from block
   }
 
-  initControl(controlItem(), params);
+  initControl(controlItem(), type.params());
 
   return true;
 }
@@ -3899,8 +4051,8 @@ bool BaseCompiler::endBlock(ResultType type) {
 }
 
 bool BaseCompiler::emitLoop() {
-  ResultType params;
-  if (!iter_.readLoop(&params)) {
+  BlockType type;
+  if (!iter_.readLoop(&type)) {
     return false;
   }
 
@@ -3908,13 +4060,13 @@ bool BaseCompiler::emitLoop() {
     sync();  // Simplifies branching out from block
   }
 
-  initControl(controlItem(), params);
+  initControl(controlItem(), type.params());
   bceSafe_ = 0;
 
   if (!deadCode_) {
     // Loop entry is a control join, so shuffle the entry parameters into the
     // well-known locations.
-    if (!topBlockParams(params)) {
+    if (!topBlockParams(type.params())) {
       return false;
     }
     masm.nopAlign(CodeAlignment);
@@ -3956,29 +4108,29 @@ bool BaseCompiler::emitLoop() {
 // evaluated.
 
 bool BaseCompiler::emitIf() {
-  ResultType params;
+  BlockType type;
   Nothing unused_cond;
-  if (!iter_.readIf(&params, &unused_cond)) {
+  if (!iter_.readIf(&type, &unused_cond)) {
     return false;
   }
 
   BranchState b(&controlItem().otherLabel, InvertBranch(true));
   if (!deadCode_) {
-    needResultRegisters(params);
+    needResultRegisters(type.params());
     emitBranchSetup(&b);
-    freeResultRegisters(params);
+    freeResultRegisters(type.params());
     sync();
   } else {
     resetLatentOp();
   }
 
-  initControl(controlItem(), params);
+  initControl(controlItem(), type.params());
 
   if (!deadCode_) {
     // Because params can flow immediately to results in the case of an empty
     // "then" or "else" block, and the result of an if/then is a join in
     // general, we shuffle params eagerly to the result allocations.
-    if (!topBlockParams(params)) {
+    if (!topBlockParams(type.params())) {
       return false;
     }
     if (!emitBranchPerform(&b)) {
@@ -4182,6 +4334,11 @@ bool BaseCompiler::emitEnd() {
           size_t loopBytecodeSize =
               iter_.lastOpcodeOffset() - controlItem().loopBytecodeStart;
           uint32_t step = BlockSizeToDownwardsStep(loopBytecodeSize);
+          // Don't try to patch the check if we've OOM'd, since the check might
+          // not actually exist.
+          if (masm.oom()) {
+            return false;
+          }
           patchHotnessCheck(controlItem().offsetOfCtrDec, step);
         }
       }
@@ -4446,8 +4603,8 @@ bool BaseCompiler::emitBrTable() {
 }
 
 bool BaseCompiler::emitTry() {
-  ResultType params;
-  if (!iter_.readTry(&params)) {
+  BlockType type;
+  if (!iter_.readTry(&type)) {
     return false;
   }
 
@@ -4457,7 +4614,7 @@ bool BaseCompiler::emitTry() {
     sync();
   }
 
-  initControl(controlItem(), params);
+  initControl(controlItem(), type.params());
 
   if (!deadCode_) {
     // Be conservative for BCE due to complex control flow in try blocks.
@@ -4471,9 +4628,9 @@ bool BaseCompiler::emitTry() {
 }
 
 bool BaseCompiler::emitTryTable() {
-  ResultType params;
+  BlockType type;
   TryTableCatchVector catches;
-  if (!iter_.readTryTable(&params, &catches)) {
+  if (!iter_.readTryTable(&type, &catches)) {
     return false;
   }
 
@@ -4483,7 +4640,7 @@ bool BaseCompiler::emitTryTable() {
     sync();
   }
 
-  initControl(controlItem(), params);
+  initControl(controlItem(), type.params());
   // Be conservative for BCE due to complex control flow in try blocks.
   controlItem().bceSafeOnExit = 0;
 
@@ -5237,156 +5394,6 @@ bool BaseCompiler::emitReturn() {
   return true;
 }
 
-template <typename T>
-bool BaseCompiler::emitCallArgs(const ValTypeVector& argTypes, T results,
-                                FunctionCall* baselineCall,
-                                CalleeOnStack calleeOnStack) {
-  MOZ_ASSERT(!deadCode_);
-
-  ArgTypeVector args(argTypes, results.stackResults());
-  uint32_t naturalArgCount = argTypes.length();
-  uint32_t abiArgCount = args.lengthWithStackResults();
-  startCallArgs(StackArgAreaSizeUnaligned(args), baselineCall);
-
-  // Args are deeper on the stack than the stack result area, if any.
-  size_t argsDepth = results.onStackCount();
-  // They're deeper than the callee too, for callIndirect.
-  if (calleeOnStack == CalleeOnStack::True) {
-    argsDepth++;
-  }
-
-  for (size_t i = 0; i < abiArgCount; ++i) {
-    if (args.isNaturalArg(i)) {
-      size_t naturalIndex = args.naturalIndex(i);
-      size_t stackIndex = naturalArgCount - 1 - naturalIndex + argsDepth;
-      passArg(argTypes[naturalIndex], peek(stackIndex), baselineCall);
-    } else {
-      // The synthetic stack result area pointer.
-      ABIArg argLoc = baselineCall->abi.next(MIRType::Pointer);
-      if (argLoc.kind() == ABIArg::Stack) {
-        ScratchPtr scratch(*this);
-        results.getStackResultArea(fr, scratch);
-        masm.storePtr(scratch, Address(masm.getStackPointer(),
-                                       argLoc.offsetFromArgBase()));
-      } else {
-        results.getStackResultArea(fr, RegPtr(argLoc.gpr()));
-      }
-    }
-  }
-
-#ifndef RABALDR_PIN_INSTANCE
-  fr.loadInstancePtr(InstanceReg);
-#endif
-  return true;
-}
-
-void BaseCompiler::pushReturnValueOfCall(const FunctionCall& call,
-                                         MIRType type) {
-  switch (type) {
-    case MIRType::Int32: {
-      RegI32 rv = captureReturnedI32();
-      pushI32(rv);
-      break;
-    }
-    case MIRType::Int64: {
-      RegI64 rv = captureReturnedI64();
-      pushI64(rv);
-      break;
-    }
-    case MIRType::Float32: {
-      RegF32 rv = captureReturnedF32(call);
-      pushF32(rv);
-      break;
-    }
-    case MIRType::Double: {
-      RegF64 rv = captureReturnedF64(call);
-      pushF64(rv);
-      break;
-    }
-#ifdef ENABLE_WASM_SIMD
-    case MIRType::Simd128: {
-      RegV128 rv = captureReturnedV128(call);
-      pushV128(rv);
-      break;
-    }
-#endif
-    case MIRType::WasmAnyRef: {
-      RegRef rv = captureReturnedRef();
-      pushRef(rv);
-      break;
-    }
-    default:
-      // In particular, passing |type| as MIRType::Void or MIRType::Pointer to
-      // this function is an error.
-      MOZ_CRASH("Function return type");
-  }
-}
-
-bool BaseCompiler::pushStackResultsForCall(const ResultType& type, RegPtr temp,
-                                           StackResultsLoc* loc) {
-  if (!ABIResultIter::HasStackResults(type)) {
-    return true;
-  }
-
-  // This method can increase stk_.length() by an unbounded amount, so we need
-  // to perform an allocation here to accomodate the variable number of values.
-  // There is enough headroom for any fixed number of values.  The general case
-  // is handled in emitBody.
-  if (!stk_.reserve(stk_.length() + type.length())) {
-    return false;
-  }
-
-  // Measure stack results.
-  ABIResultIter i(type);
-  size_t count = 0;
-  for (; !i.done(); i.next()) {
-    if (i.cur().onStack()) {
-      count++;
-    }
-  }
-  uint32_t bytes = i.stackBytesConsumedSoFar();
-
-  // Reserve space for the stack results.
-  StackHeight resultsBase = fr.stackHeight();
-  uint32_t height = fr.prepareStackResultArea(resultsBase, bytes);
-
-  // Push Stk values onto the value stack, and zero out Ref values.
-  for (i.switchToPrev(); !i.done(); i.prev()) {
-    const ABIResult& result = i.cur();
-    if (result.onStack()) {
-      Stk v = captureStackResult(result, resultsBase, bytes);
-      push(v);
-      if (v.kind() == Stk::MemRef) {
-        stackMapGenerator_.memRefsOnStk++;
-        fr.storeImmediatePtrToStack(intptr_t(0), v.offs(), temp);
-      }
-    }
-  }
-
-  *loc = StackResultsLoc(bytes, count, height);
-
-  return true;
-}
-
-// After a call, some results may be written to the stack result locations that
-// are pushed on the machine stack after any stack args.  If there are stack
-// args and stack results, these results need to be shuffled down, as the args
-// are "consumed" by the call.
-void BaseCompiler::popStackResultsAfterCall(const StackResultsLoc& results,
-                                            uint32_t stackArgBytes) {
-  if (results.bytes() != 0) {
-    popValueStackBy(results.count());
-    if (stackArgBytes != 0) {
-      uint32_t srcHeight = results.height();
-      MOZ_ASSERT(srcHeight >= stackArgBytes + results.bytes());
-      uint32_t destHeight = srcHeight - stackArgBytes;
-
-      fr.shuffleStackResultsTowardFP(srcHeight, destHeight, results.bytes(),
-                                     ABINonArgReturnVolatileReg);
-    }
-  }
-}
-
 // For now, always sync() at the beginning of the call to easily save live
 // values.
 //
@@ -5411,24 +5418,41 @@ bool BaseCompiler::emitCall() {
     return true;
   }
 
+  bool import = codeMeta_.funcIsImport(funcIndex);
+
+  if (import) {
+    BuiltinModuleFuncId knownFuncImport = codeMeta_.knownFuncImport(funcIndex);
+    if (knownFuncImport != BuiltinModuleFuncId::None) {
+      const BuiltinModuleFunc& builtinModuleFunc =
+          BuiltinModuleFuncs::getFromId(knownFuncImport);
+      if (builtinModuleFunc.usesMemory()) {
+        // The final parameter of an builtinModuleFunc is implicitly the heap
+        // base
+        pushHeapBase(0);
+      }
+
+      // Call the builtinModuleFunc
+      return emitInstanceCall(*builtinModuleFunc.sig());
+    }
+  }
+
   sync();
 
   const FuncType& funcType = codeMeta_.getFuncType(funcIndex);
-  bool import = codeMeta_.funcIsImport(funcIndex);
 
   uint32_t numArgs = funcType.args().length();
   size_t stackArgBytes = stackConsumed(numArgs);
 
   ResultType resultType(ResultType::Vector(funcType.results()));
   StackResultsLoc results;
-  if (!pushStackResultsForCall(resultType, RegPtr(ABINonArgReg0), &results)) {
+  if (!pushStackResultsForWasmCall(resultType, RegPtr(ABINonArgReg0),
+                                   &results)) {
     return false;
   }
 
-  FunctionCall baselineCall{};
-  beginCall(baselineCall, UseABI::Wasm,
-            import ? RestoreRegisterStateAndRealm::True
-                   : RestoreRegisterStateAndRealm::False);
+  FunctionCall baselineCall(ABIKind::Wasm,
+                            import ? RestoreState::All : RestoreState::None);
+  beginCall(baselineCall);
 
   if (!emitCallArgs(funcType.args(), NormalCallResults(results), &baselineCall,
                     CalleeOnStack::False)) {
@@ -5447,14 +5471,14 @@ bool BaseCompiler::emitCall() {
     return false;
   }
 
-  popStackResultsAfterCall(results, stackArgBytes);
+  popStackResultsAfterWasmCall(results, stackArgBytes);
 
   endCall(baselineCall, stackArgBytes);
 
   popValueStackBy(numArgs);
 
   captureCallResultRegisters(resultType);
-  return pushCallResults(baselineCall, resultType, results);
+  return pushWasmCallResults(baselineCall, resultType, results);
 }
 
 bool BaseCompiler::emitReturnCall() {
@@ -5478,10 +5502,9 @@ bool BaseCompiler::emitReturnCall() {
 
   uint32_t numArgs = funcType.args().length();
 
-  FunctionCall baselineCall{};
-  beginCall(baselineCall, UseABI::Wasm,
-            import ? RestoreRegisterStateAndRealm::True
-                   : RestoreRegisterStateAndRealm::False);
+  FunctionCall baselineCall(ABIKind::Wasm,
+                            import ? RestoreState::All : RestoreState::None);
+  beginCall(baselineCall);
 
   if (!emitCallArgs(funcType.args(), TailCallResults(funcType), &baselineCall,
                     CalleeOnStack::False)) {
@@ -5524,10 +5547,6 @@ bool BaseCompiler::emitCallIndirect() {
   }
 
   // Stack: ... arg1 .. argn callee
-
-  replaceTableAddressWithClampedInt32(
-      codeMeta_.tables[tableIndex].addressType());
-
   sync();
 
   const FuncType& funcType = (*codeMeta_.types)[funcTypeIndex].funcType();
@@ -5537,14 +5556,15 @@ bool BaseCompiler::emitCallIndirect() {
 
   ResultType resultType(ResultType::Vector(funcType.results()));
   StackResultsLoc results;
-  if (!pushStackResultsForCall(resultType, RegPtr(ABINonArgReg0), &results)) {
+  if (!pushStackResultsForWasmCall(resultType, RegPtr(ABINonArgReg0),
+                                   &results)) {
     return false;
   }
 
-  FunctionCall baselineCall{};
   // State and realm are restored as needed by by callIndirect (really by
   // MacroAssembler::wasmCallIndirect).
-  beginCall(baselineCall, UseABI::Wasm, RestoreRegisterStateAndRealm::False);
+  FunctionCall baselineCall(ABIKind::Wasm, RestoreState::None);
+  beginCall(baselineCall);
 
   if (!emitCallArgs(funcType.args(), NormalCallResults(results), &baselineCall,
                     CalleeOnStack::True)) {
@@ -5565,14 +5585,14 @@ bool BaseCompiler::emitCallIndirect() {
     return false;
   }
 
-  popStackResultsAfterCall(results, stackArgBytes);
+  popStackResultsAfterWasmCall(results, stackArgBytes);
 
   endCall(baselineCall, stackArgBytes);
 
   popValueStackBy(numArgs);
 
   captureCallResultRegisters(resultType);
-  return pushCallResults(baselineCall, resultType, results);
+  return pushWasmCallResults(baselineCall, resultType, results);
 }
 
 bool BaseCompiler::emitReturnCallIndirect() {
@@ -5591,9 +5611,6 @@ bool BaseCompiler::emitReturnCallIndirect() {
 
   // Stack: ... arg1 .. argn callee
 
-  replaceTableAddressWithClampedInt32(
-      codeMeta_.tables[tableIndex].addressType());
-
   sync();
   if (!insertDebugCollapseFrame()) {
     return false;
@@ -5603,10 +5620,10 @@ bool BaseCompiler::emitReturnCallIndirect() {
 
   uint32_t numArgs = funcType.args().length() + 1;
 
-  FunctionCall baselineCall{};
   // State and realm are restored as needed by by callIndirect (really by
   // MacroAssembler::wasmCallIndirect).
-  beginCall(baselineCall, UseABI::Wasm, RestoreRegisterStateAndRealm::False);
+  FunctionCall baselineCall(ABIKind::Wasm, RestoreState::None);
+  beginCall(baselineCall);
 
   if (!emitCallArgs(funcType.args(), TailCallResults(funcType), &baselineCall,
                     CalleeOnStack::True)) {
@@ -5664,14 +5681,15 @@ bool BaseCompiler::emitCallRef() {
 
   ResultType resultType(ResultType::Vector(funcType.results()));
   StackResultsLoc results;
-  if (!pushStackResultsForCall(resultType, RegPtr(ABINonArgReg0), &results)) {
+  if (!pushStackResultsForWasmCall(resultType, RegPtr(ABINonArgReg0),
+                                   &results)) {
     return false;
   }
 
-  FunctionCall baselineCall{};
   // State and realm are restored as needed by by callRef (really by
   // MacroAssembler::wasmCallRef).
-  beginCall(baselineCall, UseABI::Wasm, RestoreRegisterStateAndRealm::False);
+  FunctionCall baselineCall(ABIKind::Wasm, RestoreState::None);
+  beginCall(baselineCall);
 
   if (!emitCallArgs(funcType.args(), NormalCallResults(results), &baselineCall,
                     CalleeOnStack::True)) {
@@ -5692,14 +5710,14 @@ bool BaseCompiler::emitCallRef() {
     return false;
   }
 
-  popStackResultsAfterCall(results, stackArgBytes);
+  popStackResultsAfterWasmCall(results, stackArgBytes);
 
   endCall(baselineCall, stackArgBytes);
 
   popValueStackBy(numArgs);
 
   captureCallResultRegisters(resultType);
-  return pushCallResults(baselineCall, resultType, results);
+  return pushWasmCallResults(baselineCall, resultType, results);
 }
 
 bool BaseCompiler::emitReturnCallRef() {
@@ -5726,10 +5744,10 @@ bool BaseCompiler::emitReturnCallRef() {
 
   uint32_t numArgs = funcType.args().length() + 1;
 
-  FunctionCall baselineCall{};
   // State and realm are restored as needed by by callRef (really by
   // MacroAssembler::wasmCallRef).
-  beginCall(baselineCall, UseABI::Wasm, RestoreRegisterStateAndRealm::False);
+  FunctionCall baselineCall(ABIKind::Wasm, RestoreState::None);
+  beginCall(baselineCall);
 
   if (!emitCallArgs(funcType.args(), TailCallResults(funcType), &baselineCall,
                     CalleeOnStack::True)) {
@@ -5787,8 +5805,8 @@ bool BaseCompiler::emitUnaryMathBuiltinCall(SymbolicAddress callee,
   uint32_t numArgs = signature.length();
   size_t stackSpace = stackConsumed(numArgs);
 
-  FunctionCall baselineCall{};
-  beginCall(baselineCall, UseABI::Builtin, RestoreRegisterStateAndRealm::False);
+  FunctionCall baselineCall(ABIKind::System, RestoreState::None);
+  beginCall(baselineCall);
 
   if (!emitCallArgs(signature, NoCallResults(), &baselineCall,
                     CalleeOnStack::False)) {
@@ -5804,7 +5822,7 @@ bool BaseCompiler::emitUnaryMathBuiltinCall(SymbolicAddress callee,
 
   popValueStackBy(numArgs);
 
-  pushReturnValueOfCall(baselineCall, retType.toMIRType());
+  pushBuiltinCallResult(baselineCall, retType.toMIRType());
 
   return true;
 }
@@ -5859,7 +5877,7 @@ bool BaseCompiler::emitConvertInt64ToFloatingCallout(SymbolicAddress callee,
 
   RegI64 input = popI64();
 
-  FunctionCall call{};
+  FunctionCall call(ABIKind::Wasm, RestoreState::None);
 
   masm.setupWasmABICall();
 #  ifdef JS_PUNBOX64
@@ -5909,7 +5927,7 @@ bool BaseCompiler::emitConvertFloatingToInt64Callout(SymbolicAddress callee,
 
   sync();
 
-  FunctionCall call{};
+  FunctionCall call(ABIKind::Wasm, RestoreState::None);
 
   masm.setupWasmABICall();
   masm.passABIArg(doubleInput, ABIType::Float64);
@@ -6538,12 +6556,13 @@ bool BaseCompiler::emitInstanceCall(const SymbolicAddressSignature& builtin) {
   uint32_t numNonInstanceArgs = builtin.numArgs - 1 /* instance */;
   size_t stackSpace = stackConsumed(numNonInstanceArgs);
 
-  FunctionCall baselineCall{};
-  beginCall(baselineCall, UseABI::System, RestoreRegisterStateAndRealm::True);
+  FunctionCall baselineCall(ABIKind::System, RestoreState::PinnedRegs);
+  beginCall(baselineCall);
 
   ABIArg instanceArg = reservePointerArgument(&baselineCall);
 
-  startCallArgs(StackArgAreaSizeUnaligned(builtin), &baselineCall);
+  startCallArgs(StackArgAreaSizeUnaligned(builtin, baselineCall.abiKind),
+                &baselineCall);
   for (uint32_t i = 1; i < builtin.numArgs; i++) {
     ValType t;
     switch (argTypes[i]) {
@@ -6591,7 +6610,7 @@ bool BaseCompiler::emitInstanceCall(const SymbolicAddressSignature& builtin) {
   // call doesn't return a result, that is, returns a C/C++ "void".
 
   if (builtin.retType != MIRType::None) {
-    pushReturnValueOfCall(baselineCall, builtin.retType);
+    pushBuiltinCallResult(baselineCall, builtin.retType);
   }
   return true;
 }
@@ -6785,7 +6804,7 @@ bool BaseCompiler::emitFence() {
   if (deadCode_) {
     return true;
   }
-  masm.memoryBarrier(MembarFull);
+  masm.memoryBarrier(MemoryBarrier::Full());
   return true;
 }
 
@@ -7249,8 +7268,47 @@ void BaseCompiler::emitPreBarrier(RegPtr valueAddr) {
   masm.bind(&skipBarrier);
 }
 
-bool BaseCompiler::emitPostBarrierImprecise(const Maybe<RegRef>& object,
-                                            RegPtr valueAddr, RegRef value) {
+bool BaseCompiler::emitPostBarrierWholeCell(RegRef object, RegRef value,
+                                            RegPtr temp) {
+  // We must force a sync before the guard so that locals are in a consistent
+  // location for whether or not the post-barrier call is taken.
+  sync();
+
+  // Emit guards to skip the post-barrier call if it is not needed.
+  Label skipBarrier;
+  EmitWasmPostBarrierGuard(masm, mozilla::Some(object), temp, value,
+                           &skipBarrier);
+
+#ifdef RABALDR_PIN_INSTANCE
+  Register instance(InstanceReg);
+#else
+  Register instance(temp);
+  fr.loadInstancePtr(instance);
+#endif
+  CheckWholeCellLastElementCache(masm, instance, object, temp, &skipBarrier);
+
+  movePtr(RegPtr(object), temp);
+
+  // Push `object` and `value` to preserve them across the call.
+  pushRef(object);
+  pushRef(value);
+
+  pushPtr(temp);
+  if (!emitInstanceCall(SASigPostBarrierWholeCell)) {
+    return false;
+  }
+
+  // Restore `object` and `value`.
+  popRef(value);
+  popRef(object);
+
+  masm.bind(&skipBarrier);
+  return true;
+}
+
+bool BaseCompiler::emitPostBarrierEdgeImprecise(const Maybe<RegRef>& object,
+                                                RegPtr valueAddr,
+                                                RegRef value) {
   // We must force a sync before the guard so that locals are in a consistent
   // location for whether or not the post-barrier call is taken.
   sync();
@@ -7271,7 +7329,7 @@ bool BaseCompiler::emitPostBarrierImprecise(const Maybe<RegRef>& object,
   // instance area, and we are careful so that the GC will not run while the
   // post-barrier call is active, so push a uintptr_t value.
   pushPtr(valueAddr);
-  if (!emitInstanceCall(SASigPostBarrier)) {
+  if (!emitInstanceCall(SASigPostBarrierEdge)) {
     return false;
   }
 
@@ -7285,9 +7343,9 @@ bool BaseCompiler::emitPostBarrierImprecise(const Maybe<RegRef>& object,
   return true;
 }
 
-bool BaseCompiler::emitPostBarrierPrecise(const Maybe<RegRef>& object,
-                                          RegPtr valueAddr, RegRef prevValue,
-                                          RegRef value) {
+bool BaseCompiler::emitPostBarrierEdgePrecise(const Maybe<RegRef>& object,
+                                              RegPtr valueAddr,
+                                              RegRef prevValue, RegRef value) {
   // Push `object` and `value` to preserve them across the call.
   if (object) {
     pushRef(*object);
@@ -7297,7 +7355,7 @@ bool BaseCompiler::emitPostBarrierPrecise(const Maybe<RegRef>& object,
   // Push the arguments and call the precise post-barrier
   pushPtr(valueAddr);
   pushRef(prevValue);
-  if (!emitInstanceCall(SASigPostBarrierPrecise)) {
+  if (!emitInstanceCall(SASigPostBarrierEdgePrecise)) {
     return false;
   }
 
@@ -7331,10 +7389,20 @@ bool BaseCompiler::emitBarrieredStore(const Maybe<RegRef>& object,
   masm.storePtr(value, Address(valueAddr, 0));
 
   // The post-barrier preserves object and value.
-  if (postBarrierKind == PostBarrierKind::Precise) {
-    return emitPostBarrierPrecise(object, valueAddr, prevValue, value);
+  switch (postBarrierKind) {
+    case PostBarrierKind::None:
+      freePtr(valueAddr);
+      return true;
+    case PostBarrierKind::Imprecise:
+      return emitPostBarrierEdgeImprecise(object, valueAddr, value);
+    case PostBarrierKind::Precise:
+      return emitPostBarrierEdgePrecise(object, valueAddr, prevValue, value);
+    case PostBarrierKind::WholeCell:
+      // valueAddr is reused as a temp register.
+      return emitPostBarrierWholeCell(object.value(), value, valueAddr);
+    default:
+      MOZ_CRASH("unknown barrier kind");
   }
-  return emitPostBarrierImprecise(object, valueAddr, value);
 }
 
 void BaseCompiler::emitBarrieredClear(RegPtr valueAddr) {
@@ -7351,7 +7419,7 @@ void BaseCompiler::emitBarrieredClear(RegPtr valueAddr) {
 //
 // GC proposal.
 
-RegPtr BaseCompiler::loadTypeDefInstanceData(uint32_t typeIndex) {
+RegPtr BaseCompiler::loadAllocSiteInstanceData(uint32_t allocSiteIndex) {
   RegPtr rp = needPtr();
   RegPtr instance;
 #ifndef RABALDR_PIN_INSTANCE
@@ -7361,11 +7429,19 @@ RegPtr BaseCompiler::loadTypeDefInstanceData(uint32_t typeIndex) {
   // We can use the pinned instance register.
   instance = RegPtr(InstanceReg);
 #endif
-  masm.computeEffectiveAddress(
-      Address(instance, Instance::offsetInData(
-                            codeMeta_.offsetOfTypeDefInstanceData(typeIndex))),
-      rp);
+  masm.loadPtr(Address(instance, Instance::offsetOfAllocSites()), rp);
+
+  ScratchI32 scratch(*this);
+  CodeOffset offset = masm.move32WithPatch(scratch);
+  masm.allocSitesPatches()[allocSiteIndex].setPatchOffset(offset.offset());
+  masm.addPtr(scratch, rp);
   return rp;
+}
+
+bool BaseCompiler::readAllocSiteIndex(uint32_t* index) {
+  *index = masm.allocSitesPatches().length();
+  masm.append(wasm::AllocSitePatch());
+  return !masm.oom();
 }
 
 RegPtr BaseCompiler::loadSuperTypeVector(uint32_t typeIndex) {
@@ -7401,8 +7477,8 @@ void BaseCompiler::SignalNullCheck::emitTrapSite(BaseCompiler* bc,
                                                  FaultingCodeOffset fco,
                                                  TrapMachineInsn tmi) {
   MacroAssembler& masm = bc->masm;
-  masm.append(wasm::Trap::NullPointerDereference,
-              wasm::TrapSite(tmi, fco, bc->trapSiteDesc()));
+  masm.append(wasm::Trap::NullPointerDereference, tmi, fco.get(),
+              bc->trapSiteDesc());
 }
 
 template <typename NullCheckPolicy>
@@ -7604,7 +7680,7 @@ bool BaseCompiler::emitGcStructSet(RegRef object, RegPtr areaBase,
 
   // emitBarrieredStore preserves object and value
   if (!emitBarrieredStore(Some(object), valueAddr, value.ref(), preBarrierKind,
-                          PostBarrierKind::Imprecise)) {
+                          PostBarrierKind::WholeCell)) {
     return false;
   }
   freeRef(value.ref());
@@ -7614,7 +7690,8 @@ bool BaseCompiler::emitGcStructSet(RegRef object, RegPtr areaBase,
 
 bool BaseCompiler::emitGcArraySet(RegRef object, RegPtr data, RegI32 index,
                                   const ArrayType& arrayType, AnyReg value,
-                                  PreBarrierKind preBarrierKind) {
+                                  PreBarrierKind preBarrierKind,
+                                  PostBarrierKind postBarrierKind) {
   // Try to use a base index store instruction if the field type fits in a
   // shift immediate. If not we shift the index manually and then unshift
   // it after the store. We don't use an extra register for this because we
@@ -7654,7 +7731,7 @@ bool BaseCompiler::emitGcArraySet(RegRef object, RegPtr data, RegI32 index,
 
   // emitBarrieredStore preserves object and value
   if (!emitBarrieredStore(Some(object), valueAddr, value.ref(), preBarrierKind,
-                          PostBarrierKind::Imprecise)) {
+                          postBarrierKind)) {
     return false;
   }
 
@@ -7667,7 +7744,8 @@ bool BaseCompiler::emitGcArraySet(RegRef object, RegPtr data, RegI32 index,
 
 template <bool ZeroFields>
 bool BaseCompiler::emitStructAlloc(uint32_t typeIndex, RegRef* object,
-                                   bool* isOutlineStruct, RegPtr* outlineBase) {
+                                   bool* isOutlineStruct, RegPtr* outlineBase,
+                                   uint32_t allocSiteIndex) {
   const TypeDef& typeDef = (*codeMeta_.types)[typeIndex];
   const StructType& structType = typeDef.structType();
   gc::AllocKind allocKind = WasmStructObject::allocKindForTypeDef(&typeDef);
@@ -7683,7 +7761,8 @@ bool BaseCompiler::emitStructAlloc(uint32_t typeIndex, RegRef* object,
   // Allocate an uninitialized struct. This requires the type definition
   // for the struct to be pushed on the stack. This will trap on OOM.
   if (*isOutlineStruct) {
-    pushPtr(loadTypeDefInstanceData(typeIndex));
+    pushI32(int32_t(typeIndex));
+    pushPtr(loadAllocSiteInstanceData(allocSiteIndex));
     if (!emitInstanceCall(ZeroFields ? SASigStructNewOOL_true
                                      : SASigStructNewOOL_false)) {
       return false;
@@ -7699,28 +7778,36 @@ bool BaseCompiler::emitStructAlloc(uint32_t typeIndex, RegRef* object,
     needRef(*object);
 #ifndef RABALDR_PIN_INSTANCE
     // We reuse the result register for the instance.
-    instance = RegPtr(ReturnReg);
+    instance = needPtr();
     fr.loadInstancePtr(instance);
 #else
     // We can use the pinned instance register.
     instance = RegPtr(InstanceReg);
 #endif
 
-    RegPtr typeDefData = loadTypeDefInstanceData(typeIndex);
-    RegPtr temp1 = needPtr();
-    RegPtr temp2 = needPtr();
+    RegPtr allocSite = loadAllocSiteInstanceData(allocSiteIndex);
+
+    size_t offsetOfTypeDefData = wasm::Instance::offsetInData(
+        codeMeta_.offsetOfTypeDefInstanceData(typeIndex));
 
     Label success;
     Label fail;
-    masm.wasmNewStructObject(instance, *object, typeDefData, temp1, temp2,
-                             &fail, allocKind, ZeroFields);
-    freePtr(temp1);
-    freePtr(temp2);
+    {
+      ScratchPtr scratch(*this);
+
+      masm.wasmNewStructObject(instance, *object, allocSite, scratch,
+                               offsetOfTypeDefData, &fail, allocKind,
+                               ZeroFields);
+    }
     masm.jump(&success);
 
     masm.bind(&fail);
+#ifndef RABALDR_PIN_INSTANCE
+    freePtr(instance);
+#endif
     freeRef(*object);
-    pushPtr(typeDefData);
+    pushI32(int32_t(typeIndex));
+    pushPtr(allocSite);
     if (!emitInstanceCall(ZeroFields ? SASigStructNewIL_true
                                      : SASigStructNewIL_false)) {
       return false;
@@ -7746,6 +7833,11 @@ bool BaseCompiler::emitStructNew() {
     return false;
   }
 
+  uint32_t allocSiteIndex;
+  if (!readAllocSiteIndex(&allocSiteIndex)) {
+    return false;
+  }
+
   if (deadCode_) {
     return true;
   }
@@ -7757,7 +7849,7 @@ bool BaseCompiler::emitStructNew() {
   RegPtr outlineBase;
   bool isOutlineStruct;
   if (!emitStructAlloc<false>(typeIndex, &object, &isOutlineStruct,
-                              &outlineBase)) {
+                              &outlineBase, allocSiteIndex)) {
     return false;
   }
 
@@ -7833,6 +7925,12 @@ bool BaseCompiler::emitStructNewDefault() {
   if (!iter_.readStructNewDefault(&typeIndex)) {
     return false;
   }
+
+  uint32_t allocSiteIndex;
+  if (!readAllocSiteIndex(&allocSiteIndex)) {
+    return false;
+  }
+
   if (deadCode_) {
     return true;
   }
@@ -7840,8 +7938,8 @@ bool BaseCompiler::emitStructNewDefault() {
   RegRef object;
   bool isOutlineStruct;
   RegPtr outlineBase;
-  if (!emitStructAlloc<true>(typeIndex, &object, &isOutlineStruct,
-                             &outlineBase)) {
+  if (!emitStructAlloc<true>(typeIndex, &object, &isOutlineStruct, &outlineBase,
+                             allocSiteIndex)) {
     return false;
   }
 
@@ -7966,7 +8064,8 @@ bool BaseCompiler::emitStructSet() {
 
 template <bool ZeroFields>
 bool BaseCompiler::emitArrayAlloc(uint32_t typeIndex, RegRef object,
-                                  RegI32 numElements, uint32_t elemSize) {
+                                  RegI32 numElements, uint32_t elemSize,
+                                  uint32_t allocSiteIndex) {
   // We eagerly sync the value stack to the machine stack here so as not to
   // confuse things with the conditional instance call below.
   sync();
@@ -7975,27 +8074,35 @@ bool BaseCompiler::emitArrayAlloc(uint32_t typeIndex, RegRef object,
 #ifndef RABALDR_PIN_INSTANCE
   // We reuse the object register for the instance. This is ok because object is
   // not live until instance is dead.
-  instance = RegPtr(object);
+  instance = needPtr();
   fr.loadInstancePtr(instance);
 #else
   // We can use the pinned instance register.
   instance = RegPtr(InstanceReg);
 #endif
 
-  RegPtr typeDefData = loadTypeDefInstanceData(typeIndex);
-  RegPtr temp = needPtr();
+  RegPtr allocSite = loadAllocSiteInstanceData(allocSiteIndex);
+
+  size_t offsetOfTypeDefData = wasm::Instance::offsetInData(
+      codeMeta_.offsetOfTypeDefInstanceData(typeIndex));
 
   Label success;
   Label fail;
-  masm.wasmNewArrayObject(instance, object, numElements, typeDefData, temp,
-                          &fail, elemSize, ZeroFields);
-  freePtr(temp);
+  {
+    ScratchPtr scratch(*this);
+    masm.wasmNewArrayObject(instance, object, numElements, allocSite, scratch,
+                            offsetOfTypeDefData, &fail, elemSize, ZeroFields);
+  }
   masm.jump(&success);
 
   masm.bind(&fail);
+#ifndef RABALDR_PIN_INSTANCE
+  freePtr(instance);
+#endif
   freeRef(object);
   pushI32(numElements);
-  pushPtr(typeDefData);
+  pushI32(int32_t(typeIndex));
+  pushPtr(allocSite);
   if (!emitInstanceCall(ZeroFields ? SASigArrayNew_true
                                    : SASigArrayNew_false)) {
     return false;
@@ -8008,8 +8115,8 @@ bool BaseCompiler::emitArrayAlloc(uint32_t typeIndex, RegRef object,
 
 template <bool ZeroFields>
 bool BaseCompiler::emitArrayAllocFixed(uint32_t typeIndex, RegRef object,
-                                       uint32_t numElements,
-                                       uint32_t elemSize) {
+                                       uint32_t numElements, uint32_t elemSize,
+                                       uint32_t allocSiteIndex) {
   SymbolicAddressSignature fun =
       ZeroFields ? SASigArrayNew_true : SASigArrayNew_false;
 
@@ -8020,10 +8127,10 @@ bool BaseCompiler::emitArrayAllocFixed(uint32_t typeIndex, RegRef object,
   uint32_t storageBytes =
       WasmArrayObject::calcStorageBytesUnchecked(elemSize, numElements);
   if (storageBytes > WasmArrayObject_MaxInlineBytes) {
-    RegPtr typeDefData = loadTypeDefInstanceData(typeIndex);
     freeRef(object);
     pushI32(numElements);
-    pushPtr(typeDefData);
+    pushI32(int32_t(typeIndex));
+    pushPtr(loadAllocSiteInstanceData(allocSiteIndex));
     if (!emitInstanceCall(fun)) {
       return false;
     }
@@ -8040,29 +8147,38 @@ bool BaseCompiler::emitArrayAllocFixed(uint32_t typeIndex, RegRef object,
 #ifndef RABALDR_PIN_INSTANCE
   // We reuse the object register for the instance. This is ok because object is
   // not live until instance is dead.
-  instance = RegPtr(object);
+  instance = needPtr();
   fr.loadInstancePtr(instance);
 #else
   // We can use the pinned instance register.
   instance = RegPtr(InstanceReg);
 #endif
 
-  RegPtr typeDefData = loadTypeDefInstanceData(typeIndex);
+  RegPtr allocSite = loadAllocSiteInstanceData(allocSiteIndex);
   RegPtr temp1 = needPtr();
-  RegPtr temp2 = needPtr();
+
+  size_t offsetOfTypeDefData = wasm::Instance::offsetInData(
+      codeMeta_.offsetOfTypeDefInstanceData(typeIndex));
 
   Label success;
   Label fail;
-  masm.wasmNewArrayObjectFixed(instance, object, typeDefData, temp1, temp2,
-                               &fail, numElements, storageBytes, ZeroFields);
+  {
+    ScratchPtr scratch(*this);
+    masm.wasmNewArrayObjectFixed(instance, object, allocSite, temp1, scratch,
+                                 offsetOfTypeDefData, &fail, numElements,
+                                 storageBytes, ZeroFields);
+  }
   freePtr(temp1);
-  freePtr(temp2);
   masm.jump(&success);
 
   masm.bind(&fail);
+#ifndef RABALDR_PIN_INSTANCE
+  freePtr(instance);
+#endif
   freeRef(object);
   pushI32(numElements);
-  pushPtr(typeDefData);
+  pushI32(int32_t(typeIndex));
+  pushPtr(allocSite);
   if (!emitInstanceCall(fun)) {
     return false;
   }
@@ -8077,6 +8193,11 @@ bool BaseCompiler::emitArrayNew() {
   uint32_t typeIndex;
   Nothing nothing;
   if (!iter_.readArrayNew(&typeIndex, &nothing, &nothing)) {
+    return false;
+  }
+
+  uint32_t allocSiteIndex;
+  if (!readAllocSiteIndex(&allocSiteIndex)) {
     return false;
   }
 
@@ -8095,7 +8216,7 @@ bool BaseCompiler::emitArrayNew() {
   RegRef object = needRef();
   RegI32 numElements = popI32();
   if (!emitArrayAlloc<false>(typeIndex, object, numElements,
-                             arrayType.elementType().size())) {
+                             arrayType.elementType().size(), allocSiteIndex)) {
     return false;
   }
 
@@ -8125,7 +8246,7 @@ bool BaseCompiler::emitArrayNew() {
 
   // Assign value to array[numElements]. All registers are preserved
   if (!emitGcArraySet(object, rdata, numElements, arrayType, value,
-                      PreBarrierKind::None)) {
+                      PreBarrierKind::None, PostBarrierKind::None)) {
     return false;
   }
 
@@ -8133,9 +8254,18 @@ bool BaseCompiler::emitArrayNew() {
   masm.branch32(Assembler::GreaterThan, numElements, Imm32(0), &loop);
   masm.bind(&done);
 
+  if (arrayType.elementType().isRefRepr()) {
+    // Emit one whole-cell post barrier for the whole array, since there is just
+    // one object and one value. Reuses rdata as a temp register.
+    if (!emitPostBarrierWholeCell(object, value.ref(), rdata)) {
+      return false;
+    }
+  } else {
+    freePtr(rdata);
+  }
+
   freeI32(numElements);
   freeAny(value);
-  freePtr(rdata);
   pushRef(object);
 
   return true;
@@ -8145,6 +8275,11 @@ bool BaseCompiler::emitArrayNewFixed() {
   uint32_t typeIndex, numElements;
   BaseNothingVector nothings{};
   if (!iter_.readArrayNewFixed(&typeIndex, &numElements, &nothings)) {
+    return false;
+  }
+
+  uint32_t allocSiteIndex;
+  if (!readAllocSiteIndex(&allocSiteIndex)) {
     return false;
   }
 
@@ -8163,7 +8298,8 @@ bool BaseCompiler::emitArrayNewFixed() {
 
   RegRef object = needRef();
   if (!emitArrayAllocFixed<false>(typeIndex, object, numElements,
-                                  arrayType.elementType().size())) {
+                                  arrayType.elementType().size(),
+                                  allocSiteIndex)) {
     return false;
   }
 
@@ -8197,7 +8333,7 @@ bool BaseCompiler::emitArrayNewFixed() {
       freePtr(RegPtr(PreBarrierReg));
     }
     if (!emitGcArraySet(object, rdata, index, arrayType, value,
-                        PreBarrierKind::None)) {
+                        PreBarrierKind::None, PostBarrierKind::WholeCell)) {
       return false;
     }
     freeI32(index);
@@ -8217,6 +8353,11 @@ bool BaseCompiler::emitArrayNewDefault() {
     return false;
   }
 
+  uint32_t allocSiteIndex;
+  if (!readAllocSiteIndex(&allocSiteIndex)) {
+    return false;
+  }
+
   if (deadCode_) {
     return true;
   }
@@ -8226,7 +8367,7 @@ bool BaseCompiler::emitArrayNewDefault() {
   RegRef object = needRef();
   RegI32 numElements = popI32();
   if (!emitArrayAlloc<true>(typeIndex, object, numElements,
-                            arrayType.elementType().size())) {
+                            arrayType.elementType().size(), allocSiteIndex)) {
     return false;
   }
 
@@ -8241,11 +8382,17 @@ bool BaseCompiler::emitArrayNewData() {
     return false;
   }
 
+  uint32_t allocSiteIndex;
+  if (!readAllocSiteIndex(&allocSiteIndex)) {
+    return false;
+  }
+
   if (deadCode_) {
     return true;
   }
 
-  pushPtr(loadTypeDefInstanceData(typeIndex));
+  pushI32(int32_t(typeIndex));
+  pushPtr(loadAllocSiteInstanceData(allocSiteIndex));
   pushI32(int32_t(segIndex));
 
   // The call removes 4 items from the stack: the segment byte offset and
@@ -8261,11 +8408,17 @@ bool BaseCompiler::emitArrayNewElem() {
     return false;
   }
 
+  uint32_t allocSiteIndex;
+  if (!readAllocSiteIndex(&allocSiteIndex)) {
+    return false;
+  }
+
   if (deadCode_) {
     return true;
   }
 
-  pushPtr(loadTypeDefInstanceData(typeIndex));
+  pushI32(int32_t(typeIndex));
+  pushPtr(loadAllocSiteInstanceData(allocSiteIndex));
   pushI32(int32_t(segIndex));
 
   // The call removes 4 items from the stack: the segment element offset and
@@ -8307,7 +8460,7 @@ bool BaseCompiler::emitArrayInitElem() {
     return true;
   }
 
-  pushPtr(loadTypeDefInstanceData(typeIndex));
+  pushI32(int32_t(typeIndex));
   pushI32(int32_t(segIndex));
 
   // The call removes 6 items from the stack: the array, array index, segment
@@ -8403,7 +8556,7 @@ bool BaseCompiler::emitArraySet() {
   // be freeing them all after this is done. But this is needed for repeated
   // assignments used in array.new/new_default.
   if (!emitGcArraySet(rp, rdata, index, arrayType, value,
-                      PreBarrierKind::Normal)) {
+                      PreBarrierKind::Normal, PostBarrierKind::Imprecise)) {
     return false;
   }
 
@@ -8698,7 +8851,7 @@ bool BaseCompiler::emitArrayFill() {
 
   // Assign value to rdata[numElements]. All registers are preserved.
   if (!emitGcArraySet(rp, rdata, numElements, arrayType, value,
-                      PreBarrierKind::None)) {
+                      PreBarrierKind::None, PostBarrierKind::Imprecise)) {
     return false;
   }
 
@@ -8812,7 +8965,7 @@ bool BaseCompiler::emitRefTest(bool nullable) {
 
   BranchIfRefSubtypeRegisters regs =
       allocRegistersForBranchIfRefSubtype(destType);
-  masm.branchWasmRefIsSubtype(ref, sourceType, destType, &success,
+  masm.branchWasmRefIsSubtype(ref, MaybeRefType(sourceType), destType, &success,
                               /*onSuccess=*/true, regs.superSTV, regs.scratch1,
                               regs.scratch2);
   freeRegistersForBranchIfRefSubtype(regs);
@@ -8846,7 +8999,7 @@ bool BaseCompiler::emitRefCast(bool nullable) {
   Label success;
   BranchIfRefSubtypeRegisters regs =
       allocRegistersForBranchIfRefSubtype(destType);
-  masm.branchWasmRefIsSubtype(ref, sourceType, destType, &success,
+  masm.branchWasmRefIsSubtype(ref, MaybeRefType(sourceType), destType, &success,
                               /*onSuccess=*/true, regs.superSTV, regs.scratch1,
                               regs.scratch2);
   freeRegistersForBranchIfRefSubtype(regs);
@@ -8861,7 +9014,8 @@ bool BaseCompiler::emitRefCast(bool nullable) {
 bool BaseCompiler::emitBrOnCastCommon(bool onSuccess,
                                       uint32_t labelRelativeDepth,
                                       const ResultType& labelType,
-                                      RefType sourceType, RefType destType) {
+                                      MaybeRefType sourceType,
+                                      RefType destType) {
   Control& target = controlItem(labelRelativeDepth);
   target.bceSafeOnExit &= bceSafe_;
 
@@ -8914,7 +9068,7 @@ bool BaseCompiler::emitBrOnCast(bool onSuccess) {
   }
 
   return emitBrOnCastCommon(onSuccess, labelRelativeDepth, labelType,
-                            sourceType, destType);
+                            MaybeRefType(sourceType), destType);
 }
 
 bool BaseCompiler::emitAnyConvertExtern() {
@@ -10210,6 +10364,15 @@ bool BaseCompiler::emitBody() {
 
   initControl(controlItem(), ResultType::Empty());
 
+#ifdef JS_ION_PERF
+  bool spewerEnabled = perfSpewer_.needsToRecordInstruction();
+#else
+  bool spewerEnabled = false;
+#endif
+  bool debugEnabled = compilerEnv_.debugEnabled();
+  // Fold the debug and profiler checks into a single bool.
+  bool hasPerInstrCheck = spewerEnabled || debugEnabled;
+
   for (;;) {
     Nothing unused_a, unused_b, unused_c;
     (void)unused_a;
@@ -10349,21 +10512,28 @@ bool BaseCompiler::emitBody() {
     OpBytes op{};
     CHECK(iter_.readOp(&op));
 
-    // When compilerEnv_.debugEnabled(), some operators get a breakpoint site.
-    if (compilerEnv_.debugEnabled() && op.shouldHaveBreakpoint() &&
-        !deadCode_) {
-      if (previousBreakablePoint_ != masm.currentOffset()) {
-        // TODO sync only registers that can be clobbered by the exit
-        // prologue/epilogue or disable these registers for use in
-        // baseline compiler when compilerEnv_.debugEnabled() is set.
-        sync();
+    if (MOZ_UNLIKELY(hasPerInstrCheck)) {
+      // When compilerEnv_.debugEnabled(), some operators get a breakpoint site.
+      if (debugEnabled && op.shouldHaveBreakpoint() && !deadCode_) {
+        if (previousBreakablePoint_ != masm.currentOffset()) {
+          // TODO sync only registers that can be clobbered by the exit
+          // prologue/epilogue or disable these registers for use in
+          // baseline compiler when compilerEnv_.debugEnabled() is set.
+          sync();
 
-        insertBreakablePoint(CallSiteKind::Breakpoint);
-        if (!createStackMap("debug: per-insn breakpoint")) {
-          return false;
+          insertBreakablePoint(CallSiteKind::Breakpoint);
+          if (!createStackMap("debug: per-insn breakpoint")) {
+            return false;
+          }
+          previousBreakablePoint_ = masm.currentOffset();
         }
-        previousBreakablePoint_ = masm.currentOffset();
       }
+
+#ifdef JS_ION_PERF
+      if (spewerEnabled) {
+        perfSpewer_.recordInstruction(masm, op);
+      }
+#endif
     }
 
     // Going below framePushedAtEntryToBody would imply that we've
@@ -10414,14 +10584,8 @@ bool BaseCompiler::emitBody() {
       case uint16_t(Op::Rethrow):
         CHECK_NEXT(emitRethrow());
       case uint16_t(Op::ThrowRef):
-        if (!codeMeta_.exnrefEnabled()) {
-          return iter_.unrecognizedOpcode(&op);
-        }
         CHECK_NEXT(emitThrowRef());
       case uint16_t(Op::TryTable):
-        if (!codeMeta_.exnrefEnabled()) {
-          return iter_.unrecognizedOpcode(&op);
-        }
         CHECK_NEXT(emitTryTable());
       case uint16_t(Op::Br):
         CHECK_NEXT(emitBr());
@@ -11671,12 +11835,12 @@ bool BaseCompiler::emitBody() {
               return iter_.unrecognizedOpcode(&op);
             }
             CHECK_NEXT(dispatchVectorBinary(RelaxedQ15MulrS));
-          case uint32_t(SimdOp::I16x8DotI8x16I7x16S):
+          case uint32_t(SimdOp::I16x8RelaxedDotI8x16I7x16S):
             if (!codeMeta_.v128RelaxedEnabled()) {
               return iter_.unrecognizedOpcode(&op);
             }
             CHECK_NEXT(dispatchVectorBinary(DotI8x16I7x16S));
-          case uint32_t(SimdOp::I32x4DotI8x16I7x16AddS):
+          case uint32_t(SimdOp::I32x4RelaxedDotI8x16I7x16AddS):
             if (!codeMeta_.v128RelaxedEnabled()) {
               return iter_.unrecognizedOpcode(&op);
             }
@@ -12340,6 +12504,7 @@ bool js::wasm::BaselineCompileFunctions(const CodeMetadata& codeMeta,
 
     size_t unwindInfoBefore = masm.codeRangeUnwindInfos().length();
     size_t callRefMetricsBefore = masm.callRefMetricsPatches().length();
+    size_t allocSitesBefore = masm.allocSitesPatches().length();
 
     // One-pass baseline compilation.
 
@@ -12357,6 +12522,8 @@ bool js::wasm::BaselineCompileFunctions(const CodeMetadata& codeMeta,
         unwindInfoBefore != masm.codeRangeUnwindInfos().length();
     size_t callRefMetricsAfter = masm.callRefMetricsPatches().length();
     size_t callRefMetricsLength = callRefMetricsAfter - callRefMetricsBefore;
+    size_t allocSitesAfter = masm.allocSitesPatches().length();
+    size_t allocSitesLength = allocSitesAfter - allocSitesBefore;
 
     // Record this function's code range
     if (!code->codeRanges.emplaceBack(func.index, offsets, hasUnwindInfo)) {
@@ -12366,8 +12533,16 @@ bool js::wasm::BaselineCompileFunctions(const CodeMetadata& codeMeta,
     // Record this function's specific feature usage
     if (!code->funcs.emplaceBack(
             func.index, f.iter_.featureUsage(),
-            CallRefMetricsRange(callRefMetricsBefore, callRefMetricsLength))) {
+            CallRefMetricsRange(callRefMetricsBefore, callRefMetricsLength),
+            AllocSitesRange(allocSitesBefore, allocSitesLength))) {
       return false;
+    }
+
+    if (PerfEnabled()) {
+      if (!code->funcBaselineSpewers.emplaceBack(func.index,
+                                                 std::move(f.perfSpewer_))) {
+        return false;
+      }
     }
 
     // Accumulate observed feature usage

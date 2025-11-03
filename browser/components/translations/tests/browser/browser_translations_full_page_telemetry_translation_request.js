@@ -17,21 +17,8 @@ add_task(async function test_translations_telemetry_manual_translation() {
     "The button is available."
   );
 
-  await FullPageTranslationsTestUtils.assertPageIsUntranslated(runInPage);
+  await FullPageTranslationsTestUtils.assertPageIsNotTranslated(runInPage);
 
-  await TestTranslationsTelemetry.assertCounter(
-    "RequestCount",
-    Glean.translations.requestsCount,
-    0
-  );
-  await TestTranslationsTelemetry.assertRate(
-    "ErrorRate",
-    Glean.translations.errorRate,
-    {
-      expectedNumerator: 0,
-      expectedDenominator: 0,
-    }
-  );
   await TestTranslationsTelemetry.assertEvent(
     Glean.translations.translationRequest,
     {
@@ -42,32 +29,19 @@ add_task(async function test_translations_telemetry_manual_translation() {
   await FullPageTranslationsTestUtils.openPanel({
     expectedFromLanguage: "es",
     expectedToLanguage: "en",
-    onOpenPanel: FullPageTranslationsTestUtils.assertPanelViewDefault,
+    onOpenPanel: FullPageTranslationsTestUtils.assertPanelViewIntro,
   });
 
   await FullPageTranslationsTestUtils.clickTranslateButton({
     downloadHandler: resolveDownloads,
   });
 
-  await FullPageTranslationsTestUtils.assertPageIsTranslated({
+  await FullPageTranslationsTestUtils.assertOnlyIntersectingNodesAreTranslated({
     fromLanguage: "es",
     toLanguage: "en",
     runInPage,
   });
 
-  await TestTranslationsTelemetry.assertCounter(
-    "RequestCount",
-    Glean.translations.requestsCount,
-    1
-  );
-  await TestTranslationsTelemetry.assertRate(
-    "ErrorRate",
-    Glean.translations.errorRate,
-    {
-      expectedNumerator: 0,
-      expectedDenominator: 1,
-    }
-  );
   await TestTranslationsTelemetry.assertEvent(Glean.translationsPanel.open, {
     expectedEventCount: 1,
     expectNewFlowId: true,
@@ -112,6 +86,10 @@ add_task(async function test_translations_telemetry_manual_translation() {
     }
   );
 
+  await TestTranslationsTelemetry.assertTranslationsEnginePerformance({
+    expectedEventCount: 1,
+  });
+
   await cleanup();
 });
 
@@ -130,25 +108,12 @@ add_task(async function test_translations_telemetry_auto_translation() {
     downloadHandler: resolveDownloads,
   });
 
-  await FullPageTranslationsTestUtils.assertPageIsTranslated({
+  await FullPageTranslationsTestUtils.assertOnlyIntersectingNodesAreTranslated({
     fromLanguage: "es",
     toLanguage: "en",
     runInPage,
   });
 
-  await TestTranslationsTelemetry.assertCounter(
-    "RequestCount",
-    Glean.translations.requestsCount,
-    1
-  );
-  await TestTranslationsTelemetry.assertRate(
-    "ErrorRate",
-    Glean.translations.errorRate,
-    {
-      expectedNumerator: 0,
-      expectedDenominator: 1,
-    }
-  );
   await TestTranslationsTelemetry.assertEvent(Glean.translationsPanel.open, {
     expectedEventCount: 0,
   });
@@ -183,6 +148,10 @@ add_task(async function test_translations_telemetry_auto_translation() {
       },
     }
   );
+
+  await TestTranslationsTelemetry.assertTranslationsEnginePerformance({
+    expectedEventCount: 1,
+  });
 
   await cleanup();
 });

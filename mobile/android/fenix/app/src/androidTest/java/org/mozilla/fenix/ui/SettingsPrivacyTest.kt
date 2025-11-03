@@ -4,12 +4,14 @@
 
 package org.mozilla.fenix.ui
 
+import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import org.junit.Rule
 import org.junit.Test
 import org.mozilla.fenix.helpers.HomeActivityTestRule
 import org.mozilla.fenix.helpers.TestAssetHelper
 import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.homeScreen
 import org.mozilla.fenix.ui.robots.navigationToolbar
 import org.mozilla.fenix.ui.robots.notificationShade
@@ -23,7 +25,15 @@ import org.mozilla.fenix.utils.exitMenu
 
 class SettingsPrivacyTest : TestSetup() {
     @get:Rule
-    val activityTestRule = HomeActivityTestRule.withDefaultSettingsOverrides(skipOnboarding = true)
+    val composeTestRule =
+        AndroidComposeTestRule(
+            HomeActivityTestRule.withDefaultSettingsOverrides(
+                skipOnboarding = true,
+            ),
+        ) { it.activity }
+
+    @get:Rule
+    val memoryLeaksRule = DetectMemoryLeaksRule()
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2092698
     @Test
@@ -55,25 +65,20 @@ class SettingsPrivacyTest : TestSetup() {
         homeScreen {}.openThreeDotMenu {}.openSettings {}.openSettingsSubMenuDataCollection {
             // Studies depends on the telemetry switch,  if telemetry is off studies will be
             // turned off as well, and will require the app to be restarted.
+            // Daily usage ping should default to telemetry pref value
             verifyDataCollectionView(
-                true,
-                "On",
+                composeTestRule,
+                isSendTechnicalDataEnabled = true,
+                isDailyUsagePingEnabled = true,
+                studiesSummary = "On",
             )
-            clickUsageAndTechnicalDataToggle()
-            verifyUsageAndTechnicalDataToggle(false)
-            // Automatically turned off as telemetry was turned off.
+            clickUsageAndTechnicalDataToggle(composeTestRule)
             verifyDataCollectionView(
-                false,
-                "Off",
+                composeTestRule,
+                isSendTechnicalDataEnabled = false,
+                isDailyUsagePingEnabled = true,
+                studiesSummary = "Off",
             )
-            clickUsageAndTechnicalDataToggle()
-            verifyUsageAndTechnicalDataToggle(true)
-
-            clickStudiesOption()
-            verifyStudiesToggle(true)
-            // Turning to false
-            clickStudiesToggle()
-            verifyStudiesToggle(false)
         }
     }
 
@@ -103,6 +108,19 @@ class SettingsPrivacyTest : TestSetup() {
             verifyAllSystemNotificationsToggleState(true)
             verifyPrivateBrowsingSystemNotificationsToggleState(true)
             exitMenu(DURATION_MS_TRANSLATIONS)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2939287
+    @Test
+    fun verifyTheDailyUsagePingCanBeEnabledAndDisabledTest() {
+        homeScreen {
+        }.openThreeDotMenu {
+        }.openSettings {
+        }.openSettingsSubMenuDataCollection {
+            verifyDailyUsagePingToggle(composeTestRule, isChecked = true)
+            clickDailyUsagePingToggle(composeTestRule)
+            verifyDailyUsagePingToggle(composeTestRule, isChecked = false)
         }
     }
 }

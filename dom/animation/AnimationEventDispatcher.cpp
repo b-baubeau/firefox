@@ -7,11 +7,11 @@
 #include "mozilla/AnimationEventDispatcher.h"
 
 #include "mozilla/EventDispatcher.h"
+#include "mozilla/dom/AnimationEffect.h"
+#include "nsCSSProps.h"
+#include "nsGlobalWindowInner.h"
 #include "nsPresContext.h"
 #include "nsRefreshDriver.h"
-#include "nsCSSProps.h"
-#include "mozilla/dom/AnimationEffect.h"
-#include "nsGlobalWindowInner.h"
 
 using namespace mozilla;
 
@@ -34,8 +34,8 @@ struct CSSAnimationMarker {
   static MarkerSchema MarkerTypeDisplay() {
     using MS = MarkerSchema;
     MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.AddKeyFormatSearchable("Name", MS::Format::String,
-                                  MS::Searchable::Searchable);
+    schema.AddKeyFormat("Name", MS::Format::String,
+                        MS::PayloadFlags::Searchable);
     schema.AddKeyLabelFormat("properties", "Animated Properties",
                              MS::Format::String);
     schema.AddKeyLabelFormat("oncompositor", "Can Run on Compositor",
@@ -100,35 +100,36 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(AnimationEventDispatcher)
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 
 void AnimationEventDispatcher::Disconnect() {
-  if (mIsObserving) {
-    MOZ_ASSERT(mPresContext && mPresContext->RefreshDriver(),
-               "The pres context and the refresh driver should be still "
-               "alive if we haven't disassociated from the refresh driver");
-    mPresContext->RefreshDriver()->CancelPendingAnimationEvents(this);
-    mIsObserving = false;
-  }
+  ClearEventQueue();
   mPresContext = nullptr;
 }
 
 void AnimationEventDispatcher::QueueEvent(AnimationEventInfo&& aEvent) {
+  const bool wasEmpty = mPendingEvents.IsEmpty();
   mPendingEvents.AppendElement(std::move(aEvent));
-  mIsSorted = false;
-  ScheduleDispatch();
+  mIsSorted = !wasEmpty;
+  if (wasEmpty) {
+    ScheduleDispatch();
+  }
 }
 
 void AnimationEventDispatcher::QueueEvents(
     nsTArray<AnimationEventInfo>&& aEvents) {
+  if (aEvents.IsEmpty()) {
+    return;
+  }
+  const bool wasEmpty = mPendingEvents.IsEmpty();
   mPendingEvents.AppendElements(std::move(aEvents));
   mIsSorted = false;
-  ScheduleDispatch();
+  if (wasEmpty) {
+    ScheduleDispatch();
+  }
 }
 
 void AnimationEventDispatcher::ScheduleDispatch() {
   MOZ_ASSERT(mPresContext, "The pres context should be valid");
-  if (!mIsObserving) {
-    mPresContext->RefreshDriver()->ScheduleAnimationEventDispatch(this);
-    mIsObserving = true;
-  }
+  mPresContext->RefreshDriver()->ScheduleRenderingPhase(
+      RenderingPhase::UpdateAnimationsAndSendEvents);
 }
 
 void AnimationEventInfo::MaybeAddMarker() const {

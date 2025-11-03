@@ -27,25 +27,27 @@ export class AboutTranslationsParent extends JSWindowActorParent {
 
   actorCreated() {
     this.#boundObserve = this.#observe.bind(this);
-    Services.obs.addObserver(this.#boundObserve, "translations:pref-changed");
+    Services.obs.addObserver(
+      this.#boundObserve,
+      "translations:model-records-changed"
+    );
   }
 
   didDestroy() {
     if (this.#boundObserve) {
-      Services.obs.removeObserver(this.#boundObserve);
+      Services.obs.removeObserver(
+        this.#boundObserve,
+        "translations:model-records-changed"
+      );
       this.#boundObserve = null;
     }
     this.#isDestroyed = true;
   }
 
-  #observe(subject, topic, data) {
+  #observe(subject, topic) {
     switch (topic) {
-      case "translations:pref-changed": {
-        switch (data) {
-          case "browser.translations.useLexicalShortlist": {
-            this.sendAsyncMessage("AboutTranslations:RebuildTranslator");
-          }
-        }
+      case "translations:model-records-changed": {
+        this.sendAsyncMessage("AboutTranslations:RebuildTranslator");
       }
     }
   }
@@ -57,12 +59,10 @@ export class AboutTranslationsParent extends JSWindowActorParent {
           return undefined;
         }
 
-        const { fromLanguage, toLanguage } = data;
+        const { languagePair } = data;
         try {
-          const port = await lazy.TranslationsParent.requestTranslationsPort(
-            fromLanguage,
-            toLanguage
-          );
+          const port =
+            await lazy.TranslationsParent.requestTranslationsPort(languagePair);
 
           // At the time of writing, you can't return a port via the `sendQuery` API,
           // so results can't just be returned. The `sendAsyncMessage` method must be
@@ -71,8 +71,7 @@ export class AboutTranslationsParent extends JSWindowActorParent {
           this.sendAsyncMessage(
             "AboutTranslations:SendTranslationsPort",
             {
-              fromLanguage,
-              toLanguage,
+              languagePair,
               port,
             },
             [port] // Mark the port as transferable.

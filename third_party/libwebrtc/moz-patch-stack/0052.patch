@@ -14,7 +14,7 @@ Subject: Bug 1766646 - (fix) breakout Call::Stats and SharedModuleThread into
  create mode 100644 call/call_basic_stats.h
 
 diff --git a/call/BUILD.gn b/call/BUILD.gn
-index 8fb9bacedc..71b827ea82 100644
+index 0cf0e2fcf0..aaae7bb9a9 100644
 --- a/call/BUILD.gn
 +++ b/call/BUILD.gn
 @@ -33,6 +33,12 @@ rtc_library("call_interfaces") {
@@ -31,16 +31,16 @@ index 8fb9bacedc..71b827ea82 100644
    deps = [
      ":audio_sender_interface",
 diff --git a/call/call.cc b/call/call.cc
-index 2b7751742f..11dbef3212 100644
+index d6d0e4b2d3..bd3efab30c 100644
 --- a/call/call.cc
 +++ b/call/call.cc
-@@ -510,19 +510,6 @@ class Call final : public webrtc::Call,
+@@ -514,19 +514,6 @@ class Call final : public webrtc::Call,
  };
  }  // namespace internal
  
 -std::string Call::Stats::ToString(int64_t time_ms) const {
 -  char buf[1024];
--  rtc::SimpleStringBuilder ss(buf);
+-  SimpleStringBuilder ss(buf);
 -  ss << "Call stats: " << time_ms << ", {";
 -  ss << "send_bw_bps: " << send_bandwidth_bps << ", ";
 -  ss << "recv_bw_bps: " << recv_bandwidth_bps << ", ";
@@ -55,7 +55,7 @@ index 2b7751742f..11dbef3212 100644
    std::unique_ptr<RtpTransportControllerSendInterface> transport_send;
    if (config.rtp_transport_controller_send_factory != nullptr) {
 diff --git a/call/call.h b/call/call.h
-index 313e8a85d1..ef782c2bb8 100644
+index 87e1884583..420a754edd 100644
 --- a/call/call.h
 +++ b/call/call.h
 @@ -25,6 +25,7 @@
@@ -85,7 +85,7 @@ index 313e8a85d1..ef782c2bb8 100644
  
 diff --git a/call/call_basic_stats.cc b/call/call_basic_stats.cc
 new file mode 100644
-index 0000000000..74333a663b
+index 0000000000..1882dfefea
 --- /dev/null
 +++ b/call/call_basic_stats.cc
 @@ -0,0 +1,20 @@
@@ -97,7 +97,7 @@ index 0000000000..74333a663b
 +
 +std::string CallBasicStats::ToString(int64_t time_ms) const {
 +  char buf[1024];
-+  rtc::SimpleStringBuilder ss(buf);
++  SimpleStringBuilder ss(buf);
 +  ss << "Call stats: " << time_ms << ", {";
 +  ss << "send_bw_bps: " << send_bandwidth_bps << ", ";
 +  ss << "recv_bw_bps: " << recv_bandwidth_bps << ", ";

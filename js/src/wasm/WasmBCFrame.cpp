@@ -42,7 +42,7 @@ BaseLocalIter::BaseLocalIter(const ValTypeVector& locals,
                              const ArgTypeVector& args, bool debugEnabled)
     : locals_(locals),
       args_(args),
-      argsIter_(args_),
+      argsIter_(args_, ABIKind::Wasm),
       index_(0),
       frameSize_(0),
       nextFrameSize_(debugEnabled ? DebugFrame::offsetOfFrame() : 0),
@@ -423,7 +423,7 @@ bool StackMapGenerator::createStackMap(
   }
 
   // Add the completed map to the running collection thereof.
-  if (!stackMaps_->add((uint8_t*)(uintptr_t)assemblerOffset, stackMap)) {
+  if (!stackMaps_->add(assemblerOffset, stackMap)) {
     stackMap->destroy();
     return false;
   }

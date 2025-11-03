@@ -420,7 +420,7 @@ TestRunner._makeIframe = function (url, retry) {
     if (retry < 3) {
       window.setTimeout(function () {
         TestRunner._makeIframe(url, retry + 1);
-      }, 1000);
+      });
       return;
     }
 
@@ -588,7 +588,10 @@ async function _runNextTest() {
 
     $("current-test-path").innerHTML = url;
 
-    TestRunner._currentTestStartTimestamp = SpecialPowers.Cu.now();
+    // This newtab train-hop compatibility shim can be removed once Firefox 144
+    // makes it to the release channel.
+    TestRunner._currentTestStartTimestamp =
+      SpecialPowers.ChromeUtils.now?.() || SpecialPowers.Cu.now();
     TestRunner._currentTestStartTime = new Date().valueOf();
     TestRunner._timeoutFactor = 1;
     TestRunner._expectedMinAsserts = 0;
@@ -987,7 +990,10 @@ TestRunner.testUnloaded = function (result, runtime) {
     { runtime }
   );
 
-  // Always do this, so we can "reset" preferences between tests
+  // Always do this, so we can "reset" preferences between tests.
+  // Note: this is for mochitest-plain only; browser tests do not
+  // unconditionally reset between tests, see
+  // checkPreferencesAfterTest in testing/mochitest/browser-test.js
   SpecialPowers.comparePrefsToBaseline(
     TestRunner.ignorePrefs,
     TestRunner.verifyPrefsNextTest

@@ -32,8 +32,18 @@ class TrustPanelTelemetryMiddleware : Middleware<TrustPanelState, TrustPanelActi
                 TrackingProtection.exceptionAdded.record(NoExtras())
             }
 
-            TrustPanelAction.Navigate.Back,
-            TrustPanelAction.Navigate.TrackersPanel,
+            is TrustPanelAction.ClearSiteData,
+            is TrustPanelAction.RequestClearSiteDataDialog,
+            is TrustPanelAction.UpdateBaseDomain,
+            is TrustPanelAction.UpdateDetailedTrackerCategory,
+            is TrustPanelAction.UpdateNumberOfTrackersBlocked,
+            is TrustPanelAction.UpdateTrackersBlocked,
+            is TrustPanelAction.TogglePermission,
+            is TrustPanelAction.UpdateAutoplayValue,
+            is TrustPanelAction.UpdateSitePermissions,
+            is TrustPanelAction.WebsitePermissionAction,
+            TrustPanelAction.Navigate.PrivacySecuritySettings,
+            is TrustPanelAction.Navigate.ManagePhoneFeature,
             -> Unit
         }
     }

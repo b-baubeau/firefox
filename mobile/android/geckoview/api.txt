@@ -44,6 +44,7 @@ import android.widget.FrameLayout;
 import androidx.annotation.AnyThread;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RequiresApi;
 import androidx.annotation.UiThread;
 import androidx.core.view.OnApplyWindowInsetsListener;
 import androidx.core.view.WindowInsetsCompat;
@@ -74,6 +75,7 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
+import java.security.Principal;
 import java.security.cert.X509Certificate;
 import java.util.AbstractSequentialList;
 import java.util.Collection;
@@ -87,8 +89,10 @@ import org.mozilla.geckoview.CompositorController;
 import org.mozilla.geckoview.ContentBlocking;
 import org.mozilla.geckoview.ContentBlockingController;
 import org.mozilla.geckoview.CrashHandler;
+import org.mozilla.geckoview.CrashPullController;
 import org.mozilla.geckoview.ExperimentDelegate;
 import org.mozilla.geckoview.GeckoDisplay;
+import org.mozilla.geckoview.GeckoPreferenceController;
 import org.mozilla.geckoview.GeckoResult;
 import org.mozilla.geckoview.GeckoRuntime;
 import org.mozilla.geckoview.GeckoRuntimeSettings;
@@ -100,7 +104,6 @@ import org.mozilla.geckoview.MediaSession;
 import org.mozilla.geckoview.OrientationController;
 import org.mozilla.geckoview.OverscrollEdgeEffect;
 import org.mozilla.geckoview.PanZoomController;
-import org.mozilla.geckoview.ProfilerController;
 import org.mozilla.geckoview.RuntimeSettings;
 import org.mozilla.geckoview.ScreenLength;
 import org.mozilla.geckoview.SessionAccessibility;
@@ -114,6 +117,7 @@ import org.mozilla.geckoview.WebExtension;
 import org.mozilla.geckoview.WebExtensionController;
 import org.mozilla.geckoview.WebMessage;
 import org.mozilla.geckoview.WebNotification;
+import org.mozilla.geckoview.WebNotificationAction;
 import org.mozilla.geckoview.WebNotificationDelegate;
 import org.mozilla.geckoview.WebPushController;
 import org.mozilla.geckoview.WebPushDelegate;
@@ -372,8 +376,8 @@ package org.mozilla.geckoview {
   public static final class Autofill.Session {
     method @UiThread public void autofill(@NonNull SparseArray<CharSequence>);
     method @NonNull @UiThread public Autofill.NodeData dataFor(@NonNull Autofill.Node);
-    method @UiThread public void fillViewStructure(@NonNull View, @NonNull ViewStructure, int);
-    method @UiThread public void fillViewStructure(@NonNull Autofill.Node, @NonNull View, @NonNull ViewStructure, int);
+    method @RequiresApi(value=23) @UiThread public void fillViewStructure(@NonNull View, @NonNull ViewStructure, int);
+    method @RequiresApi(value=23) @UiThread public void fillViewStructure(@NonNull Autofill.Node, @NonNull View, @NonNull ViewStructure, int);
     method @NonNull @UiThread public Rect getDefaultDimensions();
     method @Nullable @UiThread public Autofill.Node getFocused();
     method @Nullable @UiThread public Autofill.NodeData getFocusedData();
@@ -407,6 +411,7 @@ package org.mozilla.geckoview {
     method public void addDrawCallback(@NonNull Runnable);
     method public int getClearColor();
     method @Nullable public Runnable getFirstPaintCallback();
+    method public void onPipModeChanged(boolean);
     method public void removeDrawCallback(@NonNull Runnable);
     method public void setClearColor(int);
     method public void setFirstPaintCallback(@Nullable Runnable);
@@ -416,6 +421,7 @@ package org.mozilla.geckoview {
     ctor protected ContentBlocking();
     field public static final ContentBlocking.SafeBrowsingProvider GOOGLE_LEGACY_SAFE_BROWSING_PROVIDER;
     field public static final ContentBlocking.SafeBrowsingProvider GOOGLE_SAFE_BROWSING_PROVIDER;
+    field public static final ContentBlocking.SafeBrowsingProvider GOOGLE_SAFE_BROWSING_V5_PROVIDER;
   }
 
   public static class ContentBlocking.AntiTracking {
@@ -443,13 +449,27 @@ package org.mozilla.geckoview {
     field @NonNull public final String uri;
   }
 
+  public static class ContentBlocking.BounceTrackingProtectionMode {
+    ctor protected BounceTrackingProtectionMode();
+    field public static final int BOUNCE_TRACKING_PROTECTION_MODE_DISABLED = 0;
+    field public static final int BOUNCE_TRACKING_PROTECTION_MODE_ENABLED = 1;
+    field public static final int BOUNCE_TRACKING_PROTECTION_MODE_ENABLED_DRY_RUN = 3;
+    field public static final int BOUNCE_TRACKING_PROTECTION_MODE_ENABLED_STANDBY = 2;
+  }
+
   @Retention(value=RetentionPolicy.SOURCE) public static interface ContentBlocking.CBAntiTracking {
+  }
+
+  @Retention(value=RetentionPolicy.SOURCE) public static interface ContentBlocking.CBCBounceTrackingProtectionMode {
   }
 
   @Retention(value=RetentionPolicy.SOURCE) public static interface ContentBlocking.CBCookieBannerMode {
   }
 
   @Retention(value=RetentionPolicy.SOURCE) public static interface ContentBlocking.CBCookieBehavior {
+  }
+
+  @Retention(value=RetentionPolicy.SOURCE) public static interface ContentBlocking.CBEtpCategory {
   }
 
   @Retention(value=RetentionPolicy.SOURCE) public static interface ContentBlocking.CBEtpLevel {
@@ -480,6 +500,13 @@ package org.mozilla.geckoview {
     method @UiThread default public void onContentLoaded(@NonNull GeckoSession, @NonNull ContentBlocking.BlockEvent);
   }
 
+  public static class ContentBlocking.EtpCategory {
+    ctor public EtpCategory();
+    field public static final int CUSTOM = 2;
+    field public static final int STANDARD = 0;
+    field public static final int STRICT = 1;
+  }
+
   public static class ContentBlocking.EtpLevel {
     ctor public EtpLevel();
     field public static final int DEFAULT = 1;
@@ -503,6 +530,7 @@ package org.mozilla.geckoview {
     method @Nullable public String getAdvisoryUrl();
     method @Nullable public Boolean getDataSharingEnabled();
     method @Nullable public String getDataSharingUrl();
+    method @Nullable public Boolean getEnabled();
     method @Nullable public String getGetHashUrl();
     method @NonNull public String[] getLists();
     method @NonNull public String getName();
@@ -521,6 +549,7 @@ package org.mozilla.geckoview {
     method @NonNull public ContentBlocking.SafeBrowsingProvider build();
     method @NonNull public ContentBlocking.SafeBrowsingProvider.Builder dataSharingEnabled(boolean);
     method @NonNull public ContentBlocking.SafeBrowsingProvider.Builder dataSharingUrl(@NonNull String);
+    method @NonNull public ContentBlocking.SafeBrowsingProvider.Builder enabled(boolean);
     method @NonNull public ContentBlocking.SafeBrowsingProvider.Builder getHashUrl(@NonNull String);
     method @NonNull public ContentBlocking.SafeBrowsingProvider.Builder lists(@NonNull String...);
     method @NonNull public ContentBlocking.SafeBrowsingProvider.Builder reportMalwareMistakeUrl(@NonNull String);
@@ -531,7 +560,10 @@ package org.mozilla.geckoview {
   }
 
   @AnyThread public static class ContentBlocking.Settings extends RuntimeSettings {
+    method public boolean getAllowListBaselineTrackingProtection();
+    method public boolean getAllowListConvenienceTrackingProtection();
     method public int getAntiTrackingCategories();
+    method public int getBounceTrackingProtectionMode();
     method public boolean getCookieBannerDetectOnlyMode();
     method public boolean getCookieBannerGlobalRulesEnabled();
     method public boolean getCookieBannerGlobalRulesSubFramesEnabled();
@@ -541,6 +573,7 @@ package org.mozilla.geckoview {
     method public int getCookieBehaviorPrivateMode();
     method public boolean getCookiePurging();
     method @NonNull public Boolean getEmailTrackerBlockingPrivateBrowsingEnabled();
+    method public int getEnhancedTrackingProtectionCategory();
     method public int getEnhancedTrackingProtectionLevel();
     method @NonNull public String[] getQueryParameterStrippingAllowList();
     method public boolean getQueryParameterStrippingEnabled();
@@ -551,7 +584,10 @@ package org.mozilla.geckoview {
     method @NonNull public String[] getSafeBrowsingPhishingTable();
     method @NonNull public Collection<ContentBlocking.SafeBrowsingProvider> getSafeBrowsingProviders();
     method public boolean getStrictSocialTrackingProtection();
+    method @NonNull public ContentBlocking.Settings setAllowListBaselineTrackingProtection(boolean);
+    method @NonNull public ContentBlocking.Settings setAllowListConvenienceTrackingProtection(boolean);
     method @NonNull public ContentBlocking.Settings setAntiTracking(int);
+    method @NonNull public ContentBlocking.Settings setBounceTrackingProtectionMode(int);
     method @NonNull public ContentBlocking.Settings setCookieBannerDetectOnlyMode(boolean);
     method @NonNull public ContentBlocking.Settings setCookieBannerGlobalRulesEnabled(boolean);
     method @NonNull public ContentBlocking.Settings setCookieBannerGlobalRulesSubFramesEnabled(boolean);
@@ -561,6 +597,7 @@ package org.mozilla.geckoview {
     method @NonNull public ContentBlocking.Settings setCookieBehaviorPrivateMode(int);
     method @NonNull public ContentBlocking.Settings setCookiePurging(boolean);
     method @NonNull public ContentBlocking.Settings setEmailTrackerBlockingPrivateBrowsing(boolean);
+    method @NonNull public ContentBlocking.Settings setEnhancedTrackingProtectionCategory(int);
     method @NonNull public ContentBlocking.Settings setEnhancedTrackingProtectionLevel(int);
     method @NonNull public ContentBlocking.Settings setQueryParameterStrippingAllowList(@NonNull String...);
     method @NonNull public ContentBlocking.Settings setQueryParameterStrippingEnabled(boolean);
@@ -576,7 +613,10 @@ package org.mozilla.geckoview {
 
   @AnyThread public static class ContentBlocking.Settings.Builder extends RuntimeSettings.Builder<ContentBlocking.Settings> {
     ctor public Builder();
+    method @NonNull public ContentBlocking.Settings.Builder allowListBaselineTrackingProtection(boolean);
+    method @NonNull public ContentBlocking.Settings.Builder allowListConvenienceTrackingProtection(boolean);
     method @NonNull public ContentBlocking.Settings.Builder antiTracking(int);
+    method @NonNull public ContentBlocking.Settings.Builder bounceTrackingProtectionMode(int);
     method @NonNull public ContentBlocking.Settings.Builder cookieBannerGlobalRulesEnabled(boolean);
     method @NonNull public ContentBlocking.Settings.Builder cookieBannerGlobalRulesSubFramesEnabled(boolean);
     method @NonNull public ContentBlocking.Settings.Builder cookieBannerHandlingDetectOnlyMode(boolean);
@@ -586,6 +626,7 @@ package org.mozilla.geckoview {
     method @NonNull public ContentBlocking.Settings.Builder cookieBehaviorPrivateMode(int);
     method @NonNull public ContentBlocking.Settings.Builder cookiePurging(boolean);
     method @NonNull public ContentBlocking.Settings.Builder emailTrackerBlockingPrivateMode(boolean);
+    method @NonNull public ContentBlocking.Settings.Builder enhancedTrackingProtectionCategory(int);
     method @NonNull public ContentBlocking.Settings.Builder enhancedTrackingProtectionLevel(int);
     method @NonNull public ContentBlocking.Settings.Builder queryParameterStrippingAllowList(@NonNull String...);
     method @NonNull public ContentBlocking.Settings.Builder queryParameterStrippingEnabled(boolean);
@@ -670,12 +711,19 @@ package org.mozilla.geckoview {
     method @AnyThread public void unregister();
   }
 
+  public class CrashPullController {
+    ctor public CrashPullController();
+  }
+
+  public static interface CrashPullController.Delegate {
+    method @UiThread default public void onCrashPull(@NonNull String[]);
+  }
+
   public class CrashReporter {
     ctor public CrashReporter();
     method @AnyThread @NonNull public static GeckoResult<String> sendCrashReport(@NonNull Context, @NonNull Intent, @NonNull String);
     method @AnyThread @NonNull public static GeckoResult<String> sendCrashReport(@NonNull Context, @NonNull Bundle, @NonNull String);
     method @AnyThread @NonNull public static GeckoResult<String> sendCrashReport(@NonNull Context, @NonNull File, @NonNull File, @NonNull String);
-    method @AnyThread @NonNull public static GeckoResult<String> sendCrashReport(@NonNull String, @NonNull File, @NonNull JSONObject);
   }
 
   @Documented @Retention(value=RetentionPolicy.RUNTIME) @Target(value={ElementType.CONSTRUCTOR, ElementType.FIELD, ElementType.LOCAL_VARIABLE, ElementType.METHOD, ElementType.PACKAGE, ElementType.PARAMETER, ElementType.TYPE}) public interface DeprecationSchedule {
@@ -700,6 +748,9 @@ package org.mozilla.geckoview {
   }
 
   @Retention(value=RetentionPolicy.SOURCE) public static interface ExperimentDelegate.ExperimentException.Codes {
+  }
+
+  @Retention(value=RetentionPolicy.CLASS) @Target(value={ElementType.TYPE, ElementType.TYPE_USE, ElementType.METHOD, ElementType.CONSTRUCTOR, ElementType.PACKAGE}) public interface ExperimentalGeckoViewApi {
   }
 
   public class GeckoDisplay {
@@ -740,6 +791,60 @@ package org.mozilla.geckoview {
     method @NonNull @UiThread public GeckoDisplay.SurfaceInfo.Builder offset(int, int);
     method @NonNull @UiThread public GeckoDisplay.SurfaceInfo.Builder size(int, int);
     method @NonNull @UiThread public GeckoDisplay.SurfaceInfo.Builder surfaceControl(@Nullable SurfaceControl);
+  }
+
+  public class GeckoPreferenceController {
+    ctor public GeckoPreferenceController();
+    method @AnyThread @NonNull public static GeckoResult<Void> clearGeckoUserPref(@NonNull String);
+    method @AnyThread @NonNull public static GeckoResult<GeckoPreferenceController.GeckoPreference<?>> getGeckoPref(@NonNull String);
+    method @AnyThread @NonNull public static GeckoResult<List<GeckoPreferenceController.GeckoPreference<?>>> getGeckoPrefs(@NonNull List<String>);
+    method @AnyThread @NonNull public static GeckoResult<Void> setGeckoPref(@NonNull String, @NonNull String, int);
+    method @AnyThread @NonNull public static GeckoResult<Void> setGeckoPref(@NonNull String, @NonNull Integer, int);
+    method @AnyThread @NonNull public static GeckoResult<Void> setGeckoPref(@NonNull String, @NonNull Boolean, int);
+    method @AnyThread @NonNull public static GeckoResult<Map<String,Boolean>> setGeckoPrefs(@NonNull List<GeckoPreferenceController.SetGeckoPreference<?>>);
+    field public static final int PREF_BRANCH_DEFAULT = 1;
+    field public static final int PREF_BRANCH_USER = 0;
+    field public static final int PREF_TYPE_BOOL = 128;
+    field public static final int PREF_TYPE_INT = 64;
+    field public static final int PREF_TYPE_INVALID = 0;
+    field public static final int PREF_TYPE_STRING = 32;
+  }
+
+  public static class GeckoPreferenceController.GeckoPreference<T> {
+    method @AnyThread public boolean getHasUserChangedValue();
+    method @AnyThread @Nullable public T getValue();
+    field @Nullable public final T defaultValue;
+    field @NonNull public final String pref;
+    field public final int type;
+    field @Nullable public final T userValue;
+  }
+
+  public static final class GeckoPreferenceController.Observer {
+    ctor public Observer();
+    method @AnyThread @NonNull public static GeckoResult<Void> registerPreference(@NonNull String);
+    method @AnyThread @NonNull public static GeckoResult<Void> registerPreferences(@NonNull List<String>);
+    method @NonNull @UiThread public static GeckoResult<Void> unregisterPreference(@NonNull String);
+    method @NonNull @UiThread public static GeckoResult<Void> unregisterPreferences(@NonNull List<String>);
+  }
+
+  public static interface GeckoPreferenceController.Observer.Delegate {
+    method @AnyThread default public void onGeckoPreferenceChange(@NonNull GeckoPreferenceController.GeckoPreference<?>);
+  }
+
+  @Retention(value=RetentionPolicy.SOURCE) public static interface GeckoPreferenceController.PrefBranch {
+  }
+
+  @Retention(value=RetentionPolicy.SOURCE) public static interface GeckoPreferenceController.PrefType {
+  }
+
+  public static class GeckoPreferenceController.SetGeckoPreference<T> {
+    method @AnyThread @NonNull public static GeckoPreferenceController.SetGeckoPreference<Boolean> setBoolPref(@NonNull String, @NonNull Boolean, int);
+    method @AnyThread @NonNull public static GeckoPreferenceController.SetGeckoPreference<Integer> setIntPref(@NonNull String, @NonNull Integer, int);
+    method @AnyThread @NonNull public static GeckoPreferenceController.SetGeckoPreference<String> setStringPref(@NonNull String, @NonNull String, int);
+    field public final int branch;
+    field @NonNull public final String pref;
+    field public final int type;
+    field @NonNull public final T value;
   }
 
   @AnyThread public class GeckoResult<T> {
@@ -808,10 +913,11 @@ package org.mozilla.geckoview {
     method @Nullable @UiThread public GeckoRuntime.ActivityDelegate getActivityDelegate();
     method @Nullable @UiThread public Autocomplete.StorageDelegate getAutocompleteStorageDelegate();
     method @NonNull @UiThread public ContentBlockingController getContentBlockingController();
+    method @Nullable @UiThread public CrashPullController.Delegate getCrashPullDelegate();
     method @NonNull @UiThread public static synchronized GeckoRuntime getDefault(@NonNull Context);
     method @Nullable @UiThread public GeckoRuntime.Delegate getDelegate();
     method @NonNull @UiThread public OrientationController getOrientationController();
-    method @NonNull @UiThread public ProfilerController getProfilerController();
+    method @AnyThread @Nullable public GeckoPreferenceController.Observer.Delegate getPreferencesObserverDelegate();
     method @Nullable @UiThread public GeckoRuntime.ServiceWorkerDelegate getServiceWorkerDelegate();
     method @AnyThread @NonNull public GeckoRuntimeSettings getSettings();
     method @NonNull @UiThread public StorageController getStorageController();
@@ -819,21 +925,25 @@ package org.mozilla.geckoview {
     method @Nullable @UiThread public WebNotificationDelegate getWebNotificationDelegate();
     method @NonNull @UiThread public WebPushController getWebPushController();
     method @AnyThread public boolean isInteractiveWidgetDefaultResizesVisual();
+    method @AnyThread public void notifyTelemetryPrefChanged(boolean);
     method @UiThread public void orientationChanged();
     method @UiThread public void orientationChanged(int);
     method @AnyThread public void readFromParcel(@NonNull Parcel);
     method @UiThread public void setActivityDelegate(@Nullable GeckoRuntime.ActivityDelegate);
     method @UiThread public void setAutocompleteStorageDelegate(@Nullable Autocomplete.StorageDelegate);
+    method @UiThread public void setCrashPullDelegate(@Nullable CrashPullController.Delegate);
     method @UiThread public void setDelegate(@Nullable GeckoRuntime.Delegate);
+    method @AnyThread public void setPreferencesObserverDelegate(@Nullable GeckoPreferenceController.Observer.Delegate);
     method @UiThread public void setServiceWorkerDelegate(@Nullable GeckoRuntime.ServiceWorkerDelegate);
     method @UiThread public void setWebNotificationDelegate(@Nullable WebNotificationDelegate);
     method @AnyThread public void shutdown();
     field public static final String ACTION_CRASHED = "org.mozilla.gecko.ACTION_CRASHED";
-    field public static final String CRASHED_PROCESS_TYPE_BACKGROUND_CHILD = "BACKGROUND_CHILD";
-    field public static final String CRASHED_PROCESS_TYPE_FOREGROUND_CHILD = "FOREGROUND_CHILD";
-    field public static final String CRASHED_PROCESS_TYPE_MAIN = "MAIN";
+    field public static final String CRASHED_PROCESS_VISIBILITY_BACKGROUND_CHILD = "BACKGROUND_CHILD";
+    field public static final String CRASHED_PROCESS_VISIBILITY_FOREGROUND_CHILD = "FOREGROUND_CHILD";
+    field public static final String CRASHED_PROCESS_VISIBILITY_MAIN = "MAIN";
     field public static final Parcelable.Creator<GeckoRuntime> CREATOR;
     field public static final String EXTRA_CRASH_PROCESS_TYPE = "processType";
+    field public static final String EXTRA_CRASH_PROCESS_VISIBILITY = "processVisibility";
     field public static final String EXTRA_CRASH_REMOTE_TYPE = "remoteType";
     field public static final String EXTRA_EXTRAS_PATH = "extrasPath";
     field public static final String EXTRA_MINIDUMP_PATH = "minidumpPath";
@@ -843,7 +953,7 @@ package org.mozilla.geckoview {
     method @Nullable @UiThread public GeckoResult<Intent> onStartActivityForResult(@NonNull PendingIntent);
   }
 
-  @Retention(value=RetentionPolicy.SOURCE) public static interface GeckoRuntime.CrashedProcessType {
+  @Retention(value=RetentionPolicy.SOURCE) public static interface GeckoRuntime.CrashedProcessVisibility {
   }
 
   public static interface GeckoRuntime.Delegate {
@@ -859,6 +969,9 @@ package org.mozilla.geckoview {
     method public int getAllowInsecureConnections();
     method @NonNull public String[] getArguments();
     method public boolean getAutomaticFontSizeAdjustment();
+    method @NonNull public String getBannedPorts();
+    method @Nullable public Boolean getBaselineFingerprintingProtection();
+    method @Nullable public String getBaselineFingerprintingProtectionOverrides();
     method @NonNull public int getCertificateTransparencyMode();
     method @Nullable public String getConfigFilePath();
     method public boolean getConsoleOutputEnabled();
@@ -866,9 +979,11 @@ package org.mozilla.geckoview {
     method public boolean getCookieBehaviorOptInPartitioning();
     method public boolean getCookieBehaviorOptInPartitioningPBM();
     method @Nullable public Class<? extends android.app.Service> getCrashHandler();
+    method @Nullable public String getDefaultRecursiveResolverUri();
     method @Nullable public Boolean getDisableShip();
     method @Nullable public Float getDisplayDensityOverride();
     method @Nullable public Integer getDisplayDpiOverride();
+    method public boolean getDohAutoselectEnabled();
     method public boolean getDoubleTapZoomingEnabled();
     method public boolean getEnterpriseRootsEnabled();
     method @AnyThread @Nullable public ExperimentDelegate getExperimentDelegate();
@@ -879,9 +994,9 @@ package org.mozilla.geckoview {
     method @NonNull public Bundle getExtras();
     method public boolean getFdlibmMathEnabled();
     method public boolean getFetchPriorityEnabled();
-    method public boolean getFingerprintingProtection();
+    method @Nullable public Boolean getFingerprintingProtection();
     method @NonNull public String getFingerprintingProtectionOverrides();
-    method public boolean getFingerprintingProtectionPrivateBrowsing();
+    method @Nullable public Boolean getFingerprintingProtectionPrivateBrowsing();
     method @Nullable public Boolean getFissionEnabled();
     method public boolean getFontInflationEnabled();
     method public float getFontSizeFactor();
@@ -891,17 +1006,24 @@ package org.mozilla.geckoview {
     method public boolean getGlobalPrivacyControl();
     method public boolean getGlobalPrivacyControlPrivateMode();
     method public boolean getInputAutoZoomEnabled();
+    method public boolean getIsolatedProcessEnabled();
     method public boolean getJavaScriptEnabled();
     method @NonNull public int getLargeKeepaliveFactor();
+    method public boolean getLnaBlockingEnabled();
     method @Nullable public String[] getLocales();
     method public boolean getLoginAutofillEnabled();
+    method public boolean getLowMemoryDetection();
     method public boolean getParallelMarkingEnabled();
     method public boolean getPauseForDebuggerEnabled();
+    method @NonNull public boolean getPostQuantumKeyExchangeEnabled();
     method public int getPreferredColorScheme();
     method public boolean getRemoteDebuggingEnabled();
     method @Nullable public GeckoRuntime getRuntime();
+    method @NonNull public boolean getSameDocumentNavigationOverridesLoadType();
+    method @NonNull public String getSameDocumentNavigationOverridesLoadTypeForceDisable();
     method @Nullable public Rect getScreenSizeOverride();
     method public boolean getTranslationsOfferPopup();
+    method @NonNull public List<String> getTrustedRecursiveResolverExcludedDomains();
     method @NonNull public String getTrustedRecursiveResolverUri();
     method public int getTrustedRecusiveResolverMode();
     method public boolean getUseMaxScreenDepth();
@@ -912,10 +1034,15 @@ package org.mozilla.geckoview {
     method @NonNull public GeckoRuntimeSettings setAboutConfigEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings setAllowInsecureConnections(int);
     method @NonNull public GeckoRuntimeSettings setAutomaticFontSizeAdjustment(boolean);
+    method @NonNull public GeckoRuntimeSettings setBannedPorts(@NonNull String);
+    method @NonNull public GeckoRuntimeSettings setBaselineFingerprintingProtection(boolean);
+    method @NonNull public GeckoRuntimeSettings setBaselineFingerprintingProtectionOverrides(@NonNull String);
     method @NonNull public GeckoRuntimeSettings setCertificateTransparencyMode(int);
     method @NonNull public GeckoRuntimeSettings setConsoleOutputEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings setCookieBehaviorOptInPartitioning(boolean);
     method @NonNull public GeckoRuntimeSettings setCookieBehaviorOptInPartitioningPBM(boolean);
+    method @NonNull public GeckoRuntimeSettings setDefaultRecursiveResolverUri(@NonNull String);
+    method @NonNull public GeckoRuntimeSettings setDohAutoselectEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings setDoubleTapZoomingEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings setEnterpriseRootsEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings setExtensionsProcessCrashThreshold(@NonNull Integer);
@@ -936,12 +1063,18 @@ package org.mozilla.geckoview {
     method @NonNull public GeckoRuntimeSettings setInputAutoZoomEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings setJavaScriptEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings setLargeKeepaliveFactor(int);
+    method @NonNull public GeckoRuntimeSettings setLnaBlockingEnabled(boolean);
     method public void setLocales(@Nullable String[]);
     method @NonNull public GeckoRuntimeSettings setLoginAutofillEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings setParallelMarkingEnabled(boolean);
+    method @NonNull public GeckoRuntimeSettings setPostQuantumKeyExchangeEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings setPreferredColorScheme(int);
     method @NonNull public GeckoRuntimeSettings setRemoteDebuggingEnabled(boolean);
+    method @NonNull public GeckoRuntimeSettings setRemoteSettingCrashPullNeverShowAgain(boolean);
+    method @NonNull public GeckoRuntimeSettings setSameDocumentNavigationOverridesLoadType(boolean);
+    method @NonNull public GeckoRuntimeSettings setSameDocumentNavigationOverridesLoadTypeForceDisable(@NonNull String);
     method @NonNull public GeckoRuntimeSettings setTranslationsOfferPopup(boolean);
+    method @NonNull public GeckoRuntimeSettings setTrustedRecursiveResolverExcludedDomains(@NonNull List<String>);
     method @NonNull public GeckoRuntimeSettings setTrustedRecursiveResolverMode(int);
     method @NonNull public GeckoRuntimeSettings setTrustedRecursiveResolverUri(@NonNull String);
     method @NonNull public GeckoRuntimeSettings setUserCharacteristicPingCurrentVersion(int);
@@ -974,7 +1107,9 @@ package org.mozilla.geckoview {
     method @NonNull public GeckoRuntimeSettings.Builder consoleOutput(boolean);
     method @NonNull public GeckoRuntimeSettings.Builder contentBlocking(@NonNull ContentBlocking.Settings);
     method @NonNull public GeckoRuntimeSettings.Builder crashHandler(@Nullable Class<? extends android.app.Service>);
+    method @NonNull public GeckoRuntimeSettings.Builder crashPullNeverShowAgain(boolean);
     method @NonNull public GeckoRuntimeSettings.Builder debugLogging(boolean);
+    method @NonNull public GeckoRuntimeSettings.Builder defaultRecursiveResolverUri(@NonNull String);
     method @NonNull public GeckoRuntimeSettings.Builder disableShip(boolean);
     method @NonNull public GeckoRuntimeSettings.Builder displayDensityOverride(float);
     method @NonNull public GeckoRuntimeSettings.Builder displayDpiOverride(int);
@@ -993,14 +1128,19 @@ package org.mozilla.geckoview {
     method @NonNull public GeckoRuntimeSettings.Builder glMsaaLevel(int);
     method @NonNull public GeckoRuntimeSettings.Builder globalPrivacyControlEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings.Builder inputAutoZoomEnabled(boolean);
+    method @NonNull public GeckoRuntimeSettings.Builder isolatedProcessEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings.Builder javaScriptEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings.Builder largeKeepaliveFactor(int);
     method @NonNull public GeckoRuntimeSettings.Builder locales(@Nullable String[]);
     method @NonNull public GeckoRuntimeSettings.Builder loginAutofillEnabled(boolean);
+    method @NonNull public GeckoRuntimeSettings.Builder lowMemoryDetection(boolean);
     method @NonNull public GeckoRuntimeSettings.Builder pauseForDebugger(boolean);
     method @NonNull public GeckoRuntimeSettings.Builder preferredColorScheme(int);
     method @NonNull public GeckoRuntimeSettings.Builder remoteDebuggingEnabled(boolean);
     method @NonNull public GeckoRuntimeSettings.Builder screenSizeOverride(int, int);
+    method @NonNull public GeckoRuntimeSettings.Builder setLnaBlockingEnabled(@NonNull Boolean);
+    method @NonNull public GeckoRuntimeSettings.Builder setSameDocumentNavigationOverridesLoadType(boolean);
+    method @NonNull public GeckoRuntimeSettings.Builder setSameDocumentNavigationOverridesLoadTypeForceDisable(@NonNull String);
     method @NonNull public GeckoRuntimeSettings.Builder translationsOfferPopup(boolean);
     method @NonNull public GeckoRuntimeSettings.Builder trustedRecursiveResolverMode(int);
     method @NonNull public GeckoRuntimeSettings.Builder trustedRecursiveResolverUri(@NonNull String);
@@ -1030,6 +1170,7 @@ package org.mozilla.geckoview {
     method @AnyThread @NonNull public GeckoResult<Boolean> containsFormData();
     method @AnyThread @NonNull public GeckoResult<Boolean> didPrintPageContent();
     method @AnyThread public void exitFullScreen();
+    method @AnyThread public void flushSessionState();
     method @NonNull @UiThread public SessionAccessibility getAccessibility();
     method @Nullable @UiThread public Autofill.Delegate getAutofillDelegate();
     method @NonNull @UiThread public Autofill.Session getAutofillSession();
@@ -1037,6 +1178,7 @@ package org.mozilla.geckoview {
     method @UiThread public void getClientToScreenMatrix(@NonNull Matrix);
     method @UiThread public void getClientToSurfaceMatrix(@NonNull Matrix);
     method @NonNull @UiThread public CompositorController getCompositorController();
+    method @Nullable @UiThread public GeckoSession.CompositorScrollDelegate getCompositorScrollDelegate();
     method @AnyThread @Nullable public ContentBlocking.Delegate getContentBlockingDelegate();
     method @Nullable @UiThread public GeckoSession.ContentDelegate getContentDelegate();
     method @AnyThread @NonNull public static String getDefaultUserAgent();
@@ -1076,24 +1218,17 @@ package org.mozilla.geckoview {
     method @AnyThread public void load(@NonNull GeckoSession.Loader);
     method @AnyThread public void loadUri(@NonNull String);
     method @UiThread public void open(@NonNull GeckoRuntime);
-    method @AnyThread @NonNull public GeckoResult<String> pollForAnalysisCompleted(@NonNull String);
     method @AnyThread public void printPageContent();
     method @AnyThread public void purgeHistory();
     method @UiThread public void releaseDisplay(@NonNull GeckoDisplay);
     method @AnyThread public void reload();
     method @AnyThread public void reload(int);
-    method @AnyThread @NonNull public GeckoResult<String> reportBackInStock(@NonNull String);
-    method @AnyThread @NonNull public GeckoResult<GeckoSession.ReviewAnalysis> requestAnalysis(@NonNull String);
-    method @AnyThread @NonNull public GeckoResult<GeckoSession.AnalysisStatusResponse> requestAnalysisStatus(@NonNull String);
-    method @AnyThread @NonNull public GeckoResult<String> requestCreateAnalysis(@NonNull String);
-    method @AnyThread @NonNull public GeckoResult<List<GeckoSession.Recommendation>> requestRecommendations(@NonNull String);
     method @AnyThread public void restoreState(@NonNull GeckoSession.SessionState);
     method @AnyThread @NonNull public GeckoResult<InputStream> saveAsPdf();
-    method @AnyThread @NonNull public GeckoResult<Boolean> sendClickAttributionEvent(@NonNull String);
-    method @AnyThread @NonNull public GeckoResult<Boolean> sendImpressionAttributionEvent(@NonNull String);
-    method @AnyThread @NonNull public GeckoResult<Boolean> sendPlacementAttributionEvent(@NonNull String);
+    method @AnyThread @NonNull public GeckoResult<Void> sendMoreWebCompatInfo(@NonNull JSONObject);
     method @AnyThread public void setActive(boolean);
     method @UiThread public void setAutofillDelegate(@Nullable Autofill.Delegate);
+    method @UiThread public void setCompositorScrollDelegate(@Nullable GeckoSession.CompositorScrollDelegate);
     method @AnyThread public void setContentBlockingDelegate(@Nullable ContentBlocking.Delegate);
     method @UiThread public void setContentDelegate(@Nullable GeckoSession.ContentDelegate);
     method @AnyThread public void setExperimentDelegate(@Nullable ExperimentDelegate);
@@ -1136,20 +1271,11 @@ package org.mozilla.geckoview {
     field @Nullable protected GeckoSession.Window mWindow;
   }
 
-  @AnyThread public static class GeckoSession.AnalysisStatusResponse {
-    ctor protected AnalysisStatusResponse(@NonNull GeckoSession.AnalysisStatusResponse.Builder);
-    field @NonNull public final Double progress;
-    field @NonNull public final String status;
-  }
-
-  public static class GeckoSession.AnalysisStatusResponse.Builder {
-    ctor public Builder(@NonNull String);
-    method @AnyThread @NonNull public GeckoSession.AnalysisStatusResponse build();
-    method @AnyThread @NonNull public GeckoSession.AnalysisStatusResponse.Builder progress(@NonNull Double);
-    method @AnyThread @NonNull public GeckoSession.AnalysisStatusResponse.Builder status(@NonNull String);
-  }
-
   @Retention(value=RetentionPolicy.SOURCE) public static interface GeckoSession.ClipboardPermissionType {
+  }
+
+  public static interface GeckoSession.CompositorScrollDelegate {
+    method @UiThread default public void onScrollChanged(@NonNull GeckoSession, @NonNull GeckoSession.ScrollPositionUpdate);
   }
 
   public static interface GeckoSession.ContentDelegate {
@@ -1167,7 +1293,7 @@ package org.mozilla.geckoview {
     method @UiThread default public void onKill(@NonNull GeckoSession);
     method @UiThread default public void onMetaViewportFitChange(@NonNull GeckoSession, @NonNull String);
     method @UiThread default public void onPaintStatusReset(@NonNull GeckoSession);
-    method @UiThread default public void onPointerIconChange(@NonNull GeckoSession, @NonNull PointerIcon);
+    method @RequiresApi(value=24) @UiThread default public void onPointerIconChange(@NonNull GeckoSession, @NonNull PointerIcon);
     method @UiThread default public void onPreviewImage(@NonNull GeckoSession, @NonNull String);
     method @UiThread default public void onShowDynamicToolbar(@NonNull GeckoSession);
     method @Nullable @UiThread default public GeckoResult<SlowScriptResponse> onSlowScript(@NonNull GeckoSession, @NonNull String);
@@ -1260,9 +1386,11 @@ package org.mozilla.geckoview {
     method @NonNull public GeckoSession.Loader data(@NonNull String, @Nullable String);
     method @NonNull public GeckoSession.Loader flags(int);
     method @NonNull public GeckoSession.Loader headerFilter(int);
+    method @NonNull public GeckoSession.Loader originalInput(@Nullable String);
     method @NonNull public GeckoSession.Loader referrer(@NonNull GeckoSession);
     method @NonNull public GeckoSession.Loader referrer(@NonNull Uri);
     method @NonNull public GeckoSession.Loader referrer(@NonNull String);
+    method @NonNull public GeckoSession.Loader textDirectiveUserActivation(boolean);
     method @NonNull public GeckoSession.Loader uri(@NonNull String);
     method @NonNull public GeckoSession.Loader uri(@NonNull Uri);
   }
@@ -1337,6 +1465,8 @@ package org.mozilla.geckoview {
     field public static final int PERMISSION_AUTOPLAY_INAUDIBLE = 4;
     field public static final int PERMISSION_DESKTOP_NOTIFICATION = 1;
     field public static final int PERMISSION_GEOLOCATION = 0;
+    field public static final int PERMISSION_LOCAL_DEVICE_ACCESS = 9;
+    field public static final int PERMISSION_LOCAL_NETWORK_ACCESS = 10;
     field public static final int PERMISSION_MEDIA_KEY_SYSTEM_ACCESS = 6;
     field public static final int PERMISSION_PERSISTENT_STORAGE = 2;
     field public static final int PERMISSION_STORAGE_ACCESS = 8;
@@ -1448,10 +1578,12 @@ package org.mozilla.geckoview {
     method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onCreditCardSelect(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.CreditCardSelectOption>);
     method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onDateTimePrompt(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.DateTimePrompt);
     method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onFilePrompt(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.FilePrompt);
+    method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onFolderUploadPrompt(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.FolderUploadPrompt);
     method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onLoginSave(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSaveOption>);
     method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onLoginSelect(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.AutocompleteRequest<Autocomplete.LoginSelectOption>);
     method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onPopupPrompt(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.PopupPrompt);
     method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onRepostConfirmPrompt(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.RepostConfirmPrompt);
+    method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onRequestCertificate(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.CertificateRequest);
     method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onSelectIdentityCredentialAccount(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.IdentityCredential.AccountSelectorPrompt);
     method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onSelectIdentityCredentialProvider(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.IdentityCredential.ProviderSelectorPrompt);
     method @Nullable @UiThread default public GeckoResult<GeckoSession.PromptDelegate.PromptResponse> onSharePrompt(@NonNull GeckoSession, @NonNull GeckoSession.PromptDelegate.SharePrompt);
@@ -1542,6 +1674,13 @@ package org.mozilla.geckoview {
     field public static final int POSITIVE = 0;
   }
 
+  public static class GeckoSession.PromptDelegate.CertificateRequest extends GeckoSession.PromptDelegate.BasePrompt {
+    ctor protected CertificateRequest(@NonNull String, GeckoSession.PromptDelegate.BasePrompt.Observer, String, Principal[]);
+    method @NonNull @UiThread public GeckoSession.PromptDelegate.PromptResponse confirm(@Nullable String);
+    field @NonNull public final String host;
+    field @Nullable public final Principal[] issuers;
+  }
+
   public static class GeckoSession.PromptDelegate.ChoicePrompt extends GeckoSession.PromptDelegate.BasePrompt {
     ctor protected ChoicePrompt(@NonNull String, @Nullable String, @Nullable String, int, @NonNull GeckoSession.PromptDelegate.ChoicePrompt.Choice[], @NonNull GeckoSession.PromptDelegate.BasePrompt.Observer);
     method @NonNull @UiThread public GeckoSession.PromptDelegate.PromptResponse confirm(@NonNull String);
@@ -1627,8 +1766,15 @@ package org.mozilla.geckoview {
 
   public static class GeckoSession.PromptDelegate.FilePrompt.Type {
     ctor protected Type();
+    field public static final int FOLDER = 3;
     field public static final int MULTIPLE = 2;
     field public static final int SINGLE = 1;
+  }
+
+  public static class GeckoSession.PromptDelegate.FolderUploadPrompt extends GeckoSession.PromptDelegate.BasePrompt {
+    ctor protected FolderUploadPrompt(@NonNull String, @Nullable String, @NonNull GeckoSession.PromptDelegate.BasePrompt.Observer);
+    method @NonNull @UiThread public GeckoSession.PromptDelegate.PromptResponse confirm(@Nullable AllowOrDeny);
+    field @Nullable public final String directoryName;
   }
 
   public static final class GeckoSession.PromptDelegate.IdentityCredential {
@@ -1731,80 +1877,21 @@ package org.mozilla.geckoview {
     field @Nullable public final String message;
   }
 
-  @AnyThread public static class GeckoSession.Recommendation {
-    ctor protected Recommendation(@NonNull GeckoSession.Recommendation.Builder);
-    field @NonNull public final Double adjustedRating;
-    field @NonNull public final String aid;
-    field @NonNull public final String analysisUrl;
-    field @NonNull public final String currency;
-    field @NonNull public final String grade;
-    field @NonNull public final String imageUrl;
-    field @NonNull public final String name;
-    field @NonNull public final String price;
-    field @NonNull public final Boolean sponsored;
-    field @NonNull public final String url;
-  }
-
-  public static class GeckoSession.Recommendation.Builder {
-    ctor public Builder(@NonNull String);
-    method @AnyThread @NonNull public GeckoSession.Recommendation.Builder adjustedRating(@NonNull Double);
-    method @AnyThread @NonNull public GeckoSession.Recommendation.Builder aid(@NonNull String);
-    method @AnyThread @NonNull public GeckoSession.Recommendation.Builder analysisUrl(@NonNull String);
-    method @AnyThread @NonNull public GeckoSession.Recommendation build();
-    method @AnyThread @NonNull public GeckoSession.Recommendation.Builder currency(@NonNull String);
-    method @AnyThread @NonNull public GeckoSession.Recommendation.Builder grade(@NonNull String);
-    method @AnyThread @NonNull public GeckoSession.Recommendation.Builder imageUrl(@NonNull String);
-    method @AnyThread @NonNull public GeckoSession.Recommendation.Builder name(@NonNull String);
-    method @AnyThread @NonNull public GeckoSession.Recommendation.Builder price(@NonNull String);
-    method @AnyThread @NonNull public GeckoSession.Recommendation.Builder sponsored(@NonNull Boolean);
-    method @AnyThread @NonNull public GeckoSession.Recommendation.Builder url(@NonNull String);
-  }
-
   @Retention(value=RetentionPolicy.SOURCE) public static interface GeckoSession.RestartReason {
-  }
-
-  @AnyThread public static class GeckoSession.ReviewAnalysis {
-    ctor protected ReviewAnalysis(@NonNull GeckoSession.ReviewAnalysis.Builder);
-    field @Nullable public final Double adjustedRating;
-    field @Nullable public final String analysisURL;
-    field public final boolean deletedProduct;
-    field public final boolean deletedProductReported;
-    field @Nullable public final String grade;
-    field @Nullable public final GeckoSession.ReviewAnalysis.Highlight highlights;
-    field public final long lastAnalysisTime;
-    field public final boolean needsAnalysis;
-    field public final boolean notEnoughReviews;
-    field public final boolean pageNotSupported;
-    field @Nullable public final String productId;
-  }
-
-  public static class GeckoSession.ReviewAnalysis.Builder {
-    ctor public Builder(@Nullable String);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder adjustedRating(@NonNull Double);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder analysisUrl(@Nullable String);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis build();
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder deletedProduct(@NonNull Boolean);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder deletedProductReported(@NonNull Boolean);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder grade(@Nullable String);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder highlights(@Nullable GeckoSession.ReviewAnalysis.Highlight);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder lastAnalysisTime(long);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder needsAnalysis(@NonNull Boolean);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder notEnoughReviews(@NonNull Boolean);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder pageNotSupported(@NonNull Boolean);
-    method @AnyThread @NonNull public GeckoSession.ReviewAnalysis.Builder productId(@Nullable String);
-  }
-
-  public static class GeckoSession.ReviewAnalysis.Highlight {
-    ctor protected Highlight();
-    field @Nullable public final String[] appearance;
-    field @Nullable public final String[] competitiveness;
-    field @Nullable public final String[] price;
-    field @Nullable public final String[] quality;
-    field @Nullable public final String[] shipping;
   }
 
   public static interface GeckoSession.ScrollDelegate {
     method @UiThread default public void onScrollChanged(@NonNull GeckoSession, int, int);
+  }
+
+  public class GeckoSession.ScrollPositionUpdate {
+    ctor public ScrollPositionUpdate();
+    field public static final int SOURCE_OTHER = 1;
+    field public static final int SOURCE_USER_INTERACTION = 0;
+    field public float scrollX;
+    field public float scrollY;
+    field public int source;
+    field public float zoom;
   }
 
   public static interface GeckoSession.SelectionActionDelegate {
@@ -1979,7 +2066,7 @@ package org.mozilla.geckoview {
     method public void coverUntilFirstPaint(int);
     method public void dispatchDraw(@Nullable Canvas);
     method @Nullable public GeckoView.ActivityContextDelegate getActivityContextDelegate();
-    method public boolean getAutofillEnabled();
+    method @RequiresApi(value=26) public boolean getAutofillEnabled();
     method @NonNull public PanZoomController getPanZoomController();
     method @Nullable public GeckoSession.PrintDelegate getPrintDelegate();
     method public void getPrintDelegate(@Nullable GeckoSession.PrintDelegate);
@@ -1990,7 +2077,7 @@ package org.mozilla.geckoview {
     method @Nullable @UiThread public GeckoSession releaseSession();
     method @UiThread public void removeWindowInsetsListener(@NonNull String);
     method public void setActivityContextDelegate(@Nullable GeckoView.ActivityContextDelegate);
-    method public void setAutofillEnabled(boolean);
+    method @RequiresApi(value=26) public void setAutofillEnabled(boolean);
     method public void setDynamicToolbarMaxHeight(int);
     method @UiThread public void setSession(@NonNull GeckoSession);
     method public void setVerticalClipping(int);
@@ -2025,6 +2112,7 @@ package org.mozilla.geckoview {
     field public static final int FETCH_FLAGS_ANONYMOUS = 1;
     field public static final int FETCH_FLAGS_NONE = 0;
     field public static final int FETCH_FLAGS_NO_REDIRECTS = 2;
+    field public static final int FETCH_FLAGS_OHTTP = 2048;
     field public static final int FETCH_FLAGS_PRIVATE = 8;
     field public static final int FETCH_FLAGS_STREAM_FAILURE_TEST = 1024;
   }
@@ -2180,15 +2268,15 @@ package org.mozilla.geckoview {
 
   @UiThread public class ProfilerController {
     ctor public ProfilerController();
-    method public void addMarker(@NonNull String, @Nullable Double, @Nullable Double, @Nullable String);
-    method public void addMarker(@NonNull String, @Nullable Double, @Nullable String);
-    method public void addMarker(@NonNull String, @Nullable Double);
-    method public void addMarker(@NonNull String, @Nullable String);
-    method public void addMarker(@NonNull String);
-    method @Nullable public Double getProfilerTime();
-    method public boolean isProfilerActive();
-    method public void startProfiler(@NonNull String[], @NonNull String[]);
-    method @NonNull public GeckoResult<byte[]> stopProfiler();
+    method public static void addMarker(@NonNull String, @Nullable Double, @Nullable Double, @Nullable String);
+    method public static void addMarker(@NonNull String, @Nullable Double, @Nullable String);
+    method public static void addMarker(@NonNull String, @Nullable Double);
+    method public static void addMarker(@NonNull String, @Nullable String);
+    method public static void addMarker(@NonNull String);
+    method @Nullable public static Double getProfilerTime();
+    method public static boolean isProfilerActive();
+    method public static void startProfiler(@NonNull String[], @NonNull String[]);
+    method @NonNull public static GeckoResult<byte[]> stopProfiler();
   }
 
   public abstract class RuntimeSettings implements Parcelable {
@@ -2447,6 +2535,7 @@ package org.mozilla.geckoview {
     method @UiThread public void setDownloadDelegate(@Nullable WebExtension.DownloadDelegate);
     method @UiThread public void setMessageDelegate(@Nullable WebExtension.MessageDelegate, @NonNull String);
     method @UiThread public void setTabDelegate(@Nullable WebExtension.TabDelegate);
+    field public static final List<String> DATA_COLLECTION_PERMISSIONS;
     field public final long flags;
     field @NonNull public final String id;
     field public final boolean isBuiltIn;
@@ -2698,6 +2787,7 @@ package org.mozilla.geckoview {
     field @Nullable public final String downloadUrl;
     field public final boolean enabled;
     field @Nullable public final String fullDescription;
+    field @NonNull public final String[] grantedOptionalDataCollectionPermissions;
     field @NonNull public final String[] grantedOptionalOrigins;
     field @NonNull public final String[] grantedOptionalPermissions;
     field @Nullable public final String homepageUrl;
@@ -2706,9 +2796,11 @@ package org.mozilla.geckoview {
     field public final boolean isRecommended;
     field @Nullable public final String name;
     field public final boolean openOptionsPageInTab;
+    field @NonNull public final String[] optionalDataCollectionPermissions;
     field @NonNull public final String[] optionalOrigins;
     field @NonNull public final String[] optionalPermissions;
     field @Nullable public final String optionsPageUrl;
+    field @NonNull public final String[] requiredDataCollectionPermissions;
     field @NonNull public final String[] requiredOrigins;
     field @NonNull public final String[] requiredPermissions;
     field public final int reviewCount;
@@ -2720,9 +2812,10 @@ package org.mozilla.geckoview {
   }
 
   public static class WebExtension.PermissionPromptResponse {
-    ctor public PermissionPromptResponse(@Nullable Boolean, @Nullable Boolean);
+    ctor public PermissionPromptResponse(Boolean, Boolean, Boolean);
     field @Nullable public final Boolean isPermissionsGranted;
     field @Nullable public final Boolean isPrivateModeGranted;
+    field @Nullable public final Boolean isTechnicalAndInteractionDataGranted;
   }
 
   @UiThread public static class WebExtension.Port {
@@ -2785,7 +2878,7 @@ package org.mozilla.geckoview {
   }
 
   public class WebExtensionController {
-    method @AnyThread @NonNull public GeckoResult<WebExtension> addOptionalPermissions(@NonNull String, @NonNull String[], @NonNull String[]);
+    method @AnyThread @NonNull public GeckoResult<WebExtension> addOptionalPermissions(@NonNull String, @NonNull String[], @NonNull String[], @NonNull String[]);
     method @Nullable @UiThread public WebExtension.Download createDownload(int);
     method @AnyThread @NonNull public GeckoResult<WebExtension> disable(@NonNull WebExtension, int);
     method @AnyThread public void disableExtensionProcessSpawning();
@@ -2797,7 +2890,7 @@ package org.mozilla.geckoview {
     method @AnyThread @NonNull public GeckoResult<WebExtension> install(@NonNull String);
     method @AnyThread @NonNull public GeckoResult<WebExtension> installBuiltIn(@NonNull String);
     method @AnyThread @NonNull public GeckoResult<List<WebExtension>> list();
-    method @AnyThread @NonNull public GeckoResult<WebExtension> removeOptionalPermissions(@NonNull String, @NonNull String[], @NonNull String[]);
+    method @AnyThread @NonNull public GeckoResult<WebExtension> removeOptionalPermissions(@NonNull String, @NonNull String[], @NonNull String[], @NonNull String[]);
     method @UiThread public void setAddonManagerDelegate(@Nullable WebExtensionController.AddonManagerDelegate);
     method @AnyThread @NonNull public GeckoResult<WebExtension> setAllowedInPrivateBrowsing(@NonNull WebExtension, boolean);
     method @UiThread public void setDebuggerDelegate(@NonNull WebExtensionController.DebuggerDelegate);
@@ -2846,9 +2939,9 @@ package org.mozilla.geckoview {
   }
 
   @UiThread public static interface WebExtensionController.PromptDelegate {
-    method @Nullable default public GeckoResult<WebExtension.PermissionPromptResponse> onInstallPromptRequest(@NonNull WebExtension, @NonNull String[], @NonNull String[]);
-    method @Nullable default public GeckoResult<AllowOrDeny> onOptionalPrompt(@NonNull WebExtension, @NonNull String[], @NonNull String[]);
-    method @Nullable default public GeckoResult<AllowOrDeny> onUpdatePrompt(@NonNull WebExtension, @NonNull WebExtension, @NonNull String[], @NonNull String[]);
+    method @Nullable default public GeckoResult<WebExtension.PermissionPromptResponse> onInstallPromptRequest(@NonNull WebExtension, @NonNull String[], @NonNull String[], @NonNull String[]);
+    method @Nullable default public GeckoResult<AllowOrDeny> onOptionalPrompt(@NonNull WebExtension, @NonNull String[], @NonNull String[], @NonNull String[]);
+    method @Nullable default public GeckoResult<AllowOrDeny> onUpdatePrompt(@NonNull WebExtension, @NonNull String[], @NonNull String[], @NonNull String[]);
   }
 
   @AnyThread public abstract class WebMessage {
@@ -2865,12 +2958,15 @@ package org.mozilla.geckoview {
 
   public class WebNotification implements Parcelable {
     method @UiThread public void click();
+    method @UiThread public void click(@NonNull String);
     method @UiThread public void dismiss();
     field public static final Parcelable.Creator<WebNotification> CREATOR;
+    field @NonNull public final WebNotificationAction[] actions;
     field @Nullable public final String imageUrl;
     field @Nullable public final String lang;
+    field @NonNull public final String origin;
     field public final boolean privateBrowsing;
-    field @NonNull public final boolean requireInteraction;
+    field public final boolean requireInteraction;
     field public final boolean silent;
     field @Nullable public final String source;
     field @NonNull public final String tag;
@@ -2878,6 +2974,13 @@ package org.mozilla.geckoview {
     field @Nullable public final String textDirection;
     field @Nullable public final String title;
     field @NonNull public final int[] vibrate;
+  }
+
+  public class WebNotificationAction implements Parcelable {
+    ctor public WebNotificationAction(@NonNull String, @NonNull String);
+    field public static final Parcelable.Creator<WebNotificationAction> CREATOR;
+    field @NonNull public final String name;
+    field @NonNull public final String title;
   }
 
   public interface WebNotificationDelegate {

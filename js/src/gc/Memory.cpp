@@ -6,7 +6,6 @@
 
 #include "gc/Memory.h"
 
-#include "mozilla/Atomics.h"
 #include "mozilla/MathAlgorithms.h"
 #include "mozilla/RandomNum.h"
 #include "mozilla/TaggedAnonymousMemory.h"
@@ -14,9 +13,10 @@
 #include "jit/JitOptions.h"
 #include "js/HeapAPI.h"
 #include "js/Utility.h"
+#include "vm/JSContext.h"
 
 #ifdef MOZ_MEMORY
-#  include "mozmemory_utils.h"
+#  include "mozmemory_stall.h"
 #endif
 
 #include "util/Memory.h"
@@ -31,6 +31,11 @@
 #  include <algorithm>
 #  include <errno.h>
 #  include <unistd.h>
+
+#  ifdef XP_LINUX
+// For SYS_gettid. Older glibc does not provide gettid() wrapper.
+#    include <sys/syscall.h>
+#  endif
 
 #  if !defined(__wasi__)
 #    include <sys/mman.h>
@@ -70,6 +75,12 @@ static size_t numAddressBits = 0;
 
 /* An estimate of the number of bytes available for virtual memory. */
 static size_t virtualMemoryLimit = size_t(-1);
+
+/* Whether decommit is enabled. */
+static bool decommitEnabled = false;
+
+/* Whether DisableDecommit() has been called. */
+static bool disableDecommitRequested = false;
 
 /*
  * System allocation functions may hand out regions of memory in increasing or
@@ -132,6 +143,10 @@ static size_t maxValidAddress = 0;
 /* The upper limit for smaller allocations and the lower limit for huge ones. */
 static size_t hugeSplit = 0;
 #endif
+
+/* Running totals to report to the profiler. */
+mozilla::Atomic<size_t, mozilla::Relaxed> gMappedMemorySizeBytes;
+mozilla::Atomic<uint64_t, mozilla::Relaxed> gMappedMemoryOperations;
 
 size_t SystemPageSize() { return pageSize; }
 
@@ -196,10 +211,21 @@ static void* MapAlignedPagesRandom(size_t length, size_t alignment);
 #endif
 
 void* TestMapAlignedPagesLastDitch(size_t length, size_t alignment) {
-  return MapAlignedPagesLastDitch(length, alignment, StallAndRetry::No);
+  void* region = MapAlignedPagesLastDitch(length, alignment, StallAndRetry::No);
+  if (region) {
+    RecordMemoryAlloc(length);
+  }
+  return region;
 }
 
-bool DecommitEnabled() { return SystemPageSize() == PageSize; }
+bool DecommitEnabled() { return decommitEnabled; }
+
+void DisableDecommit() {
+  MOZ_RELEASE_ASSERT(
+      pageSize == 0,
+      "DisableDecommit should be called before InitMemorySubsystem");
+  disableDecommitRequested = true;
+}
 
 /* Returns the offset from the nearest aligned address at or below |region|. */
 static inline size_t OffsetFromAligned(void* region, size_t alignment) {
@@ -403,6 +429,11 @@ void InitMemorySubsystem() {
     pageSize = size_t(sysconf(_SC_PAGESIZE));
     allocGranularity = pageSize;
 #endif
+
+    // Decommit is supported if the system page size is the size as the
+    // compile time constant and has not been disabled.
+    decommitEnabled = pageSize == PageSize && !disableDecommitRequested;
+
 #ifdef JS_64BIT
 #  ifdef XP_WIN
     minValidAddress = size_t(sysinfo.lpMinimumApplicationAddress);
@@ -435,6 +466,68 @@ void InitMemorySubsystem() {
     }
 #endif
   }
+
+  MOZ_ASSERT(gMappedMemorySizeBytes == 0);
+}
+
+void MapStack(size_t stackSize) {
+  // Main thread only of the main runtime only. Note: these are insufficient
+  // tests. In Firefox, for instance, the ProxyAutoConfig code starts up a
+  // "main" JS runtime on a thread.
+  MOZ_ASSERT(js::CurrentThreadIsMainThread());
+  MOZ_ASSERT(MaybeGetJSContext()->runtime()->isMainRuntime());
+
+#if defined(FUZZING) && defined(XP_LINUX)
+  // Test whether we're *really* on the process's main thread.
+  if (getpid() != (pid_t)syscall(SYS_gettid)) {
+    return;
+  }
+
+  // Allocate the full maximum allowed stack region immediately, to prevent heap
+  // mmaps from grabbing pages from within this region when virtual memory gets
+  // tight.
+  uintptr_t stackTop = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  uintptr_t stackBase = stackTop - stackSize;
+  size_t pageSize = js::gc::SystemPageSize();
+  MOZ_ASSERT(pageSize > 0);
+
+  // Back up a page: the stack pointer was grabbed up above (in stackTop),
+  // but it may get decremented before and while calling mmap, and mmapping
+  // the page containing sp and beyond (the live stack) will corrupt it.
+  stackTop -= pageSize;
+
+  stackBase = RoundDown(stackBase, pageSize);
+  stackTop = RoundDown(stackTop, pageSize);
+
+  // It is possible that deeper parts of the stack have already been reserved
+  // (due to an initial stack reservation, or because something ran that used
+  // more of the stack even though it has all been popped off now.) Make space
+  // for a guard page so that the stack is allowed to grow. The rest of the
+  // stack mapping will be clobbered by the mmap below.
+  uintptr_t guardBase = stackBase - pageSize;
+  if (munmap(reinterpret_cast<void*>(guardBase), pageSize) < 0) {
+    MOZ_CRASH("unable to unmap guard page in unused portion of existing stack");
+  }
+
+  int flags =
+      MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_GROWSDOWN | MAP_NORESERVE;
+#  ifdef MAP_STACK
+  flags |= MAP_STACK;
+#  endif
+
+  void* result = mmap(reinterpret_cast<void*>(stackBase), stackTop - stackBase,
+                      PROT_READ | PROT_WRITE, flags, -1, 0);
+  if (result == MAP_FAILED) {
+    MOZ_CRASH("mmap of stack failed");
+  }
+  if (result != reinterpret_cast<void*>(stackBase)) {
+    MOZ_CRASH("(old kernel) interfering mapping exists");
+  }
+#endif
+}
+
+void CheckMemorySubsystemOnShutDown() {
+  MOZ_ASSERT(gMappedMemorySizeBytes == 0);
 }
 
 #ifdef JS_64BIT
@@ -478,14 +571,20 @@ void* MapAlignedPages(size_t length, size_t alignment,
     MOZ_RELEASE_ASSERT(!IsInvalidRegion(region, length));
     MOZ_ASSERT(OffsetFromAligned(region, alignment) == 0);
 
+    RecordMemoryAlloc(length);
     return region;
   }
 #  endif
 
-  // Try to allocate the region. If the returned address is aligned,
-  // either we OOMed (region is nullptr) or we're done.
+  // Try to allocate the region.
   void* region = MapMemory(length);
+  if (!region) {
+    return nullptr;
+  }
+
+  // If the returned address is aligned, we're done.
   if (OffsetFromAligned(region, alignment) == 0) {
+    RecordMemoryAlloc(length);
     return region;
   }
 
@@ -495,6 +594,7 @@ void* MapAlignedPages(size_t length, size_t alignment,
   if (TryToAlignChunk(&region, &retainedRegion, length, alignment)) {
     MOZ_ASSERT(region && OffsetFromAligned(region, alignment) == 0);
     MOZ_ASSERT(!retainedRegion);
+    RecordMemoryAlloc(length);
     return region;
   }
 
@@ -518,10 +618,15 @@ void* MapAlignedPages(size_t length, size_t alignment,
     // If there wasn't enough contiguous address space left for that,
     // try to find an alignable region using the last ditch allocator.
     region = MapAlignedPagesLastDitch(length, alignment, stallAndRetry);
+    if (!region) {
+      return nullptr;
+    }
   }
 
-  // At this point we should either have an aligned region or nullptr.
+  // At this point we should have an aligned region.
   MOZ_ASSERT(OffsetFromAligned(region, alignment) == 0);
+
+  RecordMemoryAlloc(length);
   return region;
 #endif  // !__wasi__
 }
@@ -565,7 +670,16 @@ static void* MapAlignedPagesRandom(size_t length, size_t alignment) {
   for (size_t i = 1; i <= 1024; ++i) {
     if (i & 0xf) {
       uint64_t desired = alignment * GetNumberInRange(minNum, maxNum);
+#  if defined(__FreeBSD__)
+      int flags = MAP_PRIVATE | MAP_ANON |
+                  MAP_ALIGNED(mozilla::CeilingLog2Size(alignment));
+      region = MozTaggedAnonymousMmap((void*)(uintptr_t)desired, length,
+                                      int(PageAccess::ReadWrite), flags, -1, 0,
+                                      "js-gc-heap");
+#  else
       region = MapMemoryAtFuzzy(reinterpret_cast<void*>(desired), length);
+
+#  endif
       if (!region) {
         continue;
       }
@@ -770,7 +884,7 @@ static bool TryToAlignChunk(void** aRegion, void** aRetainedRegion,
       auto* lowerStart =
           reinterpret_cast<void*>(uintptr_t(regionStart) - offsetLower);
       auto* lowerEnd = reinterpret_cast<void*>(uintptr_t(lowerStart) + length);
-      if (MapMemoryAt(lowerStart, offsetLower)) {
+      if (lowerStart && MapMemoryAt(lowerStart, offsetLower)) {
         UnmapInternal(lowerEnd, offsetLower);
         if (directionUncertain) {
           --growthDirection;
@@ -816,6 +930,10 @@ void UnmapPages(void* region, size_t length) {
   MOZ_MAKE_MEM_UNDEFINED(region, length);
 
   UnmapInternal(region, length);
+
+#ifndef __wasi__
+  RecordMemoryFree(length);
+#endif
 }
 
 static void CheckDecommit(void* region, size_t length) {
@@ -974,9 +1092,14 @@ void* AllocateMappedContent(int fd, size_t offset, size_t length,
     map = static_cast<uint8_t*>(
         MapViewOfFileEx(hMap, FILE_MAP_COPY, offsetH, offsetL, alignedLength,
                         reinterpret_cast<void*>(region)));
+    if (map) {
+      break;
+    }
+
+    RecordMemoryFree(mappedLength);
 
     // Retry if another thread mapped the address we were trying to use.
-    if (map || GetLastError() != ERROR_INVALID_ADDRESS) {
+    if (GetLastError() != ERROR_INVALID_ADDRESS) {
       break;
     }
   }
@@ -1042,14 +1165,24 @@ void DeallocateMappedContent(void* region, size_t length) {
   // that might be offset from the mapping, as the beginning of a
   // mapping must be aligned with the allocation granularity.
   uintptr_t map = uintptr_t(region) - (uintptr_t(region) % allocGranularity);
+
+  size_t alignedLength = length + (uintptr_t(region) % allocGranularity);
+
+  size_t mappedLength = alignedLength;
+  if (alignedLength % pageSize != 0) {
+    mappedLength += pageSize - alignedLength % pageSize;
+  }
+
 #  ifdef XP_WIN
   MOZ_RELEASE_ASSERT(UnmapViewOfFile(reinterpret_cast<void*>(map)) != 0);
 #  else
-  size_t alignedLength = length + (uintptr_t(region) % allocGranularity);
   if (munmap(reinterpret_cast<void*>(map), alignedLength)) {
     MOZ_RELEASE_ASSERT(errno == ENOMEM);
   }
 #  endif
+
+  RecordMemoryFree(mappedLength);
+
 #endif  // __wasi__
 }
 
@@ -1077,6 +1210,27 @@ void MakePagesReadOnly(void* region, size_t length) {
 
 void UnprotectPages(void* region, size_t length) {
   ProtectMemory(region, length, PageAccess::ReadWrite);
+}
+
+void RecordMemoryAlloc(size_t bytes) {
+  MOZ_ASSERT(bytes);
+  MOZ_ASSERT((bytes % pageSize) == 0);
+
+  gMappedMemorySizeBytes += bytes;
+  gMappedMemoryOperations++;
+}
+
+void RecordMemoryFree(size_t bytes) {
+  MOZ_ASSERT(bytes);
+  MOZ_ASSERT((bytes % pageSize) == 0);
+  MOZ_ASSERT(bytes <= gMappedMemorySizeBytes);
+
+  gMappedMemorySizeBytes -= bytes;
+  gMappedMemoryOperations++;
+}
+
+JS_PUBLIC_API ProfilerMemoryCounts GetProfilerMemoryCounts() {
+  return {gc::gMappedMemorySizeBytes, gc::gMappedMemoryOperations};
 }
 
 }  // namespace js::gc

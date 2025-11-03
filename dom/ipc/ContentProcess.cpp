@@ -5,19 +5,21 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "ContentProcess.h"
+
 #include "mozilla/Preferences.h"
 
 #if defined(XP_MACOSX) && defined(MOZ_SANDBOX)
 #  include <stdlib.h>
+
 #  include "mozilla/Sandbox.h"
 #  include "mozilla/SandboxSettings.h"
 #endif
 
-#include "nsAppRunner.h"
-#include "mozilla/ipc/BackgroundChild.h"
-#include "mozilla/ipc/ProcessUtils.h"
 #include "mozilla/GeckoArgs.h"
 #include "mozilla/Omnijar.h"
+#include "mozilla/ipc/BackgroundChild.h"
+#include "mozilla/ipc/ProcessUtils.h"
+#include "nsAppRunner.h"
 #include "nsCategoryManagerUtils.h"
 
 namespace mozilla::dom {
@@ -72,10 +74,9 @@ void ContentProcess::InfallibleInit(int aArgc, char* aArgv[]) {
   Maybe<const char*> parentBuildID =
       geckoargs::sParentBuildID.Get(aArgc, aArgv);
 
-  // command line: -jsInitHandle handle -jsInitLen length
-  Maybe<mozilla::ipc::SharedMemoryHandle> jsInitHandle =
+  // command line: -jsInitHandle handle
+  Maybe<mozilla::ipc::ReadOnlySharedMemoryHandle> jsInitHandle =
       geckoargs::sJsInitHandle.Get(aArgc, aArgv);
-  Maybe<uint64_t> jsInitLen = geckoargs::sJsInitLen.Get(aArgc, aArgv);
 
   nsCOMPtr<nsIFile> appDirArg;
   Maybe<const char*> appDir = geckoargs::sAppDir.Get(aArgc, aArgv);
@@ -131,8 +132,8 @@ void ContentProcess::InfallibleInit(int aArgc, char* aArgv[]) {
     MOZ_CRASH("InitPrefs failed");
   }
 
-  if (jsInitHandle && jsInitLen &&
-      !::mozilla::ipc::ImportSharedJSInit(jsInitHandle.extract(), *jsInitLen)) {
+  if (jsInitHandle &&
+      !::mozilla::ipc::ImportSharedJSInit(jsInitHandle.extract())) {
     MOZ_CRASH("ImportSharedJSInit failed");
   }
 

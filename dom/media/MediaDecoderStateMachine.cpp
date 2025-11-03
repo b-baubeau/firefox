@@ -6,8 +6,9 @@
 
 #include "MediaDecoderStateMachine.h"
 
-#include <algorithm>
 #include <stdint.h>
+
+#include <algorithm>
 #include <utility>
 
 #include "AudioSegment.h"
@@ -37,7 +38,6 @@
 #include "mozilla/Sprintf.h"
 #include "mozilla/StaticPrefs_media.h"
 #include "mozilla/TaskQueue.h"
-#include "mozilla/Telemetry.h"
 #include "nsIMemoryReporter.h"
 #include "nsPrintfCString.h"
 #include "nsTArray.h"
@@ -3324,8 +3324,12 @@ void MediaDecoderStateMachine::BufferingState::Step() {
       return;
     }
   } else if (mMaster->OutOfDecodedAudio() || mMaster->OutOfDecodedVideo()) {
-    MOZ_ASSERT(!mMaster->OutOfDecodedAudio() || mMaster->IsTrackingAudioData());
-    MOZ_ASSERT(!mMaster->OutOfDecodedVideo() || mMaster->IsTrackingVideoData());
+    MOZ_ASSERT(!mMaster->OutOfDecodedAudio() ||
+               mMaster->IsTrackingAudioData() ||
+               mMaster->HasNotifiedPlaybackError());
+    MOZ_ASSERT(!mMaster->OutOfDecodedVideo() ||
+               mMaster->IsTrackingVideoData() ||
+               mMaster->HasNotifiedPlaybackError());
     SLOG(
         "In buffering mode, waiting to be notified: outOfAudio: %d, "
         "mAudioStatus: %s, outOfVideo: %d, mVideoStatus: %s",
@@ -4055,6 +4059,7 @@ void MediaDecoderStateMachine::WaitForData(MediaData::Type aType) {
   MOZ_ASSERT(OnTaskQueue());
   MOZ_ASSERT(aType == MediaData::Type::AUDIO_DATA ||
              aType == MediaData::Type::VIDEO_DATA);
+  LOG("%s: %s", __func__, MediaData::EnumValueToString(aType));
   RefPtr<MediaDecoderStateMachine> self = this;
   if (aType == MediaData::Type::AUDIO_DATA) {
     mReader->WaitForData(MediaData::Type::AUDIO_DATA)
@@ -4080,19 +4085,21 @@ void MediaDecoderStateMachine::WaitForData(MediaData::Type aType) {
     mReader->WaitForData(MediaData::Type::VIDEO_DATA)
         ->Then(
             OwnerThread(), __func__,
-            [self](MediaData::Type aType) {
+            [self, this](MediaData::Type aType) {
               AUTO_PROFILER_LABEL(
                   "MediaDecoderStateMachine::WaitForData:VideoResolved",
                   MEDIA_PLAYBACK);
               self->mVideoWaitRequest.Complete();
               MOZ_ASSERT(aType == MediaData::Type::VIDEO_DATA);
+              LOG("WaitForData::VideoResolved");
               self->mStateObj->HandleVideoWaited(aType);
             },
-            [self](const WaitForDataRejectValue& aRejection) {
+            [self, this](const WaitForDataRejectValue& aRejection) {
               AUTO_PROFILER_LABEL(
                   "MediaDecoderStateMachine::WaitForData:VideoRejected",
                   MEDIA_PLAYBACK);
               self->mVideoWaitRequest.Complete();
+              LOG("WaitForData::VideoRejected");
               self->DecodeError(NS_ERROR_DOM_MEDIA_WAITING_FOR_DATA);
             })
         ->Track(mVideoWaitRequest);
@@ -4834,14 +4841,15 @@ bool MediaDecoderStateMachine::HasLastDecodedData(MediaData::Type aType) {
   return mDecodedVideoEndTime != TimeUnit::Zero();
 }
 
-bool MediaDecoderStateMachine::IsCDMProxySupported(CDMProxy* aProxy) {
+nsresult MediaDecoderStateMachine::IsCDMProxySupported(CDMProxy* aProxy) {
 #ifdef MOZ_WMF_CDM
   MOZ_ASSERT(aProxy);
   // This proxy only works with the external state machine.
-  return !aProxy->AsWMFCDMProxy();
-#else
-  return true;
+  if (aProxy->AsWMFCDMProxy()) {
+    return NS_ERROR_DOM_MEDIA_NOT_SUPPORTED_ERR;
+  }
 #endif
+  return NS_OK;
 }
 
 RefPtr<SetCDMPromise> MediaDecoderStateMachine::SetCDMProxy(CDMProxy* aProxy) {

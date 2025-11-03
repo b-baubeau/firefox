@@ -17,6 +17,7 @@ include ProtocolTypes;
 include "mozilla/dom/DomSecurityIPCUtils.h";
 include "mozilla/dom/FetchIPCTypes.h";
 include "mozilla/dom/FeaturePolicyUtils.h";
+include "mozilla/dom/NavigationAPIIPCUtils.h";
 include "mozilla/dom/PropertyBagUtils.h";
 include "mozilla/dom/ReferrerInfoUtils.h";
 include "mozilla/ipc/URIUtils.h";
@@ -34,14 +35,18 @@ using class mozilla::TimeStamp from "mozilla/TimeStamp.h";
 [RefCounted] using class nsDocShellLoadState from "nsDocShellLoadState.h";
 using nsContentPolicyType from "nsIContentPolicy.h";
 using mozilla::net::PreferredAlternativeDataDeliveryTypeIPC from "nsICacheInfoChannel.h";
+using mozilla::dom::ForceMediaDocument from "mozilla/dom/LoadURIOptionsBinding.h";
 using nsILoadInfo::CrossOriginEmbedderPolicy from "nsILoadInfo.h";
 using nsILoadInfo::StoragePermissionState from "nsILoadInfo.h";
+using nsILoadInfo::IPAddressSpace from "nsILoadInfo.h";
 using struct mozilla::dom::LoadingSessionHistoryInfo from "mozilla/dom/SessionHistoryEntry.h";
 using mozilla::dom::RequestMode from "mozilla/dom/RequestBinding.h";
 using mozilla::net::LinkHeader from "nsNetUtil.h";
 using mozilla::dom::FeaturePolicyInfo from "mozilla/dom/FeaturePolicy.h";
 using nsILoadInfo::HTTPSUpgradeTelemetryType from "nsILoadInfo.h";
 using nsILoadInfo::SchemelessInputType from "nsILoadInfo.h";
+using mozilla::dom::UserNavigationInvolvement from "mozilla/dom/UserNavigationInvolvement.h";
+using mozilla::RFPTargetSet from "nsRFPService.h";
 
 namespace mozilla {
 namespace net {
@@ -69,6 +74,17 @@ struct CookieJarSettingsArgs
   bool hasFingerprintingRandomizationKey;
   uint8_t[] fingerprintingRandomizationKey;
   uint64_t topLevelWindowContextId;
+};
+
+//-----------------------------------------------------------------------------
+// CookieChange
+//-----------------------------------------------------------------------------
+
+struct CookieChange
+{
+  bool added;
+  CookieStruct cookie;
+  OriginAttributes originAttributes;
 };
 
 //-----------------------------------------------------------------------------
@@ -115,6 +131,8 @@ struct LoadInfoArgs
   uint32_t                    triggeringSandboxFlags;
   uint64_t                    triggeringWindowId;
   bool                        triggeringStorageAccess;
+  uint32_t                    triggeringFirstPartyClassificationFlags;
+  uint32_t                    triggeringThirdPartyClassificationFlags;
   nsContentPolicyType         contentPolicyType;
   uint32_t                    tainting;
   bool                        blockAllMixedContent;
@@ -124,6 +142,7 @@ struct LoadInfoArgs
   bool                        browserWouldUpgradeInsecureRequests;
   bool                        forceAllowDataURI;
   bool                        allowInsecureRedirectToDataURI;
+  ForceMediaDocument          forceMediaDocument;
   bool                        skipContentPolicyCheckForWebRequest;
   bool                        originalFrameSrcLoad;
   bool                        forceInheritPrincipalDropped;
@@ -133,6 +152,7 @@ struct LoadInfoArgs
   bool                        initialSecurityCheckDone;
   bool                        isInThirdPartyContext;
   bool?                       isThirdPartyContextToTopWindow;
+  bool                        isOn3PCBExceptionList;
   bool                        isFormSubmission;
   bool                        isGETRequest;
   bool                        sendCSPViolationEvents;
@@ -184,21 +204,25 @@ struct LoadInfoArgs
   bool                        allowDeprecatedSystemRequests;
   bool                        isInDevToolsContext;
   bool                        parserCreatedScript;
+  RequestMode?                requestMode;
   bool                        isFromProcessingFrameAttributes;
   bool                        isMediaRequest;
   bool                        isMediaInitialRequest;
   bool                        isFromObjectOrEmbed;
   CookieJarSettingsArgs       cookieJarSettings;
   uint32_t                    requestBlockingReason;
-  CSPInfo?                    cspToInheritInfo;
+  PolicyContainerArgs?        policyContainerToInherit;
   StoragePermissionState      storagePermission;
-  uint64_t?                   overriddenFingerprintingSettings;
+  IPAddressSpace              parentIPAddressSpace;
+  IPAddressSpace              ipAddressSpace;
+  RFPTargetSet?               overriddenFingerprintingSettings;
   bool                        isMetaRefresh;
   CrossOriginEmbedderPolicy   loadingEmbedderPolicy;
   bool                        originTrialCoepCredentiallessEnabledForTopLevel;
   nullable nsIURI             unstrippedURI;
   InterceptionInfoArg?        interceptionInfo;
   bool                        isNewWindowTarget;
+  UserNavigationInvolvement   userNavigationInvolvement;
 };
 
 /**
@@ -258,6 +282,8 @@ struct ParentLoadInfoForwarderArgs
   // the script was created by the HTML parser.
   bool parserCreatedScript;
 
+  RequestMode? requestMode;
+
   // Sandbox Flags of the Document that triggered the load
   uint32_t triggeringSandboxFlags;
 
@@ -282,7 +308,7 @@ struct ParentLoadInfoForwarderArgs
 
   StoragePermissionState storagePermission;
 
-  uint64_t? overriddenFingerprintingSettings;
+  RFPTargetSet? overriddenFingerprintingSettings;
 
   bool isMetaRefresh;
 
@@ -290,7 +316,11 @@ struct ParentLoadInfoForwarderArgs
 
   bool isInThirdPartyContext;
 
+  bool isOn3PCBExceptionList;
+
   nullable nsIURI unstrippedURI;
+
+  UserNavigationInvolvement userNavigationInvolvement;
 
   // IMPORTANT: when you add new properites here you must also update
   // LoadInfoToParentLoadInfoForwarder and MergeParentLoadInfoForwarder
@@ -359,7 +389,6 @@ struct HttpChannelOpenArgs
   nsCString                   appCacheClientID;
   CorsPreflightArgs?          preflightArgs;
   nsCString                   contentTypeHint;
-  nsString                    integrityMetadata;
   IPCStream?                  uploadStream;
   LoadInfoArgs                loadInfo;
   uint32_t                    loadFlags;
@@ -473,7 +502,6 @@ struct CookieStruct
   bool      isSecure;
   bool      isPartitioned;
   int32_t   sameSite;
-  int32_t   rawSameSite;
   uint8_t   schemeMap;
 };
 
@@ -541,6 +569,7 @@ struct RedirectToRealChannelArgs {
   nsCString? originalUriString;
   EarlyHintConnectArgs[] earlyHints;
   uint32_t earlyHintLinkType;
+  nullable nsIReferrerInfo referrerInfo;
 };
 
 struct TimingStructArgs {
@@ -645,19 +674,6 @@ union GIOChannelCreationArgs
 };
 
 //-----------------------------------------------------------------------------
-// Data IPDL structs
-//-----------------------------------------------------------------------------
-
-struct DataChannelInfo
-{
-  nullable nsIURI        uri;
-  uint32_t               loadFlags;
-  LoadInfoArgs           loadInfo;
-  nsCString              contentType;
-  uint64_t               channelId;
-};
-
-//-----------------------------------------------------------------------------
 // File IPDL structs
 //-----------------------------------------------------------------------------
 
@@ -669,6 +685,28 @@ struct FileChannelInfo
   LoadInfoArgs           loadInfo;
   nsCString              contentType;
   uint64_t               channelId;
+};
+
+//-----------------------------------------------------------------------------
+// GeckoView's Android Content IPDL structs
+//-----------------------------------------------------------------------------
+
+struct GeckoViewContentChannelOpenArgs
+{
+  URIParams uri;
+  LoadInfoArgs loadInfo;
+  uint32_t loadFlags;
+};
+
+struct GeckoViewContentChannelConnectArgs
+{
+  uint32_t channelId;
+};
+
+union GeckoViewContentChannelArgs
+{
+  GeckoViewContentChannelOpenArgs;
+  GeckoViewContentChannelConnectArgs;
 };
 
 struct RemoteStreamInfo {

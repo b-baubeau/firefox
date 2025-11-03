@@ -100,24 +100,15 @@ function initializeDynamicResult() {
 /**
  * Class used to create the provider.
  */
-class ProviderTabToSearch extends UrlbarProvider {
+export class UrlbarProviderTabToSearch extends UrlbarProvider {
+  static onboardingInteractionAtTime = null;
+
   constructor() {
     super();
   }
 
   /**
-   * Returns the name of this provider.
-   *
-   * @returns {string} the name of this provider.
-   */
-  get name() {
-    return "TabToSearch";
-  }
-
-  /**
-   * Returns the type of this provider.
-   *
-   * @returns {integer} one of the types from UrlbarUtils.PROVIDER_TYPE.*
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.PROFILE;
@@ -129,7 +120,6 @@ class ProviderTabToSearch extends UrlbarProvider {
    * with this provider, to save on resources.
    *
    * @param {UrlbarQueryContext} queryContext The query context object
-   * @returns {boolean} Whether this provider should be invoked for the search.
    */
   async isActive(queryContext) {
     return (
@@ -138,7 +128,9 @@ class ProviderTabToSearch extends UrlbarProvider {
       !queryContext.searchMode &&
       lazy.UrlbarPrefs.get("suggest.engines") &&
       !(
-        lazy.UrlbarProviderGlobalActions.isActive(queryContext) &&
+        (await this.queryInstance
+          .getProvider(lazy.UrlbarProviderGlobalActions.name)
+          ?.isActive()) &&
         lazy.ActionsProviderContextualSearch.isActive(queryContext)
       )
     );
@@ -212,8 +204,9 @@ class ProviderTabToSearch extends UrlbarProvider {
     // counter by interacting with the same result repeatedly.
     if (
       result.payload.dynamicType &&
-      (!this.onboardingInteractionAtTime ||
-        this.onboardingInteractionAtTime < Date.now() - 1000 * 60 * 5)
+      (!UrlbarProviderTabToSearch.onboardingInteractionAtTime ||
+        UrlbarProviderTabToSearch.onboardingInteractionAtTime <
+          Date.now() - 1000 * 60 * 5)
     ) {
       let interactionsLeft = lazy.UrlbarPrefs.get(
         "tabToSearch.onboard.interactionsLeft"
@@ -226,7 +219,7 @@ class ProviderTabToSearch extends UrlbarProvider {
         );
       }
 
-      this.onboardingInteractionAtTime = Date.now();
+      UrlbarProviderTabToSearch.onboardingInteractionAtTime = Date.now();
     }
   }
 
@@ -240,38 +233,6 @@ class ProviderTabToSearch extends UrlbarProvider {
         result,
         checkValue: false,
       });
-    }
-  }
-
-  onImpression(state, queryContext, controller, providerVisibleResults) {
-    try {
-      let regularResultCount = 0;
-      let onboardingResultCount = 0;
-      providerVisibleResults.forEach(({ result }) => {
-        if (result.type === UrlbarUtils.RESULT_TYPE.DYNAMIC) {
-          let scalarKey = lazy.UrlbarSearchUtils.getSearchModeScalarKey({
-            engineName: result?.payload.engine,
-          });
-          Glean.urlbarTabtosearch.impressionsOnboarding[scalarKey].add(1);
-          onboardingResultCount += 1;
-        } else if (result.type === UrlbarUtils.RESULT_TYPE.SEARCH) {
-          let scalarKey = lazy.UrlbarSearchUtils.getSearchModeScalarKey({
-            engineName: result?.payload.engine,
-          });
-          Glean.urlbarTabtosearch.impressions[scalarKey].add(1);
-          regularResultCount += 1;
-        }
-      });
-      Glean.urlbar.tips["tabtosearch-shown"].add(regularResultCount);
-      Glean.urlbar.tips["tabtosearch_onboard-shown"].add(onboardingResultCount);
-    } catch (ex) {
-      // If your test throws this error or causes another test to throw it, it
-      // is likely because your test showed a tab-to-search result but did not
-      // start and end the engagement in which it was shown. Be sure to fire an
-      // input event to start an engagement and blur the Urlbar to end it.
-      this.logger.error(
-        `Exception while recording TabToSearch telemetry: ${ex})`
-      );
     }
   }
 
@@ -438,5 +399,4 @@ function searchUrlDomainWithoutSuffix(engine) {
   return value.substr(0, value.length - engine.searchUrlPublicSuffix.length);
 }
 
-export var UrlbarProviderTabToSearch = new ProviderTabToSearch();
 initializeDynamicResult();

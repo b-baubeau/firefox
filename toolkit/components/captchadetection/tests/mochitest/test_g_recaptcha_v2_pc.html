@@ -5,7 +5,7 @@
     <title>Google ReCaptcha V2 Manual/Puzzle Completion Detection Test</title>
     <script src="/tests/SimpleTest/SimpleTest.js"></script>
     <link rel="stylesheet" href="/tests/SimpleTest/test.css" />
-    <script src="GleanTest.js"></script>
+    <script src="/tests/SimpleTest/GleanTest.js"></script>
     <script src="CaptchaTestingUtils.js"></script>
   </head>
   <body>
@@ -43,6 +43,10 @@
         const puzzleCompletedCount =
           await GleanTest.captchaDetection.googleRecaptchaV2Pc.testGetValue();
         is(puzzleCompletedCount, 1, "The puzzle completion count should be 1");
+
+        const occurredCount =
+          await GleanTest.captchaDetection.googleRecaptchaV2Oc.testGetValue();
+        is(occurredCount, 1, "We should have detected the occurrence");
 
         await CaptchaTestingUtils.clearPrefs();
       });

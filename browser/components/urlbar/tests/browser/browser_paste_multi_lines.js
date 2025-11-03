@@ -210,17 +210,30 @@ add_task(async function test_paste_after_opening_autocomplete_panel() {
 
 async function assertResult(expected) {
   Assert.equal(gURLBar.value, expected.urlbar, "Pasted value is correct");
+  Assert.ok(gURLBar.valueIsTyped, "Pasted value counts as typed.");
 
   const result = await UrlbarTestUtils.getDetailsOfResultAt(window, 0);
   Assert.equal(result.title, expected.title, "Title of result is correct");
   Assert.equal(result.type, expected.type, "Type of autocomplete is correct");
 
   if (gURLBar.value) {
-    Assert.ok(gURLBar.hasAttribute("usertyping"));
-    Assert.ok(BrowserTestUtils.isVisible(gURLBar.goButton));
+    Assert.ok(
+      gURLBar.hasAttribute("usertyping"),
+      "Should have usertyping attribute"
+    );
+    Assert.ok(
+      BrowserTestUtils.isVisible(gURLBar.goButton),
+      "Go button should be visible"
+    );
   } else {
-    Assert.ok(!gURLBar.hasAttribute("usertyping"));
-    Assert.ok(BrowserTestUtils.isHidden(gURLBar.goButton));
+    Assert.ok(
+      !gURLBar.hasAttribute("usertyping"),
+      "Should not have usertyping attribute"
+    );
+    Assert.ok(
+      BrowserTestUtils.isHidden(gURLBar.goButton),
+      "Go button should be hidden"
+    );
   }
 }
 

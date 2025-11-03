@@ -91,16 +91,15 @@ static constexpr Register CallTempReg5 = edx;
 static constexpr Register CallTempNonArgRegs[] = {edi, eax, ebx, ecx, esi, edx};
 static constexpr uint32_t NumCallTempNonArgRegs = std::size(CallTempNonArgRegs);
 
-class ABIArgGenerator {
-  uint32_t stackOffset_;
+class ABIArgGenerator : public ABIArgGeneratorShared {
   ABIArg current_;
 
  public:
-  ABIArgGenerator();
+  explicit ABIArgGenerator(ABIKind kind)
+      : ABIArgGeneratorShared(kind), current_() {}
+
   ABIArg next(MIRType argType);
   ABIArg& current() { return current_; }
-  uint32_t stackBytesConsumedSoFar() const { return stackOffset_; }
-  void increaseStackOffset(uint32_t bytes) { stackOffset_ += bytes; }
 };
 
 // These registers may be volatile or nonvolatile.
@@ -306,8 +305,14 @@ class Assembler : public AssemblerX86Shared {
   void push(const ImmWord imm) { push(Imm32(imm.value)); }
   void push(const ImmPtr imm) { push(ImmWord(uintptr_t(imm.value))); }
   void push(FloatRegister src) {
+    // We allocate space for double even when storing a float.
     subl(Imm32(sizeof(double)), StackPointer);
-    vmovsd(src, Address(StackPointer, 0));
+    if (src.isDouble()) {
+      vmovsd(src, Address(StackPointer, 0));
+    } else {
+      MOZ_ASSERT(src.isSingle(), "simd128 is not supported");
+      vmovss(src, Address(StackPointer, 0));
+    }
   }
 
   CodeOffset pushWithPatch(ImmWord word) {
@@ -316,7 +321,13 @@ class Assembler : public AssemblerX86Shared {
   }
 
   void pop(FloatRegister src) {
-    vmovsd(Address(StackPointer, 0), src);
+    if (src.isDouble()) {
+      vmovsd(Address(StackPointer, 0), src);
+    } else {
+      MOZ_ASSERT(src.isSingle(), "simd128 is not supported");
+      vmovss(Address(StackPointer, 0), src);
+    }
+    // We free space for double even when storing a float.
     addl(Imm32(sizeof(double)), StackPointer);
   }
 

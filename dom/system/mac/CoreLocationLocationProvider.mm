@@ -4,26 +4,25 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "nsCOMPtr.h"
-#include "GeolocationPosition.h"
-#include "nsIConsoleService.h"
-#include "nsServiceManagerUtils.h"
 #include "CoreLocationLocationProvider.h"
-#include "prtime.h"
+#include "GeolocationPosition.h"
+#include "MLSFallback.h"
 #include "mozilla/FloatingPoint.h"
-#include "mozilla/Telemetry.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/dom/GeolocationPositionErrorBinding.h"
-#include "mozilla/glean/GleanMetrics.h"
-#include "MLSFallback.h"
+#include "mozilla/glean/DomGeolocationMetrics.h"
+#include "nsCOMPtr.h"
+#include "nsIConsoleService.h"
+#include "nsServiceManagerUtils.h"
+#include "prtime.h"
 
 #include <CoreLocation/CLError.h>
 #include <CoreLocation/CLLocation.h>
 #include <CoreLocation/CLLocationManager.h>
 #include <CoreLocation/CLLocationManagerDelegate.h>
 
-#include <objc/objc.h>
 #include <objc/objc-runtime.h>
+#include <objc/objc.h>
 
 #include "nsObjCExceptions.h"
 
@@ -116,7 +115,6 @@ MOZ_RUNINIT static const CLLocationAccuracy kDEFAULT_ACCURACY =
   }
 
   mProvider->Update(geoPosition);
-  Telemetry::Accumulate(Telemetry::GEOLOCATION_OSX_SOURCE_IS_MLS, false);
 }
 @end
 
@@ -135,7 +133,6 @@ CoreLocationLocationProvider::MLSUpdate::Update(nsIDOMGeoPosition* position) {
     return NS_ERROR_FAILURE;
   }
   mParentLocationProvider.Update(position);
-  Telemetry::Accumulate(Telemetry::GEOLOCATION_OSX_SOURCE_IS_MLS, true);
   return NS_OK;
 }
 

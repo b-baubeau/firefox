@@ -6,6 +6,7 @@
 prefs = [
   "extensions.blocklist.enabled=false",
 ]
+tags = "inc-origin-init"
 support-files = [
   "bfcache_page1.html",
   "bfcache_page2.html",
@@ -64,6 +65,7 @@ support-files = [
   "unit/test_locale_aware_index_getAll.js",
   "unit/test_locale_aware_index_getAllObjects.js",
   "unit/test_maximal_serialized_object_size.js",
+  "unit/test_maximal_structured_clone_size.js",
   "unit/test_multientry.js",
   "unit/test_names_sorted.js",
   "unit/test_objectCursors.js",
@@ -152,7 +154,6 @@ skip-if = [
 
 ["test_blob_worker_xhr_post.html"]
 skip-if = [
-  "os == 'win' && verify",
   "http3",
   "http2",
   "socketprocess_networking", # Bug 1827221: test is toggled off here rather than in private.ini
@@ -204,13 +205,11 @@ skip-if = [
 ["test_deleteDatabase_onblocked_duringVersionChange.html"]
 
 ["test_error_events_abort_transactions.html"]
-skip-if = ["verify"]
 
 ["test_event_listener_leaks.html"]
 skip-if = ["os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt"] # Bug 1930730
 
 ["test_event_propagation.html"]
-skip-if = ["verify"]
 
 ["test_event_source.html"]
 
@@ -221,7 +220,9 @@ skip-if = ["verify"]
 ["test_file_cross_database_copying.html"]
 
 ["test_file_delete.html"]
-skip-if = ["os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt"] # Bug 1930730 (secondary)
+skip-if = [
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt", # Bug 1930730 (secondary)
+]
 
 ["test_file_filelist.html"]
 
@@ -232,7 +233,9 @@ skip-if = ["os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt
 ["test_file_repeated_add_delete.html"]
 
 ["test_file_replace.html"]
-skip-if = ["os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt"] # Bug 1930730 (secondary)
+skip-if = [
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt", # Bug 1930730 (secondary)
+]
 
 ["test_file_resurrection_delete.html"]
 skip-if = [
@@ -249,7 +252,9 @@ skip-if = [
 ["test_file_sharing.html"]
 
 ["test_file_transaction_abort.html"]
-skip-if = ["os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt"] # Bug 1930730 (secondary)
+skip-if = [
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt", # Bug 1930730 (secondary)
+]
 
 ["test_getAll.html"]
 
@@ -289,6 +294,8 @@ skip-if = ["true"] # disabled for the moment
 ["test_leaving_page.html"]
 
 ["test_maximal_serialized_object_size.html"]
+
+["test_maximal_structured_clone_size.html"]
 
 ["test_message_manager_ipc.html"]
 
@@ -351,7 +358,6 @@ skip-if = ["os == 'linux' && os_version == '18.04' && processor == 'x86_64'"] #B
 
 ["test_sandbox.html"]
 skip-if = [
-  "verify",
   "os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt", # Bug 1930730 (secondary)
 ]
 
@@ -404,10 +410,11 @@ skip-if = [
 scheme = "https"
 skip-if = [
   "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && opt",
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && opt",
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && opt",
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && opt",
-  "os == 'win'", # Bug 1637715
   "os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt", # Bug 1930730 (secondary)
+  "os == 'win'", # Bug 1637715
 ]
 
 ["test_view_put_get_values.html"]

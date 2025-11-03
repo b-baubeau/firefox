@@ -22,18 +22,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.mozilla.fenix.FeatureFlags
 import org.mozilla.fenix.R
 import org.mozilla.fenix.components.AppStore
 import org.mozilla.fenix.components.appstate.AppAction.ContentRecommendationsAction
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.ext.getPreferenceKey
 import org.mozilla.fenix.ext.settings
-import org.mozilla.fenix.helpers.FenixRobolectricTestRunner
+import org.mozilla.fenix.home.pocket.ContentRecommendationsFeatureHelper
 import org.mozilla.fenix.utils.Settings
 import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
 
-@RunWith(FenixRobolectricTestRunner::class)
+@RunWith(RobolectricTestRunner::class)
 internal class HomeSettingsFragmentTest {
     private lateinit var homeSettingsFragment: HomeSettingsFragment
     private lateinit var appSettings: Settings
@@ -72,8 +72,8 @@ internal class HomeSettingsFragmentTest {
 
     @Test
     fun `GIVEN the Pocket sponsored stories feature is disabled for the app WHEN accessing settings THEN the settings for it are not visible`() {
-        mockkObject(FeatureFlags) {
-            every { FeatureFlags.isPocketSponsoredStoriesFeatureEnabled(any()) } returns false
+        mockkObject(ContentRecommendationsFeatureHelper) {
+            every { ContentRecommendationsFeatureHelper.isPocketSponsoredStoriesFeatureEnabled(any()) } returns false
 
             activateFragment()
 
@@ -83,8 +83,8 @@ internal class HomeSettingsFragmentTest {
 
     @Test
     fun `GIVEN the Pocket sponsored stories feature is enabled for the app WHEN accessing settings THEN the settings for it are visible`() {
-        mockkObject(FeatureFlags) {
-            every { FeatureFlags.isPocketSponsoredStoriesFeatureEnabled(any()) } returns true
+        mockkObject(ContentRecommendationsFeatureHelper) {
+            every { ContentRecommendationsFeatureHelper.isPocketSponsoredStoriesFeatureEnabled(any()) } returns true
 
             activateFragment()
 
@@ -111,32 +111,31 @@ internal class HomeSettingsFragmentTest {
     }
 
     @Test
-    fun `GIVEN the setting for Pocket sponsored stories is unchecked WHEN tapping it THEN toggle it and start downloading stories`() {
+    fun `GIVEN sponsored stories is disabled WHEN toggling the sponsored setting to enabled THEN start downloading sponsored stories`() {
         activateFragment()
 
         val result = getSponsoredStoriesPreference().callChangeListener(true)
 
         assertTrue(result)
-        verify { appPrefsEditor.putBoolean(testContext.getString(R.string.pref_key_pocket_sponsored_stories), true) }
-        verify { pocketService.startPeriodicSponsoredStoriesRefresh() }
+        verify {
+            appPrefsEditor.putBoolean(testContext.getString(R.string.pref_key_pocket_sponsored_stories), true)
+            pocketService.startPeriodicSponsoredContentsRefresh()
+        }
     }
 
     @Test
-    fun `GIVEN the setting for Pocket sponsored stories is checked WHEN tapping it THEN toggle it, delete Pocket profile and remove sponsored stories from showing`() {
-        every { appSettings.showContentRecommendations } returns false
-
+    fun `GIVEN sponsored stories is enabled WHEN toggling the sponsored stories setting to disabled THEN delete Pocket profile and remove sponsored contents from showing`() {
         activateFragment()
 
         val result = getSponsoredStoriesPreference().callChangeListener(false)
 
         assertTrue(result)
-        verify { appPrefsEditor.putBoolean(testContext.getString(R.string.pref_key_pocket_sponsored_stories), false) }
-        verify { pocketService.deleteProfile() }
         verify {
+            appPrefsEditor.putBoolean(testContext.getString(R.string.pref_key_pocket_sponsored_stories), false)
+            pocketService.deleteUser()
             appStore.dispatch(
-                ContentRecommendationsAction.PocketSponsoredStoriesChange(
-                    sponsoredStories = emptyList(),
-                    showContentRecommendations = false,
+                ContentRecommendationsAction.SponsoredContentsChange(
+                    sponsoredContents = emptyList(),
                 ),
             )
         }

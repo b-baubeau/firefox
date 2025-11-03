@@ -133,8 +133,8 @@ class BackgroundParentImpl : public PBackgroundParent {
       Endpoint<dom::notification::PNotificationParent>&& aParentEndpoint,
       NotNull<nsIPrincipal*> aPrincipal,
       NotNull<nsIPrincipal*> aEffectiveStoragePrincipal,
-      const bool& aIsSecureContext, const nsAString& aId,
-      const nsAString& aScope, const IPCNotificationOptions& aOptions,
+      const bool& aIsSecureContext, const nsAString& aScope,
+      const IPCNotification& aNotification,
       CreateNotificationParentResolver&& aResolver) final;
 
   already_AddRefed<PIdleSchedulerParent> AllocPIdleSchedulerParent() override;
@@ -269,11 +269,6 @@ class BackgroundParentImpl : public PBackgroundParent {
   already_AddRefed<PGamepadTestChannelParent> AllocPGamepadTestChannelParent()
       override;
 
-  PWebAuthnTransactionParent* AllocPWebAuthnTransactionParent() override;
-
-  bool DeallocPWebAuthnTransactionParent(
-      PWebAuthnTransactionParent* aActor) override;
-
   already_AddRefed<PHttpBackgroundChannelParent>
   AllocPHttpBackgroundChannelParent(const uint64_t& aChannelId) override;
 
@@ -285,6 +280,11 @@ class BackgroundParentImpl : public PBackgroundParent {
 
   mozilla::ipc::IPCResult RecvPClientManagerConstructor(
       PClientManagerParent* aActor) override;
+
+  mozilla::ipc::IPCResult RecvCreateBoundStorageKeyParent(
+      Endpoint<::mozilla::dom::cache::PBoundStorageKeyParent>&& aEndpoint,
+      const Namespace& aNamespace,
+      const PrincipalInfo& aPrincipalInfo) override;
 
   mozilla::ipc::IPCResult RecvCreateMIDIPort(
       Endpoint<PMIDIPortParent>&& aEndpoint, const MIDIPortInfo& aPortInfo,
@@ -341,7 +341,7 @@ class BackgroundParentImpl : public PBackgroundParent {
       EnsureRDDProcessAndCreateBridgeResolver&& aResolver) override;
 
   mozilla::ipc::IPCResult RecvEnsureUtilityProcessAndCreateBridge(
-      const RemoteDecodeIn& aLocation,
+      const RemoteMediaIn& aLocation,
       EnsureUtilityProcessAndCreateBridgeResolver&& aResolver) override;
 
   mozilla::ipc::IPCResult RecvRequestCameraAccess(

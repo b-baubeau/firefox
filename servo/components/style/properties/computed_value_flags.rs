@@ -43,8 +43,8 @@ bitflags! {
         /// visited.
         const IS_RELEVANT_LINK_VISITED = 1 << 3;
 
-        /// A flag used to mark styles which are a pseudo-element or under one.
-        const IS_IN_PSEUDO_ELEMENT_SUBTREE = 1 << 4;
+        /// A flag used to mark styles which are a ::first-line or under one.
+        const IS_IN_FIRST_LINE_SUBTREE = 1 << 4;
 
         /// A flag used to mark styles which have contain:style or under one.
         const SELF_OR_ANCESTOR_HAS_CONTAIN_STYLE = 1 << 5;
@@ -146,13 +146,13 @@ impl ComputedValueFlags {
     /// Flags that are unconditionally propagated to descendants.
     #[inline]
     fn inherited_flags() -> Self {
-        Self::IS_RELEVANT_LINK_VISITED |
-            Self::CAN_BE_FRAGMENTED |
-            Self::IS_IN_PSEUDO_ELEMENT_SUBTREE |
-            Self::HAS_TEXT_DECORATION_LINES |
-            Self::IS_IN_OPACITY_ZERO_SUBTREE |
-            Self::SELF_OR_ANCESTOR_HAS_CONTAIN_STYLE |
-            Self::SELF_OR_ANCESTOR_HAS_SIZE_CONTAINER_TYPE
+        Self::IS_RELEVANT_LINK_VISITED
+            | Self::CAN_BE_FRAGMENTED
+            | Self::IS_IN_FIRST_LINE_SUBTREE
+            | Self::HAS_TEXT_DECORATION_LINES
+            | Self::IS_IN_OPACITY_ZERO_SUBTREE
+            | Self::SELF_OR_ANCESTOR_HAS_CONTAIN_STYLE
+            | Self::SELF_OR_ANCESTOR_HAS_SIZE_CONTAINER_TYPE
     }
 
     /// Flags that may be propagated to descendants.
@@ -164,8 +164,7 @@ impl ComputedValueFlags {
     /// Flags that are an input to the cascade.
     #[inline]
     fn cascade_input_flags() -> Self {
-        Self::USES_VIEWPORT_UNITS_ON_CONTAINER_QUERIES |
-        Self::CONSIDERED_NONTRIVIAL_SCOPED_STYLE
+        Self::USES_VIEWPORT_UNITS_ON_CONTAINER_QUERIES | Self::CONSIDERED_NONTRIVIAL_SCOPED_STYLE
     }
 
     /// Returns the flags that are always propagated to descendants.

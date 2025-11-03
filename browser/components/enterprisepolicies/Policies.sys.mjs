@@ -24,10 +24,11 @@ XPCOMUtils.defineLazyServiceGetters(lazy, {
 ChromeUtils.defineESModuleGetters(lazy, {
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
   BookmarksPolicies: "resource:///modules/policies/BookmarksPolicies.sys.mjs",
-  CustomizableUI: "resource:///modules/CustomizableUI.sys.mjs",
+  CustomizableUI:
+    "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   FileUtils: "resource://gre/modules/FileUtils.sys.mjs",
   ProxyPolicies: "resource:///modules/policies/ProxyPolicies.sys.mjs",
-  UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
+  QuickSuggest: "resource:///modules/QuickSuggest.sys.mjs",
   WebsiteFilter: "resource:///modules/policies/WebsiteFilter.sys.mjs",
 });
 
@@ -59,13 +60,13 @@ ChromeUtils.defineLazyGetter(lazy, "log", () => {
  * happens. An object for each policy should be defined, containing
  * callback functions that will be called by the engine.
  *
- * See the _callbacks object in EnterprisePolicies.js for the list of
+ * See the _callbacks object in EnterprisePoliciesParent.sys.mjs for the list of
  * possible callbacks and an explanation of each.
  *
  * Each callback will be called with two parameters:
  * - manager
  *   This is the EnterprisePoliciesManager singleton object from
- *   EnterprisePolicies.js
+ *   EnterprisePoliciesParent.sys.mjs
  *
  * - param
  *   The parameter defined for this policy in policies-schema.json.
@@ -363,9 +364,18 @@ export var Policies = {
   },
 
   BlockAboutProfiles: {
+    onBeforeAddons(manager, param) {
+      if (param) {
+        manager.disallowFeature("profileManagement");
+      }
+    },
     onBeforeUIStartup(manager, param) {
       if (param) {
         blockAboutPage(manager, "about:profiles");
+        blockAboutPage(manager, "about:profilemanager");
+        blockAboutPage(manager, "about:editprofile");
+        blockAboutPage(manager, "about:deleteprofile");
+        blockAboutPage(manager, "about:newprofile");
       }
     },
   },
@@ -509,12 +519,13 @@ export var Policies = {
 
   ContentAnalysis: {
     onBeforeAddons(manager, param) {
-      if ("PipePathName" in param) {
-        setAndLockPref(
-          "browser.contentanalysis.pipe_path_name",
-          param.PipePathName
-        );
-      }
+      // For security reasons, all of the Content Analysis related prefs should be locked in
+      // this method, even if the values aren't specified in Enterprise Policies.
+      setPrefIfPresentAndLock(
+        param,
+        "PipePathName",
+        "browser.contentanalysis.pipe_path_name"
+      );
       if ("AgentTimeout" in param) {
         if (!Number.isInteger(param.AgentTimeout)) {
           lazy.log.error(
@@ -526,42 +537,57 @@ export var Policies = {
             param.AgentTimeout
           );
         }
+      } else {
+        Services.prefs.lockPref("browser.contentanalysis.agent_timeout");
       }
-      if ("AllowUrlRegexList" in param) {
-        setAndLockPref(
-          "browser.contentanalysis.allow_url_regex_list",
-          param.AllowUrlRegexList
-        );
-      }
-      if ("DenyUrlRegexList" in param) {
-        setAndLockPref(
-          "browser.contentanalysis.deny_url_regex_list",
-          param.DenyUrlRegexList
-        );
-      }
-      if ("AgentName" in param) {
-        setAndLockPref("browser.contentanalysis.agent_name", param.AgentName);
-      }
-      if ("ClientSignature" in param) {
-        setAndLockPref(
-          "browser.contentanalysis.client_signature",
-          param.ClientSignature
-        );
-      }
-      if ("DefaultResult" in param) {
-        if (
-          !Number.isInteger(param.DefaultResult) ||
-          param.DefaultResult < 0 ||
-          param.DefaultResult > 2
-        ) {
-          lazy.log.error(
-            `Non-integer or out of range value for DefaultResult: ${param.DefaultResult}`
-          );
+      setPrefIfPresentAndLock(
+        param,
+        "AllowUrlRegexList",
+        "browser.contentanalysis.allow_url_regex_list"
+      );
+      setPrefIfPresentAndLock(
+        param,
+        "DenyUrlRegexList",
+        "browser.contentanalysis.deny_url_regex_list"
+      );
+      setPrefIfPresentAndLock(
+        param,
+        "AgentName",
+        "browser.contentanalysis.agent_name"
+      );
+      setPrefIfPresentAndLock(
+        param,
+        "ClientSignature",
+        "browser.contentanalysis.client_signature"
+      );
+      setPrefIfPresentAndLock(
+        param,
+        "MaxConnectionsCount",
+        "browser.contentanalysis.max_connections"
+      );
+      let resultPrefs = [
+        ["DefaultResult", "default_result"],
+        ["TimeoutResult", "timeout_result"],
+      ];
+      for (let pref of resultPrefs) {
+        if (pref[0] in param) {
+          if (
+            !Number.isInteger(param[pref[0]]) ||
+            param[pref[0]] < 0 ||
+            param[pref[0]] > 2
+          ) {
+            lazy.log.error(
+              `Non-integer or out of range value for ${pref[0]}: ${param[pref[0]]}`
+            );
+            Services.prefs.lockPref(`browser.contentanalysis.${pref[1]}`);
+          } else {
+            setAndLockPref(
+              `browser.contentanalysis.${pref[1]}`,
+              param[pref[0]]
+            );
+          }
         } else {
-          setAndLockPref(
-            "browser.contentanalysis.default_result",
-            param.DefaultResult
-          );
+          Services.prefs.lockPref(`browser.contentanalysis.${pref[1]}`);
         }
       }
       let boolPrefs = [
@@ -575,18 +601,19 @@ export var Policies = {
             `browser.contentanalysis.${pref[1]}`,
             !!param[pref[0]]
           );
+        } else {
+          Services.prefs.lockPref(`browser.contentanalysis.${pref[1]}`);
         }
       }
       let interceptionPointPrefs = [
         ["Clipboard", "clipboard"],
+        ["Download", "download"],
         ["DragAndDrop", "drag_and_drop"],
         ["FileUpload", "file_upload"],
         ["Print", "print"],
       ];
       if ("InterceptionPoints" in param) {
         for (let pref of interceptionPointPrefs) {
-          // Need to set and lock this value even if the enterprise
-          // policy isn't set so users can't change it
           let value = true;
           if (pref[0] in param.InterceptionPoints) {
             if ("Enabled" in param.InterceptionPoints[pref[0]]) {
@@ -598,6 +625,40 @@ export var Policies = {
             value
           );
         }
+      } else {
+        for (let pref of interceptionPointPrefs) {
+          Services.prefs.lockPref(
+            `browser.contentanalysis.interception_point.${pref[1]}.enabled`
+          );
+        }
+      }
+      let plainTextOnlyPrefs = [
+        ["Clipboard", "clipboard"],
+        ["DragAndDrop", "drag_and_drop"],
+      ];
+      if ("InterceptionPoints" in param) {
+        for (let pref of plainTextOnlyPrefs) {
+          // Need to set and lock this value even if the enterprise
+          // policy isn't set so users can't change it
+          let value = true;
+          if ("InterceptionPoints" in param) {
+            if (pref[0] in param.InterceptionPoints) {
+              if ("PlainTextOnly" in param.InterceptionPoints[pref[0]]) {
+                value = !!param.InterceptionPoints[pref[0]].PlainTextOnly;
+              }
+            }
+          }
+          setAndLockPref(
+            `browser.contentanalysis.interception_point.${pref[1]}.plain_text_only`,
+            value
+          );
+        }
+      } else {
+        for (let pref of plainTextOnlyPrefs) {
+          Services.prefs.lockPref(
+            `browser.contentanalysis.interception_point.${pref[1]}.plain_text_only`
+          );
+        }
       }
       if ("Enabled" in param) {
         let enabled = !!param.Enabled;
@@ -606,6 +667,10 @@ export var Policies = {
           Ci.nsIContentAnalysis
         );
         ca.isSetByEnterprisePolicy = true;
+      } else {
+        // Probably not strictly necessary, but let's lock everything
+        // to be consistent.
+        Services.prefs.lockPref("browser.contentanalysis.enabled");
       }
     },
   },
@@ -745,9 +810,23 @@ export var Policies = {
 
   DisableBuiltinPDFViewer: {
     onBeforeAddons(manager, param) {
-      if (param) {
-        setAndLockPref("pdfjs.disabled", true);
+      let policies = Services.policies.getActivePolicies();
+      if (
+        policies.Handlers?.mimeTypes?.["application/pdf"] ||
+        policies.Handlers?.extensions?.pdf
+      ) {
+        // If there is an existing Handlers policy modifying PDF behavior,
+        // don't do anything.
+        return;
       }
+      let pdfMIMEInfo = lazy.gMIMEService.getFromTypeAndExtension(
+        "application/pdf",
+        "pdf"
+      );
+      let mimeInfo = {
+        action: param ? "useSystemDefault" : "handleInternally",
+      };
+      processMIMEInfo(mimeInfo, pdfMIMEInfo);
     },
   },
 
@@ -782,6 +861,9 @@ export var Policies = {
         TLS_RSA_WITH_AES_256_CBC_SHA: "security.ssl3.rsa_aes_256_sha",
         TLS_RSA_WITH_3DES_EDE_CBC_SHA:
           "security.ssl3.deprecated.rsa_des_ede3_sha",
+        TLS_CHACHA20_POLY1305_SHA256: "security.tls13.chacha20_poly1305_sha256",
+        TLS_AES_128_GCM_SHA256: "security.tls13.aes_128_gcm_sha256",
+        TLS_AES_256_GCM_SHA384: "security.tls13.aes_256_gcm_sha384",
       };
 
       for (let cipher in param) {
@@ -842,9 +924,9 @@ export var Policies = {
   },
 
   DisableFirefoxScreenshots: {
-    onBeforeAddons(manager, param) {
+    onBeforeUIStartup(manager, param) {
       if (param) {
-        setAndLockPref("extensions.screenshots.disabled", true);
+        setAndLockPref("screenshots.browser.component.enabled", false);
       }
     },
   },
@@ -893,14 +975,6 @@ export var Policies = {
     onBeforeUIStartup(manager, param) {
       if (param) {
         manager.disallowFeature("passwordReveal");
-      }
-    },
-  },
-
-  DisablePocket: {
-    onBeforeAddons(manager, param) {
-      if (param) {
-        setAndLockPref("extensions.pocket.enabled", false);
       }
     },
   },
@@ -984,6 +1058,7 @@ export var Policies = {
         setAndLockPref("datareporting.healthreport.uploadEnabled", false);
         setAndLockPref("datareporting.policy.dataSubmissionEnabled", false);
         setAndLockPref("toolkit.telemetry.archive.enabled", false);
+        setAndLockPref("datareporting.usage.uploadEnabled", false);
         blockAboutPage(manager, "about:telemetry");
       }
     },
@@ -1025,13 +1100,13 @@ export var Policies = {
       ) {
         switch (param) {
           case "default-on":
-            value = "false";
+            value = false;
             break;
           case "default-off":
-            value = "true";
+            value = true;
             break;
           default:
-            value = (!param).toString();
+            value = !param;
             break;
         }
         // This policy is meant to change the default behavior, not to force it.
@@ -1042,25 +1117,25 @@ export var Policies = {
             BROWSER_DOCUMENT_URL,
             "toolbar-menubar",
             "autohide",
-            value
+            value ? "" : "-moz-missing\n"
           );
         });
       } else {
         switch (param) {
           case "always":
-            value = "false";
+            value = false;
             break;
           case "never":
             // Make sure Alt key doesn't show the menubar
             setAndLockPref("ui.key.menuAccessKeyFocuses", false);
-            value = "true";
+            value = true;
             break;
         }
         Services.xulStore.setValue(
           BROWSER_DOCUMENT_URL,
           "toolbar-menubar",
           "autohide",
-          value
+          value ? "" : "-moz-missing\n"
         );
         manager.disallowFeature("hideShowMenuBar");
       }
@@ -1112,7 +1187,46 @@ export var Policies = {
   },
 
   EnableTrackingProtection: {
+    onAllWindowsRestored(manager, param) {
+      if (param.Category) {
+        // browser.contentblocking.category only works as a default pref if
+        // it is locked.
+        PoliciesUtils.setDefaultPref(
+          "browser.contentblocking.category",
+          param.Category,
+          true
+        );
+        let { ContentBlockingPrefs } = ChromeUtils.importESModule(
+          "moz-src:///browser/components/protections/ContentBlockingPrefs.sys.mjs"
+        );
+        // These are always locked because they would reset at
+        // startup anyway.
+        ContentBlockingPrefs.setPrefsToCategory(
+          param.Category,
+          true, // locked
+          false // preserveAllowListSettings
+        );
+        ContentBlockingPrefs.matchCBCategory();
+        // We don't want to lock the new exceptions UI unless
+        // that policy was explicitly set.
+        if (param.Category == "strict") {
+          Services.prefs.unlockPref(
+            "privacy.trackingprotection.allow_list.baseline.enabled"
+          );
+          Services.prefs.unlockPref(
+            "privacy.trackingprotection.allow_list.convenience.enabled"
+          );
+        }
+      }
+    },
     onBeforeUIStartup(manager, param) {
+      if ("Exceptions" in param) {
+        addAllowDenyPermissions("trackingprotection", param.Exceptions);
+      }
+      if (param.Category) {
+        // If a category is set, we ignore everything except exceptions.
+        return;
+      }
       if (param.Value) {
         PoliciesUtils.setDefaultPref(
           "privacy.trackingprotection.enabled",
@@ -1154,8 +1268,32 @@ export var Policies = {
           param.Locked
         );
       }
-      if ("Exceptions" in param) {
-        addAllowDenyPermissions("trackingprotection", param.Exceptions);
+      if ("SuspectedFingerprinting" in param) {
+        PoliciesUtils.setDefaultPref(
+          "privacy.fingerprintingProtection",
+          param.SuspectedFingerprinting,
+          param.Locked
+        );
+        PoliciesUtils.setDefaultPref(
+          "privacy.fingerprintingProtection.pbmode",
+          param.SuspectedFingerprinting,
+          param.Locked
+        );
+      }
+      if ("BaselineExceptions" in param) {
+        PoliciesUtils.setDefaultPref(
+          "privacy.trackingprotection.allow_list.baseline.enabled",
+          param.BaselineExceptions,
+          param.Locked
+        );
+      }
+
+      if ("ConvenienceExceptions" in param) {
+        PoliciesUtils.setDefaultPref(
+          "privacy.trackingprotection.allow_list.convenience.enabled",
+          param.ConvenienceExceptions,
+          param.Locked
+        );
       }
     },
   },
@@ -1260,11 +1398,10 @@ export var Policies = {
           setAndLockPref("extensions.getAddons.showPane", false);
           // Turn off recommendations
           setAndLockPref(
-            "extensions.htmlaboutaddons.recommendations.enable",
+            "extensions.htmlaboutaddons.recommendations.enabled",
             false
           );
-          // Block about:debugging
-          blockAboutPage(manager, "about:debugging");
+          manager.disallowFeature("installTemporaryAddon");
         }
         if ("restricted_domains" in extensionSettings["*"]) {
           let restrictedDomains = Services.prefs
@@ -1408,10 +1545,29 @@ export var Policies = {
           param.Locked
         );
       }
+      if ("Stories" in param) {
+        PoliciesUtils.setDefaultPref(
+          "browser.newtabpage.activity-stream.feeds.system.topstories",
+          param.Stories,
+          param.Locked
+        );
+        PoliciesUtils.setDefaultPref(
+          "browser.newtabpage.activity-stream.feeds.section.topstories",
+          param.Stories,
+          param.Locked
+        );
+      }
       if ("SponsoredPocket" in param) {
         PoliciesUtils.setDefaultPref(
           "browser.newtabpage.activity-stream.showSponsored",
           param.SponsoredPocket,
+          param.Locked
+        );
+      }
+      if ("SponsoredStories" in param) {
+        PoliciesUtils.setDefaultPref(
+          "browser.newtabpage.activity-stream.showSponsored",
+          param.SponsoredStories,
           param.Locked
         );
       }
@@ -1421,7 +1577,7 @@ export var Policies = {
   FirefoxSuggest: {
     onBeforeAddons(manager, param) {
       (async () => {
-        await lazy.UrlbarPrefs.firefoxSuggestScenarioStartupPromise;
+        await lazy.QuickSuggest.initPromise;
         if ("WebSuggestions" in param) {
           PoliciesUtils.setDefaultPref(
             "browser.urlbar.suggest.quicksuggest.nonsponsored",
@@ -1444,6 +1600,25 @@ export var Policies = {
           );
         }
       })();
+    },
+  },
+
+  GenerativeAI: {
+    onBeforeAddons(manager, param) {
+      const defaultValue = "Enabled" in param ? param.Enabled : undefined;
+
+      const features = [
+        ["Chatbot", "browser.ml.chat.enabled"],
+        ["LinkPreviews", "browser.ml.linkPreview.optin"],
+        ["TabGroups", "browser.tabs.groups.smart.userEnabled"],
+      ];
+
+      for (const [key, pref] of features) {
+        const value = key in param ? param[key] : defaultValue;
+        if (value !== undefined) {
+          PoliciesUtils.setDefaultPref(pref, value, param.Locked);
+        }
+      }
     },
   },
 
@@ -1594,7 +1769,7 @@ export var Policies = {
       if ("Default" in param) {
         setAndLockPref("xpinstall.enabled", param.Default);
         if (!param.Default) {
-          blockAboutPage(manager, "about:debugging");
+          manager.disallowFeature("installTemporaryAddon");
           setAndLockPref(
             "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.addons",
             false
@@ -1826,6 +2001,15 @@ export var Policies = {
         );
         setDefaultPermission("xr", param.VirtualReality);
       }
+
+      if ("ScreenShare" in param) {
+        addAllowDenyPermissions(
+          "screen",
+          param.ScreenShare.Allow,
+          param.ScreenShare.Block
+        );
+        setDefaultPermission("screen", param.ScreenShare);
+      }
     },
   },
 
@@ -1891,20 +2075,28 @@ export var Policies = {
         "keyword.enabled",
         "layers.",
         "layout.",
+        "mathml.disabled",
         "media.",
         "network.",
         "pdfjs.",
         "places.",
         "pref.",
         "print.",
+        "privacy.baselineFingerprintingProtection",
+        "privacy.fingerprintingProtection",
         "privacy.globalprivacycontrol.enabled",
         "privacy.userContext.enabled",
         "privacy.userContext.ui.enabled",
         "signon.",
         "spellchecker.",
+        "svg.context-properties.content.enabled",
+        "svg.disabled",
         "toolkit.legacyUserProfileCustomizations.stylesheets",
         "ui.",
+        "webgl.disabled",
+        "webgl.force-enabled",
         "widget.",
+        "xpinstall.enabled",
         "xpinstall.whitelist.required",
       ];
       if (!AppConstants.MOZ_REQUIRE_SIGNING) {
@@ -1912,6 +2104,7 @@ export var Policies = {
       }
       const allowedSecurityPrefs = [
         "security.block_fileuri_script_with_wrong_mime",
+        "security.csp.reporting.enabled",
         "security.default_personal_cert",
         "security.disable_button.openCertManager",
         "security.disable_button.openDeviceManager",
@@ -1920,7 +2113,6 @@ export var Policies = {
         "security.mixed_content.block_active_content",
         "security.mixed_content.block_display_content",
         "security.mixed_content.upgrade_display_content",
-        "security.osclientcerts.assume_rsa_pss_support",
         "security.osclientcerts.autoload",
         "security.OCSP.enabled",
         "security.OCSP.require",
@@ -1934,6 +2126,7 @@ export var Policies = {
         "security.tls.hello_downgrade_check",
         "security.tls.version.enable-deprecated",
         "security.warn_submit_secure_to_insecure",
+        "security.webauthn.always_allow_direct_attestation",
       ];
       const blockedPrefs = [
         "app.update.channel",
@@ -2125,12 +2318,13 @@ export var Policies = {
         setAndLockPref("privacy.clearOnShutdown.siteSettings", param);
         setAndLockPref("privacy.clearOnShutdown.offlineApps", param);
         setAndLockPref(
-          "privacy.clearOnShutdown_v2.historyFormDataAndDownloads",
+          "privacy.clearOnShutdown_v2.browsingHistoryAndDownloads",
           param
         );
         setAndLockPref("privacy.clearOnShutdown_v2.cookiesAndStorage", param);
         setAndLockPref("privacy.clearOnShutdown_v2.cache", param);
         setAndLockPref("privacy.clearOnShutdown_v2.siteSettings", param);
+        setAndLockPref("privacy.clearOnShutdown_v2.formdata", param);
       } else {
         let locked = true;
         // Needed to preserve original behavior in perpetuity.
@@ -2213,9 +2407,21 @@ export var Policies = {
             param.FormData,
             locked
           );
+
+          PoliciesUtils.setDefaultPref(
+            "privacy.clearOnShutdown_v2.formdata",
+            param.FormData,
+            locked
+          );
         } else {
           PoliciesUtils.setDefaultPref(
             "privacy.clearOnShutdown.formdata",
+            false,
+            lockDefaultPrefs
+          );
+
+          PoliciesUtils.setDefaultPref(
+            "privacy.clearOnShutdown_v2.formdata",
             false,
             lockDefaultPrefs
           );
@@ -2227,11 +2433,11 @@ export var Policies = {
             locked
           );
 
-          // We set historyFormDataAndDownloads to follow lock and pref
-          // settings for history, and deprecate formdata and downloads
+          // We set browsingHistoryAndDownloads to follow lock and pref
+          // settings for history, and deprecate downloads
           // in the new clear on shutdown dialog - Bug 1853996
           PoliciesUtils.setDefaultPref(
-            "privacy.clearOnShutdown_v2.historyFormDataAndDownloads",
+            "privacy.clearOnShutdown_v2.browsingHistoryAndDownloads",
             param.History,
             locked
           );
@@ -2242,7 +2448,7 @@ export var Policies = {
             lockDefaultPrefs
           );
           PoliciesUtils.setDefaultPref(
-            "privacy.clearOnShutdown_v2.historyFormDataAndDownloads",
+            "privacy.clearOnShutdown_v2.browsingHistoryAndDownloads",
             false,
             lockDefaultPrefs
           );
@@ -2325,7 +2531,10 @@ export var Policies = {
                 let engine = Services.search.getEngineByName(engineName);
                 if (engine) {
                   try {
-                    await Services.search.removeEngine(engine);
+                    await Services.search.removeEngine(
+                      engine,
+                      Ci.nsISearchService.CHANGE_REASON_ENTERPRISE
+                    );
                   } catch (ex) {
                     lazy.log.error("Unable to remove the search engine", ex);
                   }
@@ -2487,6 +2696,15 @@ export var Policies = {
     },
   },
 
+  SkipTermsOfUse: {
+    onBeforeAddons(manager, param) {
+      if (param) {
+        setAndLockPref("termsofuse.acceptedVersion", 999);
+        setAndLockPref("termsofuse.acceptedDate", Date.now().toString());
+      }
+    },
+  },
+
   SSLVersionMax: {
     onBeforeAddons(manager, param) {
       let tlsVersion;
@@ -2562,9 +2780,22 @@ export var Policies = {
           param.FeatureRecommendations,
           param.Locked
         );
+
+        // We use the mostRecentTargetLanguages pref to control the
+        // translations panel intro. Setting a language value simulates a
+        // first translation, which skips the intro panel for users with
+        // FeatureRecommendations disabled.
+        const topWebPreferredLanguage = Services.prefs
+          .getComplexValue("intl.accept_languages", Ci.nsIPrefLocalizedString)
+          .data.split(/\s*,\s*/g)[0];
+
+        const preferredLanguage = topWebPreferredLanguage.length
+          ? topWebPreferredLanguage
+          : Services.locale.appLocaleAsBCP47;
+
         PoliciesUtils.setDefaultPref(
-          "browser.translations.panelShown",
-          !param.FeatureRecommendations,
+          "browser.translations.mostRecentTargetLanguages",
+          param.FeatureRecommendations ? "" : preferredLanguage,
           param.Locked
         );
       }
@@ -2598,6 +2829,12 @@ export var Policies = {
   UseSystemPrintDialog: {
     onBeforeAddons(manager, param) {
       setAndLockPref("print.prefer_system_dialog", param);
+    },
+  },
+
+  VisualSearchEnabled: {
+    onBeforeAddons(manager, param) {
+      setAndLockPref("browser.search.visualSearch.featureGate", param);
     },
   },
 
@@ -2637,6 +2874,28 @@ export var Policies = {
  */
 export function setAndLockPref(prefName, prefValue) {
   PoliciesUtils.setDefaultPref(prefName, prefValue, true);
+}
+
+/**
+ *
+ * setPrefIfPresentAndLock
+ *
+ * Sets the pref to the value param[paramKey] if that exists. Either
+ * way, the pref is locked.
+ *
+ * @param {object} param
+ *        Object with pref values
+ * @param {string} paramKey
+ *        The key to look up the value in param
+ * @param {string} prefName
+ *        The pref to be changed
+ */
+function setPrefIfPresentAndLock(param, paramKey, prefName) {
+  if (paramKey in param) {
+    setAndLockPref(prefName, param[paramKey]);
+  } else {
+    Services.prefs.lockPref(prefName);
+  }
 }
 
 /**

@@ -12,7 +12,7 @@ pluginManagement {
     repositories {
         gradle.mozconfig.substs.GRADLE_MAVEN_REPOSITORIES.each { repository ->
             maven {
-                url repository
+                url = repository
                 if (gradle.mozconfig.substs.ALLOW_INSECURE_GRADLE_REPOSITORIES) {
                     allowInsecureProtocol = true
                 }
@@ -23,13 +23,19 @@ pluginManagement {
     includeBuild("../android-components/plugins/publicsuffixlist")
     includeBuild("../android-components/plugins/dependencies")
     includeBuild("../android-components/plugins/config")
-    includeBuild("./plugins/focusdependencies")
+    includeBuild("../gradle/plugins/nimbus-gradle-plugin")
 }
 
 plugins {
-    id "mozac.ConfigPlugin"
     id 'mozac.DependenciesPlugin'
-    id 'FocusDependenciesPlugin'
+}
+
+dependencyResolutionManagement {
+    versionCatalogs {
+        libs {
+            from(files("../../../gradle/libs.versions.toml"))
+        }
+    }
 }
 
 ext.topsrcdir = rootProject.projectDir.absolutePath.minus("mobile/android/focus-android")

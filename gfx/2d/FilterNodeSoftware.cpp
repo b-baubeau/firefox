@@ -29,7 +29,7 @@ namespace {
 
 /**
  * This class provides a way to get a pow() results in constant-time. It works
- * by caching 129 ((1 << sCacheIndexPrecisionBits) + 1) values for bases between
+ * by caching 257 ((1 << sCacheIndexPrecisionBits) + 1) values for bases between
  * 0 and 1 and a fixed exponent.
  **/
 class PowCache {
@@ -89,7 +89,7 @@ class PowCache {
 
   static const int sInputIntPrecisionBits = 15;
   static const int sOutputIntPrecisionBits = 15;
-  static const int sCacheIndexPrecisionBits = 7;
+  static const int sCacheIndexPrecisionBits = 8;
 
   inline bool HasPowerTable() const { return mNumPowTablePreSquares >= 0; }
 
@@ -584,7 +584,7 @@ void FilterNodeSoftware::Draw(DrawTarget* aDrawTarget, const Rect& aSourceRect,
 #ifdef DEBUG_DUMP_SURFACES
   printf("output from %s:\n", GetName());
   printf("<img src='");
-  gfxUtils::DumpAsDataURL(result);
+  gfxUtils::DumpAsDataURI(result);
   printf("'>\n");
   printf("</pre>\n");
 #endif
@@ -704,8 +704,9 @@ void FilterNodeSoftware::RequestInputRect(uint32_t aInputEnumIndex,
   }
   RefPtr<FilterNodeSoftware> filter = mInputFilters[inputIndex];
   MOZ_ASSERT(filter, "missing input");
-
-  filter->RequestRect(filter->GetOutputRectInRect(aRect));
+  if (filter) {
+    filter->RequestRect(filter->GetOutputRectInRect(aRect));
+  }
 }
 
 SurfaceFormat FilterNodeSoftware::DesiredFormat(SurfaceFormat aCurrentFormat,
@@ -726,10 +727,8 @@ FilterNodeSoftware::GetInputDataSourceSurface(
   }
 
 #ifdef DEBUG_DUMP_SURFACES
-  printf(
-      "<section><h1>GetInputDataSourceSurface with aRect: %d, %d, %d, "
-      "%d</h1>\n",
-      aRect.x, aRect.y, aRect.Width(), aRect.Height());
+  printf("<section><h1>GetInputDataSourceSurface with aRect: %s</h1>\n",
+         ToString(aRect).c_str());
 #endif
   int32_t inputIndex = InputIndex(aInputEnumIndex);
   if (inputIndex < 0 || (uint32_t)inputIndex >= NumberOfSetInputs()) {
@@ -754,19 +753,20 @@ FilterNodeSoftware::GetInputDataSourceSurface(
     surfaceRect = surface->GetRect();
   } else {
     // Input from input filter
-#ifdef DEBUG_DUMP_SURFACES
-    printf("getting input from input filter %s...\n",
-           mInputFilters[inputIndex]->GetName());
-#endif
     RefPtr<FilterNodeSoftware> filter = mInputFilters[inputIndex];
     MOZ_ASSERT(filter, "missing input");
+    if (!filter) {
+      return nullptr;
+    }
+#ifdef DEBUG_DUMP_SURFACES
+    printf("getting input from input filter %s...\n", filter->GetName());
+#endif
     IntRect inputFilterOutput = filter->GetOutputRectInRect(aRect);
     if (!inputFilterOutput.IsEmpty()) {
       surface = filter->GetOutput(inputFilterOutput);
     }
 #ifdef DEBUG_DUMP_SURFACES
-    printf("input from input filter %s:\n",
-           mInputFilters[inputIndex]->GetName());
+    printf("input from input filter %s:\n", filter->GetName());
 #endif
     surfaceRect = inputFilterOutput;
     MOZ_ASSERT(!surface || surfaceRect.Size() == surface->GetSize());
@@ -838,7 +838,7 @@ FilterNodeSoftware::GetInputDataSourceSurface(
 
 #ifdef DEBUG_DUMP_SURFACES
   printf("<img src='");
-  gfxUtils::DumpAsDataURL(result);
+  gfxUtils::DumpAsDataURI(result);
   printf("'></section>");
 #endif
 
@@ -1289,8 +1289,9 @@ static already_AddRefed<DataSourceSurface> ApplyMorphology(
     if (MOZ2D_WARN_IF(!sourceMap.IsMapped() || !tmpMap.IsMapped())) {
       return nullptr;
     }
-    uint8_t* sourceData = DataAtOffset(aInput, sourceMap.GetMappedSurface(),
-                                       destRect.TopLeft() - srcRect.TopLeft());
+    const uint8_t* sourceData =
+        DataAtOffset(aInput, sourceMap.GetMappedSurface(),
+                     destRect.TopLeft() - srcRect.TopLeft());
     uint8_t* tmpData = DataAtOffset(tmp, tmpMap.GetMappedSurface(),
                                     destRect.TopLeft() - tmpRect.TopLeft());
 
@@ -1315,8 +1316,8 @@ static already_AddRefed<DataSourceSurface> ApplyMorphology(
       return nullptr;
     }
     int32_t tmpStride = tmpMap.GetStride();
-    uint8_t* tmpData = DataAtOffset(tmp, tmpMap.GetMappedSurface(),
-                                    destRect.TopLeft() - tmpRect.TopLeft());
+    const uint8_t* tmpData = DataAtOffset(
+        tmp, tmpMap.GetMappedSurface(), destRect.TopLeft() - tmpRect.TopLeft());
 
     int32_t destStride = destMap.GetStride();
     uint8_t* destData = destMap.GetData();
@@ -1412,7 +1413,7 @@ static already_AddRefed<DataSourceSurface> Premultiply(
     return nullptr;
   }
 
-  uint8_t* inputData = inputMap.GetData();
+  const uint8_t* inputData = inputMap.GetData();
   int32_t inputStride = inputMap.GetStride();
   uint8_t* targetData = targetMap.GetData();
   int32_t targetStride = targetMap.GetStride();
@@ -2261,9 +2262,9 @@ void FilterNodeConvolveMatrixSoftware::SetAttribute(uint32_t aIndex,
 }
 
 void FilterNodeConvolveMatrixSoftware::SetAttribute(
-    uint32_t aIndex, const IntRect& aSourceRect) {
-  MOZ_ASSERT(aIndex == ATT_CONVOLVE_MATRIX_SOURCE_RECT);
-  mSourceRect = aSourceRect;
+    uint32_t aIndex, const IntRect& aRenderRect) {
+  MOZ_ASSERT(aIndex == ATT_CONVOLVE_MATRIX_RENDER_RECT);
+  mRenderRect = aRenderRect;
   Invalidate();
 }
 
@@ -2463,7 +2464,7 @@ already_AddRefed<DataSourceSurface> FilterNodeConvolveMatrixSoftware::DoRender(
 
   RefPtr<DataSourceSurface> input =
       GetInputDataSourceSurface(IN_CONVOLVE_MATRIX_IN, srcRect,
-                                NEED_COLOR_CHANNELS, mEdgeMode, &mSourceRect);
+                                NEED_COLOR_CHANNELS, mEdgeMode, &mRenderRect);
 
   if (!input) {
     return nullptr;
@@ -2580,6 +2581,10 @@ IntRect FilterNodeConvolveMatrixSoftware::InflatedDestRect(
 
 IntRect FilterNodeConvolveMatrixSoftware::GetOutputRectInRect(
     const IntRect& aRect) {
+  if (!mPreserveAlpha && mBias > 0) {
+    // we transform transparent colors into non-transparent colors in this case
+    return aRect;
+  }
   IntRect srcRequest = InflatedSourceRect(aRect);
   IntRect srcOutput = GetInputRectInRect(IN_CONVOLVE_MATRIX_IN, srcRequest);
   return InflatedDestRect(srcOutput).Intersect(aRect);
@@ -3415,6 +3420,14 @@ void FilterNodeLightingSoftware<LightType, LightingType>::SetAttribute(
 }
 
 template <typename LightType, typename LightingType>
+void FilterNodeLightingSoftware<LightType, LightingType>::SetAttribute(
+    uint32_t aIndex, const IntRect& aRenderRect) {
+  MOZ_ASSERT(aIndex == ATT_LIGHTING_RENDER_RECT);
+  mRenderRect = aRenderRect;
+  Invalidate();
+}
+
+template <typename LightType, typename LightingType>
 IntRect
 FilterNodeLightingSoftware<LightType, LightingType>::GetOutputRectInRect(
     const IntRect& aRect) {
@@ -3585,8 +3598,11 @@ FilterNodeLightingSoftware<LightType, LightingType>::DoRender(
   // ColorComponentAtPoint may want to access the margins.
   srcRect.Inflate(1);
 
-  RefPtr<DataSourceSurface> input = GetInputDataSourceSurface(
-      IN_LIGHTING_IN, srcRect, CAN_HANDLE_A8, EDGE_MODE_NONE);
+  IntRect srcRectInRenderRect = srcRect.Intersect(mRenderRect);
+
+  RefPtr<DataSourceSurface> input =
+      GetInputDataSourceSurface(IN_LIGHTING_IN, srcRect, CAN_HANDLE_A8,
+                                EDGE_MODE_DUPLICATE, &srcRectInRenderRect);
 
   if (!input) {
     return nullptr;

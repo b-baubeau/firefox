@@ -25,7 +25,7 @@ def add_common_config(config, tasks):
             "linux64-jdk",
         ]
         fetches["build-fat-aar"] = [
-            "target.maven.tar.xz",
+            "target.maven.zip",
             {"artifact": "mozconfig", "extract": False},
         ]
 
@@ -37,7 +37,7 @@ def add_common_config(config, tasks):
         treeherder["kind"] = "build"
         treeherder["tier"] = 1
 
-        task["worker-type"] = "b-linux-medium-gcp"
+        task["worker-type"] = "b-linux-amd"
 
         worker = task.setdefault("worker", {})
         worker["docker-image"] = {}
@@ -122,7 +122,7 @@ def _get_secrets_keys_and_target_files(task):
             [
                 (
                     "firebase",
-                    "app/src/{}/res/values/firebase.xml".format(gradle_build_type),
+                    f"app/src/{gradle_build_type}/res/values/firebase.xml",
                 ),
                 ("wallpaper_url", ".wallpaper_url"),
                 ("pocket_consumer_key", ".pocket_consumer_key"),

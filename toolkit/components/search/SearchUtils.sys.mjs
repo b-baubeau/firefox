@@ -7,13 +7,12 @@
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
-
-ChromeUtils.defineLazyGetter(lazy, "logConsole", () => {
-  return console.createInstance({
-    prefix: "SearchUtils",
-    maxLogLevel: SearchUtils.loggingEnabled ? "Debug" : "Warn",
-  });
+const lazy = XPCOMUtils.declareLazy({
+  logConsole: () =>
+    console.createInstance({
+      prefix: "SearchUtils",
+      maxLogLevel: SearchUtils.loggingEnabled ? "Debug" : "Warn",
+    }),
 });
 
 const BinaryInputStream = Components.Constructor(
@@ -26,6 +25,12 @@ const BROWSER_SEARCH_PREF = "browser.search.";
 
 /**
  * Load listener
+ *
+ * @implements {nsIRequestObserver}
+ * @implements {nsIStreamListener}
+ * @implements {nsIChannelEventSink}
+ * @implements {nsIInterfaceRequestor}
+ * @implements {nsIProgressEventSink}
  */
 class LoadListener {
   _bytes = [];
@@ -77,7 +82,7 @@ class LoadListener {
     }
 
     if (requestFailed || this._countRead == 0) {
-      lazy.logConsole.warn("loadListener: request failed!");
+      lazy.logConsole.debug("loadListener: request failed!");
       // send null so the callback can deal with the failure
       this._bytes = null;
     } else if (!this._expectedContentType.test(this._channel.contentType)) {
@@ -106,7 +111,13 @@ class LoadListener {
     callback.onRedirectVerifyCallback(Cr.NS_OK);
   }
 
-  // nsIInterfaceRequestor
+  /**
+   * nsIInterfaceRequestor
+   *
+   * @template {nsIID} T
+   * @param {T} iid
+   * @returns {nsQIResult<T>}
+   */
   getInterface(iid) {
     return this.QueryInterface(iid);
   }
@@ -159,13 +170,14 @@ export var SearchUtils = {
     DEFAULT_PRIVATE: "engine-default-private",
   },
 
-  URL_TYPE: {
+  URL_TYPE: Object.freeze({
     SUGGEST_JSON: "application/x-suggestions+json",
     SEARCH: "text/html",
     OPENSEARCH: "application/opensearchdescription+xml",
     TRENDING_JSON: "application/x-trending+json",
     SEARCH_FORM: "searchform",
-  },
+    VISUAL_SEARCH: "application/x-visual-search+html",
+  }),
 
   ENGINES_URLS: {
     "prod-main":
@@ -230,7 +242,7 @@ export var SearchUtils = {
    *
    * @param {string|nsIURI} url
    *   The URL string from which to create an nsIChannel.
-   * @param {nsIContentPolicy} contentPolicyType
+   * @param {nsContentPolicyType} contentPolicyType
    *   The type of document being loaded.
    * @returns {nsIChannel}
    *   an nsIChannel object, or null if the url is invalid.
@@ -277,7 +289,7 @@ export var SearchUtils = {
    *   The current settings version.
    */
   get SETTINGS_VERSION() {
-    return 12;
+    return 13;
   },
 
   /**
@@ -480,12 +492,13 @@ export var SearchUtils = {
 
   /**
    * Fetches an icon without sending cookies to the page and returns
-   * the data and the mime type. Rejects if the icon cannot be fetched.
+   * the data and the mime type.
    *
    * @param {string|nsIURI} uri
    *  The URI to the icon.
-   * @returns {Promise<[number[], string]>}
-   *   The data as a byte array and the mime type as a string.
+   * @returns {Promise<[Uint8Array, string]>}
+   *   Resolves to an array containing the data and the mime type.
+   *   Rejects if the icon cannot be fetched.
    */
   async fetchIcon(uri) {
     return new Promise((resolve, reject) => {
@@ -495,9 +508,10 @@ export var SearchUtils = {
         /^image\//,
         (byteArray, contentType) => {
           if (!byteArray) {
-            reject(new Error(""));
+            reject(new Error("Unable to fetch icon."));
+            return;
           }
-          resolve([byteArray, contentType]);
+          resolve([Uint8Array.from(byteArray), contentType]);
         }
       );
       chan.notificationCallbacks = listener;
@@ -506,41 +520,50 @@ export var SearchUtils = {
   },
 
   /**
-   * Decodes the image to extract the size. Returns null
+   * Decodes the image to extract the size. Returns `fallbackSize`
    * if the image is not square or there is a decoding error.
    *
-   * @param {string} byteString the raw image data
+   * @param {Uint8Array} byteArray the raw image data
    * @param {string} contentType the contentType
+   * @param {?number} fallbackSize fallback if size cannot be determined
    * @returns {?number} the size of the image
    */
-  decodeSize(byteString, contentType) {
+  decodeSize(byteArray, contentType, fallbackSize = null) {
     if (contentType == "image/svg+xml") {
+      let svgString;
+      try {
+        svgString = new TextDecoder("UTF-8", { fatal: true }).decode(byteArray);
+      } catch {
+        return fallbackSize;
+      }
       let parser = new DOMParser();
-      let doc = parser.parseFromString(byteString, contentType);
+      let doc = parser.parseFromString(svgString, contentType);
       if (doc.querySelector("parsererror")) {
-        return null;
+        return fallbackSize;
       }
-      let width = doc.documentElement.width.baseVal.value;
-      let height = doc.documentElement.height.baseVal.value;
-      if (width != height) {
-        return null;
+      if (SVGSVGElement.isInstance(doc.documentElement)) {
+        let width = doc.documentElement.width.baseVal.value;
+        let height = doc.documentElement.height.baseVal.value;
+        if (width != height) {
+          return fallbackSize;
+        }
+        return width;
       }
-      return width;
+      return fallbackSize;
     }
 
     let imageTools = Cc["@mozilla.org/image/tools;1"].getService(Ci.imgITools);
     let imgDecoded;
     try {
-      imgDecoded = imageTools.decodeImageFromBuffer(
-        byteString,
-        byteString.length,
+      imgDecoded = imageTools.decodeImageFromArrayBuffer(
+        byteArray.buffer,
         contentType
       );
     } catch {
-      return null;
+      return fallbackSize;
     }
     if (imgDecoded.width != imgDecoded.height) {
-      return null;
+      return fallbackSize;
     }
 
     return imgDecoded.width;
@@ -549,15 +572,15 @@ export var SearchUtils = {
   /**
    * Tries to rescale an icon to a given size.
    *
-   * @param {Array} byteArray
+   * @param {Uint8Array} byteArray
    *   Byte array containing the icon payload.
    * @param {string} contentType
    *   Mime type of the payload.
    * @param {number} [size]
    *   Desired icon size.
-   * @returns {Array}
-   *   An array of two elements - an array of integers and a string for the content
-   *   type.
+   * @returns {[Uint8Array<ArrayBuffer>, string]}
+   *   An array of two elements - an array containing the rescaled icon
+   *   and a string for the content type.
    * @throws if the icon cannot be rescaled or the rescaled icon is too big.
    */
   rescaleIcon(byteArray, contentType, size = 32) {
@@ -566,18 +589,20 @@ export var SearchUtils = {
     }
 
     let imgTools = Cc["@mozilla.org/image/tools;1"].getService(Ci.imgITools);
-    let arrayBuffer = new Int8Array(byteArray).buffer;
     let container = imgTools.decodeImageFromArrayBuffer(
-      arrayBuffer,
+      byteArray.buffer,
       contentType
     );
     let stream = imgTools.encodeScaledImage(container, "image/png", size, size);
     let streamSize = stream.available();
     if (streamSize > SearchUtils.MAX_ICON_SIZE) {
-      throw new Error("Icon is too big");
+      throw new Error("Rescaled icon still is too big");
     }
+
     let bis = new BinaryInputStream(stream);
-    return [bis.readByteArray(streamSize), "image/png"];
+    let newByteArray = new Uint8Array(streamSize);
+    bis.readArrayBuffer(streamSize, newByteArray.buffer);
+    return [newByteArray, "image/png"];
   },
 };
 

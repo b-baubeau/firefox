@@ -12,11 +12,9 @@ const {
 const constants = require("resource://devtools/client/webconsole/constants.js");
 const { DEFAULT_FILTERS, FILTERS, MESSAGE_TYPE, MESSAGE_SOURCE } = constants;
 
-loader.lazyRequireGetter(
-  this,
-  "getGripPreviewItems",
-  "resource://devtools/client/shared/components/reps/index.js",
-  true
+const { getGripPreviewItems } = ChromeUtils.importESModule(
+  "resource://devtools/client/shared/components/reps/index.mjs",
+  { global: "current" }
 );
 loader.lazyRequireGetter(
   this,
@@ -158,6 +156,8 @@ function addMessage(newMessage, state, filtersState, prefsState, uiState) {
 
   if (lastMessage && mutableMessagesById.size > 0) {
     if (
+      // only repeat messages if the group similar messages pref is enabled
+      prefsState.groupSimilar &&
       lastMessage.groupId === currentGroup &&
       areMessagesSimilar(lastMessage, newMessage)
     ) {
@@ -183,9 +183,8 @@ function addMessage(newMessage, state, filtersState, prefsState, uiState) {
   // proper message.
   const warningGroupType = getWarningGroupType(newMessage);
 
-  // If the preference for warning grouping is true, and the new message could be in a
-  // warning group.
-  if (prefsState.groupWarnings && warningGroupType !== null) {
+  // If the preference for grouping is true, and the new message could be in a warning group.
+  if (prefsState.groupSimilar && warningGroupType !== null) {
     const warningGroupMessageId = getParentWarningGroupMessageId(newMessage);
 
     // If there's no warning group for the type/innerWindowID yet
@@ -290,7 +289,7 @@ function addMessage(newMessage, state, filtersState, prefsState, uiState) {
   }
   state.mutableMessagesById.set(addedMessage.id, addedMessage);
 
-  if (newMessage.type === "trace") {
+  if (newMessage.type === "trace" || newMessage.type === "logPoint") {
     // We want the stacktrace to be open by default.
     state.messagesUiById.push(newMessage.id);
   } else if (isGroupType(newMessage.type)) {
@@ -660,10 +659,10 @@ function messages(
         frontsToRelease: [],
       };
 
-    case constants.WARNING_GROUPS_TOGGLE:
+    case constants.GROUP_SIMILAR_MESSAGES_TOGGLE:
       // There's no warningGroups, and the pref was set to false,
       // we don't need to do anything.
-      if (!prefsState.groupWarnings && state.warningGroupsById.size === 0) {
+      if (!prefsState.groupSimilar && state.warningGroupsById.size === 0) {
         return state;
       }
 
@@ -716,7 +715,7 @@ function messages(
         uiState,
         // If the user disabled warning groups, we want the messages to be sorted by their
         // timestamps.
-        forceTimestampSort: !prefsState.groupWarnings,
+        forceTimestampSort: !prefsState.groupSimilar,
       });
 
     case constants.MESSAGE_REMOVE:
@@ -837,7 +836,7 @@ function setVisibleMessages({
   maybeSortVisibleMessages(
     newState,
     // Only sort for warningGroups if the feature is enabled
-    prefsState.groupWarnings,
+    prefsState.groupSimilar,
     forceTimestampSort
   );
 
@@ -1705,7 +1704,7 @@ function shouldGroupWarningMessages(
   }
 
   // Only group if the preference is ON.
-  if (!prefsState.groupWarnings) {
+  if (!prefsState.groupSimilar) {
     return false;
   }
 

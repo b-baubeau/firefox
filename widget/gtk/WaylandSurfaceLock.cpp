@@ -14,29 +14,37 @@
 
 namespace mozilla::widget {
 
-WaylandSurfaceLock::WaylandSurfaceLock(RefPtr<WaylandSurface> aWaylandSurface) {
+WaylandSurfaceLock::WaylandSurfaceLock(RefPtr<WaylandSurface> aWaylandSurface,
+                                       bool aForceCommit) {
 #ifdef MOZ_WAYLAND
+  MOZ_DIAGNOSTIC_ASSERT(aWaylandSurface);
   mWaylandSurface = std::move(aWaylandSurface);
+  mForceCommit = aForceCommit;
   if (GdkIsWaylandDisplay()) {
-    MOZ_DIAGNOSTIC_ASSERT(mWaylandSurface);
-    // mSurface can be nullptr if we lock hidden MozContainer and
-    // that's correct, MozContainer is still locked.
     mSurface = mWaylandSurface->Lock(this);
   }
 #endif
 }
 
+#ifdef MOZ_WAYLAND
+void WaylandSurfaceLock::Commit() {
+  if (GdkIsWaylandDisplay()) {
+    mWaylandSurface->Commit(this, mForceCommit,
+                            /* flush display */ false);
+  }
+}
+#endif
+
 WaylandSurfaceLock::~WaylandSurfaceLock() {
 #ifdef MOZ_WAYLAND
   if (GdkIsWaylandDisplay()) {
-    mWaylandSurface->Commit(this, /* force commit */ false,
-                            /* flush display */ false);
+    Commit();
     mWaylandSurface->Unlock(&mSurface, this);
   }
 #endif
 }
 
-WaylandSurface* WaylandSurfaceLock::GetWaylandSurface() {
+WaylandSurface* WaylandSurfaceLock::GetWaylandSurface() const {
 #ifdef MOZ_WAYLAND
   return mWaylandSurface.get();
 #else

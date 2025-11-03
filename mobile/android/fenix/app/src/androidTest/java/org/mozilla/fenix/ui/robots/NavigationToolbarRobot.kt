@@ -9,37 +9,50 @@ package org.mozilla.fenix.ui.robots
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.ComposeTestRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions
 import androidx.test.espresso.action.ViewActions.longClick
-import androidx.test.espresso.assertion.ViewAssertions
+import androidx.test.espresso.action.ViewActions.replaceText
+import androidx.test.espresso.assertion.PositionAssertions.isCompletelyAbove
+import androidx.test.espresso.assertion.PositionAssertions.isPartiallyBelow
 import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.contrib.RecyclerViewActions
-import androidx.test.espresso.matcher.ViewMatchers
 import androidx.test.espresso.matcher.ViewMatchers.Visibility
 import androidx.test.espresso.matcher.ViewMatchers.hasDescendant
-import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
+import androidx.test.espresso.matcher.ViewMatchers.isCompletelyDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.withEffectiveVisibility
 import androidx.test.espresso.matcher.ViewMatchers.withId
-import androidx.test.espresso.matcher.ViewMatchers.withParent
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.By.textContains
 import androidx.test.uiautomator.UiSelector
 import androidx.test.uiautomator.Until
+import mozilla.components.compose.browser.toolbar.concept.BrowserToolbarTestTags.ADDRESSBAR_URL_BOX
 import org.hamcrest.CoreMatchers.allOf
 import org.junit.Assert.assertTrue
 import org.mozilla.fenix.R
 import org.mozilla.fenix.helpers.AppAndSystemHelper.registerAndCleanupIdlingResources
 import org.mozilla.fenix.helpers.Constants
 import org.mozilla.fenix.helpers.Constants.LONG_CLICK_DURATION
+import org.mozilla.fenix.helpers.Constants.RETRY_COUNT
 import org.mozilla.fenix.helpers.Constants.TAG
 import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
 import org.mozilla.fenix.helpers.HomeActivityComposeTestRule
 import org.mozilla.fenix.helpers.MatcherHelper.assertItemTextEquals
 import org.mozilla.fenix.helpers.MatcherHelper.assertUIObjectExists
+import org.mozilla.fenix.helpers.MatcherHelper.assertUIObjectIsGone
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithDescription
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResId
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdAndText
@@ -54,6 +67,10 @@ import org.mozilla.fenix.helpers.click
 import org.mozilla.fenix.helpers.ext.waitNotNull
 import org.mozilla.fenix.helpers.matchers.hasItemsCount
 import org.mozilla.fenix.tabstray.TabsTrayTestTag
+import mozilla.components.browser.menu.R as menuR
+import mozilla.components.browser.toolbar.R as toolbarR
+import mozilla.components.compose.browser.toolbar.R as composeToolbarR
+import mozilla.components.ui.tabcounter.R as tabcounterR
 
 /**
  * Implementation of Robot Pattern for the URL toolbar.
@@ -61,13 +78,13 @@ import org.mozilla.fenix.tabstray.TabsTrayTestTag
 class NavigationToolbarRobot {
     fun verifyUrl(url: String) {
         Log.i(TAG, "verifyUrl: Trying to verify toolbar text matches $url")
-        onView(withId(R.id.mozac_browser_toolbar_url_view)).check(matches(withText(url)))
+        onView(withId(toolbarR.id.mozac_browser_toolbar_url_view)).check(matches(withText(url)))
         Log.i(TAG, "verifyUrl: Verified toolbar text matches $url")
     }
 
     fun verifyTabButtonShortcutMenuItems() {
         Log.i(TAG, "verifyTabButtonShortcutMenuItems: Trying to verify tab counter shortcut options")
-        onView(withId(R.id.mozac_browser_menu_recyclerView))
+        onView(withId(menuR.id.mozac_browser_menu_recyclerView))
             .check(matches(hasDescendant(withText("Close tab"))))
             .check(matches(hasDescendant(withText("New private tab"))))
             .check(matches(hasDescendant(withText("New tab"))))
@@ -76,7 +93,7 @@ class NavigationToolbarRobot {
 
     fun verifyTabButtonShortcutMenuItemsForNormalHomescreen() {
         Log.i(TAG, "verifyTabButtonShortcutMenuItemsForNormalHomescreen: Trying to verify tab counter shortcut options")
-        onView(withId(R.id.mozac_browser_menu_recyclerView))
+        onView(withId(menuR.id.mozac_browser_menu_recyclerView))
             .check(matches(hasItemsCount(2)))
             .check(matches(hasDescendant(withText("New tab"))))
             .check(matches(hasDescendant(withText("New private tab"))))
@@ -85,44 +102,18 @@ class NavigationToolbarRobot {
 
     fun verifyTabButtonShortcutMenuItemsForPrivateHomescreen() {
         Log.i(TAG, "verifyTabButtonShortcutMenuItemsForPrivateHomescreen: Trying to verify tab counter shortcut options")
-        onView(withId(R.id.mozac_browser_menu_recyclerView))
+        onView(withId(menuR.id.mozac_browser_menu_recyclerView))
             .check(matches(hasItemsCount(2)))
             .check(matches(hasDescendant(withText("New tab"))))
             .check(matches(hasDescendant(withText("New private tab"))))
         Log.i(TAG, "verifyTabButtonShortcutMenuItemsForPrivateHomescreen: Verified tab counter shortcut options")
     }
 
-    fun verifyReaderViewDetected(visible: Boolean = false) {
-        Log.i(TAG, "verifyReaderViewDetected: Waiting for $waitingTime ms for reader view button to exist")
-        mDevice.findObject(
-            UiSelector()
-                .description("Reader view"),
-        ).waitForExists(waitingTime)
-        Log.i(TAG, "verifyReaderViewDetected: Waited for $waitingTime ms for reader view button to exist")
-        Log.i(TAG, "verifyReaderViewDetected: Trying to verify that the reader view button is visible")
-        onView(
-            allOf(
-                withParent(withId(R.id.mozac_browser_toolbar_page_actions)),
-                withContentDescription("Reader view"),
-            ),
-        ).check(
-            if (visible) {
-                matches(withEffectiveVisibility(ViewMatchers.Visibility.VISIBLE))
-            } else {
-                ViewAssertions.doesNotExist()
-            },
-        )
-        Log.i(TAG, "verifyReaderViewDetected: Verified that the reader view button is visible")
+    fun verifyReaderViewDetected(exists: Boolean = false) {
+        assertUIObjectExists(readerViewToggle(), exists = exists)
     }
 
     fun toggleReaderView() {
-        Log.i(TAG, "toggleReaderView: Waiting for $waitingTime ms for reader view button to exist")
-        mDevice.findObject(
-            UiSelector()
-                .resourceId("$packageName:id/mozac_browser_toolbar_page_actions"),
-        )
-            .waitForExists(waitingTime)
-        Log.i(TAG, "toggleReaderView: Waited for $waitingTime ms for reader view button to exist")
         Log.i(TAG, "toggleReaderView: Trying to click the reader view button")
         readerViewToggle().click()
         Log.i(TAG, "toggleReaderView: Clicked the reader view button")
@@ -180,9 +171,15 @@ class NavigationToolbarRobot {
     // New unified search UI selector
     fun verifySearchBarPlaceholder(text: String) {
         Log.i(TAG, "verifySearchBarPlaceholder: Waiting for $waitingTime ms for the toolbar to exist")
-        urlBar().waitForExists(waitingTime)
+        homeUrlBar().waitForExists(waitingTime)
         Log.i(TAG, "verifySearchBarPlaceholder: Waited for $waitingTime ms for the toolbar to exist")
-        assertItemTextEquals(urlBar(), expectedText = text)
+        assertItemTextEquals(homeUrlBar(), expectedText = text)
+    }
+
+    fun verifySearchBarPlaceholderWithComposableToolbar(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifySearchBarPlaceholderWithComposableToolbar: Trying to verify that the search bar place holder is \"Search or enter address\"")
+        composeTestRule.onNodeWithTag(ADDRESSBAR_URL_BOX).assert(hasContentDescription(" Search or enter address. Search or enter address"))
+        Log.i(TAG, "verifySearchBarPlaceholderWithComposableToolbar: Verified that the search bar place holder is \"Search or enter address\"")
     }
 
     // New unified search UI selector
@@ -190,6 +187,12 @@ class NavigationToolbarRobot {
         assertUIObjectExists(
             searchSelectorButton().getChild(UiSelector().descriptionStartsWith(engineName)),
         )
+
+    fun verifyDefaultSearchEngineWithComposableToolbar(composeTestRule: ComposeTestRule, engineName: String) {
+        Log.i(TAG, "verifyDefaultSearchEngineWithComposableToolbar: Trying to verify that default search engine is: $engineName is displayed")
+        composeTestRule.onNodeWithContentDescription(getStringResource(R.string.search_engine_selector_content_description, engineName)).assertIsDisplayed()
+        Log.i(TAG, "verifyDefaultSearchEngineWithComposableToolbar: Verified that default search engine is: $engineName is displayed")
+    }
 
     fun verifyTextSelectionOptions(vararg textSelectionOptions: String) {
         for (textSelectionOption in textSelectionOptions) {
@@ -205,6 +208,98 @@ class NavigationToolbarRobot {
             itemWithDescription("More options"),
             itemWithResId("$packageName:id/counter_box"),
         )
+    }
+
+    fun verifyTranslationButton(isPageTranslated: Boolean, originalLanguage: String = "", translatedLanguage: String = "") {
+        if (isPageTranslated) {
+            for (i in 1..RETRY_COUNT) {
+                Log.i(TAG, "verifyTranslationButton: Started try #$i")
+                try {
+                    assertUIObjectExists(itemWithDescription("Page translated from $originalLanguage to $translatedLanguage."))
+
+                    break
+                } catch (e: AssertionError) {
+                    Log.i(TAG, "verifyTranslationButton: AssertionError caught, executing fallback methods")
+                    navigationToolbar {
+                    }.openThreeDotMenu {
+                    }.refreshPage { }
+                }
+            }
+        } else {
+            assertUIObjectExists(itemWithDescription(getStringResource(R.string.browser_toolbar_translate)))
+        }
+    }
+
+    fun verifyReaderViewNavigationToolbarButton(isReaderViewEnabled: Boolean) {
+        if (isReaderViewEnabled) {
+            assertUIObjectExists(itemWithDescription(getStringResource(R.string.browser_menu_read_close)))
+        } else {
+            assertUIObjectExists(itemWithDescription(getStringResource(R.string.browser_menu_read)))
+        }
+    }
+
+    fun longTapNavButton(buttonDescription: String) {
+        Log.i(TAG, "longTapNavButton: Waiting to find the nav bar $buttonDescription button.")
+        mDevice.findObject(UiSelector().description("Back")).waitForExists(waitingTime)
+        Log.i(TAG, "longTapNavButton: Trying to long click the nav bar $buttonDescription button.")
+        mDevice.findObject(
+            By.desc(buttonDescription)
+                .enabled(true)
+                .hasAncestor(By.res("$packageName:id/navigation_bar")),
+        )
+            .click(LONG_CLICK_DURATION)
+        Log.i(TAG, "longTapNavButton: Long clicked the nav bar $buttonDescription button.")
+    }
+
+    fun verifyTabHistorySheetIsDisplayed(isDisplayed: Boolean) {
+        assertUIObjectExists(
+            itemWithResId("$packageName:id/tabHistoryRecyclerView"),
+            exists = isDisplayed,
+        )
+    }
+
+    fun verifyTabHistoryContainsWebsite(websiteUrl: String, isDisplayed: Boolean) {
+        assertUIObjectExists(
+            itemWithResIdAndText("$packageName:id/site_list_item", websiteUrl),
+            exists = isDisplayed,
+        )
+    }
+
+    // Verifies that the address bar is displayed separately, or merged with the navbar in landscape mode.
+    fun verifyAddressBarIsDisplayedSeparately(isSeparate: Boolean, isAtTop: Boolean) {
+        val addressBar = "$packageName:id/toolbar"
+        val navBar = "$packageName:id/navigation_bar"
+
+        if (isSeparate) {
+            assertUIObjectExists(itemWithResId(addressBar), itemWithResId(navBar))
+        } else {
+            assertUIObjectIsGone(itemWithResId(if (isAtTop) navBar else addressBar))
+            assertUIObjectExists(itemWithResId(if (isAtTop) addressBar else navBar))
+        }
+    }
+
+    fun verifyAddressBarPosition(isAtTop: Boolean) {
+        Log.i(TAG, "verifyAddressBarPosition: Trying to verify the toolbar address bar position is at the top: $isAtTop.")
+        onView(withId(R.id.toolbar)).check(
+            if (isAtTop) {
+                isCompletelyAbove(withId(R.id.engineView))
+            } else {
+                isPartiallyBelow(withId(R.id.engineView))
+            },
+        )
+        Log.i(TAG, "verifyAddressBarPosition: Verified the toolbar address bar position is at the top: $isAtTop.")
+    }
+
+    fun verifyNavBarBarPosition(isAtBottom: Boolean) {
+        Log.i(TAG, "verifyNavBarBarPosition: Trying to verify the toolbar navbar position is at the bottom: $isAtBottom.")
+        onView(allOf(withId(R.id.navigation_bar), isCompletelyDisplayed())).check(
+            if (isAtBottom) {
+                isPartiallyBelow(withId(R.id.engineView))
+            } else {
+                isCompletelyAbove(withId(R.id.engineView))
+            },
+        )
+        Log.i(TAG, "verifyNavBarBarPosition: Verified the toolbar navbar position is at the bottom: $isAtBottom.")
     }
 
     class Transition {
@@ -233,6 +328,25 @@ class NavigationToolbarRobot {
                 )
                 Log.i(TAG, "enterURLAndEnterToBrowser: Asserted that home screen layout or download button or the total cookie protection contextual hint exist")
             }
+
+            BrowserRobot().interact()
+            return BrowserRobot.Transition()
+        }
+
+        fun enterURLAndEnterToBrowserWithComposableToolbar(
+            composeTestRule: ComposeTestRule,
+            url: Uri,
+            interact: BrowserRobot.() -> Unit,
+        ): BrowserRobot.Transition {
+            Log.i(TAG, "enterURLAndEnterToBrowserWithComposableToolbar: Trying to click navigation toolbar")
+            composeTestRule.onAllNodesWithTag(ADDRESSBAR_URL_BOX).onLast().performClick()
+            Log.i(TAG, "enterURLAndEnterToBrowserWithComposableToolbar: Clicked navigation toolbar")
+            Log.i(TAG, "enterURLAndEnterToBrowserWithComposableToolbar: Trying to set toolbar text to: $url")
+            onView(withId(composeToolbarR.id.mozac_addressbar_search_query_input)).perform(replaceText(url.toString()))
+            Log.i(TAG, "enterURLAndEnterToBrowserWithComposableToolbar: Toolbar text was set to: $url")
+            Log.i(TAG, "enterURLAndEnterToBrowserWithComposableToolbar: Trying to press device enter button")
+            mDevice.pressEnter()
+            Log.i(TAG, "enterURLAndEnterToBrowserWithComposableToolbar: Pressed device enter button")
 
             BrowserRobot().interact()
             return BrowserRobot.Transition()
@@ -304,7 +418,7 @@ class NavigationToolbarRobot {
                     tabTrayButton().click()
                     Log.i(TAG, "openTabDrawer: Clicked the tabs tray button")
                     Log.i(TAG, "openTabDrawer: Trying to verify that the tabs tray exists")
-                    composeTestRule.onNodeWithTag(TabsTrayTestTag.tabsTray).assertExists()
+                    composeTestRule.onNodeWithTag(TabsTrayTestTag.TABS_TRAY).assertExists()
                     Log.i(TAG, "openTabDrawer: Verified that the tabs tray exists")
 
                     break
@@ -320,7 +434,7 @@ class NavigationToolbarRobot {
                 }
             }
             Log.i(TAG, "openTabDrawer: Trying to verify the tabs tray new tab FAB button exists")
-            composeTestRule.onNodeWithTag(TabsTrayTestTag.fab).assertExists()
+            composeTestRule.onNodeWithTag(TabsTrayTestTag.FAB).assertExists()
             Log.i(TAG, "openTabDrawer: Verified the tabs tray new tab FAB button exists")
 
             TabDrawerRobot(composeTestRule).interact()
@@ -400,7 +514,7 @@ class NavigationToolbarRobot {
             mDevice.waitForIdle(waitingTime)
             Log.i(TAG, "closeTabFromShortcutsMenu: Waited for device to be idle for $waitingTime ms")
             Log.i(TAG, "closeTabFromShortcutsMenu: Trying to click the \"Close tab\" button")
-            onView(withId(R.id.mozac_browser_menu_recyclerView))
+            onView(withId(menuR.id.mozac_browser_menu_recyclerView))
                 .perform(
                     RecyclerViewActions.actionOnItem<RecyclerView.ViewHolder>(
                         hasDescendant(
@@ -420,7 +534,7 @@ class NavigationToolbarRobot {
             mDevice.waitForIdle(waitingTime)
             Log.i(TAG, "openNewTabFromShortcutsMenu: Waited for device to be idle for $waitingTime ms")
             Log.i(TAG, "openNewTabFromShortcutsMenu: Trying to click the \"New tab\" button")
-            onView(withId(R.id.mozac_browser_menu_recyclerView))
+            onView(withId(menuR.id.mozac_browser_menu_recyclerView))
                 .perform(
                     RecyclerViewActions.actionOnItem<RecyclerView.ViewHolder>(
                         hasDescendant(
@@ -440,7 +554,7 @@ class NavigationToolbarRobot {
             mDevice.waitForIdle(waitingTime)
             Log.i(TAG, "openNewPrivateTabFromShortcutsMenu: Waited for device to be idle for $waitingTime ms")
             Log.i(TAG, "openNewPrivateTabFromShortcutsMenu: Trying to click the \"New private tab\" button")
-            onView(withId(R.id.mozac_browser_menu_recyclerView))
+            onView(withId(menuR.id.mozac_browser_menu_recyclerView))
                 .perform(
                     RecyclerViewActions.actionOnItem<RecyclerView.ViewHolder>(
                         hasDescendant(
@@ -469,6 +583,20 @@ class NavigationToolbarRobot {
             return SearchRobot.Transition()
         }
 
+        @OptIn(ExperimentalTestApi::class)
+        fun clickURLBarWithComposableToolbar(composeTestRule: ComposeTestRule, interact: SearchRobot.() -> Unit): SearchRobot.Transition {
+            Log.i(TAG, "clickURLBarWithComposableToolbar: Waiting for $waitingTime until the URL bar to exist")
+            composeTestRule.waitUntilAtLeastOneExists(hasTestTag(ADDRESSBAR_URL_BOX), waitingTime)
+            Log.i(TAG, "clickURLBarWithComposableToolbar: Waited for $waitingTime until the URL bar to exist")
+            Log.i(TAG, "clickURLBarWithComposableToolbar: Trying to click navigation toolbar")
+            composeTestRule.onNodeWithTag(ADDRESSBAR_URL_BOX).performClick()
+            Log.i(TAG, "clickURLBarWithComposableToolbar: Clicked navigation toolbar")
+            composeTestRule.waitForIdle()
+
+            SearchRobot().interact()
+            return SearchRobot.Transition()
+        }
+
         fun clickSearchSelectorButton(interact: SearchRobot.() -> Unit): SearchRobot.Transition {
             Log.i(TAG, "clickSearchSelectorButton: Waiting for $waitingTime ms for the search selector button to exist")
             searchSelectorButton().waitForExists(waitingTime)
@@ -476,6 +604,41 @@ class NavigationToolbarRobot {
             Log.i(TAG, "clickSearchSelectorButton: Trying to click the search selector button")
             searchSelectorButton().click()
             Log.i(TAG, "clickSearchSelectorButton: Clicked the search selector button")
+
+            SearchRobot().interact()
+            return SearchRobot.Transition()
+        }
+
+        fun clickTranslateButton(
+            composeTestRule: ComposeTestRule,
+            isPageTranslated: Boolean = false,
+            originalLanguage: String = "",
+            translatedLanguage: String = "",
+            interact: TranslationsRobot.() -> Unit,
+        ): TranslationsRobot.Transition {
+            if (isPageTranslated) {
+                Log.i(TAG, "clickTranslateButton: Trying to click the translate button")
+                itemWithDescription("Page translated from $originalLanguage to $translatedLanguage.").click()
+                Log.i(TAG, "clickTranslateButton: Clicked the translate button")
+            } else {
+                Log.i(TAG, "clickTranslateButton: Trying to click the translate button")
+                itemWithDescription(getStringResource(R.string.browser_toolbar_translate)).click()
+                Log.i(TAG, "clickTranslateButton: Clicked the translate button")
+            }
+
+            TranslationsRobot(composeTestRule).interact()
+            return TranslationsRobot.Transition(composeTestRule)
+        }
+
+        // New navbar design home screen search button
+        @OptIn(ExperimentalTestApi::class)
+        fun clickHomeScreenSearchButton(composeTestRule: ComposeTestRule, interact: SearchRobot.() -> Unit): SearchRobot.Transition {
+            Log.i(TAG, "clickHomeScreenSearchButton: Waiting for $waitingTime ms for the search button to exist.")
+            composeTestRule.waitUntilAtLeastOneExists(hasContentDescription("Search or enter address"))
+            Log.i(TAG, "clickHomeScreenSearchButton: Waited for $waitingTime ms for the search button to exist.")
+            Log.i(TAG, "clickHomeScreenSearchButton: Trying to click the nav bar search button.")
+            composeTestRule.onNodeWithContentDescription("Search or enter address").performClick()
+            Log.i(TAG, "clickHomeScreenSearchButton: Clicked the nav bar search button.")
 
             SearchRobot().interact()
             return SearchRobot.Transition()
@@ -501,20 +664,21 @@ fun openEditURLView() {
 }
 
 private fun urlBar() = mDevice.findObject(UiSelector().resourceId("$packageName:id/toolbar"))
+private fun homeUrlBar() = mDevice.findObject(UiSelector().resourceId("$packageName:id/toolbar_text"))
 private fun awesomeBar() =
     mDevice.findObject(UiSelector().resourceId("$packageName:id/mozac_browser_toolbar_edit_url_view"))
-private fun threeDotButton() = onView(withId(R.id.mozac_browser_toolbar_menu))
+private fun threeDotButton() = onView(withId(toolbarR.id.mozac_browser_toolbar_menu))
 private fun tabTrayButton() = onView(withId(R.id.tab_button))
 private fun tabsCounter() = onView(
     allOf(
-        withId(R.id.counter_root),
+        withId(tabcounterR.id.counter_root),
         withEffectiveVisibility(Visibility.VISIBLE),
     ),
 )
 private fun fillLinkButton() = onView(withId(R.id.fill_link_from_clipboard))
 private fun clearAddressBarButton() = itemWithResId("$packageName:id/mozac_browser_toolbar_clear_view")
 private fun readerViewToggle() =
-    onView(withParent(withId(R.id.mozac_browser_toolbar_page_actions)))
+    itemWithDescription(getStringResource(R.string.browser_menu_read))
 
 private fun searchSelectorButton() =
     mDevice.findObject(UiSelector().resourceId("$packageName:id/search_selector"))

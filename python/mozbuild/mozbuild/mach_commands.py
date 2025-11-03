@@ -35,7 +35,11 @@ from mozbuild.base import (
     MozbuildObject,
 )
 from mozbuild.base import MachCommandConditions as conditions
-from mozbuild.util import MOZBUILD_METRICS_PATH
+from mozbuild.util import (
+    MOZBUILD_METRICS_PATH,
+    ForwardingArgumentParser,
+    ensure_l10n_central,
+)
 
 here = os.path.abspath(os.path.dirname(__file__))
 
@@ -266,10 +270,18 @@ def cargo(
     if ret != 0:
         return ret
 
+    if command_context.substs.get("commtopsrcdir"):
+        # Thunderbird uses its own gkrust, located in its own workspace.
+        gkrust_path = "comm/rust/gkrust"
+        gtest_path = "comm/rust/gtest"
+    else:
+        gkrust_path = "toolkit/library/rust"
+        gtest_path = "toolkit/library/gtest/rust"
+
     # XXX duplication with `mach vendor rust`
     crates_and_roots = {
-        "gkrust": {"directory": "toolkit/library/rust", "library": True},
-        "gkrust-gtest": {"directory": "toolkit/library/gtest/rust", "library": True},
+        "gkrust": {"directory": gkrust_path, "library": True},
+        "gkrust-gtest": {"directory": gtest_path, "library": True},
         "geckodriver": {"directory": "testing/geckodriver", "library": False},
     }
 
@@ -331,9 +343,7 @@ def cargo(
             append_env["CARGO_NO_AUTO_ARG"] = "1"
         else:
             append_env["ADD_RUST_LTOABLE"] = (
-                "force-cargo-library-{s:s} force-cargo-program-{s:s}".format(
-                    s=cargo_command
-                )
+                f"force-cargo-library-{cargo_command:s} force-cargo-program-{cargo_command:s}"
             )
 
         ret = command_context._run_make(
@@ -458,7 +468,7 @@ def doctor(command_context, fix=False, verbose=False):
     )
 
 
-CLOBBER_CHOICES = {"objdir", "python", "gradle"}
+CLOBBER_CHOICES = {"objdir", "python", "gradle", "artifacts"}
 
 
 @Command(
@@ -493,6 +503,9 @@ def clobber(command_context, what, full=False):
 
     The `gradle` target will remove the "gradle" subdirectory of the object
     directory.
+
+    The `artifacts` target will remove cached artifact files from
+    ~/.mozbuild/package-frontend or $MOZBUILD_STATE_PATH/package-frontend.
 
     By default, the command clobbers the `objdir` and `python` targets.
     """
@@ -533,6 +546,14 @@ def clobber(command_context, what, full=False):
             raise
 
     if "python" in what:
+        topsrcdir = Path(command_context.topsrcdir)
+
+        def _pure_python_clean(srcdir: Path):
+            for file in srcdir.rglob("*.py[cod]"):
+                file.unlink()
+            for cache_dir in srcdir.rglob("__pycache__"):
+                shutil.rmtree(cache_dir, ignore_errors=True)
+
         if conditions.is_hg(command_context):
             cmd = [
                 "hg",
@@ -545,26 +566,20 @@ def clobber(command_context, what, full=False):
                 "-I",
                 "glob:**/__pycache__",
             ]
-        elif conditions.is_git(command_context):
+            ret = subprocess.call(cmd, cwd=topsrcdir)
+        elif conditions.is_git(command_context) or conditions.is_jj(command_context):
             cmd = ["git", "clean", "-d", "-f", "-x", "*.py[cdo]", "*/__pycache__/*"]
+            result = subprocess.run(cmd, cwd=topsrcdir, stderr=subprocess.DEVNULL)
+            # We assume the `jj` repo is a colocated `git` repo, if not, fall back to a pure python approach
+            if conditions.is_jj(command_context) and result.returncode != 0:
+                _pure_python_clean(topsrcdir)
         else:
-            cmd = ["find", ".", "-type", "f", "-name", "*.py[cdo]", "-delete"]
-            subprocess.call(cmd, cwd=command_context.topsrcdir)
-            cmd = [
-                "find",
-                ".",
-                "-type",
-                "d",
-                "-name",
-                "__pycache__",
-                "-empty",
-                "-delete",
-            ]
-        ret = subprocess.call(cmd, cwd=command_context.topsrcdir)
+            # If no supported vcs we use a pure python approach
+            _pure_python_clean(topsrcdir)
 
         # We'll keep this around to delete the legacy "_virtualenv" dir folders
         # so that people don't get confused if they see it and try to manipulate
-        # it but it has no effect.
+        # it, but it has no effect.
         shutil.rmtree(
             mozpath.join(command_context.topobjdir, "_virtualenvs"),
             ignore_errors=True,
@@ -586,6 +601,16 @@ def clobber(command_context, what, full=False):
         shutil.rmtree(
             mozpath.join(command_context.topobjdir, "gradle"), ignore_errors=True
         )
+
+    if "artifacts" in what:
+        from mach.util import get_state_dir
+
+        state_dir = Path(get_state_dir(specific_to_topsrcdir=False))
+        artifact_cache_dir = state_dir / "package-frontend"
+
+        if artifact_cache_dir.exists():
+            print(f"Removing artifact cache directory: {artifact_cache_dir}")
+            shutil.rmtree(artifact_cache_dir, ignore_errors=True)
 
     return ret
 
@@ -872,6 +897,29 @@ def join_ensure_dir(dir1, dir2):
     dest="enable_webrender",
     help="Enable the WebRender compositor in Gecko.",
 )
+@CommandArgument(
+    "--enable-inc-origin-init",
+    action="store_true",
+    default=False,
+    dest="enable_inc_origin_init",
+    help="Enable the incremental origin initialization in Gecko.",
+)
+@CommandArgumentGroup("filter sets")
+@CommandArgument(
+    "--filter-set",
+    default=None,
+    dest="filter_set",
+    type=str,
+    group="filter sets",
+    help="Use a predefined gtest filter (this overrides the gtest_filter).",
+)
+@CommandArgument(
+    "--list-filter-sets",
+    action="store_true",
+    dest="list_filter_sets",
+    group="filter sets",
+    help="List available predefined gtest filters.",
+)
 @CommandArgumentGroup("Android")
 @CommandArgument(
     "--package",
@@ -938,6 +986,9 @@ def gtest(
     list_tests,
     tbpl_parser,
     enable_webrender,
+    enable_inc_origin_init,
+    filter_set,
+    list_filter_sets,
     package,
     adb_path,
     device_serial,
@@ -975,6 +1026,15 @@ def gtest(
     if conditions.is_android(command_context):
         if jobs != 1:
             print("--jobs is not supported on Android and will be ignored")
+        if enable_inc_origin_init:
+            print(
+                "--enable-inc-origin-init is not supported on Android and will"
+                "be ignored"
+            )
+        if filter_set:
+            print("--filter-set is not supported on Android and will be ignored")
+        if list_filter_sets:
+            print("--list-filter-sets is not supported on Android and will be ignored")
         if debug or debugger or debugger_args:
             print("--debug options are not supported on Android and will be ignored")
         from mozrunner.devices.android_device import InstallIntent
@@ -1035,6 +1095,9 @@ def gtest(
 
     gtest_env["MOZ_RUN_GTEST"] = "True"
 
+    # For parity with CI mozharness test runner, provide Python path in an environment variable
+    gtest_env["PYTHON"] = sys.executable
+
     if shuffle:
         gtest_env["GTEST_SHUFFLE"] = "True"
 
@@ -1046,6 +1109,28 @@ def gtest(
         gtest_env["MOZ_ACCELERATED"] = "1"
     else:
         gtest_env["MOZ_WEBRENDER"] = "0"
+
+    if enable_inc_origin_init:
+        gtest_env["MOZ_ENABLE_INC_ORIGIN_INIT"] = "1"
+    else:
+        gtest_env["MOZ_ENABLE_INC_ORIGIN_INIT"] = "0"
+
+    if filter_set or list_filter_sets:
+        filter_sets_mod_path = os.path.join("testing", "gtest", "gtest_filter_sets.py")
+        load_source("gtest_filter_sets", filter_sets_mod_path)
+
+        import gtest_filter_sets
+
+        if filter_set:
+            gtest_filter_for_filter_set = gtest_filter_sets.get(filter_set)
+            if gtest_filter_for_filter_set:
+                gtest_env["GTEST_FILTER"] = gtest_filter_for_filter_set
+            else:
+                print("Unknown filter set.")
+                return 1
+        else:
+            gtest_filter_sets.list()
+            return 1
 
     if jobs == 1:
         return command_context.run_process(
@@ -1179,16 +1264,14 @@ def _print_package_name(command_context):
     if not os.path.exists(package_name_path):
         return
 
-    with open(package_name_path, "r") as f:
+    with open(package_name_path) as f:
         package_name = f.read().strip()
     package_path = mozpath.join(dist_path, package_name)
 
     if not os.path.exists(package_path):
         return
 
-    command_context.log(
-        logging.INFO, "package", {}, "Created package: {}".format(package_path)
-    )
+    command_context.log(logging.INFO, "package", {}, f"Created package: {package_path}")
 
 
 def _get_android_install_parser():
@@ -1222,7 +1305,7 @@ def setup_install_parser():
 @Command(
     "install",
     category="post-build",
-    conditions=[conditions.has_build],
+    conditions=[conditions.has_build_or_shell],
     parser=setup_install_parser,
     description="Install the package on the machine (or device in the case of Android).",
 )
@@ -1242,6 +1325,55 @@ def install(command_context, **kwargs):
             )
             == 0
         )
+    elif conditions.is_jsshell(command_context) and conditions.is_android_cpu(
+        command_context
+    ):
+        # Push a shell build to the phone.
+        # It would be nice to just use `ADBDevice``, but what's nice about the
+        # mozrunner android stuff is that it nicely will handle starting an emulator for you and
+        # doing the work there
+        from mozrunner.devices.android_device import get_android_device
+
+        [device, device_serial] = get_android_device(command_context)
+
+        if not device:
+            command_context.log(
+                logging.INFO, "install", {}, "No device found, aborting install"
+            )
+            return 1
+
+        command_context.log(
+            logging.INFO,
+            "install",
+            {},
+            "Installing shell binary and support libarary to /data/local/tmp",
+        )
+
+        # The path to the binary and libraries
+        distpath = command_context.topobjdir + "/dist/bin/"
+
+        # Don't need to push much.
+        paths_to_push = [distpath + "js", distpath + "libmozglue.so"]
+
+        # Push
+        for path in paths_to_push:
+            device.push(path, "/data/local/tmp")
+
+        command_context.log(
+            logging.INFO,
+            "install",
+            {},
+            "Install complete: find the binary in `/data/local/tmp` on the device",
+        )
+        command_context.log(
+            logging.INFO,
+            "install",
+            {},
+            "Run with /data/local/tmp/js on the device",
+        )
+
+        return 0
+
     else:
         ret = command_context._run_make(
             directory=".", target="install", ensure_exit_code=False
@@ -1254,7 +1386,7 @@ def install(command_context, **kwargs):
 
 def _get_android_run_parser():
     parser = argparse.ArgumentParser()
-    group = parser.add_argument_group("The compiled program")
+    group = parser.add_argument_group("Compiled Program Environment Options")
     group.add_argument(
         "--app",
         default="org.mozilla.geckoview_example",
@@ -1280,7 +1412,6 @@ def _get_android_run_parser():
         help="Path to Gecko profile, like /path/to/host/profile "
         "or /path/to/target/profile",
     )
-    group.add_argument("--url", default=None, help="URL to open")
     group.add_argument(
         "--aab",
         action="store_true",
@@ -1292,6 +1423,13 @@ def _get_android_run_parser():
         action="store_true",
         default=False,
         help="Do not try to install application on device before running "
+        "(default: False)",
+    )
+    group.add_argument(
+        "--no-uninstall",
+        action="store_true",
+        default=False,
+        help="Do not try to uninstall application on device before reinstalling"
         "(default: False)",
     )
     group.add_argument(
@@ -1348,20 +1486,16 @@ def _get_android_run_parser():
         default=False,
         help="Select an existing process to debug.",
     )
+
+    group = parser.add_argument_group("Compiled Program Options")
+    group.add_argument("url", nargs="?", default=None, help="URL to open")
+
     return parser
 
 
 def _get_jsshell_run_parser():
-    parser = argparse.ArgumentParser()
-    group = parser.add_argument_group("the compiled program")
-    group.add_argument(
-        "params",
-        nargs="...",
-        default=[],
-        help="Command-line arguments to be passed through to the program. Not "
-        "specifying a --profile or -P option will result in a temporary profile "
-        "being used.",
-    )
+    parser = ForwardingArgumentParser()
+    group = parser.add_argument_group("Compiled Program Environment Options")
 
     group = parser.add_argument_group("debugging")
     group.add_argument(
@@ -1390,20 +1524,21 @@ def _get_jsshell_run_parser():
         help=argparse.SUPPRESS,
     )
 
+    parser.add_forwarding_group(
+        title="Compiled Program Options",
+        dest="params",
+        help="Command-line arguments to be passed through to the program. "
+        "Omitting --profile or -P results in a temporary profile being used.",
+        forwarding_help="Display the program help.",
+    )
+
     return parser
 
 
 def _get_desktop_run_parser():
-    parser = argparse.ArgumentParser()
-    group = parser.add_argument_group("the compiled program")
-    group.add_argument(
-        "params",
-        nargs="...",
-        default=[],
-        help="Command-line arguments to be passed through to the program. Not "
-        "specifying a --profile or -P option will result in a temporary profile "
-        "being used.",
-    )
+
+    parser = ForwardingArgumentParser()
+    group = parser.add_argument_group("Compiled Program Environment Options")
     group.add_argument("--packaged", action="store_true", help="Run a packaged build.")
     group.add_argument(
         "--app", help="Path to executable to run (default: output of ./mach build)"
@@ -1458,7 +1593,7 @@ def _get_desktop_run_parser():
         "option.",
     )
 
-    group = parser.add_argument_group("debugging")
+    group = parser.add_argument_group("Debugging")
     group.add_argument(
         "--debug",
         action="store_true",
@@ -1505,6 +1640,13 @@ def _get_desktop_run_parser():
         "--show-dump-stats", action="store_true", help="Show stats when doing dumps."
     )
 
+    parser.add_forwarding_group(
+        title="Compiled Program Options",
+        dest="params",
+        help="Command-line arguments to be passed through to the program. "
+        "Omitting --profile or -P results in a temporary profile being used.",
+        forwarding_help="Display the program help.",
+    )
     return parser
 
 
@@ -1542,6 +1684,7 @@ def _run_android(
     url=None,
     aab=False,
     no_install=None,
+    no_uninstall=None,
     no_wait=None,
     fail_if_running=None,
     restart=None,
@@ -1552,18 +1695,20 @@ def _run_android(
     no_attach=False,
     use_existing_process=False,
 ):
+    from shlex import quote as shlex_quote
+
     from mozrunner.devices.android_device import (
         InstallIntent,
+        UninstallIntent,
         _get_device,
         metadata_for_app,
         verify_android_device,
     )
-    from six.moves import shlex_quote
 
     metadata = metadata_for_app(app)
 
     if not metadata.activity_name:
-        raise RuntimeError("Application not recognized: {}".format(app))
+        raise RuntimeError(f"Application not recognized: {app}")
 
     # If we want to debug an existing process, we implicitly do not want
     # to kill it and pave over its installation with a new one.
@@ -1577,10 +1722,11 @@ def _run_android(
         aab=aab,
         debugger=debug,
         install=InstallIntent.NO if no_install else InstallIntent.YES,
+        uninstall=UninstallIntent.NO if no_uninstall else UninstallIntent.YES,
     )
     device_serial = os.environ.get("DEVICE_SERIAL")
     if not device_serial:
-        print("No ADB devices connected.")
+        print("Unable to find ready Android device")
         return 1
 
     device = _get_device(command_context.substs, device_serial=device_serial)
@@ -1608,9 +1754,7 @@ def _run_android(
                 # Always /data/local/tmp, rather than `device.test_root`, because
                 # GeckoView only takes its configuration file from /data/local/tmp,
                 # and we want to follow suit.
-                target_profile = "/data/local/tmp/{}-profile".format(
-                    metadata.package_name
-                )
+                target_profile = f"/data/local/tmp/{metadata.package_name}-profile"
                 device.rm(target_profile, recursive=True, force=True)
                 device.push(host_profile, target_profile)
                 command_context.log(
@@ -1641,7 +1785,7 @@ def _run_android(
 
         extras = {}
         for i, e in enumerate(env):
-            extras["env{}".format(i)] = e
+            extras[f"env{i}"] = e
         if args:
             extras["args"] = " ".join(args)
 
@@ -1804,8 +1948,10 @@ def _run_android(
             # The app is waiting for jdb to attach and will not continue running
             # until we do so.
             def _jdb_ping(local_jdb_port):
+                java_bin_path = os.path.dirname(command_context.substs["JAVA"])
+                jdb_path = os.path.join(java_bin_path, "jdb")
                 jdb_process = subprocess.Popen(
-                    ["jdb", "-attach", "localhost:%d" % local_jdb_port],
+                    [jdb_path, "-attach", "localhost:%d" % local_jdb_port],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -2043,7 +2189,6 @@ def _run_desktop(
         prefs = {
             "browser.aboutConfig.showWarning": False,
             "browser.shell.checkDefaultBrowser": False,
-            "general.warnOnAboutConfig": False,
         }
         prefs.update(command_context._mach_context.settings.runprefs)
         prefs.update([p.split("=", 1) for p in setpref])
@@ -2322,7 +2467,7 @@ def repackage(command_context):
     help="Location of the templates used to generate the debian/ directory files",
 )
 @CommandArgument(
-    "--release-product",
+    "--product",
     type=str,
     required=True,
     help="The product being shipped. Used to disambiguate beta/devedition etc.",
@@ -2341,7 +2486,7 @@ def repackage_deb(
     version,
     build_number,
     templates,
-    release_product,
+    product,
     release_type,
 ):
     if not os.path.exists(input):
@@ -2365,7 +2510,7 @@ def repackage_deb(
         arch,
         version,
         build_number,
-        release_product,
+        product,
         release_type,
         FluentLocalization,
         FluentResourceLoader,
@@ -2406,7 +2551,7 @@ def repackage_deb(
     help="Location of the templates used to generate the debian/ directory files",
 )
 @CommandArgument(
-    "--release-product",
+    "--product",
     type=str,
     required=True,
     help="The product being shipped. Used to disambiguate beta/devedition etc.",
@@ -2419,7 +2564,7 @@ def repackage_deb_l10n(
     version,
     build_number,
     templates,
-    release_product,
+    product,
 ):
     for input_file in (input_xpi_file, input_tar_file):
         if not os.path.exists(input_file):
@@ -2440,7 +2585,102 @@ def repackage_deb_l10n(
         template_dir,
         version,
         build_number,
-        release_product,
+        product,
+    )
+
+
+@SubCommand(
+    "repackage",
+    "rpm",
+    description="Repackage a tar file into a .rpm for Linux",
+    virtualenv_name="repackage-desktop-file",
+)
+@CommandArgument(
+    "--input", "-i", type=str, required=True, help="Input tarfile filename"
+)
+@CommandArgument(
+    "--input-xpi-dir",
+    "-x",
+    type=str,
+    required=True,
+    help="Directory which contains the .xpi langpacks",
+)
+@CommandArgument(
+    "--output",
+    "-o",
+    type=str,
+    required=True,
+    help="Output directory for the .rpm files",
+)
+@CommandArgument("--arch", type=str, required=True, help="One of ['x86', 'x86_64']")
+@CommandArgument(
+    "--version",
+    type=str,
+    required=True,
+    help="The Firefox version used to create the installer",
+)
+@CommandArgument(
+    "--build-number",
+    type=str,
+    required=True,
+    help="The release's build number",
+)
+@CommandArgument(
+    "--templates",
+    type=str,
+    required=True,
+    help="Location of the templates used to generate the rpm/ directory files",
+)
+@CommandArgument(
+    "--product",
+    type=str,
+    required=True,
+    help="The product being shipped. Used to disambiguate beta/devedition etc.",
+)
+@CommandArgument(
+    "--release-type",
+    type=str,
+    required=True,
+    help="The release being shipped. Used to disambiguate nightly/try etc.",
+)
+def repackage_rpm(
+    command_context,
+    input,
+    input_xpi_dir,
+    output,
+    arch,
+    version,
+    build_number,
+    templates,
+    product,
+    release_type,
+):
+    if not os.path.exists(input):
+        print("Input file does not exist: %s" % input)
+        return 1
+
+    template_dir = os.path.join(
+        command_context.topsrcdir,
+        templates,
+    )
+
+    from fluent.runtime.fallback import FluentLocalization, FluentResourceLoader
+
+    from mozbuild.repackaging.rpm import repackage_rpm
+
+    repackage_rpm(
+        command_context.log,
+        input,
+        input_xpi_dir,
+        output,
+        template_dir,
+        arch,
+        version,
+        build_number,
+        product,
+        release_type,
+        FluentLocalization,
+        FluentResourceLoader,
     )
 
 
@@ -2916,6 +3156,12 @@ def repackage_mar(command_context, input, mar, output, arch, mar_channel_id):
     action="store_true",
     help="Prepare everything but stop before actually calling snapcraft. Useful for debugging generated YAML definition.",
 )
+@CommandArgument(
+    "--wmclass",
+    type=str,
+    required=False,
+    help="The StartupWMClass entry key for the desktop file.",
+)
 def repackage_snap(
     command_context,
     snapcraft=None,
@@ -2928,6 +3174,7 @@ def repackage_snap(
     clean=False,
     install=False,
     dry_run=False,
+    wmclass=None,
 ):
     from mozfile import which
 
@@ -3157,7 +3404,7 @@ def repackage_snap_install(command_context, snap_file, snap_name, sudo=None):
         logging.INFO,
         "repackage-snap-install-howto-run",
         {},
-        "Example usage: snap run {}".format(snap_name),
+        f"Example usage: snap run {snap_name}",
     )
 
     return 0
@@ -3166,15 +3413,15 @@ def repackage_snap_install(command_context, snap_file, snap_name, sudo=None):
 @SubCommand(
     "repackage",
     "desktop-file",
-    description="Prepare a firefox.desktop file",
+    description="Prepare a firefox.desktop file for snap",
     virtualenv_name="repackage-desktop-file",
 )
 @CommandArgument("--output", type=str, required=True, help="Output desktop file")
 @CommandArgument(
     "--flavor",
     type=str,
-    required=True,
-    choices=["snap", "flatpak"],
+    required=False,
+    choices=["snap"],
     help="Desktop file flavor to generate.",
 )
 @CommandArgument(
@@ -3189,53 +3436,30 @@ def repackage_snap_install(command_context, snap_file, snap_name, sudo=None):
     required=True,
     help="The release being shipped. Used to disambiguate nightly/try etc.",
 )
+@CommandArgument(
+    "--wmclass",
+    type=str,
+    required=False,
+    help="The StartupWMClass entry key for the desktop file.",
+)
 def repackage_desktop_file(
     command_context,
     output,
     flavor,
     release_product,
     release_type,
+    wmclass,
 ):
-    desktop = None
-    if flavor == "flatpak":
-        from fluent.runtime.fallback import FluentLocalization, FluentResourceLoader
+    from mozbuild.repackaging.snapcraft_transform import (
+        SnapDesktopFile,
+    )
 
-        from mozbuild.repackaging.desktop_file import generate_browser_desktop_entry
-
-        # This relies in existing build variables usage inherited from the
-        # debian repackage code that serves the same purpose on Flatpak, so
-        # it is just directly re-used here.
-        build_variables = {
-            "DEB_PKG_NAME": release_product,
-            "DBusActivatable": "false",
-            "Icon": "org.mozilla.firefox",
-            "StartupWMClass": release_product,
-        }
-
-        desktop = "\n".join(
-            generate_browser_desktop_entry(
-                command_context.log,
-                build_variables,
-                release_product,
-                release_type,
-                FluentLocalization,
-                FluentResourceLoader,
-            )
-        )
-
-    if flavor == "snap":
-        from mozbuild.repackaging.snapcraft_transform import (
-            SnapDesktopFile,
-        )
-
-        desktop = SnapDesktopFile(
-            command_context.log, appname=release_product, branchname=release_type
-        ).repack()
-
-    if desktop is None:
-        raise NotImplementedError(
-            f"Couldn't generate a desktop file. Unknown flavor: {flavor}"
-        )
+    desktop = SnapDesktopFile(
+        command_context.log,
+        appname=release_product,
+        branchname=release_type,
+        wmclass=wmclass,
+    ).repack()
 
     with open(output, "w") as desktop_file:
         desktop_file.write(desktop)
@@ -3277,6 +3501,8 @@ def package_l10n(command_context, verbose=False, locales=[]):
         "MOZ_CHROME_MULTILOCALE": " ".join(locales),
     }
 
+    ensure_l10n_central(command_context)
+
     command_context.log(
         logging.INFO,
         "package-multi-locale",
@@ -3285,32 +3511,12 @@ def package_l10n(command_context, verbose=False, locales=[]):
     )
     command_context._run_make(
         directory=command_context.topobjdir,
-        target=["chrome-{}".format(locale) for locale in locales],
+        target=[f"chrome-{locale}" for locale in locales],
         append_env=append_env,
         pass_thru=False,
         print_directory=False,
         ensure_exit_code=True,
     )
-
-    if command_context.substs["MOZ_BUILD_APP"] == "mobile/android":
-        command_context.log(
-            logging.INFO,
-            "package-multi-locale",
-            {},
-            "Invoking `mach android assemble-app`",
-        )
-        command_context.run_process(
-            [
-                sys.executable,
-                mozpath.join(command_context.topsrcdir, "mach"),
-                "android",
-                "assemble-app",
-            ],
-            append_env=append_env,
-            pass_thru=True,
-            ensure_exit_code=True,
-            cwd=mozpath.join(command_context.topsrcdir),
-        )
 
     if command_context.substs["MOZ_BUILD_APP"] == "browser":
         command_context.log(
@@ -3377,6 +3583,159 @@ def package_l10n(command_context, verbose=False, locales=[]):
     return 0
 
 
+def run_mach(command_context, cmd, **kwargs):
+    return command_context._mach_context.commands.dispatch(
+        cmd, command_context._mach_context, **kwargs
+    )
+
+
+@Command(
+    "repackage-single-locales",
+    category="post-build",
+    description="Repackage single-locale versions of the built product "
+    "for distribution as APKs, DMGs, etc.",
+)
+@CommandArgument(
+    "--locales",
+    metavar="LOCALES",
+    nargs="+",
+    required=True,
+    help="List of locales to repackage",
+)
+@CommandArgument(
+    "--verbose", action="store_true", help="Log informative status messages."
+)
+@CommandArgument(
+    "--dest",
+    default=None,
+    help="Destination directory to populate with localized artifacts; "
+    + "default: UPLOAD_PATH environment variable if set; '$topobjdir/dist/repackage-single-locales' if not set",
+)
+def repackage_single_locales(command_context, verbose=False, locales=[], dest=None):
+    if "RecursiveMake" not in command_context.substs["BUILD_BACKENDS"]:
+        print(
+            "Artifact builds do not support localization. "
+            "If you know what you are doing, you can use:\n"
+            "ac_add_options --disable-compile-environment\n"
+            "export BUILD_BACKENDS=FasterMake,RecursiveMake\n"
+            "in your mozconfig."
+        )
+        return 1
+
+    if not dest:
+        dest = os.environ.get(
+            "UPLOAD_PATH",
+            mozpath.join(command_context.topobjdir, "dist", "repackage-single-locales"),
+        )
+    dest = os.path.abspath(dest)
+
+    locales = sorted(locale for locale in locales if locale != "en-US")
+
+    append_env = {
+        # Simple as possible, please!
+        "MOZ_SIMPLE_PACKAGE_NAME": "target",
+    }
+    if not command_context.substs.get("MOZ_AUTOMATION") and sys.platform == "darwin":
+        # On macOS DMG packaging is slow to work with.
+        append_env["MOZ_PKG_FORMAT"] = "TAR"
+
+    ensure_l10n_central(command_context)
+
+    command_context.log(
+        logging.INFO,
+        "repackage-single-locales",
+        {"locales": locales},
+        "Processing chrome Gecko resources for locales {locales}",
+    )
+
+    def line_handler(line):
+        command_context.log(
+            logging.INFO,
+            "repackage-single-locales",
+            {"line": line},
+            "export> {line}",
+        )
+
+    command_context.run_process(
+        [
+            sys.executable,
+            mozpath.join(command_context.topsrcdir, "mach"),
+            "--log-no-times",
+            "build",
+            "export",
+        ]
+        + (["-v"] if verbose else []),
+        append_env=append_env,
+        pass_thru=False,
+        ensure_exit_code=True,
+        line_handler=line_handler,
+    )
+
+    for locale in locales:
+        command_context.log(
+            logging.INFO,
+            "repackage-single-locales",
+            {"locale": locale},
+            "Repackaging locale {locale}",
+        )
+
+        def line_handler(line):
+            command_context.log(
+                logging.INFO,
+                "repackage-single-locales",
+                {"locale": locale, "line": line},
+                "{locale}> {line}",
+            )
+
+        command_context.run_process(
+            [
+                sys.executable,
+                mozpath.join(command_context.topsrcdir, "mach"),
+                "--log-no-times",
+                "configure",
+                f"--enable-ui-locale={locale}",
+            ],
+            append_env=append_env,
+            pass_thru=False,
+            ensure_exit_code=True,
+            line_handler=line_handler,
+        )
+
+        command_context.run_process(
+            [
+                sys.executable,
+                mozpath.join(command_context.topsrcdir, "mach"),
+                "--log-no-times",
+                "build",
+            ]
+            + (["-v"] if verbose else [])
+            + [
+                f"installers-{locale}",
+            ],
+            append_env=append_env,
+            pass_thru=False,
+            ensure_exit_code=True,
+            line_handler=line_handler,
+        )
+
+        append_env["UPLOAD_PATH"] = mozpath.join(dest, locale)
+
+        command_context._run_make(
+            directory=os.path.join(command_context.topobjdir),
+            target=["upload", f"AB_CD={locale}"],
+            append_env=append_env,
+            pass_thru=False,
+            print_directory=False,
+            ensure_exit_code=True,
+            silent=not verbose,
+            # We do our own logging.
+            log=False,
+            line_handler=line_handler,
+        )
+
+    return 0
+
+
 def _prepend_debugger_args(args, debugger, debugger_args):
     """
     Given an array with program arguments, prepend arguments to run it under a
@@ -3418,3 +3777,69 @@ def _prepend_debugger_args(args, debugger, debugger_args):
     # Prepend the debugger args.
     args = [debuggerInfo.path] + debuggerInfo.args + args
     return args
+
+
+@SubCommand(
+    "repackage",
+    "flatpak",
+    description="Repackage a tar file into a flatpak",
+    virtualenv_name="repackage-desktop-file",
+)
+@CommandArgument("--input", "-i", type=str, required=True, help="Input filename")
+@CommandArgument("--output", "-o", type=str, required=True, help="Output filename")
+@CommandArgument("--name", type=str, required=True, help="flatpak package name")
+@CommandArgument("--arch", type=str, required=True, help="flatpak architecture")
+@CommandArgument("--version", type=str, required=True, help="package version")
+@CommandArgument("--product", type=str, required=True, help="release product")
+@CommandArgument(
+    "--release-type",
+    type=str,
+    required=True,
+    help="The release being shipped. Used to disambiguate nightly/try etc.",
+)
+@CommandArgument(
+    "--flatpak-branch",
+    type=str,
+    required=True,
+    help="flatpak branch",
+)
+@CommandArgument(
+    "--template-dir", type=str, required=True, help="path to template directory"
+)
+@CommandArgument(
+    "--langpack-pattern",
+    type=str,
+    help="shell pattern matching language packs to include in the flatpak",
+)
+def repackage_flatpak(
+    command_context,
+    input,
+    output,
+    name,
+    arch,
+    version,
+    product,
+    release_type,
+    flatpak_branch,
+    template_dir,
+    langpack_pattern,
+):
+    if not os.path.exists(input):
+        print("Input file does not exist: %s" % input)
+        return 1
+
+    from mozbuild.repackaging.flatpak import repackage_flatpak
+
+    repackage_flatpak(
+        command_context.log,
+        input,
+        output,
+        arch,
+        version,
+        product,
+        release_type,
+        name,
+        flatpak_branch,
+        template_dir,
+        langpack_pattern,
+    )

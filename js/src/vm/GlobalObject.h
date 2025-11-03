@@ -21,6 +21,9 @@
 #include "jstypes.h"
 #include "NamespaceImports.h"
 
+#ifdef JS_HAS_INTL_API
+#  include "builtin/intl/GlobalIntlData.h"
+#endif
 #include "gc/AllocKind.h"
 #include "js/CallArgs.h"
 #include "js/Class.h"
@@ -59,10 +62,6 @@ class PlainObject;
 class PropertyIteratorObject;
 class RegExpStatics;
 class SetObject;
-
-namespace gc {
-class FinalizationRegistryGlobalData;
-}  // namespace gc
 
 // Fixed slot capacities for PlainObjects. The global has a cached Shape for
 // PlainObject with default prototype for each of these values.
@@ -143,7 +142,9 @@ class GlobalObjectData {
     AsyncIteratorHelperProto,
     SegmentsProto,
     SegmentIteratorProto,
-
+#ifdef NIGHTLY_BUILD
+    IteratorRangeProto,
+#endif
     Limit
   };
   using ProtoArray = mozilla::EnumeratedArray<ProtoKind, GCPtr<JSObject*>,
@@ -163,9 +164,6 @@ class GlobalObjectData {
   // may also be cached on the normal intrinsics holder for `GetIntrinsic`.
   GCPtr<NativeObject*> intrinsicsHolder;
   GCPtr<NativeObject*> computedIntrinsicsHolder;
-
-  // Cache used to optimize certain for-of operations.
-  GCPtr<NativeObject*> forOfPICChain;
 
   // List of source URLs for this realm. This is used by the debugger.
   GCPtr<ArrayObject*> sourceURLsHolder;
@@ -200,8 +198,16 @@ class GlobalObjectData {
   // Shape for BoundFunctionObject with %Function.prototype% as proto.
   GCPtr<SharedShape*> boundFunctionShapeWithDefaultProto;
 
+  // Shape for RegExpObject with %RegExp.prototype% as proto.
+  GCPtr<SharedShape*> regExpShapeWithDefaultProto;
+
   // Global state for regular expressions.
   RegExpRealm regExpRealm;
+
+#ifdef JS_HAS_INTL_API
+  // Cache Intl formatters.
+  intl::GlobalIntlData globalIntlData;
+#endif
 
   GCPtr<ArgumentsObject*> mappedArgumentsTemplate;
   GCPtr<ArgumentsObject*> unmappedArgumentsTemplate;
@@ -216,8 +222,6 @@ class GlobalObjectData {
   // Lazily initialized script source object to use for scripts cloned from the
   // self-hosting stencil.
   GCPtr<ScriptSourceObject*> selfHostingScriptSource;
-
-  UniquePtr<gc::FinalizationRegistryGlobalData> finalizationRegistryData;
 
   // The number of times that one of the following has occurred:
   // 1. A property of this GlobalObject is deleted.
@@ -263,8 +267,10 @@ class GlobalObject : public NativeObject {
                 "GlobalObjectData should be stored in a fixed slot for "
                 "performance reasons");
 
+ public:
   using ProtoKind = GlobalObjectData::ProtoKind;
 
+ private:
   GlobalObjectData* maybeData() {
     Value v = getReservedSlot(GLOBAL_DATA_SLOT);
     return static_cast<GlobalObjectData*>(v.toPrivate());
@@ -279,10 +285,11 @@ class GlobalObject : public NativeObject {
 
   void initBuiltinProto(ProtoKind kind, JSObject* proto) {
     MOZ_ASSERT(proto);
-    // Catch double-initialization; however if this is too much of a burden due
-    // to OOM handling it could be removed.
-    MOZ_ASSERT(!hasBuiltinProto(kind));
-    data().builtinProtos[kind].init(proto);
+    // Use set, as it's possible to construct oomTest test
+    // cases where the proto is already initialized.
+    //
+    // See Bugs 1969353 and 1928852.
+    data().builtinProtos[kind].set(proto);
   }
 
   void setBuiltinProto(ProtoKind kind, JSObject* proto) {
@@ -292,9 +299,6 @@ class GlobalObject : public NativeObject {
 
   bool hasBuiltinProto(ProtoKind kind) const {
     return bool(data().builtinProtos[kind]);
-  }
-  JSObject* maybeBuiltinProto(ProtoKind kind) const {
-    return data().builtinProtos[kind];
   }
   JSObject& getBuiltinProto(ProtoKind kind) const {
     MOZ_ASSERT(hasBuiltinProto(kind));
@@ -383,10 +387,22 @@ class GlobalObject : public NativeObject {
     return data().builtinConstructors[protoKey].constructor;
   }
 
+  template <typename T>
+  T* maybeGetConstructor(JSProtoKey protoKey) const {
+    JSObject* ctor = maybeGetConstructor(protoKey);
+    return ctor ? &ctor->as<T>() : nullptr;
+  }
+
   JSObject* maybeGetPrototype(JSProtoKey protoKey) const {
     MOZ_ASSERT(JSProto_Null < protoKey);
     MOZ_ASSERT(protoKey < JSProto_LIMIT);
     return data().builtinConstructors[protoKey].prototype;
+  }
+
+  template <typename T>
+  T* maybeGetPrototype(JSProtoKey protoKey) const {
+    JSObject* proto = maybeGetPrototype(protoKey);
+    return proto ? &proto->as<T>() : nullptr;
   }
 
   static bool maybeResolveGlobalThis(JSContext* cx,
@@ -580,24 +596,6 @@ class GlobalObject : public NativeObject {
     return &global->getPrototype(JSProto_BigInt);
   }
 
-#ifdef ENABLE_RECORD_TUPLE
-  static JSObject* getOrCreateRecordPrototype(JSContext* cx,
-                                              Handle<GlobalObject*> global) {
-    if (!ensureConstructor(cx, global, JSProto_Record)) {
-      return nullptr;
-    }
-    return &global->getPrototype(JSProto_Record);
-  }
-
-  static JSObject* getOrCreateTuplePrototype(JSContext* cx,
-                                             Handle<GlobalObject*> global) {
-    if (!ensureConstructor(cx, global, JSProto_Tuple)) {
-      return nullptr;
-    }
-    return &global->getPrototype(JSProto_Tuple);
-  }
-#endif
-
   static JSObject* getOrCreatePromisePrototype(JSContext* cx,
                                                Handle<GlobalObject*> global) {
     if (!ensureConstructor(cx, global, JSProto_Promise)) {
@@ -746,6 +744,10 @@ class GlobalObject : public NativeObject {
                                            Handle<GlobalObject*> global);
 
  public:
+  JSObject* maybeBuiltinProto(ProtoKind kind) const {
+    return data().builtinProtos[kind];
+  }
+
   NativeObject* maybeGetIteratorPrototype() {
     if (!hasPrototype(JSProto_Iterator)) {
       return nullptr;
@@ -776,6 +778,11 @@ class GlobalObject : public NativeObject {
 
   static JSObject* getOrCreateRegExpStringIteratorPrototype(
       JSContext* cx, Handle<GlobalObject*> global);
+
+#ifdef NIGHTLY_BUILD
+  static JSObject* getOrCreateIteratorRangePrototype(
+      JSContext* cx, Handle<GlobalObject*> global);
+#endif
 
   void setGeneratorObjectPrototype(JSObject* obj) {
     setBuiltinProto(ProtoKind::GeneratorObjectProto, obj);
@@ -984,6 +991,10 @@ class GlobalObject : public NativeObject {
 
   RegExpRealm& regExpRealm() { return data().regExpRealm; }
 
+#ifdef JS_HAS_INTL_API
+  intl::GlobalIntlData& globalIntlData() { return data().globalIntlData; }
+#endif
+
   // Infallibly test whether the given value is the eval function for this
   // global.
   bool valueIsEval(const Value& val);
@@ -1039,10 +1050,6 @@ class GlobalObject : public NativeObject {
     return realm()->getDebuggers(nogc);
   }
   bool hasDebuggers() const { return realm()->hasDebuggers(); }
-
-  inline NativeObject* getForOfPICObject() { return data().forOfPICChain; }
-  static NativeObject* getOrCreateForOfPICObject(JSContext* cx,
-                                                 Handle<GlobalObject*> global);
 
   JSObject* maybeWindowProxy() const { return data().windowProxy; }
 
@@ -1115,16 +1122,18 @@ class GlobalObject : public NativeObject {
     data().boundFunctionShapeWithDefaultProto = shape;
   }
 
+  SharedShape* maybeRegExpShapeWithDefaultProto() const {
+    return data().regExpShapeWithDefaultProto;
+  }
+  void setRegExpShapeWithDefaultProto(SharedShape* shape) {
+    data().regExpShapeWithDefaultProto = shape;
+  }
+
   static PropertyIteratorObject* getOrCreateEmptyIterator(JSContext* cx);
 
   // Returns an object that represents the realm, used by embedder.
   static JSObject* getOrCreateRealmKeyObject(JSContext* cx,
                                              Handle<GlobalObject*> global);
-
-  gc::FinalizationRegistryGlobalData* getOrCreateFinalizationRegistryData();
-  gc::FinalizationRegistryGlobalData* maybeFinalizationRegistryData() const {
-    return data().finalizationRegistryData.get();
-  }
 
   static size_t offsetOfGlobalDataSlot() {
     return getFixedSlotOffset(GLOBAL_DATA_SLOT);
@@ -1185,6 +1194,24 @@ JSObject* GenericCreatePrototype(JSContext* cx, JSProtoKey key) {
       InheritanceProtoKeyForStandardClass(key) == JSProto_Object,
       "subclasses (of anything but Object) can't use GenericCreatePrototype");
   return GlobalObject::createBlankPrototype(cx, cx->global(), &T::protoClass_);
+}
+
+// Which object(s) should be marked as having a RealmFuse property in
+// GenericFinishInit.
+enum class WhichHasRealmFuseProperty {
+  Proto,
+  ProtoAndCtor,
+};
+
+template <WhichHasRealmFuseProperty FuseProperty>
+inline bool GenericFinishInit(JSContext* cx, HandleObject ctor,
+                              HandleObject proto) {
+  if constexpr (FuseProperty == WhichHasRealmFuseProperty::ProtoAndCtor) {
+    if (!JSObject::setHasRealmFuseProperty(cx, ctor)) {
+      return false;
+    }
+  }
+  return JSObject::setHasRealmFuseProperty(cx, proto);
 }
 
 inline JSProtoKey StandardProtoKeyOrNull(const JSObject* obj) {

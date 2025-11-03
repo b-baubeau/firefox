@@ -80,13 +80,25 @@ function ToolboxHostManager(commands, hostType, hostOptions) {
   this.eventController = new AbortController();
   this.host = this.createHost(hostType, hostOptions);
   this.hostType = hostType;
+  // List of event which are collected when a new host is created for a popup
+  // from `switchHostToTab` method.
+  this.collectPendingMessages = null;
   this.setMinWidthWithZoom = this.setMinWidthWithZoom.bind(this);
   this._onMessage = this._onMessage.bind(this);
   Services.prefs.addObserver(ZOOM_VALUE_PREF, this.setMinWidthWithZoom);
 }
 
 ToolboxHostManager.prototype = {
-  async create(toolId) {
+  /**
+   * Create a Toolbox
+   *
+   * @param {String} toolId
+   *        The id of the tool to show
+   * @param {Object} toolOptions
+   *        Options that will be passed to the tool init function
+   * @returns {Toolbox}
+   */
+  async create(toolId, toolOptions) {
     await this.host.create();
     if (this.currentTab) {
       this.hostPerTab.set(this.currentTab, this.host);
@@ -99,13 +111,14 @@ ToolboxHostManager.prototype = {
       { signal: this.eventController.signal }
     );
 
-    const toolbox = new Toolbox(
-      this.commands,
-      toolId,
-      this.host.type,
-      this.host.frame.contentWindow,
-      this.frameId
-    );
+    const toolbox = new Toolbox({
+      commands: this.commands,
+      selectedTool: toolId,
+      selectedToolOptions: toolOptions,
+      hostType: this.host.type,
+      contentWindow: this.host.frame.contentWindow,
+      frameId: this.frameId,
+    });
     toolbox.once("destroyed", this._onToolboxDestroyed.bind(this));
 
     // Prevent reloading the toolbox when loading the tools in a tab
@@ -159,6 +172,10 @@ ToolboxHostManager.prototype = {
     // Toolbox document is still chrome and disallow identifying message
     // origin via event.source as it is null. So use a custom id.
     if (msg.frameId != this.frameId) {
+      return;
+    }
+    if (this.collectPendingMessages) {
+      this.collectPendingMessages.push(event);
       return;
     }
     switch (msg.name) {
@@ -267,6 +284,12 @@ ToolboxHostManager.prototype = {
 
     // change toolbox document's parent to the new host
     newIframe.swapFrameLoaders(iframe);
+
+    // swapFrameLoaders ends up disabling the new frame activeness,
+    // so ensure we set the expected state at the end of this method
+    iframe.docShellIsActive = false;
+    newIframe.docShellIsActive = true;
+
     if (destroyPreviousHost) {
       this.destroyHost();
     }
@@ -277,7 +300,6 @@ ToolboxHostManager.prototype = {
     ) {
       Services.prefs.setCharPref(PREVIOUS_HOST, this.hostType);
     }
-
     this.host = newHost;
     if (this.currentTab) {
       this.hostPerTab.set(this.currentTab, newHost);
@@ -329,7 +351,15 @@ ToolboxHostManager.prototype = {
         newHost.frame.swapFrameLoaders(this.host.frame);
         this.host = newHost;
       } else {
+        // Ensure collecting any message sent by the toolbox in order to emit them
+        // on the newly created host, which is created asynchronously
+        const pendingMessages = [];
+        this.collectPendingMessages = pendingMessages;
         await this.switchHost(this.hostType, false);
+        this.collectPendingMessages = null;
+        for (const message of pendingMessages) {
+          this._onMessage(message);
+        }
       }
       previousTab.addEventListener(
         "TabSelect",

@@ -25,14 +25,6 @@ bool DataChannelInterface::ordered() const {
   return false;
 }
 
-uint16_t DataChannelInterface::maxRetransmitTime() const {
-  return 0;
-}
-
-uint16_t DataChannelInterface::maxRetransmits() const {
-  return 0;
-}
-
 std::optional<int> DataChannelInterface::maxRetransmitsOpt() const {
   return std::nullopt;
 }
@@ -58,15 +50,15 @@ uint64_t DataChannelInterface::MaxSendQueueSize() {
 }
 
 // TODO(tommi): Remove method once downstream implementations have been removed.
-bool DataChannelInterface::Send(const DataBuffer& buffer) {
+bool DataChannelInterface::Send(const DataBuffer& /* buffer */) {
   RTC_DCHECK_NOTREACHED();
   return false;
 }
 
 // TODO(tommi): Remove implementation once method is pure virtual.
 void DataChannelInterface::SendAsync(
-    DataBuffer buffer,
-    absl::AnyInvocable<void(RTCError) &&> on_complete) {
+    DataBuffer /* buffer */,
+    absl::AnyInvocable<void(RTCError) &&> /* on_complete */) {
   RTC_DCHECK_NOTREACHED();
 }
 

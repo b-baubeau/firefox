@@ -51,6 +51,7 @@
 #include "gfxFontEntry.h"
 #include "gfxFontFeatures.h"
 
+class FontVisibilityProvider;
 class gfxContext;
 class gfxGraphiteShaper;
 class gfxHarfBuzzShaper;
@@ -102,7 +103,8 @@ struct gfxFontStyle {
 #ifdef XP_WIN
                bool aAllowForceGDIClassic,
 #endif
-               bool aWeightSynthesis, bool aStyleSynthesis,
+               bool aWeightSynthesis,
+               mozilla::StyleFontSynthesisStyle aStyleSynthesis,
                bool aSmallCapsSynthesis, bool aPositionSynthesis,
                mozilla::StyleFontLanguageOverride aLanguageOverride);
   // Features are composed of (1) features from style rules (2) features
@@ -198,7 +200,7 @@ struct gfxFontStyle {
 
   // Whether synthetic styles are allowed (required, in the case of position)
   bool allowSyntheticWeight : 1;
-  bool allowSyntheticStyle : 1;
+  mozilla::StyleFontSynthesisStyle synthesisStyle : 2;
   bool allowSyntheticSmallCaps : 1;
   bool useSyntheticPosition : 1;
 
@@ -243,7 +245,7 @@ struct gfxFontStyle {
            (stretch == other.stretch) && (variantCaps == other.variantCaps) &&
            (variantSubSuper == other.variantSubSuper) &&
            (allowSyntheticWeight == other.allowSyntheticWeight) &&
-           (allowSyntheticStyle == other.allowSyntheticStyle) &&
+           (synthesisStyle == other.synthesisStyle) &&
            (allowSyntheticSmallCaps == other.allowSyntheticSmallCaps) &&
            (useSyntheticPosition == other.useSyntheticPosition) &&
            (systemFont == other.systemFont) &&
@@ -361,7 +363,7 @@ class gfxFontCache final
         mWordCacheExpirationTimer->InitWithNamedFuncCallback(
             WordCacheExpirationTimerCallback, this,
             SHAPED_WORD_TIMEOUT_SECONDS * 1000, nsITimer::TYPE_REPEATING_SLACK,
-            "gfxFontCache::WordCacheExpiration");
+            "gfxFontCache::WordCacheExpiration"_ns);
         mTimerRunning = true;
       }
     }
@@ -1816,7 +1818,7 @@ class gfxFont {
   }
 
   template <typename T>
-  bool InitFakeSmallCapsRun(nsPresContext* aPresContext,
+  bool InitFakeSmallCapsRun(FontVisibilityProvider* aFontVisibilityProvider,
                             DrawTarget* aDrawTarget, gfxTextRun* aTextRun,
                             const T* aText, uint32_t aOffset, uint32_t aLength,
                             FontMatchType aMatchType,

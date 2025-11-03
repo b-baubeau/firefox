@@ -43,14 +43,13 @@ prefs = [
 
 ["browser_1933485_tab_groups_history.js"]
 
+["browser_1953801_tab_groups_history_close_other.js"]
+
 ["browser_aboutPrivateBrowsing.js"]
 
+["browser_aboutRestartrequired_noRestore.js"]
+
 ["browser_aboutSessionRestore.js"]
-skip-if = [
-  "verify && debug && os == 'win'",
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && debug && verify",
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && debug && verify",
-]
 
 ["browser_async_duplicate_tab.js"]
 support-files = ["file_async_duplicate_tab.html"]
@@ -62,11 +61,24 @@ run-if = ["crashreporter"]
 ["browser_async_remove_tab.js"]
 skip-if = [
   "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && opt", # Bug 1787024
+  "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && asan", # Bug 1787024
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && opt", # Bug 1787024
   "win11_2009", # Bug 1787024
+  "os == 'win' && os_version == '11.26100' && bits == 64 && asan", # Bug 1787024
 ]
 
 ["browser_async_window_flushing.js"]
 https_first_disabled = true
+skip-if = [
+  "os == 'win' && os_version == '11.26100' && bits == 64 && opt", # Bug 1775616
+  "os == 'win' && os_version == '11.26100' && bits == 64 && asan", # Bug 1775616
+  "os == 'win' && os_version == '11.2009' && bits == 32 && opt", # Bug 1775616
+  "os == 'win' && os_version == '11.2009' && processor == 'x86_64' && opt", # Bug 1775616
+  "os == 'win' && os_version == '11.2009' && processor == 'x86_64' && asan", # Bug 1775616
+  "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && opt", # Bug 1775616
+  "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && asan", # Bug 1775616
+  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && opt", # Bug 1775616
+]
 
 ["browser_attributes.js"]
 
@@ -77,7 +89,6 @@ tags = "os_integration"
 
 ["browser_backup_recovery.js"]
 https_first_disabled = true
-skip-if = ["os == 'linux' && os_version == '18.04' && processor == 'x86_64' && debug && verify"]
 tags = "os_integration"
 
 ["browser_bfcache_telemetry.js"]
@@ -113,7 +124,8 @@ skip-if = ["os == 'linux' && os_version == '18.04' && processor == 'x86_64' && o
 ["browser_crashedTabs.js"]
 https_first_disabled = true
 run-if = ["crashreporter"]
-skip-if = ["verify"]
+
+["browser_csp_policy_container_migration.js"]
 
 ["browser_docshell_uuid_consistency.js"]
 
@@ -138,7 +150,6 @@ tags = "os_integration"
 https_first_disabled = true
 
 ["browser_formdata.js"]
-skip-if = ["verify && debug"]
 
 ["browser_formdata_cc.js"]
 skip-if = ["asan"] # test runs too long
@@ -166,19 +177,19 @@ https_first_disabled = true
 ["browser_ignore_updates_crashed_tabs.js"]
 https_first_disabled = true
 run-if = ["crashreporter"]
-skip-if = [
-  "asan",
-  "os == 'win' && verify", # bug 1709907
-]
+skip-if = ["asan"]
 
 ["browser_label_and_icon.js"]
 https_first_disabled = true
 skip-if = [
   "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && opt", # Bug 1775605
+  "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && asan", # Bug 1775605
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && opt", # Bug 1638958
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # Disabled due to bleedover with other tests when run in regular suites; passes in "failures" jobs
   "os == 'win' && os_version == '11.2009' && processor == 'x86' && opt", # Bug 1775605
   "os == 'win' && os_version == '11.2009' && processor == 'x86_64' && opt", # Bug 1775605
+  "os == 'win' && os_version == '11.26100' && processor == 'x86_64' && opt", # Bug 1775605
   "os == 'mac' && os_version == '14.70' && processor == 'x86_64' && opt && socketprocess_networking", # Bug 1868915
 ]
 
@@ -191,12 +202,8 @@ tags = "os_integration"
 ["browser_multiple_select_after_load.js"]
 
 ["browser_newtab_userTypedValue.js"]
-skip-if = ["verify && debug"]
 
 ["browser_not_collect_when_idle.js"]
-
-["browser_old_favicon.js"]
-https_first_disabled = true
 
 ["browser_page_title.js"]
 
@@ -231,6 +238,7 @@ skip-if = ["true"] # Bug 1646894
 skip-if = [
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && opt", # Bug 1838996
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && opt", # Bug 1838996
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64' && opt", # Bug 1838996
 ]
 
 ["browser_restoreTabContainer.js"]
@@ -273,6 +281,8 @@ run-if = ["fission"]
 https_first_disabled = true
 support-files = ["file_sessionHistory_hashchange.html"]
 
+["browser_sessionHistory_partitionedPrincipalToInherit.js"]
+
 ["browser_sessionStorage.js"]
 tags = "os_integration"
 
@@ -281,6 +291,10 @@ tags = "os_integration"
 ["browser_sessionStoreContainer.js"]
 
 ["browser_should_restore_tab.js"]
+skip-if = [
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && debug && socketprocess_networking", # Bug 1848488
+  "os == 'win' && os_version == '11.26100' && processor == 'x86_64' && debug", # Bug 1848488
+]
 
 ["browser_sizemodeBeforeMinimized.js"]
 
@@ -291,6 +305,12 @@ tags = "os_integration"
 ["browser_switch_remoteness.js"]
 
 ["browser_tab_groups_closed.js"]
+skip-if = [
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && debug && socketprocess_networking", # Bug 1934803
+  "os == 'win' && os_version == '11.26100' && processor == 'x86_64' && debug", # Bug 1934803
+]
+
+["browser_tab_groups_closed_groups_in_closed_windows.js"]
 
 ["browser_tab_groups_empty.js"]
 
@@ -298,11 +318,18 @@ tags = "os_integration"
 
 ["browser_tab_groups_restore_closed_in_open_window.js"]
 
+["browser_tab_groups_restore_closed_many_tabs.js"]
+skip-if = [
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64' && opt", # Bug 1954300
+]
+
 ["browser_tab_groups_restore_multiple.js"]
 
 ["browser_tab_groups_restore_saved.js"]
 
 ["browser_tab_groups_restore_simple.js"]
+
+["browser_tab_groups_restore_to_group.js"]
 
 ["browser_tab_groups_save_on_removeAllTabsBut.js"]
 
@@ -313,8 +340,13 @@ tags = "os_integration"
 ["browser_tab_groups_save_on_window_close.js"]
 
 ["browser_tab_groups_saved.js"]
+skip-if = [
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && opt", # Bug 1945957
+]
 
 ["browser_tab_groups_state.js"]
+
+["browser_tab_groups_undo.js"]
 
 ["browser_tab_label_during_restore.js"]
 https_first_disabled = true
@@ -337,8 +369,6 @@ run-if = ["crashreporter"]
 skip-if = [
   "asan",
   "tsan",
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && debug && verify",
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && debug && verify",
 ]
 
 ["browser_urlbarSearchMode.js"]

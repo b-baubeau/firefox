@@ -4,9 +4,12 @@
 
 package org.mozilla.fenix.settings.trustpanel.ui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,151 +18,182 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.Card
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.Text
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
-import mozilla.components.compose.base.Divider
-import mozilla.components.compose.base.annotation.LightDarkPreview
+import mozilla.components.compose.base.menu.DropdownMenu
+import mozilla.components.compose.base.menu.MenuItem.CheckableItem
+import mozilla.components.compose.base.text.Text
+import mozilla.components.compose.base.text.value
 import org.mozilla.fenix.R
+import org.mozilla.fenix.components.menu.compose.MenuBadgeItem
 import org.mozilla.fenix.components.menu.compose.MenuGroup
 import org.mozilla.fenix.components.menu.compose.MenuItem
+import org.mozilla.fenix.components.menu.compose.MenuItemState
 import org.mozilla.fenix.components.menu.compose.MenuScaffold
-import org.mozilla.fenix.components.menu.compose.MenuTextItem
-import org.mozilla.fenix.compose.SwitchWithLabel
+import org.mozilla.fenix.compose.LinkText
+import org.mozilla.fenix.compose.LinkTextState
+import org.mozilla.fenix.settings.PhoneFeature
+import org.mozilla.fenix.settings.trustpanel.store.AutoplayValue
+import org.mozilla.fenix.settings.trustpanel.store.WebsiteInfoState
+import org.mozilla.fenix.settings.trustpanel.store.WebsitePermission
 import org.mozilla.fenix.theme.FirefoxTheme
+import mozilla.components.ui.icons.R as iconsR
 
-internal const val PROTECTION_PANEL_ROUTE = "protection_panel"
+private val BANNER_ROUNDED_CORNER_SHAPE = RoundedCornerShape(
+    topStart = 28.dp, topEnd = 28.dp, bottomStart = 4.dp, bottomEnd = 4.dp,
+)
 
-private val ROUNDED_CORNER_SHAPE = RoundedCornerShape(4.dp)
+private const val DROPDOWN_TEXT_WIDTH_FRACTION = 0.5f
 
+@Suppress("LongParameterList", "LongMethod")
 @Composable
 internal fun ProtectionPanel(
-    url: String,
-    title: String,
-    isSecured: Boolean,
+    icon: Bitmap?,
     isTrackingProtectionEnabled: Boolean,
+    isLocalPdf: Boolean,
+    numberOfTrackersBlocked: Int,
+    websiteInfoState: WebsiteInfoState,
+    websitePermissions: List<WebsitePermission>,
     onTrackerBlockedMenuClick: () -> Unit,
     onTrackingProtectionToggleClick: () -> Unit,
     onClearSiteDataMenuClick: () -> Unit,
+    onPrivacySecuritySettingsClick: () -> Unit,
+    onAutoplayValueClick: (AutoplayValue) -> Unit,
+    onToggleablePermissionClick: (WebsitePermission.Toggleable) -> Unit,
 ) {
     MenuScaffold(
         header = {
             ProtectionPanelHeader(
-                url = url,
-                title = title,
-                isSecured = isSecured,
+                icon = icon,
+                websiteInfoState = websiteInfoState,
             )
         },
     ) {
         MenuGroup {
             ProtectionPanelBanner(
-                isSecured = isSecured,
-                isTrackingProtectionEnabled = isTrackingProtectionEnabled,
+                isSecured = websiteInfoState.isSecured || isLocalPdf,
+                isTrackingProtectionEnabled = isTrackingProtectionEnabled || isLocalPdf,
             )
 
-            MenuItem(
-                label = "5 Trackers blocked",
-                beforeIconPainter = painterResource(id = R.drawable.mozac_ic_shield_24),
-                onClick = onTrackerBlockedMenuClick,
-                afterIconPainter = painterResource(id = R.drawable.mozac_ic_chevron_right_24),
-            )
+            if (!isLocalPdf) {
+                MenuBadgeItem(
+                    label = stringResource(id = R.string.protection_panel_etp_toggle_label),
+                    checked = isTrackingProtectionEnabled,
+                    description = if (isTrackingProtectionEnabled) {
+                        stringResource(id = R.string.protection_panel_etp_toggle_enabled_description_2)
+                    } else {
+                        stringResource(id = R.string.protection_panel_etp_toggle_disabled_description_2)
+                    },
+                    badgeText = if (isTrackingProtectionEnabled) {
+                        stringResource(id = R.string.protection_panel_etp_toggle_on)
+                    } else {
+                        stringResource(id = R.string.protection_panel_etp_toggle_off)
+                    },
+                    onClick = onTrackingProtectionToggleClick,
+                )
 
-            Divider(color = FirefoxTheme.colors.borderSecondary)
-
-            SwitchWithLabel(
-                label = stringResource(id = R.string.protection_panel_etp_toggle_label),
-                checked = isTrackingProtectionEnabled,
-                modifier = Modifier.padding(start = 16.dp, top = 6.dp, end = 9.dp, bottom = 14.dp),
-                description = if (isTrackingProtectionEnabled) {
-                    stringResource(id = R.string.protection_panel_etp_toggle_enabled_description)
+                if (!isTrackingProtectionEnabled) {
+                    MenuItem(
+                        label = stringResource(id = R.string.protection_panel_etp_disabled_no_trackers_blocked),
+                        beforeIconPainter = painterResource(id = iconsR.drawable.mozac_ic_shield_slash_critical_24),
+                        state = MenuItemState.CRITICAL,
+                    )
+                } else if (numberOfTrackersBlocked == 0) {
+                    MenuItem(
+                        label = stringResource(id = R.string.protection_panel_no_trackers_blocked),
+                        beforeIconPainter = painterResource(id = iconsR.drawable.mozac_ic_shield_checkmark_24),
+                    )
                 } else {
-                    stringResource(id = R.string.protection_panel_etp_toggle_disabled_description)
-                },
-                onCheckedChange = { onTrackingProtectionToggleClick() },
-            )
+                    MenuItem(
+                        label = stringResource(
+                            id = R.string.protection_panel_num_trackers_blocked,
+                            numberOfTrackersBlocked,
+                        ),
+                        beforeIconPainter = painterResource(id = iconsR.drawable.mozac_ic_shield_checkmark_24),
+                        onClick = onTrackerBlockedMenuClick,
+                        afterIconPainter = painterResource(id = iconsR.drawable.mozac_ic_chevron_right_24),
+                    )
+                }
+            }
         }
 
         MenuGroup {
-            MenuTextItem(
-                label = stringResource(id = R.string.clear_site_data),
-                onClick = onClearSiteDataMenuClick,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ProtectionPanelHeader(
-    url: String,
-    title: String,
-    isSecured: Boolean,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 12.dp, end = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(
-            modifier = Modifier
-                .padding(horizontal = 8.dp)
-                .weight(1f),
-        ) {
-            Text(
-                text = title,
-                color = FirefoxTheme.colors.textSecondary,
-                maxLines = 1,
-                style = FirefoxTheme.typography.headline7,
-            )
-
-            Text(
-                text = url,
-                color = FirefoxTheme.colors.textSecondary,
-                maxLines = 1,
-                style = FirefoxTheme.typography.caption,
-            )
-        }
-
-        Spacer(modifier = Modifier.width(8.dp))
-
-        Divider(modifier = Modifier.size(width = 2.dp, height = 32.dp))
-
-        Spacer(modifier = Modifier.width(4.dp))
-
-        IconButton(
-            onClick = {},
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.mozac_ic_lock_20),
-                    contentDescription = null,
-                    tint = FirefoxTheme.colors.iconSecondary,
+            if (isLocalPdf) {
+                MenuItem(
+                    label = stringResource(id = R.string.connection_security_panel_local_pdf),
+                    beforeIconPainter = painterResource(id = iconsR.drawable.mozac_ic_save_file_24),
                 )
-
-                Text(
-                    text = if (isSecured) { "Secured" } else { "" },
-                    color = FirefoxTheme.colors.textSecondary,
-                    maxLines = 1,
-                    style = FirefoxTheme.typography.caption,
+            } else if (websiteInfoState.isSecured) {
+                MenuItem(
+                    label = stringResource(id = R.string.connection_security_panel_secure),
+                    beforeIconPainter = painterResource(id = iconsR.drawable.mozac_ic_lock_24),
+                    description = stringResource(
+                        id = R.string.connection_security_panel_verified_by,
+                        websiteInfoState.certificateName,
+                    ),
                 )
-
-                Icon(
-                    painter = painterResource(id = R.drawable.mozac_ic_chevron_right_24),
-                    contentDescription = null,
-                    tint = FirefoxTheme.colors.iconSecondary,
+            } else {
+                MenuItem(
+                    label = stringResource(id = R.string.connection_security_panel_not_secure),
+                    beforeIconPainter = painterResource(id = iconsR.drawable.mozac_ic_lock_slash_critical_24),
+                    state = MenuItemState.CRITICAL,
                 )
             }
         }
+
+        if (!isLocalPdf) {
+            MenuGroup {
+                MenuItem(
+                    label = stringResource(id = R.string.clear_site_data),
+                    onClick = onClearSiteDataMenuClick,
+                    beforeIconPainter = painterResource(id = iconsR.drawable.mozac_ic_delete_24),
+                )
+            }
+        }
+
+        if (websitePermissions.isNotEmpty()) {
+            WebsitePermissionsMenuGroup(
+                websitePermissions = websitePermissions,
+                onAutoplayValueClick = onAutoplayValueClick,
+                onToggleablePermissionClick = onToggleablePermissionClick,
+            )
+        }
+
+        LinkText(
+            text = stringResource(id = R.string.protection_panel_privacy_and_security_settings_2),
+            linkTextStates = listOf(
+                LinkTextState(
+                    text = stringResource(id = R.string.protection_panel_privacy_and_security_settings_2),
+                    url = "",
+                    onClick = { onPrivacySecuritySettingsClick() },
+                ),
+            ),
+            linkTextColor = FirefoxTheme.colors.textAccent,
+            linkTextDecoration = TextDecoration.Underline,
+        )
     }
 }
 
@@ -168,18 +202,17 @@ private fun ProtectionPanelBanner(
     isSecured: Boolean,
     isTrackingProtectionEnabled: Boolean,
 ) {
-    val backgroundColor: Color
+    var backgroundColor: Color = FirefoxTheme.colors.layer3
     val imageId: Int
     val title: String
     val description: String
 
     if (!isSecured) {
-        backgroundColor = FirefoxTheme.colors.layerCritical
         imageId = R.drawable.protection_panel_not_secure
         title = stringResource(id = R.string.protection_panel_banner_not_secure_title)
         description = stringResource(id = R.string.protection_panel_banner_not_secure_description)
     } else if (!isTrackingProtectionEnabled) {
-        backgroundColor = FirefoxTheme.colors.layer3
+        backgroundColor = FirefoxTheme.colors.layerSearch
         imageId = R.drawable.protection_panel_not_protected
         title = stringResource(id = R.string.protection_panel_banner_not_protected_title)
         description = stringResource(
@@ -187,7 +220,6 @@ private fun ProtectionPanelBanner(
             stringResource(id = R.string.app_name),
         )
     } else {
-        backgroundColor = FirefoxTheme.colors.layerAccentNonOpaque
         imageId = R.drawable.protection_panel_protected
         title = stringResource(
             id = R.string.protection_panel_banner_protected_title,
@@ -198,15 +230,17 @@ private fun ProtectionPanelBanner(
 
     Card(
         modifier = Modifier
-            .padding(start = 8.dp, top = 8.dp, end = 8.dp)
+            .clearAndSetSemantics {
+                contentDescription = "$title. $description"
+            }
             .fillMaxWidth(),
-        backgroundColor = backgroundColor,
-        elevation = 0.dp,
-        shape = ROUNDED_CORNER_SHAPE,
+        colors = CardDefaults.cardColors(containerColor = backgroundColor),
+        shape = BANNER_ROUNDED_CORNER_SHAPE,
     ) {
         Row(
-            modifier = Modifier.padding(start = 12.dp, top = 16.dp, end = 16.dp, bottom = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Image(
                 modifier = Modifier.size(90.dp),
@@ -233,22 +267,188 @@ private fun ProtectionPanelBanner(
     }
 }
 
-@LightDarkPreview
+@Composable
+private fun WebsitePermissionsMenuGroup(
+    websitePermissions: List<WebsitePermission>,
+    onAutoplayValueClick: (AutoplayValue) -> Unit,
+    onToggleablePermissionClick: (WebsitePermission.Toggleable) -> Unit,
+) {
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+        ) {
+            Text(
+                text = stringResource(id = R.string.protection_panel_permissions_title),
+                color = FirefoxTheme.colors.textAccent,
+                style = FirefoxTheme.typography.headline8,
+            )
+        }
+
+        MenuGroup {
+            websitePermissions.forEachIndexed { index, websitePermission ->
+                val stateDescription: String = when (websitePermission) {
+                    is WebsitePermission.Autoplay -> {
+                        AutoplayValue.entries.find { it == websitePermission.autoplayValue }?.title?.let {
+                            stringResource(
+                                it,
+                            )
+                        } ?: ""
+                    }
+
+                    is WebsitePermission.Toggleable -> {
+                         if (websitePermission.isBlockedByAndroid) {
+                            stringResource(id = R.string.phone_feature_blocked_by_android)
+                        } else if (websitePermission.isEnabled) {
+                            stringResource(id = R.string.preference_option_phone_feature_allowed)
+                        } else {
+                            stringResource(id = R.string.preference_option_phone_feature_blocked)
+                        }
+                    }
+                }
+
+                MenuItem(
+                    label = stringResource(id = websitePermission.deviceFeature.getLabelId()),
+                    beforeIconPainter = painterResource(id = websitePermission.deviceFeature.getIconId()),
+                    stateDescription = stateDescription,
+                    afterContent = when (websitePermission) {
+                        is WebsitePermission.Autoplay -> {
+                            { AutoplayDropdownMenu(websitePermission, onAutoplayValueClick) }
+                        }
+
+                        is WebsitePermission.Toggleable -> {
+                            {
+                                WebsitePermissionToggle(
+                                    websitePermission,
+                                    stateDescription,
+                                    onToggleablePermissionClick,
+                                )
+                            }
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WebsitePermissionToggle(
+    websitePermission: WebsitePermission.Toggleable,
+    toggleLabel: String,
+    onToggleablePermissionClick: (WebsitePermission.Toggleable) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .clickable { onToggleablePermissionClick(websitePermission) }
+            .semantics { role = Role.Switch },
+    ) {
+        Text(
+            text = toggleLabel,
+            modifier = Modifier.fillMaxWidth(DROPDOWN_TEXT_WIDTH_FRACTION),
+            color = FirefoxTheme.colors.textAccent,
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            style = FirefoxTheme.typography.body1,
+        )
+    }
+}
+
+@Composable
+private fun AutoplayDropdownMenu(
+    websitePermission: WebsitePermission.Autoplay,
+    onAutoplayValueClick: (AutoplayValue) -> Unit,
+) {
+    val density = LocalDensity.current
+    var expanded by remember { mutableStateOf(false) }
+    var contextMenuWidthDp by remember { mutableStateOf(0.dp) }
+
+    val dropdownItems = AutoplayValue.entries.map { autoplayValueEntry ->
+        CheckableItem(
+            text = Text.String(stringResource(id = autoplayValueEntry.title)),
+            isChecked = autoplayValueEntry == websitePermission.autoplayValue,
+            onClick = { onAutoplayValueClick(autoplayValueEntry) },
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .clickable { expanded = true }
+            .semantics { role = Role.DropdownList },
+    ) {
+        val placeholderText = dropdownItems.find { it.isChecked }?.text?.value ?: ""
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = placeholderText,
+                modifier = Modifier.fillMaxWidth(DROPDOWN_TEXT_WIDTH_FRACTION),
+                color = FirefoxTheme.colors.textAccent,
+                textAlign = TextAlign.End,
+                maxLines = 2,
+                style = FirefoxTheme.typography.body1,
+            )
+
+            Spacer(modifier = Modifier.width(4.dp))
+
+            Box {
+                Icon(
+                    painter = painterResource(id = iconsR.drawable.mozac_ic_dropdown_arrow),
+                    contentDescription = null,
+                    tint = FirefoxTheme.colors.iconAccentViolet,
+                )
+
+                if (expanded) {
+                    DropdownMenu(
+                        expanded = true,
+                        menuItems = dropdownItems,
+                        modifier = Modifier
+                            .onGloballyPositioned { coordinates ->
+                                contextMenuWidthDp = with(density) {
+                                    coordinates.size.width.toDp()
+                                }
+                            },
+                        onDismissRequest = { expanded = false },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@PreviewLightDark
 @Composable
 private fun ProtectionPanelPreview() {
     FirefoxTheme {
         Column(
             modifier = Modifier
-                .background(color = FirefoxTheme.colors.layer3),
+                .background(color = FirefoxTheme.colors.layer1),
         ) {
             ProtectionPanel(
-                url = "https://www.mozilla.org",
-                title = "Mozilla",
-                isSecured = true,
+                icon = null,
+                websiteInfoState = WebsiteInfoState(
+                    isSecured = true,
+                    websiteUrl = "https://www.mozilla.org",
+                    websiteTitle = "Mozilla",
+                    certificateName = "",
+                ),
                 isTrackingProtectionEnabled = true,
+                isLocalPdf = false,
+                numberOfTrackersBlocked = 5,
+                websitePermissions = listOf(
+                    WebsitePermission.Autoplay(
+                        AutoplayValue.AUTOPLAY_BLOCK_AUDIBLE,
+                        true,
+                        PhoneFeature.AUTOPLAY,
+                    ),
+                ),
                 onTrackerBlockedMenuClick = {},
                 onTrackingProtectionToggleClick = {},
                 onClearSiteDataMenuClick = {},
+                onPrivacySecuritySettingsClick = {},
+                onAutoplayValueClick = {},
+                onToggleablePermissionClick = {},
             )
         }
     }

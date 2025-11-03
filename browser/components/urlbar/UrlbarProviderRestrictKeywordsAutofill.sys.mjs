@@ -25,7 +25,7 @@ const RESTRICT_KEYWORDS_FEATURE_GATE = "searchRestrictKeywords.featureGate";
 /**
  * Class used to create the provider.
  */
-class ProviderRestrictKeywordsAutofill extends UrlbarProvider {
+export class UrlbarProviderRestrictKeywordsAutofill extends UrlbarProvider {
   #autofillData;
   #lowerCaseTokenToKeywords;
 
@@ -33,10 +33,9 @@ class ProviderRestrictKeywordsAutofill extends UrlbarProvider {
     super();
   }
 
-  get name() {
-    return "RestrictKeywordsAutofill";
-  }
-
+  /**
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
+   */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.HEURISTIC;
   }
@@ -211,6 +210,3 @@ class ProviderRestrictKeywordsAutofill extends UrlbarProvider {
     return null;
   }
 }
-
-export var UrlbarProviderRestrictKeywordsAutofill =
-  new ProviderRestrictKeywordsAutofill();

@@ -10,6 +10,7 @@
 
 #include "AutoSelectionRestorer.h"
 #include "EditAction.h"
+#include "EditorBase.h"
 #include "EditorDOMPoint.h"
 #include "EditorUtils.h"
 #include "HTMLEditHelpers.h"
@@ -17,7 +18,8 @@
 #include "InternetCiter.h"
 #include "PendingStyles.h"
 #include "SelectionState.h"
-#include "WSRunObject.h"
+#include "WhiteSpaceVisibilityKeeper.h"
+#include "WSRunScanner.h"
 
 #include "ErrorList.h"
 #include "mozilla/dom/Comment.h"
@@ -44,6 +46,7 @@
 #include "mozilla/OwningNonNull.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/Result.h"
+#include "mozilla/StaticPrefs_editor.h"
 #include "mozilla/TextComposition.h"
 #include "nsAString.h"
 #include "nsCOMPtr.h"
@@ -328,7 +331,7 @@ nsresult HTMLEditor::InsertHTMLAsAction(const nsAString& aInString,
     }
     if (MOZ_LIKELY(!plaintextString.IsEmpty())) {
       EnsureAutoPlaceholderBatch();
-      rv = InsertTextAsSubAction(plaintextString, SelectionHandling::Delete);
+      rv = InsertTextAsSubAction(plaintextString, InsertTextFor::NormalText);
       NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                            "EditorBase::InsertTextAsSubAction() failed");
     } else if (!SelectionRef().IsCollapsed()) {
@@ -388,12 +391,6 @@ class MOZ_STACK_CLASS HTMLEditor::HTMLWithContextInserter final {
   static void CollectTopMostChildContentsCompletelyInRange(
       const EditorRawDOMPoint& aStartPoint, const EditorRawDOMPoint& aEndPoint,
       nsTArray<OwningNonNull<nsIContent>>& aOutArrayOfContents);
-
-  /**
-   * @return nullptr, if there's no invisible `<br>`.
-   */
-  HTMLBRElement* GetInvisibleBRElementAtPoint(
-      const EditorDOMPoint& aPointToInsert) const;
 
   EditorDOMPoint GetNewCaretPointAfterInsertingHTML(
       const EditorDOMPoint& aLastInsertedPoint) const;
@@ -497,18 +494,6 @@ HTMLEditor::HTMLWithContextInserter::FragmentFromPasteCreator final {
       nsIContent& aNode, NodesToRemove aNodesToRemove);
 };
 
-HTMLBRElement*
-HTMLEditor::HTMLWithContextInserter::GetInvisibleBRElementAtPoint(
-    const EditorDOMPoint& aPointToInsert) const {
-  WSRunScanner wsRunScannerAtInsertionPoint(
-      mHTMLEditor.ComputeEditingHost(), aPointToInsert,
-      BlockInlineCheck::UseComputedDisplayStyle);
-  if (wsRunScannerAtInsertionPoint.EndsByInvisibleBRElement()) {
-    return wsRunScannerAtInsertionPoint.EndReasonBRElementPtr();
-  }
-  return nullptr;
-}
-
 EditorDOMPoint
 HTMLEditor::HTMLWithContextInserter::GetNewCaretPointAfterInsertingHTML(
     const EditorDOMPoint& aLastInsertedPoint) const {
@@ -562,33 +547,24 @@ HTMLEditor::HTMLWithContextInserter::GetNewCaretPointAfterInsertingHTML(
 
   // Make sure we don't end up with selection collapsed after an invisible
   // `<br>` element.
-  Element* editingHost = mHTMLEditor.ComputeEditingHost();
-  WSRunScanner wsRunScannerAtCaret(editingHost, pointToPutCaret,
-                                   BlockInlineCheck::UseComputedDisplayStyle);
-  if (wsRunScannerAtCaret
-          .ScanPreviousVisibleNodeOrBlockBoundaryFrom(pointToPutCaret)
-          .ReachedInvisibleBRElement()) {
-    WSRunScanner wsRunScannerAtStartReason(
-        editingHost,
-        EditorDOMPoint(wsRunScannerAtCaret.GetStartReasonContent()),
-        BlockInlineCheck::UseComputedDisplayStyle);
-    const WSScanResult backwardScanFromPointToCaretResult =
-        wsRunScannerAtStartReason.ScanPreviousVisibleNodeOrBlockBoundaryFrom(
-            pointToPutCaret);
-    if (backwardScanFromPointToCaretResult.InVisibleOrCollapsibleCharacters()) {
-      pointToPutCaret = backwardScanFromPointToCaretResult
+  const WSScanResult prevVisibleThing =
+      WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
+          // We want to put caret to an editable point so that we need to scan
+          // only editable nodes.
+          WSRunScanner::Scan::EditableNodes, pointToPutCaret,
+          BlockInlineCheck::UseComputedDisplayStyle);
+  if (prevVisibleThing.ReachedInvisibleBRElement()) {
+    const WSScanResult prevVisibleThingOfBRElement =
+        WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
+            WSRunScanner::Scan::EditableNodes,
+            EditorRawDOMPoint(prevVisibleThing.BRElementPtr()),
+            BlockInlineCheck::UseComputedDisplayStyle);
+    if (prevVisibleThingOfBRElement.InVisibleOrCollapsibleCharacters()) {
+      pointToPutCaret = prevVisibleThingOfBRElement
                             .PointAfterReachedContent<EditorDOMPoint>();
-    } else if (backwardScanFromPointToCaretResult.ReachedSpecialContent()) {
-      // XXX In my understanding, this is odd.  The end reason may not be
-      //     same as the reached special content because the equality is
-      //     guaranteed only when ReachedCurrentBlockBoundary() returns true.
-      //     However, looks like that this code assumes that
-      //     GetStartReasonContent() returns the content.
-      NS_ASSERTION(wsRunScannerAtStartReason.GetStartReasonContent() ==
-                       backwardScanFromPointToCaretResult.GetContent(),
-                   "Start reason is not the reached special content");
-      pointToPutCaret.SetAfter(
-          wsRunScannerAtStartReason.GetStartReasonContent());
+    } else if (prevVisibleThingOfBRElement.ReachedSpecialContent()) {
+      pointToPutCaret = prevVisibleThingOfBRElement
+                            .PointAfterReachedContentNode<EditorDOMPoint>();
     }
   }
 
@@ -829,14 +805,35 @@ Result<EditActionResult, nsresult> HTMLEditor::HTMLWithContextInserter::Run(
   }
 
   // Adjust position based on the first node we are going to insert.
+  const auto candidatePointToInsert =
+      mHTMLEditor.GetFirstSelectionStartPoint<EditorRawDOMPoint>();
+  if (NS_WARN_IF(!candidatePointToInsert.IsSet()) ||
+      NS_WARN_IF(
+          !candidatePointToInsert.GetContainer()->IsInclusiveDescendantOf(
+              &mEditingHost))) {
+    return Err(NS_ERROR_FAILURE);
+  }
   EditorDOMPoint pointToInsert =
       HTMLEditUtils::GetBetterInsertionPointFor<EditorDOMPoint>(
           arrayOfTopMostChildContents[0],
-          mHTMLEditor.GetFirstSelectionStartPoint<EditorRawDOMPoint>(),
-          mEditingHost);
+          mHTMLEditor.GetFirstSelectionStartPoint<EditorRawDOMPoint>());
   if (!pointToInsert.IsSet()) {
     NS_WARNING("HTMLEditor::GetBetterInsertionPointFor() failed");
     return Err(NS_ERROR_FAILURE);
+  }
+  Result<EditorDOMPoint, nsresult> pointToInsertOrError =
+      WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesToSplitAt(
+          mHTMLEditor, pointToInsert,
+          {WhiteSpaceVisibilityKeeper::NormalizeOption::
+               StopIfFollowingWhiteSpacesStartsWithNBSP});
+  if (MOZ_UNLIKELY(pointToInsertOrError.isErr())) {
+    NS_WARNING(
+        "WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesToSplitAt() failed");
+    return pointToInsertOrError.propagateErr();
+  }
+  pointToInsert = pointToInsertOrError.unwrap();
+  if (NS_WARN_IF(!pointToInsert.IsSetAndValidInComposedDoc())) {
+    return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
   }
 
   const bool insertionPointWasInLink =
@@ -895,7 +892,7 @@ Result<EditActionResult, nsresult> HTMLEditor::HTMLWithContextInserter::Run(
         lastInsertedPoint.inspect().NextPointOrAfterContainer();
     if (MOZ_LIKELY(afterLastInsertedContent.IsInContentNode())) {
       nsresult rv = mHTMLEditor.EnsureNoFollowingUnnecessaryLineBreak(
-          afterLastInsertedContent, mEditingHost);
+          afterLastInsertedContent);
       if (NS_FAILED(rv)) {
         NS_WARNING(
             "HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak() failed");
@@ -2174,7 +2171,7 @@ nsresult HTMLEditor::InsertFromTransferableAtSelection(
           AutoPlaceholderBatch treatAsOneTransaction(
               *this, ScrollSelectionIntoView::Yes, __FUNCTION__);
           nsresult rv =
-              InsertTextAsSubAction(stuffToPaste, SelectionHandling::Delete);
+              InsertTextAsSubAction(stuffToPaste, InsertTextFor::NormalText);
           if (NS_FAILED(rv)) {
             NS_WARNING("EditorBase::InsertTextAsSubAction() failed");
             return rv;
@@ -3077,7 +3074,7 @@ nsresult HTMLEditor::InsertWithQuotationsAsSubAction(
     }
   }
 
-  rv = InsertTextAsSubAction(quotedStuff, SelectionHandling::Delete);
+  rv = InsertTextAsSubAction(quotedStuff, InsertTextFor::NormalText);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                        "EditorBase::InsertTextAsSubAction() failed");
   return rv;
@@ -3196,7 +3193,7 @@ nsresult HTMLEditor::InsertTextWithQuotationsInternal(
                            "HTMLEditor::InsertAsPlaintextQuotation() failed, "
                            "but might be ignored");
     } else {
-      rv = InsertTextAsSubAction(curHunk, SelectionHandling::Delete);
+      rv = InsertTextAsSubAction(curHunk, InsertTextFor::NormalText);
       NS_WARNING_ASSERTION(
           NS_SUCCEEDED(rv),
           "EditorBase::InsertTextAsSubAction() failed, but might be ignored");
@@ -3408,7 +3405,7 @@ nsresult HTMLEditor::InsertAsPlaintextQuotation(const nsAString& aQuotedText,
       return rv;
     }
   } else {
-    nsresult rv = InsertTextAsSubAction(aQuotedText, SelectionHandling::Delete);
+    nsresult rv = InsertTextAsSubAction(aQuotedText, InsertTextFor::NormalText);
     if (NS_FAILED(rv)) {
       NS_WARNING("EditorBase::InsertTextAsSubAction() failed");
       return rv;
@@ -3688,7 +3685,7 @@ nsresult HTMLEditor::InsertAsCitedQuotationInternal(
     }
   } else {
     rv = InsertTextAsSubAction(
-        aQuotedText, SelectionHandling::Delete);  // XXX ignore charset
+        aQuotedText, InsertTextFor::NormalText);  // XXX ignore charset
     if (NS_WARN_IF(Destroyed())) {
       return NS_ERROR_EDITOR_DESTROYED;
     }

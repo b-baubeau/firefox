@@ -16,9 +16,6 @@
 #include "frontend/BytecodeEmitter.h"
 #include "frontend/CompilationStencil.h"  // ExtensibleCompilationStencil, ExtraBindingInfoVector, CompilationInput, CompilationGCOutput
 #include "frontend/EitherParser.h"
-#ifdef JS_ENABLE_SMOOSH
-#  include "frontend/Frontend2.h"  // Smoosh
-#endif
 #include "frontend/FrontendContext.h"  // AutoReportFrontendContext
 #include "frontend/ModuleSharedContext.h"
 #include "frontend/ParserAtom.h"     // ParserAtomsTable, TaggedParserAtomIndex
@@ -202,48 +199,6 @@ class MOZ_STACK_CLASS ScriptCompiler : public SourceAwareCompiler<Unit> {
   [[nodiscard]] bool popupateExtraBindingsFields(GlobalSharedContext* globalsc);
 };
 
-#ifdef JS_ENABLE_SMOOSH
-[[nodiscard]] static bool TrySmoosh(
-    JSContext* cx, FrontendContext* fc, CompilationInput& input,
-    JS::SourceText<mozilla::Utf8Unit>& srcBuf,
-    UniquePtr<ExtensibleCompilationStencil>& stencilOut) {
-  MOZ_ASSERT(!stencilOut);
-
-  if (!cx->options().trySmoosh()) {
-    return true;
-  }
-
-  JSRuntime* rt = cx->runtime();
-  if (!Smoosh::tryCompileGlobalScriptToExtensibleStencil(cx, fc, input, srcBuf,
-                                                         stencilOut)) {
-    return false;
-  }
-
-  if (cx->options().trackNotImplemented()) {
-    if (stencilOut) {
-      rt->parserWatcherFile.put("1");
-    } else {
-      rt->parserWatcherFile.put("0");
-    }
-  }
-
-  if (!stencilOut) {
-    fprintf(stderr, "Falling back!\n");
-    return true;
-  }
-
-  return stencilOut->source->assignSource(fc, input.options, srcBuf);
-}
-
-[[nodiscard]] static bool TrySmoosh(
-    JSContext* cx, FrontendContext* fc, CompilationInput& input,
-    JS::SourceText<char16_t>& srcBuf,
-    UniquePtr<ExtensibleCompilationStencil>& stencilOut) {
-  MOZ_ASSERT(!stencilOut);
-  return true;
-}
-#endif  // JS_ENABLE_SMOOSH
-
 static already_AddRefed<JS::Stencil> CreateInitialStencilAndDelazifications(
     FrontendContext* fc, CompilationStencil* initial) {
   RefPtr stencils =
@@ -353,20 +308,6 @@ template <typename Unit>
     CompilationStencil** initialStencilOut,
     InitialStencilAndDelazifications** stencilsOut,
     CompilationGCOutput* gcOutput) {
-#ifdef JS_ENABLE_SMOOSH
-  if (maybeCx) {
-    UniquePtr<ExtensibleCompilationStencil> extensibleStencil;
-    if (!TrySmoosh(maybeCx, fc, input, srcBuf, extensibleStencil)) {
-      return false;
-    }
-    if (extensibleStencil) {
-      return ConvertGlobalScriptStencilMaybeInstantiate(
-          maybeCx, fc, input, std::move(*extensibleStencil), initialStencilOut,
-          stencilsOut, gcOutput);
-    }
-  }
-#endif  // JS_ENABLE_SMOOSH
-
   if (input.options.selfHostingMode) {
     if (!input.initForSelfHostingGlobal(fc)) {
       return false;
@@ -1581,7 +1522,8 @@ static bool DelazifyCanonicalScriptedFunctionImpl(JSContext* cx,
       .setScriptSourceOffset(lazy->sourceStart())
       .setNoScriptRval(false)
       .setSelfHostingMode(false)
-      .setEagerDelazificationStrategy(lazy->delazificationMode());
+      .setEagerDelazificationStrategy(lazy->delazificationMode())
+      .setEagerBaselineStrategy(JS::EagerBaselineOption::None);
 
   Rooted<CompilationInput> input(cx, CompilationInput(options));
   input.get().initFromLazy(cx, lazy, ss);
@@ -1648,29 +1590,31 @@ template <typename Unit>
 static const CompilationStencil* DelazifyCanonicalScriptedFunctionImpl(
     FrontendContext* fc, js::LifoAlloc& tempLifoAlloc,
     const JS::PrefableCompileOptions& prefableOptions,
-    ScopeBindingCache* scopeCache, CompilationStencil& context,
-    ScriptIndex scriptIndex, InitialStencilAndDelazifications* stencils,
+    ScopeBindingCache* scopeCache, ScriptIndex scriptIndex,
+    InitialStencilAndDelazifications* stencils,
     DelazifyFailureReason* failureReason) {
   MOZ_ASSERT(stencils);
 
-  const CompilationStencil* cached = stencils->getDelazificationAt(scriptIndex);
+  ScriptStencilRef script{*stencils, scriptIndex};
+  const CompilationStencil* cached = script.maybeContext();
   if (cached) {
     return cached;
   }
 
-  ScriptStencilRef script{context, scriptIndex};
   const ScriptStencilExtra& extra = script.scriptExtra();
 
 #if defined(EARLY_BETA_OR_EARLIER) || defined(DEBUG)
-  const ScriptStencil& data = script.scriptData();
-  MOZ_ASSERT(!data.hasSharedData(), "Script is already compiled!");
+  MOZ_ASSERT(!script.isEagerlyCompiledInInitial(),
+             "Script is already compiled in initial stencil!");
+  const ScriptStencil& data = script.scriptDataFromEnclosing();
   MOZ_DIAGNOSTIC_ASSERT(!data.isGhost());
+  MOZ_DIAGNOSTIC_ASSERT(data.wasEmittedByEnclosingScript());
 #endif
 
   size_t sourceStart = extra.extent.sourceStart;
   size_t sourceLength = extra.extent.sourceEnd - sourceStart;
 
-  ScriptSource* ss = context.source;
+  ScriptSource* ss = stencils->getInitial()->source;
   MOZ_ASSERT(ss->hasSourceText());
 
   MOZ_ASSERT(ss->hasSourceType<Unit>());
@@ -1694,7 +1638,7 @@ static const CompilationStencil* DelazifyCanonicalScriptedFunctionImpl(
   // information from the CompilationStencil context and the ref-counted
   // ScriptSource, which are both GC-free.
   JS_HAZ_NON_GC_POINTER CompilationInput input(options);
-  input.initFromStencil(context, scriptIndex, ss);
+  input.initFromStencil(*stencils, scriptIndex, ss);
 
   const CompilationStencil* borrow;
   if (!CompileLazyFunctionToStencilMaybeInstantiate(
@@ -1710,22 +1654,22 @@ static const CompilationStencil* DelazifyCanonicalScriptedFunctionImpl(
 const CompilationStencil* frontend::DelazifyCanonicalScriptedFunction(
     FrontendContext* fc, js::LifoAlloc& tempLifoAlloc,
     const JS::PrefableCompileOptions& prefableOptions,
-    ScopeBindingCache* scopeCache, CompilationStencil& context,
-    ScriptIndex scriptIndex, InitialStencilAndDelazifications* stencils,
+    ScopeBindingCache* scopeCache, ScriptIndex scriptIndex,
+    InitialStencilAndDelazifications* stencils,
     DelazifyFailureReason* failureReason) {
-  ScriptSource* ss = context.source;
+  ScriptSource* ss = stencils->getInitial()->source;
   if (ss->hasSourceType<Utf8Unit>()) {
     // UTF-8 source text.
     return DelazifyCanonicalScriptedFunctionImpl<Utf8Unit>(
-        fc, tempLifoAlloc, prefableOptions, scopeCache, context, scriptIndex,
-        stencils, failureReason);
+        fc, tempLifoAlloc, prefableOptions, scopeCache, scriptIndex, stencils,
+        failureReason);
   }
 
   // UTF-16 source text.
   MOZ_ASSERT(ss->hasSourceType<char16_t>());
   return DelazifyCanonicalScriptedFunctionImpl<char16_t>(
-      fc, tempLifoAlloc, prefableOptions, scopeCache, context, scriptIndex,
-      stencils, failureReason);
+      fc, tempLifoAlloc, prefableOptions, scopeCache, scriptIndex, stencils,
+      failureReason);
 }
 
 static JSFunction* CompileStandaloneFunction(

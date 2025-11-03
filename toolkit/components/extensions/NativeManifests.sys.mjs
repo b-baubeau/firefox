@@ -4,11 +4,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   Schemas: "resource://gre/modules/Schemas.sys.mjs",
   WindowsRegistry: "resource://gre/modules/WindowsRegistry.sys.mjs",
 });
@@ -81,6 +80,12 @@ export var NativeManifests = {
     if (!path) {
       return null;
     }
+    if (typeof path !== "string") {
+      Cu.reportError(
+        `Native manifest registry entry ${regPath} must be a string path`
+      );
+      return null;
+    }
 
     // Normalize in case the extension used / instead of \.
     path = path.replaceAll("/", "\\");
@@ -97,7 +102,7 @@ export var NativeManifests = {
    * @param {string} name The name of the application.
    * @param {object} context A context object as expected by Schemas.normalize.
    * @param {object} data The JSON object of the manifest.
-   * @returns {object} The contents of the validated manifest, or null if
+   * @returns {Promise<object>} The contents of the validated manifest, or null if
    *                   the manifest is not valid.
    */
   async parseManifest(type, path, name, context, data) {

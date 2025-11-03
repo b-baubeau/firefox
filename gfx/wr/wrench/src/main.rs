@@ -487,12 +487,11 @@ impl RenderNotifier for Notifier {
 
     fn new_frame_ready(&self,
                        _: DocumentId,
-                       _scrolled: bool,
-                       composite_needed: bool,
-                       _: FramePublishId) {
+                       _: FramePublishId,
+                       params: &FrameReadyParams) {
         // TODO(gw): Refactor wrench so that it can take advantage of cases
         //           where no composite is required when appropriate.
-        self.wake_up(composite_needed);
+        self.wake_up(params.render);
     }
 }
 
@@ -677,10 +676,14 @@ pub fn main() {
             glutin::GlRequest::Specific(glutin::Api::OpenGl, opengl_version)
         }
         Some("default") | None => {
-            if cfg!(target_os = "android") {
-                // Some Android devices successfully allow binding the OpenGL API but then fail to
-                // return any available configs, meaning context creation always fails. So just
-                // request GLES by default on Android.
+            if args.is_present("angle") || cfg!(target_os = "android") {
+                // GlThenGles first attempts to bind OpenGL using eglBindAPI(),
+                // falling back to GLES if that fails. Angle, including Android
+                // devices who use Angle as their GL driver, successfully allow
+                // binding the OpenGL API but will subsequently fail to return
+                // any available configs, meaning context creation will always
+                // fail. To avoid this by deault just request Gles on Angle and
+                // Android. See bug 1928322 and bug 1971545.
                 glutin::GlRequest::Specific(glutin::Api::OpenGlEs, opengles_version)
             } else {
                 glutin::GlRequest::GlThenGles {

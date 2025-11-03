@@ -26,9 +26,6 @@ const {
   PREF_KEYS,
 } = require("resource://devtools/client/accessibility/constants.js");
 
-// Enable the Accessibility panel
-Services.prefs.setBoolPref("devtools.accessibility.enabled", true);
-
 const SIMULATION_MENU_BUTTON_ID = "#simulation-menu-button";
 const TREE_FILTERS_MENU_ID = "accessibility-tree-filters-menu";
 const PREFS_MENU_ID = "accessibility-tree-filters-prefs-menu";
@@ -80,11 +77,6 @@ async function shutdownAccessibility(browser) {
   await waitForAccessibilityShutdown();
   await SpecialPowers.spawn(browser, [], waitForAccessibilityShutdown);
 }
-
-registerCleanupFunction(async () => {
-  info("Cleaning up...");
-  Services.prefs.clearUserPref("devtools.accessibility.enabled");
-});
 
 const EXPANDABLE_PROPS = ["actions", "states", "attributes"];
 
@@ -804,7 +796,7 @@ async function closeTabToolboxAccessibility(tab = gBrowser.selectedTab) {
  * A wrapper function around add_task that sets up the test environment, runs
  * the test and then disables accessibility tools.
  * @param {String}   msg    a message that is printed for the test
- * @param {String}   uri    test URL
+ * @param {String}   uri    absolute test URL or HTML snippet
  * @param {Function} task   task function containing the tests.
  * @param {Object}   options  options for the test
  */
@@ -812,7 +804,9 @@ function addA11YPanelTask(msg, uri, task, options = {}) {
   add_task(async function a11YPanelTask() {
     info(msg);
 
-    const env = await addTestTab(buildURL(uri, options));
+    const env = await addTestTab(
+      uri.startsWith("http") ? uri : buildURL(uri, options)
+    );
     await task(env);
     await closeTabToolboxAccessibility(env.tab);
   });

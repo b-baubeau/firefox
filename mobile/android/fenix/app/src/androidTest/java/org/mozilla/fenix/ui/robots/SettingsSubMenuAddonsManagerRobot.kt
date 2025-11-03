@@ -8,17 +8,21 @@ package org.mozilla.fenix.ui.robots
 
 import android.util.Log
 import android.widget.RelativeLayout
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.NoMatchingViewException
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.assertion.ViewAssertions.matches
-import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers.Visibility
 import androidx.test.espresso.matcher.ViewMatchers.hasDescendant
 import androidx.test.espresso.matcher.ViewMatchers.hasSibling
@@ -29,16 +33,15 @@ import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.test.espresso.matcher.ViewMatchers.withEffectiveVisibility
 import androidx.test.espresso.matcher.ViewMatchers.withId
-import androidx.test.espresso.matcher.ViewMatchers.withParent
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
 import androidx.test.uiautomator.Until
 import org.hamcrest.CoreMatchers.allOf
-import org.hamcrest.CoreMatchers.containsString
-import org.hamcrest.CoreMatchers.instanceOf
 import org.mozilla.fenix.R
+import org.mozilla.fenix.components.menu.MenuDialogTestTag.EXTENSIONS_OPTION_CHEVRON
+import org.mozilla.fenix.components.menu.MenuDialogTestTag.WEB_EXTENSION_ITEM
 import org.mozilla.fenix.helpers.Constants.RETRY_COUNT
 import org.mozilla.fenix.helpers.Constants.TAG
 import org.mozilla.fenix.helpers.Constants.recommendedAddons
@@ -46,6 +49,7 @@ import org.mozilla.fenix.helpers.DataGenerationHelper.getStringResource
 import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
 import org.mozilla.fenix.helpers.MatcherHelper.assertUIObjectExists
 import org.mozilla.fenix.helpers.MatcherHelper.assertUIObjectIsGone
+import org.mozilla.fenix.helpers.MatcherHelper.itemContainingText
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResId
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithResIdContainingText
 import org.mozilla.fenix.helpers.MatcherHelper.itemWithText
@@ -58,6 +62,7 @@ import org.mozilla.fenix.helpers.TestHelper.restartApp
 import org.mozilla.fenix.helpers.TestHelper.waitForAppWindowToBeUpdated
 import org.mozilla.fenix.helpers.click
 import org.mozilla.fenix.helpers.ext.waitNotNull
+import mozilla.components.feature.addons.R as addonsR
 
 /**
  * Implementation of Robot Pattern for the Addons Management Settings.
@@ -73,34 +78,42 @@ class SettingsSubMenuAddonsManagerRobot {
 
     fun verifyAddonDownloadOverlay() {
         Log.i(TAG, "verifyAddonDownloadOverlay: Trying to verify that the \"Downloading and verifying extension\" prompt is displayed")
-        onView(withText(R.string.mozac_extension_install_progress_caption)).check(matches(isDisplayed()))
+        onView(withText(addonsR.string.mozac_extension_install_progress_caption)).check(matches(isDisplayed()))
         Log.i(TAG, "verifyAddonDownloadOverlay: Verified that the \"Downloading and verifying extension\" prompt is displayed")
     }
 
     fun verifyAddonPermissionPrompt(addonName: String) {
         waitForAddonsDownloadOverlayToBeGone()
-        mDevice.waitNotNull(Until.findObject(By.text("Add $addonName?")), waitingTime)
-        Log.i(TAG, "verifyAddonPermissionPrompt: Trying to verify that the add-ons permission prompt items are displayed")
-        onView(
-            allOf(
-                withText("Add $addonName?"),
-                hasSibling(withText(containsString("It requires your permission to:"))),
+        assertUIObjectExists(
+            itemWithResIdContainingText(
+                "$packageName:id/title",
+                "Add $addonName",
+            ),
+            itemWithResIdContainingText(
+                "$packageName:id/optional_or_required_text",
+                getStringResource(R.string.addons_permissions_heading_required_permissions),
+            ),
+            itemWithResIdContainingText(
+                "$packageName:id/optional_settings_title",
+                getStringResource(addonsR.string.mozac_feature_addons_permissions_dialog_heading_optional_settings),
+            ),
+            itemWithResIdContainingText(
+                "$packageName:id/allow_in_private_browsing",
+                getStringResource(addonsR.string.mozac_feature_addons_settings_allow_in_private_browsing_2),
+            ),
+            itemWithResIdContainingText(
+                "$packageName:id/learn_more_link",
+                getStringResource(addonsR.string.mozac_feature_addons_permissions_dialog_learn_more),
+            ),
+            itemWithResIdContainingText(
+                "$packageName:id/deny_button",
+                getStringResource(addonsR.string.mozac_feature_addons_permissions_dialog_cancel),
+            ),
+            itemWithResIdContainingText(
+                "$packageName:id/allow_button",
+                getStringResource(addonsR.string.mozac_feature_addons_permissions_dialog_add),
             ),
         )
-            .inRoot(isDialog())
-            .check(matches(isDisplayed()))
-        mDevice.waitNotNull(Until.findObject(By.text("Add")), waitingTime)
-        onView(
-            allOf(
-                withText("Add"),
-                hasSibling(withText("Cancel")),
-                hasSibling(withText("Learn more")),
-                hasSibling(withText("Allow in private browsing")),
-            ),
-        )
-            .inRoot(isDialog())
-            .check(matches(isDisplayed()))
-        Log.i(TAG, "verifyAddonPermissionPrompt: Verified that the add-ons permission prompt items are displayed")
     }
 
     fun clickInstallAddon(addonName: String) {
@@ -127,7 +140,7 @@ class SettingsSubMenuAddonsManagerRobot {
             } catch (e: NoMatchingViewException) {
                 Log.i(TAG, "clickInstallAddon: NoMatchingViewException caught, executing fallback methods")
                 addonsMenu {
-                }.goBack {
+                }.goBackToHomeScreen {
                 }.openThreeDotMenu {
                 }.openAddonsManagerMenu {
                 }
@@ -135,15 +148,24 @@ class SettingsSubMenuAddonsManagerRobot {
         }
     }
 
-    fun verifyAddonInstallCompleted(addonName: String, activityTestRule: HomeActivityIntentTestRule) {
+    fun verifyAddonInstallCompletedPrompt(addonName: String, activityTestRule: HomeActivityIntentTestRule) {
+        // Assigns a more descriptive name to the addon if it is "Bitwarden", otherwise keeps the original name
+        // The name of this extenssion is being displayed differently across the app
+        var addonName = if (addonName == "Bitwarden") "Bitwarden Password Manager" else addonName
+
         for (i in 1..RETRY_COUNT) {
-            Log.i(TAG, "verifyAddonInstallCompleted: Started try #$i")
+            Log.i(TAG, "verifyAddonInstallCompletedPrompt: Started try #$i")
             try {
-                assertUIObjectExists(itemWithText("OK"), waitingTime = waitingTimeLong)
+                assertUIObjectExists(
+                    itemContainingText("$addonName was added"),
+                    itemContainingText("Update permissions and data preferences any time in the extension settings."),
+                    itemContainingText("OK"),
+                    waitingTime = waitingTimeLong,
+                )
 
                 break
             } catch (e: AssertionError) {
-                Log.i(TAG, "verifyAddonInstallCompleted: AssertionError caught, executing fallback methods")
+                Log.i(TAG, "verifyAddonInstallCompletedPrompt: AssertionError caught, executing fallback methods")
                 if (i == RETRY_COUNT) {
                     throw e
                 } else {
@@ -162,33 +184,26 @@ class SettingsSubMenuAddonsManagerRobot {
         }
     }
 
-    fun verifyAddonInstallCompletedPrompt(addonName: String) {
-        Log.i(TAG, "verifyAddonInstallCompletedPrompt: Trying to verify that completed add-on install prompt items are visible")
-        onView(
-            allOf(
-                withText("OK"),
-                withParent(instanceOf(RelativeLayout::class.java)),
-                hasSibling(withText("$addonName has been added to $appName")),
-                hasSibling(withText("Access $addonName from the $appName menu.")),
-            ),
-        )
-            .check(matches(withEffectiveVisibility(Visibility.VISIBLE)))
-        Log.i(TAG, "verifyAddonInstallCompletedPrompt: Verified that completed add-on install prompt items are visible")
-    }
-
     fun closeAddonInstallCompletePrompt() {
         Log.i(TAG, "closeAddonInstallCompletePrompt: Trying to click the \"OK\" button from the completed add-on install prompt")
-        onView(withText("OK")).click()
+        itemWithResIdContainingText(
+            "$packageName:id/confirm_button",
+            "OK",
+        ).click()
         Log.i(TAG, "closeAddonInstallCompletePrompt: Clicked the \"OK\" button from the completed add-on install prompt")
     }
 
     fun verifyAddonIsInstalled(addonName: String) {
+        // Assigns a more descriptive name to the addon if it is "Bitwarden", otherwise keeps the original name
+        // The name of this extenssion is being displayed differently across the app
+        var addonName = if (addonName == "Bitwarden") "Bitwarden Password Manager" else addonName
+
         scrollToAddon(addonName)
         Log.i(TAG, "verifyAddonIsInstalled: Trying to verify that the $addonName add-on was installed")
         onView(
             allOf(
                 withId(R.id.add_button),
-                isDescendantOfA(withId(R.id.add_on_item)),
+                isDescendantOfA(withId(addonsR.id.add_on_item)),
                 hasSibling(hasDescendant(withText(addonName))),
             ),
         ).check(matches(withEffectiveVisibility(Visibility.INVISIBLE)))
@@ -213,11 +228,11 @@ class SettingsSubMenuAddonsManagerRobot {
         onView(
             allOf(
                 isAssignableFrom(RelativeLayout::class.java),
-                withId(R.id.add_on_item),
-                hasDescendant(allOf(withId(R.id.add_on_icon), isCompletelyDisplayed())),
+                withId(addonsR.id.add_on_item),
+                hasDescendant(allOf(withId(addonsR.id.add_on_icon), isCompletelyDisplayed())),
                 hasDescendant(
                     allOf(
-                        withId(R.id.details_container),
+                        withId(addonsR.id.details_container),
                         hasDescendant(withText("uBlock Origin")),
                         hasDescendant(withText("Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.")),
                         hasDescendant(withId(R.id.rating)),
@@ -239,7 +254,7 @@ class SettingsSubMenuAddonsManagerRobot {
                 hasSibling(
                     hasDescendant(
                         allOf(
-                            withId(R.id.add_on_name),
+                            withId(addonsR.id.add_on_name),
                             withText(addonName),
                         ),
                     ),
@@ -250,9 +265,9 @@ class SettingsSubMenuAddonsManagerRobot {
     }
 
     fun selectAllowInPrivateBrowsing() {
-        assertUIObjectExists(itemWithText("Allow in private browsing"), waitingTime = waitingTimeLong)
+        assertUIObjectExists(itemWithText("Allow extension to run in private browsing"), waitingTime = waitingTimeLong)
         Log.i(TAG, "selectAllowInPrivateBrowsing: Trying to click the \"Allow in private browsing\" check box")
-        onView(withId(R.id.allow_in_private_browsing)).click()
+        onView(withId(addonsR.id.allow_in_private_browsing)).click()
         Log.i(TAG, "selectAllowInPrivateBrowsing: Clicked the \"Allow in private browsing\" check box")
     }
 
@@ -264,7 +279,7 @@ class SettingsSubMenuAddonsManagerRobot {
             clickInstallAddon(addonName)
             verifyAddonPermissionPrompt(addonName)
             acceptPermissionToInstallAddon()
-            verifyAddonInstallCompleted(addonName, activityTestRule)
+            verifyAddonInstallCompletedPrompt(addonName, activityTestRule)
         }
     }
 
@@ -277,22 +292,53 @@ class SettingsSubMenuAddonsManagerRobot {
             verifyAddonPermissionPrompt(addonName)
             selectAllowInPrivateBrowsing()
             acceptPermissionToInstallAddon()
-            verifyAddonInstallCompleted(addonName, activityTestRule)
+            verifyAddonInstallCompletedPrompt(addonName, activityTestRule)
         }
     }
 
     fun verifyRecommendedAddonsViewFromRedesignedMainMenu(composeTestRule: ComposeTestRule) {
-        Log.i(TAG, "verifyRecommendedAddonsViewFromRedesignedMainMenu: Trying to verify that that the \"Recommended\" heading is displayed")
-        composeTestRule.onNode(
-            hasText(getStringResource(R.string.mozac_feature_addons_recommended_section)),
-        ).assertIsDisplayed()
-        Log.i(TAG, "verifyRecommendedAddonsViewFromRedesignedMainMenu: Verified that that the \"Recommended\" heading is displayed")
         verifyTheRecommendedAddons(composeTestRule)
         Log.i(TAG, "verifyRecommendedAddonsViewFromRedesignedMainMenu: Trying to verify that that the \"Discover more extensions\" button is displayed")
         composeTestRule.onNode(
-            hasText(getStringResource(R.string.browser_menu_discover_more_extensions)),
+            hasText(getStringResource(R.string.browser_menu_discover_more_extensions)), useUnmergedTree = true,
         ).assertIsDisplayed()
         Log.i(TAG, "verifyRecommendedAddonsViewFromRedesignedMainMenu: Verified that that the \"Discover more extensions\" button is displayed")
+    }
+
+    fun verifyNoInstalledExtensionsPromotionBanner(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifyNoInstalledExtensionsPromotionBanner: Trying to verify that the \"Make $appName your own\" heading is displayed")
+        composeTestRule.onNode(
+            hasText("Make $appName your own"),
+        ).assertIsDisplayed()
+        Log.i(TAG, "verifyNoInstalledExtensionsPromotionBanner: Verified that the \"Make $appName your own\" heading is displayed")
+        Log.i(TAG, "verifyNoInstalledExtensionsPromotionBanner: Trying to verify that that the \"Extensions level up your browsing, from changing how $appName looks and performs to boosting privacy and safety.\" message is displayed")
+        composeTestRule.onNode(
+            hasText("Extensions level up your browsing, from changing how $appName looks and performs to boosting privacy and safety."),
+        ).assertIsDisplayed()
+        Log.i(TAG, "verifyNoInstalledExtensionsPromotionBanner: Verified that that the \"Extensions level up your browsing, from changing how $appName looks and performs to boosting privacy and safety.\" message is displayed")
+        Log.i(TAG, "verifyNoInstalledExtensionsPromotionBanner: Trying to verify that that the \"Learn more\" link is displayed")
+        composeTestRule.onNode(
+            hasContentDescription("Learn more Links available"),
+        ).assertIsDisplayed()
+        Log.i(TAG, "verifyNoInstalledExtensionsPromotionBanner: Verified that that the \"Learn more\" link is displayed")
+    }
+
+    fun verifyExtensionsEnabledButton(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifyExtensionsEnabledButton: Trying to verify that the \"You have extensions installed, but not enabled\" heading is displayed")
+        composeTestRule.onNode(
+            hasText(getStringResource(R.string.browser_menu_disabled_extensions_banner_onboarding_header)),
+        ).assertIsDisplayed()
+        Log.i(TAG, "verifyExtensionsEnabledButton: Verified that the \"You have extensions installed, but not enabled\" heading is displayed")
+        Log.i(TAG, "verifyDisabledExtensionsPromotionBanner: Trying to verify that that the \"To use extensions, enable them in settings or by selecting “Manage extensions” below.\" message is displayed")
+        composeTestRule.onNode(
+            hasText("To use extensions, enable them in settings or by selecting “Manage extensions” below."),
+        ).assertIsDisplayed()
+        Log.i(TAG, "verifyDisabledExtensionsPromotionBanner: Verified that that the \"To use extensions, enable them in settings or by selecting “Manage extensions” below.\" message is displayed")
+        Log.i(TAG, "verifyDisabledExtensionsPromotionBanner: Trying to verify that that the \"Learn more\" link is displayed")
+        composeTestRule.onNode(
+            hasContentDescription("Learn more Links available"),
+        ).assertIsDisplayed()
+        Log.i(TAG, "verifyDisabledExtensionsPromotionBanner: Verified that that the \"Learn more\" link is displayed")
     }
 
     fun verifyTheRecommendedAddons(composeTestRule: ComposeTestRule) {
@@ -302,16 +348,16 @@ class SettingsSubMenuAddonsManagerRobot {
             Log.i(TAG, "verifyTheRecommendedAddons: Started try #$i")
             try {
                 recommendedAddons.forEach { addon ->
-                    if (verifiedCount == 4) return
+                    if (verifiedCount == 3) return
                     try {
                         waitForAppWindowToBeUpdated()
                         Log.i(TAG, "verifyTheRecommendedAddons: Trying to verify that addon: $addon is recommended and displayed")
-                        composeTestRule.onNode(hasText(addon))
+                        composeTestRule.onNode(hasText(addon, substring = true))
                             .assertIsDisplayed()
                         Log.i(TAG, "verifyTheRecommendedAddons: Verified that addon: $addon is recommended and displayed")
 
                         Log.i(TAG, "verifyTheRecommendedAddons: Trying to verify that addon: $addon install button is displayed")
-                        composeTestRule.onNode(hasContentDescription("Add $addon"))
+                        composeTestRule.onNode(hasContentDescription("Add $addon", substring = true))
                             .assertIsDisplayed()
                         Log.i(TAG, "verifyTheRecommendedAddons: Verify that addon: $addon install button is displayed")
 
@@ -320,8 +366,8 @@ class SettingsSubMenuAddonsManagerRobot {
                         Log.i(TAG, "verifyTheRecommendedAddons: Addon: $addon is not displayed, moving to the next one")
                     }
                 }
-                if (verifiedCount < 4) {
-                    throw AssertionError("$TAG, verifyTheRecommendedAddons: Less than 4 addons were verified. Only $verifiedCount addons were verified.")
+                if (verifiedCount < 3) {
+                    throw AssertionError("$TAG, verifyTheRecommendedAddons: Less than 3 addons were verified. Only $verifiedCount addons were verified.")
                 }
 
                 break
@@ -334,23 +380,80 @@ class SettingsSubMenuAddonsManagerRobot {
         }
     }
 
-    fun clickManageExtensionsButtonFromRedesignedMainMenu(composeTestRule: ComposeTestRule) =
-        composeTestRule.onNodeWithContentDescription(getStringResource(R.string.browser_menu_manage_extensions)).performClick()
+    fun installRecommendedAddon(recommendedExtensionTitle: String, composeTestRule: ComposeTestRule) {
+        waitForAppWindowToBeUpdated()
+        Log.i(TAG, "installARecommendedAddons: Trying to click addon: $recommendedExtensionTitle install button")
+        composeTestRule.onNodeWithContentDescription("Add $recommendedExtensionTitle", substring = true).performClick()
+        Log.i(TAG, "installARecommendedAddons: Clicked addon: $recommendedExtensionTitle install button")
+    }
 
+    fun verifyManageExtensionsButtonFromRedesignedMainMenu(composeTestRule: ComposeTestRule, isDisplayed: Boolean) {
+        if (isDisplayed) {
+            Log.i(TAG, "verifyManageExtensionsButtonFromRedesignedMainMenu: Trying to verify that the \"Manage extensions\" button is displayed")
+            composeTestRule.onNodeWithText(getStringResource(R.string.browser_menu_manage_extensions), useUnmergedTree = true).assertIsDisplayed()
+            Log.i(TAG, "verifyManageExtensionsButtonFromRedesignedMainMenu: Verified that the \"Manage extensions\" button is displayed")
+        } else {
+            Log.i(TAG, "verifyManageExtensionsButtonFromRedesignedMainMenu: Trying to verify that the \"Manage extensions\" button is not displayed")
+            composeTestRule.onNodeWithText(getStringResource(R.string.browser_menu_manage_extensions), useUnmergedTree = true).assertIsNotDisplayed()
+            Log.i(TAG, "verifyManageExtensionsButtonFromRedesignedMainMenu: Verified that the \"Manage extensions\" button is not displayed")
+        }
+    }
+
+    fun clickManageExtensionsButtonFromRedesignedMainMenu(composeTestRule: ComposeTestRule) {
+        waitForAppWindowToBeUpdated()
+        Log.i(TAG, "clickManageExtensionsButtonFromRedesignedMainMenu: Trying to click the manage extensions button")
+        composeTestRule.onNodeWithText(getStringResource(R.string.browser_menu_manage_extensions), useUnmergedTree = true).performClick()
+        Log.i(TAG, "clickManageExtensionsButtonFromRedesignedMainMenu: Clicked the manage extensions button")
+    }
+
+    fun verifyDiscoverMoreExtensionsButton(composeTestRule: ComposeTestRule, isDisplayed: Boolean) {
+        if (isDisplayed) {
+            Log.i(TAG, "verifyDiscoverMoreExtensionsButton: Trying to verify that the \"Discover more\" button is displayed")
+            composeTestRule.onNode(hasText(getStringResource(R.string.browser_menu_discover_more_extensions)), useUnmergedTree = true).assertIsDisplayed()
+            Log.i(TAG, "verifyDiscoverMoreExtensionsButton: Verified that the \"Discover more\" button is displayed")
+        } else {
+            Log.i(TAG, "verifyDiscoverMoreExtensionsButton: Trying to verify that the \"Discover more\" button is not displayed")
+            composeTestRule.onNode(hasText(getStringResource(R.string.browser_menu_discover_more_extensions)), useUnmergedTree = true).assertIsNotDisplayed()
+            Log.i(TAG, "verifyDiscoverMoreExtensionsButton: Verified that the \"Discover more\" button is not displayed")
+        }
+    }
+
+    fun verifyInstalledExtension(composeTestRule: ComposeTestRule, extensionTitle: String) {
+        Log.i(TAG, "verifyInstalledExtension: Trying to verify that extension: $extensionTitle is displayed")
+        composeTestRule.onNode(
+            hasTestTag(WEB_EXTENSION_ITEM),
+        ).assert(
+            hasContentDescription(extensionTitle, substring = true),
+        ).assertIsDisplayed()
+        Log.i(TAG, "verifyInstalledExtension: Verified that extension: $extensionTitle is displayed")
+    }
     class Transition {
-        fun goBack(interact: HomeScreenRobot.() -> Unit): HomeScreenRobot.Transition {
-            Log.i(TAG, "goBack: Trying to click navigate up toolbar button")
+        fun goBackToHomeScreen(interact: HomeScreenRobot.() -> Unit): HomeScreenRobot.Transition {
+            Log.i(TAG, "goBackToHomeScreen: Trying to click navigate up toolbar button")
             onView(allOf(withContentDescription("Navigate up"))).click()
-            Log.i(TAG, "goBack: Clicked the navigate up toolbar button")
+            Log.i(TAG, "goBackToHomeScreen: Clicked the navigate up toolbar button")
 
             HomeScreenRobot().interact()
             return HomeScreenRobot.Transition()
+        }
+
+        fun goBackToBrowser(interact: BrowserRobot.() -> Unit): BrowserRobot.Transition {
+            Log.i(TAG, "goBackToBrowser: Trying to click navigate up toolbar button")
+            onView(allOf(withContentDescription("Navigate up"))).click()
+            Log.i(TAG, "goBackToBrowser: Clicked the navigate up toolbar button")
+
+            BrowserRobot().interact()
+            return BrowserRobot.Transition()
         }
 
         fun openDetailedMenuForAddon(
             addonName: String,
             interact: SettingsSubMenuAddonsManagerAddonDetailedMenuRobot.() -> Unit,
         ): SettingsSubMenuAddonsManagerAddonDetailedMenuRobot.Transition {
+            // Assigns a more descriptive name to the addon if it is "Bitwarden", otherwise keeps the original name
+            // The name of this extenssion is being displayed differently across the app
+            var addonName = if (addonName == "Bitwarden") "Bitwarden Password Manager" else addonName
+
             scrollToAddon(addonName)
             Log.i(TAG, "openDetailedMenuForAddon: Trying to verify that the $addonName add-on is visible")
             addonItem(addonName).check(matches(withEffectiveVisibility(Visibility.VISIBLE)))
@@ -362,34 +465,77 @@ class SettingsSubMenuAddonsManagerRobot {
             SettingsSubMenuAddonsManagerAddonDetailedMenuRobot().interact()
             return SettingsSubMenuAddonsManagerAddonDetailedMenuRobot.Transition()
         }
+
+        fun clickExtensionsPromotionBannerLearnMoreLink(composeTestRule: ComposeTestRule, interact: BrowserRobot.() -> Unit): BrowserRobot.Transition {
+            Log.i(TAG, "clickExtensionsPromotionBannerLearnMoreLink: Trying to click the \"Learn more\" link")
+            composeTestRule.onNode(
+                hasContentDescription("Learn more Links available"),
+            ).performClick()
+            Log.i(TAG, "clickExtensionsPromotionBannerLearnMoreLink: Clicked the \"Learn more\" link")
+
+            BrowserRobot().interact()
+            return BrowserRobot.Transition()
+        }
+
+        fun clickDiscoverMoreExtensionsButton(composeTestRule: ComposeTestRule, interact: BrowserRobot.() -> Unit): BrowserRobot.Transition {
+            Log.i(TAG, "clickDiscoverMoreExtensionsButton: Trying to click the \"Discover more extensions\" link")
+            composeTestRule.onNode(hasText(getStringResource(R.string.browser_menu_discover_more_extensions)), useUnmergedTree = true).performClick()
+            Log.i(TAG, "clickDiscoverMoreExtensionsButton: Clicked the \"Discover more extensions\" link")
+
+            BrowserRobot().interact()
+            return BrowserRobot.Transition()
+        }
     }
 
     private fun installButtonForAddon(addonName: String) =
         onView(
             allOf(
                 withContentDescription("Install $addonName"),
-                isDescendantOfA(withId(R.id.add_on_item)),
+                isDescendantOfA(withId(addonsR.id.add_on_item)),
                 hasSibling(hasDescendant(withText(addonName))),
             ),
         )
 
     private fun cancelInstall() {
         Log.i(TAG, "cancelInstall: Trying to verify that the \"Cancel\" button is completely displayed")
-        onView(allOf(withId(R.id.deny_button), withText("Cancel"))).check(matches(isCompletelyDisplayed()))
+        onView(allOf(withId(addonsR.id.deny_button), withText("Cancel"))).check(matches(isCompletelyDisplayed()))
         Log.i(TAG, "cancelInstall: Verified that the \"Cancel\" button is completely displayed")
         Log.i(TAG, "cancelInstall: Trying to click the \"Cancel\" button")
-        onView(allOf(withId(R.id.deny_button), withText("Cancel"))).perform(click())
+        onView(allOf(withId(addonsR.id.deny_button), withText("Cancel"))).perform(click())
         Log.i(TAG, "cancelInstall: Clicked the \"Cancel\" button")
     }
 
     private fun allowPermissionToInstall() {
-        mDevice.waitNotNull(Until.findObject(By.text("Add")), waitingTime)
-        Log.i(TAG, "allowPermissionToInstall: Trying to verify that the \"Add\" button is completely displayed")
-        onView(allOf(withId(R.id.allow_button), withText("Add"))).check(matches(isCompletelyDisplayed()))
-        Log.i(TAG, "allowPermissionToInstall: Verified that the \"Add\" button is completely displayed")
         Log.i(TAG, "allowPermissionToInstall: Trying to click the \"Add\" button")
-        onView(allOf(withId(R.id.allow_button), withText("Add"))).perform(click())
+        itemWithResIdContainingText(
+            "$packageName:id/allow_button",
+            getStringResource(addonsR.string.mozac_feature_addons_permissions_dialog_add),
+        ).click()
         Log.i(TAG, "allowPermissionToInstall: Clicked the \"Add\" button")
+    }
+
+    fun clickCollapseExtensionsChevronFromMainMenu(composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "clickExtensionsChevronFromMainMenu: Trying to click the \"Extensions chevron\" button from the new main menu design.")
+        composeTestRule.extensionsChevronButton().performClick()
+        Log.i(TAG, "clickExtensionsChevronFromMainMenu: Clicked the \"Extensions chevron\" button from the new main menu design.")
+    }
+
+    fun verifyExtensionsMainMenuOptionIsCollapsed(composeTestRule: ComposeTestRule, areExtensionsInstalled: Boolean) {
+        if (areExtensionsInstalled) {
+            Log.i(TAG, "verifyExtensionsMainMenuOptionIsCollapsed: Trying to verify that the \"Manage extensions\" button is not displayed")
+            composeTestRule.onNode(
+                hasText(getStringResource(R.string.browser_menu_manage_extensions)),
+                useUnmergedTree = true,
+            ).assertDoesNotExist()
+            Log.i(TAG, "verifyExtensionsMainMenuOptionIsCollapsed: Verified that the \"Manage extensions\" button is not displayed")
+        } else {
+            Log.i(TAG, "verifyExtensionsMainMenuOptionIsCollapsed: Trying to verify that the \"Discover more extensions\" button is not displayed")
+            composeTestRule.onNode(
+                hasText(getStringResource(R.string.browser_menu_discover_more_extensions)),
+                useUnmergedTree = true,
+            ).assertDoesNotExist()
+            Log.i(TAG, "verifyExtensionsMainMenuOptionIsCollapsed: Verified that the \"Discover more extensions\" button is not displayed")
+        }
     }
 }
 
@@ -412,10 +558,10 @@ private fun scrollToAddon(addonName: String) {
 private fun addonItem(addonName: String) =
     onView(
         allOf(
-            withId(R.id.add_on_item),
+            withId(addonsR.id.add_on_item),
             hasDescendant(
                 allOf(
-                    withId(R.id.add_on_name),
+                    withId(addonsR.id.add_on_name),
                     withText(addonName),
                 ),
             ),
@@ -424,3 +570,5 @@ private fun addonItem(addonName: String) =
 
 private fun addonsList() =
     UiScrollable(UiSelector().resourceId("$packageName:id/add_ons_list")).setAsVerticalList()
+
+private fun ComposeTestRule.extensionsChevronButton() = onNodeWithTag(EXTENSIONS_OPTION_CHEVRON, useUnmergedTree = true)

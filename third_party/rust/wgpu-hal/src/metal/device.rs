@@ -1,21 +1,27 @@
-use parking_lot::Mutex;
-use std::{
-    num::NonZeroU32,
-    ptr,
-    sync::{atomic, Arc},
-    thread, time,
-};
+use alloc::{borrow::ToOwned as _, sync::Arc, vec::Vec};
+use core::{ptr::NonNull, sync::atomic};
+use std::{thread, time};
 
-use super::conv;
+use parking_lot::Mutex;
+
+use super::{conv, PassthroughShader};
 use crate::auxil::map_naga_stage;
+use crate::metal::ShaderModuleSource;
 use crate::TlasInstance;
+
+use metal::{
+    foreign_types::ForeignType, MTLCommandBufferStatus, MTLDepthClipMode, MTLLanguageVersion,
+    MTLMutability, MTLPixelFormat, MTLPrimitiveTopologyClass, MTLResourceID, MTLResourceOptions,
+    MTLSamplerAddressMode, MTLSamplerMipFilter, MTLSize, MTLStorageMode, MTLTextureType,
+    MTLTriangleFillMode, MTLVertexStepFunction, NSRange,
+};
 
 type DeviceResult<T> = Result<T, crate::DeviceError>;
 
 struct CompiledShader {
     library: metal::Library,
     function: metal::Function,
-    wg_size: metal::MTLSize,
+    wg_size: MTLSize,
     wg_memory_sizes: Vec<u32>,
 
     /// Bindings of WGSL `storage` globals that contain variable-sized arrays.
@@ -62,22 +68,31 @@ fn create_depth_stencil_desc(state: &wgt::DepthStencilState) -> metal::DepthSten
 
 const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> naga::back::msl::VertexFormat {
     match format {
+        wgt::VertexFormat::Uint8 => naga::back::msl::VertexFormat::Uint8,
         wgt::VertexFormat::Uint8x2 => naga::back::msl::VertexFormat::Uint8x2,
         wgt::VertexFormat::Uint8x4 => naga::back::msl::VertexFormat::Uint8x4,
+        wgt::VertexFormat::Sint8 => naga::back::msl::VertexFormat::Sint8,
         wgt::VertexFormat::Sint8x2 => naga::back::msl::VertexFormat::Sint8x2,
         wgt::VertexFormat::Sint8x4 => naga::back::msl::VertexFormat::Sint8x4,
+        wgt::VertexFormat::Unorm8 => naga::back::msl::VertexFormat::Unorm8,
         wgt::VertexFormat::Unorm8x2 => naga::back::msl::VertexFormat::Unorm8x2,
         wgt::VertexFormat::Unorm8x4 => naga::back::msl::VertexFormat::Unorm8x4,
+        wgt::VertexFormat::Snorm8 => naga::back::msl::VertexFormat::Snorm8,
         wgt::VertexFormat::Snorm8x2 => naga::back::msl::VertexFormat::Snorm8x2,
         wgt::VertexFormat::Snorm8x4 => naga::back::msl::VertexFormat::Snorm8x4,
+        wgt::VertexFormat::Uint16 => naga::back::msl::VertexFormat::Uint16,
         wgt::VertexFormat::Uint16x2 => naga::back::msl::VertexFormat::Uint16x2,
         wgt::VertexFormat::Uint16x4 => naga::back::msl::VertexFormat::Uint16x4,
+        wgt::VertexFormat::Sint16 => naga::back::msl::VertexFormat::Sint16,
         wgt::VertexFormat::Sint16x2 => naga::back::msl::VertexFormat::Sint16x2,
         wgt::VertexFormat::Sint16x4 => naga::back::msl::VertexFormat::Sint16x4,
+        wgt::VertexFormat::Unorm16 => naga::back::msl::VertexFormat::Unorm16,
         wgt::VertexFormat::Unorm16x2 => naga::back::msl::VertexFormat::Unorm16x2,
         wgt::VertexFormat::Unorm16x4 => naga::back::msl::VertexFormat::Unorm16x4,
+        wgt::VertexFormat::Snorm16 => naga::back::msl::VertexFormat::Snorm16,
         wgt::VertexFormat::Snorm16x2 => naga::back::msl::VertexFormat::Snorm16x2,
         wgt::VertexFormat::Snorm16x4 => naga::back::msl::VertexFormat::Snorm16x4,
+        wgt::VertexFormat::Float16 => naga::back::msl::VertexFormat::Float16,
         wgt::VertexFormat::Float16x2 => naga::back::msl::VertexFormat::Float16x2,
         wgt::VertexFormat::Float16x4 => naga::back::msl::VertexFormat::Float16x4,
         wgt::VertexFormat::Float32 => naga::back::msl::VertexFormat::Float32,
@@ -93,7 +108,14 @@ const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> naga::back:
         wgt::VertexFormat::Sint32x3 => naga::back::msl::VertexFormat::Sint32x3,
         wgt::VertexFormat::Sint32x4 => naga::back::msl::VertexFormat::Sint32x4,
         wgt::VertexFormat::Unorm10_10_10_2 => naga::back::msl::VertexFormat::Unorm10_10_10_2,
-        _ => unimplemented!(),
+        wgt::VertexFormat::Unorm8x4Bgra => naga::back::msl::VertexFormat::Unorm8x4Bgra,
+
+        wgt::VertexFormat::Float64
+        | wgt::VertexFormat::Float64x2
+        | wgt::VertexFormat::Float64x3
+        | wgt::VertexFormat::Float64x4 => {
+            unimplemented!()
+        }
     }
 }
 
@@ -103,170 +125,197 @@ impl super::Device {
         stage: &crate::ProgrammableStage<super::ShaderModule>,
         vertex_buffer_mappings: &[naga::back::msl::VertexBufferMapping],
         layout: &super::PipelineLayout,
-        primitive_class: metal::MTLPrimitiveTopologyClass,
+        primitive_class: MTLPrimitiveTopologyClass,
         naga_stage: naga::ShaderStage,
     ) -> Result<CompiledShader, crate::PipelineError> {
-        let stage_bit = map_naga_stage(naga_stage);
+        match stage.module.source {
+            ShaderModuleSource::Naga(ref naga_shader) => {
+                let stage_bit = map_naga_stage(naga_stage);
+                let (module, module_info) = naga::back::pipeline_constants::process_overrides(
+                    &naga_shader.module,
+                    &naga_shader.info,
+                    Some((naga_stage, stage.entry_point)),
+                    stage.constants,
+                )
+                .map_err(|e| {
+                    crate::PipelineError::PipelineConstants(stage_bit, format!("MSL: {e:?}"))
+                })?;
 
-        let (module, module_info) = naga::back::pipeline_constants::process_overrides(
-            &stage.module.naga.module,
-            &stage.module.naga.info,
-            stage.constants,
-        )
-        .map_err(|e| crate::PipelineError::PipelineConstants(stage_bit, format!("MSL: {:?}", e)))?;
+                let ep_resources = &layout.per_stage_map[naga_stage];
 
-        let ep_resources = &layout.per_stage_map[naga_stage];
+                let bounds_check_policy = if stage.module.bounds_checks.bounds_checks {
+                    naga::proc::BoundsCheckPolicy::Restrict
+                } else {
+                    naga::proc::BoundsCheckPolicy::Unchecked
+                };
 
-        let bounds_check_policy = if stage.module.runtime_checks {
-            naga::proc::BoundsCheckPolicy::Restrict
-        } else {
-            naga::proc::BoundsCheckPolicy::Unchecked
-        };
+                let options = naga::back::msl::Options {
+                    lang_version: match self.shared.private_caps.msl_version {
+                        MTLLanguageVersion::V1_0 => (1, 0),
+                        MTLLanguageVersion::V1_1 => (1, 1),
+                        MTLLanguageVersion::V1_2 => (1, 2),
+                        MTLLanguageVersion::V2_0 => (2, 0),
+                        MTLLanguageVersion::V2_1 => (2, 1),
+                        MTLLanguageVersion::V2_2 => (2, 2),
+                        MTLLanguageVersion::V2_3 => (2, 3),
+                        MTLLanguageVersion::V2_4 => (2, 4),
+                        MTLLanguageVersion::V3_0 => (3, 0),
+                        MTLLanguageVersion::V3_1 => (3, 1),
+                    },
+                    inline_samplers: Default::default(),
+                    spirv_cross_compatibility: false,
+                    fake_missing_bindings: false,
+                    per_entry_point_map: naga::back::msl::EntryPointResourceMap::from([(
+                        stage.entry_point.to_owned(),
+                        ep_resources.clone(),
+                    )]),
+                    bounds_check_policies: naga::proc::BoundsCheckPolicies {
+                        index: bounds_check_policy,
+                        buffer: bounds_check_policy,
+                        image_load: bounds_check_policy,
+                        // TODO: support bounds checks on binding arrays
+                        binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
+                    },
+                    zero_initialize_workgroup_memory: stage.zero_initialize_workgroup_memory,
+                    force_loop_bounding: stage.module.bounds_checks.force_loop_bounding,
+                };
 
-        let options = naga::back::msl::Options {
-            lang_version: match self.shared.private_caps.msl_version {
-                metal::MTLLanguageVersion::V1_0 => (1, 0),
-                metal::MTLLanguageVersion::V1_1 => (1, 1),
-                metal::MTLLanguageVersion::V1_2 => (1, 2),
-                metal::MTLLanguageVersion::V2_0 => (2, 0),
-                metal::MTLLanguageVersion::V2_1 => (2, 1),
-                metal::MTLLanguageVersion::V2_2 => (2, 2),
-                metal::MTLLanguageVersion::V2_3 => (2, 3),
-                metal::MTLLanguageVersion::V2_4 => (2, 4),
-                metal::MTLLanguageVersion::V3_0 => (3, 0),
-                metal::MTLLanguageVersion::V3_1 => (3, 1),
-            },
-            inline_samplers: Default::default(),
-            spirv_cross_compatibility: false,
-            fake_missing_bindings: false,
-            per_entry_point_map: naga::back::msl::EntryPointResourceMap::from([(
-                stage.entry_point.to_string(),
-                ep_resources.clone(),
-            )]),
-            bounds_check_policies: naga::proc::BoundsCheckPolicies {
-                index: bounds_check_policy,
-                buffer: bounds_check_policy,
-                image_load: bounds_check_policy,
-                // TODO: support bounds checks on binding arrays
-                binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
-            },
-            zero_initialize_workgroup_memory: stage.zero_initialize_workgroup_memory,
-        };
-
-        let pipeline_options = naga::back::msl::PipelineOptions {
-            allow_and_force_point_size: match primitive_class {
-                metal::MTLPrimitiveTopologyClass::Point => true,
-                _ => false,
-            },
-            vertex_pulling_transform: true,
-            vertex_buffer_mappings: vertex_buffer_mappings.to_vec(),
-        };
-
-        let (source, info) =
-            naga::back::msl::write_string(&module, &module_info, &options, &pipeline_options)
-                .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("MSL: {:?}", e)))?;
-
-        log::debug!(
-            "Naga generated shader for entry point '{}' and stage {:?}\n{}",
-            stage.entry_point,
-            naga_stage,
-            &source
-        );
-
-        let options = metal::CompileOptions::new();
-        options.set_language_version(self.shared.private_caps.msl_version);
-
-        if self.shared.private_caps.supports_preserve_invariance {
-            options.set_preserve_invariance(true);
-        }
-
-        let library = self
-            .shared
-            .device
-            .lock()
-            .new_library_with_source(source.as_ref(), &options)
-            .map_err(|err| {
-                log::warn!("Naga generated shader:\n{}", source);
-                crate::PipelineError::Linkage(stage_bit, format!("Metal: {}", err))
-            })?;
-
-        let ep_index = module
-            .entry_points
-            .iter()
-            .position(|ep| ep.stage == naga_stage && ep.name == stage.entry_point)
-            .ok_or(crate::PipelineError::EntryPoint(naga_stage))?;
-        let ep = &module.entry_points[ep_index];
-        let ep_name = info.entry_point_names[ep_index]
-            .as_ref()
-            .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("{}", e)))?;
-
-        let wg_size = metal::MTLSize {
-            width: ep.workgroup_size[0] as _,
-            height: ep.workgroup_size[1] as _,
-            depth: ep.workgroup_size[2] as _,
-        };
-
-        let function = library.get_function(ep_name, None).map_err(|e| {
-            log::error!("get_function: {:?}", e);
-            crate::PipelineError::EntryPoint(naga_stage)
-        })?;
-
-        // collect sizes indices, immutable buffers, and work group memory sizes
-        let ep_info = &module_info.get_entry_point(ep_index);
-        let mut wg_memory_sizes = Vec::new();
-        let mut sized_bindings = Vec::new();
-        let mut immutable_buffer_mask = 0;
-        for (var_handle, var) in module.global_variables.iter() {
-            match var.space {
-                naga::AddressSpace::WorkGroup => {
-                    if !ep_info[var_handle].is_empty() {
-                        let size = module.types[var.ty].inner.size(module.to_ctx());
-                        wg_memory_sizes.push(size);
-                    }
-                }
-                naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. } => {
-                    let br = match var.binding {
-                        Some(ref br) => br.clone(),
-                        None => continue,
-                    };
-                    let storage_access_store = match var.space {
-                        naga::AddressSpace::Storage { access } => {
-                            access.contains(naga::StorageAccess::STORE)
-                        }
+                let pipeline_options = naga::back::msl::PipelineOptions {
+                    entry_point: Some((naga_stage, stage.entry_point.to_owned())),
+                    allow_and_force_point_size: match primitive_class {
+                        MTLPrimitiveTopologyClass::Point => true,
                         _ => false,
-                    };
+                    },
+                    vertex_pulling_transform: true,
+                    vertex_buffer_mappings: vertex_buffer_mappings.to_vec(),
+                };
 
-                    // check for an immutable buffer
-                    if !ep_info[var_handle].is_empty() && !storage_access_store {
-                        let slot = ep_resources.resources[&br].buffer.unwrap();
-                        immutable_buffer_mask |= 1 << slot;
-                    }
+                let (source, info) = naga::back::msl::write_string(
+                    &module,
+                    &module_info,
+                    &options,
+                    &pipeline_options,
+                )
+                .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("MSL: {e:?}")))?;
 
-                    let mut dynamic_array_container_ty = var.ty;
-                    if let naga::TypeInner::Struct { ref members, .. } = module.types[var.ty].inner
-                    {
-                        dynamic_array_container_ty = members.last().unwrap().ty;
-                    }
-                    if let naga::TypeInner::Array {
-                        size: naga::ArraySize::Dynamic,
-                        ..
-                    } = module.types[dynamic_array_container_ty].inner
-                    {
-                        sized_bindings.push(br);
+                log::debug!(
+                    "Naga generated shader for entry point '{}' and stage {:?}\n{}",
+                    stage.entry_point,
+                    naga_stage,
+                    &source
+                );
+
+                let options = metal::CompileOptions::new();
+                options.set_language_version(self.shared.private_caps.msl_version);
+
+                if self.shared.private_caps.supports_preserve_invariance {
+                    options.set_preserve_invariance(true);
+                }
+
+                let library = self
+                    .shared
+                    .device
+                    .lock()
+                    .new_library_with_source(source.as_ref(), &options)
+                    .map_err(|err| {
+                        log::warn!("Naga generated shader:\n{source}");
+                        crate::PipelineError::Linkage(stage_bit, format!("Metal: {err}"))
+                    })?;
+
+                let ep_index = module
+                    .entry_points
+                    .iter()
+                    .position(|ep| ep.stage == naga_stage && ep.name == stage.entry_point)
+                    .ok_or(crate::PipelineError::EntryPoint(naga_stage))?;
+                let ep = &module.entry_points[ep_index];
+                let translated_ep_name = info.entry_point_names[0]
+                    .as_ref()
+                    .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("{e}")))?;
+
+                let wg_size = MTLSize {
+                    width: ep.workgroup_size[0] as _,
+                    height: ep.workgroup_size[1] as _,
+                    depth: ep.workgroup_size[2] as _,
+                };
+
+                let function = library
+                    .get_function(translated_ep_name, None)
+                    .map_err(|e| {
+                        log::error!("get_function: {e:?}");
+                        crate::PipelineError::EntryPoint(naga_stage)
+                    })?;
+
+                // collect sizes indices, immutable buffers, and work group memory sizes
+                let ep_info = &module_info.get_entry_point(ep_index);
+                let mut wg_memory_sizes = Vec::new();
+                let mut sized_bindings = Vec::new();
+                let mut immutable_buffer_mask = 0;
+                for (var_handle, var) in module.global_variables.iter() {
+                    match var.space {
+                        naga::AddressSpace::WorkGroup => {
+                            if !ep_info[var_handle].is_empty() {
+                                let size = module.types[var.ty].inner.size(module.to_ctx());
+                                wg_memory_sizes.push(size);
+                            }
+                        }
+                        naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. } => {
+                            let br = match var.binding {
+                                Some(br) => br,
+                                None => continue,
+                            };
+                            let storage_access_store = match var.space {
+                                naga::AddressSpace::Storage { access } => {
+                                    access.contains(naga::StorageAccess::STORE)
+                                }
+                                _ => false,
+                            };
+
+                            // check for an immutable buffer
+                            if !ep_info[var_handle].is_empty() && !storage_access_store {
+                                let slot = ep_resources.resources[&br].buffer.unwrap();
+                                immutable_buffer_mask |= 1 << slot;
+                            }
+
+                            let mut dynamic_array_container_ty = var.ty;
+                            if let naga::TypeInner::Struct { ref members, .. } =
+                                module.types[var.ty].inner
+                            {
+                                dynamic_array_container_ty = members.last().unwrap().ty;
+                            }
+                            if let naga::TypeInner::Array {
+                                size: naga::ArraySize::Dynamic,
+                                ..
+                            } = module.types[dynamic_array_container_ty].inner
+                            {
+                                sized_bindings.push(br);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
-            }
-        }
 
-        Ok(CompiledShader {
-            library,
-            function,
-            wg_size,
-            wg_memory_sizes,
-            sized_bindings,
-            immutable_buffer_mask,
-        })
+                Ok(CompiledShader {
+                    library,
+                    function,
+                    wg_size,
+                    wg_memory_sizes,
+                    sized_bindings,
+                    immutable_buffer_mask,
+                })
+            }
+            ShaderModuleSource::Passthrough(ref shader) => Ok(CompiledShader {
+                library: shader.library.clone(),
+                function: shader.function.clone(),
+                wg_size: MTLSize {
+                    width: shader.num_workgroups.0 as u64,
+                    height: shader.num_workgroups.1 as u64,
+                    depth: shader.num_workgroups.2 as u64,
+                },
+                wg_memory_sizes: vec![],
+                sized_bindings: vec![],
+                immutable_buffer_mask: 0,
+            }),
+        }
     }
 
     fn set_buffers_mutability(
@@ -279,14 +328,14 @@ impl super::Device {
             buffers
                 .object_at(slot as u64)
                 .unwrap()
-                .set_mutability(metal::MTLMutability::Immutable);
+                .set_mutability(MTLMutability::Immutable);
         }
     }
 
     pub unsafe fn texture_from_raw(
         raw: metal::Texture,
         format: wgt::TextureFormat,
-        raw_type: metal::MTLTextureType,
+        raw_type: MTLTextureType,
         array_layers: u32,
         mip_levels: u32,
         copy_size: crate::CopyExtent,
@@ -322,20 +371,17 @@ impl crate::Device for super::Device {
     type A = super::Api;
 
     unsafe fn create_buffer(&self, desc: &crate::BufferDescriptor) -> DeviceResult<super::Buffer> {
-        let map_read = desc.usage.contains(crate::BufferUses::MAP_READ);
-        let map_write = desc.usage.contains(crate::BufferUses::MAP_WRITE);
+        let map_read = desc.usage.contains(wgt::BufferUses::MAP_READ);
+        let map_write = desc.usage.contains(wgt::BufferUses::MAP_WRITE);
 
-        let mut options = metal::MTLResourceOptions::empty();
+        let mut options = MTLResourceOptions::empty();
         options |= if map_read || map_write {
             // `crate::MemoryFlags::PREFER_COHERENT` is ignored here
-            metal::MTLResourceOptions::StorageModeShared
+            MTLResourceOptions::StorageModeShared
         } else {
-            metal::MTLResourceOptions::StorageModePrivate
+            MTLResourceOptions::StorageModePrivate
         };
-        options.set(
-            metal::MTLResourceOptions::CPUCacheModeWriteCombined,
-            map_write,
-        );
+        options.set(MTLResourceOptions::CPUCacheModeWriteCombined, map_write);
 
         //TODO: HazardTrackingModeUntracked
 
@@ -367,7 +413,7 @@ impl crate::Device for super::Device {
         let ptr = buffer.raw.contents().cast::<u8>();
         assert!(!ptr.is_null());
         Ok(crate::BufferMapping {
-            ptr: ptr::NonNull::new(unsafe { ptr.offset(range.start as isize) }).unwrap(),
+            ptr: NonNull::new(unsafe { ptr.offset(range.start as isize) }).unwrap(),
             is_coherent: true,
         })
     }
@@ -388,21 +434,21 @@ impl crate::Device for super::Device {
             let descriptor = metal::TextureDescriptor::new();
 
             let mtl_type = match desc.dimension {
-                wgt::TextureDimension::D1 => metal::MTLTextureType::D1,
+                wgt::TextureDimension::D1 => MTLTextureType::D1,
                 wgt::TextureDimension::D2 => {
                     if desc.sample_count > 1 {
                         descriptor.set_sample_count(desc.sample_count as u64);
-                        metal::MTLTextureType::D2Multisample
+                        MTLTextureType::D2Multisample
                     } else if desc.size.depth_or_array_layers > 1 {
                         descriptor.set_array_length(desc.size.depth_or_array_layers as u64);
-                        metal::MTLTextureType::D2Array
+                        MTLTextureType::D2Array
                     } else {
-                        metal::MTLTextureType::D2
+                        MTLTextureType::D2
                     }
                 }
                 wgt::TextureDimension::D3 => {
                     descriptor.set_depth(desc.size.depth_or_array_layers as u64);
-                    metal::MTLTextureType::D3
+                    MTLTextureType::D3
                 }
             };
 
@@ -412,7 +458,7 @@ impl crate::Device for super::Device {
             descriptor.set_mipmap_level_count(desc.mip_level_count as u64);
             descriptor.set_pixel_format(mtl_format);
             descriptor.set_usage(conv::map_texture_usage(desc.format, desc.usage));
-            descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+            descriptor.set_storage_mode(MTLStorageMode::Private);
 
             let raw = self.shared.device.lock().new_texture(&descriptor);
             if raw.as_ptr().is_null() {
@@ -448,7 +494,7 @@ impl crate::Device for super::Device {
         texture: &super::Texture,
         desc: &crate::TextureViewDescriptor,
     ) -> DeviceResult<super::TextureView> {
-        let raw_type = if texture.raw_type == metal::MTLTextureType::D2Multisample {
+        let raw_type = if texture.raw_type == MTLTextureType::D2Multisample {
             texture.raw_type
         } else {
             conv::map_texture_view_dimension(desc.dimension)
@@ -485,11 +531,11 @@ impl crate::Device for super::Device {
                 let raw = texture.raw.new_texture_view_from_slice(
                     raw_format,
                     raw_type,
-                    metal::NSRange {
+                    NSRange {
                         location: desc.range.base_mip_level as _,
                         length: mip_level_count as _,
                     },
-                    metal::NSRange {
+                    NSRange {
                         location: desc.range.base_array_layer as _,
                         length: array_layer_count as _,
                     },
@@ -521,10 +567,10 @@ impl crate::Device for super::Device {
             descriptor.set_mag_filter(conv::map_filter_mode(desc.mag_filter));
             descriptor.set_mip_filter(match desc.mipmap_filter {
                 wgt::FilterMode::Nearest if desc.lod_clamp == (0.0..0.0) => {
-                    metal::MTLSamplerMipFilter::NotMipmapped
+                    MTLSamplerMipFilter::NotMipmapped
                 }
-                wgt::FilterMode::Nearest => metal::MTLSamplerMipFilter::Nearest,
-                wgt::FilterMode::Linear => metal::MTLSamplerMipFilter::Linear,
+                wgt::FilterMode::Nearest => MTLSamplerMipFilter::Nearest,
+                wgt::FilterMode::Linear => MTLSamplerMipFilter::Linear,
             });
 
             let [s, t, r] = desc.address_modes;
@@ -545,15 +591,15 @@ impl crate::Device for super::Device {
             if let Some(border_color) = desc.border_color {
                 if let wgt::SamplerBorderColor::Zero = border_color {
                     if s == wgt::AddressMode::ClampToBorder {
-                        descriptor.set_address_mode_s(metal::MTLSamplerAddressMode::ClampToZero);
+                        descriptor.set_address_mode_s(MTLSamplerAddressMode::ClampToZero);
                     }
 
                     if t == wgt::AddressMode::ClampToBorder {
-                        descriptor.set_address_mode_t(metal::MTLSamplerAddressMode::ClampToZero);
+                        descriptor.set_address_mode_t(MTLSamplerAddressMode::ClampToZero);
                     }
 
                     if r == wgt::AddressMode::ClampToBorder {
-                        descriptor.set_address_mode_r(metal::MTLSamplerAddressMode::ClampToZero);
+                        descriptor.set_address_mode_r(MTLSamplerAddressMode::ClampToZero);
                     }
                 } else {
                     descriptor.set_border_color(conv::map_border_color(border_color));
@@ -562,6 +608,9 @@ impl crate::Device for super::Device {
 
             if let Some(label) = desc.label {
                 descriptor.set_label(label);
+            }
+            if self.features.contains(wgt::Features::TEXTURE_BINDING_ARRAY) {
+                descriptor.set_support_argument_buffers(true);
             }
             let raw = self.shared.device.lock().new_sampler(&descriptor);
 
@@ -681,36 +730,55 @@ impl crate::Device for super::Device {
                     }
 
                     let mut target = naga::back::msl::BindTarget::default();
-                    let count = entry.count.map_or(1, NonZeroU32::get);
-                    target.binding_array_size = entry.count.map(NonZeroU32::get);
-                    match entry.ty {
-                        wgt::BindingType::Buffer { ty, .. } => {
-                            target.buffer = Some(info.counters.buffers as _);
-                            info.counters.buffers += count;
-                            if let wgt::BufferBindingType::Storage { read_only } = ty {
-                                target.mutable = !read_only;
+                    // Bindless path
+                    if let Some(_) = entry.count {
+                        target.buffer = Some(info.counters.buffers as _);
+                        info.counters.buffers += 1;
+                    } else {
+                        match entry.ty {
+                            wgt::BindingType::Buffer { ty, .. } => {
+                                target.buffer = Some(info.counters.buffers as _);
+                                info.counters.buffers += 1;
+                                if let wgt::BufferBindingType::Storage { read_only } = ty {
+                                    target.mutable = !read_only;
+                                }
+                            }
+                            wgt::BindingType::Sampler { .. } => {
+                                target.sampler =
+                                    Some(naga::back::msl::BindSamplerTarget::Resource(
+                                        info.counters.samplers as _,
+                                    ));
+                                info.counters.samplers += 1;
+                            }
+                            wgt::BindingType::Texture { .. } => {
+                                target.texture = Some(info.counters.textures as _);
+                                info.counters.textures += 1;
+                            }
+                            wgt::BindingType::StorageTexture { access, .. } => {
+                                target.texture = Some(info.counters.textures as _);
+                                info.counters.textures += 1;
+                                target.mutable = match access {
+                                    wgt::StorageTextureAccess::ReadOnly => false,
+                                    wgt::StorageTextureAccess::WriteOnly => true,
+                                    wgt::StorageTextureAccess::ReadWrite => true,
+                                    wgt::StorageTextureAccess::Atomic => true,
+                                };
+                            }
+                            wgt::BindingType::AccelerationStructure { .. } => unimplemented!(),
+                            wgt::BindingType::ExternalTexture => {
+                                target.external_texture =
+                                    Some(naga::back::msl::BindExternalTextureTarget {
+                                        planes: [
+                                            info.counters.textures as _,
+                                            (info.counters.textures + 1) as _,
+                                            (info.counters.textures + 2) as _,
+                                        ],
+                                        params: info.counters.buffers as _,
+                                    });
+                                info.counters.textures += 3;
+                                info.counters.buffers += 1;
                             }
                         }
-                        wgt::BindingType::Sampler { .. } => {
-                            target.sampler = Some(naga::back::msl::BindSamplerTarget::Resource(
-                                info.counters.samplers as _,
-                            ));
-                            info.counters.samplers += count;
-                        }
-                        wgt::BindingType::Texture { .. } => {
-                            target.texture = Some(info.counters.textures as _);
-                            info.counters.textures += count;
-                        }
-                        wgt::BindingType::StorageTexture { access, .. } => {
-                            target.texture = Some(info.counters.textures as _);
-                            info.counters.textures += count;
-                            target.mutable = match access {
-                                wgt::StorageTextureAccess::ReadOnly => false,
-                                wgt::StorageTextureAccess::WriteOnly => true,
-                                wgt::StorageTextureAccess::ReadWrite => true,
-                            };
-                        }
-                        wgt::BindingType::AccelerationStructure => unimplemented!(),
                     }
 
                     let br = naga::ResourceBinding {
@@ -739,7 +807,7 @@ impl crate::Device for super::Device {
                 || info.counters.textures > self.shared.private_caps.max_textures_per_stage
                 || info.counters.samplers > self.shared.private_caps.max_samplers_per_stage
             {
-                log::error!("Resource limit exceeded: {:?}", info);
+                log::error!("Resource limit exceeded: {info:?}");
                 return Err(crate::DeviceError::OutOfMemory);
             }
         }
@@ -788,90 +856,191 @@ impl crate::Device for super::Device {
             super::AccelerationStructure,
         >,
     ) -> DeviceResult<super::BindGroup> {
-        let mut bg = super::BindGroup::default();
-        for (&stage, counter) in super::NAGA_STAGES.iter().zip(bg.counters.iter_mut()) {
-            let stage_bit = map_naga_stage(stage);
-            let mut dynamic_offsets_count = 0u32;
-            let layout_and_entry_iter = desc.entries.iter().map(|entry| {
-                let layout = desc
-                    .layout
-                    .entries
-                    .iter()
-                    .find(|layout_entry| layout_entry.binding == entry.binding)
-                    .expect("internal error: no layout entry found with binding slot");
-                (entry, layout)
-            });
-            for (entry, layout) in layout_and_entry_iter {
-                let size = layout.count.map_or(1, |c| c.get());
-                if let wgt::BindingType::Buffer {
-                    has_dynamic_offset: true,
-                    ..
-                } = layout.ty
-                {
-                    dynamic_offsets_count += size;
-                }
-                if !layout.visibility.contains(stage_bit) {
-                    continue;
-                }
-                match layout.ty {
-                    wgt::BindingType::Buffer {
-                        ty,
-                        has_dynamic_offset,
-                        ..
-                    } => {
-                        let start = entry.resource_index as usize;
-                        let end = start + size as usize;
-                        bg.buffers
-                            .extend(desc.buffers[start..end].iter().map(|source| {
-                                // Given the restrictions on `BufferBinding::offset`,
-                                // this should never be `None`.
-                                let remaining_size =
-                                    wgt::BufferSize::new(source.buffer.size - source.offset);
-                                let binding_size = match ty {
-                                    wgt::BufferBindingType::Storage { .. } => {
-                                        source.size.or(remaining_size)
-                                    }
-                                    _ => None,
-                                };
-                                super::BufferResource {
-                                    ptr: source.buffer.as_raw(),
-                                    offset: source.offset,
-                                    dynamic_index: if has_dynamic_offset {
-                                        Some(dynamic_offsets_count - 1)
-                                    } else {
-                                        None
-                                    },
-                                    binding_size,
-                                    binding_location: layout.binding,
-                                }
-                            }));
-                        counter.buffers += 1;
-                    }
-                    wgt::BindingType::Sampler { .. } => {
-                        let start = entry.resource_index as usize;
-                        let end = start + size as usize;
-                        bg.samplers
-                            .extend(desc.samplers[start..end].iter().map(|samp| samp.as_raw()));
-                        counter.samplers += size;
-                    }
-                    wgt::BindingType::Texture { .. } | wgt::BindingType::StorageTexture { .. } => {
-                        let start = entry.resource_index as usize;
-                        let end = start + size as usize;
-                        bg.textures.extend(
-                            desc.textures[start..end]
-                                .iter()
-                                .map(|tex| tex.view.as_raw()),
+        objc::rc::autoreleasepool(|| {
+            let mut bg = super::BindGroup::default();
+            for (&stage, counter) in super::NAGA_STAGES.iter().zip(bg.counters.iter_mut()) {
+                let stage_bit = map_naga_stage(stage);
+                let mut dynamic_offsets_count = 0u32;
+                let layout_and_entry_iter = desc.entries.iter().map(|entry| {
+                    let layout = desc
+                        .layout
+                        .entries
+                        .iter()
+                        .find(|layout_entry| layout_entry.binding == entry.binding)
+                        .expect("internal error: no layout entry found with binding slot");
+                    (entry, layout)
+                });
+                for (entry, layout) in layout_and_entry_iter {
+                    // Bindless path
+                    if layout.count.is_some() {
+                        if !layout.visibility.contains(stage_bit) {
+                            continue;
+                        }
+
+                        let count = entry.count;
+
+                        let stages = conv::map_render_stages(layout.visibility);
+                        let uses = conv::map_resource_usage(&layout.ty);
+
+                        // Create argument buffer for this array
+                        let buffer = self.shared.device.lock().new_buffer(
+                            8 * count as u64,
+                            MTLResourceOptions::HazardTrackingModeUntracked
+                                | MTLResourceOptions::StorageModeShared,
                         );
-                        counter.textures += size;
+
+                        let contents: &mut [MTLResourceID] = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                buffer.contents().cast(),
+                                count as usize,
+                            )
+                        };
+
+                        match layout.ty {
+                            wgt::BindingType::Texture { .. }
+                            | wgt::BindingType::StorageTexture { .. } => {
+                                let start = entry.resource_index as usize;
+                                let end = start + count as usize;
+                                let textures = &desc.textures[start..end];
+
+                                for (idx, tex) in textures.iter().enumerate() {
+                                    contents[idx] = tex.view.raw.gpu_resource_id();
+
+                                    let use_info = bg
+                                        .resources_to_use
+                                        .entry(tex.view.as_raw().cast())
+                                        .or_default();
+                                    use_info.stages |= stages;
+                                    use_info.uses |= uses;
+                                    use_info.visible_in_compute |=
+                                        layout.visibility.contains(wgt::ShaderStages::COMPUTE);
+                                }
+                            }
+                            wgt::BindingType::Sampler { .. } => {
+                                let start = entry.resource_index as usize;
+                                let end = start + count as usize;
+                                let samplers = &desc.samplers[start..end];
+
+                                for (idx, &sampler) in samplers.iter().enumerate() {
+                                    contents[idx] = sampler.raw.gpu_resource_id();
+                                    // Samplers aren't resources like buffers and textures, so don't
+                                    // need to be passed to useResource
+                                }
+                            }
+                            _ => {
+                                unimplemented!();
+                            }
+                        }
+
+                        bg.buffers.push(super::BufferResource {
+                            ptr: unsafe { NonNull::new_unchecked(buffer.as_ptr()) },
+                            offset: 0,
+                            dynamic_index: None,
+                            binding_size: None,
+                            binding_location: layout.binding,
+                        });
+                        counter.buffers += 1;
+
+                        bg.argument_buffers.push(buffer)
                     }
-                    wgt::BindingType::AccelerationStructure => unimplemented!(),
+                    // Bindfull path
+                    else {
+                        if let wgt::BindingType::Buffer {
+                            has_dynamic_offset: true,
+                            ..
+                        } = layout.ty
+                        {
+                            dynamic_offsets_count += 1;
+                        }
+                        if !layout.visibility.contains(stage_bit) {
+                            continue;
+                        }
+                        match layout.ty {
+                            wgt::BindingType::Buffer {
+                                ty,
+                                has_dynamic_offset,
+                                ..
+                            } => {
+                                let start = entry.resource_index as usize;
+                                let end = start + 1;
+                                bg.buffers
+                                    .extend(desc.buffers[start..end].iter().map(|source| {
+                                        // Given the restrictions on `BufferBinding::offset`,
+                                        // this should never be `None`.
+                                        let remaining_size = wgt::BufferSize::new(
+                                            source.buffer.size - source.offset,
+                                        );
+                                        let binding_size = match ty {
+                                            wgt::BufferBindingType::Storage { .. } => {
+                                                source.size.or(remaining_size)
+                                            }
+                                            _ => None,
+                                        };
+                                        super::BufferResource {
+                                            ptr: source.buffer.as_raw(),
+                                            offset: source.offset,
+                                            dynamic_index: if has_dynamic_offset {
+                                                Some(dynamic_offsets_count - 1)
+                                            } else {
+                                                None
+                                            },
+                                            binding_size,
+                                            binding_location: layout.binding,
+                                        }
+                                    }));
+                                counter.buffers += 1;
+                            }
+                            wgt::BindingType::Sampler { .. } => {
+                                let start = entry.resource_index as usize;
+                                let end = start + 1;
+                                bg.samplers.extend(
+                                    desc.samplers[start..end].iter().map(|samp| samp.as_raw()),
+                                );
+                                counter.samplers += 1;
+                            }
+                            wgt::BindingType::Texture { .. }
+                            | wgt::BindingType::StorageTexture { .. } => {
+                                let start = entry.resource_index as usize;
+                                let end = start + 1;
+                                bg.textures.extend(
+                                    desc.textures[start..end]
+                                        .iter()
+                                        .map(|tex| tex.view.as_raw()),
+                                );
+                                counter.textures += 1;
+                            }
+                            wgt::BindingType::AccelerationStructure { .. } => unimplemented!(),
+                            wgt::BindingType::ExternalTexture => {
+                                // We don't yet support binding arrays of external textures.
+                                // https://github.com/gfx-rs/wgpu/issues/8027
+                                assert_eq!(entry.count, 1);
+                                let external_texture =
+                                    &desc.external_textures[entry.resource_index as usize];
+                                bg.textures.extend(
+                                    external_texture
+                                        .planes
+                                        .iter()
+                                        .map(|plane| plane.view.as_raw()),
+                                );
+                                bg.buffers.push(super::BufferResource {
+                                    ptr: external_texture.params.buffer.as_raw(),
+                                    offset: external_texture.params.offset,
+                                    dynamic_index: None,
+                                    binding_size: None,
+                                    binding_location: layout.binding,
+                                });
+                                counter.textures += 3;
+                                counter.buffers += 1;
+                            }
+                        }
+                    }
                 }
             }
-        }
 
-        self.counters.bind_groups.add(1);
+            self.counters.bind_groups.add(1);
 
-        Ok(bg)
+            Ok(bg)
+        })
     }
 
     unsafe fn destroy_bind_group(&self, _group: super::BindGroup) {
@@ -887,12 +1056,40 @@ impl crate::Device for super::Device {
 
         match shader {
             crate::ShaderInput::Naga(naga) => Ok(super::ShaderModule {
-                naga,
-                runtime_checks: desc.runtime_checks,
+                source: ShaderModuleSource::Naga(naga),
+                bounds_checks: desc.runtime_checks,
             }),
-            crate::ShaderInput::SpirV(_) => {
-                panic!("SPIRV_SHADER_PASSTHROUGH is not enabled for this backend")
+            crate::ShaderInput::Msl {
+                shader: source,
+                entry_point,
+                num_workgroups,
+            } => {
+                let options = metal::CompileOptions::new();
+                // Obtain the locked device from shared
+                let device = self.shared.device.lock();
+                let library = device
+                    .new_library_with_source(source, &options)
+                    .map_err(|e| crate::ShaderError::Compilation(format!("MSL: {e:?}")))?;
+                let function = library.get_function(&entry_point, None).map_err(|_| {
+                    crate::ShaderError::Compilation(format!(
+                        "Entry point '{entry_point}' not found"
+                    ))
+                })?;
+
+                Ok(super::ShaderModule {
+                    source: ShaderModuleSource::Passthrough(PassthroughShader {
+                        library,
+                        function,
+                        entry_point,
+                        num_workgroups,
+                    }),
+                    bounds_checks: desc.runtime_checks,
+                })
             }
+            crate::ShaderInput::SpirV(_)
+            | crate::ShaderInput::Dxil { .. }
+            | crate::ShaderInput::Hlsl { .. }
+            | crate::ShaderInput::Glsl { .. } => unreachable!(),
         }
     }
 
@@ -908,12 +1105,20 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::RenderPipeline, crate::PipelineError> {
+        let (desc_vertex_stage, desc_vertex_buffers) = match &desc.vertex_processor {
+            crate::VertexProcessor::Standard {
+                vertex_buffers,
+                vertex_stage,
+            } => (vertex_stage, *vertex_buffers),
+            crate::VertexProcessor::Mesh { .. } => unreachable!(),
+        };
+
         objc::rc::autoreleasepool(|| {
             let descriptor = metal::RenderPipelineDescriptor::new();
 
             let raw_triangle_fill_mode = match desc.primitive.polygon_mode {
-                wgt::PolygonMode::Fill => metal::MTLTriangleFillMode::Fill,
-                wgt::PolygonMode::Line => metal::MTLTriangleFillMode::Lines,
+                wgt::PolygonMode::Fill => MTLTriangleFillMode::Fill,
+                wgt::PolygonMode::Line => MTLTriangleFillMode::Lines,
                 wgt::PolygonMode::Point => panic!(
                     "{:?} is not enabled for this backend",
                     wgt::Features::POLYGON_MODE_POINT
@@ -926,7 +1131,7 @@ impl crate::Device for super::Device {
             // Vertex shader
             let (vs_lib, vs_info) = {
                 let mut vertex_buffer_mappings = Vec::<naga::back::msl::VertexBufferMapping>::new();
-                for (i, vbl) in desc.vertex_buffers.iter().enumerate() {
+                for (i, vbl) in desc_vertex_buffers.iter().enumerate() {
                     let mut attributes = Vec::<naga::back::msl::AttributeMapping>::new();
                     for attribute in vbl.attributes.iter() {
                         attributes.push(naga::back::msl::AttributeMapping {
@@ -955,7 +1160,7 @@ impl crate::Device for super::Device {
                 }
 
                 let vs = self.load_shader(
-                    &desc.vertex_stage,
+                    desc_vertex_stage,
                     &vertex_buffer_mappings,
                     desc.layout,
                     primitive_class,
@@ -1012,8 +1217,7 @@ impl crate::Device for super::Device {
                     // TODO: This is a workaround for what appears to be a Metal validation bug
                     // A pixel format is required even though no attachments are provided
                     if desc.color_targets.is_empty() && desc.depth_stencil.is_none() {
-                        descriptor
-                            .set_depth_attachment_pixel_format(metal::MTLPixelFormat::Depth32Float);
+                        descriptor.set_depth_attachment_pixel_format(MTLPixelFormat::Depth32Float);
                     }
                     (None, None)
                 }
@@ -1024,7 +1228,7 @@ impl crate::Device for super::Device {
                 let ct = if let Some(color_target) = ct.as_ref() {
                     color_target
                 } else {
-                    at_descriptor.set_pixel_format(metal::MTLPixelFormat::Invalid);
+                    at_descriptor.set_pixel_format(MTLPixelFormat::Invalid);
                     continue;
                 };
 
@@ -1069,12 +1273,12 @@ impl crate::Device for super::Device {
                 None => None,
             };
 
-            if desc.layout.total_counters.vs.buffers + (desc.vertex_buffers.len() as u32)
+            if desc.layout.total_counters.vs.buffers + (desc_vertex_buffers.len() as u32)
                 > self.shared.private_caps.max_vertex_buffers
             {
                 let msg = format!(
                     "pipeline needs too many buffers in the vertex stage: {} vertex and {} layout",
-                    desc.vertex_buffers.len(),
+                    desc_vertex_buffers.len(),
                     desc.layout.total_counters.vs.buffers
                 );
                 return Err(crate::PipelineError::Linkage(
@@ -1083,9 +1287,9 @@ impl crate::Device for super::Device {
                 ));
             }
 
-            if !desc.vertex_buffers.is_empty() {
+            if !desc_vertex_buffers.is_empty() {
                 let vertex_descriptor = metal::VertexDescriptor::new();
-                for (i, vb) in desc.vertex_buffers.iter().enumerate() {
+                for (i, vb) in desc_vertex_buffers.iter().enumerate() {
                     let buffer_index =
                         self.shared.private_caps.max_vertex_buffers as u64 - 1 - i as u64;
                     let buffer_desc = vertex_descriptor.layouts().object_at(buffer_index).unwrap();
@@ -1101,7 +1305,7 @@ impl crate::Device for super::Device {
                             .max()
                             .unwrap_or(0);
                         buffer_desc.set_stride(wgt::math::align_to(stride, 4));
-                        buffer_desc.set_step_function(metal::MTLVertexStepFunction::Constant);
+                        buffer_desc.set_step_function(MTLVertexStepFunction::Constant);
                         buffer_desc.set_step_rate(0);
                     } else {
                         buffer_desc.set_stride(vb.array_stride);
@@ -1141,7 +1345,7 @@ impl crate::Device for super::Device {
                 .map_err(|e| {
                     crate::PipelineError::Linkage(
                         wgt::ShaderStages::VERTEX | wgt::ShaderStages::FRAGMENT,
-                        format!("new_render_pipeline_state: {:?}", e),
+                        format!("new_render_pipeline_state: {e:?}"),
                     )
                 })?;
 
@@ -1159,9 +1363,9 @@ impl crate::Device for super::Device {
                 raw_cull_mode: conv::map_cull_mode(desc.primitive.cull_mode),
                 raw_depth_clip_mode: if self.features.contains(wgt::Features::DEPTH_CLIP_CONTROL) {
                     Some(if desc.primitive.unclipped_depth {
-                        metal::MTLDepthClipMode::Clamp
+                        MTLDepthClipMode::Clamp
                     } else {
-                        metal::MTLDepthClipMode::Clip
+                        MTLDepthClipMode::Clip
                     })
                 } else {
                     None
@@ -1186,13 +1390,30 @@ impl crate::Device for super::Device {
         objc::rc::autoreleasepool(|| {
             let descriptor = metal::ComputePipelineDescriptor::new();
 
-            let cs = self.load_shader(
-                &desc.stage,
-                &[],
-                desc.layout,
-                metal::MTLPrimitiveTopologyClass::Unspecified,
-                naga::ShaderStage::Compute,
-            )?;
+            let module = desc.stage.module;
+            let cs = if let ShaderModuleSource::Passthrough(desc) = &module.source {
+                CompiledShader {
+                    library: desc.library.clone(),
+                    function: desc.function.clone(),
+                    wg_size: MTLSize::new(
+                        desc.num_workgroups.0 as u64,
+                        desc.num_workgroups.1 as u64,
+                        desc.num_workgroups.2 as u64,
+                    ),
+                    wg_memory_sizes: vec![],
+                    sized_bindings: vec![],
+                    immutable_buffer_mask: 0,
+                }
+            } else {
+                self.load_shader(
+                    &desc.stage,
+                    &[],
+                    desc.layout,
+                    MTLPrimitiveTopologyClass::Unspecified,
+                    naga::ShaderStage::Compute,
+                )?
+            };
+
             descriptor.set_compute_function(Some(&cs.function));
 
             if self.shared.private_caps.supports_mutability {
@@ -1221,7 +1442,7 @@ impl crate::Device for super::Device {
                 .map_err(|e| {
                     crate::PipelineError::Linkage(
                         wgt::ShaderStages::COMPUTE,
-                        format!("new_compute_pipeline_state: {:?}", e),
+                        format!("new_compute_pipeline_state: {e:?}"),
                     )
                 })?;
 
@@ -1257,7 +1478,7 @@ impl crate::Device for super::Device {
             match desc.ty {
                 wgt::QueryType::Occlusion => {
                     let size = desc.count as u64 * crate::QUERY_SIZE;
-                    let options = metal::MTLResourceOptions::empty();
+                    let options = MTLResourceOptions::empty();
                     //TODO: HazardTrackingModeUntracked
                     let raw_buffer = self.shared.device.lock().new_buffer(size, options);
                     if let Some(label) = desc.label {
@@ -1272,11 +1493,10 @@ impl crate::Device for super::Device {
                 wgt::QueryType::Timestamp => {
                     let size = desc.count as u64 * crate::QUERY_SIZE;
                     let device = self.shared.device.lock();
-                    let destination_buffer =
-                        device.new_buffer(size, metal::MTLResourceOptions::empty());
+                    let destination_buffer = device.new_buffer(size, MTLResourceOptions::empty());
 
                     let csb_desc = metal::CounterSampleBufferDescriptor::new();
-                    csb_desc.set_storage_mode(metal::MTLStorageMode::Shared);
+                    csb_desc.set_storage_mode(MTLStorageMode::Shared);
                     csb_desc.set_sample_count(desc.count as _);
                     if let Some(label) = desc.label {
                         csb_desc.set_label(label);
@@ -1288,7 +1508,7 @@ impl crate::Device for super::Device {
                             Some(counter) => counter,
                             None => {
                                 log::error!("Failed to obtain timestamp counter set.");
-                                return Err(crate::DeviceError::ResourceCreationFailed);
+                                return Err(crate::DeviceError::Unexpected);
                             }
                         };
                     csb_desc.set_counter_set(timestamp_counter);
@@ -1297,8 +1517,8 @@ impl crate::Device for super::Device {
                         match device.new_counter_sample_buffer_with_descriptor(&csb_desc) {
                             Ok(buffer) => buffer,
                             Err(err) => {
-                                log::error!("Failed to create counter sample buffer: {:?}", err);
-                                return Err(crate::DeviceError::ResourceCreationFailed);
+                                log::error!("Failed to create counter sample buffer: {err:?}");
+                                return Err(crate::DeviceError::Unexpected);
                             }
                         };
 
@@ -1342,7 +1562,7 @@ impl crate::Device for super::Device {
     unsafe fn get_fence_value(&self, fence: &super::Fence) -> DeviceResult<crate::FenceValue> {
         let mut max_value = fence.completed_value.load(atomic::Ordering::Acquire);
         for &(value, ref cmd_buf) in fence.pending_command_buffers.iter() {
-            if cmd_buf.status() == metal::MTLCommandBufferStatus::Completed {
+            if cmd_buf.status() == MTLCommandBufferStatus::Completed {
                 max_value = value;
             }
         }
@@ -1365,24 +1585,24 @@ impl crate::Device for super::Device {
         {
             Some((_, cmd_buf)) => cmd_buf,
             None => {
-                log::error!("No active command buffers for fence value {}", wait_value);
+                log::error!("No active command buffers for fence value {wait_value}");
                 return Err(crate::DeviceError::Lost);
             }
         };
 
         let start = time::Instant::now();
         loop {
-            if let metal::MTLCommandBufferStatus::Completed = cmd_buf.status() {
+            if let MTLCommandBufferStatus::Completed = cmd_buf.status() {
                 return Ok(true);
             }
             if start.elapsed().as_millis() >= timeout_ms as u128 {
                 return Ok(false);
             }
-            thread::sleep(time::Duration::from_millis(1));
+            thread::sleep(core::time::Duration::from_millis(1));
         }
     }
 
-    unsafe fn start_capture(&self) -> bool {
+    unsafe fn start_graphics_debugger_capture(&self) -> bool {
         if !self.shared.private_caps.supports_capture_manager {
             return false;
         }
@@ -1394,7 +1614,8 @@ impl crate::Device for super::Device {
         default_capture_scope.begin_scope();
         true
     }
-    unsafe fn stop_capture(&self) {
+
+    unsafe fn stop_graphics_debugger_capture(&self) {
         let shared_capture_manager = metal::CaptureManager::shared();
         if let Some(default_capture_scope) = shared_capture_manager.default_capture_scope() {
             default_capture_scope.end_scope();
@@ -1436,5 +1657,11 @@ impl crate::Device for super::Device {
 
     fn get_internal_counters(&self) -> wgt::HalCounters {
         self.counters.as_ref().clone()
+    }
+
+    fn check_if_oom(&self) -> Result<(), crate::DeviceError> {
+        // TODO: see https://github.com/gfx-rs/wgpu/issues/7460
+
+        Ok(())
     }
 }

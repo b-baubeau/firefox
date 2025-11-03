@@ -180,7 +180,7 @@ class WebRenderCommandBuilder final {
     return res.forget();
   }
 
-  WebRenderLayerManager* mManager;
+  WebRenderLayerManager* const mManager;
 
  private:
   RenderRootStateManager* GetRenderRootStateManager();
@@ -217,6 +217,16 @@ class WebRenderCommandBuilder final {
 
   wr::usize mBuilderDumpIndex;
   wr::usize mDumpIndent;
+
+  bool mApzEnabled;
+
+  bool mComputingOpaqueRegion;
+
+  // The wrapping items we compute opaque regions against. The point is the
+  // offset from the item to the global coordinate space (since we only support
+  // translations).
+  AutoTArray<std::pair<nsDisplayItem*, nsPoint>, 3> mOpaqueRegionWrappers;
+  struct AutoOpaqueRegionStateTracker;
 
  public:
   // Whether consecutive inactive display items should be grouped into one

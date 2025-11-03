@@ -46,8 +46,6 @@
 #include "nsWindow.h"
 #include "WinUtils.h"
 
-#include "mozilla/glean/GleanMetrics.h"
-
 #include "mozilla/widget/filedialog/WinFileDialogCommands.h"
 #include "mozilla/widget/filedialog/WinFileDialogParent.h"
 
@@ -457,26 +455,8 @@ static auto AsyncExecute(Fn1 local, Fn2 remote, Args const&... args) ->
       });
 }
 
-// Asynchronously invokes `aPredicate` on each member of `aItems`.
-// Yields `false` (and stops immediately) if any invocation of
-// `predicate` yielded `false`; otherwise yields `true`.
-template <typename T>
-static RefPtr<mozilla::MozPromise<bool, nsresult, true>> AsyncAll(
-    nsTArray<T> aItems,
-    std::function<
-        RefPtr<mozilla::MozPromise<bool, nsresult, true>>(const T& item)>
-        aPredicate) {
-  auto promise =
-      mozilla::MakeRefPtr<mozilla::MozPromise<bool, nsresult, true>::Private>(
-          __func__);
-  auto iterator = mozilla::MakeRefPtr<details::AsyncAllIterator<T>>(
-      std::move(aItems), aPredicate, promise);
-  iterator->StartIterating();
-  return promise;
-}
 }  // namespace fd_async
 
-using fd_async::AsyncAll;
 using fd_async::AsyncExecute;
 
 }  // namespace mozilla::detail
@@ -572,18 +552,26 @@ nsFilePicker::ShowFilePicker(const nsString& aInitialDir) {
 
     // mode specification
     switch (mMode) {
+      case modeOpenMultiple:
+        fos |= FOS_ALLOWMULTISELECT;
+        [[fallthrough]];
+
       case modeOpen:
         fos |= FOS_FILEMUSTEXIST;
-        break;
-
-      case modeOpenMultiple:
-        fos |= FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT;
+        switch (mozilla::StaticPrefs::
+                    widget_windows_follow_shortcuts_on_file_open()) {
+          case 1:
+            break;
+          default:
+            fos |= FOS_NODEREFERENCELINKS;
+        }
         break;
 
       case modeSave:
         fos |= FOS_NOREADONLYRETURN;
-        // Don't follow shortcuts when saving a shortcut, this can be used
-        // to trick users (bug 271732)
+        // Don't follow shortcuts when saving a shortcut; this can be used to
+        // trick users (bug 271732). _Do_ follow shortcuts when not saving a
+        // shortcut (bug 283730).
         if (IsDefaultPathLink()) {
           fos |= FOS_NODEREFERENCELINKS;
         }
@@ -711,75 +699,48 @@ nsFilePicker::CheckContentAnalysisService() {
   if (!contentAnalysisIsActive ||
       !mozilla::StaticPrefs::
           browser_contentanalysis_interception_point_file_upload_enabled()) {
-    return nsFilePicker::ContentAnalysisResponse::CreateAndResolve(true,
-                                                                   __func__);
-  }
-
-  nsCOMPtr<nsIURI> uri =
-      mozilla::contentanalysis::ContentAnalysis::GetURIForBrowsingContext(
-          mBrowsingContext->Canonical());
-  if (!uri) {
-    return nsFilePicker::ContentAnalysisResponse::CreateAndReject(
-        NS_ERROR_FAILURE, __func__);
+    nsCOMArray<nsIFile> files;
+    if (mMode == modeGetFolder || !mUnicodeFile.IsEmpty()) {
+      RefPtr<nsIFile> folderOrFile;
+      nsresult rv = GetFile(getter_AddRefs(folderOrFile));
+      if (NS_WARN_IF(NS_FAILED(rv) || !folderOrFile)) {
+        return nsFilePicker::ContentAnalysisResponse::CreateAndReject(rv,
+                                                                      __func__);
+      }
+      files.AppendElement(folderOrFile);
+    } else {
+      // multiple selections
+      files.AppendElements(mFiles);
+    }
+    return nsFilePicker::ContentAnalysisResponse::CreateAndResolve(
+        std::move(files), __func__);
   }
 
   // Entries may be files or folders.  Folder contents will be recursively
   // checked.
-  nsTArray<mozilla::PathString> filePaths;
+  nsCOMArray<nsIFile> files;
   if (mMode == modeGetFolder || !mUnicodeFile.IsEmpty()) {
-    RefPtr<nsIFile> folderOrFile;
+    nsCOMPtr<nsIFile> folderOrFile;
     nsresult rv = GetFile(getter_AddRefs(folderOrFile));
     if (NS_WARN_IF(NS_FAILED(rv) || !folderOrFile)) {
       return nsFilePicker::ContentAnalysisResponse::CreateAndReject(rv,
                                                                     __func__);
     }
-    filePaths.AppendElement(folderOrFile->NativePath());
+    files.AppendElement(folderOrFile);
   } else {
     // multiple selections
-    std::transform(mFiles.begin(), mFiles.end(), MakeBackInserter(filePaths),
-                   [](auto* entry) { return entry->NativePath(); });
+    files.AppendElements(mFiles);
   }
-
-  auto processOneItem = [self = RefPtr{this},
-                         contentAnalysis = std::move(contentAnalysis),
-                         uri =
-                             std::move(uri)](const mozilla::PathString& aItem) {
-    nsCString emptyDigestString;
-    auto* windowGlobal =
-        self->mBrowsingContext->Canonical()->GetCurrentWindowGlobal();
-    nsCOMPtr<nsIContentAnalysisRequest> contentAnalysisRequest(
-        new mozilla::contentanalysis::ContentAnalysisRequest(
-            nsIContentAnalysisRequest::AnalysisType::eFileAttached,
-            nsIContentAnalysisRequest::Reason::eFilePickerDialog, aItem, true,
-            std::move(emptyDigestString), uri,
-            nsIContentAnalysisRequest::OperationType::eCustomDisplayString,
-            windowGlobal));
-
-    auto promise =
-        mozilla::MakeRefPtr<nsFilePicker::ContentAnalysisResponse::Private>(
-            __func__);
-    auto contentAnalysisCallback =
-        mozilla::MakeRefPtr<mozilla::contentanalysis::ContentAnalysisCallback>(
-            [promise](nsIContentAnalysisResponse* aResponse) {
-              bool shouldAllow = false;
-              mozilla::DebugOnly<nsresult> rv =
-                  aResponse->GetShouldAllowContent(&shouldAllow);
-              MOZ_ASSERT(NS_SUCCEEDED(rv));
-              promise->Resolve(shouldAllow, __func__);
-            },
-            [promise](nsresult aError) { promise->Reject(aError, __func__); });
-
-    nsresult rv = contentAnalysis->AnalyzeContentRequestCallback(
-        contentAnalysisRequest, /* aAutoAcknowledge */ true,
-        contentAnalysisCallback);
-    if (NS_WARN_IF(NS_FAILED(rv))) {
-      promise->Reject(rv, __func__);
-    }
-    return promise;
-  };
-
-  return mozilla::detail::AsyncAll<mozilla::PathString>(std::move(filePaths),
-                                                        processOneItem);
+  MOZ_ASSERT(!files.IsEmpty());
+  auto* windowGlobal = mBrowsingContext->Canonical()->GetCurrentWindowGlobal();
+  NS_ENSURE_TRUE(
+      windowGlobal,
+      nsFilePicker::ContentAnalysisResponse::CreateAndReject(rv, __func__));
+  // This will check all of the files even if BLOCK responses are received for
+  // some of them, and the promise will resolve with the files that are ALLOWed.
+  return mozilla::contentanalysis::ContentAnalysis::CheckUploadsInBatchMode(
+      std::move(files), /* aAutoAcknowledge */ true, windowGlobal,
+      nsIContentAnalysisRequest::Reason::eFilePickerDialog);
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -844,13 +805,23 @@ nsresult nsFilePicker::Open(nsIFilePickerShownCallback* aCallback) {
             self->mMode != modeSave && retValue != ResultCode::returnCancel) {
           self->CheckContentAnalysisService()->Then(
               mozilla::GetMainThreadSerialEventTarget(), __func__,
-              [retValue, callback, self = RefPtr{self}](bool aAllowContent) {
-                if (aAllowContent) {
-                  callback->Done(retValue);
-                } else {
+              [retValue, callback,
+               self = RefPtr{self}](nsCOMArray<nsIFile> aAllowedFiles) {
+                if (aAllowedFiles.IsEmpty()) {
                   self->ClearFiles();
                   callback->Done(ResultCode::returnCancel);
                 }
+                if (self->mMode == modeGetFolder ||
+                    !self->mUnicodeFile.IsEmpty()) {
+                  //  Callers will use mUnicodeFile, so just call the callback
+                  callback->Done(retValue);
+                  return;
+                }
+                // Only the files in aAllowedFiles should be returned, so
+                // swap these into mFiles.
+                self->ClearFiles();
+                aAllowedFiles.SwapElements(self->mFiles);
+                callback->Done(retValue);
               },
               [callback, self = RefPtr{self}](nsresult aError) {
                 self->ClearFiles();

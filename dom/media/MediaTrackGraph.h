@@ -6,6 +6,8 @@
 #ifndef MOZILLA_MEDIATRACKGRAPH_H_
 #define MOZILLA_MEDIATRACKGRAPH_H_
 
+#include <speex/speex_resampler.h>
+
 #include "AudioSampleFormat.h"
 #include "CubebUtils.h"
 #include "MainThreadUtils.h"
@@ -18,7 +20,6 @@
 #include "nsAutoRef.h"
 #include "nsIRunnable.h"
 #include "nsTArray.h"
-#include <speex/speex_resampler.h>
 
 class nsIRunnable;
 class nsIGlobalObject;
@@ -403,6 +404,8 @@ class MediaTrack : public mozilla::LinkedListElement<MediaTrack> {
     NS_ASSERTION(NS_IsMainThread(), "Call only on main thread");
     return mMainThreadDestroyed;
   }
+
+  uint64_t GetWindowId() const;
 
   friend class MediaTrackGraphImpl;
   friend class MediaInputPort;

@@ -13,11 +13,11 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.core.net.toUri
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentManager
 import androidx.fragment.app.FragmentTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import mozilla.components.browser.state.action.ContentAction
 import mozilla.components.browser.state.action.TabListAction
 import mozilla.components.browser.state.state.BrowserState
@@ -44,6 +44,7 @@ import mozilla.components.concept.storage.Login
 import mozilla.components.concept.storage.LoginEntry
 import mozilla.components.feature.prompts.address.AddressDelegate
 import mozilla.components.feature.prompts.address.AddressPicker
+import mozilla.components.feature.prompts.certificate.CertificatePicker
 import mozilla.components.feature.prompts.concept.AutocompletePrompt
 import mozilla.components.feature.prompts.concept.PasswordPromptView
 import mozilla.components.feature.prompts.creditcard.CreditCardDelegate
@@ -103,6 +104,7 @@ class PromptFeatureTest {
     private lateinit var loginPicker: LoginPicker
     private lateinit var creditCardPicker: CreditCardPicker
     private lateinit var addressPicker: AddressPicker
+    private lateinit var certificatePicker: CertificatePicker
 
     private val tabId = "test-tab"
     private fun tab(): TabSessionState? {
@@ -110,7 +112,6 @@ class PromptFeatureTest {
     }
 
     @Before
-    @ExperimentalCoroutinesApi
     fun setUp() {
         store = BrowserStore(
             BrowserState(
@@ -126,6 +127,7 @@ class PromptFeatureTest {
         loginPicker = mock()
         creditCardPicker = mock()
         addressPicker = mock()
+        certificatePicker = mock()
         fragmentManager = mockFragmentManager()
     }
 
@@ -200,10 +202,11 @@ class PromptFeatureTest {
                 fragmentManager = fragmentManager,
             ) { },
         )
+        feature.start()
 
         val promptRequest = SingleChoice(arrayOf(), {}, {})
         store.dispatch(ContentAction.UpdatePromptRequestAction(tabId, promptRequest)).joinBlocking()
-        feature.start()
+
         verify(feature).onPromptRequested(store.state.tabs.first())
     }
 
@@ -250,20 +253,20 @@ class PromptFeatureTest {
         doReturn(tabId).`when`(fragment).sessionId
         doReturn(fragment).`when`(fragmentManager).findFragmentByTag(FRAGMENT_TAG)
 
-        val singleChoiceRequest = SingleChoice(arrayOf(), {}, {})
+        val singleChoiceRequest = mock<SingleChoice>()
+        whenever(singleChoiceRequest.shouldDismissOnLoad).thenReturn(false)
+
         store.dispatch(ContentAction.UpdatePromptRequestAction(tabId, singleChoiceRequest))
             .joinBlocking()
 
-        val feature =
-            PromptFeature(
-                activity = mock(),
-                store = store,
-                fragmentManager = fragmentManager,
-                tabsUseCases = mock(),
-                fileUploadsDirCleaner = mock(),
-                onNeedToRequestPermissions = { },
-
-            )
+        val feature = PromptFeature(
+            activity = mock(),
+            store = store,
+            fragmentManager = fragmentManager,
+            tabsUseCases = mock(),
+            fileUploadsDirCleaner = mock(),
+            onNeedToRequestPermissions = { },
+        )
         feature.start()
         verify(fragment).feature = feature
     }
@@ -2038,6 +2041,48 @@ class PromptFeatureTest {
     }
 
     @Test
+    fun `WHEN login prompt is received AND previous prompt is save login THEN the select login prompt is not shown`() {
+        val loginPickerView: AutocompletePrompt<Login> = mock()
+
+        val login =
+            Login(guid = "A", origin = "origin", username = "user123", password = "password123")
+
+        val feature =
+            PromptFeature(
+                activity = mock<Activity>(),
+                store = store,
+                fragmentManager = fragmentManager,
+                tabsUseCases = mock(),
+                exitFullscreenUsecase = mock(),
+                loginDelegate = object : LoginDelegate {
+                    override val loginPickerView = loginPickerView
+                    override val onManageLogins = {}
+                },
+                fileUploadsDirCleaner = mock(),
+                onNeedToRequestPermissions = { },
+            )
+        feature.loginPicker = loginPicker
+        val onLoginDismiss: () -> Unit = {}
+        val onLoginConfirm: (Login) -> Unit = {}
+        val onLoginEntryConfirm: (LoginEntry) -> Unit = {}
+
+        val selectLoginRequest =
+            PromptRequest.SelectLoginPrompt(listOf(login), null, onLoginConfirm, onLoginDismiss)
+
+        feature.previousPromptRequest = PromptRequest.SaveLoginPrompt(
+            0,
+            listOf(login.toEntry()),
+            onLoginEntryConfirm,
+            onLoginDismiss,
+        )
+
+        feature.start()
+        store.dispatch(ContentAction.UpdatePromptRequestAction(tabId, selectLoginRequest))
+            .joinBlocking()
+        verify(loginPicker, never()).handleSelectLoginRequest(selectLoginRequest)
+    }
+
+    @Test
     fun `When page is refreshed login dialog is dismissed`() {
         val loginPickerView: AutocompletePrompt<Login> = mock()
         val feature =
@@ -2509,6 +2554,7 @@ class PromptFeatureTest {
         val fragment = mock<PromptDialogFragment>()
         whenever(fragment.shouldDismissOnLoad).thenReturn(true)
         whenever(fragment.sessionId).thenReturn(tabId)
+        whenever(fragment.isStateSaved).thenReturn(true)
         feature.activePrompt = WeakReference(fragment)
 
         val secondTabId = "second-test-tab"
@@ -2552,6 +2598,7 @@ class PromptFeatureTest {
         val fragment = mock<PromptDialogFragment>()
         whenever(fragment.shouldDismissOnLoad).thenReturn(true)
         whenever(fragment.sessionId).thenReturn(tabId)
+        whenever(fragment.isStateSaved).thenReturn(true)
         feature.activePrompt = WeakReference(fragment)
 
         val newTabId = "test-tab-2"
@@ -2587,10 +2634,44 @@ class PromptFeatureTest {
 
         val fragment = mock<PromptDialogFragment>()
         whenever(fragment.shouldDismissOnLoad).thenReturn(true)
+        whenever(fragment.isStateSaved).thenReturn(true)
         feature.activePrompt = WeakReference(fragment)
 
         store.dispatch(ContentAction.UpdateUrlAction(tabId, "mozilla.org")).joinBlocking()
         verify(fragment, times(1)).dismiss()
+    }
+
+    @Test
+    fun `dialog will not be dismissed if it is not attached to a fragment`() {
+        val feature = spy(
+            PromptFeature(
+                activity = mock(),
+                store = store,
+                fragmentManager = fragmentManager,
+                tabsUseCases = mock(),
+                shareDelegate = mock(),
+                exitFullscreenUsecase = mock(),
+                fileUploadsDirCleaner = mock(),
+                onNeedToRequestPermissions = {},
+            ),
+        )
+        feature.start()
+
+        val shareRequest = PromptRequest.Share(
+            ShareData("Title", "Text", null),
+            onSuccess = {},
+            onFailure = {},
+            onDismiss = {},
+        )
+        store.dispatch(ContentAction.UpdatePromptRequestAction(tabId, shareRequest)).joinBlocking()
+
+        val fragment = mock<PromptDialogFragment>()
+        whenever(fragment.shouldDismissOnLoad).thenReturn(true)
+        whenever(fragment.isStateSaved).thenReturn(false)
+        feature.activePrompt = WeakReference(fragment)
+
+        store.dispatch(ContentAction.UpdateUrlAction(tabId, "mozilla.org")).joinBlocking()
+        verify(fragment, never()).dismiss()
     }
 
     @Test
@@ -2636,6 +2717,7 @@ class PromptFeatureTest {
             onDismiss = {},
         )
         val saveLoginPrompt: SaveLoginDialogFragment = mock()
+        whenever(saveLoginPrompt.isStateSaved).thenReturn(true)
 
         val feature = spy(
             PromptFeature(
@@ -2735,7 +2817,6 @@ class PromptFeatureTest {
                     username = "username",
                     password = "password",
                 ),
-                onShowSnackbarAfterLoginChange = { _ -> },
             ),
         )
         feature.activePrompt = WeakReference(fragment)
@@ -3121,7 +3202,7 @@ class PromptFeatureTest {
         store.dispatch(ContentAction.UpdatePromptRequestAction(tabId, singleChoicePrompt))
             .joinBlocking()
         val fragment = mock<ChoiceDialogFragment>()
-        whenever(fragment.isAdded).thenReturn(false)
+        whenever(fragment.isStateSaved).thenReturn(false)
 
         store.dispatch(ContentAction.ConsumePromptRequestAction(tabId, singleChoicePrompt))
             .joinBlocking()
@@ -3159,7 +3240,7 @@ class PromptFeatureTest {
 
         val fragment = mock<ChoiceDialogFragment>()
         whenever(fragment.shouldDismissOnLoad).thenReturn(true)
-        whenever(fragment.isAdded).thenReturn(true)
+        whenever(fragment.isStateSaved).thenReturn(true)
         feature.activePrompt = WeakReference(fragment)
 
         store.dispatch(ContentAction.ReplacePromptRequestAction(tabId, previousPrompt.uid, updatedPrompt)).joinBlocking()
@@ -3211,11 +3292,101 @@ class PromptFeatureTest {
 
         feature.filePicker = mock()
 
-        val uris = arrayOf(Uri.parse("content://path/to/file1"), Uri.parse("content://path/to/file2"))
+        val uris = arrayOf("content://path/to/file1".toUri(), "content://path/to/file2".toUri())
 
         feature.onAndroidPhotoPickerResult(uris)
 
         verify(feature.filePicker).onAndroidPhotoPickerResult(uris)
+    }
+
+    @Test
+    fun `GIVEN the redirect dialog is active WHEN handleDialogsRequest is called THEN dismiss the prompt request`() {
+        val feature = spy(
+            PromptFeature(
+                activity = mock(),
+                store = store,
+                fileUploadsDirCleaner = mock(),
+                tabsUseCases = mock(),
+                fragmentManager = fragmentManager,
+                onNeedToRequestPermissions = {},
+            ),
+        )
+        feature.start()
+        feature.activePrompt = WeakReference(mock())
+        `when`(feature.redirectDialogFragmentIsActive()).thenReturn(true)
+
+        val promptRequest = spy(
+            SingleChoice(
+                choices = arrayOf(mock()),
+                onConfirm = {},
+                onDismiss = {},
+            ),
+        )
+        val session = tab()!!
+        feature.handleDialogsRequest(promptRequest, session)
+
+        verify(feature).dismissDialogRequest(promptRequest, session)
+    }
+
+    @Test
+    fun `GIVEN a CertificateRequest prompt THEN handleCertificateRequest(promptRequest) is called`() {
+        val feature = spy(
+            PromptFeature(
+                mock<Activity>(),
+                store,
+                customTabId = "custom-tab",
+                fragmentManager = fragmentManager,
+                tabsUseCases = mock(),
+                isCreditCardAutofillEnabled = { true },
+                fileUploadsDirCleaner = mock(),
+                onNeedToRequestPermissions = { },
+            ),
+        )
+        feature.certificatePicker = certificatePicker
+        feature.start()
+        val certificateRequest = PromptRequest.CertificateRequest("exmaple.com", null, { })
+
+        store.dispatch(ContentAction.UpdatePromptRequestAction("custom-tab", certificateRequest))
+            .joinBlocking()
+
+        verify(feature).onPromptRequested(store.state.customTabs.first())
+        verify(certificatePicker).handleCertificateRequest(certificateRequest)
+    }
+
+    @Test
+    fun `A FolderUploadPrompt PromptRequest prompt will be shown as a ConfirmDialogFragment`() {
+        val feature = PromptFeature(
+            // Proper activity here to allow for the feature to properly execute "container.context.getString"
+            activity = Robolectric.buildActivity(Activity::class.java).setup().get(),
+            store = store,
+            fragmentManager = fragmentManager,
+            tabsUseCases = mock(),
+            shareDelegate = mock(),
+            loginValidationDelegate = mock(),
+            isSaveLoginEnabled = { true },
+            fileUploadsDirCleaner = mock(),
+            onNeedToRequestPermissions = { },
+        )
+        val promptRequest: PromptRequest.FolderUploadPrompt = mock()
+        doReturn("uid").`when`(promptRequest).uid
+        doReturn("folder").`when`(promptRequest).folderName
+
+        feature.handleDialogsRequest(promptRequest, mock())
+
+        val dialog: ConfirmDialogFragment = feature.activePrompt!!.get() as ConfirmDialogFragment
+        assertEquals(testContext.getString(R.string.mozac_feature_prompt_folder_upload_confirm_title), dialog.title)
+        assertEquals(
+            testContext.getString(R.string.mozac_feature_prompt_folder_upload_confirm_message, "folder"),
+            dialog.message,
+        )
+        assertEquals(
+            testContext.getString(R.string.mozac_feature_prompt_folder_upload_confirm_positive_button_text),
+            dialog.positiveButtonText,
+        )
+        assertEquals(
+            testContext.getString(R.string.mozac_feature_prompt_folder_upload_confirm_negative_button_text),
+            dialog.negativeButtonText,
+        )
     }
 
     private fun mockFragmentManager(): FragmentManager {

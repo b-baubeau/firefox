@@ -716,19 +716,40 @@ static inline bool SortBefore(LiveRange* a, LiveRange* b) {
 }
 
 template <typename T>
-static inline void InsertSortedList(InlineForwardList<T>& list, T* value) {
+static void InsertSortedList(InlineForwardList<T>& list, T* value,
+                             T* startAt = nullptr) {
   if (list.empty()) {
+    MOZ_ASSERT(!startAt);
     list.pushFront(value);
     return;
   }
+
+#ifdef DEBUG
+  if (startAt) {
+    // `startAt` must be an element in `list` that sorts before `value`.
+    MOZ_ASSERT(SortBefore(startAt, value));
+    MOZ_ASSERT_IF(*list.begin() == list.back(), list.back() == startAt);
+    MOZ_ASSERT_IF(startAt != *list.begin(), SortBefore(*list.begin(), startAt));
+    MOZ_ASSERT_IF(startAt != list.back(), SortBefore(startAt, list.back()));
+  }
+#endif
 
   if (SortBefore(list.back(), value)) {
     list.pushBack(value);
     return;
   }
 
+  // If `startAt` is non-nullptr, we can start iterating there.
   T* prev = nullptr;
-  for (InlineForwardListIterator<T> iter = list.begin(); iter; iter++) {
+  InlineForwardListIterator<T> iter =
+      startAt ? list.begin(startAt) : list.begin();
+  if (startAt) {
+    // `value` must sort after `startAt` so skip to the next element.
+    MOZ_ASSERT(!SortBefore(value, *iter));
+    ++iter;
+    prev = startAt;
+  }
+  for (; iter; iter++) {
     if (SortBefore(value, *iter)) {
       break;
     }
@@ -925,20 +946,32 @@ LiveRange* LiveBundle::rangeFor(CodePosition pos) const {
   return nullptr;
 }
 
-void LiveBundle::addRange(LiveRange* range) {
+void LiveBundle::addRange(LiveRange* range,
+                          LiveRange* startAt /* = nullptr */) {
   MOZ_ASSERT(!range->bundle());
   MOZ_ASSERT(range->hasVreg());
+  MOZ_ASSERT_IF(startAt, startAt->bundle() == this);
   range->setBundle(this);
-  InsertSortedList(ranges_, range);
+  InsertSortedList(ranges_, range, startAt);
 }
 
-bool LiveBundle::addRange(TempAllocator& alloc, VirtualRegister* vreg,
-                          CodePosition from, CodePosition to) {
+void LiveBundle::addRangeAtEnd(LiveRange* range) {
+  // Note: this method is functionally equivalent to `addRange`, but can be used
+  // when we know `range` must be added after all existing ranges in the bundle.
+  MOZ_ASSERT(!range->bundle());
+  MOZ_ASSERT(range->hasVreg());
+  MOZ_ASSERT_IF(!ranges_.empty(), SortBefore(ranges_.back(), range));
+  range->setBundle(this);
+  ranges_.pushBack(range);
+}
+
+bool LiveBundle::addRangeAtEnd(TempAllocator& alloc, VirtualRegister* vreg,
+                               CodePosition from, CodePosition to) {
   LiveRange* range = LiveRange::FallibleNew(alloc, vreg, from, to);
   if (!range) {
     return false;
   }
-  addRange(range);
+  addRangeAtEnd(range);
   return true;
 }
 
@@ -1142,7 +1175,7 @@ LiveRange* VirtualRegister::rangeFor(CodePosition pos,
   do {
     LiveRange* range = ranges_[index];
     if (range->covers(pos)) {
-      if (!preferRegister || range->bundle()->allocation().isRegister()) {
+      if (!preferRegister || range->bundle()->allocation().isAnyRegister()) {
         return range;
       }
       if (!found) {
@@ -1333,7 +1366,7 @@ bool BacktrackingAllocator::isRegisterDefinition(LiveRange* range) {
   }
 
   if (reg.def()->policy() == LDefinition::FIXED &&
-      !reg.def()->output()->isRegister()) {
+      !reg.def()->output()->isAnyRegister()) {
     return false;
   }
 
@@ -1356,7 +1389,7 @@ bool BacktrackingAllocator::isRegisterDefinition(LiveRange* range) {
 // [Further group definitions and supporting code to come, pending rework
 //  of the wasm atomic-group situation.]
 
-CodePosition RegisterAllocator::minimalDefEnd(LNode* ins) const {
+CodePosition BacktrackingAllocator::minimalDefEnd(LNode* ins) const {
   // Compute the shortest interval that captures vregs defined by ins.
   // Watch for instructions that are followed by an OSI point.
   // If moves are introduced between the instruction and the OSI point then
@@ -1408,6 +1441,14 @@ bool BacktrackingAllocator::minimalUse(LiveRange* range, UsePosition* use) {
 }
 
 bool BacktrackingAllocator::minimalBundle(LiveBundle* bundle, bool* pfixed) {
+  // Return true iff |bundle| is a minimal bundle. A minimal bundle is a bundle
+  // that can't be split further. Minimal bundles have a single (very short)
+  // range.
+  //
+  // If the bundle is minimal we also set the |*pfixed| outparam to indicate
+  // whether the bundle must be allocated to a fixed register. The value of
+  // |*pfixed| is undefined if this function returns false.
+
   LiveBundle::RangeIterator iter = bundle->rangesBegin();
   LiveRange* range = *iter;
 
@@ -1421,11 +1462,25 @@ bool BacktrackingAllocator::minimalBundle(LiveBundle* bundle, bool* pfixed) {
 
   if (range->hasDefinition()) {
     VirtualRegister& reg = range->vreg();
+    if (!minimalDef(range, reg.ins())) {
+      return false;
+    }
     if (pfixed) {
       *pfixed = reg.def()->policy() == LDefinition::FIXED &&
-                reg.def()->output()->isRegister();
+                reg.def()->output()->isAnyRegister();
     }
-    return minimalDef(range, reg.ins());
+    return true;
+  }
+
+  // Performance optimization: |minimalUse| will only return true for length-1
+  // or length-2 ranges so if this is a longer range it can't be minimal.
+  if (range->to() - range->from() > 2) {
+#ifdef DEBUG
+    for (UsePositionIterator iter = range->usesBegin(); iter; iter++) {
+      MOZ_ASSERT(!minimalUse(range, *iter));
+    }
+#endif
+    return false;
   }
 
   bool fixed = false, minimal = false, multiple = false;
@@ -1460,13 +1515,16 @@ bool BacktrackingAllocator::minimalBundle(LiveBundle* bundle, bool* pfixed) {
   // If a range contains a fixed use and at least one other use,
   // splitAtAllRegisterUses will split each use into a different bundle.
   if (multiple && fixed) {
-    minimal = false;
+    return false;
   }
 
+  if (!minimal) {
+    return false;
+  }
   if (pfixed) {
     *pfixed = fixed;
   }
-  return minimal;
+  return true;
 }
 
 size_t BacktrackingAllocator::computeSpillWeight(LiveBundle* bundle) {
@@ -1486,7 +1544,7 @@ size_t BacktrackingAllocator::computeSpillWeight(LiveBundle* bundle) {
     if (range->hasDefinition()) {
       VirtualRegister& reg = range->vreg();
       if (reg.def()->policy() == LDefinition::FIXED &&
-          reg.def()->output()->isRegister()) {
+          reg.def()->output()->isAnyRegister()) {
         usesTotal += 2000;
         fixed = true;
       } else if (!reg.ins()->isPhi()) {
@@ -1498,12 +1556,6 @@ size_t BacktrackingAllocator::computeSpillWeight(LiveBundle* bundle) {
     if (range->numFixedUses() > 0) {
       fixed = true;
     }
-  }
-
-  // Bundles with fixed uses are given a higher spill weight, since they must
-  // be allocated to a specific register.
-  if (testbed && fixed) {
-    usesTotal *= 2;
   }
 
   // Compute spill weight as a use density, lowering the weight for long
@@ -1530,8 +1582,35 @@ size_t BacktrackingAllocator::maximumSpillWeight(
 // This function pre-allocates and initializes as much global state as possible
 // to avoid littering the algorithms with memory management cruft.
 bool BacktrackingAllocator::init() {
-  if (!RegisterAllocator::init()) {
+  if (!insData.init(mir, graph.numInstructions())) {
     return false;
+  }
+
+  if (!entryPositions.reserve(graph.numBlocks()) ||
+      !exitPositions.reserve(graph.numBlocks())) {
+    return false;
+  }
+
+  for (size_t i = 0; i < graph.numBlocks(); i++) {
+    LBlock* block = graph.getBlock(i);
+    for (LInstructionIterator ins = block->begin(); ins != block->end();
+         ins++) {
+      insData[ins->id()] = *ins;
+    }
+    for (size_t j = 0; j < block->numPhis(); j++) {
+      LPhi* phi = block->getPhi(j);
+      insData[phi->id()] = phi;
+    }
+
+    CodePosition entry =
+        block->numPhis() != 0
+            ? CodePosition(block->getPhi(0)->id(), CodePosition::INPUT)
+            : inputOf(block->firstInstructionWithId());
+    CodePosition exit = outputOf(block->lastInstructionWithId());
+
+    MOZ_ASSERT(block->mir()->id() == i);
+    entryPositions.infallibleAppend(entry);
+    exitPositions.infallibleAppend(exit);
   }
 
   uint32_t numBlocks = graph.numBlockIds();
@@ -1561,20 +1640,11 @@ bool BacktrackingAllocator::init() {
         return false;
       }
 
-      for (size_t j = 0; j < ins->numDefs(); j++) {
-        LDefinition* def = ins->getDef(j);
-        if (def->isBogusTemp()) {
-          continue;
-        }
-        vreg(def).init(*ins, def, /* isTemp = */ false);
+      for (LInstruction::OutputIter output(*ins); !output.done(); output++) {
+        vreg(*output).init(*ins, *output, /* isTemp = */ false);
       }
-
-      for (size_t j = 0; j < ins->numTemps(); j++) {
-        LDefinition* def = ins->getTemp(j);
-        if (def->isBogusTemp()) {
-          continue;
-        }
-        vreg(def).init(*ins, def, /* isTemp = */ true);
+      for (LInstruction::TempIter temp(*ins); !temp.done(); temp++) {
+        vreg(*temp).init(*ins, *temp, /* isTemp = */ true);
       }
     }
     for (size_t j = 0; j < block->numPhis(); j++) {
@@ -1693,12 +1763,16 @@ static bool IsInputReused(LInstruction* ins, LUse* use) {
 bool BacktrackingAllocator::buildLivenessInfo() {
   JitSpew(JitSpew_RegAlloc, "Beginning liveness analysis");
 
-  // The callPositions vector is initialized from index |length - 1| to 0, to
-  // ensure the call positions are sorted.
-  if (!callPositions.growByUninitialized(graph.numCallInstructions())) {
+  // The callPositions vector and the safepoint vectors are initialized from
+  // index |length - 1| to 0, to ensure they are sorted.
+  if (!callPositions.growByUninitialized(graph.numCallInstructions()) ||
+      !safepoints_.growByUninitialized(graph.numSafepoints()) ||
+      !nonCallSafepoints_.growByUninitialized(graph.numNonCallSafepoints())) {
     return false;
   }
   size_t prevCallPositionIndex = callPositions.length();
+  size_t prevSafepointIndex = safepoints_.length();
+  size_t prevNonCallSafepointIndex = nonCallSafepoints_.length();
 
   for (size_t i = graph.numBlocks(); i > 0; i--) {
     if (mir->shouldCancel("Build Liveness Info (main loop)")) {
@@ -1781,25 +1855,12 @@ bool BacktrackingAllocator::buildLivenessInfo() {
         callPositions[prevCallPositionIndex] = outputOf(*ins);
       }
 
-      for (size_t i = 0; i < ins->numDefs(); i++) {
-        LDefinition* def = ins->getDef(i);
-        if (def->isBogusTemp()) {
-          continue;
-        }
-
+      for (LInstruction::OutputIter output(*ins); !output.done(); output++) {
+        LDefinition* def = *output;
         CodePosition from = outputOf(*ins);
 
         if (def->policy() == LDefinition::MUST_REUSE_INPUT) {
-          // MUST_REUSE_INPUT is implemented by allocating an output
-          // register and moving the input to it. Register hints are
-          // used to avoid unnecessary moves. We give the input an
-          // LUse::ANY policy to avoid allocating a register for the
-          // input.
-          LUse* inputUse = ins->getOperand(def->getReusedInput())->toUse();
-          MOZ_ASSERT(inputUse->policy() == LUse::REGISTER);
-          MOZ_ASSERT(inputUse->usedAtStart());
-          *inputUse = LUse(inputUse->virtualRegister(), LUse::ANY,
-                           /* usedAtStart = */ true);
+          ins->changePolicyOfReusedInputToAny(def);
         }
 
         if (!vreg(def).addInitialRange(alloc(), from, from.next())) {
@@ -1809,11 +1870,9 @@ bool BacktrackingAllocator::buildLivenessInfo() {
         live.remove(def->virtualRegister());
       }
 
-      for (size_t i = 0; i < ins->numTemps(); i++) {
-        LDefinition* temp = ins->getTemp(i);
-        if (temp->isBogusTemp()) {
-          continue;
-        }
+      for (LInstruction::TempIter tempIter(*ins); !tempIter.done();
+           tempIter++) {
+        LDefinition* temp = *tempIter;
 
         // Normally temps are considered to cover both the input
         // and output of the associated instruction. In some cases
@@ -1822,8 +1881,8 @@ bool BacktrackingAllocator::buildLivenessInfo() {
         // this and shorten the temp to cover only the output.
         CodePosition from = inputOf(*ins);
         if (temp->policy() == LDefinition::FIXED) {
-          AnyRegister reg = temp->output()->toRegister();
-          for (LInstruction::InputIterator alloc(**ins); alloc.more();
+          AnyRegister reg = temp->output()->toAnyRegister();
+          for (LInstruction::NonSnapshotInputIter alloc(**ins); alloc.more();
                alloc.next()) {
             if (alloc->isUse()) {
               LUse* use = alloc->toUse();
@@ -1856,7 +1915,7 @@ bool BacktrackingAllocator::buildLivenessInfo() {
       DebugOnly<bool> hasUseRegister = false;
       DebugOnly<bool> hasUseRegisterAtStart = false;
 
-      for (LInstruction::InputIterator inputAlloc(**ins); inputAlloc.more();
+      for (LInstruction::InputIter inputAlloc(**ins); inputAlloc.more();
            inputAlloc.next()) {
         if (inputAlloc->isUse()) {
           LUse* use = inputAlloc->toUse();
@@ -1911,6 +1970,17 @@ bool BacktrackingAllocator::buildLivenessInfo() {
           if (!live.insert(use->virtualRegister())) {
             return false;
           }
+        }
+      }
+
+      if (ins->safepoint()) {
+        MOZ_ASSERT(prevSafepointIndex > 0);
+        prevSafepointIndex--;
+        safepoints_[prevSafepointIndex] = *ins;
+        if (!ins->isCall()) {
+          MOZ_ASSERT(prevNonCallSafepointIndex > 0);
+          prevNonCallSafepointIndex--;
+          nonCallSafepoints_[prevNonCallSafepointIndex] = *ins;
         }
       }
     }
@@ -1975,6 +2045,10 @@ bool BacktrackingAllocator::buildLivenessInfo() {
 
   MOZ_RELEASE_ASSERT(prevCallPositionIndex == 0,
                      "Must have initialized all call positions");
+  MOZ_RELEASE_ASSERT(prevSafepointIndex == 0,
+                     "Must have initialized all safepoints");
+  MOZ_RELEASE_ASSERT(prevNonCallSafepointIndex == 0,
+                     "Must have initialized all safepoints");
 
   JitSpew(JitSpew_RegAlloc, "Completed liveness analysis");
   return true;
@@ -2037,15 +2111,15 @@ static bool CanMergeTypesInBundle(LDefinition::Type a, LDefinition::Type b) {
 
   // Only merge if the sizes match, so that we don't get confused about the
   // width of spill slots.
-  return StackSlotAllocator::width(a) == StackSlotAllocator::width(b);
+  return LStackSlot::width(a) == LStackSlot::width(b);
 }
 
 // Helper for ::tryMergeReusedRegister
-bool BacktrackingAllocator::tryMergeBundles(LiveBundle* bundle0,
+void BacktrackingAllocator::tryMergeBundles(LiveBundle* bundle0,
                                             LiveBundle* bundle1) {
   // See if bundle0 and bundle1 can be merged together.
   if (bundle0 == bundle1) {
-    return true;
+    return;
   }
 
   // Get a representative virtual register from each bundle.
@@ -2055,30 +2129,41 @@ bool BacktrackingAllocator::tryMergeBundles(LiveBundle* bundle0,
   MOZ_ASSERT(CanMergeTypesInBundle(reg0.type(), reg1.type()));
   MOZ_ASSERT(reg0.isCompatible(reg1));
 
-  // Registers which might spill to the frame's |this| slot can only be
-  // grouped with other such registers. The frame's |this| slot must always
-  // hold the |this| value, as required by JitFrame tracing and by the Ion
-  // constructor calling convention.
-  if (IsThisSlotDefinition(reg0.def()) || IsThisSlotDefinition(reg1.def())) {
-    if (*reg0.def()->output() != *reg1.def()->output()) {
-      return true;
-    }
-  }
-
-  // Registers which might spill to the frame's argument slots can only be
-  // grouped with other such registers if the frame might access those
-  // arguments through a lazy arguments object or rest parameter.
-  if (IsArgumentSlotDefinition(reg0.def()) ||
-      IsArgumentSlotDefinition(reg1.def())) {
-#ifdef JS_PUNBOX64
-    bool canSpillToArgSlots =
-        !graph.mir().entryBlock()->info().mayReadFrameArgsDirectly();
-#else
-    bool canSpillToArgSlots = false;
-#endif
-    if (!canSpillToArgSlots) {
+  if (!compilingWasm()) {
+    // Registers which might spill to the frame's |this| slot can only be
+    // grouped with other such registers. The frame's |this| slot must always
+    // hold the |this| value, as required by JitFrame tracing and by the Ion
+    // constructor calling convention.
+    if (IsThisSlotDefinition(reg0.def()) || IsThisSlotDefinition(reg1.def())) {
       if (*reg0.def()->output() != *reg1.def()->output()) {
-        return true;
+        return;
+      }
+    }
+
+    // Registers which might spill to the frame's argument slots can only be
+    // grouped with other such registers in the following cases:
+    //
+    // * If the frame might access those arguments through a lazy arguments
+    //   object or rest parameter.
+    //
+    // * On 32-bit platforms, to prevent creating garbage Values in the formal
+    //   argument slots when spilling just the type or payload of a different
+    //   Value. GC tracing of ArraySortData relies on the argument slots holding
+    //   valid JS values. See bug 1911858.
+    if (IsArgumentSlotDefinition(reg0.def()) ||
+        IsArgumentSlotDefinition(reg1.def())) {
+#ifdef JS_PUNBOX64
+      MOZ_ASSERT(reg0.type() == LDefinition::Type::BOX);
+      MOZ_ASSERT(reg1.type() == LDefinition::Type::BOX);
+      bool canSpillToArgSlots =
+          !graph.mir().entryBlock()->info().mayReadFrameArgsDirectly();
+#else
+      bool canSpillToArgSlots = false;
+#endif
+      if (!canSpillToArgSlots) {
+        if (*reg0.def()->output() != *reg1.def()->output()) {
+          return;
+        }
       }
     }
   }
@@ -2091,7 +2176,7 @@ bool BacktrackingAllocator::tryMergeBundles(LiveBundle* bundle0,
   // policy LDefinition::STACK.  This aliasing between allocations makes it
   // unsound to merge anything with a LDefinition::STACK policy.
   if (HasStackPolicy(reg0.def()) || HasStackPolicy(reg1.def())) {
-    return true;
+    return;
   }
 
   // Limit the number of times we compare ranges if there are many ranges in
@@ -2104,7 +2189,7 @@ bool BacktrackingAllocator::tryMergeBundles(LiveBundle* bundle0,
   size_t count = 0;
   while (iter0 && iter1) {
     if (++count >= MAX_RANGES) {
-      return true;
+      return;
     }
 
     LiveRange* range0 = *iter0;
@@ -2115,16 +2200,23 @@ bool BacktrackingAllocator::tryMergeBundles(LiveBundle* bundle0,
     } else if (range1->from() >= range0->to()) {
       iter0++;
     } else {
-      return true;
+      return;
     }
   }
 
-  // Move all ranges from bundle1 into bundle0.
-  while (LiveRange* range = bundle1->popFirstRange()) {
-    bundle0->addRange(range);
+  // Move all ranges from bundle1 into bundle0. Use a fast path for the case
+  // where we can add all ranges from bundle1 at the end of bundle0.
+  if (SortBefore(bundle0->lastRange(), bundle1->firstRange())) {
+    while (LiveRange* range = bundle1->popFirstRange()) {
+      bundle0->addRangeAtEnd(range);
+    }
+  } else {
+    LiveRange* prevRange = nullptr;
+    while (LiveRange* range = bundle1->popFirstRange()) {
+      bundle0->addRange(range, prevRange);
+      prevRange = range;
+    }
   }
-
-  return true;
 }
 
 // Helper for ::mergeAndQueueRegisters
@@ -2171,7 +2263,8 @@ bool BacktrackingAllocator::tryMergeReusedRegister(VirtualRegister& def,
     // The input is not live after the instruction, either in a safepoint
     // for the instruction or in subsequent code. The input and output
     // can thus be in the same group.
-    return tryMergeBundles(def.firstBundle(), input.firstBundle());
+    tryMergeBundles(def.firstBundle(), input.firstBundle());
+    return true;
   }
 
   // Avoid merging in very large live ranges as merging has non-linear
@@ -2216,7 +2309,7 @@ bool BacktrackingAllocator::tryMergeReusedRegister(VirtualRegister& def,
 
   // If the input will start out in memory then adding a separate bundle for
   // memory uses after the def won't help.
-  if (input.def()->isFixed() && !input.def()->output()->isRegister()) {
+  if (input.def()->isFixed() && !input.def()->output()->isAnyRegister()) {
     def.setMustCopyInput();
     return true;
   }
@@ -2281,9 +2374,10 @@ bool BacktrackingAllocator::tryMergeReusedRegister(VirtualRegister& def,
   if (!secondBundle) {
     return false;
   }
-  secondBundle->addRange(postRange);
+  secondBundle->addRangeAtEnd(postRange);
 
-  return tryMergeBundles(def.firstBundle(), input.firstBundle());
+  tryMergeBundles(def.firstBundle(), input.firstBundle());
+  return true;
 }
 
 bool BacktrackingAllocator::mergeAndQueueRegisters() {
@@ -2302,7 +2396,7 @@ bool BacktrackingAllocator::mergeAndQueueRegisters() {
       return false;
     }
     for (VirtualRegister::RangeIterator iter(reg); iter; iter++) {
-      bundle->addRange(*iter);
+      bundle->addRangeAtEnd(*iter);
     }
   }
 
@@ -2320,10 +2414,8 @@ bool BacktrackingAllocator::mergeAndQueueRegisters() {
             VirtualRegister& originalVreg = vregs[original];
             if (*originalVreg.def()->output() == *iter->getDef(i)->output()) {
               MOZ_ASSERT(originalVreg.ins()->isParameter());
-              if (!tryMergeBundles(originalVreg.firstBundle(),
-                                   paramVreg.firstBundle())) {
-                return false;
-              }
+              tryMergeBundles(originalVreg.firstBundle(),
+                              paramVreg.firstBundle());
               found = true;
               break;
             }
@@ -2360,10 +2452,7 @@ bool BacktrackingAllocator::mergeAndQueueRegisters() {
       VirtualRegister& outputVreg = vreg(phi->getDef(0));
       for (size_t k = 0, kend = phi->numOperands(); k < kend; k++) {
         VirtualRegister& inputVreg = vreg(phi->getOperand(k)->toUse());
-        if (!tryMergeBundles(inputVreg.firstBundle(),
-                             outputVreg.firstBundle())) {
-          return false;
-        }
+        tryMergeBundles(inputVreg.firstBundle(), outputVreg.firstBundle());
       }
     }
   }
@@ -2712,8 +2801,8 @@ bool BacktrackingAllocator::splitAt(LiveBundle* bundle,
       }
 
       if (from < range->to()) {
-        if (!spillBundle->addRange(alloc(), &range->vreg(), from,
-                                   range->to())) {
+        if (!spillBundle->addRangeAtEnd(alloc(), &range->vreg(), from,
+                                        range->to())) {
           return false;
         }
 
@@ -2754,7 +2843,7 @@ bool BacktrackingAllocator::splitAt(LiveBundle* bundle,
     if (!activeRange) {
       return false;
     }
-    activeBundle->addRange(activeRange);
+    activeBundle->addRangeAtEnd(activeRange);
 
     if (isRegisterDefinition(range)) {
       activeRange->setHasDefinition();
@@ -2792,7 +2881,7 @@ bool BacktrackingAllocator::splitAt(LiveBundle* bundle,
           if (!activeRange) {
             return false;
           }
-          activeBundle->addRange(activeRange);
+          activeBundle->addRangeAtEnd(activeRange);
         }
 
         activeRange->addUse(use);
@@ -3001,15 +3090,6 @@ bool BacktrackingAllocator::trySplitAcrossHotcode(LiveBundle* bundle,
   }
   LiveBundle* preBundle = nullptr;
   LiveBundle* postBundle = nullptr;
-  LiveBundle* coldBundle = nullptr;
-
-  if (testbed) {
-    coldBundle = LiveBundle::FallibleNew(
-        alloc(), bundle->spillSet(), bundle->spillParent(), getNextBundleId());
-    if (!coldBundle) {
-      return false;
-    }
-  }
 
   // Accumulate the ranges of hot and cold code in the bundle. Note that
   // we are only comparing with the single hot range found, so the cold code
@@ -3027,46 +3107,32 @@ bool BacktrackingAllocator::trySplitAcrossHotcode(LiveBundle* bundle,
     }
 
     if (!coldPre.empty()) {
-      if (testbed) {
-        if (!coldBundle->addRangeAndDistributeUses(alloc(), range, coldPre.from,
-                                                   coldPre.to)) {
-          return false;
-        }
-      } else {
+      if (!preBundle) {
+        preBundle =
+            LiveBundle::FallibleNew(alloc(), bundle->spillSet(),
+                                    bundle->spillParent(), getNextBundleId());
         if (!preBundle) {
-          preBundle =
-              LiveBundle::FallibleNew(alloc(), bundle->spillSet(),
-                                      bundle->spillParent(), getNextBundleId());
-          if (!preBundle) {
-            return false;
-          }
-        }
-        if (!preBundle->addRangeAndDistributeUses(alloc(), range, coldPre.from,
-                                                  coldPre.to)) {
           return false;
         }
+      }
+      if (!preBundle->addRangeAndDistributeUses(alloc(), range, coldPre.from,
+                                                coldPre.to)) {
+        return false;
       }
     }
 
     if (!coldPost.empty()) {
-      if (testbed) {
-        if (!coldBundle->addRangeAndDistributeUses(
-                alloc(), range, coldPost.from, coldPost.to)) {
-          return false;
-        }
-      } else {
+      if (!postBundle) {
+        postBundle =
+            LiveBundle::FallibleNew(alloc(), bundle->spillSet(),
+                                    bundle->spillParent(), getNextBundleId());
         if (!postBundle) {
-          postBundle =
-              LiveBundle::FallibleNew(alloc(), bundle->spillSet(),
-                                      bundle->spillParent(), getNextBundleId());
-          if (!postBundle) {
-            return false;
-          }
-        }
-        if (!postBundle->addRangeAndDistributeUses(
-                alloc(), range, coldPost.from, coldPost.to)) {
           return false;
         }
+      }
+      if (!postBundle->addRangeAndDistributeUses(alloc(), range, coldPost.from,
+                                                 coldPost.to)) {
+        return false;
       }
     }
   }
@@ -3078,19 +3144,12 @@ bool BacktrackingAllocator::trySplitAcrossHotcode(LiveBundle* bundle,
     return false;
   }
 
-  if (testbed) {
-    MOZ_ASSERT(coldBundle->numRanges() != 0);
-    if (!newBundles.append(coldBundle)) {
-      return false;
-    }
-  } else {
-    MOZ_ASSERT(preBundle || postBundle);
-    if (preBundle && !newBundles.append(preBundle)) {
-      return false;
-    }
-    if (postBundle && !newBundles.append(postBundle)) {
-      return false;
-    }
+  MOZ_ASSERT(preBundle || postBundle);
+  if (preBundle && !newBundles.append(preBundle)) {
+    return false;
+  }
+  if (postBundle && !newBundles.append(postBundle)) {
+    return false;
   }
 
   *success = true;
@@ -3413,7 +3472,8 @@ bool BacktrackingAllocator::tryAllocateRegister(PhysicalRegister& r,
       }
       const LiveRange* existing = existingPlus.liveRange();
       if (existing->hasVreg()) {
-        MOZ_ASSERT(existing->bundle()->allocation().toRegister() == rAlias.reg);
+        MOZ_ASSERT(existing->bundle()->allocation().toAnyRegister() ==
+                   rAlias.reg);
         bool duplicate = false;
         for (size_t i = 0; i < aliasedConflicting.length(); i++) {
           if (aliasedConflicting[i] == existing->bundle()) {
@@ -3542,7 +3602,7 @@ bool BacktrackingAllocator::evictBundle(LiveBundle* bundle) {
                    bundle->toString().get(), computePriority(bundle),
                    computeSpillWeight(bundle));
 
-  AnyRegister reg(bundle->allocation().toRegister());
+  AnyRegister reg(bundle->allocation().toAnyRegister());
   PhysicalRegister& physical = registers[reg.code()];
   MOZ_ASSERT(physical.reg == reg && physical.allocatable);
 
@@ -3563,14 +3623,14 @@ bool BacktrackingAllocator::tryAllocateFixed(LiveBundle* bundle,
                                              bool* success, bool* hasCall,
                                              LiveBundleVector& conflicting) {
   // Spill bundles which are required to be in a certain stack slot.
-  if (!requirement.allocation().isRegister()) {
+  if (!requirement.allocation().isAnyRegister()) {
     JitSpew(JitSpew_RegAlloc, "  stack allocation requirement");
     bundle->setAllocation(requirement.allocation());
     *success = true;
     return true;
   }
 
-  AnyRegister reg = requirement.allocation().toRegister();
+  AnyRegister reg = requirement.allocation().toAnyRegister();
   return tryAllocateRegister(registers[reg.code()], bundle, success, hasCall,
                              conflicting);
 }
@@ -3806,7 +3866,7 @@ bool BacktrackingAllocator::pickStackSlot(SpillSet* spillSet) {
       if (range->hasDefinition()) {
         LDefinition* def = range->vreg().def();
         if (def->policy() == LDefinition::FIXED) {
-          MOZ_ASSERT(!def->output()->isRegister());
+          MOZ_ASSERT(!def->output()->isAnyRegister());
           MOZ_ASSERT(!def->output()->isStackSlot());
           spillSet->setAllocation(*def->output());
           return true;
@@ -3819,14 +3879,14 @@ bool BacktrackingAllocator::pickStackSlot(SpillSet* spillSet) {
       spillSet->spilledBundle(0)->firstRange()->vreg().type();
 
   SpillSlotList* slotList;
-  switch (StackSlotAllocator::width(type)) {
-    case 4:
+  switch (LStackSlot::width(type)) {
+    case LStackSlot::Word:
       slotList = &normalSlots;
       break;
-    case 8:
+    case LStackSlot::DoubleWord:
       slotList = &doubleSlots;
       break;
-    case 16:
+    case LStackSlot::QuadWord:
       slotList = &quadSlots;
       break;
     default:
@@ -3890,10 +3950,11 @@ bool BacktrackingAllocator::pickStackSlot(SpillSet* spillSet) {
   }
 
   // We need a new physical stack slot.
-  uint32_t stackSlot = stackSlotAllocator.allocateSlot(type);
+  LStackSlot::Width width = LStackSlot::width(type);
+  uint32_t stackSlot = stackSlotAllocator.allocateSlot(width);
 
   SpillSlot* spillSlot =
-      new (alloc().fallible()) SpillSlot(stackSlot, alloc().lifoAlloc());
+      new (alloc().fallible()) SpillSlot(stackSlot, width, alloc().lifoAlloc());
   if (!spillSlot) {
     return false;
   }
@@ -3994,8 +4055,8 @@ static void AssertCorrectRangeForPosition(const VirtualRegister& reg,
   // Assert the result is consistent with rangeFor. The ranges can be different
   // but must be equivalent (both register or both non-register ranges).
   LiveRange* expected = reg.rangeFor(pos, /* preferRegister = */ true);
-  MOZ_ASSERT(range->bundle()->allocation().isRegister() ==
-             expected->bundle()->allocation().isRegister());
+  MOZ_ASSERT(range->bundle()->allocation().isAnyRegister() ==
+             expected->bundle()->allocation().isAnyRegister());
 #endif
 }
 
@@ -4048,7 +4109,7 @@ bool BacktrackingAllocator::createMoveGroupsForControlFlowEdges(
         foundSameAllocation = true;
         break;
       }
-      if (iter->bundle()->allocation().isRegister()) {
+      if (iter->bundle()->allocation().isAnyRegister()) {
         predecessorRange = *iter;
         break;
       }
@@ -4108,7 +4169,7 @@ bool BacktrackingAllocator::createMoveGroupsFromLiveRangeTransitions() {
     // later ranges.
     auto moveToNextRange = [&](LiveRange* range) {
       MOZ_ASSERT(*iter == range);
-      if (range->bundle()->allocation().isRegister()) {
+      if (range->bundle()->allocation().isAnyRegister()) {
         if (!registerRange || range->to() > registerRange->to()) {
           registerRange = range;
         }
@@ -4313,11 +4374,16 @@ bool BacktrackingAllocator::createMoveGroupsFromLiveRangeTransitions() {
 }
 
 // Helper for ::addLiveRegistersForRange
-size_t BacktrackingAllocator::findFirstNonCallSafepoint(CodePosition from) {
-  size_t i = 0;
-  for (; i < graph.numNonCallSafepoints(); i++) {
-    const LInstruction* ins = graph.getNonCallSafepoint(i);
-    if (from <= inputOf(ins)) {
+size_t BacktrackingAllocator::findFirstNonCallSafepoint(CodePosition pos,
+                                                        size_t startFrom) {
+  // Assert startFrom is valid.
+  MOZ_ASSERT_IF(startFrom > 0,
+                inputOf(nonCallSafepoints_[startFrom - 1]) < pos);
+
+  size_t i = startFrom;
+  for (; i < nonCallSafepoints_.length(); i++) {
+    const LInstruction* ins = nonCallSafepoints_[i];
+    if (pos <= inputOf(ins)) {
       break;
     }
   }
@@ -4325,33 +4391,39 @@ size_t BacktrackingAllocator::findFirstNonCallSafepoint(CodePosition from) {
 }
 
 // Helper for ::installAllocationsInLIR
-void BacktrackingAllocator::addLiveRegistersForRange(VirtualRegister& reg,
-                                                     LiveRange* range) {
+void BacktrackingAllocator::addLiveRegistersForRange(
+    VirtualRegister& reg, LiveRange* range, size_t* firstNonCallSafepoint) {
   // Fill in the live register sets for all non-call safepoints.
   LAllocation a = range->bundle()->allocation();
-  if (!a.isRegister()) {
+  if (!a.isAnyRegister()) {
     return;
   }
 
   // Don't add output registers to the safepoint.
   CodePosition start = range->from();
-  if (range->hasDefinition() && !reg.isTemp()) {
+  if (range->hasDefinition()) {
 #ifdef CHECK_OSIPOINT_REGISTERS
-    // We don't add the output register to the safepoint,
-    // but it still might get added as one of the inputs.
-    // So eagerly add this reg to the safepoint clobbered registers.
-    if (reg.ins()->isInstruction()) {
+    // Add output and temp registers to the safepoint's clobberedRegs.
+    // Note: the outputs aren't added to the safepoint's liveRegs here, but the
+    // same register might still be added to liveRegs for one of the inputs, so
+    // we have to add outputs to clobberedRegs here.
+    if (reg.ins()->isInstruction() && !reg.ins()->isCall()) {
       if (LSafepoint* safepoint = reg.ins()->toInstruction()->safepoint()) {
-        safepoint->addClobberedRegister(a.toRegister());
+        safepoint->addClobberedRegister(a.toAnyRegister());
       }
     }
 #endif
-    start = start.next();
+    if (!reg.isTemp()) {
+      start = start.next();
+    }
   }
 
-  size_t i = findFirstNonCallSafepoint(start);
-  for (; i < graph.numNonCallSafepoints(); i++) {
-    LInstruction* ins = graph.getNonCallSafepoint(i);
+  *firstNonCallSafepoint =
+      findFirstNonCallSafepoint(start, *firstNonCallSafepoint);
+
+  for (size_t i = *firstNonCallSafepoint; i < nonCallSafepoints_.length();
+       i++) {
+    LInstruction* ins = nonCallSafepoints_[i];
     CodePosition pos = inputOf(ins);
 
     // Safepoints are sorted, so we can shortcut out of this loop
@@ -4363,13 +4435,7 @@ void BacktrackingAllocator::addLiveRegistersForRange(VirtualRegister& reg,
     MOZ_ASSERT(range->covers(pos));
 
     LSafepoint* safepoint = ins->safepoint();
-    safepoint->addLiveRegister(a.toRegister());
-
-#ifdef CHECK_OSIPOINT_REGISTERS
-    if (reg.isTemp()) {
-      safepoint->addClobberedRegister(a.toRegister());
-    }
-#endif
+    safepoint->addLiveRegister(a.toAnyRegister());
   }
 }
 
@@ -4388,6 +4454,12 @@ static inline size_t NumReusingDefs(LInstruction* ins) {
 bool BacktrackingAllocator::installAllocationsInLIR() {
   JitSpew(JitSpew_RegAlloc, "Installing Allocations");
 
+  // The virtual registers and safepoints are both ordered by position. To avoid
+  // quadratic behavior in findFirstNonCallSafepoint, we use
+  // firstNonCallSafepoint as cursor to start the search at the safepoint
+  // returned by the previous call.
+  size_t firstNonCallSafepoint = 0;
+
   MOZ_ASSERT(!vregs[0u].hasRanges());
   for (size_t i = 1; i < graph.numVirtualRegisters(); i++) {
     VirtualRegister& reg = vregs[i];
@@ -4395,6 +4467,13 @@ bool BacktrackingAllocator::installAllocationsInLIR() {
     if (mir->shouldCancel("Backtracking Install Allocations (main loop)")) {
       return false;
     }
+
+    firstNonCallSafepoint =
+        findFirstNonCallSafepoint(inputOf(reg.ins()), firstNonCallSafepoint);
+
+    // The ranges are sorted by start position, so we can use the same
+    // findFirstNonCallSafepoint optimization here.
+    size_t firstNonCallSafepointForRange = firstNonCallSafepoint;
 
     for (VirtualRegister::RangeIterator iter(reg); iter; iter++) {
       LiveRange* range = *iter;
@@ -4446,7 +4525,7 @@ bool BacktrackingAllocator::installAllocationsInLIR() {
         }
       }
 
-      addLiveRegistersForRange(reg, range);
+      addLiveRegistersForRange(reg, range, &firstNonCallSafepointForRange);
     }
   }
 
@@ -4457,9 +4536,12 @@ bool BacktrackingAllocator::installAllocationsInLIR() {
 // Helper for ::populateSafepoints
 size_t BacktrackingAllocator::findFirstSafepoint(CodePosition pos,
                                                  size_t startFrom) {
+  // Assert startFrom is valid.
+  MOZ_ASSERT_IF(startFrom > 0, inputOf(safepoints_[startFrom - 1]) < pos);
+
   size_t i = startFrom;
-  for (; i < graph.numSafepoints(); i++) {
-    LInstruction* ins = graph.getSafepoint(i);
+  for (; i < safepoints_.length(); i++) {
+    LInstruction* ins = safepoints_[i];
     if (pos <= inputOf(ins)) {
       break;
     }
@@ -4467,54 +4549,19 @@ size_t BacktrackingAllocator::findFirstSafepoint(CodePosition pos,
   return i;
 }
 
-// Helper for ::populateSafepoints
-static inline bool IsNunbox(VirtualRegister& reg) {
-#ifdef JS_NUNBOX32
-  return reg.type() == LDefinition::TYPE || reg.type() == LDefinition::PAYLOAD;
-#else
-  return false;
-#endif
-}
-
-// Helper for ::populateSafepoints
-static inline bool IsSlotsOrElements(VirtualRegister& reg) {
-  return reg.type() == LDefinition::SLOTS;
-}
-
-// Helper for ::populateSafepoints
-static inline bool IsTraceable(VirtualRegister& reg) {
-  if (reg.type() == LDefinition::OBJECT ||
-      reg.type() == LDefinition::WASM_ANYREF) {
-    return true;
-  }
-#ifdef JS_PUNBOX64
-  if (reg.type() == LDefinition::BOX) {
-    return true;
-  }
-#endif
-  if (reg.type() == LDefinition::STACKRESULTS) {
-    MOZ_ASSERT(reg.def());
-    const LStackArea* alloc = reg.def()->output()->toStackArea();
-    for (auto iter = alloc->results(); iter; iter.next()) {
-      if (iter.isWasmAnyRef()) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 bool BacktrackingAllocator::populateSafepoints() {
   JitSpew(JitSpew_RegAlloc, "Populating Safepoints");
 
+  // The virtual registers and safepoints are both ordered by position. To avoid
+  // quadratic behavior in findFirstSafepoint, we use firstSafepoint as cursor
+  // to start the search at the safepoint returned by the previous call.
   size_t firstSafepoint = 0;
 
   MOZ_ASSERT(!vregs[0u].def());
   for (uint32_t i = 1; i < graph.numVirtualRegisters(); i++) {
     VirtualRegister& reg = vregs[i];
 
-    if (!reg.def() ||
-        (!IsTraceable(reg) && !IsSlotsOrElements(reg) && !IsNunbox(reg))) {
+    if (!reg.def() || !reg.def()->isSafepointGCType(reg.ins())) {
       continue;
     }
 
@@ -4523,18 +4570,24 @@ bool BacktrackingAllocator::populateSafepoints() {
       break;
     }
 
+    // The ranges are sorted by start position, so we can use the same
+    // findFirstSafepoint optimization here.
+    size_t firstSafepointForRange = firstSafepoint;
+
     for (VirtualRegister::RangeIterator iter(reg); iter; iter++) {
       LiveRange* range = *iter;
 
-      for (size_t j = firstSafepoint; j < graph.numSafepoints(); j++) {
-        LInstruction* ins = graph.getSafepoint(j);
+      firstSafepointForRange =
+          findFirstSafepoint(range->from(), firstSafepointForRange);
 
-        if (!range->covers(inputOf(ins))) {
-          if (inputOf(ins) >= range->to()) {
-            break;
-          }
-          continue;
+      for (size_t j = firstSafepointForRange; j < graph.numSafepoints(); j++) {
+        LInstruction* ins = safepoints_[j];
+
+        if (inputOf(ins) >= range->to()) {
+          break;
         }
+
+        MOZ_ASSERT(range->covers(inputOf(ins)));
 
         // Include temps but not instruction outputs. Also make sure
         // MUST_REUSE_INPUT is not used with gcthings or nunboxes, or
@@ -4557,53 +4610,8 @@ bool BacktrackingAllocator::populateSafepoints() {
           continue;
         }
 
-        switch (reg.type()) {
-          case LDefinition::OBJECT:
-            if (!safepoint->addGcPointer(a)) {
-              return false;
-            }
-            break;
-          case LDefinition::SLOTS:
-            if (!safepoint->addSlotsOrElementsPointer(a)) {
-              return false;
-            }
-            break;
-          case LDefinition::WASM_ANYREF:
-            if (!safepoint->addWasmAnyRef(a)) {
-              return false;
-            }
-            break;
-          case LDefinition::STACKRESULTS: {
-            MOZ_ASSERT(a.isStackArea());
-            for (auto iter = a.toStackArea()->results(); iter; iter.next()) {
-              if (iter.isWasmAnyRef()) {
-                if (!safepoint->addWasmAnyRef(iter.alloc())) {
-                  return false;
-                }
-              }
-            }
-            break;
-          }
-#ifdef JS_NUNBOX32
-          case LDefinition::TYPE:
-            if (!safepoint->addNunboxType(i, a)) {
-              return false;
-            }
-            break;
-          case LDefinition::PAYLOAD:
-            if (!safepoint->addNunboxPayload(i, a)) {
-              return false;
-            }
-            break;
-#else
-          case LDefinition::BOX:
-            if (!safepoint->addBoxedValue(a)) {
-              return false;
-            }
-            break;
-#endif
-          default:
-            MOZ_CRASH("Bad register type");
+        if (!safepoint->addGCAllocation(i, reg.def(), a)) {
+          return false;
         }
       }
     }

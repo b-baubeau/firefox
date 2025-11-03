@@ -13,6 +13,10 @@ ChromeUtils.defineESModuleGetters(lazy, {
   UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
 });
 
+/**
+ * @typedef {Awaited<ReturnType<import("chrome://global/content/ml/EngineProcess.sys.mjs").createEngine>>} MLEngine
+ */
+
 // List of prepositions used in subject cleaning.
 const PREPOSITIONS = ["in", "at", "on", "for", "to", "near"];
 
@@ -26,25 +30,48 @@ const NAME_PUNCTUATION_EXCEPT_DOT = NAME_PUNCTUATION.filter(p => p !== ".");
  * @class
  */
 class _MLSuggest {
-  #modelEngines = {};
+  /**
+   * @type {Map<string, MLEngine>}
+   */
+  #modelEngines = new Map();
 
   INTENT_OPTIONS = {
     taskName: "text-classification",
     featureId: "suggest-intent-classification",
-    engineId: "ml-suggest-intent",
     timeoutMS: -1,
     numThreads: 2,
+    backend: "onnx-native",
+  };
+
+  INTENT_OPTIONS_FALLBACK = {
+    taskName: "text-classification",
+    featureId: "suggest-intent-classification",
+    timeoutMS: -1,
+    numThreads: 2,
+    backend: "onnx",
   };
 
   NER_OPTIONS = {
     taskName: "token-classification",
     featureId: "suggest-NER",
-    engineId: "ml-suggest-ner",
     timeoutMS: -1,
     numThreads: 2,
+    backend: "onnx-native",
   };
 
-  // Helper to wrap createEngine for testing purpose
+  NER_OPTIONS_FALLBACK = {
+    taskName: "token-classification",
+    featureId: "suggest-NER",
+    timeoutMS: -1,
+    numThreads: 2,
+    backend: "onnx",
+  };
+
+  /**
+   * Helper to wrap createEngine for testing purposes.
+   *
+   * @returns {MLEngine}
+   */
   createEngine(args) {
     return lazy.createEngine(args);
   }
@@ -54,8 +81,11 @@ class _MLSuggest {
    */
   async initialize() {
     await Promise.all([
-      this.#initializeModelEngine(this.INTENT_OPTIONS),
-      this.#initializeModelEngine(this.NER_OPTIONS),
+      this.#initializeModelEngine(
+        this.INTENT_OPTIONS,
+        this.INTENT_OPTIONS_FALLBACK
+      ),
+      this.#initializeModelEngine(this.NER_OPTIONS, this.NER_OPTIONS_FALLBACK),
     ]);
   }
 
@@ -110,12 +140,12 @@ class _MLSuggest {
       return null;
     }
 
-    const locationResVal = await this.#combineLocations(
+    const locationResVal = this.#combineLocations(
       nerResult,
       lazy.UrlbarPrefs.get("nerThreshold")
     );
 
-    const intentLabel = await this.#applyIntentThreshold(
+    const intentLabel = this.#applyIntentThreshold(
       intentRes,
       lazy.UrlbarPrefs.get("intentThreshold")
     );
@@ -132,27 +162,38 @@ class _MLSuggest {
    * Shuts down all initialized engines.
    */
   async shutdown() {
-    for (const [key, engine] of Object.entries(this.#modelEngines)) {
+    for (const [key, engine] of this.#modelEngines.entries()) {
       try {
         await engine.terminate?.();
       } finally {
         // Remove each engine after termination
-        delete this.#modelEngines[key];
+        this.#modelEngines.delete(key);
       }
     }
   }
 
-  async #initializeModelEngine(options) {
-    const engineId = options.engineId;
+  async #initializeModelEngine(options, fallbackOptions = null) {
+    const featureId = options.featureId;
 
     // uses cache if engine was used
-    if (this.#modelEngines[engineId]) {
-      return this.#modelEngines[engineId];
+    let engine = this.#modelEngines.get(featureId);
+    if (engine) {
+      return engine;
+    }
+    try {
+      engine = await this.createEngine(options);
+    } catch (e) {
+      if (fallbackOptions) {
+        try {
+          engine = await this.createEngine(fallbackOptions);
+        } catch (_) {
+          // do nothing
+        }
+      }
     }
 
-    const engine = await this.createEngine({ ...options, engineId });
     // Cache the engine
-    this.#modelEngines[engineId] = engine;
+    this.#modelEngines.set(featureId, engine);
     return engine;
   }
 
@@ -168,8 +209,9 @@ class _MLSuggest {
    *   The intent results or null if the model is not initialized.
    */
   async _findIntent(query, options = {}) {
-    const engineIntentClassifier =
-      this.#modelEngines[this.INTENT_OPTIONS.engineId];
+    const engineIntentClassifier = this.#modelEngines.get(
+      this.INTENT_OPTIONS.featureId
+    );
     if (!engineIntentClassifier) {
       return null;
     }
@@ -183,8 +225,11 @@ class _MLSuggest {
     } catch (error) {
       // engine could timeout or fail, so remove that from cache
       // and reinitialize
-      this.#modelEngines[this.INTENT_OPTIONS.engineId] = null;
-      this.#initializeModelEngine(this.INTENT_OPTIONS);
+      this.#modelEngines.delete(this.INTENT_OPTIONS.featureId);
+      this.#initializeModelEngine(
+        this.INTENT_OPTIONS,
+        this.INTENT_OPTIONS_FALLBACK
+      );
       return null;
     }
     return res;
@@ -202,14 +247,14 @@ class _MLSuggest {
    *   The NER results or null if the model is not initialized.
    */
   async _findNER(query, options = {}) {
-    const engineNER = this.#modelEngines[this.NER_OPTIONS.engineId];
+    const engineNER = this.#modelEngines.get(this.NER_OPTIONS.featureId);
     try {
       return engineNER?.run({ args: [query], options });
     } catch (error) {
       // engine could timeout or fail, so remove that from cache
       // and reinitialize
-      this.#modelEngines[this.NER_OPTIONS.engineId] = null;
-      this.#initializeModelEngine(this.NER_OPTIONS);
+      this.#modelEngines.delete(this.NER_OPTIONS.featureId);
+      this.#initializeModelEngine(this.NER_OPTIONS, this.NER_OPTIONS_FALLBACK);
       return null;
     }
   }
@@ -228,7 +273,7 @@ class _MLSuggest {
    * @returns {string}
    *   The determined intent label or 'unknown' if the threshold is not met.
    */
-  async #applyIntentThreshold(intentResult, intentThreshold) {
+  #applyIntentThreshold(intentResult, intentThreshold) {
     return intentResult[0]?.score > intentThreshold
       ? intentResult[0].label
       : "";
@@ -250,12 +295,8 @@ class _MLSuggest {
    * @param {number} nerThreshold
    *   The confidence threshold for including entities. Tokens with a confidence
    *   score below this threshold will be ignored.
-   * @returns {object}
-   *   An object with `city` and `state` fields:
-   *   - {string|null} city: The detected city, or `null` if no city is found.
-   *   - {string|null} state: The detected state, or `null` if no state is found.
    */
-  async #combineLocations(nerResult, nerThreshold) {
+  #combineLocations(nerResult, nerThreshold) {
     let cityResult = [];
     let stateResult = [];
     let cityStateResult = [];
@@ -318,7 +359,7 @@ class _MLSuggest {
    *   The confidence threshold for including tokens. Tokens with a score below
    *   this threshold will be ignored.
    */
-  async #processNERToken(res, resultArray, nerThreshold) {
+  #processNERToken(res, resultArray, nerThreshold) {
     // Skip low-confidence tokens
     if (res.score <= nerThreshold) {
       return;
@@ -355,7 +396,7 @@ class _MLSuggest {
    *   An array of strings representing detected entities (e.g., cities or states).
    *   The array is modified in place if the last element ends with punctuation.
    */
-  async #removePunctFromEndIfPresent(resultArray) {
+  #removePunctFromEndIfPresent(resultArray) {
     const lastTokenIndex = resultArray.length - 1;
     if (
       resultArray.length &&

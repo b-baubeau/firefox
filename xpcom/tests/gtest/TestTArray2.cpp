@@ -1001,9 +1001,9 @@ static bool is_heap(const Array& ary, size_t len) {
 // An array |arr| is using its auto buffer if |&arr < arr.Elements()| and
 // |arr.Elements() - &arr| is small.
 
-#define IS_USING_AUTO(arr)                              \
-  ((uintptr_t) & (arr) < (uintptr_t)(arr).Elements() && \
-   ((ptrdiff_t)(arr).Elements() - (ptrdiff_t) & (arr)) <= 16)
+#define IS_USING_AUTO(arr)                            \
+  ((uintptr_t)&(arr) < (uintptr_t)(arr).Elements() && \
+   ((ptrdiff_t)(arr).Elements() - (ptrdiff_t)&(arr)) <= 16)
 
 #define CHECK_IS_USING_AUTO(arr)     \
   do {                               \
@@ -1513,6 +1513,34 @@ TEST(TArray, test_AutoTArray_SwapElements)
 
   ASSERT_EQ(oneArray[0].size[10], 0u);
   ASSERT_EQ(another[0].size[10], 1u);
+}
+
+TEST(TArray, test_TArray_Move_EmptyWithCapacity)
+{
+  nsTArray<void*> oneArray;
+  nsTArray<void*> otherArray;
+
+  oneArray.SetCapacity(50);
+  auto cap = oneArray.Capacity();
+  ASSERT_TRUE(cap >= 50);
+
+  otherArray = std::move(oneArray);
+  ASSERT_EQ(otherArray.Capacity(), cap);
+  ASSERT_EQ(oneArray.Capacity(), 0u);
+}
+
+TEST(TArray, test_TArray_SwapElements_EmptyWithCapacity)
+{
+  nsTArray<void*> oneArray;
+  nsTArray<void*> otherArray;
+
+  oneArray.SetCapacity(50);
+  auto cap = oneArray.Capacity();
+  ASSERT_TRUE(cap >= 50);
+
+  otherArray.SwapElements(oneArray);
+  ASSERT_EQ(otherArray.Capacity(), cap);
+  ASSERT_EQ(oneArray.Capacity(), 0u);
 }
 
 }  // namespace TestTArray

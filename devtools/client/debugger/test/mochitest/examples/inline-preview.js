@@ -49,15 +49,6 @@ function classProperties() {
   foo.breakFn();
 }
 
-function explicitResourceManagement() {
-  using erm = {
-    [Symbol.dispose]() {},
-    foo: 42
-  };
-  console.log(erm);
-  debugger;
-}
-
 function btnClick() {
   const btn = document.querySelector("button");
   debugger;
@@ -65,5 +56,26 @@ function btnClick() {
 }
 
 function onBtnClick(event) {
+  debugger;
+}
+
+{
+  const x = 1;
+  {
+    const x = 2;
+    debugger;
+  }
+  const dict = {};
+  const key = "hello";
+  dict[key] = "world";
+  debugger;
+}
+
+function protoArg(__proto__) {
+  debugger;
+}
+
+function protoVar() {
+  const __proto__ = "lemon";
   debugger;
 }

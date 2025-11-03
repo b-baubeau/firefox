@@ -4,13 +4,21 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#include "nsTreeBodyFrame.h"
+
+#include <algorithm>
+
+#include "ScrollbarActivity.h"
 #include "SimpleXULLeafFrame.h"
+#include "gfxContext.h"
+#include "gfxUtils.h"
+#include "imgIContainer.h"
+#include "imgIRequest.h"
 #include "mozilla/AsyncEventDispatcher.h"
+#include "mozilla/ComputedStyle.h"
 #include "mozilla/ContentEvents.h"
 #include "mozilla/DebugOnly.h"
 #include "mozilla/EventDispatcher.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/gfx/PathHelpers.h"
 #include "mozilla/Likely.h"
 #include "mozilla/LookAndFeel.h"
 #include "mozilla/MathAlgorithms.h"
@@ -19,52 +27,41 @@
 #include "mozilla/ResultExtensions.h"
 #include "mozilla/ScrollContainerFrame.h"
 #include "mozilla/Try.h"
-#include "mozilla/intl/Segmenter.h"
-
-#include "gfxUtils.h"
-#include "nsCOMPtr.h"
-#include "nsComponentManagerUtils.h"
-#include "nsFontMetrics.h"
-#include "nsITreeView.h"
-#include "nsPresContext.h"
-#include "nsNameSpaceManager.h"
-
-#include "nsTreeBodyFrame.h"
-#include "nsTreeSelection.h"
-#include "nsTreeImageListener.h"
-
-#include "nsGkAtoms.h"
-#include "nsCSSAnonBoxes.h"
-
-#include "gfxContext.h"
-#include "nsIContent.h"
-#include "mozilla/ComputedStyle.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/ReferrerInfo.h"
-#include "mozilla/intl/Segmenter.h"
-#include "nsCSSRendering.h"
-#include "nsString.h"
-#include "nsContainerFrame.h"
-#include "nsView.h"
-#include "nsViewManager.h"
-#include "nsWidgetsCID.h"
-#include "nsIFrameInlines.h"
-#include "nsTreeContentView.h"
-#include "nsTreeUtils.h"
-#include "nsStyleConsts.h"
-#include "imgIRequest.h"
-#include "imgIContainer.h"
-#include "mozilla/dom/NodeInfo.h"
-#include "nsContentUtils.h"
-#include "nsLayoutUtils.h"
-#include "nsDisplayList.h"
 #include "mozilla/dom/CustomEvent.h"
+#include "mozilla/dom/Document.h"
 #include "mozilla/dom/Event.h"
+#include "mozilla/dom/NodeInfo.h"
+#include "mozilla/dom/ReferrerInfo.h"
 #include "mozilla/dom/ScriptSettings.h"
 #include "mozilla/dom/ToJSValue.h"
 #include "mozilla/dom/TreeColumnBinding.h"
-#include <algorithm>
-#include "ScrollbarActivity.h"
+#include "mozilla/gfx/2D.h"
+#include "mozilla/gfx/PathHelpers.h"
+#include "mozilla/intl/Segmenter.h"
+#include "nsCOMPtr.h"
+#include "nsCSSAnonBoxes.h"
+#include "nsCSSRendering.h"
+#include "nsComponentManagerUtils.h"
+#include "nsContainerFrame.h"
+#include "nsContentUtils.h"
+#include "nsDisplayList.h"
+#include "nsFontMetrics.h"
+#include "nsGkAtoms.h"
+#include "nsIContent.h"
+#include "nsIFrameInlines.h"
+#include "nsITreeView.h"
+#include "nsLayoutUtils.h"
+#include "nsNameSpaceManager.h"
+#include "nsPresContext.h"
+#include "nsString.h"
+#include "nsStyleConsts.h"
+#include "nsTreeContentView.h"
+#include "nsTreeImageListener.h"
+#include "nsTreeSelection.h"
+#include "nsTreeUtils.h"
+#include "nsView.h"
+#include "nsViewManager.h"
+#include "nsWidgetsCID.h"
 
 #ifdef ACCESSIBILITY
 #  include "nsAccessibilityService.h"
@@ -201,16 +198,27 @@ static void CropStringForWidth(nsAString& aText, gfxContext& aRenderingContext,
   }
 }
 
+nsTreeImageCacheEntry::nsTreeImageCacheEntry() = default;
+nsTreeImageCacheEntry::nsTreeImageCacheEntry(imgIRequest* aRequest,
+                                             nsTreeImageListener* aListener)
+    : request(aRequest), listener(aListener) {}
+nsTreeImageCacheEntry::~nsTreeImageCacheEntry() = default;
+
+static void DoCancelImageCacheEntry(const nsTreeImageCacheEntry& aEntry,
+                                    nsPresContext* aPc) {
+  // If our imgIRequest object was registered with the refresh driver
+  // then we need to deregister it.
+  aEntry.listener->ClearFrame();
+  nsLayoutUtils::DeregisterImageRequest(aPc, aEntry.request, nullptr);
+  aEntry.request->UnlockImage();
+  aEntry.request->CancelAndForgetObserver(NS_BINDING_ABORTED);
+}
+
 // Function that cancels all the image requests in our cache.
 void nsTreeBodyFrame::CancelImageRequests() {
-  for (nsTreeImageCacheEntry entry : mImageCache.Values()) {
-    // If our imgIRequest object was registered with the refresh driver
-    // then we need to deregister it.
-    static_cast<nsTreeImageListener*>(entry.listener.get())->ClearFrame();
-    nsLayoutUtils::DeregisterImageRequest(PresContext(), entry.request,
-                                          nullptr);
-    entry.request->UnlockImage();
-    entry.request->CancelAndForgetObserver(NS_BINDING_ABORTED);
+  auto* pc = PresContext();
+  for (const nsTreeImageCacheEntry& entry : mImageCache.Values()) {
+    DoCancelImageCacheEntry(entry, pc);
   }
 }
 
@@ -253,10 +261,7 @@ nsTreeBodyFrame::nsTreeBodyFrame(ComputedStyle* aStyle,
 }
 
 // Destructor
-nsTreeBodyFrame::~nsTreeBodyFrame() {
-  CancelImageRequests();
-  DetachImageListeners();
-}
+nsTreeBodyFrame::~nsTreeBodyFrame() { CancelImageRequests(); }
 
 static void GetBorderPadding(ComputedStyle* aStyle, nsMargin& aMargin) {
   aMargin.SizeTo(0, 0, 0, 0);
@@ -765,7 +770,7 @@ nsTreeBodyFrame::ScrollParts nsTreeBodyFrame::GetScrollParts() {
     // dumb! We should know where these frames are.
     FindScrollParts(treeFrame, &result);
     if (result.mVScrollbar) {
-      result.mVScrollbar->SetScrollbarMediatorContent(GetContent());
+      result.mVScrollbar->SetOverrideScrollbarMediator(this);
       result.mVScrollbarContent = result.mVScrollbar->GetContent()->AsElement();
     }
   }
@@ -773,19 +778,16 @@ nsTreeBodyFrame::ScrollParts nsTreeBodyFrame::GetScrollParts() {
 }
 
 void nsTreeBodyFrame::UpdateScrollbars(const ScrollParts& aParts) {
-  nscoord rowHeightAsPixels = nsPresContext::AppUnitsToIntCSSPixels(mRowHeight);
-
-  AutoWeakFrame weakFrame(this);
-
-  if (aParts.mVScrollbar) {
-    nsAutoString curPos;
-    curPos.AppendInt(mTopRowIndex * rowHeightAsPixels);
-    aParts.mVScrollbarContent->SetAttr(kNameSpaceID_None, nsGkAtoms::curpos,
-                                       curPos, true);
-    // 'this' might be deleted here
+  if (!aParts.mVScrollbar) {
+    return;
   }
-
-  if (weakFrame.IsAlive() && mScrollbarActivity) {
+  CSSIntCoord rowHeightAsPixels =
+      nsPresContext::AppUnitsToIntCSSPixels(mRowHeight);
+  CSSIntCoord pos = mTopRowIndex * rowHeightAsPixels;
+  if (!aParts.mVScrollbar->SetCurPos(pos)) {
+    return;
+  }
+  if (mScrollbarActivity) {
     mScrollbarActivity->ActivityOccurred();
   }
 }
@@ -835,35 +837,17 @@ void nsTreeBodyFrame::CheckOverflow(const ScrollParts& aParts) {
 }
 
 void nsTreeBodyFrame::InvalidateScrollbars(const ScrollParts& aParts) {
-  if (mUpdateBatchNest || !mView) {
+  if (mUpdateBatchNest || !mView || !aParts.mVScrollbar) {
     return;
   }
-  AutoWeakFrame weakFrame(this);
-
-  if (aParts.mVScrollbar) {
-    // Do Vertical Scrollbar
-    nsAutoString maxposStr;
-
-    nscoord rowHeightAsPixels =
-        nsPresContext::AppUnitsToIntCSSPixels(mRowHeight);
-
-    int32_t size = rowHeightAsPixels *
-                   (mRowCount > mPageLength ? mRowCount - mPageLength : 0);
-    maxposStr.AppendInt(size);
-    aParts.mVScrollbarContent->SetAttr(kNameSpaceID_None, nsGkAtoms::maxpos,
-                                       maxposStr, true);
-    NS_ENSURE_TRUE_VOID(weakFrame.IsAlive());
-
-    // Also set our page increment and decrement.
-    nscoord pageincrement = mPageLength * rowHeightAsPixels;
-    nsAutoString pageStr;
-    pageStr.AppendInt(pageincrement);
-    aParts.mVScrollbarContent->SetAttr(kNameSpaceID_None,
-                                       nsGkAtoms::pageincrement, pageStr, true);
-    NS_ENSURE_TRUE_VOID(weakFrame.IsAlive());
-  }
-
-  if (weakFrame.IsAlive() && mScrollbarActivity) {
+  nscoord rowHeightAsPixels = nsPresContext::AppUnitsToIntCSSPixels(mRowHeight);
+  CSSIntCoord size = rowHeightAsPixels *
+                     (mRowCount > mPageLength ? mRowCount - mPageLength : 0);
+  CSSIntCoord pageincrement = mPageLength * rowHeightAsPixels;
+  bool changed = false;
+  changed |= aParts.mVScrollbar->SetMaxPos(size);
+  changed |= aParts.mVScrollbar->SetPageIncrement(pageincrement);
+  if (changed && mScrollbarActivity) {
     mScrollbarActivity->ActivityOccurred();
   }
 }
@@ -1575,7 +1559,8 @@ nsresult nsTreeBodyFrame::IsCellCropped(int32_t aRow, nsTreeColumn* aCol,
 
 nsresult nsTreeBodyFrame::CreateTimer(const LookAndFeel::IntID aID,
                                       nsTimerCallbackFunc aFunc, int32_t aType,
-                                      nsITimer** aTimer, const char* aName) {
+                                      nsITimer** aTimer,
+                                      const nsACString& aName) {
   // Get the delay from the look and feel service.
   int32_t delay = LookAndFeel::GetInt(aID, 0);
 
@@ -1659,6 +1644,12 @@ nsresult nsTreeBodyFrame::RowCountChanged(int32_t aIndex, int32_t aCount) {
       }
       needsInvalidation = true;
     }
+  }
+
+  int32_t lastPageTopRow = std::max(0, mRowCount - mPageLength);
+  if (mTopRowIndex > lastPageTopRow) {
+    mTopRowIndex = lastPageTopRow;
+    needsInvalidation = true;
   }
 
   FullScrollbarsUpdate(needsInvalidation);
@@ -1847,96 +1838,72 @@ void nsTreeBodyFrame::GetTwistyRect(int32_t aRowIndex, nsTreeColumn* aColumn,
   }
 }
 
-nsresult nsTreeBodyFrame::GetImage(int32_t aRowIndex, nsTreeColumn* aCol,
-                                   bool aUseContext,
-                                   ComputedStyle* aComputedStyle,
-                                   imgIContainer** aResult) {
-  *aResult = nullptr;
-
+already_AddRefed<imgIContainer> nsTreeBodyFrame::GetImage(
+    int32_t aRowIndex, nsTreeColumn* aCol, bool aUseContext,
+    ComputedStyle* aComputedStyle) {
+  Document* doc = PresContext()->Document();
   nsAutoString imageSrc;
   mView->GetImageSrc(aRowIndex, aCol, imageSrc);
   RefPtr<imgRequestProxy> styleRequest;
+  nsCOMPtr<nsIURI> uri;
   if (aUseContext || imageSrc.IsEmpty()) {
     // Obtain the URL from the ComputedStyle.
     styleRequest =
         aComputedStyle->StyleList()->mListStyleImage.GetImageRequest();
     if (!styleRequest) {
-      return NS_OK;
+      return nullptr;
     }
-    nsCOMPtr<nsIURI> uri;
     styleRequest->GetURI(getter_AddRefs(uri));
-    nsAutoCString spec;
-    nsresult rv = uri->GetSpec(spec);
-    NS_ENSURE_SUCCESS(rv, rv);
-    CopyUTF8toUTF16(spec, imageSrc);
+  } else {
+    nsContentUtils::NewURIWithDocumentCharset(getter_AddRefs(uri), imageSrc,
+                                              doc, mContent->GetBaseURI());
   }
-
+  if (!uri) {
+    return nullptr;
+  }
   // Look the image up in our cache.
   nsTreeImageCacheEntry entry;
-  if (mImageCache.Get(imageSrc, &entry)) {
-    entry.request->GetImage(aResult);
-    static_cast<nsTreeImageListener*>(entry.listener.get())
-        ->AddCell(aRowIndex, aCol);
-    return NS_OK;
+  if (mImageCache.Get(uri, &entry)) {
+    nsCOMPtr<imgIContainer> result;
+    entry.request->GetImage(getter_AddRefs(result));
+    entry.listener->AddCell(aRowIndex, aCol);
+    return result.forget();
   }
 
-  if (!*aResult) {
-    // Create a new nsTreeImageListener object and pass it our row and column
-    // information.
-    nsTreeImageListener* listener = new nsTreeImageListener(this);
-    mCreatedListeners.Insert(listener);
+  // Create a new nsTreeImageListener object and pass it our row and column
+  // information.
+  auto listener = MakeRefPtr<nsTreeImageListener>(this);
+  listener->AddCell(aRowIndex, aCol);
 
-    listener->AddCell(aRowIndex, aCol);
-    nsCOMPtr<imgINotificationObserver> imgNotificationObserver = listener;
-
-    Document* doc = mContent->GetComposedDoc();
-    if (!doc) {
-      // The page is currently being torn down.  Why bother.
-      return NS_ERROR_FAILURE;
-    }
-
-    RefPtr<imgRequestProxy> imageRequest;
-    if (styleRequest) {
-      styleRequest->SyncClone(imgNotificationObserver, doc,
-                              getter_AddRefs(imageRequest));
-    } else {
-      nsCOMPtr<nsIURI> srcURI;
-      nsContentUtils::NewURIWithDocumentCharset(
-          getter_AddRefs(srcURI), imageSrc, doc, mContent->GetBaseURI());
-      if (!srcURI) {
-        return NS_ERROR_FAILURE;
-      }
-
-      auto referrerInfo = MakeRefPtr<mozilla::dom::ReferrerInfo>(*doc);
-
-      // XXXbz what's the origin principal for this stuff that comes from our
-      // view?  I guess we should assume that it's the node's principal...
-      nsresult rv = nsContentUtils::LoadImage(
-          srcURI, mContent, doc, mContent->NodePrincipal(), 0, referrerInfo,
-          imgNotificationObserver, nsIRequest::LOAD_NORMAL, u""_ns,
-          getter_AddRefs(imageRequest));
-      NS_ENSURE_SUCCESS(rv, rv);
-
-      // NOTE(heycam): If it's an SVG image, and we need to want the image to
-      // able to respond to media query changes, it needs to be added to the
-      // document's ImageTracker.  For now, assume we don't need this.
-    }
-    listener->UnsuppressInvalidation();
-
-    if (!imageRequest) {
-      return NS_ERROR_FAILURE;
-    }
-
-    // We don't want discarding/decode-on-draw for xul images
-    imageRequest->StartDecoding(imgIContainer::FLAG_ASYNC_NOTIFY);
-    imageRequest->LockImage();
-
-    // In a case it was already cached.
-    imageRequest->GetImage(aResult);
-    nsTreeImageCacheEntry cacheEntry(imageRequest, imgNotificationObserver);
-    mImageCache.InsertOrUpdate(imageSrc, cacheEntry);
+  RefPtr<imgRequestProxy> imageRequest;
+  if (styleRequest) {
+    styleRequest->SyncClone(listener, doc, getter_AddRefs(imageRequest));
+  } else {
+    auto referrerInfo = MakeRefPtr<ReferrerInfo>(*doc);
+    // XXXbz what's the origin principal for this stuff that comes from our
+    // view?  I guess we should assume that it's the node's principal...
+    nsContentUtils::LoadImage(uri, mContent, doc, mContent->NodePrincipal(), 0,
+                              referrerInfo, listener, nsIRequest::LOAD_NORMAL,
+                              u""_ns, getter_AddRefs(imageRequest));
   }
-  return NS_OK;
+  listener->UnsuppressInvalidation();
+  if (!imageRequest) {
+    return nullptr;
+  }
+
+  // NOTE(heycam): If it's an SVG image, and we need to want the image to
+  // able to respond to media query changes, it needs to be added to the
+  // document's tracked image set.  For now, assume we don't need this.
+  // We don't want discarding/decode-on-draw for xul images
+  imageRequest->StartDecoding(imgIContainer::FLAG_ASYNC_NOTIFY);
+  imageRequest->LockImage();
+
+  // In a case it was already cached.
+  mImageCache.InsertOrUpdate(uri,
+                             nsTreeImageCacheEntry(imageRequest, listener));
+  nsCOMPtr<imgIContainer> result;
+  imageRequest->GetImage(getter_AddRefs(result));
+  return result.forget();
 }
 
 nsRect nsTreeBodyFrame::GetImageSize(int32_t aRowIndex, nsTreeColumn* aCol,
@@ -1960,19 +1927,23 @@ nsRect nsTreeBodyFrame::GetImageSize(int32_t aRowIndex, nsTreeColumn* aCol,
 
   // We have to load image even though we already have a size.
   // Don't change this, otherwise things start to go awry.
-  nsCOMPtr<imgIContainer> image;
-  GetImage(aRowIndex, aCol, aUseContext, aComputedStyle, getter_AddRefs(image));
+  nsCOMPtr<imgIContainer> image =
+      GetImage(aRowIndex, aCol, aUseContext, aComputedStyle);
 
   const nsStylePosition* myPosition = aComputedStyle->StylePosition();
-  if (myPosition->GetWidth().ConvertsToLength()) {
-    int32_t val = myPosition->GetWidth().ToLength();
+  const AnchorPosResolutionParams anchorResolutionParams{
+      this, aComputedStyle->StyleDisplay()->mPosition};
+  const auto width = myPosition->GetWidth(anchorResolutionParams);
+  if (width->ConvertsToLength()) {
+    int32_t val = width->ToLength();
     r.width += val;
   } else {
     needWidth = true;
   }
 
-  if (myPosition->GetHeight().ConvertsToLength()) {
-    int32_t val = myPosition->GetHeight().ToLength();
+  const auto height = myPosition->GetHeight(anchorResolutionParams);
+  if (height->ConvertsToLength()) {
+    int32_t val = height->ToLength();
     r.height += val;
   } else {
     needHeight = true;
@@ -2022,18 +1993,21 @@ nsSize nsTreeBodyFrame::GetImageDestSize(ComputedStyle* aComputedStyle,
   // Get the style position to see if the CSS has specified the
   // destination width/height.
   const nsStylePosition* myPosition = aComputedStyle->StylePosition();
-
-  if (myPosition->GetWidth().ConvertsToLength()) {
+  const AnchorPosResolutionParams anchorResolutionParams{
+      this, aComputedStyle->StyleDisplay()->mPosition};
+  const auto width = myPosition->GetWidth(anchorResolutionParams);
+  if (width->ConvertsToLength()) {
     // CSS has specified the destination width.
-    size.width = myPosition->GetWidth().ToLength();
+    size.width = width->ToLength();
   } else {
     // We'll need to get the width of the image/region.
     needWidth = true;
   }
 
-  if (myPosition->GetHeight().ConvertsToLength()) {
+  const auto height = myPosition->GetHeight(anchorResolutionParams);
+  if (height->ConvertsToLength()) {
     // CSS has specified the destination height.
-    size.height = myPosition->GetHeight().ToLength();
+    size.height = height->ToLength();
   } else {
     // We'll need to get the height of the image/region.
     needHeight = true;
@@ -2110,15 +2084,20 @@ int32_t nsTreeBodyFrame::GetRowHeight() {
       GetPseudoComputedStyle(nsCSSAnonBoxes::mozTreeRow());
   if (rowContext) {
     const nsStylePosition* myPosition = rowContext->StylePosition();
+    const AnchorPosResolutionParams anchorResolutionParams{
+        this, rowContext->StyleDisplay()->mPosition};
 
     nscoord minHeight = 0;
-    if (myPosition->GetMinHeight().ConvertsToLength()) {
-      minHeight = myPosition->GetMinHeight().ToLength();
+    const auto styleMinHeight =
+        myPosition->GetMinHeight(anchorResolutionParams);
+    if (styleMinHeight->ConvertsToLength()) {
+      minHeight = styleMinHeight->ToLength();
     }
 
     nscoord height = 0;
-    if (myPosition->GetHeight().ConvertsToLength()) {
-      height = myPosition->GetHeight().ToLength();
+    const auto styleHeight = myPosition->GetHeight(anchorResolutionParams);
+    if (styleHeight->ConvertsToLength()) {
+      height = styleHeight->ToLength();
     }
 
     if (height < minHeight) {
@@ -2152,8 +2131,11 @@ int32_t nsTreeBodyFrame::GetIndentation() {
       GetPseudoComputedStyle(nsCSSAnonBoxes::mozTreeIndentation());
   if (indentContext) {
     const nsStylePosition* myPosition = indentContext->StylePosition();
-    if (myPosition->GetWidth().ConvertsToLength()) {
-      return myPosition->GetWidth().ToLength();
+    const AnchorPosResolutionParams anchorResolutionParams{
+        this, indentContext->StyleDisplay()->mPosition};
+    const auto width = myPosition->GetWidth(anchorResolutionParams);
+    if (width->ConvertsToLength()) {
+      return width->ToLength();
     }
   }
 
@@ -2292,7 +2274,7 @@ nsresult nsTreeBodyFrame::HandleEvent(nsPresContext* aPresContext,
         // Set a timer to trigger the tree scrolling.
         CreateTimer(LookAndFeel::IntID::TreeLazyScrollDelay, LazyScrollCallback,
                     nsITimer::TYPE_ONE_SHOT, getter_AddRefs(mSlots->mTimer),
-                    "nsTreeBodyFrame::LazyScrollCallback");
+                    "nsTreeBodyFrame::LazyScrollCallback"_ns);
       }
 #endif
       // Bail out to prevent spring loaded timer and feedback line settings.
@@ -2332,7 +2314,7 @@ nsresult nsTreeBodyFrame::HandleEvent(nsPresContext* aPresContext,
               CreateTimer(LookAndFeel::IntID::TreeOpenDelay, OpenCallback,
                           nsITimer::TYPE_ONE_SHOT,
                           getter_AddRefs(mSlots->mTimer),
-                          "nsTreeBodyFrame::OpenCallback");
+                          "nsTreeBodyFrame::OpenCallback"_ns);
             }
           }
         }
@@ -2410,7 +2392,7 @@ nsresult nsTreeBodyFrame::HandleEvent(nsPresContext* aPresContext,
       // Close all spring loaded folders except the drop folder.
       CreateTimer(LookAndFeel::IntID::TreeCloseDelay, CloseCallback,
                   nsITimer::TYPE_ONE_SHOT, getter_AddRefs(mSlots->mTimer),
-                  "nsTreeBodyFrame::CloseCallback");
+                  "nsTreeBodyFrame::CloseCallback"_ns);
     }
   }
 
@@ -2778,11 +2760,14 @@ ImgDrawResult nsTreeBodyFrame::PaintSeparator(int32_t aRowIndex,
       GetPseudoComputedStyle(nsCSSAnonBoxes::mozTreeSeparator());
 
   const nsStylePosition* stylePosition = separatorContext->StylePosition();
+  const AnchorPosResolutionParams anchorResolutionParams{
+      this, separatorContext->StyleDisplay()->mPosition};
 
   // Obtain the height for the separator or use the default value.
   nscoord height;
-  if (stylePosition->GetHeight().ConvertsToLength()) {
-    height = stylePosition->GetHeight().ToLength();
+  const auto styleHeight = stylePosition->GetHeight(anchorResolutionParams);
+  if (styleHeight->ConvertsToLength()) {
+    height = styleHeight->ToLength();
   } else {
     // Use default height 2px.
     height = nsPresContext::CSSPixelsToAppUnits(2);
@@ -3056,8 +3041,8 @@ ImgDrawResult nsTreeBodyFrame::PaintTwisty(
   imageSize.Deflate(bp);
 
   // Get the image for drawing.
-  nsCOMPtr<imgIContainer> image;
-  GetImage(aRowIndex, aColumn, true, twistyContext, getter_AddRefs(image));
+  nsCOMPtr<imgIContainer> image =
+      GetImage(aRowIndex, aColumn, true, twistyContext);
   if (!image) {
     return result;
   }
@@ -3102,8 +3087,8 @@ ImgDrawResult nsTreeBodyFrame::PaintImage(
   imageRect.Deflate(imageMargin);
 
   // Get the image.
-  nsCOMPtr<imgIContainer> image;
-  GetImage(aRowIndex, aColumn, false, imageContext, getter_AddRefs(image));
+  nsCOMPtr<imgIContainer> image =
+      GetImage(aRowIndex, aColumn, false, imageContext);
 
   // Get the image destination size.
   nsSize imageDestSize = GetImageDestSize(imageContext, image);
@@ -3415,8 +3400,8 @@ ImgDrawResult nsTreeBodyFrame::PaintCheckbox(int32_t aRowIndex,
   checkboxRect.Deflate(bp);
 
   // Get the image for drawing.
-  nsCOMPtr<imgIContainer> image;
-  GetImage(aRowIndex, aColumn, true, checkboxContext, getter_AddRefs(image));
+  nsCOMPtr<imgIContainer> image =
+      GetImage(aRowIndex, aColumn, true, checkboxContext);
   if (image) {
     nsPoint pt = checkboxRect.TopLeft();
 
@@ -3516,8 +3501,11 @@ ImgDrawResult nsTreeBodyFrame::PaintDropFeedback(
 
     // Obtain the width for the drop feedback or use default value.
     nscoord width;
-    if (stylePosition->GetWidth().ConvertsToLength()) {
-      width = stylePosition->GetWidth().ToLength();
+    const AnchorPosResolutionParams anchorResolutionParams{
+        this, feedbackContext->StyleDisplay()->mPosition};
+    const auto styleWidth = stylePosition->GetWidth(anchorResolutionParams);
+    if (styleWidth->ConvertsToLength()) {
+      width = styleWidth->ToLength();
     } else {
       // Use default width 50px.
       width = nsPresContext::CSSPixelsToAppUnits(50);
@@ -3525,8 +3513,9 @@ ImgDrawResult nsTreeBodyFrame::PaintDropFeedback(
 
     // Obtain the height for the drop feedback or use default value.
     nscoord height;
-    if (stylePosition->GetHeight().ConvertsToLength()) {
-      height = stylePosition->GetHeight().ToLength();
+    const auto styleHeight = stylePosition->GetHeight(anchorResolutionParams);
+    if (styleHeight->ConvertsToLength()) {
+      height = styleHeight->ToLength();
     } else {
       // Use default height 2px.
       height = nsPresContext::CSSPixelsToAppUnits(2);
@@ -3689,22 +3678,17 @@ void nsTreeBodyFrame::ScrollByLine(nsScrollbarFrame* aScrollbar,
   ScrollByLines(aDirection);
 }
 
-void nsTreeBodyFrame::ScrollByUnit(
-    nsScrollbarFrame* aScrollbar, ScrollMode aMode, int32_t aDirection,
-    ScrollUnit aUnit, ScrollSnapFlags aSnapFlags /* = Disabled */) {
-  MOZ_ASSERT_UNREACHABLE("Can't get here, we pass false to MoveToNewPosition");
+void nsTreeBodyFrame::ScrollByUnit(nsScrollbarFrame* aScrollbar,
+                                   ScrollMode aMode, int32_t aDirection,
+                                   ScrollUnit aUnit,
+                                   ScrollSnapFlags aSnapFlags) {
+  MOZ_ASSERT_UNREACHABLE("Can't get here, we don't call MoveToNewPosition");
 }
 
 void nsTreeBodyFrame::RepeatButtonScroll(nsScrollbarFrame* aScrollbar) {
   MOZ_ASSERT(!aScrollbar->IsHorizontal());
   ScrollParts parts = GetScrollParts();
-  int32_t increment = aScrollbar->GetIncrement();
-  int32_t direction = 0;
-  if (increment < 0) {
-    direction = -1;
-  } else if (increment > 0) {
-    direction = 1;
-  }
+  int32_t direction = aScrollbar->GetButtonScrollDirection();
   AutoWeakFrame weakFrame(this);
   ScrollToRowInternal(parts, mTopRowIndex + direction);
 
@@ -3776,15 +3760,19 @@ void nsTreeBodyFrame::RemoveImageCacheEntry(int32_t aRowIndex,
   if (!view || NS_FAILED(view->GetImageSrc(aRowIndex, aCol, imageSrc))) {
     return;
   }
-  nsTreeImageCacheEntry entry;
-  if (!mImageCache.Get(imageSrc, &entry)) {
+  nsCOMPtr<nsIURI> uri;
+  auto* pc = PresContext();
+  nsContentUtils::NewURIWithDocumentCharset(
+      getter_AddRefs(uri), imageSrc, pc->Document(), mContent->GetBaseURI());
+  if (!uri) {
     return;
   }
-  static_cast<nsTreeImageListener*>(entry.listener.get())->ClearFrame();
-  nsLayoutUtils::DeregisterImageRequest(PresContext(), entry.request, nullptr);
-  entry.request->UnlockImage();
-  entry.request->CancelAndForgetObserver(NS_BINDING_ABORTED);
-  mImageCache.Remove(imageSrc);
+  auto lookup = mImageCache.Lookup(uri);
+  if (!lookup) {
+    return;
+  }
+  DoCancelImageCacheEntry(*lookup, pc);
+  lookup.Remove();
 }
 
 /* virtual */
@@ -3964,7 +3952,7 @@ void nsTreeBodyFrame::LazyScrollCallback(nsITimer* aTimer, void* aClosure) {
       self->CreateTimer(LookAndFeel::IntID::TreeScrollDelay, ScrollCallback,
                         nsITimer::TYPE_REPEATING_SLACK,
                         getter_AddRefs(self->mSlots->mTimer),
-                        "nsTreeBodyFrame::ScrollCallback");
+                        "nsTreeBodyFrame::ScrollCallback"_ns);
       self->ScrollByLines(self->mSlots->mScrollLines);
       // ScrollByLines may have deleted |self|.
     }
@@ -4025,14 +4013,6 @@ void nsTreeBodyFrame::ScrollbarActivityStarted() const {
 void nsTreeBodyFrame::ScrollbarActivityStopped() const {
   if (mScrollbarActivity) {
     mScrollbarActivity->ActivityStopped();
-  }
-}
-
-void nsTreeBodyFrame::DetachImageListeners() { mCreatedListeners.Clear(); }
-
-void nsTreeBodyFrame::RemoveTreeImageListener(nsTreeImageListener* aListener) {
-  if (aListener) {
-    mCreatedListeners.Remove(aListener);
   }
 }
 

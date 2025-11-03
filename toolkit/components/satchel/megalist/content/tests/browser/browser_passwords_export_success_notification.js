@@ -78,8 +78,8 @@ add_setup(async function () {
 
 add_task(async function test_passwords_export_notification() {
   info("Check that notification is shown when user exports all passwords.");
-  if (!OSKeyStoreTestUtils.canTestOSKeyStoreLogin()) {
-    ok(true, "Cannot test OSAuth.");
+  const canTestOSAuth = await resetTelemetryIfKeyStoreTestable();
+  if (!canTestOSAuth) {
     return;
   }
   const megalist = await openPasswordsSidebar();
@@ -90,28 +90,19 @@ add_task(async function test_passwords_export_notification() {
     "Second row failed to render"
   );
   const originalPromptService = Services.prompt;
-  Services.prompt = {
-    confirmEx(
-      win,
-      title,
-      message,
-      _flags,
-      _button0,
-      _button1,
-      _button2,
-      _checkLabel,
-      _checkValue
-    ) {
-      info(`Prompt title ${title}`);
-      info(`Prompt message ${message}`);
-      return 0;
-    },
-  };
+  Services.prompt = mockServicePrompt();
 
   await clickExportAllPasswords(megalist, getMegalistParent());
   ok(true, "Export menu clicked.");
-  await waitForNotification(megalist, "export-passwords-success");
+  const notifMsgBar = await checkNotificationAndTelemetry(
+    megalist,
+    "export-passwords-success"
+  );
   ok(true, "Notification for successful export of passwords is shown.");
+  checkNotificationInteractionTelemetry(notifMsgBar, "primary-action", {
+    notification_detail: "export_passwords_success",
+    action_type: "dismiss",
+  });
 
   info("Closing the sidebar");
   SidebarController.hide();

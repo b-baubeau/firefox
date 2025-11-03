@@ -12,7 +12,7 @@ from voluptuous import Optional
 
 from gecko_taskgraph.transforms.task import task_description_schema
 from gecko_taskgraph.util.attributes import copy_attributes_from_dependent_job
-from gecko_taskgraph.util.scriptworker import get_signing_cert_scope_per_platform
+from gecko_taskgraph.util.scriptworker import get_signing_type_per_platform
 
 repackage_signing_description_schema = Schema(
     {
@@ -71,15 +71,13 @@ def make_signing_description(config, jobs):
 
         build_platform = dep_job.attributes.get("build_platform")
         is_shippable = dep_job.attributes.get("shippable")
-        signing_cert_scope = get_signing_cert_scope_per_platform(
+        signing_type = get_signing_type_per_platform(
             build_platform, is_shippable, config
         )
 
         upstream_artifacts = _craft_upstream_artifacts(
             dep_job, dep_job.kind, build_platform
         )
-
-        scopes = [signing_cert_scope]
 
         platform = build_platform.rsplit("-", 1)[0]
 
@@ -89,9 +87,9 @@ def make_signing_description(config, jobs):
             "worker-type": "linux-signing",
             "worker": {
                 "implementation": "scriptworker-signing",
+                "signing-type": signing_type,
                 "upstream-artifacts": upstream_artifacts,
             },
-            "scopes": scopes,
             "dependencies": dependencies,
             "attributes": attributes,
             "treeherder": treeherder,
@@ -109,11 +107,12 @@ def make_signing_description(config, jobs):
             assert worker_type in worker_type_alias_map, (
                 "Make sure to adjust the below worker_type_alias logic for "
                 "mac if you change the signing workerType aliases!"
-                " ({} not found in mapping)".format(worker_type)
+                f" ({worker_type} not found in mapping)"
             )
             worker_type = worker_type_alias_map[worker_type]
 
             task["worker-type"] = worker_type_alias_map[task["worker-type"]]
+            task["worker"]["implementation"] = "iscript"
             task["worker"]["mac-behavior"] = "mac_geckodriver"
 
         yield task
@@ -121,9 +120,9 @@ def make_signing_description(config, jobs):
 
 def _craft_upstream_artifacts(dep_job, dependency_kind, build_platform):
     if build_platform.startswith("win"):
-        signing_format = "autograph_authenticode_202404"
+        signing_format = "gcp_prod_autograph_authenticode_202412"
     elif build_platform.startswith("linux"):
-        signing_format = "autograph_gpg"
+        signing_format = "gcp_prod_autograph_gpg"
     elif build_platform.startswith("macosx"):
         signing_format = "mac_geckodriver"
     else:

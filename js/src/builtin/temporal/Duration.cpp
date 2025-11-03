@@ -24,6 +24,7 @@
 #include "jspubtd.h"
 #include "NamespaceImports.h"
 
+#include "builtin/intl/DurationFormat.h"
 #include "builtin/temporal/Calendar.h"
 #include "builtin/temporal/CalendarFields.h"
 #include "builtin/temporal/Instant.h"
@@ -1815,14 +1816,22 @@ static bool GetTemporalRelativeToOption(
       }
 
       // Steps 6.f.ii-iii.
-      if (parsed.isUTC()) {
+      if (parsed.timeZone().constructed<UTCTimeZone>()) {
         offsetBehaviour = OffsetBehaviour::Exact;
-      } else if (!parsed.hasOffset()) {
+      } else if (parsed.timeZone().empty()) {
         offsetBehaviour = OffsetBehaviour::Wall;
       }
 
       // Step 6.f.iv.
       matchBehaviour = MatchBehaviour::MatchMinutes;
+
+      // Step 6.f.v.
+      if (parsed.timeZone().constructed<OffsetTimeZone>()) {
+        // Steps 6.f.v.1-3.
+        if (parsed.timeZone().ref<OffsetTimeZone>().hasSubMinutePrecision) {
+          matchBehaviour = MatchBehaviour::MatchExactly;
+        }
+      }
     } else {
       MOZ_ASSERT(!timeZone);
     }
@@ -1846,10 +1855,10 @@ static bool GetTemporalRelativeToOption(
     // Steps 8-9.
     int64_t offsetNs;
     if (offsetBehaviour == OffsetBehaviour::Option) {
-      MOZ_ASSERT(parsed.hasOffset());
+      MOZ_ASSERT(parsed.timeZone().constructed<OffsetTimeZone>());
 
       // Step 8.a.
-      offsetNs = parsed.timeZoneOffset();
+      offsetNs = parsed.timeZone().ref<OffsetTimeZone>().offset;
     } else {
       // Step 9.
       offsetNs = 0;
@@ -4029,16 +4038,8 @@ static bool Duration_toJSON(JSContext* cx, unsigned argc, Value* vp) {
  * Temporal.Duration.prototype.toLocaleString ( [ locales [ , options ] ] )
  */
 static bool Duration_toLocaleString(JSContext* cx, const CallArgs& args) {
-  auto duration = ToDuration(&args.thisv().toObject().as<DurationObject>());
-
-  // Step 4.
-  JSString* str = TemporalDurationToString(cx, duration, Precision::Auto());
-  if (!str) {
-    return false;
-  }
-
-  args.rval().setString(str);
-  return true;
+  // Steps 3-7.
+  return TemporalDurationToLocaleString(cx, args);
 }
 
 /**

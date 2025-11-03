@@ -5,7 +5,7 @@
 package mozilla.components.concept.engine.webextension
 
 import android.graphics.Bitmap
-import android.net.Uri
+import androidx.core.net.toUri
 import mozilla.components.concept.engine.EngineSession
 import mozilla.components.concept.engine.Settings
 import org.json.JSONObject
@@ -162,7 +162,7 @@ abstract class WebExtension(
      * Checks whether or not this extension is built-in (packaged with the
      * APK file) or coming from an external source.
      */
-    open fun isBuiltIn(): Boolean = Uri.parse(url).scheme == "resource"
+    open fun isBuiltIn(): Boolean = url.toUri().scheme == "resource"
 
     /**
      * Checks whether or not this extension is enabled.
@@ -365,6 +365,11 @@ data class Metadata(
     val requiredOrigins: List<String>,
 
     /**
+     * Required data collection permissions.
+     */
+    val requiredDataCollectionPermissions: List<String>,
+
+    /**
      * Optional API permissions for this extension:
      * https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/optional_permissions
      */
@@ -387,6 +392,16 @@ data class Metadata(
      * https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/optional_permissions
      */
     val grantedOptionalOrigins: List<String>,
+
+    /**
+     * Optional data collection permissions.
+     */
+    val optionalDataCollectionPermissions: List<String>,
+
+    /**
+     * Optional data collection granted to this extension.
+     */
+    val grantedOptionalDataCollectionPermissions: List<String>,
 
     /**
      * Name of the extension:
@@ -505,7 +520,6 @@ data class Metadata(
 /**
  * Provides additional information about why an extension is being enabled or disabled.
  */
-@Suppress("MagicNumber")
 enum class EnableSource(val id: Int) {
     /**
      * The extension is enabled or disabled by the user.
@@ -526,6 +540,7 @@ enum class EnableSource(val id: Int) {
 data class PermissionPromptResponse(
     val isPermissionsGranted: Boolean,
     val isPrivateModeGranted: Boolean = false,
+    val isTechnicalAndInteractionDataGranted: Boolean = false,
 )
 
 /**
@@ -645,7 +660,6 @@ sealed class WebExtensionInstallException(
     open val extensionName: String? = null,
     open val extensionVersion: String? = null,
     throwable: Throwable,
-    override val isRecoverable: Boolean = true,
 ) : WebExtensionException(throwable) {
     /**
      * The extension install was canceled by the user.

@@ -7,10 +7,12 @@
 #include "mozilla/dom/PushManager.h"
 
 #include "mozilla/Base64.h"
-#include "mozilla/Preferences.h"
 #include "mozilla/Components.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/Unused.h"
 #include "mozilla/dom/PermissionStatusBinding.h"
+#include "mozilla/dom/Promise.h"
+#include "mozilla/dom/PromiseWorkerProxy.h"
 #include "mozilla/dom/PushManagerBinding.h"
 #include "mozilla/dom/PushSubscription.h"
 #include "mozilla/dom/PushSubscriptionOptionsBinding.h"
@@ -18,48 +20,15 @@
 #include "mozilla/dom/ServiceWorker.h"
 #include "mozilla/dom/WorkerRunnable.h"
 #include "mozilla/dom/WorkerScope.h"
-
-#include "mozilla/dom/Promise.h"
-#include "mozilla/dom/PromiseWorkerProxy.h"
-
+#include "nsComponentManagerUtils.h"
+#include "nsContentUtils.h"
 #include "nsIGlobalObject.h"
 #include "nsIPermissionManager.h"
 #include "nsIPrincipal.h"
 #include "nsIPushService.h"
-
-#include "nsComponentManagerUtils.h"
-#include "nsContentUtils.h"
 #include "nsServiceManagerUtils.h"
 
 namespace mozilla::dom {
-
-namespace {
-
-nsresult GetPermissionState(nsIPrincipal* aPrincipal, PermissionState& aState) {
-  nsCOMPtr<nsIPermissionManager> permManager =
-      mozilla::components::PermissionManager::Service();
-
-  if (!permManager) {
-    return NS_ERROR_FAILURE;
-  }
-  uint32_t permission = nsIPermissionManager::UNKNOWN_ACTION;
-  nsresult rv = permManager->TestExactPermissionFromPrincipal(
-      aPrincipal, "desktop-notification"_ns, &permission);
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    return rv;
-  }
-
-  if (permission == nsIPermissionManager::ALLOW_ACTION ||
-      Preferences::GetBool("dom.push.testing.ignorePermission", false)) {
-    aState = PermissionState::Granted;
-  } else if (permission == nsIPermissionManager::DENY_ACTION) {
-    aState = PermissionState::Denied;
-  } else {
-    aState = PermissionState::Prompt;
-  }
-
-  return NS_OK;
-}
 
 nsresult GetSubscriptionParams(nsIPushSubscription* aSubscription,
                                nsAString& aEndpoint,
@@ -86,6 +55,34 @@ nsresult GetSubscriptionParams(nsIPushSubscription* aSubscription,
   rv = aSubscription->GetKey(u"appServer"_ns, aAppServerKey);
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return rv;
+  }
+
+  return NS_OK;
+}
+
+namespace {
+
+nsresult GetPermissionState(nsIPrincipal* aPrincipal, PermissionState& aState) {
+  nsCOMPtr<nsIPermissionManager> permManager =
+      mozilla::components::PermissionManager::Service();
+
+  if (!permManager) {
+    return NS_ERROR_FAILURE;
+  }
+  uint32_t permission = nsIPermissionManager::UNKNOWN_ACTION;
+  nsresult rv = permManager->TestExactPermissionFromPrincipal(
+      aPrincipal, "desktop-notification"_ns, &permission);
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    return rv;
+  }
+
+  if (permission == nsIPermissionManager::ALLOW_ACTION ||
+      Preferences::GetBool("dom.push.testing.ignorePermission", false)) {
+    aState = PermissionState::Granted;
+  } else if (permission == nsIPermissionManager::DENY_ACTION) {
+    aState = PermissionState::Denied;
+  } else {
+    aState = PermissionState::Prompt;
   }
 
   return NS_OK;

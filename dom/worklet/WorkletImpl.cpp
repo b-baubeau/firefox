@@ -8,7 +8,6 @@
 
 #include "Worklet.h"
 #include "WorkletThread.h"
-
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/NullPrincipal.h"
 #include "mozilla/dom/DocGroup.h"
@@ -91,7 +90,7 @@ dom::WorkletGlobalScope* WorkletImpl::GetGlobalScope() {
   jsapi.Init();
   JSContext* cx = jsapi.cx();
 
-  mGlobalScope = ConstructGlobalScope();
+  mGlobalScope = ConstructGlobalScope(cx);
 
   JS::Rooted<JSObject*> global(cx);
   NS_ENSURE_TRUE(mGlobalScope->WrapGlobalObject(cx, &global), nullptr);

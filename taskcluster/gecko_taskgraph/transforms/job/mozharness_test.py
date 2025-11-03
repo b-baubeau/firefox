@@ -3,10 +3,10 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 
-import json
 import os
 import re
 
+from taskgraph.util import json
 from taskgraph.util.schema import Schema
 from taskgraph.util.taskcluster import get_artifact_path, get_artifact_url
 from voluptuous import Extra, Optional, Required
@@ -109,7 +109,7 @@ def mozharness_test_on_docker(config, job, taskdesc):
     worker["loopback-audio"] = test["loopback-audio"]
     worker["max-run-time"] = test["max-run-time"]
     worker["retry-exit-status"] = test["retry-exit-status"]
-    if "android-em-7.0-x86" in test["test-platform"]:
+    if "android-em-" in test["test-platform"]:
         worker["kvm"] = True
 
     artifacts = [
@@ -139,6 +139,14 @@ def mozharness_test_on_docker(config, job, taskdesc):
             }
             for (prefix, path) in artifacts
         ]
+    )
+    worker["artifacts"].append(
+        {
+            "name": "public/xsession-errors.log",
+            "path": "{workdir}/.xsession-errors".format(**run),
+            "type": "file",
+            "expires-after": get_expiration(config, "default"),
+        }
     )
 
     env = worker.setdefault("env", {})
@@ -172,6 +180,8 @@ def mozharness_test_on_docker(config, job, taskdesc):
     # Set MOZ_ENABLE_WAYLAND env variables to enable Wayland backend.
     if "wayland" in job["label"]:
         env["MOZ_ENABLE_WAYLAND"] = "1"
+    else:
+        assert "MOZ_ENABLE_WAYLAND" not in env
 
     if mozharness.get("mochitest-flavor"):
         env["MOCHITEST_FLAVOR"] = mozharness["mochitest-flavor"]
@@ -191,9 +201,10 @@ def mozharness_test_on_docker(config, job, taskdesc):
             "reboot: {} not supported on generic-worker".format(test["reboot"])
         )
 
-    # Support vcs checkouts regardless of whether the task runs from
-    # source or not in case it is needed on an interactive loaner.
-    support_vcs_checkout(config, job, taskdesc)
+    if not test["checkout"]:
+        # Support vcs checkouts regardless of whether the task runs from
+        # source or not in case it is needed on an interactive loaner.
+        support_vcs_checkout(config, job, taskdesc)
 
     # If we have a source checkout, run mozharness from it instead of
     # downloading a zip file with the same content.
@@ -234,7 +245,7 @@ def mozharness_test_on_docker(config, job, taskdesc):
     test_tags = get_test_tags(config, env)
     if test_tags:
         env["MOZHARNESS_TEST_TAG"] = json.dumps(test_tags)
-        command.extend(["--tag={}".format(x) for x in test_tags])
+        command.extend([f"--tag={x}" for x in test_tags])
 
     # TODO: remove the need for run['chunked']
     elif mozharness.get("chunked") or test["chunks"] > 1:
@@ -248,11 +259,13 @@ def mozharness_test_on_docker(config, job, taskdesc):
         )
         command.append("--download-symbols=" + download_symbols)
 
+    use_caches = test.get("use-caches", ["checkout", "pip", "uv"])
     job["run"] = {
         "workdir": run["workdir"],
         "tooltool-downloads": mozharness["tooltool-downloads"],
         "checkout": test["checkout"],
         "command": command,
+        "use-caches": use_caches,
         "using": "run-task",
     }
     configure_taskdesc_for_run(config, job, taskdesc, worker["implementation"])
@@ -268,8 +281,12 @@ def mozharness_test_on_generic_worker(config, job, taskdesc):
 
     is_macosx = worker["os"] == "macosx"
     is_windows = worker["os"] == "windows"
-    is_linux = worker["os"] == "linux" or worker["os"] == "linux-bitbar"
+    is_linux = worker["os"] == "linux" or worker["os"] in [
+        "linux-bitbar",
+        "linux-lambda",
+    ]
     is_bitbar = worker["os"] == "linux-bitbar"
+    is_lambda = worker["os"] == "linux-lambda"
     assert is_macosx or is_windows or is_linux
 
     artifacts = [
@@ -292,7 +309,7 @@ def mozharness_test_on_generic_worker(config, job, taskdesc):
             }
         )
 
-    if is_bitbar:
+    if is_bitbar or is_lambda:
         artifacts = [
             {
                 "name": "public/test/",
@@ -359,7 +376,7 @@ def mozharness_test_on_generic_worker(config, job, taskdesc):
                 "SHELL": "/bin/bash",
             }
         )
-    elif is_bitbar:
+    elif is_bitbar or is_lambda:
         env.update(
             {
                 "LANG": "en_US.UTF-8",
@@ -402,7 +419,7 @@ def mozharness_test_on_generic_worker(config, job, taskdesc):
             "-u",
             "mozharness\\scripts\\" + normpath(mozharness["script"]),
         ]
-    elif is_bitbar:
+    elif is_bitbar or is_lambda:
         py_binary = "python3"
         mh_command = ["bash", f"./{bitbar_script}"]
     elif is_macosx:
@@ -450,7 +467,7 @@ def mozharness_test_on_generic_worker(config, job, taskdesc):
         # do not add --tag for perf tests
         if test["suite"] not in ["talos", "raptor"]:
             env["MOZHARNESS_TEST_TAG"] = json.dumps(test_tags)
-            mh_command.extend(["--tag={}".format(x) for x in test_tags])
+            mh_command.extend([f"--tag={x}" for x in test_tags])
 
     # TODO: remove the need for run['chunked']
     elif mozharness.get("chunked") or test["chunks"] > 1:
@@ -470,7 +487,7 @@ def mozharness_test_on_generic_worker(config, job, taskdesc):
             "format": "zip",
         }
     ]
-    if is_bitbar:
+    if is_bitbar or is_lambda:
         a_url = config.params.file_url(
             f"taskcluster/scripts/tester/{bitbar_script}",
         )
@@ -483,12 +500,14 @@ def mozharness_test_on_generic_worker(config, job, taskdesc):
             }
         ]
 
+    use_caches = test.get("use-caches", ["checkout", "pip", "uv"])
     job["run"] = {
         "tooltool-downloads": mozharness["tooltool-downloads"],
         "checkout": test["checkout"],
         "command": mh_command,
+        "use-caches": use_caches,
         "using": "run-task",
     }
-    if is_bitbar:
+    if is_bitbar or is_lambda:
         job["run"]["run-as-root"] = True
     configure_taskdesc_for_run(config, job, taskdesc, worker["implementation"])

@@ -5,41 +5,44 @@
 
 #include "ClientWebGLContext.h"
 
+#include <fmt/format.h>
+
 #include <bitset>
 
 #include "ClientWebGLExtensions.h"
-#include "gfxCrashReporterUtils.h"
 #include "HostWebGLContext.h"
+#include "TexUnpackBlob.h"
+#include "WebGLChild.h"
+#include "WebGLFormats.h"
+#include "WebGLMethodDispatcher.h"
+#include "WebGLTextureUpload.h"
+#include "WebGLValidateStrings.h"
+#include "gfxCrashReporterUtils.h"
 #include "js/PropertyAndElement.h"  // JS_DefineElement
 #include "js/ScalarType.h"          // js::Scalar::Type
+#include "mozilla/EnumeratedRange.h"
+#include "mozilla/ResultVariant.h"
+#include "mozilla/ScopeExit.h"
+#include "mozilla/StaticPrefs_webgl.h"
+#include "mozilla/dom/BufferSourceBinding.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/ToJSValue.h"
 #include "mozilla/dom/TypedArray.h"
 #include "mozilla/dom/WebGLContextEvent.h"
 #include "mozilla/dom/WorkerCommon.h"
-#include "mozilla/EnumeratedRange.h"
-#include "mozilla/gfx/gfxVars.h"
 #include "mozilla/gfx/CanvasManagerChild.h"
-#include "mozilla/ipc/Shmem.h"
 #include "mozilla/gfx/Swizzle.h"
+#include "mozilla/gfx/gfxVars.h"
+#include "mozilla/ipc/Shmem.h"
 #include "mozilla/layers/CompositableForwarder.h"
 #include "mozilla/layers/CompositorBridgeChild.h"
 #include "mozilla/layers/ImageBridgeChild.h"
 #include "mozilla/layers/OOPCanvasRenderer.h"
 #include "mozilla/layers/TextureClientSharedSurface.h"
-#include "mozilla/layers/WebRenderUserData.h"
 #include "mozilla/layers/WebRenderCanvasRenderer.h"
-#include "mozilla/ResultVariant.h"
-#include "mozilla/ScopeExit.h"
-#include "mozilla/StaticPrefs_webgl.h"
+#include "mozilla/layers/WebRenderUserData.h"
 #include "nsContentUtils.h"
 #include "nsDisplayList.h"
-#include "TexUnpackBlob.h"
-#include "WebGLFormats.h"
-#include "WebGLMethodDispatcher.h"
-#include "WebGLChild.h"
-#include "WebGLTextureUpload.h"
-#include "WebGLValidateStrings.h"
 
 namespace mozilla {
 
@@ -277,7 +280,7 @@ void ClientWebGLContext::OnContextLoss(
       if (!ext) continue;
       ext->mContext = nullptr;  // Detach.
     }
-    mNotLost = {};  // Lost now!
+    mNotLost = nullptr;  // Lost now!
     mNextError = LOCAL_GL_CONTEXT_LOST_WEBGL;
   }
 
@@ -843,7 +846,7 @@ static bool IsWebglOutOfProcessEnabled() {
 }
 
 bool ClientWebGLContext::CreateHostContext(const uvec2& requestedSize) {
-  const auto pNotLost = std::make_shared<webgl::NotLostData>(*this);
+  const auto pNotLost = MakeRefPtr<webgl::NotLostData>(*this);
   auto& notLost = *pNotLost;
 
   auto res = [&]() -> Result<Ok, std::string> {
@@ -1008,17 +1011,17 @@ std::unordered_map<GLenum, bool> webgl::MakeIsEnabledMap(const bool webgl2) {
 
 uvec2 ClientWebGLContext::DrawingBufferSize() {
   if (IsContextLost()) return {};
-  const auto notLost =
-      mNotLost;  // Hold a strong-ref to prevent LoseContext=>UAF.
+  RefPtr<webgl::NotLostData> notLost(
+      mNotLost);  // Hold a strong-ref to prevent LoseContext=>UAF.
   auto& state = State();
   auto& size = state.mDrawingBufferSize;
 
   if (!size) {
-    const auto& inProcess = mNotLost->inProcess;
+    const auto& inProcess = notLost->inProcess;
     if (inProcess) {
       size = Some(inProcess->DrawingBufferSize());
     } else {
-      const auto& child = mNotLost->outOfProcess;
+      const auto& child = notLost->outOfProcess;
       child->FlushPendingCmds();
       uvec2 actual = {};
       if (!child->SendDrawingBufferSize(&actual)) return {};
@@ -1101,15 +1104,15 @@ already_AddRefed<gfx::SourceSurface> ClientWebGLContext::GetSurfaceSnapshot(
     gfxAlphaType* const out_alphaType) {
   const FuncScope funcScope(*this, "<GetSurfaceSnapshot>");
   if (IsContextLost()) return nullptr;
-  const auto notLost =
-      mNotLost;  // Hold a strong-ref to prevent LoseContext=>UAF.
+  RefPtr<webgl::NotLostData> notLost(
+      mNotLost);  // Hold a strong-ref to prevent LoseContext=>UAF.
 
   auto ret = BackBufferSnapshot();
   if (!ret) return nullptr;
 
   // -
 
-  const auto& options = mNotLost->info.options;
+  const auto& options = notLost->info.options;
 
   auto srcAlphaType = gfxAlphaType::Opaque;
   if (options.alpha) {
@@ -1141,14 +1144,19 @@ already_AddRefed<gfx::SourceSurface> ClientWebGLContext::GetSurfaceSnapshot(
   return ret.forget();
 }
 
+mozilla::ipc::IProtocol* ClientWebGLContext::SupportsSnapshotExternalCanvas()
+    const {
+  return GetChild();
+}
+
 RefPtr<gfx::SourceSurface> ClientWebGLContext::GetFrontBufferSnapshot(
     const bool requireAlphaPremult) {
   const FuncScope funcScope(*this, "<GetSurfaceSnapshot>");
   if (IsContextLost()) return nullptr;
-  const auto notLost =
-      mNotLost;  // Hold a strong-ref to prevent LoseContext=>UAF.
+  RefPtr<webgl::NotLostData> notLost(
+      mNotLost);  // Hold a strong-ref to prevent LoseContext=>UAF.
 
-  const auto& options = mNotLost->info.options;
+  const auto& options = notLost->info.options;
 
   const auto surfFormat = options.alpha ? gfx::SurfaceFormat::B8G8R8A8
                                         : gfx::SurfaceFormat::B8G8R8X8;
@@ -1248,10 +1256,10 @@ RefPtr<gfx::SourceSurface> ClientWebGLContext::GetFrontBufferSnapshot(
 
 RefPtr<gfx::DataSourceSurface> ClientWebGLContext::BackBufferSnapshot() {
   if (IsContextLost()) return nullptr;
-  const auto notLost =
-      mNotLost;  // Hold a strong-ref to prevent LoseContext=>UAF.
+  RefPtr<webgl::NotLostData> notLost(
+      mNotLost);  // Hold a strong-ref to prevent LoseContext=>UAF.
 
-  const auto& options = mNotLost->info.options;
+  const auto& options = notLost->info.options;
   const auto& state = State();
 
   const auto drawFbWas = state.mBoundDrawFb;
@@ -1322,6 +1330,7 @@ RefPtr<gfx::DataSourceSurface> ClientWebGLContext::BackBufferSnapshot() {
 }
 
 UniquePtr<uint8_t[]> ClientWebGLContext::GetImageBuffer(
+    mozilla::CanvasUtils::ImageExtraction aExtractionBehavior,
     int32_t* out_format, gfx::IntSize* out_imageSize) {
   *out_format = 0;
   *out_imageSize = {};
@@ -1336,18 +1345,20 @@ UniquePtr<uint8_t[]> ClientWebGLContext::GetImageBuffer(
   const auto& premultAlpha = mNotLost->info.options.premultipliedAlpha;
   *out_imageSize = dataSurface->GetSize();
 
-  if (ShouldResistFingerprinting(RFPTarget::CanvasRandomization)) {
+  if (aExtractionBehavior == CanvasUtils::ImageExtraction::Randomize) {
     return gfxUtils::GetImageBufferWithRandomNoise(
-        dataSurface, premultAlpha, GetCookieJarSettings(), out_format);
+        dataSurface, premultAlpha, GetCookieJarSettings(), PrincipalOrNull(),
+        out_format);
   }
 
   return gfxUtils::GetImageBuffer(dataSurface, premultAlpha, out_format);
 }
 
 NS_IMETHODIMP
-ClientWebGLContext::GetInputStream(const char* mimeType,
-                                   const nsAString& encoderOptions,
-                                   nsIInputStream** out_stream) {
+ClientWebGLContext::GetInputStream(
+    const char* mimeType, const nsAString& encoderOptions,
+    mozilla::CanvasUtils::ImageExtraction spoofing,
+    nsIInputStream** out_stream) {
   // Use GetSurfaceSnapshot() to make sure that appropriate y-flip gets applied
   gfxAlphaType any;
   RefPtr<gfx::SourceSurface> snapshot = GetSurfaceSnapshot(&any);
@@ -1359,7 +1370,7 @@ ClientWebGLContext::GetInputStream(const char* mimeType,
   if (ShouldResistFingerprinting(RFPTarget::CanvasRandomization)) {
     return gfxUtils::GetInputStreamWithRandomNoise(
         dataSurface, premultAlpha, mimeType, encoderOptions,
-        GetCookieJarSettings(), out_stream);
+        GetCookieJarSettings(), PrincipalOrNull(), out_stream);
   }
 
   return gfxUtils::GetInputStream(dataSurface, premultAlpha, mimeType,
@@ -2394,14 +2405,20 @@ void ClientWebGLContext::GetParameter(JSContext* cx, GLenum pname,
 
         switch (pname) {
           case dom::WEBGL_debug_renderer_info_Binding::UNMASKED_RENDERER_WEBGL:
-            ret = GetUnmaskedRenderer();
-            if (ret && StaticPrefs::webgl_sanitize_unmasked_renderer()) {
-              *ret = webgl::SanitizeRenderer(*ret);
+            if (ShouldResistFingerprinting(RFPTarget::WebGLRenderInfo)) {
+              ret = Some("Mozilla"_ns);
+            } else {
+              ret = GetUnmaskedRenderer();
+              if (ret && StaticPrefs::webgl_sanitize_unmasked_renderer()) {
+                ret = Some(webgl::SanitizeRenderer(*ret));
+              }
             }
             break;
 
           case dom::WEBGL_debug_renderer_info_Binding::UNMASKED_VENDOR_WEBGL:
-            ret = GetUnmaskedVendor();
+            ret = ShouldResistFingerprinting(RFPTarget::WebGLRenderInfo)
+                      ? Some("Mozilla"_ns)
+                      : GetUnmaskedVendor();
             break;
 
           default:
@@ -2486,7 +2503,7 @@ void ClientWebGLContext::GetParameter(JSContext* cx, GLenum pname,
         case LOCAL_GL_TRANSFORM_FEEDBACK_ACTIVE:
         case LOCAL_GL_TRANSFORM_FEEDBACK_PAUSED:
           retval.set(JS::BooleanValue(*maybe));
-          break;
+          return;
 
         // 4 bools
         case LOCAL_GL_COLOR_WRITEMASK: {
@@ -2501,9 +2518,19 @@ void ClientWebGLContext::GetParameter(JSContext* cx, GLenum pname,
           return;
         }
 
+        case LOCAL_GL_IMPLEMENTATION_COLOR_READ_TYPE: {
+          auto readType = (GLenum)*maybe;
+          // Map HALF_FLOAT to HALF_FLOAT_OES for webgl 1 clients.
+          if (readType == LOCAL_GL_HALF_FLOAT && !mIsWebGL2) {
+            readType = LOCAL_GL_HALF_FLOAT_OES;
+          }
+          retval.set(JS::NumberValue(readType));
+          return;
+        }
+
         default:
           retval.set(JS::NumberValue(*maybe));
-          break;
+          return;
       }
     }
   }
@@ -2744,8 +2771,8 @@ void ClientWebGLContext::GetUniform(JSContext* const cx,
     EnqueueError(LOCAL_GL_INVALID_OPERATION, "Program is not linked.");
     return;
   }
-  const auto& uniformLinkResult = loc.mParent.lock();
-  if (uniformLinkResult.get() != &progLinkResult) {
+
+  if (loc.mParent != &progLinkResult) {
     EnqueueError(
         LOCAL_GL_INVALID_OPERATION,
         "UniformLocation is not from the most recent linking of Program.");
@@ -2873,23 +2900,21 @@ void ClientWebGLContext::GetUniform(JSContext* const cx,
 already_AddRefed<WebGLShaderPrecisionFormatJS>
 ClientWebGLContext::GetShaderPrecisionFormat(const GLenum shadertype,
                                              const GLenum precisiontype) {
+  const FuncScope funcScope(*this, "getShaderPrecisionFormat");
   if (IsContextLost()) return nullptr;
-  const auto info = [&]() {
-    const auto& inProcess = mNotLost->inProcess;
-    if (inProcess) {
-      return inProcess->GetShaderPrecisionFormat(shadertype, precisiontype);
-    }
-    const auto& child = mNotLost->outOfProcess;
-    child->FlushPendingCmds();
-    Maybe<webgl::ShaderPrecisionFormat> ret;
-    if (!child->SendGetShaderPrecisionFormat(shadertype, precisiontype, &ret)) {
-      ret.reset();
-    }
-    return ret;
-  }();
 
-  if (!info) return nullptr;
-  return AsAddRefed(new WebGLShaderPrecisionFormatJS(*info));
+  const auto& shaderPrecisions = *mNotLost->info.shaderPrecisions;
+  const auto args =
+      webgl::GetShaderPrecisionFormatArgs{shadertype, precisiontype};
+  const auto found = MaybeFind(shaderPrecisions, args);
+  if (!found) {
+    EnqueueError(
+        LOCAL_GL_INVALID_ENUM, "Bad shaderType (%s) or precisionType (%s)",
+        EnumString(shadertype).c_str(), EnumString(precisiontype).c_str());
+    return nullptr;
+  }
+
+  return AsAddRefed(new WebGLShaderPrecisionFormatJS(*found));
 }
 
 void ClientWebGLContext::BlendColor(GLclampf r, GLclampf g, GLclampf b,
@@ -3573,6 +3598,20 @@ void ClientWebGLContext::BufferSubData(GLenum target,
     Run<RPROC(BufferSubData)>(target, dstByteOffset, *range,
                               /* unsynchronized */ false);
   });
+}
+
+void ClientWebGLContext::BufferSubData(
+    GLenum target, WebGLsizeiptr dstByteOffset,
+    const dom::AllowSharedBufferSource& src) {
+  if (src.IsArrayBufferView()) {
+    BufferSubData(target, dstByteOffset, src.GetAsArrayBufferView());
+    return;
+  } else if (src.IsArrayBuffer()) {
+    BufferSubData(target, dstByteOffset, src.GetAsArrayBuffer());
+    return;
+  }
+
+  MOZ_ASSERT_UNREACHABLE("Union is uninitialized?");
 }
 
 void ClientWebGLContext::CopyBufferSubData(GLenum readTarget,
@@ -4425,7 +4464,7 @@ void ClientWebGLContext::TexImage(uint8_t funcDims, GLenum imageTarget,
   mozilla::ipc::Shmem* pShmem = nullptr;
   // Image to release after WebGLContext::TexImage().
   RefPtr<layers::Image> keepAliveImage;
-  RefPtr<gfx::DataSourceSurface> keepAliveSurf;
+  RefPtr<gfx::SourceSurface> keepAliveSurf;
 
   if (desc->sd) {
     const auto& sd = *(desc->sd);
@@ -4441,10 +4480,19 @@ void ClientWebGLContext::TexImage(uint8_t funcDims, GLenum imageTarget,
     bool sameColorSpace = (srcColorSpace == dstColorSpace);
 
     const auto fallbackReason = [&]() -> Maybe<std::string> {
-      auto fallbackReason = BlitPreventReason(
-          level, offset, respecFormat, pi, *desc,
-          contextInfo.optionalRenderableFormatBits, sameColorSpace);
-      if (fallbackReason) return fallbackReason;
+      // Canvas2D surfaces may require and depend upon conversions such as
+      // unpremultiplying the source data. We allow these conversions to occur
+      // because it is still a performance benefit to do the conversion in the
+      // GPU process where WebGL processing happens, rather than cause excess
+      // synchronization and data transfer back to the content process.
+      const bool allowConversion =
+          sdType == layers::SurfaceDescriptor::TSurfaceDescriptorCanvasSurface;
+      if (const char* fallbackReason =
+              BlitPreventReason(imageTarget, level, offset, respecFormat, pi,
+                                *desc, contextInfo.optionalRenderableFormatBits,
+                                sameColorSpace, allowConversion)) {
+        return Some(std::string(fallbackReason));
+      }
 
       const bool canUploadViaSd = contextInfo.uploadableSdTypes[sdType];
       if (!canUploadViaSd) {
@@ -4502,25 +4550,22 @@ void ClientWebGLContext::TexImage(uint8_t funcDims, GLenum imageTarget,
         } break;
         case layers::SurfaceDescriptor::TSurfaceDescriptorExternalImage: {
           const auto& inProcess = mNotLost->inProcess;
-          MOZ_ASSERT(desc->dataSurf);
-          keepAliveSurf = desc->dataSurf;
+          MOZ_ASSERT(desc->sourceSurf);
+          keepAliveSurf = desc->sourceSurf;
           if (inProcess) {
             return Some(std::string{
                 "SurfaceDescriptorExternalImage works only in GPU process."});
           }
         } break;
-      }
-
-      switch (respecFormat) {
-        case LOCAL_GL_SRGB:
-        case LOCAL_GL_SRGB8:
-        case LOCAL_GL_SRGB_ALPHA:
-        case LOCAL_GL_SRGB8_ALPHA8: {
-          const nsPrintfCString msg(
-              "srgb-encoded formats (like %s) are not supported.",
-              EnumString(respecFormat).c_str());
-          return Some(ToString(msg));
-        }
+        case layers::SurfaceDescriptor::TSurfaceDescriptorCanvasSurface: {
+          const auto& inProcess = mNotLost->inProcess;
+          MOZ_ASSERT(desc->sourceSurf);
+          keepAliveSurf = desc->sourceSurf;
+          if (inProcess) {
+            return Some(std::string{
+                "SurfaceDescriptorCanvasSurface works only in GPU process."});
+          }
+        } break;
       }
 
       if (StaticPrefs::webgl_disable_DOM_blit_uploads()) {
@@ -4538,10 +4583,15 @@ void ClientWebGLContext::TexImage(uint8_t funcDims, GLenum imageTarget,
         const RefPtr<gfx::SourceSurface> surf = image->GetAsSourceSurface();
         if (surf) {
           // WARNING: OSX can lose our MakeCurrent here.
-          desc->dataSurf = surf->GetDataSurface();
+          desc->sourceSurf = surf->GetDataSurface();
         }
+      } else if (desc->sourceSurf && !desc->sourceSurf->IsDataSourceSurface()) {
+        // If the surface descriptor type was not supported, but there is an
+        // underlying source surface, convert it to a data surface for fallback
+        // usage.
+        desc->sourceSurf = desc->sourceSurf->GetDataSurface();
       }
-      if (!desc->dataSurf) {
+      if (!desc->sourceSurf) {
         EnqueueError(LOCAL_GL_OUT_OF_MEMORY,
                      "Failed to retrieve source bytes for CPU upload.");
         return;
@@ -4551,7 +4601,7 @@ void ClientWebGLContext::TexImage(uint8_t funcDims, GLenum imageTarget,
   }
   desc->image = nullptr;
   if (desc->sd) {
-    desc->dataSurf = nullptr;
+    desc->sourceSurf = nullptr;
   }
 
   desc->Shrink(pi);
@@ -4914,9 +4964,7 @@ void ClientWebGLContext::UniformData(const GLenum funcElemType,
     }
 
     // -
-
-    const auto& reqLinkInfo = loc->mParent.lock();
-    if (reqLinkInfo.get() != activeLinkResult) {
+    if (loc->mParent != activeLinkResult) {
       nogc.reset();
       EnqueueError(LOCAL_GL_INVALID_OPERATION,
                    "UniformLocation is not from the current active Program.");
@@ -5105,7 +5153,7 @@ void ClientWebGLContext::ReadPixels(GLint x, GLint y, GLsizei width,
                                     dom::CallerType aCallerType,
                                     ErrorResult& out_error) const {
   const FuncScope funcScope(*this, "readPixels");
-  if (!ReadPixels_SharedPrecheck(aCallerType, out_error)) return;
+  if (!ReadPixels_SharedPrecheck(&type, aCallerType, out_error)) return;
   const auto& state = State();
   if (!ValidateNonNegative("width", width)) return;
   if (!ValidateNonNegative("height", height)) return;
@@ -5125,7 +5173,7 @@ void ClientWebGLContext::ReadPixels(GLint x, GLint y, GLsizei width,
                                     dom::CallerType aCallerType,
                                     ErrorResult& out_error) const {
   const FuncScope funcScope(*this, "readPixels");
-  if (!ReadPixels_SharedPrecheck(aCallerType, out_error)) return;
+  if (!ReadPixels_SharedPrecheck(&type, aCallerType, out_error)) return;
   const auto& state = State();
   if (!ValidateNonNegative("width", width)) return;
   if (!ValidateNonNegative("height", height)) return;
@@ -5222,8 +5270,27 @@ bool ClientWebGLContext::DoReadPixels(const webgl::ReadPixelsDesc& desc,
 }
 
 bool ClientWebGLContext::ReadPixels_SharedPrecheck(
-    dom::CallerType aCallerType, ErrorResult& out_error) const {
+    GLenum* const inout_readType, dom::CallerType aCallerType,
+    ErrorResult& out_error) const {
   if (IsContextLost()) return false;
+
+  GLenum validHalfFloatType = LOCAL_GL_HALF_FLOAT;
+  GLenum forbiddenHalfFloatType = LOCAL_GL_HALF_FLOAT_OES;
+  if (!mIsWebGL2) {
+    std::swap(validHalfFloatType, forbiddenHalfFloatType);  // Tragic.
+  }
+  if (*inout_readType == forbiddenHalfFloatType) {
+    const auto msg = fmt::format(
+        FMT_STRING("For WebGL {}, for `type`, enum {} is forbidden. Use {}."),
+        mIsWebGL2 ? "2" : "1", EnumString(forbiddenHalfFloatType),
+        EnumString(validHalfFloatType));
+    EnqueueError({LOCAL_GL_INVALID_ENUM, msg});
+    return false;
+  }
+  // Normalize to HALF_FLOAT non-_OES internally:
+  if (*inout_readType == LOCAL_GL_HALF_FLOAT_OES) {
+    *inout_readType = LOCAL_GL_HALF_FLOAT;
+  }
 
   if (mCanvasElement && mCanvasElement->IsWriteOnly() &&
       aCallerType != dom::CallerType::System) {
@@ -5838,8 +5905,7 @@ bool ClientWebGLContext::IsExtensionForbiddenForCaller(
       return true;
 
     case WebGLExtensionID::WEBGL_debug_renderer_info:
-      return ShouldResistFingerprinting(RFPTarget::WebGLRenderInfo) ||
-             !StaticPrefs::webgl_enable_debug_renderer_info();
+      return !StaticPrefs::webgl_enable_debug_renderer_info();
 
     case WebGLExtensionID::WEBGL_debug_shaders:
       return ShouldResistFingerprinting(RFPTarget::WebGLRenderInfo);
@@ -6406,7 +6472,7 @@ already_AddRefed<WebGLUniformLocationJS> ClientWebGLContext::GetUniformLocation(
     return nullptr;
   }
 
-  return AsAddRefed(new WebGLUniformLocationJS(*this, prog.mResult,
+  return AsAddRefed(new WebGLUniformLocationJS(*this, prog.mResult.get(),
                                                loc->location, loc->elemType));
 }
 
@@ -6893,10 +6959,9 @@ void ImplCycleCollectionUnlink(const RefPtr<WebGLShaderJS>& field) {
 
 // ----------------------
 
-void ImplCycleCollectionTraverse(
-    nsCycleCollectionTraversalCallback& callback,
-    const std::shared_ptr<webgl::NotLostData>& field, const char* name,
-    uint32_t flags) {
+void ImplCycleCollectionTraverse(nsCycleCollectionTraversalCallback& callback,
+                                 const RefPtr<webgl::NotLostData>& field,
+                                 const char* name, uint32_t flags) {
   if (!field) return;
 
   ImplCycleCollectionTraverse(callback, field->extensions,
@@ -6937,7 +7002,7 @@ void ImplCycleCollectionTraverse(
   }
 }
 
-void ImplCycleCollectionUnlink(std::shared_ptr<webgl::NotLostData>& field) {
+void ImplCycleCollectionUnlink(RefPtr<webgl::NotLostData>& field) {
   if (!field) return;
   const auto keepAlive = field;
   keepAlive->extensions = {};

@@ -15,9 +15,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.Icon
-import androidx.compose.material.Text
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,14 +28,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.tooling.preview.PreviewParameter
 import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.dp
-import mozilla.components.compose.base.annotation.LightDarkPreview
-import org.mozilla.fenix.R
-import org.mozilla.fenix.compose.button.PrimaryButton
+import mozilla.components.compose.base.button.PrimaryButton
 import org.mozilla.fenix.shopping.ui.ext.headingResource
 import org.mozilla.fenix.theme.FirefoxTheme
+import mozilla.components.ui.icons.R as iconsR
 
 /**
  * Card for presenting informational messages or errors.
@@ -74,21 +75,21 @@ fun InfoCard(
         ) {
             when (type) {
                 InfoType.Warning -> {
-                    InfoCardIcon(iconId = R.drawable.mozac_ic_warning_fill_24)
+                    InfoCardIcon(iconId = iconsR.drawable.mozac_ic_warning_fill_24)
                 }
 
                 InfoType.Confirmation -> {
-                    InfoCardIcon(iconId = R.drawable.mozac_ic_checkmark_24)
+                    InfoCardIcon(iconId = iconsR.drawable.mozac_ic_checkmark_24)
                 }
 
                 InfoType.Error -> {
-                    InfoCardIcon(iconId = R.drawable.mozac_ic_critical_fill_24)
+                    InfoCardIcon(iconId = iconsR.drawable.mozac_ic_critical_fill_24)
                 }
 
                 InfoType.Info,
                 InfoType.InfoPlain,
                 -> {
-                    InfoCardIcon(iconId = R.drawable.mozac_ic_information_fill_24)
+                    InfoCardIcon(iconId = iconsR.drawable.mozac_ic_information_fill_24)
                 }
             }
 
@@ -140,6 +141,7 @@ fun InfoCard(
 
             PrimaryButton(
                 text = it.text,
+                modifier = Modifier.fillMaxWidth(),
                 textColor = type.buttonTextColor,
                 backgroundColor = type.buttonBackgroundColor,
                 onClick = it.onClick,
@@ -193,6 +195,7 @@ enum class InfoType {
 
     val cardBackgroundColor: Color
         @Composable
+        @ReadOnlyComposable
         get() = when (this) {
             Warning -> FirefoxTheme.colors.layerWarning
             Confirmation -> FirefoxTheme.colors.layerSuccess
@@ -203,6 +206,7 @@ enum class InfoType {
 
     val buttonBackgroundColor: Color
         @Composable
+        @ReadOnlyComposable
         get() = when (this) {
             Warning -> FirefoxTheme.colors.actionWarning
             Confirmation -> FirefoxTheme.colors.actionSuccess
@@ -213,6 +217,7 @@ enum class InfoType {
 
     val buttonTextColor: Color
         @Composable
+        @ReadOnlyComposable
         get() = when {
             this == Info && !isSystemInDarkTheme() -> FirefoxTheme.colors.textOnColorPrimary
             this == InfoPlain -> FirefoxTheme.colors.textActionSecondary
@@ -236,7 +241,7 @@ private class PreviewModelParameterProvider : PreviewParameterProvider<InfoType>
     override val values = enumValues<InfoType>().asSequence()
 }
 
-@LightDarkPreview
+@PreviewLightDark
 @Composable
 private fun InfoCardPreview(
     @PreviewParameter(PreviewModelParameterProvider::class) type: InfoType,

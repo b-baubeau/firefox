@@ -5,7 +5,6 @@
 package org.mozilla.fenix.debugsettings.ui
 
 import android.content.Intent
-import android.net.Uri
 import android.os.StrictMode
 import android.widget.Toast
 import androidx.compose.runtime.Composable
@@ -13,19 +12,23 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.tooling.preview.PreviewLightDark
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.compose.rememberNavController
 import mozilla.components.browser.state.state.BrowserState
 import mozilla.components.browser.state.state.createTab
 import mozilla.components.browser.state.store.BrowserStore
-import mozilla.components.compose.base.annotation.LightDarkPreview
+import mozilla.components.concept.storage.CreditCardsAddressesStorage
 import mozilla.components.concept.storage.LoginsStorage
 import mozilla.components.lib.state.ext.observeAsState
 import mozilla.telemetry.glean.Glean
+import org.mozilla.fenix.R
 import org.mozilla.fenix.debugsettings.addresses.AddressesDebugLocalesRepository
 import org.mozilla.fenix.debugsettings.addresses.AddressesTools
 import org.mozilla.fenix.debugsettings.addresses.FakeAddressesDebugLocalesRepository
+import org.mozilla.fenix.debugsettings.addresses.FakeCreditCardsAddressesStorage
 import org.mozilla.fenix.debugsettings.addresses.SharedPrefsAddressesDebugLocalesRepository
 import org.mozilla.fenix.debugsettings.cfrs.CfrToolsPreferencesMiddleware
 import org.mozilla.fenix.debugsettings.cfrs.CfrToolsState
@@ -87,13 +90,16 @@ fun FenixOverlay(
                     clipboardHandler = context.components.clipboardHandler,
                     openDebugView = { debugViewLink ->
                         val intent = Intent(Intent.ACTION_VIEW)
-                        intent.data = Uri.parse(debugViewLink)
+                        intent.data = debugViewLink.toUri()
                         context.startActivity(intent)
                     },
-                    showToast = { resId ->
+                    showToast = { pingType ->
                         val toast = Toast.makeText(
                             context,
-                            context.getString(resId),
+                            context.getString(
+                                R.string.glean_debug_tools_send_ping_toast_message,
+                                pingType,
+                            ),
                             Toast.LENGTH_LONG,
                         )
                         toast.show()
@@ -107,6 +113,7 @@ fun FenixOverlay(
                 context,
             )
         },
+        creditCardsAddressesStorage = context.components.core.autofillStorage,
         inactiveTabsEnabled = inactiveTabsEnabled,
     )
 }
@@ -119,6 +126,7 @@ fun FenixOverlay(
  * @param gleanDebugToolsStore [GleanDebugToolsStore] used to access [GleanDebugToolsState].
  * @param loginsStorage [LoginsStorage] used to access logins for [LoginsTools].
  * @param addressesDebugLocalesRepository used to control storage for [AddressesTools].
+ * @param creditCardsAddressesStorage used to access addresses for [AddressesTools].
  * @param inactiveTabsEnabled Whether the inactive tabs feature is enabled.
  */
 @Composable
@@ -128,6 +136,7 @@ private fun FenixOverlay(
     gleanDebugToolsStore: GleanDebugToolsStore,
     loginsStorage: LoginsStorage,
     addressesDebugLocalesRepository: AddressesDebugLocalesRepository,
+    creditCardsAddressesStorage: CreditCardsAddressesStorage,
     inactiveTabsEnabled: Boolean,
 ) {
     val navController = rememberNavController()
@@ -153,6 +162,7 @@ private fun FenixOverlay(
             inactiveTabsEnabled = inactiveTabsEnabled,
             loginsStorage = loginsStorage,
             addressesDebugLocalesRepository = addressesDebugLocalesRepository,
+            creditCardsAddressesStorage = creditCardsAddressesStorage,
         )
     }
     val drawerStatus by debugDrawerStore.observeAsState(initialValue = DrawerStatus.Closed) { state ->
@@ -177,7 +187,7 @@ private fun FenixOverlay(
     }
 }
 
-@LightDarkPreview
+@PreviewLightDark
 @Composable
 private fun FenixOverlayPreview() {
     val selectedTab = createTab("https://mozilla.org")
@@ -190,10 +200,17 @@ private fun FenixOverlayPreview() {
             initialState = GleanDebugToolsState(
                 logPingsToConsoleEnabled = false,
                 debugViewTag = "",
+                pingTypes = listOf(
+                    "metrics",
+                    "baseline",
+                    "ping type 3",
+                    "ping type 4",
+                ),
             ),
         ),
         inactiveTabsEnabled = true,
         loginsStorage = FakeLoginsStorage(),
         addressesDebugLocalesRepository = FakeAddressesDebugLocalesRepository(),
+        creditCardsAddressesStorage = FakeCreditCardsAddressesStorage(),
     )
 }

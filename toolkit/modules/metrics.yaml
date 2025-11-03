@@ -213,20 +213,112 @@ os.environment:
     expires: never
     telemetry_mirror: OS_ENVIRONMENT_ALLOWED_APP_SOURCES
 
-mozstorage:
-  sqlitejsm_transaction_timeout:
-    type: labeled_counter
+newtab_page:
+  pinned_sites_count:
+    type: custom_distribution
     description: >
-      Collection of javascript modules that created a Sqlite.sys.mjs
-      transaction taking too long and timing out. This can be used to
-      identify and optimize those modules transactions.
-      This metric was generated to correspond to the Legacy Telemetry
-      scalar mozstorage.sqlitejsm_transaction_timeout.
+      Number of pinned sites on the new tab page.
+
+      This metric was generated to correspond to the Legacy Telemetry enumerated
+      histogram NEWTAB_PAGE_PINNED_SITES_COUNT.
+    range_min: 0
+    range_max: 9
+    bucket_count: 10
+    histogram_type: linear
     bugs:
-      - https://bugzil.la/1727261
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
     data_reviews:
-      - https://bugzil.la/1727261
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
     notification_emails:
-      - mak@mozilla.com
+      - activity-stream@mozilla.com
     expires: never
-    telemetry_mirror: MOZSTORAGE_SQLITEJSM_TRANSACTION_TIMEOUT
+    telemetry_mirror: NEWTAB_PAGE_PINNED_SITES_COUNT
+
+  blocked_sites_count:
+    type: custom_distribution
+    description: >
+      Number of sites blocked from the new tab page.
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram NEWTAB_PAGE_BLOCKED_SITES_COUNT.
+    range_min: 1
+    range_max: 100
+    bucket_count: 10
+    histogram_type: exponential
+    unit: sites
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1944631
+    notification_emails:
+      - activity-stream@mozilla.com
+    expires: never
+    telemetry_mirror: NEWTAB_PAGE_BLOCKED_SITES_COUNT
+
+popup_notification:
+  stats:
+    type: labeled_custom_distribution
+    description: >
+      (Bug 1207089) Usage of popup notifications, keyed by ID (0 = Offered, 1..4
+      = Action (3 is unused), 5 = Click outside (unused), 6 = Leave page, 7 =
+      Use 'X' (unused), 8 = Not now (unused), 10 = Open submenu, 11 = Learn
+      more. Add 20 if happened after reopen.)
+
+      This metric was generated to correspond to the Legacy Telemetry enumerated
+      histogram POPUP_NOTIFICATION_STATS.
+    range_min: 0
+    range_max: 40
+    bucket_count: 41
+    histogram_type: linear
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1207089
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1536454
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1584554
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1207089
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1536454
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1584554
+    notification_emails:
+      - emz@mozilla.com
+    expires: never
+    telemetry_mirror: POPUP_NOTIFICATION_STATS
+
+  main_action:
+    type: labeled_timing_distribution
+    description: >
+      (Bug 1207089) Time in ms between initially requesting a popup notification
+      and triggering the main action, keyed by ID
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram POPUP_NOTIFICATION_MAIN_ACTION_MS.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1207089
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1584554
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1207089
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1584554
+    notification_emails:
+      - emz@mozilla.com
+    expires: never
+    telemetry_mirror: POPUP_NOTIFICATION_MAIN_ACTION_MS
+
+  dismissal:
+    type: labeled_timing_distribution
+    description: >
+      (Bug 1207089) Time in ms between displaying a popup notification and
+      dismissing it without an action the first time, keyed by ID
+
+      This metric was generated to correspond to the Legacy Telemetry
+      exponential histogram POPUP_NOTIFICATION_DISMISSAL_MS.
+    time_unit: millisecond
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1207089
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1584554
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1207089
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1584554
+    notification_emails:
+      - emz@mozilla.com
+    expires: never
+    telemetry_mirror: POPUP_NOTIFICATION_DISMISSAL_MS

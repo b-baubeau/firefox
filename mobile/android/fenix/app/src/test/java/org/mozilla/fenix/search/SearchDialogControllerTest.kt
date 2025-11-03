@@ -8,15 +8,12 @@ import androidx.appcompat.app.AlertDialog
 import androidx.navigation.NavController
 import androidx.navigation.NavDirections
 import io.mockk.MockKAnnotations
-import io.mockk.Runs
 import io.mockk.every
 import io.mockk.impl.annotations.MockK
-import io.mockk.just
 import io.mockk.mockk
-import io.mockk.mockkObject
 import io.mockk.spyk
-import io.mockk.unmockkObject
 import io.mockk.verify
+import io.mockk.verifyOrder
 import kotlinx.coroutines.test.runTest
 import mozilla.components.browser.state.action.AwesomeBarAction
 import mozilla.components.browser.state.action.BrowserAction
@@ -29,7 +26,6 @@ import mozilla.components.feature.tabs.TabsUseCases
 import mozilla.components.support.test.libstate.ext.waitUntilIdle
 import mozilla.components.support.test.middleware.CaptureActionsMiddleware
 import mozilla.components.support.test.robolectric.testContext
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -45,18 +41,23 @@ import org.mozilla.fenix.GleanMetrics.UnifiedSearch
 import org.mozilla.fenix.HomeActivity
 import org.mozilla.fenix.R
 import org.mozilla.fenix.browser.browsingmode.BrowsingMode
-import org.mozilla.fenix.components.Core
-import org.mozilla.fenix.components.metrics.MetricsUtils
+import org.mozilla.fenix.components.search.BOOKMARKS_SEARCH_ENGINE_ID
+import org.mozilla.fenix.components.search.HISTORY_SEARCH_ENGINE_ID
+import org.mozilla.fenix.components.search.TABS_SEARCH_ENGINE_ID
+import org.mozilla.fenix.components.usecases.FenixBrowserUseCases
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.helpers.FenixGleanTestRule
-import org.mozilla.fenix.helpers.FenixRobolectricTestRunner
+import org.mozilla.fenix.search.SearchDialogFragmentDirections.Companion.actionCrashListFragment
+import org.mozilla.fenix.search.SearchDialogFragmentDirections.Companion.actionGleanDebugToolsFragment
 import org.mozilla.fenix.search.SearchDialogFragmentDirections.Companion.actionGlobalAddonsManagementFragment
+import org.mozilla.fenix.search.SearchDialogFragmentDirections.Companion.actionGlobalBrowser
 import org.mozilla.fenix.search.SearchDialogFragmentDirections.Companion.actionGlobalSearchEngineFragment
 import org.mozilla.fenix.search.toolbar.SearchSelectorMenu
 import org.mozilla.fenix.settings.SupportUtils
 import org.mozilla.fenix.utils.Settings
+import org.robolectric.RobolectricTestRunner
 
-@RunWith(FenixRobolectricTestRunner::class) // for gleanTestRule
+@RunWith(RobolectricTestRunner::class) // for gleanTestRule
 class SearchDialogControllerTest {
 
     @MockK(relaxed = true)
@@ -73,6 +74,9 @@ class SearchDialogControllerTest {
     @MockK(relaxed = true)
     private lateinit var settings: Settings
 
+    @MockK(relaxed = true)
+    private lateinit var fenixBrowserUseCases: FenixBrowserUseCases
+
     private lateinit var middleware: CaptureActionsMiddleware<BrowserState, BrowserAction>
     private lateinit var browserStore: BrowserStore
 
@@ -82,7 +86,6 @@ class SearchDialogControllerTest {
     @Before
     fun setUp() {
         MockKAnnotations.init(this)
-        mockkObject(MetricsUtils)
         middleware = CaptureActionsMiddleware()
         browserStore = BrowserStore(
             middleware = listOf(middleware),
@@ -90,16 +93,13 @@ class SearchDialogControllerTest {
         every { store.state.tabId } returns "test-tab-id"
         every { store.state.searchEngineSource.searchEngine } returns searchEngine
         every { searchEngine.type } returns SearchEngine.Type.BUNDLED
+        every { searchEngine.id } returns "test-search-engine-id"
+        every { searchEngine.telemetrySuffix } returns "test-telemetry-suffix"
+
         every { navController.currentDestination } returns mockk {
             every { id } returns R.id.searchDialogFragment
         }
-        every { activity.components.nimbus.events } returns mockk()
-        every { MetricsUtils.recordSearchMetrics(searchEngine, any(), any(), any()) } just Runs
-    }
-
-    @After
-    fun teardown() {
-        unmockkObject(MetricsUtils)
+        every { activity.components.nimbus.events } returns mockk(relaxUnitFun = true)
     }
 
     @Test
@@ -113,13 +113,15 @@ class SearchDialogControllerTest {
 
         browserStore.waitUntilIdle()
 
-        verify {
-            activity.openToBrowserAndLoad(
+        verifyOrder {
+            navController.navigate(actionGlobalBrowser())
+
+            fenixBrowserUseCases.loadUrlOrSearch(
                 searchTermOrURL = url,
                 newTab = false,
-                from = BrowserDirection.FromSearchDialog,
-                engine = searchEngine,
                 forceSearch = false,
+                private = activity.browsingModeManager.mode.isPrivate,
+                searchEngine = searchEngine,
             )
         }
 
@@ -146,13 +148,15 @@ class SearchDialogControllerTest {
 
         browserStore.waitUntilIdle()
 
-        verify {
-            activity.openToBrowserAndLoad(
+        verifyOrder {
+            navController.navigate(actionGlobalBrowser())
+
+            fenixBrowserUseCases.loadUrlOrSearch(
                 searchTermOrURL = url,
                 newTab = false,
-                from = BrowserDirection.FromSearchDialog,
-                engine = searchEngine,
                 forceSearch = false,
+                private = activity.browsingModeManager.mode.isPrivate,
+                searchEngine = searchEngine,
             )
         }
 
@@ -177,13 +181,15 @@ class SearchDialogControllerTest {
 
         browserStore.waitUntilIdle()
 
-        verify {
-            activity.openToBrowserAndLoad(
+        verifyOrder {
+            navController.navigate(actionGlobalBrowser())
+
+            fenixBrowserUseCases.loadUrlOrSearch(
                 searchTermOrURL = url,
                 newTab = false,
-                from = BrowserDirection.FromSearchDialog,
-                engine = searchEngine,
                 forceSearch = true,
+                private = activity.browsingModeManager.mode.isPrivate,
+                searchEngine = searchEngine,
             )
         }
 
@@ -225,13 +231,15 @@ class SearchDialogControllerTest {
 
         browserStore.waitUntilIdle()
 
-        verify {
-            activity.openToBrowserAndLoad(
+        verifyOrder {
+            navController.navigate(actionGlobalBrowser())
+
+            fenixBrowserUseCases.loadUrlOrSearch(
                 searchTermOrURL = searchTerm,
                 newTab = false,
-                from = BrowserDirection.FromSearchDialog,
-                engine = searchEngine,
                 forceSearch = true,
+                private = activity.browsingModeManager.mode.isPrivate,
+                searchEngine = searchEngine,
             )
         }
 
@@ -251,13 +259,15 @@ class SearchDialogControllerTest {
 
         browserStore.waitUntilIdle()
 
-        verify {
-            activity.openToBrowserAndLoad(
+        verifyOrder {
+            navController.navigate(actionGlobalBrowser())
+
+            fenixBrowserUseCases.loadUrlOrSearch(
                 searchTermOrURL = searchTerm,
                 newTab = false,
-                from = BrowserDirection.FromSearchDialog,
-                engine = searchEngine,
                 forceSearch = true,
+                private = activity.browsingModeManager.mode.isPrivate,
+                searchEngine = searchEngine,
             )
         }
 
@@ -298,19 +308,13 @@ class SearchDialogControllerTest {
     @Test
     fun handleCrashesUrlCommitted() {
         val url = "about:crashes"
-        every { activity.packageName } returns "org.mozilla.fenix"
+        val directions = actionCrashListFragment()
 
         createController().handleUrlCommitted(url)
 
         browserStore.waitUntilIdle()
 
-        verify {
-            activity.startActivity(any())
-        }
-
-        middleware.assertLastAction(AwesomeBarAction.EngagementFinished::class) { action ->
-            assertFalse(action.abandoned)
-        }
+        verify { navController.navigate(directions) }
     }
 
     @Test
@@ -330,6 +334,18 @@ class SearchDialogControllerTest {
     }
 
     @Test
+    fun handleGleanUrlCommitted() {
+        val url = "about:glean"
+        val directions = actionGleanDebugToolsFragment()
+
+        createController().handleUrlCommitted(url)
+
+        browserStore.waitUntilIdle()
+
+        verify { navController.navigate(directions) }
+    }
+
+    @Test
     fun handleMozillaUrlCommitted() {
         val url = "moz://a"
         assertNull(Events.enteredUrl.testGetValue())
@@ -340,12 +356,15 @@ class SearchDialogControllerTest {
 
         browserStore.waitUntilIdle()
 
-        verify {
-            activity.openToBrowserAndLoad(
+        verifyOrder {
+            navController.navigate(actionGlobalBrowser())
+
+            fenixBrowserUseCases.loadUrlOrSearch(
                 searchTermOrURL = SupportUtils.getMozillaPageUrl(SupportUtils.MozillaPage.MANIFESTO),
                 newTab = false,
-                from = BrowserDirection.FromSearchDialog,
-                engine = searchEngine,
+                forceSearch = false,
+                private = activity.browsingModeManager.mode.isPrivate,
+                searchEngine = searchEngine,
             )
         }
 
@@ -390,6 +409,10 @@ class SearchDialogControllerTest {
 
         verify { store.dispatch(SearchFragmentAction.UpdateQuery(text)) }
 
+        val actionSlot = mutableListOf<SearchFragmentAction>()
+        verify { store.dispatch(capture(actionSlot)) }
+        assertTrue(actionSlot.any { it is SearchFragmentAction.AllowSearchSuggestionsInPrivateModePrompt })
+
         middleware.assertNotDispatched(AwesomeBarAction.EngagementFinished::class)
     }
 
@@ -402,40 +425,6 @@ class SearchDialogControllerTest {
         browserStore.waitUntilIdle()
 
         verify { store.dispatch(SearchFragmentAction.UpdateQuery(text)) }
-
-        middleware.assertNotDispatched(AwesomeBarAction.EngagementFinished::class)
-    }
-
-    @Test
-    fun `WHEN felt privacy is enabled THEN do not dispatch AllowSearchSuggestionsInPrivateModePrompt`() {
-        every { settings.feltPrivateBrowsingEnabled } returns true
-
-        val text = "mozilla"
-
-        createController().handleTextChanged(text)
-
-        browserStore.waitUntilIdle()
-
-        val actionSlot = mutableListOf<SearchFragmentAction>()
-        verify { store.dispatch(capture(actionSlot)) }
-        assertFalse(actionSlot.any { it is SearchFragmentAction.AllowSearchSuggestionsInPrivateModePrompt })
-
-        middleware.assertNotDispatched(AwesomeBarAction.EngagementFinished::class)
-    }
-
-    @Test
-    fun `WHEN felt privacy is disabled THEN dispatch AllowSearchSuggestionsInPrivateModePrompt`() {
-        every { settings.feltPrivateBrowsingEnabled } returns false
-
-        val text = "mozilla"
-
-        createController().handleTextChanged(text)
-
-        browserStore.waitUntilIdle()
-
-        val actionSlot = mutableListOf<SearchFragmentAction>()
-        verify { store.dispatch(capture(actionSlot)) }
-        assertTrue(actionSlot.any { it is SearchFragmentAction.AllowSearchSuggestionsInPrivateModePrompt })
 
         middleware.assertNotDispatched(AwesomeBarAction.EngagementFinished::class)
     }
@@ -588,7 +577,7 @@ class SearchDialogControllerTest {
     fun `WHEN history search engine is selected THEN dispatch correct action`() {
         val searchEngine: SearchEngine = mockk(relaxed = true)
         every { searchEngine.type } returns SearchEngine.Type.APPLICATION
-        every { searchEngine.id } returns Core.HISTORY_SEARCH_ENGINE_ID
+        every { searchEngine.id } returns HISTORY_SEARCH_ENGINE_ID
 
         assertNull(UnifiedSearch.engineSelected.testGetValue())
 
@@ -619,7 +608,7 @@ class SearchDialogControllerTest {
     fun `WHEN bookmarks search engine is selected THEN dispatch correct action`() {
         val searchEngine: SearchEngine = mockk(relaxed = true)
         every { searchEngine.type } returns SearchEngine.Type.APPLICATION
-        every { searchEngine.id } returns Core.BOOKMARKS_SEARCH_ENGINE_ID
+        every { searchEngine.id } returns BOOKMARKS_SEARCH_ENGINE_ID
 
         assertNull(UnifiedSearch.engineSelected.testGetValue())
 
@@ -650,7 +639,7 @@ class SearchDialogControllerTest {
     fun `WHEN tabs search engine is selected THEN dispatch correct action`() {
         val searchEngine: SearchEngine = mockk(relaxed = true)
         every { searchEngine.type } returns SearchEngine.Type.APPLICATION
-        every { searchEngine.id } returns Core.TABS_SEARCH_ENGINE_ID
+        every { searchEngine.id } returns TABS_SEARCH_ENGINE_ID
 
         assertNull(UnifiedSearch.engineSelected.testGetValue())
 
@@ -757,6 +746,7 @@ class SearchDialogControllerTest {
             activity = activity,
             store = browserStore,
             tabsUseCases = TabsUseCases(browserStore),
+            fenixBrowserUseCases = fenixBrowserUseCases,
             fragmentStore = store,
             navController = navController,
             settings = settings,

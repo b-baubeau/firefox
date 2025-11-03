@@ -2082,10 +2082,6 @@ class MOZ_STACK_CLASS ModuleValidator : public ModuleValidatorShared {
   }
   bool declareImport(TaggedParserAtomIndex name, FuncType&& sig,
                      unsigned ffiIndex, uint32_t* importIndex) {
-    if (sig.args().length() > MaxParams) {
-      return failCurrentOffset("too many parameters");
-    }
-
     FuncImportMap::AddPtr p =
         funcImportMap_.lookupForAdd(NamedSig::Lookup(name, sig));
     if (p) {
@@ -2189,17 +2185,11 @@ class MOZ_STACK_CLASS ModuleValidator : public ModuleValidatorShared {
       codeSectionSize += func.bytes().length();
     }
 
-    codeMeta_->codeSectionRange.emplace();
-    codeMeta_->codeSectionRange->start = 0;
-    codeMeta_->codeSectionRange->size = codeSectionSize;
+    codeMeta_->codeSectionRange = Some(BytecodeRange(0, codeSectionSize));
 
     // asm.js does not have any wasm bytecode to save; view-source is
     // provided through the ScriptSource.
-    SharedBytes bytes = js_new<ShareableBytes>();
-    if (!bytes) {
-      ReportOutOfMemory(fc_);
-      return nullptr;
-    }
+    BytecodeBufferOrSource bytecode;
 
     if (!moduleMeta_->prepareForCompile(compilerEnv_.mode())) {
       return nullptr;
@@ -2224,7 +2214,7 @@ class MOZ_STACK_CLASS ModuleValidator : public ModuleValidatorShared {
       return nullptr;
     }
 
-    return mg.finishModule(*bytes, moduleMeta_,
+    return mg.finishModule(bytecode, *moduleMeta_,
                            /*maybeCompleteTier2Listener=*/nullptr);
   }
 };
@@ -3271,6 +3261,10 @@ static bool CheckArguments(FunctionValidatorShared& f, ParseNode** stmtIter,
     }
   }
 
+  if (argTypes->length() > MaxParams) {
+    return f.fail(stmt, "too many parameters");
+  }
+
   *stmtIter = stmt;
   return true;
 }
@@ -3991,6 +3985,9 @@ static bool CheckCallArgs(FunctionValidator<Unit>& f, ParseNode* callNode,
       return false;
     }
   }
+  if (args->length() > MaxParams) {
+    return f.fail(callNode, "too many parameters");
+  }
   return true;
 }
 
@@ -4007,10 +4004,6 @@ template <typename Unit>
 static bool CheckFunctionSignature(ModuleValidator<Unit>& m, ParseNode* usepn,
                                    FuncType&& sig, TaggedParserAtomIndex name,
                                    ModuleValidatorShared::Func** func) {
-  if (sig.args().length() > MaxParams) {
-    return m.failf(usepn, "too many parameters");
-  }
-
   ModuleValidatorShared::Func* existing = m.lookupFuncDef(name);
   if (!existing) {
     if (!CheckModuleLevelName(m, usepn, name)) {
@@ -6844,7 +6837,7 @@ static bool CheckBuffer(JSContext* cx, const CodeMetadata& codeMeta,
   // because heap loads and stores start on an aligned boundary and the heap
   // byteLength has larger alignment.
   uint64_t minMemoryLength = codeMeta.memories.length() != 0
-                                 ? codeMeta.memories[0].initialLength32()
+                                 ? codeMeta.memories[0].initialLength()
                                  : 0;
   MOZ_ASSERT((minMemoryLength - 1) <= INT32_MAX);
   if (memoryLength < minMemoryLength) {
@@ -6877,6 +6870,11 @@ static bool CheckBuffer(JSContext* cx, const CodeMetadata& codeMeta,
   if (buffer->isResizable()) {
     return LinkFail(cx,
                     "Unable to prepare resizable ArrayBuffer for asm.js use");
+  }
+
+  if (buffer->isImmutable()) {
+    return LinkFail(cx,
+                    "Unable to prepare immutable ArrayBuffer for asm.js use");
   }
 
   if (!buffer->prepareForAsmJS()) {
@@ -7237,7 +7235,7 @@ bool js::IsAsmJSStrictModeModuleOrFunction(JSFunction* fun) {
   }
 
   if (IsAsmJSFunction(fun)) {
-    return ExportedFunctionToInstance(fun).codeMetaForAsmJS()->asAsmJS().strict;
+    return fun->wasmInstance().codeMetaForAsmJS()->asAsmJS().strict;
   }
 
   return false;
@@ -7342,9 +7340,9 @@ JSString* js::AsmJSFunctionToString(JSContext* cx, HandleFunction fun) {
   MOZ_ASSERT(IsAsmJSFunction(fun));
 
   const CodeMetadataForAsmJSImpl& codeMetaForAsmJS =
-      ExportedFunctionToInstance(fun).codeMetaForAsmJS()->asAsmJS();
+      fun->wasmInstance().codeMetaForAsmJS()->asAsmJS();
   const AsmJSExport& f =
-      codeMetaForAsmJS.lookupAsmJSExport(ExportedFunctionToFuncIndex(fun));
+      codeMetaForAsmJS.lookupAsmJSExport(fun->wasmFuncIndex());
 
   uint32_t begin = codeMetaForAsmJS.srcStart + f.startOffsetInModule();
   uint32_t end = codeMetaForAsmJS.srcStart + f.endOffsetInModule();

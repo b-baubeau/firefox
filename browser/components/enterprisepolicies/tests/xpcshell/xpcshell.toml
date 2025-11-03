@@ -1,5 +1,4 @@
 [DEFAULT]
-skip-if = ["os == 'android'"] # bug 1730213
 firefox-appdir = "browser"
 head = "head.js"
 support-files = [
@@ -32,6 +31,8 @@ support-files = [
 ["test_extensions.js"]
 
 ["test_extensionsettings.js"]
+
+["test_import_enterprise_roots.js"]
 
 ["test_macosparser_unflatten.js"]
 run-if = ["os == 'mac'"]

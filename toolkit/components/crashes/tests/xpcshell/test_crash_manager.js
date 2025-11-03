@@ -286,7 +286,7 @@ add_task(async function test_main_crash_event_file() {
     TelemetrySessionId: sessionId,
     MinidumpSha256Hash: sha256Hash,
     StackTraces: stackTraces,
-    ThisShouldNot: "end-up-in-the-ping",
+    TestKey: "this-should-not-end-up-in-the-ping",
   });
 
   await m.createEventsFile(
@@ -327,7 +327,7 @@ add_task(async function test_main_crash_event_file() {
     "The saved environment should be present"
   );
   Assert.equal(
-    found.payload.metadata.ThisShouldNot,
+    found.payload.metadata.TestKey,
     undefined,
     "Non-allowed fields should be filtered out"
   );
@@ -732,7 +732,7 @@ add_task(async function test_child_process_crash_ping() {
       StackTraces: stackTraces,
       MinidumpSha256Hash: sha256Hash,
       ipc_channel_error: "ShutDownKill",
-      ThisShouldNot: "end-up-in-the-ping",
+      TestKey: "this-should-not-end-up-in-the-ping",
     });
     await m._pingPromise;
 
@@ -753,7 +753,7 @@ add_task(async function test_child_process_crash_ping() {
     );
 
     Assert.equal(
-      found.payload.metadata.ThisShouldNot,
+      found.payload.metadata.TestKey,
       undefined,
       "Non-allowed fields should be filtered out"
     );
@@ -776,7 +776,7 @@ add_task(async function test_child_process_crash_ping() {
     await m.addCrash(p, m.CRASH_TYPE_CRASH, id, DUMMY_DATE, {
       StackTraces: stackTraces,
       MinidumpSha256Hash: sha256Hash,
-      ThisShouldNot: "end-up-in-the-ping",
+      TestKey: "this-should-not-end-up-in-the-ping",
     });
     await m._pingPromise;
 
@@ -975,11 +975,11 @@ add_task(async function test_glean_crash_ping() {
     ]);
     Assert.equal(Glean.dllBlocklist.initFailed.testGetValue(), true);
     Assert.equal(Glean.dllBlocklist.user32LoadedBefore.testGetValue(), true);
-    Assert.deepEqual(Glean.environment.experimentalFeatures.testGetValue(), [
-      "feature 1",
-      "feature 2",
-    ]);
     Assert.equal(Glean.environment.headlessMode.testGetValue(), true);
+    Assert.deepEqual(Glean.environment.nimbusEnrollments.testGetValue(), [
+      "foo:control",
+      "bar:treatment-a",
+    ]);
     Assert.equal(Glean.environment.uptime.testGetValue(), 3601000);
     Assert.equal(Glean.memory.availableCommit.testGetValue(), 100);
     Assert.equal(Glean.memory.availablePhysical.testGetValue(), 200);
@@ -1018,7 +1018,6 @@ add_task(async function test_glean_crash_ping() {
       BlockedDllList: "Foo.dll;bar.dll;rawr.dll",
       BlocklistInitFailed: "1",
       EventLoopNestingLevel: 5,
-      ExperimentalFeatures: "feature 1,feature 2",
       FontName: "Helvetica",
       GPUProcessLaunchCount: 10,
       HeadlessMode: "1",
@@ -1027,6 +1026,7 @@ add_task(async function test_glean_crash_ping() {
       LowPhysicalMemoryEvents: 500,
       MainThreadRunnableName: "main thread name",
       MozCrashReason: "MOZ CRASH reason",
+      NimbusEnrollments: "foo:control,bar:treatment-a",
       OOMAllocationSize: 600,
       ProfilerChildShutdownPhase: "profiler shutdown",
       PurgeablePhysicalMemory: 700,
@@ -1214,6 +1214,7 @@ add_task(async function test_telemetryHistogram() {
   let h = Telemetry.getKeyedHistogramById("PROCESS_CRASH_SUBMIT_ATTEMPT");
   h.clear();
   Telemetry.clearScalars();
+  Services.fog.testResetFOG();
 
   let m = await getManager();
   let processTypes = [];
@@ -1241,7 +1242,7 @@ add_task(async function test_telemetryHistogram() {
       let key = processType + "-" + crashType;
 
       keys.push(key);
-      h.add(key, 1);
+      Glean.crash.submitAttempt[key].add(1);
       keysCount++;
     }
   }

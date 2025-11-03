@@ -47,11 +47,14 @@ TEST_HARNESS_BINS = [
     "screenshot",
     "screentopng",
     "ssltunnel",
+    "test_stub_installer",
     "xpcshell",
     "plugin-container",
 ]
 
 TEST_HARNESS_DLLS = ["crashinjectdll", "mozglue"]
+
+TRAIN_HOP_DLLS = ["xul", "nss3", "gkcodecs", "lgpllibs", "mozinference"]
 
 GMP_TEST_PLUGIN_DIRS = ["gmp-fake/**", "gmp-fakeopenh264/**"]
 
@@ -95,6 +98,7 @@ ARCHIVE_FILES = {
                 "jittest/**",  # To make the ignore checker happy
                 "perftests/**",
                 "fuzztest/**",
+                "trainhop/**",
             ],
         },
         {"source": buildconfig.topobjdir, "base": "_tests", "pattern": "modules/**"},
@@ -295,6 +299,12 @@ ARCHIVE_FILES = {
             "pattern": "IA2Typelib.tlb",
             "dest": "mochitest",
         },
+        {
+            "source": buildconfig.topobjdir,
+            "base": "dist/bin",
+            "pattern": "IA2Marshal.dll",
+            "dest": "mochitest",
+        },
     ],
     "mozharness": [
         {
@@ -471,7 +481,7 @@ ARCHIVE_FILES = {
                 "*.toml",
                 "localization/**",
                 "modules/**",
-                "update.locale",
+                "default.locale",
                 "greprefs.js",
             ],
             "dest": "bin",
@@ -676,6 +686,26 @@ ARCHIVE_FILES = {
             "dest": "jit-test",
         },
     ],
+    "trainhop": [
+        {
+            "source": buildconfig.topobjdir,
+            "base": "dist/bin",
+            "patterns": [
+                "%s%s" % (f, buildconfig.substs["BIN_SUFFIX"])
+                for f in TEST_HARNESS_BINS
+            ]
+            + [
+                "%s%s%s"
+                % (
+                    buildconfig.substs["DLL_PREFIX"],
+                    f,
+                    buildconfig.substs["DLL_SUFFIX"],
+                )
+                for f in TRAIN_HOP_DLLS
+            ],
+            "dest": "bin",
+        },
+    ],
 }
 
 if buildconfig.substs.get("MOZ_CODE_COVERAGE"):
@@ -799,7 +829,7 @@ def find_files(archive):
             manifests.append(manifest)
         if manifests:
             dirs = find_manifest_dirs(os.path.join(source, base), manifests)
-            patterns.extend({"{}/**".format(d) for d in dirs})
+            patterns.extend({f"{d}/**" for d in dirs})
 
         ignore = list(entry.get("ignore", []))
         ignore.extend(["**/.flake8", "**/.mkdir.done", "**/*.pyc"])
@@ -843,9 +873,7 @@ def find_manifest_dirs(topsrcdir, manifests):
 
         else:
             raise Exception(
-                '"{}" is not a supported manifest format.'.format(
-                    os.path.splitext(p)[1]
-                )
+                f'"{os.path.splitext(p)[1]}" is not a supported manifest format.'
             )
 
     dirs = {mozpath.normpath(d[len(topsrcdir) :]).lstrip("/") for d in dirs}

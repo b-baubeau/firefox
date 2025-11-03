@@ -5,16 +5,16 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "MLSTransactionParent.h"
+
+#include "MLSLogging.h"
 #include "MLSTransactionMessage.h"
+#include "mozilla/Base64.h"
 #include "mozilla/dom/quota/QuotaManager.h"
 #include "mozilla/security/mls/mls_gk_ffi_generated.h"
-#include "MLSLogging.h"
-#include "mozilla/Base64.h"
-
+#include "nsCOMPtr.h"
 #include "nsIFile.h"
 #include "nsIPrincipal.h"
 #include "nsString.h"
-#include "nsCOMPtr.h"
 
 using mozilla::dom::quota::QuotaManager;
 
@@ -175,9 +175,8 @@ MLSTransactionParent::RecvRequestGenerateIdentityKeypair(
           ("MLSTransactionParent::RecvRequestGenerateIdentityKeypair()"));
 
   // Call to the MLS rust code
-  nsTArray<uint8_t> signatureIdentifier;
-  nsresult rv = security::mls::mls_generate_signature_keypair(
-      &mDatabasePath, &signatureIdentifier);
+  nsTArray<uint8_t> identity;
+  nsresult rv = security::mls::mls_generate_identity(&mDatabasePath, &identity);
 
   // Return Nothing if failed
   if (NS_WARN_IF(NS_FAILED(rv))) {
@@ -186,7 +185,7 @@ MLSTransactionParent::RecvRequestGenerateIdentityKeypair(
   }
 
   // Return the result if success
-  aResolver(Some(RawBytes{std::move(signatureIdentifier)}));
+  aResolver(Some(RawBytes{std::move(identity)}));
   return IPC_OK();
 }
 
@@ -427,10 +426,10 @@ mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestGroupDetails(
           ("MLSTransactionParent::RecvRequestGroupDetails()"));
 
   // Call to the MLS rust code
-  security::mls::GkGroupMembers members;
-  nsresult rv = security::mls::mls_group_members(
+  security::mls::GkGroupDetails details;
+  nsresult rv = security::mls::mls_group_details(
       &mDatabasePath, aGroupIdentifier.Elements(), aGroupIdentifier.Length(),
-      aIdentifier.Elements(), aIdentifier.Length(), &members);
+      aIdentifier.Elements(), aIdentifier.Length(), &details);
 
   // Return Nothing if failed
   if (NS_WARN_IF(NS_FAILED(rv))) {
@@ -439,7 +438,33 @@ mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestGroupDetails(
   }
 
   // Return the result if success
-  aResolver(Some(std::move(members)));
+  aResolver(Some(std::move(details)));
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestSend(
+    const nsTArray<uint8_t>& aGroupIdentifier,
+    const nsTArray<uint8_t>& aIdentifier, const nsTArray<uint8_t>& aMessage,
+    RequestSendResolver&& aResolver) {
+  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
+          ("MLSTransactionParent::RecvRequestSend()"));
+
+  // Call to the MLS rust code
+  nsTArray<uint8_t> outputMessage;
+  nsresult rv = security::mls::mls_send(
+      &mDatabasePath, aGroupIdentifier.Elements(), aGroupIdentifier.Length(),
+      aIdentifier.Elements(), aIdentifier.Length(), aMessage.Elements(),
+      aMessage.Length(), &outputMessage);
+
+  // Return Nothing if failed
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    aResolver(Nothing());
+    return IPC_OK();
+  }
+
+  // Return the result if success
+  aResolver(Some(RawBytes{std::move(outputMessage)}));
 
   return IPC_OK();
 }
@@ -470,6 +495,106 @@ mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestReceive(
   return IPC_OK();
 }
 
+mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestHasPendingProposals(
+    const nsTArray<uint8_t>& aGroupIdentifier,
+    const nsTArray<uint8_t>& aClientIdentifier,
+    RequestHasPendingProposalsResolver&& aResolver) {
+  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
+          ("MLSTransactionParent::RecvRequestHasPendingProposals()"));
+
+  // Call to the MLS rust code
+  bool received = true;
+  nsresult rv = security::mls::mls_has_pending_proposals(
+      &mDatabasePath, aGroupIdentifier.Elements(), aGroupIdentifier.Length(),
+      aClientIdentifier.Elements(), aClientIdentifier.Length(), &received);
+
+  // Return Nothing if failed
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    aResolver(received);
+    return IPC_OK();
+  }
+
+  // Return the result if success
+  aResolver(received);
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestClearPendingProposals(
+    const nsTArray<uint8_t>& aGroupIdentifier,
+    const nsTArray<uint8_t>& aClientIdentifier,
+    RequestClearPendingProposalsResolver&& aResolver) {
+  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
+          ("MLSTransactionParent::RecvRequestCleanPendingProposals()"));
+
+  // Call to the MLS rust code
+  bool received = true;
+  nsresult rv = security::mls::mls_clear_pending_proposals(
+      &mDatabasePath, aGroupIdentifier.Elements(), aGroupIdentifier.Length(),
+      aClientIdentifier.Elements(), aClientIdentifier.Length(), &received);
+
+  // Return Nothing if failed
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    aResolver(received);
+    return IPC_OK();
+  }
+
+  // Return the result if success
+  aResolver(received);
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestHasPendingCommit(
+    const nsTArray<uint8_t>& aGroupIdentifier,
+    const nsTArray<uint8_t>& aClientIdentifier,
+    RequestHasPendingCommitResolver&& aResolver) {
+  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
+          ("MLSTransactionParent::RecvRequestHasPendingCommit()"));
+
+  // Call to the MLS rust code
+  bool received = true;
+  nsresult rv = security::mls::mls_has_pending_commit(
+      &mDatabasePath, aGroupIdentifier.Elements(), aGroupIdentifier.Length(),
+      aClientIdentifier.Elements(), aClientIdentifier.Length(), &received);
+
+  // Return Nothing if failed
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    aResolver(received);
+    return IPC_OK();
+  }
+
+  // Return the result if success
+  aResolver(received);
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestClearPendingCommit(
+    const nsTArray<uint8_t>& aGroupIdentifier,
+    const nsTArray<uint8_t>& aClientIdentifier,
+    RequestClearPendingCommitResolver&& aResolver) {
+  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
+          ("MLSTransactionParent::RecvRequestCleanPendingCommit()"));
+
+  // Call to the MLS rust code
+  bool received = true;
+  nsresult rv = security::mls::mls_clear_pending_commit(
+      &mDatabasePath, aGroupIdentifier.Elements(), aGroupIdentifier.Length(),
+      aClientIdentifier.Elements(), aClientIdentifier.Length(), &received);
+
+  // Return Nothing if failed
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    aResolver(received);
+    return IPC_OK();
+  }
+
+  // Return the result if success
+  aResolver(received);
+
+  return IPC_OK();
+}
+
 mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestApplyPendingCommit(
     const nsTArray<uint8_t>& aGroupIdentifier,
     const nsTArray<uint8_t>& aClientIdentifier,
@@ -479,7 +604,7 @@ mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestApplyPendingCommit(
 
   // Call to the MLS rust code
   GkReceived received;
-  nsresult rv = security::mls::mls_receive_ack(
+  nsresult rv = security::mls::mls_apply_pending_commit(
       &mDatabasePath, aGroupIdentifier.Elements(), aGroupIdentifier.Length(),
       aClientIdentifier.Elements(), aClientIdentifier.Length(), &received);
 
@@ -491,32 +616,6 @@ mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestApplyPendingCommit(
 
   // Return the result if success
   aResolver(received);
-
-  return IPC_OK();
-}
-
-mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestSend(
-    const nsTArray<uint8_t>& aGroupIdentifier,
-    const nsTArray<uint8_t>& aIdentifier, const nsTArray<uint8_t>& aMessage,
-    RequestSendResolver&& aResolver) {
-  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
-          ("MLSTransactionParent::RecvRequestSend()"));
-
-  // Call to the MLS rust code
-  nsTArray<uint8_t> outputMessage;
-  nsresult rv = security::mls::mls_send(
-      &mDatabasePath, aGroupIdentifier.Elements(), aGroupIdentifier.Length(),
-      aIdentifier.Elements(), aIdentifier.Length(), aMessage.Elements(),
-      aMessage.Length(), &outputMessage);
-
-  // Return Nothing if failed
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    aResolver(Nothing());
-    return IPC_OK();
-  }
-
-  // Return the result if success
-  aResolver(Some(RawBytes{std::move(outputMessage)}));
 
   return IPC_OK();
 }
@@ -567,6 +666,28 @@ mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestGetGroupIdentifier(
 
   // Return the result if success
   aResolver(Some(RawBytes{std::move(groupId)}));
+
+  return IPC_OK();
+}
+
+mozilla::ipc::IPCResult MLSTransactionParent::RecvRequestGetGroupEpoch(
+    const nsTArray<uint8_t>& aMessage,
+    RequestGetGroupIdentifierResolver&& aResolver) {
+  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
+          ("MLSTransactionParent::RecvRequestGetGroupEpoch()"));
+
+  nsTArray<uint8_t> groupEpoch;
+  nsresult rv = security::mls::mls_get_group_epoch(
+      aMessage.Elements(), aMessage.Length(), &groupEpoch);
+
+  // Return Nothing if failed
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    aResolver(Nothing());
+    return IPC_OK();
+  }
+
+  // Return the result if success
+  aResolver(Some(RawBytes{std::move(groupEpoch)}));
 
   return IPC_OK();
 }

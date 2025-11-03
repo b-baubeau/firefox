@@ -21,12 +21,14 @@ namespace gfx {
 
 class GPUProcessHost;
 
-class GPUChild final : public ipc::CrashReporterHelper<GeckoProcessType_GPU>,
+class GPUChild final : public ipc::CrashReporterHelper<GPUChild>,
                        public PGPUChild,
                        public gfxVarReceiver {
   typedef mozilla::dom::MemoryReportRequestHost MemoryReportRequestHost;
 
  public:
+  static constexpr GeckoProcessType PROCESS_TYPE = GeckoProcessType_GPU;
+
   NS_INLINE_DECL_REFCOUNTING(GPUChild, final)
 
   explicit GPUChild(GPUProcessHost* aHost);
@@ -52,7 +54,7 @@ class GPUChild final : public ipc::CrashReporterHelper<GeckoProcessType_GPU>,
   void DeletePairedMinidump();
 
   // gfxVarReceiver overrides.
-  void OnVarChanged(const GfxVarUpdate& aVar) override;
+  void OnVarChanged(const nsTArray<GfxVarUpdate>& aVar) override;
 
   // PGPUChild overrides.
   mozilla::ipc::IPCResult RecvInitComplete(const GPUDeviceData& aData);

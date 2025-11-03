@@ -149,6 +149,7 @@ enum StructuredDataType : uint32_t {
 
   SCTAG_RESIZABLE_ARRAY_BUFFER_OBJECT,
   SCTAG_GROWABLE_SHARED_ARRAY_BUFFER_OBJECT,
+  SCTAG_IMMUTABLE_ARRAY_BUFFER_OBJECT,
 
   SCTAG_TYPED_ARRAY_V1_MIN = 0xFFFF0100,
   SCTAG_TYPED_ARRAY_V1_INT8 = SCTAG_TYPED_ARRAY_V1_MIN + Scalar::Int8,
@@ -1196,6 +1197,11 @@ bool JSStructuredCloneWriter::parseTransferable() {
   RootedValue v(context());
   RootedObject tObj(context());
 
+  Rooted<GCHashSet<js::HeapPtr<JSObject*>,
+                   js::StableCellHasher<js::HeapPtr<JSObject*>>,
+                   SystemAllocPolicy>>
+      seen(context());
+
   for (uint32_t i = 0; i < length; ++i) {
     if (!CheckForInterrupt(cx)) {
       return false;
@@ -1232,9 +1238,13 @@ bool JSStructuredCloneWriter::parseTransferable() {
 
     // External array buffers may be able to be transferred in the future,
     // but that is not currently implemented.
+    //
+    // Immutable array buffers can't be transferred, because they can't be
+    // detached.
 
     else if (unwrappedObj->is<ArrayBufferObject>()) {
-      if (unwrappedObj->as<ArrayBufferObject>().isExternal()) {
+      if (unwrappedObj->as<ArrayBufferObject>().isExternal() ||
+          unwrappedObj->as<ArrayBufferObject>().isImmutable()) {
         return reportDataCloneError(JS_SCERR_TRANSFERABLE);
       }
     }
@@ -1256,10 +1266,36 @@ bool JSStructuredCloneWriter::parseTransferable() {
       }
     }
 
-    // No duplicates allowed
-    if (std::find(transferableObjects.begin(), transferableObjects.end(),
-                  tObj) != transferableObjects.end()) {
-      return reportDataCloneError(JS_SCERR_DUP_TRANSFERABLE);
+    // No duplicates allowed. Normally the transferable list is very short, but
+    // some users are passing >10k. Switch to a hash-based lookup when the
+    // linear list starts getting long.
+    constexpr uint32_t MAX_LINEAR = 10;
+
+    // Switch from a linear scan to a set lookup, initializing the set with all
+    // objects seen so far.
+    if (i == MAX_LINEAR) {
+      for (JSObject* obj : transferableObjects) {
+        if (!seen.putNew(obj)) {
+          seen.clear();  // Fall back to linear scan on OOM.
+          break;
+        }
+      }
+    }
+
+    if (seen.empty()) {
+      if (std::find(transferableObjects.begin(), transferableObjects.end(),
+                    tObj) != transferableObjects.end()) {
+        return reportDataCloneError(JS_SCERR_DUP_TRANSFERABLE);
+      }
+    } else {
+      MOZ_ASSERT(seen.count() == i);  // All objs are distinct up to this point.
+      auto p = seen.lookupForAdd(tObj);
+      if (p) {
+        return reportDataCloneError(JS_SCERR_DUP_TRANSFERABLE);
+      }
+      if (!seen.add(p, tObj)) {
+        seen.clear();  // Fall back to linear scan on OOM.
+      }
     }
 
     if (!transferableObjects.append(tObj)) {
@@ -1455,9 +1491,10 @@ bool JSStructuredCloneWriter::writeArrayBuffer(HandleObject obj) {
                                     obj->maybeUnwrapAs<ArrayBufferObject>());
   JSAutoRealm ar(context(), buffer);
 
-  StructuredDataType type = !buffer->isResizable()
-                                ? SCTAG_ARRAY_BUFFER_OBJECT
-                                : SCTAG_RESIZABLE_ARRAY_BUFFER_OBJECT;
+  StructuredDataType type =
+      buffer->isResizable()   ? SCTAG_RESIZABLE_ARRAY_BUFFER_OBJECT
+      : buffer->isImmutable() ? SCTAG_IMMUTABLE_ARRAY_BUFFER_OBJECT
+                              : SCTAG_ARRAY_BUFFER_OBJECT;
 
   if (!out.writePair(type, 0)) {
     return false;
@@ -2182,13 +2219,6 @@ bool JSStructuredCloneWriter::startWrite(HandleValue v) {
     case ESClass::Arguments:
     case ESClass::Function:
       break;
-
-#ifdef ENABLE_RECORD_TUPLE
-    case ESClass::Record:
-    case ESClass::Tuple:
-      MOZ_CRASH("Record and Tuple are not supported");
-#endif
-
     case ESClass::Other: {
       if (obj->canUnwrapAs<TypedArrayObject>()) {
         return writeTypedArray(obj);
@@ -2318,6 +2348,9 @@ bool JSStructuredCloneWriter::transferOwnership() {
       Rooted<ArrayBufferObject*> arrayBuffer(
           cx, obj->maybeUnwrapAs<ArrayBufferObject>());
       JSAutoRealm ar(cx, arrayBuffer);
+
+      MOZ_ASSERT(!arrayBuffer->isImmutable(),
+                 "Immutable array buffers can't be transferred");
 
       if (arrayBuffer->isDetached()) {
         reportDataCloneError(JS_SCERR_TYPED_ARRAY_DETACHED);
@@ -2813,7 +2846,8 @@ bool JSStructuredCloneReader::readArrayBuffer(StructuredDataType type,
   // length separately to allow larger length values.
   uint64_t nbytes = 0;
   uint64_t maxbytes = 0;
-  if (type == SCTAG_ARRAY_BUFFER_OBJECT) {
+  if (type == SCTAG_ARRAY_BUFFER_OBJECT ||
+      type == SCTAG_IMMUTABLE_ARRAY_BUFFER_OBJECT) {
     if (!in.read(&nbytes)) {
       return false;
     }
@@ -2839,12 +2873,15 @@ bool JSStructuredCloneReader::readArrayBuffer(StructuredDataType type,
   }
 
   JSObject* obj;
-  if (type != SCTAG_RESIZABLE_ARRAY_BUFFER_OBJECT) {
-    MOZ_ASSERT(maxbytes == 0);
-    obj = ArrayBufferObject::createZeroed(context(), size_t(nbytes));
-  } else {
+  if (type == SCTAG_RESIZABLE_ARRAY_BUFFER_OBJECT) {
     obj = ResizableArrayBufferObject::createZeroed(context(), size_t(nbytes),
                                                    size_t(maxbytes));
+  } else if (type == SCTAG_IMMUTABLE_ARRAY_BUFFER_OBJECT) {
+    MOZ_ASSERT(maxbytes == 0);
+    obj = ImmutableArrayBufferObject::createZeroed(context(), size_t(nbytes));
+  } else {
+    MOZ_ASSERT(maxbytes == 0);
+    obj = ArrayBufferObject::createZeroed(context(), size_t(nbytes));
   }
   if (!obj) {
     return false;
@@ -2891,7 +2928,7 @@ bool JSStructuredCloneReader::readSharedArrayBuffer(StructuredDataType type,
   bool isGrowable = type == SCTAG_GROWABLE_SHARED_ARRAY_BUFFER_OBJECT;
 
   SharedArrayRawBuffer* rawbuf = reinterpret_cast<SharedArrayRawBuffer*>(p);
-  MOZ_RELEASE_ASSERT(isGrowable == rawbuf->isGrowable());
+  MOZ_RELEASE_ASSERT(rawbuf->isWasm() || isGrowable == rawbuf->isGrowableJS());
 
   // There's no guarantee that the receiving agent has enabled shared memory
   // even if the transmitting agent has done so.  Ideally we'd check at the
@@ -3229,6 +3266,7 @@ bool JSStructuredCloneReader::startRead(MutableHandleValue vp,
     case SCTAG_ARRAY_BUFFER_OBJECT_V2:
     case SCTAG_ARRAY_BUFFER_OBJECT:
     case SCTAG_RESIZABLE_ARRAY_BUFFER_OBJECT:
+    case SCTAG_IMMUTABLE_ARRAY_BUFFER_OBJECT:
       if (!readArrayBuffer(StructuredDataType(tag), data, vp)) {
         return false;
       }
@@ -3529,7 +3567,8 @@ bool JSStructuredCloneReader::readTransferMap() {
       }
       if (tag != SCTAG_ARRAY_BUFFER_OBJECT_V2 &&
           tag != SCTAG_ARRAY_BUFFER_OBJECT &&
-          tag != SCTAG_RESIZABLE_ARRAY_BUFFER_OBJECT) {
+          tag != SCTAG_RESIZABLE_ARRAY_BUFFER_OBJECT &&
+          tag != SCTAG_IMMUTABLE_ARRAY_BUFFER_OBJECT) {
         ReportDataCloneError(cx, callbacks, JS_SCERR_TRANSFERABLE, closure);
         return false;
       }
@@ -3931,8 +3970,6 @@ bool JSStructuredCloneReader::readObjectField(HandleObject obj,
 
 // Perform the whole recursive reading procedure.
 bool JSStructuredCloneReader::read(MutableHandleValue vp, size_t nbytes) {
-  auto startTime = mozilla::TimeStamp::Now();
-
   if (!readHeader()) {
     return false;
   }
@@ -4077,13 +4114,6 @@ bool JSStructuredCloneReader::read(MutableHandleValue vp, size_t nbytes) {
     return false;
   }
 #endif
-
-  JSRuntime* rt = context()->runtime();
-  rt->metrics().DESERIALIZE_BYTES(nbytes);
-  rt->metrics().DESERIALIZE_ITEMS(numItemsRead);
-  mozilla::TimeDuration elapsed = mozilla::TimeStamp::Now() - startTime;
-  rt->metrics().DESERIALIZE_US(elapsed);
-
   return true;
 }
 

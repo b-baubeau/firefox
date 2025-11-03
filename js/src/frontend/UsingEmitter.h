@@ -6,10 +6,9 @@
 #define frontend_UsingEmitter_h
 
 #include "mozilla/Attributes.h"
-#include "mozilla/Maybe.h"
 
 #include "frontend/TryEmitter.h"
-#include "vm/CompletionKind.h"
+#include "js/UniquePtr.h"
 #include "vm/UsingHint.h"
 
 namespace js::frontend {
@@ -21,7 +20,6 @@ class EmitterScope;
 // use case of this is for disposal related code to special case the handling of
 // disposals in different blocks.
 enum class BlockKind : uint8_t {
-  Switch,
   ForOf,
 
   // Other here refers to any generic block which doesnt require any
@@ -44,7 +42,6 @@ class MOZ_STACK_CLASS DisposalEmitter {
  private:
   BytecodeEmitter* bce_;
   bool hasAsyncDisposables_;
-  CompletionKind initialCompletion_;
 
 #ifdef DEBUG
   // The state of this emitter.
@@ -75,11 +72,8 @@ class MOZ_STACK_CLASS DisposalEmitter {
                                                 unsigned resourcesFromTop = 1);
 
  public:
-  DisposalEmitter(BytecodeEmitter* bce, bool hasAsyncDisposables,
-                  CompletionKind initialCompletion)
-      : bce_(bce),
-        hasAsyncDisposables_(hasAsyncDisposables),
-        initialCompletion_(initialCompletion) {}
+  DisposalEmitter(BytecodeEmitter* bce, bool hasAsyncDisposables)
+      : bce_(bce), hasAsyncDisposables_(hasAsyncDisposables) {}
 
   [[nodiscard]] bool prepareForDisposeCapability();
 
@@ -105,7 +99,7 @@ class MOZ_STACK_CLASS DisposalEmitter {
 //    ue.emitEnd();
 class MOZ_STACK_CLASS UsingEmitter {
  private:
-  mozilla::Maybe<TryEmitter> tryEmitter_;
+  js::UniquePtr<TryEmitter> tryEmitter_;
 
   bool hasAwaitUsing_ = false;
 
@@ -152,9 +146,7 @@ class MOZ_STACK_CLASS UsingEmitter {
 
   [[nodiscard]] bool emitThrowIfException();
 
-  [[nodiscard]] bool emitDisposeResourcesForEnvironment(
-      EmitterScope& es,
-      CompletionKind initialCompletion = CompletionKind::Normal);
+  [[nodiscard]] bool emitDisposeResourcesForEnvironment(EmitterScope& es);
 
  public:
   explicit UsingEmitter(BytecodeEmitter* bce);
@@ -166,8 +158,6 @@ class MOZ_STACK_CLASS UsingEmitter {
   [[nodiscard]] bool prepareForDisposableScopeBody(BlockKind blockKind);
 
   [[nodiscard]] bool prepareForAssignment(UsingHint hint);
-
-  [[nodiscard]] bool emitNonLocalJump(EmitterScope* present);
 
   [[nodiscard]] bool emitEnd();
 };
@@ -237,7 +227,7 @@ class MOZ_STACK_CLASS ForOfDisposalEmitter : protected UsingEmitter {
 class MOZ_STACK_CLASS NonLocalIteratorCloseUsingEmitter
     : protected UsingEmitter {
  private:
-  mozilla::Maybe<TryEmitter> tryClosingIterator_;
+  js::UniquePtr<TryEmitter> tryClosingIterator_;
 
 #ifdef DEBUG
   // The state of this emitter.

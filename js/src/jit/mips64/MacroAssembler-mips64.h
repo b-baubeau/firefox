@@ -21,8 +21,6 @@ enum LiFlags {
 };
 
 struct ImmShiftedTag : public ImmWord {
-  explicit ImmShiftedTag(JSValueShiftedTag shtag) : ImmWord((uintptr_t)shtag) {}
-
   explicit ImmShiftedTag(JSValueType type)
       : ImmWord(uintptr_t(JSValueShiftedTag(JSVAL_TYPE_TO_SHIFTED_TAG(type)))) {
   }
@@ -110,10 +108,15 @@ class MacroAssemblerMIPS64 : public MacroAssemblerMIPSShared {
   FaultingCodeOffset ma_store(Register data, Address address,
                               LoadStoreSize size = SizeWord,
                               LoadStoreExtension extension = SignExtend);
-
+  void ma_store(ImmWord imm, const BaseIndex& dest,
+                LoadStoreSize size = SizeWord,
+                LoadStoreExtension extension = SignExtend);
+  void ma_store(ImmWord imm, Address address, LoadStoreSize size = SizeWord,
+                LoadStoreExtension extension = SignExtend);
   // arithmetic based ops
   // add
   void ma_daddu(Register rd, Register rs, Imm32 imm);
+  void ma_daddu(Register rd, Register rs, ImmWord imm);
   void ma_daddu(Register rd, Register rs);
   void ma_daddu(Register rd, Imm32 imm);
   void ma_add32TestOverflow(Register rd, Register rs, Register rt,
@@ -132,8 +135,15 @@ class MacroAssemblerMIPS64 : public MacroAssemblerMIPSShared {
                           Label* overflow);
   void ma_addPtrTestCarry(Condition cond, Register rd, Register rs, ImmWord imm,
                           Label* overflow);
+  void ma_addPtrTestSigned(Condition cond, Register rd, Register rj,
+                           Register rk, Label* taken);
+  void ma_addPtrTestSigned(Condition cond, Register rd, Register rj, Imm32 imm,
+                           Label* taken);
+  void ma_addPtrTestSigned(Condition cond, Register rd, Register rj,
+                           ImmWord imm, Label* taken);
   // subtract
   void ma_dsubu(Register rd, Register rs, Imm32 imm);
+  void ma_dsubu(Register rd, Register rs, ImmWord imm);
   void ma_dsubu(Register rd, Register rs);
   void ma_dsubu(Register rd, Imm32 imm);
   void ma_sub32TestOverflow(Register rd, Register rs, Register rt,
@@ -144,7 +154,8 @@ class MacroAssemblerMIPS64 : public MacroAssemblerMIPSShared {
                              Label* overflow);
 
   // multiplies.  For now, there are only few that we care about.
-  void ma_dmult(Register rs, Imm32 imm);
+  void ma_dmulu(Register rd, Register rs, Register rt);
+  void ma_dmulu(Register rd, Register rs, ImmWord imm);
   void ma_mulPtrTestOverflow(Register rd, Register rs, Register rt,
                              Label* overflow);
 
@@ -187,6 +198,7 @@ class MacroAssemblerMIPS64 : public MacroAssemblerMIPSShared {
 
   void ma_cmp_set(Register dst, Register lhs, ImmWord imm, Condition c);
   void ma_cmp_set(Register dst, Register lhs, ImmPtr imm, Condition c);
+  void ma_cmp_set(Register dst, Register lhs, ImmGCPtr imm, Condition c);
   void ma_cmp_set(Register dst, Address address, Register rhs, Condition c);
   void ma_cmp_set(Register dst, Address address, ImmWord imm, Condition c);
   void ma_cmp_set(Register dst, Address address, Imm32 imm, Condition c);
@@ -248,12 +260,24 @@ class MacroAssemblerMIPS64Compat : public MacroAssemblerMIPS64 {
   void movq(Register rs, Register rd);
 
   void computeScaledAddress(const BaseIndex& address, Register dest);
+  void computeScaledAddress32(const BaseIndex& address, Register dest);
 
   void computeEffectiveAddress(const Address& address, Register dest) {
     ma_daddu(dest, address.base, Imm32(address.offset));
   }
 
   void computeEffectiveAddress(const BaseIndex& address, Register dest);
+
+  void computeEffectiveAddress32(const Address& address, Register dest) {
+    ma_addu(dest, address.base, Imm32(address.offset));
+  }
+
+  void computeEffectiveAddress32(const BaseIndex& address, Register dest) {
+    computeScaledAddress32(address, dest);
+    if (address.offset) {
+      ma_addu(dest, dest, Imm32(address.offset));
+    }
+  }
 
   void j(Label* dest) { ma_b(dest); }
 
@@ -267,15 +291,15 @@ class MacroAssemblerMIPS64Compat : public MacroAssemblerMIPS64 {
   void mov(Address src, Register dest) { MOZ_CRASH("NYI-IC"); }
 
   void writeDataRelocation(const Value& val) {
+    MOZ_ASSERT(val.isGCThing(), "only called for gc-things");
+
     // Raw GC pointer relocations and Value relocations both end up in
     // TraceOneDataRelocation.
-    if (val.isGCThing()) {
-      gc::Cell* cell = val.toGCThing();
-      if (cell && gc::IsInsideNursery(cell)) {
-        embedsNurseryPointers_ = true;
-      }
-      dataRelocations_.writeUnsigned(currentOffset());
+    gc::Cell* cell = val.toGCThing();
+    if (cell && gc::IsInsideNursery(cell)) {
+      embedsNurseryPointers_ = true;
     }
+    dataRelocations_.writeUnsigned(currentOffset());
   }
 
   void branch(JitCode* c) {
@@ -290,10 +314,11 @@ class MacroAssemblerMIPS64Compat : public MacroAssemblerMIPS64 {
     as_nop();
   }
   void nop() { as_nop(); }
-  void ret() {
+  BufferOffset ret() {
     ma_pop(ra);
-    as_jr(ra);
+    BufferOffset offset = as_jr(ra);
     as_nop();
+    return offset;
   }
   inline void retn(Imm32 n);
   void push(Imm32 imm) {
@@ -413,16 +438,8 @@ class MacroAssemblerMIPS64Compat : public MacroAssemblerMIPS64 {
       return;
     }
     MOZ_ASSERT(ScratchRegister != src);
-    mov(ImmWord(JSVAL_TYPE_TO_SHIFTED_TAG(type)), ScratchRegister);
+    mov(ImmShiftedTag(type), ScratchRegister);
     as_xor(dest, src, ScratchRegister);
-  }
-
-  template <typename T>
-  void unboxObjectOrNull(const T& src, Register dest) {
-    unboxNonDouble(src, dest, JSVAL_TYPE_OBJECT);
-    static_assert(JS::detail::ValueObjectOrNullBit ==
-                  (uint64_t(0x8) << JSVAL_TAG_SHIFT));
-    ma_dins(dest, zero, Imm32(JSVAL_TAG_SHIFT + 3), Imm32(1));
   }
 
   void unboxGCThingForGCBarrier(const Address& src, Register dest) {
@@ -497,6 +514,7 @@ class MacroAssemblerMIPS64Compat : public MacroAssemblerMIPS64 {
   // boxing code
   void boxDouble(FloatRegister src, const ValueOperand& dest, FloatRegister);
   void boxNonDouble(JSValueType type, Register src, const ValueOperand& dest);
+  void boxNonDouble(Register type, Register src, const ValueOperand& dest);
 
   // Extended unboxing API. If the payload is already in a register, returns
   // that register. Otherwise, provides a move to the given scratch register,
@@ -558,51 +576,6 @@ class MacroAssemblerMIPS64Compat : public MacroAssemblerMIPS64 {
     }
   }
 
-  void storeUnboxedPayload(ValueOperand value, BaseIndex address, size_t nbytes,
-                           JSValueType type) {
-    switch (nbytes) {
-      case 8:
-        if (type == JSVAL_TYPE_OBJECT) {
-          unboxObjectOrNull(value, SecondScratchReg);
-        } else {
-          unboxNonDouble(value, SecondScratchReg, type);
-        }
-        computeEffectiveAddress(address, ScratchRegister);
-        as_sd(SecondScratchReg, ScratchRegister, 0);
-        return;
-      case 4:
-        store32(value.valueReg(), address);
-        return;
-      case 1:
-        store8(value.valueReg(), address);
-        return;
-      default:
-        MOZ_CRASH("Bad payload width");
-    }
-  }
-
-  void storeUnboxedPayload(ValueOperand value, Address address, size_t nbytes,
-                           JSValueType type) {
-    switch (nbytes) {
-      case 8:
-        if (type == JSVAL_TYPE_OBJECT) {
-          unboxObjectOrNull(value, SecondScratchReg);
-        } else {
-          unboxNonDouble(value, SecondScratchReg, type);
-        }
-        storePtr(SecondScratchReg, address);
-        return;
-      case 4:
-        store32(value.valueReg(), address);
-        return;
-      case 1:
-        store8(value.valueReg(), address);
-        return;
-      default:
-        MOZ_CRASH("Bad payload width");
-    }
-  }
-
   void boxValue(JSValueType type, Register src, Register dest) {
     MOZ_ASSERT(src != dest);
 
@@ -615,6 +588,7 @@ class MacroAssemblerMIPS64Compat : public MacroAssemblerMIPS64 {
       ma_dins(dest, src, Imm32(0), Imm32(JSVAL_TAG_SHIFT));
     }
   }
+  void boxValue(Register type, Register src, Register dest);
 
   void storeValue(ValueOperand val, Operand dst);
   void storeValue(ValueOperand val, const BaseIndex& dest);

@@ -41,7 +41,7 @@ class nsSHistory : public mozilla::LinkedListElement<nsSHistory>,
    public:
     explicit HistoryTracker(nsSHistory* aSHistory, uint32_t aTimeout,
                             nsIEventTarget* aEventTarget)
-        : nsExpirationTracker(1000 * aTimeout / 2, "HistoryTracker",
+        : nsExpirationTracker(1000 * aTimeout / 2, "HistoryTracker"_ns,
                               aEventTarget) {
       MOZ_ASSERT(aSHistory);
       mSHistory = aSHistory;
@@ -135,6 +135,10 @@ class nsSHistory : public mozilla::LinkedListElement<nsSHistory>,
   // works for the root entries. It will do nothing for non-root entries.
   static void WalkContiguousEntries(
       nsISHEntry* aEntry, const std::function<void(nsISHEntry*)>& aCallback);
+  // Same as above, but calls aCallback on the entries in their history order.
+  // Will stop walking when `aCallback` returns false.
+  static void WalkContiguousEntriesInOrder(
+      nsISHEntry* aEntry, const std::function<bool(nsISHEntry*)>& aCallback);
 
   nsTArray<nsCOMPtr<nsISHEntry>>& Entries() { return mEntries; }
 
@@ -156,7 +160,11 @@ class nsSHistory : public mozilla::LinkedListElement<nsSHistory>,
   };
 
   MOZ_CAN_RUN_SCRIPT
-  static void LoadURIs(nsTArray<LoadEntryResult>& aLoadResults);
+  static void LoadURIs(
+      nsTArray<LoadEntryResult>& aLoadResults,
+      const std::function<void(nsresult)>& aResolver = [](auto) {},
+      mozilla::dom::BrowsingContext* aTraversable = nullptr);
+
   MOZ_CAN_RUN_SCRIPT
   static void LoadURIOrBFCache(LoadEntryResult& aLoadEntry);
 
@@ -186,7 +194,6 @@ class nsSHistory : public mozilla::LinkedListElement<nsSHistory>,
     uint64_t newID = aRootBC ? aRootBC->Id() : 0;
     if (mRootBC != newID) {
       mRootBC = newID;
-      UpdateRootBrowsingContextState(aRootBC);
     }
   }
 
@@ -195,13 +202,6 @@ class nsSHistory : public mozilla::LinkedListElement<nsSHistory>,
     // valid, it indicates the loading was triggered by a history load, and
     // we should replace the entry at requested index instead.
     return mRequestedIndex == -1 ? mIndex : mRequestedIndex;
-  }
-
-  // Update the root browsing context state when adding, removing or
-  // replacing entries.
-  void UpdateRootBrowsingContextState() {
-    RefPtr<mozilla::dom::BrowsingContext> rootBC(GetBrowsingContext());
-    UpdateRootBrowsingContextState(rootBC);
   }
 
   void GetEpoch(uint64_t& aEpoch,
@@ -224,9 +224,6 @@ class nsSHistory : public mozilla::LinkedListElement<nsSHistory>,
 
  private:
   friend class nsSHistoryObserver;
-
-  void UpdateRootBrowsingContextState(
-      mozilla::dom::BrowsingContext* aBrowsingContext);
 
   bool LoadDifferingEntries(nsISHEntry* aPrevEntry, nsISHEntry* aNextEntry,
                             mozilla::dom::BrowsingContext* aParent,
@@ -252,7 +249,11 @@ class nsSHistory : public mozilla::LinkedListElement<nsSHistory>,
   // Evict content viewers in this window which don't lie in the "safe" range
   // around aIndex.
   virtual void EvictOutOfRangeWindowDocumentViewers(int32_t aIndex);
+
+ public:
   void EvictDocumentViewerForEntry(nsISHEntry* aEntry);
+
+ private:
   static void GloballyEvictDocumentViewers();
   static void GloballyEvictAllDocumentViewers();
 

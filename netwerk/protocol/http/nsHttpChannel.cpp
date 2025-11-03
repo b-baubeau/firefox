@@ -11,8 +11,13 @@
 
 #include "mozilla/ScopeExit.h"
 #include "mozilla/Sprintf.h"
+#include "mozilla/Try.h"
 #include "mozilla/dom/nsCSPContext.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/dom/NavigatorLogin.h"
+#include "mozilla/glean/AntitrackingMetrics.h"
+#include "mozilla/glean/NetwerkMetrics.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
+#include "mozilla/net/CookieServiceParent.h"
 #include "mozilla/StoragePrincipalHelper.h"
 
 #include "nsCOMPtr.h"
@@ -26,6 +31,7 @@
 #include "nsICacheStorageService.h"
 #include "nsICacheStorage.h"
 #include "nsICacheEntry.h"
+#include "nsICookieNotification.h"
 #include "nsICryptoHash.h"
 #include "nsIEffectiveTLDService.h"
 #include "nsIHttpHeaderVisitor.h"
@@ -63,7 +69,9 @@
 #include "mozilla/DebugOnly.h"
 #include "mozilla/PerfStats.h"
 #include "mozilla/ProfilerLabels.h"
+#include "mozilla/FlowMarkers.h"
 #include "mozilla/Components.h"
+#include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/StaticPrefs_privacy.h"
 #include "mozilla/StaticPrefs_security.h"
@@ -72,6 +80,7 @@
 #include "nsContentUtils.h"
 #include "nsContentSecurityManager.h"
 #include "nsIClassOfService.h"
+#include "CookieService.h"
 #include "nsIPrincipal.h"
 #include "nsIScriptError.h"
 #include "nsIScriptSecurityManager.h"
@@ -88,14 +97,15 @@
 #include "nsISocketTransport.h"
 #include "nsIStreamConverterService.h"
 #include "nsISiteSecurityService.h"
+#include "nsIURIMutator.h"
 #include "nsString.h"
 #include "nsStringStream.h"
 #include "mozilla/dom/PerformanceStorage.h"
 #include "mozilla/dom/ReferrerInfo.h"
+#include "mozilla/glean/DomSecurityMetrics.h"
 #include "mozilla/Telemetry.h"
 #include "AlternateServices.h"
 #include "NetworkMarker.h"
-#include "nsIHttpPushListener.h"
 #include "nsIDNSRecord.h"
 #include "mozilla/dom/Document.h"
 #include "nsICompressConvStats.h"
@@ -127,6 +137,7 @@
 #include "mozilla/net/SocketProcessParent.h"
 #include "mozilla/dom/SecFetch.h"
 #include "mozilla/net/TRRService.h"
+#include "LNAPermissionRequest.h"
 #include "nsUnknownDecoder.h"
 #ifdef XP_WIN
 #  include "HttpWinUtils.h"
@@ -179,8 +190,28 @@ enum ChannelDisposition {
   kHttpsNetLateFail = 12
 };
 
-void AccumulateCacheHitTelemetry(CacheDisposition hitOrMiss,
-                                 nsIChannel* aChannel) {
+static nsLiteralCString CacheDispositionToTelemetryLabel(
+    nsICacheInfoChannel::CacheDisposition hitOrMiss) {
+  switch (hitOrMiss) {
+    case nsICacheInfoChannel::kCacheUnresolved:
+      return "Unresolved"_ns;
+    case nsICacheInfoChannel::kCacheHit:
+      return "Hit"_ns;
+    case nsICacheInfoChannel::kCacheHitViaReval:
+      return "HitViaReval"_ns;
+    case nsICacheInfoChannel::kCacheMissedViaReval:
+      return "MissedViaReval"_ns;
+    case nsICacheInfoChannel::kCacheMissed:
+      return "Missed"_ns;
+    case nsICacheInfoChannel::kCacheUnknown:
+      return "Unknown"_ns;
+    default:
+      return "Invalid"_ns;
+  }
+}
+
+void AccumulateCacheHitTelemetry(
+    nsICacheInfoChannel::CacheDisposition hitOrMiss, nsIChannel* aChannel) {
   nsCString key("UNKNOWN");
 
   nsCOMPtr<nsILoadInfo> loadInfo = aChannel->LoadInfo();
@@ -208,31 +239,9 @@ void AccumulateCacheHitTelemetry(CacheDisposition hitOrMiss,
     }
   }
 
-  Telemetry::LABELS_HTTP_CACHE_DISPOSITION_3 label =
-      Telemetry::LABELS_HTTP_CACHE_DISPOSITION_3::Unresolved;
-  switch (hitOrMiss) {
-    case kCacheUnresolved:
-      label = Telemetry::LABELS_HTTP_CACHE_DISPOSITION_3::Unresolved;
-      break;
-    case kCacheHit:
-      label = Telemetry::LABELS_HTTP_CACHE_DISPOSITION_3::Hit;
-      break;
-    case kCacheHitViaReval:
-      label = Telemetry::LABELS_HTTP_CACHE_DISPOSITION_3::HitViaReval;
-      break;
-    case kCacheMissedViaReval:
-      label = Telemetry::LABELS_HTTP_CACHE_DISPOSITION_3::MissedViaReval;
-      break;
-    case kCacheMissed:
-      label = Telemetry::LABELS_HTTP_CACHE_DISPOSITION_3::Missed;
-      break;
-    case kCacheUnknown:
-      label = Telemetry::LABELS_HTTP_CACHE_DISPOSITION_3::Unknown;
-      break;
-  }
-
-  Telemetry::AccumulateCategoricalKeyed(key, label);
-  Telemetry::AccumulateCategoricalKeyed("ALL"_ns, label);
+  nsLiteralCString label = CacheDispositionToTelemetryLabel(hitOrMiss);
+  glean::http::cache_disposition.Get(key, label).Add();
+  glean::http::cache_disposition.Get("ALL"_ns, label).Add();
 }
 
 // Computes and returns a SHA1 hash of the input buffer. The input buffer
@@ -275,6 +284,129 @@ class CookieVisitor final {
  private:
   nsTArray<nsCString> mCookieHeaders;
 };
+
+class CookieObserver final : public nsIObserver,
+                             public nsSupportsWeakReference {
+ public:
+  NS_DECL_ISUPPORTS
+  NS_DECL_NSIOBSERVER
+
+  static already_AddRefed<CookieObserver> Create(bool aPrivateBrowsing);
+
+  void StealChanges(nsTArray<CookieChange>& aChanges) {
+    aChanges.SwapElements(mChanges);
+  }
+
+ private:
+  CookieObserver() = default;
+  ~CookieObserver() = default;
+
+  nsTArray<CookieChange> mChanges;
+};
+
+NS_IMPL_ISUPPORTS(CookieObserver, nsIObserver, nsISupportsWeakReference)
+
+// static
+already_AddRefed<CookieObserver> CookieObserver::Create(bool aPrivateBrowsing) {
+  MOZ_ASSERT(NS_IsMainThread());
+
+  RefPtr<CookieObserver> observer = new CookieObserver();
+
+  nsCOMPtr<nsIObserverService> os = mozilla::services::GetObserverService();
+  if (NS_WARN_IF(!os)) {
+    return nullptr;
+  }
+
+  nsresult rv = os->AddObserver(
+      observer, aPrivateBrowsing ? "private-cookie-changed" : "cookie-changed",
+      true);
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    return nullptr;
+  }
+
+  return observer.forget();
+}
+
+NS_IMETHODIMP
+CookieObserver::Observe(nsISupports* aSubject, const char* aTopic,
+                        const char16_t* aData) {
+  MOZ_ASSERT(NS_IsMainThread());
+
+  nsCOMPtr<nsICookieNotification> notification = do_QueryInterface(aSubject);
+  NS_ENSURE_TRUE(notification, NS_ERROR_FAILURE);
+
+  nsCOMPtr<nsICookie> xpcCookie;
+  nsresult rv = notification->GetCookie(getter_AddRefs(xpcCookie));
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    return rv;
+  }
+
+  if (!xpcCookie) {
+    return NS_OK;
+  }
+
+  const Cookie& cookie = xpcCookie->AsCookie();
+
+  nsICookieNotification::Action action = notification->GetAction();
+
+  switch (action) {
+    case nsICookieNotification::COOKIE_DELETED:
+      mChanges.AppendElement(CookieChange{/* added */ false, cookie.ToIPC(),
+                                          cookie.OriginAttributesRef()});
+      break;
+
+    case nsICookieNotification::COOKIE_ADDED:
+      [[fallthrough]];
+    case nsICookieNotification::COOKIE_CHANGED:
+      mChanges.AppendElement(CookieChange{/* added */ true, cookie.ToIPC(),
+                                          cookie.OriginAttributesRef()});
+      break;
+
+    default:
+      // We don't care about other actions because none of them can be
+      // triggered by the Set-Cookie header.
+      break;
+  }
+
+  return NS_OK;
+}
+
+void MaybeInitializeCookieProcessingGuard(
+    nsHttpChannel* aChannel, CookieServiceParent::CookieProcessingGuard& aGuard,
+    RefPtr<CookieObserver>& aCookieObserver,
+    RefPtr<HttpChannelParent>& aHttpChannelParent, uint32_t aHttpStatus) {
+  nsCOMPtr<nsIParentChannel> parentChannel;
+  NS_QueryNotificationCallbacks(aChannel, parentChannel);
+  aHttpChannelParent = do_QueryObject(parentChannel);
+  if (!aHttpChannelParent) {
+    return;
+  }
+
+  aCookieObserver = CookieObserver::Create(NS_UsePrivateBrowsing(aChannel));
+
+  PNeckoParent* neckoParent = aHttpChannelParent->Manager();
+  if (!neckoParent) {
+    return;
+  }
+
+  PCookieServiceParent* csParent =
+      LoneManagedOrNullAsserts(neckoParent->ManagedPCookieServiceParent());
+  CookieServiceParent* cookieServiceParent =
+      static_cast<CookieServiceParent*>(csParent);
+  if (!cookieServiceParent) {
+    return;
+  }
+
+  // on redirect we don't want to use processing guard
+  // because it will prevent cookies from being set in the
+  // content process that originated the request
+  if (nsHttpChannel::IsRedirectStatus(aHttpStatus)) {
+    return;
+  }
+
+  aGuard.Initialize(cookieServiceParent);
+}
+
 }  // unnamed namespace
 
 // We only treat 3xx responses as redirects if they have a Location header and
@@ -348,6 +480,8 @@ nsHttpChannel::nsHttpChannel() : HttpAsyncAborter<nsHttpChannel>(this) {
 }
 
 nsHttpChannel::~nsHttpChannel() {
+  PROFILER_MARKER("~nsHttpChannel", NETWORK, {}, TerminatingFlowMarker,
+                  Flow::FromPointer(this));
   LOG(("Destroying nsHttpChannel [this=%p, nsIChannel=%p]\n", this,
        static_cast<nsIChannel*>(this)));
 
@@ -403,12 +537,9 @@ void nsHttpChannel::ReleaseMainThreadOnlyReferences() {
 
 nsresult nsHttpChannel::Init(nsIURI* uri, uint32_t caps, nsProxyInfo* proxyInfo,
                              uint32_t proxyResolveFlags, nsIURI* proxyURI,
-                             uint64_t channelId,
-                             ExtContentPolicyType aContentPolicyType,
-                             nsILoadInfo* aLoadInfo) {
-  nsresult rv =
-      HttpBaseChannel::Init(uri, caps, proxyInfo, proxyResolveFlags, proxyURI,
-                            channelId, aContentPolicyType, aLoadInfo);
+                             uint64_t channelId, nsILoadInfo* aLoadInfo) {
+  nsresult rv = HttpBaseChannel::Init(uri, caps, proxyInfo, proxyResolveFlags,
+                                      proxyURI, channelId, aLoadInfo);
   if (NS_FAILED(rv)) return rv;
 
   LOG1(("nsHttpChannel::Init [this=%p]\n", this));
@@ -451,13 +582,58 @@ nsHttpChannel::LogMimeTypeMismatch(const nsACString& aMessageName,
 // nsHttpChannel <private>
 //-----------------------------------------------------------------------------
 
+void nsHttpChannel::AddStorageAccessHeadersToRequest() {
+  if (!StaticPrefs::dom_storage_access_enabled() ||
+      !StaticPrefs::dom_storage_access_headers_enabled()) {
+    return;
+  }
+
+  // check if request is eligible for storage-access
+  uint32_t cookiePolicy = 0;
+  if (mLoadInfo->GetCookiePolicy(&cookiePolicy) != NS_OK) {
+    return;
+  }
+  if (cookiePolicy != nsILoadInfo::SEC_COOKIES_INCLUDE) {
+    return;
+  }
+
+  // check whether we have storage-access permission set in channel
+  nsILoadInfo::StoragePermissionState storageAccess =
+      AntiTrackingUtils::GetStoragePermissionStateInParent(this);
+
+  switch (storageAccess) {
+    case nsILoadInfo::HasStoragePermission:
+    case nsILoadInfo::StoragePermissionAllowListed:
+      SetRequestHeader(nsHttp::Sec_Fetch_Storage_Access.val(), "active"_ns,
+                       false);
+      break;
+    case nsILoadInfo::InactiveStoragePermission:
+      SetRequestHeader(nsHttp::Sec_Fetch_Storage_Access.val(), "inactive"_ns,
+                       false);
+      break;
+    case nsILoadInfo::DisabledStoragePermission:
+      SetRequestHeader(nsHttp::Sec_Fetch_Storage_Access.val(), "none"_ns,
+                       false);
+      break;
+    case nsILoadInfo::NoStoragePermission:
+      break;
+  }
+}
+
 nsresult nsHttpChannel::PrepareToConnect() {
   LOG(("nsHttpChannel::PrepareToConnect [this=%p]\n", this));
 
   // notify "http-on-modify-request-before-cookies" observers
   gHttpHandler->OnModifyRequestBeforeCookies(this);
 
-  AddCookiesToRequest();
+  if (mStaleRevalidation) {
+    // This is a revalidating channel.
+    // The cookies (user set cookies + cookies from the cookeservice) are
+    // already copied to the request headers when opening this channel in
+    // PerformBackgroundCacheRevalidationNow().
+  } else {
+    AddCookiesToRequest();
+  }
 
 #if defined(XP_WIN) || defined(XP_MACOSX)
 
@@ -1060,13 +1236,29 @@ nsresult nsHttpChannel::HandleOverrideResponse() {
     return AsyncCall(&nsHttpChannel::HandleAsyncRedirect);
   }
 
-  // Handle Set-Cookie headers as if the response was from networking.
-  CookieVisitor cookieVisitor(mResponseHead.get());
-  SetCookieHeaders(cookieVisitor.CookieHeaders());
-  nsCOMPtr<nsIParentChannel> parentChannel;
-  NS_QueryNotificationCallbacks(this, parentChannel);
-  if (RefPtr<HttpChannelParent> httpParent = do_QueryObject(parentChannel)) {
-    httpParent->SetCookieHeaders(cookieVisitor.CookieHeaders());
+  // This block parses the cookie header, collects any cookie changes,
+  // and sends them to the parent actor.
+  {
+    RefPtr<HttpChannelParent> httpParent;
+    RefPtr<CookieObserver> cookieObserver;
+
+    CookieServiceParent::CookieProcessingGuard cookieProcessingGuard;
+    MaybeInitializeCookieProcessingGuard(
+        this, cookieProcessingGuard, cookieObserver, httpParent, statusCode);
+
+    // Handle Set-Cookie headers as if the response was from networking.
+    CookieVisitor cookieVisitor(mResponseHead.get());
+    SetCookieHeaders(cookieVisitor.CookieHeaders());
+
+    if (cookieObserver) {
+      nsTArray<CookieChange> cookieChanges;
+      cookieObserver->StealChanges(cookieChanges);
+
+      if (!cookieChanges.IsEmpty()) {
+        MOZ_ASSERT(httpParent);
+        httpParent->SetCookieChanges(std::move(cookieChanges));
+      }
+    }
   }
 
   rv = ProcessSecurityHeaders();
@@ -1185,6 +1377,8 @@ nsresult nsHttpChannel::ConnectOnTailUnblock() {
   nsresult rv;
 
   LOG(("nsHttpChannel::ConnectOnTailUnblock [this=%p]\n", this));
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::ConnectOnTailUnblock", NETWORK,
+                            Flow::FromPointer(this));
 
   // Consider opening a TCP connection right away.
   SpeculativeConnect();
@@ -1224,8 +1418,9 @@ nsresult nsHttpChannel::ConnectOnTailUnblock() {
                                 mIgnoreCacheEntry)) {
     // We won't send the conditional request because the unconditional
     // request was already sent (see bug 1377223).
-    AccumulateCategorical(
-        Telemetry::LABELS_NETWORK_RACE_CACHE_VALIDATION::NotSent);
+    glean::network::race_cache_validation
+        .EnumGet(glean::network::RaceCacheValidationLabel::eNotsent)
+        .Add();
   }
 
   // When racing, if OnCacheEntryAvailable is called before AsyncOpenURI
@@ -1242,6 +1437,8 @@ nsresult nsHttpChannel::ConnectOnTailUnblock() {
 nsresult nsHttpChannel::ContinueConnect() {
   // If we need to start a CORS preflight, do it now!
   // Note that it is important to do this before the early returns below.
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::ContinueConnect", NETWORK,
+                            Flow::FromPointer(this));
   if (!LoadIsCorsPreflightDone() && LoadRequireCORSPreflight()) {
     MOZ_ASSERT(!mPreflightChannel);
     nsresult rv = nsCORSListenerProxy::StartCORSPreflight(
@@ -1438,7 +1635,7 @@ void nsHttpChannel::SpeculativeConnect() {
       mCaps & (NS_HTTP_DISALLOW_SPDY | NS_HTTP_TRR_MODE_MASK |
                NS_HTTP_DISABLE_IPV4 | NS_HTTP_DISABLE_IPV6 |
                NS_HTTP_DISALLOW_HTTP3 | NS_HTTP_REFRESH_DNS),
-      gHttpHandler->EchConfigEnabled() && httpsRRAllowed);
+      nsHttpHandler::EchConfigEnabled() && httpsRRAllowed);
 }
 
 void nsHttpChannel::DoNotifyListenerCleanup() {
@@ -1772,6 +1969,67 @@ nsresult nsHttpChannel::SetupChannelForTransaction() {
   return NS_OK;
 }
 
+// Updates mLNAPermission members based on existing permission and tracking
+// flags in load info
+LNAPermission nsHttpChannel::UpdateLocalNetworkAccessPermissions(
+    const nsACString& aPermissionType) {
+  // We should arrive at this point after LNA has been detected at the
+  // transaction layer and has errored
+
+  MOZ_ASSERT(aPermissionType == LOCAL_HOST_PERMISSION_KEY ||
+             aPermissionType == LOCAL_NETWORK_PERMISSION_KEY);
+  LNAPermission userPerms = aPermissionType == LOCAL_HOST_PERMISSION_KEY
+                                ? mLNAPermission.mLocalHostPermission
+                                : mLNAPermission.mLocalNetworkPermission;
+
+  if (NS_WARN_IF(userPerms != LNAPermission::Pending)) {
+    // Unexpected condition, we should not hit this case
+    MOZ_ASSERT(false,
+               "UpdateLocalNetworkAccessPermissions called with non-pending "
+               "permission");
+    return userPerms;
+  }
+
+  MOZ_ASSERT(mLoadInfo->TriggeringPrincipal(), "need triggering principal");
+
+  // Step 1. Check for  Existing Allow or Deny permission
+  if (nsContentUtils::IsExactSitePermAllow(mLoadInfo->TriggeringPrincipal(),
+                                           aPermissionType)) {
+    userPerms = LNAPermission::Granted;
+    return userPerms;
+  }
+
+  if (nsContentUtils::IsExactSitePermDeny(mLoadInfo->TriggeringPrincipal(),
+                                          aPermissionType)) {
+    userPerms = LNAPermission::Denied;
+    return userPerms;
+  }
+
+  // Step 2.If this is from third Party Tracker, just block
+  uint32_t flags = 0;
+  using CF = nsIClassifiedChannel::ClassificationFlags;
+  if (StaticPrefs::network_lna_block_trackers() &&
+      NS_SUCCEEDED(
+          mLoadInfo->GetTriggeringThirdPartyClassificationFlags(&flags)) &&
+      (flags & (CF::CLASSIFIED_ANY_BASIC_TRACKING |
+                CF::CLASSIFIED_ANY_SOCIAL_TRACKING)) != 0) {
+    userPerms = LNAPermission::Denied;
+    return userPerms;
+  }
+
+  // Step 3
+  // could not determine the permission, lets prompt user
+  // for permission if lna blocking is enabled
+  if (StaticPrefs::network_lna_blocking()) {
+    return userPerms;
+  }
+
+  // we dont have reasons to block the request so we allow this LNA request
+  // Ideally we should not hit this case once the feature is fully shipped
+  userPerms = LNAPermission::Granted;
+  return userPerms;
+}
+
 nsresult nsHttpChannel::InitTransaction() {
   nsresult rv;
   // create wrapper for this channel's notification callbacks
@@ -1825,27 +2083,6 @@ nsresult nsHttpChannel::InitTransaction() {
   // nsIHttpActivityObserver.
   gHttpHandler->AddHttpChannel(mChannelId, ToSupports(this));
 
-  nsCOMPtr<nsIHttpPushListener> pushListener;
-  NS_QueryNotificationCallbacks(mCallbacks, mLoadGroup,
-                                NS_GET_IID(nsIHttpPushListener),
-                                getter_AddRefs(pushListener));
-  HttpTransactionShell::OnPushCallback pushCallback = nullptr;
-  if (pushListener) {
-    mCaps |= NS_HTTP_ONPUSH_LISTENER;
-    nsWeakPtr weakPtrThis(
-        do_GetWeakReference(static_cast<nsIHttpChannel*>(this)));
-    pushCallback = [weakPtrThis](uint32_t aPushedStreamId,
-                                 const nsACString& aUrl,
-                                 const nsACString& aRequestString,
-                                 HttpTransactionShell* aTransaction) {
-      if (nsCOMPtr<nsIHttpChannel> channel = do_QueryReferent(weakPtrThis)) {
-        return static_cast<nsHttpChannel*>(channel.get())
-            ->OnPush(aPushedStreamId, aUrl, aRequestString, aTransaction);
-      }
-      return NS_ERROR_NOT_AVAILABLE;
-    };
-  }
-
   EnsureBrowserId();
   EnsureRequestContext();
 
@@ -1859,13 +2096,36 @@ nsresult nsHttpChannel::InitTransaction() {
     };
   }
   mTransaction->SetIsForWebTransport(!!mWebTransportSessionEventListener);
+
+  RefPtr<mozilla::dom::BrowsingContext> bc;
+  mLoadInfo->GetBrowsingContext(getter_AddRefs(bc));
+
+  nsILoadInfo::IPAddressSpace parentAddressSpace =
+      nsILoadInfo::IPAddressSpace::Unknown;
+  if (!bc) {
+    parentAddressSpace = mLoadInfo->GetParentIpAddressSpace();
+  } else {
+    parentAddressSpace = bc->GetCurrentIPAddressSpace();
+  }
+
+  // Check if this is a top-level navigation load and grant LNA permissions
+  // to skip local network access verification for navigational loads
+  if (mLoadInfo && StaticPrefs::network_lna_allow_top_level_navigation()) {
+    ExtContentPolicyType contentPolicyType =
+        mLoadInfo->GetExternalContentPolicyType();
+    if (contentPolicyType == ExtContentPolicy::TYPE_DOCUMENT) {
+      // Grant permissions for top-level navigation loads
+      mLNAPermission.mLocalHostPermission = LNAPermission::Granted;
+      mLNAPermission.mLocalNetworkPermission = LNAPermission::Granted;
+    }
+  }
+
   rv = mTransaction->Init(
       mCaps, mConnectionInfo, &mRequestHead, mUploadStream, mReqContentLength,
       LoadUploadStreamHasHeaders(), GetCurrentSerialEventTarget(), callbacks,
       this, mBrowserId, category, mRequestContext, mClassOfService,
       mInitialRwin, LoadResponseTimeoutEnabled(), mChannelId,
-      std::move(observer), std::move(pushCallback), mTransWithPushedStream,
-      mPushedStreamId);
+      std::move(observer), parentAddressSpace, mLNAPermission);
   if (NS_FAILED(rv)) {
     mTransaction = nullptr;
     return rv;
@@ -2447,7 +2707,7 @@ void nsHttpChannel::ProcessSSLInformation() {
   }
 }
 
-void nsHttpChannel::ProcessAltService() {
+void nsHttpChannel::ProcessAltService(nsHttpConnectionInfo* aTransConnInfo) {
   // e.g. Alt-Svc: h2=":443"; ma=60
   // e.g. Alt-Svc: h2="otherhost:443"
   // Alt-Svc       = 1#( alternative *( OWS ";" OWS parameter ) )
@@ -2516,12 +2776,13 @@ void nsHttpChannel::ProcessAltService() {
         this, originAttributes);
   }
 
-  AltSvcMapping::ProcessHeader(
-      altSvc, scheme, originHost, originPort, mUsername, mPrivateBrowsing,
-      callbacks, proxyInfo, mCaps & NS_HTTP_DISALLOW_SPDY, originAttributes);
+  AltSvcMapping::ProcessHeader(altSvc, scheme, originHost, originPort,
+                               mUsername, mPrivateBrowsing, callbacks,
+                               proxyInfo, mCaps & NS_HTTP_DISALLOW_SPDY,
+                               originAttributes, aTransConnInfo);
 }
 
-nsresult nsHttpChannel::ProcessResponse() {
+nsresult nsHttpChannel::ProcessResponse(nsHttpConnectionInfo* aConnInfo) {
   uint32_t httpStatus = mResponseHead->Status();
 
   LOG(("nsHttpChannel::ProcessResponse [this=%p httpStatus=%u]\n", this,
@@ -2529,116 +2790,91 @@ nsresult nsHttpChannel::ProcessResponse() {
 
   // Gather data on whether the transaction and page (if this is
   // the initial page load) is being loaded with SSL.
-  Telemetry::Accumulate(Telemetry::HTTP_TRANSACTION_IS_SSL,
-                        mConnectionInfo->EndToEndSSL());
+  glean::http::transaction_is_ssl
+      .EnumGet(static_cast<glean::http::TransactionIsSslLabel>(
+          mConnectionInfo->EndToEndSSL()))
+      .Add();
   if (mLoadFlags & LOAD_INITIAL_DOCUMENT_URI) {
-    Telemetry::Accumulate(Telemetry::HTTP_PAGELOAD_IS_SSL,
-                          mConnectionInfo->EndToEndSSL());
+    glean::http::pageload_is_ssl
+        .EnumGet(static_cast<glean::http::PageloadIsSslLabel>(
+            mConnectionInfo->EndToEndSSL()))
+        .Add();
   }
 
   if (Telemetry::CanRecordPrereleaseData()) {
-    // how often do we see something like Alt-Svc: "443:quic,p=1"
-    // and Alt-Svc: "h3-****"
-    nsAutoCString alt_service;
-    Unused << mResponseHead->GetHeader(nsHttp::Alternate_Service, alt_service);
-    uint32_t saw_quic = 0;
-    if (!alt_service.IsEmpty()) {
-      if (strstr(alt_service.get(), "h3-")) {
-        saw_quic = 1;
-      } else if (strstr(alt_service.get(), "quic")) {
-        saw_quic = 2;
-      }
-    }
-    Telemetry::Accumulate(Telemetry::HTTP_SAW_QUIC_ALT_PROTOCOL_2, saw_quic);
-
     // Gather data on various response status to monitor any increased frequency
     // of auth failures due to Bug 1896350
     switch (httpStatus) {
       case 200:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 0);
         mozilla::glean::networking::http_response_status_code.Get("200_ok"_ns)
             .Add(1);
         break;
       case 301:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 1);
         mozilla::glean::networking::http_response_status_code
             .Get("301_moved_permanently"_ns)
             .Add(1);
         break;
       case 302:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 2);
         mozilla::glean::networking::http_response_status_code
             .Get("302_found"_ns)
             .Add(1);
         break;
       case 304:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 3);
         mozilla::glean::networking::http_response_status_code
             .Get("304_not_modified"_ns)
             .Add(1);
         break;
       case 307:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 4);
         mozilla::glean::networking::http_response_status_code
             .Get("307_temporary_redirect"_ns)
             .Add(1);
         break;
       case 308:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 5);
         mozilla::glean::networking::http_response_status_code
             .Get("308_permanent_redirect"_ns)
             .Add(1);
         break;
       case 400:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 6);
         mozilla::glean::networking::http_response_status_code
             .Get("400_bad_request"_ns)
             .Add(1);
         break;
       case 401:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 7);
         mozilla::glean::networking::http_response_status_code
             .Get("401_unauthorized"_ns)
             .Add(1);
         break;
       case 403:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 8);
         mozilla::glean::networking::http_response_status_code
             .Get("403_forbidden"_ns)
             .Add(1);
         break;
       case 404:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 9);
         mozilla::glean::networking::http_response_status_code
             .Get("404_not_found"_ns)
             .Add(1);
         break;
       case 421:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 11);
         mozilla::glean::networking::http_response_status_code
             .Get("421_misdirected_request"_ns)
             .Add(1);
         break;
       case 425:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 11);
         mozilla::glean::networking::http_response_status_code
             .Get("425_too_early"_ns)
             .Add(1);
         break;
       case 429:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 11);
         mozilla::glean::networking::http_response_status_code
             .Get("429_too_many_requests"_ns)
             .Add(1);
         break;
       case 500:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 10);
         mozilla::glean::networking::http_response_status_code
             .Get("other_5xx"_ns)
             .Add(1);
         break;
       default:
-        Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_STATUS_CODE, 11);
         if (httpStatus >= 400 && httpStatus < 500) {
           mozilla::glean::networking::http_response_status_code
               .Get("other_4xx"_ns)
@@ -2661,16 +2897,18 @@ nsresult nsHttpChannel::ProcessResponse() {
   // We use GetReferringPage because mReferrerInfo may not be set at all(this is
   // especially useful in xpcshell tests, where we don't have an actual pageload
   // to get a referrer from).
-  nsCOMPtr<nsIURI> referrer = GetReferringPage();
-  if (!referrer && mReferrerInfo) {
-    referrer = mReferrerInfo->GetOriginalReferrer();
-  }
+  if (StaticPrefs::network_predictor_enabled()) {
+    nsCOMPtr<nsIURI> referrer = GetReferringPage();
+    if (!referrer && mReferrerInfo) {
+      referrer = mReferrerInfo->GetOriginalReferrer();
+    }
 
-  if (referrer) {
-    nsCOMPtr<nsILoadContextInfo> lci = GetLoadContextInfo(this);
-    mozilla::net::Predictor::UpdateCacheability(
-        referrer, mURI, httpStatus, mRequestHead, mResponseHead.get(), lci,
-        IsThirdPartyTrackingResource());
+    if (referrer) {
+      nsCOMPtr<nsILoadContextInfo> lci = GetLoadContextInfo(this);
+      mozilla::net::Predictor::UpdateCacheability(
+          referrer, mURI, httpStatus, mRequestHead, mResponseHead.get(), lci,
+          IsThirdPartyTrackingResource());
+    }
   }
 
   // Only allow 407 (authentication required) to continue
@@ -2687,12 +2925,13 @@ nsresult nsHttpChannel::ProcessResponse() {
   // notify "http-on-examine-response" observers
   gHttpHandler->OnExamineResponse(this);
 
-  return ContinueProcessResponse1();
+  return ContinueProcessResponse1(aConnInfo);
 }
 
-void nsHttpChannel::AsyncContinueProcessResponse() {
+void nsHttpChannel::AsyncContinueProcessResponse(
+    nsHttpConnectionInfo* aConnInfo) {
   nsresult rv;
-  rv = ContinueProcessResponse1();
+  rv = ContinueProcessResponse1(aConnInfo);
   if (NS_FAILED(rv)) {
     // A synchronous failure here would normally be passed as the return
     // value from OnStartRequest, which would in turn cancel the request.
@@ -2702,15 +2941,16 @@ void nsHttpChannel::AsyncContinueProcessResponse() {
   }
 }
 
-nsresult nsHttpChannel::ContinueProcessResponse1() {
+nsresult nsHttpChannel::ContinueProcessResponse1(
+    nsHttpConnectionInfo* aConnInfo) {
   MOZ_ASSERT(!mCallOnResume, "How did that happen?");
   nsresult rv = NS_OK;
 
   if (mSuspendCount) {
     LOG(("Waiting until resume to finish processing response [this=%p]\n",
          this));
-    mCallOnResume = [](nsHttpChannel* self) {
-      self->AsyncContinueProcessResponse();
+    mCallOnResume = [connInfo = RefPtr{aConnInfo}](nsHttpChannel* self) {
+      self->AsyncContinueProcessResponse(connInfo);
       return NS_OK;
     };
     return NS_OK;
@@ -2728,12 +2968,35 @@ nsresult nsHttpChannel::ContinueProcessResponse1() {
   // for Strict-Transport-Security.
   if (!(mTransaction && mTransaction->ProxyConnectFailed()) &&
       (httpStatus != 407)) {
-    CookieVisitor cookieVisitor(mResponseHead.get());
-    SetCookieHeaders(cookieVisitor.CookieHeaders());
-    nsCOMPtr<nsIParentChannel> parentChannel;
-    NS_QueryNotificationCallbacks(this, parentChannel);
-    if (RefPtr<HttpChannelParent> httpParent = do_QueryObject(parentChannel)) {
-      httpParent->SetCookieHeaders(cookieVisitor.CookieHeaders());
+    // This block parses the cookie header, collects any cookie changes,
+    // and sends them to the parent actor.
+    {
+      RefPtr<CookieObserver> cookieObserver;
+      RefPtr<HttpChannelParent> httpParent;
+      CookieServiceParent::CookieProcessingGuard cookieProcessingGuard;
+
+      if (!LoadOnStartRequestCalled()) {
+        // This can only happen when a range request is created again in
+        // nsHttpChannel::ContinueOnStopRequest. If OnStartRequest is already
+        // called, we shouldn't call SetCookieHeaders.
+
+        MaybeInitializeCookieProcessingGuard(this, cookieProcessingGuard,
+                                             cookieObserver, httpParent,
+                                             httpStatus);
+      }
+
+      CookieVisitor cookieVisitor(mResponseHead.get());
+      SetCookieHeaders(cookieVisitor.CookieHeaders());
+
+      if (cookieObserver) {
+        nsTArray<CookieChange> cookieChanges;
+        cookieObserver->StealChanges(cookieChanges);
+
+        if (!cookieChanges.IsEmpty()) {
+          MOZ_ASSERT(httpParent);
+          httpParent->SetCookieChanges(std::move(cookieChanges));
+        }
+      }
     }
 
     // Given a successful connection, process any STS or PKP data that's
@@ -2744,7 +3007,7 @@ nsresult nsHttpChannel::ContinueProcessResponse1() {
     }
 
     if ((httpStatus < 500) && (httpStatus != 421)) {
-      ProcessAltService();
+      ProcessAltService(aConnInfo);
     }
   }
 
@@ -2997,7 +3260,9 @@ nsresult nsHttpChannel::ContinueProcessResponse3(nsresult rv) {
         if (mTransaction && mTransaction->ProxyConnectFailed()) {
           return ProcessFailedProxyConnect(httpStatus);
         }
-        if (!mAuthRetryPending) {
+        if (rv == NS_ERROR_BASIC_HTTP_AUTH_DISABLED) {
+          mStatus = rv;
+        } else if (!mAuthRetryPending) {
           MOZ_DIAGNOSTIC_ASSERT(mAuthProvider);
           rv = mAuthProvider ? mAuthProvider->CheckForSuperfluousAuth()
                              : NS_ERROR_UNEXPECTED;
@@ -3093,8 +3358,8 @@ nsresult nsHttpChannel::ContinueProcessResponseAfterNotModified(nsresult aRv) {
 
 static void ReportHttpResponseVersion(HttpVersion version) {
   if (Telemetry::CanRecordPrereleaseData()) {
-    Telemetry::Accumulate(Telemetry::HTTP_RESPONSE_VERSION,
-                          static_cast<uint32_t>(version));
+    glean::http::response_version.AccumulateSingleSample(
+        static_cast<uint32_t>(version));
   }
   mozilla::glean::networking::http_response_version
       .Get(HttpVersionToTelemetryLabel(version))
@@ -3106,11 +3371,14 @@ void nsHttpChannel::UpdateCacheDisposition(bool aSuccessfulReval,
   if (mRaceDelay && !mRaceCacheWithNetwork &&
       (LoadCachedContentIsPartial() || mDidReval)) {
     if (aSuccessfulReval || aPartialContentUsed) {
-      AccumulateCategorical(
-          Telemetry::LABELS_NETWORK_RACE_CACHE_VALIDATION::CachedContentUsed);
+      glean::network::race_cache_validation
+          .EnumGet(glean::network::RaceCacheValidationLabel::eCachedcontentused)
+          .Add();
     } else {
-      AccumulateCategorical(Telemetry::LABELS_NETWORK_RACE_CACHE_VALIDATION::
-                                CachedContentNotUsed);
+      glean::network::race_cache_validation
+          .EnumGet(
+              glean::network::RaceCacheValidationLabel::eCachedcontentnotused)
+          .Add();
     }
   }
 
@@ -3138,18 +3406,15 @@ void nsHttpChannel::UpdateCacheDisposition(bool aSuccessfulReval,
 nsresult nsHttpChannel::ContinueProcessResponse4(nsresult rv) {
   bool doNotRender = DoNotRender3xxBody(rv);
 
-  if (rv == NS_ERROR_DOM_BAD_URI && mRedirectURI) {
-    bool isHTTP =
-        mRedirectURI->SchemeIs("http") || mRedirectURI->SchemeIs("https");
-    if (!isHTTP) {
-      // This was a blocked attempt to redirect and subvert the system by
-      // redirecting to another protocol (perhaps javascript:)
-      // In that case we want to throw an error instead of displaying the
-      // non-redirected response body.
-      LOG(("ContinueProcessResponse4 detected rejected Non-HTTP Redirection"));
-      doNotRender = true;
-      rv = NS_ERROR_CORRUPTED_CONTENT;
-    }
+  if (rv == NS_ERROR_DOM_BAD_URI && mRedirectURI &&
+      !net::SchemeIsHttpOrHttps(mRedirectURI)) {
+    // This was a blocked attempt to redirect and subvert the system by
+    // redirecting to another protocol (perhaps javascript:)
+    // In that case we want to throw an error instead of displaying the
+    // non-redirected response body.
+    LOG(("ContinueProcessResponse4 detected rejected Non-HTTP Redirection"));
+    doNotRender = true;
+    rv = NS_ERROR_CORRUPTED_CONTENT;
   }
 
   if (doNotRender) {
@@ -3539,8 +3804,15 @@ nsresult nsHttpChannel::RedirectToNewChannelForAuthRetry() {
 
   return rv;
 }
+
 nsresult nsHttpChannel::StartRedirectChannelToURI(nsIURI* upgradedURI,
                                                   uint32_t flags) {
+  return StartRedirectChannelToURI(upgradedURI, flags, [](nsIChannel*) {});
+}
+
+nsresult nsHttpChannel::StartRedirectChannelToURI(
+    nsIURI* upgradedURI, uint32_t flags,
+    std::function<void(nsIChannel*)>&& aCallback) {
   nsresult rv = NS_OK;
   LOG(("nsHttpChannel::StartRedirectChannelToURI()\n"));
 
@@ -3573,6 +3845,8 @@ nsresult nsHttpChannel::StartRedirectChannelToURI(nsIURI* upgradedURI,
 
   // Inform consumers about this fake redirect
   mRedirectChannel = newChannel;
+
+  aCallback(newChannel);
 
   PushRedirectAsyncFunc(&nsHttpChannel::ContinueAsyncRedirectChannelToURI);
   rv = gHttpHandler->AsyncOnChannelRedirect(this, newChannel, flags);
@@ -4081,7 +4355,9 @@ nsresult nsHttpChannel::ProcessNotModified(
          lastModifiedCached.get(), lastModified304.get()));
 
     mCacheEntry->AsyncDoom(nullptr);
-    Telemetry::Accumulate(Telemetry::CACHE_LM_INCONSISTENT, true);
+    glean::http::cache_lm_inconsistent
+        .EnumGet(glean::http::CacheLmInconsistentLabel::eTrue)
+        .Add();
   }
 
   // merge any new headers with the cached response headers
@@ -4296,6 +4572,12 @@ nsresult nsHttpChannel::OpenCacheEntryInternal(bool isHttps) {
   mCacheQueueSizeWhenOpen =
       CacheStorageService::CacheQueueSize(mCacheOpenWithPriority);
 
+  // If the browser is set to offline, or it doesn't have any active network
+  // interfaces then don't race, as it's unlikely the network would win :)
+  if (NS_IsOffline()) {
+    maybeRCWN = false;
+  }
+
   if ((mNetworkTriggerDelay || StaticPrefs::network_http_rcwn_enabled()) &&
       maybeRCWN && mAllowRCWN) {
     bool hasAltData = false;
@@ -4363,6 +4645,8 @@ NS_IMETHODIMP
 nsHttpChannel::OnCacheEntryCheck(nsICacheEntry* entry, uint32_t* aResult) {
   nsresult rv = NS_OK;
 
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::OnCacheEntryCheck", NETWORK,
+                            Flow::FromPointer(this));
   LOG(("nsHttpChannel::OnCacheEntryCheck enter [channel=%p entry=%p]", this,
        entry));
 
@@ -4376,13 +4660,12 @@ nsHttpChannel::OnCacheEntryCheck(nsICacheEntry* entry, uint32_t* aResult) {
     *aResult = ENTRY_NOT_WANTED;
 
     // Net-win indicates that mOnStartRequestTimestamp is from net.
-    int64_t savedTime =
-        (TimeStamp::Now() - mOnStartRequestTimestamp).ToMilliseconds();
-    Telemetry::Accumulate(Telemetry::NETWORK_RACE_CACHE_WITH_NETWORK_SAVED_TIME,
-                          savedTime);
-    PROFILER_MARKER_TEXT(
-        "RCWN", NETWORK, {},
-        nsPrintfCString("Network won by %" PRId64 "ms", savedTime));
+    TimeDuration savedTime = (TimeStamp::Now() - mOnStartRequestTimestamp);
+    glean::network::race_cache_with_network_saved_time.AccumulateRawDuration(
+        savedTime);
+    PROFILER_MARKER_TEXT("RCWN", NETWORK, {},
+                         nsPrintfCString("Network won by %" PRId64 "ms",
+                                         int64_t(savedTime.ToMilliseconds())));
     return NS_OK;
   }
   if (mRaceCacheWithNetwork && mFirstResponseSource == RESPONSE_PENDING) {
@@ -4559,7 +4842,7 @@ nsHttpChannel::OnCacheEntryCheck(nsICacheEntry* entry, uint32_t* aResult) {
 
   bool isForcedValid = false;
   entry->GetIsForcedValid(&isForcedValid);
-  auto prefetchStatus = Telemetry::LABELS_PREDICTOR_PREFETCH_USE_STATUS::Used;
+  auto prefetchStatus = glean::predictor::PrefetchUseStatusLabel::eUsed;
 
   bool weaklyFramed, isImmutable;
   nsHttp::DetermineFramingAndImmutability(entry, mCachedResponseHead.get(),
@@ -4570,11 +4853,11 @@ nsHttpChannel::OnCacheEntryCheck(nsICacheEntry* entry, uint32_t* aResult) {
     LOG(("Validating based on Vary headers returning TRUE\n"));
     canAddImsHeader = false;
     doValidation = true;
-    prefetchStatus = Telemetry::LABELS_PREDICTOR_PREFETCH_USE_STATUS::WouldVary;
+    prefetchStatus = glean::predictor::PrefetchUseStatusLabel::eWouldvary;
   } else {
     if (mCachedResponseHead->ExpiresInPast() ||
         mCachedResponseHead->MustValidateIfExpired()) {
-      prefetchStatus = Telemetry::LABELS_PREDICTOR_PREFETCH_USE_STATUS::Expired;
+      prefetchStatus = glean::predictor::PrefetchUseStatusLabel::eExpired;
     }
     doValidation = nsHttp::ValidationRequired(
         isForcedValid, mCachedResponseHead.get(), mLoadFlags,
@@ -4618,7 +4901,7 @@ nsHttpChannel::OnCacheEntryCheck(nsICacheEntry* entry, uint32_t* aResult) {
         (fromPreviousSession && !buf.IsEmpty()) ||
         (buf.IsEmpty() && mRequestHead.HasHeader(nsHttp::Authorization));
     if (doValidation) {
-      prefetchStatus = Telemetry::LABELS_PREDICTOR_PREFETCH_USE_STATUS::Auth;
+      prefetchStatus = glean::predictor::PrefetchUseStatusLabel::eAuth;
     }
   }
 
@@ -4648,8 +4931,7 @@ nsHttpChannel::OnCacheEntryCheck(nsICacheEntry* entry, uint32_t* aResult) {
     if (!doValidation) {
       ref->AppendElement(cacheKey);
     } else {
-      prefetchStatus =
-          Telemetry::LABELS_PREDICTOR_PREFETCH_USE_STATUS::Redirect;
+      prefetchStatus = glean::predictor::PrefetchUseStatusLabel::eRedirect;
     }
   }
 
@@ -4661,11 +4943,11 @@ nsHttpChannel::OnCacheEntryCheck(nsICacheEntry* entry, uint32_t* aResult) {
     if (!doValidation) {
       // Could have gotten to a funky state with some of the if chain above
       // and in nsHttp::ValidationRequired. Make sure we get it right here.
-      prefetchStatus = Telemetry::LABELS_PREDICTOR_PREFETCH_USE_STATUS::Used;
+      prefetchStatus = glean::predictor::PrefetchUseStatusLabel::eUsed;
 
       entry->MarkForcedValidUse();
     }
-    Telemetry::AccumulateCategorical(prefetchStatus);
+    glean::predictor::prefetch_use_status.EnumGet(prefetchStatus).Add();
   }
 
   if (doValidation) {
@@ -4762,6 +5044,8 @@ nsHttpChannel::OnCacheEntryAvailable(nsICacheEntry* entry, bool aNew,
 
   nsresult rv;
 
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::OnCacheEntryAvailable", NETWORK,
+                            Flow::FromPointer(this));
   LOG(
       ("nsHttpChannel::OnCacheEntryAvailable [this=%p entry=%p "
        "new=%d status=%" PRIx32 "] for %s",
@@ -4837,8 +5121,9 @@ nsresult nsHttpChannel::OnCacheEntryAvailableInternal(nsICacheEntry* entry,
        mIgnoreCacheEntry)) {
     // We won't send the conditional request because the unconditional
     // request was already sent (see bug 1377223).
-    AccumulateCategorical(
-        Telemetry::LABELS_NETWORK_RACE_CACHE_VALIDATION::NotSent);
+    glean::network::race_cache_validation
+        .EnumGet(glean::network::RaceCacheValidationLabel::eNotsent)
+        .Add();
   }
 
   if (mRaceCacheWithNetwork && valid) {
@@ -5236,20 +5521,17 @@ nsresult nsHttpChannel::ReadFromCache(void) {
 
       if (!mOnCacheEntryCheckTimestamp.IsNull()) {
         TimeStamp currentTime = TimeStamp::Now();
-        int64_t savedTime =
-            (currentTime - mOnStartRequestTimestamp).ToMilliseconds();
-        Telemetry::Accumulate(
-            Telemetry::NETWORK_RACE_CACHE_WITH_NETWORK_SAVED_TIME, savedTime);
+        TimeDuration savedTime = currentTime - mOnStartRequestTimestamp;
+        glean::network::race_cache_with_network_saved_time
+            .AccumulateRawDuration(savedTime);
 
         PROFILER_MARKER_TEXT(
             "RCWN", NETWORK, {},
-            nsPrintfCString("Network won by %" PRId64 "ms for %s", savedTime,
-                            mSpec.get()));
-        int64_t diffTime =
-            (currentTime - mOnCacheEntryCheckTimestamp).ToMilliseconds();
-        Telemetry::Accumulate(
-            Telemetry::NETWORK_RACE_CACHE_WITH_NETWORK_OCEC_ON_START_DIFF,
-            diffTime);
+            nsPrintfCString("Network won by %" PRId64 "ms for %s",
+                            int64_t(savedTime.ToMilliseconds()), mSpec.get()));
+        TimeDuration diffTime = currentTime - mOnCacheEntryCheckTimestamp;
+        glean::network::race_cache_with_network_ocec_on_start_diff
+            .AccumulateRawDuration(diffTime);
       }
       return NS_OK;
     }
@@ -5783,8 +6065,12 @@ nsresult nsHttpChannel::SetupReplacementChannel(nsIURI* newURI,
     GetEncodedBodySize(&size);
 
     nsAutoCString contentType;
+    mozilla::Maybe<mozilla::net::HttpVersion> httpVersion = Nothing();
+    mozilla::Maybe<uint32_t> responseStatus = Nothing();
     if (mResponseHead) {
       mResponseHead->ContentType(contentType);
+      httpVersion = Some(mResponseHead->Version());
+      responseStatus = Some(mResponseHead->Status());
     }
 
     RefPtr<nsIIdentChannel> newIdentChannel = do_QueryObject(newChannel);
@@ -5797,9 +6083,10 @@ nsresult nsHttpChannel::SetupReplacementChannel(nsIURI* newURI,
         NetworkLoadType::LOAD_REDIRECT, mLastStatusReported, TimeStamp::Now(),
         size, mCacheDisposition, mLoadInfo->GetInnerWindowID(),
         mLoadInfo->GetOriginAttributes().IsPrivateBrowsing(),
-        mRequestHead.Version(), mClassOfService.Flags(), &timings,
-        std::move(mSource), Some(nsDependentCString(contentType.get())), newURI,
-        redirectFlags, channelId);
+        mClassOfService.Flags(), mStatus, &timings, std::move(mSource),
+        httpVersion, responseStatus,
+        Some(nsDependentCString(contentType.get())), newURI, redirectFlags,
+        channelId);
   }
 
   nsresult rv = HttpBaseChannel::SetupReplacementChannel(
@@ -5939,8 +6226,9 @@ nsresult nsHttpChannel::AsyncProcessRedirection(uint32_t redirectType) {
                                     &isThirdPartyRedirectURI);
     if (isThirdPartyRedirectURI && mLoadInfo->GetExternalContentPolicyType() ==
                                        ExtContentPolicy::TYPE_DOCUMENT) {
-      Telemetry::AccumulateCategorical(
-          Telemetry::LABELS_QUERY_STRIPPING_COUNT::Redirect);
+      glean::contentblocking::query_stripping_count
+          .EnumGet(glean::contentblocking::QueryStrippingCountLabel::eRedirect)
+          .Add();
 
       nsCOMPtr<nsIPrincipal> prin;
       ContentBlockingAllowList::RecomputePrincipal(
@@ -5971,10 +6259,38 @@ nsresult nsHttpChannel::AsyncProcessRedirection(uint32_t redirectType) {
           mRedirectURI = strippedURI;
 
           // Record telemetry, but only if we stripped any query params.
-          Telemetry::AccumulateCategorical(
-              Telemetry::LABELS_QUERY_STRIPPING_COUNT::StripForRedirect);
-          Telemetry::Accumulate(Telemetry::QUERY_STRIPPING_PARAM_COUNT,
-                                numStripped);
+          glean::contentblocking::query_stripping_count
+              .EnumGet(glean::contentblocking::QueryStrippingCountLabel::
+                           eStripforredirect)
+              .Add();
+          glean::contentblocking::query_stripping_param_count
+              .AccumulateSingleSample(numStripped);
+        }
+      }
+    }
+  }
+
+  // if we have a Set-Login header, we should try to handle it here
+  nsAutoCString setLogin;
+  if (NS_SUCCEEDED(mResponseHead->GetHeader(nsHttp::Set_Login, setLogin))) {
+    bool isDocument = mLoadInfo->GetExternalContentPolicyType() ==
+                      ExtContentPolicy::TYPE_DOCUMENT;
+    if (isDocument) {
+      auto ssm = nsContentUtils::GetSecurityManager();
+      if (ssm) {
+        nsCOMPtr<nsIPrincipal> documentPrincipal;
+        nsContentUtils::GetSecurityManager()->GetChannelResultPrincipal(
+            this, getter_AddRefs(documentPrincipal));
+        dom::NavigatorLogin::SetLoginStatus(documentPrincipal, setLogin);
+      }
+    } else {
+      bool inThirdPartyContext = mLoadInfo->GetIsInThirdPartyContext();
+      nsIPrincipal* loadingPrincipal = mLoadInfo->GetLoadingPrincipal();
+      if (loadingPrincipal) {
+        bool isSameOriginToLoadingPrincipal =
+            loadingPrincipal->IsSameOrigin(mURI);
+        if (!inThirdPartyContext && isSameOriginToLoadingPrincipal) {
+          dom::NavigatorLogin::SetLoginStatus(loadingPrincipal, setLogin);
         }
       }
     }
@@ -6035,7 +6351,11 @@ nsresult nsHttpChannel::ContinueProcessRedirectionAfterFallback(nsresult rv) {
                              nullptr,  // aLoadGroup
                              nullptr,  // aCallbacks
                              nsIRequest::LOAD_NORMAL, ioService);
-  NS_ENSURE_SUCCESS(rv, rv);
+  // If this fails, it usually means that the URI was invalid. Treat this as if
+  // it were a CreateNewURI failure.
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    return NS_ERROR_CORRUPTED_CONTENT;
+  }
 
   rv = SetupReplacementChannel(mRedirectURI, newChannel, !rewriteToGET,
                                redirectFlags);
@@ -6380,6 +6700,24 @@ nsresult nsHttpChannel::CancelInternal(nsresult status) {
   mCanceled = true;
   mStatus = NS_FAILED(status) ? status : NS_ERROR_ABORT;
 
+  // If we're waiting for LNA permission result and the channel is being
+  // cancelled, we need to call OnPermissionPromptResult with permission denied
+  // to resume the channel properly
+  if (mWaitingForLNAPermission) {
+    LOG(
+        ("nsHttpChannel::CancelInternal [this=%p] cancelling while waiting for "
+         "LNA permission, denying permission",
+         this));
+    // Determine permission key dynamically from transaction
+    const nsACString& permissionKey =
+        (mTransaction && mTransaction->GetTargetIPAddressSpace() ==
+                             nsILoadInfo::IPAddressSpace::Local)
+            ? LOCAL_HOST_PERMISSION_KEY
+            : LOCAL_NETWORK_PERMISSION_KEY;
+    OnPermissionPromptResult(false, permissionKey);
+    return NS_OK;
+  }
+
   if (StaticPrefs::network_http_network_error_logging_enabled() &&
       LoadUsedNetwork() && !mReportedNEL) {
     if (nsCOMPtr<nsINetworkErrorLogging> nel =
@@ -6416,7 +6754,7 @@ nsresult nsHttpChannel::CancelInternal(nsresult status) {
         mLastStatusReported, TimeStamp::Now(), size, mCacheDisposition,
         mLoadInfo->GetInnerWindowID(),
         mLoadInfo->GetOriginAttributes().IsPrivateBrowsing(),
-        mRequestHead.Version(), mClassOfService.Flags(), &mTransactionTimings,
+        mClassOfService.Flags(), mStatus, &mTransactionTimings,
         std::move(mSource));
   }
 
@@ -6477,6 +6815,8 @@ NS_IMETHODIMP
 nsHttpChannel::Suspend() {
   NS_ENSURE_TRUE(LoadIsPending(), NS_ERROR_NOT_AVAILABLE);
 
+  PROFILER_MARKER("nsHttpChannel::Suspend", NETWORK, {}, FlowMarker,
+                  Flow::FromPointer(this));
   LOG(("nsHttpChannel::SuspendInternal [this=%p]\n", this));
   LogCallingScriptLocation(this);
 
@@ -6502,6 +6842,8 @@ NS_IMETHODIMP
 nsHttpChannel::Resume() {
   NS_ENSURE_TRUE(mSuspendCount > 0, NS_ERROR_UNEXPECTED);
 
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::Resume", NETWORK,
+                            Flow::FromPointer(this));
   LOG(("nsHttpChannel::ResumeInternal [this=%p]\n", this));
   LogCallingScriptLocation(this);
 
@@ -6623,6 +6965,8 @@ nsHttpChannel::GetSecurityInfo(nsITransportSecurityInfo** securityInfo) {
 // any error.
 NS_IMETHODIMP
 nsHttpChannel::AsyncOpen(nsIStreamListener* aListener) {
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::AsyncOpen", NETWORK,
+                            Flow::FromPointer(this));
   nsCOMPtr<nsIStreamListener> listener = aListener;
   nsresult rv =
       nsContentSecurityManager::doContentSecurityCheck(this, listener);
@@ -6716,6 +7060,8 @@ nsHttpChannel::AsyncOpen(nsIStreamListener* aListener) {
   // Remember the cookie header that was set, if any
   nsAutoCString cookieHeader;
   if (NS_SUCCEEDED(mRequestHead.GetHeader(nsHttp::Cookie, cookieHeader))) {
+    // if this is a cache revalidaing channel (mIsStaleRevalidation), then this
+    // represents both user cookies and cookies from cookieService
     mUserSetCookieHeader = cookieHeader;
   }
 
@@ -6757,6 +7103,8 @@ void nsHttpChannel::AsyncOpenFinal(TimeStamp aTimeStamp) {
   // We save this timestamp from outside of the if block in case we enable the
   // profiler after AsyncOpen().
   mLastStatusReported = TimeStamp::Now();
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::AsyncOpenFinal", NETWORK,
+                            Flow::FromPointer(this));
   if (profiler_thread_is_being_profiled_for_markers()) {
     nsAutoCString requestMethod;
     GetRequestMethod(requestMethod);
@@ -6766,7 +7114,7 @@ void nsHttpChannel::AsyncOpenFinal(TimeStamp aTimeStamp) {
         mChannelCreationTimestamp, mLastStatusReported, 0, mCacheDisposition,
         mLoadInfo->GetInnerWindowID(),
         mLoadInfo->GetOriginAttributes().IsPrivateBrowsing(),
-        mRequestHead.Version(), mClassOfService.Flags());
+        mClassOfService.Flags(), mStatus);
   }
 
   // Added due to PauseTask/DelayHttpChannel
@@ -6790,7 +7138,8 @@ void nsHttpChannel::AsyncOpenFinal(TimeStamp aTimeStamp) {
   // lookup is not needed so CheckIsTrackerWithLocalTable() will return an
   // error and then we can MaybeResolveProxyAndBeginConnect() right away.
   // We skip the check in case this is an internal redirected channel
-  if (!LoadAuthRedirectedChannel() && NS_ShouldClassifyChannel(this)) {
+  if (!LoadAuthRedirectedChannel() &&
+      NS_ShouldClassifyChannel(this, ClassifyType::ETP)) {
     RefPtr<nsHttpChannel> self = this;
     willCallback = NS_SUCCEEDED(
         AsyncUrlChannelClassifier::CheckChannel(this, [self]() -> void {
@@ -6844,6 +7193,8 @@ void nsHttpChannel::MaybeResolveProxyAndBeginConnect() {
 }
 
 nsresult nsHttpChannel::AsyncOpenOnTailUnblock() {
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::AsyncOpenOnTailUnblock", NETWORK,
+                            Flow::FromPointer(this));
   return AsyncOpen(mListener);
 }
 
@@ -6877,6 +7228,9 @@ ProxyDNSStrategy nsHttpChannel::GetProxyDNSStrategy() {
 // BeginConnect.
 nsresult nsHttpChannel::BeginConnect() {
   LOG(("nsHttpChannel::BeginConnect [this=%p]\n", this));
+
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::BeginConnect", NETWORK,
+                            Flow::FromPointer(this));
   nsresult rv;
 
   // It is the caller's responsibility to not call us late in shutdown.
@@ -6925,6 +7279,7 @@ nsresult nsHttpChannel::BeginConnect() {
   mRequestHead.SetHTTPS(isHttps);
   mRequestHead.SetOrigin(scheme, host, port);
 
+  AddStorageAccessHeadersToRequest();
   SetOriginHeader();
   SetDoNotTrack();
   SetGlobalPrivacyControl();
@@ -6968,10 +7323,21 @@ nsresult nsHttpChannel::BeginConnect() {
       nsCOMPtr<WebTransportConnectionSettings> wtconSettings =
           do_QueryInterface(mWebTransportSessionEventListener, &rv);
       NS_ENSURE_SUCCESS(rv, rv);
+      nsIWebTransport::HTTPVersion httpVersion;
+      Unused << wtconSettings->GetHttpVersion(&httpVersion);
+      if (httpVersion == nsIWebTransport::HTTPVersion::h2) {
+        connInfo =
+            new nsHttpConnectionInfo(host, port, "h2"_ns, mUsername, proxyInfo,
+                                     originAttributes, isHttps, false, true);
+      } else {
+        connInfo =
+            new nsHttpConnectionInfo(host, port, "h3"_ns, mUsername, proxyInfo,
+                                     originAttributes, isHttps, true, true);
+      }
       wtconSettings->GetDedicated(&dedicated);
       if (dedicated) {
         connInfo->SetWebTransportId(
-            gHttpHandler->ConnMgr()->GenerateNewWebTransportId());
+            nsHttpConnectionInfo::GenerateNewWebTransportId());
       }
     } else {
       connInfo = new nsHttpConnectionInfo(host, port, ""_ns, mUsername,
@@ -7047,7 +7413,9 @@ nsresult nsHttpChannel::BeginConnect() {
     LOG(("nsHttpChannel %p Using connection info from altsvc mapping", this));
     mapping->GetConnectionInfo(getter_AddRefs(mConnectionInfo), proxyInfo,
                                originAttributes);
-    Telemetry::Accumulate(Telemetry::HTTP_TRANSACTION_USE_ALTSVC, true);
+    glean::http::transaction_use_altsvc
+        .EnumGet(glean::http::TransactionUseAltsvcLabel::eTrue)
+        .Add();
     if (mConnectionInfo->IsHttp3() &&
         StaticPrefs::
             network_http_http3_force_use_alt_svc_mapping_for_testing()) {
@@ -7055,12 +7423,16 @@ nsresult nsHttpChannel::BeginConnect() {
     }
   } else if (mConnectionInfo) {
     LOG(("nsHttpChannel %p Using channel supplied connection info", this));
-    Telemetry::Accumulate(Telemetry::HTTP_TRANSACTION_USE_ALTSVC, false);
+    glean::http::transaction_use_altsvc
+        .EnumGet(glean::http::TransactionUseAltsvcLabel::eFalse)
+        .Add();
   } else {
     LOG(("nsHttpChannel %p Using default connection info", this));
 
     mConnectionInfo = connInfo;
-    Telemetry::Accumulate(Telemetry::HTTP_TRANSACTION_USE_ALTSVC, false);
+    glean::http::transaction_use_altsvc
+        .EnumGet(glean::http::TransactionUseAltsvcLabel::eFalse)
+        .Add();
   }
 
   bool trrEnabled = false;
@@ -7162,10 +7534,11 @@ nsresult nsHttpChannel::BeginConnect() {
   }
   // skip classifier checks if this channel was the result of internal auth
   // redirect
-  bool shouldBeClassified =
-      !LoadAuthRedirectedChannel() && NS_ShouldClassifyChannel(this);
+  bool shouldBeClassifiedForTracker =
+      !LoadAuthRedirectedChannel() &&
+      NS_ShouldClassifyChannel(this, ClassifyType::ETP);
 
-  if (shouldBeClassified) {
+  if (shouldBeClassifiedForTracker) {
     if (LoadChannelClassifierCancellationPending()) {
       LOG(
           ("Waiting for safe-browsing protection cancellation in BeginConnect "
@@ -7179,13 +7552,20 @@ nsresult nsHttpChannel::BeginConnect() {
 
   MaybeStartDNSPrefetch();
 
+  // Update whether the channel is on the third-party cookie blocking exception
+  // list.
+  CookieService::Update3PCBExceptionInfo(this);
+
   rv = CallOrWaitForResume(
       [](nsHttpChannel* self) { return self->PrepareToConnect(); });
   if (NS_FAILED(rv)) {
     return rv;
   }
 
-  if (shouldBeClassified) {
+  bool shouldBeClassifiedForSafeBrowsing =
+      NS_ShouldClassifyChannel(this, ClassifyType::SafeBrowsing);
+
+  if (shouldBeClassifiedForSafeBrowsing) {
     // Start nsChannelClassifier to catch phishing and malware URIs.
     RefPtr<nsChannelClassifier> channelClassifier =
         GetOrCreateChannelClassifier();
@@ -7750,18 +8130,20 @@ nsHttpChannel::GetRequestMethod(nsACString& aMethod) {
 
 void nsHttpChannel::RecordOnStartTelemetry(nsresult aStatus,
                                            bool aIsNavigation) {
-  Telemetry::Accumulate(Telemetry::HTTP_CHANNEL_ONSTART_SUCCESS,
-                        NS_SUCCEEDED(aStatus));
+  glean::http::channel_onstart_success
+      .EnumGet(static_cast<glean::http::ChannelOnstartSuccessLabel>(
+          NS_SUCCEEDED(aStatus)))
+      .Add();
 
   mozilla::glean::networking::http_channel_onstart_status
       .Get(NS_SUCCEEDED(aStatus) ? "successful"_ns : "fail"_ns)
       .Add(1);
 
   if (mTransaction) {
-    Telemetry::Accumulate(
-        Telemetry::HTTP3_CHANNEL_ONSTART_SUCCESS,
-        (mTransaction->IsHttp3Used()) ? "http3"_ns : "no_http3"_ns,
-        NS_SUCCEEDED(aStatus));
+    glean::networking::http3_channel_onstart_success
+        .Get((mTransaction->IsHttp3Used()) ? "http3"_ns : "no_http3"_ns,
+             NS_SUCCEEDED(aStatus) ? "true"_ns : "false"_ns)
+        .Add();
   }
 
   enum class HttpOnStartState : uint32_t {
@@ -7782,13 +8164,13 @@ void nsHttpChannel::RecordOnStartTelemetry(nsresult aStatus,
     }
 
     if (aIsNavigation) {
-      Telemetry::Accumulate(Telemetry::HTTP_CHANNEL_PAGE_ONSTART_SUCCESS_TRR3,
-                            TRRService::ProviderKey(),
-                            static_cast<uint32_t>(state));
+      glean::http::channel_page_onstart_success_trr
+          .Get(TRRService::ProviderKey())
+          .AccumulateSingleSample(static_cast<uint32_t>(state));
     } else {
-      Telemetry::Accumulate(Telemetry::HTTP_CHANNEL_SUB_ONSTART_SUCCESS_TRR3,
-                            TRRService::ProviderKey(),
-                            static_cast<uint32_t>(state));
+      glean::http::channel_sub_onstart_success_trr
+          .Get(TRRService::ProviderKey())
+          .AccumulateSingleSample(static_cast<uint32_t>(state));
     }
   }
 
@@ -7811,6 +8193,112 @@ void nsHttpChannel::RecordOnStartTelemetry(nsresult aStatus,
   }
 }
 
+static bool hasConnectivity() {
+  if (RefPtr<NetworkConnectivityService> ncs =
+          NetworkConnectivityService::GetSingleton()) {
+    nsINetworkConnectivityService::ConnectivityState state;
+    if (NS_SUCCEEDED(ncs->GetIPv4(&state)) &&
+        state == nsINetworkConnectivityService::OK) {
+      return true;
+    }
+    // We should also check for IPv6 connectivity here, but since
+    // quite a few mozilla domains don't have IPv6 records yet,
+    // we might incorrectly fallback to a backup domain on
+    // IPv6 only networks.
+    // When bug 1665605 gets fixed we can also return true when only IPv6 is OK.
+  }
+
+  return false;
+};
+
+static already_AddRefed<nsIURI> GetFallbackURI(nsIURI* aURI) {
+  nsresult rv;
+  nsAutoCString host;
+  aURI->GetHost(host);
+  nsCOMPtr<nsIURI> backupURI;
+
+  nsAutoCString fallbackDomain;
+  if (!gIOService->GetFallbackDomain(host, fallbackDomain)) {
+    return nullptr;
+  }
+
+  rv = NS_MutateURI(aURI).SetHost(fallbackDomain).Finalize(backupURI);
+  if (NS_FAILED(rv)) {
+    return nullptr;
+  }
+
+  return backupURI.forget();
+}
+
+// static
+nsHttpChannel::EssentialDomainCategory
+nsHttpChannel::GetEssentialDomainCategory(nsCString& domain) {
+  if (StringEndsWith(domain, ".addons.mozilla.org"_ns)) {
+    return EssentialDomainCategory::SubAddonsMozillaOrg;
+  }
+  if (domain == "addons.mozilla.org"_ns) {
+    return EssentialDomainCategory::AddonsMozillaOrg;
+  }
+  if (domain == "aus5.mozilla.org"_ns) {
+    return EssentialDomainCategory::Aus5MozillaOrg;
+  }
+  if (domain == "firefox.settings.services.mozilla.com"_ns) {
+    return EssentialDomainCategory::RemoteSettings;
+  }
+  if (domain == "incoming.telemetry.mozilla.com"_ns) {
+    return EssentialDomainCategory::Telemetry;
+  }
+  return EssentialDomainCategory::Other;
+}
+
+nsresult nsHttpChannel::ProcessLNAActions() {
+  if (!mTransaction) {
+    // this could happen with rcwn enabled.
+    // We have hit network and have detected LNA, meanwhile cache won and reset
+    // the transaction in ReadFromCache
+    return NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED;
+  }
+  // Suspend to block any notification to the channel.
+  // This will get resumed in
+  // nsHttpChannel::OnPermissionPromptResult
+  mWaitingForLNAPermission = true;
+  Suspend();
+  auto permissionKey = mTransaction->GetTargetIPAddressSpace() ==
+                               nsILoadInfo::IPAddressSpace::Local
+                           ? LOCAL_HOST_PERMISSION_KEY
+                           : LOCAL_NETWORK_PERMISSION_KEY;
+  LNAPermission permissionUpdateResult =
+      UpdateLocalNetworkAccessPermissions(permissionKey);
+
+  if (LNAPermission::Granted == permissionUpdateResult) {
+    // permission granted
+    return OnPermissionPromptResult(true, permissionKey);
+  }
+
+  if (LNAPermission::Denied == permissionUpdateResult) {
+    // permission denied
+    return OnPermissionPromptResult(false, permissionKey);
+  }
+
+  // If we get here, we don't have any permission to access the local
+  // host/network. We need to prompt the user for action
+  auto permissionPromptCallback = [self = RefPtr{this}](
+                                      bool aPermissionGranted,
+                                      const nsACString& aType) -> void {
+    self->OnPermissionPromptResult(aPermissionGranted, aType);
+  };
+
+  RefPtr<LNAPermissionRequest> request = new LNAPermissionRequest(
+      std::move(permissionPromptCallback), mLoadInfo, permissionKey);
+
+  // This invokes callback nsHttpChannel::OnPermissionPromptResult
+  // synchronously if the permission is already granted or denied
+  // if permission is not available we prompt the user and in that case
+  // nsHttpChannel::OnPermissionPromptResult is invoked asynchronously once
+  // the user responds to the prompt
+  return request->RequestPermission();
+}
+
 NS_IMETHODIMP
 nsHttpChannel::OnStartRequest(nsIRequest* request) {
   nsresult rv;
@@ -7818,6 +8306,8 @@ nsHttpChannel::OnStartRequest(nsIRequest* request) {
   MOZ_ASSERT(LoadRequestObserversCalled());
 
   AUTO_PROFILER_LABEL("nsHttpChannel::OnStartRequest", NETWORK);
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::OnStartRequest", NETWORK,
+                            Flow::FromPointer(this));
 
   if (!(mCanceled || NS_FAILED(mStatus)) &&
       !WRONG_RACING_RESPONSE_SOURCE(request)) {
@@ -7837,6 +8327,10 @@ nsHttpChannel::OnStartRequest(nsIRequest* request) {
                                          : "unknown",
                                      mURI->GetSpecOrDefault().get())
                          .get());
+  }
+
+  if (mStatus == NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED) {
+    return ProcessLNAActions();
   }
 
   LOG(("nsHttpChannel::OnStartRequest [this=%p request=%p status=%" PRIx32
@@ -7935,8 +8429,8 @@ nsHttpChannel::OnStartRequest(nsIRequest* request) {
 
     uint32_t stage = mTransaction->HTTPSSVCReceivedStage();
     if (!LoadHTTPSSVCTelemetryReported() && stage != HTTPSSVC_NOT_USED) {
-      Telemetry::Accumulate(Telemetry::DNS_HTTPSSVC_RECORD_RECEIVING_STAGE,
-                            stage);
+      glean::http::dns_httpssvc_record_receiving_stage.AccumulateSingleSample(
+          stage);
     }
 
     if (HTTPS_RR_IS_USED(stage)) {
@@ -7959,8 +8453,53 @@ nsHttpChannel::OnStartRequest(nsIRequest* request) {
     mTransaction->GetNetworkAddresses(mSelfAddr, mPeerAddr, isTrr,
                                       mEffectiveTRRMode, mTRRSkipReason,
                                       echConfigUsed);
+    // update IP AddressSpace for non-proxy connections and tests
+    // We need to update the browsing context for tests as browser tests
+    // uses local proxy to connect to
+    // external domains
+    if (!mProxyInfo || xpc::IsInAutomation()) {
+      // If this is main document load or iframe store the IP Address space in
+      // the browsing context
+      nsAutoCString addrPort;
+      mPeerAddr.ToAddrPortString(addrPort);
+      nsILoadInfo::IPAddressSpace docAddressSpace =
+          mPeerAddr.GetIpAddressSpace();
+      mLoadInfo->SetIpAddressSpace(docAddressSpace);
+      ExtContentPolicyType type = mLoadInfo->GetExternalContentPolicyType();
+      if (type == ExtContentPolicy::TYPE_DOCUMENT ||
+          type == ExtContentPolicy::TYPE_SUBDOCUMENT) {
+        RefPtr<mozilla::dom::BrowsingContext> bc;
+        mLoadInfo->GetTargetBrowsingContext(getter_AddRefs(bc));
+        if (bc) {
+          bc->SetCurrentIPAddressSpace(docAddressSpace);
+        }
+
+        if (mCacheEntry) {
+          // store the ipaddr information into the cache metadata entry
+          if (mPeerAddr.GetIpAddressSpace() !=
+              nsILoadInfo::IPAddressSpace::Unknown) {
+            uint16_t port;
+            mPeerAddr.GetPort(&port);
+            mCacheEntry->SetMetaDataElement("peer-ip-address",
+                                            mPeerAddr.ToString().get());
+            mCacheEntry->SetMetaDataElement("peer-port",
+                                            ToString(port).c_str());
+          }
+        }
+      }
+    }
+
     StoreResolvedByTRR(isTrr);
     StoreEchConfigUsed(echConfigUsed);
+  } else {  // !mTransaction
+    MaybeUpdateDocumentIPAddressSpaceFromCache();
+  }
+
+  if (!mCanceled && mTransaction &&
+      mLoadInfo->TriggeringPrincipal()->IsSystemPrincipal()) {
+    // We have to report telemetry before we actually attempt to redirect to
+    // the fallback domain because doing so will change mStatus
+    ReportSystemChannelTelemetry(mStatus);
   }
 
   // don't enter this block if we're reading from the cache...
@@ -7968,11 +8507,15 @@ nsHttpChannel::OnStartRequest(nsIRequest* request) {
     // mTransactionPump doesn't hit OnInputStreamReady and call this until
     // all of the response headers have been acquired, so we can take
     // ownership of them from the transaction.
-    mResponseHead = mTransaction->TakeResponseHead();
+    RefPtr<nsHttpConnectionInfo> connInfo;
+    mResponseHead =
+        mTransaction->TakeResponseHeadAndConnInfo(getter_AddRefs(connInfo));
     mSupportsHTTP3 = mTransaction->GetSupportsHTTP3();
     // the response head may be null if the transaction was cancelled.  in
     // which case we just need to call OnStartRequest/OnStopRequest.
-    if (mResponseHead) return ProcessResponse();
+    if (mResponseHead) {
+      return ProcessResponse(connInfo);
+    }
 
     NS_WARNING("No response head in OnStartRequest");
   }
@@ -7985,6 +8528,39 @@ nsHttpChannel::OnStartRequest(nsIRequest* request) {
     rv =
         StartRedirectChannelToURI(mURI, nsIChannelEventSink::REDIRECT_INTERNAL);
     if (NS_SUCCEEDED(rv)) return NS_OK;
+  }
+
+  // If this is a system principal request to an essential domain and we
+  // currently have connectivity, then check if there's a fallback domain we
+  // can use to retry. If so we redirect to the fallback domain.
+  if (NS_FAILED(mStatus) && !mCanceled &&
+      mLoadInfo->TriggeringPrincipal()->IsSystemPrincipal()) {
+    if (StaticPrefs::network_essential_domains_fallback() &&
+        hasConnectivity()) {
+      auto passDomainCategory = [&](nsIChannel* aRedirectedChannel) {
+        RefPtr<nsHttpChannel> httpChan = do_QueryObject(aRedirectedChannel);
+        if (httpChan) {
+          nsAutoCString host;
+          mURI->GetHost(host);
+          httpChan->mEssentialDomainCategory =
+              Some(GetEssentialDomainCategory(host));
+        }
+      };
+
+      if (nsCOMPtr<nsIURI> fallbackURI = GetFallbackURI(mURI)) {
+        rv = StartRedirectChannelToURI(fallbackURI,
+                                       nsIChannelEventSink::REDIRECT_INTERNAL,
+                                       passDomainCategory);
+        if (NS_SUCCEEDED(rv)) {
+          nsCOMPtr<nsIObserverService> obsService =
+              services::GetObserverService();
+          if (obsService)
+            obsService->NotifyObservers(static_cast<nsIHttpChannel*>(this),
+                                        "httpchannel-fallback", nullptr);
+          return NS_OK;
+        }
+      }
+    }
   }
 
   // avoid crashing if mListener happens to be null...
@@ -8002,6 +8578,108 @@ nsHttpChannel::OnStartRequest(nsIRequest* request) {
 
   // No process change is needed, so continue on to ContinueOnStartRequest1.
   return ContinueOnStartRequest1(rv);
+}
+
+void nsHttpChannel::MaybeUpdateDocumentIPAddressSpaceFromCache() {
+  MOZ_ASSERT(mLoadInfo);
+  ExtContentPolicyType type = mLoadInfo->GetExternalContentPolicyType();
+
+  // Update the IPAddressSpace in the BrowsingContext only for main or sub
+  // document
+  if (type != ExtContentPolicy::TYPE_DOCUMENT &&
+      type != ExtContentPolicy::TYPE_SUBDOCUMENT) {
+    return;
+  }
+
+  RefPtr<mozilla::dom::BrowsingContext> bc;
+  mLoadInfo->GetTargetBrowsingContext(getter_AddRefs(bc));
+
+  if (!bc || !mCacheEntry) {
+    return;
+  }
+
+  nsAutoCString ipAddrStr, portStr;
+  mCacheEntry->GetMetaDataElement("peer-ip-address", getter_Copies(ipAddrStr));
+  mCacheEntry->GetMetaDataElement("peer-port", getter_Copies(portStr));
+
+  nsresult rv;
+  uint32_t port = portStr.ToInteger(&rv);
+
+  if (!ipAddrStr.IsEmpty() && NS_SUCCEEDED(rv)) {
+    NetAddr ipAddr;
+    rv = ipAddr.InitFromString(ipAddrStr, port);
+    NS_ENSURE_SUCCESS_VOID(rv);
+    bc->SetCurrentIPAddressSpace(ipAddr.GetIpAddressSpace());
+  }
+}
+
+nsresult nsHttpChannel::OnPermissionPromptResult(bool aGranted,
+                                                 const nsACString& aType) {
+  mWaitingForLNAPermission = false;
+  if (aGranted) {
+    LOG(
+        ("nsHttpChannel::OnPermissionPromptResult [this=%p] "
+         "LNAPermissionRequest "
+         "granted",
+         this));
+    // we need to cache this data as permission manager is updated async and
+    // might not be reflected immediately
+    if (aType == LOCAL_HOST_PERMISSION_KEY) {
+      mLNAPermission.mLocalHostPermission = LNAPermission::Granted;
+    }
+
+    if (aType == LOCAL_NETWORK_PERMISSION_KEY) {
+      mLNAPermission.mLocalNetworkPermission = LNAPermission::Granted;
+    }
+    // reset the transaction
+    mTransaction = nullptr;
+
+    // resets streams and listener. Ensures we dont get any more callbacks to
+    // nsHttpChannel from the pumps
+    RefPtr<nsInputStreamPump> pump = do_QueryObject(mTransactionPump);
+    if (pump) {
+      pump->Reset();
+    }
+    mTransactionPump = nullptr;
+
+    // reset the status as we are going to replay the transaction
+    mStatus = nsresult::NS_OK;
+
+    // allow notifications for the channel
+    Resume();
+    // replay the transaction with permisions granted
+    return CallOrWaitForResume(
+        [](auto* self) -> nsresult { return self->DoConnect(nullptr); });
+  }
+
+  // permission denied
+  // resume the transaction pump, we should get the OnStopRequest Notification
+  LOG(
+      ("nsHttpChannel::OnPermissionPromptResult [this=%p] "
+       "LNAPermissionRequest "
+       "denied",
+       this));
+
+  Resume();
+
+  if (aType == LOCAL_HOST_PERMISSION_KEY) {
+    mLNAPermission.mLocalHostPermission = LNAPermission::Denied;
+  }
+
+  if (aType == LOCAL_NETWORK_PERMISSION_KEY) {
+    mLNAPermission.mLocalNetworkPermission = LNAPermission::Denied;
+  }
+
+  if (!mSuspendCount) {
+    return ContinueOnStartRequest1(
+        nsresult::NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED);
+  }
+  // channel is suspended state. We will continue when the channel is
+  // resumed
+  return CallOrWaitForResume([](auto* self) {
+    return self->ContinueOnStartRequest1(
+        nsresult::NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED);
+  });
 }
 
 nsresult nsHttpChannel::ContinueOnStartRequest1(nsresult result) {
@@ -8351,19 +9029,6 @@ static void RecordHTTPSUpgradeTelemetry(nsIURI* aURI, nsILoadInfo* aLoadInfo) {
 static void RecordIPAddressSpaceTelemetry(bool aLoadSuccess, nsIURI* aURI,
                                           nsILoadInfo* aLoadInfo,
                                           NetAddr& aPeerAddr) {
-  bool isIpAddrAny = false;
-
-  if (NS_SUCCEEDED(gIOService->HostnameIsIPAddressAny(aURI, &isIpAddrAny)) &&
-      isIpAddrAny) {
-    if (aLoadSuccess) {
-      mozilla::glean::networking::http_ip_addr_any_hostnames.Get("sucess"_ns)
-          .Add(1);
-    } else {
-      mozilla::glean::networking::http_ip_addr_any_hostnames.Get("failure"_ns)
-          .Add(1);
-    }
-  }
-
   // if the load was not successful, then there is nothing to record here
   if (!aLoadSuccess) {
     return;
@@ -8394,10 +9059,70 @@ static void RecordIPAddressSpaceTelemetry(bool aLoadSuccess, nsIURI* aURI,
   }
 }
 
+static void RecordLNATelemetry(bool aLoadSuccess, nsIURI* aURI,
+                               nsILoadInfo* aLoadInfo, NetAddr& aPeerAddr) {
+  if (!aLoadInfo || !aURI) {
+    return;
+  }
+
+  RefPtr<mozilla::dom::BrowsingContext> bc;
+  aLoadInfo->GetBrowsingContext(getter_AddRefs(bc));
+
+  nsILoadInfo::IPAddressSpace parentAddressSpace =
+      nsILoadInfo::IPAddressSpace::Unknown;
+  if (!bc) {
+    parentAddressSpace = aLoadInfo->GetParentIpAddressSpace();
+  } else {
+    parentAddressSpace = bc->GetCurrentIPAddressSpace();
+  }
+
+  if (!mozilla::net::IsLocalOrPrivateNetworkAccess(
+          parentAddressSpace, aLoadInfo->GetIpAddressSpace())) {
+    return;
+  }
+
+  if (aLoadSuccess) {
+    mozilla::glean::networking::local_network_access.Get("success"_ns).Add(1);
+  } else {
+    mozilla::glean::networking::local_network_access.Get("failure"_ns).Add(1);
+  }
+
+  uint16_t port = 0;
+  if (NS_SUCCEEDED(aPeerAddr.GetPort(&port))) {
+    mozilla::glean::networking::local_network_access_port
+        .AccumulateSingleSample(port);
+  }
+
+  // label format is <parentAddressSpace>_to_<targetAddressSpace>_<scheme>
+  // At this point we are sure that the request is a LNA,
+  // Hence we can safely assume few conditions to construct the label
+  nsAutoCString glean_lna_label;
+  if (aLoadInfo->GetParentIpAddressSpace() ==
+      nsILoadInfo::IPAddressSpace::Public) {
+    glean_lna_label.Append("public_to_"_ns);
+  } else {
+    glean_lna_label.Append("private_to_"_ns);
+  }
+  if (aLoadInfo->GetIpAddressSpace() == nsILoadInfo::IPAddressSpace::Private) {
+    glean_lna_label.Append("private_"_ns);
+  } else {
+    glean_lna_label.Append("local_"_ns);
+  }
+  if (aURI->SchemeIs("https")) {
+    glean_lna_label.Append("https"_ns);
+  } else {
+    glean_lna_label.Append("http"_ns);
+  }
+
+  mozilla::glean::networking::local_network_access.Get(glean_lna_label).Add(1);
+}
+
 NS_IMETHODIMP
 nsHttpChannel::OnStopRequest(nsIRequest* request, nsresult status) {
   MOZ_ASSERT(!mAsyncOpenTime.IsNull());
   AUTO_PROFILER_LABEL("nsHttpChannel::OnStopRequest", NETWORK);
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::OnStopRequest", NETWORK,
+                            Flow::FromPointer(this));
 
   LOG(("nsHttpChannel::OnStopRequest [this=%p request=%p status=%" PRIx32 "]\n",
        this, request, static_cast<uint32_t>(status)));
@@ -8439,10 +9164,6 @@ nsHttpChannel::OnStopRequest(nsIRequest* request, nsresult status) {
   // honor the cancelation status even if the underlying transaction
   // completed.
   if (mCanceled || NS_FAILED(mStatus)) status = mStatus;
-
-  if (mLoadInfo->TriggeringPrincipal()->IsSystemPrincipal()) {
-    ReportSystemChannelTelemetry(status);
-  }
 
   if (LoadCachedContentIsPartial()) {
     if (NS_SUCCEEDED(status)) {
@@ -8543,6 +9264,16 @@ nsHttpChannel::OnStopRequest(nsIRequest* request, nsresult status) {
 
     RecordIPAddressSpaceTelemetry(NS_SUCCEEDED(mStatus), mURI, mLoadInfo,
                                   mPeerAddr);
+    RecordLNATelemetry(NS_SUCCEEDED(mStatus), mURI, mLoadInfo, mPeerAddr);
+
+    uint32_t flags;
+    if (mStatus == NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED &&
+        StaticPrefs::network_lna_block_trackers() &&
+        NS_SUCCEEDED(
+            mLoadInfo->GetTriggeringThirdPartyClassificationFlags(&flags)) &&
+        flags != 0) {
+      mozilla::glean::networking::local_network_blocked_tracker.Add(1);
+    }
 
     // If we are using the transaction to serve content, we also save the
     // time since async open in the cache entry so we can compare telemetry
@@ -8700,6 +9431,8 @@ nsresult nsHttpChannel::ContinueOnStopRequest(nsresult aStatus, bool aIsFromNet,
        "[this=%p aStatus=%" PRIx32 ", aIsFromNet=%d]\n",
        this, static_cast<uint32_t>(aStatus), aIsFromNet));
 
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::ContinueOnStopRequest", NETWORK,
+                            Flow::FromPointer(this));
   // HTTP_CHANNEL_DISPOSITION TELEMETRY
   ChannelDisposition chanDisposition = kHttpCanceled;
   // HTTP_CHANNEL_DISPOSITION_UPGRADE TELEMETRY
@@ -8783,11 +9516,13 @@ nsresult nsHttpChannel::ContinueOnStopRequest(nsresult aStatus, bool aIsFromNet,
     upgradeKey = "disabledWont"_ns;
   }
 
-  Telemetry::AccumulateCategoricalKeyed(upgradeKey, upgradeChanDisposition);
+  glean::networking::http_channel_disposition_upgrade
+      .Get(upgradeKey, upgradeChanDispositionLabel)
+      .Add();
 
   LOG(("  nsHttpChannel::OnStopRequest ChannelDisposition %d\n",
        chanDisposition));
-  Telemetry::Accumulate(Telemetry::HTTP_CHANNEL_DISPOSITION, chanDisposition);
+  glean::http::channel_disposition.AccumulateSingleSample(chanDisposition);
   RecordHttpChanDispositionGlean(chanDisposition);
 
   // Collect specific telemetry for measuring image, video, audio
@@ -8800,41 +9535,47 @@ nsresult nsHttpChannel::ContinueOnStopRequest(nsresult aStatus, bool aIsFromNet,
   if (internalLoadType == nsIContentPolicy::TYPE_INTERNAL_IMAGE ||
       internalLoadType == nsIContentPolicy::TYPE_INTERNAL_IMAGE_PRELOAD) {
     if (mLoadInfo->GetBrowserDidUpgradeInsecureRequests()) {
-      Telemetry::AccumulateCategorical(
-          statusIsSuccess
-              ? Telemetry::LABELS_MIXED_CONTENT_IMAGES::ImgUpSuccess
-              : Telemetry::LABELS_MIXED_CONTENT_IMAGES::ImgUpFailure);
+      glean::mixed_content::images
+          .EnumGet(statusIsSuccess
+                       ? glean::mixed_content::ImagesLabel::eImgupsuccess
+                       : glean::mixed_content::ImagesLabel::eImgupfailure)
+          .Add();
     } else {
-      Telemetry::AccumulateCategorical(
-          statusIsSuccess
-              ? Telemetry::LABELS_MIXED_CONTENT_IMAGES::ImgNoUpSuccess
-              : Telemetry::LABELS_MIXED_CONTENT_IMAGES::ImgNoUpFailure);
+      glean::mixed_content::images
+          .EnumGet(statusIsSuccess
+                       ? glean::mixed_content::ImagesLabel::eImgnoupsuccess
+                       : glean::mixed_content::ImagesLabel::eImgnoupfailure)
+          .Add();
     }
   }
   if (internalLoadType == nsIContentPolicy::TYPE_INTERNAL_VIDEO) {
     if (mLoadInfo->GetBrowserDidUpgradeInsecureRequests()) {
-      Telemetry::AccumulateCategorical(
-          statusIsSuccess
-              ? Telemetry::LABELS_MIXED_CONTENT_VIDEO::VideoUpSuccess
-              : Telemetry::LABELS_MIXED_CONTENT_VIDEO::VideoUpFailure);
+      glean::mixed_content::video
+          .EnumGet(statusIsSuccess
+                       ? glean::mixed_content::VideoLabel::eVideoupsuccess
+                       : glean::mixed_content::VideoLabel::eVideoupfailure)
+          .Add();
     } else {
-      Telemetry::AccumulateCategorical(
-          statusIsSuccess
-              ? Telemetry::LABELS_MIXED_CONTENT_VIDEO::VideoNoUpSuccess
-              : Telemetry::LABELS_MIXED_CONTENT_VIDEO::VideoNoUpFailure);
+      glean::mixed_content::video
+          .EnumGet(statusIsSuccess
+                       ? glean::mixed_content::VideoLabel::eVideonoupsuccess
+                       : glean::mixed_content::VideoLabel::eVideonoupfailure)
+          .Add();
     }
   }
   if (internalLoadType == nsIContentPolicy::TYPE_INTERNAL_AUDIO) {
     if (mLoadInfo->GetBrowserDidUpgradeInsecureRequests()) {
-      Telemetry::AccumulateCategorical(
-          statusIsSuccess
-              ? Telemetry::LABELS_MIXED_CONTENT_AUDIO::AudioUpSuccess
-              : Telemetry::LABELS_MIXED_CONTENT_AUDIO::AudioUpFailure);
+      glean::mixed_content::audio
+          .EnumGet(statusIsSuccess
+                       ? glean::mixed_content::AudioLabel::eAudioupsuccess
+                       : glean::mixed_content::AudioLabel::eAudioupfailure)
+          .Add();
     } else {
-      Telemetry::AccumulateCategorical(
-          statusIsSuccess
-              ? Telemetry::LABELS_MIXED_CONTENT_AUDIO::AudioNoUpSuccess
-              : Telemetry::LABELS_MIXED_CONTENT_AUDIO::AudioNoUpFailure);
+      glean::mixed_content::audio
+          .EnumGet(statusIsSuccess
+                       ? glean::mixed_content::AudioLabel::eAudionoupsuccess
+                       : glean::mixed_content::AudioLabel::eAudionoupfailure)
+          .Add();
     }
   }
 
@@ -8925,16 +9666,22 @@ nsresult nsHttpChannel::ContinueOnStopRequest(nsresult aStatus, bool aIsFromNet,
     GetEncodedBodySize(&size);
 
     nsAutoCString contentType;
+    mozilla::Maybe<mozilla::net::HttpVersion> httpVersion = Nothing();
+    mozilla::Maybe<uint32_t> responseStatus = Nothing();
     if (mResponseHead) {
       mResponseHead->ContentType(contentType);
+      httpVersion = Some(mResponseHead->Version());
+      responseStatus = Some(mResponseHead->Status());
     }
+
     profiler_add_network_marker(
         mURI, requestMethod, priority, mChannelId, NetworkLoadType::LOAD_STOP,
         mLastStatusReported, TimeStamp::Now(), size, mCacheDisposition,
         mLoadInfo->GetInnerWindowID(),
         mLoadInfo->GetOriginAttributes().IsPrivateBrowsing(),
-        mRequestHead.Version(), mClassOfService.Flags(), &mTransactionTimings,
-        std::move(mSource), Some(nsDependentCString(contentType.get())));
+        mClassOfService.Flags(), mStatus, &mTransactionTimings,
+        std::move(mSource), httpVersion, responseStatus,
+        Some(nsDependentCString(contentType.get())));
   }
 
   if (mAuthRetryPending &&
@@ -9014,6 +9761,13 @@ nsresult nsHttpChannel::ContinueOnStopRequest(nsresult aStatus, bool aIsFromNet,
 
   ReleaseListeners();
 
+  // Release mUploadStream to free some memory sooner.
+  // We release this in background thread to avoid blocking I/O operations on
+  // main thread See Bug 1940224
+  Unused << NS_DispatchBackgroundTask(NS_NewRunnableFunction(
+      "release HttpBaseChannel::mUploadStream",
+      [uploadStream = std::move(mUploadStream)]() { Unused << uploadStream; }));
+
   return NS_OK;
 }
 
@@ -9055,6 +9809,8 @@ nsHttpChannel::OnDataAvailable(nsIRequest* request, nsIInputStream* input,
                                uint64_t offset, uint32_t count) {
   nsresult rv;
   AUTO_PROFILER_LABEL("nsHttpChannel::OnDataAvailable", NETWORK);
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::OnDataAvailable", NETWORK,
+                            Flow::FromPointer(this));
 
   LOG(("nsHttpChannel::OnDataAvailable [this=%p request=%p offset=%" PRIu64
        " count=%" PRIu32 "]\n",
@@ -9884,10 +10640,9 @@ void nsHttpChannel::OnHTTPSRRAvailable(nsIDNSHTTPSSVCRecord* aRecord) {
         (mFirstResponseSource != RESPONSE_FROM_CACHE)) {
       bool hasIPAddress = false;
       Unused << httprr->GetHasIPAddresses(&hasIPAddress);
-      Telemetry::Accumulate(Telemetry::DNS_HTTPSSVC_RECORD_RECEIVING_STAGE,
-                            hasIPAddress
-                                ? HTTPSSVC_WITH_IPHINT_RECEIVED_STAGE_0
-                                : HTTPSSVC_WITHOUT_IPHINT_RECEIVED_STAGE_0);
+      glean::http::dns_httpssvc_record_receiving_stage.AccumulateSingleSample(
+          hasIPAddress ? HTTPSSVC_WITH_IPHINT_RECEIVED_STAGE_0
+                       : HTTPSSVC_WITHOUT_IPHINT_RECEIVED_STAGE_0);
       StoreHTTPSSVCTelemetryReported(true);
     }
   }
@@ -10031,84 +10786,6 @@ bool nsHttpChannel::AwaitingCacheCallbacks() {
   return LoadWaitForCacheEntry() != 0;
 }
 
-void nsHttpChannel::SetPushedStreamTransactionAndId(
-    HttpTransactionShell* aTransWithPushedStream, uint32_t aPushedStreamId) {
-  MOZ_ASSERT(!mTransWithPushedStream);
-  LOG(("nsHttpChannel::SetPushedStreamTransaction [this=%p] trans=%p", this,
-       aTransWithPushedStream));
-
-  mTransWithPushedStream = aTransWithPushedStream;
-  mPushedStreamId = aPushedStreamId;
-}
-
-nsresult nsHttpChannel::OnPush(uint32_t aPushedStreamId, const nsACString& aUrl,
-                               const nsACString& aRequestString,
-                               HttpTransactionShell* aTransaction) {
-  MOZ_ASSERT(NS_IsMainThread());
-  MOZ_ASSERT(aTransaction);
-  LOG(("nsHttpChannel::OnPush [this=%p, trans=%p]\n", this, aTransaction));
-
-  MOZ_ASSERT(mCaps & NS_HTTP_ONPUSH_LISTENER);
-  nsCOMPtr<nsIHttpPushListener> pushListener;
-  NS_QueryNotificationCallbacks(mCallbacks, mLoadGroup,
-                                NS_GET_IID(nsIHttpPushListener),
-                                getter_AddRefs(pushListener));
-
-  if (!pushListener) {
-    LOG(
-        ("nsHttpChannel::OnPush [this=%p] notification callbacks do not "
-         "implement nsIHttpPushListener\n",
-         this));
-    return NS_ERROR_NOT_AVAILABLE;
-  }
-
-  nsCOMPtr<nsIURI> pushResource;
-  nsresult rv;
-
-  // Create a Channel for the Push Resource
-  rv = NS_NewURI(getter_AddRefs(pushResource), aUrl);
-  if (NS_FAILED(rv)) {
-    return NS_ERROR_FAILURE;
-  }
-
-  nsCOMPtr<nsIIOService> ioService;
-  rv = gHttpHandler->GetIOService(getter_AddRefs(ioService));
-  NS_ENSURE_SUCCESS(rv, rv);
-
-  nsCOMPtr<nsIChannel> pushChannel;
-  rv = NS_NewChannelInternal(getter_AddRefs(pushChannel), pushResource,
-                             mLoadInfo,
-                             nullptr,  // PerformanceStorage
-                             nullptr,  // aLoadGroup
-                             nullptr,  // aCallbacks
-                             nsIRequest::LOAD_NORMAL, ioService);
-  NS_ENSURE_SUCCESS(rv, rv);
-
-  nsCOMPtr<nsIHttpChannel> pushHttpChannel = do_QueryInterface(pushChannel);
-  MOZ_ASSERT(pushHttpChannel);
-  if (!pushHttpChannel) {
-    return NS_ERROR_UNEXPECTED;
-  }
-
-  RefPtr<nsHttpChannel> channel;
-  CallQueryInterface(pushHttpChannel, channel.StartAssignment());
-  MOZ_ASSERT(channel);
-  if (!channel) {
-    return NS_ERROR_UNEXPECTED;
-  }
-
-  // new channel needs mrqeuesthead and headers from pushedStream
-  channel->mRequestHead.ParseHeaderSet(aRequestString.BeginReading());
-  channel->mLoadGroup = mLoadGroup;
-  channel->mLoadInfo = mLoadInfo;
-  channel->mCallbacks = mCallbacks;
-
-  // Link the trans with pushed stream and the new channel and call listener
-  channel->SetPushedStreamTransactionAndId(aTransaction, aPushedStreamId);
-  rv = pushListener->OnPush(this, pushHttpChannel);
-  return rv;
-}
-
 // static
 bool nsHttpChannel::IsRedirectStatus(uint32_t status) {
   // 305 disabled as a security measure (see bug 187996).
@@ -10244,7 +10921,7 @@ void nsHttpChannel::SetOriginHeader() {
     return;
   }
 
-  // Step 1. Let serializedOrigin be the result of byte-serializing a request
+  // Step 2. Let serializedOrigin be the result of byte-serializing a request
   // origin with request.
   nsAutoCString serializedOrigin;
   nsCOMPtr<nsIURI> uri;
@@ -10269,7 +10946,7 @@ void nsHttpChannel::SetOriginHeader() {
     }
   }
 
-  // Step 2. If request’s response tainting is "cors" or request’s mode is
+  // Step 3. If request’s response tainting is "cors" or request’s mode is
   // "websocket", then append (`Origin`, serializedOrigin) to request’s header
   // list.
   //
@@ -10280,13 +10957,27 @@ void nsHttpChannel::SetOriginHeader() {
     return;
   }
 
-  // Step 3. Otherwise, if request’s method is neither `GET` nor `HEAD`, then:
+  // Step 4. Otherwise, if request’s method is neither `GET` nor `HEAD`, then:
   if (mRequestHead.IsGet() || mRequestHead.IsHead()) {
-    return;
+    // Modified Step 4 in case storage-access-headers are enabled
+    if (!StaticPrefs::dom_storage_access_enabled() ||
+        !StaticPrefs::dom_storage_access_headers_enabled()) {
+      // proceed with unmodified fetch spec
+      return;
+    } else {
+      // the result of getting `Sec-Fetch-Storage-Access` from request’s header
+      // list is "inactive"
+      nsAutoCString storageAccess;
+      nsresult rv =
+          GetRequestHeader("Sec-Fetch-Storage-Access"_ns, storageAccess);
+      if (NS_FAILED(rv) || !storageAccess.EqualsLiteral("inactive")) {
+        return;
+      }
+    }
   }
 
   if (!serializedOrigin.EqualsLiteral("null")) {
-    // Step 3.1. (Implemented by ReferrerInfo::ShouldSetNullOriginHeader)
+    // Step 4.1. (Implemented by ReferrerInfo::ShouldSetNullOriginHeader)
     if (ReferrerInfo::ShouldSetNullOriginHeader(this, uri)) {
       serializedOrigin.AssignLiteral("null");
     } else if (StaticPrefs::network_http_sendOriginHeader() == 1) {
@@ -10300,7 +10991,7 @@ void nsHttpChannel::SetOriginHeader() {
     }
   }
 
-  // Step 3.2. Append (`Origin`, serializedOrigin) to request’s header list.
+  // Step 4.2. Append (`Origin`, serializedOrigin) to request’s header list.
   MOZ_ALWAYS_SUCCEEDS(mRequestHead.SetHeader(nsHttp::Origin, serializedOrigin,
                                              false /* merge */));
 }
@@ -10308,13 +10999,9 @@ void nsHttpChannel::SetOriginHeader() {
 void nsHttpChannel::SetDoNotTrack() {
   /**
    * 'DoNotTrack' header should be added if 'privacy.donottrackheader.enabled'
-   * is true or tracking protection is enabled. See bug 1258033.
+   * is true.
    */
-  nsCOMPtr<nsILoadContext> loadContext;
-  NS_QueryNotificationCallbacks(this, loadContext);
-
-  if ((loadContext && loadContext->UseTrackingProtection()) ||
-      StaticPrefs::privacy_donottrackheader_enabled()) {
+  if (StaticPrefs::privacy_donottrackheader_enabled()) {
     DebugOnly<nsresult> rv =
         mRequestHead.SetHeader(nsHttp::DoNotTrack, "1"_ns, false);
     MOZ_ASSERT(NS_SUCCEEDED(rv));
@@ -10356,29 +11043,15 @@ void nsHttpChannel::ReportRcwnStats(bool isFromNet) {
           nsPrintfCString("Network won valid = %d, channel %p, URI %s",
                           LoadCachedContentIsValid(), this, mSpec.get()));
       gIOService->IncrementNetWonRequestNumber();
-      Telemetry::Accumulate(
-          Telemetry::NETWORK_RACE_CACHE_BANDWIDTH_RACE_NETWORK_WIN,
+      glean::network::race_cache_bandwidth_race_network_win.Accumulate(
           mTransferSize);
-      if (mRaceDelay) {
-        AccumulateCategorical(
-            Telemetry::LABELS_NETWORK_RACE_CACHE_WITH_NETWORK_USAGE_2::
-                NetworkDelayedRace);
-      } else {
-        AccumulateCategorical(
-            Telemetry::LABELS_NETWORK_RACE_CACHE_WITH_NETWORK_USAGE_2::
-                NetworkRace);
-      }
     } else {
       PROFILER_MARKER_TEXT(
           "RCWN", NETWORK, {},
           nsPrintfCString(
               "Cache won or was replaced, valid = %d, channel %p, URI %s",
               LoadCachedContentIsValid(), this, mSpec.get()));
-      Telemetry::Accumulate(Telemetry::NETWORK_RACE_CACHE_BANDWIDTH_NOT_RACE,
-                            mTransferSize);
-      AccumulateCategorical(
-          Telemetry::LABELS_NETWORK_RACE_CACHE_WITH_NETWORK_USAGE_2::
-              NetworkNoRace);
+      glean::network::race_cache_bandwidth_not_race.Accumulate(mTransferSize);
     }
   } else {
     if (mRaceCacheWithNetwork || mRaceDelay) {
@@ -10387,24 +11060,10 @@ void nsHttpChannel::ReportRcwnStats(bool isFromNet) {
           nsPrintfCString("Cache won valid=%d, channel %p, URI %s",
                           LoadCachedContentIsValid(), this, mSpec.get()));
       gIOService->IncrementCacheWonRequestNumber();
-      Telemetry::Accumulate(
-          Telemetry::NETWORK_RACE_CACHE_BANDWIDTH_RACE_CACHE_WIN,
+      glean::network::race_cache_bandwidth_race_cache_win.Accumulate(
           mTransferSize);
-      if (mRaceDelay) {
-        AccumulateCategorical(
-            Telemetry::LABELS_NETWORK_RACE_CACHE_WITH_NETWORK_USAGE_2::
-                CacheDelayedRace);
-      } else {
-        AccumulateCategorical(
-            Telemetry::LABELS_NETWORK_RACE_CACHE_WITH_NETWORK_USAGE_2::
-                CacheRace);
-      }
     } else {
-      Telemetry::Accumulate(Telemetry::NETWORK_RACE_CACHE_BANDWIDTH_NOT_RACE,
-                            mTransferSize);
-      AccumulateCategorical(
-          Telemetry::LABELS_NETWORK_RACE_CACHE_WITH_NETWORK_USAGE_2::
-              CacheNoRace);
+      glean::network::race_cache_bandwidth_not_race.Accumulate(mTransferSize);
     }
   }
 
@@ -10423,24 +11082,10 @@ void nsHttpChannel::ReportSystemChannelTelemetry(nsresult status) {
   }
 
   if (!StringEndsWith(domain, ".mozilla.org"_ns) &&
-      !StringEndsWith(domain, ".mozilla.com"_ns)) {
+      !StringEndsWith(domain, ".mozilla.com"_ns) &&
+      mEssentialDomainCategory.isNothing()) {
     return;
   }
-
-  auto hasConnectivity = []() -> bool {
-    if (RefPtr<NetworkConnectivityService> ncs =
-            NetworkConnectivityService::GetSingleton()) {
-      nsINetworkConnectivityService::ConnectivityState state;
-      if (NS_SUCCEEDED(ncs->GetIPv4(&state)) &&
-          state == nsINetworkConnectivityService::NOT_AVAILABLE &&
-          NS_SUCCEEDED(ncs->GetIPv6(&state)) &&
-          state == nsINetworkConnectivityService::NOT_AVAILABLE) {
-        return false;
-      }
-    }
-
-    return true;
-  };
 
   nsAutoCString label("ok"_ns);
   if (NS_FAILED(status)) {
@@ -10477,35 +11122,79 @@ void nsHttpChannel::ReportSystemChannelTelemetry(nsresult status) {
     label = "http_status";
   }
 
-  if (StringEndsWith(domain, ".addons.mozilla.org"_ns)) {
-    mozilla::glean::network::system_channel_addonversion_status.Get(label).Add(
-        1);
-    return;
+  // This is the first time failure channel
+  if (mEssentialDomainCategory.isNothing()) {
+    auto category = GetEssentialDomainCategory(domain);
+    switch (category) {
+      case EssentialDomainCategory::SubAddonsMozillaOrg: {
+        mozilla::glean::network::system_channel_addonversion_status.Get(label)
+            .Add(1);
+        return;
+      }
+      case EssentialDomainCategory::AddonsMozillaOrg: {
+        mozilla::glean::network::system_channel_addon_status.Get(label).Add(1);
+        return;
+      }
+      case EssentialDomainCategory::Aus5MozillaOrg: {
+        mozilla::glean::network::system_channel_update_status.Get(label).Add(1);
+        return;
+      }
+      case EssentialDomainCategory::RemoteSettings: {
+        mozilla::glean::network::system_channel_remote_settings_status
+            .Get(label)
+            .Add(1);
+        return;
+      }
+      case EssentialDomainCategory::Telemetry: {
+        mozilla::glean::network::system_channel_telemetry_status.Get(label).Add(
+            1);
+        return;
+      }
+      default: {
+        // Not one of the probes we recorded earlier.
+        mozilla::glean::network::system_channel_other_status.Get(label).Add(1);
+        return;
+      }
+    }
   }
 
-  if (domain == "addons.mozilla.org") {
-    mozilla::glean::network::system_channel_addon_status.Get(label).Add(1);
-    return;
+  // This is a retry.
+  switch (mEssentialDomainCategory.ref()) {
+    case EssentialDomainCategory::SubAddonsMozillaOrg: {
+      mozilla::glean::network::retried_system_channel_addonversion_status
+          .Get(label)
+          .Add(1);
+      return;
+    }
+    case EssentialDomainCategory::AddonsMozillaOrg: {
+      mozilla::glean::network::retried_system_channel_addon_status.Get(label)
+          .Add(1);
+      return;
+    }
+    case EssentialDomainCategory::Aus5MozillaOrg: {
+      mozilla::glean::network::retried_system_channel_update_status.Get(label)
+          .Add(1);
+      return;
+    }
+    case EssentialDomainCategory::RemoteSettings: {
+      mozilla::glean::network::retried_system_channel_remote_settings_status
+          .Get(label)
+          .Add(1);
+      return;
+    }
+    case EssentialDomainCategory::Telemetry: {
+      mozilla::glean::network::retried_system_channel_telemetry_status
+          .Get(label)
+          .Add(1);
+      return;
+    }
+    default: {
+      // Not one of the probes we recorded earlier.
+      mozilla::glean::network::retried_system_channel_other_status.Get(label)
+          .Add(1);
+      return;
+    }
   }
-
-  if (domain == "aus5.mozilla.org"_ns) {
-    mozilla::glean::network::system_channel_update_status.Get(label).Add(1);
-    return;
-  }
-
-  if (domain == "firefox.settings.services.mozilla.com"_ns) {
-    mozilla::glean::network::system_channel_remote_settings_status.Get(label)
-        .Add(1);
-    return;
-  }
-
-  if (domain == "incoming.telemetry.mozilla.com"_ns) {
-    mozilla::glean::network::system_channel_telemetry_status.Get(label).Add(1);
-    return;
-  }
-
-  // Not one of the probes we recorded earlier.
-  mozilla::glean::network::system_channel_other_status.Get(label).Add(1);
 }
 
 NS_IMETHODIMP
@@ -10825,7 +11514,8 @@ NS_IMETHODIMP
 nsHttpChannel::OnTailUnblock(nsresult rv) {
   LOG(("nsHttpChannel::OnTailUnblock this=%p rv=%" PRIx32 " rc=%p", this,
        static_cast<uint32_t>(rv), mRequestContext.get()));
-
+  AUTO_PROFILER_FLOW_MARKER("nsHttpChannel::OnTailUnblock", NETWORK,
+                            Flow::FromPointer(this));
   MOZ_RELEASE_ASSERT(mOnTailUnblock);
 
   if (NS_FAILED(mStatus)) {
@@ -10901,7 +11591,7 @@ void nsHttpChannel::DisableIsOpaqueResponseAllowedAfterSniffCheck(
           // Step 8.1
           BlockOpaqueResponseAfterSniff(
               u"media request after sniffing, but not initial request"_ns,
-              OpaqueResponseBlockedTelemetryReason::MEDIA_NOT_INITIAL);
+              OpaqueResponseBlockedTelemetryReason::eMediaNotInitial);
           return;
         }
 
@@ -10909,7 +11599,7 @@ void nsHttpChannel::DisableIsOpaqueResponseAllowedAfterSniffCheck(
           // Step 8.2
           BlockOpaqueResponseAfterSniff(
               u"media request's response status is neither 200 nor 206"_ns,
-              OpaqueResponseBlockedTelemetryReason::MEDIA_INCORRECT_RESP);
+              OpaqueResponseBlockedTelemetryReason::eMediaIncorrectResp);
           return;
         }
       }
@@ -10958,14 +11648,12 @@ nsresult nsHttpChannel::RedirectToInterceptedChannel() {
       InterceptedHttpChannel::CreateForInterception(
           mChannelCreationTime, mChannelCreationTimestamp, mAsyncOpenTime);
 
-  ExtContentPolicyType type = mLoadInfo->GetExternalContentPolicyType();
-
   nsCOMPtr<nsILoadInfo> redirectLoadInfo =
       CloneLoadInfoForRedirect(mURI, nsIChannelEventSink::REDIRECT_INTERNAL);
 
   nsresult rv = intercepted->Init(
       mURI, mCaps, static_cast<nsProxyInfo*>(mProxyInfo.get()),
-      mProxyResolveFlags, mProxyURI, mChannelId, type, redirectLoadInfo);
+      mProxyResolveFlags, mProxyURI, mChannelId, redirectLoadInfo);
 
   rv = SetupReplacementChannel(mURI, intercepted, true,
                                nsIChannelEventSink::REDIRECT_INTERNAL);
@@ -11131,6 +11819,17 @@ void nsHttpChannel::PerformBackgroundCacheRevalidationNow() {
     return;
   }
 
+  nsCOMPtr<nsIHttpChannel> httpChannel(do_QueryInterface(validatingChannel));
+  MOZ_ASSERT(httpChannel);
+  nsCOMPtr<nsIHttpHeaderVisitor> visitor =
+      new CopyNonDefaultHeaderVisitor(httpChannel);
+  rv = VisitNonDefaultRequestHeaders(visitor);
+  if (NS_FAILED(rv)) {
+    LOG(("failed to copy headers to the validating channel, rv=0x%08x",
+         static_cast<uint32_t>(rv)));
+    return;
+  }
+
   nsCOMPtr<nsISupportsPriority> priority(do_QueryInterface(validatingChannel));
   if (priority) {
     priority->SetPriority(nsISupportsPriority::PRIORITY_LOWEST);
@@ -11181,6 +11880,13 @@ NS_IMETHODIMP nsHttpChannel::SetResponseOverride(
     nsIReplacedHttpResponse* aReplacedHttpResponse) {
   mOverrideResponse = new nsMainThreadPtrHolder<nsIReplacedHttpResponse>(
       "nsIReplacedHttpResponse", aReplacedHttpResponse);
+
+  if (LoadRequireCORSPreflight()) {
+    // Bug 1986615, Bug 1940738, responses provided via setResponseOverride will
+    // be handled before the preflight can be sent, flag it as done.
+    StoreIsCorsPreflightDone(true);
+  }
+
   return NS_OK;
 }
 
@@ -11217,6 +11923,15 @@ nsHttpChannel::GetWebTransportSessionEventListener() {
 NS_IMETHODIMP nsHttpChannel::GetLastTransportStatus(
     nsresult* aLastTransportStatus) {
   *aLastTransportStatus = mLastTransportStatus;
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsHttpChannel::GetCacheDisposition(CacheDisposition* aDisposition) {
+  if (!aDisposition) {
+    return NS_ERROR_INVALID_ARG;
+  }
+  *aDisposition = mCacheDisposition;
   return NS_OK;
 }
 

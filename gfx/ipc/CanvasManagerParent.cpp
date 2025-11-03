@@ -147,7 +147,7 @@ CanvasManagerParent::AllocPWebGPUParent() {
     return nullptr;
   }
 
-  return MakeAndAddRef<webgpu::WebGPUParent>();
+  return MakeAndAddRef<webgpu::WebGPUParent>(mContentId);
 }
 
 mozilla::ipc::IPCResult CanvasManagerParent::RecvInitialize(
@@ -178,8 +178,9 @@ CanvasManagerParent::AllocPCanvasParent() {
 }
 
 mozilla::ipc::IPCResult CanvasManagerParent::RecvGetSnapshot(
-    const uint32_t& aManagerId, const int32_t& aProtocolId,
+    const uint32_t& aManagerId, const ActorId& aProtocolId,
     const Maybe<RemoteTextureOwnerId>& aOwnerId,
+    const Maybe<RawId>& aCommandEncoderId, const Maybe<RawId>& aCommandBufferId,
     webgl::FrontBufferSnapshotIpc* aResult) {
   if (!aManagerId) {
     return IPC_FAIL(this, "invalid id");
@@ -217,13 +218,22 @@ mozilla::ipc::IPCResult CanvasManagerParent::RecvGetSnapshot(
       if (aOwnerId.isNothing()) {
         return IPC_FAIL(this, "invalid OwnerId");
       }
-      mozilla::ipc::IPCResult rv =
-          webgpu->GetFrontBufferSnapshot(this, *aOwnerId, buffer.shmem, size);
+      if (aCommandEncoderId.isNothing()) {
+        return IPC_FAIL(this, "invalid CommandEncoderId");
+      }
+      if (aCommandBufferId.isNothing()) {
+        return IPC_FAIL(this, "invalid CommandBufferId");
+      }
+      uint32_t stride = 0;
+      mozilla::ipc::IPCResult rv = webgpu->GetFrontBufferSnapshot(
+          this, *aOwnerId, *aCommandEncoderId, *aCommandBufferId, buffer.shmem,
+          size, stride);
       if (!rv) {
         return rv;
       }
       buffer.surfSize.x = static_cast<uint32_t>(size.width);
       buffer.surfSize.y = static_cast<uint32_t>(size.height);
+      buffer.byteStride = stride;
     } break;
     default:
       return IPC_FAIL(this, "unsupported protocol");
@@ -231,6 +241,38 @@ mozilla::ipc::IPCResult CanvasManagerParent::RecvGetSnapshot(
 
   *aResult = std::move(buffer);
   return IPC_OK();
+}
+
+/* static */ mozilla::ipc::IProtocol* CanvasManagerParent::GetCanvasActor(
+    dom::ContentParentId aContentId, uint32_t aManagerId, ActorId aCanvasId) {
+  IProtocol* actor = nullptr;
+  for (CanvasManagerParent* i : sManagers) {
+    if (i->mContentId == aContentId && i->mId == aManagerId) {
+      actor = i->Lookup(aCanvasId);
+      break;
+    }
+  }
+  return actor;
+}
+
+/* static */ already_AddRefed<SourceSurface>
+CanvasManagerParent::GetCanvasSurface(dom::ContentParentId aContentId,
+                                      uint32_t aManagerId, ActorId aCanvasId,
+                                      uintptr_t aSurfaceId,
+                                      Maybe<layers::SurfaceDescriptor>* aDesc) {
+  IProtocol* actor = GetCanvasActor(aContentId, aManagerId, aCanvasId);
+  if (!actor) {
+    return nullptr;
+  }
+  switch (actor->GetProtocolId()) {
+    case ProtocolId::PCanvasMsgStart:
+      return static_cast<layers::CanvasTranslator*>(actor)->WaitForSurface(
+          aSurfaceId, aDesc);
+    default:
+      MOZ_ASSERT_UNREACHABLE("Unsupported protocol");
+      break;
+  }
+  return nullptr;
 }
 
 }  // namespace mozilla::gfx

@@ -17,6 +17,7 @@
  */
 
 interface ContentSecurityPolicy;
+interface PolicyContainer;
 interface Principal;
 interface WindowProxy;
 interface nsISupports;
@@ -39,35 +40,7 @@ dictionary ElementCreationOptions {
 };
 
 /* https://dom.spec.whatwg.org/#interface-document */
-[Exposed=Window,
- InstrumentedProps=(caretRangeFromPoint,
-                    exitPictureInPicture,
-                    featurePolicy,
-                    onbeforecopy,
-                    onbeforecut,
-                    onbeforepaste,
-                    oncancel,
-                    onfreeze,
-                    onmousewheel,
-                    onresume,
-                    onsearch,
-                    onwebkitfullscreenchange,
-                    onwebkitfullscreenerror,
-                    pictureInPictureElement,
-                    pictureInPictureEnabled,
-                    registerElement,
-                    wasDiscarded,
-                    webkitCancelFullScreen,
-                    webkitCurrentFullScreenElement,
-                    webkitExitFullscreen,
-                    webkitFullscreenElement,
-                    webkitFullscreenEnabled,
-                    webkitHidden,
-                    webkitIsFullScreen,
-                    webkitVisibilityState,
-                    xmlEncoding,
-                    xmlStandalone,
-                    xmlVersion)]
+[Exposed=Window]
 interface Document : Node {
   [Throws]
   constructor();
@@ -133,11 +106,6 @@ interface Document : Node {
   [NewObject, Throws]
   TreeWalker createTreeWalker(Node root, optional unsigned long whatToShow = 0xFFFFFFFF, optional NodeFilter? filter = null);
 
-  // NEW
-  // No support for prepend/append yet
-  // undefined prepend((Node or DOMString)... nodes);
-  // undefined append((Node or DOMString)... nodes);
-
   // These are not in the spec, but leave them for now for backwards compat.
   // So sort of like Gecko extensions
   [NewObject, Throws]
@@ -150,8 +118,8 @@ interface Document : Node {
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-document-object
 partial interface Document {
-  [Pref="dom.webcomponents.shadowdom.declarative.enabled", Throws]
-  static Document parseHTMLUnsafe((TrustedHTML or DOMString) html);
+  [Throws, NeedsSubjectPrincipal=NonSystem]
+  static Document parseHTMLUnsafe((TrustedHTML or DOMString) html, optional SetHTMLUnsafeOptions options = {});
 
   [PutForwards=href, LegacyUnforgeable] readonly attribute Location? location;
   [SetterThrows]                           attribute DOMString domain;
@@ -184,7 +152,7 @@ partial interface Document {
   [CEReactions, Throws]
   Document open(optional DOMString unused1, optional DOMString unused2); // both arguments are ignored
   [CEReactions, Throws]
-  WindowProxy? open(USVString url, DOMString name, DOMString features);
+  WindowProxy? open(UTF8String url, DOMString name, DOMString features);
   [CEReactions, Throws]
   undefined close();
   [CEReactions, Throws]
@@ -216,10 +184,6 @@ partial interface Document {
 
   // special event handler IDL attributes that only apply to Document objects
   [LegacyLenientThis] attribute EventHandler onreadystatechange;
-
-  // Gecko extensions?
-                attribute EventHandler onbeforescriptexecute;
-                attribute EventHandler onafterscriptexecute;
 
   /**
    * True if this document is synthetic : stand alone image, video, audio file,
@@ -404,12 +368,24 @@ partial interface Document {
 
 //  Mozilla extensions of various sorts
 partial interface Document {
+  // @deprecated We are going to remove these (bug 1584269).
+  [Pref="dom.events.script_execute.enabled"]
+  attribute EventHandler onbeforescriptexecute;
+  [Pref="dom.events.script_execute.enabled"]
+  attribute EventHandler onafterscriptexecute;
+
   // Creates a new XUL element regardless of the document's default type.
   [ChromeOnly, CEReactions, NewObject, Throws]
   Element createXULElement(DOMString localName, optional (ElementCreationOptions or DOMString) options = {});
   // Wether the document was loaded using a nsXULPrototypeDocument.
   [ChromeOnly]
   readonly attribute boolean loadedFromPrototype;
+
+  // Whether we're in android's Picture-in-Picture mode.
+  // Top level document only (for now, if we want to deal with iframes, please
+  // also fix bug 1959448 while at it).
+  [Func="Document::CallerIsSystemPrincipalOrWebCompatAddon"]
+  readonly attribute boolean inAndroidPipMode;
 
   // The principal to use for the storage area of this document
   [ChromeOnly]
@@ -462,6 +438,9 @@ partial interface Document {
 
   [ChromeOnly]
   attribute boolean devToolsAnonymousAndShadowEventsEnabled;
+
+  [ChromeOnly]
+  attribute boolean pausedByDevTools;
 
   [ChromeOnly, BinaryName="contentLanguageForBindings"] readonly attribute DOMString contentLanguage;
 
@@ -541,12 +520,8 @@ partial interface Document {
  * content on top of the current page displayed in the document.
  */
 partial interface Document {
-  /**
-   * If aForce is true, tries to update layout to be able to insert the element
-   * synchronously.
-   */
   [ChromeOnly, NewObject, Throws]
-  AnonymousContent insertAnonymousContent(optional boolean aForce = false);
+  AnonymousContent insertAnonymousContent();
 
   /**
    * Removes the element inserted into the CanvasFrame given an AnonymousContent
@@ -579,14 +554,8 @@ partial interface Document {
 // webcompat extension the ability to request the storage access for a given
 // third party.
 partial interface Document {
-  [Func="Document::CallerCanAccessPrivilegeSSA", NewObject]
+  [Func="Document::CallerIsSystemPrincipalOrWebCompatAddon", NewObject]
   Promise<undefined> requestStorageAccessForOrigin(DOMString thirdPartyOrigin, optional boolean requireUserInteraction = true);
-};
-
-// Extension to give chrome JS the ability to determine whether
-// the user has interacted with the document or not.
-partial interface Document {
-  [ChromeOnly] readonly attribute boolean userHasInteracted;
 };
 
 // Extension to give chrome JS the ability to simulate activate the document
@@ -615,11 +584,11 @@ partial interface Document {
   undefined setSuppressedEventListener(EventListener? aListener);
 };
 
-// Allows frontend code to query a CSP which needs to be passed for a
-// new load into docshell. Further, allows to query the CSP in JSON
+// Allows frontend code to query a policyContainer which needs to be passed
+// for a new load into docshell. Further, allows to query the CSP in JSON
 // format for testing purposes.
 partial interface Document {
-  [ChromeOnly] readonly attribute ContentSecurityPolicy? csp;
+  [ChromeOnly] readonly attribute PolicyContainer? policyContainer;
   [ChromeOnly] readonly attribute DOMString cspJSON;
 };
 
@@ -780,3 +749,9 @@ partial interface Document {
 
 // https://github.com/w3c/csswg-drafts/pull/10767 for the name divergence in the spec
 callback ViewTransitionUpdateCallback = Promise<any> ();
+
+// https://wicg.github.io/sanitizer-api/#sanitizer-api
+partial interface Document {
+  [Throws, Pref="dom.security.sanitizer.enabled"]
+  static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
+};

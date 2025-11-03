@@ -31,7 +31,6 @@ for var in ("OS_CPPFLAGS", "OS_CXXFLAGS", "DEBUG", "OPTIMIZE", "FRAMEPTR"):
 DEFINES["CXXFLAGS"] = " ".join(cxx_flags)
 
 if CONFIG["OS_TARGET"] == "Android":
-    DEFINES["ANDROID_PACKAGE_NAME"] = CONFIG["ANDROID_PACKAGE_NAME"]
     DEFINES["MOZ_USE_LIBCXX"] = True
 
 if CONFIG["MOZ_INSTALL_TRACKING"]:
@@ -212,14 +211,11 @@ with Files("aboutNetError*"):
 with Files("aboutNetworking*"):
     BUG_COMPONENT = ("Core", "Networking")
 
-with Files("aboutLogging*"):
+with Files("aboutLogging/*"):
     BUG_COMPONENT = ("Core", "XPCOM")
 
 with Files("aboutProfile*"):
     BUG_COMPONENT = ("Toolkit", "Startup and Profile System")
-
-with Files("aboutRights*"):
-    BUG_COMPONENT = ("Toolkit", "General")
 
 with Files("aboutService*"):
     BUG_COMPONENT = ("Core", "DOM: Workers")

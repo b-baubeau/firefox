@@ -5,9 +5,9 @@
 //! Generic types for CSS values related to length.
 
 use crate::parser::{Parse, ParserContext};
+use crate::values::generics::box_::PositionProperty;
 use crate::values::generics::Optional;
 use crate::values::DashedIdent;
-#[cfg(feature = "gecko")]
 use crate::Zero;
 use cssparser::Parser;
 use std::fmt::Write;
@@ -155,13 +155,10 @@ impl<LengthPercentage: Parse> Parse for LengthPercentageOrAuto<LengthPercentage>
 pub enum GenericSize<LengthPercent> {
     LengthPercentage(LengthPercent),
     Auto,
-    #[cfg(feature = "gecko")]
     #[animation(error)]
     MaxContent,
-    #[cfg(feature = "gecko")]
     #[animation(error)]
     MinContent,
-    #[cfg(feature = "gecko")]
     #[animation(error)]
     FitContent,
     #[cfg(feature = "gecko")]
@@ -175,22 +172,24 @@ pub enum GenericSize<LengthPercent> {
     #[animation(error)]
     #[css(function = "fit-content")]
     FitContentFunction(LengthPercent),
-    AnchorSizeFunction(
-        #[animation(field_bound)]
-        #[distance(field_bound)]
-        Box<GenericAnchorSizeFunction<LengthPercent>>
-    ),
+    AnchorSizeFunction(Box<GenericAnchorSizeFunction<Self>>),
+    AnchorContainingCalcFunction(LengthPercent),
 }
 
 impl<LengthPercent> SpecifiedValueInfo for GenericSize<LengthPercent>
 where
-LengthPercent: SpecifiedValueInfo
+    LengthPercent: SpecifiedValueInfo,
 {
     fn collect_completion_keywords(f: style_traits::KeywordsCollectFn) {
         LengthPercent::collect_completion_keywords(f);
         f(&["auto", "stretch", "fit-content"]);
         if cfg!(feature = "gecko") {
-            f(&["max-content", "min-content", "-moz-available", "-webkit-fill-available"]);
+            f(&[
+                "max-content",
+                "min-content",
+                "-moz-available",
+                "-webkit-fill-available",
+            ]);
         }
         if static_prefs::pref!("layout.css.anchor-positioning.enabled") {
             f(&["anchor-size"]);
@@ -234,13 +233,10 @@ impl<LengthPercentage> Size<LengthPercentage> {
 pub enum GenericMaxSize<LengthPercent> {
     LengthPercentage(LengthPercent),
     None,
-    #[cfg(feature = "gecko")]
     #[animation(error)]
     MaxContent,
-    #[cfg(feature = "gecko")]
     #[animation(error)]
     MinContent,
-    #[cfg(feature = "gecko")]
     #[animation(error)]
     FitContent,
     #[cfg(feature = "gecko")]
@@ -254,22 +250,24 @@ pub enum GenericMaxSize<LengthPercent> {
     #[animation(error)]
     #[css(function = "fit-content")]
     FitContentFunction(LengthPercent),
-    AnchorSizeFunction(
-        #[animation(field_bound)]
-        #[distance(field_bound)]
-        Box<GenericAnchorSizeFunction<LengthPercent>>
-    ),
+    AnchorSizeFunction(Box<GenericAnchorSizeFunction<Self>>),
+    AnchorContainingCalcFunction(LengthPercent),
 }
 
 impl<LP> SpecifiedValueInfo for GenericMaxSize<LP>
 where
-    LP: SpecifiedValueInfo
+    LP: SpecifiedValueInfo,
 {
     fn collect_completion_keywords(f: style_traits::KeywordsCollectFn) {
         LP::collect_completion_keywords(f);
         f(&["none", "stretch", "fit-content"]);
         if cfg!(feature = "gecko") {
-            f(&["max-content", "min-content", "-moz-available", "-webkit-fill-available"]);
+            f(&[
+                "max-content",
+                "min-content",
+                "-moz-available",
+                "-webkit-fill-available",
+            ]);
         }
         if static_prefs::pref!("layout.css.anchor-positioning.enabled") {
             f(&["anchor-size"]);
@@ -387,7 +385,7 @@ impl<LengthPercent> LengthPercentageOrNormal<LengthPercent> {
     Deserialize,
 )]
 #[repr(C)]
-pub struct GenericAnchorSizeFunction<LengthPercentage> {
+pub struct GenericAnchorSizeFunction<Fallback> {
     /// Anchor name of the element to anchor to.
     /// If omitted (i.e. empty), selects the implicit anchor element.
     #[animation(constant)]
@@ -396,12 +394,12 @@ pub struct GenericAnchorSizeFunction<LengthPercentage> {
     /// If omitted, defaults to the axis of the property the function is used in.
     pub size: AnchorSizeKeyword,
     /// Value to use in case the anchor function is invalid.
-    pub fallback: Optional<LengthPercentage>,
+    pub fallback: Optional<Fallback>,
 }
 
-impl<LengthPercentage> ToCss for GenericAnchorSizeFunction<LengthPercentage>
+impl<Fallback> ToCss for GenericAnchorSizeFunction<Fallback>
 where
-    LengthPercentage: ToCss,
+    Fallback: ToCss,
 {
     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> std::fmt::Result
     where
@@ -430,9 +428,9 @@ where
     }
 }
 
-impl<LengthPercentage> Parse for GenericAnchorSizeFunction<LengthPercentage>
+impl<Fallback> Parse for GenericAnchorSizeFunction<Fallback>
 where
-    LengthPercentage: Parse,
+    Fallback: Parse,
 {
     fn parse<'i, 't>(
         context: &ParserContext,
@@ -442,16 +440,37 @@ where
             return Err(input.new_custom_error(StyleParseErrorKind::UnspecifiedError));
         }
         input.expect_function_matching("anchor-size")?;
-        Self::parse_inner(
-            context,
-            input,
-            |i| LengthPercentage::parse(context, i)
-        )
+        Self::parse_inner(context, input, |i| Fallback::parse(context, i))
+    }
+}
+impl<Fallback> GenericAnchorSizeFunction<Fallback> {
+    /// Is the anchor-size use valid for given property?
+    pub fn valid_for(&self, position_property: PositionProperty) -> bool {
+        position_property.is_absolutely_positioned()
     }
 }
 
-impl<LengthPercentage> GenericAnchorSizeFunction<LengthPercentage>
-{
+/// Result of resolving an anchor function.
+pub enum AnchorResolutionResult<'a, LengthPercentage> {
+    /// Function resolved to a valid anchor.
+    Resolved(LengthPercentage),
+    /// Referenced anchor is invalid, but fallback is used.
+    Fallback(&'a LengthPercentage),
+    /// Referenced anchor is invalid.
+    Invalid,
+}
+
+impl<'a, LengthPercentage> AnchorResolutionResult<'a, LengthPercentage> {
+    /// Return result for an invalid anchor function, depending on if it has any fallback.
+    pub fn new_anchor_invalid(fallback: Option<&'a LengthPercentage>) -> Self {
+        if let Some(fb) = fallback {
+            return Self::Fallback(fb);
+        }
+        Self::Invalid
+    }
+}
+
+impl<LengthPercentage> GenericAnchorSizeFunction<LengthPercentage> {
     /// Parse the inner part of `anchor-size()`, after the parser has consumed "anchor-size(".
     pub fn parse_inner<'i, 't, F>(
         context: &ParserContext,
@@ -465,7 +484,9 @@ impl<LengthPercentage> GenericAnchorSizeFunction<LengthPercentage>
             let mut target_element = i
                 .try_parse(|i| DashedIdent::parse(context, i))
                 .unwrap_or(DashedIdent::empty());
-            let size = i.try_parse(AnchorSizeKeyword::parse).unwrap_or(AnchorSizeKeyword::None);
+            let size = i
+                .try_parse(AnchorSizeKeyword::parse)
+                .unwrap_or(AnchorSizeKeyword::None);
             if target_element.is_empty() {
                 target_element = i
                     .try_parse(|i| DashedIdent::parse(context, i))
@@ -553,11 +574,31 @@ pub enum GenericMargin<LP> {
     /// Margin size defined by the anchor element.
     ///
     /// https://drafts.csswg.org/css-anchor-position-1/#funcdef-anchor-size
-    AnchorSizeFunction(
-        #[animation(field_bound)]
-        #[distance(field_bound)]
-        Box<GenericAnchorSizeFunction<LP>>,
-    ),
+    AnchorSizeFunction(Box<GenericAnchorSizeFunction<Self>>),
+    /// A `<length-percentage>` value, guaranteed to contain `calc()`,
+    /// which then is guaranteed to contain `anchor()` or `anchor-size()`.
+    AnchorContainingCalcFunction(LP),
+}
+
+#[cfg(feature = "servo")]
+impl<LP> GenericMargin<LP> {
+    /// Return true if it is 'auto'.
+    #[inline]
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
+#[cfg(feature = "servo")]
+impl GenericMargin<crate::values::computed::LengthPercentage> {
+    /// Returns true if the computed value is absolute 0 or 0%.
+    #[inline]
+    pub fn is_definitely_zero(&self) -> bool {
+        match self {
+            Self::LengthPercentage(lp) => lp.is_definitely_zero(),
+            _ => false,
+        }
+    }
 }
 
 impl<LP> SpecifiedValueInfo for GenericMargin<LP>
@@ -580,7 +621,9 @@ where
     fn is_zero(&self) -> bool {
         match self {
             Self::LengthPercentage(l) => l.is_zero(),
-            Self::Auto | Self::AnchorSizeFunction(_) => false,
+            Self::Auto | Self::AnchorSizeFunction(_) | Self::AnchorContainingCalcFunction(_) => {
+                false
+            },
         }
     }
 

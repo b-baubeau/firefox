@@ -76,7 +76,7 @@ void WaylandVsyncSource::Init() {
   // WaylandVsyncSource can be used by layour code after
   // nsWindow::Destroy()/WaylandVsyncSource::Shutdown() but
   // only as an empty shell.
-  mWaylandSurface->AddPersistentFrameCallbackLocked(
+  mWaylandSurface->SetFrameCallbackLocked(
       surfaceLock,
       [this, self = RefPtr{this}](wl_callback* aCallback,
                                   uint32_t aTime) -> void {
@@ -129,7 +129,6 @@ void WaylandVsyncSource::SetHiddenWindowVSync() {
         mHiddenWindowTimeout,
         [](void* data) -> gint {
           RefPtr vsync = static_cast<WaylandVsyncSource*>(data);
-          LOGS("[%p]: Hidden window callback", vsync->GetWindowForLogging());
           if (vsync->HiddenWindowCallback()) {
             // We want to fire again, so don't clear mHiddenWindowTimerID
             return G_SOURCE_CONTINUE;
@@ -142,14 +141,52 @@ void WaylandVsyncSource::SetHiddenWindowVSync() {
   }
 }
 
+void WaylandVsyncSource::SetVSyncEventsStateLocked(
+    const MutexAutoLock& aProofOfLock, bool aEnabled) {
+  MOZ_DIAGNOSTIC_ASSERT(NS_IsMainThread());
+  mMutex.AssertCurrentThreadOwns();
+  if (aEnabled) {
+    mLastVsyncTimeStamp = TimeStamp::Now();
+  } else {
+    MozClearHandleID(mHiddenWindowTimerID, g_source_remove);
+  }
+  WaylandSurfaceLock lock(mWaylandSurface);
+  mWaylandSurface->SetFrameCallbackStateLocked(lock, aEnabled);
+}
+
+void WaylandVsyncSource::EnableVsync() {
+  MOZ_DIAGNOSTIC_ASSERT(NS_IsMainThread());
+  MutexAutoLock lock(mMutex);
+  LOG("WaylandVsyncSource::EnableVsync fps %f\n", GetFPS(mVsyncRate));
+  if (mVsyncEnabled || mIsShutdown) {
+    LOG("  early quit");
+    return;
+  }
+  mVsyncEnabled = true;
+  SetVSyncEventsStateLocked(lock, mVsyncEnabled && mVsyncSourceEnabled);
+}
+
+void WaylandVsyncSource::DisableVsync() {
+  MOZ_DIAGNOSTIC_ASSERT(NS_IsMainThread());
+  MutexAutoLock lock(mMutex);
+  LOG("WaylandVsyncSource::DisableVsync fps %f\n", GetFPS(mVsyncRate));
+  if (!mVsyncEnabled || mIsShutdown) {
+    LOG("  early quit");
+    return;
+  }
+  mVsyncEnabled = false;
+  SetVSyncEventsStateLocked(lock, mVsyncEnabled && mVsyncSourceEnabled);
+}
+
 void WaylandVsyncSource::EnableVSyncSource() {
   MutexAutoLock lock(mMutex);
   LOG("WaylandVsyncSource::EnableVSyncSource() WaylandSurface [%p] fps %f",
       mWaylandSurface.get(), GetFPS(mVsyncRate));
   mVsyncSourceEnabled = true;
 
+  MOZ_DIAGNOSTIC_ASSERT(NS_IsMainThread());
   MOZ_DIAGNOSTIC_ASSERT(mWaylandSurface);
-  mWaylandSurface->SetFrameCallbackState(mVsyncEnabled && mVsyncSourceEnabled);
+  SetVSyncEventsStateLocked(lock, mVsyncEnabled && mVsyncSourceEnabled);
 }
 
 void WaylandVsyncSource::DisableVSyncSource() {
@@ -158,8 +195,9 @@ void WaylandVsyncSource::DisableVSyncSource() {
       mWaylandSurface.get());
   mVsyncSourceEnabled = false;
 
+  MOZ_DIAGNOSTIC_ASSERT(NS_IsMainThread());
   MOZ_DIAGNOSTIC_ASSERT(mWaylandSurface);
-  mWaylandSurface->SetFrameCallbackState(mVsyncEnabled && mVsyncSourceEnabled);
+  SetVSyncEventsStateLocked(lock, mVsyncEnabled && mVsyncSourceEnabled);
 }
 
 bool WaylandVsyncSource::HiddenWindowCallback() {
@@ -189,8 +227,8 @@ bool WaylandVsyncSource::HiddenWindowCallback() {
       return true;
     }
 
-    LOG("WaylandVsyncSource::HiddenWindowCallback(), time since last VSync %d "
-        "ms",
+    LOG("WaylandVsyncSource::HiddenWindowCallback() we're hidden, time since "
+        "last VSync %d ms",
         (int)timeSinceLastVSync.ToMilliseconds());
 
     CalculateVsyncRateLocked(lock, now);
@@ -300,29 +338,6 @@ void WaylandVsyncSource::CalculateVsyncRateLocked(
   }
 
   LOG("  new fps %f correction %f\n", GetFPS(mVsyncRate), correction);
-}
-
-void WaylandVsyncSource::EnableVsync() {
-  MOZ_ASSERT(NS_IsMainThread());
-  MutexAutoLock lock(mMutex);
-  LOG("WaylandVsyncSource::EnableVsync fps %f\n", GetFPS(mVsyncRate));
-  if (mVsyncEnabled || mIsShutdown) {
-    LOG("  early quit");
-    return;
-  }
-  mVsyncEnabled = true;
-  mWaylandSurface->SetFrameCallbackState(mVsyncEnabled && mVsyncSourceEnabled);
-}
-
-void WaylandVsyncSource::DisableVsync() {
-  MutexAutoLock lock(mMutex);
-  LOG("WaylandVsyncSource::DisableVsync fps %f\n", GetFPS(mVsyncRate));
-  if (!mVsyncEnabled || mIsShutdown) {
-    LOG("  early quit");
-    return;
-  }
-  mVsyncEnabled = false;
-  mWaylandSurface->SetFrameCallbackState(mVsyncEnabled && mVsyncSourceEnabled);
 }
 
 bool WaylandVsyncSource::IsVsyncEnabled() {

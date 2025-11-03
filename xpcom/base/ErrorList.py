@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+import json
 from collections import OrderedDict
 
 
@@ -55,8 +56,8 @@ modules["REG"] = Mod(12)
 modules["FILES"] = Mod(13)
 modules["DOM"] = Mod(14)
 modules["IMGLIB"] = Mod(15)
-modules["MAILNEWS"] = Mod(16)
 modules["EDITOR"] = Mod(17)
+# Mod(16) was MAILNEWS (see Bug 1927029, now optional via MOZ_EXTRA_ERROR_DEFINITIONS)
 modules["XPCONNECT"] = Mod(18)
 modules["PROFILE"] = Mod(19)
 modules["LDAP"] = Mod(20)
@@ -89,6 +90,7 @@ modules["ERRORRESULT"] = Mod(43)
 # see Bug 1686041.
 modules["WIN32"] = Mod(44)
 modules["WDBA"] = Mod(45)
+modules["DOM_QM"] = Mod(46)
 
 # NS_ERROR_MODULE_GENERAL should be used by modules that do not
 # care if return code values overlap. Callers of methods that
@@ -327,6 +329,8 @@ with modules["NETWORK"]:
     errors["NS_ERROR_NET_RESET"] = FAILURE(20)
     # The connection was established, but browser received an error response from the server
     errors["NS_ERROR_NET_ERROR_RESPONSE"] = FAILURE(35)
+    # The connection was established, but browser received an empty page with 4xx, 5xx error response
+    errors["NS_ERROR_NET_EMPTY_RESPONSE"] = FAILURE(36)
     # The connection was established, but the data transfer was interrupted.
     errors["NS_ERROR_NET_INTERRUPT"] = FAILURE(71)
     # The connection attempt to a proxy failed.
@@ -355,6 +359,13 @@ with modules["NETWORK"]:
     # The user refused to navigate to a potentially unsafe URL with
     # embedded credentials/superfluos authentication.
     errors["NS_ERROR_SUPERFLUOS_AUTH"] = FAILURE(91)
+    # The user attempted basic HTTP authentication while
+    # the basic_http_auth pref is disabled
+    errors["NS_ERROR_BASIC_HTTP_AUTH_DISABLED"] = FAILURE(92)
+    errors["NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED"] = FAILURE(93)
+    # Used to indicate cases where we need to fall back from HTTP/2
+    # to HTTP/1.1.
+    errors["NS_ERROR_HTTP2_FALLBACK_TO_HTTP1"] = FAILURE(94)
 
     # XXX really need to better rationalize these error codes.  are consumers of
     # necko really expected to know how to discern the meaning of these??
@@ -457,6 +468,9 @@ with modules["NETWORK"]:
     # nsIInterceptedChannel
     # Generic error for non-specific failures during service worker interception
     errors["NS_ERROR_INTERCEPTION_FAILED"] = FAILURE(100)
+
+    # WebTransport Session Limit (mWebTransportMaxSessions) Exceeded
+    errors["NS_ERROR_WEBTRANSPORT_SESSION_LIMIT_EXCEEDED"] = FAILURE(199)
 
     errors["NS_ERROR_WEBTRANSPORT_CODE_BASE"] = FAILURE(200)
     errors["NS_ERROR_WEBTRANSPORT_CODE_END"] = (
@@ -581,27 +595,14 @@ with modules["LAYOUT"]:
 # =======================================================================
 with modules["HTMLPARSER"]:
     errors["NS_ERROR_HTMLPARSER_CONTINUE"] = errors["NS_OK"]
-
     errors["NS_ERROR_HTMLPARSER_EOF"] = FAILURE(1000)
-    errors["NS_ERROR_HTMLPARSER_UNKNOWN"] = FAILURE(1001)
-    errors["NS_ERROR_HTMLPARSER_CANTPROPAGATE"] = FAILURE(1002)
-    errors["NS_ERROR_HTMLPARSER_CONTEXTMISMATCH"] = FAILURE(1003)
-    errors["NS_ERROR_HTMLPARSER_BADFILENAME"] = FAILURE(1004)
     errors["NS_ERROR_HTMLPARSER_BADURL"] = FAILURE(1005)
     errors["NS_ERROR_HTMLPARSER_INVALIDPARSERCONTEXT"] = FAILURE(1006)
     errors["NS_ERROR_HTMLPARSER_INTERRUPTED"] = FAILURE(1007)
     errors["NS_ERROR_HTMLPARSER_BLOCK"] = FAILURE(1008)
-    errors["NS_ERROR_HTMLPARSER_BADTOKENIZER"] = FAILURE(1009)
-    errors["NS_ERROR_HTMLPARSER_BADATTRIBUTE"] = FAILURE(1010)
     errors["NS_ERROR_HTMLPARSER_UNRESOLVEDDTD"] = FAILURE(1011)
-    errors["NS_ERROR_HTMLPARSER_MISPLACEDTABLECONTENT"] = FAILURE(1012)
-    errors["NS_ERROR_HTMLPARSER_BADDTD"] = FAILURE(1013)
-    errors["NS_ERROR_HTMLPARSER_BADCONTEXT"] = FAILURE(1014)
     errors["NS_ERROR_HTMLPARSER_STOPPARSING"] = FAILURE(1015)
-    errors["NS_ERROR_HTMLPARSER_UNTERMINATEDSTRINGLITERAL"] = FAILURE(1016)
     errors["NS_ERROR_HTMLPARSER_HIERARCHYTOODEEP"] = FAILURE(1017)
-    errors["NS_ERROR_HTMLPARSER_FAKE_ENDTAG"] = FAILURE(1018)
-    errors["NS_ERROR_HTMLPARSER_INVALID_COMMENT"] = FAILURE(1019)
 
 
 # =======================================================================
@@ -1170,9 +1171,9 @@ with modules["DOM_MEDIA"]:
     errors["NS_ERROR_DOM_MEDIA_CDM_ERR"] = FAILURE(13)
     errors["NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER"] = FAILURE(14)
     errors["NS_ERROR_DOM_MEDIA_INITIALIZING_DECODER"] = FAILURE(15)
-    errors["NS_ERROR_DOM_MEDIA_REMOTE_DECODER_CRASHED_RDD_OR_GPU_ERR"] = FAILURE(16)
-    errors["NS_ERROR_DOM_MEDIA_REMOTE_DECODER_CRASHED_UTILITY_ERR"] = FAILURE(17)
-    errors["NS_ERROR_DOM_MEDIA_REMOTE_DECODER_CRASHED_MF_CDM_ERR"] = FAILURE(18)
+    errors["NS_ERROR_DOM_MEDIA_REMOTE_CRASHED_RDD_OR_GPU_ERR"] = FAILURE(16)
+    errors["NS_ERROR_DOM_MEDIA_REMOTE_CRASHED_UTILITY_ERR"] = FAILURE(17)
+    errors["NS_ERROR_DOM_MEDIA_REMOTE_CRASHED_MF_CDM_ERR"] = FAILURE(18)
 
     # QuotaExceededError specializations
     errors["NS_ERROR_DOM_MEDIA_KEY_QUOTA_EXCEEDED_ERR"] = FAILURE(30)
@@ -1242,6 +1243,11 @@ with modules["WDBA"]:
     errors["NS_ERROR_WDBA_REJECTED"] = FAILURE(3)
     errors["NS_ERROR_WDBA_BUILD"] = FAILURE(4)
 
+# =======================================================================
+# 46: NS_ERROR_MODULE_DOM_QM
+# =======================================================================
+with modules["DOM_QM"]:
+    errors["NS_ERROR_DOM_QM_CLIENT_INIT_ORIGIN_UNINITIALIZED"] = FAILURE(1)
 
 # =======================================================================
 # 51: NS_ERROR_MODULE_GENERAL
@@ -1281,12 +1287,69 @@ with modules["GENERAL"]:
     errors["NS_ERROR_BLOCKED_BY_POLICY"] = FAILURE(3)
 
 
+def import_extra_errors(infile):
+    """Import extra error definitions from a json file.
+
+    Example json file (to add module):
+    ```
+    {
+      "MAILNEWS": {
+        "description": "Extra error codes for comm/mail",
+        "code": 16,
+        "members": {
+          "NS_MSG_ERROR_MBOX_MALFORMED": {
+            "severity": "FAILURE",
+            "code": 36,
+            "description": "Mbox message doesn't start with 'From ' separator line."
+          },
+        }
+      }
+    }
+    ```
+    """
+
+    with open(infile) as f:
+        data = json.load(f)
+        for module_name, module_details in data.items():
+            mod = modules.get(module_name)
+            if mod:
+                # An existing module.
+                if module_details["code"] != mod.num:
+                    raise ValueError(
+                        f"Mismatched module code for {module_name} in {infile}"
+                    )
+            else:
+                # Create a new module.
+                mod = Mod(module_details["code"])
+                modules[module_name] = mod
+
+            with mod:
+                # Add all the error codes defined for this module.
+                for name, details in module_details["members"].items():
+                    if name in errors:
+                        raise ValueError(
+                            f"Cannot redefine existing error {name} in {infile}"
+                        )
+                    severity = details["severity"]
+                    if severity == "FAILURE":
+                        errors[name] = FAILURE(details["code"])
+                    elif severity == "SUCCESS":
+                        errors[name] = SUCCESS(details["code"])
+                    else:
+                        raise ValueError(
+                            f"Invalid severity value ({severity}) in {infile}"
+                        )
+
+
 # ============================================================================
 # Write out the resulting module declarations to C++ and rust files
 # ============================================================================
 
 
-def error_list_h(output):
+def error_list_h(output, *extra_errors):
+    for infile in extra_errors:
+        import_extra_errors(infile)
+
     output.write(
         """
 /* THIS FILE IS GENERATED BY ErrorList.py - DO NOT EDIT */
@@ -1299,14 +1362,14 @@ def error_list_h(output):
 """
     )
 
-    output.write("#define NS_ERROR_MODULE_BASE_OFFSET {}\n".format(MODULE_BASE_OFFSET))
+    output.write(f"#define NS_ERROR_MODULE_BASE_OFFSET {MODULE_BASE_OFFSET}\n")
 
     for mod, val in modules.items():
-        output.write("#define NS_ERROR_MODULE_{} {}\n".format(mod, val.num))
+        output.write(f"#define NS_ERROR_MODULE_{mod} {val.num}\n")
 
     items = []
     for error, val in errors.items():
-        items.append("  {} = 0x{:X}".format(error, val))
+        items.append(f"  {error} = 0x{val:X}")
     output.write(
         """
 enum class nsresult : uint32_t
@@ -1321,7 +1384,7 @@ enum class nsresult : uint32_t
 
     items = []
     for error, val in errors.items():
-        items.append("  {0} = nsresult::{0}".format(error))
+        items.append(f"  {error} = nsresult::{error}")
 
     output.write(
         """
@@ -1336,11 +1399,14 @@ const nsresult
     )
 
 
-def error_names_internal_h(output):
+def error_names_internal_h(output, *extra_errors):
     """Generate ErrorNamesInternal.h, which is a header file declaring one
     function, const char* GetErrorNameInternal(nsresult). This method is not
     intended to be used by consumer code, which should instead call
     GetErrorName in ErrorNames.h."""
+
+    for infile in extra_errors:
+        import_extra_errors(infile)
 
     output.write(
         """
@@ -1365,7 +1431,7 @@ GetErrorNameInternal(nsresult rv)
     seen = set()
     for error, val in errors.items():
         if val not in seen:
-            output.write('  case nsresult::{0}: return "{0}";\n'.format(error))
+            output.write(f'  case nsresult::{error}: return "{error}";\n')
         seen.add(val)
 
     output.write(
@@ -1381,7 +1447,10 @@ GetErrorNameInternal(nsresult rv)
     )
 
 
-def error_list_rs(output):
+def error_list_rs(output, *extra_errors):
+    for infile in extra_errors:
+        import_extra_errors(infile)
+
     output.write(
         """
 /* THIS FILE IS GENERATED BY ErrorList.py - DO NOT EDIT */
@@ -1392,20 +1461,16 @@ use super::nsresult;
     )
 
     output.write(
-        "pub const NS_ERROR_MODULE_BASE_OFFSET: nsresult = nsresult({});\n".format(
-            MODULE_BASE_OFFSET
-        )
+        f"pub const NS_ERROR_MODULE_BASE_OFFSET: nsresult = nsresult({MODULE_BASE_OFFSET});\n"
     )
 
     for mod, val in modules.items():
         output.write(
-            "pub const NS_ERROR_MODULE_{}: nsresult = nsresult({});\n".format(
-                mod, val.num
-            )
+            f"pub const NS_ERROR_MODULE_{mod}: nsresult = nsresult({val.num});\n"
         )
 
     for error, val in errors.items():
-        output.write("pub const {}: nsresult = nsresult(0x{:X});\n".format(error, val))
+        output.write(f"pub const {error}: nsresult = nsresult(0x{val:X});\n")
 
 
 def gen_jinja(output, input_filename):
@@ -1431,3 +1496,14 @@ def gen_jinja(output, input_filename):
     }
 
     tpl.stream(context).dump(output, encoding="utf-8")
+
+
+def error_list_json(output, *extra_errors):
+    """
+    Export error_list.json, used by tools/ts to build lib.gecko.nsresult.d.ts.
+    """
+    for infile in extra_errors:
+        import_extra_errors(infile)
+
+    json.dump(errors, output, indent=2)
+    output.write("\n")

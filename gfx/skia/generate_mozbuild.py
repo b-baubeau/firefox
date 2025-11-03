@@ -28,8 +28,6 @@ if CONFIG['MOZ_OPTIMIZE']:
         skia_opt_flags += ['-O2']
     elif CONFIG['CC_TYPE'] in ('clang', 'gcc'):
         skia_opt_flags += ['-O3']
-if CONFIG['TARGET_CPU'] == 'loongarch64':
-    skia_opt_flags += ['-mlasx']
 
 """
 
@@ -123,6 +121,13 @@ if CONFIG['TARGET_CPU'] == 'loongarch64':
     else:
         # gcc, clang8 for loongarch64.
         CXXFLAGS += ['-flax-vector-conversions']
+
+    SOURCES += ['skia/src/opts/SkOpts_lasx.cpp']
+    SOURCES['skia/src/opts/SkOpts_lasx.cpp'].flags += skia_opt_flags
+    SOURCES['skia/src/core/SkBitmapProcState_opts_lasx.cpp'].flags += ['-mlasx']
+    SOURCES['skia/src/core/SkBlitRow_opts_lasx.cpp'].flags += ['-mlasx']
+    SOURCES['skia/src/core/SkSwizzler_opts_lasx.cpp'].flags += ['-mlasx']
+    SOURCES['skia/src/opts/SkOpts_lasx.cpp'].flags += ['-mlasx']
 """
 
 import json
@@ -219,6 +224,12 @@ def generate_separated_sources(platform_sources):
 
   separated = defaultdict(set, {
     'common': {
+      'skia/src/codec/SkCodec.cpp',
+      'skia/src/codec/SkCodecImageGenerator.cpp',
+      'skia/src/codec/SkColorPalette.cpp',
+      'skia/src/codec/SkImageGenerator_FromEncoded.cpp',
+      'skia/src/codec/SkPixmapUtils.cpp',
+      'skia/src/codec/SkSampler.cpp',
       'skia/src/effects/imagefilters/SkBlendImageFilter.cpp',
       'skia/src/effects/imagefilters/SkBlurImageFilter.cpp',
       'skia/src/effects/imagefilters/SkComposeImageFilter.cpp',

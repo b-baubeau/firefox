@@ -26,6 +26,8 @@ class TargetPolicy;
 
 namespace mozilla {
 
+enum GMPSandboxKind { Default, Widevine, Clearkey, Fake };
+
 class SandboxBroker {
  public:
   SandboxBroker();
@@ -56,9 +58,7 @@ class SandboxBroker {
   bool SetSecurityLevelForRDDProcess();
   bool SetSecurityLevelForSocketProcess();
 
-  enum SandboxLevel { LockDown, Restricted };
-  bool SetSecurityLevelForGMPlugin(SandboxLevel aLevel,
-                                   bool aIsRemoteLaunch = false);
+  bool SetSecurityLevelForGMPlugin(GMPSandboxKind aGMPSandboxKind);
   bool SetSecurityLevelForUtilityProcess(mozilla::ipc::SandboxingKind aSandbox);
 
   // File system permissions
@@ -75,11 +75,11 @@ class SandboxBroker {
   bool IsWin32kLockedDown();
 
   // Set up dummy interceptions via the broker, so we can log calls.
-  void ApplyLoggingPolicy();
+  void ApplyLoggingConfig();
 
  private:
   static bool sRunningFromNetworkDrive;
-  sandbox::TargetPolicy* mPolicy;
+  std::unique_ptr<sandbox::TargetPolicy> mPolicy;
 };
 
 }  // namespace mozilla

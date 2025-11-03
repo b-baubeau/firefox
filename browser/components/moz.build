@@ -36,17 +36,19 @@ DIRS += [
     "contentanalysis",
     "contextualidentity",
     "customizableui",
-    "doh",
     "downloads",
     "enterprisepolicies",
     "extensions",
     "firefoxview",
     "genai",
+    "ipprotection",
     "messagepreview",
     "migration",
+    "mozcachedohttp",
     "newtab",
     "originattributes",
     "pagedata",
+    "permissions",
     "places",
     "pocket",
     "preferences",
@@ -58,18 +60,20 @@ DIRS += [
     "resistfingerprinting",
     "screenshots",
     "search",
+    "security",
     "sessionstore",
     "shell",
-    "shopping",
     "sidebar",
     "syncedtabs",
     "tabbrowser",
     "tabunloader",
+    "taskbartabs",
     "textrecognition",
     "topsites",
     "translations",
     "uitour",
     "urlbar",
+    "webrtc",
 ]
 
 DIRS += ["build"]
@@ -92,14 +96,22 @@ XPCOM_MANIFESTS += [
     "components.conf",
 ]
 
-EXTRA_COMPONENTS += [
+EXTRA_PP_COMPONENTS += [
     "BrowserComponents.manifest",
 ]
 
 EXTRA_JS_MODULES += [
+    "AccountsGlue.sys.mjs",
     "BrowserContentHandler.sys.mjs",
     "BrowserGlue.sys.mjs",
     "distribution.sys.mjs",
+]
+
+MOZ_SRC_FILES += [
+    "DefaultBrowserCheck.sys.mjs",
+    "DesktopActorRegistry.sys.mjs",
+    "ProfileDataUpgrader.sys.mjs",
+    "StartupTelemetry.sys.mjs",
 ]
 
 if CONFIG["MOZ_DEBUG"] or CONFIG["MOZ_DEV_EDITION"] or CONFIG["NIGHTLY_BUILD"]:
@@ -110,6 +122,7 @@ if CONFIG["MOZ_DEBUG"] or CONFIG["MOZ_DEV_EDITION"] or CONFIG["NIGHTLY_BUILD"]:
 BROWSER_CHROME_MANIFESTS += [
     "safebrowsing/content/test/browser.toml",
     "tests/browser/browser.toml",
+    "tests/browser/eval/browser.toml",
 ]
 
 if CONFIG["MOZ_UPDATER"]:

@@ -11,48 +11,46 @@
 
 #include "nsSubDocumentFrame.h"
 
+#include "RetainedDisplayListBuilder.h"
 #include "mozilla/ComputedStyleInlines.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
+#include "mozilla/ProfilerLabels.h"
 #include "mozilla/ScrollContainerFrame.h"
 #include "mozilla/StaticPrefs_layout.h"
 #include "mozilla/Unused.h"
+#include "mozilla/dom/BrowserParent.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/HTMLFrameElement.h"
 #include "mozilla/dom/ImageDocument.h"
-#include "mozilla/dom/BrowserParent.h"
 #include "mozilla/dom/RemoteBrowser.h"
-
+#include "mozilla/layers/RenderRootStateManager.h"
+#include "mozilla/layers/StackingContextHelper.h"  // for StackingContextHelper
+#include "mozilla/layers/WebRenderScrollData.h"
+#include "mozilla/layers/WebRenderUserData.h"
+#include "nsAttrValueInlines.h"
 #include "nsCOMPtr.h"
+#include "nsContentUtils.h"
+#include "nsDisplayList.h"
+#include "nsFrameSetFrame.h"
 #include "nsGenericHTMLElement.h"
 #include "nsGenericHTMLFrameElement.h"
-#include "nsAttrValueInlines.h"
+#include "nsGkAtoms.h"
+#include "nsIContentInlines.h"
 #include "nsIDocShell.h"
 #include "nsIDocumentViewer.h"
-#include "nsIContentInlines.h"
+#include "nsIObjectLoadingContent.h"
+#include "nsLayoutUtils.h"
+#include "nsNameSpaceManager.h"
+#include "nsObjectLoadingContent.h"
 #include "nsPresContext.h"
-#include "nsView.h"
-#include "nsViewManager.h"
-#include "nsGkAtoms.h"
+#include "nsQueryObject.h"
+#include "nsServiceManagerUtils.h"
 #include "nsStyleConsts.h"
 #include "nsStyleStruct.h"
 #include "nsStyleStructInlines.h"
-#include "nsFrameSetFrame.h"
-#include "nsNameSpaceManager.h"
-#include "nsDisplayList.h"
-#include "nsIObjectLoadingContent.h"
-#include "nsLayoutUtils.h"
-#include "nsContentUtils.h"
-#include "nsServiceManagerUtils.h"
-#include "nsQueryObject.h"
-#include "RetainedDisplayListBuilder.h"
-#include "nsObjectLoadingContent.h"
-
-#include "mozilla/layers/WebRenderUserData.h"
-#include "mozilla/layers/WebRenderScrollData.h"
-#include "mozilla/layers/RenderRootStateManager.h"
-#include "mozilla/layers/StackingContextHelper.h"  // for StackingContextHelper
-#include "mozilla/ProfilerLabels.h"
+#include "nsView.h"
+#include "nsViewManager.h"
 
 using namespace mozilla;
 using namespace mozilla::dom;
@@ -170,6 +168,7 @@ void nsSubDocumentFrame::UpdateEmbeddedBrowsingContextDependentData() {
   mIsInObjectOrEmbed = bc->IsEmbedderTypeObjectOrEmbed();
   MaybeUpdateRemoteStyle();
   MaybeUpdateEmbedderColorScheme();
+  MaybeUpdateEmbedderZoom();
   PropagateIsUnderHiddenEmbedderElement(
       PresShell()->IsUnderHiddenEmbedderElement() ||
       !StyleVisibility()->IsVisible());
@@ -314,14 +313,14 @@ mozilla::PresShell* nsSubDocumentFrame::GetSubdocumentPresShellForPainting(
   return presShell;
 }
 
-nsRect nsSubDocumentFrame::GetDestRect() {
-  nsRect rect = GetContent()->IsHTMLElement(nsGkAtoms::frame)
-                    ? GetRectRelativeToSelf()
-                    : GetContentRectRelativeToSelf();
+nsRect nsSubDocumentFrame::GetDestRect() const {
+  const nsRect rect = GetContent()->IsHTMLElement(nsGkAtoms::frame)
+                          ? GetRectRelativeToSelf()
+                          : GetContentRectRelativeToSelf();
   return GetDestRect(rect);
 }
 
-nsRect nsSubDocumentFrame::GetDestRect(const nsRect& aConstraintRect) {
+nsRect nsSubDocumentFrame::GetDestRect(const nsRect& aConstraintRect) const {
   // Adjust subdocument size, according to 'object-fit' and the subdocument's
   // intrinsic size and ratio.
   return nsLayoutUtils::ComputeObjectDestRect(
@@ -329,21 +328,24 @@ nsRect nsSubDocumentFrame::GetDestRect(const nsRect& aConstraintRect) {
       GetIntrinsicRatio(), StylePosition());
 }
 
-LayoutDeviceIntSize nsSubDocumentFrame::GetSubdocumentSize() {
-  if (HasAnyStateBits(NS_FRAME_FIRST_REFLOW)) {
-    if (RefPtr<nsFrameLoader> frameloader = FrameLoader()) {
-      nsIFrame* detachedFrame = frameloader->GetDetachedSubdocFrame();
-      if (nsView* view = detachedFrame ? detachedFrame->GetView() : nullptr) {
-        nsSize size = view->GetBounds().Size();
-        nsPresContext* presContext = detachedFrame->PresContext();
-        return LayoutDeviceIntSize(
-            presContext->AppUnitsToDevPixels(size.width),
-            presContext->AppUnitsToDevPixels(size.height));
-      }
+LayoutDeviceIntSize nsSubDocumentFrame::GetInitialSubdocumentSize() const {
+  if (RefPtr<nsFrameLoader> frameloader = FrameLoader()) {
+    nsIFrame* detachedFrame = frameloader->GetDetachedSubdocFrame();
+    if (nsView* view = detachedFrame ? detachedFrame->GetView() : nullptr) {
+      nsSize size = view->GetBounds().Size();
+      nsPresContext* presContext = detachedFrame->PresContext();
+      return LayoutDeviceIntSize(presContext->AppUnitsToDevPixels(size.width),
+                                 presContext->AppUnitsToDevPixels(size.height));
     }
-    // Pick some default size for now.  Using 10x10 because that's what the
-    // code used to do.
-    return LayoutDeviceIntSize(10, 10);
+  }
+  // Pick some default size for now.  Using 10x10 because that's what the
+  // code used to do.
+  return LayoutDeviceIntSize(10, 10);
+}
+
+LayoutDeviceIntSize nsSubDocumentFrame::GetSubdocumentSize() const {
+  if (HasAnyStateBits(NS_FRAME_FIRST_REFLOW)) {
+    return GetInitialSubdocumentSize();
   }
 
   nsSize docSizeAppUnits = GetDestRect().Size();
@@ -362,6 +364,7 @@ static void WrapBackgroundColorInOwnLayer(nsDisplayListBuilder* aBuilder,
       item = MakeDisplayItemWithIndex<nsDisplayOwnLayer>(
           aBuilder, aFrame, /* aIndex = */ nsDisplayOwnLayer::OwnLayerForSubdoc,
           &tmpList, aBuilder->CurrentActiveScrolledRoot(),
+          nsDisplayItem::ContainerASRType::Constant,
           nsDisplayOwnLayerFlags::None, ScrollbarData{}, true, false);
     }
     aList->AppendToTop(item);
@@ -485,7 +488,7 @@ void nsSubDocumentFrame::BuildDisplayList(nsDisplayListBuilder* aBuilder,
 
   nsDisplayList childItems(aBuilder);
 
-  {
+  if (subdocRootFrame) {
     DisplayListClipState::AutoSaveRestore nestedClipState(aBuilder);
     if (needsOwnLayer) {
       // Clear current clip. There's no point in propagating it down, since
@@ -495,42 +498,32 @@ void nsSubDocumentFrame::BuildDisplayList(nsDisplayListBuilder* aBuilder,
       nestedClipState.Clear();
     }
 
-    // Invoke AutoBuildingDisplayList to ensure that the correct dirty rect
-    // is used to compute the visible rect if AddCanvasBackgroundColorItem
-    // creates a display item.
-    nsIFrame* frame = subdocRootFrame ? subdocRootFrame : this;
-    nsDisplayListBuilder::AutoBuildingDisplayList building(aBuilder, frame,
-                                                           visible, dirty);
+    nsDisplayListBuilder::AutoBuildingDisplayList building(
+        aBuilder, subdocRootFrame, visible, dirty);
+    if (aBuilder->BuildCompositorHitTestInfo()) {
+      bool hasDocumentLevelListenersForApzAwareEvents =
+          gfxPlatform::AsyncPanZoomEnabled() &&
+          nsLayoutUtils::HasDocumentLevelListenersForApzAwareEvents(presShell);
 
-    if (subdocRootFrame) {
-      if (aBuilder->BuildCompositorHitTestInfo()) {
-        bool hasDocumentLevelListenersForApzAwareEvents =
-            gfxPlatform::AsyncPanZoomEnabled() &&
-            nsLayoutUtils::HasDocumentLevelListenersForApzAwareEvents(
-                presShell);
+      aBuilder->SetAncestorHasApzAwareEventHandler(
+          hasDocumentLevelListenersForApzAwareEvents);
+    }
+    subdocRootFrame->BuildDisplayListForStackingContext(aBuilder, &childItems);
+    if (!aBuilder->IsForEventDelivery()) {
+      // If we are going to use a displayzoom below then any items we put
+      // under it need to have underlying frames from the subdocument. So we
+      // need to calculate the bounds based on which frame will be the
+      // underlying frame for the canvas background color item.
+      nsRect bounds =
+          GetContentRectRelativeToSelf() + aBuilder->ToReferenceFrame(this);
+      bounds = bounds.ScaleToOtherAppUnitsRoundOut(parentAPD, subdocAPD);
 
-        aBuilder->SetAncestorHasApzAwareEventHandler(
-            hasDocumentLevelListenersForApzAwareEvents);
-      }
-
-      subdocRootFrame->BuildDisplayListForStackingContext(aBuilder,
-                                                          &childItems);
-      if (!aBuilder->IsForEventDelivery()) {
-        // If we are going to use a displayzoom below then any items we put
-        // under it need to have underlying frames from the subdocument. So we
-        // need to calculate the bounds based on which frame will be the
-        // underlying frame for the canvas background color item.
-        nsRect bounds =
-            GetContentRectRelativeToSelf() + aBuilder->ToReferenceFrame(this);
-        bounds = bounds.ScaleToOtherAppUnitsRoundOut(parentAPD, subdocAPD);
-
-        // Add the canvas background color to the bottom of the list. This
-        // happens after we've built the list so that
-        // AddCanvasBackgroundColorItem can monkey with the contents if
-        // necessary.
-        presShell->AddCanvasBackgroundColorItem(aBuilder, &childItems, frame,
-                                                bounds, NS_RGBA(0, 0, 0, 0));
-      }
+      // Add the canvas background color to the bottom of the list. This
+      // happens after we've built the list so that
+      // AddCanvasBackgroundColorItem can monkey with the contents if
+      // necessary.
+      presShell->AddCanvasBackgroundColorItem(
+          aBuilder, &childItems, subdocRootFrame, bounds, NS_RGBA(0, 0, 0, 0));
     }
   }
 
@@ -766,8 +759,7 @@ void nsSubDocumentFrame::ReflowCallbackCanceled() {
 }
 
 nsresult nsSubDocumentFrame::AttributeChanged(int32_t aNameSpaceID,
-                                              nsAtom* aAttribute,
-                                              int32_t aModType) {
+                                              nsAtom* aAttribute, AttrModType) {
   if (aNameSpaceID != kNameSpaceID_None) {
     return NS_OK;
   }
@@ -826,6 +818,36 @@ void nsSubDocumentFrame::MaybeUpdateEmbedderColorScheme() {
   Unused << bc->SetEmbedderColorSchemes(schemes);
 }
 
+void nsSubDocumentFrame::MaybeUpdateEmbedderZoom() {
+  nsFrameLoader* fl = mFrameLoader.get();
+  if (!fl) {
+    return;
+  }
+
+  BrowsingContext* bc = fl->GetExtantBrowsingContext();
+  if (!bc) {
+    return;
+  }
+
+  BrowsingContext* parent = bc->GetParent();
+  if (!parent) {
+    // Don't propagate zoom from the top browsing context, i.e. the browser
+    // frontend. (If we did propagate at that level, we wouldn't be able to
+    // reliably handle per-tab zoom levels, because the top level context's
+    // propagated zoom level would replace the per-tab zoom levels.)
+    return;
+  }
+
+  // The zoom that we propagate to our child document is parent's full-page-zoom
+  // level, *combined with* the EffectiveZoom (i.e. the css 'zoom') of this
+  // embedding frame.
+  auto newZoom = Style()->EffectiveZoom().Zoom(parent->GetFullZoom());
+  if (bc->GetFullZoom() == newZoom) {
+    return;
+  }
+  Unused << bc->SetFullZoom(newZoom);
+}
+
 void nsSubDocumentFrame::MaybeUpdateRemoteStyle(
     ComputedStyle* aOldComputedStyle) {
   if (!mIsInObjectOrEmbed) {
@@ -867,9 +889,15 @@ void nsSubDocumentFrame::MaybeUpdateRemoteStyle(
 void nsSubDocumentFrame::DidSetComputedStyle(ComputedStyle* aOldComputedStyle) {
   nsAtomicContainerFrame::DidSetComputedStyle(aOldComputedStyle);
 
-  MaybeUpdateEmbedderColorScheme();
-
-  MaybeUpdateRemoteStyle(aOldComputedStyle);
+  if (aOldComputedStyle) {
+    // If there's no old style, the call in Init() or ShowViewer() should have
+    // us covered.
+    MaybeUpdateEmbedderColorScheme();
+    MaybeUpdateRemoteStyle(aOldComputedStyle);
+    if (aOldComputedStyle->EffectiveZoom() != Style()->EffectiveZoom()) {
+      MaybeUpdateEmbedderZoom();
+    }
+  }
 
   // If this presshell has invisible ancestors, we don't need to propagate the
   // visibility style change to the subdocument since the subdocument should
@@ -1253,8 +1281,10 @@ nsPoint nsSubDocumentFrame::GetExtraOffset() const {
 
 void nsSubDocumentFrame::SubdocumentIntrinsicSizeOrRatioChanged() {
   const nsStylePosition* pos = StylePosition();
-  bool dependsOnIntrinsics = !pos->GetWidth().ConvertsToLength() ||
-                             !pos->GetHeight().ConvertsToLength();
+  const auto anchorResolutionParams = AnchorPosResolutionParams::From(this);
+  bool dependsOnIntrinsics =
+      !pos->GetWidth(anchorResolutionParams)->ConvertsToLength() ||
+      !pos->GetHeight(anchorResolutionParams)->ConvertsToLength();
 
   if (dependsOnIntrinsics || pos->mObjectFit != StyleObjectFit::Fill) {
     auto dirtyHint = dependsOnIntrinsics

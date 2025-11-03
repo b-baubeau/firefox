@@ -62,8 +62,7 @@
 #include "mozilla/PodOperations.h"
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/ProfilerMarkers.h"
-#include "mozilla/Telemetry.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/GfxMetrics.h"
 #include "nsCOMPtr.h"         // for already_AddRefed
 #include "nsDebug.h"          // for NS_ASSERTION, etc
 #include "nsISupportsImpl.h"  // for MOZ_COUNT_CTOR, etc
@@ -80,7 +79,6 @@
 #include "mozilla/Hal.h"
 #include "mozilla/HalTypes.h"
 #include "mozilla/StaticPtr.h"
-#include "mozilla/Telemetry.h"
 #include "mozilla/VsyncDispatcher.h"
 #if defined(XP_WIN) || defined(MOZ_WIDGET_GTK)
 #  include "VsyncSource.h"
@@ -101,8 +99,6 @@ using namespace mozilla::ipc;
 using namespace mozilla::gfx;
 
 using base::ProcessId;
-
-using mozilla::Telemetry::LABELS_CONTENT_FRAME_TIME_REASON;
 
 /* static*/
 StaticMonitor CompositorBridgeParent::sIndirectLayerTreesLock;
@@ -676,6 +672,12 @@ RefPtr<OMTASampler> CompositorBridgeParent::GetOMTASampler() const {
   return mOMTASampler;
 }
 
+mozilla::ipc::IPCResult CompositorBridgeParent::RecvDynamicToolbarOffsetChanged(
+    const int32_t& aOffset) {
+  SetFixedLayerMargins(0, aOffset);
+  return IPC_OK();
+}
+
 CompositorBridgeParent*
 CompositorBridgeParent::GetCompositorBridgeParentFromLayersId(
     const LayersId& aLayersId) {
@@ -833,6 +835,14 @@ void CompositorBridgeParent::SetFixedLayerMargins(ScreenIntCoord aTop,
   }
 
   ScheduleComposition(wr::RenderReasons::RESIZE);
+}
+
+void CompositorBridgeParent::EndWheelTransaction(
+    const LayersId& aLayersId,
+    PWebRenderBridgeParent::EndWheelTransactionResolver&& aResolve) {
+  if (mApzcTreeManager) {
+    mApzcTreeManager->EndWheelTransaction(std::move(aResolve));
+  }
 }
 
 void CompositorBridgeParent::NotifyVsync(const VsyncEvent& aVsync,
@@ -1428,6 +1438,21 @@ CompositorBridgeParent::AllocPCompositorWidgetParent(
 #endif
 }
 
+#ifdef XP_MACOSX
+mozilla::ipc::IPCResult
+CompositorBridgeParent::RecvPCompositorWidgetConstructor(
+    PCompositorWidgetParent* actor, CompositorWidgetInitData&& aInitData) {
+  // macOS CocoaCompositorWidget (a superclass of the platform-specific
+  // CompositorWidgetParent) requires an extra step to pass aInitData
+  // with move semantics, because IPDL can't generate move semantics
+  // in the constructor. The macOS-specific aInitData contains an
+  // Endpoint, so it *must* use move semantics.
+  auto* widget = static_cast<widget::CompositorWidgetParent*>(actor);
+  widget->Init(std::move(aInitData));
+  return IPC_OK();
+}
+#endif
+
 bool CompositorBridgeParent::DeallocPCompositorWidgetParent(
     PCompositorWidgetParent* aActor) {
 #if defined(MOZ_WIDGET_SUPPORTS_OOP_COMPOSITING)
@@ -1443,7 +1468,7 @@ CompositorBridgeParent::LayerTreeState::GetCompositorController() const {
   return mParent;
 }
 
-void CompositorBridgeParent::NotifyDidSceneBuild(
+void CompositorBridgeParent::ScheduleFrameAfterSceneBuild(
     RefPtr<const wr::WebRenderPipelineInfo> aInfo) {
   MOZ_ASSERT(CompositorThreadHolder::IsInCompositorThread());
   if (mPaused) {
@@ -1451,7 +1476,7 @@ void CompositorBridgeParent::NotifyDidSceneBuild(
   }
 
   if (mWrBridge) {
-    mWrBridge->NotifyDidSceneBuild(aInfo);
+    mWrBridge->ScheduleFrameAfterSceneBuild(aInfo);
   }
 }
 
@@ -1765,7 +1790,7 @@ int32_t RecordContentFrameTime(
           static_cast<unsigned long long>(fracLatencyNorm));
     }
 
-    // Record CONTENT_FRAME_TIME_REASON.
+    // Record glean::gfx_content_frame_time::reason
     //
     // Note that deseralizing a layers update (RecvUpdate) can delay the receipt
     // of the composite vsync message
@@ -1792,8 +1817,6 @@ int32_t RecordContentFrameTime(
     // when we choose to not do it.
     if (fracLatencyNorm < 200) {
       // Success
-      Telemetry::AccumulateCategorical(
-          LABELS_CONTENT_FRAME_TIME_REASON::OnTime);
       mozilla::glean::gfx_content_frame_time::reason
           .EnumGet(glean::gfx_content_frame_time::ReasonLabel::eOnTime)
           .Add();
@@ -1801,44 +1824,32 @@ int32_t RecordContentFrameTime(
       if (aCompositeId == VsyncId()) {
         // aCompositeId is 0, possibly something got trigged from
         // outside vsync?
-        Telemetry::AccumulateCategorical(
-            LABELS_CONTENT_FRAME_TIME_REASON::NoVsyncNoId);
         mozilla::glean::gfx_content_frame_time::reason
             .EnumGet(glean::gfx_content_frame_time::ReasonLabel::eNoVsyncNoId)
             .Add();
       } else if (aTxnId >= aCompositeId) {
         // Vsync ids are nonsensical, maybe we're trying to catch up?
-        Telemetry::AccumulateCategorical(
-            LABELS_CONTENT_FRAME_TIME_REASON::NoVsync);
         mozilla::glean::gfx_content_frame_time::reason
             .EnumGet(glean::gfx_content_frame_time::ReasonLabel::eNoVsync)
             .Add();
       } else if (aCompositeId - aTxnId > 1) {
         // Composite started late (and maybe took too long as well)
         if (aFullPaintTime >= TimeDuration::FromMilliseconds(20)) {
-          Telemetry::AccumulateCategorical(
-              LABELS_CONTENT_FRAME_TIME_REASON::MissedCompositeLong);
           mozilla::glean::gfx_content_frame_time::reason
               .EnumGet(glean::gfx_content_frame_time::ReasonLabel::
                            eMissedCompositeLong)
               .Add();
         } else if (aFullPaintTime >= TimeDuration::FromMilliseconds(10)) {
-          Telemetry::AccumulateCategorical(
-              LABELS_CONTENT_FRAME_TIME_REASON::MissedCompositeMid);
           mozilla::glean::gfx_content_frame_time::reason
               .EnumGet(glean::gfx_content_frame_time::ReasonLabel::
                            eMissedCompositeMid)
               .Add();
         } else if (aFullPaintTime >= TimeDuration::FromMilliseconds(5)) {
-          Telemetry::AccumulateCategorical(
-              LABELS_CONTENT_FRAME_TIME_REASON::MissedCompositeLow);
           mozilla::glean::gfx_content_frame_time::reason
               .EnumGet(glean::gfx_content_frame_time::ReasonLabel::
                            eMissedCompositeLow)
               .Add();
         } else {
-          Telemetry::AccumulateCategorical(
-              LABELS_CONTENT_FRAME_TIME_REASON::MissedComposite);
           mozilla::glean::gfx_content_frame_time::reason
               .EnumGet(
                   glean::gfx_content_frame_time::ReasonLabel::eMissedComposite)
@@ -1846,8 +1857,6 @@ int32_t RecordContentFrameTime(
         }
       } else {
         // Composite started on time, but must have taken too long.
-        Telemetry::AccumulateCategorical(
-            LABELS_CONTENT_FRAME_TIME_REASON::SlowComposite);
         mozilla::glean::gfx_content_frame_time::reason
             .EnumGet(glean::gfx_content_frame_time::ReasonLabel::eSlowComposite)
             .Add();

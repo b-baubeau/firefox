@@ -9,10 +9,8 @@ description: |
 negative:
   phase: early
   type: SyntaxError
-flags:
-- module
-features:
-- async-iteration
+flags: [module]
+features: [Temporal]
 info: |
   foo bar  baz
 ---*/

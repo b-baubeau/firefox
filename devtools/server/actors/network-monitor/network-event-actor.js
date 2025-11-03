@@ -29,6 +29,13 @@ ChromeUtils.defineESModuleGetters(
 
 const CONTENT_TYPE_REGEXP = /^content-type/i;
 
+const REDIRECT_STATES = [
+  301, // HTTP Moved Permanently
+  302, // HTTP Found
+  303, // HTTP See Other
+  307, // HTTP Temporary Redirect
+];
+
 function isDataChannel(channel) {
   return channel instanceof Ci.nsIDataChannel;
 }
@@ -94,6 +101,11 @@ class NetworkEventActor extends Actor {
       headers: [],
       cookies: [],
       content: {},
+    };
+
+    this._earlyHintsResponse = {
+      headers: [],
+      rawHeaders: "",
     };
 
     if (isDataChannel(channel) || isFileChannel(channel)) {
@@ -228,6 +240,7 @@ class NetworkEventActor extends Actor {
       referrerPolicy: lazy.NetworkUtils.getReferrerPolicy(channel),
       stacktraceResourceId,
       startedDateTime: new Date(timeStamp).toISOString(),
+      securityFlags: channel.loadInfo.securityFlags,
       timeStamp,
       timings: {},
       url,
@@ -338,6 +351,24 @@ class NetworkEventActor extends Actor {
   }
 
   /**
+   * The "getEarlyHintsResponseHeaders" packet type handler.
+   *
+   * @return object
+   *         The response packet - network early hint response headers.
+   */
+  getEarlyHintsResponseHeaders() {
+    const { rawHeaders, headers } = this._earlyHintsResponse;
+    return {
+      headers: headers.map(header => ({
+        name: header.name,
+        value: this._createLongStringActor(header.value),
+      })),
+      headersSize: rawHeaders.length,
+      rawHeaders: this._createLongStringActor(rawHeaders),
+    };
+  }
+
+  /**
    * The "getResponseHeaders" packet type handler.
    *
    * @return object
@@ -444,7 +475,10 @@ class NetworkEventActor extends Actor {
   addCacheDetails({ fromCache, fromServiceWorker }) {
     this._resource.fromCache = fromCache;
     this._resource.fromServiceWorker = fromServiceWorker;
-    this._onEventUpdate("cacheDetails", { fromCache, fromServiceWorker });
+    this._onEventUpdate(lazy.NetworkUtils.NETWORK_EVENT_TYPES.CACHE_DETAILS, {
+      fromCache,
+      fromServiceWorker,
+    });
   }
 
   addRawHeaders({ channel, rawHeaders }) {
@@ -470,7 +504,10 @@ class NetworkEventActor extends Actor {
     }
 
     this._request.postData = postData;
-    this._onEventUpdate("requestPostData", {});
+    this._onEventUpdate(
+      lazy.NetworkUtils.NETWORK_EVENT_TYPES.REQUEST_POSTDATA,
+      {}
+    );
   }
 
   /**
@@ -495,6 +532,14 @@ class NetworkEventActor extends Actor {
       return;
     }
 
+    // Avoid reading responseStatus and responseStatusText dynamically from
+    // the channel as much as possible. In some cases, eg 304 Not Modified, the
+    // channel is dynamically replaced with the original channel and we lose the
+    // original information about the channel status as the request progresses.
+    // Reading this synchronously in this method is fine, but we extract them as
+    // separate variables here to bring some attention to this issue.
+    const { responseStatus, responseStatusText } = channel;
+
     fromCache = fromCache || lazy.NetworkUtils.isFromCache(channel);
     const isDataOrFile = isDataChannel(channel) || isFileChannel(channel);
 
@@ -516,8 +561,17 @@ class NetworkEventActor extends Actor {
     // Handle the rest of the response start metadata.
     this._response.headersSize = rawHeaders ? rawHeaders.length : 0;
 
-    // Discard the response body for known response statuses.
-    if (lazy.NetworkUtils.isRedirectedChannel(channel)) {
+    // Early Hint Response Headers
+    if (earlyHintsResponseRawHeaders) {
+      this._earlyHintsResponse.headers =
+        lazy.NetworkUtils.parseEarlyHintsResponseHeaders(
+          earlyHintsResponseRawHeaders
+        );
+      this._earlyHintsResponse.rawHeaders = earlyHintsResponseRawHeaders;
+    }
+
+    // Discard the response body for known redirect response statuses.
+    if (REDIRECT_STATES.includes(responseStatus)) {
       this._discardResponseBody = true;
     }
 
@@ -546,15 +600,15 @@ class NetworkEventActor extends Actor {
       proxyInfo = proxyResponseRawHeaders.split("\r\n")[0].split(" ");
     }
 
-    this._onEventUpdate("responseStart", {
+    this._onEventUpdate(lazy.NetworkUtils.NETWORK_EVENT_TYPES.RESPONSE_START, {
       httpVersion: isDataOrFile
         ? null
         : lazy.NetworkUtils.getHttpVersion(channel),
       mimeType,
       remoteAddress: fromCache ? "" : channel.remoteAddress,
       remotePort: fromCache ? "" : channel.remotePort,
-      status: isDataOrFile ? "200" : channel.responseStatus + "",
-      statusText: isDataOrFile ? "0K" : channel.responseStatusText,
+      status: isDataOrFile ? "200" : responseStatus + "",
+      statusText: isDataOrFile ? "0K" : responseStatusText,
       earlyHintsStatus: earlyHintsResponseRawHeaders ? "103" : "",
       waitingTime,
       isResolvedByTRR: channel.isResolvedByTRR,
@@ -578,10 +632,30 @@ class NetworkEventActor extends Actor {
 
     this._securityInfo = info;
 
-    this._onEventUpdate("securityInfo", {
+    this._onEventUpdate(lazy.NetworkUtils.NETWORK_EVENT_TYPES.SECURITY_INFO, {
       state: info.state,
       isRacing,
     });
+  }
+
+  /**
+   * Add network response content end.
+   *
+   * @param object
+   */
+  addResponseContentComplete({ blockedReason, blockingExtension }) {
+    // Ignore calls when this actor is already destroyed
+    if (this.isDestroyed()) {
+      return;
+    }
+
+    this._onEventUpdate(
+      lazy.NetworkUtils.NETWORK_EVENT_TYPES.RESPONSE_CONTENT_COMPLETE,
+      {
+        blockedReason,
+        blockingExtension,
+      }
+    );
   }
 
   /**
@@ -589,9 +663,8 @@ class NetworkEventActor extends Actor {
    *
    * @param object content
    *        The response content.
-   * @param object
    */
-  addResponseContent(content, { blockedReason, blockingExtension }) {
+  addResponseContent(content) {
     // Ignore calls when this actor is already destroyed
     if (this.isDestroyed()) {
       return;
@@ -604,13 +677,14 @@ class NetworkEventActor extends Actor {
     this.manage(content.text);
     content.text = content.text.form();
 
-    this._onEventUpdate("responseContent", {
-      mimeType: content.mimeType,
-      contentSize: content.size,
-      transferredSize: content.transferredSize,
-      blockedReason,
-      blockingExtension,
-    });
+    this._onEventUpdate(
+      lazy.NetworkUtils.NETWORK_EVENT_TYPES.RESPONSE_CONTENT,
+      {
+        mimeType: content.mimeType,
+        contentSize: content.size,
+        transferredSize: content.transferredSize,
+      }
+    );
   }
 
   addResponseCache(content) {
@@ -619,7 +693,10 @@ class NetworkEventActor extends Actor {
       return;
     }
     this._response.responseCache = content.responseCache;
-    this._onEventUpdate("responseCache", {});
+    this._onEventUpdate(
+      lazy.NetworkUtils.NETWORK_EVENT_TYPES.RESPONSE_CACHE,
+      {}
+    );
   }
 
   /**
@@ -641,7 +718,9 @@ class NetworkEventActor extends Actor {
     this._timings = timings;
     this._offsets = offsets;
 
-    this._onEventUpdate("eventTimings", { totalTime: total });
+    this._onEventUpdate(lazy.NetworkUtils.NETWORK_EVENT_TYPES.EVENT_TIMINGS, {
+      totalTime: total,
+    });
   }
 
   /**

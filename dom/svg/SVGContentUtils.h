@@ -10,13 +10,13 @@
 // include math.h to pick up definition of M_ maths defines e.g. M_PI
 #include <math.h>
 
+#include "gfx2DGlue.h"
 #include "mozilla/gfx/2D.h"  // for StrokeOptions
 #include "mozilla/gfx/Matrix.h"
+#include "nsDependentSubstring.h"
 #include "nsError.h"
 #include "nsStringFwd.h"
 #include "nsTArray.h"
-#include "gfx2DGlue.h"
-#include "nsDependentSubstring.h"
 
 class nsIContent;
 
@@ -184,12 +184,6 @@ class SVGContentUtils {
                                          const Matrix& aToBoundsSpace,
                                          const Matrix& aToNonScalingStrokeSpace,
                                          float aStrokeWidth, Rect* aBounds);
-
-  /**
-   * Check if this is one of the SVG elements that SVG 1.1 Full says
-   * establishes a viewport: svg, symbol, image or foreignObject.
-   */
-  static bool EstablishesViewport(const nsIContent* aContent);
 
   static dom::SVGViewportElement* GetNearestViewportElement(
       const nsIContent* aContent);

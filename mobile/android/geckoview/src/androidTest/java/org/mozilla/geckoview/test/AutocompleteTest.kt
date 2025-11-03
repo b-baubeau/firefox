@@ -9,7 +9,10 @@ import android.os.Looper
 import android.view.KeyEvent
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.MediumTest
-import org.hamcrest.Matchers.* // ktlint-disable no-wildcard-imports
+import org.hamcrest.Matchers.equalTo
+import org.hamcrest.Matchers.isEmptyOrNullString
+import org.hamcrest.Matchers.not
+import org.hamcrest.Matchers.notNullValue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mozilla.geckoview.Autocomplete.Address
@@ -104,6 +107,7 @@ class AutocompleteTest : BaseSessionTest() {
                 // Enable login management since it's disabled in automation.
                 "signon.rememberSignons" to true,
                 "signon.autofillForms.http" to true,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 
@@ -772,6 +776,7 @@ class AutocompleteTest : BaseSessionTest() {
                 "signon.rememberSignons" to true,
                 "signon.autofillForms.http" to true,
                 "signon.userInputRequiredToCapture.enabled" to false,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 
@@ -835,6 +840,7 @@ class AutocompleteTest : BaseSessionTest() {
                 "signon.rememberSignons" to true,
                 "signon.autofillForms.http" to true,
                 "signon.userInputRequiredToCapture.enabled" to false,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 
@@ -909,6 +915,7 @@ class AutocompleteTest : BaseSessionTest() {
                 "signon.rememberSignons" to true,
                 "signon.autofillForms.http" to true,
                 "signon.userInputRequiredToCapture.enabled" to false,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 
@@ -991,6 +998,7 @@ class AutocompleteTest : BaseSessionTest() {
                 "signon.rememberSignons" to true,
                 "signon.autofillForms.http" to true,
                 "signon.userInputRequiredToCapture.enabled" to false,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 
@@ -1551,6 +1559,7 @@ class AutocompleteTest : BaseSessionTest() {
                 "signon.rememberSignons" to true,
                 "signon.autofillForms.http" to true,
                 "signon.userInputRequiredToCapture.enabled" to false,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 
@@ -1661,6 +1670,7 @@ class AutocompleteTest : BaseSessionTest() {
                 "signon.rememberSignons" to true,
                 "signon.autofillForms.http" to true,
                 "signon.userInputRequiredToCapture.enabled" to false,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 
@@ -1747,6 +1757,7 @@ class AutocompleteTest : BaseSessionTest() {
                 "signon.autofillForms.http" to true,
                 "dom.disable_open_during_load" to false,
                 "signon.userInputRequiredToCapture.enabled" to false,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 
@@ -2025,6 +2036,7 @@ class AutocompleteTest : BaseSessionTest() {
                 "signon.autofillForms.http" to true,
                 "dom.disable_open_during_load" to false,
                 "signon.userInputRequiredToCapture.enabled" to false,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 
@@ -2290,6 +2302,7 @@ class AutocompleteTest : BaseSessionTest() {
                 "signon.generation.available" to true,
                 "dom.disable_open_during_load" to false,
                 "signon.userInputRequiredToCapture.enabled" to false,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 
@@ -2492,6 +2505,7 @@ class AutocompleteTest : BaseSessionTest() {
                 "signon.rememberSignons" to true,
                 "signon.autofillForms.http" to true,
                 "signon.userInputRequiredToCapture.enabled" to false,
+                "signon.testOnlyNotWaitForPaint" to true,
             ),
         )
 

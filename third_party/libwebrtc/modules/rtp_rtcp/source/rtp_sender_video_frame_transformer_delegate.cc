@@ -67,7 +67,7 @@ class TransformableVideoSenderFrame : public TransformableVideoFrameInterface {
         codec_type_(codec_type),
         timestamp_(rtp_timestamp),
         capture_time_(encoded_image.CaptureTime()),
-        capture_time_identifier_(encoded_image.CaptureTimeIdentifier()),
+        presentation_timestamp_(encoded_image.PresentationTimestamp()),
         expected_retransmission_time_(expected_retransmission_time),
         ssrc_(ssrc),
         csrcs_(csrcs),
@@ -79,11 +79,9 @@ class TransformableVideoSenderFrame : public TransformableVideoFrameInterface {
   ~TransformableVideoSenderFrame() override = default;
 
   // Implements TransformableVideoFrameInterface.
-  rtc::ArrayView<const uint8_t> GetData() const override {
-    return *encoded_data_;
-  }
+  ArrayView<const uint8_t> GetData() const override { return *encoded_data_; }
 
-  void SetData(rtc::ArrayView<const uint8_t> data) override {
+  void SetData(ArrayView<const uint8_t> data) override {
     encoded_data_ = EncodedImageBuffer::Create(data.data(), data.size());
   }
 
@@ -116,9 +114,11 @@ class TransformableVideoSenderFrame : public TransformableVideoFrameInterface {
   const RTPVideoHeader& GetHeader() const { return header_; }
   uint8_t GetPayloadType() const override { return payload_type_; }
   std::optional<VideoCodecType> GetCodecType() const { return codec_type_; }
-  Timestamp GetCaptureTime() const { return capture_time_; }
   std::optional<Timestamp> GetCaptureTimeIdentifier() const override {
-    return capture_time_identifier_;
+    return presentation_timestamp_;
+  }
+  std::optional<Timestamp> GetPresentationTimestamp() const override {
+    return presentation_timestamp_;
   }
 
   TimeDelta GetExpectedRetransmissionTime() const {
@@ -134,10 +134,20 @@ class TransformableVideoSenderFrame : public TransformableVideoFrameInterface {
     return mime_type + CodecTypeToPayloadString(*codec_type_);
   }
 
+  std::optional<Timestamp> ReceiveTime() const override { return std::nullopt; }
+
+  std::optional<Timestamp> CaptureTime() const override {
+    return capture_time_;
+  }
+
+  std::optional<TimeDelta> SenderCaptureTimeOffset() const override {
+    return std::nullopt;
+  }
+
   const std::string& GetRid() const override { return rid_; }
 
  private:
-  rtc::scoped_refptr<EncodedImageBufferInterface> encoded_data_;
+  scoped_refptr<EncodedImageBufferInterface> encoded_data_;
   const size_t pre_transform_payload_size_;
   RTPVideoHeader header_;
   const VideoFrameType frame_type_;
@@ -145,7 +155,7 @@ class TransformableVideoSenderFrame : public TransformableVideoFrameInterface {
   const std::optional<VideoCodecType> codec_type_ = std::nullopt;
   uint32_t timestamp_;
   const Timestamp capture_time_;
-  const std::optional<Timestamp> capture_time_identifier_;
+  const std::optional<Timestamp> presentation_timestamp_;
   const TimeDelta expected_retransmission_time_;
 
   uint32_t ssrc_;
@@ -155,7 +165,7 @@ class TransformableVideoSenderFrame : public TransformableVideoFrameInterface {
 
 RTPSenderVideoFrameTransformerDelegate::RTPSenderVideoFrameTransformerDelegate(
     RTPVideoFrameSenderInterface* sender,
-    rtc::scoped_refptr<FrameTransformerInterface> frame_transformer,
+    scoped_refptr<FrameTransformerInterface> frame_transformer,
     uint32_t ssrc,
     const std::string& rid,
     TaskQueueFactory* task_queue_factory)
@@ -169,7 +179,7 @@ RTPSenderVideoFrameTransformerDelegate::RTPSenderVideoFrameTransformerDelegate(
 
 void RTPSenderVideoFrameTransformerDelegate::Init() {
   frame_transformer_->RegisterTransformedFrameSinkCallback(
-      rtc::scoped_refptr<TransformedFrameCallback>(this), ssrc_);
+      scoped_refptr<TransformedFrameCallback>(this), ssrc_);
 }
 
 bool RTPSenderVideoFrameTransformerDelegate::TransformFrame(
@@ -204,7 +214,7 @@ void RTPSenderVideoFrameTransformerDelegate::OnTransformedFrame(
   if (!sender_) {
     return;
   }
-  rtc::scoped_refptr<RTPSenderVideoFrameTransformerDelegate> delegate(this);
+  scoped_refptr<RTPSenderVideoFrameTransformerDelegate> delegate(this);
   transformation_queue_->PostTask(
       [delegate = std::move(delegate), frame = std::move(frame)]() mutable {
         RTC_DCHECK_RUN_ON(delegate->transformation_queue_.get());
@@ -227,10 +237,11 @@ void RTPSenderVideoFrameTransformerDelegate::SendVideo(
       TransformableFrameInterface::Direction::kSender) {
     auto* transformed_video_frame =
         static_cast<TransformableVideoSenderFrame*>(transformed_frame.get());
+    RTC_CHECK(transformed_video_frame->CaptureTime().has_value());
     sender_->SendVideo(transformed_video_frame->GetPayloadType(),
                        transformed_video_frame->GetCodecType(),
                        transformed_video_frame->GetTimestamp(),
-                       transformed_video_frame->GetCaptureTime(),
+                       *transformed_video_frame->CaptureTime(),
                        transformed_video_frame->GetData(),
                        transformed_video_frame->GetPreTransformPayloadSize(),
                        transformed_video_frame->GetHeader(),

@@ -7,29 +7,30 @@
 #include "ThirdPartyUtil.h"
 
 #include <cstdint>
+
 #include "MainThreadUtils.h"
 #include "mozIDOMWindow.h"
 #include "mozilla/AlreadyAddRefed.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/ClearOnShutdown.h"
+#include "mozilla/Components.h"
 #include "mozilla/ContentBlockingNotifier.h"
 #include "mozilla/Logging.h"
 #include "mozilla/MacroForEach.h"
-#include "mozilla/Components.h"
+#include "mozilla/NullPrincipal.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/StorageAccess.h"
 #include "mozilla/TextUtils.h"
 #include "mozilla/Unused.h"
+#include "mozilla/dom/BlobURLProtocolHandler.h"
 #include "mozilla/dom/BrowsingContext.h"
 #include "mozilla/dom/CanonicalBrowsingContext.h"
 #include "mozilla/dom/Document.h"
-#include "mozilla/dom/BlobURLProtocolHandler.h"
 #include "mozilla/dom/WindowContext.h"
 #include "mozilla/dom/WindowGlobalParent.h"
 #include "nsCOMPtr.h"
 #include "nsDebug.h"
-#include "nsEffectiveTLDService.h"
 #include "nsError.h"
 #include "nsGlobalWindowOuter.h"
 #include "nsIChannel.h"
@@ -45,6 +46,7 @@
 #include "nsNetUtil.h"
 #include "nsPIDOMWindow.h"
 #include "nsPIDOMWindowInlines.h"
+#include "nsSandboxFlags.h"
 #include "nsServiceManagerUtils.h"
 #include "nsTLiteralString.h"
 
@@ -77,7 +79,7 @@ nsresult ThirdPartyUtil::Init() {
   gService = this;
   mozilla::ClearOnShutdown(&gService);
 
-  mTLDService = nsEffectiveTLDService::GetInstance();
+  mTLDService = mozilla::components::EffectiveTLD::Service();
   return mTLDService ? NS_OK : NS_ERROR_FAILURE;
 }
 
@@ -213,6 +215,18 @@ ThirdPartyUtil::IsThirdPartyWindow(mozIDOMWindowProxy* aWindow, nsIURI* aURI,
   auto* const browsingContext = current->GetBrowsingContext();
   MOZ_ASSERT(browsingContext);
 
+  if (browsingContext->IsTopContent()) {
+    *aResult = false;
+    return NS_OK;
+  }
+
+  // If the document is sandboxed, it's always third party.
+  RefPtr<Document> doc = current->GetExtantDoc();
+  if (doc && (doc->GetSandboxFlags() & SANDBOXED_ORIGIN)) {
+    *aResult = true;
+    return NS_OK;
+  }
+
   WindowContext* wc = browsingContext->GetCurrentWindowContext();
   if (NS_WARN_IF(!wc)) {
     *aResult = true;
@@ -235,6 +249,13 @@ nsresult ThirdPartyUtil::IsThirdPartyGlobal(
       *aResult = false;
       return NS_OK;
     }
+
+    // If the window global is sandboxed, it's always third party.
+    if (currentWGP->SandboxFlags() & SANDBOXED_ORIGIN) {
+      *aResult = true;
+      return NS_OK;
+    }
+
     nsCOMPtr<nsIPrincipal> currentPrincipal = currentWGP->DocumentPrincipal();
     RefPtr<WindowGlobalParent> parent =
         currentWGP->BrowsingContext()->GetEmbedderWindowGlobal();
@@ -419,6 +440,12 @@ ThirdPartyUtil::GetBaseDomain(nsIURI* aHostURI, nsACString& aBaseDomain) {
     rv = mTLDService->GetBaseDomain(aHostURI, 0, aBaseDomain);
   }
 
+  // If the URI is a null principal, we get the UUID portion instead of the base
+  // domain because a null principal uri doesn't have a base domain.
+  if (aHostURI->SchemeIs(NS_NULLPRINCIPAL_SCHEME)) {
+    rv = aHostURI->GetFilePath(aBaseDomain);
+  }
+
   // Get the base domain. this will fail if the host contains a leading dot,
   // more than one trailing dot, or is otherwise malformed.
   if (rv == NS_ERROR_HOST_IS_IP_ADDRESS ||
@@ -429,7 +456,7 @@ ThirdPartyUtil::GetBaseDomain(nsIURI* aHostURI, nsACString& aBaseDomain) {
 
     // The aHostURI can be a view-source URI, in which case we need to get the
     // base domain from the inner most URI.
-    if (net::SchemeIsViewSource(aHostURI)) {
+    if (aHostURI->SchemeIs("view-source")) {
       rv = NS_GetInnermostURIHost(aHostURI, aBaseDomain);
     } else {
       rv = aHostURI->GetAsciiHost(aBaseDomain);

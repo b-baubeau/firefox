@@ -6,8 +6,7 @@
   display: inline-block;
   height: fit-content;
   width: fit-content;
-  --button-icon-fill: currentColor;
-  --button-icon-stroke: var(--button-icon-fill);
+  --button-alignment: center;
 }
 
 button {
@@ -17,7 +16,9 @@ button {
   /* HTML button gets `font: -moz-button` from UA styles,
    * but we want it to match the root font styling. */
   font: inherit;
-  color: var(--button-text-color);
+  /* Overridden on button-background, but still need to unset to not get the
+   * UA styles */
+  color: inherit;
   width: 100%;
 
   &:focus-visible {
@@ -30,23 +31,43 @@ button {
   padding-block-end: var(--button-outer-padding-block-end, var(--button-outer-padding-block));
 }
 
+@media not ((prefers-contrast) or (forced-colors)) {
+  button.badged::after {
+    background-color: var(--button-attention-dot-color, var(--attention-dot-color));
+  }
+}
+
 .button-background {
   box-sizing: border-box;
   min-height: var(--button-min-height);
   border: var(--button-border);
   border-radius: var(--button-border-radius);
   background-color: var(--button-background-color);
+  color: var(--button-text-color);
   padding: var(--button-padding);
   font-weight: var(--button-font-weight);
   /* Ensure font-size isn't overridden by widget styling (e.g. in forms.css) */
   font-size: var(--button-font-size);
   display: flex;
-  justify-content: center;
+  justify-content: var(--button-alignment);
   align-items: center;
+  position: relative;
 
-  &[size=small] {
+  &[size="small"] {
     min-height: var(--button-min-height-small);
+    padding-block: var(--space-xxsmall);
     font-size: var(--button-font-size-small);
+  }
+
+  &.badged::after {
+    content: "";
+    position: absolute;
+    height: 6px;
+    width: 6px;
+    inset-block-start: var(--space-xxsmall);
+    inset-inline-end: var(--space-xxsmall);
+    background-color: var(--attention-dot-color);
+    border-radius: var(--border-radius-circle);
   }
 
   button:hover > & {
@@ -121,7 +142,7 @@ button {
     }
   }
 
-  &[type~=ghost] {
+  &[type~="ghost"] {
     background-color: var(--button-background-color-ghost);
     border-color: var(--button-border-color-ghost);
     color: var(--button-text-color-ghost);
@@ -146,37 +167,37 @@ button {
   }
 
   &.labelled {
-    gap: var(--space-small)
+    gap: var(--space-small);
   }
 
-  &[type~=icon]:not(.labelled) {
-    background-size: var(--icon-size-default);
+  &[type~="icon"]:not(.labelled) {
+    background-size: var(--icon-size);
     background-position: center;
     background-repeat: no-repeat;
   }
 
-  &[type~=icon]:not(.labelled),
+  &[type~="icon"]:not(.labelled),
   &:not(.labelled):has(img) {
     width: var(--button-size-icon);
     height: var(--button-size-icon);
     padding: var(--button-padding-icon);
 
-    &[size=small] {
+    &[size="small"] {
       width: var(--button-size-icon-small);
       height: var(--button-size-icon-small);
     }
   }
 
   img,
-  &[type~=icon]:not(.labelled) {
+  &[type~="icon"]:not(.labelled) {
     -moz-context-properties: fill, fill-opacity, stroke;
     fill: var(--button-icon-fill);
     stroke: var(--button-icon-stroke);
   }
 
   img {
-    width: var(--icon-size-default);
-    height: var(--icon-size-default);
+    width: var(--icon-size);
+    height: var(--icon-size);
     pointer-events: none;
   }
 }

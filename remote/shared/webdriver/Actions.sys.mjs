@@ -2,8 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-/* eslint no-dupe-keys:off */
-/* eslint-disable no-restricted-globals */
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 const lazy = {};
 
@@ -22,9 +21,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   Sleep: "chrome://remote/content/marionette/sync.sys.mjs",
 });
 
-ChromeUtils.defineLazyGetter(lazy, "logger", () =>
-  lazy.Log.get(lazy.Log.TYPES.MARIONETTE)
-);
+ChromeUtils.defineLazyGetter(lazy, "logger", () => lazy.Log.get());
 
 // TODO? With ES 2016 and Symbol you can make a safer approximation
 // to an enum e.g. https://gist.github.com/xmlking/e86e4f15ec32b12c4689
@@ -33,13 +30,13 @@ ChromeUtils.defineLazyGetter(lazy, "logger", () =>
  * virtualized device input to the web browser.
  *
  * Typical usage is to construct an action chain and then dispatch it:
- * const state = new action.State();
- * const chain = await action.Chain.fromJSON(state, protocolData);
+ * const state = new actions.State();
+ * const chain = await actions.Chain.fromJSON(state, protocolData);
  * await chain.dispatch(state, window);
  *
  * @namespace
  */
-export const action = {};
+export const actions = {};
 
 // Max interval between two clicks that should result in a dblclick or a tripleclick (in ms)
 export const CLICK_INTERVAL = 640;
@@ -51,6 +48,14 @@ const MODIFIER_NAME_LOOKUP = {
   Control: "ctrl",
   Meta: "meta",
 };
+
+// Flag, that indicates if an async widget event should be used when dispatching a wheel scroll event.
+XPCOMUtils.defineLazyPreferenceGetter(
+  actions,
+  "useAsyncWheelEvents",
+  "remote.events.async.wheel.enabled",
+  false
+);
 
 /**
  * Object containing various callback functions to be used when deserializing
@@ -78,7 +83,7 @@ const MODIFIER_NAME_LOOKUP = {
  * Typically each top-level navigable in a WebDriver session should have a
  * single State object.
  */
-action.State = class {
+actions.State = class {
   #actionsQueue;
 
   /**
@@ -1524,9 +1529,12 @@ class PointerMoveAction extends PointerAction {
    * @param {string} id
    *     Id of {@link InputSource}.
    * @param {object} options
-   * @param {number} options.button
-   *     Button being pressed. For devices without buttons (e.g. touch),
-   *     this should be 0.
+   * @param {number} options.origin
+   *     {@link Origin} of target coordinates.
+   * @param {number} options.x
+   *     X value of scroll coordinates.
+   * @param {number} options.y
+   *     Y value of scroll coordinates.
    * @param {number=} options.width
    *     Width of pointer in pixels.
    * @param {number=} options.height
@@ -1668,13 +1676,13 @@ class PointerMoveAction extends PointerAction {
 
     const originObject = await Origin.fromJSON(origin, options);
 
-    lazy.assert.integer(
+    lazy.assert.number(
       x,
-      lazy.pprint`Expected "x" to be an integer, got ${x}`
+      lazy.pprint`Expected "x" to be a finite number, got ${x}`
     );
-    lazy.assert.integer(
+    lazy.assert.number(
       y,
-      lazy.pprint`Expected "y" to be an integer, got ${y}`
+      lazy.pprint`Expected "y" to be a finite number, got ${y}`
     );
 
     const props = PointerAction.validateCommon(actionItem);
@@ -1809,19 +1817,30 @@ class WheelScrollAction extends WheelAction {
    *     Promise that is resolved once the action is complete.
    */
   async dispatch(state, inputSource, tickDuration, options) {
-    const { assertInViewPort, context } = options;
+    const { assertInViewPort, context, toBrowserWindowCoordinates } = options;
 
-    lazy.logger.trace(
-      `Dispatch ${this.constructor.name} with id: ${this.id} deltaX: ${this.deltaX} deltaY: ${this.deltaY}`
-    );
-
-    const scrollCoordinates = await this.origin.getTargetCoordinates(
+    let scrollCoordinates = await this.origin.getTargetCoordinates(
       inputSource,
       [this.x, this.y],
       options
     );
 
     await assertInViewPort(scrollCoordinates, context);
+
+    lazy.logger.trace(
+      `Dispatch ${this.constructor.name} with id: ${this.id} ` +
+        `pageX: ${scrollCoordinates[0]} pageY: ${scrollCoordinates[1]} ` +
+        `deltaX: ${this.deltaX} deltaY: ${this.deltaY} ` +
+        `async: ${actions.useAsyncWheelEvents}`
+    );
+
+    // Only convert coordinates if those are for a content process
+    if (context.isContent && actions.useAsyncWheelEvents) {
+      scrollCoordinates = await toBrowserWindowCoordinates(
+        scrollCoordinates,
+        context
+      );
+    }
 
     const startX = 0;
     const startY = 0;
@@ -1884,6 +1903,10 @@ class WheelScrollAction extends WheelAction {
       deltaZ: 0,
     });
     eventData.update(state);
+
+    lazy.logger.trace(
+      `WheelScrollAction.performOneWheelScrollStep [${deltaX},${deltaY}]`
+    );
 
     await dispatchEvent("synthesizeWheelAtPoint", context, {
       x: scrollCoordinates[0],
@@ -1995,15 +2018,15 @@ class PointerDownTouchActionGroup extends TouchActionGroup {
     }
 
     // Only include pointers that are not already depressed
-    const actions = Array.from(this.actions.values()).filter(
+    const filteredActions = Array.from(this.actions.values()).filter(
       ([actionInputSource, action]) =>
         !actionInputSource.isPressed(action.button)
     );
 
-    if (actions.length) {
+    if (filteredActions.length) {
       const eventData = new MultiTouchEventData("touchstart");
 
-      for (const [actionInputSource, action] of actions) {
+      for (const [actionInputSource, action] of filteredActions) {
         eventData.addPointerEventData(actionInputSource, action);
         actionInputSource.press(action.button);
         eventData.update(state, actionInputSource);
@@ -2025,7 +2048,7 @@ class PointerDownTouchActionGroup extends TouchActionGroup {
 
       await dispatchEvent("synthesizeMultiTouch", context, { eventData });
 
-      for (const [, action] of actions) {
+      for (const [, action] of filteredActions) {
         // Append a copy of |action| with pointerUp subtype if event dispatched
         state.inputsToCancel.push(new PointerUpAction(action.id, action));
       }
@@ -2071,14 +2094,14 @@ class PointerUpTouchActionGroup extends TouchActionGroup {
     }
 
     // Only include pointers that are not already depressed
-    const actions = Array.from(this.actions.values()).filter(
+    const filteredActions = Array.from(this.actions.values()).filter(
       ([actionInputSource, action]) =>
         actionInputSource.isPressed(action.button)
     );
 
-    if (actions.length) {
+    if (filteredActions.length) {
       const eventData = new MultiTouchEventData("touchend");
-      for (const [actionInputSource, action] of actions) {
+      for (const [actionInputSource, action] of filteredActions) {
         eventData.addPointerEventData(actionInputSource, action);
         actionInputSource.release(action.button);
         eventData.update(state, actionInputSource);
@@ -2572,7 +2595,7 @@ for (const cls of [MousePointer, TouchPointer, PenPointer]) {
  * Represents a series of ticks, specifying which actions to perform at
  * each tick.
  */
-action.Chain = class extends Array {
+actions.Chain = class extends Array {
   toString() {
     return `[chain ${super.toString()}]`;
   }
@@ -2605,7 +2628,9 @@ action.Chain = class extends Array {
     return chainEvents;
   }
 
+  /* eslint-disable no-shadow */ // Shadowing is intentional for `actions`.
   /**
+   *
    * Unmarshals a JSON Object to a {@link Chain}.
    *
    * @see https://w3c.github.io/webdriver/#dfn-extract-an-action-sequence
@@ -2655,6 +2680,7 @@ action.Chain = class extends Array {
 
     return actionsByTick;
   }
+  /* eslint-enable no-shadow */
 };
 
 /**
@@ -2727,7 +2753,7 @@ class TickActions extends Array {
    */
   groupTickActions(state) {
     const touchActions = new Map();
-    const actions = [];
+    const groupedActions = [];
 
     for (const action of this) {
       const inputSource = state.getInputSource(action.id);
@@ -2739,15 +2765,15 @@ class TickActions extends Array {
         if (group === undefined) {
           group = TouchActionGroup.forType(action.subtype);
           touchActions.set(action.subtype, group);
-          actions.push([null, group]);
+          groupedActions.push([null, group]);
         }
         group.addPointer(inputSource, action);
       } else {
-        actions.push([inputSource, action]);
+        groupedActions.push([inputSource, action]);
       }
     }
 
-    return actions;
+    return groupedActions;
   }
 }
 
@@ -2784,11 +2810,11 @@ class Sequence extends Array {
    */
   static async fromJSON(actionState, actionSequence, options) {
     // used here to validate 'type' in addition to InputSource type below
-    const { actions, id, type } = actionSequence;
+    const { actions: actionsFromSequence, id, type } = actionSequence;
 
     // type and id get validated in InputSource.fromJSON
     lazy.assert.array(
-      actions,
+      actionsFromSequence,
       'Expected "actionSequence.actions" to be an array, ' +
         lazy.pprint`got ${actionSequence.actions}`
     );
@@ -2797,7 +2823,7 @@ class Sequence extends Array {
     InputSource.fromJSON(actionState, actionSequence);
 
     const sequence = new this();
-    for (const actionItem of actions) {
+    for (const actionItem of actionsFromSequence) {
       sequence.push(await Action.fromJSON(type, id, actionItem, options));
     }
 
@@ -2807,22 +2833,40 @@ class Sequence extends Array {
 
 /**
  * Representation of an input event.
+ *
+ * @param {object} [options={}]
+ * @param {boolean} [options.altKey] - If set to `true`, the Alt key will be
+ *     considered pressed.
+ * @param {boolean} [options.ctrlKey] - If set to `true`, the Ctrl key will be
+ *     considered pressed.
+ * @param {boolean} [options.metaKey] - If set to `true`, the Meta key will be
+ *     considered pressed.
+ * @param {boolean} [options.shiftKey] - If set to `true`, the Shift key will be
+ *     considered pressed.
  */
 class InputEventData {
-  /**
-   * Creates a new {@link InputEventData} instance.
-   */
-  constructor() {
-    this.altKey = false;
-    this.shiftKey = false;
-    this.ctrlKey = false;
-    this.metaKey = false;
+  constructor(options = {}) {
+    const { altKey, ctrlKey, metaKey, shiftKey } = options;
+
+    this.altKey = altKey;
+    this.ctrlKey = ctrlKey;
+    this.metaKey = metaKey;
+    this.shiftKey = shiftKey;
   }
 
   /**
    * Update the input data based on global and input state
    */
-  update() {}
+  update(state) {
+    for (const [, otherInputSource] of state.inputSourcesByType("key")) {
+      // set modifier properties based on whether any corresponding keys are
+      // pressed on any key input source
+      this.altKey = otherInputSource.alt || this.altKey;
+      this.ctrlKey = otherInputSource.ctrl || this.ctrlKey;
+      this.metaKey = otherInputSource.meta || this.metaKey;
+      this.shiftKey = otherInputSource.shift || this.shiftKey;
+    }
+  }
 
   toString() {
     return `${this.constructor.name} ${JSON.stringify(this)}`;
@@ -2947,47 +2991,28 @@ class MouseEventData extends PointerEventData {
 }
 
 /**
- * Representation of a wheel scroll event.
+ * Representation of a wheel input event.
  */
 class WheelEventData extends InputEventData {
   /**
    * Creates a new {@link WheelEventData} instance.
    *
-   * @param {object} options
-   * @param {number} options.deltaX
-   *     Scroll delta X.
-   * @param {number} options.deltaY
-   *     Scroll delta Y.
-   * @param {number} options.deltaZ
-   *     Scroll delta Z (current always 0).
-   * @param {number=} options.deltaMode
-   *     Scroll delta mode (current always 0).
+   * @param {object} [options={}]
+   * @param {number} [options.deltaX=0] - Floating-point value in CSS pixels to
+   *     scroll in the x direction.
+   * @param {number} [options.deltaY=0] - Floating-point value in CSS pixels to
+   *     scroll in the y direction.
+   *
+   * @see event.synthesizeWheelAtPoint
+   * @see InputEventData
    */
   constructor(options) {
-    super();
+    super(options);
 
-    const { deltaX, deltaY, deltaZ, deltaMode = 0 } = options;
-
+    const { deltaX, deltaY } = options;
     this.deltaX = deltaX;
     this.deltaY = deltaY;
-    this.deltaZ = deltaZ;
-    this.deltaMode = deltaMode;
-
-    this.altKey = false;
-    this.ctrlKey = false;
-    this.metaKey = false;
-    this.shiftKey = false;
-  }
-
-  update(state) {
-    // set modifier properties based on whether any corresponding keys are
-    // pressed on any key input source
-    for (const [, otherInputSource] of state.inputSourcesByType("key")) {
-      this.altKey = otherInputSource.alt || this.altKey;
-      this.ctrlKey = otherInputSource.ctrl || this.ctrlKey;
-      this.metaKey = otherInputSource.meta || this.metaKey;
-      this.shiftKey = otherInputSource.shift || this.shiftKey;
-    }
+    this.deltaZ = 0;
   }
 }
 

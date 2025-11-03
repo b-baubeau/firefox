@@ -96,6 +96,13 @@ elif toolkit in ("android", "uikit"):
         "nsIGeckoViewBridge.idl",
     ]
 
+    EXPORTS.mozilla.widget += [
+        "EventDispatcherBase.h",
+    ]
+    UNIFIED_SOURCES += [
+        "EventDispatcherBase.cpp",
+    ]
+
 if CONFIG["NS_PRINTING"]:
     # Needs to go before the XPIDL_MODULE line.
     XPIDL_SOURCES += [
@@ -154,6 +161,7 @@ EXPORTS += [
     "InputData.h",
     "nsBaseAppShell.h",
     "nsBaseClipboard.h",
+    "nsBaseColorPicker.h",
     "nsBaseDragService.h",
     "nsBaseFilePicker.h",
     "nsBaseWidget.h",
@@ -210,6 +218,7 @@ EXPORTS.mozilla.widget += [
     "GfxInfoFeatureDefs.h",
     "GfxInfoFeatureStatusDefs.h",
     "GfxInfoOperatingSystemDefs.h",
+    "GfxInfoRefreshRateStatusDefs.h",
     "GfxInfoWindowProtocolDefs.h",
     "IconLoader.h",
     "IMEData.h",
@@ -226,6 +235,7 @@ EXPORTS.mozilla.widget += [
     "ScreenManager.h",
     "TextRecognition.h",
     "ThemeChangeKind.h",
+    "WidgetLogging.h",
     "WidgetMessageUtils.h",
     "WindowOcclusionState.h",
 ]
@@ -247,6 +257,7 @@ UNIFIED_SOURCES += [
     "IMEData.cpp",
     "InProcessCompositorWidget.cpp",
     "InputData.cpp",
+    "NativeMenu.cpp",
     "nsAutoRollup.cpp",
     "nsBaseAppShell.cpp",
     "nsBaseClipboard.cpp",
@@ -332,6 +343,11 @@ if toolkit in {"gtk", "cocoa", "windows", "android", "uikit"}:
         "nsBaseFilePicker.cpp",
     ]
 
+if toolkit in {"gtk", "cocoa", "windows"}:
+    UNIFIED_SOURCES += [
+        "nsBaseColorPicker.cpp",
+    ]
+
 if toolkit in ("gtk", "windows", "cocoa", "uikit", "android"):
     UNIFIED_SOURCES += [
         "nsNativeTheme.cpp",
@@ -376,6 +392,12 @@ elif toolkit == "android":
     IPDL_SOURCES = [
         "android/PCompositorWidget.ipdl",
         "android/PlatformWidgetTypes.ipdlh",
+        "headless/HeadlessWidgetTypes.ipdlh",
+    ]
+elif toolkit == "cocoa":
+    IPDL_SOURCES = [
+        "cocoa/PCompositorWidget.ipdl",
+        "cocoa/PlatformWidgetTypes.ipdlh",
         "headless/HeadlessWidgetTypes.ipdlh",
     ]
 else:

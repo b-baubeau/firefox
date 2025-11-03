@@ -5,10 +5,7 @@
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 import { IndexedDB } from "resource://gre/modules/IndexedDB.sys.mjs";
 
-/** @type {Lazy} */
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   ExtensionStorage: "resource://gre/modules/ExtensionStorage.sys.mjs",
   ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
   getTrimmedString: "resource://gre/modules/ExtensionTelemetry.sys.mjs",
@@ -45,10 +42,6 @@ var ErrorsTelemetry = {
       return;
     }
     this.initialized = true;
-
-    this.resultHistogram = Services.telemetry.getHistogramById(
-      IDB_MIGRATE_RESULT_HISTOGRAM
-    );
   },
 
   /**
@@ -113,7 +106,7 @@ var ErrorsTelemetry = {
       } = telemetryData;
 
       this.lazyInit();
-      this.resultHistogram.add(histogramCategory);
+      Glean.extensionsData.migrateResultCount[histogramCategory].add(1);
 
       const extra = { addon_id: lazy.getTrimmedString(extensionId), backend };
 
@@ -174,7 +167,11 @@ class ExtensionStorageLocalIDB extends IndexedDB {
 
   static openForPrincipal(storagePrincipal) {
     // The db is opened using an extension principal isolated in a reserved user context id.
-    return super.openForPrincipal(storagePrincipal, IDB_NAME, IDB_VERSION);
+    return /** @type {Promise<ExtensionStorageLocalIDB>} */ (
+      super.openForPrincipal(storagePrincipal, IDB_NAME, {
+        version: IDB_VERSION,
+      })
+    );
   }
 
   async isEmpty() {
@@ -301,6 +298,41 @@ class ExtensionStorageLocalIDB extends IndexedDB {
     }
 
     return result;
+  }
+
+  /**
+   * Asynchronously retrieves the bytes in use for the given storage items.
+   *
+   * @param {Array<string>|string|null} [keys]
+   * @returns {Promise<number>}
+   */
+  async getBytesInUse(keys) {
+    const data = await this.get(keys);
+    let bytesInUse = 0;
+    for (let key in data) {
+      const clone = new StructuredCloneHolder(key, null, data[key]);
+      bytesInUse += key.length + clone.dataSize;
+    }
+    return bytesInUse;
+  }
+
+  /**
+   * Asynchronously retrieves all keys.
+   *
+   * @returns {Promise<Array<string>>}
+   *          Returns an array of keys.
+   */
+  async getKeys() {
+    const cursor = await this.objectStore(
+      IDB_DATA_STORENAME,
+      "readonly"
+    ).openCursor();
+    const keys = [];
+    while (!cursor.done) {
+      keys.push(cursor.key);
+      await cursor.continue();
+    }
+    return keys;
   }
 
   /**

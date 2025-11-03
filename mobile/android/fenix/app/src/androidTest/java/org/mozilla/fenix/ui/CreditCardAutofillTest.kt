@@ -4,8 +4,10 @@
 
 package org.mozilla.fenix.ui
 
+import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import org.junit.Rule
 import org.junit.Test
+import org.mozilla.fenix.customannotations.SkipLeaks
 import org.mozilla.fenix.customannotations.SmokeTest
 import org.mozilla.fenix.helpers.AppAndSystemHelper.bringAppToForeground
 import org.mozilla.fenix.helpers.AppAndSystemHelper.putAppToBackground
@@ -16,6 +18,7 @@ import org.mozilla.fenix.helpers.TestAssetHelper
 import org.mozilla.fenix.helpers.TestHelper.exitMenu
 import org.mozilla.fenix.helpers.TestHelper.packageName
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.clickPageObject
 import org.mozilla.fenix.ui.robots.homeScreen
 import org.mozilla.fenix.ui.robots.navigationToolbar
@@ -41,7 +44,13 @@ class CreditCardAutofillTest : TestSetup() {
     }
 
     @get:Rule
-    val activityIntentTestRule = HomeActivityIntentTestRule.withDefaultSettingsOverrides()
+    val composeTestRule =
+        AndroidComposeTestRule(
+            HomeActivityIntentTestRule.withDefaultSettingsOverrides(),
+        ) { it.activity }
+
+    @get:Rule
+    val memoryLeaksRule = DetectMemoryLeaksRule()
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1512792
     @SmokeTest
@@ -52,7 +61,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
                 MockCreditCard1.MOCK_CREDIT_CARD_NUMBER,
@@ -88,7 +97,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
                 MockCreditCard1.MOCK_CREDIT_CARD_NUMBER,
@@ -115,7 +124,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
                 MockCreditCard1.MOCK_CREDIT_CARD_NUMBER,
@@ -141,7 +150,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, false)
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
@@ -167,7 +176,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
                 MockCreditCard1.MOCK_CREDIT_CARD_NUMBER,
@@ -183,7 +192,7 @@ class CreditCardAutofillTest : TestSetup() {
         }.enterURLAndEnterToBrowser(creditCardFormPage.url) {
             clickCreditCardNumberTextBox()
             clickPageObject(itemWithResId("$packageName:id/select_credit_card_header"))
-        }.clickManageCreditCardsButton {
+        }.clickManageCreditCardsButton(composeTestRule) {
         }.goBackToBrowser {
             verifySelectCreditCardPromptExists(false)
         }
@@ -197,7 +206,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, false)
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
@@ -216,7 +225,7 @@ class CreditCardAutofillTest : TestSetup() {
             verifySelectCreditCardPromptExists(true)
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             clickSaveAndAutofillCreditCardsOption()
             verifyCreditCardsAutofillSection(false, true)
         }
@@ -236,7 +245,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, false)
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
@@ -274,7 +283,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, false)
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
@@ -316,11 +325,12 @@ class CreditCardAutofillTest : TestSetup() {
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1512797
     @Test
+    @SkipLeaks(reasons = ["https://bugzilla.mozilla.org/show_bug.cgi?id=1935999"])
     fun verifyCreditCardCannotBeSavedWithoutCardNumberOrNameTest() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, false)
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
@@ -357,7 +367,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, false)
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
@@ -421,7 +431,7 @@ class CreditCardAutofillTest : TestSetup() {
             verifyUpdateOrSaveCreditCardPromptExists(exists = false)
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, false)
         }
     }
@@ -442,7 +452,7 @@ class CreditCardAutofillTest : TestSetup() {
             verifyUpdateOrSaveCreditCardPromptExists(exists = false)
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, true)
             clickManageSavedCreditCardsButton()
             clickSecuredCreditCardsLaterButton()
@@ -461,7 +471,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, false)
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
@@ -494,7 +504,7 @@ class CreditCardAutofillTest : TestSetup() {
             verifyUpdateOrSaveCreditCardPromptExists(false)
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, true)
             clickManageSavedCreditCardsButton()
             verifySavedCreditCardsSection(
@@ -512,7 +522,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, false)
             clickAddCreditCardButton()
             fillAndSaveCreditCard(
@@ -545,7 +555,7 @@ class CreditCardAutofillTest : TestSetup() {
             verifyUpdateOrSaveCreditCardPromptExists(false)
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, true)
             clickManageSavedCreditCardsButton()
             verifySavedCreditCardsSection(
@@ -561,7 +571,7 @@ class CreditCardAutofillTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
-        }.openAutofillSubMenu {
+        }.openAutofillSubMenu(composeTestRule) {
             verifyCreditCardsAutofillSection(true, false)
             clickAddCreditCardButton()
             fillAndSaveCreditCard(

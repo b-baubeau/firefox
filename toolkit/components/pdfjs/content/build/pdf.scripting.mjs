@@ -20,7 +20,10 @@
  * JavaScript code in this page
  */
 
-var __webpack_exports__ = {};
+/**
+ * pdfjsVersion = 5.4.135
+ * pdfjsBuild = 5a10376e4
+ */
 
 ;// ./src/scripting_api/constants.js
 const Border = Object.freeze({
@@ -244,6 +247,8 @@ class ColorConverters {
     return ["CMYK", c, m, y, k];
   }
 }
+const DateFormats = ["m/d", "m/d/yy", "mm/dd/yy", "mm/yy", "d-mmm", "d-mmm-yy", "dd-mmm-yy", "yy-mm-dd", "mmm-yy", "mmmm-yy", "mmm d, yyyy", "mmmm d, yyyy", "m/d/yy h:MM tt", "m/d/yy HH:MM"];
+const TimeFormats = ["HH:MM", "h:MM tt", "HH:MM:ss", "h:MM:ss tt"];
 
 ;// ./src/scripting_api/pdf_object.js
 class PDFObject {
@@ -342,7 +347,23 @@ class Color extends PDFObject {
   }
 }
 
+;// ./src/scripting_api/app_utils.js
+const VIEWER_TYPE = "PDF.js";
+const VIEWER_VARIATION = "Full";
+const VIEWER_VERSION = 21.00720099;
+const FORMS_VERSION = 21.00720099;
+const USERACTIVATION_CALLBACKID = 0;
+const USERACTIVATION_MAXTIME_VALIDITY = 5000;
+function serializeError(error) {
+  const value = `${error.toString()}\n${error.stack}`;
+  return {
+    command: "error",
+    value
+  };
+}
+
 ;// ./src/scripting_api/field.js
+
 
 
 
@@ -412,6 +433,9 @@ class Field extends PDFObject {
     this._fieldType = getFieldType(this._actions);
     this._siblings = data.siblings || null;
     this._rotation = data.rotation || 0;
+    this._datetimeFormat = data.datetimeFormat || null;
+    this._hasDateOrTime = !!data.hasDatetimeHTML;
+    this._util = data.util;
     this._globalEval = data.globalEval;
     this._appObjects = data.appObjects;
     this.value = data.value || "";
@@ -537,6 +561,15 @@ class Field extends PDFObject {
       this._setChoiceValue(value);
       return;
     }
+    if (this._hasDateOrTime && value) {
+      const date = this._util.scand(this._datetimeFormat, value);
+      if (date) {
+        this._originalValue = date.valueOf();
+        value = this._util.printd(this._datetimeFormat, date);
+        this._value = !isNaN(value) ? parseFloat(value) : value;
+        return;
+      }
+    }
     if (value === "" || typeof value !== "string" || this._fieldType >= FieldType.date) {
       this._originalValue = undefined;
       this._value = value;
@@ -545,6 +578,9 @@ class Field extends PDFObject {
     this._originalValue = value;
     const _value = value.trim().replace(",", ".");
     this._value = !isNaN(_value) ? parseFloat(_value) : value;
+  }
+  get _initialValue() {
+    return this._hasDateOrTime && this._originalValue || null;
   }
   _getValue() {
     return this._originalValue ?? this.value;
@@ -804,13 +840,14 @@ class Field extends PDFObject {
       return false;
     }
     const actions = this._actions.get(eventName);
-    try {
-      for (const action of actions) {
+    for (const action of actions) {
+      try {
         this._globalEval(action);
+      } catch (error) {
+        const serializedError = serializeError(error);
+        serializedError.value = `Error when executing "${eventName}" for field "${this._id}"\n${serializedError.value}`;
+        this._send(serializedError);
       }
-    } catch (error) {
-      event.rc = false;
-      throw error;
     }
     return true;
   }
@@ -927,29 +964,25 @@ class CheckboxField extends RadioButtonField {
 
 ;// ./src/scripting_api/aform.js
 
+
 class AForm {
   constructor(document, app, util, color) {
     this._document = document;
     this._app = app;
     this._util = util;
     this._color = color;
-    this._dateFormats = ["m/d", "m/d/yy", "mm/dd/yy", "mm/yy", "d-mmm", "d-mmm-yy", "dd-mmm-yy", "yy-mm-dd", "mmm-yy", "mmmm-yy", "mmm d, yyyy", "mmmm d, yyyy", "m/d/yy h:MM tt", "m/d/yy HH:MM"];
-    this._timeFormats = ["HH:MM", "h:MM tt", "HH:MM:ss", "h:MM:ss tt"];
     this._emailRegex = new RegExp("^[a-zA-Z0-9.!#$%&'*+\\/=?^_`{|}~-]+" + "@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?" + "(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$");
   }
   _mkTargetName(event) {
     return event.target ? `[ ${event.target.name} ]` : "";
   }
-  _parseDate(cFormat, cDate, strict = false) {
+  _parseDate(cFormat, cDate) {
     let date = null;
     try {
-      date = this._util._scand(cFormat, cDate, strict);
+      date = this._util._scand(cFormat, cDate, false);
     } catch {}
     if (date) {
       return date;
-    }
-    if (strict) {
-      return null;
     }
     date = Date.parse(cDate);
     return isNaN(date) ? null : new Date(date);
@@ -1102,9 +1135,7 @@ class AForm {
     }
   }
   AFDate_Format(pdf) {
-    if (pdf >= 0 && pdf < this._dateFormats.length) {
-      this.AFDate_FormatEx(this._dateFormats[pdf]);
-    }
+    this.AFDate_FormatEx(DateFormats[pdf] ?? pdf);
   }
   AFDate_KeystrokeEx(cFormat) {
     const event = globalThis.event;
@@ -1115,7 +1146,7 @@ class AForm {
     if (!value) {
       return;
     }
-    if (this._parseDate(cFormat, value, true) === null) {
+    if (this._parseDate(cFormat, value) === null) {
       const invalid = GlobalConstants.IDS_INVALID_DATE;
       const invalid2 = GlobalConstants.IDS_INVALID_DATE2;
       const err = `${invalid} ${this._mkTargetName(event)}${invalid2}${cFormat}`;
@@ -1124,8 +1155,8 @@ class AForm {
     }
   }
   AFDate_Keystroke(pdf) {
-    if (pdf >= 0 && pdf < this._dateFormats.length) {
-      this.AFDate_KeystrokeEx(this._dateFormats[pdf]);
+    if (pdf >= 0 && pdf < DateFormats.length) {
+      this.AFDate_KeystrokeEx(DateFormats[pdf]);
     }
   }
   AFRange_Validate(bGreaterThan, nGreaterThan, bLessThan, nLessThan) {
@@ -1196,8 +1227,8 @@ class AForm {
       AVG: args => args.reduce((acc, value) => acc + value, 0) / args.length,
       SUM: args => args.reduce((acc, value) => acc + value, 0),
       PRD: args => args.reduce((acc, value) => acc * value, 1),
-      MIN: args => args.reduce((acc, value) => Math.min(acc, value), Number.MAX_VALUE),
-      MAX: args => args.reduce((acc, value) => Math.max(acc, value), Number.MIN_VALUE)
+      MIN: args => Math.min(...args),
+      MAX: args => Math.max(...args)
     };
     if (!(cFunction in actions)) {
       throw new TypeError("Invalid function in AFSimple_Calculate");
@@ -1250,19 +1281,19 @@ class AForm {
   AFSpecial_KeystrokeEx(cMask) {
     const event = globalThis.event;
     const simplifiedFormatStr = cMask.replaceAll(/[^9AOX]/g, "");
-    this.#AFSpecial_KeystrokeEx_helper(simplifiedFormatStr, false);
+    this.#AFSpecial_KeystrokeEx_helper(simplifiedFormatStr, null, false);
     if (event.rc) {
       return;
     }
     event.rc = true;
-    this.#AFSpecial_KeystrokeEx_helper(cMask, true);
+    this.#AFSpecial_KeystrokeEx_helper(cMask, null, true);
   }
-  #AFSpecial_KeystrokeEx_helper(cMask, warn) {
+  #AFSpecial_KeystrokeEx_helper(cMask, value, warn) {
     if (!cMask) {
       return;
     }
     const event = globalThis.event;
-    const value = this.AFMergeChange(event);
+    value ||= this.AFMergeChange(event);
     if (!value) {
       return;
     }
@@ -1321,7 +1352,8 @@ class AForm {
   AFSpecial_Keystroke(psf) {
     const event = globalThis.event;
     psf = this.AFMakeNumber(psf);
-    let formatStr;
+    let value = this.AFMergeChange(event);
+    let formatStr, secondFormatStr;
     switch (psf) {
       case 0:
         formatStr = "99999";
@@ -1330,8 +1362,8 @@ class AForm {
         formatStr = "99999-9999";
         break;
       case 2:
-        const value = this.AFMergeChange(event);
-        formatStr = value.startsWith("(") || value.length > 7 && /^\p{N}+$/.test(value) ? "(999) 999-9999" : "999-9999";
+        formatStr = "999-9999";
+        secondFormatStr = "(999) 999-9999";
         break;
       case 3:
         formatStr = "999-99-9999";
@@ -1339,22 +1371,37 @@ class AForm {
       default:
         throw new Error("Invalid psf in AFSpecial_Keystroke");
     }
-    this.AFSpecial_KeystrokeEx(formatStr);
+    const formats = secondFormatStr ? [formatStr, secondFormatStr] : [formatStr];
+    for (const format of formats) {
+      this.#AFSpecial_KeystrokeEx_helper(format, value, false);
+      if (event.rc) {
+        return;
+      }
+      event.rc = true;
+    }
+    const re = /([-()]|\s)+/g;
+    value = value.replaceAll(re, "");
+    for (const format of formats) {
+      this.#AFSpecial_KeystrokeEx_helper(format.replaceAll(re, ""), value, false);
+      if (event.rc) {
+        return;
+      }
+      event.rc = true;
+    }
+    this.AFSpecial_KeystrokeEx((secondFormatStr && value.match(/\d/g) || []).length > 7 ? secondFormatStr : formatStr);
   }
   AFTime_FormatEx(cFormat) {
     this.AFDate_FormatEx(cFormat);
   }
   AFTime_Format(pdf) {
-    if (pdf >= 0 && pdf < this._timeFormats.length) {
-      this.AFDate_FormatEx(this._timeFormats[pdf]);
-    }
+    this.AFDate_FormatEx(TimeFormats[pdf] ?? pdf);
   }
   AFTime_KeystrokeEx(cFormat) {
     this.AFDate_KeystrokeEx(cFormat);
   }
   AFTime_Keystroke(pdf) {
-    if (pdf >= 0 && pdf < this._timeFormats.length) {
-      this.AFDate_KeystrokeEx(this._timeFormats[pdf]);
+    if (pdf >= 0 && pdf < TimeFormats.length) {
+      this.AFDate_KeystrokeEx(TimeFormats[pdf]);
     }
   }
   eMailValidate(str) {
@@ -1366,21 +1413,6 @@ class AForm {
     }
     return rePatterns.findIndex(re => str.match(re)?.[0] === str) + 1;
   }
-}
-
-;// ./src/scripting_api/app_utils.js
-const VIEWER_TYPE = "PDF.js";
-const VIEWER_VARIATION = "Full";
-const VIEWER_VERSION = 21.00720099;
-const FORMS_VERSION = 21.00720099;
-const USERACTIVATION_CALLBACKID = 0;
-const USERACTIVATION_MAXTIME_VALIDITY = 5000;
-function serializeError(error) {
-  const value = `${error.toString()}\n${error.stack}`;
-  return {
-    command: "error",
-    value
-  };
 }
 
 ;// ./src/scripting_api/event.js
@@ -1605,12 +1637,7 @@ class EventDispatcher {
     const first = this._calculationOrder[0];
     const source = this._objects[first];
     globalThis.event = new Event({});
-    try {
-      this.runCalculate(source, globalThis.event);
-    } catch (error) {
-      this._isCalculating = false;
-      throw error;
-    }
+    this.runCalculate(source, globalThis.event);
     this._isCalculating = false;
   }
   runCalculate(source, event) {
@@ -1627,15 +1654,7 @@ class EventDispatcher {
       event.value = null;
       const target = this._objects[targetId];
       let savedValue = target.obj._getValue();
-      try {
-        this.runActions(source, target, event, "Calculate");
-      } catch (error) {
-        const fieldId = target.obj._id;
-        const serializedError = serializeError(error);
-        serializedError.value = `Error when calculating value for field "${fieldId}"\n${serializedError.value}`;
-        this._externalCall("send", [serializedError]);
-        continue;
-      }
+      this.runActions(source, target, event, "Calculate");
       if (!event.rc) {
         continue;
       }
@@ -1822,8 +1841,9 @@ class App extends PDFObject {
     callbackId,
     interval
   }) {
+    const documentObj = this._document.obj;
     if (callbackId === USERACTIVATION_CALLBACKID) {
-      this._document.obj._userActivation = false;
+      documentObj._userActivation = false;
       return;
     }
     const expr = this._timeoutCallbackIds.get(callbackId);
@@ -1831,7 +1851,10 @@ class App extends PDFObject {
       this._unregisterTimeoutCallback(callbackId);
     }
     if (expr) {
+      const saveUserActivation = documentObj._userActivation;
+      documentObj._userActivation = false;
       this._globalEval(expr);
+      documentObj._userActivation = saveUserActivation;
     }
   }
   _registerTimeout(callbackId, interval) {
@@ -1927,18 +1950,15 @@ class App extends PDFObject {
     this._document.obj.calculate = calculate;
   }
   get constants() {
-    if (!this._constants) {
-      this._constants = Object.freeze({
-        align: Object.freeze({
-          left: 0,
-          center: 1,
-          right: 2,
-          top: 3,
-          bottom: 4
-        })
-      });
-    }
-    return this._constants;
+    return this._constants ??= Object.freeze({
+      align: Object.freeze({
+        left: 0,
+        center: 1,
+        right: 2,
+        top: 3,
+        bottom: 4
+      })
+    });
   }
   set constants(_) {
     throw new Error("app.constants is read-only");
@@ -2182,6 +2202,10 @@ class App extends PDFObject {
   popUpMenuEx() {}
   removeToolButton() {}
   response(cQuestion, cTitle = "", cDefault = "", bPassword = "", cLabel = "") {
+    if (!this._document.obj._userActivation) {
+      return null;
+    }
+    this._document.obj._userActivation = false;
     if (cQuestion && typeof cQuestion === "object") {
       cDefault = cQuestion.cDefault;
       cQuestion = cQuestion.cQuestion;
@@ -2234,12 +2258,17 @@ class Console extends PDFObject {
   }
   hide() {}
   println(msg) {
-    if (typeof msg === "string") {
-      this._send({
-        command: "println",
-        value: "PDF.js Console:: " + msg
-      });
+    if (typeof msg !== "string") {
+      try {
+        msg = JSON.stringify(msg);
+      } catch {
+        msg = msg.toString?.() || "[Unserializable object]";
+      }
     }
+    this._send({
+      command: "println",
+      value: "PDF.js Console:: " + msg
+    });
   }
   show() {}
 }
@@ -2449,6 +2478,19 @@ class Doc extends PDFObject {
     this._otherPageActions = null;
   }
   _initActions() {
+    for (const {
+      obj
+    } of this._fields.values()) {
+      const initialValue = obj._initialValue;
+      if (initialValue) {
+        this._send({
+          id: obj._id,
+          siblings: obj._siblings,
+          value: initialValue,
+          formattedValue: obj.value.toString()
+        });
+      }
+    }
     const dontRun = new Set(["WillClose", "WillSave", "DidSave", "WillPrint", "DidPrint", "OpenAction"]);
     this._disableSaving = true;
     for (const actionName of this._actions.keys()) {
@@ -2506,9 +2548,16 @@ class Doc extends PDFObject {
   }
   _runActions(name) {
     const actions = this._actions.get(name);
-    if (actions) {
-      for (const action of actions) {
+    if (!actions) {
+      return;
+    }
+    for (const action of actions) {
+      try {
         this._globalEval(action);
+      } catch (error) {
+        const serializedError = serializeError(error);
+        serializedError.value = `Error when executing "${name}" for document\n${serializedError.value}`;
+        this._send(serializedError);
       }
     }
   }
@@ -3485,7 +3534,7 @@ class Util extends PDFObject {
       ddd: data => this._days[data.dayOfWeek].substring(0, 3),
       dd: data => data.day.toString().padStart(2, "0"),
       d: data => data.day.toString(),
-      yyyy: data => data.year.toString(),
+      yyyy: data => data.year.toString().padStart(4, "0"),
       yy: data => (data.year % 100).toString().padStart(2, "0"),
       HH: data => data.hours.toString().padStart(2, "0"),
       H: data => data.hours.toString(),
@@ -3834,10 +3883,10 @@ class Util extends PDFObject {
       return strict ? null : this.#tryToGuessDate(cFormat, cDate);
     }
     const data = {
-      year: new Date().getFullYear(),
+      year: 2000,
       month: 0,
       day: 1,
-      hours: 12,
+      hours: 0,
       minutes: 0,
       seconds: 0,
       am: null
@@ -3917,6 +3966,7 @@ function initSandbox(params) {
       obj.doc = _document;
       obj.fieldPath = name;
       obj.appObjects = appObjects;
+      obj.util = util;
       const otherFields = annotations.slice(1);
       let field;
       switch (obj.type) {
@@ -4029,8 +4079,6 @@ function initSandbox(params) {
 
 ;// ./src/pdf.scripting.js
 
-const pdfjsVersion = "4.10.22";
-const pdfjsBuild = "4547f230b";
 globalThis.pdfjsScripting = {
   initSandbox: initSandbox
 };

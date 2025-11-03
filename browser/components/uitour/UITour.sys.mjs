@@ -11,12 +11,13 @@ ChromeUtils.defineESModuleGetters(lazy, {
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
   BrowserUsageTelemetry: "resource:///modules/BrowserUsageTelemetry.sys.mjs",
   BuiltInThemes: "resource:///modules/BuiltInThemes.sys.mjs",
-  CustomizableUI: "resource:///modules/CustomizableUI.sys.mjs",
+  CustomizableUI:
+    "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   FxAccounts: "resource://gre/modules/FxAccounts.sys.mjs",
-  PanelMultiView: "resource:///modules/PanelMultiView.sys.mjs",
+  PanelMultiView:
+    "moz-src:///browser/components/customizableui/PanelMultiView.sys.mjs",
   ProfileAge: "resource://gre/modules/ProfileAge.sys.mjs",
   ResetProfile: "resource://gre/modules/ResetProfile.sys.mjs",
-  TelemetryController: "resource://gre/modules/TelemetryController.sys.mjs",
   UIState: "resource://services-sync/UIState.sys.mjs",
   UpdateUtils: "resource://gre/modules/UpdateUtils.sys.mjs",
 });
@@ -132,13 +133,6 @@ export var UITour = {
       },
     ],
     [
-      "pocket",
-      {
-        allowAdd: true,
-        query: "#save-to-pocket-button",
-      },
-    ],
-    [
       "privateWindow",
       {
         query: "#appMenu-new-private-window-button2",
@@ -199,6 +193,12 @@ export var UITour = {
           let node = aDocument.getElementById("star-button-box");
           return node && !node.hidden ? node : null;
         },
+      },
+    ],
+    [
+      "profilesAppMenuButton",
+      {
+        query: "#appMenu-profiles-button",
       },
     ],
   ]),
@@ -541,10 +541,6 @@ export var UITour = {
         let name = data.name;
         let value = data.value;
         Services.prefs.setStringPref("browser.uitour.treatment." + name, value);
-        // The notification is only meant to be used in tests.
-        UITourHealthReport.recordTreatmentTag(name, value).then(() =>
-          this.notify("TreatmentTag:TelemetrySent")
-        );
         break;
       }
 
@@ -874,10 +870,6 @@ export var UITour = {
   // This function is copied to UITourListener.
   isSafeScheme(aURI) {
     let allowedSchemes = new Set(["https", "about"]);
-    if (!Services.prefs.getBoolPref("browser.uitour.requireSecure")) {
-      allowedSchemes.add("http");
-    }
-
     if (!allowedSchemes.has(aURI.scheme)) {
       lazy.log.error("Unsafe scheme:", aURI.scheme);
       return false;
@@ -1440,16 +1432,6 @@ export var UITour = {
     } else if (aMenuName == "bookmarks") {
       let menuBtn = aWindow.document.getElementById("bookmarks-menu-button");
       openMenuButton(menuBtn);
-    } else if (aMenuName == "pocket") {
-      let button = aWindow.document.getElementById("save-to-pocket-button");
-      if (!button) {
-        lazy.log.error("Can't open the pocket menu without a button");
-        return;
-      }
-      aWindow.document.addEventListener("ViewShown", aOpenCallback, {
-        once: true,
-      });
-      button.click();
     } else if (aMenuName == "urlbar") {
       let urlbar = aWindow.gURLBar;
       if (aOpenCallback) {
@@ -1602,11 +1584,14 @@ export var UITour = {
         Services.search
           .getVisibleEngines()
           .then(engines => {
+            let { defaultEngine } = Services.search;
             this.sendPageCallback(aBrowser, aCallbackID, {
-              searchEngineIdentifier: Services.search.defaultEngine.identifier,
+              searchEngineIdentifier: defaultEngine.isAppProvided
+                ? defaultEngine.id
+                : null,
               engines: engines
-                .filter(engine => engine.identifier)
-                .map(engine => TARGET_SEARCHENGINE_PREFIX + engine.identifier),
+                .filter(engine => engine.isAppProvided)
+                .map(engine => TARGET_SEARCHENGINE_PREFIX + engine.id),
             });
           })
           .catch(() => {
@@ -1976,20 +1961,15 @@ export var UITour = {
     }
   },
 
-  selectSearchEngine(aID) {
-    return new Promise((resolve, reject) => {
-      Services.search.getVisibleEngines().then(engines => {
-        for (let engine of engines) {
-          if (engine.identifier == aID) {
-            Services.search
-              .setDefault(engine, Ci.nsISearchService.CHANGE_REASON_UITOUR)
-              .finally(resolve);
-            return;
-          }
-        }
-        reject("selectSearchEngine could not find engine with given ID");
-      });
-    });
+  async selectSearchEngine(id) {
+    let engine = Services.search.getEngineById(id);
+    if (!engine || engine.hidden) {
+      throw new Error("selectSearchEngine could not find engine with given ID");
+    }
+    return Services.search.setDefault(
+      engine,
+      Ci.nsISearchService.CHANGE_REASON_UITOUR
+    );
   },
 
   notify(eventName, params) {
@@ -2018,26 +1998,3 @@ export var UITour = {
 };
 
 UITour.init();
-
-/**
- * UITour Health Report
- */
-/**
- * Public API to be called by the UITour code
- */
-const UITourHealthReport = {
-  recordTreatmentTag(tag, value) {
-    return lazy.TelemetryController.submitExternalPing(
-      "uitour-tag",
-      {
-        version: 1,
-        tagName: tag,
-        tagValue: value,
-      },
-      {
-        addClientId: true,
-        addEnvironment: true,
-      }
-    );
-  },
-};

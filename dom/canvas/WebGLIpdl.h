@@ -6,18 +6,18 @@
 #ifndef WEBGLIPDL_H_
 #define WEBGLIPDL_H_
 
+#include "WebGLTypes.h"
 #include "gfxTypes.h"
 #include "ipc/EnumSerializer.h"
 #include "ipc/IPCMessageUtils.h"
 #include "mozilla/GfxMessageUtils.h"
+#include "mozilla/ParamTraits_IsEnumCase.h"
+#include "mozilla/ParamTraits_STL.h"
+#include "mozilla/ParamTraits_TiedFields.h"
 #include "mozilla/dom/BindingIPCUtils.h"
 #include "mozilla/ipc/IPDLParamTraits.h"
 #include "mozilla/ipc/Shmem.h"
 #include "mozilla/layers/LayersSurfaces.h"
-#include "mozilla/ParamTraits_IsEnumCase.h"
-#include "mozilla/ParamTraits_STL.h"
-#include "mozilla/ParamTraits_TiedFields.h"
-#include "WebGLTypes.h"
 
 namespace mozilla {
 namespace webgl {
@@ -127,12 +127,14 @@ struct IPDLParamTraits<mozilla::webgl::FrontBufferSnapshotIpc> final {
 
   static void Write(IPC::MessageWriter* const writer, IProtocol* actor, T& in) {
     WriteParam(writer, in.surfSize);
+    WriteParam(writer, in.byteStride);
     WriteIPDLParam(writer, actor, std::move(in.shmem));
   }
 
   static bool Read(IPC::MessageReader* const reader, IProtocol* actor,
                    T* const out) {
     return ReadParam(reader, &out->surfSize) &&
+           ReadParam(reader, &out->byteStride) &&
            ReadIPDLParam(reader, actor, &out->shmem);
   }
 };
@@ -173,7 +175,7 @@ struct IPDLParamTraits<mozilla::webgl::TexUnpackBlobDesc> final {
     WriteParam(writer, in.structuredSrcSize);
     MOZ_RELEASE_ASSERT(!in.image);
     WriteIPDLParam(writer, actor, std::move(in.sd));
-    MOZ_RELEASE_ASSERT(!in.dataSurf);
+    MOZ_RELEASE_ASSERT(!in.sourceSurf);
     WriteParam(writer, in.unpacking);
     WriteParam(writer, in.applyUnpackTransforms);
   }
@@ -271,6 +273,10 @@ template <>
 struct ParamTraits<mozilla::webgl::OpaqueFramebufferOptions> final
     : public ParamTraits_TiedFields<mozilla::webgl::OpaqueFramebufferOptions> {
 };
+
+template <>
+struct ParamTraits<mozilla::webgl::ShaderPrecisionFormat> final
+    : public ParamTraits_TiedFields<mozilla::webgl::ShaderPrecisionFormat> {};
 
 // -
 
@@ -482,25 +488,6 @@ struct ParamTraits<mozilla::webgl::ActiveUniformBlockInfo> final {
            ReadParam(reader, &out->activeUniformIndices) &&
            ReadParam(reader, &out->referencedByVertexShader) &&
            ReadParam(reader, &out->referencedByFragmentShader);
-  }
-};
-
-// -
-
-template <>
-struct ParamTraits<mozilla::webgl::ShaderPrecisionFormat> final {
-  using T = mozilla::webgl::ShaderPrecisionFormat;
-
-  static void Write(MessageWriter* const writer, const T& in) {
-    WriteParam(writer, in.rangeMin);
-    WriteParam(writer, in.rangeMax);
-    WriteParam(writer, in.precision);
-  }
-
-  static bool Read(MessageReader* const reader, T* const out) {
-    return ReadParam(reader, &out->rangeMin) &&
-           ReadParam(reader, &out->rangeMax) &&
-           ReadParam(reader, &out->precision);
   }
 };
 

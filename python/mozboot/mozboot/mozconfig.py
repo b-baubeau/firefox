@@ -28,7 +28,7 @@ class MozconfigFindException(Exception):
     """Raised when a mozconfig location is not defined properly."""
 
 
-class MozconfigBuilder(object):
+class MozconfigBuilder:
     def __init__(self):
         self._lines = []
 
@@ -133,7 +133,7 @@ def find_mozconfig(topsrcdir: Union[str, Path], env=os.environ):
 
     if env_path is not None:
         path = env_path
-    elif len(existing):
+    elif existing:
         assert len(existing) == 1
         path = existing[0]
 

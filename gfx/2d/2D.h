@@ -702,6 +702,9 @@ class SourceSurface : public SupportsThreadSafeWeakPtr<SourceSurface> {
     return surface.forget();
   }
 
+  /** Utility function to quickly determine the underlying surface type. */
+  virtual SurfaceType GetUnderlyingType() const { return GetType(); }
+
   /** Tries to get this SourceSurface's native surface.  This will fail if aType
    * is not the type of this SourceSurface's native surface.
    */
@@ -718,6 +721,11 @@ class SourceSurface : public SupportsThreadSafeWeakPtr<SourceSurface> {
    */
   virtual already_AddRefed<SourceSurface> ExtractSubrect(const IntRect& aRect) {
     return nullptr;
+  }
+
+  /** Tries to generate a SurfaceDescriptor for the surface, if possible. */
+  virtual bool GetSurfaceDescriptor(layers::SurfaceDescriptor& aDesc) {
+    return false;
   }
 
  protected:
@@ -1512,6 +1520,12 @@ class DrawTarget : public external::AtomicRefCounted<DrawTarget> {
     MOZ_CRASH("GFX: DrawSurfaceDescriptor");
   }
 
+  virtual already_AddRefed<SourceSurface> ImportSurfaceDescriptor(
+      const layers::SurfaceDescriptor& aDesc, const gfx::IntSize& aSize,
+      SurfaceFormat aFormat) {
+    return nullptr;
+  }
+
   /**
    * Draw a surface to the draw target, when the surface will be available
    * at a later time. This is only valid for recording DrawTargets.
@@ -1950,6 +1964,13 @@ class DrawTarget : public external::AtomicRefCounted<DrawTarget> {
   }
 
   /**
+   * Get the BackendType of Paths/PathBuilders created from this DrawTarget.
+   * This will usually just be the same as the DrawTarget's BackendType.
+   * However, some DrawTargets may create PathBuilders with differing type.
+   */
+  virtual BackendType GetPathType() const { return GetBackendType(); }
+
+  /**
    * Create a path builder with the specified fillmode.
    *
    * We need the fill mode up front because of Direct2D.
@@ -1980,6 +2001,23 @@ class DrawTarget : public external::AtomicRefCounted<DrawTarget> {
    * @param aType Type of filter node to be created.
    */
   virtual already_AddRefed<FilterNode> CreateFilter(FilterType aType) = 0;
+
+  /**
+   * Create a SourceSurface to resolve a deferred filter input.
+   */
+  already_AddRefed<SourceSurface> ResolveFilterInput(
+      const Path* aPath, const Pattern& aPattern, const IntRect& aSourceRect,
+      const Matrix& aDestTransform, const DrawOptions& aOptions = DrawOptions(),
+      const StrokeOptions* aStrokeOptions = nullptr,
+      SurfaceFormat aFormat = SurfaceFormat::B8G8R8A8);
+
+  /**
+   * Create a FilterNode that may defer drawing of the input path.
+   */
+  virtual already_AddRefed<FilterNode> DeferFilterInput(
+      const Path* aPath, const Pattern& aPattern, const IntRect& aSourceRect,
+      const IntPoint& aDestOffset, const DrawOptions& aOptions = DrawOptions(),
+      const StrokeOptions* aStrokeOptions = nullptr);
 
   Matrix GetTransform() const { return mTransform; }
 
@@ -2356,19 +2394,20 @@ class GFX2D_API Factory {
 
   static already_AddRefed<DataSourceSurface>
   CreateBGRA8DataSourceSurfaceForD3D11Texture(ID3D11Texture2D* aSrcTexture,
-                                              uint32_t aArrayIndex = 0);
+                                              uint32_t aArrayIndex,
+                                              gfx::ColorSpace2 aColorSpace,
+                                              gfx::ColorRange aColorRange);
 
   static nsresult CreateSdbForD3D11Texture(
       ID3D11Texture2D* aSrcTexture, const IntSize& aSrcSize,
       layers::SurfaceDescriptorBuffer& aSdBuffer,
       const std::function<layers::MemoryOrShmem(uint32_t)>& aAllocate);
 
-  static bool ReadbackTexture(layers::TextureData* aDestCpuTexture,
-                              ID3D11Texture2D* aSrcTexture);
-
   static bool ReadbackTexture(DataSourceSurface* aDestCpuTexture,
                               ID3D11Texture2D* aSrcTexture,
-                              uint32_t aArrayIndex = 0);
+                              uint32_t aArrayIndex,
+                              gfx::ColorSpace2 aColorSpace,
+                              gfx::ColorRange aColorRange);
 
  private:
   static StaticRefPtr<ID2D1Device> mD2D1Device;
@@ -2383,10 +2422,11 @@ class GFX2D_API Factory {
                               ID3D11Texture2D* aSrcTexture);
 
   // DestTextureT can be TextureData or DataSourceSurface.
-  template <typename DestTextureT>
-  static bool ConvertSourceAndRetryReadback(DestTextureT* aDestCpuTexture,
+  static bool ConvertSourceAndRetryReadback(DataSourceSurface* aDestCpuTexture,
                                             ID3D11Texture2D* aSrcTexture,
-                                            uint32_t aArrayIndex = 0);
+                                            uint32_t aArrayIndex,
+                                            gfx::ColorSpace2 aColorSpace,
+                                            gfx::ColorRange aColorRange);
 
  protected:
   // This guards access to the singleton devices above, as well as the

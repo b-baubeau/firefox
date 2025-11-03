@@ -11,7 +11,9 @@ use style_traits::CssWriter;
 use style_traits::SpecifiedValueInfo;
 use style_traits::ToCss;
 
+use crate::logical_geometry::PhysicalSide;
 use crate::values::animated::ToAnimatedZero;
+use crate::values::generics::box_::PositionProperty;
 use crate::values::generics::length::GenericAnchorSizeFunction;
 use crate::values::generics::ratio::Ratio;
 use crate::values::generics::Optional;
@@ -280,19 +282,14 @@ pub enum GenericInset<P, LP> {
     /// Inset defined by the anchor element.
     ///
     /// <https://drafts.csswg.org/css-anchor-position-1/#anchor-pos>
-    AnchorFunction(
-        #[animation(field_bound)]
-        #[distance(field_bound)]
-        Box<GenericAnchorFunction<P, LP>>,
-    ),
+    AnchorFunction(Box<GenericAnchorFunction<P, Self>>),
     /// Inset defined by the size of the anchor element.
     ///
     /// <https://drafts.csswg.org/css-anchor-position-1/#anchor-pos>
-    AnchorSizeFunction(
-        #[animation(field_bound)]
-        #[distance(field_bound)]
-        Box<GenericAnchorSizeFunction<LP>>,
-    ),
+    AnchorSizeFunction(Box<GenericAnchorSizeFunction<Self>>),
+    /// A `<length-percentage>` value, guaranteed to contain `calc()`,
+    /// which then is guaranteed to contain `anchor()` or `anchor-size()`.
+    AnchorContainingCalcFunction(LP),
 }
 
 impl<P, LP> SpecifiedValueInfo for GenericInset<P, LP>
@@ -313,6 +310,13 @@ impl<P, LP> GenericInset<P, LP> {
     #[inline]
     pub fn auto() -> Self {
         Self::Auto
+    }
+
+    /// Return true if it is 'auto'.
+    #[inline]
+    #[cfg(feature = "servo")]
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
     }
 }
 
@@ -339,22 +343,22 @@ pub use self::GenericInset as Inset;
     Deserialize,
 )]
 #[repr(C)]
-pub struct GenericAnchorFunction<Percentage, LengthPercentage> {
+pub struct GenericAnchorFunction<Percentage, Fallback> {
     /// Anchor name of the element to anchor to.
     /// If omitted, selects the implicit anchor element.
     #[animation(constant)]
     pub target_element: DashedIdent,
     /// Where relative to the target anchor element to position
     /// the anchored element to.
-    pub side: AnchorSide<Percentage>,
+    pub side: GenericAnchorSide<Percentage>,
     /// Value to use in case the anchor function is invalid.
-    pub fallback: Optional<LengthPercentage>,
+    pub fallback: Optional<Fallback>,
 }
 
-impl<Percentage, LengthPercentage> ToCss for GenericAnchorFunction<Percentage, LengthPercentage>
+impl<Percentage, Fallback> ToCss for GenericAnchorFunction<Percentage, Fallback>
 where
     Percentage: ToCss,
-    LengthPercentage: ToCss,
+    Fallback: ToCss,
 {
     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> std::fmt::Result
     where
@@ -372,6 +376,13 @@ where
             f.to_css(dest)?;
         }
         dest.write_str(")")
+    }
+}
+
+impl<Percentage, Fallback> GenericAnchorFunction<Percentage, Fallback> {
+    /// Is the anchor valid for given property?
+    pub fn valid_for(&self, side: PhysicalSide, position_property: PositionProperty) -> bool {
+        position_property.is_absolutely_positioned() && self.side.valid_for(side)
     }
 }
 
@@ -423,6 +434,22 @@ pub enum AnchorSideKeyword {
     Center,
 }
 
+impl AnchorSideKeyword {
+    fn valid_for(&self, side: PhysicalSide) -> bool {
+        match self {
+            Self::Left | Self::Right => matches!(side, PhysicalSide::Left | PhysicalSide::Right),
+            Self::Top | Self::Bottom => matches!(side, PhysicalSide::Top | PhysicalSide::Bottom),
+            Self::Inside
+            | Self::Outside
+            | Self::Start
+            | Self::End
+            | Self::SelfStart
+            | Self::SelfEnd
+            | Self::Center => true,
+        }
+    }
+}
+
 /// Anchor side for the anchor positioning function.
 #[derive(
     Animate,
@@ -444,9 +471,19 @@ pub enum AnchorSideKeyword {
     Deserialize,
 )]
 #[repr(C)]
-pub enum AnchorSide<P> {
+pub enum GenericAnchorSide<P> {
     /// A keyword value for the anchor side.
     Keyword(AnchorSideKeyword),
     /// Percentage value between the `start` and `end` sides.
     Percentage(P),
+}
+
+impl<P> GenericAnchorSide<P> {
+    /// Is this anchor side valid for a given side?
+    pub fn valid_for(&self, side: PhysicalSide) -> bool {
+        match self {
+            Self::Keyword(k) => k.valid_for(side),
+            Self::Percentage(_) => true,
+        }
+    }
 }

@@ -8,30 +8,24 @@
 #include "SVGTextFrame.h"
 
 // Keep others in (case-insensitive) order:
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 #include "DOMSVGPoint.h"
+#include "LookAndFeel.h"
+#include "SVGAnimatedNumberList.h"
+#include "SVGContentUtils.h"
+#include "SVGContextPaint.h"
+#include "SVGLengthList.h"
+#include "SVGNumberList.h"
+#include "SVGPaintServerFrame.h"
 #include "gfx2DGlue.h"
 #include "gfxContext.h"
 #include "gfxFont.h"
 #include "gfxSkipChars.h"
 #include "gfxTypes.h"
 #include "gfxUtils.h"
-#include "LookAndFeel.h"
-#include "nsBidiPresUtils.h"
-#include "nsBlockFrame.h"
-#include "nsCaret.h"
-#include "nsContentUtils.h"
-#include "nsGkAtoms.h"
-#include "SVGPaintServerFrame.h"
-#include "nsTArray.h"
-#include "nsTextFrame.h"
-#include "SVGAnimatedNumberList.h"
-#include "SVGContentUtils.h"
-#include "SVGContextPaint.h"
-#include "SVGLengthList.h"
-#include "SVGNumberList.h"
-#include "nsLayoutUtils.h"
-#include "nsFrameSelection.h"
-#include "nsStyleStructInlines.h"
 #include "mozilla/CaretAssociationHint.h"
 #include "mozilla/DisplaySVGItem.h"
 #include "mozilla/Likely.h"
@@ -40,17 +34,24 @@
 #include "mozilla/SVGOuterSVGFrame.h"
 #include "mozilla/SVGUtils.h"
 #include "mozilla/dom/DOMPointBinding.h"
-#include "mozilla/dom/Selection.h"
 #include "mozilla/dom/SVGGeometryElement.h"
 #include "mozilla/dom/SVGRect.h"
 #include "mozilla/dom/SVGTextContentElementBinding.h"
 #include "mozilla/dom/SVGTextPathElement.h"
+#include "mozilla/dom/Selection.h"
 #include "mozilla/dom/Text.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/PatternHelpers.h"
-#include <algorithm>
-#include <cmath>
-#include <limits>
+#include "nsBidiPresUtils.h"
+#include "nsBlockFrame.h"
+#include "nsCaret.h"
+#include "nsContentUtils.h"
+#include "nsFrameSelection.h"
+#include "nsGkAtoms.h"
+#include "nsLayoutUtils.h"
+#include "nsStyleStructInlines.h"
+#include "nsTArray.h"
+#include "nsTextFrame.h"
 
 using namespace mozilla::dom;
 using namespace mozilla::dom::SVGTextContentElement_Binding;
@@ -954,7 +955,7 @@ void TextRenderedRun::GetClipEdges(nscoord& aVisIStartEdge,
   // white space, as the nsTextFrame when painting does not include them when
   // interpreting clip edges.
   nsTextFrame::TrimmedOffsets trimmedOffsets =
-      mFrame->GetTrimmedOffsets(mFrame->TextFragment());
+      mFrame->GetTrimmedOffsets(mFrame->CharacterDataBuffer());
   TrimOffsets(frameOffset, frameLength, trimmedOffsets);
 
   // Convert the trimmed whole-nsTextFrame offset/length into skipped
@@ -1854,7 +1855,7 @@ TextRenderedRun TextRenderedRunIterator::Next() {
     uint32_t untrimmedOffset = offset;
     uint32_t untrimmedLength = length;
     nsTextFrame::TrimmedOffsets trimmedOffsets =
-        frame->GetTrimmedOffsets(frame->TextFragment());
+        frame->GetTrimmedOffsets(frame->CharacterDataBuffer());
     TrimOffsets(offset, length, trimmedOffsets);
     charIndex += offset - untrimmedOffset;
 
@@ -2297,7 +2298,7 @@ bool CharIterator::IsOriginalCharTrimmed() const {
     uint32_t offset = mFrameForTrimCheck->GetContentOffset();
     uint32_t length = mFrameForTrimCheck->GetContentLength();
     nsTextFrame::TrimmedOffsets trim = mFrameForTrimCheck->GetTrimmedOffsets(
-        mFrameForTrimCheck->TextFragment(),
+        mFrameForTrimCheck->CharacterDataBuffer(),
         (mPostReflow ? nsTextFrame::TrimmedOffsetFlags::Default
                      : nsTextFrame::TrimmedOffsetFlags::NotPostReflow));
     TrimOffsets(offset, length, trim);
@@ -2313,7 +2314,7 @@ bool CharIterator::IsOriginalCharTrimmed() const {
       (index >= mTrimmedOffset + mTrimmedLength &&
        mFrameForTrimCheck->StyleText()->NewlineIsSignificant(
            mFrameForTrimCheck) &&
-       mFrameForTrimCheck->TextFragment()->CharAt(index) == '\n'));
+       mFrameForTrimCheck->CharacterDataBuffer().CharAt(index) == '\n'));
 }
 
 gfxFloat CharIterator::GetAdvance(nsPresContext* aContext) const {
@@ -2397,6 +2398,7 @@ class SVGTextDrawPathCallbacks final : public nsTextFrame::DrawPathCallbacks {
    * Constructs an SVGTextDrawPathCallbacks.
    *
    * @param aSVGTextFrame The ancestor text frame.
+   * @param aContextPaint Used by context-fill and context-stroke.
    * @param aContext The context to use for painting.
    * @param aFrame The nsTextFrame to paint.
    * @param aCanvasTM The transformation matrix to set when painting; this
@@ -2405,12 +2407,14 @@ class SVGTextDrawPathCallbacks final : public nsTextFrame::DrawPathCallbacks {
    * @param aImgParams Whether we need to synchronously decode images.
    * @param aShouldPaintSVGGlyphs Whether SVG glyphs should be painted.
    */
-  SVGTextDrawPathCallbacks(SVGTextFrame* aSVGTextFrame, gfxContext& aContext,
+  SVGTextDrawPathCallbacks(SVGTextFrame* aSVGTextFrame,
+                           SVGContextPaint* aContextPaint, gfxContext& aContext,
                            nsTextFrame* aFrame, const gfxMatrix& aCanvasTM,
                            imgDrawingParams& aImgParams,
                            bool aShouldPaintSVGGlyphs)
       : DrawPathCallbacks(aShouldPaintSVGGlyphs),
         mSVGTextFrame(aSVGTextFrame),
+        mContextPaint(aContextPaint),
         mContext(aContext),
         mFrame(aFrame),
         mCanvasTM(aCanvasTM),
@@ -2469,6 +2473,7 @@ class SVGTextDrawPathCallbacks final : public nsTextFrame::DrawPathCallbacks {
                     const StyleSVGOpacity& aOpacity) const;
 
   SVGTextFrame* const mSVGTextFrame;
+  SVGContextPaint* const mContextPaint;
   gfxContext& mContext;
   nsTextFrame* const mFrame;
   const gfxMatrix& mCanvasTM;
@@ -2589,13 +2594,14 @@ void SVGTextDrawPathCallbacks::ApplyOpacity(
         sRGBColor::FromABGR(aPaint.kind.AsColor().CalcColor(*mFrame->Style()))
             .a;
   }
-  aColor.a *= SVGUtils::GetOpacity(aOpacity, /*aContextPaint*/ nullptr);
+  aColor.a *= SVGUtils::GetOpacity(aOpacity, mContextPaint);
 }
 
 void SVGTextDrawPathCallbacks::MakeFillPattern(GeneralPattern* aOutPattern) {
   if (mColor == NS_SAME_AS_FOREGROUND_COLOR ||
       mColor == NS_40PERCENT_FOREGROUND_COLOR) {
-    SVGUtils::MakeFillPatternFor(mFrame, &mContext, aOutPattern, mImgParams);
+    SVGUtils::MakeFillPatternFor(mFrame, &mContext, aOutPattern, mImgParams,
+                                 mContextPaint);
     return;
   }
 
@@ -2665,7 +2671,7 @@ void SVGTextDrawPathCallbacks::StrokeGeometry() {
     return;
   }
 
-  if (!SVGUtils::HasStroke(mFrame, /*aContextPaint*/ nullptr)) {
+  if (!SVGUtils::HasStroke(mFrame, mContextPaint)) {
     return;
   }
 
@@ -2677,7 +2683,7 @@ void SVGTextDrawPathCallbacks::StrokeGeometry() {
     strokePattern.InitColorPattern(ToDeviceColor(color));
   } else {
     SVGUtils::MakeStrokePatternFor(mFrame, &mContext, &strokePattern,
-                                   mImgParams, /*aContextPaint*/ nullptr);
+                                   mImgParams, mContextPaint);
   }
   if (strokePattern.GetPattern()) {
     SVGElement* svgOwner =
@@ -2693,7 +2699,7 @@ void SVGTextDrawPathCallbacks::StrokeGeometry() {
     RefPtr<Path> path = mContext.GetPath();
     SVGContentUtils::AutoStrokeOptions strokeOptions;
     SVGContentUtils::GetStrokeOptions(&strokeOptions, svgOwner, mFrame->Style(),
-                                      /*aContextPaint*/ nullptr);
+                                      mContextPaint);
     DrawOptions drawOptions;
     drawOptions.mAntialiasMode =
         SVGUtils::ToAntialiasMode(mFrame->StyleText()->mTextRendering);
@@ -2798,7 +2804,7 @@ void SVGTextFrame::DidSetComputedStyle(ComputedStyle* aOldComputedStyle) {
 }
 
 nsresult SVGTextFrame::AttributeChanged(int32_t aNameSpaceID,
-                                        nsAtom* aAttribute, int32_t aModType) {
+                                        nsAtom* aAttribute, AttrModType) {
   if (aNameSpaceID != kNameSpaceID_None) {
     return NS_OK;
   }
@@ -2885,15 +2891,20 @@ void SVGTextFrame::ScheduleReflowSVGNonDisplayText(IntrinsicDirty aReason) {
 NS_IMPL_ISUPPORTS(SVGTextFrame::MutationObserver, nsIMutationObserver)
 
 void SVGTextFrame::MutationObserver::ContentAppended(
-    nsIContent* aFirstNewContent) {
+    nsIContent* aFirstNewContent, const ContentAppendInfo&) {
   mFrame->NotifyGlyphMetricsChange(true);
 }
 
-void SVGTextFrame::MutationObserver::ContentInserted(nsIContent* aChild) {
+void SVGTextFrame::MutationObserver::ContentInserted(nsIContent* aChild,
+                                                     const ContentInsertInfo&) {
   mFrame->NotifyGlyphMetricsChange(true);
 }
 
-void SVGTextFrame::MutationObserver::ContentWillBeRemoved(nsIContent* aChild) {
+void SVGTextFrame::MutationObserver::ContentWillBeRemoved(
+    nsIContent* aChild, const ContentRemoveInfo& aInfo) {
+  if (aInfo.mBatchRemovalState && !aInfo.mBatchRemovalState->mIsFirst) {
+    return;
+  }
   mFrame->NotifyGlyphMetricsChange(true);
 }
 
@@ -2903,8 +2914,8 @@ void SVGTextFrame::MutationObserver::CharacterDataChanged(
 }
 
 void SVGTextFrame::MutationObserver::AttributeChanged(
-    Element* aElement, int32_t aNameSpaceID, nsAtom* aAttribute,
-    int32_t aModType, const nsAttrValue* aOldValue) {
+    Element* aElement, int32_t aNameSpaceID, nsAtom* aAttribute, AttrModType,
+    const nsAttrValue* aOldValue) {
   if (!aElement->IsSVGElement()) {
     return;
   }
@@ -2924,7 +2935,7 @@ void SVGTextFrame::HandleAttributeChangeInDescendant(Element* aElement,
   if (aElement->IsSVGElement(nsGkAtoms::textPath)) {
     if (aNameSpaceID == kNameSpaceID_None &&
         (aAttribute == nsGkAtoms::startOffset ||
-         aAttribute == nsGkAtoms::path || aAttribute == nsGkAtoms::side_)) {
+         aAttribute == nsGkAtoms::path || aAttribute == nsGkAtoms::side)) {
       NotifyGlyphMetricsChange(false);
     } else if ((aNameSpaceID == kNameSpaceID_XLink ||
                 aNameSpaceID == kNameSpaceID_None) &&
@@ -3085,8 +3096,6 @@ void SVGTextFrame::PaintSVG(gfxContext& aContext, const gfxMatrix& aTransform,
 
   nsPresContext* presContext = PresContext();
 
-  gfxMatrix initialMatrix = aContext.CurrentMatrixDouble();
-
   if (HasAnyStateBits(NS_FRAME_IS_NONDISPLAY)) {
     // If we are in a canvas DrawWindow call that used the
     // DRAWWINDOW_DO_NOT_FLUSH flag, then we may still have out
@@ -3117,6 +3126,8 @@ void SVGTextFrame::PaintSVG(gfxContext& aContext, const gfxMatrix& aTransform,
     NS_WARNING("Can't render text element!");
     return;
   }
+
+  gfxMatrix initialMatrix = aContext.CurrentMatrixDouble();
 
   gfxMatrix matrixForPaintServers = aTransform * initialMatrix;
 
@@ -3194,10 +3205,10 @@ void SVGTextFrame::PaintSVG(gfxContext& aContext, const gfxMatrix& aTransform,
                                                 opacity);
       }
 
-      if (ShouldRenderAsPath(frame, paintSVGGlyphs)) {
-        SVGTextDrawPathCallbacks callbacks(this, aContext, frame,
-                                           matrixForPaintServers, aImgParams,
-                                           paintSVGGlyphs);
+      if (ShouldRenderAsPath(frame, outerContextPaint, paintSVGGlyphs)) {
+        SVGTextDrawPathCallbacks callbacks(this, outerContextPaint, aContext,
+                                           frame, matrixForPaintServers,
+                                           aImgParams, paintSVGGlyphs);
         params.callbacks = &callbacks;
         frame->PaintText(params, startEdge, endEdge, nsPoint(), isSelected);
       } else {
@@ -3376,8 +3387,8 @@ SVGBBox SVGTextFrame::GetBBoxContribution(const Matrix& aToBBoxUserspace,
   SVGBBox bbox;
 
   if (aFlags & SVGUtils::eForGetClientRects) {
-    Rect rect = NSRectToRect(mRect, AppUnitsPerCSSPixel());
-    if (!rect.IsEmpty()) {
+    if (!mRect.IsEmpty()) {
+      Rect rect = NSRectToRect(mRect, AppUnitsPerCSSPixel());
       bbox = aToBBoxUserspace.TransformBounds(rect);
     }
     return bbox;
@@ -3647,7 +3658,8 @@ float SVGTextFrame::GetSubStringLengthFastPath(nsIContent* aContent,
     uint32_t trimmedOffset = untrimmedOffset;
     uint32_t trimmedLength = untrimmedLength;
     nsTextFrame::TrimmedOffsets trimmedOffsets = frame->GetTrimmedOffsets(
-        frame->TextFragment(), nsTextFrame::TrimmedOffsetFlags::NotPostReflow);
+        frame->CharacterDataBuffer(),
+        nsTextFrame::TrimmedOffsetFlags::NotPostReflow);
     TrimOffsets(trimmedOffset, trimmedLength, trimmedOffsets);
 
     textElementCharIndex += trimmedOffset - untrimmedOffset;
@@ -4316,7 +4328,7 @@ void SVGTextFrame::DetermineCharPositions(nsTArray<nsPoint>& aPositions) {
 
     // Any white space characters trimmed at the start of the line of text.
     nsTextFrame::TrimmedOffsets trimmedOffsets =
-        frame->GetTrimmedOffsets(frame->TextFragment());
+        frame->GetTrimmedOffsets(frame->CharacterDataBuffer());
     while (it.GetOriginalOffset() < trimmedOffsets.mStart) {
       aPositions.AppendElement(position);
       it.AdvanceOriginal(1);
@@ -4951,6 +4963,7 @@ void SVGTextFrame::DoGlyphPositioning() {
 }
 
 bool SVGTextFrame::ShouldRenderAsPath(nsTextFrame* aFrame,
+                                      SVGContextPaint* aContextPaint,
                                       bool& aShouldPaintSVGGlyphs) {
   // Rendering to a clip path.
   if (HasAnyStateBits(NS_STATE_SVG_CLIPPATH_CHILD)) {
@@ -4965,8 +4978,7 @@ bool SVGTextFrame::ShouldRenderAsPath(nsTextFrame* aFrame,
   // Fill is a non-solid paint or is not opaque.
   if (!(style->mFill.kind.IsNone() ||
         (style->mFill.kind.IsColor() &&
-         SVGUtils::GetOpacity(style->mFillOpacity, /*aContextPaint*/ nullptr) ==
-             1.0f))) {
+         SVGUtils::GetOpacity(style->mFillOpacity, aContextPaint) == 1.0f))) {
     return true;
   }
 
@@ -5142,8 +5154,9 @@ bool SVGTextFrame::UpdateFontSizeScaleFactor() {
   double oldFontSizeScaleFactor = mFontSizeScaleFactor;
 
   bool geometricPrecision = false;
-  CSSCoord min = std::numeric_limits<float>::max();
-  CSSCoord max = std::numeric_limits<float>::min();
+  // We may need to invert a matrix with these values later.
+  CSSCoord min = std::sqrt(std::numeric_limits<float>::max());
+  CSSCoord max = std::sqrt(std::numeric_limits<float>::min());
   bool anyText = false;
 
   // Find the minimum and maximum font sizes used over all the

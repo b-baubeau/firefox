@@ -34,7 +34,7 @@
 #include "builtin/MapObject.h"
 #include "builtin/ShadowRealm.h"
 #include "builtin/Symbol.h"
-#ifdef JS_HAS_TEMPORAL_API
+#ifdef JS_HAS_INTL_API
 #  include "builtin/temporal/Duration.h"
 #  include "builtin/temporal/Instant.h"
 #  include "builtin/temporal/PlainDate.h"
@@ -69,7 +69,6 @@
 #include "vm/GeneratorObject.h"
 #include "vm/JSContext.h"
 #include "vm/NumberObject.h"
-#include "vm/PIC.h"
 #include "vm/PlainObject.h"
 #include "vm/RegExpObject.h"
 #include "vm/RegExpStatics.h"
@@ -77,11 +76,6 @@
 #include "vm/StringObject.h"
 #include "wasm/WasmFeatures.h"
 #include "wasm/WasmJS.h"
-#ifdef ENABLE_RECORD_TUPLE
-#  include "vm/RecordType.h"
-#  include "vm/TupleType.h"
-#endif
-
 #include "gc/GCContext-inl.h"
 #include "vm/JSObject-inl.h"
 #include "vm/Realm-inl.h"
@@ -154,6 +148,7 @@ bool GlobalObject::skipDeselectedConstructor(JSContext* cx, JSProtoKey key) {
     case JSProto_Uint16Array:
     case JSProto_Int32Array:
     case JSProto_Uint32Array:
+    case JSProto_Float16Array:
     case JSProto_Float32Array:
     case JSProto_Float64Array:
     case JSProto_Uint8ClampedArray:
@@ -174,10 +169,8 @@ bool GlobalObject::skipDeselectedConstructor(JSContext* cx, JSProtoKey key) {
     case JSProto_AsyncFunction:
     case JSProto_GeneratorFunction:
     case JSProto_AsyncGeneratorFunction:
-#ifdef ENABLE_RECORD_TUPLE
-    case JSProto_Record:
-    case JSProto_Tuple:
-#endif
+    case JSProto_WeakRef:
+    case JSProto_FinalizationRegistry:
       return false;
 
     case JSProto_WebAssembly:
@@ -194,6 +187,7 @@ bool GlobalObject::skipDeselectedConstructor(JSContext* cx, JSProtoKey key) {
 #endif
 #ifdef ENABLE_WASM_JSPI
     case JSProto_WasmSuspending:
+    case JSProto_SuspendError:
 #endif
     case JSProto_WasmException:
       return false;
@@ -203,29 +197,15 @@ bool GlobalObject::skipDeselectedConstructor(JSContext* cx, JSProtoKey key) {
     case JSProto_Collator:
     case JSProto_DateTimeFormat:
     case JSProto_DisplayNames:
+    case JSProto_DurationFormat:
     case JSProto_Locale:
     case JSProto_ListFormat:
     case JSProto_NumberFormat:
     case JSProto_PluralRules:
     case JSProto_RelativeTimeFormat:
-      return false;
-
     case JSProto_Segmenter:
-#  if defined(MOZ_ICU4X)
       return false;
-#  else
-      return true;
-#  endif
 
-    case JSProto_DurationFormat:
-#  ifdef NIGHTLY_BUILD
-      return false;
-#  else
-      return true;
-#  endif
-#endif
-
-#ifdef JS_HAS_TEMPORAL_API
     case JSProto_Temporal:
     case JSProto_Duration:
     case JSProto_Instant:
@@ -244,18 +224,11 @@ bool GlobalObject::skipDeselectedConstructor(JSContext* cx, JSProtoKey key) {
     case JSProto_SharedArrayBuffer:
       return !cx->realm()->creationOptions().getSharedMemoryAndAtomicsEnabled();
 
-    case JSProto_WeakRef:
-    case JSProto_FinalizationRegistry:
-      return JS::GetWeakRefsEnabled() == JS::WeakRefSpecifier::Disabled;
-
     case JSProto_AsyncIterator:
       return !IsAsyncIteratorHelpersEnabled();
 
     case JSProto_ShadowRealm:
       return !JS::Prefs::experimental_shadow_realms();
-
-    case JSProto_Float16Array:
-      return !JS::Prefs::experimental_float16array();
 
 #ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
     case JSProto_SuppressedError:
@@ -615,6 +588,9 @@ GlobalObject* GlobalObject::createInternal(JSContext* cx,
       ObjectFlag::QualifiedVarObj,
       ObjectFlag::GenerationCountedGlobal,
   };
+  if (ShouldUseObjectFuses() && JS::Prefs::objectfuse_for_global()) {
+    objectFlags.setFlag(ObjectFlag::HasObjectFuse);
+  }
 
   JSObject* obj =
       NewTenuredObjectWithGivenProto(cx, clasp, nullptr, objectFlags);
@@ -841,23 +817,6 @@ bool js::DefineToStringTag(JSContext* cx, HandleObject obj, JSAtom* tag) {
 }
 
 /* static */
-NativeObject* GlobalObject::getOrCreateForOfPICObject(
-    JSContext* cx, Handle<GlobalObject*> global) {
-  cx->check(global);
-  NativeObject* forOfPIC = global->getForOfPICObject();
-  if (forOfPIC) {
-    return forOfPIC;
-  }
-
-  forOfPIC = ForOfPIC::createForOfPICObject(cx, global);
-  if (!forOfPIC) {
-    return nullptr;
-  }
-  global->data().forOfPICChain.init(forOfPIC);
-  return forOfPIC;
-}
-
-/* static */
 JSObject* GlobalObject::getOrCreateRealmKeyObject(
     JSContext* cx, Handle<GlobalObject*> global) {
   cx->check(global);
@@ -890,21 +849,11 @@ RegExpStatics* GlobalObject::getRegExpStatics(JSContext* cx,
   return global->regExpRealm().regExpStatics.get();
 }
 
-gc::FinalizationRegistryGlobalData*
-GlobalObject::getOrCreateFinalizationRegistryData() {
-  if (!data().finalizationRegistryData) {
-    data().finalizationRegistryData =
-        MakeUnique<gc::FinalizationRegistryGlobalData>(zone());
-  }
-
-  return maybeFinalizationRegistryData();
-}
-
 /* static */
 bool GlobalObject::createIntrinsicsHolder(JSContext* cx,
                                           Handle<GlobalObject*> global) {
-  Rooted<NativeObject*> intrinsicsHolder(
-      cx, NewPlainObjectWithProto(cx, nullptr, TenuredObject));
+  NativeObject* intrinsicsHolder =
+      NewPlainObjectWithProto(cx, nullptr, TenuredObject);
   if (!intrinsicsHolder) {
     return false;
   }
@@ -921,7 +870,7 @@ bool GlobalObject::getSelfHostedFunction(JSContext* cx,
                                          Handle<JSAtom*> name, unsigned nargs,
                                          MutableHandleValue funVal) {
   if (global->maybeGetIntrinsicValue(selfHostedName, funVal.address(), cx)) {
-    RootedFunction fun(cx, &funVal.toObject().as<JSFunction>());
+    JSFunction* fun = &funVal.toObject().as<JSFunction>();
     if (fun->fullExplicitName() == name) {
       return true;
     }
@@ -1079,7 +1028,6 @@ void GlobalObjectData::trace(JSTracer* trc, GlobalObject* global) {
   TraceNullableEdge(trc, &intrinsicsHolder, "global-intrinsics-holder");
   TraceNullableEdge(trc, &computedIntrinsicsHolder,
                     "global-computed-intrinsics-holder");
-  TraceNullableEdge(trc, &forOfPICChain, "global-for-of-pic");
   TraceNullableEdge(trc, &sourceURLsHolder, "global-source-urls");
   TraceNullableEdge(trc, &realmKeyObject, "global-realm-key");
   TraceNullableEdge(trc, &throwTypeError, "global-throw-type-error");
@@ -1099,8 +1047,13 @@ void GlobalObjectData::trace(JSTracer* trc, GlobalObject* global) {
 
   TraceNullableEdge(trc, &boundFunctionShapeWithDefaultProto,
                     "global-bound-function-shape");
+  TraceNullableEdge(trc, &regExpShapeWithDefaultProto, "global-regexp-shape");
 
   regExpRealm.trace(trc);
+
+#ifdef JS_HAS_INTL_API
+  globalIntlData.trace(trc);
+#endif
 
   TraceNullableEdge(trc, &mappedArgumentsTemplate, "mapped-arguments-template");
   TraceNullableEdge(trc, &unmappedArgumentsTemplate,
@@ -1115,10 +1068,6 @@ void GlobalObjectData::trace(JSTracer* trc, GlobalObject* global) {
 
   TraceNullableEdge(trc, &selfHostingScriptSource,
                     "self-hosting-script-source");
-
-  if (finalizationRegistryData) {
-    finalizationRegistryData->trace(trc);
-  }
 }
 
 void GlobalObjectData::addSizeOfIncludingThis(

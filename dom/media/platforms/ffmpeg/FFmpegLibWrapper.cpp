@@ -3,23 +3,34 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "FFmpegLibWrapper.h"
+
 #include "FFmpegLog.h"
 #include "mozilla/PodOperations.h"
 #ifdef MOZ_FFMPEG
 #  include "mozilla/StaticPrefs_media.h"
 #endif
-#include "mozilla/Types.h"
 #include "PlatformDecoderModule.h"
+#include "mozilla/Types.h"
 #include "prlink.h"
 #ifdef MOZ_WIDGET_GTK
+#  include "VALibWrapper.h"
 #  include "mozilla/gfx/gfxVars.h"
-#  include "mozilla/widget/DMABufLibWrapper.h"
+#  include "mozilla/widget/DMABufDevice.h"
 #endif
 
-#define AV_LOG_INFO 32
+#define AV_LOG_QUIET -8
+#define AV_LOG_PANIC 0
+#define AV_LOG_FATAL 8
+#define AV_LOG_ERROR 16
 #define AV_LOG_WARNING 24
+#define AV_LOG_INFO 32
+#define AV_LOG_VERBOSE 40
+#define AV_LOG_DEBUG 48
+#define AV_LOG_TRACE 56
 
 namespace mozilla {
+
+static LazyLogModule sFFmpegLibLog("FFmpegLib");
 
 FFmpegLibWrapper::LinkResult FFmpegLibWrapper::Link() {
   if (!mAVCodecLib || !mAVUtilLib) {
@@ -60,7 +71,7 @@ FFmpegLibWrapper::LinkResult FFmpegLibWrapper::Link() {
   }
 
   enum {
-    AV_FUNC_AVUTIL_MASK = 1 << 8,
+    AV_FUNC_AVUTIL_MASK = 1 << 15,
     AV_FUNC_53 = 1 << 0,
     AV_FUNC_54 = 1 << 1,
     AV_FUNC_55 = 1 << 2,
@@ -69,7 +80,7 @@ FFmpegLibWrapper::LinkResult FFmpegLibWrapper::Link() {
     AV_FUNC_58 = 1 << 5,
     AV_FUNC_59 = 1 << 6,
     AV_FUNC_60 = 1 << 7,
-    AV_FUNC_61 = 1 << 7,
+    AV_FUNC_61 = 1 << 8,
     AV_FUNC_AVUTIL_53 = AV_FUNC_53 | AV_FUNC_AVUTIL_MASK,
     AV_FUNC_AVUTIL_54 = AV_FUNC_54 | AV_FUNC_AVUTIL_MASK,
     AV_FUNC_AVUTIL_55 = AV_FUNC_55 | AV_FUNC_AVUTIL_MASK,
@@ -194,10 +205,15 @@ FFmpegLibWrapper::LinkResult FFmpegLibWrapper::Link() {
   AV_FUNC(av_packet_free,
           (AV_FUNC_57 | AV_FUNC_58 | AV_FUNC_59 | AV_FUNC_60 | AV_FUNC_61))
   AV_FUNC(avcodec_descriptor_get, AV_FUNC_AVCODEC_ALL)
+  AV_FUNC(av_log_set_callback, AV_FUNC_AVUTIL_ALL)
   AV_FUNC(av_log_set_level, AV_FUNC_AVUTIL_ALL)
   AV_FUNC(av_malloc, AV_FUNC_AVUTIL_ALL)
   AV_FUNC(av_freep, AV_FUNC_AVUTIL_ALL)
   AV_FUNC(av_frame_alloc,
+          (AV_FUNC_AVUTIL_55 | AV_FUNC_AVUTIL_56 | AV_FUNC_AVUTIL_57 |
+           AV_FUNC_AVUTIL_58 | AV_FUNC_AVUTIL_59 | AV_FUNC_AVUTIL_60 |
+           AV_FUNC_AVUTIL_61))
+  AV_FUNC(av_frame_clone,
           (AV_FUNC_AVUTIL_55 | AV_FUNC_AVUTIL_56 | AV_FUNC_AVUTIL_57 |
            AV_FUNC_AVUTIL_58 | AV_FUNC_AVUTIL_59 | AV_FUNC_AVUTIL_60 |
            AV_FUNC_AVUTIL_61))
@@ -245,9 +261,13 @@ FFmpegLibWrapper::LinkResult FFmpegLibWrapper::Link() {
   AV_FUNC(av_opt_set, AV_FUNC_AVUTIL_ALL)
   AV_FUNC(av_opt_set_double, AV_FUNC_AVUTIL_ALL)
   AV_FUNC(av_opt_set_int, AV_FUNC_AVUTIL_ALL)
+  AV_FUNC(avcodec_free_context,
+          AV_FUNC_57 | AV_FUNC_58 | AV_FUNC_59 | AV_FUNC_60 | AV_FUNC_61)
   AV_FUNC_OPTION_SILENT(avcodec_get_hw_config,
                         AV_FUNC_58 | AV_FUNC_59 | AV_FUNC_60 | AV_FUNC_61)
   AV_FUNC_OPTION_SILENT(av_codec_is_decoder,
+                        AV_FUNC_58 | AV_FUNC_59 | AV_FUNC_60 | AV_FUNC_61)
+  AV_FUNC_OPTION_SILENT(av_codec_is_encoder,
                         AV_FUNC_58 | AV_FUNC_59 | AV_FUNC_60 | AV_FUNC_61)
   AV_FUNC_OPTION_SILENT(av_codec_iterate,
                         AV_FUNC_58 | AV_FUNC_59 | AV_FUNC_60 | AV_FUNC_61)
@@ -291,51 +311,20 @@ FFmpegLibWrapper::LinkResult FFmpegLibWrapper::Link() {
   AV_FUNC_OPTION(av_tx_init, AV_FUNC_AVUTIL_ALL)
   AV_FUNC_OPTION(av_tx_uninit, AV_FUNC_AVUTIL_ALL)
 
+#ifdef MOZ_WIDGET_ANDROID
+  AV_FUNC(av_mediacodec_release_buffer, AV_FUNC_AVCODEC_ALL);
+  AV_FUNC(moz_avcodec_mediacodec_is_eos, AV_FUNC_AVCODEC_ALL);
+#endif
+
 #undef AV_FUNC
 #undef AV_FUNC_OPTION
-
-#ifdef MOZ_WIDGET_GTK
-#  define VA_FUNC_OPTION_SILENT(func)                               \
-    if (!((func) = (decltype(func))PR_FindSymbol(mVALib, #func))) { \
-      (func) = (decltype(func))nullptr;                             \
-    }
-
-  // mVALib is optional and may not be present.
-  if (mVALib) {
-    VA_FUNC_OPTION_SILENT(vaExportSurfaceHandle)
-    VA_FUNC_OPTION_SILENT(vaSyncSurface)
-    VA_FUNC_OPTION_SILENT(vaInitialize)
-    VA_FUNC_OPTION_SILENT(vaTerminate)
-  }
-#  undef VA_FUNC_OPTION_SILENT
-
-#  define VAD_FUNC_OPTION_SILENT(func)                                 \
-    if (!((func) = (decltype(func))PR_FindSymbol(mVALibDrm, #func))) { \
-      FFMPEGP_LOG("Couldn't load function " #func);                    \
-    }
-
-  // mVALibDrm is optional and may not be present.
-  if (mVALibDrm) {
-    VAD_FUNC_OPTION_SILENT(vaGetDisplayDRM)
-  }
-#  undef VAD_FUNC_OPTION_SILENT
-#endif
 
   if (avcodec_register_all) {
     avcodec_register_all();
   }
-  int logLevel = 0;
-  const char* ffmpegLogLevel = getenv("MOZ_AV_LOG_LEVEL");
-  if (ffmpegLogLevel && *ffmpegLogLevel) {
-    logLevel = atoi(ffmpegLogLevel);
-  } else if (MOZ_LOG_TEST(sFFmpegVideoLog, LogLevel::Debug) ||
-             MOZ_LOG_TEST(sFFmpegAudioLog, LogLevel::Debug)) {
-    logLevel = AV_LOG_WARNING;
-  } else if (MOZ_LOG_TEST(sFFmpegVideoLog, LogLevel::Info) ||
-             MOZ_LOG_TEST(sFFmpegAudioLog, LogLevel::Info)) {
-    logLevel = AV_LOG_INFO;
-  }
-  av_log_set_level(logLevel);
+
+  UpdateLogLevel();
+  av_log_set_callback(Log);
   return LinkResult::Success;
 }
 
@@ -357,46 +346,79 @@ void FFmpegLibWrapper::Unlink() {
     PR_UnloadLibrary(mAVCodecLib);
   }
 #endif
-#ifdef MOZ_WIDGET_GTK
-  if (mVALib) {
-    PR_UnloadLibrary(mVALib);
-  }
-  if (mVALibDrm) {
-    PR_UnloadLibrary(mVALibDrm);
-  }
-#endif
   PodZero(this);
 }
 
-#ifdef MOZ_WIDGET_GTK
-void FFmpegLibWrapper::LinkVAAPILibs() {
-  if (!gfx::gfxVars::CanUseHardwareVideoDecoding() || !XRE_IsRDDProcess()) {
+void FFmpegLibWrapper::UpdateLogLevel() {
+  LogModule* mod = sFFmpegLibLog;
+  av_log_set_level(ToLibLogLevel(mod->Level()));
+}
+
+/* static */ void FFmpegLibWrapper::RegisterCallbackLogLevel(
+    PrefChangedFunc aCallback) {
+  if (!NS_IsMainThread()) {
+    NS_DispatchToMainThread(NS_NewRunnableFunction(
+        __func__, [aCallback]() { RegisterCallbackLogLevel(aCallback); }));
     return;
   }
 
-  PRLibSpec lspec;
-  lspec.type = PR_LibSpec_Pathname;
-  const char* libDrm = "libva-drm.so.2";
-  lspec.value.pathname = libDrm;
-  mVALibDrm = PR_LoadLibraryWithFlags(lspec, PR_LD_NOW | PR_LD_LOCAL);
-  if (!mVALibDrm) {
-    FFMPEGP_LOG("VA-API support: Missing or old %s library.\n", libDrm);
-    return;
-  }
+  Preferences::RegisterCallback(aCallback, "logging.FFmpegLib"_ns);
+}
 
-  const char* lib = "libva.so.2";
-  lspec.value.pathname = lib;
-  mVALib = PR_LoadLibraryWithFlags(lspec, PR_LD_NOW | PR_LD_LOCAL);
-  // Don't use libva when it's missing vaExportSurfaceHandle.
-  if (mVALib && !PR_FindSymbol(mVALib, "vaExportSurfaceHandle")) {
-    PR_UnloadLibrary(mVALib);
-    mVALib = nullptr;
+/* static */ int FFmpegLibWrapper::ToLibLogLevel(LogLevel aLevel) {
+  switch (aLevel) {
+    case LogLevel::Disabled:
+      return AV_LOG_QUIET;
+    case LogLevel::Error:
+      return AV_LOG_ERROR;
+    case LogLevel::Warning:
+      return AV_LOG_WARNING;
+    case LogLevel::Info:
+      return AV_LOG_INFO;
+    case LogLevel::Debug:
+      return AV_LOG_DEBUG;
+    case LogLevel::Verbose:
+      return AV_LOG_TRACE;
+    default:
+      MOZ_ASSERT_UNREACHABLE("Unhandled log level!");
+      break;
   }
-  if (!mVALib) {
-    FFMPEGP_LOG("VA-API support: Missing or old %s library.\n", lib);
+  return AV_LOG_QUIET;
+}
+
+/* static */ LogLevel FFmpegLibWrapper::FromLibLogLevel(int aLevel) {
+  switch (aLevel) {
+    case AV_LOG_QUIET:
+      return LogLevel::Disabled;
+    case AV_LOG_PANIC:
+    case AV_LOG_FATAL:
+    case AV_LOG_ERROR:
+      return LogLevel::Error;
+    case AV_LOG_WARNING:
+      return LogLevel::Warning;
+    case AV_LOG_INFO:
+      return LogLevel::Info;
+    case AV_LOG_DEBUG:
+      return LogLevel::Debug;
+    case AV_LOG_VERBOSE:
+    case AV_LOG_TRACE:
+      return LogLevel::Verbose;
+    default:
+      MOZ_ASSERT_UNREACHABLE("Unhandled log level!");
+      break;
+  }
+  return LogLevel::Disabled;
+}
+
+/* static */ void FFmpegLibWrapper::Log(void* aPtr, int aLevel,
+                                        const char* aFmt, va_list aArgs) {
+  LogLevel level = FromLibLogLevel(aLevel);
+  if (MOZ_LOG_TEST(sFFmpegLibLog, level)) {
+    nsAutoCString msg;
+    msg.AppendVprintf(aFmt, aArgs);
+    MOZ_LOG(sFFmpegLibLog, level, ("[%p] %s", aPtr, msg.get()));
   }
 }
-#endif
 
 #ifdef MOZ_WIDGET_GTK
 bool FFmpegLibWrapper::IsVAAPIAvailable() {
@@ -413,9 +435,7 @@ bool FFmpegLibWrapper::IsVAAPIAvailable() {
          VA_FUNC_LOADED(av_hwframe_ctx_alloc) && VA_FUNC_LOADED(av_dict_set) &&
          VA_FUNC_LOADED(av_dict_free) && VA_FUNC_LOADED(avcodec_get_name) &&
          VA_FUNC_LOADED(av_get_pix_fmt_string) &&
-         VA_FUNC_LOADED(vaExportSurfaceHandle) &&
-         VA_FUNC_LOADED(vaSyncSurface) && VA_FUNC_LOADED(vaInitialize) &&
-         VA_FUNC_LOADED(vaTerminate) && VA_FUNC_LOADED(vaGetDisplayDRM);
+         VALibWrapper::IsVAAPIAvailable();
 }
 #endif
 

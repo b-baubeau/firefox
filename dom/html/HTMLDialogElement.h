@@ -17,6 +17,15 @@ namespace mozilla::dom {
 
 class HTMLDialogElement final : public nsGenericHTMLElement {
  public:
+  using Element::Command;
+
+  enum class ClosedBy : uint8_t {
+    Auto,
+    None,
+    Any,
+    CloseRequest,
+  };
+
   explicit HTMLDialogElement(
       already_AddRefed<mozilla::dom::NodeInfo>&& aNodeInfo)
       : nsGenericHTMLElement(std::move(aNodeInfo)),
@@ -26,7 +35,20 @@ class HTMLDialogElement final : public nsGenericHTMLElement {
 
   nsresult Clone(dom::NodeInfo* aNodeInfo, nsINode** aResult) const override;
 
-  bool Open() const { return GetBoolAttr(nsGkAtoms::open); }
+  ClosedBy GetClosedBy() const;
+  void GetClosedBy(nsAString& aValue) const;
+  void SetClosedBy(const nsAString& aClosedby, ErrorResult& aError) {
+    SetHTMLAttr(nsGkAtoms::closedby, aClosedby, aError);
+  }
+  bool ParseClosedByAttribute(const nsAString& aValue, nsAttrValue& aResult);
+
+  // nsIContent
+  bool ParseAttribute(int32_t aNamespaceID, nsAtom* aAttribute,
+                      const nsAString& aValue,
+                      nsIPrincipal* aMaybeScriptedPrincipal,
+                      nsAttrValue& aResult) override;
+
+  bool Open() const;
   void SetOpen(bool aOpen, ErrorResult& aError) {
     SetHTMLBoolAttr(nsGkAtoms::open, aOpen, aError);
   }
@@ -36,12 +58,25 @@ class HTMLDialogElement final : public nsGenericHTMLElement {
     mReturnValue = aReturnValue;
   }
 
+  nsAString& RequestCloseReturnValue() { return mRequestCloseReturnValue; }
+  void SetRequestCloseReturnValue(const nsAString& aReturnValue) {
+    mRequestCloseReturnValue = aReturnValue;
+  }
+
+  nsresult BindToTree(BindContext&, nsINode&) override;
   void UnbindFromTree(UnbindContext&) override;
 
   MOZ_CAN_RUN_SCRIPT_BOUNDARY void Close(
       const mozilla::dom::Optional<nsAString>& aReturnValue);
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY void RequestClose(
+      const mozilla::dom::Optional<nsAString>& aReturnValue);
   MOZ_CAN_RUN_SCRIPT void Show(ErrorResult& aError);
   MOZ_CAN_RUN_SCRIPT void ShowModal(ErrorResult& aError);
+
+  void AfterSetAttr(int32_t aNameSpaceID, nsAtom* aName,
+                    const nsAttrValue* aValue, const nsAttrValue* aOldValue,
+                    nsIPrincipal* aMaybeScriptedPrincipal,
+                    bool aNotify) override;
 
   void AsyncEventRunning(AsyncEventDispatcher* aEvent) override;
 
@@ -53,11 +88,12 @@ class HTMLDialogElement final : public nsGenericHTMLElement {
 
   int32_t TabIndexDefault() override;
 
-  bool IsValidInvokeAction(InvokeAction aAction) const override;
-  MOZ_CAN_RUN_SCRIPT bool HandleInvokeInternal(Element* invoker,
-                                               InvokeAction aAction,
-                                               ErrorResult& aRv) override;
+  bool IsValidCommandAction(Command aCommand) const override;
+  MOZ_CAN_RUN_SCRIPT bool HandleCommandInternal(Element* aSource,
+                                                Command aCommand,
+                                                ErrorResult& aRv) override;
 
+  nsString mRequestCloseReturnValue;
   nsString mReturnValue;
 
  protected:
@@ -70,6 +106,11 @@ class HTMLDialogElement final : public nsGenericHTMLElement {
   void RemoveFromTopLayerIfNeeded();
   void StorePreviouslyFocusedElement();
   MOZ_CAN_RUN_SCRIPT_BOUNDARY void QueueToggleEventTask();
+  void SetDialogCloseWatcherIfNeeded();
+  void SetCloseWatcherEnabledState();
+
+  void SetupSteps();
+  void CleanupSteps();
 
   nsWeakPtr mPreviouslyFocusedElement;
 

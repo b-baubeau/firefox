@@ -11,14 +11,14 @@
 
 #include "gfxBlur.h"
 #include "gfxContext.h"
+#include "gfxTextRun.h"
+#include "mozilla/TypedEnumBits.h"
 #include "mozilla/gfx/PathHelpers.h"
 #include "mozilla/gfx/Rect.h"
-#include "mozilla/TypedEnumBits.h"
-#include "nsStyleStruct.h"
+#include "nsCSSRenderingBorders.h"
 #include "nsIFrame.h"
 #include "nsImageRenderer.h"
-#include "nsCSSRenderingBorders.h"
-#include "gfxTextRun.h"
+#include "nsStyleStruct.h"
 
 class gfxContext;
 class nsPresContext;
@@ -153,7 +153,7 @@ struct nsCSSRendering {
                                   const nsRect& aDirtyRect,
                                   float aOpacity = 1.0);
 
-  static void ComputePixelRadii(const nscoord* aAppUnitsRadii,
+  static void ComputePixelRadii(const nsRectCornerRadii& aRadii,
                                 nscoord aAppUnitsPerPixel,
                                 RectCornerRadii* oBorderRadii);
 
@@ -362,7 +362,7 @@ struct nsCSSRendering {
     nsRect mDirtyRectInAppUnits;
     gfxRect mDirtyRectInDevPx;
 
-    nscoord mRadii[8];
+    nsRectCornerRadii mRadii;
     RectCornerRadii mClippedRadii;
     bool mHasRoundedCorners;
     bool mHasAdditionalBGClipArea;
@@ -374,9 +374,7 @@ struct nsCSSRendering {
     ImageLayerClipState()
         : mHasRoundedCorners(false),
           mHasAdditionalBGClipArea(false),
-          mCustomClip(false) {
-      memset(mRadii, 0, sizeof(nscoord) * 8);
-    }
+          mCustomClip(false) {}
 
     bool IsValid() const;
   };
@@ -610,6 +608,8 @@ struct nsCSSRendering {
     // Baseline offset being applied to this text (block-direction adjustment
     // applied to glyph positions when computing skip-ink intercepts).
     Float baselineOffset = 0.0f;
+    // Whether text-decoration-skip-ink behavior is to be supported.
+    bool allowInkSkipping = true;
   };
 
   /**

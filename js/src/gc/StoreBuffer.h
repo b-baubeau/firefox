@@ -214,14 +214,6 @@ class StoreBuffer {
 
     const Cell** lastBufferedPtr() { return &last_; }
 
-    CellSweepSet releaseCellSweepSet() {
-      CellSweepSet set;
-      std::swap(storage_, set.storage_);
-      std::swap(sweepHead_, set.head_);
-      last_ = nullptr;
-      return set;
-    }
-
    private:
     ArenaCellSet* allocateCellSet(Arena* arena);
   };
@@ -331,6 +323,7 @@ class StoreBuffer {
   using ObjectPtrEdge = CellPtrEdge<JSObject>;
   using StringPtrEdge = CellPtrEdge<JSString>;
   using BigIntPtrEdge = CellPtrEdge<JS::BigInt>;
+  using GetterSetterPtrEdge = CellPtrEdge<js::GetterSetter>;
 
   struct ValueEdge {
     JS::Value* edge;
@@ -508,6 +501,7 @@ class StoreBuffer {
   MonoTypeBuffer<ValueEdge> bufferVal;
   MonoTypeBuffer<StringPtrEdge> bufStrCell;
   MonoTypeBuffer<BigIntPtrEdge> bufBigIntCell;
+  MonoTypeBuffer<GetterSetterPtrEdge> bufGetterSetterCell;
   MonoTypeBuffer<ObjectPtrEdge> bufObjCell;
   MonoTypeBuffer<SlotsEdge> bufferSlot;
   MonoTypeBuffer<WasmAnyRefEdge> bufferWasmAnyRef;
@@ -578,6 +572,14 @@ class StoreBuffer {
   }
   void unputCell(JSObject** strp) { unput(bufObjCell, ObjectPtrEdge(strp)); }
 
+  void putCell(js::GetterSetter** gsp) {
+    put(bufGetterSetterCell, GetterSetterPtrEdge(gsp),
+        JS::GCReason::FULL_CELL_PTR_GETTER_SETTER_BUFFER);
+  }
+  void unputCell(js::GetterSetter** gsp) {
+    unput(bufGetterSetterCell, GetterSetterPtrEdge(gsp));
+  }
+
   void putSlot(NativeObject* obj, int kind, uint32_t start, uint32_t count) {
     SlotsEdge edge(obj, kind, start, count);
     if (bufferSlot.last_.touches(edge)) {
@@ -615,6 +617,7 @@ class StoreBuffer {
   void traceCells(TenuringTracer& mover) {
     bufStrCell.trace(mover, this);
     bufBigIntCell.trace(mover, this);
+    bufGetterSetterCell.trace(mover, this);
     bufObjCell.trace(mover, this);
   }
   void traceSlots(TenuringTracer& mover) { bufferSlot.trace(mover, this); }
@@ -625,10 +628,6 @@ class StoreBuffer {
     bufferWholeCell.trace(mover, this);
   }
   void traceGenericEntries(JSTracer* trc) { bufferGeneric.trace(trc, this); }
-
-  gc::CellSweepSet releaseCellSweepSet() {
-    return bufferWholeCell.releaseCellSweepSet();
-  }
 
   /* For use by our owned buffers and for testing. */
   void setAboutToOverflow(JS::GCReason);
@@ -694,11 +693,6 @@ class ArenaCellSet {
 
   // Sweep this set, returning whether it also needs to be swept later.
   bool trace(TenuringTracer& mover);
-
-  // At the end of a minor GC, sweep through all tenured dependent strings that
-  // may point to nursery-allocated chars to update their pointers in case the
-  // base string moved its chars.
-  static void sweepDependentStrings(ArenaCellSet* listHead);
 
   // Sentinel object used for all empty sets.
   //

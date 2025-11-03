@@ -103,24 +103,6 @@ class gfxWindowsPlatform final : public gfxPlatform {
   virtual already_AddRefed<gfxASurface> CreateOffscreenSurface(
       const IntSize& aSize, gfxImageFormat aFormat) override;
 
-  enum RenderMode {
-    /* Use GDI and windows surfaces */
-    RENDER_GDI = 0,
-
-    /* Use 32bpp image surfaces and call StretchDIBits */
-    RENDER_IMAGE_STRETCH32,
-
-    /* Use 32bpp image surfaces, and do 32->24 conversion before calling
-       StretchDIBits */
-    RENDER_IMAGE_STRETCH24,
-
-    /* Use Direct2D rendering */
-    RENDER_DIRECT2D,
-
-    /* max */
-    RENDER_MODE_MAX
-  };
-
   bool IsDirect2DBackend();
 
   /**
@@ -139,10 +121,8 @@ class gfxWindowsPlatform final : public gfxPlatform {
   void VerifyD2DDevice(bool aAttemptForce);
 
   void GetCommonFallbackFonts(uint32_t aCh, Script aRunScript,
-                              eFontPresentation aPresentation,
+                              FontPresentation aPresentation,
                               nsTArray<const char*>& aFontList) override;
-
-  bool CanUseHardwareVideoDecoding() override;
 
   void CompositorUpdated() override;
 
@@ -211,21 +191,20 @@ class gfxWindowsPlatform final : public gfxPlatform {
 
   BackendPrefsData GetBackendPrefs() const override;
 
-  RenderMode mRenderMode;
-
  private:
   void Init();
   void InitAcceleration() override;
   void InitWebRenderConfig() override;
+  void InitPlatformHardwareVideoConfig() override;
+#ifdef MOZ_WMF_CDM
+  void InitPlatformHardwarDRMConfig() override;
+#endif
 
   void InitializeDevices();
   void InitializeD3D11();
   void InitializeD2D();
   bool InitDWriteSupport();
   void InitGPUProcessSupport();
-
-  void DisableD2D(mozilla::gfx::FeatureStatus aStatus, const char* aMessage,
-                  const nsACString& aFailureId);
 
   void InitializeConfig();
   void InitializeD3D9Config();

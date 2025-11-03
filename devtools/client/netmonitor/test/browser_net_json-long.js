@@ -38,7 +38,7 @@ add_task(async function () {
   await waitUntil(() => requestsListStatus.title);
   await waitForDOMIfNeeded(requestItem, ".requests-list-timings-total");
 
-  verifyRequestItemTarget(
+  await verifyRequestItemTarget(
     document,
     getDisplayedRequests(store.getState()),
     getSortedRequests(store.getState())[0],
@@ -107,7 +107,7 @@ add_task(async function () {
     );
     is(
       values[0].textContent,
-      'Object { greeting: "Hello long string JSON!" }',
+      '{ greeting: "Hello long string JSON!" }',
       "The first json property value was incorrect."
     );
 

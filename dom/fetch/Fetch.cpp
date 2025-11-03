@@ -6,30 +6,23 @@
 
 #include "Fetch.h"
 
+#include "BodyExtractor.h"
+#include "FetchChild.h"
+#include "FetchObserver.h"
+#include "FetchUtil.h"
+#include "InternalRequest.h"
+#include "InternalResponse.h"
+#include "ThirdPartyUtil.h"
 #include "js/RootingAPI.h"
 #include "js/Value.h"
 #include "mozilla/CycleCollectedJSContext.h"
-#include "mozilla/StaticPrefs_dom.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/ipc/BackgroundChild.h"
-#include "mozilla/ipc/PBackgroundChild.h"
-#include "mozilla/ipc/PBackgroundSharedTypes.h"
-#include "mozilla/ipc/IPCStreamUtils.h"
-#include "nsIGlobalObject.h"
-
-#include "nsDOMString.h"
-#include "nsJSUtils.h"
-#include "nsNetUtil.h"
-#include "nsReadableUtils.h"
-#include "nsStreamUtils.h"
-#include "nsStringStream.h"
-#include "nsProxyRelease.h"
-
 #include "mozilla/ErrorResult.h"
+#include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/BodyConsumer.h"
-#include "mozilla/dom/Exceptions.h"
 #include "mozilla/dom/DOMException.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/Exceptions.h"
 #include "mozilla/dom/FetchDriver.h"
 #include "mozilla/dom/File.h"
 #include "mozilla/dom/FormData.h"
@@ -42,20 +35,25 @@
 #include "mozilla/dom/Response.h"
 #include "mozilla/dom/ScriptSettings.h"
 #include "mozilla/dom/URLSearchParams.h"
-#include "mozilla/glean/GleanMetrics.h"
-#include "mozilla/net/CookieJarSettings.h"
-
-#include "BodyExtractor.h"
-#include "FetchChild.h"
-#include "FetchUtil.h"
-#include "FetchObserver.h"
-#include "InternalRequest.h"
-#include "InternalResponse.h"
-
 #include "mozilla/dom/WorkerCommon.h"
 #include "mozilla/dom/WorkerRef.h"
 #include "mozilla/dom/WorkerRunnable.h"
 #include "mozilla/dom/WorkerScope.h"
+#include "mozilla/glean/NetwerkMetrics.h"
+#include "mozilla/ipc/BackgroundChild.h"
+#include "mozilla/ipc/IPCStreamUtils.h"
+#include "mozilla/ipc/PBackgroundChild.h"
+#include "mozilla/ipc/PBackgroundSharedTypes.h"
+#include "mozilla/net/CookieJarSettings.h"
+#include "nsDOMString.h"
+#include "nsIClassifiedChannel.h"
+#include "nsIGlobalObject.h"
+#include "nsJSUtils.h"
+#include "nsNetUtil.h"
+#include "nsProxyRelease.h"
+#include "nsReadableUtils.h"
+#include "nsStreamUtils.h"
+#include "nsStringStream.h"
 
 namespace mozilla::dom {
 
@@ -89,7 +87,7 @@ class AbortSignalMainThread final : public AbortSignalImpl {
   NS_DECL_CYCLE_COLLECTING_ISUPPORTS
   NS_DECL_CYCLE_COLLECTION_SCRIPT_HOLDER_CLASS(AbortSignalMainThread)
 
-  explicit AbortSignalMainThread(bool aAborted)
+  explicit AbortSignalMainThread(SignalAborted aAborted)
       : AbortSignalImpl(aAborted, JS::UndefinedHandleValue) {
     mozilla::HoldJSObjects(this);
   }
@@ -146,7 +144,7 @@ class AbortSignalProxy final : public AbortFollower {
   // thread, to create it in already-aborted state if necessary.  It does *not*
   // reflect the instantaneous is-aborted status of the worker thread's
   // AbortSignal.
-  const bool mAborted;
+  const SignalAborted mAborted;
 
  public:
   NS_DECL_THREADSAFE_ISUPPORTS
@@ -154,7 +152,8 @@ class AbortSignalProxy final : public AbortFollower {
   AbortSignalProxy(AbortSignalImpl* aSignalImpl,
                    nsIEventTarget* aMainThreadEventTarget)
       : mMainThreadEventTarget(aMainThreadEventTarget),
-        mAborted(aSignalImpl->Aborted()) {
+        mAborted(aSignalImpl->Aborted() ? SignalAborted::Yes
+                                        : SignalAborted::No) {
     MOZ_ASSERT(!NS_IsMainThread());
     MOZ_ASSERT(mMainThreadEventTarget);
     Follow(aSignalImpl);
@@ -448,7 +447,8 @@ class MainThreadFetchRunnable : public Runnable {
       fetch = new FetchDriver(mRequest.clonePtr(), principal, loadGroup,
                               workerPrivate->MainThreadEventTarget(),
                               workerPrivate->CookieJarSettings(),
-                              workerPrivate->GetPerformanceStorage(), false);
+                              workerPrivate->GetPerformanceStorage(),
+                              net::ClassificationFlags({0, 0}));
       nsAutoCString spec;
       if (proxy->GetWorkerPrivate()->GetBaseURI()) {
         proxy->GetWorkerPrivate()->GetBaseURI()->GetAsciiSpec(spec);
@@ -558,7 +558,7 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
     nsCOMPtr<nsILoadGroup> loadGroup;
     nsCOMPtr<nsICookieJarSettings> cookieJarSettings;
     nsIPrincipal* principal;
-    bool isTrackingFetch = false;
+    net::ClassificationFlags trackingFlags = {0, 0};
     if (window) {
       doc = window->GetExtantDoc();
       if (!doc) {
@@ -569,7 +569,7 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
       loadGroup = doc->GetDocumentLoadGroup();
       cookieJarSettings = doc->CookieJarSettings();
 
-      isTrackingFetch = doc->IsScriptTracking(cx);
+      trackingFlags = doc->GetScriptTrackingFlags();
     } else {
       principal = aGlobal->PrincipalOrNull();
       if (NS_WARN_IF(!principal)) {
@@ -594,7 +594,7 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
         new FetchDriver(std::move(internalRequest), principal, loadGroup,
                         aGlobal->SerialEventTarget(), cookieJarSettings,
                         nullptr,  // PerformanceStorage
-                        isTrackingFetch);
+                        trackingFlags);
     fetch->SetDocument(doc);
     resolver->SetLoadGroup(loadGroup);
     aRv = fetch->Fetch(signalImpl, resolver);
@@ -667,7 +667,18 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
       }
       principal = doc->NodePrincipal();
       cookieJarSettings = doc->CookieJarSettings();
+      // fetch the thirdparty context from the document
 
+      ThirdPartyUtil* thirdPartyUtil = ThirdPartyUtil::GetInstance();
+      if (!thirdPartyUtil) {
+        return nullptr;
+      }
+      if (thirdPartyUtil) {
+        bool thirdParty = false;
+        Unused << thirdPartyUtil->IsThirdPartyWindow(window->GetOuterWindow(),
+                                                     nullptr, &thirdParty);
+        ipcArgs.isThirdPartyContext() = thirdParty;
+      }
     } else {
       principal = aGlobal->PrincipalOrNull();
       if (NS_WARN_IF(!principal)) {
@@ -774,6 +785,8 @@ already_AddRefed<Promise> FetchRequest(nsIGlobalObject* aGlobal,
       }
 
       ipcArgs.isThirdPartyContext() = worker->IsThirdPartyContext();
+
+      ipcArgs.isOn3PCBExceptionList() = worker->IsOn3PCBExceptionList();
 
       ipcArgs.isWorkerRequest() = true;
 
@@ -1679,7 +1692,7 @@ void FetchBody<Derived>::MaybeTeeReadableStreamBody(
     return;
   }
 
-  nsTArray<RefPtr<ReadableStream> > branches;
+  nsTArray<RefPtr<ReadableStream>> branches;
   MOZ_KnownLive(mReadableStreamBody)->Tee(aCx, branches, aRv);
   if (aRv.Failed()) {
     return;

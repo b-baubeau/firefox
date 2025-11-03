@@ -110,7 +110,7 @@ nsHttpResponseHead::nsHttpResponseHead(nsHttpResponseHead&& aOther) {
   mInVisitHeaders = false;
 }
 
-HttpVersion nsHttpResponseHead::Version() {
+HttpVersion nsHttpResponseHead::Version() const {
   RecursiveMutexAutoLock monitor(mRecursiveMutex);
   return mVersion;
 }
@@ -496,7 +496,7 @@ nsresult nsHttpResponseHead::ParseHeaderLine_locked(
     LOG(("ParseContentType [input=%s, type=%s, charset=%s]\n", val.get(),
          mContentType.get(), mContentCharset.get()));
   } else if (hdr == nsHttp::Cache_Control) {
-    ParseCacheControl(val.get());
+    ParseCacheControl(mHeaders.PeekHeader(hdr));
   } else if (hdr == nsHttp::Pragma) {
     ParsePragma(val.get());
   }
@@ -585,8 +585,7 @@ nsresult nsHttpResponseHead::ComputeFreshnessLifetime(uint32_t* result) {
   }
 
   // These responses can be cached indefinitely.
-  if ((mStatus == 300) || (mStatus == 410) ||
-      nsHttp::IsPermanentRedirect(mStatus)) {
+  if (mStatus == 410) {
     LOG(
         ("nsHttpResponseHead::ComputeFreshnessLifetime [this = %p] "
          "Assign an infinite heuristic lifetime\n",

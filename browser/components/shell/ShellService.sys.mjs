@@ -72,6 +72,28 @@ let ShellServiceInternal = {
   },
 
   /**
+   * Used to determine based on the creation date of the home folder how old a
+   * user profile is (and NOT the browser profile).
+   */
+  async getOSUserProfileAgeInDays() {
+    let currentDate = new Date();
+    let homeFolderCreationDate = new Date(
+      (
+        await IOUtils.stat(Services.dirsvc.get("Home", Ci.nsIFile).path)
+      ).creationTime
+    );
+    // Round and return the age (=difference between today and creation) to a
+    // resolution of days.
+    return Math.round(
+      (currentDate - homeFolderCreationDate) /
+        1000 / // ms
+        60 / // sec
+        60 / // min
+        24 // hours
+    );
+  },
+
+  /**
    * Used to determine whether or not to show a "Set Default Browser"
    * query dialog. This attribute is true if the application is starting
    * up and "browser.shell.checkDefaultBrowser" is true, otherwise it
@@ -284,12 +306,7 @@ let ShellServiceInternal = {
 
       throw ex;
     } finally {
-      try {
-        const histogram = Services.telemetry.getHistogramById(
-          "BROWSER_SET_DEFAULT_USER_CHOICE_RESULT"
-        );
-        histogram.add(telemetryResult);
-      } catch (ex) {}
+      Glean.browser.setDefaultUserChoiceResult[telemetryResult].add(1);
     }
   },
 
@@ -319,12 +336,9 @@ let ShellServiceInternal = {
 
       throw ex;
     } finally {
-      try {
-        const histogram = Services.telemetry.getHistogramById(
-          "BROWSER_SET_DEFAULT_PDF_HANDLER_USER_CHOICE_RESULT"
-        );
-        histogram.add(telemetryResult);
-      } catch (ex) {}
+      Glean.browser.setDefaultPdfHandlerUserChoiceResult[telemetryResult].add(
+        1
+      );
     }
   },
 
@@ -377,16 +391,12 @@ let ShellServiceInternal = {
       setAsDefaultError = true;
       console.error(ex);
     }
-    // Here BROWSER_IS_USER_DEFAULT and BROWSER_SET_USER_DEFAULT_ERROR appear
+    // Here isUserDefault and setUserDefaultError appear
     // to be inverse of each other, but that is only because this function is
     // called when the browser is set as the default. During startup we record
-    // the BROWSER_IS_USER_DEFAULT value without recording BROWSER_SET_USER_DEFAULT_ERROR.
-    Services.telemetry
-      .getHistogramById("BROWSER_IS_USER_DEFAULT")
-      .add(!setAsDefaultError);
-    Services.telemetry
-      .getHistogramById("BROWSER_SET_DEFAULT_ERROR")
-      .add(setAsDefaultError);
+    // the isUserDefault value without recording setUserDefaultError.
+    Glean.browser.isUserDefault[!setAsDefaultError ? "true" : "false"].add();
+    Glean.browser.setDefaultError[setAsDefaultError ? "true" : "false"].add();
   },
 
   setAsDefaultPDFHandler(onlyIfKnownBrowser = false) {

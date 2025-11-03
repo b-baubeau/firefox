@@ -8,7 +8,7 @@
 #include "mozilla/browser/NimbusFeatureManifest.h"
 #include "mozilla/Try.h"
 #include "mozilla/dom/ScriptSettings.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NimbusMetrics.h"
 #include "jsapi.h"
 #include "js/JSON.h"
 #include "nsJSUtils.h"
@@ -200,6 +200,12 @@ nsresult NimbusFeatures::RecordExposureEvent(const nsACString& aFeatureId,
           .branchslug = Some(branchName),
           .featureid = Some(featureName),
           .value = Some(slugName),
+      }));
+  glean::nimbus_events::exposure.Record(
+      Some(glean::nimbus_events::ExposureExtra{
+          .branch = Some(branchName),
+          .experiment = Some(slugName),
+          .featureId = Some(featureName),
       }));
 
   return NS_OK;

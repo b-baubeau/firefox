@@ -187,11 +187,12 @@ static nsresult UnescapeFragment(const nsACString& aFragment, nsIURI* aURI,
   return rv;
 }
 
+#if !defined(ANDROID)
 static Result<nsCOMPtr<nsIFile>, nsresult> GetOsTmpDownloadDirectory() {
   nsCOMPtr<nsIFile> dir;
   MOZ_TRY(NS_GetSpecialDirectory(NS_OS_TEMP_DIR, getter_AddRefs(dir)));
 
-#if !defined(XP_MACOSX) && defined(XP_UNIX)
+#  if !defined(XP_MACOSX) && defined(XP_UNIX)
   // Ensuring that only the current user can read the file names we end up
   // creating. Note that creating directories with a specified permission is
   // only supported on Unix platform right now. That's why the above check
@@ -256,7 +257,7 @@ static Result<nsCOMPtr<nsIFile>, nsresult> GetOsTmpDownloadDirectory() {
     }
   }
 
-#endif
+#  endif
   NS_ASSERTION(dir, "Somehow we didn't get a download directory!");
   return dir;
 }
@@ -272,6 +273,7 @@ static nsresult EnsureDirectoryExists(nsIFile* aDir) {
   }
   return rv;
 };
+#endif  // ANDROID
 
 /**
  * Obtains the final directory to save downloads to. This tends to vary per
@@ -285,8 +287,7 @@ static Result<nsCOMPtr<nsIFile>, nsresult> GetPreferredDownloadsDirectory(
     bool aSkipChecks = false) {
 #if defined(ANDROID)
   return Err(NS_ERROR_FAILURE);
-#endif
-
+#else
   nsresult rv;
   // Try to get the users download location, if it's set.
   switch (Preferences::GetInt(NS_PREF_DOWNLOAD_FOLDERLIST, -1)) {
@@ -376,6 +377,7 @@ static Result<nsCOMPtr<nsIFile>, nsresult> GetPreferredDownloadsDirectory(
   }
 
   return dir;
+#endif  // ANDROID
 }
 
 NS_IMETHODIMP nsExternalHelperAppService::GetPreferredDownloadsDirectory(
@@ -397,13 +399,13 @@ static Result<nsCOMPtr<nsIFile>, nsresult> GetInitialDownloadDirectory(
     bool aSkipChecks = false) {
 #if defined(ANDROID)
   return Err(NS_ERROR_FAILURE);
-#endif
-
+#else
   if (StaticPrefs::browser_download_start_downloads_in_tmp_dir()) {
     return GetOsTmpDownloadDirectory();
   }
 
   return GetPreferredDownloadsDirectory(aSkipChecks);
+#endif
 }
 
 /**
@@ -476,7 +478,6 @@ static const nsDefaultMimeTypeEntry defaultMimeEntries[] = {
     {APPLICATION_XJAVASCRIPT, "js"},
     {APPLICATION_XJAVASCRIPT, "jsm"},
     {VIDEO_OGG, "ogv"},
-    {VIDEO_OGG, "ogg"},
     {APPLICATION_OGG, "ogg"},
     {AUDIO_OGG, "oga"},
     {AUDIO_OGG, "opus"},
@@ -602,10 +603,11 @@ static const nsExtraMimeTypeEntry extraMimeEntries[] = {
     {AUDIO_AAC, "aac", "AAC Audio"},
     {AUDIO_FLAC, "flac", "FLAC Audio"},
     {AUDIO_MIDI, "mid", "Standard MIDI Audio"},
-    {APPLICATION_WASM, "wasm", "WebAssembly Module"}};
+    {APPLICATION_WASM, "wasm", "WebAssembly Module"},
+    {"application/epub+zip", "epub", "Electronic publication (EPUB)"}};
 
 static const nsDefaultMimeTypeEntry sForbiddenPrimaryExtensions[] = {
-    {IMAGE_JPEG, "jfif"}};
+    {IMAGE_JPEG, "jfif"}, {AUDIO_MP3, "mpga"}};
 
 /**
  * File extensions for which decoding should be disabled.
@@ -967,13 +969,9 @@ nsresult nsExternalHelperAppService::EscapeURI(nsIURI* aURI, nsIURI** aResult) {
   return ios->NewURI(escapedSpec, nullptr, nullptr, aResult);
 }
 
-bool ExternalProtocolIsBlockedBySandbox(
+bool nsExternalHelperAppService::ExternalProtocolIsBlockedBySandbox(
     BrowsingContext* aBrowsingContext,
     const bool aHasValidUserGestureActivation) {
-  if (!StaticPrefs::dom_block_external_protocol_navigation_from_sandbox()) {
-    return false;
-  }
-
   if (!aBrowsingContext || aBrowsingContext->IsTop()) {
     return false;
   }
@@ -1184,6 +1182,12 @@ nsExternalHelperAppService::DeleteTemporaryFileOnExit(nsIFile* aTemporaryFile) {
 }
 
 NS_IMETHODIMP
+nsExternalHelperAppService::DeletePrivateFileWhenPossible(
+    nsIFile* aPrivateFile) {
+  return DeleteTemporaryFileHelper(aPrivateFile, mPrivateFilesList);
+}
+
+NS_IMETHODIMP
 nsExternalHelperAppService::DeleteTemporaryPrivateFileWhenPossible(
     nsIFile* aTemporaryFile) {
   return DeleteTemporaryFileHelper(aTemporaryFile, mTemporaryPrivateFilesList);
@@ -1207,6 +1211,10 @@ void nsExternalHelperAppService::ExpungeTemporaryFilesHelper(
 
 void nsExternalHelperAppService::ExpungeTemporaryFiles() {
   ExpungeTemporaryFilesHelper(mTemporaryFilesList);
+}
+
+void nsExternalHelperAppService::ExpungePrivateFiles() {
+  ExpungeTemporaryFilesHelper(mPrivateFilesList);
 }
 
 void nsExternalHelperAppService::ExpungeTemporaryPrivateFiles() {
@@ -1284,6 +1292,10 @@ nsExternalHelperAppService::Observe(nsISupports* aSubject, const char* aTopic,
   if (!strcmp(aTopic, "profile-before-change")) {
     ExpungeTemporaryFiles();
   } else if (!strcmp(aTopic, "last-pb-context-exited")) {
+    if (StaticPrefs::browser_download_enableDeletePrivate() &&
+        StaticPrefs::browser_download_deletePrivate()) {
+      ExpungePrivateFiles();
+    }
     ExpungeTemporaryPrivateFiles();
   }
   return NS_OK;
@@ -1594,9 +1606,8 @@ NS_IMETHODIMP nsExternalAppHandler::OnStartRequest(nsIRequest* request) {
     // the download is in progress we set that flag so that timeout counter
     // measures do not kick in.
     nsCOMPtr<nsILoadInfo> loadInfo = aChannel->LoadInfo();
-    bool isPrivateWin = loadInfo->GetOriginAttributes().IsPrivateBrowsing();
-    if (nsHTTPSOnlyUtils::IsHttpsOnlyModeEnabled(isPrivateWin) ||
-        nsHTTPSOnlyUtils::IsHttpsFirstModeEnabled(isPrivateWin)) {
+    if (nsHTTPSOnlyUtils::GetUpgradeMode(loadInfo) !=
+        nsHTTPSOnlyUtils::NO_UPGRADE_MODE) {
       uint32_t httpsOnlyStatus = loadInfo->GetHttpsOnlyStatus();
       httpsOnlyStatus |= nsILoadInfo::HTTPS_ONLY_DOWNLOAD_IN_PROGRESS;
       loadInfo->SetHttpsOnlyStatus(httpsOnlyStatus);
@@ -1608,8 +1619,7 @@ NS_IMETHODIMP nsExternalAppHandler::OnStartRequest(nsIRequest* request) {
     return NS_OK;
   }
 
-  mDownloadClassification =
-      nsContentSecurityUtils::ClassifyDownload(aChannel, MIMEType);
+  mDownloadClassification = nsContentSecurityUtils::ClassifyDownload(aChannel);
 
   if (mDownloadClassification == nsITransfer::DOWNLOAD_FORBIDDEN) {
     // If the download is rated as forbidden,
@@ -3277,7 +3287,7 @@ bool nsExternalHelperAppService::GetFileNameFromChannel(nsIChannel* aChannel,
     nsAutoCString query;
 
     // We only care about the query for HTTP and HTTPS URLs
-    if (url->SchemeIs("http") || url->SchemeIs("https")) {
+    if (net::SchemeIsHttpOrHttps(url)) {
       url->GetQuery(query);
     }
 
@@ -3733,10 +3743,14 @@ void nsExternalHelperAppService::SanitizeFileName(nsAString& aFileName,
 
 #ifdef XP_WIN
   if (nsLocalFile::CheckForReservedFileName(outFileName)) {
-    outFileName.Truncate();
+    int32_t dotidx = outFileName.RFind(u".");
+    if (dotidx == -1) {
+      outFileName.Truncate();
+    } else {
+      outFileName = Substring(outFileName, dotidx);
+    }
     CheckDefaultFileName(outFileName, aFlags);
   }
-
 #endif
 
   if (!(aFlags & VALIDATE_ALLOW_INVALID_FILENAMES)) {
@@ -3767,6 +3781,24 @@ nsExternalHelperAppService::ShouldModifyExtension(nsIMIMEInfo* aMimeInfo,
   nsAutoCString MIMEType;
   if (!aMimeInfo || NS_FAILED(aMimeInfo->GetMIMEType(MIMEType))) {
     return ModifyExtension_Append;
+  }
+
+  // Special cases where we want to keep file extensions if they're common
+  // for a given MIME type to avoid surprising users with a changed extension.
+  static constexpr std::pair<nsLiteralCString, nsLiteralCString>
+      ignoreMimeExtPairs[] = {
+          {"video/3gpp"_ns, "mp4"_ns},   // bug 1749294
+          {"audio/x-wav"_ns, "mp2"_ns},  // bug 1805365
+          {"audio/mp4"_ns, "mp4"_ns},    // bug 1789321
+          {"video/mp4"_ns, "m4a"_ns},    // "   "
+      };
+
+  nsAutoCString fileExtLowerCase(aFileExt);
+  ToLowerCase(fileExtLowerCase);
+  for (const auto& [mime, ext] : ignoreMimeExtPairs) {
+    if (MIMEType.Equals(mime) && fileExtLowerCase.Equals(ext)) {
+      return ModifyExtension_Ignore;
+    }
   }
 
   // Determine whether the extensions should be appended or replaced depending

@@ -17,14 +17,18 @@
 
 #include "mozilla/gfx/MacIOSurface.h"
 #include "mozilla/layers/NativeLayer.h"
+#include "mozilla/layers/NativeLayerMacSurfaceHandler.h"
+#include "mozilla/webrender/RenderMacIOSurfaceTextureHost.h"
 #include "CFTypeRefPtr.h"
 #include "nsRegion.h"
 #include "nsISupportsImpl.h"
 
 #ifdef __OBJC__
 @class CALayer;
+@class CARenderer;
 #else
 typedef void CALayer;
+typedef void CARenderer;
 #endif
 
 namespace mozilla {
@@ -42,7 +46,6 @@ namespace layers {
 #ifdef XP_MACOSX
 class NativeLayerRootSnapshotterCA;
 #endif
-class SurfacePoolHandleCA;
 
 enum class VideoLowPowerType {
   // These must be kept synchronized with the telemetry histogram enums.
@@ -120,7 +123,8 @@ class NativeLayerRootCA : public NativeLayerRoot {
 
   bool AreOffMainThreadCommitsSuspended();
 
-  void DumpLayerTreeToFile(const char* aPath);
+  void DumpLayerTreeToFile(const char* aPath,
+                           const MutexAutoLock& aProofOfLock);
 
   enum class WhichRepresentation : uint8_t { ONSCREEN, OFFSCREEN };
 
@@ -140,6 +144,11 @@ class NativeLayerRootCA : public NativeLayerRoot {
       bool aIsOpaque) override;
   already_AddRefed<NativeLayer> CreateLayerForColor(
       gfx::DeviceColor aColor) override;
+
+  // A macOS-specific layer creation method, which uses no
+  // SurfacePoolHandle, because it will be handed surfaces directly.
+  already_AddRefed<NativeLayerCA> CreateLayerForSurfacePresentation(
+      const gfx::IntSize& aSize, bool aIsOpaque);
 
   void SetWindowIsFullscreen(bool aFullscreen);
 
@@ -261,9 +270,16 @@ class NativeLayerCA : public NativeLayer {
   bool IsOpaque() override;
   void SetClipRect(const Maybe<gfx::IntRect>& aClipRect) override;
   Maybe<gfx::IntRect> ClipRect() override;
+  void SetRoundedClipRect(const Maybe<gfx::RoundedRect>& aClip) override;
+  Maybe<gfx::RoundedRect> RoundedClipRect() override;
   gfx::IntRect CurrentSurfaceDisplayRect() override;
+  void SetDisplayRect(const gfx::IntRect& aDisplayRect);
   void SetSurfaceIsFlipped(bool aIsFlipped) override;
   bool SurfaceIsFlipped() override;
+
+  // Used to force a specific IOSurfaceRef to be used.
+  void SetSurfaceToPresent(CFTypeRefPtr<IOSurfaceRef> aSurfaceRef,
+                           gfx::IntSize& aSize, bool aIsDRM, bool aIsHDR);
 
   void DumpLayer(std::ostream& aOutputStream);
 
@@ -279,17 +295,11 @@ class NativeLayerCA : public NativeLayer {
                 SurfacePoolHandleCA* aSurfacePoolHandle);
   explicit NativeLayerCA(bool aIsOpaque);
   explicit NativeLayerCA(gfx::DeviceColor aColor);
-  ~NativeLayerCA() override;
+  // This constructor is used for surfaces being directly supplied
+  // to the layer.
+  explicit NativeLayerCA(const gfx::IntSize& aSize, bool aIsOpaque);
 
-  // Gets the next surface for drawing from our swap chain and stores it in
-  // mInProgressSurface. Returns whether this was successful.
-  // mInProgressSurface is guaranteed to be not in use by the window server.
-  // After a call to NextSurface, NextSurface must not be called again until
-  // after NotifySurfaceReady has been called. Can be called on any thread. When
-  // used from multiple threads, callers need to make sure that they still only
-  // call NextSurface and NotifySurfaceReady alternatingly and not in any other
-  // order.
-  bool NextSurface(const MutexAutoLock& aProofOfLock);
+  ~NativeLayerCA() override;
 
   // To be called by NativeLayerRootCA:
   typedef NativeLayerRootCA::WhichRepresentation WhichRepresentation;
@@ -307,11 +317,6 @@ class NativeLayerCA : public NativeLayer {
 
   void SetBackingScale(float aBackingScale);
 
-  // Invalidates the specified region in all surfaces that are tracked by this
-  // layer.
-  void InvalidateRegionThroughoutSwapchain(const MutexAutoLock& aProofOfLock,
-                                           const gfx::IntRegion& aRegion);
-
   // Invalidate aUpdateRegion and make sure that mInProgressSurface retains any
   // valid content from the previous surface outside of aUpdateRegion, so that
   // only aUpdateRegion needs to be drawn. If content needs to be copied,
@@ -322,19 +327,6 @@ class NativeLayerCA : public NativeLayer {
   void HandlePartialUpdate(const MutexAutoLock& aProofOfLock,
                            const gfx::IntRect& aDisplayRect,
                            const gfx::IntRegion& aUpdateRegion, F&& aCopyFn);
-
-  struct SurfaceWithInvalidRegion {
-    CFTypeRefPtr<IOSurfaceRef> mSurface;
-    gfx::IntRegion mInvalidRegion;
-  };
-
-  struct SurfaceWithInvalidRegionAndCheckCount {
-    SurfaceWithInvalidRegion mEntry;
-    uint32_t mCheckCount;  // The number of calls to IOSurfaceIsInUse
-  };
-
-  Maybe<SurfaceWithInvalidRegion> GetUnusedSurfaceAndCleanUp(
-      const MutexAutoLock& aProofOfLock);
 
   bool IsVideo(const MutexAutoLock& aProofOfLock);
   bool ShouldSpecializeVideo(const MutexAutoLock& aProofOfLock);
@@ -371,9 +363,9 @@ class NativeLayerCA : public NativeLayer {
         UpdateType aUpdate, const gfx::IntSize& aSize, bool aIsOpaque,
         const gfx::IntPoint& aPosition, const gfx::Matrix4x4& aTransform,
         const gfx::IntRect& aDisplayRect, const Maybe<gfx::IntRect>& aClipRect,
-        float aBackingScale, bool aSurfaceIsFlipped,
-        gfx::SamplingFilter aSamplingFilter, bool aSpecializeVideo,
-        CFTypeRefPtr<IOSurfaceRef> aFrontSurface,
+        const Maybe<gfx::RoundedRect>& aRoundedClip, float aBackingScale,
+        bool aSurfaceIsFlipped, gfx::SamplingFilter aSamplingFilter,
+        bool aSpecializeVideo, CFTypeRefPtr<IOSurfaceRef> aFrontSurface,
         CFTypeRefPtr<CGColorRef> aColor, bool aIsDRM, bool aIsVideo);
 
     // Return whether any aspects of this layer representation have been mutated
@@ -389,6 +381,7 @@ class NativeLayerCA : public NativeLayer {
     // not share clip layers between consecutive NativeLayerCA objects with the
     // same clip rect.
     CALayer* mWrappingCALayer = nullptr;      // strong
+    CALayer* mRoundedClipCALayer = nullptr;   // strong
     CALayer* mContentCALayer = nullptr;       // strong
     CALayer* mOpaquenessTintLayer = nullptr;  // strong
 
@@ -400,6 +393,7 @@ class NativeLayerCA : public NativeLayer {
     bool mMutatedTransform : 1;
     bool mMutatedDisplayRect : 1;
     bool mMutatedClipRect : 1;
+    bool mMutatedRoundedClipRect : 1;
     bool mMutatedBackingScale : 1;
     bool mMutatedSize : 1;
     bool mMutatedSurfaceIsFlipped : 1;
@@ -416,56 +410,12 @@ class NativeLayerCA : public NativeLayer {
   // Controls access to all fields of this class.
   Mutex mMutex MOZ_UNANNOTATED;
 
-  // Each IOSurface is initially created inside NextSurface.
-  // The surface stays alive until the recycling mechanism in NextSurface
-  // determines it is no longer needed (because the swap chain has grown too
-  // long) or until DiscardBackbuffers() is called or the layer is destroyed.
-  // During the surface's lifetime, it will continuously move through the fields
-  // mInProgressSurface, mFrontSurface, and back to front through the mSurfaces
-  // queue:
-  //
-  //  mSurfaces.front()
-  //  ------[NextSurface()]-----> mInProgressSurface
-  //  --[NotifySurfaceReady()]--> mFrontSurface
-  //  --[NotifySurfaceReady()]--> mSurfaces.back()  --> .... -->
-  //  mSurfaces.front()
-  //
-  // We mark an IOSurface as "in use" as long as it is either in
-  // mInProgressSurface. When it is in mFrontSurface or in the mSurfaces queue,
-  // it is not marked as "in use" by us - but it can be "in use" by the window
-  // server. Consequently, IOSurfaceIsInUse on a surface from mSurfaces reflects
-  // whether the window server is still reading from the surface, and we can use
-  // this indicator to decide when to recycle the surface.
-  //
-  // Users of NativeLayerCA normally proceed in this order:
-  //  1. Begin a frame by calling NextSurface to get the surface.
-  //  2. Draw to the surface.
-  //  3. Mark the surface as done by calling NotifySurfaceReady.
-  //  4. Call NativeLayerRoot::CommitToScreen(), which calls ApplyChanges()
-  //     during a CATransaction.
+  CFTypeRefPtr<IOSurfaceRef> mSurfaceToPresent;
 
-  // The surface we returned from the most recent call to NextSurface, before
-  // the matching call to NotifySurfaceReady.
-  // Will only be Some() between calls to NextSurface and NotifySurfaceReady.
-  Maybe<SurfaceWithInvalidRegion> mInProgressSurface;
-  Maybe<gfx::IntRegion> mInProgressUpdateRegion;
-  Maybe<gfx::IntRect> mInProgressDisplayRect;
+  Maybe<NativeLayerMacSurfaceHandler> mSurfaceHandler;
 
-  // The surface that the most recent call to NotifySurfaceReady was for.
-  // Will be Some() after the first call to NotifySurfaceReady, for the rest of
-  // the layer's life time.
-  Maybe<SurfaceWithInvalidRegion> mFrontSurface;
-
-  // The queue of surfaces which make up the rest of our "swap chain".
-  // mSurfaces.front() is the next surface we'll attempt to use.
-  // mSurfaces.back() is the one that was used most recently.
-  std::vector<SurfaceWithInvalidRegionAndCheckCount> mSurfaces;
-
-  // Non-null between calls to NextSurfaceAsDrawTarget and NotifySurfaceReady.
-  RefPtr<MacIOSurface> mInProgressLockedIOSurface;
-
-  RefPtr<SurfacePoolHandleCA> mSurfacePoolHandle;
   RefPtr<wr::RenderMacIOSurfaceTextureHost> mTextureHost;
+  bool mTextureHostIsVideo = false;
 
   Representation mOnscreenRepresentation;
   Representation mOffscreenRepresentation;
@@ -475,6 +425,7 @@ class NativeLayerCA : public NativeLayer {
   gfx::IntRect mDisplayRect;
   gfx::IntSize mSize;
   Maybe<gfx::IntRect> mClipRect;
+  Maybe<gfx::RoundedRect> mRoundedClipRect;
   gfx::SamplingFilter mSamplingFilter = gfx::SamplingFilter::POINT;
   float mBackingScale = 1.0f;
   bool mSurfaceIsFlipped = false;
@@ -484,7 +435,7 @@ class NativeLayerCA : public NativeLayer {
   bool mSpecializeVideo = false;
   bool mHasExtent = false;
   bool mIsDRM = false;
-  bool mIsTextureHostVideo = false;
+  bool mIsHDR = false;
 
 #ifdef NIGHTLY_BUILD
   // Track the consistency of our caller's API usage. Layers that are drawn

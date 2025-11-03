@@ -5,19 +5,19 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "MLSGroupView.h"
-#include "mozilla/dom/MLSBinding.h"
-#include "mozilla/dom/TypedArray.h"
-#include "mozilla/dom/Promise.h"
-#include "nsTArray.h"
-#include "mozilla/dom/MLSTransactionChild.h"
-#include "mozilla/dom/MLSTransactionMessage.h"
+
+#include "MLSTypeUtils.h"
 #include "ipc/IPCMessageUtilsSpecializations.h"
 #include "mozilla/BasePrincipal.h"
-#include "nsTArray.h"
 #include "mozilla/Logging.h"
 #include "mozilla/Span.h"
+#include "mozilla/dom/MLSBinding.h"
+#include "mozilla/dom/MLSTransactionChild.h"
+#include "mozilla/dom/MLSTransactionMessage.h"
+#include "mozilla/dom/Promise.h"
+#include "mozilla/dom/TypedArray.h"
 #include "nsDebug.h"
-#include "MLSTypeUtils.h"
+#include "nsTArray.h"
 namespace mozilla::dom {
 
 NS_IMPL_CYCLE_COLLECTION_WRAPPERCACHE_WITH_JS_MEMBERS(MLSGroupView, (mMLS),
@@ -618,9 +618,9 @@ already_AddRefed<Promise> MLSGroupView::Details(ErrorResult& aRv) {
       ->Then(
           GetCurrentSerialEventTarget(), __func__,
           [promise, self = RefPtr<MLSGroupView>(this)](
-              Maybe<GkGroupMembers>&& groupMembers) {
+              Maybe<GkGroupDetails>&& groupDetails) {
             // Check if the value is Nothing
-            if (groupMembers.isNothing()) {
+            if (groupDetails.isNothing()) {
               promise->MaybeReject(NS_ERROR_FAILURE);
               return;
             }
@@ -636,14 +636,14 @@ already_AddRefed<Promise> MLSGroupView::Details(ErrorResult& aRv) {
             // Construct the Uint8Array objects
             ErrorResult error;
             JS::Rooted<JSObject*> jsGroupId(
-                cx, Uint8Array::Create(cx, groupMembers->group_id, error));
+                cx, Uint8Array::Create(cx, groupDetails->group_id, error));
             error.WouldReportJSException();
             if (error.Failed()) {
               promise->MaybeReject(std::move(error));
               return;
             }
             JS::Rooted<JSObject*> jsGroupEpoch(
-                cx, Uint8Array::Create(cx, groupMembers->group_epoch, error));
+                cx, Uint8Array::Create(cx, groupDetails->group_epoch, error));
             error.WouldReportJSException();
             if (error.Failed()) {
               promise->MaybeReject(std::move(error));
@@ -655,12 +655,13 @@ already_AddRefed<Promise> MLSGroupView::Details(ErrorResult& aRv) {
             rvalue.mType = MLSObjectType::Group_info;
             rvalue.mGroupId.Init(jsGroupId);
             rvalue.mGroupEpoch.Init(jsGroupEpoch);
-            rvalue.mMembers.Clear();
+            if (!rvalue.mMembers.SetCapacity(
+                    groupDetails->group_members.Length(), fallible)) {
+              promise->MaybeReject(NS_ERROR_OUT_OF_MEMORY);
+              return;
+            }
 
-            Sequence<MLSGroupMember> membersSequence;
-            for (size_t i = 0; i < groupMembers->group_members.Length(); ++i) {
-              const GkClientIdentifiers& member =
-                  groupMembers->group_members[i];
+            for (const auto& member : groupDetails->group_members) {
               JS::Rooted<JSObject*> jsClientId(
                   cx, Uint8Array::Create(cx, member.identity, error));
               error.WouldReportJSException();
@@ -676,17 +677,12 @@ already_AddRefed<Promise> MLSGroupView::Details(ErrorResult& aRv) {
                 return;
               }
 
-              MLSGroupMember jsMember;
+              // Guaranteed not to fail because of the SetCapacity above.
+              MLSGroupMember& jsMember =
+                  *rvalue.mMembers.AppendElement(fallible);
               jsMember.mClientId.Init(jsClientId);
               jsMember.mCredential.Init(jsCredential);
-
-              if (!membersSequence.AppendElement(std::move(jsMember),
-                                                 fallible)) {
-                promise->MaybeReject(NS_ERROR_OUT_OF_MEMORY);
-                return;
-              }
             }
-            rvalue.mMembers = std::move(membersSequence);
 
             // Resolve the promise
             promise->MaybeResolve(rvalue);
@@ -951,6 +947,163 @@ already_AddRefed<Promise> MLSGroupView::Receive(
                     ("IPC call rejected with reason: %d",
                      static_cast<int>(aReason)));
             promise->MaybeRejectWithUnknownError("Failed to receive message");
+          });
+
+  return promise.forget();
+}
+
+already_AddRefed<Promise> MLSGroupView::HasPendingProposals(ErrorResult& aRv) {
+  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
+          ("MLSGroupView::HasPendingProposals()"));
+
+  // Create a new Promise object for the result
+  RefPtr<Promise> promise = Promise::Create(mMLS->GetParentObject(), aRv);
+  if (NS_WARN_IF(aRv.Failed())) {
+    return nullptr;
+  }
+
+  // Receive the message
+  mMLS->mTransactionChild->SendRequestHasPendingProposals(mGroupId, mClientId)
+      ->Then(
+          GetCurrentSerialEventTarget(), __func__,
+          [promise, self = RefPtr<MLSGroupView>(this)](bool&& received) {
+            // Get the context from the GlobalObject
+            AutoJSAPI jsapi;
+            if (NS_WARN_IF(!jsapi.Init(self->mMLS->GetParentObject()))) {
+              MOZ_LOG(gMlsLog, mozilla::LogLevel::Error,
+                      ("Failed to initialize JSAPI"));
+              promise->MaybeRejectWithUnknownError(
+                  "Failed to initialize JSAPI");
+              return;
+            }
+
+            // Resolve the promise directly with the boolean value
+            promise->MaybeResolve(received);
+          },
+          [promise](::mozilla::ipc::ResponseRejectReason aReason) {
+            MOZ_LOG(gMlsLog, mozilla::LogLevel::Error,
+                    ("IPC call rejected with reason: %d",
+                     static_cast<int>(aReason)));
+            promise->MaybeRejectWithUnknownError(
+                "Failed to determine if there are pending proposals");
+          });
+
+  return promise.forget();
+}
+
+already_AddRefed<Promise> MLSGroupView::ClearPendingProposals(
+    ErrorResult& aRv) {
+  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
+          ("MLSGroupView::ClearPendingProposals()"));
+
+  // Create a new Promise object for the result
+  RefPtr<Promise> promise = Promise::Create(mMLS->GetParentObject(), aRv);
+  if (NS_WARN_IF(aRv.Failed())) {
+    return nullptr;
+  }
+
+  // Receive the message
+  mMLS->mTransactionChild->SendRequestClearPendingProposals(mGroupId, mClientId)
+      ->Then(
+          GetCurrentSerialEventTarget(), __func__,
+          [promise, self = RefPtr<MLSGroupView>(this)](bool&& received) {
+            // Get the context from the GlobalObject
+            AutoJSAPI jsapi;
+            if (NS_WARN_IF(!jsapi.Init(self->mMLS->GetParentObject()))) {
+              MOZ_LOG(gMlsLog, mozilla::LogLevel::Error,
+                      ("Failed to initialize JSAPI"));
+              promise->MaybeRejectWithUnknownError(
+                  "Failed to initialize JSAPI");
+              return;
+            }
+
+            // Resolve the promise directly with the boolean value
+            promise->MaybeResolve(received);
+          },
+          [promise](::mozilla::ipc::ResponseRejectReason aReason) {
+            MOZ_LOG(gMlsLog, mozilla::LogLevel::Error,
+                    ("IPC call rejected with reason: %d",
+                     static_cast<int>(aReason)));
+            promise->MaybeRejectWithUnknownError(
+                "Failed to clear pending proposals");
+          });
+
+  return promise.forget();
+}
+
+already_AddRefed<Promise> MLSGroupView::HasPendingCommit(ErrorResult& aRv) {
+  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
+          ("MLSGroupView::HasPendingCommit()"));
+
+  // Create a new Promise object for the result
+  RefPtr<Promise> promise = Promise::Create(mMLS->GetParentObject(), aRv);
+  if (NS_WARN_IF(aRv.Failed())) {
+    return nullptr;
+  }
+
+  // Receive the message
+  mMLS->mTransactionChild->SendRequestHasPendingCommit(mGroupId, mClientId)
+      ->Then(
+          GetCurrentSerialEventTarget(), __func__,
+          [promise, self = RefPtr<MLSGroupView>(this)](bool&& received) {
+            // Get the context from the GlobalObject
+            AutoJSAPI jsapi;
+            if (NS_WARN_IF(!jsapi.Init(self->mMLS->GetParentObject()))) {
+              MOZ_LOG(gMlsLog, mozilla::LogLevel::Error,
+                      ("Failed to initialize JSAPI"));
+              promise->MaybeRejectWithUnknownError(
+                  "Failed to initialize JSAPI");
+              return;
+            }
+
+            // Resolve the promise directly with the boolean value
+            promise->MaybeResolve(received);
+          },
+          [promise](::mozilla::ipc::ResponseRejectReason aReason) {
+            MOZ_LOG(gMlsLog, mozilla::LogLevel::Error,
+                    ("IPC call rejected with reason: %d",
+                     static_cast<int>(aReason)));
+            promise->MaybeRejectWithUnknownError(
+                "Failed to determine if there is a pending commit");
+          });
+
+  return promise.forget();
+}
+
+already_AddRefed<Promise> MLSGroupView::ClearPendingCommit(ErrorResult& aRv) {
+  MOZ_LOG(gMlsLog, mozilla::LogLevel::Debug,
+          ("MLSGroupView::ClearPendingCommit()"));
+
+  // Create a new Promise object for the result
+  RefPtr<Promise> promise = Promise::Create(mMLS->GetParentObject(), aRv);
+  if (NS_WARN_IF(aRv.Failed())) {
+    return nullptr;
+  }
+
+  // Receive the message
+  mMLS->mTransactionChild->SendRequestClearPendingCommit(mGroupId, mClientId)
+      ->Then(
+          GetCurrentSerialEventTarget(), __func__,
+          [promise, self = RefPtr<MLSGroupView>(this)](bool&& received) {
+            // Get the context from the GlobalObject
+            AutoJSAPI jsapi;
+            if (NS_WARN_IF(!jsapi.Init(self->mMLS->GetParentObject()))) {
+              MOZ_LOG(gMlsLog, mozilla::LogLevel::Error,
+                      ("Failed to initialize JSAPI"));
+              promise->MaybeRejectWithUnknownError(
+                  "Failed to initialize JSAPI");
+              return;
+            }
+
+            // Resolve the promise directly with the boolean value
+            promise->MaybeResolve(received);
+          },
+          [promise](::mozilla::ipc::ResponseRejectReason aReason) {
+            MOZ_LOG(gMlsLog, mozilla::LogLevel::Error,
+                    ("IPC call rejected with reason: %d",
+                     static_cast<int>(aReason)));
+            promise->MaybeRejectWithUnknownError(
+                "Failed to clear pending commit");
           });
 
   return promise.forget();

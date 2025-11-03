@@ -21,7 +21,8 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
   BrowserUIUtils: "resource:///modules/BrowserUIUtils.sys.mjs",
-  CustomizableUI: "resource:///modules/CustomizableUI.sys.mjs",
+  CustomizableUI:
+    "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   ExtensionSettingsStore:
     "resource://gre/modules/ExtensionSettingsStore.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
@@ -339,6 +340,11 @@ export class ExtensionControlledPopup {
       popupnotification.removeAttribute("learnmoreurl");
     }
     popupnotification.show();
+    if (anchor?.id == "unified-extensions-button") {
+      const { gUnifiedExtensions } = anchor.ownerGlobal;
+      gUnifiedExtensions.recordButtonTelemetry("extension_controlled_setting");
+      gUnifiedExtensions.ensureButtonShownBeforeAttachingPanel(panel);
+    }
     panel.openPopup(anchor);
   }
 

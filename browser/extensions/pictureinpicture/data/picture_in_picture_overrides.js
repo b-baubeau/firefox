@@ -61,6 +61,12 @@ let AVAILABLE_PIP_OVERRIDES;
       },
     },
 
+    apple: {
+      "https://www.apple.com/*": {
+        videoWrapperScriptPath: "video-wrappers/apple.js",
+      },
+    },
+
     arte: {
       "https://*.arte.tv/*": {
         videoWrapperScriptPath: "video-wrappers/videojsWrapper.js",
@@ -212,6 +218,31 @@ let AVAILABLE_PIP_OVERRIDES;
       },
     },
 
+    iq: {
+      "https://*.iq.com/play/*": {
+        videoWrapperScriptPath: "video-wrappers/iq.js",
+      },
+    },
+
+    kick: {
+      "https://*.kick.com/*": {
+        visibilityThreshold: 0.7,
+        videoWrapperScriptPath: "video-wrappers/kick.js",
+      },
+    },
+
+    joyn: {
+      "https://www.joyn.de/play/*": {
+        videoWrapperScriptPath: "video-wrappers/joyn.js",
+      },
+      "https://www.joyn.at/play/*": {
+        videoWrapperScriptPath: "video-wrappers/joyn.js",
+      },
+      "https://www.joyn.ch/play/*": {
+        videoWrapperScriptPath: "video-wrappers/joyn.js",
+      },
+    },
+
     laracasts: {
       "https://*.laracasts.com/*": { policy: TOGGLE_POLICIES.ONE_QUARTER },
     },
@@ -264,9 +295,27 @@ let AVAILABLE_PIP_OVERRIDES;
       "https://*.netflix.com/search*": { policy: TOGGLE_POLICIES.HIDDEN },
     },
 
+    nowtv: {
+      "https://*.nowtv.it/*": {
+        videoWrapperScriptPath: "video-wrappers/peacocktv.js",
+      },
+      "https://*.nowtv.com/*": {
+        videoWrapperScriptPath: "video-wrappers/peacocktv.js",
+      },
+      "https://*.nowtv.de/*": {
+        videoWrapperScriptPath: "video-wrappers/peacocktv.js",
+      },
+    },
+
     nytimes: {
       "https://*.nytimes.com/*": {
         videoWrapperScriptPath: "video-wrappers/nytimes.js",
+      },
+    },
+
+    peacock: {
+      "https://*.peacocktv.com/*": {
+        videoWrapperScriptPath: "video-wrappers/peacocktv.js",
       },
     },
 
@@ -312,6 +361,24 @@ let AVAILABLE_PIP_OVERRIDES;
     reuters: {
       "https://*.reuters.com/*": {
         videoWrapperScriptPath: "video-wrappers/jwplayerWrapper.js",
+      },
+    },
+
+    rte: {
+      "https://www.rte.ie/player/*": {
+        videoWrapperScriptPath: "video-wrappers/hotstar.js",
+      },
+    },
+
+    showmax: {
+      "https://*.showmax.com/*": {
+        videoWrapperScriptPath: "video-wrappers/peacocktv.js",
+      },
+    },
+
+    skyshowtime: {
+      "https://*.skyshowtime.com/*": {
+        videoWrapperScriptPath: "video-wrappers/peacocktv.js",
       },
     },
 
@@ -441,6 +508,18 @@ let AVAILABLE_PIP_OVERRIDES;
     washingtonpost: {
       "https://*.washingtonpost.com/*": {
         videoWrapperScriptPath: "video-wrappers/washingtonpost.js",
+      },
+    },
+
+    zdf: {
+      "https://*.zdf.de/*": {
+        videoWrapperScriptPath: "video-wrappers/zdf.js",
+      },
+      "https://*.3sat.de/*": {
+        videoWrapperScriptPath: "video-wrappers/zdf.js",
+      },
+      "https://*.phoenix.de/*": {
+        videoWrapperScriptPath: "video-wrappers/zdf.js",
       },
     },
   };

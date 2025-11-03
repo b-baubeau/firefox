@@ -22,14 +22,7 @@ enum SelectionMode {
 
 interface XULControllers;
 
-[Exposed=Window,
- InstrumentedProps=(capture,
-                    incremental,
-                    onsearch,
-                    popoverTargetAction,
-                    popoverTargetElement,
-                    webkitEntries,
-                    webkitdirectory)]
+[Exposed=Window]
 interface HTMLInputElement : HTMLElement {
   [HTMLConstructor] constructor();
 
@@ -183,6 +176,7 @@ partial interface HTMLInputElement {
   [ChromeOnly, NewObject]
   Promise<sequence<(File or Directory)>> getFilesAndDirectories();
 
+  [ChromeOnly]
   boolean mozIsTextField(boolean aExcludePassword);
 
   [ChromeOnly]
@@ -243,8 +237,6 @@ HTMLInputElement includes MozImageLoadingContent;
 
 HTMLInputElement includes PopoverInvokerElement;
 
-HTMLInputElement includes InvokerElement;
-
 // https://wicg.github.io/entries-api/#idl-index
 partial interface HTMLInputElement {
   [Pref="dom.webkitBlink.filesystem.enabled", Frozen, Cached, Pure]
@@ -283,6 +275,9 @@ partial interface HTMLInputElement {
 
   [Func="IsChromeOrUAWidget"]
   undefined closeDateTimePicker();
+
+  [Func="IsChromeOrUAWidget"]
+  undefined setDateTimePickerState(boolean aIsOpen);
 
   [Func="IsChromeOrUAWidget"]
   undefined setFocusState(boolean aIsFocused);

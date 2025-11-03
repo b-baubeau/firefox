@@ -13,6 +13,7 @@
 #include "nsIXPConnect.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/CheckedInt.h"
+#include "mozilla/glean/StorageMetrics.h"
 #include "mozilla/Telemetry.h"
 #include "mozilla/Mutex.h"
 #include "mozilla/CondVar.h"
@@ -81,9 +82,6 @@ mozilla::LazyLogModule gStorageLog("mozStorage");
 namespace mozilla::storage {
 
 using mozilla::dom::quota::QuotaObject;
-using mozilla::Telemetry::AccumulateCategoricalKeyed;
-using mozilla::Telemetry::LABELS_SQLITE_STORE_OPEN;
-using mozilla::Telemetry::LABELS_SQLITE_STORE_QUERY;
 
 namespace {
 
@@ -642,6 +640,8 @@ class AsyncBackupDatabaseFile final : public Runnable, public nsITimerCallback {
 
     int srv = ::sqlite3_open(NS_ConvertUTF16toUTF8(path).get(), &mBackupFile);
     if (srv != SQLITE_OK) {
+      ::sqlite3_close(mBackupFile);
+      mBackupFile = nullptr;
       return Dispatch(NS_ERROR_FAILURE, nullptr);
     }
 
@@ -947,32 +947,27 @@ void Connection::RecordOpenStatus(nsresult rv) {
   }
 
   if (NS_SUCCEEDED(rv)) {
-    AccumulateCategoricalKeyed(histogramKey, LABELS_SQLITE_STORE_OPEN::success);
     return;
   }
 
   switch (rv) {
     case NS_ERROR_FILE_CORRUPTED:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_OPEN::corrupt);
+      mozilla::glean::sqlite_store::open.Get(histogramKey, "corrupt"_ns).Add();
       break;
     case NS_ERROR_STORAGE_IOERR:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_OPEN::diskio);
+      mozilla::glean::sqlite_store::open.Get(histogramKey, "diskio"_ns).Add();
       break;
     case NS_ERROR_FILE_ACCESS_DENIED:
     case NS_ERROR_FILE_IS_LOCKED:
     case NS_ERROR_FILE_READ_ONLY:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_OPEN::access);
+      mozilla::glean::sqlite_store::open.Get(histogramKey, "access"_ns).Add();
       break;
     case NS_ERROR_FILE_NO_DEVICE_SPACE:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_OPEN::diskspace);
+      mozilla::glean::sqlite_store::open.Get(histogramKey, "diskspace"_ns)
+          .Add();
       break;
     default:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_OPEN::failure);
+      mozilla::glean::sqlite_store::open.Get(histogramKey, "failure"_ns).Add();
   }
 }
 
@@ -992,44 +987,37 @@ void Connection::RecordQueryStatus(int srv) {
     // they aren't indicating a failure.
     case SQLITE_ABORT:
     case SQLITE_INTERRUPT:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_QUERY::success);
       break;
     case SQLITE_CORRUPT:
     case SQLITE_NOTADB:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_QUERY::corrupt);
+      mozilla::glean::sqlite_store::query.Get(histogramKey, "corrupt"_ns).Add();
       break;
     case SQLITE_PERM:
     case SQLITE_CANTOPEN:
     case SQLITE_LOCKED:
     case SQLITE_READONLY:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_QUERY::access);
+      mozilla::glean::sqlite_store::query.Get(histogramKey, "access"_ns).Add();
       break;
     case SQLITE_IOERR:
     case SQLITE_NOLFS:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_QUERY::diskio);
+      mozilla::glean::sqlite_store::query.Get(histogramKey, "diskio"_ns).Add();
       break;
     case SQLITE_FULL:
     case SQLITE_TOOBIG:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_QUERY::diskspace);
+      mozilla::glean::sqlite_store::query.Get(histogramKey, "diskspace"_ns)
+          .Add();
       break;
     case SQLITE_CONSTRAINT:
     case SQLITE_RANGE:
     case SQLITE_MISMATCH:
     case SQLITE_MISUSE:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_QUERY::misuse);
+      mozilla::glean::sqlite_store::query.Get(histogramKey, "misuse"_ns).Add();
       break;
     case SQLITE_BUSY:
-      AccumulateCategoricalKeyed(histogramKey, LABELS_SQLITE_STORE_QUERY::busy);
+      mozilla::glean::sqlite_store::query.Get(histogramKey, "busy"_ns).Add();
       break;
     default:
-      AccumulateCategoricalKeyed(histogramKey,
-                                 LABELS_SQLITE_STORE_QUERY::failure);
+      mozilla::glean::sqlite_store::query.Get(histogramKey, "failure"_ns).Add();
   }
 }
 
@@ -1053,6 +1041,7 @@ nsresult Connection::initialize(const nsACString& aStorageKey,
   int srv = ::sqlite3_open_v2(path.get(), &mDBConn, mFlags,
                               basevfs::GetVFSName(true));
   if (srv != SQLITE_OK) {
+    ::sqlite3_close(mDBConn);
     mDBConn = nullptr;
     nsresult rv = convertResultCode(srv);
     RecordOpenStatus(rv);
@@ -1101,6 +1090,7 @@ nsresult Connection::initialize(nsIFile* aDatabaseFile) {
     srv = ::sqlite3_open_v2(NS_ConvertUTF16toUTF8(path).get(), &mDBConn, mFlags,
                             basevfs::GetVFSName(exclusive));
     if (exclusive && (srv == SQLITE_LOCKED || srv == SQLITE_BUSY)) {
+      ::sqlite3_close(mDBConn);
       // Retry without trying to get an exclusive lock.
       exclusive = false;
       srv = ::sqlite3_open_v2(NS_ConvertUTF16toUTF8(path).get(), &mDBConn,
@@ -1108,6 +1098,7 @@ nsresult Connection::initialize(nsIFile* aDatabaseFile) {
     }
   }
   if (srv != SQLITE_OK) {
+    ::sqlite3_close(mDBConn);
     mDBConn = nullptr;
     rv = convertResultCode(srv);
     RecordOpenStatus(rv);
@@ -1125,6 +1116,9 @@ nsresult Connection::initialize(nsIFile* aDatabaseFile) {
                             basevfs::GetVFSName(false));
     if (srv == SQLITE_OK) {
       rv = initializeInternal();
+    } else {
+      ::sqlite3_close(mDBConn);
+      mDBConn = nullptr;
     }
   }
 
@@ -1184,6 +1178,7 @@ nsresult Connection::initialize(nsIFileURL* aFileURL) {
 
   int srv = ::sqlite3_open_v2(spec.get(), &mDBConn, mFlags, vfs);
   if (srv != SQLITE_OK) {
+    ::sqlite3_close(mDBConn);
     mDBConn = nullptr;
     rv = convertResultCode(srv);
     RecordOpenStatus(rv);
@@ -2777,6 +2772,9 @@ Connection::LoadExtension(const nsACString& aExtensionName,
   static constexpr nsLiteralCString sSupportedExtensions[] = {
       // clang-format off
       "fts5"_ns,
+  #ifdef MOZ_SQLITE_VEC0_EXT
+      "vec"_ns,
+  #endif
       // clang-format on
   };
   if (std::find(std::begin(sSupportedExtensions),

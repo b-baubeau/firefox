@@ -7,7 +7,7 @@
 const Rule = require("resource://devtools/client/inspector/rules/models/rule.js");
 const UserProperties = require("resource://devtools/client/inspector/rules/models/user-properties.js");
 const {
-  style: { ELEMENT_STYLE },
+  style: { ELEMENT_STYLE, PRES_HINTS },
 } = require("resource://devtools/shared/constants.js");
 
 loader.lazyRequireGetter(
@@ -141,10 +141,10 @@ class ElementStyle {
           this._maybeAddRule(entry, existingRules);
         }
 
-        // Store a list of all pseudo-element types found in the matching rules.
+        // Store a list of all (non-inherited) pseudo-element types found in the matching rules.
         this.pseudoElementTypes = new Set();
         for (const rule of this.rules) {
-          if (rule.pseudoElement) {
+          if (rule.pseudoElement && !rule.inherited) {
             this.pseudoElementTypes.add(rule.pseudoElement);
           }
         }
@@ -193,8 +193,7 @@ class ElementStyle {
   /**
    * Get the font families in use by the element.
    *
-   * Returns a promise that will be resolved to a list of CSS family
-   * names. The list might have duplicates.
+   * Returns a promise that will be resolved to a Set of lowercased CSS family names.
    */
   getUsedFontFamilies() {
     return new Promise((resolve, reject) => {
@@ -207,7 +206,20 @@ class ElementStyle {
           const fonts = await this.pageStyle.getUsedFontFaces(this.element, {
             includePreviews: false,
           });
-          resolve(fonts.map(font => font.CSSFamilyName));
+          const familyNames = new Set();
+          for (const font of fonts) {
+            if (font.CSSFamilyName) {
+              familyNames.add(font.CSSFamilyName.toLowerCase());
+            }
+
+            // CSSGeneric is the font generic name (e.g. system-ui), which is different
+            // from the CSSFamilyName but can also be used as a font-family (e.g. for
+            // system-ui, the actual font name is ".SF NS" on OSX 14.6).
+            if (font.CSSGeneric) {
+              familyNames.add(font.CSSGeneric.toLowerCase());
+            }
+          }
+          resolve(familyNames);
         } catch (e) {
           reject(e);
         }
@@ -216,11 +228,17 @@ class ElementStyle {
   }
 
   /**
-   * Put pseudo elements in front of others.
+   * Put non inherited pseudo elements in front of others rules.
    */
   _sortRulesForPseudoElement() {
     this.rules = this.rules.sort((a, b) => {
-      return (a.pseudoElement || "z") > (b.pseudoElement || "z");
+      if (
+        !a.inherited === !b.inherited &&
+        !!a.pseudoElement !== !!b.pseudoElement
+      ) {
+        return (a.pseudoElement || "z") > (b.pseudoElement || "z") ? 1 : -1;
+      }
+      return 0;
     });
   }
 
@@ -349,7 +367,6 @@ class ElementStyle {
         //  -webkit-linear-gradient: ...;
         //  linear-gradient: ...;
         if (!computedProp.textProp.isValid()) {
-          computedProp.overridden = true;
           continue;
         }
 
@@ -472,7 +489,7 @@ class ElementStyle {
 
       // For each editor show or hide the inactive CSS icon as needed.
       if (textProp.editor && this.unusedCssEnabled) {
-        textProp.editor.updatePropertyState();
+        textProp.editor.updateUI();
       }
     }
   }
@@ -487,19 +504,38 @@ class ElementStyle {
    * @returns Boolean
    */
   _hasHigherPriorityThanEarlierProp(computedProp, earlierProp) {
+    if (!earlierProp) {
+      return false;
+    }
+
+    if (computedProp.priority !== "important") {
+      return false;
+    }
+
+    const rule = computedProp.textProp.rule;
+    const earlierRule = earlierProp.textProp.rule;
+
+    // for only consider rules applying to the same node.
+    if (rule.inherited !== earlierRule.inherited) {
+      return false;
+    }
+
+    // only consider rules applying on the same (inherited) pseudo element (e.g. ::details-content),
+    // or rules both not applying to pseudo elements
+    if (rule.pseudoElement !== earlierRule.pseudoElement) {
+      return false;
+    }
+
+    // At this point, the computed prop is important, and it applies to the same element
+    // (or pseudo element) than the earlier prop.
     return (
-      earlierProp &&
-      computedProp.priority === "important" &&
-      (earlierProp.priority !== "important" ||
-        // Even if the earlier property was important, if the current rule is in a layer
-        // it will take precedence, unless the earlier property rule was in the same layer.
-        (computedProp.textProp.rule?.isInLayer() &&
-          computedProp.textProp.rule.isInDifferentLayer(
-            earlierProp.textProp.rule
-          ))) &&
-      // For !important only consider rules applying to the same parent node.
-      computedProp.textProp.rule.inherited ==
-        earlierProp.textProp.rule.inherited
+      earlierProp.priority !== "important" ||
+      // Even if the earlier property was important, if the current rule is in a layer
+      // it will take precedence, unless the earlier property rule was in the same layer…
+      (rule?.isInLayer() &&
+        rule.isInDifferentLayer(earlierRule) &&
+        // … or if the earlier declaration is in the style attribute (https://www.w3.org/TR/css-cascade-5/#style-attr).
+        earlierRule.domRule.type !== ELEMENT_STYLE)
     );
   }
 
@@ -526,17 +562,15 @@ class ElementStyle {
    *
    * @param {TextProperty} declaration
    *        A TextProperty of a rule.
-   * @param {Set<>String} variableNamesSet
+   * @param {Set<String>} variableNamesSet
    *        A Set of CSS variable names that have been updated.
    */
   _hasUpdatedCSSVariable(declaration, variableNamesSet) {
-    for (const variableName of variableNamesSet) {
-      if (declaration.hasCSSVariable(variableName)) {
-        return true;
-      }
+    if (variableNamesSet.size === 0) {
+      return false;
     }
 
-    return false;
+    return !variableNamesSet.isDisjointFrom(declaration.usedVariables);
   }
 
   /**
@@ -570,6 +604,7 @@ class ElementStyle {
       }
 
       const isNestedDeclarations = rule.domRule.isNestedDeclarations;
+      const isInherited = !!rule.inherited;
 
       // Style rules must be considered only when they have selectors that match the node.
       // When renaming a selector, the unmatched rule lingers in the Rule view, but it no
@@ -585,18 +620,30 @@ class ElementStyle {
       // impossible, for example with ::selection or ::first-line).
       // Loosening the strict check on matched selectors ensures these declarations
       // participate in the algorithm below to mark them as overridden.
-      const isPseudoElementRule =
-        rule.pseudoElement !== "" && rule.pseudoElement === pseudo;
+      const isMatchingPseudoElementRule =
+        rule.pseudoElement !== "" &&
+        rule.pseudoElement === pseudo &&
+        // Inherited pseudo element rules don't appear in the "Pseudo elements" section,
+        // so they should be considered style rules.
+        !isInherited;
+      const isInheritedPseudoElementRule =
+        rule.pseudoElement !== "" && isInherited;
 
       const isElementStyle = rule.domRule.type === ELEMENT_STYLE;
+      const isElementAttributesStyle = rule.domRule.type === PRES_HINTS;
 
       const filterCondition =
         isNestedDeclarations ||
-        (pseudo === "" ? isStyleRule || isElementStyle : isPseudoElementRule);
+        (pseudo && isMatchingPseudoElementRule) ||
+        (pseudo === "" &&
+          (isStyleRule ||
+            isElementStyle ||
+            isElementAttributesStyle ||
+            isInheritedPseudoElementRule));
 
       // Collect all relevant CSS declarations (aka TextProperty instances).
       if (filterCondition) {
-        for (const textProp of rule.textProps.slice(0).reverse()) {
+        for (const textProp of rule.textProps.toReversed()) {
           if (textProp.enabled) {
             textProps.push(textProp);
           }
@@ -903,6 +950,11 @@ class ElementStyle {
    *         its computed properties overridden state) changed.
    */
   _updatePropertyOverridden(prop) {
+    if (!prop.isValid() && !prop.computed.length) {
+      prop.overridden = false;
+      return false;
+    }
+
     let overridden = true;
     let dirty = false;
 

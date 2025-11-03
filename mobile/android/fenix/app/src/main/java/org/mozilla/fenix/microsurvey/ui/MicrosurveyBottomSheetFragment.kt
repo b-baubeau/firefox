@@ -24,6 +24,7 @@ import org.mozilla.fenix.ext.settings
 import org.mozilla.fenix.messaging.MicrosurveyMessageController
 import org.mozilla.fenix.microsurvey.ui.ext.toMicrosurveyUIData
 import org.mozilla.fenix.theme.FirefoxTheme
+import com.google.android.material.R as materialR
 
 /**
  * A bottom sheet fragment for displaying a microsurvey.
@@ -41,11 +42,13 @@ class MicrosurveyBottomSheetFragment : BottomSheetDialogFragment() {
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog =
         super.onCreateDialog(savedInstanceState).apply {
             setOnShowListener {
-                val bottomSheet = findViewById<View?>(R.id.design_bottom_sheet)
-                bottomSheet?.setBackgroundResource(android.R.color.transparent)
-                val behavior = BottomSheetBehavior.from(bottomSheet)
-                behavior.setPeekHeightToHalfScreenHeight()
-                behavior.state = BottomSheetBehavior.STATE_HALF_EXPANDED
+                val bottomSheet = findViewById<View?>(materialR.id.design_bottom_sheet)
+                bottomSheet?.let {
+                    it.setBackgroundResource(android.R.color.transparent)
+                    val behavior = BottomSheetBehavior.from(it)
+                    behavior.setPeekHeightToHalfScreenHeight()
+                    behavior.state = BottomSheetBehavior.STATE_HALF_EXPANDED
+                }
             }
         }
 

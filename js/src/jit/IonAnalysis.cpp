@@ -6,6 +6,8 @@
 
 #include "jit/IonAnalysis.h"
 
+#include "mozilla/HashFunctions.h"
+
 #include <algorithm>
 #include <utility>  // for ::std::pair
 
@@ -1318,7 +1320,9 @@ bool jit::FoldTests(MIRGraph& graph) {
   return true;
 }
 
-bool jit::FoldEmptyBlocks(MIRGraph& graph) {
+bool jit::FoldEmptyBlocks(MIRGraph& graph, bool* changed) {
+  *changed = false;
+
   for (MBasicBlockIterator iter(graph.begin()); iter != graph.end();) {
     MBasicBlock* block = *iter;
     iter++;
@@ -1355,6 +1359,8 @@ bool jit::FoldEmptyBlocks(MIRGraph& graph) {
       return false;
     }
     succ->removePredecessor(block);
+
+    *changed = true;
   }
   return true;
 }
@@ -1542,7 +1548,7 @@ bool jit::EliminateDeadResumePointOperands(const MIRGenerator* mir,
         // interpreter could throw an exception; we avoid this problem
         // by removing dead operands before removing dead code.
         MConstant* constant =
-            MConstant::New(graph.alloc(), MagicValue(JS_OPTIMIZED_OUT));
+            MConstant::NewMagic(graph.alloc(), JS_OPTIMIZED_OUT);
         block->insertBefore(*(block->begin()), constant);
         use->replaceProducer(constant);
       }
@@ -1813,6 +1819,10 @@ bool jit::EliminatePhis(const MIRGenerator* mir, MIRGraph& graph,
   // Sweep dead phis.
   for (PostorderIterator block = graph.poBegin(); block != graph.poEnd();
        block++) {
+    if (mir->shouldCancel("Eliminate Phis (sweep dead phis)")) {
+      return false;
+    }
+
     MPhiIterator iter = block->phisBegin();
     while (iter != block->phisEnd()) {
       MPhi* phi = *iter++;
@@ -2231,7 +2241,7 @@ bool TypeAnalyzer::adjustPhiInputs(MPhi* phi) {
   // 1. Every input is of that type.
   // 2. Every observed input is of that type (i.e., some inputs haven't been
   // executed yet).
-  // 3. Inputs were doubles and int32s, and was specialized to double.
+  // 3. Inputs were numbers, and was specialized to floating point type.
   if (phiType != MIRType::Value) {
     for (size_t i = 0, e = phi->numOperands(); i < e; i++) {
       MDefinition* in = phi->getOperand(i);
@@ -2239,55 +2249,53 @@ bool TypeAnalyzer::adjustPhiInputs(MPhi* phi) {
         continue;
       }
 
+      if (in->isBox() && in->toBox()->input()->type() == phiType) {
+        phi->replaceOperand(i, in->toBox()->input());
+        continue;
+      }
+
       if (!alloc().ensureBallast()) {
         return false;
       }
 
-      if (in->isBox() && in->toBox()->input()->type() == phiType) {
-        phi->replaceOperand(i, in->toBox()->input());
-      } else {
-        MInstruction* replacement;
-        MBasicBlock* predecessor = phi->block()->getPredecessor(i);
+      MBasicBlock* predecessor = phi->block()->getPredecessor(i);
 
-        if (phiType == MIRType::Double && IsFloatType(in->type())) {
-          // Convert int32 operands to double.
+      MInstruction* replacement;
+      if (IsFloatingPointType(phiType) &&
+          IsTypeRepresentableAsDouble(in->type())) {
+        // Convert number operands to |phiType|.
+        if (phiType == MIRType::Double) {
           replacement = MToDouble::New(alloc(), in);
-        } else if (phiType == MIRType::Float32) {
-          if (in->type() == MIRType::Int32 || in->type() == MIRType::Double) {
-            replacement = MToFloat32::New(alloc(), in);
-          } else {
-            // See comment below
-            if (in->type() != MIRType::Value) {
-              MBox* box = MBox::New(alloc(), in);
-              predecessor->insertAtEnd(box);
-              in = box;
-            }
-
-            MUnbox* unbox =
-                MUnbox::New(alloc(), in, MIRType::Double, MUnbox::Fallible);
-            unbox->setBailoutKind(BailoutKind::SpeculativePhi);
-            predecessor->insertAtEnd(unbox);
-            replacement = MToFloat32::New(alloc(), in);
-          }
         } else {
-          // If we know this branch will fail to convert to phiType,
-          // insert a box that'll immediately fail in the fallible unbox
-          // below.
-          if (in->type() != MIRType::Value) {
-            MBox* box = MBox::New(alloc(), in);
-            predecessor->insertAtEnd(box);
-            in = box;
-          }
-
-          // Be optimistic and insert unboxes when the operand is a
-          // value.
-          replacement = MUnbox::New(alloc(), in, phiType, MUnbox::Fallible);
+          MOZ_ASSERT(phiType == MIRType::Float32);
+          replacement = MToFloat32::New(alloc(), in);
+        }
+      } else {
+        // If we know this branch will fail to convert to phiType, insert a box
+        // that'll immediately fail in the fallible unbox below.
+        if (in->type() != MIRType::Value) {
+          auto* box = MBox::New(alloc(), in);
+          predecessor->insertAtEnd(box);
+          in = box;
         }
 
-        replacement->setBailoutKind(BailoutKind::SpeculativePhi);
-        predecessor->insertAtEnd(replacement);
-        phi->replaceOperand(i, replacement);
+        // Be optimistic and insert unboxes when the operand is a value.
+        if (phiType == MIRType::Float32) {
+          // Float32 is unboxed as Double, then converted.
+          auto* unbox =
+              MUnbox::New(alloc(), in, MIRType::Double, MUnbox::Fallible);
+          unbox->setBailoutKind(BailoutKind::SpeculativePhi);
+          predecessor->insertAtEnd(unbox);
+          replacement = MToFloat32::New(alloc(), unbox);
+        } else {
+          replacement = MUnbox::New(alloc(), in, phiType, MUnbox::Fallible);
+          replacement->setBailoutKind(BailoutKind::SpeculativePhi);
+        }
       }
+      MOZ_ASSERT(replacement->type() == phiType);
+
+      predecessor->insertAtEnd(replacement);
+      phi->replaceOperand(i, replacement);
     }
 
     return true;
@@ -2315,7 +2323,7 @@ bool TypeAnalyzer::adjustPhiInputs(MPhi* phi) {
       }
 
       MBasicBlock* pred = phi->block()->getPredecessor(i);
-      in = AlwaysBoxAt(alloc(), pred->lastIns(), in);
+      in = BoxAt(alloc(), pred->lastIns(), in);
     }
 
     phi->replaceOperand(i, in);
@@ -2969,7 +2977,7 @@ bool jit::AccountForCFGChanges(const MIRGenerator* mir, MIRGraph& graph,
   }
 
   // Recompute dominator info.
-  if (!BuildDominatorTree(graph)) {
+  if (!BuildDominatorTree(mir, graph)) {
     return false;
   }
 
@@ -3437,11 +3445,11 @@ static bool IsResumableMIRType(MIRType type) {
     case MIRType::MagicUninitializedLexical:
     case MIRType::MagicIsConstructing:
     case MIRType::Value:
-    case MIRType::Simd128:
     case MIRType::Int64:
     case MIRType::IntPtr:
       return true;
 
+    case MIRType::Simd128:
     case MIRType::MagicHole:
     case MIRType::None:
     case MIRType::Slots:
@@ -3482,12 +3490,11 @@ static void AssertResumePointDominatedByOperands(MResumePoint* resume) {
 }
 #endif  // DEBUG
 
+// Checks the basic GraphCoherency but also other conditions that
+// do not hold immediately (such as the fact that critical edges
+// are split, or conditions related to wasm semantics)
 void jit::AssertExtendedGraphCoherency(MIRGraph& graph, bool underValueNumberer,
                                        bool force) {
-  // Checks the basic GraphCoherency but also other conditions that
-  // do not hold immediately (such as the fact that critical edges
-  // are split)
-
 #ifdef DEBUG
   if (!JitOptions.checkGraphConsistency) {
     return;
@@ -3595,6 +3602,12 @@ void jit::AssertExtendedGraphCoherency(MIRGraph& graph, bool underValueNumberer,
     if (MResumePoint* resume = block->outerResumePoint()) {
       AssertResumePointDominatedByOperands(resume);
       AssertResumableOperands(resume);
+    }
+
+    // Verify that any nodes with a wasm ref type have MIRType WasmAnyRef.
+    for (MDefinitionIterator def(*block); def; def++) {
+      MOZ_ASSERT_IF(def->wasmRefType().isSome(),
+                    def->type() == MIRType::WasmAnyRef);
     }
   }
 #endif
@@ -3712,6 +3725,10 @@ SimpleLinearSum jit::ExtractLinearSum(MDefinition* ins, MathSpace space,
     return SimpleLinearSum(ins, 0);
   }
   MOZ_ASSERT(space == MathSpace::Modulo || space == MathSpace::Infinite);
+
+  if (space == MathSpace::Modulo) {
+    return SimpleLinearSum(ins, 0);
+  }
 
   MDefinition* lhs = ins->getOperand(0);
   MDefinition* rhs = ins->getOperand(1);
@@ -4176,14 +4193,17 @@ bool jit::EliminateRedundantGCBarriers(MIRGraph& graph) {
 
   for (ReversePostorderIterator block = graph.rpoBegin();
        block != graph.rpoEnd(); block++) {
-    for (MInstructionIterator insIter(block->begin());
-         insIter != block->end();) {
+    for (MInstructionIterator insIter(block->begin()); insIter != block->end();
+         insIter++) {
       MInstruction* ins = *insIter;
-      insIter++;
-
       if (ins->isNewCallObject()) {
-        if (!TryEliminateGCBarriersForAllocation(graph.alloc(), ins)) {
-          return false;
+        MNewCallObject* allocation = ins->toNewCallObject();
+        // We can only eliminate the post barrier if we know the call object
+        // will be allocated in the nursery.
+        if (allocation->initialHeap() == gc::Heap::Default) {
+          if (!TryEliminateGCBarriersForAllocation(graph.alloc(), allocation)) {
+            return false;
+          }
         }
       }
     }
@@ -4289,6 +4309,96 @@ bool jit::MarkLoadsUsedAsPropertyKeys(MIRGraph& graph) {
   return true;
 }
 
+// Updates the wasm ref type of a node and verifies that in this pass we only
+// narrow types, and never widen.
+static bool UpdateWasmRefType(MDefinition* def) {
+  wasm::MaybeRefType newRefType = def->computeWasmRefType();
+  bool changed = newRefType != def->wasmRefType();
+
+  // Ensure that we do not regress from Some to Nothing.
+  MOZ_ASSERT(!(def->wasmRefType().isSome() && newRefType.isNothing()));
+  // Ensure that the new ref type is a subtype of the previous one (i.e. we
+  // only narrow ref types).
+  MOZ_ASSERT_IF(def->wasmRefType().isSome(),
+                wasm::RefType::isSubTypeOf(newRefType.value(),
+                                           def->wasmRefType().value()));
+
+  def->setWasmRefType(newRefType);
+  return changed;
+}
+
+// Since wasm has a fairly rich type system enforced in validation, we can use
+// this type system within MIR to robustly track the types of ref values. This
+// allows us to make MIR-level optimizations such as eliding null checks or
+// omitting redundant casts.
+//
+// This analysis pass performs simple data flow analysis by assigning ref types
+// to each definition, then revisiting phis and their uses as necessary until
+// the types have narrowed to a fixed point.
+bool jit::TrackWasmRefTypes(MIRGraph& graph) {
+  // The worklist tracks nodes whose types have changed and whose uses must
+  // therefore be re-evaluated.
+  Vector<MDefinition*, 16, SystemAllocPolicy> worklist;
+
+  // Assign an initial ref type to each definition. Reverse postorder ensures
+  // that nodes are always visited before their uses, with the exception of loop
+  // backedge phis.
+  for (ReversePostorderIterator blockIter = graph.rpoBegin();
+       blockIter != graph.rpoEnd(); blockIter++) {
+    MBasicBlock* block = *blockIter;
+    for (MDefinitionIterator def(block); def; def++) {
+      // Set the initial type on all nodes. If a type is produced, then any
+      // loop backedge phis that use this node must have been previously
+      // visited, and must be updated and possibly added to the worklist. (Any
+      // other uses of this node will be visited later in this first pass.)
+
+      if (def->type() != MIRType::WasmAnyRef) {
+        continue;
+      }
+
+      bool hasType = UpdateWasmRefType(*def);
+      if (hasType) {
+        for (MUseIterator use(def->usesBegin()); use != def->usesEnd(); use++) {
+          MNode* consumer = use->consumer();
+          if (!consumer->isDefinition() || !consumer->toDefinition()->isPhi()) {
+            continue;
+          }
+          MPhi* phi = consumer->toDefinition()->toPhi();
+          if (phi->block()->isLoopHeader() &&
+              *def == phi->getLoopBackedgeOperand()) {
+            bool changed = UpdateWasmRefType(phi);
+            if (changed && !worklist.append(phi)) {
+              return false;
+            }
+          } else {
+            // Any other type of use must not have a ref type yet, because we
+            // are yet to hit it in this forward pass.
+            MOZ_ASSERT(consumer->toDefinition()->wasmRefType().isNothing());
+          }
+        }
+      }
+    }
+  }
+
+  // Until the worklist is empty, update the uses of any worklist nodes and
+  // track the ones whose types change.
+  while (!worklist.empty()) {
+    MDefinition* def = worklist.popCopy();
+
+    for (MUseIterator use(def->usesBegin()); use != def->usesEnd(); use++) {
+      if (!use->consumer()->isDefinition()) {
+        continue;
+      }
+      bool changed = UpdateWasmRefType(use->consumer()->toDefinition());
+      if (changed && !worklist.append(use->consumer()->toDefinition())) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 static bool NeedsKeepAlive(MInstruction* slotsOrElements, MInstruction* use) {
   MOZ_ASSERT(slotsOrElements->type() == MIRType::Elements ||
              slotsOrElements->type() == MIRType::Slots);
@@ -4334,6 +4444,7 @@ static bool NeedsKeepAlive(MInstruction* slotsOrElements, MInstruction* use) {
       case MDefinition::Opcode::ArrayLength:
       case MDefinition::Opcode::BoundsCheck:
       case MDefinition::Opcode::GuardElementNotHole:
+      case MDefinition::Opcode::GuardElementsArePacked:
       case MDefinition::Opcode::InArray:
       case MDefinition::Opcode::SpectreMaskIndex:
       case MDefinition::Opcode::DebugEnterGCUnsafeRegion:
@@ -4366,6 +4477,10 @@ bool jit::AddKeepAliveInstructions(MIRGraph& graph) {
           MOZ_ASSERT(ins->numOperands() == 1);
           ownerObject = ins->getOperand(0);
           break;
+        case MDefinition::Opcode::ArrayBufferViewElementsWithOffset:
+          MOZ_ASSERT(ins->numOperands() == 2);
+          ownerObject = ins->getOperand(0);
+          break;
         case MDefinition::Opcode::Slots:
           ownerObject = ins->toSlots()->object();
           break;
@@ -4375,9 +4490,10 @@ bool jit::AddKeepAliveInstructions(MIRGraph& graph) {
 
       MOZ_ASSERT(ownerObject->type() == MIRType::Object);
 
-      if (ownerObject->isConstant()) {
-        // Constants are kept alive by other pointers, for instance
-        // ImmGCPtr in JIT code.
+      const MDefinition* unwrapped = ownerObject->skipObjectGuards();
+      if (unwrapped->isConstant() || unwrapped->isNurseryObject()) {
+        // Constants are kept alive by other pointers, for instance ImmGCPtr in
+        // JIT code. NurseryObjects will be kept alive by the IonScript.
         continue;
       }
 
@@ -4582,7 +4698,7 @@ MDefinition* jit::ConvertLinearSum(TempAllocator& alloc, MBasicBlock* block,
       }
     } else if (term.scale == -1) {
       if (!def) {
-        def = MConstant::New(alloc, Int32Value(0));
+        def = MConstant::NewInt32(alloc, 0);
         block->insertAtEnd(def->toInstruction());
         def->computeRange(alloc);
       }
@@ -4592,7 +4708,7 @@ MDefinition* jit::ConvertLinearSum(TempAllocator& alloc, MBasicBlock* block,
       def->computeRange(alloc);
     } else {
       MOZ_ASSERT(term.scale != 0);
-      MConstant* factor = MConstant::New(alloc, Int32Value(term.scale));
+      MConstant* factor = MConstant::NewInt32(alloc, term.scale);
       block->insertAtEnd(factor);
       MMul* mul = MMul::New(alloc, term.term, factor, MIRType::Int32);
       mul->setBailoutKind(bailoutKind);
@@ -4610,7 +4726,7 @@ MDefinition* jit::ConvertLinearSum(TempAllocator& alloc, MBasicBlock* block,
   }
 
   if (!def) {
-    def = MConstant::New(alloc, Int32Value(0));
+    def = MConstant::NewInt32(alloc, 0);
     block->insertAtEnd(def->toInstruction());
     def->computeRange(alloc);
   }
@@ -4736,8 +4852,10 @@ void jit::UnmarkLoopBlocks(MIRGraph& graph, const MBasicBlock* header) {
 bool jit::FoldLoadsWithUnbox(const MIRGenerator* mir, MIRGraph& graph) {
   // This pass folds MLoadFixedSlot, MLoadDynamicSlot, MLoadElement instructions
   // followed by MUnbox into a single instruction. For LoadElement this allows
-  // us to fuse the hole check with the type check for the unbox.
+  // us to fuse the hole check with the type check for the unbox. It may also
+  // allow us to remove some GuardElementsArePacked nodes.
 
+  Vector<MInstruction*, 16, SystemAllocPolicy> optimizedElements;
   for (MBasicBlockIterator block(graph.begin()); block != graph.end();
        block++) {
     if (mir->shouldCancel("FoldLoadsWithUnbox")) {
@@ -4826,6 +4944,16 @@ bool jit::FoldLoadsWithUnbox(const MIRGenerator* mir, MIRGraph& graph) {
           MOZ_ASSERT(unbox->fallible());
           replacement = MLoadElementAndUnbox::New(
               graph.alloc(), loadIns->elements(), loadIns->index(), mode, type);
+          MOZ_ASSERT(!IsMagicType(type));
+          // FoldElementAndUnbox will implicitly check for holes by unboxing. We
+          // may be able to remove a GuardElementsArePacked check. Add this
+          // Elements to a list to check later (unless we just added it for
+          // a different load).
+          if ((optimizedElements.empty() ||
+               optimizedElements.back() != loadIns) &&
+              !optimizedElements.append(loadIns->elements()->toInstruction())) {
+            return false;
+          }
           break;
         }
         default:
@@ -4851,6 +4979,50 @@ bool jit::FoldLoadsWithUnbox(const MIRGenerator* mir, MIRGraph& graph) {
         block->discard(lexicalCheck);
       }
       block->discard(load);
+    }
+  }
+
+  // For each Elements that had a load folded with an unbox, check to see if
+  // there is a GuardElementsArePacked node that can be removed. It can't be
+  // removed if:
+  //     1. There is a loadElement/storeElement use that will not emit a
+  //        hole check.
+  //     2. There is another use that has not been allow-listed.
+  // It is safe to add additional operations to the allow list if they don't
+  // require a packed Elements array as input.
+  for (auto* elements : optimizedElements) {
+    bool canRemovePackedChecks = true;
+    Vector<MInstruction*, 4, SystemAllocPolicy> guards;
+    for (MUseDefIterator uses(elements); uses; uses++) {
+      MInstruction* use = uses.def()->toInstruction();
+      if (use->isGuardElementsArePacked()) {
+        if (!guards.append(use)) {
+          return false;
+        }
+      } else if (use->isLoadElement()) {
+        if (!use->toLoadElement()->needsHoleCheck()) {
+          canRemovePackedChecks = false;
+          break;
+        }
+      } else if (use->isStoreElement()) {
+        if (!use->toStoreElement()->needsHoleCheck()) {
+          canRemovePackedChecks = false;
+          break;
+        }
+      } else if (use->isLoadElementAndUnbox() || use->isInitializedLength() ||
+                 use->isArrayLength()) {
+        // These operations are not affected by the packed flag.
+        continue;
+      } else {
+        canRemovePackedChecks = false;
+        break;
+      }
+    }
+    if (!canRemovePackedChecks) {
+      continue;
+    }
+    for (auto* guard : guards) {
+      guard->block()->discard(guard);
     }
   }
 
@@ -5021,7 +5193,7 @@ bool jit::OptimizeIteratorIndices(const MIRGenerator* mir, MIRGraph& graph) {
       MInstruction* replacement;
       if (ins->isHasOwnCache() || ins->isMegamorphicHasProp()) {
         MOZ_ASSERT(!setValue);
-        replacement = MConstant::New(graph.alloc(), BooleanValue(true));
+        replacement = MConstant::NewBoolean(graph.alloc(), true);
       } else if (ins->isMegamorphicLoadSlotByValue() ||
                  ins->isGetPropertyCache()) {
         MOZ_ASSERT(!setValue);
@@ -5054,9 +5226,50 @@ bool jit::OptimizeIteratorIndices(const MIRGenerator* mir, MIRGraph& graph) {
   return true;
 }
 
-void jit::DumpMIRDefinition(GenericPrinter& out, const MDefinition* def) {
+// =====================================================================
+//
+// Debug printing
+
+void jit::DumpHashedPointer(GenericPrinter& out, const void* p) {
 #ifdef JS_JITSPEW
-  out.printf("%u = %s.", def->id(), StringFromMIRType(def->type()));
+  if (!p) {
+    out.printf("NULL");
+    return;
+  }
+  char tab[27] = "abcdefghijklmnopqrstuvwxyz";
+  MOZ_ASSERT(tab[26] == '\0');
+  mozilla::HashNumber hash = mozilla::AddToHash(mozilla::HashNumber(0), p);
+  hash %= (26 * 26 * 26 * 26 * 26);
+  char buf[6];
+  for (int i = 0; i <= 4; i++) {
+    buf[i] = tab[hash % 26];
+    hash /= 26;
+  }
+  buf[5] = '\0';
+  out.printf("%s", buf);
+#endif
+}
+
+void jit::DumpMIRDefinitionID(GenericPrinter& out, const MDefinition* def,
+                              bool showDetails) {
+#ifdef JS_JITSPEW
+  if (!def) {
+    out.printf("(null)");
+    return;
+  }
+  if (showDetails) {
+    DumpHashedPointer(out, def);
+    out.printf(".");
+  }
+  out.printf("%u", def->id());
+#endif
+}
+
+void jit::DumpMIRDefinition(GenericPrinter& out, const MDefinition* def,
+                            bool showDetails) {
+#ifdef JS_JITSPEW
+  DumpMIRDefinitionID(out, def, showDetails);
+  out.printf(" = %s.", StringFromMIRType(def->type()));
   if (def->isConstant()) {
     def->printOpcode(out);
   } else {
@@ -5073,13 +5286,111 @@ void jit::DumpMIRDefinition(GenericPrinter& out, const MDefinition* def) {
   }
 
   for (size_t i = 0; i < def->numOperands(); i++) {
-    out.printf(" %u", def->getOperand(i)->id());
+    out.printf(" ");
+    DumpMIRDefinitionID(out, def->getOperand(i), showDetails);
+  }
+
+  if (def->dependency() && showDetails) {
+    out.printf(" DEP=");
+    DumpMIRDefinitionID(out, def->dependency(), showDetails);
+  }
+
+  if (def->hasUses()) {
+    out.printf("   uses=");
+    bool first = true;
+    for (auto use = def->usesBegin(); use != def->usesEnd(); use++) {
+      MNode* consumer = (*use)->consumer();
+      if (!first) {
+        out.printf(",");
+      }
+      if (consumer->isDefinition()) {
+        out.printf("%d", consumer->toDefinition()->id());
+      } else {
+        out.printf("?");
+      }
+      first = false;
+    }
+  }
+
+  if (def->hasAnyFlags() && showDetails) {
+    out.printf("   flags=");
+    bool first = true;
+#  define OUTPUT_FLAG(_F)                          \
+    do {                                           \
+      if (def->is##_F()) {                         \
+        out.printf("%s%s", first ? "" : ",", #_F); \
+        first = false;                             \
+      }                                            \
+    } while (0);
+    MIR_FLAG_LIST(OUTPUT_FLAG);
+#  undef OUTPUT_FLAG
+  }
+#endif
+}
+
+void jit::DumpMIRBlockID(GenericPrinter& out, const MBasicBlock* block,
+                         bool showDetails) {
+#ifdef JS_JITSPEW
+  if (!block) {
+    out.printf("Block(null)");
+    return;
+  }
+  out.printf("Block");
+  if (showDetails) {
+    out.printf(".");
+    DumpHashedPointer(out, block);
+    out.printf(".");
+  }
+  out.printf("%u", block->id());
+#endif
+}
+
+void jit::DumpMIRBlock(GenericPrinter& out, MBasicBlock* block,
+                       bool showDetails) {
+#ifdef JS_JITSPEW
+  out.printf("  ");
+  DumpMIRBlockID(out, block, showDetails);
+  out.printf(" -- preds=[");
+  for (uint32_t i = 0; i < block->numPredecessors(); i++) {
+    MBasicBlock* pred = block->getPredecessor(i);
+    out.printf("%s", i == 0 ? "" : ", ");
+    DumpMIRBlockID(out, pred, showDetails);
+  }
+  out.printf("] -- LD=%u -- K=%s -- s-w-phis=", block->loopDepth(),
+             block->nameOfKind());
+  if (block->successorWithPhis()) {
+    DumpMIRBlockID(out, block->successorWithPhis(), showDetails);
+    out.printf(",#%u\n", block->positionInPhiSuccessor());
+  } else {
+    out.printf("(null)\n");
+  }
+  for (MPhiIterator iter(block->phisBegin()), end(block->phisEnd());
+       iter != end; iter++) {
+    out.printf("    ");
+    jit::DumpMIRDefinition(out, *iter, showDetails);
+    out.printf("\n");
+  }
+  for (MInstructionIterator iter(block->begin()), end(block->end());
+       iter != end; iter++) {
+    out.printf("    ");
+    DumpMIRDefinition(out, *iter, showDetails);
+    out.printf("\n");
+  }
+#endif
+}
+
+void jit::DumpMIRGraph(GenericPrinter& out, MIRGraph& graph, bool showDetails) {
+#ifdef JS_JITSPEW
+  for (ReversePostorderIterator block(graph.rpoBegin());
+       block != graph.rpoEnd(); block++) {
+    DumpMIRBlock(out, *block, showDetails);
   }
 #endif
 }
 
 void jit::DumpMIRExpressions(GenericPrinter& out, MIRGraph& graph,
-                             const CompileInfo& info, const char* phase) {
+                             const CompileInfo& info, const char* phase,
+                             bool showDetails) {
 #ifdef JS_JITSPEW
   if (!JitSpewEnabled(JitSpew_MIRExpressions)) {
     return;
@@ -5087,22 +5398,7 @@ void jit::DumpMIRExpressions(GenericPrinter& out, MIRGraph& graph,
 
   out.printf("===== %s =====\n", phase);
 
-  for (ReversePostorderIterator block(graph.rpoBegin());
-       block != graph.rpoEnd(); block++) {
-    out.printf("  Block%u:\n", block->id());
-    for (MPhiIterator iter(block->phisBegin()), end(block->phisEnd());
-         iter != end; iter++) {
-      out.printf("    ");
-      jit::DumpMIRDefinition(out, *iter);
-      out.printf("\n");
-    }
-    for (MInstructionIterator iter(block->begin()), end(block->end());
-         iter != end; iter++) {
-      out.printf("    ");
-      DumpMIRDefinition(out, *iter);
-      out.printf("\n");
-    }
-  }
+  DumpMIRGraph(out, graph, showDetails);
 
   if (info.compilingWasm()) {
     out.printf("===== end wasm MIR dump =====\n");

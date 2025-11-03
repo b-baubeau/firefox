@@ -11,10 +11,6 @@ var gProfiles = {
     this.handleCommand = this.handleCommand.bind(this);
     this.launchProfile = this.launchProfile.bind(this);
     this.manageProfiles = this.manageProfiles.bind(this);
-    this.onAppMenuViewHiding = this.onAppMenuViewHiding.bind(this);
-    this.onAppMenuViewShowing = this.onAppMenuViewShowing.bind(this);
-    this.onFxAMenuViewShowing = this.onFxAMenuViewShowing.bind(this);
-    this.onFxAMenuViewHiding = this.onFxAMenuViewHiding.bind(this);
     this.onPopupShowing = this.onPopupShowing.bind(this);
     this.toggleProfileMenus = this.toggleProfileMenus.bind(this);
     this.updateView = this.updateView.bind(this);
@@ -22,22 +18,6 @@ var gProfiles = {
     this.bundle = Services.strings.createBundle(
       "chrome://browser/locale/browser.properties"
     );
-
-    XPCOMUtils.defineLazyPreferenceGetter(
-      this,
-      "PROFILES_ENABLED",
-      "browser.profiles.enabled",
-      false,
-      this.toggleProfileMenus,
-      () => SelectableProfileService?.isEnabled
-    );
-
-    this.toggleProfileMenus();
-  },
-
-  toggleProfileMenus() {
-    let profilesMenu = document.getElementById("profiles-menu");
-    profilesMenu.hidden = !this.PROFILES_ENABLED;
 
     this.emptyProfilesButton = PanelMultiView.getViewNode(
       document,
@@ -56,65 +36,52 @@ var gProfiles = {
       "PanelUI-fxa-menu-profiles-button"
     );
     this.subview = PanelMultiView.getViewNode(document, "PanelUI-profiles");
+    this.subview.addEventListener("command", this.handleCommand);
 
-    this.toggleAppMenuButton();
-    this.toggleFxAMenuButton();
-  },
-
-  toggleAppMenuButton() {
-    if (!this.PROFILES_ENABLED) {
-      PanelUI.mainView.removeEventListener(
-        "ViewShowing",
-        this.onAppMenuViewShowing
-      );
-      PanelUI.mainView.removeEventListener(
-        "ViewHiding",
-        this.onAppMenuViewHiding
-      );
-    } else {
-      PanelUI.mainView.addEventListener(
-        "ViewShowing",
-        this.onAppMenuViewShowing
-      );
-      PanelUI.mainView.addEventListener("ViewHiding", this.onAppMenuViewHiding);
-    }
-  },
-
-  toggleFxAMenuButton() {
-    let fxaPanelView = PanelMultiView.getViewNode(document, "PanelUI-fxa");
-    if (!this.PROFILES_ENABLED) {
-      fxaPanelView.removeEventListener(
-        "ViewShowing",
-        this.onFxAMenuViewShowing
-      );
-      fxaPanelView.removeEventListener("ViewHiding", this.onFxAMenuViewHiding);
-      fxaPanelView.removeEventListener("command", this.handleCommand);
-    } else {
-      fxaPanelView.addEventListener("ViewShowing", this.onFxAMenuViewShowing);
-      fxaPanelView.addEventListener("ViewHiding", this.onFxAMenuViewHiding);
-      fxaPanelView.addEventListener("command", this.handleCommand);
-    }
-  },
-
-  onAppMenuViewShowing() {
-    this._onPanelShowing(this.profilesButton, this.emptyProfilesButton);
-  },
-
-  onFxAMenuViewShowing() {
-    this._onPanelShowing(
-      this.fxaMenuProfilesButton,
-      this.fxaMenuEmptyProfilesButton
+    PanelUI.mainView.addEventListener("ViewShowing", () =>
+      this._onPanelShowing(this.profilesButton, this.emptyProfilesButton)
     );
+
+    let fxaPanelView = PanelMultiView.getViewNode(document, "PanelUI-fxa");
+    fxaPanelView.addEventListener("ViewShowing", () =>
+      this._onPanelShowing(
+        this.fxaMenuProfilesButton,
+        this.fxaMenuEmptyProfilesButton
+      )
+    );
+
+    this.profilesButton.addEventListener("command", this.handleCommand);
+    this.emptyProfilesButton.addEventListener("command", this.handleCommand);
+
+    this.fxaMenuProfilesButton.addEventListener("command", this.handleCommand);
+    this.fxaMenuEmptyProfilesButton.addEventListener(
+      "command",
+      this.handleCommand
+    );
+
+    this.toggleProfileMenus(SelectableProfileService?.isEnabled);
+
+    if (SelectableProfileService) {
+      let listener = (event, isEnabled) => this.toggleProfileMenus(isEnabled);
+
+      SelectableProfileService.on("enableChanged", listener);
+      window.addEventListener("unload", () =>
+        SelectableProfileService.off("enableChanged", listener)
+      );
+    }
+  },
+
+  toggleProfileMenus(isEnabled) {
+    let profilesMenu = document.getElementById("profiles-menu");
+    profilesMenu.hidden = !isEnabled;
   },
 
   async _onPanelShowing(profilesButton, emptyProfilesButton) {
-    if (!this.PROFILES_ENABLED) {
-      profilesButton.hidden = true;
+    if (!SelectableProfileService?.isEnabled) {
       emptyProfilesButton.hidden = true;
+      profilesButton.hidden = true;
       return;
     }
-    profilesButton.addEventListener("command", this.handleCommand);
-    this.subview.addEventListener("command", this.handleCommand);
 
     // If the feature is preffed on, but we haven't created profiles yet, the
     // service will not be initialized.
@@ -124,12 +91,12 @@ var gProfiles = {
     if (profiles.length < 2) {
       profilesButton.hidden = true;
       emptyProfilesButton.hidden = false;
-      emptyProfilesButton.addEventListener("command", this.handleCommand);
       return;
     }
+
     emptyProfilesButton.hidden = true;
     profilesButton.hidden = false;
-    profilesButton.addEventListener("command", this.handleCommand);
+
     let { themeBg, themeFg } = SelectableProfileService.currentProfile.theme;
     profilesButton.style.setProperty("--appmenu-profiles-theme-bg", themeBg);
     profilesButton.style.setProperty("--appmenu-profiles-theme-fg", themeFg);
@@ -137,42 +104,9 @@ var gProfiles = {
       "label",
       SelectableProfileService.currentProfile.name
     );
-    let avatar = SelectableProfileService.currentProfile.avatar;
-    profilesButton.setAttribute(
-      "image",
-      `chrome://browser/content/profiles/assets/16_${avatar}.svg`
-    );
-  },
-
-  onAppMenuViewHiding() {
-    this.profilesButton.removeEventListener("command", this.handleCommand);
-    this.emptyProfilesButton.removeEventListener("command", this.handleCommand);
-
-    // If the user closes the app menu by opening the FxA menu, the FxA showing
-    // handler will run before this code runs. To avoid disconnecting the
-    // subview handlers in the FxA panel, bail out if the FxA panel is visible.
-    if (document.getElementById("PanelUI-fxa")?.getAttribute("visible")) {
-      return;
-    }
-    this.subview.removeEventListener("command", this.handleCommand);
-  },
-
-  onFxAMenuViewHiding() {
-    this.fxaMenuProfilesButton.removeEventListener(
-      "command",
-      this.handleCommand
-    );
-    this.fxaMenuEmptyProfilesButton.removeEventListener(
-      "command",
-      this.handleCommand
-    );
-
-    // If the app menu is already open, don't disconnect the subview listeners.
-    // (See related comment inside `onAppMenuViewHiding`.)
-    if (PanelUI.mainView.getAttribute("visible")) {
-      return;
-    }
-    this.subview.removeEventListener("command", this.handleCommand);
+    let avatarURL =
+      await SelectableProfileService.currentProfile.getAvatarURL(16);
+    profilesButton.setAttribute("image", avatarURL);
   },
 
   /**
@@ -180,51 +114,48 @@ var gProfiles = {
    */
   async onPopupShowing() {
     let menuPopup = document.getElementById("menu_ProfilesPopup");
-    while (menuPopup.hasChildNodes()) {
-      menuPopup.firstChild.remove();
-    }
-
     let profiles = await SelectableProfileService.getAllProfiles();
     let currentProfile = SelectableProfileService.currentProfile;
-
+    let insertionPoint = document.getElementById("menu_newProfile");
+    let existingItems = [
+      ...menuPopup.querySelectorAll(":scope > menuitem[profileid]"),
+    ];
     for (let profile of profiles) {
-      let menuitem = document.createXULElement("menuitem");
+      let menuitem = existingItems.shift();
+      let isNewItem = !menuitem;
+      if (isNewItem) {
+        menuitem = document.createXULElement("menuitem");
+        menuitem.classList.add("menuitem-iconic", "menuitem-iconic-profile");
+        menuitem.setAttribute("command", "Profiles:LaunchProfile");
+      }
       let { themeBg, themeFg } = profile.theme;
       menuitem.setAttribute("profileid", profile.id);
-      menuitem.setAttribute("command", "Profiles:LaunchProfile");
-      menuitem.setAttribute("label", profile.name);
+      menuitem.setAttribute("image", await profile.getAvatarURL(48));
       menuitem.style.setProperty("--menu-profiles-theme-bg", themeBg);
       menuitem.style.setProperty("--menu-profiles-theme-fg", themeFg);
-      menuitem.style.listStyleImage = `url(chrome://browser/content/profiles/assets/48_${profile.avatar}.svg)`;
-      menuitem.classList.add("menuitem-iconic", "menuitem-iconic-profile");
 
       if (profile.id === currentProfile.id) {
         menuitem.classList.add("current");
-        menuitem.setAttribute("type", "checkbox");
-        menuitem.setAttribute("checked", "true");
+        menuitem.setAttribute("data-l10n-id", "menu-profiles-current");
+        menuitem.setAttribute(
+          "data-l10n-args",
+          JSON.stringify({ profileName: profile.name })
+        );
+      } else {
+        menuitem.classList.remove("current");
+        menuitem.removeAttribute("data-l10n-id");
+        menuitem.removeAttribute("data-l10n-args");
+        menuitem.setAttribute("label", profile.name);
       }
 
-      menuPopup.appendChild(menuitem);
+      if (isNewItem) {
+        menuPopup.insertBefore(menuitem, insertionPoint);
+      }
     }
-
-    let newProfile = document.createXULElement("menuitem");
-    newProfile.id = "menu_newProfile";
-    newProfile.setAttribute("command", "Profiles:CreateProfile");
-    newProfile.setAttribute("data-l10n-id", "menu-profiles-new-profile");
-    menuPopup.appendChild(newProfile);
-
-    let separator = document.createXULElement("menuseparator");
-    separator.id = "profilesSeparator";
-    menuPopup.appendChild(separator);
-
-    let manageProfiles = document.createXULElement("menuitem");
-    manageProfiles.id = "menu_manageProfiles";
-    manageProfiles.setAttribute("command", "Profiles:ManageProfiles");
-    manageProfiles.setAttribute(
-      "data-l10n-id",
-      "menu-profiles-manage-profiles"
-    );
-    menuPopup.appendChild(manageProfiles);
+    // If there's any old item to remove, do so now.
+    for (let remaining of existingItems) {
+      remaining.remove();
+    }
   },
 
   manageProfiles() {
@@ -241,15 +172,14 @@ var gProfiles = {
     SelectableProfileService.createNewProfile();
   },
 
-  async updateView(target) {
-    await this.populateSubView();
+  updateView(target) {
+    this.populateSubView();
     PanelUI.showSubView("PanelUI-profiles", target);
   },
 
-  async updateFxAView() {
-    await this.populateSubView();
-    let fxaAnchor = document.getElementById("customizationui-widget-multiview");
-    PanelUI.showSubView("PanelUI-profiles", fxaAnchor);
+  updateFxAView(target) {
+    this.populateSubView();
+    PanelUI.showSubView("PanelUI-profiles", target);
   },
 
   launchProfile(aEvent) {
@@ -274,7 +204,7 @@ var gProfiles = {
       // deliberate fallthrough
       case "PanelUI-fxa-menu-profiles-button": {
         aEvent.stopPropagation();
-        this.updateFxAView();
+        this.updateFxAView(aEvent.target);
         break;
       }
       /* Subpanel events that may be triggered in FxA menu or app menu */
@@ -337,6 +267,7 @@ var gProfiles = {
       "aria-label",
       this.bundle.GetStringFromName("panel.back")
     );
+    backButton.style.fill = "var(--appmenu-profiles-theme-fg, currentColor)";
 
     let currentProfileCard = PanelMultiView.getViewNode(
       document,
@@ -359,6 +290,7 @@ var gProfiles = {
       editButton.hidden = true;
     } else {
       profilesHeader.style.backgroundColor = "var(--appmenu-profiles-theme-bg)";
+      profilesHeader.style.color = "var(--appmenu-profiles-theme-fg)";
       editButton.hidden = false;
     }
 
@@ -387,8 +319,7 @@ var gProfiles = {
         themeFg
       );
 
-      let avatar = currentProfile.avatar;
-      profileIconEl.style.listStyleImage = `url("chrome://browser/content/profiles/assets/80_${avatar}.svg")`;
+      profileIconEl.style.listStyleImage = `url(${await currentProfile.getAvatarURL(80)})`;
     }
 
     let subtitle = PanelMultiView.getViewNode(document, "profiles-subtitle");
@@ -410,10 +341,7 @@ var gProfiles = {
       let { themeFg, themeBg } = profile.theme;
       button.style.setProperty("--appmenu-profiles-theme-bg", themeBg);
       button.style.setProperty("--appmenu-profiles-theme-fg", themeFg);
-      button.setAttribute(
-        "image",
-        `chrome://browser/content/profiles/assets/16_${profile.avatar}.svg`
-      );
+      button.setAttribute("image", await profile.getAvatarURL(16));
 
       profilesList.appendChild(button);
     }

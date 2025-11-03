@@ -15,9 +15,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentHeight
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.Text
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -25,9 +25,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
 import mozilla.components.compose.base.Divider
-import mozilla.components.compose.base.annotation.LightDarkPreview
 import mozilla.components.concept.engine.translate.TranslationError
 import org.mozilla.fenix.R
 import org.mozilla.fenix.compose.InfoCard
@@ -36,6 +36,7 @@ import org.mozilla.fenix.compose.SwitchWithLabel
 import org.mozilla.fenix.compose.list.TextListItem
 import org.mozilla.fenix.theme.FirefoxTheme
 import java.util.Locale
+import mozilla.components.ui.icons.R as iconsR
 
 /**
  * Firefox Translation options bottom sheet dialog.
@@ -173,7 +174,7 @@ private fun TranslationOptionsDialogHeader(
             modifier = Modifier.size(24.dp),
         ) {
             Icon(
-                painter = painterResource(id = R.drawable.mozac_ic_back_24),
+                painter = painterResource(id = iconsR.drawable.mozac_ic_back_24),
                 contentDescription = stringResource(R.string.etp_back_button_content_description),
                 tint = FirefoxTheme.colors.iconPrimary,
             )
@@ -212,7 +213,7 @@ fun getTranslationOptionsList(): List<TranslationSwitchItem> {
                 type = TranslationPageSettingsOption.AlwaysTranslateLanguage(),
                 textLabel = stringResource(
                     id = R.string.translation_option_bottom_sheet_always_translate_in_language,
-                    formatArgs = arrayOf(Locale("es").displayName),
+                    formatArgs = arrayOf(Locale.Builder().setLanguage("es").build().displayName),
                 ),
                 isChecked = false,
                 isEnabled = true,
@@ -224,7 +225,7 @@ fun getTranslationOptionsList(): List<TranslationSwitchItem> {
                 type = TranslationPageSettingsOption.NeverTranslateLanguage(),
                 textLabel = stringResource(
                     id = R.string.translation_option_bottom_sheet_never_translate_in_language,
-                    formatArgs = arrayOf(Locale("es").displayName),
+                    formatArgs = arrayOf(Locale.Builder().setLanguage("es").build().displayName),
                 ),
                 isChecked = true,
                 isEnabled = true,
@@ -244,7 +245,7 @@ fun getTranslationOptionsList(): List<TranslationSwitchItem> {
 }
 
 @Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun TranslationSettingsPreview() {
     FirefoxTheme {
         Column(

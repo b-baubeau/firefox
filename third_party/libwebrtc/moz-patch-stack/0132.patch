@@ -1,23 +1,23 @@
 From: Michael Froman <mfroman@mozilla.com>
-Date: Tue, 15 Oct 2024 16:13:00 -0500
-Subject: Bug 1924098 - (fix-4e41db264b) our base-toolchains builds need the
- struct name to build
+Date: Wed, 5 Feb 2025 18:03:00 +0000
+Subject: Bug 1942171 - add builtin_audio_processing_builder to the libwebrtc
+ build. r=pehrsons,webrtc-reviewers
 
-Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/479c6364706093d4a863c3514a1031ee4783fb59
+Differential Revision: https://phabricator.services.mozilla.com/D234594
+Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/27c29807e6f46562d2b6bae4b7b06a5966290afe
 ---
- call/flexfec_receive_stream_impl.cc | 2 +-
- 1 file changed, 1 insertion(+), 1 deletion(-)
+ BUILD.gn | 1 +
+ 1 file changed, 1 insertion(+)
 
-diff --git a/call/flexfec_receive_stream_impl.cc b/call/flexfec_receive_stream_impl.cc
-index bb4122a83f..c70db3d528 100644
---- a/call/flexfec_receive_stream_impl.cc
-+++ b/call/flexfec_receive_stream_impl.cc
-@@ -114,7 +114,7 @@ FlexfecReceiveStreamImpl::FlexfecReceiveStreamImpl(
-                                            recovered_packet_receiver)),
-       rtp_receive_statistics_(ReceiveStatistics::Create(&env.clock())),
-       rtp_rtcp_(env,
--                {.audio = false,
-+                RtpRtcpInterface::Configuration{.audio = false,
-                  .receiver_only = true,
-                  .receive_statistics = rtp_receive_statistics_.get(),
-                  .outgoing_transport = config.rtcp_send_transport,
+diff --git a/BUILD.gn b/BUILD.gn
+index e9329d7cbe..f9e571a1f2 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -619,6 +619,7 @@ if (!build_with_chromium) {
+ 
+     if (build_with_mozilla) {
+       deps += [
++        "api/audio:builtin_audio_processing_builder",
+         "api/environment:environment_factory",
+         "api/video:video_frame",
+         "api/video:video_rtp_headers",

@@ -2,10 +2,21 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-// Basic tests for the quick suggest provider using the remote settings source.
-// See also test_quicksuggest_merino.js.
+// Tests for AMP and Wikipedia suggestions and some aspects of the Suggest
+// urlbar provider that aren't tested elsewhere. See also
+// `test_quicksuggest_merino.js`.
 
 "use strict";
+
+ChromeUtils.defineESModuleGetters(this, {
+  AmpMatchingStrategy:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustSuggest.sys.mjs",
+  AmpSuggestions: "resource:///modules/urlbar/private/AmpSuggestions.sys.mjs",
+  SuggestBackendRust:
+    "resource:///modules/urlbar/private/SuggestBackendRust.sys.mjs",
+  SuggestionProvider:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustSuggest.sys.mjs",
+});
 
 const SPONSORED_SEARCH_STRING = "amp";
 const NONSPONSORED_SEARCH_STRING = "wikipedia";
@@ -17,7 +28,7 @@ const PREFIX_SUGGESTIONS_STRIPPED_URL = "example.com/prefix-test";
 
 const ONE_CHAR_SEARCH_STRINGS = ["x", "x ", " x", " x "];
 
-const { TIMESTAMP_TEMPLATE, TIMESTAMP_LENGTH } = QuickSuggest;
+const { TIMESTAMP_TEMPLATE, TIMESTAMP_LENGTH } = AmpSuggestions;
 const TIMESTAMP_SEARCH_STRING = "timestamp";
 const TIMESTAMP_SUGGESTION_URL = `http://example.com/timestamp-${TIMESTAMP_TEMPLATE}`;
 const TIMESTAMP_SUGGESTION_CLICK_URL = `http://click.reporting.test.com/timestamp-${TIMESTAMP_TEMPLATE}-foo`;
@@ -40,17 +51,20 @@ const REMOTE_SETTINGS_RESULTS = [
     url: "http://" + PREFIX_SUGGESTIONS_STRIPPED_URL,
     title: "HTTP Suggestion",
     keywords: [HTTP_SEARCH_STRING],
+    full_keywords: [[HTTP_SEARCH_STRING, 1]],
     click_url: "http://example.com/http-click",
     impression_url: "http://example.com/http-impression",
     advertiser: "HttpAdvertiser",
     iab_category: "22 - Shopping",
     icon: "1234",
+    serp_categories: [2],
   },
   {
     id: 4,
     url: "https://" + PREFIX_SUGGESTIONS_STRIPPED_URL,
     title: "https suggestion",
     keywords: [HTTPS_SEARCH_STRING],
+    full_keywords: [[HTTPS_SEARCH_STRING, 1]],
     click_url: "http://click.reporting.test.com/prefix",
     impression_url: "http://impression.reporting.test.com/prefix",
     advertiser: "TestAdvertiserPrefix",
@@ -62,6 +76,7 @@ const REMOTE_SETTINGS_RESULTS = [
     url: TIMESTAMP_SUGGESTION_URL,
     title: "Timestamp suggestion",
     keywords: [TIMESTAMP_SEARCH_STRING],
+    full_keywords: [[TIMESTAMP_SEARCH_STRING, 1]],
     click_url: TIMESTAMP_SUGGESTION_CLICK_URL,
     impression_url: "http://impression.reporting.test.com/timestamp",
     advertiser: "TestAdvertiserTimestamp",
@@ -82,6 +97,10 @@ const REMOTE_SETTINGS_RESULTS = [
       "amp full keyword",
       "xyz",
     ],
+    full_keywords: [
+      ["amp full keyword", 5],
+      ["xyz", 1],
+    ],
     title: "AMP suggestion with full keyword and prefix keywords",
     url: "https://example.com/amp-full-keyword",
   }),
@@ -93,9 +112,40 @@ const REMOTE_SETTINGS_RESULTS = [
       "wikipedia full keywor",
       "wikipedia full keyword",
     ],
+    full_keywords: [["wikipedia full keyword", 5]],
     title: "Wikipedia suggestion with full keyword and prefix keywords",
     url: "https://example.com/wikipedia-full-keyword",
   }),
+];
+
+const MERINO_SUGGESTIONS = [
+  {
+    title: "Amp Suggestion",
+    url: "https://example.com/amp",
+    provider: "adm",
+    is_sponsored: true,
+    score: 0.31,
+    icon: "https://example.com/amp-icon",
+    iab_category: "22 - Shopping",
+    block_id: 1,
+    full_keyword: "amp",
+    advertiser: "Amp",
+    impression_url: "https://example.com/amp-impression",
+    click_url: "https://example.com/amp-click",
+  },
+  {
+    title: "Wikipedia Suggestion",
+    url: "https://example.com/wikipedia",
+    is_sponsored: false,
+    score: 0.23,
+    description: "description",
+    icon: "https://example.com/wikipedia-icon",
+    full_keyword: "wikipedia",
+    advertiser: "dynamic-wikipedia",
+    block_id: 0,
+    provider: "wikipedia",
+    categories: [6], // Education
+  },
 ];
 
 let gMaxResultsSuggestionsCount;
@@ -120,6 +170,8 @@ function expectedHttpResult() {
     clickUrl: suggestion.click_url,
     blockId: suggestion.id,
     advertiser: suggestion.advertiser,
+    categories: suggestion.serp_categories,
+    suggestedIndex: -1,
   });
 }
 
@@ -134,6 +186,7 @@ function expectedHttpsResult() {
     clickUrl: suggestion.click_url,
     blockId: suggestion.id,
     advertiser: suggestion.advertiser,
+    suggestedIndex: -1,
   });
 }
 
@@ -160,48 +213,49 @@ add_setup(async function init() {
     Ci.nsISearchService.CHANGE_REASON_UNKNOWN
   );
 
-  UrlbarPrefs.set("scotchBonnet.enableOverride", false);
+  UrlbarPrefs.set("quicksuggest.ampTopPickCharThreshold", 0);
 
-  const testDataTypeResults = [
-    Object.assign({}, REMOTE_SETTINGS_RESULTS[0], { title: "test-data-type" }),
-  ];
-
-  await QuickSuggestTestUtils.ensureQuickSuggestInit({
-    remoteSettingsRecords: [
-      {
-        type: "data",
-        attachment: REMOTE_SETTINGS_RESULTS,
-      },
-      {
-        type: "test-data-type",
-        attachment: testDataTypeResults,
-      },
-    ],
-  });
+  await QuickSuggestTestUtils.ensureQuickSuggestInit();
+  await resetRemoteSettingsData();
 });
 
-add_task(async function telemetryType_sponsored() {
+add_task(async function offline_telemetryType_amp() {
   Assert.equal(
-    QuickSuggest.getFeature("AdmWikipedia").getSuggestionTelemetryType({
-      is_sponsored: true,
+    QuickSuggest.getFeature("AmpSuggestions").getSuggestionTelemetryType({
+      source: "rust",
     }),
     "adm_sponsored",
     "Telemetry type should be 'adm_sponsored'"
   );
 });
 
-add_task(async function telemetryType_nonsponsored() {
+add_task(async function offline_telemetryType_wikipedia() {
   Assert.equal(
-    QuickSuggest.getFeature("AdmWikipedia").getSuggestionTelemetryType({
-      is_sponsored: false,
+    QuickSuggest.getFeature("WikipediaSuggestions").getSuggestionTelemetryType({
+      source: "rust",
     }),
     "adm_nonsponsored",
     "Telemetry type should be 'adm_nonsponsored'"
   );
+});
+
+add_task(async function online_telemetryType_amp() {
   Assert.equal(
-    QuickSuggest.getFeature("AdmWikipedia").getSuggestionTelemetryType({}),
-    "adm_nonsponsored",
-    "Telemetry type should be 'adm_nonsponsored' if `is_sponsored` not defined"
+    QuickSuggest.getFeature("AmpSuggestions").getSuggestionTelemetryType({
+      source: "merino",
+    }),
+    "adm_sponsored",
+    "Telemetry type should be 'adm_sponsored'"
+  );
+});
+
+add_task(async function online_telemetryType_wikipedia() {
+  Assert.equal(
+    QuickSuggest.getFeature("WikipediaSuggestions").getSuggestionTelemetryType({
+      source: "merino",
+    }),
+    "wikipedia",
+    "Telemetry type should be 'wikipedia'"
   );
 });
 
@@ -262,7 +316,7 @@ add_task(async function sponsoredOnly_sponsored() {
   });
   await check_results({
     context,
-    matches: [QuickSuggestTestUtils.ampResult()],
+    matches: [QuickSuggestTestUtils.ampResult({ suggestedIndex: -1 })],
   });
 
   // The title should include the full keyword and em dash, and the part of the
@@ -307,7 +361,7 @@ add_task(async function both_sponsored() {
   });
   await check_results({
     context,
-    matches: [QuickSuggestTestUtils.ampResult()],
+    matches: [QuickSuggestTestUtils.ampResult({ suggestedIndex: -1 })],
   });
 });
 
@@ -380,7 +434,7 @@ add_task(async function caseInsensitiveAndLeadingSpaces() {
   });
   await check_results({
     context,
-    matches: [QuickSuggestTestUtils.ampResult()],
+    matches: [QuickSuggestTestUtils.ampResult({ suggestedIndex: -1 })],
   });
 });
 
@@ -405,7 +459,9 @@ add_task(async function emptySearchStringsAndSpaces() {
       matches: [],
     });
     Assert.ok(
-      !UrlbarProviderQuickSuggest.isActive(context),
+      !(await UrlbarProvidersManager.getProvider(
+        UrlbarProviderQuickSuggest.name
+      ).isActive(context)),
       "Provider should not be active for search string: " + msg
     );
   }
@@ -701,6 +757,7 @@ add_task(async function maxResults() {
         keyword: "maxresults",
         title: "maxresults 0",
         url: "https://example.com/maxresults/0",
+        suggestedIndex: -1,
       }),
     ],
   });
@@ -736,6 +793,7 @@ add_task(async function manySuggestResults_visible() {
         keyword: "maxresults",
         title: "maxresults 0",
         url: "https://example.com/maxresults/0",
+        suggestedIndex: -1,
       }),
     ],
     expectedOtherResultsCount: UrlbarPrefs.get("maxRichResults") - 1,
@@ -761,6 +819,7 @@ add_task(async function manySuggestResults_hiddenExposures() {
         keyword: "maxresults",
         title: "maxresults " + index,
         url: "https://example.com/maxresults/" + index,
+        suggestedIndex: -1,
       }),
       exposureTelemetry: UrlbarUtils.EXPOSURE_TELEMETRY.HIDDEN,
     });
@@ -821,8 +880,8 @@ async function doManySuggestResultsTest({
       isPrivate: false,
     }),
     matches: [
-      ...expectedSuggestResults,
       ...otherResults.slice(0, expectedOtherResultsCount),
+      ...expectedSuggestResults,
     ],
   });
 
@@ -1084,10 +1143,11 @@ add_task(async function dedupeAgainstURL_timestamps() {
     "Found the expected number of results"
   );
 
-  function getPayload(result, keysToIgnore = []) {
+  function getPayload(result, { ignore = [] } = {}) {
+    ignore.push("suggestionObject");
     let payload = {};
     for (let [key, value] of Object.entries(result.payload)) {
-      if (value !== undefined && !keysToIgnore.includes(key)) {
+      if (value !== undefined && !ignore.includes(key)) {
         payload[key] = value;
       }
     }
@@ -1124,8 +1184,8 @@ add_task(async function dedupeAgainstURL_timestamps() {
     // Check payloads except for the quick suggest.
     if (i != QUICK_SUGGEST_INDEX) {
       Assert.deepEqual(
-        getPayload(context.results[i], ["lastVisit"]),
-        getPayload(expectedResults[i], ["lastVisit"]),
+        getPayload(context.results[i], { ignore: ["frecency", "lastVisit"] }),
+        getPayload(expectedResults[i], { ignore: ["frecency", "lastVisit"] }),
         "Payload at index " + i
       );
     }
@@ -1134,15 +1194,10 @@ add_task(async function dedupeAgainstURL_timestamps() {
   // Check the quick suggest's payload excluding the timestamp-related
   // properties.
   let actualQuickSuggest = context.results[QUICK_SUGGEST_INDEX];
-  let timestampKeys = [
-    "displayUrl",
-    "sponsoredClickUrl",
-    "url",
-    "urlTimestampIndex",
-  ];
+  let ignore = ["displayUrl", "sponsoredClickUrl", "url", "urlTimestampIndex"];
   Assert.deepEqual(
-    getPayload(actualQuickSuggest, timestampKeys),
-    getPayload(expectedQuickSuggest, timestampKeys),
+    getPayload(actualQuickSuggest, { ignore }),
+    getPayload(expectedQuickSuggest, { ignore }),
     "Quick suggest payload excluding timestamp-related keys"
   );
 
@@ -1161,164 +1216,18 @@ add_task(async function dedupeAgainstURL_timestamps() {
   await PlacesUtils.history.clear();
 });
 
-// Tests the API for blocking suggestions and the backing pref.
-add_task(async function blockedSuggestionsAPI() {
-  // Start with no blocked suggestions.
-  await QuickSuggest.blockedSuggestions.clear();
-  Assert.equal(
-    QuickSuggest.blockedSuggestions._test_digests.size,
-    0,
-    "blockedSuggestions._test_digests is empty"
-  );
-  Assert.equal(
-    UrlbarPrefs.get("quicksuggest.blockedDigests"),
-    "",
-    "quicksuggest.blockedDigests is an empty string"
-  );
-
-  // Make some URLs.
-  let urls = [];
-  for (let i = 0; i < 3; i++) {
-    urls.push("http://example.com/" + i);
-  }
-
-  // Block each URL in turn and make sure previously blocked URLs are still
-  // blocked and the remaining URLs are not blocked.
-  for (let i = 0; i < urls.length; i++) {
-    await QuickSuggest.blockedSuggestions.add(urls[i]);
-    for (let j = 0; j < urls.length; j++) {
-      Assert.equal(
-        await QuickSuggest.blockedSuggestions.has(urls[j]),
-        j <= i,
-        `Suggestion at index ${j} is blocked or not as expected`
-      );
-    }
-  }
-
-  // Make sure all URLs are blocked for good measure.
-  for (let url of urls) {
-    Assert.ok(
-      await QuickSuggest.blockedSuggestions.has(url),
-      `Suggestion is blocked: ${url}`
-    );
-  }
-
-  // Check `blockedSuggestions._test_digests` and `quicksuggest.blockedDigests`.
-  Assert.equal(
-    QuickSuggest.blockedSuggestions._test_digests.size,
-    urls.length,
-    "blockedSuggestions._test_digests has correct size"
-  );
-  let array = JSON.parse(UrlbarPrefs.get("quicksuggest.blockedDigests"));
-  Assert.ok(Array.isArray(array), "Parsed value of pref is an array");
-  Assert.equal(array.length, urls.length, "Array has correct length");
-
-  // Write some junk to `quicksuggest.blockedDigests`.
-  // `blockedSuggestions._test_digests` should not be changed and all previously
-  // blocked URLs should remain blocked.
-  UrlbarPrefs.set("quicksuggest.blockedDigests", "not a json array");
-  await QuickSuggest.blockedSuggestions._test_readyPromise;
-  for (let url of urls) {
-    Assert.ok(
-      await QuickSuggest.blockedSuggestions.has(url),
-      `Suggestion remains blocked: ${url}`
-    );
-  }
-  Assert.equal(
-    QuickSuggest.blockedSuggestions._test_digests.size,
-    urls.length,
-    "blockedSuggestions._test_digests still has correct size"
-  );
-
-  // Block a new URL. All URLs should remain blocked and the pref should be
-  // updated.
-  let newURL = "http://example.com/new-block";
-  await QuickSuggest.blockedSuggestions.add(newURL);
-  urls.push(newURL);
-  for (let url of urls) {
-    Assert.ok(
-      await QuickSuggest.blockedSuggestions.has(url),
-      `Suggestion is blocked: ${url}`
-    );
-  }
-  Assert.equal(
-    QuickSuggest.blockedSuggestions._test_digests.size,
-    urls.length,
-    "blockedSuggestions._test_digests has correct size"
-  );
-  array = JSON.parse(UrlbarPrefs.get("quicksuggest.blockedDigests"));
-  Assert.ok(Array.isArray(array), "Parsed value of pref is an array");
-  Assert.equal(array.length, urls.length, "Array has correct length");
-
-  // Add a new URL digest directly to the JSON'ed array in the pref.
-  newURL = "http://example.com/direct-to-pref";
-  urls.push(newURL);
-  array = JSON.parse(UrlbarPrefs.get("quicksuggest.blockedDigests"));
-  array.push(await QuickSuggest.blockedSuggestions._test_getDigest(newURL));
-  UrlbarPrefs.set("quicksuggest.blockedDigests", JSON.stringify(array));
-  await QuickSuggest.blockedSuggestions._test_readyPromise;
-
-  // All URLs should remain blocked and the new URL should be blocked.
-  for (let url of urls) {
-    Assert.ok(
-      await QuickSuggest.blockedSuggestions.has(url),
-      `Suggestion is blocked: ${url}`
-    );
-  }
-  Assert.equal(
-    QuickSuggest.blockedSuggestions._test_digests.size,
-    urls.length,
-    "blockedSuggestions._test_digests has correct size"
-  );
-
-  // Clear the pref. All URLs should be unblocked.
-  UrlbarPrefs.clear("quicksuggest.blockedDigests");
-  await QuickSuggest.blockedSuggestions._test_readyPromise;
-  for (let url of urls) {
-    Assert.ok(
-      !(await QuickSuggest.blockedSuggestions.has(url)),
-      `Suggestion is no longer blocked: ${url}`
-    );
-  }
-  Assert.equal(
-    QuickSuggest.blockedSuggestions._test_digests.size,
-    0,
-    "blockedSuggestions._test_digests is now empty"
-  );
-
-  // Block all the URLs again and test `blockedSuggestions.clear()`.
-  for (let url of urls) {
-    await QuickSuggest.blockedSuggestions.add(url);
-  }
-  for (let url of urls) {
-    Assert.ok(
-      await QuickSuggest.blockedSuggestions.has(url),
-      `Suggestion is blocked: ${url}`
-    );
-  }
-  await QuickSuggest.blockedSuggestions.clear();
-  for (let url of urls) {
-    Assert.ok(
-      !(await QuickSuggest.blockedSuggestions.has(url)),
-      `Suggestion is no longer blocked: ${url}`
-    );
-  }
-  Assert.equal(
-    QuickSuggest.blockedSuggestions._test_digests.size,
-    0,
-    "blockedSuggestions._test_digests is now empty"
-  );
-});
-
-// Tests blocking real `UrlbarResult`s.
-add_task(async function block() {
+// Tests `UrlbarResult` dismissal.
+add_task(async function dismissResult() {
   UrlbarPrefs.set("suggest.quicksuggest.nonsponsored", true);
   UrlbarPrefs.set("suggest.quicksuggest.sponsored", true);
   await QuickSuggestTestUtils.forceSync();
 
   let tests = [
     // [suggestion, expected result]
-    [REMOTE_SETTINGS_RESULTS[0], QuickSuggestTestUtils.ampResult()],
+    [
+      REMOTE_SETTINGS_RESULTS[0],
+      QuickSuggestTestUtils.ampResult({ suggestedIndex: -1 }),
+    ],
     [REMOTE_SETTINGS_RESULTS[1], QuickSuggestTestUtils.wikipediaResult()],
     [REMOTE_SETTINGS_RESULTS[2], expectedHttpResult()],
     [REMOTE_SETTINGS_RESULTS[3], expectedHttpsResult()],
@@ -1337,8 +1246,16 @@ add_task(async function block() {
       matches: [expectedResult],
     });
 
-    // Block it.
-    await QuickSuggest.blockedSuggestions.add(context.results[0].payload.url);
+    // Dismiss it.
+    await QuickSuggest.dismissResult(context.results[0]);
+    Assert.ok(
+      await QuickSuggest.isResultDismissed(context.results[0]),
+      "isResultDismissed should return true"
+    );
+    Assert.ok(
+      await QuickSuggest.canClearDismissedSuggestions(),
+      "canClearDismissedSuggestions should return true"
+    );
 
     // Do another search. The result shouldn't be added.
     await check_results({
@@ -1349,12 +1266,20 @@ add_task(async function block() {
       matches: [],
     });
 
-    await QuickSuggest.blockedSuggestions.clear();
+    await QuickSuggest.clearDismissedSuggestions();
+    Assert.ok(
+      !(await QuickSuggest.isResultDismissed(context.results[0])),
+      "isResultDismissed should return false"
+    );
+    Assert.ok(
+      !(await QuickSuggest.canClearDismissedSuggestions()),
+      "canClearDismissedSuggestions should return false"
+    );
   }
 });
 
-// Tests blocking a real `UrlbarResult` whose URL has a timestamp template.
-add_task(async function block_timestamp() {
+// Tests dismissing a `UrlbarResult` whose URL has a timestamp template.
+add_task(async function dismissResultWithTimestamp() {
   UrlbarPrefs.set("suggest.quicksuggest.sponsored", true);
   UrlbarPrefs.set("suggest.quicksuggest.nonsponsored", true);
   await QuickSuggestTestUtils.forceSync();
@@ -1383,8 +1308,16 @@ add_task(async function block_timestamp() {
     "The actual result's originalUrl should be the raw suggestion URL with a timestamp template"
   );
 
-  // Block the result.
-  await QuickSuggest.blockedSuggestions.add(result.payload.originalUrl);
+  // Dismiss the result.
+  await QuickSuggest.dismissResult(result);
+  Assert.ok(
+    await QuickSuggest.isResultDismissed(result),
+    "isResultDismissed should return true"
+  );
+  Assert.ok(
+    await QuickSuggest.canClearDismissedSuggestions(),
+    "canClearDismissedSuggestions should return true"
+  );
 
   // Do another search. The result shouldn't be added.
   await check_results({
@@ -1394,7 +1327,16 @@ add_task(async function block_timestamp() {
     }),
     matches: [],
   });
-  await QuickSuggest.blockedSuggestions.clear();
+
+  await QuickSuggest.clearDismissedSuggestions();
+  Assert.ok(
+    !(await QuickSuggest.isResultDismissed(context.results[0])),
+    "isResultDismissed should return false"
+  );
+  Assert.ok(
+    !(await QuickSuggest.canClearDismissedSuggestions()),
+    "canClearDismissedSuggestions should return false"
+  );
 });
 
 add_task(async function sponsoredPriority_normal() {
@@ -1423,17 +1365,6 @@ add_task(async function sponsoredPriority_sponsoredIndex() {
   });
 });
 
-add_task(async function sponsoredPriority_position() {
-  await doSponsoredPriorityTest({
-    nimbusSettings: { quickSuggestAllowPositionInSuggestions: true },
-    searchWord: SPONSORED_SEARCH_STRING,
-    remoteSettingsData: [
-      Object.assign({}, REMOTE_SETTINGS_RESULTS[0], { position: 2 }),
-    ],
-    expectedMatches: [expectedSponsoredPriorityResult()],
-  });
-});
-
 async function doSponsoredPriorityTest({
   remoteSettingsConfig = {},
   nimbusSettings = {},
@@ -1450,12 +1381,7 @@ async function doSponsoredPriorityTest({
     quickSuggestSponsoredPriority: true,
   });
 
-  await QuickSuggestTestUtils.setRemoteSettingsRecords([
-    {
-      type: "data",
-      attachment: remoteSettingsData,
-    },
-  ]);
+  await resetRemoteSettingsData(remoteSettingsData);
   await QuickSuggestTestUtils.setConfig(remoteSettingsConfig);
 
   await check_results({
@@ -1467,6 +1393,8 @@ async function doSponsoredPriorityTest({
   });
 
   await cleanUpNimbusEnable();
+  await resetRemoteSettingsData();
+  await QuickSuggestTestUtils.setConfig(QuickSuggestTestUtils.DEFAULT_CONFIG);
 }
 
 // When a Suggest best match and a tab-to-search (TTS) are shown in the same
@@ -1478,6 +1406,7 @@ add_task(async function tabToSearch() {
   // have the same behavior.
   UrlbarPrefs.set("suggest.quicksuggest.sponsored", true);
   await QuickSuggestTestUtils.forceSync();
+  UrlbarPrefs.set("suggest.quickactions", false);
 
   Services.prefs.setBoolPref(
     "browser.urlbar.quicksuggest.sponsoredPriority",
@@ -1527,7 +1456,7 @@ add_task(async function tabToSearch() {
         ),
         providesSearchMode: true,
         query: "",
-        providerName: "TabToSearch",
+        providerName: "UrlbarProviderTabToSearch",
         satisfiesAutofillThreshold: true,
       }),
       // Suggest best match
@@ -1544,12 +1473,15 @@ add_task(async function tabToSearch() {
   await extension.unload();
 
   UrlbarPrefs.clear("tabToSearch.onboard.interactionsLeft");
+  UrlbarPrefs.clear("suggest.quickactions");
   Services.prefs.clearUserPref("browser.search.suggest.enabled");
   Services.prefs.clearUserPref("browser.urlbar.quicksuggest.sponsoredPriority");
 });
 
-// `suggestion.position` should be ignored when the suggestion is a best match.
-add_task(async function position() {
+// When a Suggest best match and a global action are shown in the same
+// search, both will have a `suggestedIndex` value of 1. The global action should
+// appear first.
+add_task(async function globalAction() {
   // We'll use a sponsored priority result as the best match result. Different
   // types of Suggest results can appear as best matches, and they all should
   // have the same behavior.
@@ -1561,42 +1493,29 @@ add_task(async function position() {
     true
   );
 
-  // Disable search suggestions so we don't hit the network.
+  // Disable search suggestions so we don't need to expect them below.
   Services.prefs.setBoolPref("browser.search.suggest.enabled", false);
 
-  // Set the remote settings data with a suggestion containing a position.
-  UrlbarPrefs.set("quicksuggest.allowPositionInSuggestions", true);
-  await QuickSuggestTestUtils.setRemoteSettingsRecords([
+  // Set prefs to prevent quick actions onboarding label from showing.
+  UrlbarPrefs.set("quickactions.timesToShowOnboardingLabel", 3);
+  UrlbarPrefs.set("quickactions.timesShownOnboardingLabel", 3);
+
+  let engineURL = `https://example.com/`;
+  let extension = await SearchTestUtils.installSearchExtension(
     {
-      type: "data",
-      attachment: [
-        {
-          ...REMOTE_SETTINGS_RESULTS[0],
-          position: 9,
-        },
-      ],
+      name: "Amp",
+      search_url: engineURL,
     },
-  ]);
+    { skipUnload: true }
+  );
+  let engine = Services.search.getEngineByName("Amp");
+
+  await PlacesTestUtils.addVisits(engineURL);
 
   let context = createContext(SPONSORED_SEARCH_STRING, {
     isPrivate: false,
   });
 
-  // Add some visits to fill up the view.
-  let maxResultCount = UrlbarPrefs.get("maxRichResults");
-  let visitResults = [];
-  for (let i = 0; i < maxResultCount; i++) {
-    let url = `http://example.com/${SPONSORED_SEARCH_STRING}-${i}`;
-    await PlacesTestUtils.addVisits(url);
-    visitResults.unshift(
-      makeVisitResult(context, {
-        uri: url,
-        title: `test visit for ${url}`,
-      })
-    );
-  }
-
-  // Do a search.
   await check_results({
     context,
     matches: [
@@ -1606,22 +1525,38 @@ add_task(async function position() {
         engineIconUri: await Services.search.defaultEngine.getIconURL(),
         heuristic: true,
       }),
-      // best match whose backing suggestion has a `position`
+
+      // "Search with engine" global action.
+      makeGlobalActionsResult({
+        actionsResults: [
+          {
+            providerName: "ActionsProviderContextualSearch",
+          },
+        ],
+        providesSearchMode: true,
+        engine: engine.name,
+        query: "",
+        input: "",
+        inputLength: context.searchString.length,
+        showOnboardingLabel: false,
+      }),
+
+      // Suggest best match
       expectedSponsoredPriorityResult(),
-      // visits
-      ...visitResults.slice(0, maxResultCount - 2),
+
+      // visit
+      makeVisitResult(context, {
+        uri: engineURL,
+        title: `test visit for ${engineURL}`,
+      }),
     ],
   });
 
   await cleanupPlaces();
-  await QuickSuggestTestUtils.setRemoteSettingsRecords([
-    {
-      type: "data",
-      attachment: REMOTE_SETTINGS_RESULTS,
-    },
-  ]);
+  await extension.unload();
 
-  UrlbarPrefs.clear("quicksuggest.allowPositionInSuggestions");
+  UrlbarPrefs.clear("quickactions.timesToShowOnboardingLabel");
+  UrlbarPrefs.clear("quickactions.timesShownOnboardingLabel");
   Services.prefs.clearUserPref("browser.search.suggest.enabled");
   Services.prefs.clearUserPref("browser.urlbar.quicksuggest.sponsoredPriority");
 });
@@ -1694,6 +1629,7 @@ add_task(async function keywordLengthThreshold() {
               title: "Suggestion with 1-char keyword",
               url: "http://example.com/1-char-keyword",
               originalUrl: "http://example.com/1-char-keyword",
+              suggestedIndex: -1,
             }),
           ],
     });
@@ -1799,6 +1735,7 @@ add_task(async function ampTopPickCharThreshold() {
         });
       } else {
         expectedResult = QuickSuggestTestUtils.ampResult({
+          suggestedIndex: -1,
           keyword,
           fullKeyword,
           title: "AMP suggestion with full keyword and prefix keywords",
@@ -1861,6 +1798,7 @@ add_task(async function ampTopPickCharThreshold_zero() {
         fullKeyword,
         title: "AMP suggestion with full keyword and prefix keywords",
         url: "https://example.com/amp-full-keyword",
+        suggestedIndex: -1,
       });
     }
 
@@ -1875,3 +1813,587 @@ add_task(async function ampTopPickCharThreshold_zero() {
 
   UrlbarPrefs.clear("quicksuggest.ampTopPickCharThreshold");
 });
+
+// Tests `ampMatchingStrategy`.
+add_task(async function ampMatchingStrategy() {
+  UrlbarPrefs.set("suggest.quicksuggest.nonsponsored", false);
+  UrlbarPrefs.set("suggest.quicksuggest.sponsored", true);
+  await QuickSuggestTestUtils.forceSync();
+
+  // Test each strategy in `AmpMatchingStrategy`. There are only a few.
+  for (let [key, value] of Object.entries(AmpMatchingStrategy)) {
+    await doAmpMatchingStrategyTest({ key, value });
+
+    // Reset back to the default strategy just to make sure that works.
+    await doAmpMatchingStrategyTest({
+      key: "(default)",
+      value: 0,
+    });
+  }
+
+  // Test an invalid strategy integer value. The default strategy should
+  // actually be used. First we need to set a valid non-default strategy.
+  await doAmpMatchingStrategyTest({
+    key: "FTS_AGAINST_TITLE",
+    value: AmpMatchingStrategy.FTS_AGAINST_TITLE,
+  });
+  await doAmpMatchingStrategyTest({
+    key: "(invalid)",
+    value: 99,
+    expectedStrategy: 0,
+  });
+
+  Services.prefs.clearUserPref(
+    "browser.urlbar.quicksuggest.ampMatchingStrategy"
+  );
+  await QuickSuggestTestUtils.forceSync();
+});
+
+async function doAmpMatchingStrategyTest({
+  key,
+  value,
+  expectedStrategy = value,
+}) {
+  info("Doing ampMatchingStrategy test: " + JSON.stringify({ key, value }));
+
+  let sandbox = sinon.createSandbox();
+  let ingestSpy = sandbox.spy(QuickSuggest.rustBackend._test_store, "ingest");
+
+  // Set the strategy. It should trigger ingest. (Assuming it's different from
+  // the current strategy. If it's not, ingest won't happen.)
+  Services.prefs.setIntPref(
+    "browser.urlbar.quicksuggest.ampMatchingStrategy",
+    value
+  );
+
+  let ingestCall = await TestUtils.waitForCondition(() => {
+    return ingestSpy.getCalls().find(call => {
+      let ingestConstraints = call.args[0];
+      return ingestConstraints?.providers[0] == SuggestionProvider.AMP;
+    });
+  }, "Waiting for ingest() to be called with Amp provider");
+
+  // Check the provider constraints in the ingest constraints.
+  let { providerConstraints } = ingestCall.args[0];
+  if (!expectedStrategy) {
+    Assert.ok(
+      !providerConstraints,
+      "ingest() should not have been called with provider constraints"
+    );
+  } else {
+    Assert.ok(
+      providerConstraints,
+      "ingest() should have been called with provider constraints"
+    );
+    Assert.strictEqual(
+      providerConstraints.ampAlternativeMatching,
+      expectedStrategy,
+      "ampAlternativeMatching should have been set"
+    );
+  }
+
+  // Now do a query to make sure it also uses the correct provider constraints.
+  // No need to use `check_results()`. We only need to trigger a query, and
+  // checking the right results unnecessarily complicates things.
+  let querySpy = sandbox.spy(
+    QuickSuggest.rustBackend._test_store,
+    "queryWithMetrics"
+  );
+
+  let controller = UrlbarTestUtils.newMockController();
+  await controller.startQuery(
+    createContext(SPONSORED_SEARCH_STRING, {
+      providers: [UrlbarProviderQuickSuggest.name],
+      isPrivate: false,
+    })
+  );
+
+  let queryCalls = querySpy.getCalls();
+  Assert.equal(queryCalls.length, 1, "query() should have been called once");
+
+  let query = queryCalls[0].args[0];
+  Assert.ok(query, "query() should have been called with a query object");
+  Assert.ok(
+    query.providerConstraints,
+    "query() should have been called with provider constraints"
+  );
+
+  if (!expectedStrategy) {
+    Assert.strictEqual(
+      query.providerConstraints.ampAlternativeMatching,
+      null,
+      "ampAlternativeMatching should not have been set on query provider constraints"
+    );
+  } else {
+    Assert.strictEqual(
+      query.providerConstraints.ampAlternativeMatching,
+      expectedStrategy,
+      "ampAlternativeMatching should have been set on query provider constraints"
+    );
+  }
+
+  sandbox.restore();
+}
+
+add_task(async function offline_amp_disabled() {
+  for (let pref of [
+    "suggest.quicksuggest.sponsored",
+    "amp.featureGate",
+    "suggest.amp",
+  ]) {
+    info("Testing with pref: " + pref);
+
+    UrlbarPrefs.set("suggest.quicksuggest.sponsored", true);
+    UrlbarPrefs.set("suggest.quicksuggest.nonsponsored", false);
+    await QuickSuggestTestUtils.forceSync();
+
+    // First make sure we can match an AMP suggestion.
+    await check_results({
+      context: createContext(SPONSORED_SEARCH_STRING, {
+        providers: [UrlbarProviderQuickSuggest.name],
+        isPrivate: false,
+      }),
+      matches: [QuickSuggestTestUtils.ampResult({ suggestedIndex: -1 })],
+    });
+
+    // Now disable the pref and try again.
+    UrlbarPrefs.set(pref, false);
+    await QuickSuggestTestUtils.forceSync();
+
+    await check_results({
+      context: createContext(SPONSORED_SEARCH_STRING, {
+        providers: [UrlbarProviderQuickSuggest.name],
+        isPrivate: false,
+      }),
+      matches: [],
+    });
+
+    UrlbarPrefs.clear(pref);
+  }
+
+  await QuickSuggestTestUtils.forceSync();
+});
+
+add_task(async function offline_wikipedia_disabled() {
+  for (let pref of [
+    "suggest.quicksuggest.nonsponsored",
+    "wikipedia.featureGate",
+    "suggest.wikipedia",
+  ]) {
+    info("Testing with pref: " + pref);
+
+    UrlbarPrefs.set("suggest.quicksuggest.sponsored", false);
+    UrlbarPrefs.set("suggest.quicksuggest.nonsponsored", true);
+    await QuickSuggestTestUtils.forceSync();
+
+    // First make sure we can match a Wikipedia suggestion.
+    await check_results({
+      context: createContext(NONSPONSORED_SEARCH_STRING, {
+        providers: [UrlbarProviderQuickSuggest.name],
+        isPrivate: false,
+      }),
+      matches: [QuickSuggestTestUtils.wikipediaResult()],
+    });
+
+    // Now disable the pref and try again.
+    UrlbarPrefs.set(pref, false);
+    await QuickSuggestTestUtils.forceSync();
+
+    await check_results({
+      context: createContext(NONSPONSORED_SEARCH_STRING, {
+        providers: [UrlbarProviderQuickSuggest.name],
+        isPrivate: false,
+      }),
+      matches: [],
+    });
+
+    UrlbarPrefs.clear(pref);
+  }
+
+  await QuickSuggestTestUtils.forceSync();
+});
+
+add_task(async function online_amp_disabled() {
+  await doMerinoTest(async () => {
+    for (let pref of [
+      "suggest.quicksuggest.sponsored",
+      "amp.featureGate",
+      "suggest.amp",
+    ]) {
+      info("Testing with pref: " + pref);
+
+      UrlbarPrefs.set("suggest.quicksuggest.sponsored", true);
+      UrlbarPrefs.set("suggest.quicksuggest.nonsponsored", false);
+      await QuickSuggestTestUtils.forceSync();
+
+      // First make sure we can match an AMP suggestion.
+      await check_results({
+        context: createContext("test", {
+          providers: [UrlbarProviderQuickSuggest.name],
+          isPrivate: false,
+        }),
+        matches: [
+          QuickSuggestTestUtils.ampResult({
+            source: "merino",
+            provider: "adm",
+            icon: "https://example.com/amp-icon",
+            iabCategory: "22 - Shopping",
+            requestId: "request_id",
+            suggestedIndex: -1,
+          }),
+        ],
+      });
+
+      // Now disable the pref and try again.
+      UrlbarPrefs.set(pref, false);
+      await QuickSuggestTestUtils.forceSync();
+
+      await check_results({
+        context: createContext("test", {
+          providers: [UrlbarProviderQuickSuggest.name],
+          isPrivate: false,
+        }),
+        matches: [],
+      });
+
+      UrlbarPrefs.clear(pref);
+    }
+
+    await QuickSuggestTestUtils.forceSync();
+  });
+});
+
+add_task(async function online_wikipedia_disabled() {
+  await doMerinoTest(async () => {
+    for (let pref of [
+      "suggest.quicksuggest.nonsponsored",
+      "wikipedia.featureGate",
+      "suggest.wikipedia",
+    ]) {
+      info("Testing with pref: " + pref);
+
+      UrlbarPrefs.set("suggest.quicksuggest.sponsored", false);
+      UrlbarPrefs.set("suggest.quicksuggest.nonsponsored", true);
+      await QuickSuggestTestUtils.forceSync();
+
+      // First make sure we can match a Wikipedia suggestion.
+      await check_results({
+        context: createContext("test", {
+          providers: [UrlbarProviderQuickSuggest.name],
+          isPrivate: false,
+        }),
+        matches: [
+          QuickSuggestTestUtils.wikipediaResult({
+            source: "merino",
+            provider: "wikipedia",
+            telemetryType: "wikipedia",
+            icon: "https://example.com/wikipedia-icon",
+          }),
+        ],
+      });
+
+      // Now disable the pref and try again.
+      UrlbarPrefs.set(pref, false);
+      await QuickSuggestTestUtils.forceSync();
+
+      await check_results({
+        context: createContext("test", {
+          providers: [UrlbarProviderQuickSuggest.name],
+          isPrivate: false,
+        }),
+        matches: [],
+      });
+
+      UrlbarPrefs.clear(pref);
+    }
+
+    await QuickSuggestTestUtils.forceSync();
+  });
+});
+
+async function doMerinoTest(callback) {
+  UrlbarPrefs.set("quicksuggest.dataCollection.enabled", true);
+  await MerinoTestUtils.server.start();
+
+  MerinoTestUtils.server.response.body.suggestions = MERINO_SUGGESTIONS;
+
+  await callback();
+
+  await MerinoTestUtils.server.stop();
+  UrlbarPrefs.clear("quicksuggest.dataCollection.enabled");
+}
+
+add_task(async function mergeRustProviderConstraints() {
+  let tests = [
+    {
+      a: null,
+      b: null,
+      expected: null,
+    },
+
+    // b is null
+    {
+      a: {},
+      b: null,
+      expected: {},
+    },
+    {
+      a: { ampAlternativeMatching: 1 },
+      b: null,
+      expected: { ampAlternativeMatching: 1 },
+    },
+    {
+      a: { dynamicSuggestionTypes: [] },
+      b: null,
+      expected: { dynamicSuggestionTypes: [] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa"] },
+      b: null,
+      expected: { dynamicSuggestionTypes: ["aaa"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+      b: null,
+      expected: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"], ampAlternativeMatching: 1 },
+      b: null,
+      expected: {
+        dynamicSuggestionTypes: ["aaa", "bbb"],
+        ampAlternativeMatching: 1,
+      },
+    },
+
+    // b is an empty object
+    {
+      a: {},
+      b: {},
+      expected: {},
+    },
+    {
+      a: { ampAlternativeMatching: 1 },
+      b: {},
+      expected: { ampAlternativeMatching: 1 },
+    },
+    {
+      a: { dynamicSuggestionTypes: [] },
+      b: {},
+      expected: { dynamicSuggestionTypes: [] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa"] },
+      b: {},
+      expected: { dynamicSuggestionTypes: ["aaa"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+      b: {},
+      expected: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"], ampAlternativeMatching: 1 },
+      b: {},
+      expected: {
+        dynamicSuggestionTypes: ["aaa", "bbb"],
+        ampAlternativeMatching: 1,
+      },
+    },
+
+    // b is { ampAlternativeMatching: 1 }
+    {
+      a: {},
+      b: { ampAlternativeMatching: 1 },
+      expected: { ampAlternativeMatching: 1 },
+    },
+    {
+      a: { ampAlternativeMatching: 1 },
+      b: { ampAlternativeMatching: 1 },
+      expected: { ampAlternativeMatching: 1 },
+    },
+    {
+      a: { dynamicSuggestionTypes: [] },
+      b: { ampAlternativeMatching: 1 },
+      expected: { dynamicSuggestionTypes: [], ampAlternativeMatching: 1 },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa"] },
+      b: { ampAlternativeMatching: 1 },
+      expected: { dynamicSuggestionTypes: ["aaa"], ampAlternativeMatching: 1 },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+      b: { ampAlternativeMatching: 1 },
+      expected: {
+        dynamicSuggestionTypes: ["aaa", "bbb"],
+        ampAlternativeMatching: 1,
+      },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"], ampAlternativeMatching: 1 },
+      b: { ampAlternativeMatching: 1 },
+      expected: {
+        dynamicSuggestionTypes: ["aaa", "bbb"],
+        ampAlternativeMatching: 1,
+      },
+    },
+
+    // b is { dynamicSuggestionTypes: [] }
+    {
+      a: {},
+      b: { dynamicSuggestionTypes: [] },
+      expected: { dynamicSuggestionTypes: [] },
+    },
+    {
+      a: { ampAlternativeMatching: 1 },
+      b: { dynamicSuggestionTypes: [] },
+      expected: { dynamicSuggestionTypes: [], ampAlternativeMatching: 1 },
+    },
+    {
+      a: { dynamicSuggestionTypes: [] },
+      b: { dynamicSuggestionTypes: [] },
+      expected: { dynamicSuggestionTypes: [] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa"] },
+      b: { dynamicSuggestionTypes: [] },
+      expected: { dynamicSuggestionTypes: ["aaa"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+      b: { dynamicSuggestionTypes: [] },
+      expected: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"], ampAlternativeMatching: 1 },
+      b: { dynamicSuggestionTypes: [] },
+      expected: {
+        dynamicSuggestionTypes: ["aaa", "bbb"],
+        ampAlternativeMatching: 1,
+      },
+    },
+
+    // b is { dynamicSuggestionTypes: ["bbb"] }
+    {
+      a: {},
+      b: { dynamicSuggestionTypes: ["bbb"] },
+      expected: { dynamicSuggestionTypes: ["bbb"] },
+    },
+    {
+      a: { ampAlternativeMatching: 1 },
+      b: { dynamicSuggestionTypes: ["bbb"] },
+      expected: { dynamicSuggestionTypes: ["bbb"], ampAlternativeMatching: 1 },
+    },
+    {
+      a: { dynamicSuggestionTypes: [] },
+      b: { dynamicSuggestionTypes: ["bbb"] },
+      expected: { dynamicSuggestionTypes: ["bbb"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa"] },
+      b: { dynamicSuggestionTypes: ["bbb"] },
+      expected: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["bbb"] },
+      b: { dynamicSuggestionTypes: ["bbb"] },
+      expected: { dynamicSuggestionTypes: ["bbb"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+      b: { dynamicSuggestionTypes: ["bbb"] },
+      expected: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"], ampAlternativeMatching: 1 },
+      b: { dynamicSuggestionTypes: ["bbb"] },
+      expected: {
+        dynamicSuggestionTypes: ["aaa", "bbb"],
+        ampAlternativeMatching: 1,
+      },
+    },
+
+    // b is { dynamicSuggestionTypes: ["bbb", "ddd"] }
+    {
+      a: {},
+      b: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+      expected: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+    },
+    {
+      a: { ampAlternativeMatching: 1 },
+      b: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+      expected: {
+        dynamicSuggestionTypes: ["bbb", "ddd"],
+        ampAlternativeMatching: 1,
+      },
+    },
+    {
+      a: { dynamicSuggestionTypes: [] },
+      b: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+      expected: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa"] },
+      b: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+      expected: { dynamicSuggestionTypes: ["aaa", "bbb", "ddd"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["bbb"] },
+      b: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+      expected: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb"] },
+      b: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+      expected: { dynamicSuggestionTypes: ["aaa", "bbb", "ddd"] },
+    },
+    {
+      a: { dynamicSuggestionTypes: ["aaa", "bbb", "ccc"] },
+      b: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+      expected: { dynamicSuggestionTypes: ["aaa", "bbb", "ccc", "ddd"] },
+    },
+    {
+      a: {
+        dynamicSuggestionTypes: ["aaa", "bbb", "ccc"],
+        ampAlternativeMatching: 1,
+      },
+      b: { dynamicSuggestionTypes: ["bbb", "ddd"] },
+      expected: {
+        dynamicSuggestionTypes: ["aaa", "bbb", "ccc", "ddd"],
+        ampAlternativeMatching: 1,
+      },
+    },
+  ];
+
+  for (let { a, b, expected } of tests) {
+    for (let [first, second] of [
+      [a, b],
+      [b, a],
+    ]) {
+      info("Doing test: " + JSON.stringify({ first, second }));
+      let actual = SuggestBackendRust.mergeProviderConstraints(first, second);
+      Assert.deepEqual(
+        actual,
+        expected,
+        "Expected merged constraints with " + JSON.stringify({ first, second })
+      );
+    }
+  }
+});
+
+async function resetRemoteSettingsData(data = REMOTE_SETTINGS_RESULTS) {
+  let isAmp = suggestion => suggestion.iab_category == "22 - Shopping";
+  await QuickSuggestTestUtils.setRemoteSettingsRecords([
+    {
+      collection: QuickSuggestTestUtils.RS_COLLECTION.AMP,
+      type: QuickSuggestTestUtils.RS_TYPE.AMP,
+      attachment: data.filter(isAmp),
+    },
+    {
+      collection: QuickSuggestTestUtils.RS_COLLECTION.OTHER,
+      type: QuickSuggestTestUtils.RS_TYPE.WIKIPEDIA,
+      attachment: data.filter(s => !isAmp(s)),
+    },
+  ]);
+}

@@ -57,9 +57,6 @@ class Cookie final : public nsICookie {
       const OriginAttributes& aOriginAttributes);
 
  public:
-  // Returns false if rawSameSite has an invalid value, compared to sameSite.
-  static bool ValidateSameSite(const CookieStruct& aCookieData);
-
   // Generate a unique and monotonically increasing creation time. See comment
   // in Cookie.cpp.
   static int64_t GenerateUniqueCreationTime(int64_t aCreationTime);
@@ -86,7 +83,7 @@ class Cookie final : public nsICookie {
     return nsDependentCSubstring(mData.host(), IsDomain() ? 1 : 0);
   }
   inline const nsCString& Path() const { return mData.path(); }
-  inline int64_t Expiry() const { return mData.expiry(); }  // in seconds
+  inline int64_t Expiry() const { return mData.expiry(); }  // in milliseconds
   inline int64_t LastAccessed() const {
     return mData.lastAccessed();
   }  // in microseconds
@@ -105,11 +102,6 @@ class Cookie final : public nsICookie {
     return mOriginAttributes;
   }
   inline int32_t SameSite() const { return mData.sameSite(); }
-  inline int32_t RawSameSite() const { return mData.rawSameSite(); }
-  inline bool IsDefaultSameSite() const {
-    return SameSite() == nsICookie::SAMESITE_LAX &&
-           RawSameSite() == nsICookie::SAMESITE_NONE;
-  }
   inline uint8_t SchemeMap() const { return mData.schemeMap(); }
 
   // setters
@@ -125,6 +117,7 @@ class Cookie final : public nsICookie {
   inline void SetSchemeMap(uint8_t aSchemeMap) {
     mData.schemeMap() = aSchemeMap;
   }
+  inline void SetSameSite(int32_t aSameSite) { mData.sameSite() = aSameSite; }
   inline void SetHost(const nsACString& aHost) { mData.host() = aHost; }
 
   uint32_t NameAndValueBytes() {

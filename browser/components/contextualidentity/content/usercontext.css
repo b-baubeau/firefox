@@ -43,8 +43,8 @@
 }
 
 .identity-color-toolbar {
-  --identity-tab-color: var(--toolbar-field-color);
-  --identity-icon-color: var(--toolbar-field-color);
+  --identity-tab-color: currentColor;
+  --identity-icon-color: currentColor;
 }
 
 .identity-icon-fence {
@@ -106,12 +106,12 @@
 }
 
 #userContext-label {
-	color: var(--identity-tab-color);
-	margin: 0;
+  color: var(--identity-tab-color);
+  margin: 0;
   max-width: 8em;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 #userContext-icons {
@@ -124,11 +124,10 @@
   border-radius: 2px;
   margin: -3px 2px 0;
 
-  #vertical-pinned-tabs-container &,
   #tabbrowser-tabs[orient="vertical"] & {
-    height: 100%;
-    margin: 0 -2px;
+    height: auto;
     width: 2px;
+    margin: 3px 0;
   }
 }
 
@@ -144,7 +143,7 @@
 }
 
 .menuitem-iconic[data-usercontextid] {
-  list-style-image: var(--identity-icon);
+  --menuitem-icon: var(--identity-icon);
   -moz-context-properties: fill;
   fill: var(--identity-icon-color);
 }

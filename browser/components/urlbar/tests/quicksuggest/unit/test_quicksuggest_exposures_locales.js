@@ -8,42 +8,53 @@
 
 "use strict";
 
-ChromeUtils.defineESModuleGetters(this, {
-  ExperimentManager: "resource://nimbus/lib/ExperimentManager.sys.mjs",
-});
-
 const REMOTE_SETTINGS_RECORDS = [
   {
-    type: "exposure-suggestions",
-    suggestion_type: "aaa",
-    attachment: {
-      keywords: ["aaa keyword", "aaa bbb keyword", "amp", "wikipedia"],
-    },
+    type: "dynamic-suggestions",
+    suggestion_type: "test-exposure-aaa",
+    score: 1.0,
+    attachment: [
+      {
+        keywords: ["aaa keyword", "aaa bbb keyword", "amp", "wikipedia"],
+        data: {
+          result: {
+            isHiddenExposure: true,
+            payload: {
+              rsSuggestionType: "test-exposure-aaa",
+            },
+          },
+        },
+      },
+    ],
   },
   {
-    type: "exposure-suggestions",
-    suggestion_type: "bbb",
+    type: "dynamic-suggestions",
+    suggestion_type: "test-exposure-bbb",
+    score: 1.0,
     attachment: {
       keywords: ["bbb keyword", "aaa bbb keyword", "amp", "wikipedia"],
+      data: {
+        result: {
+          isHiddenExposure: true,
+          payload: {
+            rsSuggestionType: "test-exposure-bbb",
+          },
+        },
+      },
     },
   },
   {
-    type: "data",
-    attachment: [
-      QuickSuggestTestUtils.ampRemoteSettings(),
-      QuickSuggestTestUtils.wikipediaRemoteSettings(),
-    ],
+    collection: QuickSuggestTestUtils.RS_COLLECTION.AMP,
+    type: QuickSuggestTestUtils.RS_TYPE.AMP,
+    attachment: [QuickSuggestTestUtils.ampRemoteSettings()],
+  },
+  {
+    type: QuickSuggestTestUtils.RS_TYPE.WIKIPEDIA,
+    attachment: [QuickSuggestTestUtils.wikipediaRemoteSettings()],
   },
 ];
 
 add_setup(async function () {
-  // This test calls `UrlbarPrefs.updateFirefoxSuggestScenario()`, which relies
-  // on `ExperimentManager` startup, which doesn't happen by default in xpcshell
-  // tests, so trigger that now.
-  info("Awaiting ExperimentManager.onStartup");
-  await ExperimentManager.onStartup();
-  info("Done awaiting ExperimentManager.onStartup");
-
   await QuickSuggestTestUtils.ensureQuickSuggestInit({
     remoteSettingsRecords: REMOTE_SETTINGS_RECORDS,
   });
@@ -64,28 +75,28 @@ add_task(async function suggestEnabledLocales() {
         {
           query: "amp",
           expectedResults: [
-            QuickSuggestTestUtils.ampResult(),
-            makeExpectedExposureResult("bbb"),
-            makeExpectedExposureResult("aaa"),
+            QuickSuggestTestUtils.ampResult({ suggestedIndex: -1 }),
+            makeExpectedExposureResult("test-exposure-bbb"),
+            makeExpectedExposureResult("test-exposure-aaa"),
           ],
         },
         {
           query: "wikipedia",
           expectedResults: [
             QuickSuggestTestUtils.wikipediaResult(),
-            makeExpectedExposureResult("bbb"),
-            makeExpectedExposureResult("aaa"),
+            makeExpectedExposureResult("test-exposure-bbb"),
+            makeExpectedExposureResult("test-exposure-aaa"),
           ],
         },
         {
           query: "aaa keyword",
-          expectedResults: [makeExpectedExposureResult("aaa")],
+          expectedResults: [makeExpectedExposureResult("test-exposure-aaa")],
         },
         {
           query: "aaa bbb keyword",
           expectedResults: [
-            makeExpectedExposureResult("bbb"),
-            makeExpectedExposureResult("aaa"),
+            makeExpectedExposureResult("test-exposure-bbb"),
+            makeExpectedExposureResult("test-exposure-aaa"),
           ],
         },
       ],
@@ -103,27 +114,27 @@ add_task(async function suggestDisabledLocales() {
       query: "amp",
       expectedResults: [
         // No AMP result!
-        makeExpectedExposureResult("bbb"),
-        makeExpectedExposureResult("aaa"),
+        makeExpectedExposureResult("test-exposure-bbb"),
+        makeExpectedExposureResult("test-exposure-aaa"),
       ],
     },
     {
       query: "wikipedia",
       expectedResults: [
         // No Wikipedia result!
-        makeExpectedExposureResult("bbb"),
-        makeExpectedExposureResult("aaa"),
+        makeExpectedExposureResult("test-exposure-bbb"),
+        makeExpectedExposureResult("test-exposure-aaa"),
       ],
     },
     {
       query: "aaa keyword",
-      expectedResults: [makeExpectedExposureResult("aaa")],
+      expectedResults: [makeExpectedExposureResult("test-exposure-aaa")],
     },
     {
       query: "aaa bbb keyword",
       expectedResults: [
-        makeExpectedExposureResult("bbb"),
-        makeExpectedExposureResult("aaa"),
+        makeExpectedExposureResult("test-exposure-bbb"),
+        makeExpectedExposureResult("test-exposure-aaa"),
       ],
     },
   ];
@@ -142,7 +153,7 @@ add_task(async function suggestDisabledLocales() {
       queries,
     },
     {
-      homeRegion: "DE",
+      homeRegion: "XX",
       locales: ["de", "en-US", "fr"],
       expectedQuickSuggestEnabled: false,
       queries,
@@ -168,11 +179,11 @@ async function doLocaleTest({
       homeRegion,
       locales: [locale],
       callback: async () => {
-        // Update the Suggest scenario, which will set default-branch values for
+        // Reinitialize Suggest, which will set default-branch values for
         // Suggest prefs appropriate to the locale.
-        info("Updating Suggest scenario");
-        await UrlbarPrefs.updateFirefoxSuggestScenario();
-        info("Done updating Suggest scenario");
+        info("Reinitializing Suggest");
+        await QuickSuggest._test_reinit();
+        info("Done reinitializing Suggest");
 
         // Sanity-check prefs. At this point, the value of `quickSuggestEnabled`
         // will be the value of its fallback pref, `quicksuggest.enabled`.
@@ -186,7 +197,8 @@ async function doLocaleTest({
         // Install an experiment that enables Suggest and exposures.
         let nimbusCleanup = await UrlbarTestUtils.initNimbusFeature({
           quickSuggestEnabled: true,
-          quickSuggestExposureSuggestionTypes: "aaa,bbb",
+          quickSuggestDynamicSuggestionTypes:
+            "test-exposure-aaa,test-exposure-bbb",
         });
         await QuickSuggestTestUtils.forceSync();
 
@@ -217,9 +229,9 @@ async function doLocaleTest({
     });
   }
 
-  // Reset Suggest prefs to their defaults by updating the scenario now that the
-  // app is back to its default locale.
-  await UrlbarPrefs.updateFirefoxSuggestScenario();
+  // Reinitialize Suggest so prefs go back to their defaults now that the app is
+  // back to its default locale.
+  await QuickSuggest._test_reinit();
 }
 
 function assertSuggestPrefs(expectedEnabled) {
@@ -242,18 +254,20 @@ function assertSuggestPrefs(expectedEnabled) {
   }
 }
 
-function makeExpectedExposureResult(exposureSuggestionType) {
+function makeExpectedExposureResult(rsSuggestionType) {
   return {
     type: UrlbarUtils.RESULT_TYPE.DYNAMIC,
     source: UrlbarUtils.RESULT_SOURCE.SEARCH,
     heuristic: false,
     exposureTelemetry: UrlbarUtils.EXPOSURE_TELEMETRY.HIDDEN,
     payload: {
-      exposureSuggestionType,
+      rsSuggestionType,
       source: "rust",
       dynamicType: "exposure",
-      provider: "Exposure",
+      provider: "Dynamic",
+      suggestionType: rsSuggestionType,
       telemetryType: "exposure",
+      isSponsored: false,
     },
   };
 }

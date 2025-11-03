@@ -47,6 +47,7 @@ SUITE_CATEGORIES = [
 SUITE_DEFAULT_E10S = ["mochitest", "reftest"]
 SUITE_NO_E10S = ["xpcshell"]
 SUITE_REPEATABLE = ["mochitest", "reftest", "xpcshell"]
+SUITE_INSTALL_EXTENSIONS = ["mochitest"]
 
 
 # DesktopUnittest {{{1
@@ -194,6 +195,18 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                 },
             ],
             [
+                ["--filter"],
+                {
+                    "action": "store",
+                    "dest": "filter",
+                    "default": "",
+                    "help": "Specify a regular expression (as could be passed "
+                    "to the JS RegExp constructor) to test against URLs in "
+                    "the manifest; only test items that have a matching test "
+                    "URL will be run.",
+                },
+            ],
+            [
                 ["--allow-software-gl-layers"],
                 {
                     "action": "store_true",
@@ -201,6 +214,24 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     "default": False,
                     "help": "Permits a software GL implementation (such as LLVMPipe) to use "
                     "the GL compositor.",
+                },
+            ],
+            [
+                ["--enable-inc-origin-init"],
+                {
+                    "action": "store_true",
+                    "dest": "enable_inc_origin_init",
+                    "default": False,
+                    "help": "Enable the incremental origin initialization in Gecko.",
+                },
+            ],
+            [
+                ["--filter-set"],
+                {
+                    "action": "store",
+                    "dest": "filter_set",
+                    "default": "",
+                    "help": "Use a predefined filter.",
                 },
             ],
             [
@@ -352,6 +383,18 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     "dest": "mochitest_flavor",
                     "help": "Specify which mochitest flavor to run."
                     "Examples: 'plain', 'browser'",
+                },
+            ],
+            [
+                ["--install-extension"],
+                {
+                    "action": "append",
+                    "default": [],
+                    "dest": "install_extension",
+                    "help": "Specify one or more extensions to install in the testing profile."
+                    "This is currently only supported for mochitest tests, and is"
+                    "ignored for other types. Paths are relative to the fetches"
+                    "directory.",
                 },
             ],
         ]
@@ -666,9 +709,20 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     base_cmd.extend(["--repeat=%s" % c.get("repeat")])
                 else:
                     self.log(
-                        "--repeat not supported in {}".format(suite_category),
+                        f"--repeat not supported in {suite_category}",
                         level=WARNING,
                     )
+
+            if suite_category in SUITE_INSTALL_EXTENSIONS and len(
+                c.get("install_extension", [])
+            ):
+                fetches_dir = os.environ.get("MOZ_FETCHES_DIR", '""')
+                base_cmd.extend(
+                    [
+                        f"--install-extension={os.path.join(fetches_dir, e)}"
+                        for e in c["install_extension"]
+                    ]
+                )
 
             # do not add --disable fission if we don't have --disable-e10s
             if c["disable_fission"] and suite_category not in [
@@ -693,7 +747,27 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     if test_paths:
                         base_cmd.extend(test_paths)
                     if c["test_tags"]:
-                        base_cmd.extend(["--tag={}".format(t) for t in c["test_tags"]])
+                        # Exclude suites that don't support --tag to prevent
+                        # errors caused by passing unknown argument.
+                        # Note there's a similar list in chunking.py in
+                        # DefaultLoader's get_manifest method. The lists should
+                        # be kept in sync.
+                        if suite_category not in [
+                            "gtest",
+                            "cppunittest",
+                            "jittest",
+                            "crashtest",
+                            "crashtest-qr",
+                            "jsreftest",
+                            "reftest",
+                            "reftest-qr",
+                        ]:
+                            base_cmd.extend([f"--tag={t}" for t in c["test_tags"]])
+                        else:
+                            self.warning(
+                                "--tag does not currently work with the "
+                                "'{suite_category}' suite."
+                            )
                 elif c.get("total_chunks") and c.get("this_chunk"):
                     base_cmd.extend(
                         [
@@ -719,6 +793,33 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
             if c["headless"]:
                 base_cmd.append("--headless")
 
+            if c["filter"]:
+                if suite_category == "reftest":
+                    base_cmd.append("--filter={}".format(c["filter"]))
+                else:
+                    self.warning(
+                        "--filter does not currently work with suites other than "
+                        "reftest."
+                    )
+
+            if c["enable_inc_origin_init"]:
+                if suite_category == "gtest":
+                    base_cmd.append("--enable-inc-origin-init")
+                else:
+                    self.warning(
+                        "--enable-inc-origin-init does not currently work with "
+                        "suites other than gtest."
+                    )
+
+            if c["filter_set"]:
+                if suite_category == "gtest":
+                    base_cmd.append("--filter-set={}".format(c["filter_set"]))
+                else:
+                    self.warning(
+                        "--filter-set does not currently work with suites other then "
+                        "gtest."
+                    )
+
             if c.get("threads"):
                 base_cmd.extend(["--threads", c["threads"]])
 
@@ -734,7 +835,7 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                 base_cmd.append("--setpref=layout.css.stylo-threads=4")
 
             if c["extra_prefs"]:
-                base_cmd.extend(["--setpref={}".format(p) for p in c["extra_prefs"]])
+                base_cmd.extend([f"--setpref={p}" for p in c["extra_prefs"]])
 
             if c["a11y_checks"]:
                 base_cmd.append("--enable-a11y-checks")
@@ -802,8 +903,8 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
         Otherwise, do not run any suites and return a fatal error.
         """
         c = self.config
-        all_suites = c.get("all_{}_suites".format(category), None)
-        specified_suites = c.get("specified_{}_suites".format(category), None)
+        all_suites = c.get(f"all_{category}_suites", None)
+        specified_suites = c.get(f"specified_{category}_suites", None)
 
         # Bug 1603842 - disallow selection of more than 1 suite at at time
         if specified_suites is None:
@@ -965,7 +1066,7 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
     def stage_files(self):
         for category in SUITE_CATEGORIES:
             suites = self._query_specified_suites(category)
-            stage = getattr(self, "_stage_{}".format(category), None)
+            stage = getattr(self, f"_stage_{category}", None)
             if suites and stage:
                 stage(suites)
 
@@ -1201,9 +1302,10 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
 
             target_file = os.path.join(
                 upload_dir,
-                "video_{}.webm".format(suite_name),
+                f"video_{suite_name}.webm",
             )
-            self.info("Recording suite {} to {}".format(suite_name, target_file))
+
+            self.info(f"Recording suite {suite_name} to {target_file}")
 
             session_bus = dbus.SessionBus()
             session_bus.call_blocking(
@@ -1220,15 +1322,24 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
 
             ev.wait()
 
+            session_bus.call_blocking(
+                "org.gnome.Shell.Screencast",
+                "/org/gnome/Shell/Screencast",
+                "org.gnome.Shell.Screencast",
+                "StopScreencast",
+                signature="",
+                args=[],
+            )
+
         def do_macos_video_recording(suite_name, upload_dir, ev):
             import os
             import subprocess
 
             target_file = os.path.join(
                 upload_dir,
-                "video_{}.mov".format(suite_name),
+                f"video_{suite_name}.mov",
             )
-            self.info("Recording suite {} to {}".format(suite_name, target_file))
+            self.info(f"Recording suite {suite_name} to {target_file}")
 
             process = subprocess.Popen(
                 ["/usr/sbin/screencapture", "-v", "-k", target_file],
@@ -1236,6 +1347,7 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
             )
             ev.wait()
             process.stdin.write(b"p")
+            process.stdin.flush()
             process.wait()
 
         if suites:
@@ -1370,43 +1482,52 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     final_cmd = copy.copy(cmd)
                     final_cmd.extend(per_test_args)
 
-                    # Bug 1714406: In test-verify of xpcshell tests on Windows, repeated
-                    # self-tests can trigger https://bugs.python.org/issue37380,
-                    # for python < 3.7; avoid by running xpcshell self-tests only once
-                    # per test-verify run.
-                    if (
-                        (self.verify_enabled or self.per_test_coverage)
-                        and sys.platform.startswith("win")
-                        and sys.version_info < (3, 7)
-                        and "--self-test" in final_cmd
-                    ):
-                        xpcshell_selftests += 1
-                        if xpcshell_selftests > 1:
+                    # Run xpcshell self-tests only once per test-verify run or only in chunk 1.
+                    if "--self-test" in final_cmd:
+                        should_remove_selftest = False
+
+                        # Remove self-test for test-verify runs after the first one
+                        if self.verify_enabled or self.per_test_coverage:
+                            xpcshell_selftests += 1
+                            if xpcshell_selftests > 1:
+                                should_remove_selftest = True
+
+                        # Remove self-test for chunked runs when not in chunk 1
+                        if (
+                            self.config.get("this_chunk")
+                            and int(self.config["this_chunk"]) != 1
+                        ):
+                            should_remove_selftest = True
+
+                        if should_remove_selftest:
                             final_cmd.remove("--self-test")
 
                     final_env = copy.copy(env)
 
                     finish_video = threading.Event()
-                    do_video_recording = os.getenv("MOZ_RECORD_TEST")
-                    if do_video_recording:
+                    video_recording_thread = None
+                    if os.getenv("MOZ_RECORD_TEST"):
+                        video_recording_target = None
                         if sys.platform == "linux":
-                            target = do_gnome_video_recording
+                            video_recording_target = do_gnome_video_recording
                         elif sys.platform == "darwin":
-                            target = do_macos_video_recording
+                            video_recording_target = do_macos_video_recording
+
+                        if video_recording_target:
+                            video_recording_thread = threading.Thread(
+                                target=video_recording_target,
+                                args=(
+                                    suite,
+                                    env["MOZ_UPLOAD_DIR"],
+                                    finish_video,
+                                ),
+                            )
+                            self.info(f"Starting recording thread {suite}")
+                            video_recording_thread.start()
                         else:
                             self.warning(
                                 "Screen recording not implemented for this platform"
                             )
-                        thread = threading.Thread(
-                            target=target,
-                            args=(
-                                suite,
-                                env["MOZ_UPLOAD_DIR"],
-                                finish_video,
-                            ),
-                        )
-                        self.info("Starting recording thread {}".format(suite))
-                        thread.start()
 
                     if self.per_test_coverage:
                         self.set_coverage_env(final_env)
@@ -1434,11 +1555,11 @@ class DesktopUnittest(TestingMixin, MercurialScript, MozbaseMixin, CodeCoverageM
                     #    findings for harness/suite errors <- DesktopUnittestOutputParser
                     # 3) checking to see if the return code is in success_codes
 
-                    if do_video_recording:
-                        self.info("Stopping recording thread {}".format(suite))
+                    if video_recording_thread:
+                        self.info(f"Stopping recording thread {suite}")
                         finish_video.set()
-                        thread.join()
-                        self.info("Stopped recording thread {}".format(suite))
+                        video_recording_thread.join()
+                        self.info(f"Stopped recording thread {suite}")
 
                     success_codes = None
                     tbpl_status, log_level, summary = parser.evaluate_parser(

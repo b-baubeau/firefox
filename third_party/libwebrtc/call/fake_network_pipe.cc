@@ -38,7 +38,7 @@ namespace {
 constexpr int64_t kLogIntervalMs = 5000;
 }  // namespace
 
-NetworkPacket::NetworkPacket(rtc::CopyOnWriteBuffer packet,
+NetworkPacket::NetworkPacket(CopyOnWriteBuffer packet,
                              int64_t send_time,
                              int64_t arrival_time,
                              std::optional<PacketOptions> packet_options,
@@ -110,7 +110,7 @@ FakeNetworkPipe::FakeNetworkPipe(
     Clock* clock,
     std::unique_ptr<NetworkBehaviorInterface> network_behavior,
     PacketReceiver* receiver,
-    uint64_t seed)
+    uint64_t /* seed */)
     : clock_(clock),
       network_behavior_(std::move(network_behavior)),
       receiver_(receiver),
@@ -143,32 +143,32 @@ void FakeNetworkPipe::RemoveActiveTransport(Transport* transport) {
   }
 }
 
-bool FakeNetworkPipe::SendRtp(rtc::ArrayView<const uint8_t> packet,
+bool FakeNetworkPipe::SendRtp(ArrayView<const uint8_t> packet,
                               const PacketOptions& options,
                               Transport* transport) {
   RTC_DCHECK(transport);
-  EnqueuePacket(rtc::CopyOnWriteBuffer(packet), options, false, transport);
+  EnqueuePacket(CopyOnWriteBuffer(packet), options, false, transport);
   return true;
 }
 
-bool FakeNetworkPipe::SendRtcp(rtc::ArrayView<const uint8_t> packet,
+bool FakeNetworkPipe::SendRtcp(ArrayView<const uint8_t> packet,
                                Transport* transport) {
   RTC_DCHECK(transport);
-  EnqueuePacket(rtc::CopyOnWriteBuffer(packet), std::nullopt, true, transport);
+  EnqueuePacket(CopyOnWriteBuffer(packet), std::nullopt, true, transport);
   return true;
 }
 
 void FakeNetworkPipe::DeliverRtpPacket(
     MediaType media_type,
     RtpPacketReceived packet,
-    OnUndemuxablePacketHandler undemuxable_packet_handler) {
+    OnUndemuxablePacketHandler /* undemuxable_packet_handler */) {
   MutexLock lock(&process_lock_);
   int64_t time_now_us = clock_->TimeInMicroseconds();
   EnqueuePacket(
       NetworkPacket(std::move(packet), media_type, time_now_us, time_now_us));
 }
 
-void FakeNetworkPipe::DeliverRtcpPacket(rtc::CopyOnWriteBuffer packet) {
+void FakeNetworkPipe::DeliverRtcpPacket(CopyOnWriteBuffer packet) {
   EnqueuePacket(std::move(packet), std::nullopt, true, MediaType::ANY,
                 std::nullopt);
 }
@@ -181,7 +181,7 @@ void FakeNetworkPipe::SetClockOffset(int64_t offset_ms) {
 FakeNetworkPipe::StoredPacket::StoredPacket(NetworkPacket&& packet)
     : packet(std::move(packet)) {}
 
-bool FakeNetworkPipe::EnqueuePacket(rtc::CopyOnWriteBuffer packet,
+bool FakeNetworkPipe::EnqueuePacket(CopyOnWriteBuffer packet,
                                     std::optional<PacketOptions> options,
                                     bool is_rtcp,
                                     MediaType media_type,
@@ -193,7 +193,7 @@ bool FakeNetworkPipe::EnqueuePacket(rtc::CopyOnWriteBuffer packet,
                                      packet_time_us, nullptr));
 }
 
-bool FakeNetworkPipe::EnqueuePacket(rtc::CopyOnWriteBuffer packet,
+bool FakeNetworkPipe::EnqueuePacket(CopyOnWriteBuffer packet,
                                     std::optional<PacketOptions> options,
                                     bool is_rtcp,
                                     Transport* transport) {
@@ -323,12 +323,11 @@ void FakeNetworkPipe::DeliverNetworkPacket(NetworkPacket* packet) {
       return;
     }
     if (packet->is_rtcp()) {
-      transport->SendRtcp(
-          rtc::MakeArrayView(packet->data(), packet->data_length()));
+      transport->SendRtcp(MakeArrayView(packet->data(), packet->data_length()),
+                          packet->packet_options());
     } else {
-      transport->SendRtp(
-          rtc::MakeArrayView(packet->data(), packet->data_length()),
-          packet->packet_options());
+      transport->SendRtp(MakeArrayView(packet->data(), packet->data_length()),
+                         packet->packet_options());
     }
   } else if (receiver_) {
     int64_t packet_time_us = packet->packet_time_us().value_or(-1);

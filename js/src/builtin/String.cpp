@@ -30,8 +30,10 @@
 
 #include "builtin/Array.h"
 #if JS_HAS_INTL_API
+#  include "builtin/intl/Collator.h"
 #  include "builtin/intl/CommonFunctions.h"
 #  include "builtin/intl/FormatBuffer.h"
+#  include "builtin/intl/GlobalIntlData.h"
 #endif
 #include "builtin/RegExp.h"
 #include "gc/GC.h"
@@ -383,7 +385,6 @@ static const JSFunctionSpec string_functions[] = {
     JS_FN("encodeURI", str_encodeURI, 1, JSPROP_RESOLVING),
     JS_FN("decodeURIComponent", str_decodeURI_Component, 1, JSPROP_RESOLVING),
     JS_FN("encodeURIComponent", str_encodeURI_Component, 1, JSPROP_RESOLVING),
-
     JS_FS_END,
 };
 
@@ -1463,32 +1464,48 @@ static bool str_toLocaleUpperCase(JSContext* cx, unsigned argc, Value* vp) {
 
 #endif  // JS_HAS_INTL_API
 
-#if JS_HAS_INTL_API
-
-// String.prototype.localeCompare is self-hosted when Intl functionality is
-// exposed, and the only intrinsics it requires are provided in the
-// implementation of Intl.Collator.
-
-#else
-
-// String.prototype.localeCompare is implemented in C++ (delegating to
-// JSLocaleCallbacks) when Intl functionality is not exposed.
+/**
+ * String.prototype.localeCompare ( that [ , reserved1 [ , reserved2 ] ] )
+ *
+ * ES2025 draft rev 76814cbd5d7842c2a99d28e6e8c7833f1de5bee0
+ *
+ * String.prototype.localeCompare ( that [ , locales [ , options ] ] )
+ *
+ * ES2025 Intl draft rev 6827e6e40b45fb313472595be31352451a2d85fa
+ */
 static bool str_localeCompare(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "String.prototype",
                                         "localeCompare");
   CallArgs args = CallArgsFromVp(argc, vp);
 
+  // Steps 1-2.
   RootedString str(
       cx, ToStringForStringFunction(cx, "localeCompare", args.thisv()));
   if (!str) {
     return false;
   }
 
+  // Step 3.
   RootedString thatStr(cx, ToString<CanGC>(cx, args.get(0)));
   if (!thatStr) {
     return false;
   }
 
+#if JS_HAS_INTL_API
+  HandleValue locales = args.get(1);
+  HandleValue options = args.get(2);
+
+  // Step 4.
+  Rooted<CollatorObject*> collator(
+      cx, intl::GetOrCreateCollator(cx, locales, options));
+  if (!collator) {
+    return false;
+  }
+
+  // Step 5.
+  return intl::CompareStrings(cx, collator, str, thatStr, args.rval());
+#else
+  // Delegate to JSLocaleCallbacks when Intl functionality is not exposed.
   if (cx->runtime()->localeCallbacks &&
       cx->runtime()->localeCallbacks->localeCompare) {
     RootedValue result(cx);
@@ -1508,9 +1525,8 @@ static bool str_localeCompare(JSContext* cx, unsigned argc, Value* vp) {
 
   args.rval().setInt32(result);
   return true;
-}
-
 #endif  // JS_HAS_INTL_API
+}
 
 #if JS_HAS_INTL_API
 
@@ -1610,10 +1626,12 @@ static bool str_normalize(JSContext* cx, unsigned argc, Value* vp) {
  * IsStringWellFormedUnicode ( string )
  * https://tc39.es/ecma262/#sec-isstringwellformedunicode
  */
-static bool IsStringWellFormedUnicode(JSContext* cx, HandleString str,
+static bool IsStringWellFormedUnicode(JSContext* cx, JSString* str,
                                       size_t* isWellFormedUpTo) {
   MOZ_ASSERT(isWellFormedUpTo);
   *isWellFormedUpTo = 0;
+
+  AutoCheckCannotGC nogc;
 
   size_t len = str->length();
 
@@ -1628,10 +1646,7 @@ static bool IsStringWellFormedUnicode(JSContext* cx, HandleString str,
     return false;
   }
 
-  {
-    AutoCheckCannotGC nogc;
-    *isWellFormedUpTo = Utf16ValidUpTo(Span{linear->twoByteChars(nogc), len});
-  }
+  *isWellFormedUpTo = Utf16ValidUpTo(Span{linear->twoByteChars(nogc), len});
   return true;
 }
 
@@ -1647,8 +1662,7 @@ static bool str_isWellFormed(JSContext* cx, unsigned argc, Value* vp) {
 
   // Step 1. Let O be ? RequireObjectCoercible(this value).
   // Step 2. Let S be ? ToString(O).
-  RootedString str(cx,
-                   ToStringForStringFunction(cx, "isWellFormed", args.thisv()));
+  JSString* str = ToStringForStringFunction(cx, "isWellFormed", args.thisv());
   if (!str) {
     return false;
   }
@@ -1732,12 +1746,28 @@ static bool str_toWellFormed(JSContext* cx, unsigned argc, Value* vp) {
   return true;
 }
 
-static const JSFunctionSpec wellFormed_functions[] = {
-    JS_FN("isWellFormed", str_isWellFormed, 0, 0),
-    JS_FN("toWellFormed", str_toWellFormed, 0, 0),
-    JS_FS_END,
-};
+// Clamp |value| to a string index between 0 and |length|.
+static MOZ_ALWAYS_INLINE bool ToClampedStringIndex(JSContext* cx,
+                                                   Handle<Value> value,
+                                                   uint32_t length,
+                                                   uint32_t* result) {
+  // Handle the common case of int32 indices first.
+  if (value.isInt32()) {
+    int32_t i = value.toInt32();
+    *result = std::min(uint32_t(std::max(i, 0)), length);
+    return true;
+  }
 
+  double d;
+  if (!ToInteger(cx, value, &d)) {
+    return false;
+  }
+  *result = uint32_t(std::clamp(d, 0.0, double(length)));
+  return true;
+}
+
+// Return |Some(index)| if |value| is a string index between 0 and |length|.
+// Otherwise return |Nothing|.
 static MOZ_ALWAYS_INLINE bool ToStringIndex(JSContext* cx, Handle<Value> value,
                                             size_t length,
                                             mozilla::Maybe<size_t>* result) {
@@ -1760,6 +1790,8 @@ static MOZ_ALWAYS_INLINE bool ToStringIndex(JSContext* cx, Handle<Value> value,
   return true;
 }
 
+// Return |Some(index)| if |value| is a relative string index between 0 and
+// |length|. Otherwise return |Nothing|.
 static MOZ_ALWAYS_INLINE bool ToRelativeStringIndex(
     JSContext* cx, Handle<Value> value, size_t length,
     mozilla::Maybe<size_t>* result) {
@@ -2333,8 +2365,8 @@ static MOZ_ALWAYS_INLINE bool ReportErrorIfFirstArgIsRegExp(
   return true;
 }
 
-// ES2018 draft rev de77aaeffce115deaf948ed30c7dbe4c60983c0c
-// 21.1.3.7 String.prototype.includes ( searchString [ , position ] )
+// ES2026 draft rev a562082b031d89d00ee667181ce8a6158656bd4b
+// 22.1.3.8 String.prototype.includes ( searchString [ , position ] )
 bool js::str_includes(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "String.prototype", "includes");
   CallArgs args = CallArgsFromVp(argc, vp);
@@ -2356,28 +2388,15 @@ bool js::str_includes(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  // Step 6.
-  uint32_t pos = 0;
+  // Steps 6-9.
+  uint32_t start = 0;
   if (args.hasDefined(1)) {
-    if (args[1].isInt32()) {
-      int i = args[1].toInt32();
-      pos = (i < 0) ? 0U : uint32_t(i);
-    } else {
-      double d;
-      if (!ToInteger(cx, args[1], &d)) {
-        return false;
-      }
-      pos = uint32_t(std::clamp(d, 0.0, double(UINT32_MAX)));
+    if (!ToClampedStringIndex(cx, args[1], str->length(), &start)) {
+      return false;
     }
   }
 
-  // Step 7.
-  uint32_t textLen = str->length();
-
-  // Step 8.
-  uint32_t start = std::min(pos, textLen);
-
-  // Steps 9-10.
+  // Steps 10-12.
   JSLinearString* text = str->ensureLinear(cx);
   if (!text) {
     return false;
@@ -2403,43 +2422,31 @@ bool js::StringIncludes(JSContext* cx, HandleString string,
   return true;
 }
 
-/* ES6 20120927 draft 15.5.4.7. */
+// ES2026 draft rev a562082b031d89d00ee667181ce8a6158656bd4b
+// 22.1.3.9 String.prototype.indexOf ( searchString [ , position ] )
 bool js::str_indexOf(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "String.prototype", "indexOf");
   CallArgs args = CallArgsFromVp(argc, vp);
 
-  // Steps 1, 2, and 3
+  // Steps 1-2.
   RootedString str(cx, ToStringForStringFunction(cx, "indexOf", args.thisv()));
   if (!str) {
     return false;
   }
 
-  // Steps 4 and 5
+  // Step 3.
   Rooted<JSLinearString*> searchStr(cx, ArgToLinearString(cx, args, 0));
   if (!searchStr) {
     return false;
   }
 
-  // Steps 6 and 7
-  uint32_t pos = 0;
+  // Steps 4-7.
+  uint32_t start = 0;
   if (args.hasDefined(1)) {
-    if (args[1].isInt32()) {
-      int i = args[1].toInt32();
-      pos = (i < 0) ? 0U : uint32_t(i);
-    } else {
-      double d;
-      if (!ToInteger(cx, args[1], &d)) {
-        return false;
-      }
-      pos = uint32_t(std::clamp(d, 0.0, double(UINT32_MAX)));
+    if (!ToClampedStringIndex(cx, args[1], str->length(), &start)) {
+      return false;
     }
   }
-
-  // Step 8
-  uint32_t textLen = str->length();
-
-  // Step 9
-  uint32_t start = std::min(pos, textLen);
 
   if (str == searchStr) {
     // AngularJS often invokes "false".indexOf("false"). This check should
@@ -2448,7 +2455,7 @@ bool js::str_indexOf(JSContext* cx, unsigned argc, Value* vp) {
     return true;
   }
 
-  // Steps 10 and 11
+  // Steps 8-10.
   JSLinearString* text = str->ensureLinear(cx);
   if (!text) {
     return false;
@@ -2534,8 +2541,8 @@ static int32_t LastIndexOf(const JSLinearString* text,
                          searchLen, start);
 }
 
-// ES2017 draft rev 6859bb9ccaea9c6ede81d71e5320e3833b92cb3e
-// 21.1.3.9 String.prototype.lastIndexOf ( searchString [ , position ] )
+// ES2026 draft rev a562082b031d89d00ee667181ce8a6158656bd4b
+// 22.1.3.11 String.prototype.lastIndexOf ( searchString [ , position ] )
 static bool str_lastIndexOf(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "String.prototype", "lastIndexOf");
   CallArgs args = CallArgsFromVp(argc, vp);
@@ -2553,13 +2560,13 @@ static bool str_lastIndexOf(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  // Step 6.
+  // Step 7.
   size_t len = str->length();
 
   // Step 8.
   size_t searchLen = searchStr->length();
 
-  // Steps 4-5, 7.
+  // Steps 4-6 and 9.
   int start = len - searchLen;  // Start searching here
   if (args.hasDefined(1)) {
     if (args[1].isInt32()) {
@@ -2606,7 +2613,7 @@ static bool str_lastIndexOf(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  // Step 9.
+  // Step 10-12.
   args.rval().setInt32(LastIndexOf(text, searchStr, start));
   return true;
 }
@@ -2649,8 +2656,8 @@ bool js::StringLastIndexOf(JSContext* cx, HandleString string,
   return true;
 }
 
-// ES2018 draft rev de77aaeffce115deaf948ed30c7dbe4c60983c0c
-// 21.1.3.20 String.prototype.startsWith ( searchString [ , position ] )
+// ES2026 draft rev a562082b031d89d00ee667181ce8a6158656bd4b
+// 22.1.3.24 String.prototype.startsWith ( searchString [ , position ] )
 bool js::str_startsWith(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "String.prototype", "startsWith");
   CallArgs args = CallArgsFromVp(argc, vp);
@@ -2674,36 +2681,26 @@ bool js::str_startsWith(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   // Step 6.
-  uint32_t pos = 0;
-  if (args.hasDefined(1)) {
-    if (args[1].isInt32()) {
-      int i = args[1].toInt32();
-      pos = (i < 0) ? 0U : uint32_t(i);
-    } else {
-      double d;
-      if (!ToInteger(cx, args[1], &d)) {
-        return false;
-      }
-      pos = uint32_t(std::clamp(d, 0.0, double(UINT32_MAX)));
-    }
-  }
-
-  // Step 7.
   uint32_t textLen = str->length();
 
-  // Step 8.
-  uint32_t start = std::min(pos, textLen);
+  // Steps 7-8.
+  uint32_t start = 0;
+  if (args.hasDefined(1)) {
+    if (!ToClampedStringIndex(cx, args[1], textLen, &start)) {
+      return false;
+    }
+  }
 
   // Step 9.
   uint32_t searchLen = searchStr->length();
 
-  // Step 10.
+  // Step 12.
   if (searchLen + start < searchLen || searchLen + start > textLen) {
     args.rval().setBoolean(false);
     return true;
   }
 
-  // Steps 11-12.
+  // Steps 10-11 and 13-15.
   JSLinearString* text = str->ensureLinear(cx);
   if (!text) {
     return false;
@@ -2734,8 +2731,8 @@ bool js::StringStartsWith(JSContext* cx, HandleString string,
   return true;
 }
 
-// ES2018 draft rev de77aaeffce115deaf948ed30c7dbe4c60983c0c
-// 21.1.3.6 String.prototype.endsWith ( searchString [ , endPosition ] )
+// ES2026 draft rev a562082b031d89d00ee667181ce8a6158656bd4b
+// 22.1.3.7 String.prototype.endsWith ( searchString [ , endPosition ] )
 bool js::str_endsWith(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "String.prototype", "endsWith");
   CallArgs args = CallArgsFromVp(argc, vp);
@@ -2760,37 +2757,27 @@ bool js::str_endsWith(JSContext* cx, unsigned argc, Value* vp) {
   // Step 6.
   uint32_t textLen = str->length();
 
-  // Step 7.
-  uint32_t pos = textLen;
+  // Steps 7-8.
+  uint32_t end = textLen;
   if (args.hasDefined(1)) {
-    if (args[1].isInt32()) {
-      int i = args[1].toInt32();
-      pos = (i < 0) ? 0U : uint32_t(i);
-    } else {
-      double d;
-      if (!ToInteger(cx, args[1], &d)) {
-        return false;
-      }
-      pos = uint32_t(std::clamp(d, 0.0, double(UINT32_MAX)));
+    if (!ToClampedStringIndex(cx, args[1], textLen, &end)) {
+      return false;
     }
   }
-
-  // Step 8.
-  uint32_t end = std::min(pos, textLen);
 
   // Step 9.
   uint32_t searchLen = searchStr->length();
 
-  // Step 11 (reordered).
+  // Step 12 (reordered).
   if (searchLen > end) {
     args.rval().setBoolean(false);
     return true;
   }
 
-  // Step 10.
+  // Step 11.
   uint32_t start = end - searchLen;
 
-  // Steps 12-13.
+  // Steps 10 and 13-15.
   JSLinearString* text = str->ensureLinear(cx);
   if (!text) {
     return false;
@@ -3909,12 +3896,11 @@ static const JSFunctionSpec string_methods[] = {
 #if JS_HAS_INTL_API
     JS_SELF_HOSTED_FN("toLocaleLowerCase", "String_toLocaleLowerCase", 0, 0),
     JS_SELF_HOSTED_FN("toLocaleUpperCase", "String_toLocaleUpperCase", 0, 0),
-    JS_SELF_HOSTED_FN("localeCompare", "String_localeCompare", 1, 0),
 #else
     JS_FN("toLocaleLowerCase", str_toLocaleLowerCase, 0, 0),
     JS_FN("toLocaleUpperCase", str_toLocaleUpperCase, 0, 0),
-    JS_FN("localeCompare", str_localeCompare, 1, 0),
 #endif
+    JS_FN("localeCompare", str_localeCompare, 1, 0),
     JS_SELF_HOSTED_FN("repeat", "String_repeat", 1, 0),
 #if JS_HAS_INTL_API
     JS_FN("normalize", str_normalize, 0, 0),
@@ -3949,6 +3935,11 @@ static const JSFunctionSpec string_methods[] = {
     JS_SELF_HOSTED_FN("fontsize", "String_fontsize", 1, 0),
 
     JS_SELF_HOSTED_SYM_FN(iterator, "String_iterator", 0, 0),
+
+    /* well-formed unicode strings */
+    JS_FN("isWellFormed", str_isWellFormed, 0, 0),
+    JS_FN("toWellFormed", str_toWellFormed, 0, 0),
+
     JS_FS_END,
 };
 
@@ -4345,12 +4336,6 @@ static bool StringClassFinish(JSContext* cx, HandleObject ctor,
    * uneval on the global object.
    */
   if (!JS_DefineFunctions(cx, cx->global(), string_functions)) {
-    return false;
-  }
-
-  // Define isWellFormed/toWellFormed functions.
-  if (JS::Prefs::well_formed_unicode_strings() &&
-      !JS_DefineFunctions(cx, nativeProto, wellFormed_functions)) {
     return false;
   }
 
@@ -4800,10 +4785,10 @@ JSString* js::EncodeURI(JSContext* cx, const char* chars, size_t length) {
   return sb.finishString();
 }
 
-static bool FlatStringMatchHelper(JSContext* cx, HandleString str,
-                                  HandleString pattern, bool* isFlat,
+static bool FlatStringMatchHelper(JSContext* cx, JSString* str,
+                                  JSString* pattern, bool* isFlat,
                                   int32_t* match) {
-  Rooted<JSLinearString*> linearPattern(cx, pattern->ensureLinear(cx));
+  JSLinearString* linearPattern = pattern->ensureLinear(cx);
   if (!linearPattern) {
     return false;
   }
@@ -4876,34 +4861,12 @@ static bool BuildFlatMatchArray(JSContext* cx, HandleString str,
   return true;
 }
 
-#ifdef DEBUG
-static bool CallIsStringOptimizable(JSContext* cx, const char* name,
-                                    bool* result) {
-  FixedInvokeArgs<0> args(cx);
-
-  RootedValue rval(cx);
-  if (!CallSelfHostedFunction(cx, name, UndefinedHandleValue, args, &rval)) {
-    return false;
-  }
-
-  *result = rval.toBoolean();
-  return true;
-}
-#endif
-
 bool js::FlatStringMatch(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
   MOZ_ASSERT(args.length() == 2);
   MOZ_ASSERT(args[0].isString());
   MOZ_ASSERT(args[1].isString());
-#ifdef DEBUG
-  bool isOptimizable = false;
-  if (!CallIsStringOptimizable(cx, "IsStringMatchOptimizable",
-                               &isOptimizable)) {
-    return false;
-  }
-  MOZ_ASSERT(isOptimizable);
-#endif
+  MOZ_ASSERT(cx->realm()->realmFuses.optimizeRegExpPrototypeFuse.intact());
 
   RootedString str(cx, args[0].toString());
   RootedString pattern(cx, args[1].toString());
@@ -4927,17 +4890,10 @@ bool js::FlatStringSearch(JSContext* cx, unsigned argc, Value* vp) {
   MOZ_ASSERT(args.length() == 2);
   MOZ_ASSERT(args[0].isString());
   MOZ_ASSERT(args[1].isString());
-#ifdef DEBUG
-  bool isOptimizable = false;
-  if (!CallIsStringOptimizable(cx, "IsStringSearchOptimizable",
-                               &isOptimizable)) {
-    return false;
-  }
-  MOZ_ASSERT(isOptimizable);
-#endif
+  MOZ_ASSERT(cx->realm()->realmFuses.optimizeRegExpPrototypeFuse.intact());
 
-  RootedString str(cx, args[0].toString());
-  RootedString pattern(cx, args[1].toString());
+  JSString* str = args[0].toString();
+  JSString* pattern = args[1].toString();
 
   bool isFlat = false;
   int32_t match = 0;

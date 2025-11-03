@@ -9,48 +9,19 @@ extern crate byteorder;
 extern crate pkcs11_bindings;
 #[macro_use]
 extern crate rsclientcerts;
-extern crate sha2;
 
 use pkcs11_bindings::*;
-use rsclientcerts::manager::{Manager, SlotType};
-use std::ffi::{c_void, CStr};
+use rsclientcerts::manager::{IsSearchingForClientCerts, Manager};
+use std::convert::TryInto;
 use std::sync::Mutex;
 
 mod backend;
 
 use backend::Backend;
 
-type FindObjectsCallback = Option<
-    unsafe extern "C" fn(
-        typ: u8,
-        data_len: usize,
-        data: *const u8,
-        extra_len: usize,
-        extra: *const u8,
-        slot_type: u32,
-        ctx: *mut c_void,
-    ),
->;
-
-type FindObjectsFunction = extern "C" fn(callback: FindObjectsCallback, ctx: *mut c_void);
-
-type SignCallback =
-    Option<unsafe extern "C" fn(data_len: usize, data: *const u8, ctx: *mut c_void)>;
-
-type SignFunction = extern "C" fn(
-    cert_len: usize,
-    cert: *const u8,
-    data_len: usize,
-    data: *const u8,
-    params_len: usize,
-    params: *const u8,
-    callback: SignCallback,
-    ctx: *mut c_void,
-);
-
 /// The singleton `Manager` that handles state with respect to PKCS #11. Only one thread
 /// may use it at a time, but there is no restriction on which threads may use it.
-static MANAGER: Mutex<Option<Manager<Backend>>> = Mutex::new(None);
+static MANAGER: Mutex<Option<Manager<Backend, IsGeckoSearchingForClientCerts>>> = Mutex::new(None);
 
 // Obtaining a handle on the manager is a two-step process. First the mutex must be locked, which
 // (if successful), results in a mutex guard object. We must then get a mutable refence to the
@@ -77,37 +48,23 @@ macro_rules! manager_guard_to_manager {
     };
 }
 
+extern "C" {
+    fn IsGeckoSearchingForClientAuthCertificates() -> bool;
+}
+
+struct IsGeckoSearchingForClientCerts;
+
+impl IsSearchingForClientCerts for IsGeckoSearchingForClientCerts {
+    fn is_searching_for_client_certs() -> bool {
+        unsafe { IsGeckoSearchingForClientAuthCertificates() }
+    }
+}
+
 /// This gets called to initialize the module. For this implementation, this consists of
 /// instantiating the `Manager`.
-extern "C" fn C_Initialize(pInitArgs: CK_VOID_PTR) -> CK_RV {
-    // pInitArgs.pReserved will be a c-string containing the base-16
-    // stringification of the addresses of the functions to call to communicate
-    // with the main process.
-    if pInitArgs.is_null() {
-        return CKR_DEVICE_ERROR;
-    }
-    let serialized_addresses_ptr = unsafe { (*(pInitArgs as CK_C_INITIALIZE_ARGS_PTR)).pReserved };
-    if serialized_addresses_ptr.is_null() {
-        return CKR_DEVICE_ERROR;
-    }
-    let serialized_addresses_cstr =
-        unsafe { CStr::from_ptr(serialized_addresses_ptr as *mut std::os::raw::c_char) };
-    let serialized_addresses = match serialized_addresses_cstr.to_str() {
-        Ok(serialized_addresses) => serialized_addresses,
-        Err(_) => return CKR_DEVICE_ERROR,
-    };
-    let function_addresses: Vec<usize> = serialized_addresses
-        .split(',')
-        .filter_map(|serialized_address| usize::from_str_radix(serialized_address, 16).ok())
-        .collect();
-    if function_addresses.len() != 2 {
-        return CKR_DEVICE_ERROR;
-    }
-    let find_objects: FindObjectsFunction = unsafe { std::mem::transmute(function_addresses[0]) };
-    let sign: SignFunction = unsafe { std::mem::transmute(function_addresses[1]) };
+extern "C" fn C_Initialize(_pInitArgs: CK_VOID_PTR) -> CK_RV {
     let mut manager_guard = try_to_get_manager_guard!();
-    let _unexpected_previous_manager =
-        manager_guard.replace(Manager::new(Backend::new(find_objects, sign)));
+    let _unexpected_previous_manager = manager_guard.replace(Manager::new(vec![Backend::new()]));
     CKR_OK
 }
 
@@ -134,71 +91,57 @@ extern "C" fn C_GetInfo(pInfo: CK_INFO_PTR) -> CK_RV {
     if pInfo.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
-    let mut info = CK_INFO::default();
-    info.cryptokiVersion.major = 2;
-    info.cryptokiVersion.minor = 2;
-    info.manufacturerID = *MANUFACTURER_ID_BYTES;
-    info.libraryDescription = *LIBRARY_DESCRIPTION_BYTES;
+    let info = CK_INFO {
+        cryptokiVersion: CK_VERSION { major: 2, minor: 2 },
+        manufacturerID: *MANUFACTURER_ID_BYTES,
+        flags: 0,
+        libraryDescription: *LIBRARY_DESCRIPTION_BYTES,
+        libraryVersion: CK_VERSION::default(),
+    };
     unsafe {
         *pInfo = info;
     }
     CKR_OK
 }
 
-/// This module has two slots.
-const SLOT_COUNT: CK_ULONG = 2;
-/// The slot with ID 1 supports modern mechanisms like RSA-PSS.
-const SLOT_ID_MODERN: CK_SLOT_ID = 1;
-/// The slot with ID 2 only supports legacy mechanisms.
-const SLOT_ID_LEGACY: CK_SLOT_ID = 2;
-
 /// This gets called twice: once with a null `pSlotList` to get the number of slots (returned via
 /// `pulCount`) and a second time to get the ID for each slot.
 extern "C" fn C_GetSlotList(
-    _tokenPresent: CK_BBOOL,
+    tokenPresent: CK_BBOOL,
     pSlotList: CK_SLOT_ID_PTR,
     pulCount: CK_ULONG_PTR,
 ) -> CK_RV {
     if pulCount.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    let slot_ids = manager.get_slot_ids(if tokenPresent == CK_TRUE { true } else { false });
+    let slot_count: CK_ULONG = slot_ids.len().try_into().unwrap();
     if !pSlotList.is_null() {
-        if unsafe { *pulCount } < SLOT_COUNT {
+        if unsafe { *pulCount } < slot_count {
             return CKR_BUFFER_TOO_SMALL;
         }
         unsafe {
-            *pSlotList = SLOT_ID_MODERN;
-            *pSlotList.offset(1) = SLOT_ID_LEGACY;
+            std::ptr::copy_nonoverlapping(slot_ids.as_ptr(), pSlotList, slot_ids.len());
         }
     };
     unsafe {
-        *pulCount = SLOT_COUNT;
+        *pulCount = slot_count;
     }
     CKR_OK
 }
 
-const SLOT_DESCRIPTION_MODERN_BYTES: &[u8; 64] =
-    b"IPC Client Cert Slot (Modern)                                   ";
-const SLOT_DESCRIPTION_LEGACY_BYTES: &[u8; 64] =
-    b"IPC Client Cert Slot (Legacy)                                   ";
-
 /// This gets called to obtain information about slots. In this implementation, the tokens are
 /// always present in the slots.
 extern "C" fn C_GetSlotInfo(slotID: CK_SLOT_ID, pInfo: CK_SLOT_INFO_PTR) -> CK_RV {
-    if (slotID != SLOT_ID_MODERN && slotID != SLOT_ID_LEGACY) || pInfo.is_null() {
+    if pInfo.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
-    let description = if slotID == SLOT_ID_MODERN {
-        SLOT_DESCRIPTION_MODERN_BYTES
-    } else {
-        SLOT_DESCRIPTION_LEGACY_BYTES
-    };
-    let slot_info = CK_SLOT_INFO {
-        slotDescription: *description,
-        manufacturerID: *MANUFACTURER_ID_BYTES,
-        flags: CKF_TOKEN_PRESENT,
-        hardwareVersion: CK_VERSION::default(),
-        firmwareVersion: CK_VERSION::default(),
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    let Ok(slot_info) = manager.get_slot_info(slotID) else {
+        return CKR_ARGUMENTS_BAD;
     };
     unsafe {
         *pInfo = slot_info;
@@ -206,60 +149,47 @@ extern "C" fn C_GetSlotInfo(slotID: CK_SLOT_ID, pInfo: CK_SLOT_INFO_PTR) -> CK_R
     CKR_OK
 }
 
-const TOKEN_LABEL_MODERN_BYTES: &[u8; 32] = b"IPC Client Cert Token (Modern)  ";
-const TOKEN_LABEL_LEGACY_BYTES: &[u8; 32] = b"IPC Client Cert Token (Legacy)  ";
-const TOKEN_MODEL_BYTES: &[u8; 16] = b"ipcclientcerts  ";
-const TOKEN_SERIAL_NUMBER_BYTES: &[u8; 16] = b"0000000000000000";
-
 /// This gets called to obtain some information about tokens. This implementation has two slots,
 /// so it has two tokens. This information is primarily for display purposes.
 extern "C" fn C_GetTokenInfo(slotID: CK_SLOT_ID, pInfo: CK_TOKEN_INFO_PTR) -> CK_RV {
-    if (slotID != SLOT_ID_MODERN && slotID != SLOT_ID_LEGACY) || pInfo.is_null() {
+    if pInfo.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
-    let mut token_info = CK_TOKEN_INFO::default();
-    let label = if slotID == SLOT_ID_MODERN {
-        TOKEN_LABEL_MODERN_BYTES
-    } else {
-        TOKEN_LABEL_LEGACY_BYTES
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    let Ok(token_info) = manager.get_token_info(slotID) else {
+        return CKR_ARGUMENTS_BAD;
     };
-    token_info.label = *label;
-    token_info.manufacturerID = *MANUFACTURER_ID_BYTES;
-    token_info.model = *TOKEN_MODEL_BYTES;
-    token_info.serialNumber = *TOKEN_SERIAL_NUMBER_BYTES;
     unsafe {
         *pInfo = token_info;
     }
     CKR_OK
 }
 
-/// This gets called to determine what mechanisms a slot supports. The modern slot supports ECDSA,
-/// RSA PKCS, and RSA PSS. The legacy slot only supports RSA PKCS.
 extern "C" fn C_GetMechanismList(
     slotID: CK_SLOT_ID,
     pMechanismList: CK_MECHANISM_TYPE_PTR,
     pulCount: CK_ULONG_PTR,
 ) -> CK_RV {
-    if (slotID != SLOT_ID_MODERN && slotID != SLOT_ID_LEGACY) || pulCount.is_null() {
+    if pulCount.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
-    let mechanisms = if slotID == SLOT_ID_MODERN {
-        vec![CKM_ECDSA, CKM_RSA_PKCS, CKM_RSA_PKCS_PSS]
-    } else {
-        vec![CKM_RSA_PKCS]
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    let Ok(mechanisms) = manager.get_mechanism_list(slotID) else {
+        return CKR_ARGUMENTS_BAD;
     };
+    let mechanisms_len: CK_ULONG = mechanisms.len().try_into().unwrap();
     if !pMechanismList.is_null() {
-        if unsafe { *pulCount as usize } < mechanisms.len() {
+        if unsafe { *pulCount } < mechanisms_len {
             return CKR_ARGUMENTS_BAD;
         }
-        for i in 0..mechanisms.len() {
-            unsafe {
-                *pMechanismList.offset(i as isize) = mechanisms[i];
-            }
+        unsafe {
+            std::ptr::copy_nonoverlapping(mechanisms.as_ptr(), pMechanismList, mechanisms.len());
         }
     }
     unsafe {
-        *pulCount = mechanisms.len() as CK_ULONG;
+        *pulCount = mechanisms_len;
     }
     CKR_OK
 }
@@ -299,8 +229,7 @@ extern "C" fn C_SetPIN(
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
-/// This gets called to create a new session. This module defers to the `ManagerProxy` to implement
-/// this.
+/// This gets called to create a new session. This module defers to the `Manager` to implement this.
 extern "C" fn C_OpenSession(
     slotID: CK_SLOT_ID,
     _flags: CK_FLAGS,
@@ -308,17 +237,12 @@ extern "C" fn C_OpenSession(
     _Notify: CK_NOTIFY,
     phSession: CK_SESSION_HANDLE_PTR,
 ) -> CK_RV {
-    if (slotID != SLOT_ID_MODERN && slotID != SLOT_ID_LEGACY) || phSession.is_null() {
+    if phSession.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
     let mut manager_guard = try_to_get_manager_guard!();
     let manager = manager_guard_to_manager!(manager_guard);
-    let slot_type = if slotID == SLOT_ID_MODERN {
-        SlotType::Modern
-    } else {
-        SlotType::Legacy
-    };
-    let session_handle = match manager.open_session(slot_type) {
+    let session_handle = match manager.open_session(slotID) {
         Ok(session_handle) => session_handle,
         Err(_) => return CKR_DEVICE_ERROR,
     };
@@ -328,7 +252,7 @@ extern "C" fn C_OpenSession(
     CKR_OK
 }
 
-/// This gets called to close a session. This is handled by the `ManagerProxy`.
+/// This gets called to close a session. This is handled by the `Manager`.
 extern "C" fn C_CloseSession(hSession: CK_SESSION_HANDLE) -> CK_RV {
     let mut manager_guard = try_to_get_manager_guard!();
     let manager = manager_guard_to_manager!(manager_guard);
@@ -338,19 +262,11 @@ extern "C" fn C_CloseSession(hSession: CK_SESSION_HANDLE) -> CK_RV {
     CKR_OK
 }
 
-/// This gets called to close all open sessions at once. This is handled by the `ManagerProxy`.
+/// This gets called to close all open sessions at once. This is handled by the `Manager`.
 extern "C" fn C_CloseAllSessions(slotID: CK_SLOT_ID) -> CK_RV {
-    if slotID != SLOT_ID_MODERN && slotID != SLOT_ID_LEGACY {
-        return CKR_ARGUMENTS_BAD;
-    }
     let mut manager_guard = try_to_get_manager_guard!();
     let manager = manager_guard_to_manager!(manager_guard);
-    let slot_type = if slotID == SLOT_ID_MODERN {
-        SlotType::Modern
-    } else {
-        SlotType::Legacy
-    };
-    match manager.close_all_sessions(slot_type) {
+    match manager.close_all_sessions(slotID) {
         Ok(()) => CKR_OK,
         Err(_) => CKR_DEVICE_ERROR,
     }
@@ -426,13 +342,13 @@ extern "C" fn C_GetObjectSize(
 }
 
 /// This gets called to obtain the values of a number of attributes of an object identified by the
-/// given handle. This module implements this by requesting that the `ManagerProxy` find the object
-/// and attempt to get the value of each attribute. If a specified attribute is not defined on the
+/// given handle. This module implements this by requesting that the `Manager` find the object and
+/// attempt to get the value of each attribute. If a specified attribute is not defined on the
 /// object, the length of that attribute is set to -1 to indicate that it is not available.
 /// This gets called twice: once to obtain the lengths of the attributes and again to get the
 /// values.
 extern "C" fn C_GetAttributeValue(
-    _hSession: CK_SESSION_HANDLE,
+    hSession: CK_SESSION_HANDLE,
     hObject: CK_OBJECT_HANDLE,
     pTemplate: CK_ATTRIBUTE_PTR,
     ulCount: CK_ULONG,
@@ -447,7 +363,7 @@ extern "C" fn C_GetAttributeValue(
     }
     let mut manager_guard = try_to_get_manager_guard!();
     let manager = manager_guard_to_manager!(manager_guard);
-    let values = match manager.get_attributes(hObject, attr_types) {
+    let values = match manager.get_attributes(hSession, hObject, attr_types) {
         Ok(values) => values,
         Err(_) => return CKR_ARGUMENTS_BAD,
     };
@@ -501,8 +417,8 @@ const RELEVANT_ATTRIBUTES: &[CK_ATTRIBUTE_TYPE] = &[
 ];
 
 /// This gets called to initialize a search for objects matching a given list of attributes. This
-/// module implements this by gathering the attributes and passing them to the `ManagerProxy` to
-/// start the search.
+/// module implements this by gathering the attributes and passing them to the `Manager` to start
+/// the search.
 extern "C" fn C_FindObjectsInit(
     hSession: CK_SESSION_HANDLE,
     pTemplate: CK_ATTRIBUTE_PTR,
@@ -534,7 +450,7 @@ extern "C" fn C_FindObjectsInit(
 }
 
 /// This gets called after `C_FindObjectsInit` to get the results of a search. This module
-/// implements this by looking up the search in the `ManagerProxy` and copying out the matching
+/// implements this by looking up the search in the `Manager` and copying out the matching
 /// object handles.
 extern "C" fn C_FindObjects(
     hSession: CK_SESSION_HANDLE,
@@ -568,7 +484,7 @@ extern "C" fn C_FindObjects(
 }
 
 /// This gets called after `C_FindObjectsInit` and `C_FindObjects` to finish a search. The module
-/// tells the `ManagerProxy` to clear the search.
+/// tells the `Manager` to clear the search.
 extern "C" fn C_FindObjectsFinal(hSession: CK_SESSION_HANDLE) -> CK_RV {
     let mut manager_guard = try_to_get_manager_guard!();
     let manager = manager_guard_to_manager!(manager_guard);
@@ -686,7 +602,7 @@ extern "C" fn C_DigestFinal(
 }
 
 /// This gets called to set up a sign operation. The module essentially defers to the
-/// `ManagerProxy`.
+/// `Manager`.
 extern "C" fn C_SignInit(
     hSession: CK_SESSION_HANDLE,
     pMechanism: CK_MECHANISM_PTR,
@@ -717,7 +633,7 @@ extern "C" fn C_SignInit(
 
 /// NSS calls this after `C_SignInit` (there are more ways in the PKCS #11 specification to sign
 /// data, but this is the only way supported by this module). The module essentially defers to the
-/// `ManagerProxy` and copies out the resulting signature.
+/// `Manager` and copies out the resulting signature.
 extern "C" fn C_Sign(
     hSession: CK_SESSION_HANDLE,
     pData: CK_BYTE_PTR,

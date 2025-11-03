@@ -14,6 +14,8 @@
 #include "mozilla/webrender/RenderCompositor.h"
 #include "mozilla/webrender/RenderThread.h"
 
+struct IDXGIDevice;
+struct IDXGIFactory;
 struct ID3D11DeviceContext;
 struct ID3D11Device;
 struct ID3D11Query;
@@ -25,6 +27,10 @@ namespace mozilla {
 namespace gl {
 class GLLibraryEGL;
 }  // namespace gl
+
+namespace layers {
+class FenceD3D11;
+}  // namespace layers
 
 namespace wr {
 
@@ -77,6 +83,9 @@ class RenderCompositorANGLE final : public RenderCompositor {
 
   bool ShouldUseNativeCompositor() override;
 
+  bool ShouldUseLayerCompositor() const override;
+  bool UseLayerCompositor() const override;
+
   // Interface for wr::Compositor
   void CompositorBeginFrame() override;
   void CompositorEndFrame() override;
@@ -84,8 +93,12 @@ class RenderCompositorANGLE final : public RenderCompositor {
             wr::DeviceIntRect aDirtyRect,
             wr::DeviceIntRect aValidRect) override;
   void Unbind() override;
-  void BindSwapChain(wr::NativeSurfaceId aId) override;
-  void PresentSwapChain(wr::NativeSurfaceId aId) override;
+  void BindSwapChain(wr::NativeSurfaceId aId,
+                     const wr::DeviceIntRect* aDirtyRects,
+                     size_t aNumDirtyRects) override;
+  void PresentSwapChain(wr::NativeSurfaceId aId,
+                        const wr::DeviceIntRect* aDirtyRects,
+                        size_t aNumDirtyRects) override;
   void CreateSurface(wr::NativeSurfaceId aId, wr::DeviceIntPoint aVirtualOffset,
                      wr::DeviceIntSize aTileSize, bool aIsOpaque) override;
   void CreateExternalSurface(wr::NativeSurfaceId aId, bool aIsOpaque) override;
@@ -95,20 +108,27 @@ class RenderCompositorANGLE final : public RenderCompositor {
   void AttachExternalImage(wr::NativeSurfaceId aId,
                            wr::ExternalImageId aExternalImage) override;
   void CreateSwapChainSurface(wr::NativeSurfaceId aId, wr::DeviceIntSize aSize,
-                              bool aIsOpaque) override;
+                              bool aIsOpaque,
+                              bool aNeedsSyncDcompCommit) override;
   void ResizeSwapChainSurface(wr::NativeSurfaceId aId,
                               wr::DeviceIntSize aSize) override;
   void AddSurface(wr::NativeSurfaceId aId,
                   const wr::CompositorSurfaceTransform& aTransform,
                   wr::DeviceIntRect aClipRect,
-                  wr::ImageRendering aImageRendering) override;
+                  wr::ImageRendering aImageRendering,
+                  wr::DeviceIntRect aRoundedClipRect,
+                  wr::ClipRadius aClipRadius) override;
   void EnableNativeCompositor(bool aEnable) override;
+  bool EnableAsyncScreenshot() override;
   void GetCompositorCapabilities(CompositorCapabilities* aCaps) override;
+  void GetWindowProperties(WindowProperties* aProperties) override;
 
   // Interface for partial present
   bool UsePartialPresent() override;
   bool RequestFullRender() override;
   uint32_t GetMaxPartialPresentRects() override;
+
+  RefPtr<layers::Fence> GetAndResetReleaseFence() override;
 
   bool MaybeReadback(const gfx::IntSize& aReadbackSize,
                      const wr::ImageFormat& aReadbackFormat,
@@ -127,12 +147,16 @@ class RenderCompositorANGLE final : public RenderCompositor {
   void DestroyEGLSurface();
   ID3D11Device* GetDeviceOfEGLDisplay(nsACString& aError);
   bool CreateSwapChain(nsACString& aError);
-  void CreateSwapChainForDCompIfPossible(IDXGIFactory2* aDXGIFactory2);
+  void CreateSwapChainForDCompIfPossible();
+  bool CreateSwapChainForHWND();
   RefPtr<IDXGISwapChain1> CreateSwapChainForDComp(bool aUseTripleBuffering);
   RefPtr<ID3D11Query> GetD3D11Query();
   void ReleaseNativeCompositorResources();
   HWND GetCompositorHwnd();
   bool ShouldUseAlpha() const;
+
+  RefPtr<IDXGIDevice> DXGIDevice();
+  RefPtr<IDXGIFactory> DXGIFactory();
 
   RefPtr<gl::GLContext> mGL;
 
@@ -154,7 +178,6 @@ class RenderCompositorANGLE final : public RenderCompositor {
   RenderedFrameId mLastCompletedFrameId;
 
   Maybe<LayoutDeviceIntSize> mBufferSize;
-  bool mUseNativeCompositor = true;
   bool mUsePartialPresent = false;
   bool mFullRender = false;
   // Used to know a timing of disabling native compositor.
@@ -162,6 +185,7 @@ class RenderCompositorANGLE final : public RenderCompositor {
   bool mFirstPresent = true;
   // Wether we're currently using alpha.
   bool mSwapChainUsingAlpha = false;
+  RefPtr<layers::FenceD3D11> mFence;
 };
 
 }  // namespace wr

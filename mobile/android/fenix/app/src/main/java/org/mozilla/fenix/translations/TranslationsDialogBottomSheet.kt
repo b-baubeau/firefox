@@ -16,9 +16,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentSize
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.Text
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,23 +31,25 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import mozilla.components.compose.base.annotation.LightDarkPreview
+import mozilla.components.compose.base.Dropdown
+import mozilla.components.compose.base.button.PrimaryButton
 import mozilla.components.compose.base.button.TextButton
+import mozilla.components.compose.base.menu.MenuItem.CheckableItem
+import mozilla.components.compose.base.text.Text
 import mozilla.components.concept.engine.translate.Language
 import mozilla.components.concept.engine.translate.TranslationError
 import org.mozilla.fenix.R
 import org.mozilla.fenix.compose.BetaLabel
-import org.mozilla.fenix.compose.Dropdown
 import org.mozilla.fenix.compose.InfoCard
 import org.mozilla.fenix.compose.InfoType
 import org.mozilla.fenix.compose.LinkText
 import org.mozilla.fenix.compose.LinkTextState
-import org.mozilla.fenix.compose.MenuItem
-import org.mozilla.fenix.compose.button.PrimaryButton
 import org.mozilla.fenix.theme.FirefoxTheme
 import java.util.Locale
+import mozilla.components.ui.icons.R as iconsR
 
 /**
  * Firefox Translations bottom sheet dialog.
@@ -470,7 +472,7 @@ private fun TranslationsDialogHeader(
                     modifier = Modifier.size(24.dp),
                 ) {
                     Icon(
-                        painter = painterResource(id = R.drawable.mozac_ic_settings_24),
+                        painter = painterResource(id = iconsR.drawable.mozac_ic_settings_24),
                         contentDescription = stringResource(
                             id = R.string.translation_option_bottom_sheet_title_heading,
                         ),
@@ -586,23 +588,18 @@ private fun getContextMenuItems(
     translateLanguages: List<Language>,
     selectedLanguage: Language? = null,
     onClickItem: (Language) -> Unit,
-): List<MenuItem> {
-    val menuItems = mutableListOf<MenuItem>()
-    translateLanguages.map { item ->
+): List<CheckableItem> =
+    translateLanguages.mapNotNull { item ->
         item.localizedDisplayName?.let {
-            menuItems.add(
-                MenuItem(
-                    title = it,
-                    isChecked = item == selectedLanguage,
-                    onClick = {
-                        onClickItem(item)
-                    },
-                ),
+            CheckableItem(
+                text = Text.String(it),
+                isChecked = item == selectedLanguage,
+                onClick = {
+                    onClickItem(item)
+                },
             )
         }
     }
-    return menuItems
-}
 
 @Composable
 private fun TranslationsDialogActionButtons(
@@ -621,7 +618,6 @@ private fun TranslationsDialogActionButtons(
             text = negativeButtonText,
             modifier = Modifier,
             onClick = onNegativeButtonClicked,
-            upperCaseText = false,
         )
 
         Spacer(modifier = Modifier.width(10.dp))
@@ -633,7 +629,7 @@ private fun TranslationsDialogActionButtons(
                     contentDescription = stringResource(
                         id = R.string.translations_bottom_sheet_translating_in_progress_content_description,
                     ),
-                    icon = painterResource(id = R.drawable.mozac_ic_sync_24),
+                    icon = painterResource(id = iconsR.drawable.mozac_ic_sync_24),
                 )
             }
 
@@ -672,7 +668,7 @@ private fun getLongestLanguageWidth(languages: List<Language>, style: TextStyle)
 }
 
 @Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun TranslationsDialogBottomSheetPreview() {
     FirefoxTheme {
         TranslationsDialogBottomSheet(

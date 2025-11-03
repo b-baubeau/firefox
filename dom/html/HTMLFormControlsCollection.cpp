@@ -6,6 +6,8 @@
 
 #include "mozilla/dom/HTMLFormControlsCollection.h"
 
+#include "RadioNodeList.h"
+#include "jsfriendapi.h"
 #include "mozilla/FlushType.h"
 #include "mozilla/dom/BindingUtils.h"
 #include "mozilla/dom/Document.h"
@@ -13,10 +15,8 @@
 #include "mozilla/dom/HTMLFormControlsCollectionBinding.h"
 #include "mozilla/dom/HTMLFormElement.h"
 #include "nsGenericHTMLElement.h"  // nsGenericHTMLFormElement
-#include "nsQueryObject.h"
 #include "nsIFormControl.h"
-#include "RadioNodeList.h"
-#include "jsfriendapi.h"
+#include "nsQueryObject.h"
 
 namespace mozilla::dom {
 
@@ -187,6 +187,7 @@ nsresult HTMLFormControlsCollection::GetSortedControls(
   uint32_t elementsIdx = 0;
   uint32_t notInElementsIdx = 0;
 
+  nsContentUtils::NodeIndexCache indexCache;
   while (elementsIdx < elementsLen || notInElementsIdx < notInElementsLen) {
     // Check whether we're done with mElements
     if (elementsIdx == elementsLen) {
@@ -219,7 +220,8 @@ nsresult HTMLFormControlsCollection::GetSortedControls(
     nsGenericHTMLFormElement* elementToAdd;
     if (nsContentUtils::CompareTreePosition<TreeKind::DOM>(
             mElements->ElementAt(elementsIdx),
-            mNotInElements->ElementAt(notInElementsIdx), mForm) < 0) {
+            mNotInElements->ElementAt(notInElementsIdx), mForm,
+            &indexCache) < 0) {
       elementToAdd = mElements->ElementAt(elementsIdx);
       ++elementsIdx;
     } else {

@@ -67,7 +67,7 @@ class DataChannelSink {
   // Callback issued when data is received by the transport.
   virtual void OnDataReceived(int channel_id,
                               DataMessageType type,
-                              const rtc::CopyOnWriteBuffer& buffer) = 0;
+                              const CopyOnWriteBuffer& buffer) = 0;
 
   // Callback issued when a remote data channel begins the closing procedure.
   // Messages sent after the closing procedure begins will not be transmitted.
@@ -88,7 +88,7 @@ class DataChannelSink {
   // Callback issued when the data channel becomes unusable (closed).
   // TODO(https://crbug.com/webrtc/10360): Make pure virtual when all
   // consumers updated.
-  virtual void OnTransportClosed(RTCError error) {}
+  virtual void OnTransportClosed(RTCError /* error */) {}
 
   // The data channel's buffered_amount has fallen to or below the threshold
   // set when calling `SetBufferedAmountLowThreshold`
@@ -109,7 +109,7 @@ class DataChannelTransportInterface {
   // fails.
   virtual RTCError SendData(int channel_id,
                             const SendDataParams& params,
-                            const rtc::CopyOnWriteBuffer& buffer) = 0;
+                            const CopyOnWriteBuffer& buffer) = 0;
 
   // Closes `channel_id` gracefully.  Returns an error if `channel_id` is not
   // open.  Data sent after the closing procedure begins will not be

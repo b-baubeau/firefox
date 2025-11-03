@@ -2,6 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
+import builtins
 import json
 import os
 import platform
@@ -9,18 +10,9 @@ import tempfile
 import time
 import uuid
 from abc import ABCMeta, abstractmethod, abstractproperty
-from io import open
 from shutil import copytree
 
 import mozfile
-import six
-from six import python_2_unicode_compatible, string_types
-
-if six.PY3:
-
-    def unicode(input):
-        return input
-
 
 from .addons import AddonManager
 from .permissions import Permissions
@@ -37,8 +29,7 @@ __all__ = [
 ]
 
 
-@six.add_metaclass(ABCMeta)
-class BaseProfile(object):
+class BaseProfile(metaclass=ABCMeta):
     def __init__(self, profile=None, addons=None, preferences=None, restore=True):
         """Create a new Profile.
 
@@ -161,7 +152,6 @@ class BaseProfile(object):
         return os.path.exists(self.profile)
 
 
-@python_2_unicode_compatible
 class Profile(BaseProfile):
     """Handles all operations regarding profile.
 
@@ -197,7 +187,7 @@ class Profile(BaseProfile):
         proxy=None,
         restore=True,
         allowlistpaths=None,
-        **kwargs
+        **kwargs,
     ):
         """
         :param profile: Path to the profile
@@ -214,7 +204,7 @@ class Profile(BaseProfile):
             addons=addons,
             preferences=preferences,
             restore=restore,
-            **kwargs
+            **kwargs,
         )
 
         self._locations = locations
@@ -308,7 +298,7 @@ class Profile(BaseProfile):
     def set_preferences(self, preferences, filename="user.js"):
         """Adds preferences dict to profile preferences"""
         prefs_file = os.path.join(self.profile, filename)
-        with open(prefs_file, "a") as f:
+        with builtins.open(prefs_file, "a") as f:
             if not preferences:
                 return
 
@@ -316,12 +306,12 @@ class Profile(BaseProfile):
             self.written_prefs.add(filename)
 
             # opening delimeter
-            f.write(unicode("\n%s\n" % self.delimeters[0]))
+            f.write("\n%s\n" % self.delimeters[0])
 
             Preferences.write(f, preferences)
 
             # closing delimeter
-            f.write(unicode("%s\n" % self.delimeters[1]))
+            f.write("%s\n" % self.delimeters[1])
 
     def set_persistent_preferences(self, preferences):
         """
@@ -350,7 +340,7 @@ class Profile(BaseProfile):
         """
 
         path = os.path.join(self.profile, filename)
-        with open(path, "r", encoding="utf-8") as f:
+        with builtins.open(path, encoding="utf-8") as f:
             lines = f.read().splitlines()
 
         def last_index(_list, value):
@@ -388,7 +378,7 @@ class Profile(BaseProfile):
 
         # write the prefs
         cleaned_prefs = "\n".join(lines[:s] + lines[e + 1 :])
-        with open(path, "w") as f:
+        with builtins.open(path, "w") as f:
             f.write(cleaned_prefs)
         return True
 
@@ -517,7 +507,7 @@ class ChromiumProfile(BaseProfile):
 
     class AddonManager(list):
         def install(self, addons):
-            if isinstance(addons, string_types):
+            if isinstance(addons, str):
                 addons = [addons]
             self.extend(addons)
 
@@ -549,17 +539,14 @@ class ChromiumProfile(BaseProfile):
 
         prefs = {}
         if os.path.isfile(pref_file):
-            with open(pref_file, "r") as fh:
+            with builtins.open(pref_file) as fh:
                 prefs.update(json.load(fh))
 
         prefs.update(preferences)
-        with open(pref_file, "w") as fh:
+        with builtins.open(pref_file, "w") as fh:
             prefstr = json.dumps(prefs)
             prefstr % values  # interpolate prefs with values
-            if six.PY2:
-                fh.write(unicode(prefstr))
-            else:
-                fh.write(prefstr)
+            fh.write(prefstr)
 
 
 class ChromeProfile(ChromiumProfile):
@@ -587,8 +574,6 @@ def create_profile(app, **kwargs):
     cls = profile_class.get(app)
 
     if not cls:
-        raise NotImplementedError(
-            "Profiles not supported for application '{}'".format(app)
-        )
+        raise NotImplementedError(f"Profiles not supported for application '{app}'")
 
     return cls(**kwargs)

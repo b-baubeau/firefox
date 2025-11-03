@@ -9,6 +9,39 @@
 #include <utility>
 
 #include "MainThreadUtils.h"
+#include "RemoteWorkerService.h"
+#include "mozilla/ArrayAlgorithm.h"
+#include "mozilla/Assertions.h"
+#include "mozilla/Attributes.h"
+#include "mozilla/BasePrincipal.h"
+#include "mozilla/ErrorResult.h"
+#include "mozilla/PermissionManager.h"
+#include "mozilla/SchedulerGroup.h"
+#include "mozilla/ScopeExit.h"
+#include "mozilla/Services.h"
+#include "mozilla/Unused.h"
+#include "mozilla/dom/FetchEventOpProxyChild.h"
+#include "mozilla/dom/IndexedDatabaseManager.h"
+#include "mozilla/dom/MessagePort.h"
+#include "mozilla/dom/PolicyContainer.h"
+#include "mozilla/dom/RemoteWorkerTypes.h"
+#include "mozilla/dom/ServiceWorkerDescriptor.h"
+#include "mozilla/dom/ServiceWorkerInterceptController.h"
+#include "mozilla/dom/ServiceWorkerOp.h"
+#include "mozilla/dom/ServiceWorkerRegistrationDescriptor.h"
+#include "mozilla/dom/ServiceWorkerShutdownState.h"
+#include "mozilla/dom/ServiceWorkerUtils.h"
+#include "mozilla/dom/SharedWorkerOp.h"
+#include "mozilla/dom/WorkerCSPContext.h"
+#include "mozilla/dom/WorkerError.h"
+#include "mozilla/dom/WorkerPrivate.h"
+#include "mozilla/dom/WorkerRef.h"
+#include "mozilla/dom/WorkerRunnable.h"
+#include "mozilla/dom/WorkerScope.h"
+#include "mozilla/dom/workerinternals/ScriptLoader.h"
+#include "mozilla/ipc/BackgroundUtils.h"
+#include "mozilla/ipc/URIUtils.h"
+#include "mozilla/net/CookieJarSettings.h"
 #include "nsCOMPtr.h"
 #include "nsDebug.h"
 #include "nsError.h"
@@ -18,39 +51,6 @@
 #include "nsNetUtil.h"
 #include "nsThreadUtils.h"
 #include "nsXULAppAPI.h"
-
-#include "RemoteWorkerService.h"
-#include "mozilla/ArrayAlgorithm.h"
-#include "mozilla/Assertions.h"
-#include "mozilla/Attributes.h"
-#include "mozilla/BasePrincipal.h"
-#include "mozilla/ErrorResult.h"
-#include "mozilla/SchedulerGroup.h"
-#include "mozilla/Services.h"
-#include "mozilla/ScopeExit.h"
-#include "mozilla/Unused.h"
-#include "mozilla/dom/FetchEventOpProxyChild.h"
-#include "mozilla/dom/IndexedDatabaseManager.h"
-#include "mozilla/dom/MessagePort.h"
-#include "mozilla/dom/RemoteWorkerManager.h"  // RemoteWorkerManager::IsRemoteTypeAllowed
-#include "mozilla/dom/RemoteWorkerTypes.h"
-#include "mozilla/dom/ServiceWorkerDescriptor.h"
-#include "mozilla/dom/ServiceWorkerInterceptController.h"
-#include "mozilla/dom/ServiceWorkerOp.h"
-#include "mozilla/dom/ServiceWorkerRegistrationDescriptor.h"
-#include "mozilla/dom/ServiceWorkerShutdownState.h"
-#include "mozilla/dom/ServiceWorkerUtils.h"
-#include "mozilla/dom/SharedWorkerOp.h"
-#include "mozilla/dom/workerinternals/ScriptLoader.h"
-#include "mozilla/dom/WorkerError.h"
-#include "mozilla/dom/WorkerPrivate.h"
-#include "mozilla/dom/WorkerRef.h"
-#include "mozilla/dom/WorkerRunnable.h"
-#include "mozilla/dom/WorkerScope.h"
-#include "mozilla/ipc/BackgroundUtils.h"
-#include "mozilla/ipc/URIUtils.h"
-#include "mozilla/net/CookieJarSettings.h"
-#include "mozilla/PermissionManager.h"
 
 mozilla::LazyLogModule gRemoteWorkerChildLog("RemoteWorkerChild");
 
@@ -139,7 +139,8 @@ RemoteWorkerChild::RemoteWorkerChild(const RemoteWorkerData& aData)
     : mState(VariantType<remoteworker::Pending>(), "RemoteWorkerState"),
       mServiceKeepAlive(RemoteWorkerService::MaybeGetKeepAlive()),
       mIsServiceWorker(aData.serviceWorkerData().type() ==
-                       OptionalServiceWorkerData::TServiceWorkerData) {
+                       OptionalServiceWorkerData::TServiceWorkerData),
+      mPendingOps("PendingRemoteWorkerOps") {
   MOZ_ASSERT(RemoteWorkerService::Thread()->IsOnCurrentThread());
 }
 
@@ -232,14 +233,6 @@ nsresult RemoteWorkerChild::ExecWorkerOnMainThread(
   auto scopeExit =
       MakeScopeExit([&] { ExceptionalErrorTransitionDuringExecWorker(); });
 
-  // Verify the the RemoteWorker should be really allowed to run in this
-  // process, and fail if it shouldn't (This shouldn't normally happen,
-  // unless the RemoteWorkerData has been tempered in the process it was
-  // sent from).
-  if (!RemoteWorkerManager::IsRemoteTypeAllowed(aData)) {
-    return NS_ERROR_UNEXPECTED;
-  }
-
   auto principalOrErr = PrincipalInfoToPrincipal(aData.principalInfo());
   if (NS_WARN_IF(principalOrErr.isErr())) {
     return principalOrErr.unwrapErr();
@@ -280,22 +273,16 @@ nsresult RemoteWorkerChild::ExecWorkerOnMainThread(
   info.mOriginAttributes =
       BasePrincipal::Cast(principal)->OriginAttributesRef();
   info.mShouldResistFingerprinting = aData.shouldResistFingerprinting();
-  Maybe<RFPTarget> overriddenFingerprintingSettings;
+  Maybe<RFPTargetSet> overriddenFingerprintingSettings;
   if (aData.overriddenFingerprintingSettings().isSome()) {
     overriddenFingerprintingSettings.emplace(
-        RFPTarget(aData.overriddenFingerprintingSettings().ref()));
+        aData.overriddenFingerprintingSettings().ref());
   }
   info.mOverriddenFingerprintingSettings = overriddenFingerprintingSettings;
   net::CookieJarSettings::Deserialize(aData.cookieJarSettings(),
                                       getter_AddRefs(info.mCookieJarSettings));
   info.mCookieJarSettingsArgs = aData.cookieJarSettings();
-
-  // Default CSP permissions for now.  These will be overrided if necessary
-  // based on the script CSP headers during load in ScriptLoader.
-  info.mEvalAllowed = true;
-  info.mReportEvalCSPViolations = false;
-  info.mWasmEvalAllowed = true;
-  info.mReportWasmEvalCSPViolations = false;
+  info.mIsOn3PCBExceptionList = aData.isOn3PCBExceptionList();
   info.mSecureContext = aData.isSecureContext()
                             ? WorkerLoadInfo::eSecureContext
                             : WorkerLoadInfo::eInsecureContext;
@@ -311,25 +298,25 @@ nsresult RemoteWorkerChild::ExecWorkerOnMainThread(
     clientInfo.emplace(ClientInfo(aData.clientInfo().ref()));
   }
 
-  nsresult rv = NS_OK;
-
   if (mIsServiceWorker) {
     info.mSourceInfo = clientInfo;
   } else {
     if (clientInfo.isSome()) {
-      Maybe<mozilla::ipc::CSPInfo> cspInfo = clientInfo.ref().GetCspInfo();
-      if (cspInfo.isSome()) {
-        info.mCSP = CSPInfoToCSP(cspInfo.ref(), nullptr);
-        info.mCSPInfo = MakeUnique<CSPInfo>();
-        rv = CSPToCSPInfo(info.mCSP, info.mCSPInfo.get());
-        if (NS_WARN_IF(NS_FAILED(rv))) {
-          return rv;
+      Maybe<mozilla::ipc::PolicyContainerArgs> policyContainerArgs =
+          clientInfo.ref().GetPolicyContainerArgs();
+      if (policyContainerArgs.isSome() && policyContainerArgs->csp().isSome()) {
+        info.mCSP = CSPInfoToCSP(*policyContainerArgs->csp(), nullptr);
+        mozilla::Result<UniquePtr<WorkerCSPContext>, nsresult> ctx =
+            WorkerCSPContext::CreateFromCSP(info.mCSP);
+        if (ctx.isErr()) {
+          return ctx.unwrapErr();
         }
+        info.mCSPContext = ctx.unwrap();
       }
     }
   }
 
-  rv = info.SetPrincipalsAndCSPOnMainThread(
+  nsresult rv = info.SetPrincipalsAndCSPOnMainThread(
       info.mPrincipal, info.mPartitionedPrincipal, info.mLoadGroup, info.mCSP);
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return rv;
@@ -821,8 +808,33 @@ void RemoteWorkerChild::CancelAllPendingOps(RemoteWorkerState& aState) {
   }
 }
 
+void RemoteWorkerChild::PendRemoteWorkerOp(RefPtr<RemoteWorkerOp> aOp) {
+  MOZ_ASSERT_DEBUG_OR_FUZZING(mIsThawing);
+
+  auto pendingOps = mPendingOps.Lock();
+
+  pendingOps->AppendElement(std::move(aOp));
+}
+
+void RemoteWorkerChild::RunAllPendingOpsOnMainThread() {
+  RefPtr<RemoteWorkerChild> self = this;
+
+  auto pendingOps = mPendingOps.Lock();
+
+  for (auto& op : *pendingOps) {
+    op->StartOnMainThread(self);
+  }
+
+  pendingOps->Clear();
+}
+
 void RemoteWorkerChild::MaybeStartOp(RefPtr<RemoteWorkerOp>&& aOp) {
   MOZ_ASSERT(aOp);
+
+  if (mIsThawing) {
+    PendRemoteWorkerOp(std::move(aOp));
+    return;
+  }
 
   auto lock = mState.Lock();
 

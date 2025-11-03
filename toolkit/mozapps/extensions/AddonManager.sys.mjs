@@ -596,6 +596,9 @@ var AddonManagerInternal = {
       }
 
       this.recordTimestamp("AMI_startup_begin");
+      Glean.addonsManager.startupTimeline.AMI_startup_begin.set(
+        Services.telemetry.msSinceProcessStart()
+      );
 
       // Enable the AMRemoteSettings client.
       AMRemoteSettings.init();
@@ -765,6 +768,9 @@ var AddonManagerInternal = {
       gStartupComplete = true;
       gStartedPromise.resolve();
       this.recordTimestamp("AMI_startup_end");
+      Glean.addonsManager.startupTimeline.AMI_startup_end.set(
+        Services.telemetry.msSinceProcessStart()
+      );
     } catch (e) {
       logger.error("startup failed", e);
       AddonManagerPrivate.recordException("AMI", "startup failed", e);
@@ -1236,19 +1242,36 @@ var AddonManagerInternal = {
     return uri.replace(/\+/g, "%2B");
   },
 
-  _updatePromptHandler(info) {
+  updatePromptHandler(info) {
     let oldPerms = info.existingAddon.userPermissions;
     if (!oldPerms) {
       // Updating from a legacy add-on, just let it proceed
       return Promise.resolve();
     }
 
-    let newPerms = info.addon.userPermissions;
+    if (info.existingAddon.isInstalledByEnterprisePolicy) {
+      return Promise.resolve();
+    }
 
+    let newPerms = info.addon.userPermissions;
     let difference = lazy.Extension.comparePermissions(oldPerms, newPerms);
 
+    // When an update for an existing add-on includes data collection
+    // permissions, which the add-ons didn't have so far, and the manifest
+    // contains a flag to indicate that there was a previous consent, then we
+    // allow the update to just proceed, unless there are other new required
+    // permissions.
+    const updateIsMigratingToDataCollectionPerms =
+      !info.existingAddon.hasDataCollectionPermissions &&
+      info.install.addonHasPreviousConsent;
+
     // If there are no new permissions, just go ahead with the update
-    if (!difference.origins.length && !difference.permissions.length) {
+    if (
+      !difference.origins.length &&
+      !difference.permissions.length &&
+      (updateIsMigratingToDataCollectionPerms ||
+        !difference.data_collection.length)
+    ) {
       return Promise.resolve();
     }
 
@@ -1256,6 +1279,7 @@ var AddonManagerInternal = {
       let subject = {
         wrappedJSObject: {
           addon: info.addon,
+          existingAddon: info.existingAddon,
           permissions: difference,
           resolve,
           reject,
@@ -1264,7 +1288,10 @@ var AddonManagerInternal = {
           install: info.install,
         },
       };
-      Services.obs.notifyObservers(subject, "webextension-update-permissions");
+      Services.obs.notifyObservers(
+        subject,
+        "webextension-update-permission-prompt"
+      );
     });
   },
 
@@ -1329,7 +1356,7 @@ var AddonManagerInternal = {
                       // not when update-available check completes, no?
                       logger.debug(`Starting upgrade install of ${aAddon.id}`);
                       aInstall.promptHandler = (...args) =>
-                        AddonManagerInternal._updatePromptHandler(...args);
+                        AddonManagerInternal.updatePromptHandler(...args);
                       aInstall.install();
                     }
                   },
@@ -2557,8 +2584,13 @@ var AddonManagerInternal = {
    *         The URI of the page where the installation was initiated
    * @param  install
    *         The AddonInstall to be installed
+   * @param  options
+   *         Optional - An object containing the following options:
+   *
+   *         "options.preferUpdateOverInstall" - Prefer update over install
+   *         when there is an existing add-on for the `install` object.
    */
-  installAddonFromAOM(browser, uri, install) {
+  installAddonFromAOM(browser, uri, install, options = {}) {
     if (!this.isInstallAllowedByPolicy(null, install)) {
       install.cancel();
 
@@ -2577,13 +2609,19 @@ var AddonManagerInternal = {
       );
     }
 
-    AddonManagerInternal.setupPromptHandler(
-      browser,
-      uri,
-      install,
-      true,
-      "local"
-    );
+    if (!!options.preferUpdateOverInstall && install.existingAddon) {
+      install.promptHandler = (...args) =>
+        AddonManagerInternal.updatePromptHandler(...args);
+    } else {
+      AddonManagerInternal.setupPromptHandler(
+        browser,
+        uri,
+        install,
+        true,
+        "local"
+      );
+    }
+
     AddonManagerInternal.startInstall(browser, uri, install);
   },
 
@@ -3057,6 +3095,19 @@ var AddonManagerInternal = {
     }
 
     return this.getAddonsByTypes(null);
+  },
+
+  getBuiltinAddonVersion(addonId) {
+    if (!gStarted) {
+      throw Components.Exception(
+        "AddonManager is not initialized",
+        Cr.NS_ERROR_NOT_INITIALIZED
+      );
+    }
+
+    return this._getProviderByName("XPIProvider").getBuiltinAddonVersion(
+      addonId
+    );
   },
 
   shouldShowBlocklistAttention() {
@@ -3846,6 +3897,7 @@ export var AddonManagerPrivate = {
       }
     }
 
+    Glean.addonsManager.exception.set(report);
     this._simpleMeasures.exception = report;
   },
 
@@ -3864,10 +3916,13 @@ export var AddonManagerPrivate = {
   // Start a timer, record a simple measure of the time interval when
   // timer.done() is called
   simpleTimer(aName) {
-    let startTime = Cu.now();
+    let startTime = ChromeUtils.now();
     return {
       done: () =>
-        this.recordSimpleMeasure(aName, Math.round(Cu.now() - startTime)),
+        this.recordSimpleMeasure(
+          aName,
+          Math.round(ChromeUtils.now() - startTime)
+        ),
     };
   },
 
@@ -4326,6 +4381,28 @@ export var AddonManager = {
     return AddonManagerInternal.getAllAddons();
   },
 
+  /**
+   * Gets the version of the auto-install built-in add-on
+   * with the given addonID (if a built-in with that add-on
+   * id exists).
+   *
+   * NOTE:
+   * - This method is limited to built-in add-ons
+   *   auto-installed in the "app-builtin-addons" location
+   *   based on the list bundled in Firefox Desktop builds as
+   *   "chrome://browser/content/built_in_addons.json".
+   * - This method will throws an exception if called before
+   *   the AddonManager and the XPIProvider has been started.
+   *
+   * @param  {string} addonId
+   *   Addon id of the built-in add-on to get a version for.
+   * @return {string|void}
+   *   Returns the built-in add-on version if one is found.
+   */
+  getBuiltinAddonVersion(addonId) {
+    return AddonManagerInternal.getBuiltinAddonVersion(addonId);
+  },
+
   getInstallsByTypes(aTypes) {
     return AddonManagerInternal.getInstallsByTypes(aTypes);
   },
@@ -4380,6 +4457,10 @@ export var AddonManager = {
 
   installAddonFromAOM(aBrowser, aUri, aInstall) {
     AddonManagerInternal.installAddonFromAOM(aBrowser, aUri, aInstall);
+  },
+
+  installAddonFromAOMWithOptions(aBrowser, aUri, aInstall, options = {}) {
+    AddonManagerInternal.installAddonFromAOM(aBrowser, aUri, aInstall, options);
   },
 
   installTemporaryAddon(aDirectory) {
@@ -4463,22 +4544,6 @@ export var AddonManager = {
       );
     }
 
-    // Special case colorway built-in themes being migrated to an AMO installed theme
-    // when an update was found and:
-    //
-    // - `extensions.update.enable` is set to true (and so add-on updates are still
-    //    being checked automatically on the background)
-    // - `extensions.update.autoUpdateDefault` is set to false (likely because the
-    //    user has disabled auto-applying add-ons updates in about:addons to review
-    //    extensions changelogs before accepting an update, e.g. to avoid unexpected
-    //    issues that a new version of an extension may be introducing in the update)
-    //
-    // TODO(Bug 1815898): remove this special case along with other AOM/XPIProvider
-    // special cases introduced for colorways themes or colorways migration.
-    if (aAddon.isBuiltinColorwayTheme) {
-      return true;
-    }
-
     if (!("applyBackgroundUpdates" in aAddon)) {
       return false;
     }
@@ -4558,6 +4623,14 @@ export var AddonManager = {
   get beforeShutdown() {
     return gBeforeShutdownBarrier.client;
   },
+
+  /**
+   * Returns a promise that should be attached to an installation prompt
+   * handler when we update an add-on.
+   */
+  async updatePromptHandler(aInfo) {
+    return AddonManagerInternal.updatePromptHandler(aInfo);
+  },
 };
 
 /**
@@ -4584,10 +4657,7 @@ AMRemoteSettings = {
    *   the settings groups defined here.
    */
   RS_ENTRIES_MAP: {
-    installTriggerDeprecation: [
-      "extensions.InstallTriggerImpl.enabled",
-      "extensions.InstallTrigger.enabled",
-    ],
+    installTriggerDeprecation: ["extensions.InstallTrigger.enabled"],
     quarantinedDomains: ["extensions.quarantinedDomains.list"],
   },
 
@@ -4796,7 +4866,9 @@ AMTelemetry = {
   },
 
   onDownloadEnded(install) {
-    let download_time = Math.round(Cu.now() - install.downloadStartedAt);
+    let download_time = Math.round(
+      ChromeUtils.now() - install.downloadStartedAt
+    );
     this.recordInstallEvent(install, {
       step: "download_completed",
       download_time,
@@ -4804,7 +4876,9 @@ AMTelemetry = {
   },
 
   onDownloadFailed(install) {
-    let download_time = Math.round(Cu.now() - install.downloadStartedAt);
+    let download_time = Math.round(
+      ChromeUtils.now() - install.downloadStartedAt
+    );
     this.recordInstallEvent(install, {
       step: "download_failed",
       download_time,
@@ -4981,11 +5055,8 @@ AMTelemetry = {
    *          are defined in `AMO_ATTRIBUTION_DATA_KEYS`. Values are strings.
    */
   parseAttributionDataForAMO(sourceURL) {
-    let searchParams;
-
-    try {
-      searchParams = new URL(sourceURL).searchParams;
-    } catch {
+    let searchParams = URL.parse(sourceURL)?.searchParams;
+    if (!searchParams) {
       return {};
     }
 
@@ -5060,8 +5131,9 @@ AMTelemetry = {
     });
     Glean.addonsManager.installStats.record(
       this.formatExtraVars({
-        addon_id: extra.addon_id,
+        addon_id: addonId,
         addon_type: object,
+        hashed_addon_id: install.hashedAddonId,
         taar_based: extra.taar_based,
         utm_campaign: extra.utm_campaign,
         utm_content: extra.utm_content,

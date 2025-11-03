@@ -58,7 +58,6 @@ CertVerifier::CertVerifier(OcspDownloadConfig odc, OcspStrictConfig osc,
                            mozilla::TimeDuration ocspTimeoutSoft,
                            mozilla::TimeDuration ocspTimeoutHard,
                            uint32_t certShortLifetimeInDays,
-                           NetscapeStepUpPolicy netscapeStepUpPolicy,
                            CertificateTransparencyConfig&& ctConfig,
                            CRLiteMode crliteMode,
                            const nsTArray<EnterpriseCert>& thirdPartyCerts)
@@ -67,7 +66,6 @@ CertVerifier::CertVerifier(OcspDownloadConfig odc, OcspStrictConfig osc,
       mOCSPTimeoutSoft(ocspTimeoutSoft),
       mOCSPTimeoutHard(ocspTimeoutHard),
       mCertShortLifetimeInDays(certShortLifetimeInDays),
-      mNetscapeStepUpPolicy(netscapeStepUpPolicy),
       mCTConfig(std::move(ctConfig)),
       mCRLiteMode(crliteMode),
       mSignatureCache(
@@ -204,9 +202,6 @@ static Result BuildCertChainForOneKeyUsage(
 }
 
 void CertVerifier::LoadKnownCTLogs() {
-  if (mCTConfig.mMode == CertificateTransparencyMode::Disabled) {
-    return;
-  }
   mCTVerifier = MakeUnique<MultiLogCTVerifier>();
   for (const CTLogInfo& log : kCTLogList) {
     Input publicKey;
@@ -219,7 +214,8 @@ void CertVerifier::LoadKnownCTLogs() {
 
     const CTLogOperatorInfo& logOperator =
         kCTLogOperatorList[log.operatorIndex];
-    CTLogVerifier logVerifier(logOperator.id, log.state, log.timestamp);
+    CTLogVerifier logVerifier(logOperator.id, log.state, log.format,
+                              log.timestamp);
     rv = logVerifier.Init(publicKey);
     if (rv != Success) {
       MOZ_ASSERT_UNREACHABLE("Failed initializing a known CT Log");
@@ -344,24 +340,6 @@ Result CertVerifier::VerifyCertificateTransparencyPolicyInner(
     NSSCertDBTrustDomain& trustDomain,
     const nsTArray<nsTArray<uint8_t>>& builtChain, Input sctsFromTLS, Time time,
     /*optional out*/ CertificateTransparencyInfo* ctInfo) {
-  Input embeddedSCTs = trustDomain.GetSCTListFromCertificate();
-  if (embeddedSCTs.GetLength() > 0) {
-    MOZ_LOG(gCertVerifierLog, LogLevel::Debug,
-            ("Got embedded SCT data of length %zu\n",
-             static_cast<size_t>(embeddedSCTs.GetLength())));
-  }
-  Input sctsFromOCSP = trustDomain.GetSCTListFromOCSPStapling();
-  if (sctsFromOCSP.GetLength() > 0) {
-    MOZ_LOG(gCertVerifierLog, LogLevel::Debug,
-            ("Got OCSP SCT data of length %zu\n",
-             static_cast<size_t>(sctsFromOCSP.GetLength())));
-  }
-  if (sctsFromTLS.GetLength() > 0) {
-    MOZ_LOG(gCertVerifierLog, LogLevel::Debug,
-            ("Got TLS SCT data of length %zu\n",
-             static_cast<size_t>(sctsFromTLS.GetLength())));
-  }
-
   if (builtChain.Length() == 1) {
     // Issuer certificate is required for SCT verification.
     // If we've arrived here, we probably have a "trust chain" with only one
@@ -387,28 +365,61 @@ Result CertVerifier::VerifyCertificateTransparencyPolicyInner(
     return rv;
   }
 
-  const nsTArray<uint8_t>& issuerBytes = builtChain.ElementAt(1);
-  Input issuerInput;
-  rv = issuerInput.Init(issuerBytes.Elements(), issuerBytes.Length());
-  if (rv != Success) {
-    return rv;
+  // We evaluated embedded SCTs and SCTs from the TLS handshake before we
+  // performed revocation checks, and we should have a cached CTVerifyResult in
+  // the trust domain. If we later received SCTs from OCSP (very rare), then
+  // we'll re-check all of the SCTs. Otherwise we'll use the cached
+  // CTVerifyResult.
+  Input sctsFromOCSP = trustDomain.GetSCTListFromOCSPStapling();
+  if (sctsFromOCSP.GetLength() > 0) {
+    MOZ_LOG(gCertVerifierLog, LogLevel::Debug,
+            ("Got OCSP SCT data of length %zu",
+             static_cast<size_t>(sctsFromOCSP.GetLength())));
   }
-
-  BackCert issuerBackCert(issuerInput, EndEntityOrCA::MustBeCA, nullptr);
-  rv = issuerBackCert.Init();
-  if (rv != Success) {
-    return rv;
-  }
-  Input issuerPublicKeyInput = issuerBackCert.GetSubjectPublicKeyInfo();
 
   CTVerifyResult result;
-  rv = mCTVerifier->Verify(endEntityInput, issuerPublicKeyInput, embeddedSCTs,
-                           sctsFromOCSP, sctsFromTLS, time, result);
-  if (rv != Success) {
-    MOZ_LOG(gCertVerifierLog, LogLevel::Debug,
-            ("SCT verification failed with fatal error %" PRId32 "\n",
-             static_cast<uint32_t>(rv)));
-    return rv;
+  if (trustDomain.GetCachedCTVerifyResult().isSome() &&
+      sctsFromOCSP.GetLength() == 0) {
+    result = trustDomain.GetCachedCTVerifyResult().extract();
+  } else {
+    // invalidate the cached result if it exists
+    trustDomain.GetCachedCTVerifyResult().reset();
+
+    Input embeddedSCTs = trustDomain.GetSCTListFromCertificate();
+    if (embeddedSCTs.GetLength() > 0) {
+      MOZ_LOG(gCertVerifierLog, LogLevel::Debug,
+              ("Got embedded SCT data of length %zu",
+               static_cast<size_t>(embeddedSCTs.GetLength())));
+    }
+    if (sctsFromTLS.GetLength() > 0) {
+      MOZ_LOG(gCertVerifierLog, LogLevel::Debug,
+              ("Got TLS SCT data of length %zu",
+               static_cast<size_t>(sctsFromTLS.GetLength())));
+    }
+
+    const nsTArray<uint8_t>& issuerBytes = builtChain.ElementAt(1);
+    Input issuerInput;
+    rv = issuerInput.Init(issuerBytes.Elements(), issuerBytes.Length());
+    if (rv != Success) {
+      return rv;
+    }
+
+    BackCert issuerBackCert(issuerInput, EndEntityOrCA::MustBeCA, nullptr);
+    rv = issuerBackCert.Init();
+    if (rv != Success) {
+      return rv;
+    }
+    Input issuerPublicKeyInput = issuerBackCert.GetSubjectPublicKeyInfo();
+
+    rv = mCTVerifier->Verify(endEntityInput, issuerPublicKeyInput, embeddedSCTs,
+                             sctsFromOCSP, sctsFromTLS, time,
+                             trustDomain.GetDistrustAfterTime(), result);
+    if (rv != Success) {
+      MOZ_LOG(gCertVerifierLog, LogLevel::Debug,
+              ("SCT verification failed with fatal error %" PRId32 "\n",
+               static_cast<uint32_t>(rv)));
+      return rv;
+    }
   }
 
   if (MOZ_LOG_TEST(gCertVerifierLog, LogLevel::Debug)) {
@@ -428,10 +439,10 @@ Result CertVerifier::VerifyCertificateTransparencyPolicyInner(
             ("SCT verification result: "
              "valid=%zu unknownLog=%zu retiredLog=%zu "
              "invalidSignature=%zu invalidTimestamp=%zu "
-             "decodingErrors=%zu\n",
+             "distrustedTimestamp=%zu decodingErrors=%zu\n",
              validCount, result.sctsFromUnknownLogs, retiredLogCount,
              result.sctsWithInvalidSignatures, result.sctsWithInvalidTimestamps,
-             result.decodingErrors));
+             result.sctsWithDistrustedTimestamps, result.decodingErrors));
   }
 
   BackCert endEntityBackCert(endEntityInput, EndEntityOrCA::MustBeEndEntity,
@@ -464,7 +475,7 @@ Result CertVerifier::VerifyCertificateTransparencyPolicyInner(
 }
 
 Result CertVerifier::VerifyCert(
-    const nsTArray<uint8_t>& certBytes, SECCertificateUsage usage, Time time,
+    const nsTArray<uint8_t>& certBytes, VerifyUsage usage, Time time,
     void* pinArg, const char* hostname,
     /*out*/ nsTArray<nsTArray<uint8_t>>& builtChain,
     /*optional*/ const Flags flags,
@@ -482,8 +493,8 @@ Result CertVerifier::VerifyCert(
     /*optional out*/ IssuerSources* issuerSources) {
   MOZ_LOG(gCertVerifierLog, LogLevel::Debug, ("Top of VerifyCert\n"));
 
-  MOZ_ASSERT(usage == certificateUsageSSLServer || !(flags & FLAG_MUST_BE_EV));
-  MOZ_ASSERT(usage == certificateUsageSSLServer || !keySizeStatus);
+  MOZ_ASSERT(usage == VerifyUsage::TLSServer || !(flags & FLAG_MUST_BE_EV));
+  MOZ_ASSERT(usage == VerifyUsage::TLSServer || !keySizeStatus);
 
   if (NS_FAILED(BlockUntilLoadableCertsLoaded())) {
     return Result::FATAL_ERROR_LIBRARY_FAILURE;
@@ -496,20 +507,20 @@ Result CertVerifier::VerifyCert(
     *evStatus = EVStatus::NotEV;
   }
   if (ocspStaplingStatus) {
-    if (usage != certificateUsageSSLServer) {
+    if (usage != VerifyUsage::TLSServer) {
       return Result::FATAL_ERROR_INVALID_ARGS;
     }
     *ocspStaplingStatus = OCSP_STAPLING_NEVER_CHECKED;
   }
 
   if (keySizeStatus) {
-    if (usage != certificateUsageSSLServer) {
+    if (usage != VerifyUsage::TLSServer) {
       return Result::FATAL_ERROR_INVALID_ARGS;
     }
     *keySizeStatus = KeySizeStatus::NeverChecked;
   }
 
-  if (usage != certificateUsageSSLServer && (flags & FLAG_MUST_BE_EV)) {
+  if (usage != VerifyUsage::TLSServer && (flags & FLAG_MUST_BE_EV)) {
     return Result::FATAL_ERROR_INVALID_ARGS;
   }
 
@@ -561,17 +572,16 @@ Result CertVerifier::VerifyCert(
   }
 
   switch (usage) {
-    case certificateUsageSSLClient: {
+    case VerifyUsage::TLSClient: {
       // XXX: We don't really have a trust bit for SSL client authentication so
       // just use trustEmail as it is the closest alternative.
       NSSCertDBTrustDomain trustDomain(
           trustEmail, defaultOCSPFetching, mOCSPCache, mSignatureCache.get(),
           mTrustCache.get(), pinArg, mOCSPTimeoutSoft, mOCSPTimeoutHard,
-          mCertShortLifetimeInDays, MIN_RSA_BITS_WEAK,
-          ValidityCheckingMode::CheckingOff, NetscapeStepUpPolicy::NeverMatch,
-          mCRLiteMode, originAttributes, mThirdPartyRootInputs,
-          mThirdPartyIntermediateInputs, extraCertificates, builtChain, nullptr,
-          nullptr);
+          mCertShortLifetimeInDays, MIN_RSA_BITS_WEAK, mCRLiteMode,
+          originAttributes, mThirdPartyRootInputs,
+          mThirdPartyIntermediateInputs, extraCertificates, sctsFromTLSInput,
+          mCTVerifier, builtChain, nullptr, nullptr);
       rv = BuildCertChain(
           trustDomain, certDER, time, EndEntityOrCA::MustBeEndEntity,
           KeyUsage::digitalSignature, KeyPurposeId::id_kp_clientAuth,
@@ -583,7 +593,7 @@ Result CertVerifier::VerifyCert(
       break;
     }
 
-    case certificateUsageSSLServer: {
+    case VerifyUsage::TLSServer: {
       // TODO: When verifying a certificate in an SSL handshake, we should
       // restrict the acceptable key usage based on the key exchange method
       // chosen by the server.
@@ -601,11 +611,10 @@ Result CertVerifier::VerifyCert(
         NSSCertDBTrustDomain trustDomain(
             trustSSL, evOCSPFetching, mOCSPCache, mSignatureCache.get(),
             mTrustCache.get(), pinArg, mOCSPTimeoutSoft, mOCSPTimeoutHard,
-            mCertShortLifetimeInDays, MIN_RSA_BITS,
-            ValidityCheckingMode::CheckForEV, mNetscapeStepUpPolicy,
-            mCRLiteMode, originAttributes, mThirdPartyRootInputs,
-            mThirdPartyIntermediateInputs, extraCertificates, builtChain,
-            pinningTelemetryInfo, hostname);
+            mCertShortLifetimeInDays, MIN_RSA_BITS, mCRLiteMode,
+            originAttributes, mThirdPartyRootInputs,
+            mThirdPartyIntermediateInputs, extraCertificates, sctsFromTLSInput,
+            mCTVerifier, builtChain, pinningTelemetryInfo, hostname);
         rv = BuildCertChainForOneKeyUsage(
             trustDomain, certDER, time,
             KeyUsage::digitalSignature,  // (EC)DHE
@@ -664,11 +673,10 @@ Result CertVerifier::VerifyCert(
         NSSCertDBTrustDomain trustDomain(
             trustSSL, defaultOCSPFetching, mOCSPCache, mSignatureCache.get(),
             mTrustCache.get(), pinArg, mOCSPTimeoutSoft, mOCSPTimeoutHard,
-            mCertShortLifetimeInDays, keySizeOptions[i],
-            ValidityCheckingMode::CheckingOff, mNetscapeStepUpPolicy,
-            mCRLiteMode, originAttributes, mThirdPartyRootInputs,
-            mThirdPartyIntermediateInputs, extraCertificates, builtChain,
-            pinningTelemetryInfo, hostname);
+            mCertShortLifetimeInDays, keySizeOptions[i], mCRLiteMode,
+            originAttributes, mThirdPartyRootInputs,
+            mThirdPartyIntermediateInputs, extraCertificates, sctsFromTLSInput,
+            mCTVerifier, builtChain, pinningTelemetryInfo, hostname);
         rv = BuildCertChainForOneKeyUsage(
             trustDomain, certDER, time,
             KeyUsage::digitalSignature,  //(EC)DHE
@@ -682,15 +690,6 @@ Result CertVerifier::VerifyCert(
         }
         if (issuerSources) {
           *issuerSources = trustDomain.GetIssuerSources();
-        }
-        if (rv != Success && !IsFatalError(rv) &&
-            rv != Result::ERROR_REVOKED_CERTIFICATE &&
-            trustDomain.GetIsErrorDueToDistrustedCAPolicy()) {
-          // Bug 1444440 - If there are multiple paths, at least one to a CA
-          // distrusted-by-policy, and none of them ending in a trusted root,
-          // then we might show a different error (UNKNOWN_ISSUER) than we
-          // intend, confusing users.
-          rv = Result::ERROR_ADDITIONAL_POLICY_CONSTRAINT_FAILED;
         }
         if (rv == Success) {
           rv = VerifyCertificateTransparencyPolicy(trustDomain, builtChain,
@@ -716,17 +715,32 @@ Result CertVerifier::VerifyCert(
       break;
     }
 
-    case certificateUsageSSLCA: {
+    case VerifyUsage::EmailCA:
+    case VerifyUsage::TLSClientCA:
+    case VerifyUsage::TLSServerCA: {
+      KeyPurposeId purpose;
+      SECTrustType trustType;
+
+      if (usage == VerifyUsage::EmailCA || usage == VerifyUsage::TLSClientCA) {
+        purpose = KeyPurposeId::id_kp_clientAuth;
+        trustType = trustEmail;
+      } else if (usage == VerifyUsage::TLSServerCA) {
+        purpose = KeyPurposeId::id_kp_serverAuth;
+        trustType = trustSSL;
+      } else {
+        MOZ_ASSERT_UNREACHABLE("coding error");
+        return Result::FATAL_ERROR_LIBRARY_FAILURE;
+      }
+
       NSSCertDBTrustDomain trustDomain(
-          trustSSL, defaultOCSPFetching, mOCSPCache, mSignatureCache.get(),
+          trustType, defaultOCSPFetching, mOCSPCache, mSignatureCache.get(),
           mTrustCache.get(), pinArg, mOCSPTimeoutSoft, mOCSPTimeoutHard,
-          mCertShortLifetimeInDays, MIN_RSA_BITS_WEAK,
-          ValidityCheckingMode::CheckingOff, mNetscapeStepUpPolicy, mCRLiteMode,
+          mCertShortLifetimeInDays, MIN_RSA_BITS_WEAK, mCRLiteMode,
           originAttributes, mThirdPartyRootInputs,
-          mThirdPartyIntermediateInputs, extraCertificates, builtChain, nullptr,
-          nullptr);
+          mThirdPartyIntermediateInputs, extraCertificates, sctsFromTLSInput,
+          mCTVerifier, builtChain, nullptr, nullptr);
       rv = BuildCertChain(trustDomain, certDER, time, EndEntityOrCA::MustBeCA,
-                          KeyUsage::keyCertSign, KeyPurposeId::id_kp_serverAuth,
+                          KeyUsage::keyCertSign, purpose,
                           CertPolicyId::anyPolicy, stapledOCSPResponse);
       if (madeOCSPRequests) {
         *madeOCSPRequests |=
@@ -735,15 +749,14 @@ Result CertVerifier::VerifyCert(
       break;
     }
 
-    case certificateUsageEmailSigner: {
+    case VerifyUsage::EmailSigner: {
       NSSCertDBTrustDomain trustDomain(
           trustEmail, defaultOCSPFetching, mOCSPCache, mSignatureCache.get(),
           mTrustCache.get(), pinArg, mOCSPTimeoutSoft, mOCSPTimeoutHard,
-          mCertShortLifetimeInDays, MIN_RSA_BITS_WEAK,
-          ValidityCheckingMode::CheckingOff, NetscapeStepUpPolicy::NeverMatch,
-          mCRLiteMode, originAttributes, mThirdPartyRootInputs,
-          mThirdPartyIntermediateInputs, extraCertificates, builtChain, nullptr,
-          nullptr);
+          mCertShortLifetimeInDays, MIN_RSA_BITS_WEAK, mCRLiteMode,
+          originAttributes, mThirdPartyRootInputs,
+          mThirdPartyIntermediateInputs, extraCertificates, sctsFromTLSInput,
+          mCTVerifier, builtChain, nullptr, nullptr);
       rv = BuildCertChain(
           trustDomain, certDER, time, EndEntityOrCA::MustBeEndEntity,
           KeyUsage::digitalSignature, KeyPurposeId::id_kp_emailProtection,
@@ -761,18 +774,17 @@ Result CertVerifier::VerifyCert(
       break;
     }
 
-    case certificateUsageEmailRecipient: {
+    case VerifyUsage::EmailRecipient: {
       // TODO: The higher level S/MIME processing should pass in which key
       // usage it is trying to verify for, and base its algorithm choices
       // based on the result of the verification(s).
       NSSCertDBTrustDomain trustDomain(
           trustEmail, defaultOCSPFetching, mOCSPCache, mSignatureCache.get(),
           mTrustCache.get(), pinArg, mOCSPTimeoutSoft, mOCSPTimeoutHard,
-          mCertShortLifetimeInDays, MIN_RSA_BITS_WEAK,
-          ValidityCheckingMode::CheckingOff, NetscapeStepUpPolicy::NeverMatch,
-          mCRLiteMode, originAttributes, mThirdPartyRootInputs,
-          mThirdPartyIntermediateInputs, extraCertificates, builtChain, nullptr,
-          nullptr);
+          mCertShortLifetimeInDays, MIN_RSA_BITS_WEAK, mCRLiteMode,
+          originAttributes, mThirdPartyRootInputs,
+          mThirdPartyIntermediateInputs, extraCertificates, sctsFromTLSInput,
+          mCTVerifier, builtChain, nullptr, nullptr);
       rv = BuildCertChain(trustDomain, certDER, time,
                           EndEntityOrCA::MustBeEndEntity,
                           KeyUsage::keyEncipherment,  // RSA
@@ -880,7 +892,7 @@ Result CertVerifier::VerifySSLServerCert(
   }
   bool isBuiltChainRootBuiltInRootLocal;
   rv = VerifyCert(
-      peerCertBytes, certificateUsageSSLServer, time, pinarg,
+      peerCertBytes, VerifyUsage::TLSServer, time, pinarg,
       PromiseFlatCString(hostname).get(), builtChain, flags, extraCertificates,
       stapledOCSPResponse, sctsFromTLS, originAttributes, evStatus,
       ocspStaplingStatus, keySizeStatus, pinningTelemetryInfo, ctInfo,

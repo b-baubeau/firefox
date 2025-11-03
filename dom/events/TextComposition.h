@@ -7,12 +7,6 @@
 #ifndef mozilla_TextComposition_h
 #define mozilla_TextComposition_h
 
-#include "nsCOMPtr.h"
-#include "nsINode.h"
-#include "nsIWidget.h"
-#include "nsTArray.h"
-#include "nsThreadUtils.h"
-#include "nsPresContext.h"
 #include "mozilla/AlreadyAddRefed.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/Attributes.h"
@@ -21,6 +15,12 @@
 #include "mozilla/TextRange.h"
 #include "mozilla/dom/BrowserParent.h"
 #include "mozilla/dom/Text.h"
+#include "nsCOMPtr.h"
+#include "nsINode.h"
+#include "nsIWidget.h"
+#include "nsPresContext.h"
+#include "nsTArray.h"
+#include "nsThreadUtils.h"
 
 class nsRange;
 
@@ -89,6 +89,10 @@ class TextComposition final {
     }
     return do_AddRef(mPresContext->GetRootWidget());
   }
+  /**
+   * GetEditorBase() returns EditorBase pointer of mEditorBaseWeak.
+   */
+  already_AddRefed<EditorBase> GetEditorBase() const;
   // Returns the tab parent which has this composition in its remote process.
   BrowserParent* GetBrowserParent() const { return mBrowserParent; }
   // Returns true if the composition is started with synthesized event which
@@ -424,11 +428,6 @@ class TextComposition final {
   // mWasCompositionStringEmpty is true if the composition string was empty
   // when DispatchCompositionEvent() is called.
   bool mWasCompositionStringEmpty;
-
-  /**
-   * GetEditorBase() returns EditorBase pointer of mEditorBaseWeak.
-   */
-  already_AddRefed<EditorBase> GetEditorBase() const;
 
   /**
    * HasEditor() returns true if mEditorBaseWeak holds EditorBase instance

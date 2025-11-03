@@ -8,6 +8,7 @@
 #define mozilla_dom_workers_serviceworkermanager_h
 
 #include <cstdint>
+
 #include "ErrorList.h"
 #include "ServiceWorkerShutdownState.h"
 #include "js/ErrorReport.h"
@@ -43,6 +44,10 @@ namespace ipc {
 class PrincipalInfo;
 }  // namespace ipc
 
+namespace net {
+class CookieStruct;
+}
+
 namespace dom {
 
 class ContentParent;
@@ -52,6 +57,7 @@ class ServiceWorkerManagerChild;
 class ServiceWorkerPrivate;
 class ServiceWorkerRegistrar;
 class ServiceWorkerShutdownBlocker;
+struct CookieListItem;
 
 class ServiceWorkerUpdateFinishCallback {
  protected:
@@ -71,6 +77,20 @@ class ServiceWorkerUpdateFinishCallback {
    0x69ca,                                    \
    0x46e8,                                    \
    {0xa6, 0x5d, 0x77, 0x57, 0x45, 0x53, 0x59, 0x90}}
+
+class ETPPermissionObserver final : public nsIObserver {
+ public:
+  NS_DECL_ISUPPORTS
+  NS_DECL_NSIOBSERVER
+
+  ETPPermissionObserver();
+
+ private:
+  ~ETPPermissionObserver();
+
+  void RegisterObserverEvents();
+  void UnregisterObserverEvents();
+};
 
 /*
  * The ServiceWorkerManager is a per-process global that deals with the
@@ -244,6 +264,11 @@ class ServiceWorkerManager final : public nsIServiceWorkerManager,
 
   void MaybeCheckNavigationUpdate(const ClientInfo& aClientInfo);
 
+  nsresult SendCookieChangeEvent(const OriginAttributes& aOriginAttributes,
+                                 const nsACString& aScope,
+                                 const net::CookieStruct& aCookie,
+                                 bool aCookieDeleted);
+
   nsresult SendPushEvent(const nsACString& aOriginAttributes,
                          const nsACString& aScope, const nsAString& aMessageId,
                          const Maybe<nsTArray<uint8_t>>& aData);
@@ -290,6 +315,9 @@ class ServiceWorkerManager final : public nsIServiceWorkerManager,
   void RecordTelemetry(uint32_t aNumber, uint32_t aFetch);
 
   void EvictFromBFCache(ServiceWorkerRegistrationInfo* aRegistration);
+
+  nsRefPtrHashtable<nsCStringHashKey, ServiceWorkerRegistrationInfo>
+  GetRegistrations(nsIPrincipal* aPrincipal);
 
  private:
   struct RegistrationDataPerPrincipal;
@@ -412,14 +440,6 @@ class ServiceWorkerManager final : public nsIServiceWorkerManager,
 
   void MaybeSendUnregister(nsIPrincipal* aPrincipal, const nsACString& aScope);
 
-  nsresult SendNotificationEvent(const nsAString& aEventName,
-                                 const nsACString& aOriginSuffix,
-                                 const nsAString& aScope, const nsAString& aID,
-                                 const nsAString& aTitle, const nsAString& aDir,
-                                 const nsAString& aLang, const nsAString& aBody,
-                                 const nsAString& aTag, const nsAString& aIcon,
-                                 const nsAString& aData);
-
   // Used by remove() and removeAll() when clearing history.
   // MUST ONLY BE CALLED FROM UnregisterIfMatchesHost!
   void ForceUnregister(RegistrationDataPerPrincipal* aRegistrationData,
@@ -466,6 +486,7 @@ class ServiceWorkerManager final : public nsIServiceWorkerManager,
 
   const uint32_t mTelemetryPeriodMs = 5 * 1000;
   TimeStamp mTelemetryLastChange;
+  RefPtr<ETPPermissionObserver> mETPPermissionObserver;
 };
 
 }  // namespace dom

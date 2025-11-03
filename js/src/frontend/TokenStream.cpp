@@ -15,7 +15,6 @@
 #include "mozilla/MemoryChecking.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/Span.h"
-#include "mozilla/TemplateLib.h"
 #include "mozilla/TextUtils.h"
 #include "mozilla/Utf8.h"
 
@@ -667,7 +666,7 @@ JS::ColumnNumberUnsignedOffset TokenStreamAnyChars::computeColumnOffsetForUTF8(
   // column has offset less than this value.  The most common (non-minified)
   // long line length is likely 80ch, maybe 100ch, so we use that, rounded up to
   // the next power of two for efficient division/multiplication below.
-  constexpr uint32_t ColumnChunkLength = mozilla::tl::RoundUpPow2<100>::value;
+  constexpr uint32_t ColumnChunkLength = mozilla::RoundUpPow2(100);
 
   // The index within any associated |Vector<ChunkInfo>| of |offset|'s chunk.
   const uint32_t chunkIndex = offsetInLine / ColumnChunkLength;
@@ -2974,17 +2973,6 @@ template <typename Unit, class AnyCharsAccess>
         break;
 
       case '#': {
-#ifdef ENABLE_RECORD_TUPLE
-        if (matchCodeUnit('{')) {
-          simpleKind = TokenKind::HashCurly;
-          break;
-        }
-        if (matchCodeUnit('[')) {
-          simpleKind = TokenKind::HashBracket;
-          break;
-        }
-#endif
-
         TokenStart start(this->sourceUnits, -1);
         const Unit* identStart = this->sourceUnits.addressOfNextCodeUnit() - 1;
         IdentifierEscapes sawEscape;

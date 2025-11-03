@@ -8,7 +8,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, List, Optional, Union
+from typing import Callable, Optional, Union
 
 import attr
 import mozpack.path as mozpath
@@ -141,8 +141,7 @@ def ssh(**kwargs) -> DoctorCheck:
         proc = subprocess.run(
             ["ssh", "hg.mozilla.org"],
             encoding="utf-8",
-            stderr=subprocess.PIPE,
-            stdout=subprocess.PIPE,
+            capture_output=True,
         )
 
         # Command output from a successful `pash` run.
@@ -165,7 +164,7 @@ def ssh(**kwargs) -> DoctorCheck:
                     name="ssh",
                     status=CheckStatus.FATAL,
                     display_text=[
-                        "SSH username `{}` is not an email address.".format(username),
+                        f"SSH username `{username}` is not an email address.",
                         "hg.mozilla.org logins should be in the form `user@domain.com`.",
                     ],
                 )
@@ -174,8 +173,8 @@ def ssh(**kwargs) -> DoctorCheck:
                 name="ssh",
                 status=CheckStatus.WARNING,
                 display_text=[
-                    "SSH username `{}` does not have permission to push to "
-                    "hg.mozilla.org.".format(username)
+                    f"SSH username `{username}` does not have permission to push to "
+                    "hg.mozilla.org."
                 ],
             )
 
@@ -242,7 +241,7 @@ def memory(**kwargs) -> DoctorCheck:
 
 
 @check
-def storage_freespace(topsrcdir: str, topobjdir: str, **kwargs) -> List[DoctorCheck]:
+def storage_freespace(topsrcdir: str, topobjdir: str, **kwargs) -> list[DoctorCheck]:
     """Check the host machine has the recommended disk space to develop Firefox."""
     topsrcdir_mount = get_mount_point(topsrcdir)
     topobjdir_mount = get_mount_point(topobjdir)
@@ -308,7 +307,7 @@ def fix_lastaccess_win():
 @check
 def fs_lastaccess(
     topsrcdir: str, topobjdir: str, **kwargs
-) -> Union[DoctorCheck, List[DoctorCheck]]:
+) -> Union[DoctorCheck, list[DoctorCheck]]:
     """Check for the `lastaccess` behaviour on the filsystem, which can slow
     down filesystem operations."""
     if sys.platform.startswith("win"):
@@ -430,7 +429,7 @@ def mozillabuild(**kwargs) -> DoctorCheck:
         )
 
     try:
-        with open(mozpath.join(MOZILLABUILD, "VERSION"), "r") as fh:
+        with open(mozpath.join(MOZILLABUILD, "VERSION")) as fh:
             local_version = fh.readline()
 
         if not local_version:
@@ -451,7 +450,7 @@ def mozillabuild(**kwargs) -> DoctorCheck:
             status = CheckStatus.OK
             desc = "MozillaBuild %s in use" % local_version
 
-    except (IOError, ValueError):
+    except (OSError, ValueError):
         status = CheckStatus.FATAL
         desc = "MozillaBuild version not found"
 
@@ -460,7 +459,7 @@ def mozillabuild(**kwargs) -> DoctorCheck:
 
 @check
 def artifact_build(
-    topsrcdir: str, configure_args: Optional[List[str]], **kwargs
+    topsrcdir: str, configure_args: Optional[list[str]], **kwargs
 ) -> DoctorCheck:
     """Check that if Artifact Builds are enabled, that no
     source files that would not be compiled are changed"""

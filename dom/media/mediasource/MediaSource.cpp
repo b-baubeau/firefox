@@ -7,7 +7,6 @@
 #include "MediaSource.h"
 
 #include "AsyncEventRunner.h"
-#include "Benchmark.h"
 #include "DecoderDoctorDiagnostics.h"
 #include "DecoderTraits.h"
 #include "MP4Decoder.h"
@@ -24,21 +23,17 @@
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/HTMLMediaElement.h"
 #include "mozilla/gfx/gfxVars.h"
+#include "mozilla/glean/DomMediaMetrics.h"
 #include "mozilla/mozalloc.h"
 #include "nsDebug.h"
 #include "nsError.h"
+#include "nsGlobalWindowInner.h"
 #include "nsIRunnable.h"
 #include "nsIScriptObjectPrincipal.h"
 #include "nsMimeTypes.h"
 #include "nsPIDOMWindow.h"
-#include "nsGlobalWindowInner.h"
 #include "nsString.h"
 #include "nsThreadUtils.h"
-
-#ifdef MOZ_WIDGET_ANDROID
-#  include "AndroidBridge.h"
-#  include "mozilla/java/HardwareCodecCapabilityUtilsWrappers.h"
-#endif
 
 struct JSContext;
 class JSObject;
@@ -79,10 +74,10 @@ static bool IsVP9Forced(DecoderDoctorDiagnostics* aDiagnostics) {
       MediaContainerType(MEDIAMIMETYPE(VIDEO_MP4)), aDiagnostics);
   bool hwsupported = gfx::gfxVars::CanUseHardwareVideoDecoding();
 #ifdef MOZ_WIDGET_ANDROID
-  return !mp4supported || !hwsupported || VP9Benchmark::IsVP9DecodeFast() ||
-         java::HardwareCodecCapabilityUtils::HasHWVP9(false /* aIsEncoder */);
+  return !mp4supported || !hwsupported ||
+         gfx::gfxVars::VP9HwDecodeIsAccelerated();
 #else
-  return !mp4supported || !hwsupported || VP9Benchmark::IsVP9DecodeFast();
+  return !mp4supported || !hwsupported;
 #endif
 }
 
@@ -97,35 +92,44 @@ static void RecordTypeForTelemetry(const nsAString& aType,
 
   const MediaMIMEType& mimeType = containerType->Type();
   if (mimeType == MEDIAMIMETYPE(VIDEO_WEBM)) {
-    AccumulateCategorical(
-        mozilla::Telemetry::LABELS_MSE_SOURCE_BUFFER_TYPE::VideoWebm);
+    mozilla::glean::media::mse_source_buffer_type
+        .EnumGet(mozilla::glean::media::MseSourceBufferTypeLabel::eVideowebm)
+        .Add();
   } else if (mimeType == MEDIAMIMETYPE(AUDIO_WEBM)) {
-    AccumulateCategorical(
-        mozilla::Telemetry::LABELS_MSE_SOURCE_BUFFER_TYPE::AudioWebm);
+    mozilla::glean::media::mse_source_buffer_type
+        .EnumGet(mozilla::glean::media::MseSourceBufferTypeLabel::eAudiowebm)
+        .Add();
   } else if (mimeType == MEDIAMIMETYPE(VIDEO_MP4)) {
-    AccumulateCategorical(
-        mozilla::Telemetry::LABELS_MSE_SOURCE_BUFFER_TYPE::VideoMp4);
+    mozilla::glean::media::mse_source_buffer_type
+        .EnumGet(mozilla::glean::media::MseSourceBufferTypeLabel::eVideomp4)
+        .Add();
     const auto& codecString = containerType->ExtendedType().Codecs().AsString();
     if (StringBeginsWith(codecString, u"hev1"_ns) ||
         StringBeginsWith(codecString, u"hvc1"_ns)) {
-      AccumulateCategorical(
-          mozilla::Telemetry::LABELS_MSE_SOURCE_BUFFER_TYPE::VideoHevc);
+      mozilla::glean::media::mse_source_buffer_type
+          .EnumGet(mozilla::glean::media::MseSourceBufferTypeLabel::eVideohevc)
+          .Add();
     }
   } else if (mimeType == MEDIAMIMETYPE(AUDIO_MP4)) {
-    AccumulateCategorical(
-        mozilla::Telemetry::LABELS_MSE_SOURCE_BUFFER_TYPE::AudioMp4);
+    mozilla::glean::media::mse_source_buffer_type
+        .EnumGet(mozilla::glean::media::MseSourceBufferTypeLabel::eAudiomp4)
+        .Add();
   } else if (mimeType == MEDIAMIMETYPE(VIDEO_MPEG_TS)) {
-    AccumulateCategorical(
-        mozilla::Telemetry::LABELS_MSE_SOURCE_BUFFER_TYPE::VideoMp2t);
+    mozilla::glean::media::mse_source_buffer_type
+        .EnumGet(mozilla::glean::media::MseSourceBufferTypeLabel::eVideomp2t)
+        .Add();
   } else if (mimeType == MEDIAMIMETYPE(AUDIO_MPEG_TS)) {
-    AccumulateCategorical(
-        mozilla::Telemetry::LABELS_MSE_SOURCE_BUFFER_TYPE::AudioMp2t);
+    mozilla::glean::media::mse_source_buffer_type
+        .EnumGet(mozilla::glean::media::MseSourceBufferTypeLabel::eAudiomp2t)
+        .Add();
   } else if (mimeType == MEDIAMIMETYPE(AUDIO_MP3)) {
-    AccumulateCategorical(
-        mozilla::Telemetry::LABELS_MSE_SOURCE_BUFFER_TYPE::AudioMpeg);
+    mozilla::glean::media::mse_source_buffer_type
+        .EnumGet(mozilla::glean::media::MseSourceBufferTypeLabel::eAudiompeg)
+        .Add();
   } else if (mimeType == MEDIAMIMETYPE(AUDIO_AAC)) {
-    AccumulateCategorical(
-        mozilla::Telemetry::LABELS_MSE_SOURCE_BUFFER_TYPE::AudioAac);
+    mozilla::glean::media::mse_source_buffer_type
+        .EnumGet(mozilla::glean::media::MseSourceBufferTypeLabel::eAudioaac)
+        .Add();
   }
 }
 
@@ -409,7 +413,7 @@ void MediaSource::EndOfStream(
   }
 
   SetReadyState(MediaSourceReadyState::Ended);
-  mSourceBuffers->Ended();
+  mSourceBuffers->SetEnded(aError);
   if (!aError.WasPassed()) {
     DurationChangeOnEndOfStream();
     // Notify reader that all data is now available.
@@ -436,7 +440,7 @@ void MediaSource::EndOfStream(const MediaResult& aError) {
   MSE_API("EndOfStream(aError=%s)", aError.ErrorName().get());
 
   SetReadyState(MediaSourceReadyState::Ended);
-  mSourceBuffers->Ended();
+  mSourceBuffers->SetEnded(Optional(MediaSourceEndOfStreamError::Decode));
   mDecoder->DecodeError(aError);
 }
 

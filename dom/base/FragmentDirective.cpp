@@ -5,19 +5,26 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "FragmentDirective.h"
+
 #include <cstdint>
-#include "RangeBoundary.h"
-#include "mozilla/Assertions.h"
+
 #include "BasePrincipal.h"
 #include "Document.h"
+#include "RangeBoundary.h"
+#include "TextDirectiveCreator.h"
 #include "TextDirectiveFinder.h"
 #include "TextDirectiveUtil.h"
+#include "mozilla/Assertions.h"
+#include "mozilla/CycleCollectedUniquePtr.h"
+#include "mozilla/PresShell.h"
+#include "mozilla/ResultVariant.h"
 #include "mozilla/dom/BrowsingContext.h"
 #include "mozilla/dom/BrowsingContextGroup.h"
 #include "mozilla/dom/FragmentDirectiveBinding.h"
 #include "mozilla/dom/FragmentOrElement.h"
+#include "mozilla/dom/Promise.h"
 #include "mozilla/dom/Selection.h"
-#include "mozilla/PresShell.h"
+#include "mozilla/glean/DomMetrics.h"
 #include "nsContentUtils.h"
 #include "nsDocShell.h"
 #include "nsICSSDeclaration.h"
@@ -29,7 +36,8 @@
 
 namespace mozilla::dom {
 
-NS_IMPL_CYCLE_COLLECTION_WRAPPERCACHE(FragmentDirective, mDocument)
+NS_IMPL_CYCLE_COLLECTION_WRAPPERCACHE(FragmentDirective, mDocument, mFinder)
+
 NS_IMPL_CYCLE_COLLECTING_ADDREF(FragmentDirective)
 NS_IMPL_CYCLE_COLLECTING_RELEASE(FragmentDirective)
 NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(FragmentDirective)
@@ -51,8 +59,8 @@ void FragmentDirective::SetTextDirectives(
     nsTArray<TextDirective>&& aTextDirectives) {
   MOZ_ASSERT(mDocument);
   if (!aTextDirectives.IsEmpty()) {
-    mFinder =
-        MakeUnique<TextDirectiveFinder>(*mDocument, std::move(aTextDirectives));
+    mFinder.reset(
+        new TextDirectiveFinder(mDocument, std::move(aTextDirectives)));
   } else {
     mFinder = nullptr;
   }
@@ -67,37 +75,36 @@ bool FragmentDirective::ParseAndRemoveFragmentDirectiveFromFragmentString(
   auto uri = TextDirectiveUtil::ShouldLog() && aURI ? aURI->GetSpecOrDefault()
                                                     : nsCString();
   if (aFragment.IsEmpty()) {
-    TEXT_FRAGMENT_LOG("URL '%s' has no fragment.", uri.Data());
+    TEXT_FRAGMENT_LOG("URL '{}' has no fragment.", uri);
     return false;
   }
   TEXT_FRAGMENT_LOG(
-      "Trying to extract a fragment directive from fragment '%s' of URL '%s'.",
-      aFragment.Data(), uri.Data());
+      "Trying to extract a fragment directive from fragment '{}' of URL '{}'.",
+      aFragment, uri);
   ParsedFragmentDirectiveResult fragmentDirective;
   const bool hasRemovedFragmentDirective =
       StaticPrefs::dom_text_fragments_enabled() &&
       parse_fragment_directive(&aFragment, &fragmentDirective);
   if (hasRemovedFragmentDirective) {
     TEXT_FRAGMENT_LOG(
-        "Found a fragment directive '%s', which was removed from the fragment. "
-        "New fragment is '%s'.",
-        fragmentDirective.fragment_directive.Data(),
-        fragmentDirective.hash_without_fragment_directive.Data());
+        "Found a fragment directive '{}', which was removed from the fragment. "
+        "New fragment is '{}'.",
+        fragmentDirective.fragment_directive,
+        fragmentDirective.hash_without_fragment_directive);
     if (TextDirectiveUtil::ShouldLog()) {
       if (fragmentDirective.text_directives.IsEmpty()) {
         TEXT_FRAGMENT_LOG(
-            "Found no valid text directives in fragment directive '%s'.",
-            fragmentDirective.fragment_directive.Data());
+            "Found no valid text directives in fragment directive '{}'.",
+            fragmentDirective.fragment_directive);
       } else {
         TEXT_FRAGMENT_LOG(
-            "Found %zu valid text directives in fragment directive '%s':",
+            "Found {} valid text directives in fragment directive '{}':",
             fragmentDirective.text_directives.Length(),
-            fragmentDirective.fragment_directive.Data());
+            fragmentDirective.fragment_directive);
         for (size_t index = 0;
              index < fragmentDirective.text_directives.Length(); ++index) {
           const auto& textDirective = fragmentDirective.text_directives[index];
-          TEXT_FRAGMENT_LOG(" [%zu]: %s", index,
-                            ToString(textDirective).c_str());
+          TEXT_FRAGMENT_LOG(" [{}]: {}", index, ToString(textDirective));
         }
       }
     }
@@ -107,8 +114,8 @@ bool FragmentDirective::ParseAndRemoveFragmentDirectiveFromFragmentString(
     }
   } else {
     TEXT_FRAGMENT_LOG(
-        "Fragment '%s' of URL '%s' did not contain a fragment directive.",
-        aFragment.Data(), uri.Data());
+        "Fragment '{}' of URL '{}' did not contain a fragment directive.",
+        aFragment, uri);
   }
   return hasRemovedFragmentDirective;
 }
@@ -124,8 +131,8 @@ void FragmentDirective::ParseAndRemoveFragmentDirectiveFromFragment(
   nsAutoCString hash;
   aURI->GetRef(hash);
   if (!hasRef || hash.IsEmpty()) {
-    TEXT_FRAGMENT_LOG("URL '%s' has no fragment. Exiting.",
-                      aURI->GetSpecOrDefault().Data());
+    TEXT_FRAGMENT_LOG("URL '{}' has no fragment. Exiting.",
+                      aURI->GetSpecOrDefault());
   }
 
   const bool hasRemovedFragmentDirective =
@@ -135,8 +142,8 @@ void FragmentDirective::ParseAndRemoveFragmentDirectiveFromFragment(
     return;
   }
   Unused << NS_MutateURI(aURI).SetRef(hash).Finalize(aURI);
-  TEXT_FRAGMENT_LOG("Updated hash of the URL. New URL: %s",
-                    aURI->GetSpecOrDefault().Data());
+  TEXT_FRAGMENT_LOG("Updated hash of the URL. New URL: {}",
+                    aURI->GetSpecOrDefault());
 }
 
 nsTArray<RefPtr<nsRange>> FragmentDirective::FindTextFragmentsInDocument() {
@@ -145,8 +152,8 @@ nsTArray<RefPtr<nsRange>> FragmentDirective::FindTextFragmentsInDocument() {
     auto uri = TextDirectiveUtil::ShouldLog() && mDocument->GetDocumentURI()
                    ? mDocument->GetDocumentURI()->GetSpecOrDefault()
                    : nsCString();
-    TEXT_FRAGMENT_LOG("No uninvoked text directives in document '%s'. Exiting.",
-                      uri.Data());
+    TEXT_FRAGMENT_LOG("No uninvoked text directives in document '{}'. Exiting.",
+                      uri);
     return {};
   }
   auto textDirectives = mFinder->FindTextDirectivesInDocument();
@@ -198,9 +205,9 @@ bool FragmentDirective::IsTextDirectiveAllowedToBeScrolledTo() {
                  ? mDocument->GetDocumentURI()->GetSpecOrDefault()
                  : nsCString();
   TEXT_FRAGMENT_LOG(
-      "Trying to find out if the load of URL '%s' is allowed to scroll to the "
+      "Trying to find out if the load of URL '{}' is allowed to scroll to the "
       "text fragment",
-      uri.Data());
+      uri);
   // It seems the spec does not cover same-document navigation in particular,
   // or Gecko needs to deal with this in a different way due to the
   // implementation not following the spec step-by-step.
@@ -212,7 +219,7 @@ bool FragmentDirective::IsTextDirectiveAllowedToBeScrolledTo() {
   const bool isSameDocumentNavigation =
       loadInfo && loadInfo->GetIsSameDocumentNavigation();
 
-  TEXT_FRAGMENT_LOG("Current load is%s a same-document navigation.",
+  TEXT_FRAGMENT_LOG("Current load is{} a same-document navigation.",
                     isSameDocumentNavigation ? "" : " not");
 
   // 1. If document's pending text directives field is null or empty, return
@@ -233,7 +240,7 @@ bool FragmentDirective::IsTextDirectiveAllowedToBeScrolledTo() {
   const bool textDirectiveUserActivation =
       mDocument->ConsumeTextDirectiveUserActivation();
   TEXT_FRAGMENT_LOG(
-      "Consumed Document's TextDirectiveUserActivation flag (value=%s)",
+      "Consumed Document's TextDirectiveUserActivation flag (value={})",
       textDirectiveUserActivation ? "true" : "false");
 
   // 4. If document's content type is not a text directive allowing MIME type,
@@ -241,8 +248,8 @@ bool FragmentDirective::IsTextDirectiveAllowedToBeScrolledTo() {
   const bool isAllowedMIMEType = [doc = this->mDocument, func = __FUNCTION__] {
     nsAutoString contentType;
     doc->GetContentType(contentType);
-    TEXT_FRAGMENT_LOG_FN("Got document MIME type: %s", func,
-                         NS_ConvertUTF16toUTF8(contentType).Data());
+    TEXT_FRAGMENT_LOG_FN("Got document MIME type: {}", func,
+                         NS_ConvertUTF16toUTF8(contentType));
     return contentType == u"text/html" || contentType == u"text/plain";
   }();
 
@@ -356,14 +363,14 @@ void FragmentDirective::HighlightTextDirectives(
                  : nsCString();
   if (aTextDirectiveRanges.IsEmpty()) {
     TEXT_FRAGMENT_LOG(
-        "No text directive ranges to highlight for document '%s'. Exiting.",
-        uri.Data());
+        "No text directive ranges to highlight for document '{}'. Exiting.",
+        uri);
     return;
   }
 
   TEXT_FRAGMENT_LOG(
-      "Highlighting text directives for document '%s' (%zu ranges).",
-      uri.Data(), aTextDirectiveRanges.Length());
+      "Highlighting text directives for document '{}' ({} ranges).", uri,
+      aTextDirectiveRanges.Length());
 
   const RefPtr<Selection> targetTextSelection =
       [doc = this->mDocument]() -> Selection* {
@@ -420,6 +427,82 @@ void FragmentDirective::RemoveAllTextDirectives(ErrorResult& aRv) {
     return;
   }
   targetTextSelection->RemoveAllRanges(aRv);
+}
+
+already_AddRefed<Promise> FragmentDirective::CreateTextDirectiveForRanges(
+    const Sequence<OwningNonNull<nsRange>>& aRanges) {
+  RefPtr<Promise> resultPromise =
+      Promise::Create(mDocument->GetOwnerGlobal(), IgnoreErrors());
+  if (!resultPromise) {
+    return nullptr;
+  }
+  if (!StaticPrefs::dom_text_fragments_create_text_fragment_enabled() ||
+      !StaticPrefs::dom_text_fragments_enabled()) {
+    TEXT_FRAGMENT_LOG("Creating text fragments is disabled.");
+    resultPromise->MaybeResolve(JS::NullHandleValue);
+    return resultPromise.forget();
+  }
+  if (aRanges.IsEmpty()) {
+    TEXT_FRAGMENT_LOG("No ranges. Nothing to do here...");
+    resultPromise->MaybeResolve(JS::NullHandleValue);
+    return resultPromise.forget();
+  }
+  TEXT_FRAGMENT_LOG("Creating text directive for {} ranges.", aRanges.Length());
+
+  nsTArray<nsCString> textDirectives;
+  textDirectives.SetCapacity(aRanges.Length());
+
+  const TimeStamp start = TimeStamp::Now();
+  RefPtr<TimeoutWatchdog> watchdog = new TimeoutWatchdog();
+  uint32_t rangeIndex = 0;
+  for (const auto& range : aRanges) {
+    ++rangeIndex;
+
+    if (range->Collapsed()) {
+      TEXT_FRAGMENT_LOG("Skipping collapsed range {}.", rangeIndex);
+      continue;
+    }
+    Result<nsCString, ErrorResult> maybeTextDirective =
+        TextDirectiveCreator::CreateTextDirectiveFromRange(mDocument, range,
+                                                           watchdog);
+    if (MOZ_UNLIKELY(maybeTextDirective.isErr())) {
+      TEXT_FRAGMENT_LOG("Failed to create text directive for range {}.",
+                        rangeIndex);
+      resultPromise->MaybeReject(maybeTextDirective.unwrapErr());
+      return resultPromise.forget();
+    }
+    nsCString textDirective = maybeTextDirective.unwrap();
+    if (textDirective.IsEmpty() || textDirective.IsVoid()) {
+      TEXT_FRAGMENT_LOG("Skipping empty text directive for range {}.",
+                        rangeIndex);
+      continue;
+    }
+    textDirectives.AppendElement(std::move(textDirective));
+    TEXT_FRAGMENT_LOG("Created text directive for range {}: {}", rangeIndex,
+                      textDirectives.LastElement());
+  }
+
+  if (watchdog->IsDone()) {
+    TEXT_FRAGMENT_LOG("Hitting timeout while creating text directives.");
+    resultPromise->MaybeResolve(JS::NullHandleValue);
+  } else if (textDirectives.IsEmpty()) {
+    TEXT_FRAGMENT_LOG("No text directives created.");
+    mDocument->SetUseCounter(eUseCounter_custom_TextDirectiveNotCreated);
+    resultPromise->MaybeResolve(JS::NullHandleValue);
+  } else {
+    TEXT_FRAGMENT_LOG("Created {} text directives in total.",
+                      textDirectives.Length());
+    nsAutoCString textDirectivesString;
+    StringJoinAppend(textDirectivesString, "&"_ns, textDirectives);
+    TEXT_FRAGMENT_LOG("Created text directive string: '{}'.",
+                      textDirectivesString);
+    resultPromise->MaybeResolve(textDirectivesString);
+  }
+
+  glean::dom_textfragment::create_directive.AccumulateRawDuration(
+      TimeStamp::Now() - start);
+
+  return resultPromise.forget();
 }
 
 }  // namespace mozilla::dom

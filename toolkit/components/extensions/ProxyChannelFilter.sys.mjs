@@ -8,29 +8,17 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 import { ExtensionUtils } from "resource://gre/modules/ExtensionUtils.sys.mjs";
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   ExtensionParent: "resource://gre/modules/ExtensionParent.sys.mjs",
+  ProxyService: {
+    service: "@mozilla.org/network/protocol-proxy-service;1",
+    iid: Ci.nsIProtocolProxyService,
+  },
+  getCookieStoreIdForOriginAttributes: () =>
+    lazy.ExtensionParent.apiManager.global.getCookieStoreIdForOriginAttributes,
+  /** @returns {TabTrackerBase} */
+  tabTracker: () => lazy.ExtensionParent.apiManager.global.tabTracker,
 });
-XPCOMUtils.defineLazyServiceGetter(
-  lazy,
-  "ProxyService",
-  "@mozilla.org/network/protocol-proxy-service;1",
-  "nsIProtocolProxyService"
-);
-
-ChromeUtils.defineLazyGetter(lazy, "tabTracker", () => {
-  return lazy.ExtensionParent.apiManager.global.tabTracker;
-});
-ChromeUtils.defineLazyGetter(
-  lazy,
-  "getCookieStoreIdForOriginAttributes",
-  () => {
-    return lazy.ExtensionParent.apiManager.global
-      .getCookieStoreIdForOriginAttributes;
-  }
-);
 
 // DNS is resolved on the SOCKS proxy server.
 const { TRANSPARENT_PROXY_RESOLVES_HOST } = Ci.nsIProxyInfo;
@@ -348,7 +336,7 @@ export class ProxyChannelFilter {
       let wrapper = ChannelWrapper.get(channel);
 
       let browserData = { tabId: -1, windowId: -1 };
-      if (wrapper.browserElement) {
+      if (XULElement.isInstance(wrapper.browserElement)) {
         browserData = lazy.tabTracker.getBrowserData(wrapper.browserElement);
       }
 
@@ -422,6 +410,6 @@ export class ProxyChannelFilter {
   }
 
   destroy() {
-    lazy.ProxyService.unregisterFilter(this);
+    lazy.ProxyService.unregisterChannelFilter(this);
   }
 }

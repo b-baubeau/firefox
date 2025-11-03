@@ -6,49 +6,36 @@
 
 #include "EventStateManager.h"
 
+#include "ContentEventHandler.h"
+#include "IMEContentObserver.h"
+#include "RemoteDragStartData.h"
+#include "Units.h"
+#include "WheelHandlingHelper.h"
+#include "imgIContainer.h"
 #include "mozilla/AsyncEventDispatcher.h"
 #include "mozilla/Attributes.h"
+#include "mozilla/ConnectedAncestorTracker.h"
 #include "mozilla/EditorBase.h"
 #include "mozilla/EventDispatcher.h"
 #include "mozilla/EventForwards.h"
-#include "mozilla/Hal.h"
+#include "mozilla/FocusModel.h"
 #include "mozilla/HTMLEditor.h"
+#include "mozilla/Hal.h"
 #include "mozilla/IMEStateManager.h"
 #include "mozilla/Likely.h"
-#include "mozilla/FocusModel.h"
-#include "mozilla/MiscEvents.h"
+#include "mozilla/Logging.h"
+#include "mozilla/LookAndFeel.h"
 #include "mozilla/MathAlgorithms.h"
+#include "mozilla/MiscEvents.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/PointerLockManager.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
+#include "mozilla/ProfilerLabels.h"
 #include "mozilla/ScopeExit.h"
-#include "mozilla/ScrollTypes.h"
-#include "mozilla/TextComposition.h"
-#include "mozilla/TextControlElement.h"
-#include "mozilla/TextEditor.h"
-#include "mozilla/TextEvents.h"
-#include "mozilla/TouchEvents.h"
-#include "mozilla/Telemetry.h"
-#include "mozilla/UniquePtr.h"
-#include "mozilla/dom/BrowserBridgeChild.h"
-#include "mozilla/dom/BrowsingContext.h"
-#include "mozilla/dom/CanonicalBrowsingContext.h"
-#include "mozilla/dom/ContentChild.h"
-#include "mozilla/dom/DOMIntersectionObserver.h"
-#include "mozilla/dom/DragEvent.h"
-#include "mozilla/dom/Event.h"
-#include "mozilla/dom/FrameLoaderBinding.h"
-#include "mozilla/dom/HTMLLabelElement.h"
-#include "mozilla/dom/HTMLInputElement.h"
-#include "mozilla/dom/MouseEventBinding.h"
-#include "mozilla/dom/BrowserChild.h"
-#include "mozilla/dom/PointerEventHandler.h"
-#include "mozilla/dom/UIEvent.h"
-#include "mozilla/dom/UIEventBinding.h"
-#include "mozilla/dom/UserActivation.h"
-#include "mozilla/dom/WheelEventBinding.h"
-#include "mozilla/glean/GleanMetrics.h"
 #include "mozilla/ScrollContainerFrame.h"
+#include "mozilla/ScrollTypes.h"
+#include "mozilla/Services.h"
 #include "mozilla/StaticPrefs_accessibility.h"
 #include "mozilla/StaticPrefs_browser.h"
 #include "mozilla/StaticPrefs_dom.h"
@@ -56,75 +43,84 @@
 #include "mozilla/StaticPrefs_mousewheel.h"
 #include "mozilla/StaticPrefs_ui.h"
 #include "mozilla/StaticPrefs_zoom.h"
-
-#include "ContentEventHandler.h"
-#include "IMEContentObserver.h"
-#include "WheelHandlingHelper.h"
-#include "RemoteDragStartData.h"
-
-#include "nsCommandParams.h"
+#include "mozilla/TextComposition.h"
+#include "mozilla/TextControlElement.h"
+#include "mozilla/TextEditor.h"
+#include "mozilla/TextEvents.h"
+#include "mozilla/TouchEvents.h"
+#include "mozilla/UniquePtr.h"
+#include "mozilla/dom/AncestorIterator.h"
+#include "mozilla/dom/BrowserBridgeChild.h"
+#include "mozilla/dom/BrowserChild.h"
+#include "mozilla/dom/BrowsingContext.h"
+#include "mozilla/dom/CanonicalBrowsingContext.h"
+#include "mozilla/dom/ContentChild.h"
+#include "mozilla/dom/ContentParent.h"
+#include "mozilla/dom/DOMIntersectionObserver.h"
+#include "mozilla/dom/DataTransfer.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/DragEvent.h"
+#include "mozilla/dom/Event.h"
+#include "mozilla/dom/FrameLoaderBinding.h"
+#include "mozilla/dom/HTMLDialogElement.h"
+#include "mozilla/dom/HTMLInputElement.h"
+#include "mozilla/dom/HTMLLabelElement.h"
+#include "mozilla/dom/MouseEventBinding.h"
+#include "mozilla/dom/PointerEventHandler.h"
+#include "mozilla/dom/Record.h"
+#include "mozilla/dom/Selection.h"
+#include "mozilla/dom/UIEvent.h"
+#include "mozilla/dom/UIEventBinding.h"
+#include "mozilla/dom/UserActivation.h"
+#include "mozilla/dom/WheelEventBinding.h"
+#include "mozilla/glean/ProcesstoolsMetrics.h"
 #include "nsCOMPtr.h"
+#include "nsComboboxControlFrame.h"
+#include "nsCommandParams.h"
+#include "nsContentAreaDragDrop.h"
+#include "nsContentUtils.h"
 #include "nsCopySupport.h"
 #include "nsFocusManager.h"
+#include "nsFontMetrics.h"
+#include "nsFrameLoaderOwner.h"
+#include "nsFrameManager.h"
+#include "nsFrameSelection.h"
 #include "nsGenericHTMLElement.h"
+#include "nsGkAtoms.h"
+#include "nsIBaseWindow.h"
+#include "nsIBrowserChild.h"
 #include "nsIClipboard.h"
 #include "nsIContent.h"
 #include "nsIContentInlines.h"
-#include "mozilla/dom/Document.h"
+#include "nsIController.h"
 #include "nsICookieJarSettings.h"
-#include "nsIFrame.h"
-#include "nsFrameLoaderOwner.h"
-#include "nsIWeakReferenceUtils.h"
-#include "nsIWidget.h"
-#include "nsLiteralString.h"
-#include "nsPresContext.h"
-#include "nsTArray.h"
-#include "nsGkAtoms.h"
-#include "nsIFormControl.h"
-#include "nsComboboxControlFrame.h"
 #include "nsIDOMXULControlElement.h"
-#include "nsNameSpaceManager.h"
-#include "nsIBaseWindow.h"
-#include "nsFrameSelection.h"
-#include "nsPIDOMWindow.h"
-#include "nsPIWindowRoot.h"
-#include "nsIWebNavigation.h"
-#include "nsIDocumentViewer.h"
-#include "nsFrameManager.h"
-#include "nsIBrowserChild.h"
-#include "nsMenuPopupFrame.h"
-
-#include "nsIObserverService.h"
 #include "nsIDocShell.h"
-
-#include "nsSubDocumentFrame.h"
-#include "nsLayoutUtils.h"
-#include "nsIInterfaceRequestorUtils.h"
-#include "nsUnicharUtils.h"
-#include "nsContentUtils.h"
-
-#include "imgIContainer.h"
-#include "nsIProperties.h"
-#include "nsISupportsPrimitives.h"
-
-#include "nsServiceManagerUtils.h"
-#include "nsITimer.h"
-#include "nsFontMetrics.h"
+#include "nsIDocumentViewer.h"
 #include "nsIDragService.h"
 #include "nsIDragSession.h"
-#include "mozilla/dom/DataTransfer.h"
-#include "nsContentAreaDragDrop.h"
+#include "nsIFormControl.h"
+#include "nsIFrame.h"
+#include "nsIInterfaceRequestorUtils.h"
+#include "nsIObserverService.h"
+#include "nsIProperties.h"
+#include "nsISupportsPrimitives.h"
+#include "nsITimer.h"
+#include "nsIWeakReferenceUtils.h"
+#include "nsIWebNavigation.h"
+#include "nsIWidget.h"
+#include "nsLayoutUtils.h"
+#include "nsLiteralString.h"
+#include "nsMenuPopupFrame.h"
+#include "nsNameSpaceManager.h"
+#include "nsPIDOMWindow.h"
+#include "nsPIWindowRoot.h"
+#include "nsPresContext.h"
+#include "nsServiceManagerUtils.h"
+#include "nsSubDocumentFrame.h"
+#include "nsTArray.h"
 #include "nsTreeBodyFrame.h"
-#include "nsIController.h"
-#include "mozilla/Services.h"
-#include "mozilla/dom/ContentParent.h"
-#include "mozilla/dom/Record.h"
-#include "mozilla/dom/Selection.h"
-
-#include "mozilla/Preferences.h"
-#include "mozilla/LookAndFeel.h"
-#include "mozilla/ProfilerLabels.h"
-#include "Units.h"
+#include "nsUnicharUtils.h"
 
 #ifdef XP_MACOSX
 #  import <ApplicationServices/ApplicationServices.h>
@@ -133,6 +129,19 @@
 namespace mozilla {
 
 using namespace dom;
+
+// Log the mouse cursor updates.  That should be updated only by the events for
+// the last pointer which is actually handled as a user input.  I.e., should not
+// be updated by synthesized mouse/pointer move events which are not for the
+// last pointer.
+// - MouseCursorUpdate:3 logs only when EventStateManager and BrowserParent
+// updated the cursor.
+// - MouseCursorUpdate:4 logs any results when BrowserParent handles that.
+// - MouseCursorUpdate:5 logs when UpdateCursor() stopped updating the cursor.
+//
+// NOTE: This can work only on debug builds for avoiding to the damage to the
+// performance.
+LazyLogModule gMouseCursorUpdates("MouseCursorUpdates");
 
 static const LayoutDeviceIntPoint kInvalidRefPoint =
     LayoutDeviceIntPoint(-1, -1);
@@ -179,7 +188,7 @@ static UniquePtr<WidgetMouseEvent> CreateMouseOrPointerWidgetEvent(
  */
 static nsINode* GetCommonAncestorForMouseUp(
     nsINode* aCurrentMouseUpTarget, nsINode* aLastMouseDownTarget,
-    Maybe<FormControlType>& aLastMouseDownInputControlType) {
+    const Maybe<FormControlType>& aLastMouseDownInputControlType) {
   if (!aCurrentMouseUpTarget || !aLastMouseDownTarget) {
     return nullptr;
   }
@@ -227,6 +236,53 @@ static nsINode* GetCommonAncestorForMouseUp(
   }
 
   return parent;
+}
+
+static bool HasNativeKeyBindings(nsIContent* aContent,
+                                 WidgetKeyboardEvent* aEvent) {
+  MOZ_ASSERT(aEvent->mMessage == eKeyPress);
+
+  if (!aContent) {
+    return false;
+  }
+
+  const RefPtr<dom::Element> targetElement = aContent->AsElement();
+  if (!targetElement) {
+    return false;
+  }
+
+  const auto type = [&]() -> Maybe<NativeKeyBindingsType> {
+    if (BrowserParent::GetFrom(targetElement)) {
+      const nsCOMPtr<nsIWidget> widget = aEvent->mWidget;
+      if (MOZ_UNLIKELY(!widget)) {
+        return Nothing();
+      }
+      widget::InputContext context = widget->GetInputContext();
+      return context.mIMEState.IsEditable()
+                 ? Some(context.GetNativeKeyBindingsType())
+                 : Nothing();
+    }
+
+    const auto* const textControlElement =
+        TextControlElement::FromNode(targetElement);
+    if (textControlElement &&
+        textControlElement->IsSingleLineTextControlOrTextArea() &&
+        !textControlElement->IsInDesignMode()) {
+      return textControlElement->IsTextArea()
+                 ? Some(NativeKeyBindingsType::MultiLineEditor)
+                 : Some(NativeKeyBindingsType::SingleLineEditor);
+    }
+    return targetElement->IsEditable()
+               ? Some(NativeKeyBindingsType::RichTextEditor)
+               : Nothing();
+  }();
+  if (type.isNothing()) {
+    return false;
+  }
+
+  const nsTArray<CommandInt>& commands =
+      aEvent->EditCommandsConstRef(type.value());
+  return !commands.IsEmpty();
 }
 
 LazyLogModule sMouseBoundaryLog("MouseBoundaryEvents");
@@ -315,15 +371,6 @@ void OverOutElementsWrapper::ContentRemoved(nsIContent& aContent) {
   LogModule* const logModule = mType == BoundaryEventType::Mouse
                                    ? sMouseBoundaryLog
                                    : sPointerBoundaryLog;
-
-  if (!StaticPrefs::
-          dom_events_mouse_pointer_boundary_keep_enter_targets_after_over_target_removed()) {
-    MOZ_LOG(logModule, LogLevel::Info,
-            ("The last \"over\" event target (%p) is removed",
-             mDeepestEnterEventTarget.get()));
-    StoreOverEventTargetAndDeepestEnterEventTarget(nullptr);
-    return;
-  }
 
   if (mDispatchingOverEventTarget &&
       (mDeepestEnterEventTarget == mDispatchingOverEventTarget ||
@@ -475,12 +522,9 @@ void OverOutElementsWrapper::DidDispatchOverAndEnterEvent(
   // dispatching "mouseover" and "mouseenter" events and the target gets back
   // under the deepest enter event target, we should restore the "mouseover"
   // target.
-  if ((!StaticPrefs::
-           dom_events_mouse_pointer_boundary_keep_enter_targets_after_over_target_removed() &&
-       !mDeepestEnterEventTarget) ||
-      (!LastOverEventTargetIsOutEventTarget() && mDeepestEnterEventTarget &&
-       nsContentUtils::ContentIsFlattenedTreeDescendantOf(
-           aOriginalOverTargetInComposedDoc, mDeepestEnterEventTarget))) {
+  if (!LastOverEventTargetIsOutEventTarget() && mDeepestEnterEventTarget &&
+      nsContentUtils::ContentIsFlattenedTreeDescendantOf(
+          aOriginalOverTargetInComposedDoc, mDeepestEnterEventTarget)) {
     StoreOverEventTargetAndDeepestEnterEventTarget(
         aOriginalOverTargetInComposedDoc);
     LogModule* const logModule = mType == BoundaryEventType::Mouse
@@ -525,12 +569,21 @@ void OverOutElementsWrapper::UpdateDeepestEnterEventTarget(
       // `mouseout` event target below for considering whether we'll dispatch
       // `pointerout` on the last `pointerover` target.
       mPendingRemovingOverEventTarget = nullptr;
+    } else if (
+        !StaticPrefs::
+            dom_event_mouse_boundary_restore_last_over_target_from_temporary_removal()) {
+      // The spec of UI Events do not define that browsers should keep storing
+      // the last `mouseover` target when it's removed temporarily and
+      // reconnected immediately.  We've decided to follow Chrome's behavior for
+      // now.  However, there is a pref to bring back the old behavior if
+      // needed.
+      mPendingRemovingOverEventTarget = nullptr;
     } else {
-      // Now, the `mouseout` event target is removed from the DOM at least
-      // temporarily.  Let's keep storing it for restoring it if it's
-      // reconnected into mDeepestEnterEventTarget in a tick because the other
-      // browsers do not treat temporary removal of the last `mouseover` target
-      // keeps storing it as the next `mouseout` event target.
+      // However, Safari and old Chrome restore the last `mouseover` target when
+      // it's temporarily removed and reconnected immediately.  Therefore, we
+      // should follow them by default.  However, we should keep the old
+      // behavior for making it easier to backout the new behavior with
+      // disabling the pref.
       MOZ_ASSERT(!mPendingRemovingOverEventTarget);
       MOZ_ASSERT(mDeepestEnterEventTarget);
       mPendingRemovingOverEventTarget =
@@ -596,6 +649,11 @@ EventStateManager::EventStateManager()
     UpdateUserActivityTimer();
   }
   ++sESMInstanceCount;
+}
+
+// static
+LazyLogModule& EventStateManager::MouseCursorUpdateLogRef() {
+  return gMouseCursorUpdates;
 }
 
 nsresult EventStateManager::UpdateUserActivityTimer() {
@@ -871,9 +929,7 @@ nsresult EventStateManager::PreHandleEvent(nsPresContext* aPresContext,
       "aTargetFrame should be related with aTargetContent");
 #if DEBUG
   if (aTargetFrame && aTargetFrame->IsGeneratedContentFrame()) {
-    nsCOMPtr<nsIContent> targetContent;
-    aTargetFrame->GetContentForEvent(aEvent, getter_AddRefs(targetContent));
-    MOZ_ASSERT(aTargetContent == targetContent,
+    MOZ_ASSERT(aTargetContent == aTargetFrame->GetContentForEvent(aEvent),
                "Unexpected target for generated content frame!");
   }
 #endif
@@ -961,6 +1017,7 @@ nsresult EventStateManager::PreHandleEvent(nsPresContext* aPresContext,
     if (touchEvent->mMessage == eTouchMove) {
       GenerateDragGesture(aPresContext, touchEvent);
     } else {
+      MOZ_ASSERT(touchEvent->mMessage != eTouchRawUpdate);
       mInTouchDrag = false;
       StopTrackingDragGesture(true);
     }
@@ -1005,20 +1062,23 @@ nsresult EventStateManager::PreHandleEvent(nsPresContext* aPresContext,
         case MouseButton::ePrimary:
           BeginTrackingDragGesture(aPresContext, mouseEvent, aTargetFrame);
           mLastLeftMouseDownInfo.mClickCount = mouseEvent->mClickCount;
-          SetClickCount(mouseEvent, aStatus);
+          PrepareForFollowingClickEvent(*mouseEvent);
           sNormalLMouseEventInProcess = true;
           break;
         case MouseButton::eMiddle:
           mLastMiddleMouseDownInfo.mClickCount = mouseEvent->mClickCount;
-          SetClickCount(mouseEvent, aStatus);
+          PrepareForFollowingClickEvent(*mouseEvent);
           break;
         case MouseButton::eSecondary:
           mLastRightMouseDownInfo.mClickCount = mouseEvent->mClickCount;
-          SetClickCount(mouseEvent, aStatus);
+          PrepareForFollowingClickEvent(*mouseEvent);
           break;
-      }
-      if (!StaticPrefs::dom_popup_experimental()) {
-        NotifyTargetUserActivation(aEvent, aTargetContent);
+        case MouseButton::eX1:
+        case MouseButton::eX2:
+          // XXX FIXME: We won't dispatch `auxclick` for 4th nor 5th button.
+          break;
+        default:
+          break;
       }
       break;
     }
@@ -1034,16 +1094,23 @@ nsresult EventStateManager::PreHandleEvent(nsPresContext* aPresContext,
           // then fall through...
           [[fallthrough]];
         case MouseButton::eSecondary:
-        case MouseButton::eMiddle:
+        case MouseButton::eMiddle: {
           RefPtr<EventStateManager> esm =
               ESMFromContentOrThis(aOverrideClickTarget);
-          esm->SetClickCount(mouseEvent, aStatus, aOverrideClickTarget);
+          esm->PrepareForFollowingClickEvent(*mouseEvent, aOverrideClickTarget);
+          break;
+        }
+        case MouseButton::eX1:
+        case MouseButton::eX2:
+          // XXX FIXME: We won't dispatch `auxclick` for 4th nor 5th button.
+          break;
+        default:
           break;
       }
       break;
     }
     case eMouseEnterIntoWidget:
-      PointerEventHandler::UpdateActivePointerState(mouseEvent, aTargetContent);
+      PointerEventHandler::UpdatePointerActiveState(mouseEvent, aTargetContent);
       // In some cases on e10s eMouseEnterIntoWidget
       // event was sent twice into child process of content.
       // (From specific widget code (sending is not permanent) and
@@ -1091,32 +1158,34 @@ nsresult EventStateManager::PreHandleEvent(nsPresContext* aPresContext,
         // We should synthetize corresponding pointer events
         GeneratePointerEnterExit(ePointerLeave, mouseEvent);
         GenerateMouseEnterExit(mouseEvent);
+        // Remove the pointer from the active pointerId table.
+        PointerEventHandler::UpdatePointerActiveState(mouseEvent);
         // This is really an exit and should stop here
         aEvent->mMessage = eVoidEvent;
         break;
       }
       [[fallthrough]];
-    case eMouseMove:
     case ePointerDown:
       if (aEvent->mMessage == ePointerDown) {
-        PointerEventHandler::UpdateActivePointerState(mouseEvent,
+        PointerEventHandler::UpdatePointerActiveState(mouseEvent,
                                                       aTargetContent);
         PointerEventHandler::ImplicitlyCapturePointer(aTargetFrame, aEvent);
-        if (StaticPrefs::dom_popup_experimental()) {
-          // https://html.spec.whatwg.org/multipage/interaction.html#activation-triggering-input-event
-          if (mouseEvent->mInputSource ==
-              MouseEvent_Binding::MOZ_SOURCE_MOUSE) {
-            NotifyTargetUserActivation(aEvent, aTargetContent);
-          }
-        } else if (mouseEvent->mInputSource !=
-                   MouseEvent_Binding::MOZ_SOURCE_TOUCH) {
+        // https://html.spec.whatwg.org/multipage/interaction.html#activation-triggering-input-event
+        if (mouseEvent->mInputSource == MouseEvent_Binding::MOZ_SOURCE_MOUSE) {
           NotifyTargetUserActivation(aEvent, aTargetContent);
         }
 
         LightDismissOpenPopovers(aEvent, aTargetContent);
+        LightDismissOpenDialogs(aEvent, aTargetContent);
       }
       [[fallthrough]];
-    case ePointerMove: {
+    case eMouseMove:
+    case ePointerMove:
+    case ePointerRawUpdate: {
+      if (aEvent->mMessage == ePointerMove) {
+        PointerEventHandler::UpdatePointerActiveState(mouseEvent,
+                                                      aTargetContent);
+      }
       if (!mInTouchDrag &&
           PointerEventHandler::IsDragAndDropEnabled(*mouseEvent)) {
         GenerateDragGesture(aPresContext, mouseEvent);
@@ -1143,9 +1212,9 @@ nsresult EventStateManager::PreHandleEvent(nsPresContext* aPresContext,
     }
     case ePointerUp:
       LightDismissOpenPopovers(aEvent, aTargetContent);
+      LightDismissOpenDialogs(aEvent, aTargetContent);
       GenerateMouseEnterExit(mouseEvent);
-      if (StaticPrefs::dom_popup_experimental() &&
-          mouseEvent->mInputSource != MouseEvent_Binding::MOZ_SOURCE_MOUSE) {
+      if (mouseEvent->mInputSource != MouseEvent_Binding::MOZ_SOURCE_MOUSE) {
         NotifyTargetUserActivation(aEvent, aTargetContent);
       }
       break;
@@ -1179,8 +1248,11 @@ nsresult EventStateManager::PreHandleEvent(nsPresContext* aPresContext,
     }
     case eKeyPress: {
       WidgetKeyboardEvent* keyEvent = aEvent->AsKeyboardEvent();
-      if (keyEvent->ModifiersMatchWithAccessKey(AccessKeyType::eChrome) ||
-          keyEvent->ModifiersMatchWithAccessKey(AccessKeyType::eContent)) {
+      if ((keyEvent->ModifiersMatchWithAccessKey(AccessKeyType::eChrome) ||
+           keyEvent->ModifiersMatchWithAccessKey(AccessKeyType::eContent)) &&
+          // If the key binding of this event is a native key binding, we
+          // prioritize it.
+          !HasNativeKeyBindings(aTargetContent, keyEvent)) {
         // If the eKeyPress event will be sent to a remote process, this
         // process needs to wait reply from the remote process for checking if
         // preceding eKeyDown event is consumed.  If preceding eKeyDown event
@@ -1329,11 +1401,6 @@ nsresult EventStateManager::PreHandleEvent(nsPresContext* aPresContext,
     case eTouchStart:
       SetGestureDownPoint(aEvent->AsTouchEvent());
       break;
-    case eTouchEnd:
-      if (!StaticPrefs::dom_popup_experimental()) {
-        NotifyTargetUserActivation(aEvent, aTargetContent);
-      }
-      break;
     default:
       break;
   }
@@ -1347,15 +1414,8 @@ nsresult EventStateManager::PreHandleEvent(nsPresContext* aPresContext,
 // The modifiers associated with the user activation is used for controlling
 // where the `window.open` is opened into.
 static bool CanReflectModifiersToUserActivation(WidgetInputEvent* aEvent) {
-  if (StaticPrefs::dom_popup_experimental()) {
-    MOZ_ASSERT(aEvent->mMessage == eKeyDown ||
-               aEvent->mMessage == ePointerDown ||
-               aEvent->mMessage == ePointerUp);
-  } else {
-    MOZ_ASSERT(aEvent->mMessage == eKeyDown || aEvent->mMessage == eMouseDown ||
-               aEvent->mMessage == ePointerDown ||
-               aEvent->mMessage == eTouchEnd);
-  }
+  MOZ_ASSERT(aEvent->mMessage == eKeyDown || aEvent->mMessage == ePointerDown ||
+             aEvent->mMessage == ePointerUp);
 
   WidgetKeyboardEvent* keyEvent = aEvent->AsKeyboardEvent();
   if (keyEvent) {
@@ -1408,11 +1468,7 @@ void EventStateManager::NotifyTargetUserActivation(WidgetEvent* aEvent,
   // Do not treat the click on scrollbar as a user interaction with the web
   // content.
   if (StaticPrefs::dom_user_activation_ignore_scrollbars() &&
-      ((StaticPrefs::dom_popup_experimental() &&
-        (aEvent->mMessage == ePointerDown || aEvent->mMessage == ePointerUp)) ||
-       (!StaticPrefs::dom_popup_experimental() &&
-        (aEvent->mMessage == eMouseDown ||
-         aEvent->mMessage == ePointerDown))) &&
+      (aEvent->mMessage == ePointerDown || aEvent->mMessage == ePointerUp) &&
       aTargetContent->IsInNativeAnonymousSubtree()) {
     nsIContent* current = aTargetContent;
     do {
@@ -1427,17 +1483,8 @@ void EventStateManager::NotifyTargetUserActivation(WidgetEvent* aEvent,
     } while (current);
   }
 
-#ifdef DEBUG
-  if (StaticPrefs::dom_popup_experimental()) {
-    MOZ_ASSERT(aEvent->mMessage == eKeyDown ||
-               aEvent->mMessage == ePointerDown ||
-               aEvent->mMessage == ePointerUp);
-  } else {
-    MOZ_ASSERT(aEvent->mMessage == eKeyDown || aEvent->mMessage == eMouseDown ||
-               aEvent->mMessage == ePointerDown ||
-               aEvent->mMessage == eTouchEnd);
-  }
-#endif
+  MOZ_ASSERT(aEvent->mMessage == eKeyDown || aEvent->mMessage == ePointerDown ||
+             aEvent->mMessage == ePointerUp);
 
   UserActivation::Modifiers modifiers;
   if (WidgetInputEvent* inputEvent = aEvent->AsInputEvent()) {
@@ -1501,6 +1548,89 @@ void EventStateManager::LightDismissOpenPopovers(WidgetEvent* aEvent,
   }
   RefPtr<Document> doc(ancestor->OwnerDoc());
   doc->HideAllPopoversUntil(*ancestor, false, true);
+}
+
+// https://html.spec.whatwg.org/multipage/interactive-elements.html#run-light-dismiss-activities
+// https://html.spec.whatwg.org/multipage/interactive-elements.html#light-dismiss-open-dialogs
+void EventStateManager::LightDismissOpenDialogs(WidgetEvent* aEvent,
+                                                nsIContent* aTargetContent) {
+  // 1. Assert: event's isTrusted attribute is true.
+  // 2. Let document be event's target's node document.
+  // (Skipped - not applicable)
+
+  if (!StaticPrefs::dom_dialog_light_dismiss_enabled()) {
+    return;
+  }
+
+  MOZ_ASSERT(aEvent->mMessage == ePointerDown || aEvent->mMessage == ePointerUp,
+             "Light dismiss must be called for pointer up/down only");
+
+  if (aEvent->mFlags.mDefaultPrevented || !aEvent->IsTrusted() ||
+      !aTargetContent) {
+    return;
+  }
+
+  auto* doc = aTargetContent->OwnerDoc();
+
+  // 3. If document's open dialogs list is empty, then return.
+  if (!doc->HasOpenDialogs()) {
+    return;
+  }
+
+  // 4. Let ancestor be the result of running nearest clicked dialog given
+  // event.
+  RefPtr<HTMLDialogElement> ancestor =
+      aTargetContent->NearestClickedDialog(aEvent);
+
+  // 5. If event's type is "pointerdown", then set document's dialog pointerdown
+  // target to ancestor.
+  if (aEvent->mMessage == ePointerDown) {
+    // XXX: "document's dialog pointerdown target" can be null, but
+    // `SetLastDialogPointerdownTarget` takes `&` to avoid incidental nullptrs,
+    // meaning we need to nullcheck `ancestor` & call
+    // `ClearLastDialogPointerdownTarget` instead.
+    if (!ancestor) {
+      doc->ClearLastDialogPointerdownTarget();
+    } else {
+      doc->SetLastDialogPointerdownTarget(*ancestor);
+    }
+    return;
+  }
+
+  MOZ_ASSERT(aEvent->mMessage == ePointerUp);
+
+  // 6.1 Let sameTarget be true if ancestor is document's dialog pointerdown
+  // target.
+  RefPtr<HTMLDialogElement> lastDialog = doc->GetLastDialogPointerdownTarget();
+  bool sameTarget = ancestor == lastDialog;
+
+  // 6.2 Set document's dialog pointerdown target to null.
+  doc->ClearLastDialogPointerdownTarget();
+
+  // 6.3 If sameTarget is false, then return.
+  if (!sameTarget) {
+    return;
+  }
+
+  // 6.4 Let topmostDialog be the last element of document's open dialogs list.
+  RefPtr<HTMLDialogElement> topmostDialog = doc->GetTopMostOpenDialog();
+
+  // 6.5 If ancestor is topmostDialog, then return.
+  if (ancestor == topmostDialog) {
+    return;
+  }
+
+  // 6.6 If topmostDialog's computed closed-by state is not Any, then return.
+  if (!topmostDialog ||
+      topmostDialog->GetClosedBy() != HTMLDialogElement::ClosedBy::Any) {
+    return;
+  }
+
+  // 7. Assert: topmostDialog's close watcher is not null.
+
+  // 8. Request to close topmostDialog's close watcher with false.
+  const mozilla::dom::Optional<nsAString> returnValue;
+  topmostDialog->RequestClose(returnValue);
 }
 
 already_AddRefed<EventStateManager> EventStateManager::ESMFromContentOrThis(
@@ -2102,13 +2232,13 @@ void EventStateManager::DispatchCrossProcessEvent(WidgetEvent* aEvent,
       uint32_t dropEffect = nsIDragService::DRAGDROP_ACTION_NONE;
       uint32_t action = nsIDragService::DRAGDROP_ACTION_NONE;
       nsCOMPtr<nsIPrincipal> principal;
-      nsCOMPtr<nsIContentSecurityPolicy> csp;
+      nsCOMPtr<nsIPolicyContainer> policyContainer;
 
       if (dragSession) {
         dragSession->DragEventDispatchedToChildProcess();
         dragSession->GetDragAction(&action);
         dragSession->GetTriggeringPrincipal(getter_AddRefs(principal));
-        dragSession->GetCsp(getter_AddRefs(csp));
+        dragSession->GetPolicyContainer(getter_AddRefs(policyContainer));
         RefPtr<DataTransfer> initialDataTransfer =
             dragSession->GetDataTransfer();
         if (initialDataTransfer) {
@@ -2117,7 +2247,7 @@ void EventStateManager::DispatchCrossProcessEvent(WidgetEvent* aEvent,
       }
 
       browserParent->SendRealDragEvent(*aEvent->AsDragEvent(), action,
-                                       dropEffect, principal, csp);
+                                       dropEffect, principal, policyContainer);
       return;
     }
     default: {
@@ -2233,7 +2363,7 @@ void EventStateManager::CreateClickHoldTimer(nsPresContext* inPresContext,
   int32_t clickHoldDelay = StaticPrefs::ui_click_hold_context_menus_delay();
   NS_NewTimerWithFuncCallback(
       getter_AddRefs(mClickHoldTimer), sClickHoldCallback, this, clickHoldDelay,
-      nsITimer::TYPE_ONE_SHOT, "EventStateManager::CreateClickHoldTimer");
+      nsITimer::TYPE_ONE_SHOT, "EventStateManager::CreateClickHoldTimer"_ns);
 }  // CreateClickHoldTimer
 
 //
@@ -2420,9 +2550,7 @@ void EventStateManager::BeginTrackingDragGesture(nsPresContext* aPresContext,
   SetGestureDownPoint(inDownEvent);
 
   if (inDownFrame) {
-    inDownFrame->GetContentForEvent(inDownEvent,
-                                    getter_AddRefs(mGestureDownContent));
-
+    mGestureDownContent = inDownFrame->GetContentForEvent(inDownEvent);
     mGestureDownFrameOwner = inDownFrame->GetContent();
     if (!mGestureDownFrameOwner) {
       mGestureDownFrameOwner = mGestureDownContent;
@@ -2454,12 +2582,7 @@ LayoutDeviceIntPoint EventStateManager::GetEventRefPoint(
 
 void EventStateManager::BeginTrackingRemoteDragGesture(
     nsIContent* aContent, RemoteDragStartData* aDragStartData) {
-  mGestureDownContent = aContent;
-  mGestureDownFrameOwner = aContent;
-  mGestureDownInTextControl =
-      aContent && aContent->IsInNativeAnonymousSubtree() &&
-      TextControlElement::FromNodeOrNull(
-          aContent->GetClosestNativeAnonymousSubtreeRootParentOrHost());
+  UpdateGestureContent(aContent);
   mGestureDownDragStartData = aDragStartData;
 }
 
@@ -2513,45 +2636,34 @@ void EventStateManager::FillInEventFromGestureDown(WidgetMouseEvent* aEvent) {
   }
 }
 
-void EventStateManager::MaybeFirePointerCancel(WidgetInputEvent* aEvent) {
-  RefPtr<PresShell> presShell = mPresContext->GetPresShell();
+void EventStateManager::MaybeDispatchPointerCancel(
+    const WidgetInputEvent& aSourceEvent, nsIContent& aTargetContent) {
+  // Dispatching ePointerCancel clears out mCurrentTarget, which may be used in
+  // the caller GenerateDragGesture. We have to restore mCurrentTarget.
   AutoWeakFrame targetFrame = mCurrentTarget;
+  const auto restoreCurrentTarget =
+      MakeScopeExit([&]() { mCurrentTarget = targetFrame; });
 
-  if (!presShell || !targetFrame) {
+  const RefPtr<Element> targetElement =
+      aTargetContent.GetAsElementOrParentElement();
+  // XXX If there is no proper event target, should we retarget ePointerCancel
+  // somewhere else?
+  if (NS_WARN_IF(!targetElement)) {
     return;
   }
 
-  nsCOMPtr<nsIContent> content;
-  targetFrame->GetContentForEvent(aEvent, getter_AddRefs(content));
-  if (!content) {
-    return;
-  }
-
-  nsEventStatus status = nsEventStatus_eIgnore;
-
-  if (WidgetMouseEvent* aMouseEvent = aEvent->AsMouseEvent()) {
-    WidgetPointerEvent event(*aMouseEvent);
-    PointerEventHandler::InitPointerEventFromMouse(&event, aMouseEvent,
-                                                   ePointerCancel);
-
-    event.convertToPointer = false;
-    presShell->HandleEventWithTarget(&event, targetFrame, content, &status);
-  } else if (WidgetTouchEvent* aTouchEvent = aEvent->AsTouchEvent()) {
-    WidgetPointerEvent event(aTouchEvent->IsTrusted(), ePointerCancel,
-                             aTouchEvent->mWidget);
-
-    PointerEventHandler::InitPointerEventFromTouch(event, *aTouchEvent,
-                                                   *aTouchEvent->mTouches[0]);
-
-    event.convertToPointer = false;
-    presShell->HandleEventWithTarget(&event, targetFrame, content, &status);
+  if (const WidgetMouseEvent* const mouseEvent = aSourceEvent.AsMouseEvent()) {
+    PointerEventHandler::DispatchPointerEventWithTarget(
+        ePointerCancel, *mouseEvent, AutoWeakFrame{}, targetElement);
+  } else if (const WidgetTouchEvent* const touchEvent =
+                 aSourceEvent.AsTouchEvent()) {
+    PointerEventHandler::DispatchPointerEventWithTarget(
+        ePointerCancel, *touchEvent, 0, AutoWeakFrame{}, targetElement);
   } else {
-    MOZ_ASSERT(false);
+    MOZ_ASSERT_UNREACHABLE(
+        "MaybeDispatchPointerCancel() should be called with a mouse event or a "
+        "touch event");
   }
-
-  // HandleEventWithTarget clears out mCurrentTarget, which may be used in the
-  // caller GenerateDragGesture. We have to restore mCurrentTarget.
-  mCurrentTarget = targetFrame;
 }
 
 bool EventStateManager::IsEventOutsideDragThreshold(
@@ -2588,13 +2700,27 @@ bool EventStateManager::IsEventOutsideDragThreshold(
 void EventStateManager::GenerateDragGesture(nsPresContext* aPresContext,
                                             WidgetInputEvent* aEvent) {
   NS_ASSERTION(aPresContext, "This shouldn't happen.");
+  MOZ_ASSERT_IF(aEvent->AsMouseEvent(), aEvent->AsMouseEvent()->IsReal());
   if (!IsTrackingDragGesture()) {
     return;
   }
 
   AutoWeakFrame targetFrameBefore = mCurrentTarget;
   auto autoRestore = MakeScopeExit([&] { mCurrentTarget = targetFrameBefore; });
-  mCurrentTarget = mGestureDownFrameOwner->GetPrimaryFrame();
+
+  mCurrentTarget = nullptr;
+  // Try to find a suitable frame by looping through the ancestors chain.
+  for (auto* content :
+       mGestureDownFrameOwner->InclusiveFlatTreeAncestorsOfType<nsIContent>()) {
+    if (nsIFrame* target = content->GetPrimaryFrame()) {
+      mCurrentTarget = target;
+
+      if (content != mGestureDownFrameOwner) {
+        UpdateGestureContent(content);
+      }
+      break;
+    }
+  }
 
   if (!mCurrentTarget || !mCurrentTarget->GetNearestWidget()) {
     StopTrackingDragGesture(true);
@@ -2648,12 +2774,13 @@ void EventStateManager::GenerateDragGesture(nsPresContext* aPresContext,
 
   RefPtr<Selection> selection;
   RefPtr<RemoteDragStartData> remoteDragStartData;
-  nsCOMPtr<nsIContent> eventContent, targetContent;
   nsCOMPtr<nsIPrincipal> principal;
-  nsCOMPtr<nsIContentSecurityPolicy> csp;
+  nsCOMPtr<nsIPolicyContainer> policyContainer;
   nsCOMPtr<nsICookieJarSettings> cookieJarSettings;
+  nsCOMPtr<nsIContent> eventContent =
+      mCurrentTarget->GetContentForEvent(aEvent);
+  nsCOMPtr<nsIContent> targetContent;
   bool allowEmptyDataTransfer = false;
-  mCurrentTarget->GetContentForEvent(aEvent, getter_AddRefs(eventContent));
   if (eventContent) {
     // If the content is a text node in a password field, we shouldn't
     // allow to drag its raw text.  Note that we've supported drag from
@@ -2665,9 +2792,8 @@ void EventStateManager::GenerateDragGesture(nsPresContext* aPresContext,
       // to use drag and drop rather than copy and paste when web apps
       // request to input password twice for conforming new password but
       // they used password generator.
-      TextEditor* textEditor =
-          nsContentUtils::GetTextEditorFromAnonymousNodeWithoutCreation(
-              eventContent);
+      const TextEditor* const textEditor =
+          nsContentUtils::GetExtantTextEditorFromAnonymousNode(eventContent);
       if (!textEditor || !textEditor->IsCopyToClipboardAllowed()) {
         StopTrackingDragGesture(true);
         return;
@@ -2677,7 +2803,7 @@ void EventStateManager::GenerateDragGesture(nsPresContext* aPresContext,
         window, eventContent, dataTransfer, &allowEmptyDataTransfer,
         getter_AddRefs(selection), getter_AddRefs(remoteDragStartData),
         getter_AddRefs(targetContent), getter_AddRefs(principal),
-        getter_AddRefs(csp), getter_AddRefs(cookieJarSettings));
+        getter_AddRefs(policyContainer), getter_AddRefs(cookieJarSettings));
   }
 
   // Stop tracking the drag gesture now. This should stop us from
@@ -2686,7 +2812,9 @@ void EventStateManager::GenerateDragGesture(nsPresContext* aPresContext,
   // drag should be starting.
   StopTrackingDragGesture(false);
 
-  if (!targetContent) return;
+  if (MOZ_UNLIKELY(!targetContent)) {
+    return;
+  }
 
   // Use our targetContent, now that we've determined it, as the
   // parent object of the DataTransfer.
@@ -2721,34 +2849,40 @@ void EventStateManager::GenerateDragGesture(nsPresContext* aPresContext,
   // Hold onto old target content through the event and reset after.
   nsCOMPtr<nsIContent> targetBeforeEvent = mCurrentTargetContent;
 
-  // Set the current target to the content for the mouse down
-  mCurrentTargetContent = targetContent;
+  {
+    AutoConnectedAncestorTracker trackTargetContent(*targetContent);
+    // Set the current target to the content for the mouse down
+    mCurrentTargetContent = targetContent;
 
-  // Dispatch the dragstart event to the DOM.
-  nsEventStatus status = nsEventStatus_eIgnore;
-  EventDispatcher::Dispatch(targetContent, aPresContext, &startEvent, nullptr,
-                            &status);
+    // Dispatch the dragstart event to the DOM.
+    nsEventStatus status = nsEventStatus_eIgnore;
+    EventDispatcher::Dispatch(targetContent, aPresContext, &startEvent, nullptr,
+                              &status);
 
-  WidgetDragEvent* event = &startEvent;
+    WidgetDragEvent* event = &startEvent;
 
-  nsCOMPtr<nsIObserverService> observerService =
-      mozilla::services::GetObserverService();
-  // Emit observer event to allow addons to modify the DataTransfer
-  // object.
-  if (observerService) {
-    observerService->NotifyObservers(dataTransfer, "on-datatransfer-available",
-                                     nullptr);
-  }
+    // Emit observer event to allow addons to modify the DataTransfer
+    // object.
+    if (nsCOMPtr<nsIObserverService> observerService =
+            mozilla::services::GetObserverService()) {
+      observerService->NotifyObservers(dataTransfer,
+                                       "on-datatransfer-available", nullptr);
+    }
 
-  if (status != nsEventStatus_eConsumeNoDefault) {
-    bool dragStarted = DoDefaultDragStart(aPresContext, event, dataTransfer,
-                                          allowEmptyDataTransfer, targetContent,
-                                          selection, remoteDragStartData,
-                                          principal, csp, cookieJarSettings);
-    if (dragStarted) {
-      sActiveESM = nullptr;
-      MaybeFirePointerCancel(aEvent);
-      aEvent->StopPropagation();
+    if (status != nsEventStatus_eConsumeNoDefault) {
+      bool dragStarted = DoDefaultDragStart(
+          aPresContext, event, dataTransfer, allowEmptyDataTransfer,
+          targetContent, selection, remoteDragStartData, principal,
+          policyContainer, cookieJarSettings);
+      if (dragStarted) {
+        sActiveESM = nullptr;
+        aEvent->StopPropagation();
+        // XXX If all elements were removed from the document, we may need to
+        // dispatch ePointerCancel on the Document node.
+        if ((targetContent = trackTargetContent.GetConnectedContent())) {
+          MaybeDispatchPointerCancel(*aEvent, *targetContent);
+        }
+      }
     }
   }
 
@@ -2765,7 +2899,7 @@ void EventStateManager::DetermineDragTargetAndDefaultData(
     DataTransfer* aDataTransfer, bool* aAllowEmptyDataTransfer,
     Selection** aSelection, RemoteDragStartData** aRemoteDragStartData,
     nsIContent** aTargetNode, nsIPrincipal** aPrincipal,
-    nsIContentSecurityPolicy** aCsp,
+    nsIPolicyContainer** aPolicyContainer,
     nsICookieJarSettings** aCookieJarSettings) {
   *aTargetNode = nullptr;
   *aAllowEmptyDataTransfer = false;
@@ -2781,8 +2915,8 @@ void EventStateManager::DetermineDragTargetAndDefaultData(
     if (mGestureDownDragStartData) {
       // A child process started a drag so use any data it assigned for the dnd
       // session.
-      mGestureDownDragStartData->AddInitialDnDDataTo(aDataTransfer, aPrincipal,
-                                                     aCsp, aCookieJarSettings);
+      mGestureDownDragStartData->AddInitialDnDDataTo(
+          aDataTransfer, aPrincipal, aPolicyContainer, aCookieJarSettings);
       mGestureDownDragStartData.forget(aRemoteDragStartData);
       *aAllowEmptyDataTransfer = true;
     }
@@ -2799,7 +2933,7 @@ void EventStateManager::DetermineDragTargetAndDefaultData(
     bool wasAlt = (mGestureModifiers & MODIFIER_ALT) != 0;
     nsresult rv = nsContentAreaDragDrop::GetDragData(
         aWindow, mGestureDownContent, aSelectionTarget, wasAlt, aDataTransfer,
-        &canDrag, aSelection, getter_AddRefs(dragDataNode), aCsp,
+        &canDrag, aSelection, getter_AddRefs(dragDataNode), aPolicyContainer,
         aCookieJarSettings);
     if (NS_FAILED(rv) || !canDrag) {
       return;
@@ -2867,7 +3001,8 @@ bool EventStateManager::DoDefaultDragStart(
     DataTransfer* aDataTransfer, bool aAllowEmptyDataTransfer,
     nsIContent* aDragTarget, Selection* aSelection,
     RemoteDragStartData* aDragStartData, nsIPrincipal* aPrincipal,
-    nsIContentSecurityPolicy* aCsp, nsICookieJarSettings* aCookieJarSettings) {
+    nsIPolicyContainer* aPolicyContainer,
+    nsICookieJarSettings* aCookieJarSettings) {
   nsCOMPtr<nsIDragService> dragService =
       do_GetService("@mozilla.org/widget/dragservice;1");
   if (!dragService) return false;
@@ -2962,17 +3097,17 @@ bool EventStateManager::DoDefaultDragStart(
   // other than a selection is being dragged.
   if (!dragImage && aSelection) {
     dragService->InvokeDragSessionWithSelection(
-        aSelection, aPrincipal, aCsp, aCookieJarSettings, transArray, action,
-        event, dataTransfer, dragTarget);
+        aSelection, aPrincipal, aPolicyContainer, aCookieJarSettings,
+        transArray, action, event, dataTransfer, dragTarget);
   } else if (aDragStartData) {
     MOZ_ASSERT(XRE_IsParentProcess());
     dragService->InvokeDragSessionWithRemoteImage(
-        dragTarget, aPrincipal, aCsp, aCookieJarSettings, transArray, action,
-        aDragStartData, event, dataTransfer);
+        dragTarget, aPrincipal, aPolicyContainer, aCookieJarSettings,
+        transArray, action, aDragStartData, event, dataTransfer);
   } else {
     dragService->InvokeDragSessionWithImage(
-        dragTarget, aPrincipal, aCsp, aCookieJarSettings, transArray, action,
-        dragImage, imageX, imageY, event, dataTransfer);
+        dragTarget, aPrincipal, aPolicyContainer, aCookieJarSettings,
+        transArray, action, dragImage, imageX, imageY, event, dataTransfer);
   }
 
   return true;
@@ -3916,7 +4051,7 @@ nsresult EventStateManager::PostHandleEvent(nsPresContext* aPresContext,
         nsCOMPtr<nsIContent> newFocus;
         bool suppressBlur = false;
         if (mCurrentTarget) {
-          mCurrentTarget->GetContentForEvent(aEvent, getter_AddRefs(newFocus));
+          newFocus = mCurrentTarget->GetContentForEvent(aEvent);
           activeContent = mCurrentTarget->GetContent();
 
           // In some cases, we do not want to even blur the current focused
@@ -4081,7 +4216,7 @@ nsresult EventStateManager::PostHandleEvent(nsPresContext* aPresContext,
       // Implicitly releasing capture for given pointer. ePointerLostCapture
       // should be send after ePointerUp or ePointerCancel.
       PointerEventHandler::ImplicitlyReleasePointerCapture(pointerEvent);
-      PointerEventHandler::UpdateActivePointerState(pointerEvent);
+      PointerEventHandler::UpdatePointerActiveState(pointerEvent);
 
       if (
           // After pointercancel, pointer becomes invalid so we can remove
@@ -4114,6 +4249,12 @@ nsresult EventStateManager::PostHandleEvent(nsPresContext* aPresContext,
         ret =
             esm->PostHandleMouseUp(mouseUpEvent, aStatus, aOverrideClickTarget);
       }
+
+      // After dispatching click events for this eMouseUp, nobody needs to refer
+      // to the preceding ePointerUp event target anymore because it was
+      // required by the click event dispatcher to consider the target.
+      // Therefore, PointerEventHandler should forget the target now.
+      PointerEventHandler::ReleasePointerCapturingElementAtLastPointerUp();
 
       if (PresShell* presShell = presContext->GetPresShell()) {
         RefPtr<nsFrameSelection> frameSelection = presShell->FrameSelection();
@@ -4251,9 +4392,38 @@ nsresult EventStateManager::PostHandleEvent(nsPresContext* aPresContext,
               // For events that can trigger swipes, APZ needs to know whether
               // scrolling is possible in the requested direction. It does this
               // by looking at the scroll overflow values on mCanTriggerSwipe
-              // events after they have been processed.
-              allDeltaOverflown = !ComputeScrollTarget(
-                  mCurrentTarget, wheelEvent, COMPUTE_DEFAULT_ACTION_TARGET);
+              // events after they have been processed. When determining if
+              // a swipe should occur, we should not prefer the current wheel
+              // transaction.
+              nsIFrame* lastScrollFrame =
+                  WheelTransaction::GetScrollTargetFrame();
+              bool wheelTransactionHandlesInput = false;
+              if (lastScrollFrame) {
+                ScrollContainerFrame* scrollContainerFrame =
+                    lastScrollFrame->GetScrollTargetFrame();
+                if (scrollContainerFrame->IsRootScrollFrameOfDocument()) {
+                  // If the current wheel transaction target is the root scroll
+                  // frame and is not scrollable on the x-axis, all delta is
+                  // overflown and swipe-to-nav may occur.
+                  wheelTransactionHandlesInput = true;
+                  allDeltaOverflown = !WheelHandlingUtils::CanScrollOn(
+                      scrollContainerFrame, wheelEvent->mDeltaX, 0.0);
+                } else if (WheelHandlingUtils::CanScrollOn(
+                               scrollContainerFrame, wheelEvent->mDeltaX,
+                               wheelEvent->mDeltaY)) {
+                  // If the current wheel transaction target is not the root
+                  // scroll frame, ensure that swipe to nav does not occur if
+                  // the scroll frame is scrollable on the x or y axis. If the
+                  // scroll frame cannot scroll, all delta _may_ be overflown.
+                  wheelTransactionHandlesInput = true;
+                  allDeltaOverflown = false;
+                }
+              }
+              if (!wheelTransactionHandlesInput) {
+                allDeltaOverflown = !ComputeScrollTarget(
+                    mCurrentTarget, wheelEvent,
+                    COMPUTE_DEFAULT_ACTION_TARGET_WITHOUT_WHEEL_TRANSACTION);
+              }
             }
           } else {
             // The event was processed neither by APZ nor by us, so all of the
@@ -4476,23 +4646,22 @@ nsresult EventStateManager::PostHandleEvent(nsPresContext* aPresContext,
 
     case eMouseEnterIntoWidget:
       if (mCurrentTarget) {
-        nsCOMPtr<nsIContent> targetContent;
-        mCurrentTarget->GetContentForEvent(aEvent,
-                                           getter_AddRefs(targetContent));
+        nsCOMPtr<nsIContent> targetContent =
+            mCurrentTarget->GetContentForEvent(aEvent);
         SetContentState(targetContent, ElementState::HOVER);
       }
       break;
 
     case eMouseExitFromWidget:
-      PointerEventHandler::UpdateActivePointerState(aEvent->AsMouseEvent());
+      MOZ_ASSERT_UNREACHABLE(
+          "Should've already been handled in PreHandleEvent()");
       break;
 
 #ifdef XP_MACOSX
     case eMouseActivate:
       if (mCurrentTarget) {
-        nsCOMPtr<nsIContent> targetContent;
-        mCurrentTarget->GetContentForEvent(aEvent,
-                                           getter_AddRefs(targetContent));
+        nsCOMPtr<nsIContent> targetContent =
+            mCurrentTarget->GetContentForEvent(aEvent);
         if (!NodeAllowsClickThrough(targetContent)) {
           *aStatus = nsEventStatus_eConsumeNoDefault;
         }
@@ -4593,7 +4762,7 @@ static bool ShouldBlockCustomCursor(nsPresContext* aPresContext,
   }
 
   auto input = DOMIntersectionObserver::ComputeInput(*aPresContext->Document(),
-                                                     nullptr, nullptr);
+                                                     nullptr, nullptr, nullptr);
 
   if (!input.mRootFrame) {
     return false;
@@ -4684,7 +4853,7 @@ static CursorImage ComputeCustomCursor(nsPresContext* aPresContext,
                           : Nothing();
     gfx::IntPoint hotspot = ComputeHotspot(container, specifiedHotspot);
     CursorImage result{hotspot, std::move(container),
-                       image.image.GetResolution(style), loading};
+                       image.image.GetResolution(&style), loading};
     if (ShouldBlockCustomCursor(aPresContext, aEvent, result)) {
       continue;
     }
@@ -4698,8 +4867,41 @@ void EventStateManager::UpdateCursor(nsPresContext* aPresContext,
                                      WidgetMouseEvent* aEvent,
                                      nsIFrame* aTargetFrame,
                                      nsEventStatus* aStatus) {
-  if (aTargetFrame && IsRemoteTarget(aTargetFrame->GetContent())) {
+  if (!PointerEventHandler::IsLastPointerId(aEvent->pointerId)) {
+    MOZ_LOG_DEBUG_ONLY(
+        gMouseCursorUpdates, LogLevel::Verbose,
+        ("EventStateManager::UpdateCursor(aEvent=${pointerId=%u, source=%s, "
+         "message=%s, reason=%s}): Stopped updating cursor for the pointer "
+         "because of %s, ESM: %p, in-process root PresShell: %p",
+         aEvent->pointerId, InputSourceToString(aEvent->mInputSource).get(),
+         ToChar(aEvent->mMessage), aEvent->IsReal() ? "Real" : "Synthesized",
+         !PointerEventHandler::GetLastPointerId()
+             ? "no last pointerId"
+             : nsPrintfCString("different from last pointerId (%u)",
+                               *PointerEventHandler::GetLastPointerId())
+                   .get(),
+         this, GetRootPresShell()));
     return;
+  }
+
+  // XXX This is still not entirely correct, e.g. when mouse hover over the
+  // broder of a cross-origin iframe, we should show the cursor specified on the
+  // iframe (see bug 1943530).
+  if (nsSubDocumentFrame* f = do_QueryFrame(aTargetFrame)) {
+    if (auto* fl = f->FrameLoader();
+        fl && fl->IsRemoteFrame() && f->ContentReactsToPointerEvents()) {
+      // The sub-frame will update the cursor if needed.
+      MOZ_LOG_DEBUG_ONLY(
+          gMouseCursorUpdates, LogLevel::Verbose,
+          ("EventStateManager::UpdateCursor(aEvent=${pointerId=%u, source=%s, "
+           "message=%s, reason=%s}): Stopped updating cursor for the pointer "
+           "because of over a remote frame, ESM: %p, in-process root "
+           "PresShell: %p",
+           aEvent->pointerId, InputSourceToString(aEvent->mInputSource).get(),
+           ToChar(aEvent->mMessage), RealOrSynthesized(aEvent->IsReal()), this,
+           GetRootPresShell()));
+      return;
+    }
   }
 
   auto cursor = StyleCursorKind::Default;
@@ -4750,6 +4952,14 @@ void EventStateManager::UpdateCursor(nsPresContext* aPresContext,
               aTargetFrame->GetNearestWidget(), false);
     gLastCursorSourceFrame = aTargetFrame;
     gLastCursorUpdateTime = TimeStamp::NowLoRes();
+    MOZ_LOG_DEBUG_ONLY(
+        gMouseCursorUpdates, LogLevel::Info,
+        ("EventStateManager::UpdateCursor(aEvent=${pointerId=%u, source=%s, "
+         "message=%s, reason=%s}): Updated the cursor to %u, ESM: %p, "
+         "in-process root PresShell: %p",
+         aEvent->pointerId, InputSourceToString(aEvent->mInputSource).get(),
+         ToChar(aEvent->mMessage), aEvent->IsReal() ? "Real" : "Synthesized",
+         static_cast<uint32_t>(cursor), this, GetRootPresShell()));
   }
 
   if (mLockCursor != kInvalidCursorKind || StyleCursorKind::Auto != cursor) {
@@ -4982,6 +5192,8 @@ static UniquePtr<WidgetMouseEvent> CreateMouseOrPointerWidgetEvent(
   newEvent->mRelatedTarget = aRelatedTarget;
   newEvent->mRefPoint = aMouseEvent->mRefPoint;
   newEvent->mModifiers = aMouseEvent->mModifiers;
+  // NOTE: If you need to change this if-expression, you need to update
+  // WidgetMouseEventBase::ComputeMouseButtonPressure() too.
   if (!aMouseEvent->mFlags.mDispatchedAtLeastOnce &&
       aMouseEvent->InputSourceSupportsHover()) {
     // If we synthesize a pointer event or a mouse event from another event
@@ -5015,14 +5227,8 @@ static UniquePtr<WidgetMouseEvent> CreateMouseOrPointerWidgetEvent(
     // Adjust pressure if it does not matches with mButtons.
     // FIXME: We may use wrong pressure value if the source event has not been
     // dispatched into the DOM yet.  However, fixing this requires to store the
-    // last pressure value somewhere.
-    if (newEvent->mButtons && aMouseEvent->mPressure == 0) {
-      newEvent->mPressure = 0.5f;
-    } else if (!newEvent->mButtons && aMouseEvent->mPressure != 0) {
-      newEvent->mPressure = 0;
-    } else {
-      newEvent->mPressure = aMouseEvent->mPressure;
-    }
+    // last pressure value somewhere (bug 1953669).
+    newEvent->mPressure = newEvent->ComputeMouseButtonPressure();
   } else {
     // If the event has already been dispatched into the tree, web apps has
     // already handled the button state change, so the button state of the
@@ -5377,7 +5583,7 @@ void EventStateManager::NotifyMouseOver(WidgetMouseEvent* aMouseEvent,
   // do? At least, dispatching `mouseover` on it is odd.
   MOZ_LOG(logModule, LogLevel::Info,
           ("Dispatching %s event to %s (%p)",
-           isPointer ? "ePointerOver" : "eMoustOver",
+           isPointer ? "ePointerOver" : "eMouseOver",
            aContent ? ToString(*aContent).c_str() : "nullptr", aContent));
   nsCOMPtr<nsIWidget> targetWidget = DispatchMouseOrPointerBoundaryEvent(
       aMouseEvent, isPointer ? ePointerOver : eMouseOver, aContent,
@@ -5424,7 +5630,8 @@ void EventStateManager::GeneratePointerEnterExit(EventMessage aMessage,
 /* static */
 void EventStateManager::UpdateLastRefPointOfMouseEvent(
     WidgetMouseEvent* aMouseEvent) {
-  if (aMouseEvent->mMessage != eMouseMove &&
+  if (aMouseEvent->mMessage != ePointerRawUpdate &&
+      aMouseEvent->mMessage != eMouseMove &&
       aMouseEvent->mMessage != ePointerMove) {
     return;
   }
@@ -5457,7 +5664,8 @@ void EventStateManager::UpdateLastRefPointOfMouseEvent(
 void EventStateManager::ResetPointerToWindowCenterWhilePointerLocked(
     WidgetMouseEvent* aMouseEvent) {
   MOZ_ASSERT(PointerLockManager::IsLocked());
-  if ((aMouseEvent->mMessage != eMouseMove &&
+  if ((aMouseEvent->mMessage != ePointerRawUpdate &&
+       aMouseEvent->mMessage != eMouseMove &&
        aMouseEvent->mMessage != ePointerMove) ||
       !aMouseEvent->mWidget) {
     return;
@@ -5518,6 +5726,7 @@ void EventStateManager::GenerateMouseEnterExit(WidgetMouseEvent* aMouseEvent) {
   switch (aMouseEvent->mMessage) {
     case eMouseMove:
     case ePointerMove:
+    case ePointerRawUpdate:
     case ePointerDown:
     case ePointerGotCapture: {
       // Get the target content target (mousemove target == mouseover target)
@@ -5534,43 +5743,6 @@ void EventStateManager::GenerateMouseEnterExit(WidgetMouseEvent* aMouseEvent) {
       break;
     }
     case ePointerUp: {
-      if (!StaticPrefs::
-              dom_events_mouse_pointer_boundary_keep_enter_targets_after_over_target_removed()) {
-        // In the legacy mode, we should do nothing if the event has not been
-        // dispatched yet (i.e., called by PreHandleEvent).
-        // On the other hand, if the event was dispatched (i.e., called by
-        // PostEventHandler), we need to dispatch "pointerout" and
-        // "pointerleave" events because the pointer will be removed
-        // (invalidated) by the "pointerup" operation.
-        if (!aMouseEvent->mFlags.mDispatchedAtLeastOnce) {
-          break;
-        }
-        MOZ_ASSERT(!aMouseEvent->InputSourceSupportsHover());
-        // Get the target content target (pointermove target == pointerover
-        // target)
-        nsCOMPtr<nsIContent> targetElement = GetEventTargetContent(aMouseEvent);
-        if (!targetElement) {
-          // We're always over the document root, even if we're only
-          // over dead space in a page (whose frame is not associated with
-          // any content) or in print preview dead space
-          targetElement = mDocument->GetRootElement();
-        }
-        if (targetElement) {
-          // XXX It's odd to override the `pointerout` event target with the
-          // content under the pointer or something because it may have never
-          // received `pointerover` event.  I think that this was required for
-          // digitizer which supports hover state (bug 985511).  However, this
-          // is now not called at ePointerUp if the device supports hover.
-          RefPtr<OverOutElementsWrapper> helper =
-              GetWrapperByEventID(aMouseEvent);
-          if (helper) {
-            helper->OverrideOverEventTarget(targetElement);
-          }
-          NotifyMouseOut(aMouseEvent, nullptr);
-        }
-        break;
-      }
-
       if (aMouseEvent->mFlags.mDispatchedAtLeastOnce) {
         // If we've already dispatched the pointerup event caused by
         // non-hoverable input device like touch, we need to synthesize
@@ -5734,9 +5906,8 @@ void EventStateManager::GenerateDragDropEnterExit(nsPresContext* aPresContext,
         // We'll need the content, too, to check if it changed separately from
         // the frames.
         nsCOMPtr<nsIContent> lastContent;
-        nsCOMPtr<nsIContent> targetContent;
-        mCurrentTarget->GetContentForEvent(aDragEvent,
-                                           getter_AddRefs(targetContent));
+        nsCOMPtr<nsIContent> targetContent =
+            mCurrentTarget->GetContentForEvent(aDragEvent);
         if (targetContent && targetContent->IsText()) {
           targetContent = targetContent->GetFlattenedTreeParent();
         }
@@ -5744,8 +5915,7 @@ void EventStateManager::GenerateDragDropEnterExit(nsPresContext* aPresContext,
         if (sLastDragOverFrame) {
           // The frame has changed but the content may not have. Check before
           // dispatching to content
-          sLastDragOverFrame->GetContentForEvent(aDragEvent,
-                                                 getter_AddRefs(lastContent));
+          lastContent = sLastDragOverFrame->GetContentForEvent(aDragEvent);
           if (lastContent && lastContent->IsText()) {
             lastContent = lastContent->GetFlattenedTreeParent();
           }
@@ -5790,9 +5960,8 @@ void EventStateManager::GenerateDragDropEnterExit(nsPresContext* aPresContext,
     case eDragExit: {
       // This is actually the window mouse exit event.
       if (sLastDragOverFrame) {
-        nsCOMPtr<nsIContent> lastContent;
-        sLastDragOverFrame->GetContentForEvent(aDragEvent,
-                                               getter_AddRefs(lastContent));
+        nsCOMPtr<nsIContent> lastContent =
+            sLastDragOverFrame->GetContentForEvent(aDragEvent);
 
         RefPtr<nsPresContext> lastDragOverFramePresContext =
             sLastDragOverFrame->PresContext();
@@ -5884,12 +6053,11 @@ void EventStateManager::UpdateDragDataTransfer(WidgetDragEvent* dragEvent) {
   }
 }
 
-nsresult EventStateManager::SetClickCount(WidgetMouseEvent* aEvent,
-                                          nsEventStatus* aStatus,
-                                          nsIContent* aOverrideClickTarget) {
+void EventStateManager::PrepareForFollowingClickEvent(
+    WidgetMouseEvent& aEvent, nsIContent* aOverrideClickTarget) {
   nsCOMPtr<nsIContent> mouseContent = aOverrideClickTarget;
   if (!mouseContent && mCurrentTarget) {
-    mCurrentTarget->GetContentForEvent(aEvent, getter_AddRefs(mouseContent));
+    mouseContent = mCurrentTarget->GetContentForEvent(&aEvent);
   }
   if (mouseContent && mouseContent->IsText()) {
     nsINode* parent = mouseContent->GetFlattenedTreeParentNode();
@@ -5898,10 +6066,10 @@ nsresult EventStateManager::SetClickCount(WidgetMouseEvent* aEvent,
     }
   }
 
-  LastMouseDownInfo& mouseDownInfo = GetLastMouseDownInfo(aEvent->mButton);
-  if (aEvent->mMessage == eMouseDown) {
+  LastMouseDownInfo& mouseDownInfo = GetLastMouseDownInfo(aEvent.mButton);
+  if (aEvent.mMessage == eMouseDown) {
     mouseDownInfo.mLastMouseDownContent =
-        !aEvent->mClickEventPrevented ? mouseContent : nullptr;
+        !aEvent.mClickEventPrevented ? mouseContent : nullptr;
 
     if (mouseDownInfo.mLastMouseDownContent) {
       if (HTMLInputElement* input = HTMLInputElement::FromNodeOrNull(
@@ -5919,23 +6087,37 @@ nsresult EventStateManager::SetClickCount(WidgetMouseEvent* aEvent,
       }
     }
   } else {
-    aEvent->mClickTarget =
-        !aEvent->mClickEventPrevented
-            ? GetCommonAncestorForMouseUp(
-                  mouseContent, mouseDownInfo.mLastMouseDownContent,
-                  mouseDownInfo.mLastMouseDownInputControlType)
-            : nullptr;
-    if (aEvent->mClickTarget) {
-      aEvent->mClickCount = mouseDownInfo.mClickCount;
+    MOZ_ASSERT(aEvent.mMessage == eMouseUp);
+    aEvent.mClickTarget = [&]() -> EventTarget* {
+      if (aEvent.mClickEventPrevented || !mouseDownInfo.mLastMouseDownContent) {
+        return nullptr;
+      }
+      // If an element was capturing the pointer at dispatching ePointerUp, we
+      // should dispatch click/auxclick/contextmenu event on it to conform to
+      // Pointer Events. https://w3c.github.io/pointerevents/#event-dispatch
+      if (PointerEventHandler::ShouldDispatchClickEventOnCapturingElement(
+              &aEvent)) {
+        const RefPtr<Element> capturingElementAtLastPointerUp =
+            PointerEventHandler::GetPointerCapturingElementAtLastPointerUp();
+        if (capturingElementAtLastPointerUp &&
+            capturingElementAtLastPointerUp->GetPresContext(
+                Element::PresContextFor::eForComposedDoc) == mPresContext) {
+          return capturingElementAtLastPointerUp;
+        }
+      }
+      return GetCommonAncestorForMouseUp(
+          mouseContent, mouseDownInfo.mLastMouseDownContent,
+          mouseDownInfo.mLastMouseDownInputControlType);
+    }();
+    if (aEvent.mClickTarget) {
+      aEvent.mClickCount = mouseDownInfo.mClickCount;
       mouseDownInfo.mClickCount = 0;
     } else {
-      aEvent->mClickCount = 0;
+      aEvent.mClickCount = 0;
     }
     mouseDownInfo.mLastMouseDownContent = nullptr;
     mouseDownInfo.mLastMouseDownInputControlType = Nothing();
   }
-
-  return NS_OK;
 }
 
 // static
@@ -6318,7 +6500,7 @@ already_AddRefed<nsIContent> EventStateManager::GetEventTargetContent(
   // Some events here may set mCurrentTarget but not set the corresponding
   // event target in the PresShell.
   if (!content && mCurrentTarget) {
-    mCurrentTarget->GetContentForEvent(aEvent, getter_AddRefs(content));
+    content = mCurrentTarget->GetContentForEvent(aEvent);
   }
 
   return content.forget();
@@ -6418,13 +6600,6 @@ bool EventStateManager::SetContentState(nsIContent* aContent,
   if (aState == ElementState::HOVER || aState == ElementState::ACTIVE) {
     // Hover and active are hierarchical
     updateAncestors = true;
-
-    // check to see that this state is allowed by style. Check dragover too?
-    // XXX Is this even what we want?
-    if (mCurrentTarget &&
-        mCurrentTarget->StyleUI()->UserInput() == StyleUserInput::None) {
-      return false;
-    }
 
     if (aState == ElementState::ACTIVE) {
       if (aContent && !CanContentHaveActiveState(*aContent)) {
@@ -6591,8 +6766,22 @@ void EventStateManager::NativeAnonymousContentRemoved(nsIContent* aContent) {
   }
 }
 
+void EventStateManager::ContentInserted(nsIContent* aChild,
+                                        const ContentInsertInfo& aInfo) {
+  if (nsFocusManager* fm = nsFocusManager::GetFocusManager()) {
+    fm->ContentInserted(aChild, aInfo);
+  }
+}
+void EventStateManager::ContentAppended(nsIContent* aFirstNewContent,
+                                        const ContentAppendInfo& aInfo) {
+  if (nsFocusManager* fm = nsFocusManager::GetFocusManager()) {
+    fm->ContentAppended(aFirstNewContent, aInfo);
+  }
+}
+
 void EventStateManager::ContentRemoved(Document* aDocument,
-                                       nsIContent* aContent) {
+                                       nsIContent* aContent,
+                                       const ContentRemoveInfo& aInfo) {
   /*
    * Anchor and area elements when focused or hovered might make the UI to show
    * the current link. We want to make sure that the UI gets informed when they
@@ -6616,7 +6805,7 @@ void EventStateManager::ContentRemoved(Document* aDocument,
   // inform the focus manager that the content is being removed. If this
   // content is focused, the focus will be removed without firing events.
   if (RefPtr<nsFocusManager> fm = nsFocusManager::GetFocusManager()) {
-    fm->ContentRemoved(aDocument, aContent);
+    fm->ContentRemoved(aDocument, aContent, aInfo);
   }
 
   RemoveNodeFromChainIfNeeded(ElementState::HOVER, aContent, true);
@@ -6629,7 +6818,9 @@ void EventStateManager::ContentRemoved(Document* aDocument,
     sDragOverContent = nullptr;
   }
 
-  PointerEventHandler::ReleaseIfCaptureByDescendant(aContent);
+  if (!aInfo.mNewParent) {
+    PointerEventHandler::ReleaseIfCaptureByDescendant(aContent);
+  }
 
   if (mMouseEnterLeaveHelper) {
     const bool hadMouseOutTarget =
@@ -6650,6 +6841,8 @@ void EventStateManager::ContentRemoved(Document* aDocument,
       entry.GetData()->ContentRemoved(*aContent);
     }
   }
+
+  NotifyContentWillBeRemovedForGesture(*aContent);
 }
 
 void EventStateManager::TextControlRootWillBeRemoved(
@@ -6716,6 +6909,11 @@ uint32_t EventStateManager::GetRegisteredAccessKey(Element* aElement) {
   nsAutoString accessKey;
   aElement->GetAttr(nsGkAtoms::accesskey, accessKey);
   return accessKey.First();
+}
+
+PresShell* EventStateManager::GetRootPresShell() const {
+  PresShell* const presShell = GetPresShell();
+  return presShell ? presShell->GetRootPresShell() : nullptr;
 }
 
 void EventStateManager::EnsureDocument(nsPresContext* aPresContext) {
@@ -7535,6 +7733,29 @@ bool EventStateManager::WheelPrefs::IsOverOnePageScrollAllowedY(
   Init(index);
   return Abs(mMultiplierY[index]) >=
          MIN_MULTIPLIER_VALUE_ALLOWING_OVER_ONE_PAGE_SCROLL;
+}
+
+void EventStateManager::UpdateGestureContent(nsIContent* aContent) {
+  mGestureDownContent = aContent;
+  mGestureDownFrameOwner = aContent;
+  mGestureDownInTextControl =
+      aContent && aContent->IsInNativeAnonymousSubtree() &&
+      TextControlElement::FromNodeOrNull(
+          aContent->GetClosestNativeAnonymousSubtreeRootParentOrHost());
+}
+
+void EventStateManager::NotifyContentWillBeRemovedForGesture(
+    nsIContent& aContent) {
+  if (!mGestureDownContent) {
+    return;
+  }
+
+  if (!nsContentUtils::ContentIsFlattenedTreeDescendantOf(mGestureDownContent,
+                                                          &aContent)) {
+    return;
+  }
+
+  UpdateGestureContent(aContent.GetFlattenedTreeParent());
 }
 
 }  // namespace mozilla

@@ -7,9 +7,9 @@
 #ifndef mozilla_dom_CookieStoreNotifier_h
 #define mozilla_dom_CookieStoreNotifier_h
 
-#include "nsIObserver.h"
-#include "mozilla/OriginAttributes.h"
 #include "mozilla/MoveOnlyFunction.h"
+#include "mozilla/OriginAttributes.h"
+#include "nsIObserver.h"
 
 class nsISerialEventTarget;
 
@@ -36,9 +36,6 @@ class CookieStoreNotifier final : public nsIObserver {
                       const OriginAttributes& aOriginAttributes);
   ~CookieStoreNotifier();
 
-  void AddObserversOnMainThread(bool aPrivateBrowsing);
-  void RemoveObserversOnMainThread(bool aPrivateBrowsing);
-
   void DispatchEvent(const CookieListItem& aItem, bool aDeletedEvent);
 
   // Raw pointer because this object is kept alive by this CookieStore object.
@@ -46,8 +43,6 @@ class CookieStoreNotifier final : public nsIObserver {
 
   nsCString mBaseDomain;
   OriginAttributes mOriginAttributes;
-
-  RefPtr<nsISerialEventTarget> mEventTarget;
 
   nsTArray<RefPtr<Event>> mDelayedDOMEvents;
 };

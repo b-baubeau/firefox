@@ -5,7 +5,7 @@
 
 ChromeUtils.defineESModuleGetters(this, {
   PlacesTransactions: "resource://gre/modules/PlacesTransactions.sys.mjs",
-  PlacesUIUtils: "resource:///modules/PlacesUIUtils.sys.mjs",
+  PlacesUIUtils: "moz-src:///browser/components/places/PlacesUIUtils.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
 });
 
@@ -1283,22 +1283,24 @@ PlacesController.prototype = {
     Services.clipboard.getData(xferable, Ci.nsIClipboard.kGlobalClipboard);
 
     // Now get the clipboard contents, in the best available flavor.
-    let data = {},
-      type = {},
-      items = [];
+    let validNodes, invalidNodes;
+
     try {
+      let data = {},
+        type = {};
       xferable.getAnyTransferData(type, data);
-      data = data.value.QueryInterface(Ci.nsISupportsString).data;
-      type = type.value;
-      items = PlacesUtils.unwrapNodes(data, type);
+      ({ validNodes, invalidNodes } = PlacesUtils.unwrapNodes(
+        data.value.QueryInterface(Ci.nsISupportsString).data,
+        type.value
+      ));
     } catch (ex) {
-      // No supported data exists or nodes unwrap failed, just bail out.
+      // No supported data exists, just bail out.
       return;
     }
 
     let doCopy = action == "copy";
     let itemsToSelect = await PlacesUIUtils.handleTransferItems(
-      items,
+      validNodes,
       ip,
       doCopy,
       this._view
@@ -1311,6 +1313,34 @@ PlacesController.prototype = {
 
     if (itemsToSelect.length) {
       this._view.selectItems(itemsToSelect, false);
+    }
+
+    if (invalidNodes.length) {
+      let [title, body] = PlacesUIUtils.promptLocalization.formatValuesSync([
+        "places-bookmarks-paste-error-title",
+        "places-bookmarks-paste-error-message-header",
+      ]);
+
+      const MAX_URI_LENGTH = 100;
+      const MAX_URI_COUNT = 20;
+
+      let invalidUrlList = invalidNodes
+        .slice(0, MAX_URI_COUNT)
+        .map(item => {
+          let encodedUri = encodeURI(item.uri);
+          if (encodedUri.length > MAX_URI_LENGTH) {
+            encodedUri = encodedUri.slice(0, MAX_URI_LENGTH) + "…";
+          }
+          return "\n  • " + encodedUri;
+        })
+        .join("");
+
+      if (invalidNodes.length > MAX_URI_COUNT) {
+        invalidUrlList += "\n  • …";
+      }
+
+      body = `${body}${invalidUrlList}`;
+      Services.prompt.alert(window, title, body);
     }
   },
 
@@ -1378,37 +1408,20 @@ PlacesController.prototype = {
     } catch (e) {
       // If there is no baseDomain we fall back to host
     }
-    const [title, body, forget] = await document.l10n.formatValues([
-      { id: "places-forget-about-this-site-confirmation-title" },
-      {
-        id: "places-forget-about-this-site-confirmation-msg",
-        args: { hostOrBaseDomain: baseDomain ?? host },
-      },
-      { id: "places-forget-about-this-site-forget" },
-    ]);
-
-    const flags =
-      Services.prompt.BUTTON_TITLE_IS_STRING * Services.prompt.BUTTON_POS_0 +
-      Services.prompt.BUTTON_TITLE_CANCEL * Services.prompt.BUTTON_POS_1 +
-      Services.prompt.BUTTON_POS_1_DEFAULT;
-
-    let bag = await Services.prompt.asyncConfirmEx(
-      window.browsingContext,
-      Services.prompt.MODAL_TYPE_INTERNAL_WINDOW,
-      title,
-      body,
-      flags,
-      forget,
-      null,
-      null,
-      null,
-      false
-    );
-    if (bag.getProperty("buttonNumClicked") !== 0) {
-      return;
+    let params = { host, hostOrBaseDomain: baseDomain ?? host };
+    if (window.gDialogBox) {
+      await window.gDialogBox.open(
+        "chrome://browser/content/places/clearDataForSite.xhtml",
+        params
+      );
+    } else {
+      await window.openDialog(
+        "chrome://browser/content/places/clearDataForSite.xhtml",
+        null,
+        "modal,centerscreen",
+        params
+      );
     }
-
-    await this.ForgetAboutSite.removeDataFromBaseDomain(host);
   },
 
   showInFolder(aBookmarkGuid) {
@@ -1425,8 +1438,7 @@ PlacesController.prototype = {
     } else if (documentUrl.includes("sidebar")) {
       // We're in the sidebar - clear the search box first
       let searchBox = document.getElementById("search-box");
-      searchBox.value = "";
-      searchBox.doCommand();
+      searchBox.clear();
 
       // And go to the node
       this._view.selectItems([aBookmarkGuid], true);
@@ -1537,14 +1549,14 @@ var PlacesControllerDragHelper = {
       }
 
       let data = dt.mozGetDataAt(flavor, i);
-      let nodes;
+      let validNodes;
       try {
-        nodes = PlacesUtils.unwrapNodes(data, flavor);
+        ({ validNodes } = PlacesUtils.unwrapNodes(data, flavor));
       } catch (e) {
         return false;
       }
 
-      for (let dragged of nodes) {
+      for (let dragged of validNodes) {
         // Only bookmarks and urls can be dropped into tag containers.
         if (
           ip.isTag &&
@@ -1595,8 +1607,8 @@ var PlacesControllerDragHelper = {
         // a javascript: bookmarklet
         if (
           !flavor.startsWith("text/x-moz-place") &&
-          (nodes.length > 1 || dropCount > 1) &&
-          nodes.some(n => n.uri?.startsWith("javascript:"))
+          (validNodes.length > 1 || dropCount > 1) &&
+          validNodes.some(n => n.uri?.startsWith("javascript:"))
         ) {
           return false;
         }
@@ -1650,7 +1662,7 @@ var PlacesControllerDragHelper = {
       }
 
       if (flavor != TAB_DROP_TYPE) {
-        nodes = [...nodes, ...PlacesUtils.unwrapNodes(data, flavor)];
+        nodes = [...nodes, ...PlacesUtils.unwrapNodes(data, flavor).validNodes];
       } else if (
         XULElement.isInstance(data) &&
         data.localName == "tab" &&

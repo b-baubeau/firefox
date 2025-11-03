@@ -5,8 +5,9 @@
 # This script generates jit/MIROpsGenerated.h (list of MIR instructions)
 # from MIROps.yaml, as well as MIR op definitions.
 
+import io
+
 import buildconfig
-import six
 import yaml
 from mozbuild.preprocessor import Preprocessor
 
@@ -41,7 +42,7 @@ def load_yaml(yaml_path):
     # the YAML file.
     pp = Preprocessor()
     pp.context.update(buildconfig.defines["ALLDEFINES"])
-    pp.out = six.StringIO()
+    pp.out = io.StringIO()
     pp.do_filter("substitution")
     pp.do_include(yaml_path)
     contents = pp.out.getvalue()
@@ -66,13 +67,13 @@ def decide_type_policy(types, no_type_policy):
         return "public NoTypePolicy::Data"
 
     if len(types) == 1:
-        return "public {}<0>::Data".format(type_policies[types[0]])
+        return f"public {type_policies[types[0]]}<0>::Data"
 
     type_num = 0
     mixed_type_policies = []
     for mir_type in types:
         policy = type_policies[mir_type]
-        mixed_type_policies.append("{}<{}>".format(policy, type_num))
+        mixed_type_policies.append(f"{policy}<{type_num}>")
         type_num += 1
 
     return "public MixPolicy<{}>::Data".format(", ".join(mixed_type_policies))
@@ -84,6 +85,7 @@ mir_base_class = [
     "MBinaryInstruction",
     "MTernaryInstruction",
     "MQuaternaryInstruction",
+    "MQuinaryInstruction",
 ]
 
 
@@ -95,7 +97,7 @@ gc_pointer_types = [
     "PropertyName*",
     "Shape*",
     "GetterSetter*",
-    "JSAtom*",
+    "JSOffThreadAtom*",
     "ClassBodyScope*",
     "VarScope*",
     "NamedLambdaObject*",
@@ -103,6 +105,22 @@ gc_pointer_types = [
     "JSScript*",
     "LexicalScope*",
 ]
+
+special_storage_types = {
+    "JSOffThreadAtom*": (
+        "CompilerGCPointer<JSAtom*>",
+        "{}->unwrap()",
+        "&{}->asOffThreadAtom()",
+    )
+}
+
+
+def arg_type_sig_to_init(type_sig, arg_name):
+    if type_sig in special_types:
+        _, init, _ = special_types[type_sig]
+        return init.format(arg_name)
+    else:
+        return arg_name
 
 
 def gen_mir_class(
@@ -114,6 +132,7 @@ def gen_mir_class(
     guard,
     movable,
     folds_to,
+    value_hash,
     congruent_to,
     alias_set,
     might_alias,
@@ -166,19 +185,19 @@ def gen_mir_class(
             # ops type policy.
             mir_types.append(operands[oper_name])
             # Collecting named operands for defining accessors.
-            named_operands.append("({}, {})".format(current_oper_num, oper_name))
+            named_operands.append(f"({current_oper_num}, {oper_name})")
             current_oper_num += 1
         type_policy = decide_type_policy(mir_types, no_type_policy)
 
     class_name = "M" + name
 
-    assert len(mir_operands) < 5
+    assert len(mir_operands) < 6
     base_class = mir_base_class[len(mir_operands)]
     assert base_class
     if base_class != "MNullaryInstruction":
         assert type_policy
         type_policy = ", " + type_policy
-    code = "class {} : public {}{} {{\\\n".format(class_name, base_class, type_policy)
+    code = f"class {class_name} : public {base_class}{type_policy} {{\\\n"
 
     # Arguments to class constructor that require accessors.
     mir_args = []
@@ -186,7 +205,10 @@ def gen_mir_class(
         for arg_name in arguments:
             arg_type_sig = arguments[arg_name]
             mir_args.append(arg_type_sig + " " + arg_name)
-            if arg_type_sig in gc_pointer_types:
+            if arg_type_sig in special_storage_types:
+                storage, _, _ = special_storage_types[arg_type_sig]
+                code += "  " + storage
+            elif arg_type_sig in gc_pointer_types:
                 code += "  CompilerGCPointer<" + arg_type_sig + ">"
             else:
                 code += "  " + arg_type_sig
@@ -200,20 +222,32 @@ def gen_mir_class(
     )
     if arguments:
         for arg_name in arguments:
-            code += ", " + arg_name + "_(" + arg_name + ")"
+            code += ", " + arg_name + "_("
+            arg_type_sig = arguments[arg_name]
+            if arg_type_sig in special_storage_types:
+                _, init, _ = special_storage_types[arg_type_sig]
+                code += init.format(arg_name)
+            else:
+                code += arg_name
+            code += ")"
     code += " {\\\n"
     if guard:
         code += "    setGuard();\\\n"
     if movable:
         code += "    setMovable();\\\n"
     if result:
-        code += "    setResultType(MIRType::{});\\\n".format(result)
+        code += f"    setResultType(MIRType::{result});\\\n"
     code += "  }\\\n public:\\\n"
     if arguments:
         for arg_name in arguments:
             code += "  " + arguments[arg_name] + " " + arg_name + "() const { "
-            code += "return " + arg_name + "_; }\\\n"
-    code += "  INSTRUCTION_HEADER({})\\\n".format(name)
+            arg_type_sig = arguments[arg_name]
+            if arg_type_sig in special_storage_types:
+                _, _, load = special_storage_types[arg_type_sig]
+                code += "return " + load.format(arg_name + "_") + "; }\\\n"
+            else:
+                code += "return " + arg_name + "_; }\\\n"
+    code += f"  INSTRUCTION_HEADER({name})\\\n"
     code += "  TRIVIAL_NEW_WRAPPERS\\\n"
     if named_operands:
         code += "  NAMED_OPERANDS({})\\\n".format(", ".join(named_operands))
@@ -239,6 +273,9 @@ def gen_mir_class(
                 "  bool congruentTo(const MDefinition* ins) const override { "
                 "return congruentIfOperandsEqual(ins); }\\\n"
             )
+    if value_hash:
+        assert value_hash == "custom"
+        code += "  HashNumber valueHash() const override;\\\n"
     if possibly_calls:
         if possibly_calls == "custom":
             code += "  bool possiblyCalls() const override;\\\n"
@@ -301,7 +338,7 @@ def generate_mir_header(c_out, yaml_path):
     for op in data:
         name = op["name"]
 
-        ops_items.append("_({})".format(name))
+        ops_items.append(f"_({name})")
 
         gen_boilerplate = op.get("gen_boilerplate", True)
         assert isinstance(gen_boilerplate, bool)
@@ -327,6 +364,9 @@ def generate_mir_header(c_out, yaml_path):
 
             folds_to = op.get("folds_to", None)
             assert folds_to in (None, "custom")
+
+            value_hash = op.get("value_hash", None)
+            assert value_hash in (None, "custom")
 
             congruent_to = op.get("congruent_to", None)
             assert congruent_to in (None, "if_operands_equal", "custom")
@@ -361,6 +401,7 @@ def generate_mir_header(c_out, yaml_path):
                 guard,
                 movable,
                 folds_to,
+                value_hash,
                 congruent_to,
                 alias_set,
                 might_alias,

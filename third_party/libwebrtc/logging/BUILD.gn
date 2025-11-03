@@ -130,6 +130,7 @@ rtc_library("rtc_event_audio") {
 }
 
 rtc_library("rtc_event_begin_end") {
+  visibility = [ "*" ]
   sources = [
     "rtc_event_log/events/rtc_event_begin_log.cc",
     "rtc_event_log/events/rtc_event_begin_log.h",
@@ -424,13 +425,6 @@ if (rtc_enable_protobuf) {
   }
 }
 
-# TODO(bugs.webrtc.org/6463): For backwards compatibility; delete as
-# soon as downstream dependencies are updated.
-rtc_source_set("rtc_event_log_impl_output") {
-  sources = [ "rtc_event_log/output/rtc_event_log_output_file.h" ]
-  deps = [ "../api:rtc_event_log_output_file" ]
-}
-
 if (rtc_enable_protobuf) {
   rtc_library("rtc_event_log_impl") {
     visibility = [
@@ -479,6 +473,7 @@ rtc_library("fake_rtc_event_log") {
     "../api:libjingle_logging_api",
     "../api/environment",
     "../api/rtc_event_log",
+    "../api/rtc_event_log:rtc_event_log_factory_interface",
     "../rtc_base:macromagic",
     "../rtc_base/synchronization:mutex",
     "//third_party/abseil-cpp/absl/base:nullability",
@@ -538,7 +533,6 @@ if (rtc_enable_protobuf) {
       "../api/units:time_delta",
       "../api/units:timestamp",
       "../api/video:video_frame",
-      "../call:video_stream_api",
       "../modules:module_api_public",
       "../modules/audio_coding:audio_network_adaptor",
       "../modules/rtp_rtcp:rtp_rtcp_format",
@@ -553,6 +547,11 @@ if (rtc_enable_protobuf) {
       "//third_party/abseil-cpp/absl/memory",
       "//third_party/abseil-cpp/absl/strings:string_view",
     ]
+
+    # Normally public deps should not be used, but the proto must be included
+    # by all targets depending on rtc_event_log_parser.
+    public_deps +=  # no-presubmit-check TODO(webrtc:8603)
+        [ ":rtc_event_log_proto" ]
   }
 
   if (rtc_include_tests) {

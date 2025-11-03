@@ -7,12 +7,12 @@ package org.mozilla.fenix.components.menu.middleware
 import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.SharedPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import mozilla.appservices.places.BookmarkRoot
 import mozilla.components.browser.state.ext.getUrl
-import mozilla.components.browser.state.selector.selectedTab
 import mozilla.components.concept.engine.webextension.InstallationMethod
 import mozilla.components.concept.storage.BookmarksStorage
 import mozilla.components.feature.addons.Addon
@@ -39,6 +39,8 @@ import org.mozilla.fenix.components.bookmarks.BookmarksUseCase
 import org.mozilla.fenix.components.menu.store.BookmarkState
 import org.mozilla.fenix.components.menu.store.MenuAction
 import org.mozilla.fenix.components.menu.store.MenuState
+import org.mozilla.fenix.components.metrics.MetricsUtils
+import org.mozilla.fenix.utils.LastSavedFolderCache
 import org.mozilla.fenix.utils.Settings
 
 /**
@@ -70,6 +72,7 @@ import org.mozilla.fenix.utils.Settings
  * @param onDismiss Callback invoked to dismiss the menu dialog.
  * @param onSendPendingIntentWithUrl Callback invoked to send the pending intent of a custom menu item
  * with the url of the custom tab.
+ * @param lastSavedFolderCache used to fetch the guid of the folder to save a bookmark in.
  * @param scope [CoroutineScope] used to launch coroutines.
  */
 @Suppress("LongParameterList", "CyclomaticComplexMethod")
@@ -90,6 +93,7 @@ class MenuDialogMiddleware(
     private val onDeleteAndQuit: () -> Unit,
     private val onDismiss: suspend () -> Unit,
     private val onSendPendingIntentWithUrl: (intent: PendingIntent, url: String?) -> Unit,
+    private val lastSavedFolderCache: LastSavedFolderCache,
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO),
 ) : Middleware<MenuState, MenuAction> {
 
@@ -109,13 +113,15 @@ class MenuDialogMiddleware(
             is MenuAction.RemoveShortcut -> removeShortcut(context.store)
             is MenuAction.DeleteBrowsingDataAndQuit -> deleteBrowsingDataAndQuit()
             is MenuAction.FindInPage -> launchFindInPage()
+            is MenuAction.DismissMenuBanner -> dismissMenuBanner()
             is MenuAction.OpenInApp -> openInApp(context.store)
             is MenuAction.OpenInFirefox -> openInFirefox()
             is MenuAction.InstallAddon -> installAddon(context.store, action.addon)
+            is MenuAction.InstallAddonSuccess -> installAddonSuccess()
             is MenuAction.CustomMenuItemAction -> customMenuItemAction(action.intent, action.url)
             is MenuAction.ToggleReaderView -> toggleReaderView(state = currentState)
             is MenuAction.CustomizeReaderView -> customizeReaderView()
-            is MenuAction.DismissCFR -> dismissMenuCFR()
+            is MenuAction.OnCFRShown -> onCFRShown()
             is MenuAction.OpenInRegularTab -> openInRegularTab(state = currentState)
             is MenuAction.RequestDesktopSite,
             is MenuAction.RequestMobileSite,
@@ -213,11 +219,7 @@ class MenuDialogMiddleware(
         val selectedTab = browserMenuState.selectedTab
         val url = selectedTab.getUrl() ?: return@launch
 
-        val parentGuid = bookmarksStorage
-            .getRecentBookmarks(1)
-            .firstOrNull()
-            ?.parentGuid
-            ?: BookmarkRoot.Mobile.id
+        val parentGuid = lastSavedFolderCache.getGuid() ?: BookmarkRoot.Mobile.id
 
         val parentNode = bookmarksStorage.getBookmark(parentGuid)
 
@@ -231,6 +233,7 @@ class MenuDialogMiddleware(
             BookmarkAction.BookmarkAdded(
                 guidToEdit = guidToEdit,
                 parentNode = parentNode,
+                source = MetricsUtils.BookmarkAction.Source.MENU_DIALOG,
             ),
         )
 
@@ -294,11 +297,6 @@ class MenuDialogMiddleware(
             .firstOrNull { it.url == url } ?: return@launch
 
         removePinnedSitesUseCase(topSite = topSite)
-
-        appStore.dispatch(
-            AppAction.ShortcutAction.ShortcutRemoved,
-        )
-
         onDismiss()
     }
 
@@ -333,7 +331,7 @@ class MenuDialogMiddleware(
     private fun installAddon(
         store: Store<MenuState, MenuAction>,
         addon: Addon,
-    ) = scope.launch {
+    ) = scope.launch(Dispatchers.Main) {
         if (addon.isInstalled()) {
             return@launch
         }
@@ -357,6 +355,10 @@ class MenuDialogMiddleware(
                 logger.error("Failed to install addon", e)
             },
         )
+    }
+
+    private fun installAddonSuccess() = scope.launch(Dispatchers.Main) {
+        onDismiss()
     }
 
     private fun toggleReaderView(
@@ -385,6 +387,10 @@ class MenuDialogMiddleware(
     private fun launchFindInPage() = scope.launch {
         appStore.dispatch(FindInPageAction.FindInPageStarted)
         onDismiss()
+    }
+
+    private fun dismissMenuBanner() = scope.launch {
+        settings.shouldShowMenuBanner = false
     }
 
     private fun requestSiteMode(
@@ -419,12 +425,12 @@ class MenuDialogMiddleware(
         onDismiss()
     }
 
-    private fun dismissMenuCFR() = scope.launch {
+    private fun onCFRShown() = scope.launch {
         settings.shouldShowMenuCFR = false
         settings.lastCfrShownTimeInMillis = System.currentTimeMillis()
     }
 
     companion object {
-        private const val NUMBER_OF_RECOMMENDED_ADDONS_TO_SHOW = 4
+        private const val NUMBER_OF_RECOMMENDED_ADDONS_TO_SHOW = 3
     }
 }

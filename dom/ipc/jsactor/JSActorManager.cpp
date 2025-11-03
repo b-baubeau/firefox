@@ -6,20 +6,20 @@
 
 #include "mozilla/dom/JSActorManager.h"
 
-#include "mozilla/dom/AutoEntryScript.h"
-#include "mozilla/dom/JSActorService.h"
-#include "mozilla/dom/MessagePort.h"
-#include "mozilla/dom/PWindowGlobal.h"
-#include "mozilla/dom/JSProcessActorProtocol.h"
-#include "mozilla/dom/JSWindowActorProtocol.h"
-#include "mozilla/ipc/ProtocolUtils.h"
+#include "js/CallAndConstruct.h"    // JS::Construct
+#include "js/PropertyAndElement.h"  // JS_GetProperty
+#include "jsapi.h"
+#include "mozJSModuleLoader.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/CycleCollectedJSRuntime.h"
 #include "mozilla/ScopeExit.h"
-#include "mozJSModuleLoader.h"
-#include "jsapi.h"
-#include "js/CallAndConstruct.h"    // JS::Construct
-#include "js/PropertyAndElement.h"  // JS_GetProperty
+#include "mozilla/dom/AutoEntryScript.h"
+#include "mozilla/dom/JSActorService.h"
+#include "mozilla/dom/JSProcessActorProtocol.h"
+#include "mozilla/dom/JSWindowActorProtocol.h"
+#include "mozilla/dom/MessagePort.h"
+#include "mozilla/dom/PWindowGlobal.h"
+#include "mozilla/ipc/ProtocolUtils.h"
 #include "nsContentUtils.h"
 
 namespace mozilla::dom {
@@ -75,21 +75,11 @@ already_AddRefed<JSActor> JSActorManager::GetActor(JSContext* aCx,
 
   // If a module URI was provided, use it to construct an instance of the actor.
   JS::Rooted<JSObject*> actorObj(aCx);
-  if (side.mModuleURI || side.mESModuleURI) {
+  if (side.mESModuleURI) {
     JS::Rooted<JSObject*> exports(aCx);
-    if (side.mModuleURI) {
-      // TODO: Remove this once m-c, c-c, and out-of-tree code migrations finish
-      //       (bug 1866732).
-      JS::Rooted<JSObject*> global(aCx);
-      aRv = loader->Import(aCx, side.mModuleURI.ref(), &global, &exports);
-      if (aRv.Failed()) {
-        return nullptr;
-      }
-    } else {
-      aRv = loader->ImportESModule(aCx, side.mESModuleURI.ref(), &exports);
-      if (aRv.Failed()) {
-        return nullptr;
-      }
+    aRv = loader->ImportESModule(aCx, side.mESModuleURI.ref(), &exports);
+    if (aRv.Failed()) {
+      return nullptr;
     }
     MOZ_ASSERT(exports, "null exports!");
 
@@ -143,8 +133,8 @@ already_AddRefed<JSActor> JSActorManager::GetExistingActor(
 
 void JSActorManager::ReceiveRawMessage(
     const JSActorMessageMeta& aMetadata,
-    Maybe<ipc::StructuredCloneData>&& aData,
-    Maybe<ipc::StructuredCloneData>&& aStack) {
+    UniquePtr<ipc::StructuredCloneData> aData,
+    UniquePtr<ipc::StructuredCloneData> aStack) {
   MOZ_ASSERT(nsContentUtils::IsSafeToRunScript());
 
   CrashReporter::AutoRecordAnnotation autoActorName(

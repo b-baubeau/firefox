@@ -8,6 +8,7 @@
 #define mozilla_dom_domsecurityipcutils_h
 
 #include "ipc/EnumSerializer.h"
+#include "nsIContentSecurityPolicy.h"
 #include "nsILoadInfo.h"
 
 namespace IPC {
@@ -26,6 +27,15 @@ struct ParamTraits<nsILoadInfo::SchemelessInputType>
           nsILoadInfo::SchemelessInputType,
           nsILoadInfo::SchemelessInputType::SchemelessInputTypeUnset,
           nsILoadInfo::SchemelessInputType::SchemelessInputTypeSchemeless> {};
+
+template <>
+struct ParamTraits<
+    nsIContentSecurityPolicy::RequireTrustedTypesForDirectiveState>
+    : public ContiguousEnumSerializerInclusive<
+          nsIContentSecurityPolicy::RequireTrustedTypesForDirectiveState,
+          nsIContentSecurityPolicy::RequireTrustedTypesForDirectiveState::NONE,
+          nsIContentSecurityPolicy::RequireTrustedTypesForDirectiveState::
+              ENFORCE> {};
 
 }  // namespace IPC
 

@@ -10,43 +10,41 @@
  */
 
 #include "nsStyleStruct.h"
-#include "nsStyleStructInlines.h"
-#include "nsStyleConsts.h"
-#include "nsString.h"
-#include "nsPresContext.h"
-#include "nsIWidget.h"
-#include "nsCRTGlue.h"
-#include "nsCSSProps.h"
-#include "nsDeviceContext.h"
-#include "nsStyleUtil.h"
-#include "nsIURIMutator.h"
 
-#include "nsCOMPtr.h"
+#include <algorithm>
 
-#include "nsBidiUtils.h"
-#include "nsLayoutUtils.h"
-
-#include "imgIRequest.h"
-#include "imgIContainer.h"
 #include "CounterStyleManager.h"
-
-#include "mozilla/dom/AnimationEffectBinding.h"    // for PlaybackDirection
-#include "mozilla/dom/BaseKeyframeTypesBinding.h"  // for CompositeOperation
-#include "mozilla/dom/DocGroup.h"
-#include "mozilla/dom/ImageTracker.h"
+#include "ImageLoader.h"
+#include "imgIContainer.h"
+#include "imgIRequest.h"
 #include "mozilla/CORSMode.h"
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/GeckoBindings.h"
+#include "mozilla/Likely.h"
 #include "mozilla/PreferenceSheet.h"
 #include "mozilla/SchedulerGroup.h"
+#include "mozilla/StaticPrefs_layout.h"
 #include "mozilla/StaticPresData.h"
-#include "mozilla/Likely.h"
-#include "nsIURI.h"
+#include "mozilla/dom/AnimationEffectBinding.h"    // for PlaybackDirection
+#include "mozilla/dom/BaseKeyframeTypesBinding.h"  // for CompositeOperation
+#include "mozilla/dom/DocGroup.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/DocumentInlines.h"
-#include <algorithm>
-#include "ImageLoader.h"
-#include "mozilla/StaticPrefs_layout.h"
+#include "nsBidiUtils.h"
+#include "nsCOMPtr.h"
+#include "nsCRTGlue.h"
+#include "nsCSSProps.h"
+#include "nsDeviceContext.h"
+#include "nsIURI.h"
+#include "nsIURIMutator.h"
+#include "nsIWidget.h"
+#include "nsLayoutUtils.h"
+#include "nsPresContext.h"
+#include "nsString.h"
+#include "nsStyleConsts.h"
+#include "nsStyleStructInlines.h"
+#include "nsStyleStructList.h"
+#include "nsStyleUtil.h"
 
 using namespace mozilla;
 using namespace mozilla::dom;
@@ -67,12 +65,12 @@ struct AssertSizeIsLessThan {
   static constexpr bool instantiate = true;
 };
 
-#define STYLE_STRUCT(name_)                                                  \
+#define ASSERT_SIZE(name_)                                                   \
   static_assert(AssertSizeIsLessThan<nsStyle##name_, sizeof(nsStyle##name_), \
                                      kStyleStructSizeLimit>::instantiate,    \
                 "");
-#include "nsStyleStructList.h"
-#undef STYLE_STRUCT
+FOR_EACH_STYLE_STRUCT(ASSERT_SIZE, ASSERT_SIZE)
+#undef ASSERT_SIZE
 
 bool StyleCssUrlData::operator==(const StyleCssUrlData& aOther) const {
   // This very intentionally avoids comparing LoadData and such.
@@ -89,28 +87,6 @@ bool StyleCssUrlData::operator==(const StyleCssUrlData& aOther) const {
 }
 
 StyleLoadData::~StyleLoadData() { Gecko_LoadData_Drop(this); }
-
-already_AddRefed<nsIURI> StyleComputedUrl::ResolveLocalRef(
-    nsIURI* aBase) const {
-  nsCOMPtr<nsIURI> result = GetURI();
-  if (result && IsLocalRef()) {
-    nsCString ref;
-    result->GetRef(ref);
-
-    nsresult rv = NS_MutateURI(aBase).SetRef(ref).Finalize(result);
-
-    if (NS_FAILED(rv)) {
-      // If setting the ref failed, just return the original URI.
-      result = aBase;
-    }
-  }
-  return result.forget();
-}
-
-already_AddRefed<nsIURI> StyleComputedUrl::ResolveLocalRef(
-    const nsIContent* aContent) const {
-  return ResolveLocalRef(aContent->GetBaseURI());
-}
 
 void StyleComputedUrl::ResolveImage(Document& aDocument,
                                     const StyleComputedUrl* aOldImage) {
@@ -155,9 +131,8 @@ void StyleComputedUrl::ResolveImage(Document& aDocument,
 }
 
 /**
- * Runnable to release the image request's mRequestProxy
- * and mImageTracker on the main thread, and to perform
- * any necessary unlocking and untracking of the image.
+ * Runnable to release the image request's mRequestProxy on the main thread, and
+ * to perform any necessary unlocking and untracking of the image.
  */
 class StyleImageRequestCleanupTask final : public mozilla::Runnable {
  public:
@@ -214,6 +189,7 @@ nsStyleFont::nsStyleFont(const nsStyleFont& aSrc)
       mMinFontSizeRatio(aSrc.mMinFontSizeRatio),
       mMathVariant(aSrc.mMathVariant),
       mMathStyle(aSrc.mMathStyle),
+      mMathShift(aSrc.mMathShift),
       mExplicitLanguage(aSrc.mExplicitLanguage),
       mXTextScale(aSrc.mXTextScale),
       mScriptUnconstrainedSize(aSrc.mScriptUnconstrainedSize),
@@ -242,6 +218,7 @@ nsStyleFont::nsStyleFont(const Document& aDocument)
       mLineHeight(StyleLineHeight::Normal()),
       mMathVariant(StyleMathVariant::None),
       mMathStyle(StyleMathStyle::Normal),
+      mMathShift(StyleMathShift::Normal),
       mXTextScale(InitialTextScale(aDocument)),
       mScriptUnconstrainedSize(mSize),
       mScriptMinSize(Length::FromPixels(
@@ -265,7 +242,7 @@ nsChangeHint nsStyleFont::CalcDifference(const nsStyleFont& aNewData) const {
   if (mSize != aNewData.mSize || mLanguage != aNewData.mLanguage ||
       mExplicitLanguage != aNewData.mExplicitLanguage ||
       mMathVariant != aNewData.mMathVariant ||
-      mMathStyle != aNewData.mMathStyle ||
+      mMathStyle != aNewData.mMathStyle || mMathShift != aNewData.mMathShift ||
       mMinFontSizeRatio != aNewData.mMinFontSizeRatio ||
       mLineHeight != aNewData.mLineHeight) {
     return NS_STYLE_HINT_REFLOW;
@@ -308,8 +285,72 @@ static StyleRect<T> StyleRectWithAllSides(const T& aSide) {
   return {aSide, aSide, aSide, aSide};
 }
 
-MOZ_RUNINIT const StyleMargin nsStyleMargin::kZeroMargin =
-    StyleMargin::LengthPercentage(StyleLengthPercentage::Zero());
+AnchorPosReferencedAnchors::Result AnchorPosReferencedAnchors::InsertOrModify(
+    const nsAtom* aAnchorName, bool aNeedOffset) {
+  bool exists = true;
+  auto* result = &mMap.LookupOrInsertWith(aAnchorName, [&exists]() {
+    exists = false;
+    return Nothing{};
+  });
+
+  if (!exists) {
+    return {false, result};
+  }
+
+  // We tried to resolve before.
+  if (result->isNothing()) {
+    // We know this reference is invalid.
+    return {true, result};
+  }
+  // Previous resolution found a valid anchor.
+  if (!aNeedOffset) {
+    // Size is guaranteed to be populated on resolution.
+    return {true, result};
+  }
+
+  // Previous resolution may have been for size only, in which case another
+  // anchor resolution is still required.
+  return {result->ref().mOrigin.isSome(), result};
+}
+
+const AnchorPosReferencedAnchors::Value* AnchorPosReferencedAnchors::Lookup(
+    const nsAtom* aAnchorName) const {
+  return mMap.Lookup(aAnchorName).DataPtrOrNull();
+}
+
+AnchorResolvedMargin AnchorResolvedMarginHelper::ResolveAnchor(
+    const StyleMargin& aValue, StylePhysicalAxis aAxis,
+    const AnchorPosResolutionParams& aParams) {
+  MOZ_ASSERT(aValue.HasAnchorPositioningFunction(),
+             "Calling anchor resolution without using it?");
+  if (aValue.IsAnchorSizeFunction()) {
+    auto resolved = StyleAnchorPositioningFunctionResolution::Invalid();
+    Servo_ResolveAnchorSizeFunctionForMargin(&*aValue.AsAnchorSizeFunction(),
+                                             &aParams, aAxis, &resolved);
+    if (resolved.IsInvalid()) {
+      return Zero();
+    }
+    if (resolved.IsResolvedReference()) {
+      return MakeUniqueOfUniqueOrNonOwning<const StyleMargin>(
+          *resolved.AsResolvedReference());
+    }
+    return MakeUniqueOfUniqueOrNonOwning<const StyleMargin>(
+        resolved.AsResolved());
+  }
+
+  const auto& lp = aValue.AsAnchorContainingCalcFunction();
+  const auto& c = lp.AsCalc();
+  auto result = StyleCalcAnchorPositioningFunctionResolution::Invalid();
+  AnchorPosOffsetResolutionParams params =
+      AnchorPosOffsetResolutionParams::UseCBFrameSize(aParams);
+  const auto allowed =
+      StyleAllowAnchorPosResolutionInCalcPercentage::AnchorSizeOnly(aAxis);
+  Servo_ResolveAnchorFunctionsInCalcPercentage(&c, &allowed, &params, &result);
+  if (result.IsInvalid()) {
+    return Zero();
+  }
+  return MakeUniqueOfUniqueOrNonOwning<const StyleMargin>(result.AsValid());
+}
 
 nsStyleMargin::nsStyleMargin()
     : mMargin(StyleRectWithAllSides(
@@ -649,14 +690,6 @@ nsChangeHint nsStyleList::CalcDifference(const nsStyleList& aNewData,
     hint = nsChangeHint_NeutralChange;
   }
   return hint;
-}
-
-already_AddRefed<nsIURI> nsStyleList::GetListStyleImageURI() const {
-  if (!mListStyleImage.IsUrl()) {
-    return nullptr;
-  }
-
-  return do_AddRef(mListStyleImage.AsUrl().GetURI());
 }
 
 // --------------------
@@ -1259,12 +1292,12 @@ nsChangeHint nsStylePosition::CalcDifference(
     hint |= nsChangeHint_NeedReflow;
   }
 
-  bool widthChanged = GetWidth() != aNewData.GetWidth() ||
-                      GetMinWidth() != aNewData.GetMinWidth() ||
-                      GetMaxWidth() != aNewData.GetMaxWidth();
-  bool heightChanged = GetHeight() != aNewData.GetHeight() ||
-                       GetMinHeight() != aNewData.GetMinHeight() ||
-                       GetMaxHeight() != aNewData.GetMaxHeight();
+  bool widthChanged = mWidth != aNewData.mWidth ||
+                      mMinWidth != aNewData.mMinWidth ||
+                      mMaxWidth != aNewData.mMaxWidth;
+  bool heightChanged = mHeight != aNewData.mHeight ||
+                       mMinHeight != aNewData.mMinHeight ||
+                       mMaxHeight != aNewData.mMaxHeight;
 
   if (widthChanged || heightChanged) {
     // It doesn't matter whether we're looking at the old or new visibility
@@ -1280,18 +1313,21 @@ nsChangeHint nsStylePosition::CalcDifference(
     }
   }
 
-  if (mPositionAnchor != aNewData.mPositionAnchor) {
-    // 'position-anchor' provides a default anchor for other anchor positioning
-    // properties in the event that they don't specify one explicitly.
-    // TODO(jwatt): Re-evaluate what we're doing here.
-    hint |= nsChangeHint_NeutralChange;
+  // Note(dshin): Following hints based on changes in `position-*`
+  // is conditional on being absolutely positioned, but we don't have
+  // enough information here.
+  if (mPositionVisibility != aNewData.mPositionVisibility) {
+    // position-visibility doesn't affect layout boxes.
+    hint |= nsChangeHint_RepaintFrame;
   }
 
-  if (mPositionVisibility != aNewData.mPositionVisibility ||
+  if (mPositionAnchor != aNewData.mPositionAnchor ||
       mPositionTryFallbacks != aNewData.mPositionTryFallbacks ||
       mPositionTryOrder != aNewData.mPositionTryOrder ||
       mPositionArea != aNewData.mPositionArea) {
-    hint |= nsChangeHint_NeutralChange;
+    // We need to reflow in order to update the `AnchorPosReferences`
+    // property at minimum.
+    hint |= nsChangeHint_NeedReflow;
   }
 
   if (mAspectRatio != aNewData.mAspectRatio) {
@@ -1306,9 +1342,13 @@ nsChangeHint nsStylePosition::CalcDifference(
   // right now.
   // Don't try to handle changes between types efficiently; at least for
   // changing into/out of `auto`, we will hardly ever be able to avoid a reflow.
-  // TODO(dshin, Bug 1917695): Re-evaulate this for `anchor()`.
-  if (!InsetEquals(aNewData)) {
-    if (IsEqualInsetType(mOffset, aNewData.mOffset)) {
+  if (mOffset != aNewData.mOffset) {
+    if (IsEqualInsetType(mOffset, aNewData.mOffset) &&
+        aNewData.mOffset.All([](const StyleInset& aInset) {
+          // Anchor positioning invalidation depends on `AnchorPosReferences`
+          // being updated, which happens during reflow.
+          return !aInset.HasAnchorPositioningFunction();
+        })) {
       hint |=
           nsChangeHint_RecomputePosition | nsChangeHint_UpdateParentOverflow;
     } else {
@@ -1356,10 +1396,130 @@ StyleJustifySelf nsStylePosition::UsedJustifySelf(
   return {StyleAlignFlags::NORMAL};
 }
 
-MOZ_RUNINIT const StyleInset nsStylePosition::kAutoInset = StyleInset::Auto();
-MOZ_RUNINIT const StyleSize nsStylePosition::kAutoSize = StyleSize::Auto();
-MOZ_RUNINIT const StyleMaxSize nsStylePosition::kNoneMaxSize =
-    StyleMaxSize::None();
+AnchorResolvedInset AnchorResolvedInsetHelper::ResolveAnchor(
+    const mozilla::StyleInset& aValue, mozilla::StylePhysicalSide aSide,
+    const AnchorPosOffsetResolutionParams& aParams) {
+  MOZ_ASSERT(aValue.HasAnchorPositioningFunction(),
+             "Calling anchor resolution without using it?");
+  switch (aValue.tag) {
+    case StyleInset::Tag::AnchorContainingCalcFunction: {
+      const auto& lp = aValue.AsAnchorContainingCalcFunction();
+      const auto& c = lp.AsCalc();
+      auto result = StyleCalcAnchorPositioningFunctionResolution::Invalid();
+      const auto allowed =
+          StyleAllowAnchorPosResolutionInCalcPercentage::Both(aSide);
+      Servo_ResolveAnchorFunctionsInCalcPercentage(&c, &allowed, &aParams,
+                                                   &result);
+      if (result.IsInvalid()) {
+        return Auto();
+      }
+      return MakeUniqueOfUniqueOrNonOwning<const StyleInset>(result.AsValid());
+    }
+    case StyleInset::Tag::AnchorFunction: {
+      auto resolved = StyleAnchorPositioningFunctionResolution::Invalid();
+      Servo_ResolveAnchorFunction(&*aValue.AsAnchorFunction(), &aParams, aSide,
+                                  &resolved);
+      if (resolved.IsInvalid()) {
+        return Auto();
+      }
+      if (resolved.IsResolvedReference()) {
+        return MakeUniqueOfUniqueOrNonOwning<const StyleInset>(
+            *resolved.AsResolvedReference());
+      }
+      return AnchorResolvedInset{
+          MakeUniqueOfUniqueOrNonOwning<const StyleInset>(
+              resolved.AsResolved())};
+    }
+    case StyleInset::Tag::AnchorSizeFunction: {
+      auto resolved = StyleAnchorPositioningFunctionResolution::Invalid();
+      Servo_ResolveAnchorSizeFunctionForInset(
+          &*aValue.AsAnchorSizeFunction(), &aParams, ToStylePhysicalAxis(aSide),
+          &resolved);
+      if (resolved.IsInvalid()) {
+        return Auto();
+      }
+      if (resolved.IsResolvedReference()) {
+        return MakeUniqueOfUniqueOrNonOwning<const StyleInset>(
+            *resolved.AsResolvedReference());
+      }
+      return MakeUniqueOfUniqueOrNonOwning<const StyleInset>(
+          resolved.AsResolved());
+    }
+    default:
+      MOZ_ASSERT_UNREACHABLE("Unhandled inset type");
+      return Auto();
+  }
+}
+
+AnchorResolvedSize AnchorResolvedSizeHelper::ResolveAnchor(
+    const mozilla::StyleSize& aValue, StylePhysicalAxis aAxis,
+    const AnchorPosResolutionParams& aParams) {
+  MOZ_ASSERT(aValue.HasAnchorPositioningFunction(),
+             "Calling anchor resolution without using it?");
+  if (aValue.IsAnchorSizeFunction()) {
+    auto resolved = StyleAnchorPositioningFunctionResolution::Invalid();
+    Servo_ResolveAnchorSizeFunctionForSize(&*aValue.AsAnchorSizeFunction(),
+                                           &aParams, aAxis, &resolved);
+    if (resolved.IsInvalid()) {
+      return Auto();
+    }
+    if (resolved.IsResolvedReference()) {
+      return MakeUniqueOfUniqueOrNonOwning<const StyleSize>(
+          *resolved.AsResolvedReference());
+    }
+    return MakeUniqueOfUniqueOrNonOwning<const StyleSize>(
+        resolved.AsResolved());
+  }
+
+  const auto& lp = aValue.AsAnchorContainingCalcFunction();
+  // Follows the same reasoning as anchor resolved insets.
+  const auto& c = lp.AsCalc();
+  auto result = StyleCalcAnchorPositioningFunctionResolution::Invalid();
+  AnchorPosOffsetResolutionParams params =
+      AnchorPosOffsetResolutionParams::UseCBFrameSize(aParams);
+  const auto allowed =
+      StyleAllowAnchorPosResolutionInCalcPercentage::AnchorSizeOnly(aAxis);
+  Servo_ResolveAnchorFunctionsInCalcPercentage(&c, &allowed, &params, &result);
+  if (result.IsInvalid()) {
+    return Auto();
+  }
+  return MakeUniqueOfUniqueOrNonOwning<const StyleSize>(result.AsValid());
+}
+
+AnchorResolvedMaxSize AnchorResolvedMaxSizeHelper::ResolveAnchor(
+    const mozilla::StyleMaxSize& aValue, StylePhysicalAxis aAxis,
+    const AnchorPosResolutionParams& aParams) {
+  MOZ_ASSERT(aValue.HasAnchorPositioningFunction(),
+             "Calling anchor resolution without using it?");
+  if (aValue.IsAnchorSizeFunction()) {
+    auto resolved = StyleAnchorPositioningFunctionResolution::Invalid();
+    Servo_ResolveAnchorSizeFunctionForMaxSize(&*aValue.AsAnchorSizeFunction(),
+                                              &aParams, aAxis, &resolved);
+    if (resolved.IsInvalid()) {
+      return None();
+    }
+    if (resolved.IsResolvedReference()) {
+      return MakeUniqueOfUniqueOrNonOwning<const StyleMaxSize>(
+          *resolved.AsResolvedReference());
+    }
+    return MakeUniqueOfUniqueOrNonOwning<const StyleMaxSize>(
+        resolved.AsResolved());
+  }
+
+  const auto& lp = aValue.AsAnchorContainingCalcFunction();
+  // Follows the same reasoning as anchor resolved insets.
+  const auto& c = lp.AsCalc();
+  auto result = StyleCalcAnchorPositioningFunctionResolution::Invalid();
+  AnchorPosOffsetResolutionParams params =
+      AnchorPosOffsetResolutionParams::UseCBFrameSize(aParams);
+  const auto allowed =
+      StyleAllowAnchorPosResolutionInCalcPercentage::AnchorSizeOnly(aAxis);
+  Servo_ResolveAnchorFunctionsInCalcPercentage(&c, &allowed, &params, &result);
+  if (result.IsInvalid()) {
+    return None();
+  }
+  return MakeUniqueOfUniqueOrNonOwning<const StyleMaxSize>(result.AsValid());
+}
 
 // --------------------
 // nsStyleTable
@@ -1466,7 +1626,7 @@ bool StyleImage::IsOpaque() const {
     return AsGradient()->IsOpaque();
   }
 
-  if (IsElement()) {
+  if (IsElement() || IsMozSymbolicIcon()) {
     return false;
   }
 
@@ -1487,6 +1647,7 @@ bool StyleImage::IsComplete() const {
       return false;
     case Tag::Gradient:
     case Tag::Element:
+    case Tag::MozSymbolicIcon:
       return true;
     case Tag::Url: {
       if (!IsResolved()) {
@@ -1506,6 +1667,9 @@ bool StyleImage::IsComplete() const {
     // Bug 546052 cross-fade not yet implemented.
     case Tag::CrossFade:
       return true;
+    case Tag::LightDark:
+      MOZ_ASSERT_UNREACHABLE("light-dark() should be computed already");
+      break;
   }
   MOZ_ASSERT_UNREACHABLE("unexpected image type");
   return false;
@@ -1518,6 +1682,7 @@ bool StyleImage::IsSizeAvailable() const {
       return false;
     case Tag::Gradient:
     case Tag::Element:
+    case Tag::MozSymbolicIcon:
       return true;
     case Tag::Url: {
       imgRequestProxy* req = GetImageRequest();
@@ -1534,6 +1699,9 @@ bool StyleImage::IsSizeAvailable() const {
     case Tag::CrossFade:
       // TODO: Bug 546052 cross-fade not yet implemented.
       return true;
+    case Tag::LightDark:
+      MOZ_ASSERT_UNREACHABLE("light-dark() should be computed already");
+      break;
   }
   MOZ_ASSERT_UNREACHABLE("unexpected image type");
   return false;
@@ -1548,11 +1716,12 @@ void StyleImage::ResolveImage(Document& aDoc, const StyleImage* aOld) {
   const auto* url = GetImageRequestURLValue();
   // We could avoid this const_cast generating more code but it's not really
   // worth it.
-  const_cast<StyleComputedImageUrl*>(url)->ResolveImage(aDoc, old);
+  const_cast<StyleComputedUrl*>(url)->ResolveImage(aDoc, old);
 }
 
 template <>
-ImageResolution StyleImage::GetResolution(const ComputedStyle& aStyle) const {
+ImageResolution StyleImage::GetResolution(
+    const ComputedStyle* aStyleForZoom) const {
   ImageResolution resolution;
   if (imgRequestProxy* request = GetImageRequest()) {
     RefPtr<imgIContainer> image;
@@ -1569,8 +1738,8 @@ ImageResolution StyleImage::GetResolution(const ComputedStyle& aStyle) const {
       resolution.ScaleBy(r);
     }
   }
-  if (aStyle.EffectiveZoom() != StyleZoom::ONE) {
-    resolution.ScaleBy(1.0f / aStyle.EffectiveZoom().ToFloat());
+  if (aStyleForZoom && aStyleForZoom->EffectiveZoom() != StyleZoom::ONE) {
+    resolution.ScaleBy(1.0f / aStyleForZoom->EffectiveZoom().ToFloat());
   }
   return resolution;
 }
@@ -1901,7 +2070,7 @@ bool nsStyleImageLayers::Layer::operator==(const Layer& aOther) const {
 template <class ComputedValueItem>
 static void FillImageLayerList(
     nsStyleAutoArray<nsStyleImageLayers::Layer>& aLayers,
-    ComputedValueItem nsStyleImageLayers::Layer::*aResultLocation,
+    ComputedValueItem nsStyleImageLayers::Layer::* aResultLocation,
     uint32_t aItemCount, uint32_t aFillCount) {
   MOZ_ASSERT(aFillCount <= aLayers.Length(), "unexpected array length");
   for (uint32_t sourceLayer = 0, destLayer = aItemCount; destLayer < aFillCount;
@@ -1914,7 +2083,7 @@ static void FillImageLayerList(
 // layer.mPosition.*aResultLocation instead of layer.*aResultLocation.
 static void FillImageLayerPositionCoordList(
     nsStyleAutoArray<nsStyleImageLayers::Layer>& aLayers,
-    LengthPercentage Position::*aResultLocation, uint32_t aItemCount,
+    LengthPercentage Position::* aResultLocation, uint32_t aItemCount,
     uint32_t aFillCount) {
   MOZ_ASSERT(aFillCount <= aLayers.Length(), "unexpected array length");
   for (uint32_t sourceLayer = 0, destLayer = aItemCount; destLayer < aFillCount;
@@ -2060,7 +2229,7 @@ nsStyleDisplay::nsStyleDisplay()
     : mDisplay(StyleDisplay::Inline),
       mOriginalDisplay(StyleDisplay::Inline),
       mContentVisibility(StyleContentVisibility::Visible),
-      mContainerType(StyleContainerType::Normal),
+      mContainerType(StyleContainerType::NORMAL),
       mAppearance(StyleAppearance::None),
       mContain(StyleContain::NONE),
       mEffectiveContainment(StyleContain::NONE),
@@ -2262,10 +2431,9 @@ static bool AppearanceValueAffectsFrames(StyleAppearance aAppearance,
       // This is for <input type=number/search> where we allow authors to
       // specify a |-moz-appearance:textfield| to get a control without buttons.
       // We need to reframe since this affects the spinbox creation in
-      // nsNumber/SearchControlFrame::CreateAnonymousContent.
+      // nsNumberControlFrame::CreateAnonymousContent.
       return aDefaultAppearance == StyleAppearance::NumberInput ||
-             aDefaultAppearance == StyleAppearance::PasswordInput ||
-             aDefaultAppearance == StyleAppearance::Searchfield;
+             aDefaultAppearance == StyleAppearance::PasswordInput;
     case StyleAppearance::Menulist:
       // This affects the menulist button creation.
       return aDefaultAppearance == StyleAppearance::Menulist;
@@ -2757,7 +2925,9 @@ nsStyleTextReset::nsStyleTextReset()
       mUnicodeBidi(StyleUnicodeBidi::Normal),
       mInitialLetter{0, 0},
       mTextDecorationColor(StyleColor::CurrentColor()),
-      mTextDecorationThickness(StyleTextDecorationLength::Auto()) {
+      mTextDecorationThickness(StyleTextDecorationLength::Auto()),
+      mTextDecorationTrim(StyleTextDecorationTrim::Length(
+          StyleLength::Zero(), StyleLength::Zero())) {
   MOZ_COUNT_CTOR(nsStyleTextReset);
 }
 
@@ -2768,7 +2938,8 @@ nsStyleTextReset::nsStyleTextReset(const nsStyleTextReset& aSource)
       mUnicodeBidi(aSource.mUnicodeBidi),
       mInitialLetter(aSource.mInitialLetter),
       mTextDecorationColor(aSource.mTextDecorationColor),
-      mTextDecorationThickness(aSource.mTextDecorationThickness) {
+      mTextDecorationThickness(aSource.mTextDecorationThickness),
+      mTextDecorationTrim(aSource.mTextDecorationTrim) {
   MOZ_COUNT_CTOR(nsStyleTextReset);
 }
 
@@ -2781,7 +2952,8 @@ nsChangeHint nsStyleTextReset::CalcDifference(
 
   if (mTextDecorationLine != aNewData.mTextDecorationLine ||
       mTextDecorationStyle != aNewData.mTextDecorationStyle ||
-      mTextDecorationThickness != aNewData.mTextDecorationThickness) {
+      mTextDecorationThickness != aNewData.mTextDecorationThickness ||
+      mTextDecorationTrim != aNewData.mTextDecorationTrim) {
     // Changes to our text-decoration line can impact our overflow area &
     // also our descendants' overflow areas (particularly for text-frame
     // descendants).  So, we update those areas & trigger a repaint.
@@ -2853,6 +3025,7 @@ nsStyleText::nsStyleText(const nsStyleText& aSource)
       mLineBreak(aSource.mLineBreak),
       mWordBreak(aSource.mWordBreak),
       mOverflowWrap(aSource.mOverflowWrap),
+      mTextAutospace(aSource.mTextAutospace),
       mHyphens(aSource.mHyphens),
       mRubyAlign(aSource.mRubyAlign),
       mRubyPosition(aSource.mRubyPosition),
@@ -2875,6 +3048,7 @@ nsStyleText::nsStyleText(const nsStyleText& aSource)
       mTextShadow(aSource.mTextShadow),
       mTextEmphasisStyle(aSource.mTextEmphasisStyle),
       mHyphenateCharacter(aSource.mHyphenateCharacter),
+      mHyphenateLimitChars(aSource.mHyphenateLimitChars),
       mWebkitTextSecurity(aSource.mWebkitTextSecurity),
       mTextWrapStyle(aSource.mTextWrapStyle) {
   MOZ_COUNT_CTOR(nsStyleText);
@@ -2910,8 +3084,10 @@ nsChangeHint nsStyleText::CalcDifference(const nsStyleText& aNewData) const {
       (mWordSpacing != aNewData.mWordSpacing) ||
       (mTabSize != aNewData.mTabSize) ||
       (mHyphenateCharacter != aNewData.mHyphenateCharacter) ||
+      (mHyphenateLimitChars != aNewData.mHyphenateLimitChars) ||
       (mWebkitTextSecurity != aNewData.mWebkitTextSecurity) ||
-      (mTextWrapStyle != aNewData.mTextWrapStyle)) {
+      (mTextWrapStyle != aNewData.mTextWrapStyle) ||
+      (mTextAutospace != aNewData.mTextAutospace)) {
     return NS_STYLE_HINT_REFLOW;
   }
 
@@ -3003,7 +3179,6 @@ LogicalSide nsStyleText::TextEmphasisSide(WritingMode aWM,
 nsStyleUI::nsStyleUI()
     : mInert(StyleInert::None),
       mMozTheme(StyleMozTheme::Auto),
-      mUserInput(StyleUserInput::Auto),
       mUserFocus(StyleUserFocus::Normal),
       mPointerEvents(StylePointerEvents::Auto),
       mCursor{{}, StyleCursorKind::Auto},
@@ -3017,7 +3192,6 @@ nsStyleUI::nsStyleUI()
 nsStyleUI::nsStyleUI(const nsStyleUI& aSource)
     : mInert(aSource.mInert),
       mMozTheme(aSource.mMozTheme),
-      mUserInput(aSource.mUserInput),
       mUserFocus(aSource.mUserFocus),
       mPointerEvents(aSource.mPointerEvents),
       mCursor(aSource.mCursor),
@@ -3064,13 +3238,13 @@ nsChangeHint nsStyleUI::CalcDifference(const nsStyleUI& aNewData) const {
   }
 
   if (mInert != aNewData.mInert) {
-    // inert affects pointer-events, user-modify, user-select, user-focus and
-    // -moz-user-input, do the union of all them (minus
+    // inert affects pointer-events, user-select, user-focus.
+    // Do the union of all them (minus
     // nsChangeHint_NeutralChange which isn't needed if there's any other hint).
     hint |= NS_STYLE_HINT_VISUAL | kPointerEventsHint;
   }
 
-  if (mUserFocus != aNewData.mUserFocus || mUserInput != aNewData.mUserInput) {
+  if (mUserFocus != aNewData.mUserFocus) {
     hint |= nsChangeHint_NeutralChange;
   }
 
@@ -3127,7 +3301,8 @@ nsStyleUIReset::nsStyleUIReset()
       mViewTimelineNameCount(1),
       mViewTimelineAxisCount(1),
       mViewTimelineInsetCount(1),
-      mFieldSizing(StyleFieldSizing::Fixed) {
+      mFieldSizing(StyleFieldSizing::Fixed),
+      mViewTransitionName(StyleViewTransitionName::None()) {
   MOZ_COUNT_CTOR(nsStyleUIReset);
 }
 
@@ -3167,7 +3342,8 @@ nsStyleUIReset::nsStyleUIReset(const nsStyleUIReset& aSource)
       mViewTimelineAxisCount(aSource.mViewTimelineAxisCount),
       mViewTimelineInsetCount(aSource.mViewTimelineInsetCount),
       mFieldSizing(aSource.mFieldSizing),
-      mViewTransitionName(aSource.mViewTransitionName) {
+      mViewTransitionName(aSource.mViewTransitionName),
+      mViewTransitionClass(aSource.mViewTransitionClass) {
   MOZ_COUNT_CTOR(nsStyleUIReset);
 }
 
@@ -3205,6 +3381,14 @@ nsChangeHint nsStyleUIReset::CalcDifference(
   }
 
   if (mViewTransitionName != aNewData.mViewTransitionName) {
+    if (HasViewTransitionName() != aNewData.HasViewTransitionName()) {
+      hint |= nsChangeHint_RepaintFrame;
+    } else {
+      hint |= nsChangeHint_NeutralChange;
+    }
+  }
+
+  if (mViewTransitionClass != aNewData.mViewTransitionClass) {
     hint |= nsChangeHint_NeutralChange;
   }
 

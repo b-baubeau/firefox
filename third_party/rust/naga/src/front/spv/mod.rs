@@ -33,19 +33,23 @@ mod function;
 mod image;
 mod null;
 
-use convert::*;
 pub use error::Error;
-use function::*;
-use indexmap::IndexSet;
 
+use alloc::{borrow::ToOwned, format, string::String, vec, vec::Vec};
+use core::{convert::TryInto, mem, num::NonZeroU32};
+
+use half::f16;
+use petgraph::graphmap::GraphMap;
+
+use super::atomic_upgrade::Upgrades;
 use crate::{
     arena::{Arena, Handle, UniqueArena},
+    path_like::PathLikeOwned,
     proc::{Alignment, Layouter},
     FastHashMap, FastHashSet, FastIndexMap,
 };
-
-use petgraph::graphmap::GraphMap;
-use std::{convert::TryInto, mem, num::NonZeroU32, path::PathBuf};
+use convert::*;
+use function::*;
 
 pub const SUPPORTED_CAPABILITIES: &[spirv::Capability] = &[
     spirv::Capability::Shader,
@@ -66,9 +70,18 @@ pub const SUPPORTED_CAPABILITIES: &[spirv::Capability] = &[
     spirv::Capability::Int64,
     spirv::Capability::Int64Atomics,
     spirv::Capability::Float16,
+    spirv::Capability::AtomicFloat32AddEXT,
     spirv::Capability::Float64,
     spirv::Capability::Geometry,
     spirv::Capability::MultiView,
+    spirv::Capability::StorageBuffer16BitAccess,
+    spirv::Capability::UniformAndStorageBuffer16BitAccess,
+    spirv::Capability::GroupNonUniform,
+    spirv::Capability::GroupNonUniformVote,
+    spirv::Capability::GroupNonUniformArithmetic,
+    spirv::Capability::GroupNonUniformBallot,
+    spirv::Capability::GroupNonUniformShuffle,
+    spirv::Capability::GroupNonUniformShuffleRelative,
     // tricky ones
     spirv::Capability::UniformBufferArrayDynamicIndexing,
     spirv::Capability::StorageBufferArrayDynamicIndexing,
@@ -77,6 +90,8 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "SPV_KHR_storage_buffer_storage_class",
     "SPV_KHR_vulkan_memory_model",
     "SPV_KHR_multiview",
+    "SPV_EXT_shader_atomic_float_add",
+    "SPV_KHR_16bit_storage",
 ];
 pub const SUPPORTED_EXT_SETS: &[&str] = &["GLSL.std.450"];
 
@@ -174,7 +189,7 @@ bitflags::bitflags! {
 
 impl DecorationFlags {
     fn to_storage_access(self) -> crate::StorageAccess {
-        let mut access = crate::StorageAccess::all();
+        let mut access = crate::StorageAccess::LOAD | crate::StorageAccess::STORE;
         if self.contains(DecorationFlags::NON_READABLE) {
             access &= !crate::StorageAccess::LOAD;
         }
@@ -247,7 +262,7 @@ impl Decoration {
                 location,
                 interpolation,
                 sampling,
-                second_blend_source: false,
+                blend_src: None,
             }),
             _ => Err(Error::MissingDecoration(spirv::Decoration::Location)),
         }
@@ -366,14 +381,14 @@ pub struct Options {
     pub adjust_coordinate_space: bool,
     /// Only allow shaders with the known set of capabilities.
     pub strict_capabilities: bool,
-    pub block_ctx_dump_prefix: Option<PathBuf>,
+    pub block_ctx_dump_prefix: Option<PathLikeOwned>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
             adjust_coordinate_space: true,
-            strict_capabilities: false,
+            strict_capabilities: true,
             block_ctx_dump_prefix: None,
         }
     }
@@ -500,7 +515,6 @@ enum MergeBlockInformation {
 /// [`blocks`]: BlockContext::blocks
 /// [`bodies`]: BlockContext::bodies
 /// [`phis`]: BlockContext::phis
-/// [`lower`]: function::lower
 #[derive(Debug)]
 struct BlockContext<'function> {
     /// Phi nodes encountered when parsing the function, used to generate spills
@@ -557,45 +571,6 @@ struct BlockContext<'function> {
     parameter_sampling: &'function mut [image::SamplingFlags],
 }
 
-impl BlockContext<'_> {
-    /// Descend into the expression with the given handle, locating a contained
-    /// global variable.
-    ///
-    /// If the expression doesn't actually refer to something in a global
-    /// variable, we can't upgrade its type in a way that Naga validation would
-    /// pass, so reject the input instead.
-    ///
-    /// This is used to track atomic upgrades.
-    fn get_contained_global_variable(
-        &self,
-        mut handle: Handle<crate::Expression>,
-    ) -> Result<Handle<crate::GlobalVariable>, Error> {
-        log::debug!("\t\tlocating global variable in {handle:?}");
-        loop {
-            match self.expressions[handle] {
-                crate::Expression::Access { base, index: _ } => {
-                    handle = base;
-                    log::debug!("\t\t  access {handle:?}");
-                }
-                crate::Expression::AccessIndex { base, index: _ } => {
-                    handle = base;
-                    log::debug!("\t\t  access index {handle:?}");
-                }
-                crate::Expression::GlobalVariable(h) => {
-                    log::debug!("\t\t  found {h:?}");
-                    return Ok(h);
-                }
-                _ => {
-                    break;
-                }
-            }
-        }
-        Err(Error::AtomicUpgradeError(
-            crate::front::atomic_upgrade::Error::GlobalVariableMissing,
-        ))
-    }
-}
-
 enum SignAnchor {
     Result,
     Operand,
@@ -612,11 +587,12 @@ pub struct Frontend<I> {
     future_member_decor: FastHashMap<(spirv::Word, MemberIndex), Decoration>,
     lookup_member: FastHashMap<(Handle<crate::Type>, MemberIndex), LookupMember>,
     handle_sampling: FastHashMap<Handle<crate::GlobalVariable>, image::SamplingFlags>,
-    /// The set of all global variables accessed by [`Atomic`] statements we've
+
+    /// A record of what is accessed by [`Atomic`] statements we've
     /// generated, so we can upgrade the types of their operands.
     ///
     /// [`Atomic`]: crate::Statement::Atomic
-    upgrade_atomics: IndexSet<Handle<crate::GlobalVariable>>,
+    upgrade_atomics: Upgrades,
 
     lookup_type: FastHashMap<spirv::Word, LookupType>,
     lookup_void_type: Option<spirv::Word>,
@@ -640,7 +616,12 @@ pub struct Frontend<I> {
     // Graph of all function calls through the module.
     // It's used to sort the functions (as nodes) topologically,
     // so that in the IR any called function is already known.
-    function_call_graph: GraphMap<spirv::Word, (), petgraph::Directed>,
+    function_call_graph: GraphMap<
+        spirv::Word,
+        (),
+        petgraph::Directed,
+        core::hash::BuildHasherDefault<rustc_hash::FxHasher>,
+    >,
     options: Options,
 
     /// Maps for a switch from a case target to the respective body and associated literals that
@@ -737,7 +718,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 break;
             }
         }
-        std::str::from_utf8(&self.temp_bytes)
+        core::str::from_utf8(&self.temp_bytes)
             .map(|s| (s.to_owned(), count))
             .map_err(|_| Error::BadString)
     }
@@ -814,7 +795,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 dec.specialization_constant_id = Some(self.next()?);
             }
             other => {
-                log::warn!("Unknown decoration {:?}", other);
+                log::warn!("Unknown decoration {other:?}");
                 for _ in base_words + 1..inst.wc {
                     let _var = self.next()?;
                 }
@@ -1405,7 +1386,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         block: &mut crate::Block,
         body_idx: usize,
     ) -> Result<(Handle<crate::Expression>, Handle<crate::Type>), Error> {
-        log::trace!("\t\t\tlooking up pointer expr {:?}", pointer_id);
+        log::trace!("\t\t\tlooking up pointer expr {pointer_id:?}");
         let p_lexp_handle;
         let p_lexp_ty_id;
         {
@@ -1481,8 +1462,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         block.push(stmt, span);
 
         // Store any associated global variables so we can upgrade their types later
-        self.upgrade_atomics
-            .insert(ctx.get_contained_global_variable(p_lexp_handle)?);
+        self.record_atomic_access(ctx, p_lexp_handle)?;
 
         Ok(())
     }
@@ -1619,7 +1599,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         .remove(&result_id)
                         .and_then(|decor| decor.name);
                     if let Some(ref name) = name {
-                        log::debug!("\t\t\tid={} name={}", result_id, name);
+                        log::debug!("\t\t\tid={result_id} name={name}");
                     }
                     let lookup_ty = self.lookup_type.lookup(result_type_id)?;
                     let var_handle = ctx.local_arena.append(
@@ -1705,7 +1685,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     let result_type_id = self.next()?;
                     let result_id = self.next()?;
                     let base_id = self.next()?;
-                    log::trace!("\t\t\tlooking up expr {:?}", base_id);
+                    log::trace!("\t\t\tlooking up expr {base_id:?}");
 
                     let mut acex = {
                         let lexp = self.lookup_expression.lookup(base_id)?;
@@ -1740,7 +1720,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
 
                     for _ in 4..inst.wc {
                         let access_id = self.next()?;
-                        log::trace!("\t\t\tlooking up index expr {:?}", access_id);
+                        log::trace!("\t\t\tlooking up index expr {access_id:?}");
                         let index_expr = self.lookup_expression.lookup(access_id)?.clone();
                         let index_expr_handle = get_expr_handle!(access_id, &index_expr);
                         let index_expr_data = &ctx.expressions[index_expr.handle];
@@ -2083,7 +2063,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     let result_type_id = self.next()?;
                     let result_id = self.next()?;
                     let base_id = self.next()?;
-                    log::trace!("\t\t\tlooking up expr {:?}", base_id);
+                    log::trace!("\t\t\tlooking up expr {base_id:?}");
                     let mut lexp = self.lookup_expression.lookup(base_id)?.clone();
                     lexp.handle = get_expr_handle!(base_id, &lexp);
                     for _ in 4..inst.wc {
@@ -2103,7 +2083,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                                 .base_id
                                 .ok_or(Error::InvalidAccessType(lexp.type_id))?,
                             ref other => {
-                                log::warn!("composite type {:?}", other);
+                                log::warn!("composite type {other:?}");
                                 return Err(Error::UnsupportedType(type_lookup.handle));
                             }
                         };
@@ -2172,7 +2152,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     let mut components = Vec::with_capacity(inst.wc as usize - 2);
                     for _ in 3..inst.wc {
                         let comp_id = self.next()?;
-                        log::trace!("\t\t\tlooking up expr {:?}", comp_id);
+                        log::trace!("\t\t\tlooking up expr {comp_id:?}");
                         let lexp = self.lookup_expression.lookup(comp_id)?;
                         let handle = get_expr_handle!(comp_id, lexp);
                         components.push(handle);
@@ -3072,7 +3052,6 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 }
                 Op::FunctionCall => {
                     inst.expect_at_least(4)?;
-                    block.extend(emitter.finish(ctx.expressions));
 
                     let result_type_id = self.next()?;
                     let result_id = self.next()?;
@@ -3084,6 +3063,8 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         let lexp = self.lookup_expression.lookup(arg_id)?;
                         arguments.push(get_expr_handle!(arg_id, lexp));
                     }
+
+                    block.extend(emitter.finish(ctx.expressions));
 
                     // We just need an unique handle here, nothing more.
                     let function = self.add_call(ctx.function_id, func_id);
@@ -3868,7 +3849,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     let semantics = resolve_constant(ctx.gctx(), &semantics_const.inner)
                         .ok_or(Error::InvalidBarrierMemorySemantics(semantics_id))?;
 
-                    if exec_scope == spirv::Scope::Workgroup as u32 {
+                    if exec_scope == spirv::Scope::Workgroup as u32
+                        || exec_scope == spirv::Scope::Subgroup as u32
+                    {
                         let mut flags = crate::Barrier::empty();
                         flags.set(
                             crate::Barrier::STORAGE,
@@ -3876,16 +3859,59 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         );
                         flags.set(
                             crate::Barrier::WORK_GROUP,
-                            semantics
-                                & (spirv::MemorySemantics::SUBGROUP_MEMORY
-                                    | spirv::MemorySemantics::WORKGROUP_MEMORY)
-                                    .bits()
-                                != 0,
+                            semantics & (spirv::MemorySemantics::WORKGROUP_MEMORY).bits() != 0,
                         );
-                        block.push(crate::Statement::Barrier(flags), span);
+                        flags.set(
+                            crate::Barrier::SUB_GROUP,
+                            semantics & spirv::MemorySemantics::SUBGROUP_MEMORY.bits() != 0,
+                        );
+                        flags.set(
+                            crate::Barrier::TEXTURE,
+                            semantics & spirv::MemorySemantics::IMAGE_MEMORY.bits() != 0,
+                        );
+                        block.push(crate::Statement::ControlBarrier(flags), span);
                     } else {
-                        log::warn!("Unsupported barrier execution scope: {}", exec_scope);
+                        log::warn!("Unsupported barrier execution scope: {exec_scope}");
                     }
+                }
+                Op::MemoryBarrier => {
+                    inst.expect(3)?;
+                    let mem_scope_id = self.next()?;
+                    let semantics_id = self.next()?;
+                    let mem_scope_const = self.lookup_constant.lookup(mem_scope_id)?;
+                    let semantics_const = self.lookup_constant.lookup(semantics_id)?;
+
+                    let mem_scope = resolve_constant(ctx.gctx(), &mem_scope_const.inner)
+                        .ok_or(Error::InvalidBarrierScope(mem_scope_id))?;
+                    let semantics = resolve_constant(ctx.gctx(), &semantics_const.inner)
+                        .ok_or(Error::InvalidBarrierMemorySemantics(semantics_id))?;
+
+                    let mut flags = if mem_scope == spirv::Scope::Device as u32 {
+                        crate::Barrier::STORAGE
+                    } else if mem_scope == spirv::Scope::Workgroup as u32 {
+                        crate::Barrier::WORK_GROUP
+                    } else if mem_scope == spirv::Scope::Subgroup as u32 {
+                        crate::Barrier::SUB_GROUP
+                    } else {
+                        crate::Barrier::empty()
+                    };
+                    flags.set(
+                        crate::Barrier::STORAGE,
+                        semantics & spirv::MemorySemantics::UNIFORM_MEMORY.bits() != 0,
+                    );
+                    flags.set(
+                        crate::Barrier::WORK_GROUP,
+                        semantics & (spirv::MemorySemantics::WORKGROUP_MEMORY).bits() != 0,
+                    );
+                    flags.set(
+                        crate::Barrier::SUB_GROUP,
+                        semantics & spirv::MemorySemantics::SUBGROUP_MEMORY.bits() != 0,
+                    );
+                    flags.set(
+                        crate::Barrier::TEXTURE,
+                        semantics & spirv::MemorySemantics::IMAGE_MEMORY.bits() != 0,
+                    );
+                    block.push(crate::Statement::MemoryBarrier(flags), span);
                 }
                 Op::CopyObject => {
                     inst.expect(4)?;
@@ -4078,7 +4104,8 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 | Op::GroupNonUniformShuffle
                 | Op::GroupNonUniformShuffleDown
                 | Op::GroupNonUniformShuffleUp
-                | Op::GroupNonUniformShuffleXor => {
+                | Op::GroupNonUniformShuffleXor
+                | Op::GroupNonUniformQuadBroadcast => {
                     inst.expect(if matches!(inst.op, Op::GroupNonUniformBroadcastFirst) {
                         5
                     } else {
@@ -4118,6 +4145,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                             Op::GroupNonUniformShuffleXor => {
                                 crate::GatherMode::ShuffleXor(index_handle)
                             }
+                            Op::GroupNonUniformQuadBroadcast => {
+                                crate::GatherMode::QuadBroadcast(index_handle)
+                            }
                             _ => unreachable!(),
                         }
                     };
@@ -4149,6 +4179,60 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     );
                     emitter.start(ctx.expressions);
                 }
+                Op::GroupNonUniformQuadSwap => {
+                    inst.expect(6)?;
+                    block.extend(emitter.finish(ctx.expressions));
+                    let result_type_id = self.next()?;
+                    let result_id = self.next()?;
+                    let exec_scope_id = self.next()?;
+                    let argument_id = self.next()?;
+                    let direction_id = self.next()?;
+
+                    let argument_lookup = self.lookup_expression.lookup(argument_id)?;
+                    let argument_handle = get_expr_handle!(argument_id, argument_lookup);
+
+                    let exec_scope_const = self.lookup_constant.lookup(exec_scope_id)?;
+                    let _exec_scope = resolve_constant(ctx.gctx(), &exec_scope_const.inner)
+                        .filter(|exec_scope| *exec_scope == spirv::Scope::Subgroup as u32)
+                        .ok_or(Error::InvalidBarrierScope(exec_scope_id))?;
+
+                    let direction_const = self.lookup_constant.lookup(direction_id)?;
+                    let direction_const = resolve_constant(ctx.gctx(), &direction_const.inner)
+                        .ok_or(Error::InvalidOperand)?;
+                    let direction = match direction_const {
+                        0 => crate::Direction::X,
+                        1 => crate::Direction::Y,
+                        2 => crate::Direction::Diagonal,
+                        _ => unreachable!(),
+                    };
+
+                    let result_type = self.lookup_type.lookup(result_type_id)?;
+
+                    let result_handle = ctx.expressions.append(
+                        crate::Expression::SubgroupOperationResult {
+                            ty: result_type.handle,
+                        },
+                        span,
+                    );
+                    self.lookup_expression.insert(
+                        result_id,
+                        LookupExpression {
+                            handle: result_handle,
+                            type_id: result_type_id,
+                            block_id,
+                        },
+                    );
+
+                    block.push(
+                        crate::Statement::SubgroupGather {
+                            mode: crate::GatherMode::QuadSwap(direction),
+                            result: result_handle,
+                            argument: argument_handle,
+                        },
+                        span,
+                    );
+                    emitter.start(ctx.expressions);
+                }
                 Op::AtomicLoad => {
                     inst.expect(6)?;
                     let start = self.data_offset;
@@ -4159,7 +4243,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     let _memory_semantics_id = self.next()?;
                     let span = self.span_from_with_op(start);
 
-                    log::trace!("\t\t\tlooking up expr {:?}", pointer_id);
+                    log::trace!("\t\t\tlooking up expr {pointer_id:?}");
                     let p_lexp_handle =
                         get_expr_handle!(pointer_id, self.lookup_expression.lookup(pointer_id)?);
 
@@ -4178,8 +4262,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     );
 
                     // Store any associated global variables so we can upgrade their types later
-                    self.upgrade_atomics
-                        .insert(ctx.get_contained_global_variable(p_lexp_handle)?);
+                    self.record_atomic_access(ctx, p_lexp_handle)?;
                 }
                 Op::AtomicStore => {
                     inst.expect(5)?;
@@ -4190,11 +4273,11 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     let value_id = self.next()?;
                     let span = self.span_from_with_op(start);
 
-                    log::trace!("\t\t\tlooking up pointer expr {:?}", pointer_id);
+                    log::trace!("\t\t\tlooking up pointer expr {pointer_id:?}");
                     let p_lexp_handle =
                         get_expr_handle!(pointer_id, self.lookup_expression.lookup(pointer_id)?);
 
-                    log::trace!("\t\t\tlooking up value expr {:?}", pointer_id);
+                    log::trace!("\t\t\tlooking up value expr {pointer_id:?}");
                     let v_lexp_handle =
                         get_expr_handle!(value_id, self.lookup_expression.lookup(value_id)?);
 
@@ -4208,8 +4291,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     emitter.start(ctx.expressions);
 
                     // Store any associated global variables so we can upgrade their types later
-                    self.upgrade_atomics
-                        .insert(ctx.get_contained_global_variable(p_lexp_handle)?);
+                    self.record_atomic_access(ctx, p_lexp_handle)?;
                 }
                 Op::AtomicIIncrement | Op::AtomicIDecrement => {
                     inst.expect(6)?;
@@ -4273,8 +4355,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     block.push(stmt, span);
 
                     // Store any associated global variables so we can upgrade their types later
-                    self.upgrade_atomics
-                        .insert(ctx.get_contained_global_variable(p_exp_h)?);
+                    self.record_atomic_access(ctx, p_exp_h)?;
                 }
                 Op::AtomicCompareExchange => {
                     inst.expect(9)?;
@@ -4298,11 +4379,11 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         body_idx,
                     )?;
 
-                    log::trace!("\t\t\tlooking up value expr {:?}", value_id);
+                    log::trace!("\t\t\tlooking up value expr {value_id:?}");
                     let v_lexp_handle =
                         get_expr_handle!(value_id, self.lookup_expression.lookup(value_id)?);
 
-                    log::trace!("\t\t\tlooking up comparator expr {:?}", value_id);
+                    log::trace!("\t\t\tlooking up comparator expr {value_id:?}");
                     let c_lexp_handle = get_expr_handle!(
                         comparator_id,
                         self.lookup_expression.lookup(comparator_id)?
@@ -4369,8 +4450,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     block.push(stmt, span);
 
                     // Store any associated global variables so we can upgrade their types later
-                    self.upgrade_atomics
-                        .insert(ctx.get_contained_global_variable(p_exp_h)?);
+                    self.record_atomic_access(ctx, p_exp_h)?;
                 }
                 Op::AtomicExchange
                 | Op::AtomicIAdd
@@ -4381,7 +4461,8 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 | Op::AtomicUMax
                 | Op::AtomicAnd
                 | Op::AtomicOr
-                | Op::AtomicXor => self.parse_atomic_expr_with_value(
+                | Op::AtomicXor
+                | Op::AtomicFAddEXT => self.parse_atomic_expr_with_value(
                     inst,
                     &mut emitter,
                     ctx,
@@ -4390,7 +4471,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     body_idx,
                     match inst.op {
                         Op::AtomicExchange => crate::AtomicFunction::Exchange { compare: None },
-                        Op::AtomicIAdd => crate::AtomicFunction::Add,
+                        Op::AtomicIAdd | Op::AtomicFAddEXT => crate::AtomicFunction::Add,
                         Op::AtomicISub => crate::AtomicFunction::Subtract,
                         Op::AtomicSMin => crate::AtomicFunction::Min,
                         Op::AtomicUMin => crate::AtomicFunction::Min,
@@ -4398,7 +4479,8 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         Op::AtomicUMax => crate::AtomicFunction::Max,
                         Op::AtomicAnd => crate::AtomicFunction::And,
                         Op::AtomicOr => crate::AtomicFunction::InclusiveOr,
-                        _ => crate::AtomicFunction::ExclusiveOr,
+                        Op::AtomicXor => crate::AtomicFunction::ExclusiveOr,
+                        _ => unreachable!(),
                     },
                 )?,
 
@@ -4524,10 +4606,12 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                 | S::Continue
                 | S::Return { .. }
                 | S::Kill
-                | S::Barrier(_)
+                | S::ControlBarrier(_)
+                | S::MemoryBarrier(_)
                 | S::Store { .. }
                 | S::ImageStore { .. }
                 | S::Atomic { .. }
+                | S::ImageAtomic { .. }
                 | S::RayQuery { .. }
                 | S::SubgroupBallot { .. }
                 | S::SubgroupCollectiveOperation { .. }
@@ -4614,7 +4698,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             let generator = self.next()?;
             let _bound = self.next()?;
             let _schema = self.next()?;
-            log::info!("Generated by {} version {:x}", generator, version_raw);
+            log::info!("Generated by {generator} version {version_raw:x}");
             crate::Module::default()
         };
 
@@ -4685,7 +4769,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
 
         if !self.upgrade_atomics.is_empty() {
             log::info!("Upgrading atomic pointers...");
-            module.upgrade_atomics(mem::take(&mut self.upgrade_atomics))?;
+            module.upgrade_atomics(&self.upgrade_atomics)?;
         }
 
         // Do entry point specific processing after all functions are parsed so that we can
@@ -4755,7 +4839,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             if self.options.strict_capabilities {
                 return Err(Error::UnsupportedCapability(cap));
             } else {
-                log::warn!("Unknown capability {:?}", cap);
+                log::warn!("Unknown capability {cap:?}");
             }
         }
         Ok(())
@@ -4840,24 +4924,49 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
 
         match mode {
             ExecutionMode::EarlyFragmentTests => {
-                if ep.early_depth_test.is_none() {
-                    ep.early_depth_test = Some(crate::EarlyDepthTest { conservative: None });
-                }
+                ep.early_depth_test = Some(crate::EarlyDepthTest::Force);
             }
             ExecutionMode::DepthUnchanged => {
-                ep.early_depth_test = Some(crate::EarlyDepthTest {
-                    conservative: Some(crate::ConservativeDepth::Unchanged),
-                });
+                if let &mut Some(ref mut early_depth_test) = &mut ep.early_depth_test {
+                    if let &mut crate::EarlyDepthTest::Allow {
+                        ref mut conservative,
+                    } = early_depth_test
+                    {
+                        *conservative = crate::ConservativeDepth::Unchanged;
+                    }
+                } else {
+                    ep.early_depth_test = Some(crate::EarlyDepthTest::Allow {
+                        conservative: crate::ConservativeDepth::Unchanged,
+                    });
+                }
             }
             ExecutionMode::DepthGreater => {
-                ep.early_depth_test = Some(crate::EarlyDepthTest {
-                    conservative: Some(crate::ConservativeDepth::GreaterEqual),
-                });
+                if let &mut Some(ref mut early_depth_test) = &mut ep.early_depth_test {
+                    if let &mut crate::EarlyDepthTest::Allow {
+                        ref mut conservative,
+                    } = early_depth_test
+                    {
+                        *conservative = crate::ConservativeDepth::GreaterEqual;
+                    }
+                } else {
+                    ep.early_depth_test = Some(crate::EarlyDepthTest::Allow {
+                        conservative: crate::ConservativeDepth::GreaterEqual,
+                    });
+                }
             }
             ExecutionMode::DepthLess => {
-                ep.early_depth_test = Some(crate::EarlyDepthTest {
-                    conservative: Some(crate::ConservativeDepth::LessEqual),
-                });
+                if let &mut Some(ref mut early_depth_test) = &mut ep.early_depth_test {
+                    if let &mut crate::EarlyDepthTest::Allow {
+                        ref mut conservative,
+                    } = early_depth_test
+                    {
+                        *conservative = crate::ConservativeDepth::LessEqual;
+                    }
+                } else {
+                    ep.early_depth_test = Some(crate::EarlyDepthTest::Allow {
+                        conservative: crate::ConservativeDepth::LessEqual,
+                    });
+                }
             }
             ExecutionMode::DepthReplacing => {
                 // Ignored because it can be deduced from the IR.
@@ -5371,7 +5480,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let parent_decor = self.future_decor.remove(&id);
         let is_storage_buffer = parent_decor
             .as_ref()
-            .map_or(false, |decor| decor.storage_buffer);
+            .is_some_and(|decor| decor.storage_buffer);
 
         self.layouter.update(module.to_ctx()).unwrap();
 
@@ -5609,7 +5718,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     8 => {
                         inst.expect(5)?;
                         let high = self.next()?;
-                        crate::Literal::U64(u64::from(high) << 32 | u64::from(low))
+                        crate::Literal::U64((u64::from(high) << 32) | u64::from(low))
                     }
                     _ => return Err(Error::InvalidTypeWidth(width as u32)),
                 }
@@ -5624,7 +5733,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                     8 => {
                         inst.expect(5)?;
                         let high = self.next()?;
-                        crate::Literal::I64((u64::from(high) << 32 | u64::from(low)) as i64)
+                        crate::Literal::I64(((u64::from(high) << 32) | u64::from(low)) as i64)
                     }
                     _ => return Err(Error::InvalidTypeWidth(width as u32)),
                 }
@@ -5635,6 +5744,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             }) => {
                 let low = self.next()?;
                 match width {
+                    // https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#Literal
+                    // If a numeric type’s bit width is less than 32-bits, the value appears in the low-order bits of the word.
+                    2 => crate::Literal::F16(f16::from_bits(low as u16)),
                     4 => crate::Literal::F32(f32::from_bits(low)),
                     8 => {
                         inst.expect(5)?;
@@ -5917,7 +6029,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
                         ) {
                             Ok(handle) => Some(handle),
                             Err(e) => {
-                                log::warn!("Failed to initialize output built-in: {}", e);
+                                log::warn!("Failed to initialize output built-in: {e}");
                                 None
                             }
                         }
@@ -5964,7 +6076,7 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let handle = module.global_variables.append(var, span);
 
         if module.types[ty].inner.can_comparison_sample(module) {
-            log::debug!("\t\ttracking {:?} for sampling properties", handle);
+            log::debug!("\t\ttracking {handle:?} for sampling properties");
 
             self.handle_sampling
                 .insert(handle, image::SamplingFlags::empty());
@@ -5979,6 +6091,59 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             },
         );
         Ok(())
+    }
+
+    /// Record an atomic access to some component of a global variable.
+    ///
+    /// Given `handle`, an expression referring to a scalar that has had an
+    /// atomic operation applied to it, descend into the expression, noting
+    /// which global variable it ultimately refers to, and which struct fields
+    /// of that global's value it accesses.
+    ///
+    /// Return the handle of the type of the expression.
+    ///
+    /// If the expression doesn't actually refer to something in a global
+    /// variable, we can't upgrade its type in a way that Naga validation would
+    /// pass, so reject the input instead.
+    fn record_atomic_access(
+        &mut self,
+        ctx: &BlockContext,
+        handle: Handle<crate::Expression>,
+    ) -> Result<Handle<crate::Type>, Error> {
+        log::debug!("\t\tlocating global variable in {handle:?}");
+        match ctx.expressions[handle] {
+            crate::Expression::Access { base, index } => {
+                log::debug!("\t\t  access {handle:?} {index:?}");
+                let ty = self.record_atomic_access(ctx, base)?;
+                let crate::TypeInner::Array { base, .. } = ctx.module.types[ty].inner else {
+                    unreachable!("Atomic operations on Access expressions only work for arrays");
+                };
+                Ok(base)
+            }
+            crate::Expression::AccessIndex { base, index } => {
+                log::debug!("\t\t  access index {handle:?} {index:?}");
+                let ty = self.record_atomic_access(ctx, base)?;
+                match ctx.module.types[ty].inner {
+                    crate::TypeInner::Struct { ref members, .. } => {
+                        let index = index as usize;
+                        self.upgrade_atomics.insert_field(ty, index);
+                        Ok(members[index].ty)
+                    }
+                    crate::TypeInner::Array { base, .. } => {
+                        Ok(base)
+                    }
+                    _ => unreachable!("Atomic operations on AccessIndex expressions only work for structs and arrays"),
+                }
+            }
+            crate::Expression::GlobalVariable(h) => {
+                log::debug!("\t\t  found {h:?}");
+                self.upgrade_atomics.insert_global(h);
+                Ok(ctx.module.global_variables[h].ty)
+            }
+            _ => Err(Error::AtomicUpgradeError(
+                crate::front::atomic_upgrade::Error::GlobalVariableMissing,
+            )),
+        }
     }
 }
 
@@ -6046,6 +6211,8 @@ fn is_parent(mut child: usize, parent: usize, block_ctx: &BlockContext) -> bool 
 
 #[cfg(test)]
 mod test {
+    use alloc::vec;
+
     #[test]
     fn parse() {
         let bin = vec![

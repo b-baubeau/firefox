@@ -3,6 +3,8 @@ tags = "addons"
 support-files = [
   "addons/browser_dragdrop1.xpi",
   "addons/browser_dragdrop1.zip",
+  "addons/browser_dragdrop1.1.xpi",
+  "addons/browser_dragdrop1.1.zip",
   "addons/browser_dragdrop2.xpi",
   "addons/browser_dragdrop2.zip",
   "addons/browser_dragdrop_incompat.xpi",
@@ -25,7 +27,6 @@ support-files = [
   "webapi_checknavigatedwindow.html",
   "!/toolkit/mozapps/extensions/test/xpinstall/corrupt.xpi",
   "!/toolkit/mozapps/extensions/test/xpinstall/incompatible.xpi",
-  "!/toolkit/mozapps/extensions/test/xpinstall/installtrigger.html",
   "!/toolkit/mozapps/extensions/test/xpinstall/unsigned.xpi",
   "!/toolkit/mozapps/extensions/test/xpinstall/amosigned.xpi",
 ]
@@ -33,6 +34,8 @@ support-files = [
 generated-files = [
   "addons/browser_dragdrop1.xpi",
   "addons/browser_dragdrop1.zip",
+  "addons/browser_dragdrop1.1.xpi",
+  "addons/browser_dragdrop1.1.zip",
   "addons/browser_dragdrop2.xpi",
   "addons/browser_dragdrop2.zip",
   "addons/browser_dragdrop_incompat.xpi",
@@ -57,7 +60,7 @@ support-files = ["head_abuse_report.js"]
 
 ["browser_checkAddonCompatibility.js"]
 
-["browser_colorwaybuiltins_migration.js"]
+["browser_colorwaybuiltins_notification.js"]
 run-if = ["appname == 'firefox'"]
 
 ["browser_dragdrop.js"]
@@ -87,9 +90,15 @@ support-files = ["head_disco.js"]
 ["browser_html_discover_view_prefs.js"]
 
 ["browser_html_list_view.js"]
+skip-if = ["os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && opt && a11y_checks && swgl"] # Bug 1781893
 
 ["browser_html_list_view_recommendations.js"]
-skip-if = ["os == 'linux' && os_version == '18.04' && processor == 'x86_64' && opt && a11y_checks && swgl"] # Bug 1858037 to investigate intermittent a11y_checks results for .popup-notification-primary-button.primary.footer-button
+skip-if = [
+  "os == 'linux' && os_version == '18.04' && processor == 'x86_64' && opt && a11y_checks && swgl", # Bug 1858037 to investigate intermittent a11y_checks results for .popup-notification-primary-button.primary.footer-button
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && opt && a11y_checks && swgl", # Bug 1858037 to investigate intermittent a11y_checks results for .popup-notification-primary-button.primary.footer-button
+]
+
+["browser_html_mlmodel_addons.js"]
 
 ["browser_html_options_ui.js"]
 
@@ -105,7 +114,6 @@ skip-if = ["os == 'linux' && os_version == '18.04' && processor == 'x86_64' && o
 https_first_disabled = true
 
 ["browser_html_scroll_restoration.js"]
-skip-if = ["os == 'mac' && verify && debug"] # Bug 1850159
 
 ["browser_html_sitepermission_addons.js"]
 
@@ -115,8 +123,6 @@ https_first_disabled = true
 ["browser_html_warning_messages.js"]
 
 ["browser_installssl.js"]
-
-["browser_installtrigger_install.js"]
 
 ["browser_local_install.js"]
 
@@ -135,6 +141,7 @@ https_first_disabled = true
 ["browser_page_options_updates.js"]
 
 ["browser_permission_prompt.js"]
+skip-if = ["os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && opt && a11y_checks && swgl"] # Bug 1964764
 
 ["browser_permission_prompt_userScripts.js"]
 
@@ -153,6 +160,8 @@ https_first_disabled = true
 ["browser_subframe_install.js"]
 
 ["browser_task_next_test.js"]
+
+["browser_theme_undo.js"]
 
 ["browser_updateid.js"]
 

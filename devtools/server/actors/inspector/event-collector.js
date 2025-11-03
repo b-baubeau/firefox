@@ -17,6 +17,12 @@ const Debugger = require("Debugger");
 const {
   EXCLUDED_LISTENER,
 } = require("resource://devtools/server/actors/inspector/constants.js");
+loader.lazyRequireGetter(
+  this,
+  "isUserDefinedEventName",
+  "resource://devtools/server/actors/events/events.js",
+  true
+);
 
 // eslint-disable-next-line
 const JQUERY_LIVE_REGEX =
@@ -859,11 +865,14 @@ class EventCollector {
     if (!this.chromeEnabled) {
       dbg = new Debugger();
     } else {
-      // When the chrome pref is turned on, we may try to debug system compartments.
-      // But since bug 1517210, the server is also loaded using the system principal
-      // and so here, we have to ensure using a special Debugger instance, loaded
-      // in a compartment flagged with invisibleToDebugger=true. This helps the Debugger
-      // know about the precise boundary between debuggee and debugger code.
+      // When the chrome pref is turned on, we may inspect DOM Elements from
+      // privileged documents.
+      // But since bug 1517210, the DevTools Server is also loaded in the shared
+      // privileged global.
+      // As the Debugger API requires to be used from distinct compartments
+      // between the debuggee and the debugger modules,
+      // we have to ensure spawning it from a distinct compartment.
+      // That's what ChromeDebugger builtin module does.
       const ChromeDebugger = require("ChromeDebugger");
       dbg = new ChromeDebugger();
     }
@@ -920,6 +929,7 @@ class EventCollector {
    *             enabled: true
    *             sourceActor: "sourceActor.1234",
    *             nsIEventListenerInfo: nsIEventListenerInfo {…},
+   *             isUserDefined: false,
    *           }
    */
   // eslint-disable-next-line complexity
@@ -945,7 +955,7 @@ class EventCollector {
       const hide = listener.hide || {};
       const override = listener.override || {};
       const tags = listener.tags || "";
-      const type = listener.type || "";
+      const type = override.type || listener.type || "";
       const enabled = !!listener.enabled;
       let functionSource = handler.toString();
       let line = 0;
@@ -1048,7 +1058,7 @@ class EventCollector {
       }
 
       eventObj = {
-        type: override.type || type,
+        type,
         handler: override.handler || functionSource.trim(),
         origin: override.origin || origin,
         tags: override.tags || tags,
@@ -1061,6 +1071,7 @@ class EventCollector {
         sourceActor,
         nsIEventListenerInfo: listener.nsIEventListenerInfo,
         enabled,
+        isUserDefined: isUserDefinedEventName(type),
       };
 
       // Hide the debugger icon for DOM0 and native listeners. DOM0 listeners are

@@ -84,7 +84,7 @@ bool aria::MapToState(EStateRule aRule, dom::Element* aElement,
     case eARIAAutoComplete: {
       static const EnumTypeData data = {
           nsGkAtoms::aria_autocomplete,
-          {nsGkAtoms::inlinevalue, nsGkAtoms::list_, nsGkAtoms::both, nullptr},
+          {nsGkAtoms::inlinevalue, nsGkAtoms::list, nsGkAtoms::both, nullptr},
           {states::SUPPORTS_AUTOCOMPLETION,
            states::HASPOPUP | states::SUPPORTS_AUTOCOMPLETION,
            states::HASPOPUP | states::SUPPORTS_AUTOCOMPLETION},
@@ -148,8 +148,8 @@ bool aria::MapToState(EStateRule aRule, dom::Element* aElement,
     }
 
     case eARIAExpanded: {
-      static const TokenTypeData data(nsGkAtoms::aria_expanded, eBoolType, 0,
-                                      states::EXPANDED, states::COLLAPSED);
+      static const TokenTypeData data(nsGkAtoms::aria_expanded, eBoolType,
+                                      states::EXPANDABLE, states::EXPANDED);
 
       MapTokenType(aElement, aState, data);
       return true;

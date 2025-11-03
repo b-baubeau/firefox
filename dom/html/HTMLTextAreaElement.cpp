@@ -9,14 +9,14 @@
 #include "mozAutoDocUpdate.h"
 #include "mozilla/AsyncEventDispatcher.h"
 #include "mozilla/Attributes.h"
-#include "mozilla/dom/FormData.h"
-#include "mozilla/dom/HTMLTextAreaElementBinding.h"
-#include "mozilla/dom/MutationEventBinding.h"
 #include "mozilla/EventDispatcher.h"
 #include "mozilla/MappedDeclarationsBuilder.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/PresState.h"
 #include "mozilla/TextControlState.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/FormData.h"
+#include "mozilla/dom/HTMLTextAreaElementBinding.h"
 #include "nsAttrValueInlines.h"
 #include "nsBaseCommandController.h"
 #include "nsContentCreatorFunctions.h"
@@ -24,9 +24,9 @@
 #include "nsFocusManager.h"
 #include "nsIConstraintValidation.h"
 #include "nsIControllers.h"
-#include "mozilla/dom/Document.h"
 #include "nsIFormControl.h"
 #include "nsIFrame.h"
+#include "nsIMutationObserver.h"
 #include "nsLayoutUtils.h"
 #include "nsLinebreakConverter.h"
 #include "nsPresContext.h"
@@ -48,6 +48,7 @@ HTMLTextAreaElement::HTMLTextAreaElement(
       mDoneAddingChildren(!aFromParser),
       mInhibitStateRestoration(!!(aFromParser & FROM_PARSER_FRAGMENT)),
       mAutocompleteAttrState(nsContentUtils::eAutocompleteAttrState_Unknown),
+      mAutocompleteInfoState(nsContentUtils::eAutocompleteAttrState_Unknown),
       mState(TextControlState::Construct(this)) {
   AddMutationObserver(this);
 
@@ -169,9 +170,9 @@ TextEditor* HTMLTextAreaElement::GetTextEditor() {
   return mState->GetTextEditor();
 }
 
-TextEditor* HTMLTextAreaElement::GetTextEditorWithoutCreation() const {
+TextEditor* HTMLTextAreaElement::GetExtantTextEditor() const {
   MOZ_ASSERT(mState);
-  return mState->GetTextEditorWithoutCreation();
+  return mState->GetExtantTextEditor();
 }
 
 nsISelectionController* HTMLTextAreaElement::GetSelectionController() {
@@ -179,9 +180,9 @@ nsISelectionController* HTMLTextAreaElement::GetSelectionController() {
   return mState->GetSelectionController();
 }
 
-nsFrameSelection* HTMLTextAreaElement::GetConstFrameSelection() {
+nsFrameSelection* HTMLTextAreaElement::GetIndependentFrameSelection() const {
   MOZ_ASSERT(mState);
-  return mState->GetConstFrameSelection();
+  return mState->GetIndependentFrameSelection();
 }
 
 nsresult HTMLTextAreaElement::BindToFrame(nsTextControlFrame* aFrame) {
@@ -374,15 +375,12 @@ void HTMLTextAreaElement::MapAttributesIntoRule(
 }
 
 nsChangeHint HTMLTextAreaElement::GetAttributeChangeHint(
-    const nsAtom* aAttribute, int32_t aModType) const {
+    const nsAtom* aAttribute, AttrModType aModType) const {
   nsChangeHint retval =
       nsGenericHTMLFormControlElementWithState::GetAttributeChangeHint(
           aAttribute, aModType);
 
-  const bool isAdditionOrRemoval =
-      aModType == MutationEvent_Binding::ADDITION ||
-      aModType == MutationEvent_Binding::REMOVAL;
-
+  const bool isAdditionOrRemoval = IsAdditionOrRemoval(aModType);
   if (aAttribute == nsGkAtoms::rows || aAttribute == nsGkAtoms::cols) {
     retval |= NS_STYLE_HINT_REFLOW;
   } else if (aAttribute == nsGkAtoms::wrap) {
@@ -524,7 +522,7 @@ nsIControllers* HTMLTextAreaElement::GetControllers(ErrorResult& aError) {
     mControllers->AppendController(commandController);
   }
 
-  return mControllers;
+  return GetExtantControllers();
 }
 
 nsresult HTMLTextAreaElement::GetControllers(nsIControllers** aResult) {
@@ -783,16 +781,20 @@ void HTMLTextAreaElement::CharacterDataChanged(nsIContent* aContent,
   ContentChanged(aContent);
 }
 
-void HTMLTextAreaElement::ContentAppended(nsIContent* aFirstNewContent) {
+void HTMLTextAreaElement::ContentAppended(nsIContent* aFirstNewContent,
+                                          const ContentAppendInfo&) {
   ContentChanged(aFirstNewContent);
 }
 
-void HTMLTextAreaElement::ContentInserted(nsIContent* aChild) {
+void HTMLTextAreaElement::ContentInserted(nsIContent* aChild,
+                                          const ContentInsertInfo&) {
   ContentChanged(aChild);
 }
 
-void HTMLTextAreaElement::ContentWillBeRemoved(nsIContent* aChild) {
+void HTMLTextAreaElement::ContentWillBeRemoved(nsIContent* aChild,
+                                               const ContentRemoveInfo& aInfo) {
   if (mValueChanged || !mDoneAddingChildren ||
+      (aInfo.mBatchRemovalState && !aInfo.mBatchRemovalState->mIsFirst) ||
       !nsContentUtils::IsInSameAnonymousTree(this, aChild)) {
     return;
   }
@@ -854,6 +856,7 @@ void HTMLTextAreaElement::AfterSetAttr(int32_t aNameSpaceID, nsAtom* aName,
     } else if (aName == nsGkAtoms::autocomplete) {
       // Clear the cached @autocomplete attribute state.
       mAutocompleteAttrState = nsContentUtils::eAutocompleteAttrState_Unknown;
+      mAutocompleteInfoState = nsContentUtils::eAutocompleteAttrState_Unknown;
     } else if (aName == nsGkAtoms::maxlength) {
       UpdateTooLongValidityState();
       UpdateValidityElementStates(aNotify);
@@ -1128,11 +1131,18 @@ JSObject* HTMLTextAreaElement::WrapNode(JSContext* aCx,
   return HTMLTextAreaElement_Binding::Wrap(aCx, this, aGivenProto);
 }
 
-void HTMLTextAreaElement::GetAutocomplete(DOMString& aValue) {
+void HTMLTextAreaElement::GetAutocomplete(nsAString& aValue) {
+  aValue.Truncate();
   const nsAttrValue* attributeVal = GetParsedAttr(nsGkAtoms::autocomplete);
 
   mAutocompleteAttrState = nsContentUtils::SerializeAutocompleteAttribute(
       attributeVal, aValue, mAutocompleteAttrState);
+}
+
+void HTMLTextAreaElement::GetAutocompleteInfo(AutocompleteInfo& aInfo) {
+  const nsAttrValue* attributeVal = GetParsedAttr(nsGkAtoms::autocomplete);
+  mAutocompleteInfoState = nsContentUtils::SerializeAutocompleteAttribute(
+      attributeVal, aInfo, mAutocompleteInfoState, true);
 }
 
 }  // namespace mozilla::dom

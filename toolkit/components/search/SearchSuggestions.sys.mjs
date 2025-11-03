@@ -2,16 +2,19 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-const lazy = {};
-ChromeUtils.defineESModuleGetters(lazy, {
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
+
+const lazy = XPCOMUtils.declareLazy({
   FormHistory: "resource://gre/modules/FormHistory.sys.mjs",
   SearchSuggestionController:
-    "resource://gre/modules/SearchSuggestionController.sys.mjs",
+    "moz-src:///toolkit/components/search/SearchSuggestionController.sys.mjs",
 });
 
 /**
  * A search history autocomplete result that implements nsIAutoCompleteResult.
  * Based on FormHistoryAutoCompleteResult.
+ *
+ * @implements {nsIAutoCompleteResult}
  */
 class SearchHistoryResult {
   /**
@@ -288,7 +291,7 @@ class SearchHistoryResult {
  * unique XPCOM Service for every search provider, even if the logic for two
  * providers is identical.
  *
- * @class
+ * @implements {nsIAutoCompleteSearch}
  */
 class SuggestAutoComplete {
   constructor() {
@@ -299,7 +302,7 @@ class SuggestAutoComplete {
   /**
    * Notifies the front end of new results.
    *
-   * @param {FormHistoryAutoCompleteResult} result
+   * @param {nsIAutoCompleteResult} result
    *   Any previous form history result.
    * @private
    */
@@ -325,7 +328,7 @@ class SuggestAutoComplete {
    * @param {object} previousResult
    *   unused, a client-cached store of the previous generated resultset
    *   for faster searching.
-   * @param {object} listener
+   * @param {nsIAutoCompleteObserver} listener
    *   object implementing nsIAutoCompleteObserver which we notify when
    *   results are ready.
    */
@@ -381,6 +384,13 @@ class SuggestAutoComplete {
     this.#suggestionController.stop();
   }
 
+  /**
+   * Handles the session being reset.
+   */
+  resetSession() {
+    this.#suggestionController?.resetSession();
+  }
+
   #suggestionController;
 
   /**
@@ -397,7 +407,7 @@ class SuggestAutoComplete {
    * The object implementing nsIAutoCompleteObserver that we notify when
    * we have found results.
    *
-   *  @type {object|null}
+   *  @type {nsIAutoCompleteObserver|null}
    */
   #listener = null;
 
@@ -408,19 +418,19 @@ class SuggestAutoComplete {
    *   The user's query string.
    * @param {string} searchParam
    *   unused
-   * @param {object} listener
+   * @param {nsIAutoCompleteObserver} listener
    *   object implementing nsIAutoCompleteObserver which we notify when
    *   results are ready.
-   * @param {boolean} privacyMode
+   * @param {boolean} inPrivateBrowsing
    *   True if the search was made from a private browsing mode context.
    */
-  async #triggerSearch(searchString, searchParam, listener, privacyMode) {
+  async #triggerSearch(searchString, searchParam, listener, inPrivateBrowsing) {
     this.#listener = listener;
-    let results = await this.#suggestionController.fetch(
+    let results = await this.#suggestionController.fetch({
       searchString,
-      privacyMode,
-      Services.search.defaultEngine
-    );
+      inPrivateBrowsing,
+      engine: Services.search.defaultEngine,
+    });
 
     let formHistoryEntries = (results?.formHistoryResults ?? []).map(
       historyEntry => ({

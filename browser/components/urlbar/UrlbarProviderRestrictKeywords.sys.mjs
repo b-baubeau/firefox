@@ -24,15 +24,14 @@ const RESTRICT_KEYWORDS_FEATURE_GATE = "searchRestrictKeywords.featureGate";
 /**
  * Class used to create the provider.
  */
-class ProviderRestrictKeywords extends UrlbarProvider {
+export class UrlbarProviderRestrictKeywords extends UrlbarProvider {
   constructor() {
     super();
   }
 
-  get name() {
-    return "RestrictKeywords";
-  }
-
+  /**
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
+   */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.HEURISTIC;
   }
@@ -41,7 +40,7 @@ class ProviderRestrictKeywords extends UrlbarProvider {
     return 1;
   }
 
-  isActive(queryContext) {
+  async isActive(queryContext) {
     if (!lazy.UrlbarPrefs.getScotchBonnetPref(RESTRICT_KEYWORDS_FEATURE_GATE)) {
       return false;
     }
@@ -79,5 +78,3 @@ class ProviderRestrictKeywords extends UrlbarProvider {
     }
   }
 }
-
-export var UrlbarProviderRestrictKeywords = new ProviderRestrictKeywords();

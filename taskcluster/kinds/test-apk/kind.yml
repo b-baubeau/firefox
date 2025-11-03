@@ -27,10 +27,9 @@ task-defaults:
             - android-gradle-dependencies
             - linux64-jdk
         build-fat-aar:
-            - target.maven.tar.xz
+            - target.maven.zip
     run:
         using: gradlew
-        use-caches: false
     treeherder:
         kind: test
     worker-type: b-linux-medium-gcp

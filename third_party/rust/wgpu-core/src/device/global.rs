@@ -1,3 +1,6 @@
+use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc, vec::Vec};
+use core::{ptr::NonNull, sync::atomic::Ordering};
+
 #[cfg(feature = "trace")]
 use crate::device::trace;
 use crate::{
@@ -6,16 +9,16 @@ use crate::{
         self, BindGroupEntry, BindingResource, BufferBinding, ResolvedBindGroupDescriptor,
         ResolvedBindGroupEntry, ResolvedBindingResource, ResolvedBufferBinding,
     },
-    command::{self, CommandBuffer},
+    command::{self, CommandEncoder},
     conv,
     device::{bgl, life::WaitIdleError, DeviceError, DeviceLostClosure},
     global::Global,
-    hal_api::HalApi,
     id::{self, AdapterId, DeviceId, QueueId, SurfaceId},
     instance::{self, Adapter, Surface},
     pipeline::{
-        self, ResolvedComputePipelineDescriptor, ResolvedFragmentState,
-        ResolvedProgrammableStageDescriptor, ResolvedRenderPipelineDescriptor, ResolvedVertexState,
+        self, RenderPipelineVertexProcessor, ResolvedComputePipelineDescriptor,
+        ResolvedFragmentState, ResolvedGeneralRenderPipelineDescriptor, ResolvedMeshState,
+        ResolvedProgrammableStageDescriptor, ResolvedTaskState, ResolvedVertexState,
     },
     present,
     resource::{
@@ -28,13 +31,7 @@ use crate::{
 
 use wgt::{BufferAddress, TextureFormat};
 
-use std::{
-    borrow::Cow,
-    ptr::NonNull,
-    sync::{atomic::Ordering, Arc},
-};
-
-use super::{ImplicitPipelineIds, UserClosures};
+use super::UserClosures;
 
 impl Global {
     pub fn adapter_is_surface_supported(
@@ -112,7 +109,7 @@ impl Global {
             #[cfg(feature = "trace")]
             if let Some(ref mut trace) = *device.trace.lock() {
                 let mut desc = desc.clone();
-                let mapped_at_creation = std::mem::replace(&mut desc.mapped_at_creation, false);
+                let mapped_at_creation = core::mem::replace(&mut desc.mapped_at_creation, false);
                 if mapped_at_creation && !desc.usage.contains(wgt::BufferUsages::MAP_WRITE) {
                     desc.usage |= wgt::BufferUsages::COPY_DST;
                 }
@@ -182,6 +179,9 @@ impl Global {
         fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
     }
 
+    /// Assign `id_in` an error with the given `label`.
+    ///
+    /// See [`Self::create_buffer_error`] for more context and explanation.
     pub fn create_render_bundle_error(
         &self,
         id_in: Option<id::RenderBundleId>,
@@ -193,13 +193,25 @@ impl Global {
 
     /// Assign `id_in` an error with the given `label`.
     ///
-    /// See `create_buffer_error` for more context and explanation.
+    /// See [`Self::create_buffer_error`] for more context and explanation.
     pub fn create_texture_error(
         &self,
         id_in: Option<id::TextureId>,
         desc: &resource::TextureDescriptor,
     ) {
         let fid = self.hub.textures.prepare(id_in);
+        fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
+    }
+
+    /// Assign `id_in` an error with the given `label`.
+    ///
+    /// See [`Self::create_buffer_error`] for more context and explanation.
+    pub fn create_external_texture_error(
+        &self,
+        id_in: Option<id::ExternalTextureId>,
+        desc: &resource::ExternalTextureDescriptor,
+    ) {
+        let fid = self.hub.external_textures.prepare(id_in);
         fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
     }
 
@@ -210,6 +222,8 @@ impl Global {
         offset: BufferAddress,
         data: &[u8],
     ) -> BufferAccessResult {
+        use crate::resource::RawResourceAccess;
+
         let hub = &self.hub;
 
         let buffer = hub.buffers.get(buffer_id).get()?;
@@ -239,7 +253,7 @@ impl Global {
         }
         .map_err(|e| device.handle_hal_error(e))?;
 
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), mapping.ptr.as_ptr(), data.len()) };
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), mapping.ptr.as_ptr(), data.len()) };
 
         if !mapping.is_coherent {
             #[allow(clippy::single_range_in_vec_init)]
@@ -255,13 +269,16 @@ impl Global {
         Ok(())
     }
 
-    pub fn buffer_destroy(&self, buffer_id: id::BufferId) -> Result<(), resource::DestroyError> {
+    pub fn buffer_destroy(&self, buffer_id: id::BufferId) {
         profiling::scope!("Buffer::destroy");
         api_log!("Buffer::destroy {buffer_id:?}");
 
         let hub = &self.hub;
 
-        let buffer = hub.buffers.get(buffer_id).get()?;
+        let Ok(buffer) = hub.buffers.get(buffer_id).get() else {
+            // If the buffer is already invalid, there's nothing to do.
+            return;
+        };
 
         #[cfg(feature = "trace")]
         if let Some(trace) = buffer.device.trace.lock().as_mut() {
@@ -273,7 +290,7 @@ impl Global {
             buffer_id,
         );
 
-        buffer.destroy()
+        buffer.destroy();
     }
 
     pub fn buffer_drop(&self, buffer_id: id::BufferId) {
@@ -331,8 +348,6 @@ impl Global {
             return (id, None);
         };
 
-        log::error!("Device::create_texture error: {error}");
-
         let id = fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
         (id, Some(error))
     }
@@ -376,8 +391,6 @@ impl Global {
             return (id, None);
         };
 
-        log::error!("Device::create_texture error: {error}");
-
         let id = fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
         (id, Some(error))
     }
@@ -387,7 +400,8 @@ impl Global {
     /// - `hal_buffer` must be created from `device_id` corresponding raw handle.
     /// - `hal_buffer` must be created respecting `desc`
     /// - `hal_buffer` must be initialized
-    pub unsafe fn create_buffer_from_hal<A: HalApi>(
+    /// - `hal_buffer` must not have zero size.
+    pub unsafe fn create_buffer_from_hal<A: hal::Api>(
         &self,
         hal_buffer: A::Buffer,
         device_id: DeviceId,
@@ -408,7 +422,7 @@ impl Global {
             trace.add(trace::Action::CreateBuffer(fid.id(), desc.clone()));
         }
 
-        let (buffer, err) = device.create_buffer_from_hal(Box::new(hal_buffer), desc);
+        let (buffer, err) = unsafe { device.create_buffer_from_hal(Box::new(hal_buffer), desc) };
 
         let id = fid.assign(buffer);
         api_log!("Device::create_buffer -> {id:?}");
@@ -416,20 +430,23 @@ impl Global {
         (id, err)
     }
 
-    pub fn texture_destroy(&self, texture_id: id::TextureId) -> Result<(), resource::DestroyError> {
+    pub fn texture_destroy(&self, texture_id: id::TextureId) {
         profiling::scope!("Texture::destroy");
         api_log!("Texture::destroy {texture_id:?}");
 
         let hub = &self.hub;
 
-        let texture = hub.textures.get(texture_id).get()?;
+        let Ok(texture) = hub.textures.get(texture_id).get() else {
+            // If the texture is already invalid, there's nothing to do.
+            return;
+        };
 
         #[cfg(feature = "trace")]
         if let Some(trace) = texture.device.trace.lock().as_mut() {
             trace.add(trace::Action::FreeTexture(texture_id));
         }
 
-        texture.destroy()
+        texture.destroy();
     }
 
     pub fn texture_drop(&self, texture_id: id::TextureId) {
@@ -487,7 +504,6 @@ impl Global {
             return (id, None);
         };
 
-        log::error!("Texture::create_view({texture_id:?}) error: {error}");
         let id = fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
         (id, Some(error))
     }
@@ -510,6 +526,94 @@ impl Global {
             }
         }
         Ok(())
+    }
+
+    pub fn device_create_external_texture(
+        &self,
+        device_id: DeviceId,
+        desc: &resource::ExternalTextureDescriptor,
+        planes: &[id::TextureViewId],
+        id_in: Option<id::ExternalTextureId>,
+    ) -> (
+        id::ExternalTextureId,
+        Option<resource::CreateExternalTextureError>,
+    ) {
+        profiling::scope!("Device::create_external_texture");
+
+        let hub = &self.hub;
+
+        let fid = hub.external_textures.prepare(id_in);
+
+        let error = 'error: {
+            let device = self.hub.devices.get(device_id);
+
+            #[cfg(feature = "trace")]
+            if let Some(ref mut trace) = *device.trace.lock() {
+                let planes = Box::from(planes);
+                trace.add(trace::Action::CreateExternalTexture {
+                    id: fid.id(),
+                    desc: desc.clone(),
+                    planes,
+                });
+            }
+
+            let planes = planes
+                .iter()
+                .map(|plane_id| self.hub.texture_views.get(*plane_id).get())
+                .collect::<Result<Vec<_>, _>>();
+            let planes = match planes {
+                Ok(planes) => planes,
+                Err(error) => break 'error error.into(),
+            };
+
+            let external_texture = match device.create_external_texture(desc, &planes) {
+                Ok(external_texture) => external_texture,
+                Err(error) => break 'error error,
+            };
+
+            let id = fid.assign(Fallible::Valid(external_texture));
+            api_log!("Device::create_external_texture({desc:?}) -> {id:?}");
+
+            return (id, None);
+        };
+
+        let id = fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
+        (id, Some(error))
+    }
+
+    pub fn external_texture_destroy(&self, external_texture_id: id::ExternalTextureId) {
+        profiling::scope!("ExternalTexture::destroy");
+        api_log!("ExternalTexture::destroy {external_texture_id:?}");
+
+        let hub = &self.hub;
+
+        let Ok(external_texture) = hub.external_textures.get(external_texture_id).get() else {
+            // If the external texture is already invalid, there's nothing to do.
+            return;
+        };
+
+        #[cfg(feature = "trace")]
+        if let Some(trace) = external_texture.device.trace.lock().as_mut() {
+            trace.add(trace::Action::FreeExternalTexture(external_texture_id));
+        }
+
+        external_texture.destroy();
+    }
+
+    pub fn external_texture_drop(&self, external_texture_id: id::ExternalTextureId) {
+        profiling::scope!("ExternalTexture::drop");
+        api_log!("ExternalTexture::drop {external_texture_id:?}");
+
+        let hub = &self.hub;
+
+        let _external_texture = hub.external_textures.remove(external_texture_id);
+
+        #[cfg(feature = "trace")]
+        if let Ok(external_texture) = _external_texture.get() {
+            if let Some(t) = external_texture.device.trace.lock().as_mut() {
+                t.add(trace::Action::DestroyExternalTexture(external_texture_id));
+            }
+        }
     }
 
     pub fn device_create_sampler(
@@ -656,6 +760,10 @@ impl Global {
                 trace.add(trace::Action::CreatePipelineLayout(fid.id(), desc.clone()));
             }
 
+            if let Err(e) = device.check_is_valid() {
+                break 'error e.into();
+            }
+
             let bind_group_layouts = {
                 let bind_group_layouts_guard = hub.bind_group_layouts.read();
                 desc.bind_group_layouts
@@ -724,6 +832,10 @@ impl Global {
                 trace.add(trace::Action::CreateBindGroup(fid.id(), desc.clone()));
             }
 
+            if let Err(e) = device.check_is_valid() {
+                break 'error e.into();
+            }
+
             let layout = match hub.bind_group_layouts.get(desc.layout).get() {
                 Ok(layout) => layout,
                 Err(e) => break 'error e.into(),
@@ -735,11 +847,12 @@ impl Global {
                 sampler_storage: &Storage<Fallible<resource::Sampler>>,
                 texture_view_storage: &Storage<Fallible<resource::TextureView>>,
                 tlas_storage: &Storage<Fallible<resource::Tlas>>,
+                external_texture_storage: &Storage<Fallible<resource::ExternalTexture>>,
             ) -> Result<ResolvedBindGroupEntry<'a>, binding_model::CreateBindGroupError>
             {
                 let resolve_buffer = |bb: &BufferBinding| {
                     buffer_storage
-                        .get(bb.buffer_id)
+                        .get(bb.buffer)
                         .get()
                         .map(|buffer| ResolvedBufferBinding {
                             buffer,
@@ -762,6 +875,12 @@ impl Global {
                 };
                 let resolve_tlas = |id: &id::TlasId| {
                     tlas_storage
+                        .get(*id)
+                        .get()
+                        .map_err(binding_model::CreateBindGroupError::from)
+                };
+                let resolve_external_texture = |id: &id::ExternalTextureId| {
+                    external_texture_storage
                         .get(*id)
                         .get()
                         .map_err(binding_model::CreateBindGroupError::from)
@@ -800,6 +919,9 @@ impl Global {
                     BindingResource::AccelerationStructure(ref tlas) => {
                         ResolvedBindingResource::AccelerationStructure(resolve_tlas(tlas)?)
                     }
+                    BindingResource::ExternalTexture(ref et) => {
+                        ResolvedBindingResource::ExternalTexture(resolve_external_texture(et)?)
+                    }
                 };
                 Ok(ResolvedBindGroupEntry {
                     binding: e.binding,
@@ -812,6 +934,7 @@ impl Global {
                 let texture_view_guard = hub.texture_views.read();
                 let sampler_guard = hub.samplers.read();
                 let tlas_guard = hub.tlas_s.read();
+                let external_texture_guard = hub.external_textures.read();
                 desc.entries
                     .iter()
                     .map(|e| {
@@ -821,6 +944,7 @@ impl Global {
                             &sampler_guard,
                             &texture_view_guard,
                             &tlas_guard,
+                            &external_texture_guard,
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -942,29 +1066,25 @@ impl Global {
             return (id, None);
         };
 
-        log::error!("Device::create_shader_module error: {error}");
-
         let id = fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
         (id, Some(error))
     }
 
-    // Unsafe-ness of internal calls has little to do with unsafe-ness of this.
     #[allow(unused_unsafe)]
     /// # Safety
     ///
-    /// This function passes SPIR-V binary to the backend as-is and can potentially result in a
+    /// This function passes source code or binary to the backend as-is and can potentially result in a
     /// driver crash.
-    pub unsafe fn device_create_shader_module_spirv(
+    pub unsafe fn device_create_shader_module_passthrough(
         &self,
         device_id: DeviceId,
-        desc: &pipeline::ShaderModuleDescriptor,
-        source: Cow<[u32]>,
+        desc: &pipeline::ShaderModuleDescriptorPassthrough<'_>,
         id_in: Option<id::ShaderModuleId>,
     ) -> (
         id::ShaderModuleId,
         Option<pipeline::CreateShaderModuleError>,
     ) {
-        profiling::scope!("Device::create_shader_module");
+        profiling::scope!("Device::create_shader_module_passthrough");
 
         let hub = &self.hub;
         let fid = hub.shader_modules.prepare(id_in);
@@ -974,17 +1094,33 @@ impl Global {
 
             #[cfg(feature = "trace")]
             if let Some(ref mut trace) = *device.trace.lock() {
-                let data = trace.make_binary("spv", unsafe {
-                    std::slice::from_raw_parts(source.as_ptr().cast::<u8>(), source.len() * 4)
-                });
-                trace.add(trace::Action::CreateShaderModule {
+                let mut file_names = Vec::new();
+                for (data, ext) in [
+                    (desc.spirv.as_ref().map(|a| bytemuck::cast_slice(a)), "spv"),
+                    (desc.dxil.as_deref(), "dxil"),
+                    (desc.hlsl.as_ref().map(|a| a.as_bytes()), "hlsl"),
+                    (desc.msl.as_ref().map(|a| a.as_bytes()), "msl"),
+                    (desc.glsl.as_ref().map(|a| a.as_bytes()), "glsl"),
+                    (desc.wgsl.as_ref().map(|a| a.as_bytes()), "wgsl"),
+                ] {
+                    if let Some(data) = data {
+                        file_names.push(trace.make_binary(ext, data));
+                    }
+                }
+                trace.add(trace::Action::CreateShaderModulePassthrough {
                     id: fid.id(),
-                    desc: desc.clone(),
-                    data,
+                    data: file_names,
+
+                    entry_point: desc.entry_point.clone(),
+                    label: desc.label.clone(),
+                    num_workgroups: desc.num_workgroups,
+                    runtime_checks: desc.runtime_checks,
                 });
             };
 
-            let shader = match unsafe { device.create_shader_module_spirv(desc, &source) } {
+            let result = unsafe { device.create_shader_module_passthrough(desc) };
+
+            let shader = match result {
                 Ok(shader) => shader,
                 Err(e) => break 'error e,
             };
@@ -992,8 +1128,6 @@ impl Global {
             api_log!("Device::create_shader_module_spirv -> {id:?}");
             return (id, None);
         };
-
-        log::error!("Device::create_shader_module_spirv error: {error}");
 
         let id = fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
         (id, Some(error))
@@ -1024,42 +1158,39 @@ impl Global {
         profiling::scope!("Device::create_command_encoder");
 
         let hub = &self.hub;
-        let fid = hub
-            .command_buffers
-            .prepare(id_in.map(|id| id.into_command_buffer_id()));
+        let fid = hub.command_encoders.prepare(id_in);
 
         let device = self.hub.devices.get(device_id);
 
         let error = 'error: {
-            let command_buffer = match device.create_command_encoder(&desc.label) {
-                Ok(command_buffer) => command_buffer,
+            let cmd_enc = match device.create_command_encoder(&desc.label) {
+                Ok(cmd_enc) => cmd_enc,
                 Err(e) => break 'error e,
             };
 
-            let id = fid.assign(command_buffer);
+            let id = fid.assign(cmd_enc);
             api_log!("Device::create_command_encoder -> {id:?}");
-            return (id.into_command_encoder_id(), None);
+            return (id, None);
         };
 
-        let id = fid.assign(Arc::new(CommandBuffer::new_invalid(&device, &desc.label)));
-        (id.into_command_encoder_id(), Some(error))
+        let id = fid.assign(Arc::new(CommandEncoder::new_invalid(
+            &device,
+            &desc.label,
+            error.clone().into(),
+        )));
+        (id, Some(error))
     }
 
     pub fn command_encoder_drop(&self, command_encoder_id: id::CommandEncoderId) {
         profiling::scope!("CommandEncoder::drop");
         api_log!("CommandEncoder::drop {command_encoder_id:?}");
-
-        let hub = &self.hub;
-
-        let _cmd_buf = hub
-            .command_buffers
-            .remove(command_encoder_id.into_command_buffer_id());
+        let _cmd_enc = self.hub.command_encoders.remove(command_encoder_id);
     }
 
     pub fn command_buffer_drop(&self, command_buffer_id: id::CommandBufferId) {
         profiling::scope!("CommandBuffer::drop");
         api_log!("CommandBuffer::drop {command_buffer_id:?}");
-        self.command_encoder_drop(command_buffer_id.into_command_encoder_id())
+        let _cmd_buf = self.hub.command_buffers.remove(command_buffer_id);
     }
 
     pub fn device_create_render_bundle_encoder(
@@ -1197,7 +1328,6 @@ impl Global {
         device_id: DeviceId,
         desc: &pipeline::RenderPipelineDescriptor,
         id_in: Option<id::RenderPipelineId>,
-        implicit_pipeline_ids: Option<ImplicitPipelineIds<'_>>,
     ) -> (
         id::RenderPipelineId,
         Option<pipeline::CreateRenderPipelineError>,
@@ -1206,27 +1336,59 @@ impl Global {
 
         let hub = &self.hub;
 
-        let missing_implicit_pipeline_ids =
-            desc.layout.is_none() && id_in.is_some() && implicit_pipeline_ids.is_none();
+        let fid = hub.render_pipelines.prepare(id_in);
+
+        let device = self.hub.devices.get(device_id);
+        #[cfg(feature = "trace")]
+        if let Some(ref mut trace) = *device.trace.lock() {
+            trace.add(trace::Action::CreateRenderPipeline {
+                id: fid.id(),
+                desc: desc.clone(),
+            });
+        }
+        self.device_create_general_render_pipeline(desc.clone().into(), device, fid)
+    }
+
+    pub fn device_create_mesh_pipeline(
+        &self,
+        device_id: DeviceId,
+        desc: &pipeline::MeshPipelineDescriptor,
+        id_in: Option<id::RenderPipelineId>,
+    ) -> (
+        id::RenderPipelineId,
+        Option<pipeline::CreateRenderPipelineError>,
+    ) {
+        let hub = &self.hub;
 
         let fid = hub.render_pipelines.prepare(id_in);
-        let implicit_context = implicit_pipeline_ids.map(|ipi| ipi.prepare(hub));
+
+        let device = self.hub.devices.get(device_id);
+        #[cfg(feature = "trace")]
+        if let Some(ref mut trace) = *device.trace.lock() {
+            trace.add(trace::Action::CreateMeshPipeline {
+                id: fid.id(),
+                desc: desc.clone(),
+            });
+        }
+        self.device_create_general_render_pipeline(desc.clone().into(), device, fid)
+    }
+
+    fn device_create_general_render_pipeline(
+        &self,
+        desc: pipeline::GeneralRenderPipelineDescriptor,
+        device: Arc<crate::device::resource::Device>,
+        fid: crate::registry::FutureId<Fallible<pipeline::RenderPipeline>>,
+    ) -> (
+        id::RenderPipelineId,
+        Option<pipeline::CreateRenderPipelineError>,
+    ) {
+        profiling::scope!("Device::create_general_render_pipeline");
+
+        let hub = &self.hub;
 
         let error = 'error: {
-            if missing_implicit_pipeline_ids {
-                // TODO: categorize this error as API misuse
-                break 'error pipeline::ImplicitLayoutError::MissingImplicitPipelineIds.into();
-            }
-
-            let device = self.hub.devices.get(device_id);
-
-            #[cfg(feature = "trace")]
-            if let Some(ref mut trace) = *device.trace.lock() {
-                trace.add(trace::Action::CreateRenderPipeline {
-                    id: fid.id(),
-                    desc: desc.clone(),
-                    implicit_context: implicit_context.clone(),
-                });
+            if let Err(e) = device.check_is_valid() {
+                break 'error e.into();
             }
 
             let layout = desc
@@ -1247,31 +1409,83 @@ impl Global {
                 Err(e) => break 'error e.into(),
             };
 
-            let vertex = {
-                let module = hub
-                    .shader_modules
-                    .get(desc.vertex.stage.module)
-                    .get()
-                    .map_err(|e| pipeline::CreateRenderPipelineError::Stage {
-                        stage: wgt::ShaderStages::VERTEX,
-                        error: e.into(),
-                    });
-                let module = match module {
-                    Ok(module) => module,
-                    Err(e) => break 'error e,
-                };
-                let stage = ResolvedProgrammableStageDescriptor {
-                    module,
-                    entry_point: desc.vertex.stage.entry_point.clone(),
-                    constants: desc.vertex.stage.constants.clone(),
-                    zero_initialize_workgroup_memory: desc
-                        .vertex
-                        .stage
-                        .zero_initialize_workgroup_memory,
-                };
-                ResolvedVertexState {
-                    stage,
-                    buffers: desc.vertex.buffers.clone(),
+            let vertex = match desc.vertex {
+                RenderPipelineVertexProcessor::Vertex(ref vertex) => {
+                    let module = hub
+                        .shader_modules
+                        .get(vertex.stage.module)
+                        .get()
+                        .map_err(|e| pipeline::CreateRenderPipelineError::Stage {
+                            stage: wgt::ShaderStages::VERTEX,
+                            error: e.into(),
+                        });
+                    let module = match module {
+                        Ok(module) => module,
+                        Err(e) => break 'error e,
+                    };
+                    let stage = ResolvedProgrammableStageDescriptor {
+                        module,
+                        entry_point: vertex.stage.entry_point.clone(),
+                        constants: vertex.stage.constants.clone(),
+                        zero_initialize_workgroup_memory: vertex
+                            .stage
+                            .zero_initialize_workgroup_memory,
+                    };
+                    RenderPipelineVertexProcessor::Vertex(ResolvedVertexState {
+                        stage,
+                        buffers: vertex.buffers.clone(),
+                    })
+                }
+                RenderPipelineVertexProcessor::Mesh(ref task, ref mesh) => {
+                    let task_module = if let Some(task) = task {
+                        let module = hub
+                            .shader_modules
+                            .get(task.stage.module)
+                            .get()
+                            .map_err(|e| pipeline::CreateRenderPipelineError::Stage {
+                                stage: wgt::ShaderStages::VERTEX,
+                                error: e.into(),
+                            });
+                        let module = match module {
+                            Ok(module) => module,
+                            Err(e) => break 'error e,
+                        };
+                        let state = ResolvedProgrammableStageDescriptor {
+                            module,
+                            entry_point: task.stage.entry_point.clone(),
+                            constants: task.stage.constants.clone(),
+                            zero_initialize_workgroup_memory: task
+                                .stage
+                                .zero_initialize_workgroup_memory,
+                        };
+                        Some(ResolvedTaskState { stage: state })
+                    } else {
+                        None
+                    };
+                    let mesh_module =
+                        hub.shader_modules
+                            .get(mesh.stage.module)
+                            .get()
+                            .map_err(|e| pipeline::CreateRenderPipelineError::Stage {
+                                stage: wgt::ShaderStages::MESH,
+                                error: e.into(),
+                            });
+                    let mesh_module = match mesh_module {
+                        Ok(module) => module,
+                        Err(e) => break 'error e,
+                    };
+                    let mesh_stage = ResolvedProgrammableStageDescriptor {
+                        module: mesh_module,
+                        entry_point: mesh.stage.entry_point.clone(),
+                        constants: mesh.stage.constants.clone(),
+                        zero_initialize_workgroup_memory: mesh
+                            .stage
+                            .zero_initialize_workgroup_memory,
+                    };
+                    RenderPipelineVertexProcessor::Mesh(
+                        task_module,
+                        ResolvedMeshState { stage: mesh_stage },
+                    )
                 }
             };
 
@@ -1292,10 +1506,7 @@ impl Global {
                     module,
                     entry_point: state.stage.entry_point.clone(),
                     constants: state.stage.constants.clone(),
-                    zero_initialize_workgroup_memory: desc
-                        .vertex
-                        .stage
-                        .zero_initialize_workgroup_memory,
+                    zero_initialize_workgroup_memory: state.stage.zero_initialize_workgroup_memory,
                 };
                 Some(ResolvedFragmentState {
                     stage,
@@ -1305,7 +1516,7 @@ impl Global {
                 None
             };
 
-            let desc = ResolvedRenderPipelineDescriptor {
+            let desc = ResolvedGeneralRenderPipelineDescriptor {
                 label: desc.label.clone(),
                 layout,
                 vertex,
@@ -1322,40 +1533,6 @@ impl Global {
                 Err(e) => break 'error e,
             };
 
-            if let Some(ids) = implicit_context.as_ref() {
-                let group_count = pipeline.layout.bind_group_layouts.len();
-                if ids.group_ids.len() < group_count {
-                    log::error!(
-                        "Not enough bind group IDs ({}) specified for the implicit layout ({})",
-                        ids.group_ids.len(),
-                        group_count
-                    );
-                    // TODO: categorize this error as API misuse
-                    break 'error pipeline::ImplicitLayoutError::MissingIds(group_count as _)
-                        .into();
-                }
-
-                let mut pipeline_layout_guard = hub.pipeline_layouts.write();
-                let mut bgl_guard = hub.bind_group_layouts.write();
-                pipeline_layout_guard.insert(ids.root_id, Fallible::Valid(pipeline.layout.clone()));
-                let mut group_ids = ids.group_ids.iter();
-                // NOTE: If the first iterator is longer than the second, the `.zip()` impl will still advance the
-                // the first iterator before realizing that the second iterator has finished.
-                // The `pipeline.layout.bind_group_layouts` iterator will always be shorter than `ids.group_ids`,
-                // so using it as the first iterator for `.zip()` will work properly.
-                for (bgl, bgl_id) in pipeline
-                    .layout
-                    .bind_group_layouts
-                    .iter()
-                    .zip(&mut group_ids)
-                {
-                    bgl_guard.insert(*bgl_id, Fallible::Valid(bgl.clone()));
-                }
-                for bgl_id in group_ids {
-                    bgl_guard.insert(*bgl_id, Fallible::Invalid(Arc::new(String::new())));
-                }
-            }
-
             let id = fid.assign(Fallible::Valid(pipeline));
             api_log!("Device::create_render_pipeline -> {id:?}");
 
@@ -1363,19 +1540,6 @@ impl Global {
         };
 
         let id = fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
-
-        // We also need to assign errors to the implicit pipeline layout and the
-        // implicit bind group layouts.
-        if let Some(ids) = implicit_context {
-            let mut pipeline_layout_guard = hub.pipeline_layouts.write();
-            let mut bgl_guard = hub.bind_group_layouts.write();
-            pipeline_layout_guard.insert(ids.root_id, Fallible::Invalid(Arc::new(String::new())));
-            for bgl_id in ids.group_ids {
-                bgl_guard.insert(bgl_id, Fallible::Invalid(Arc::new(String::new())));
-            }
-        }
-
-        log::error!("Device::create_render_pipeline error: {error}");
 
         (id, Some(error))
     }
@@ -1434,7 +1598,6 @@ impl Global {
         device_id: DeviceId,
         desc: &pipeline::ComputePipelineDescriptor,
         id_in: Option<id::ComputePipelineId>,
-        implicit_pipeline_ids: Option<ImplicitPipelineIds<'_>>,
     ) -> (
         id::ComputePipelineId,
         Option<pipeline::CreateComputePipelineError>,
@@ -1443,18 +1606,9 @@ impl Global {
 
         let hub = &self.hub;
 
-        let missing_implicit_pipeline_ids =
-            desc.layout.is_none() && id_in.is_some() && implicit_pipeline_ids.is_none();
-
         let fid = hub.compute_pipelines.prepare(id_in);
-        let implicit_context = implicit_pipeline_ids.map(|ipi| ipi.prepare(hub));
 
         let error = 'error: {
-            if missing_implicit_pipeline_ids {
-                // TODO: categorize this error as API misuse
-                break 'error pipeline::ImplicitLayoutError::MissingImplicitPipelineIds.into();
-            }
-
             let device = self.hub.devices.get(device_id);
 
             #[cfg(feature = "trace")]
@@ -1462,8 +1616,11 @@ impl Global {
                 trace.add(trace::Action::CreateComputePipeline {
                     id: fid.id(),
                     desc: desc.clone(),
-                    implicit_context: implicit_context.clone(),
                 });
+            }
+
+            if let Err(e) = device.check_is_valid() {
+                break 'error e.into();
             }
 
             let layout = desc
@@ -1508,40 +1665,6 @@ impl Global {
                 Err(e) => break 'error e,
             };
 
-            if let Some(ids) = implicit_context.as_ref() {
-                let group_count = pipeline.layout.bind_group_layouts.len();
-                if ids.group_ids.len() < group_count {
-                    log::error!(
-                        "Not enough bind group IDs ({}) specified for the implicit layout ({})",
-                        ids.group_ids.len(),
-                        group_count
-                    );
-                    // TODO: categorize this error as API misuse
-                    break 'error pipeline::ImplicitLayoutError::MissingIds(group_count as _)
-                        .into();
-                }
-
-                let mut pipeline_layout_guard = hub.pipeline_layouts.write();
-                let mut bgl_guard = hub.bind_group_layouts.write();
-                pipeline_layout_guard.insert(ids.root_id, Fallible::Valid(pipeline.layout.clone()));
-                let mut group_ids = ids.group_ids.iter();
-                // NOTE: If the first iterator is longer than the second, the `.zip()` impl will still advance the
-                // the first iterator before realizing that the second iterator has finished.
-                // The `pipeline.layout.bind_group_layouts` iterator will always be shorter than `ids.group_ids`,
-                // so using it as the first iterator for `.zip()` will work properly.
-                for (bgl, bgl_id) in pipeline
-                    .layout
-                    .bind_group_layouts
-                    .iter()
-                    .zip(&mut group_ids)
-                {
-                    bgl_guard.insert(*bgl_id, Fallible::Valid(bgl.clone()));
-                }
-                for bgl_id in group_ids {
-                    bgl_guard.insert(*bgl_id, Fallible::Invalid(Arc::new(String::new())));
-                }
-            }
-
             let id = fid.assign(Fallible::Valid(pipeline));
             api_log!("Device::create_compute_pipeline -> {id:?}");
 
@@ -1549,17 +1672,6 @@ impl Global {
         };
 
         let id = fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
-
-        // We also need to assign errors to the implicit pipeline layout and the
-        // implicit bind group layouts.
-        if let Some(ids) = implicit_context {
-            let mut pipeline_layout_guard = hub.pipeline_layouts.write();
-            let mut bgl_guard = hub.bind_group_layouts.write();
-            pipeline_layout_guard.insert(ids.root_id, Fallible::Invalid(Arc::new(String::new())));
-            for bgl_id in ids.group_ids {
-                bgl_guard.insert(bgl_id, Fallible::Invalid(Arc::new(String::new())));
-            }
-        }
 
         (id, Some(error))
     }
@@ -1796,7 +1908,7 @@ impl Global {
             Ok(())
         }
 
-        log::debug!("configuring surface with {:?}", config);
+        log::debug!("configuring surface with {config:?}");
 
         let error = 'error: {
             // User callbacks must not be called while we are holding locks.
@@ -1820,7 +1932,7 @@ impl Global {
                     Err(_) => break 'error E::UnsupportedQueueFamily,
                 };
 
-                let mut hal_view_formats = vec![];
+                let mut hal_view_formats = Vec::new();
                 for format in config.view_formats.iter() {
                     if *format == config.format {
                         continue;
@@ -1880,9 +1992,26 @@ impl Global {
                 // Wait for all work to finish before configuring the surface.
                 let snatch_guard = device.snatchable_lock.read();
                 let fence = device.fence.read();
-                match device.maintain(fence, wgt::Maintain::Wait, snatch_guard) {
-                    Ok((closures, _)) => {
-                        user_callbacks = closures;
+
+                let maintain_result;
+                (user_callbacks, maintain_result) =
+                    device.maintain(fence, wgt::PollType::Wait, snatch_guard);
+
+                match maintain_result {
+                    // We're happy
+                    Ok(wgt::PollStatus::QueueEmpty) => {}
+                    Ok(wgt::PollStatus::WaitSucceeded) => {
+                        // After the wait, the queue should be empty. It can only be non-empty
+                        // if another thread is submitting at the same time.
+                        break 'error E::GpuWaitTimeout;
+                    }
+                    Ok(wgt::PollStatus::Poll) => {
+                        unreachable!("Cannot get a Poll result from a Wait action.")
+                    }
+                    Err(WaitIdleError::Timeout) if cfg!(target_arch = "wasm32") => {
+                        // On wasm, you cannot actually successfully wait for the surface.
+                        // However WebGL does not actually require you do this, so ignoring
+                        // the failure is totally fine. See https://github.com/gfx-rs/wgpu/issues/7363
                     }
                     Err(e) => {
                         break 'error e.into();
@@ -1914,7 +2043,7 @@ impl Global {
                                 E::Device(device.handle_hal_error(error))
                             }
                             hal::SurfaceError::Other(message) => {
-                                log::error!("surface configuration failed: {}", message);
+                                log::error!("surface configuration failed: {message}");
                                 E::InvalidSurface
                             }
                         }
@@ -1942,38 +2071,34 @@ impl Global {
     pub fn device_poll(
         &self,
         device_id: DeviceId,
-        maintain: wgt::Maintain<crate::SubmissionIndex>,
-    ) -> Result<bool, WaitIdleError> {
-        api_log!("Device::poll {maintain:?}");
+        poll_type: wgt::PollType<crate::SubmissionIndex>,
+    ) -> Result<wgt::PollStatus, WaitIdleError> {
+        api_log!("Device::poll {poll_type:?}");
 
         let device = self.hub.devices.get(device_id);
 
-        let DevicePoll {
-            closures,
-            queue_empty,
-        } = Self::poll_single_device(&device, maintain)?;
+        let (closures, result) = Self::poll_single_device(&device, poll_type);
 
         closures.fire();
 
-        Ok(queue_empty)
+        result
     }
 
     fn poll_single_device(
         device: &crate::device::Device,
-        maintain: wgt::Maintain<crate::SubmissionIndex>,
-    ) -> Result<DevicePoll, WaitIdleError> {
+        poll_type: wgt::PollType<crate::SubmissionIndex>,
+    ) -> (UserClosures, Result<wgt::PollStatus, WaitIdleError>) {
         let snatch_guard = device.snatchable_lock.read();
         let fence = device.fence.read();
-        let (closures, queue_empty) = device.maintain(fence, maintain, snatch_guard)?;
+        let maintain_result = device.maintain(fence, poll_type, snatch_guard);
+
+        device.lose_if_oom();
 
         // Some deferred destroys are scheduled in maintain so run this right after
         // to avoid holding on to them until the next device poll.
         device.deferred_resource_destruction();
 
-        Ok(DevicePoll {
-            closures,
-            queue_empty,
-        })
+        maintain_result
     }
 
     /// Poll all devices belonging to the specified backend.
@@ -1985,7 +2110,7 @@ impl Global {
     fn poll_all_devices_of_api(
         &self,
         force_wait: bool,
-        closures: &mut UserClosures,
+        closure_list: &mut UserClosures,
     ) -> Result<bool, WaitIdleError> {
         profiling::scope!("poll_device");
 
@@ -1995,20 +2120,19 @@ impl Global {
             let device_guard = hub.devices.read();
 
             for (_id, device) in device_guard.iter() {
-                let maintain = if force_wait {
-                    wgt::Maintain::Wait
+                let poll_type = if force_wait {
+                    wgt::PollType::Wait
                 } else {
-                    wgt::Maintain::Poll
+                    wgt::PollType::Poll
                 };
 
-                let DevicePoll {
-                    closures: cbs,
-                    queue_empty,
-                } = Self::poll_single_device(device, maintain)?;
+                let (closures, result) = Self::poll_single_device(device, poll_type);
 
-                all_queue_empty &= queue_empty;
+                let is_queue_empty = matches!(result, Ok(wgt::PollStatus::QueueEmpty));
 
-                closures.extend(cbs);
+                all_queue_empty &= is_queue_empty;
+
+                closure_list.extend(closures);
             }
         }
 
@@ -2031,26 +2155,36 @@ impl Global {
         Ok(all_queue_empty)
     }
 
-    pub fn device_start_capture(&self, device_id: DeviceId) {
-        api_log!("Device::start_capture");
+    /// # Safety
+    ///
+    /// - See [wgpu::Device::start_graphics_debugger_capture][api] for details the safety.
+    ///
+    /// [api]: ../../wgpu/struct.Device.html#method.start_graphics_debugger_capture
+    pub unsafe fn device_start_graphics_debugger_capture(&self, device_id: DeviceId) {
+        api_log!("Device::start_graphics_debugger_capture");
 
         let device = self.hub.devices.get(device_id);
 
         if !device.is_valid() {
             return;
         }
-        unsafe { device.raw().start_capture() };
+        unsafe { device.raw().start_graphics_debugger_capture() };
     }
 
-    pub fn device_stop_capture(&self, device_id: DeviceId) {
-        api_log!("Device::stop_capture");
+    /// # Safety
+    ///
+    /// - See [wgpu::Device::stop_graphics_debugger_capture][api] for details the safety.
+    ///
+    /// [api]: ../../wgpu/struct.Device.html#method.stop_graphics_debugger_capture
+    pub unsafe fn device_stop_graphics_debugger_capture(&self, device_id: DeviceId) {
+        api_log!("Device::stop_graphics_debugger_capture");
 
         let device = self.hub.devices.get(device_id);
 
         if !device.is_valid() {
             return;
         }
-        unsafe { device.raw().stop_capture() };
+        unsafe { device.raw().stop_graphics_debugger_capture() };
     }
 
     pub fn pipeline_cache_get_data(&self, id: id::PipelineCacheId) -> Option<Vec<u8>> {
@@ -2174,7 +2308,6 @@ impl Global {
                 if let Some(callback) = operation.callback.take() {
                     callback(Err(err.clone()));
                 }
-                log::error!("Buffer::map_async error: {err}");
                 Err(err)
             }
         }
@@ -2200,10 +2333,8 @@ impl Global {
 
         let range_size = if let Some(size) = size {
             size
-        } else if offset > buffer.size {
-            0
         } else {
-            buffer.size - offset
+            buffer.size.saturating_sub(offset)
         };
 
         if offset % wgt::MAP_ALIGNMENT != 0 {
@@ -2276,9 +2407,4 @@ impl Global {
             buffer_id,
         )
     }
-}
-
-struct DevicePoll {
-    closures: UserClosures,
-    queue_empty: bool,
 }

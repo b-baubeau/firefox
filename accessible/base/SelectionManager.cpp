@@ -203,16 +203,27 @@ void SelectionManager::ProcessSelectionChanged(SelData* aSelData) {
 bool SelectionManager::SelectionRangeChanged(SelectionType aType,
                                              const dom::AbstractRange& aRange) {
   if (aType != SelectionType::eSpellCheck &&
-      aType != SelectionType::eTargetText) {
+      aType != SelectionType::eTargetText &&
+      aType != SelectionType::eHighlight) {
     // We don't need to handle range changes for this selection type.
     return false;
   }
   if (!GetAccService()) {
     return false;
   }
-  dom::Document* doc = aRange.GetStartContainer()->OwnerDoc();
+  nsINode* start = aRange.GetStartContainer();
+  if (!start) {
+    // This can happen when the document is being cleaned up.
+    return false;
+  }
+  dom::Document* doc = start->OwnerDoc();
   MOZ_ASSERT(doc);
   nsINode* node = aRange.GetClosestCommonInclusiveAncestor();
+  if (!node) {
+    // Bug 1954751: This can happen when a Selection is being garbage collected,
+    // but it's unclear exactly what other circumstances are involved.
+    return false;
+  }
   HyperTextAccessible* acc = nsAccUtils::GetTextContainer(node);
   if (!acc) {
     return true;

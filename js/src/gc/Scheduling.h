@@ -321,6 +321,8 @@
 #include "js/GCAPI.h"
 #include "js/HashTable.h"
 #include "js/HeapAPI.h"
+#include "threading/LockGuard.h"
+#include "threading/Mutex.h"
 #include "threading/ProtectedData.h"
 
 // Macro to define scheduling tunables for GC parameters. Expands its argument
@@ -498,7 +500,14 @@
    * JSGC_GENERATE_MISSING_ALLOC_SITES                                         \
    */                                                                          \
   _(JSGC_GENERATE_MISSING_ALLOC_SITES, bool, generateMissingAllocSites,        \
-    ConvertBool, NoCheck, false)
+    ConvertBool, NoCheck, false)                                               \
+                                                                               \
+  /*                                                                           \
+   * JSGC_NURSERY_MAX_TIME_GOAL_MS                                             \
+   */                                                                          \
+  _(JSGC_NURSERY_MAX_TIME_GOAL_MS, mozilla::TimeDuration,                      \
+    nurseryMaxTimeGoalMS, ConvertMillis, NoCheck,                              \
+    mozilla::TimeDuration::FromMilliseconds(4))
 
 namespace js {
 
@@ -657,10 +666,13 @@ class HeapSize {
     MOZ_ASSERT(retainedBytes_ <= bytes_);
   }
 
-  void addBytes(size_t nbytes) {
+  void addBytes(size_t nbytes, bool updateRetainedSize = false) {
     mozilla::DebugOnly<size_t> initialBytes(bytes_);
     MOZ_ASSERT(initialBytes + nbytes > initialBytes);
     bytes_ += nbytes;
+    if (updateRetainedSize) {
+      retainedBytes_ += nbytes;
+    }
   }
   void removeBytes(size_t nbytes, bool updateRetainedSize) {
     if (updateRetainedSize) {

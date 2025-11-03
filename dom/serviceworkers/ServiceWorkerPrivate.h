@@ -30,6 +30,7 @@
 #define NOTIFICATION_CLOSE_EVENT_NAME u"notificationclose"
 
 class nsIInterceptedChannel;
+class nsIPushSubscription;
 class nsIWorkerDebugger;
 
 namespace mozilla {
@@ -39,6 +40,10 @@ class Maybe;
 
 class JSObjectHolder;
 
+namespace net {
+class CookieStruct;
+}
+
 namespace dom {
 
 class PostMessageSource;
@@ -47,6 +52,7 @@ class ServiceWorkerCloneData;
 class ServiceWorkerInfo;
 class ServiceWorkerPrivate;
 class ServiceWorkerRegistrationInfo;
+struct CookieListItem;
 
 namespace ipc {
 class StructuredCloneData;
@@ -103,18 +109,21 @@ class ServiceWorkerPrivate final : public RemoteWorkerObserver {
       const ServiceWorkerLifetimeExtension& aLifetimeExtension,
       const RefPtr<LifeCycleEventCallback>& aCallback);
 
+  nsresult SendCookieChangeEvent(
+      const net::CookieStruct& aCookie, bool aCookieDeleted,
+      RefPtr<ServiceWorkerRegistrationInfo> aRegistration);
+
   nsresult SendPushEvent(const nsAString& aMessageId,
                          const Maybe<nsTArray<uint8_t>>& aData,
                          RefPtr<ServiceWorkerRegistrationInfo> aRegistration);
 
-  nsresult SendPushSubscriptionChangeEvent();
+  nsresult SendPushSubscriptionChangeEvent(
+      const RefPtr<nsIPushSubscription>& aOldSubscription);
 
-  nsresult SendNotificationEvent(const nsAString& aEventName,
-                                 const nsAString& aID, const nsAString& aTitle,
-                                 const nsAString& aDir, const nsAString& aLang,
-                                 const nsAString& aBody, const nsAString& aTag,
-                                 const nsAString& aIcon, const nsAString& aData,
-                                 const nsAString& aScope);
+  nsresult SendNotificationClickEvent(const IPCNotification& aNotification,
+                                      const nsAString& aAction);
+
+  nsresult SendNotificationCloseEvent(const IPCNotification& aNotification);
 
   nsresult SendFetchEvent(nsCOMPtr<nsIInterceptedChannel> aChannel,
                           nsILoadGroup* aLoadGroup, const nsAString& aClientId,
@@ -139,6 +148,8 @@ class ServiceWorkerPrivate final : public RemoteWorkerObserver {
   void NoteStoppedControllingDocuments();
 
   void UpdateState(ServiceWorkerState aState);
+
+  void UpdateIsOnContentBlockingAllowList(bool aOnContentBlockingAllowList);
 
   nsresult GetDebugger(nsIWorkerDebugger** aResult);
 
@@ -236,6 +247,10 @@ class ServiceWorkerPrivate final : public RemoteWorkerObserver {
   void RefreshRemoteWorkerData(
       const RefPtr<ServiceWorkerRegistrationInfo>& aRegistration);
 
+  nsresult SendCookieChangeEventInternal(
+      RefPtr<ServiceWorkerRegistrationInfo>&& aRegistration,
+      ServiceWorkerCookieChangeEventOpArgs&& aArgs);
+
   nsresult SendPushEventInternal(
       RefPtr<ServiceWorkerRegistrationInfo>&& aRegistration,
       ServiceWorkerPushEventOpArgs&& aArgs);
@@ -276,6 +291,19 @@ class ServiceWorkerPrivate final : public RemoteWorkerObserver {
    protected:
     ServiceWorkerPrivate* const MOZ_NON_OWNING_REF mOwner;
     RefPtr<ServiceWorkerRegistrationInfo> mRegistration;
+  };
+
+  class PendingCookieChangeEvent final : public PendingFunctionalEvent {
+   public:
+    PendingCookieChangeEvent(
+        ServiceWorkerPrivate* aOwner,
+        RefPtr<ServiceWorkerRegistrationInfo>&& aRegistration,
+        ServiceWorkerCookieChangeEventOpArgs&& aArgs);
+
+    nsresult Send() override;
+
+   private:
+    ServiceWorkerCookieChangeEventOpArgs mArgs;
   };
 
   class PendingPushEvent final : public PendingFunctionalEvent {

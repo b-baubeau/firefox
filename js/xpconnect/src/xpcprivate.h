@@ -506,7 +506,7 @@ class XPCJSRuntime final : public mozilla::CycleCollectedJSRuntime {
   }
 
   virtual bool UsefulToMergeZones() const override;
-  void TraceNativeBlackRoots(JSTracer* trc) override;
+  void TraceAdditionalNativeBlackRoots(JSTracer* trc) override;
   void TraceAdditionalNativeGrayRoots(JSTracer* aTracer) override;
   void TraverseAdditionalNativeRoots(
       nsCycleCollectionNoteRootCallback& cb) override;
@@ -2097,7 +2097,7 @@ class XPCVariant : public nsIVariant {
 
   // We #define and iid so that out module local code can use QI to detect
   // if a given nsIVariant is in fact an XPCVariant.
-  NS_DECLARE_STATIC_IID_ACCESSOR(XPCVARIANT_IID)
+  NS_INLINE_DECL_STATIC_IID(XPCVARIANT_IID)
 
   static already_AddRefed<XPCVariant> newVariant(JSContext* cx,
                                                  const JS::Value& aJSVal);
@@ -2147,8 +2147,6 @@ class XPCVariant : public nsIVariant {
   JS::Heap<JS::Value> mJSVal;
   bool mReturnRawObject;
 };
-
-NS_DEFINE_STATIC_IID_ACCESSOR(XPCVariant, XPCVARIANT_IID)
 
 /***************************************************************************/
 // Utilities
@@ -2214,6 +2212,9 @@ struct GlobalProperties {
   bool Selection : 1;
   bool TextDecoder : 1;
   bool TextEncoder : 1;
+  bool TrustedHTML : 1;
+  bool TrustedScript : 1;
+  bool TrustedScriptURL : 1;
   bool URL : 1;
   bool URLSearchParams : 1;
   bool XMLHttpRequest : 1;
@@ -2289,7 +2290,8 @@ class MOZ_STACK_CLASS SandboxOptions : public OptionsBase {
         discardSource(false),
         metadata(cx),
         userContextId(0),
-        originAttributes(cx) {}
+        originAttributes(cx),
+        alwaysUseFdlibm(false) {}
 
   virtual bool Parse() override;
 
@@ -2312,6 +2314,7 @@ class MOZ_STACK_CLASS SandboxOptions : public OptionsBase {
   JS::RootedValue metadata;
   uint32_t userContextId;
   JS::RootedObject originAttributes;
+  bool alwaysUseFdlibm;
 
  protected:
   bool ParseGlobalProperties();
@@ -2445,6 +2448,14 @@ nsresult GetSandboxMetadata(JSContext* cx, JS::HandleObject sandboxArg,
 [[nodiscard]] nsresult SetSandboxMetadata(JSContext* cx,
                                           JS::HandleObject sandboxArg,
                                           JS::HandleValue metadata);
+
+[[nodiscard]] nsresult SetSandboxLocaleOverride(JSContext* cx,
+                                                JS::HandleObject sandboxArg,
+                                                const char* locale);
+
+[[nodiscard]] nsresult SetSandboxTimezoneOverride(JSContext* cx,
+                                                  JS::HandleObject sandboxArg,
+                                                  const char* timezone);
 
 bool CreateObjectIn(JSContext* cx, JS::HandleValue vobj,
                     CreateObjectInOptions& options,

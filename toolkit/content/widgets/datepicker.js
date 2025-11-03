@@ -36,6 +36,10 @@ function DatePicker(context) {
      *         }
      */
     init(props = {}) {
+      if (props.type == "time") {
+        return;
+      }
+      this.context.root.hidden = false;
       this.props = props;
       this._setDefaultState();
       this._createComponents();
@@ -99,7 +103,9 @@ function DatePicker(context) {
           });
           this._update();
           this._dispatchState();
-          this._closePopup();
+          if (this.props.type !== "datetime-local") {
+            this._closePopup();
+          }
         },
         setMonthByOffset: offset => {
           dateKeeper.setMonthByOffset(offset);
@@ -373,7 +379,9 @@ function DatePicker(context) {
     handleMessage(event) {
       switch (event.data.name) {
         case "PickerSetValue": {
-          this.set(event.data.detail);
+          if (!this.context.root.hidden) {
+            this.set(event.data.detail);
+          }
           break;
         }
         case "PickerInit": {
@@ -601,3 +609,20 @@ function DatePicker(context) {
     },
   };
 }
+
+document.addEventListener("DOMContentLoaded", () => {
+  // Create a DatePicker instance and prepare to be initialized
+  // by the "PickerInit" message.
+  const root = document.getElementById("date-picker");
+  new DatePicker({
+    root,
+    monthYearNav: root.querySelector(".month-year-nav"),
+    monthYear: root.querySelector(".month-year"),
+    monthYearView: root.querySelector(".month-year-view"),
+    buttonPrev: root.querySelector(".prev"),
+    buttonNext: root.querySelector(".next"),
+    weekHeader: root.querySelector(".week-header"),
+    daysView: root.querySelector(".days-view"),
+    buttonClear: document.getElementById("clear-button"),
+  });
+});

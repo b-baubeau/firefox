@@ -40,15 +40,23 @@ import { SyncDisconnect } from "resource://services-sync/SyncDisconnect.sys.mjs"
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  CryptoUtils: "resource://services-crypto/utils.sys.mjs",
+  CryptoUtils: "moz-src:///services/crypto/modules/utils.sys.mjs",
   FxAccountsPairingFlow: "resource://gre/modules/FxAccountsPairing.sys.mjs",
   FxAccountsStorageManagerCanStoreField:
     "resource://gre/modules/FxAccountsStorage.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
-  SelectableProfileService:
-    "resource:///modules/profiles/SelectableProfileService.sys.mjs",
   Weave: "resource://services-sync/main.sys.mjs",
   WebChannel: "resource://gre/modules/WebChannel.sys.mjs",
+});
+ChromeUtils.defineLazyGetter(lazy, "SelectableProfileService", () => {
+  try {
+    // Only available in Firefox.
+    return ChromeUtils.importESModule(
+      "resource:///modules/profiles/SelectableProfileService.sys.mjs"
+    ).SelectableProfileService;
+  } catch (ex) {
+    return null;
+  }
 });
 ChromeUtils.defineLazyGetter(lazy, "fxAccounts", () => {
   return ChromeUtils.importESModule(
@@ -90,12 +98,6 @@ XPCOMUtils.defineLazyPreferenceGetter(
   false
 );
 
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "browserProfilesEnabled",
-  "browser.profiles.enabled",
-  false
-);
 XPCOMUtils.defineLazyPreferenceGetter(
   lazy,
   "allowSyncMerge",
@@ -281,19 +283,31 @@ FxAccountsWebChannel.prototype = {
         break;
       case COMMAND_LOGIN:
         await this._helpers.login(data);
+        await this._channel.send(
+          { command, messageId: message.messageId, data: { ok: true } },
+          sendingContext
+        );
         break;
       case COMMAND_OAUTH:
         await this._helpers.oauthLogin(data);
+        await this._channel.send(
+          { command, messageId: message.messageId, data: { ok: true } },
+          sendingContext
+        );
         break;
       case COMMAND_LOGOUT:
       case COMMAND_DELETE:
         await this._helpers.logout(data.uid);
+        await this._channel.send(
+          { command, messageId: message.messageId, data: { ok: true } },
+          sendingContext
+        );
         break;
       case COMMAND_CAN_LINK_ACCOUNT:
         {
           let response = { command, messageId: message.messageId };
           // If browser profiles are not enabled, then we use the old merge sync dialog
-          if (!lazy.browserProfilesEnabled) {
+          if (!lazy.SelectableProfileService?.isEnabled) {
             response.data = { ok: this._helpers.shouldAllowRelink(data.email) };
             this._channel.send(response, sendingContext);
             break;
@@ -335,33 +349,37 @@ FxAccountsWebChannel.prototype = {
         break;
       case COMMAND_SYNC_PREFERENCES:
         this._helpers.openSyncPreferences(browser, data.entryPoint);
+        this._channel.send(
+          { command, messageId: message.messageId, data: { ok: true } },
+          sendingContext
+        );
         break;
       case COMMAND_PAIR_PREFERENCES:
         if (lazy.pairingEnabled) {
-          let window = browser.ownerGlobal;
-          // We should close the FxA tab after we open our pref page
-          let selectedTab = window.gBrowser.selectedTab;
-          window.switchToTabHavingURI(
-            "about:preferences?action=pair#sync",
-            true,
-            {
-              ignoreQueryString: true,
-              replaceQueryString: true,
-              adoptIntoActiveWindow: true,
-              ignoreFragment: "whenComparing",
-              triggeringPrincipal:
-                Services.scriptSecurityManager.getSystemPrincipal(),
-            }
+          let win = browser.ownerGlobal;
+          this._channel.send(
+            { command, messageId: message.messageId, data: { ok: true } },
+            sendingContext
           );
-          // close the tab
-          window.gBrowser.removeTab(selectedTab);
+          win.openTrustedLinkIn(
+            "about:preferences?action=pair#sync",
+            "current"
+          );
         }
         break;
       case COMMAND_FIREFOX_VIEW:
         this._helpers.openFirefoxView(browser, data.entryPoint);
+        this._channel.send(
+          { command, messageId: message.messageId, data: { ok: true } },
+          sendingContext
+        );
         break;
       case COMMAND_CHANGE_PASSWORD:
         await this._helpers.changePassword(data);
+        await this._channel.send(
+          { command, messageId: message.messageId, data: { ok: true } },
+          sendingContext
+        );
         break;
       case COMMAND_FXA_STATUS:
         log.debug("fxa_status received");
@@ -403,11 +421,18 @@ FxAccountsWebChannel.prototype = {
           );
         });
         break;
-      default:
-        log.warn("Unrecognized FxAccountsWebChannel command", command);
+      default: {
+        let errorMessage = "Unrecognized FxAccountsWebChannel command";
+        log.warn(errorMessage, command);
+        this._channel.send({
+          command,
+          messageId: message.messageId,
+          data: { error: errorMessage },
+        });
         // As a safety measure we also terminate any pending FxA pairing flow.
         lazy.FxAccountsPairingFlow.finalizeAll();
         break;
+      }
     }
   },
 
@@ -771,11 +796,8 @@ FxAccountsWebChannelHelpers.prototype = {
     // with FxA as part of a Sync flow should work all the time. If
     // Sync is broken in PB mode, users will think Firefox is broken.
     // See https://bugzilla.mozilla.org/show_bug.cgi?id=1323853
-    //
-    // XXX - This hard-coded context seems bad?
     let pb = this.isPrivateBrowsingMode(sendingContext);
-    let ok =
-      !pb || service === "sync" || context === "fx_desktop_v3" || isPairing;
+    let ok = !pb || service === "sync" || isPairing;
     log.debug(
       `fxa status ok=${ok} - private=${pb}, service=${service}, context=${context}, pairing=${isPairing}`
     );
@@ -953,9 +975,9 @@ FxAccountsWebChannelHelpers.prototype = {
    */
   async _getProfileAssociatedWithAcct(acctEmail) {
     let profiles = await this._getAllProfiles();
-    let currentProfile = await this._getCurrentProfileName();
+    let currentProfileName = await this._getCurrentProfileName();
     for (let profile of profiles) {
-      if (profile.name === currentProfile.name) {
+      if (profile.name === currentProfileName) {
         continue; // Skip current profile
       }
 
@@ -1224,7 +1246,7 @@ FxAccountsWebChannelHelpers.prototype = {
   ) {
     let variant;
 
-    if (!lazy.browserProfilesEnabled) {
+    if (!lazy.SelectableProfileService?.isEnabled) {
       // Old merge dialog
       variant = "old-merge";
     } else if (isAccountLoggedIntoAnotherProfile) {

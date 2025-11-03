@@ -6,57 +6,64 @@
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
-  AppProvidedSearchEngine:
-    "resource://gre/modules/AppProvidedSearchEngine.sys.mjs",
-  AddonSearchEngine: "resource://gre/modules/AddonSearchEngine.sys.mjs",
+  AppProvidedConfigEngine:
+    "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
+  AddonSearchEngine:
+    "moz-src:///toolkit/components/search/AddonSearchEngine.sys.mjs",
+  BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
+  ConfigSearchEngine:
+    "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
   IgnoreLists: "resource://gre/modules/IgnoreLists.sys.mjs",
   loadAndParseOpenSearchEngine:
-    "resource://gre/modules/OpenSearchLoader.sys.mjs",
-  NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
-  OpenSearchEngine: "resource://gre/modules/OpenSearchEngine.sys.mjs",
-  PolicySearchEngine: "resource://gre/modules/PolicySearchEngine.sys.mjs",
+    "moz-src:///toolkit/components/search/OpenSearchLoader.sys.mjs",
+  OpenSearchEngine:
+    "moz-src:///toolkit/components/search/OpenSearchEngine.sys.mjs",
+  PolicySearchEngine:
+    "moz-src:///toolkit/components/search/PolicySearchEngine.sys.mjs",
   Region: "resource://gre/modules/Region.sys.mjs",
   RemoteSettings: "resource://services-settings/remote-settings.sys.mjs",
-  SearchEngine: "resource://gre/modules/SearchEngine.sys.mjs",
-  SearchEngineSelector: "resource://gre/modules/SearchEngineSelector.sys.mjs",
-  SearchSettings: "resource://gre/modules/SearchSettings.sys.mjs",
-  SearchStaticData: "resource://gre/modules/SearchStaticData.sys.mjs",
-  SearchUtils: "resource://gre/modules/SearchUtils.sys.mjs",
-  UserInstalledAppEngine:
-    "resource://gre/modules/AppProvidedSearchEngine.sys.mjs",
-  UserSearchEngine: "resource://gre/modules/UserSearchEngine.sys.mjs",
+  SearchEngine: "moz-src:///toolkit/components/search/SearchEngine.sys.mjs",
+  SearchEngineSelector:
+    "moz-src:///toolkit/components/search/SearchEngineSelector.sys.mjs",
+  SearchSettings: "moz-src:///toolkit/components/search/SearchSettings.sys.mjs",
+  SearchStaticData:
+    "moz-src:///toolkit/components/search/SearchStaticData.sys.mjs",
+  SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
+  UserInstalledConfigEngine:
+    "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
+  UserSearchEngine:
+    "moz-src:///toolkit/components/search/UserSearchEngine.sys.mjs",
+  logConsole: () =>
+    console.createInstance({
+      prefix: "SearchService",
+      maxLogLevel: lazy.SearchUtils.loggingEnabled ? "Debug" : "Warn",
+    }),
+  timerManager: {
+    service: "@mozilla.org/updates/timer-manager;1",
+    iid: Ci.nsIUpdateTimerManager,
+  },
+  idleService: {
+    service: "@mozilla.org/widget/useridleservice;1",
+    iid: Ci.nsIUserIdleService,
+  },
+  defaultOverrideAllowlist: () => {
+    return new SearchDefaultOverrideAllowlistHandler();
+  },
 });
-
-ChromeUtils.defineLazyGetter(lazy, "logConsole", () => {
-  return console.createInstance({
-    prefix: "SearchService",
-    maxLogLevel: lazy.SearchUtils.loggingEnabled ? "Debug" : "Warn",
-  });
-});
-
-XPCOMUtils.defineLazyServiceGetter(
-  lazy,
-  "timerManager",
-  "@mozilla.org/updates/timer-manager;1",
-  "nsIUpdateTimerManager"
-);
 
 /**
- * @typedef {import("SearchEngineSelector.sys.mjs").RefinedConfig} RefinedConfig
+ * @import {AddonSearchEngine} from "AddonSearchEngine.sys.mjs"
+ * @import {OpenSearchEngine} from "OpenSearchEngine.sys.mjs"
+ * @import {SearchEngine} from "SearchEngine.sys.mjs"
+ * @import {SearchEngineSelector} from "SearchEngineSelector.sys.mjs"
+ * @import {
+ *   RefinedSearchConfig,
+ *   SearchEngineDefinition,
+ * } from "../uniffi-bindgen-gecko-js/components/generated/RustSearch.sys.mjs";
+ * @import {UserSearchEngine, FormInfo} from "UserSearchEngine.sys.mjs"
  */
-
-/**
- * A reference to the handler for the default override allowlist.
- *
- * @type {SearchDefaultOverrideAllowlistHandler}
- */
-ChromeUtils.defineLazyGetter(lazy, "defaultOverrideAllowlist", () => {
-  return new SearchDefaultOverrideAllowlistHandler();
-});
 
 const TOPIC_LOCALES_CHANGE = "intl:app-locales-changed";
 const QUIT_APPLICATION_TOPIC = "quit-application";
@@ -119,13 +126,27 @@ const REASON_CHANGE_MAP = new Map([
   [Ci.nsISearchService.CHANGE_REASON_UITOUR, "uitour"],
   // The engine updated.
   [Ci.nsISearchService.CHANGE_REASON_ENGINE_UPDATE, "engine-update"],
+  // When the private default UI is enabled (e.g. via toggling the preference
+  // when an experiment is run).
+  [
+    Ci.nsISearchService.CHANGE_REASON_USER_PRIVATE_PREF_ENABLED,
+    "user_private_pref_enabled",
+  ],
+  // An update to the search engine ignore list caused a change of default.
+  [Ci.nsISearchService.CHANGE_REASON_ENGINE_IGNORE_LIST_UPDATED, "ignore-list"],
+  // There was no default engine in the settings or it was hidden, so we found
+  // a new default engine.
+  [
+    Ci.nsISearchService.CHANGE_REASON_NO_EXISTING_DEFAULT_ENGINE,
+    "no-existing-default",
+  ],
 ]);
 
 /**
  * The ParseSubmissionResult contains getter methods that return attributes
  * about the parsed submission url.
  *
- * @implements {nsIParseSubmissionResult}
+ * @implements {nsISearchParseSubmissionResult}
  */
 class ParseSubmissionResult {
   constructor(engine, terms, termsParameterName) {
@@ -185,12 +206,7 @@ const gEmptyParseSubmissionResult = Object.freeze(
  */
 export class SearchService {
   constructor() {
-    // this._engines is prefixed with _ rather than # because it is called from
-    // a test.
-    this._engines = new Map();
     this._settings = new lazy.SearchSettings(this);
-
-    this.#defineLazyPreferenceGetters();
   }
 
   classID = Components.ID("{7319788a-fe93-4db3-9f39-818cf08f4256}");
@@ -200,25 +216,9 @@ export class SearchService {
     return this._getEngineDefault(false);
   }
 
-  set defaultEngine(newEngine) {
-    this.#ensureInitialized();
-    this.#setEngineDefault(false, newEngine);
-  }
-
   get defaultPrivateEngine() {
     this.#ensureInitialized();
     return this._getEngineDefault(this.#separatePrivateDefault);
-  }
-
-  set defaultPrivateEngine(newEngine) {
-    this.#ensureInitialized();
-    if (!this._separatePrivateDefaultPrefValue) {
-      Services.prefs.setBoolPref(
-        lazy.SearchUtils.BROWSER_SEARCH_PREF + "separatePrivateDefault",
-        true
-      );
-    }
-    this.#setEngineDefault(this.#separatePrivateDefault, newEngine);
   }
 
   async getDefault() {
@@ -226,9 +226,9 @@ export class SearchService {
     return this.defaultEngine;
   }
 
-  async setDefault(engine, changeSource) {
+  async setDefault(engine, changeReason) {
     await this.init();
-    this.#setEngineDefault(false, engine, changeSource);
+    this.#setEngineDefault(false, engine, changeReason);
   }
 
   async getDefaultPrivate() {
@@ -236,15 +236,15 @@ export class SearchService {
     return this.defaultPrivateEngine;
   }
 
-  async setDefaultPrivate(engine, changeSource) {
+  async setDefaultPrivate(engine, changeReason) {
     await this.init();
-    if (!this._separatePrivateDefaultPrefValue) {
+    if (!this.#lazyPrefs.separatePrivateDefaultPrefValue) {
       Services.prefs.setBoolPref(
         lazy.SearchUtils.BROWSER_SEARCH_PREF + "separatePrivateDefault",
         true
       );
     }
-    this.#setEngineDefault(this.#separatePrivateDefault, engine, changeSource);
+    this.#setEngineDefault(this.#separatePrivateDefault, engine, changeReason);
   }
 
   /**
@@ -316,19 +316,29 @@ export class SearchService {
   }
 
   getDefaultEngineInfo() {
-    let [telemetryId, defaultSearchEngineData] = this.#getEngineInfo(
-      this.defaultEngine
-    );
+    let engineInfo = this.#getEngineInfo(this.defaultEngine);
     const result = {
-      defaultSearchEngine: telemetryId,
-      defaultSearchEngineData,
+      defaultSearchEngine: engineInfo.telemetryId,
+      defaultSearchEngineData: {
+        loadPath: engineInfo.loadPath,
+        name: engineInfo.name,
+      },
     };
+    if (engineInfo.submissionURL) {
+      result.defaultSearchEngineData.submissionURL = engineInfo.submissionURL;
+    }
 
     if (this.#separatePrivateDefault) {
-      let [privateTelemetryId, defaultPrivateSearchEngineData] =
-        this.#getEngineInfo(this.defaultPrivateEngine);
-      result.defaultPrivateSearchEngine = privateTelemetryId;
-      result.defaultPrivateSearchEngineData = defaultPrivateSearchEngineData;
+      let privateEngineInfo = this.#getEngineInfo(this.defaultPrivateEngine);
+      result.defaultPrivateSearchEngine = privateEngineInfo.telemetryId;
+      result.defaultPrivateSearchEngineData = {
+        loadPath: privateEngineInfo.loadPath,
+        name: privateEngineInfo.name,
+      };
+      if (privateEngineInfo.submissionURL) {
+        result.defaultPrivateSearchEngineData.submissionURL =
+          privateEngineInfo.submissionURL;
+      }
     }
 
     return result;
@@ -342,7 +352,7 @@ export class SearchService {
    *
    * @param {string} engineName
    *   The name of the engine.
-   * @returns {SearchEngine}
+   * @returns {?SearchEngine}
    *   The associated engine if found, null otherwise.
    */
   getEngineByName(engineName) {
@@ -355,7 +365,7 @@ export class SearchService {
    *
    * @param {string} engineName
    *   The name of the engine.
-   * @returns {SearchEngine}
+   * @returns {?SearchEngine}
    *   The associated engine if found, null otherwise.
    */
   #getEngineByName(engineName) {
@@ -373,7 +383,7 @@ export class SearchService {
    *
    * @param {string} engineId
    *   The id of the engine.
-   * @returns {SearchEngine}
+   * @returns {?SearchEngine}
    *   The associated engine if found, null otherwise.
    */
   getEngineById(engineId) {
@@ -381,11 +391,24 @@ export class SearchService {
     return this._engines.get(engineId) || null;
   }
 
+  /**
+   * Returns the first search engine matching the provided alias
+   * (case-insensitive).
+   *
+   * @param {string} alias
+   *  The alias to look for.
+   * @returns {Promise<?SearchEngine>}
+   *  The first search engine matching the alias or null.
+   */
   async getEngineByAlias(alias) {
     await this.init();
-    for (var engine of this._engines.values()) {
-      if (engine && engine.aliases.includes(alias)) {
-        return engine;
+    alias = alias.toLocaleLowerCase();
+
+    for (let engine of this._engines.values()) {
+      for (let engineAlias of engine.aliases) {
+        if (engineAlias.toLocaleLowerCase() == alias) {
+          return engine;
+        }
       }
     }
     return null;
@@ -398,7 +421,7 @@ export class SearchService {
   }
 
   async getVisibleEngines() {
-    await this.init(true);
+    await this.init();
     lazy.logConsole.debug("getVisibleEngines: getting all visible engines");
     return this.#sortedVisibleEngines;
   }
@@ -424,7 +447,7 @@ export class SearchService {
     let config =
       await this.#engineSelector.findContextualSearchEngineByHost(host);
     if (config) {
-      return new lazy.UserInstalledAppEngine({ config, settings });
+      return new lazy.UserInstalledConfigEngine({ config, settings });
     }
     return null;
   }
@@ -506,16 +529,25 @@ export class SearchService {
     }
   }
 
-  // Test-only function to set SearchService initialization status
+  /**
+   * Test-only function to set SearchService initialization status
+   */
   forceInitializationStatusForTests(status) {
     this.#initializationStatus = status;
+  }
+
+  /**
+   * Test-only function
+   */
+  forceCurrentEngineToBeNull() {
+    this.#currentEngine = null;
   }
 
   /**
    * Test only variable to indicate an error should occur during
    * search service initialization.
    *
-   * @type {string}
+   * @type {{type : string, message: string}}
    */
   errorToThrowInTest = { type: null, message: null };
 
@@ -530,24 +562,44 @@ export class SearchService {
   resetToAppDefaultEngine() {
     let appDefaultEngine = this.appDefaultEngine;
     appDefaultEngine.hidden = false;
-    this.defaultEngine = appDefaultEngine;
+    this.#setEngineDefault(
+      false,
+      appDefaultEngine,
+      Ci.nsISearchService.CHANGE_REASON_USER
+    );
 
     let appPrivateDefaultEngine = this.appPrivateDefaultEngine;
     appPrivateDefaultEngine.hidden = false;
-    this.defaultPrivateEngine = appPrivateDefaultEngine;
+    this.#setEngineDefault(
+      true,
+      appPrivateDefaultEngine,
+      Ci.nsISearchService.CHANGE_REASON_USER
+    );
   }
 
+  /**
+   * Allows the add-on manager to discover if a WebExtension based search engine
+   * may change the default to a config search engine.
+   * If that WebExtension is on the allow list, then it will override the
+   * built-in engine's urls and parameters.
+   *
+   *  @param {object} extension
+   *   The extension to load from.
+   *  @returns {Promise<{canChangeToConfigEngine: boolean, canInstallEngine: boolean}>}
+   *   canChangeToConfigEngine: indicates if the WebExtension engine may set the
+   *     already installed config search engine as default.
+   *   canInstallEngine: indicates if the WebExtension engine may be installed.
+   */
   async maybeSetAndOverrideDefault(extension) {
     let searchProvider =
       extension.manifest.chrome_settings_overrides.search_provider;
     let engine = this.getEngineByName(searchProvider.name);
-    if (!engine || !engine.isAppProvided || engine.hidden) {
-      // If the engine is not application provided, then we shouldn't simply
-      // set default to it.
-      // If the engine is application provided, but hidden, then we don't
+    if (!engine || !engine.isConfigEngine || engine.hidden) {
+      // We should only default to config engines.
+      // If the engine is a hidden config engine, then we don't
       // switch to it, nor do we try to install it.
       return {
-        canChangeToAppProvided: false,
+        canChangeToConfigEngine: false,
         canInstallEngine: !engine?.hidden,
       };
     }
@@ -559,7 +611,7 @@ export class SearchService {
       // Don't allow an extension to set the default if it is already the default.
       if (this.defaultEngine.name == searchProvider.name) {
         return {
-          canChangeToAppProvided: false,
+          canChangeToConfigEngine: false,
           canInstallEngine: false,
         };
       }
@@ -567,24 +619,24 @@ export class SearchService {
         !(await lazy.defaultOverrideAllowlist.canOverride(extension, engine.id))
       ) {
         lazy.logConsole.debug(
-          "Allowing default engine to be set to app-provided.",
+          "Allowing default engine to be set to config engine.",
           extension.id
         );
         // We don't allow overriding the engine in this case, but we can allow
         // the extension to change the default engine.
         return {
-          canChangeToAppProvided: true,
+          canChangeToConfigEngine: true,
           canInstallEngine: false,
         };
       }
       // We're ok to override.
       engine.overrideWithEngine({ extension });
       lazy.logConsole.debug(
-        "Allowing default engine to be set to app-provided and overridden.",
+        "Allowing default engine to be set to config engine and overridden.",
         extension.id
       );
       return {
-        canChangeToAppProvided: true,
+        canChangeToConfigEngine: true,
         canInstallEngine: false,
       };
     }
@@ -599,13 +651,13 @@ export class SearchService {
         extension.id
       );
       return {
-        canChangeToAppProvided: true,
+        canChangeToConfigEngine: true,
         canInstallEngine: false,
       };
     }
 
     return {
-      canChangeToAppProvided: false,
+      canChangeToConfigEngine: false,
       canInstallEngine: false,
     };
   }
@@ -628,21 +680,18 @@ export class SearchService {
   /**
    * Adds a search engine that is specified by the user.
    *
-   * @param {string} name
-   *   The name of the search engine
-   * @param {string} url
-   *   The url that the search engine uses for searches
-   * @param {string} alias
-   *   An alias for the search engine
+   * @param {FormInfo} formInfo
+   *   General information about the search engine.
+   * @returns {Promise<UserSearchEngine>}
+   *   The generated search engine object.
    */
-  async addUserEngine(name, url, alias) {
+  async addUserEngine(formInfo) {
     await this.init();
 
-    let newEngine = new lazy.UserSearchEngine({
-      details: { name, url, alias },
-    });
-    lazy.logConsole.debug(`Adding ${newEngine.name}`);
+    let newEngine = new lazy.UserSearchEngine({ formInfo });
+    lazy.logConsole.debug(`Adding ${formInfo.name}`);
     this.#addEngineToStore(newEngine);
+    return newEngine;
   }
 
   async addSearchEngine(engine) {
@@ -729,11 +778,14 @@ export class SearchService {
 
     lazy.logConsole.debug("removeWebExtensionEngine:", id);
     for (let engine of this.#getEnginesByExtensionID(id)) {
-      await this.removeEngine(engine);
+      await this.removeEngine(
+        engine,
+        Ci.nsISearchService.CHANGE_REASON_ADDON_UNINSTALL
+      );
     }
   }
 
-  async removeEngine(engine) {
+  async removeEngine(engine, changeReason) {
     await this.init();
     if (!engine) {
       throw Components.Exception(
@@ -756,12 +808,15 @@ export class SearchService {
       );
     }
 
-    engineToRemove.pendingRemoval = true;
+    this.#enginesPendingRemoval.add(engineToRemove);
 
     if (engineToRemove == this.defaultEngine) {
-      this.#findAndSetNewDefaultEngine({
-        privateMode: false,
-      });
+      this.#findAndSetNewDefaultEngine(
+        {
+          privateMode: false,
+        },
+        changeReason
+      );
     }
 
     // Bug 1575649 - We can't just check the default private engine here when
@@ -773,17 +828,22 @@ export class SearchService {
       this.#separatePrivateDefault &&
       engineToRemove == this.defaultPrivateEngine
     ) {
-      this.#findAndSetNewDefaultEngine({
-        privateMode: true,
-      });
+      this.#findAndSetNewDefaultEngine(
+        {
+          privateMode: true,
+        },
+        changeReason
+      );
     }
 
-    if (engineToRemove.inMemory) {
+    let userInstalled =
+      engineToRemove instanceof lazy.UserInstalledConfigEngine;
+    if (engineToRemove.inMemory && !userInstalled) {
       // Just hide it (the "hidden" setter will notify) and remove its alias to
       // avoid future conflicts with other engines.
       engineToRemove.hidden = true;
       engineToRemove.alias = null;
-      engineToRemove.pendingRemoval = false;
+      this.#enginesPendingRemoval.delete(engineToRemove);
     } else {
       // Remove the engine file from disk if we had a legacy file in the profile.
       if (engineToRemove._filePath) {
@@ -794,8 +854,17 @@ export class SearchService {
         }
         engineToRemove._filePath = null;
       }
-      this.#internalRemoveEngine(engineToRemove);
 
+      if (userInstalled) {
+        // If the engine is a user installed config engine,
+        // reset its seen counter so it can be added again.
+        let seenEngines =
+          this._settings.getMetaDataAttribute(ENGINES_SEEN_KEY) ?? {};
+        delete seenEngines[engineToRemove._loadPath];
+        this._settings.setMetaDataAttribute(ENGINES_SEEN_KEY, seenEngines);
+      }
+
+      this.#internalRemoveEngine(engineToRemove);
       // Since we removed an engine, we may need to update the preferences.
       if (!this.#dontSetUseSavedOrder) {
         this.#saveSortedEngineList();
@@ -976,6 +1045,13 @@ export class SearchService {
   }
 
   /**
+   * Whether to display the "Search in Private Window" result in the urlbar.
+   */
+  get separatePrivateDefaultUrlbarResultEnabled() {
+    return this.#lazyPrefs.separatePrivateDefaultUrlbarResultEnabled;
+  }
+
+  /**
    * This is a nsITimerCallback for the timerManager notification that is
    * registered for handling updates to search engines. Only OpenSearch engines
    * have these updates and hence, only those are handled here.
@@ -992,9 +1068,12 @@ export class SearchService {
     }
   }
 
-  #currentEngine;
-  #currentPrivateEngine;
-  #queuedIdle;
+  /** @type {?SearchEngine} */
+  #currentEngine = null;
+  /** @type {?SearchEngine} */
+  #currentPrivateEngine = null;
+  /** @type {boolean} */
+  #queuedIdle = false;
 
   /**
    * A deferred promise that is resolved when initialization has finished.
@@ -1002,7 +1081,7 @@ export class SearchService {
    * Resolved when initalization has successfully finished, and rejected if it
    * has failed.
    *
-   * @type {Promise}
+   * @type {PromiseWithResolvers}
    */
   #initDeferredPromise = Promise.withResolvers();
 
@@ -1048,7 +1127,7 @@ export class SearchService {
    * Various search engines may be ignored if their submission urls contain a
    * string that is in the list. The list is controlled via remote settings.
    *
-   * @type {Array}
+   * @type {string[]}
    */
   #submissionURLIgnoreList = [];
 
@@ -1056,21 +1135,22 @@ export class SearchService {
    * Various search engines may be ignored if their load path is contained
    * in this list. The list is controlled via remote settings.
    *
-   * @type {Array}
+   * @type {string[]}
    */
   #loadPathIgnoreList = [];
 
   /**
    * A map of engine identifiers to `SearchEngine`.
+   * It is prefixed with _ rather than # because it is accessed in tests.
    *
-   * @type {Map<string, object>|null}
+   * @type {Map<string, SearchEngine>}
    */
-  _engines = null;
+  _engines = new Map();
 
   /**
-   * An array of engine short names sorted into display order.
+   * Cache for this.#sortedEngines.
    *
-   * @type {Array}
+   * @type {SearchEngine[]}
    */
   _cachedSortedEngines = null;
 
@@ -1083,7 +1163,7 @@ export class SearchService {
   #dontSetUseSavedOrder = false;
 
   /**
-   * An object containing the id of the AppProvidedSearchEngine for the default
+   * An object containing the id of the AppProvidedConfigEngine for the default
    * engine, as suggested by the configuration.
    *
    * This is prefixed with _ rather than # because it is
@@ -1094,7 +1174,7 @@ export class SearchService {
   _searchDefault = null;
 
   /**
-   * An object containing the id of the AppProvidedSearchEngine for the default
+   * An object containing the id of the AppProvidedConfigEngine for the default
    * engine for private browsing mode, as suggested by the configuration.
    *
    * @type {object}
@@ -1132,7 +1212,7 @@ export class SearchService {
    * Used in #parseSubmissionMap
    *
    * @typedef {object} submissionMapEntry
-   * @property {nsISearchEngine} engine
+   * @property {SearchEngine} engine
    *   The search engine.
    * @property {string} termsParameterName
    *   The search term parameter name.
@@ -1164,6 +1244,18 @@ export class SearchService {
    */
   #openSearchUpdateTimerStarted = false;
 
+  /**
+   * Keeps track of engines that are about to be removed.
+   *
+   * @type {WeakSet<SearchEngine>}
+   */
+  #enginesPendingRemoval = new WeakSet();
+
+  /**
+   * An array of search engines sorted into display order.
+   *
+   * @type {SearchEngine[]}
+   */
   get #sortedEngines() {
     if (!this._cachedSortedEngines) {
       return this.#buildSortedEngineList();
@@ -1179,37 +1271,53 @@ export class SearchService {
    */
   get #separatePrivateDefault() {
     return (
-      this._separatePrivateDefaultPrefValue &&
-      this._separatePrivateDefaultEnabledPrefValue
+      this.#lazyPrefs.separatePrivateDefaultPrefValue &&
+      this.#lazyPrefs.separatePrivateDefaultEnabledPrefValue
     );
   }
 
+  /**
+   * Returns an array of addon search engines with a particular
+   * extension ID.
+   *
+   * @param {string} extensionID
+   * @returns {AddonSearchEngine[]}
+   */
   #getEnginesByExtensionID(extensionID) {
     lazy.logConsole.debug(
       "getEnginesByExtensionID: getting all engines for",
       extensionID
     );
-    var engines = this.#sortedEngines.filter(function (engine) {
-      return engine._extensionID == extensionID;
-    });
-    return engines;
+
+    /**
+     * @param {SearchEngine} engine
+     * @returns {engine is AddonSearchEngine}
+     */
+    function isAddonEngine(engine) {
+      return (
+        engine instanceof lazy.AddonSearchEngine &&
+        engine._extensionID == extensionID
+      );
+    }
+
+    return this.#sortedEngines.filter(isAddonEngine);
   }
 
   /**
-   * Returns the engine associated with the WebExtension details.
+   * Returns the engine associated with the WebExtension details,
+   * or null if no engine matched.
    *
    * @param {object} details
    *   Details of the WebExtension.
    * @param {string} details.id
    *   The WebExtension ID
-   * @param {string} details.locale
-   *   The WebExtension locale
-   * @returns {nsISearchEngine|null}
-   *   The found engine, or null if no engine matched.
    */
   #getEngineByWebExtensionDetails(details) {
     for (const engine of this._engines.values()) {
-      if (engine._extensionID == details.id) {
+      if (
+        engine instanceof lazy.AddonSearchEngine &&
+        engine._extensionID == details.id
+      ) {
         return engine;
       }
     }
@@ -1226,7 +1334,7 @@ export class SearchService {
    *   If true, returns the default engine for private browsing mode, otherwise
    *   the default engine for the normal mode. Note, this function does not
    *   check the "separatePrivateDefault" preference - that is up to the caller.
-   * @returns {nsISearchEngine|null}
+   * @returns {?SearchEngine}
    *   The appropriate search engine, or null if one could not be determined.
    */
   _getEngineDefault(privateMode) {
@@ -1249,7 +1357,7 @@ export class SearchService {
       engine &&
       this._settings.getVerifiedMetaDataAttribute(
         attributeName,
-        engine.isAppProvided
+        engine.isConfigEngine
       )
     ) {
       if (privateMode) {
@@ -1273,7 +1381,10 @@ export class SearchService {
       return currentEngine;
     }
     // No default in settings or it is hidden, so find the new default.
-    return this.#findAndSetNewDefaultEngine({ privateMode });
+    return this.#findAndSetNewDefaultEngine(
+      { privateMode },
+      Ci.nsISearchService.CHANGE_REASON_NO_EXISTING_DEFAULT_ENGINE
+    );
   }
 
   /**
@@ -1299,36 +1410,34 @@ export class SearchService {
     throw err;
   }
 
-  /**
-   * Define lazy preference getters for separate private default engine in
-   * private browsing mode.
-   */
-  #defineLazyPreferenceGetters() {
-    XPCOMUtils.defineLazyPreferenceGetter(
-      this,
-      "_separatePrivateDefaultPrefValue",
-      lazy.SearchUtils.BROWSER_SEARCH_PREF + "separatePrivateDefault",
-      false,
-      this.#onSeparateDefaultPrefChanged.bind(this)
-    );
-
-    XPCOMUtils.defineLazyPreferenceGetter(
-      this,
-      "_separatePrivateDefaultEnabledPrefValue",
-      lazy.SearchUtils.BROWSER_SEARCH_PREF +
-        "separatePrivateDefault.ui.enabled",
-      false,
-      this.#onSeparateDefaultPrefChanged.bind(this)
-    );
-
-    XPCOMUtils.defineLazyPreferenceGetter(
-      this,
-      "separatePrivateDefaultUrlbarResultEnabled",
-      lazy.SearchUtils.BROWSER_SEARCH_PREF +
-        "separatePrivateDefault.urlbarResult.enabled",
-      false
-    );
-  }
+  #lazyPrefs = XPCOMUtils.declareLazy({
+    separatePrivateDefaultPrefValue: {
+      pref: "browser.search.separatePrivateDefault",
+      default: false,
+      onUpdate: this.#onSeparateDefaultPrefChanged.bind(this),
+    },
+    separatePrivateDefaultEnabledPrefValue: {
+      pref: "browser.search.separatePrivateDefault.ui.enabled",
+      default: false,
+      onUpdate: this.#onSeparateDefaultPrefChanged.bind(this),
+    },
+    separatePrivateDefaultUrlbarResultEnabled: {
+      pref: "browser.search.separatePrivateDefault.urlbarResult.enabled",
+      default: false,
+      // No need to reload engines, as this only affects the Urlbar result list.
+    },
+    experimentPrefValue: {
+      pref: "browser.search.experiment",
+      default: "",
+      onUpdate: () =>
+        this._maybeReloadEngines(Ci.nsISearchService.CHANGE_REASON_EXPERIMENT),
+    },
+    suggestOhttpEnabled: {
+      pref: "browser.search.suggest.ohttp.enabled",
+      default: false,
+      onUpdate: this.#recordPreferencesTelemetry.bind(this),
+    },
+  });
 
   /**
    * This function adds observers, retrieves the search engine ignore list, and
@@ -1370,6 +1479,7 @@ export class SearchService {
     try {
       initSection = "Settings";
       this.#maybeThrowErrorInTest(initSection);
+      this.#maybeThrowErrorInTest("LoadSettingsAddonManager");
       const settings = await this._settings.get();
 
       initSection = "FetchEngines";
@@ -1378,7 +1488,6 @@ export class SearchService {
 
       initSection = "LoadEngines";
       this.#maybeThrowErrorInTest(initSection);
-      this.#maybeThrowErrorInTest("LoadSettingsAddonManager");
       await this.#loadEngines(settings, refinedConfig);
     } catch (ex) {
       if (ex.message.startsWith("Addon manager")) {
@@ -1423,13 +1532,19 @@ export class SearchService {
     }
 
     this.#initializationStatus = "success";
-    Glean.searchService.initializationStatus.success.add();
+    if (!this._settings.lastGetCorrupt) {
+      Glean.searchService.initializationStatus.success.add();
+    } else {
+      Glean.searchService.initializationStatus.settingsCorrupt.add();
+      this._showSearchSettingsResetNotificationBox(this.defaultEngine.name);
+    }
     this.#initDeferredPromise.resolve();
     this.#addObservers();
 
     Glean.searchService.startupTime.stopAndAccumulate(timerId);
 
-    this.#recordTelemetryData();
+    this.#recordDefaultEngineTelemetryData();
+    this.#recordPreferencesTelemetry();
 
     Services.obs.notifyObservers(
       null,
@@ -1448,13 +1563,6 @@ export class SearchService {
    *
    */
   #doPostInitWork() {
-    // It is possible that Nimbus could have called onUpdate before
-    // we started listening, so do a check on startup.
-    Services.tm.dispatchToMainThread(async () => {
-      await lazy.NimbusFeatures.searchConfiguration.ready();
-      this.#checkNimbusPrefs(true);
-    });
-
     this.#maybeStartOpenSearchUpdateTimer();
 
     if (this.#startupRemovedExtensions.size) {
@@ -1468,11 +1576,10 @@ export class SearchService {
         lazy.logConsole.debug("Removing delayed extension engines");
         for (let id of this.#startupRemovedExtensions) {
           for (let engine of this.#getEnginesByExtensionID(id)) {
-            // Only do this for non-application provided engines. We shouldn't
-            // ever get application provided engines removed here, but just in case.
-            if (!engine.isAppProvided) {
-              await this.removeEngine(engine);
-            }
+            await this.removeEngine(
+              engine,
+              Ci.nsISearchService.CHANGE_REASON_ADDON_UNINSTALL
+            );
           }
         }
         this.#startupRemovedExtensions.clear();
@@ -1536,7 +1643,10 @@ export class SearchService {
     let engineRemoved = false;
     for (let engine of this._engines.values()) {
       if (this.#engineMatchesIgnoreLists(engine)) {
-        await this.removeEngine(engine);
+        await this.removeEngine(
+          engine,
+          Ci.nsISearchService.CHANGE_REASON_ENGINE_IGNORE_LIST_UPDATED
+        );
         engineRemoved = true;
       }
     }
@@ -1544,14 +1654,16 @@ export class SearchService {
     // reload the engines - it is possible the settings just had one engine in it,
     // and that is now empty, so we need to load from our main list.
     if (engineRemoved && !this._engines.size) {
-      this._maybeReloadEngines().catch(console.error);
+      this._maybeReloadEngines(
+        Ci.nsISearchService.CHANGE_REASON_ENGINE_IGNORE_LIST_UPDATED
+      ).catch(console.error);
     }
   }
 
   /**
    * Determines if a given engine matches the ignorelists or not.
    *
-   * @param {Engine} engine
+   * @param {SearchEngine} engine
    *   The engine to check against the ignorelists.
    * @returns {boolean}
    *   Returns true if the engine matches a ignorelists entry.
@@ -1582,7 +1694,7 @@ export class SearchService {
 
     this.#queuedIdle = true;
 
-    this.idleService.addIdleObserver(this, RECONFIG_IDLE_TIME_SEC);
+    lazy.idleService.addIdleObserver(this, RECONFIG_IDLE_TIME_SEC);
   }
 
   /**
@@ -1647,7 +1759,7 @@ export class SearchService {
    *
    * @param {object} settings
    *   An object representing the search engine settings.
-   * @param {RefinedConfig} refinedConfig
+   * @param {RefinedSearchConfig} refinedConfig
    *   The refined search configuration for this user.
    */
   async #loadEngines(settings, refinedConfig) {
@@ -1669,8 +1781,10 @@ export class SearchService {
     // `loadEnginesFromSettings` loads the engines and their settings together.
     // If loading the settings caused the default engine to change because of an
     // override, then we don't want to show the notification box.
-    let skipDefaultChangedNotification =
-      await this.#loadEnginesFromSettings(settings);
+    let skipDefaultChangedNotification = await this.#loadEnginesFromSettings(
+      settings,
+      refinedConfig.engines
+    );
 
     // If #loadEnginesFromSettings changed the default engine, then we don't
     // need to call #checkOpenSearchOverrides as we know that the overrides have
@@ -1801,7 +1915,7 @@ export class SearchService {
    * Loads engines as specified by the configuration. We only expect
    * configured engines here, user engines should not be listed.
    *
-   * @param {Array} engineConfigs
+   * @param {SearchEngineDefinition[]} engineConfigs
    *   An array of engines configurations based on the schema.
    * @param {object} [settings]
    *   The saved settings for the user.
@@ -1810,7 +1924,7 @@ export class SearchService {
     lazy.logConsole.debug("#loadEnginesFromConfig");
     for (let config of engineConfigs) {
       try {
-        let engine = new lazy.AppProvidedSearchEngine({ config, settings });
+        let engine = new lazy.AppProvidedConfigEngine({ config, settings });
         this.#addEngineToStore(engine);
       } catch (ex) {
         console.error(
@@ -1867,7 +1981,7 @@ export class SearchService {
    *
    * @param {object} settings
    *   The loaded settings for the user.
-   * @returns {boolean}
+   * @returns {Promise<boolean>}
    *   Returns true if the default engine was changed.
    */
   async #checkOpenSearchOverrides(settings) {
@@ -1882,7 +1996,7 @@ export class SearchService {
     for (let engineSettings of settings.engines) {
       if (
         !this._engines.get(engineSettings.id) &&
-        engineSettings._isAppProvided &&
+        engineSettings._isConfigEngine &&
         engineSettings.id == savedDefaultEngineId &&
         engineSettings._metaData.overriddenByOpenSearch
       ) {
@@ -1908,7 +2022,7 @@ export class SearchService {
     // overridden by an OpenSearch engine, and we need to re-apply the override.
     for (let engine of this._engines.values()) {
       if (
-        engine.isAppProvided &&
+        engine.isConfigEngine &&
         engine.getAttr("overriddenByOpenSearch") &&
         engine.id == savedDefaultEngineId
       ) {
@@ -1936,7 +2050,7 @@ export class SearchService {
    * This is prefixed with _ rather than # because it is
    * called in test_reload_engines.js
    *
-   * @param {integer} changeReason
+   * @param {nsISearchService.DefaultEngineChangeReason} changeReason
    *   The reason reload engines is being called, one of
    *   Ci.nsISearchService.CHANGE_REASON*
    */
@@ -1999,7 +2113,7 @@ export class SearchService {
    *
    * @param {object} settings
    *   The user's current saved settings.
-   * @param {integer} changeReason
+   * @param {nsISearchService.DefaultEngineChangeReason} changeReason
    *   The reason reload engines is being called, one of
    *   Ci.nsISearchService.CHANGE_REASON*
    */
@@ -2015,11 +2129,11 @@ export class SearchService {
 
     let refinedConfig = await this._fetchEngineSelectorEngines();
 
-    let configEngines = [...refinedConfig.engines];
+    let availableConfigEngines = [...refinedConfig.engines];
     let oldEngineList = [...this._engines.values()];
 
     for (let engine of oldEngineList) {
-      if (!engine.isAppProvided) {
+      if (!(engine instanceof lazy.ConfigSearchEngine)) {
         if (engine instanceof lazy.AddonSearchEngine) {
           // If this is an add-on search engine, check to see if it needs
           // an update.
@@ -2028,33 +2142,50 @@ export class SearchService {
         continue;
       }
 
-      let index = configEngines.findIndex(e => e.identifier == engine.id);
-      let configuration = configEngines?.[index];
+      let index = availableConfigEngines.findIndex(
+        e => e.identifier == engine.id
+      );
+      let configuration = availableConfigEngines[index];
 
-      if (!configuration && engine._metaData["user-installed"]) {
+      if (!configuration && engine.getAttr("user-installed")) {
         configuration =
           await this.#engineSelector.findContextualSearchEngineById(engine.id);
       }
 
       if (!configuration) {
-        engine.pendingRemoval = true;
+        this.#enginesPendingRemoval.add(engine);
         continue;
       } else {
         // This is an existing engine that we should update. (However
         // notification will happen only if the configuration for this engine
         // has changed).
-        await engine.update({ configuration });
+
+        // Check if a config engine should get converted.
+        let willBeAppProvided = index != -1;
+        if (
+          willBeAppProvided &&
+          engine instanceof lazy.UserInstalledConfigEngine
+        ) {
+          engine.upgrade();
+        } else if (
+          !willBeAppProvided &&
+          engine instanceof lazy.AppProvidedConfigEngine
+        ) {
+          engine.downgrade();
+        }
+
+        engine.update({ configuration });
       }
 
-      configEngines.splice(index, 1);
+      availableConfigEngines.splice(index, 1);
     }
 
     let existingDuplicateEngines = [];
 
     // Any remaining configuration engines are ones that we need to add.
-    for (let engine of configEngines) {
+    for (let engine of availableConfigEngines) {
       try {
-        let newAppEngine = new lazy.AppProvidedSearchEngine({
+        let newAppEngine = new lazy.AppProvidedConfigEngine({
           config: engine,
           settings,
         });
@@ -2090,10 +2221,10 @@ export class SearchService {
     // If the user's default is one of the private engines that is being removed,
     // reset the stored setting, so that we correctly detect the change in
     // in default.
-    if (prevCurrentEngine?.pendingRemoval) {
+    if (this.#enginesPendingRemoval.has(prevCurrentEngine)) {
       this._settings.setMetaDataAttribute("defaultEngineId", "");
     }
-    if (prevPrivateEngine?.pendingRemoval) {
+    if (this.#enginesPendingRemoval.has(prevPrivateEngine)) {
       this._settings.setMetaDataAttribute("privateDefaultEngineId", "");
     }
 
@@ -2104,10 +2235,12 @@ export class SearchService {
     for (let { duplicateEngine, newAppEngine } of existingDuplicateEngines) {
       if (prevCurrentEngine && prevCurrentEngine == duplicateEngine) {
         if (
-          await lazy.defaultOverrideAllowlist.canEngineOverride(
+          (duplicateEngine instanceof lazy.AddonSearchEngine ||
+            duplicateEngine instanceof lazy.OpenSearchEngine) &&
+          (await lazy.defaultOverrideAllowlist.canEngineOverride(
             duplicateEngine,
             newAppEngine?.id
-          )
+          ))
         ) {
           lazy.logConsole.log(
             "Applying override from",
@@ -2123,17 +2256,21 @@ export class SearchService {
             engine: duplicateEngine,
           });
 
-          this.defaultEngine = newAppEngine;
+          this.#setEngineDefault(
+            false,
+            newAppEngine,
+            Ci.nsISearchService.CHANGE_REASON_CONFIG
+          );
           // We're removing the old engine and we've changed the default, but this
           // is intentional and effectively everything is the same for the user, so
           // don't notify.
           skipDefaultChangedNotification = true;
         }
       }
-      duplicateEngine.pendingRemoval = true;
+      this.#enginesPendingRemoval.add(duplicateEngine);
     }
 
-    if (prevCurrentEngine && prevCurrentEngine.pendingRemoval) {
+    if (this.#enginesPendingRemoval.has(prevCurrentEngine)) {
       skipDefaultChangedNotification ||=
         await this.#maybeRestoreEngineFromOverride(prevCurrentEngine);
     }
@@ -2165,7 +2302,7 @@ export class SearchService {
         prevMetaData &&
         settings.metaData &&
         !this.#didSettingsMetaDataUpdate(prevMetaData) &&
-        prevCurrentEngine?.pendingRemoval &&
+        this.#enginesPendingRemoval.has(prevCurrentEngine) &&
         Services.prefs.getBoolPref("browser.search.removeEngineInfobar.enabled")
       ) {
         this._showRemovalOfSearchEngineNotificationBox(
@@ -2241,7 +2378,7 @@ export class SearchService {
    *
    * @param {SearchEngine} prevCurrentEngine
    *   The previous current engine to check for override.
-   * @returns {boolean}
+   * @returns {Promise<boolean>}
    *   True if an engine was restored.
    */
   async #maybeRestoreEngineFromOverride(prevCurrentEngine) {
@@ -2283,19 +2420,23 @@ export class SearchService {
     this.#addEngineToStore(engine, true);
 
     // Now set it back to default.
-    this.defaultEngine = engine;
+    this.#setEngineDefault(
+      false,
+      engine,
+      Ci.nsISearchService.CHANGE_REASON_CONFIG
+    );
     return true;
   }
 
   /**
    * Remove any engines that have been flagged for removal during reloadEngines.
    *
-   * @param {SearchEngine[]} engines
+   * @param {Map<string, SearchEngine>} engines
    *   The list of engines to check.
    */
   async #maybeRemoveEnginesAfterReload(engines) {
     for (let engine of engines.values()) {
-      if (!engine.pendingRemoval) {
+      if (!this.#enginesPendingRemoval.has(engine)) {
         continue;
       }
 
@@ -2303,7 +2444,7 @@ export class SearchService {
       // engines etc, and we want to avoid adjusting the sort order unnecessarily.
       this.#internalRemoveEngine(engine);
 
-      if (engine instanceof lazy.AppProvidedSearchEngine) {
+      if (engine instanceof lazy.ConfigSearchEngine) {
         await engine.cleanup();
       }
 
@@ -2314,6 +2455,14 @@ export class SearchService {
     }
   }
 
+  /**
+   * Adds an engine to the store and notifies observers.
+   *
+   * @param {SearchEngine} engine
+   *   The search engine to add.
+   * @param {boolean} [skipDuplicateCheck]
+   *   True to override engines with the same name.
+   */
   #addEngineToStore(engine, skipDuplicateCheck = false) {
     if (this.#engineMatchesIgnoreLists(engine)) {
       lazy.logConsole.debug("#addEngineToStore: Ignoring engine");
@@ -2371,10 +2520,12 @@ export class SearchService {
    *
    * @param {object} [settings]
    *   The saved settings for the user.
-   * @returns {boolean}
+   * @param {SearchEngineDefinition[]} [engines]
+   *   The saved settings for the user.
+   * @returns {Promise<boolean>}
    *   Returns true if the default engine was changed.
    */
-  async #loadEnginesFromSettings(settings) {
+  async #loadEnginesFromSettings(settings, engines) {
     if (!settings.engines) {
       return false;
     }
@@ -2387,13 +2538,15 @@ export class SearchService {
 
     let defaultEngineChanged = false;
     let skippedEngines = 0;
+    let appProvidedEngineIds = new Set(engines.map(e => e.identifier));
     for (let engineJSON of settings.engines) {
-      // We renamed isBuiltin to isAppProvided in bug 1631898,
-      // keep checking isBuiltin for older settings.
-      if (
-        (engineJSON._isAppProvided || engineJSON._isBuiltin) &&
-        !engineJSON._metaData?.["user-installed"]
-      ) {
+      let willBeUserInstalled =
+        !!engineJSON._metaData?.["user-installed"] &&
+        // A config engine with user-installed attribute still counts as
+        // app-provided if it's also app-provided.
+        // In that case, it's installed by #loadEnginesFromConfig.
+        !appProvidedEngineIds.has(engineJSON.id);
+      if (engineJSON._isConfigEngine && !willBeUserInstalled) {
         ++skippedEngines;
         continue;
       }
@@ -2432,7 +2585,10 @@ export class SearchService {
           let existingEngine = this.#getEngineByName(engineJSON._name);
           let extensionId = engineJSON.extensionID ?? engineJSON._extensionID;
 
-          if (existingEngine && existingEngine._extensionID == extensionId) {
+          if (
+            existingEngine instanceof lazy.AddonSearchEngine &&
+            existingEngine._extensionID == extensionId
+          ) {
             // We assume that this WebExtension was already loaded as part of
             // #loadStartupEngines, and therefore do not try to add it again.
             lazy.logConsole.log(
@@ -2445,15 +2601,12 @@ export class SearchService {
           engine = new lazy.AddonSearchEngine({
             json: engineJSON,
           });
-        } else if (
-          (engineJSON._isAppProvided || engineJSON._isBuiltin) &&
-          engineJSON._metaData?.["user-installed"]
-        ) {
+        } else if (engineJSON._isConfigEngine && willBeUserInstalled) {
           let config =
             await this.#engineSelector.findContextualSearchEngineById(
               engineJSON.id
             );
-          engine = new lazy.UserInstalledAppEngine({ config, settings });
+          engine = new lazy.UserInstalledConfigEngine({ config, settings });
         } else {
           engine = new lazy.OpenSearchEngine({
             json: engineJSON,
@@ -2498,9 +2651,9 @@ export class SearchService {
    * if the supplied engine is a duplicate of it. This should only be called
    * in the case where the engine would become the default engine.
    *
-   * @param {SearchEngine} engine
+   * @param {AddonSearchEngine|OpenSearchEngine} engine
    *   The search engine to check to see if it should override an existing engine.
-   * @returns {boolean}
+   * @returns {Promise<boolean>}
    *  True if the default engine was changed.
    */
   async #maybeApplyOverride(engine) {
@@ -2510,7 +2663,7 @@ export class SearchService {
     // override the application provided engine.
     let existingEngine = this.#getEngineByName(engine.name);
     if (
-      existingEngine?.isAppProvided &&
+      existingEngine?.isConfigEngine &&
       (await lazy.defaultOverrideAllowlist.canEngineOverride(
         engine,
         existingEngine?.id
@@ -2540,8 +2693,7 @@ export class SearchService {
       locale: Services.locale.appLocaleAsBCP47,
       region: lazy.Region.home || "unknown",
       channel: lazy.SearchUtils.MODIFIED_APP_CHANNEL,
-      experiment:
-        lazy.NimbusFeatures.searchConfiguration.getVariable("experiment") ?? "",
+      experiment: this.#lazyPrefs.experimentPrefValue,
       distroID: lazy.SearchUtils.distroID ?? "",
     };
 
@@ -2646,7 +2798,7 @@ export class SearchService {
   /**
    * Get a sorted array of the visible engines.
    *
-   * @returns {Array<SearchEngine>}
+   * @returns {SearchEngine[]}
    */
   get #sortedVisibleEngines() {
     return this.#sortedEngines.filter(engine => !engine.hidden);
@@ -2664,8 +2816,7 @@ export class SearchService {
     const matchRegExp = /extensions\/(.*?)\.xpi!/i;
     for (let engine of this._engines.values()) {
       if (
-        !engine.isAppProvided &&
-        !engine._extensionID &&
+        engine instanceof lazy.OpenSearchEngine &&
         engine._loadPath.includes("[profile]/extensions/")
       ) {
         let match = engine._loadPath.match(matchRegExp);
@@ -2680,9 +2831,16 @@ export class SearchService {
             );
 
             if (this.defaultEngine == engine) {
-              this.defaultEngine = engines[0];
+              this.#setEngineDefault(
+                false,
+                engines[0],
+                Ci.nsISearchService.CHANGE_REASON_CONFIG
+              );
             }
-            await this.removeEngine(engine);
+            await this.removeEngine(
+              engine,
+              Ci.nsISearchService.CHANGE_REASON_ADDON_INSTALL
+            );
           }
         }
       }
@@ -2815,13 +2973,16 @@ export class SearchService {
 
     for (let engine of this._engines.values()) {
       if (
-        !engine.extensionID &&
+        engine instanceof lazy.OpenSearchEngine &&
         engine._loadPath.startsWith(`jar:[profile]/extensions/${extension.id}`)
       ) {
         // This is a legacy extension engine that needs to be migrated to WebExtensions.
         lazy.logConsole.debug("Migrating existing engine");
         shouldSetAsDefault = shouldSetAsDefault || this.defaultEngine == engine;
-        await this.removeEngine(engine);
+        await this.removeEngine(
+          engine,
+          Ci.nsISearchService.CHANGE_REASON_ADDON_INSTALL
+        );
       }
     }
 
@@ -2916,6 +3077,12 @@ export class SearchService {
     return extensionEngines;
   }
 
+  /**
+   * Removes a search engine from _sortedEngines and _engines.
+   *
+   * @param {SearchEngine} engine
+   *   The search engine to remove.
+   */
   #internalRemoveEngine(engine) {
     // Remove the engine from _sortedEngines
     if (this._cachedSortedEngines) {
@@ -2938,8 +3105,7 @@ export class SearchService {
    * be used if there is not default set yet, or if the current default is
    * being removed.
    *
-   * This function will not consider engines that have a `pendingRemoval`
-   * property set to true.
+   * This function will not consider engines in #enginesPendingRemoval.
    *
    * The new default will be chosen from (in order):
    *
@@ -2949,32 +3115,42 @@ export class SearchService {
    * - If the default from the configuration is the one being removed, unhide
    *   the first general search engine, or first visible engine.
    *
-   * @param {boolean} privateMode
+   * @param {object} options
+   *   The options object.
+   * @param {boolean} options.privateMode
    *   If true, returns the default engine for private browsing mode, otherwise
    *   the default engine for the normal mode. Note, this function does not
    *   check the "separatePrivateDefault" preference - that is up to the caller.
-   * @returns {nsISearchEngine|null}
+   * @param {nsISearchService.DefaultEngineChangeReason} changeReason
+   *   The reason for the change of default engine.
+   * @returns {?SearchEngine}
    *   The appropriate search engine, or null if one could not be determined.
    */
-  #findAndSetNewDefaultEngine({ privateMode }) {
+  #findAndSetNewDefaultEngine({ privateMode }, changeReason) {
     // First to the app default engine...
     let newDefault = privateMode
       ? this.appPrivateDefaultEngine
       : this.appDefaultEngine;
 
-    if (!newDefault || newDefault.hidden || newDefault.pendingRemoval) {
+    if (
+      !newDefault ||
+      newDefault.hidden ||
+      this.#enginesPendingRemoval.has(newDefault)
+    ) {
       let sortedEngines = this.#sortedVisibleEngines;
       let generalSearchEngines = sortedEngines.filter(
         e => e.isGeneralPurposeEngine
       );
 
       // then to the first visible general search engine that isn't excluded...
-      let firstVisible = generalSearchEngines.find(e => !e.pendingRemoval);
+      let firstVisible = generalSearchEngines.find(
+        e => !this.#enginesPendingRemoval.has(e)
+      );
       if (firstVisible) {
         newDefault = firstVisible;
       } else if (newDefault) {
         // then to the app default if it is not the one that is excluded...
-        if (!newDefault.pendingRemoval) {
+        if (!this.#enginesPendingRemoval.has(newDefault)) {
           newDefault.hidden = false;
         } else {
           newDefault = null;
@@ -3007,7 +3183,7 @@ export class SearchService {
     // to pick a new current engine. As soon as we return it, this new
     // current engine will become user-visible, so we should persist it.
     // by calling the setter.
-    this.#setEngineDefault(privateMode, newDefault);
+    this.#setEngineDefault(privateMode, newDefault, changeReason);
 
     return privateMode ? this.#currentPrivateEngine : this.#currentEngine;
   }
@@ -3019,12 +3195,13 @@ export class SearchService {
    *   If true, sets the default engine for private browsing mode, otherwise
    *   sets the default engine for the normal mode. Note, this function does not
    *   check the "separatePrivateDefault" preference - that is up to the caller.
-   * @param {nsISearchEngine} newEngine
-   *   The search engine to select
-   * @param {REASON_CHANGE_MAP} changeSource
-   *   The source of the change of engine.
+   * @param {SearchEngine} newEngine
+   *   The search engine to select.
+   * @param {nsISearchService.DefaultEngineChangeReason} changeReason
+   *   The reason for the default search engine change, one of
+   *   Ci.nsISearchService.CHANGE_REASON*.
    */
-  #setEngineDefault(privateMode, newEngine, changeSource) {
+  #setEngineDefault(privateMode, newEngine, changeReason) {
     // Sometimes we get wrapped nsISearchEngine objects (external XPCOM callers),
     // and sometimes we get raw Engine JS objects (callers in this file), so
     // handle both.
@@ -3046,9 +3223,9 @@ export class SearchService {
       );
     }
 
-    if (!newCurrentEngine.isAppProvided) {
-      // If a non default engine is being set as the current engine, ensure
-      // its loadPath has a verification hash.
+    if (!newCurrentEngine.isConfigEngine) {
+      // If a non config engine is being set as the current engine,
+      // ensure its loadPath has a verification hash.
       if (!newCurrentEngine._loadPath) {
         newCurrentEngine._loadPath = "[other]unknown";
       }
@@ -3097,7 +3274,7 @@ export class SearchService {
       : this.appDefaultEngine;
     if (
       newCurrentEngine == appDefaultEngine &&
-      !lazy.NimbusFeatures.searchConfiguration.getVariable("experiment")
+      !this.#lazyPrefs.experimentPrefValue
     ) {
       newId = "";
     }
@@ -3114,9 +3291,9 @@ export class SearchService {
         privateMode,
         currentEngine,
         newCurrentEngine,
-        changeSource
+        changeReason
       );
-      this.#recordTelemetryData();
+      this.#recordDefaultEngineTelemetryData();
     }
 
     lazy.SearchUtils.notifyAction(
@@ -3148,69 +3325,75 @@ export class SearchService {
         lazy.SearchUtils.MODIFIED_TYPE.DEFAULT_PRIVATE
       );
     }
-    // Always notify about the change of status of private default if the user
-    // toggled the UI.
-    if (
-      prefName ==
-      lazy.SearchUtils.BROWSER_SEARCH_PREF + "separatePrivateDefault"
-    ) {
-      if (!previousValue && currentValue) {
-        this.#recordDefaultChangedEvent(
-          true,
-          null,
-          this._getEngineDefault(true),
-          Ci.nsISearchService.CHANGE_REASON_USER_PRIVATE_SPLIT
-        );
-      } else {
-        this.#recordDefaultChangedEvent(
-          true,
-          this._getEngineDefault(true),
-          null,
-          Ci.nsISearchService.CHANGE_REASON_USER_PRIVATE_SPLIT
-        );
-      }
+
+    let eventReason = prefName.endsWith("separatePrivateDefault.ui.enabled")
+      ? Ci.nsISearchService.CHANGE_REASON_USER_PRIVATE_PREF_ENABLED
+      : Ci.nsISearchService.CHANGE_REASON_USER_PRIVATE_SPLIT;
+    if (!previousValue && currentValue) {
+      this.#recordDefaultChangedEvent(
+        true,
+        null,
+        this._getEngineDefault(true),
+        eventReason
+      );
+    } else {
+      this.#recordDefaultChangedEvent(
+        true,
+        this._getEngineDefault(true),
+        null,
+        eventReason
+      );
     }
     // Update the telemetry data.
-    this.#recordTelemetryData();
+    this.#recordDefaultEngineTelemetryData();
   }
 
+  /**
+   * Gets summary information for an engine to report to telemetry.
+   *
+   * @param {SearchEngine} engine
+   */
   #getEngineInfo(engine) {
     if (!engine) {
       // The defaultEngine getter will throw if there's no engine at all,
       // which shouldn't happen unless an add-on or a test deleted all of them.
       // Our preferences UI doesn't let users do that.
-      console.error("getDefaultEngineInfo: No default engine");
-      return ["NONE", { name: "NONE" }];
+      lazy.logConsole.error("getEngineInfo: No default engine");
+      return {
+        providerId: "NONE",
+        partnerCode: "NONE",
+        overriddenByThirdParty: false,
+        telemetryId: "NONE",
+        loadPath: "NONE",
+        name: "NONE",
+        submissionURL: "NONE",
+      };
     }
 
-    const engineData = {
-      loadPath: engine._loadPath,
+    // When an engine is overridden by a third party, then we report the
+    // override and skip reporting the partner code, since we don't have
+    // a requirement to report the partner code in that case.
+    let isOverridden = !!engine.overriddenById;
+
+    let engineInfo = {
+      providerId: engine.isConfigEngine ? engine.id : "other",
+      partnerCode: isOverridden ? "" : engine.partnerCode,
+      overriddenByThirdParty: isOverridden,
+      telemetryId: engine.telemetryId,
+      loadPath: engine.loadPath,
       name: engine.name ? engine.name : "",
+      /** @type {string?} */
+      submissionURL: undefined,
     };
 
-    if (engine.isAppProvided) {
-      engineData.origin = "default";
-    } else {
-      let currentHash = engine.getAttr("loadPathHash");
-      if (!currentHash) {
-        engineData.origin = "unverified";
-      } else {
-        let loadPathHash = lazy.SearchUtils.getVerificationHash(
-          engine._loadPath
-        );
-        engineData.origin =
-          currentHash == loadPathHash ? "verified" : "invalid";
-      }
-    }
-
-    // For privacy, we only collect the submission URL for default engines...
-    let sendSubmissionURL = engine.isAppProvided;
+    // For privacy, we only collect the submission URL for config engines...
+    let sendSubmissionURL = engine.isConfigEngine;
 
     if (!sendSubmissionURL) {
-      // ... or engines that are the same domain as a default engine.
+      // ... or engines that are the same domain as a config engine.
       let engineHost = engine.searchUrlDomain;
       for (let innerEngine of this._engines.values()) {
-        if (!innerEngine.isAppProvided) {
+        if (!innerEngine.isConfigEngine) {
           continue;
         }
 
@@ -3238,10 +3421,10 @@ export class SearchService {
         .mutate()
         .setUserPass("") // Avoid reporting a username or password.
         .finalize();
-      engineData.submissionURL = uri.spec;
+      engineInfo.submissionURL = uri.spec;
     }
 
-    return [engine.telemetryId, engineData];
+    return engineInfo;
   }
 
   /**
@@ -3257,42 +3440,34 @@ export class SearchService {
    *   The previously default search engine.
    * @param {SearchEngine} [newEngine]
    *   The new default search engine.
-   * @param {string} changeSource
-   *   The source of the change of default.
+   * @param {nsISearchService.DefaultEngineChangeReason} changeReason
+   *   The reason for the default search engine change, one of
+   *   Ci.nsISearchService.CHANGE_REASON*.
    */
   #recordDefaultChangedEvent(
     isPrivate,
     previousEngine,
     newEngine,
-    changeSource = Ci.nsISearchService.CHANGE_REASON_UNKNOWN
+    changeReason = Ci.nsISearchService.CHANGE_REASON_UNKNOWN
   ) {
-    changeSource = REASON_CHANGE_MAP.get(changeSource) ?? "unknown";
-    let telemetryId;
     let engineInfo;
     // If we are toggling the separate private browsing settings, we might not
     // have an engine to record.
     if (newEngine) {
-      [telemetryId, engineInfo] = this.#getEngineInfo(newEngine);
-    } else {
-      telemetryId = "";
-      engineInfo = {
-        name: "",
-        loadPath: "",
-        submissionURL: "",
-      };
+      engineInfo = this.#getEngineInfo(newEngine);
     }
 
-    let submissionURL = engineInfo.submissionURL ?? "";
+    let submissionURL = engineInfo?.submissionURL ?? "";
     let extraArgs = {
       // In docshell tests, the previous engine does not exist, so we allow
       // for the previousEngine to be undefined.
       previous_engine_id: previousEngine?.telemetryId ?? "",
-      new_engine_id: telemetryId,
-      new_display_name: engineInfo.name,
-      new_load_path: engineInfo.loadPath,
+      new_engine_id: engineInfo?.telemetryId ?? "",
+      new_display_name: engineInfo?.name ?? "",
+      new_load_path: engineInfo?.loadPath ?? "",
       // Glean has a limit of 100 characters.
       new_submission_url: submissionURL.slice(0, 100),
-      change_source: changeSource,
+      change_reason: REASON_CHANGE_MAP.get(changeReason) ?? "unknown",
     };
     if (isPrivate) {
       Glean.searchEnginePrivate.changed.record(extraArgs);
@@ -3302,46 +3477,55 @@ export class SearchService {
   }
 
   /**
+   * Records in telemetry any user preferences that we monitor.
+   */
+  #recordPreferencesTelemetry() {
+    Glean.searchSuggestionsOhttp.enabled.set(
+      this.#lazyPrefs.suggestOhttpEnabled
+    );
+  }
+
+  /**
    * Records the user's current default engine (normal and private) data to
    * telemetry.
    */
-  #recordTelemetryData() {
-    let info = this.getDefaultEngineInfo();
+  #recordDefaultEngineTelemetryData() {
+    let engineInfo = this.#getEngineInfo(this.defaultEngine);
 
-    Glean.searchEngineDefault.engineId.set(info.defaultSearchEngine);
-    Glean.searchEngineDefault.displayName.set(
-      info.defaultSearchEngineData.name
+    Glean.searchEngineDefault.providerId.set(engineInfo.providerId);
+    Glean.searchEngineDefault.partnerCode.set(engineInfo.partnerCode);
+    Glean.searchEngineDefault.overriddenByThirdParty.set(
+      engineInfo.overriddenByThirdParty
     );
-    Glean.searchEngineDefault.loadPath.set(
-      info.defaultSearchEngineData.loadPath
-    );
+    Glean.searchEngineDefault.engineId.set(engineInfo.telemetryId);
+    Glean.searchEngineDefault.displayName.set(engineInfo.name);
+    Glean.searchEngineDefault.loadPath.set(engineInfo.loadPath);
     Glean.searchEngineDefault.submissionUrl.set(
-      info.defaultSearchEngineData.submissionURL ?? "blank:"
-    );
-    Glean.searchEngineDefault.verified.set(info.defaultSearchEngineData.origin);
-
-    Glean.searchEnginePrivate.engineId.set(
-      info.defaultPrivateSearchEngine ?? ""
+      engineInfo.submissionURL ?? "blank:"
     );
 
-    if (info.defaultPrivateSearchEngineData) {
-      Glean.searchEnginePrivate.displayName.set(
-        info.defaultPrivateSearchEngineData.name
+    if (this.#separatePrivateDefault) {
+      let privateEngineInfo = this.#getEngineInfo(this.defaultPrivateEngine);
+
+      Glean.searchEnginePrivate.providerId.set(privateEngineInfo.providerId);
+      Glean.searchEnginePrivate.partnerCode.set(privateEngineInfo.partnerCode);
+      Glean.searchEnginePrivate.overriddenByThirdParty.set(
+        privateEngineInfo.overriddenByThirdParty
       );
-      Glean.searchEnginePrivate.loadPath.set(
-        info.defaultPrivateSearchEngineData.loadPath
-      );
+      Glean.searchEnginePrivate.engineId.set(privateEngineInfo.telemetryId);
+      Glean.searchEnginePrivate.displayName.set(privateEngineInfo.name);
+      Glean.searchEnginePrivate.loadPath.set(privateEngineInfo.loadPath);
       Glean.searchEnginePrivate.submissionUrl.set(
-        info.defaultPrivateSearchEngineData.submissionURL ?? "blank:"
-      );
-      Glean.searchEnginePrivate.verified.set(
-        info.defaultPrivateSearchEngineData.origin
+        privateEngineInfo.submissionURL ?? "blank:"
       );
     } else {
+      Glean.searchEnginePrivate.providerId.set("");
+      Glean.searchEnginePrivate.partnerCode.set("");
+      Glean.searchEnginePrivate.overriddenByThirdParty.set(false);
+      Glean.searchEnginePrivate.engineId.set("");
       Glean.searchEnginePrivate.displayName.set("");
       Glean.searchEnginePrivate.loadPath.set("");
       Glean.searchEnginePrivate.submissionUrl.set("blank:");
-      Glean.searchEnginePrivate.verified.set("");
     }
   }
 
@@ -3415,80 +3599,6 @@ export class SearchService {
     }
   }
 
-  #nimbusSearchUpdatedFun = null;
-
-  async #nimbusSearchUpdated() {
-    this.#checkNimbusPrefs();
-    Services.search.wrappedJSObject._maybeReloadEngines(
-      Ci.nsISearchService.CHANGE_REASON_EXPERIMENT
-    );
-  }
-
-  /**
-   * Check the prefs are correctly updated for users enrolled in a Nimbus experiment.
-   *
-   * @param {boolean} isStartup
-   *   Whether this function was called as part of the startup flow.
-   */
-  #checkNimbusPrefs(isStartup = false) {
-    // If we are in an experiment we may need to check the status on startup, otherwise
-    // ignore the call to check on startup so we do not reset users prefs when they are
-    // not an experiment.
-    if (
-      isStartup &&
-      !lazy.NimbusFeatures.searchConfiguration.getVariable("experiment")
-    ) {
-      return;
-    }
-    let nimbusPrivateDefaultUIEnabled =
-      lazy.NimbusFeatures.searchConfiguration.getVariable(
-        "seperatePrivateDefaultUIEnabled"
-      );
-    let nimbusPrivateDefaultUrlbarResultEnabled =
-      lazy.NimbusFeatures.searchConfiguration.getVariable(
-        "seperatePrivateDefaultUrlbarResultEnabled"
-      );
-
-    let previousPrivateDefault = this.defaultPrivateEngine;
-    let uiWasEnabled = this._separatePrivateDefaultEnabledPrefValue;
-    if (
-      this._separatePrivateDefaultEnabledPrefValue !=
-      nimbusPrivateDefaultUIEnabled
-    ) {
-      Services.prefs.setBoolPref(
-        `${lazy.SearchUtils.BROWSER_SEARCH_PREF}separatePrivateDefault.ui.enabled`,
-        nimbusPrivateDefaultUIEnabled
-      );
-      let newPrivateDefault = this.defaultPrivateEngine;
-      if (previousPrivateDefault != newPrivateDefault) {
-        if (!uiWasEnabled) {
-          this.#recordDefaultChangedEvent(
-            true,
-            null,
-            newPrivateDefault,
-            Ci.nsISearchService.CHANGE_REASON_EXPERIMENT
-          );
-        } else {
-          this.#recordDefaultChangedEvent(
-            true,
-            previousPrivateDefault,
-            null,
-            Ci.nsISearchService.CHANGE_REASON_EXPERIMENT
-          );
-        }
-      }
-    }
-    if (
-      this.separatePrivateDefaultUrlbarResultEnabled !=
-      nimbusPrivateDefaultUrlbarResultEnabled
-    ) {
-      Services.prefs.setBoolPref(
-        `${lazy.SearchUtils.BROWSER_SEARCH_PREF}separatePrivateDefault.urlbarResult.enabled`,
-        nimbusPrivateDefaultUrlbarResultEnabled
-      );
-    }
-  }
-
   #addObservers() {
     if (this.#observersAdded) {
       // There might be a race between synchronous and asynchronous
@@ -3496,11 +3606,6 @@ export class SearchService {
       return;
     }
     this.#observersAdded = true;
-
-    this.#nimbusSearchUpdatedFun = this.#nimbusSearchUpdated.bind(this);
-    lazy.NimbusFeatures.searchConfiguration.onUpdate(
-      this.#nimbusSearchUpdatedFun
-    );
 
     Services.obs.addObserver(this, lazy.SearchUtils.TOPIC_ENGINE_MODIFIED);
     Services.obs.addObserver(this, QUIT_APPLICATION_TOPIC);
@@ -3557,15 +3662,11 @@ export class SearchService {
       delete this.ignoreListListener;
     }
     if (this.#queuedIdle) {
-      this.idleService.removeIdleObserver(this, RECONFIG_IDLE_TIME_SEC);
+      lazy.idleService.removeIdleObserver(this, RECONFIG_IDLE_TIME_SEC);
       this.#queuedIdle = false;
     }
 
     this._settings.removeObservers();
-
-    lazy.NimbusFeatures.searchConfiguration.offUpdate(
-      this.#nimbusSearchUpdatedFun
-    );
 
     Services.obs.removeObserver(this, lazy.SearchUtils.TOPIC_ENGINE_MODIFIED);
     Services.obs.removeObserver(this, QUIT_APPLICATION_TOPIC);
@@ -3610,7 +3711,7 @@ export class SearchService {
         break;
 
       case "idle": {
-        this.idleService.removeIdleObserver(this, RECONFIG_IDLE_TIME_SEC);
+        lazy.idleService.removeIdleObserver(this, RECONFIG_IDLE_TIME_SEC);
         this.#queuedIdle = false;
         lazy.logConsole.debug(
           "Reloading engines after idle due to configuration change"
@@ -3678,8 +3779,7 @@ export class SearchService {
    * Shows an infobar to notify the user their default search engine has been
    * removed and replaced by a new default search engine.
    *
-   * This method is prefixed with _ rather than # because it is
-   * called in a test.
+   * This indirection exists to simplify tests.
    *
    * @param {string} prevCurrentEngineName
    *   The name of the previous default engine that will be replaced.
@@ -3690,10 +3790,26 @@ export class SearchService {
     prevCurrentEngineName,
     newCurrentEngineName
   ) {
-    let win = Services.wm.getMostRecentBrowserWindow();
-    win.BrowserSearch.removalOfSearchEngineNotificationBox(
+    lazy.BrowserUtils.callModulesFromCategory(
+      { categoryName: "search-service-notification" },
+      "search-engine-removal",
       prevCurrentEngineName,
       newCurrentEngineName
+    );
+  }
+
+  /**
+   * Infobar informing the user that the search settings had to be reset
+   * and what their new default engine is.
+   *
+   * @param {string} newEngine
+   *   The name of the new default search engine.
+   */
+  _showSearchSettingsResetNotificationBox(newEngine) {
+    lazy.BrowserUtils.callModulesFromCategory(
+      { categoryName: "search-service-notification" },
+      "search-settings-reset",
+      newEngine
     );
   }
 
@@ -3730,13 +3846,6 @@ export class SearchService {
   }
 } // end SearchService class
 
-XPCOMUtils.defineLazyServiceGetter(
-  SearchService.prototype,
-  "idleService",
-  "@mozilla.org/widget/useridleservice;1",
-  "nsIUserIdleService"
-);
-
 /**
  * Handles getting and checking extensions against the allow list.
  */
@@ -3756,7 +3865,7 @@ class SearchDefaultOverrideAllowlistHandler {
    *   app provided search engine.
    * @param {string} appProvidedEngineId
    *   The id of the search engine that will be overriden.
-   * @returns {boolean}
+   * @returns {Promise<boolean>}
    *   Returns true if the search engine extension may override the app provided
    *   instance.
    */
@@ -3791,7 +3900,7 @@ class SearchDefaultOverrideAllowlistHandler {
    *   The existing search engine.
    * @param {string} appProvidedEngineId
    *   The id of the search engine that will be overriden.
-   * @returns {boolean}
+   * @returns {Promise<boolean>}
    *   Returns true if the existing search engine is allowed to override the
    *   app provided instance.
    */
@@ -3832,7 +3941,7 @@ class SearchDefaultOverrideAllowlistHandler {
    * Note that this may cause a network check of the certificate, but that
    * should generally be quick.
    *
-   * @returns {Array}
+   * @returns {Promise<object[]>}
    *   An array of objects in the database, or an empty array if none
    *   could be obtained.
    */

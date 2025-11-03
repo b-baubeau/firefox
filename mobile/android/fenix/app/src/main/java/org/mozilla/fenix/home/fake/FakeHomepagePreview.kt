@@ -6,29 +6,40 @@ package org.mozilla.fenix.home.fake
 
 import android.content.Context
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.res.stringResource
 import mozilla.components.browser.state.state.ContentState
 import mozilla.components.browser.state.state.TabSessionState
 import mozilla.components.browser.state.state.recover.RecoverableTab
+import mozilla.components.compose.base.SelectableChipColors
 import mozilla.components.concept.engine.Engine
 import mozilla.components.concept.sync.DeviceType
 import mozilla.components.feature.tab.collections.Tab
 import mozilla.components.feature.tab.collections.TabCollection
 import mozilla.components.feature.top.sites.TopSite
 import mozilla.components.service.nimbus.messaging.Message
+import mozilla.components.service.nimbus.messaging.MessageData
+import mozilla.components.service.nimbus.messaging.StyleData
 import mozilla.components.service.pocket.PocketStory
+import mozilla.components.service.pocket.PocketStory.ContentRecommendation
 import mozilla.components.service.pocket.PocketStory.PocketRecommendedStory
 import mozilla.components.service.pocket.PocketStory.PocketSponsoredStory
 import mozilla.components.service.pocket.PocketStory.PocketSponsoredStoryCaps
 import mozilla.components.service.pocket.PocketStory.PocketSponsoredStoryShim
+import mozilla.components.service.pocket.PocketStory.SponsoredContent
+import org.mozilla.fenix.R
 import org.mozilla.fenix.browser.browsingmode.BrowsingMode
 import org.mozilla.fenix.components.appstate.AppState
-import org.mozilla.fenix.compose.SelectableChipColors
+import org.mozilla.fenix.components.appstate.setup.checklist.ChecklistItem
+import org.mozilla.fenix.compose.MessageCardColors
+import org.mozilla.fenix.compose.MessageCardState
 import org.mozilla.fenix.home.bookmarks.Bookmark
 import org.mozilla.fenix.home.bookmarks.interactor.BookmarksInteractor
+import org.mozilla.fenix.home.collections.CollectionColors
 import org.mozilla.fenix.home.collections.CollectionsState
 import org.mozilla.fenix.home.interactor.HomepageInteractor
 import org.mozilla.fenix.home.pocket.PocketRecommendedStoriesCategory
 import org.mozilla.fenix.home.pocket.PocketState
+import org.mozilla.fenix.home.pocket.interactor.PocketStoriesInteractor
 import org.mozilla.fenix.home.privatebrowsing.interactor.PrivateBrowsingInteractor
 import org.mozilla.fenix.home.recentsyncedtabs.RecentSyncedTab
 import org.mozilla.fenix.home.recentsyncedtabs.interactor.RecentSyncedTabInteractor
@@ -38,8 +49,10 @@ import org.mozilla.fenix.home.recentvisits.RecentlyVisitedItem
 import org.mozilla.fenix.home.recentvisits.RecentlyVisitedItem.RecentHistoryGroup
 import org.mozilla.fenix.home.recentvisits.RecentlyVisitedItem.RecentHistoryHighlight
 import org.mozilla.fenix.home.recentvisits.interactor.RecentVisitsInteractor
+import org.mozilla.fenix.home.search.HomeSearchInteractor
 import org.mozilla.fenix.home.sessioncontrol.CollectionInteractor
-import org.mozilla.fenix.home.sessioncontrol.TopSiteInteractor
+import org.mozilla.fenix.home.store.NimbusMessageState
+import org.mozilla.fenix.home.topsites.interactor.TopSiteInteractor
 import org.mozilla.fenix.search.toolbar.SearchSelectorMenu
 import org.mozilla.fenix.theme.FirefoxTheme
 import org.mozilla.fenix.wallpapers.WallpaperState
@@ -62,7 +75,9 @@ internal object FakeHomepagePreview {
             RecentSyncedTabInteractor by recentSyncedTabInterator,
             BookmarksInteractor by bookmarksInteractor,
             RecentVisitsInteractor by recentVisitsInteractor,
-            CollectionInteractor by collectionInteractor {
+            HomeSearchInteractor by homeSearchInteractor,
+            CollectionInteractor by collectionInteractor,
+            PocketStoriesInteractor by storiesInteractor {
             override fun reportSessionMetrics(state: AppState) { /* no op */ }
 
             override fun onPasteAndGo(clipboardText: String) { /* no op */ }
@@ -75,11 +90,22 @@ internal object FakeHomepagePreview {
 
             override fun onMessageClosedClicked(message: Message) { /* no op */ }
 
-            override fun openCustomizeHomePage() { /* no op */ }
+            override fun onMenuItemTapped(item: SearchSelectorMenu.Item) { /* no op */ }
 
+            override fun showWallpapersOnboardingDialog(state: WallpaperState): Boolean {
+                return false
+            }
+
+            override fun onChecklistItemClicked(item: ChecklistItem) { /* no op */ }
+
+            override fun onRemoveChecklistButtonClicked() { /* no op */ }
+        }
+
+    internal val storiesInteractor
+        get() = object : PocketStoriesInteractor {
             override fun onStoryShown(
                 storyShown: PocketStory,
-                storyPosition: Pair<Int, Int>,
+                storyPosition: Triple<Int, Int, Int>,
             ) { /* no op */ }
 
             override fun onStoriesShown(storiesShown: List<PocketStory>) { /* no op */ }
@@ -88,18 +114,10 @@ internal object FakeHomepagePreview {
 
             override fun onStoryClicked(
                 storyClicked: PocketStory,
-                storyPosition: Pair<Int, Int>,
+                storyPosition: Triple<Int, Int, Int>,
             ) { /* no op */ }
 
-            override fun onLearnMoreClicked(link: String) { /* no op */ }
-
-            override fun onDiscoverMoreClicked(link: String) { /* no op */ }
-
-            override fun onMenuItemTapped(item: SearchSelectorMenu.Item) { /* no op */ }
-
-            override fun showWallpapersOnboardingDialog(state: WallpaperState): Boolean {
-                return false
-            }
+            override fun onDiscoverMoreClicked() { /* no op */ }
         }
 
     internal val privateBrowsingInteractor
@@ -119,11 +137,17 @@ internal object FakeHomepagePreview {
 
             override fun onSelectTopSite(topSite: TopSite, position: Int) { /* no op */ }
 
+            override fun onTopSiteImpression(topSite: TopSite.Provided, position: Int) {
+                // no-op
+            }
+
             override fun onSettingsClicked() { /* no op */ }
 
             override fun onSponsorPrivacyClicked() { /* no op */ }
 
             override fun onTopSiteLongClicked(topSite: TopSite) { /* no op */ }
+
+            override fun onShowAllTopSitesClicked() { /* no op */ }
         }
 
     internal val recentTabInteractor
@@ -192,23 +216,45 @@ internal object FakeHomepagePreview {
             override fun onRemoveCollectionsPlaceholder() { /* no op */ }
         }
 
-    internal fun topSites(
-        pinnedCount: Int = 2,
-        providedCount: Int = 2,
-        defaultCount: Int = 2,
-        showPocketTopArticles: Boolean = true,
-    ) = mutableListOf<TopSite>().apply {
-        repeat(pinnedCount) {
-            add(
-                TopSite.Pinned(
-                    id = randomLong(),
-                    title = "Mozilla",
-                    url = URL,
-                    createdAt = randomLong(),
-                ),
-            )
+    internal val homeSearchInteractor: HomeSearchInteractor
+        get() = object : HomeSearchInteractor {
+            override fun onHomeContentFocusedWhileSearchIsActive() { /* no op */ }
         }
 
+    @Composable
+    internal fun nimbusMessageState() = NimbusMessageState(
+        cardState = messageCardState(),
+        message = message(),
+    )
+
+    @Composable
+    internal fun messageCardState() = MessageCardState(
+        messageText = stringResource(id = R.string.default_browser_experiment_card_text),
+        titleText = stringResource(id = R.string.default_browser_experiment_card_title),
+        buttonText = "",
+        messageColors = MessageCardColors.buildMessageCardColors(),
+    )
+
+    internal fun message() = Message(
+        id = "id",
+        data = MessageData(),
+        style = StyleData(),
+        action = "action",
+        triggerIfAll = emptyList(),
+        excludeIfAny = emptyList(),
+        metadata = Message.Metadata(
+            id = "id",
+            displayCount = 0,
+            pressed = false,
+            dismissed = false,
+        ),
+    )
+
+    internal fun topSites(
+        providedCount: Int = 2,
+        pinnedCount: Int = 2,
+        defaultCount: Int = 8,
+    ) = mutableListOf<TopSite>().apply {
         repeat(providedCount) {
             add(
                 TopSite.Provided(
@@ -223,9 +269,9 @@ internal object FakeHomepagePreview {
             )
         }
 
-        repeat(defaultCount) {
+        repeat(pinnedCount) {
             add(
-                TopSite.Default(
+                TopSite.Pinned(
                     id = randomLong(),
                     title = "Mozilla",
                     url = URL,
@@ -234,13 +280,13 @@ internal object FakeHomepagePreview {
             )
         }
 
-        if (showPocketTopArticles) {
+        repeat(defaultCount) {
             add(
                 TopSite.Default(
-                    id = null,
-                    title = "Top Articles",
-                    url = "https://getpocket.com/fenixtoparticles",
-                    createdAt = 0L,
+                    id = randomLong(),
+                    title = "Mozilla",
+                    url = URL,
+                    createdAt = randomLong(),
                 ),
             )
         }
@@ -308,6 +354,12 @@ internal object FakeHomepagePreview {
         showSaveTabsToCollection = true,
     )
 
+    @Composable
+    internal fun collectionsPlaceholder() = CollectionsState.Placeholder(
+        showSaveTabsToCollection = true,
+        colors = CollectionColors.colors(),
+    )
+
     internal fun collection(tabs: List<Tab> = emptyList()): TabCollection {
         return object : TabCollection {
             override val id: Long = 1L
@@ -345,53 +397,95 @@ internal object FakeHomepagePreview {
 
     @Composable
     internal fun pocketState(limit: Int = 1) = PocketState(
-        stories = mutableListOf<PocketStory>().apply {
-            for (index in 0 until limit) {
-                when (index % 2 == 0) {
-                    true -> add(
-                        PocketRecommendedStory(
-                            title = "This is a ${"very ".repeat(index)} long title",
-                            publisher = "Publisher",
-                            url = "https://story$index.com",
-                            imageUrl = "",
-                            timeToRead = index,
-                            category = "Category #$index",
-                            timesShown = index.toLong(),
-                        ),
-                    )
-
-                    false -> add(
-                        PocketSponsoredStory(
-                            id = index,
-                            title = "This is a ${"very ".repeat(index)} long title",
-                            url = "https://sponsored-story$index.com",
-                            imageUrl = "",
-                            sponsor = "Mozilla",
-                            shim = PocketSponsoredStoryShim("", ""),
-                            priority = index,
-                            caps = PocketSponsoredStoryCaps(
-                                flightCount = index,
-                                flightPeriod = index * 2,
-                                lifetimeCount = index * 3,
-                            ),
-                        ),
-                    )
-                }
-            }
-        },
+        stories = pocketStories(limit = limit),
         categories = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor"
             .split(" ")
             .map { PocketRecommendedStoriesCategory(it) },
         categoriesSelections = emptyList(),
-        showContentRecommendations = false,
         categoryColors = SelectableChipColors.buildColors(),
         textColor = FirefoxTheme.colors.textPrimary,
         linkTextColor = FirefoxTheme.colors.textAccent,
+        showDiscoverMoreButton = false,
     )
 
-    private const val URL = "mozilla.com"
+    internal fun contentRecommendation(index: Int = 0): ContentRecommendation =
+        ContentRecommendation(
+            corpusItemId = "corpusItemId$index",
+            scheduledCorpusItemId = "scheduledCorpusItemId$index",
+            url = "https://story$index.com",
+            title = "Recommendation - This is a ${"very ".repeat(index)} long title",
+            excerpt = "Excerpt",
+            topic = null,
+            publisher = "Publisher",
+            isTimeSensitive = false,
+            imageUrl = URL,
+            tileId = index.toLong(),
+            receivedRank = index,
+            recommendedAt = index.toLong(),
+            impressions = index.toLong(),
+        )
+
+    internal fun pocketRecommendedStory(index: Int = 0) = PocketRecommendedStory(
+            title = "Story - This is a ${"very ".repeat(index)} long title",
+            publisher = "Publisher",
+            url = "https://story$index.com",
+            imageUrl = URL,
+            timeToRead = index,
+            category = "Category #$index",
+            timesShown = index.toLong(),
+        )
+
+    internal fun pocketSponsoredStory(index: Int = 0) = PocketSponsoredStory(
+        id = index,
+        title = "This is a ${"very ".repeat(index)} long title",
+        url = "https://sponsored-story$index.com",
+        imageUrl = URL,
+        sponsor = "Mozilla",
+        shim = PocketSponsoredStoryShim("", ""),
+        priority = index,
+        caps = PocketSponsoredStoryCaps(
+            flightCount = index,
+            flightPeriod = index * 2,
+            lifetimeCount = index * 3,
+        ),
+    )
+
+    internal fun sponsoredContent(index: Int = 0) = SponsoredContent(
+        url = "https://sponsored-story$index.com",
+        title = "This is a ${"very ".repeat(index)}long title",
+        callbacks = PocketStory.SponsoredContentCallbacks(clickUrl = "", impressionUrl = ""),
+        imageUrl = URL,
+        domain = "domain",
+        excerpt = "excerpt",
+        sponsor = "Mozilla",
+        blockKey = "",
+        priority = index,
+        caps = PocketStory.SponsoredContentFrequencyCaps(flightPeriod = 1, flightCount = 0),
+    )
+
+    @Suppress("MagicNumber")
+    internal fun pocketStories(limit: Int = 5) = mutableListOf<PocketStory>().apply {
+        for (index in 0 until limit) {
+            when {
+                (index % 4 == 0) -> add(
+                    sponsoredContent(index),
+                )
+                (index % 3 == 0) -> add(
+                    contentRecommendation(index),
+                )
+                (index % 2 == 0) -> add(
+                    pocketRecommendedStory(index),
+                )
+                else -> add(
+                    pocketSponsoredStory(index),
+                )
+            }
+        }
+    }
 
     private fun randomLong() = random.nextLong()
 
     private fun randomId() = UUID.randomUUID().toString()
+
+    private const val URL = "https://mozilla.com"
 }

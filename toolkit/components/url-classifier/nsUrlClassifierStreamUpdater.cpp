@@ -21,7 +21,7 @@
 #include "mozilla/ErrorNames.h"
 #include "mozilla/Logging.h"
 #include "nsIInterfaceRequestor.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/UrlClassifierMetrics.h"
 #include "mozilla/Try.h"
 #include "nsContentUtils.h"
 #include "nsIURLFormatter.h"
@@ -237,11 +237,16 @@ nsresult nsUrlClassifierStreamUpdater::FetchUpdate(
 
 nsresult nsUrlClassifierStreamUpdater::FetchUpdate(
     const nsACString& aUpdateUrl, const nsACString& aRequestPayload,
-    bool aIsPostRequest, const nsACString& aStreamTable) {
+    const nsACString& aRequestQueryParameters, bool aIsPostRequest,
+    const nsACString& aStreamTable) {
   LOG(("(pre) Fetching update from %s\n",
        PromiseFlatCString(aUpdateUrl).get()));
 
   nsCString updateUrl(aUpdateUrl);
+  if (!aRequestQueryParameters.IsEmpty()) {
+    updateUrl.Append(aRequestQueryParameters);
+  }
+
   if (!aIsPostRequest) {
     updateUrl.AppendPrintf("&$req=%s", nsCString(aRequestPayload).get());
   }
@@ -261,7 +266,8 @@ nsresult nsUrlClassifierStreamUpdater::FetchUpdate(
 NS_IMETHODIMP
 nsUrlClassifierStreamUpdater::DownloadUpdates(
     const nsACString& aRequestTables, const nsACString& aRequestPayload,
-    bool aIsPostRequest, const nsACString& aUpdateUrl,
+    const nsACString& aRequestQueryParameters, bool aIsPostRequest,
+    const nsACString& aProvider, const nsACString& aUpdateUrl,
     nsIUrlClassifierCallback* aSuccessCallback,
     nsIUrlClassifierCallback* aUpdateErrorCallback,
     nsIUrlClassifierCallback* aDownloadErrorCallback, bool* _retval) {
@@ -277,9 +283,9 @@ nsUrlClassifierStreamUpdater::DownloadUpdates(
     if (!request) {
       return NS_ERROR_OUT_OF_MEMORY;
     }
-    BuildUpdateRequest(aRequestTables, aRequestPayload, aIsPostRequest,
-                       aUpdateUrl, aSuccessCallback, aUpdateErrorCallback,
-                       aDownloadErrorCallback, request);
+    BuildUpdateRequest(aRequestTables, aRequestPayload, aRequestQueryParameters,
+                       aIsPostRequest, aProvider, aUpdateUrl, aSuccessCallback,
+                       aUpdateErrorCallback, aDownloadErrorCallback, request);
     return NS_OK;
   }
 
@@ -306,7 +312,7 @@ nsUrlClassifierStreamUpdater::DownloadUpdates(
     mInitialized = true;
   }
 
-  rv = mDBService->BeginUpdate(this, aRequestTables);
+  rv = mDBService->BeginUpdate(this, aRequestTables, aProvider);
   if (rv == NS_ERROR_NOT_AVAILABLE) {
     LOG(("Service busy, already updating, queuing update %s from %s",
          aRequestPayload.Data(), aUpdateUrl.Data()));
@@ -315,9 +321,9 @@ nsUrlClassifierStreamUpdater::DownloadUpdates(
     if (!request) {
       return NS_ERROR_OUT_OF_MEMORY;
     }
-    BuildUpdateRequest(aRequestTables, aRequestPayload, aIsPostRequest,
-                       aUpdateUrl, aSuccessCallback, aUpdateErrorCallback,
-                       aDownloadErrorCallback, request);
+    BuildUpdateRequest(aRequestTables, aRequestPayload, aRequestQueryParameters,
+                       aIsPostRequest, aProvider, aUpdateUrl, aSuccessCallback,
+                       aUpdateErrorCallback, aDownloadErrorCallback, request);
 
     // We cannot guarantee that we will be notified when DBService is done
     // processing the current update, so we fire a retry timer on our own.
@@ -343,16 +349,18 @@ nsUrlClassifierStreamUpdater::DownloadUpdates(
                                 mTelemetryProvider);
 
   mCurrentRequest = MakeUnique<UpdateRequest>();
-  BuildUpdateRequest(aRequestTables, aRequestPayload, aIsPostRequest,
-                     aUpdateUrl, aSuccessCallback, aUpdateErrorCallback,
-                     aDownloadErrorCallback, mCurrentRequest.get());
+  BuildUpdateRequest(aRequestTables, aRequestPayload, aRequestQueryParameters,
+                     aIsPostRequest, aProvider, aUpdateUrl, aSuccessCallback,
+                     aUpdateErrorCallback, aDownloadErrorCallback,
+                     mCurrentRequest.get());
 
   mIsUpdating = true;
   *_retval = true;
 
   LOG(("FetchUpdate: %s", mCurrentRequest->mUrl.Data()));
 
-  return FetchUpdate(aUpdateUrl, aRequestPayload, aIsPostRequest, ""_ns);
+  return FetchUpdate(aUpdateUrl, aRequestPayload, aRequestQueryParameters,
+                     aIsPostRequest, ""_ns);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -395,7 +403,7 @@ nsresult nsUrlClassifierStreamUpdater::FetchNext() {
   PendingUpdate& update = mPendingUpdates[0];
   LOG(("Fetching update url: %s\n", update.mUrl.get()));
   nsresult rv =
-      FetchUpdate(update.mUrl, ""_ns,
+      FetchUpdate(update.mUrl, ""_ns, ""_ns,
                   true,  // This method is for v2 and v2 is always a POST.
                   update.mTable);
   if (NS_FAILED(rv)) {
@@ -427,15 +435,17 @@ nsresult nsUrlClassifierStreamUpdater::FetchNextRequest() {
        request.mUrl.get()));
   bool dummy;
   DownloadUpdates(request.mTables, request.mRequestPayload,
-                  request.mIsPostRequest, request.mUrl,
-                  request.mSuccessCallback, request.mUpdateErrorCallback,
-                  request.mDownloadErrorCallback, &dummy);
+                  request.mRequestQueryParameters, request.mIsPostRequest,
+                  request.mProvider, request.mUrl, request.mSuccessCallback,
+                  request.mUpdateErrorCallback, request.mDownloadErrorCallback,
+                  &dummy);
   return NS_OK;
 }
 
 void nsUrlClassifierStreamUpdater::BuildUpdateRequest(
     const nsACString& aRequestTables, const nsACString& aRequestPayload,
-    bool aIsPostRequest, const nsACString& aUpdateUrl,
+    const nsACString& aRequestQueryParameters, bool aIsPostRequest,
+    const nsACString& aProvider, const nsACString& aUpdateUrl,
     nsIUrlClassifierCallback* aSuccessCallback,
     nsIUrlClassifierCallback* aUpdateErrorCallback,
     nsIUrlClassifierCallback* aDownloadErrorCallback, UpdateRequest* aRequest) {
@@ -443,7 +453,9 @@ void nsUrlClassifierStreamUpdater::BuildUpdateRequest(
 
   aRequest->mTables = aRequestTables;
   aRequest->mRequestPayload = aRequestPayload;
+  aRequest->mRequestQueryParameters = aRequestQueryParameters;
   aRequest->mIsPostRequest = aIsPostRequest;
+  aRequest->mProvider = aProvider;
   aRequest->mUrl = aUpdateUrl;
   aRequest->mSuccessCallback = aSuccessCallback;
   aRequest->mUpdateErrorCallback = aUpdateErrorCallback;
@@ -606,9 +618,9 @@ nsUrlClassifierStreamUpdater::OnStartRequest(nsIRequest* request) {
     if (mTelemetryClockStart > 0) {
       uint32_t msecs =
           PR_IntervalToMilliseconds(PR_IntervalNow() - mTelemetryClockStart);
-      mozilla::Telemetry::Accumulate(
-          mozilla::Telemetry::URLCLASSIFIER_UPDATE_SERVER_RESPONSE_TIME,
-          mTelemetryProvider, msecs);
+      mozilla::glean::urlclassifier::update_server_response_time
+          .Get(mTelemetryProvider)
+          .AccumulateRawDuration(TimeDuration::FromMilliseconds(msecs));
     }
 
     if (mResponseTimeoutTimer) {
@@ -617,9 +629,9 @@ nsUrlClassifierStreamUpdater::OnStartRequest(nsIRequest* request) {
     }
 
     uint8_t netErrCode = NS_FAILED(status) ? NetworkErrorToBucket(status) : 0;
-    mozilla::Telemetry::Accumulate(
-        mozilla::Telemetry::URLCLASSIFIER_UPDATE_REMOTE_NETWORK_ERROR,
-        mTelemetryProvider, netErrCode);
+    mozilla::glean::urlclassifier::update_remote_network_error
+        .Get(mTelemetryProvider)
+        .AccumulateSingleSample(netErrCode);
 
     if (NS_FAILED(status)) {
       // Assume we're overloading the server and trigger backoff.
@@ -632,9 +644,9 @@ nsUrlClassifierStreamUpdater::OnStartRequest(nsIRequest* request) {
       uint32_t requestStatus;
       rv = httpChannel->GetResponseStatus(&requestStatus);
       NS_ENSURE_SUCCESS(rv, rv);
-      mozilla::Telemetry::Accumulate(
-          mozilla::Telemetry::URLCLASSIFIER_UPDATE_REMOTE_STATUS2,
-          mTelemetryProvider, HTTPStatusToBucket(requestStatus));
+      mozilla::glean::urlclassifier::update_remote_status2
+          .Get(mTelemetryProvider)
+          .AccumulateSingleSample(HTTPStatusToBucket(requestStatus));
       if (requestStatus == 400) {
         printf_stderr(
             "Safe Browsing server returned a 400 during update:"
@@ -751,9 +763,8 @@ nsUrlClassifierStreamUpdater::OnStopRequest(nsIRequest* request,
   // mResponseTimeoutTimer may be cleared in OnStartRequest, so we check
   // mTimeoutTimer to see whether the update was has timed out
   if (mTimeoutTimer) {
-    mozilla::Telemetry::Accumulate(
-        mozilla::Telemetry::URLCLASSIFIER_UPDATE_TIMEOUT, mTelemetryProvider,
-        static_cast<uint8_t>(eNoTimeout));
+    mozilla::glean::urlclassifier::update_timeout.Get(mTelemetryProvider)
+        .AccumulateSingleSample(static_cast<uint8_t>(eNoTimeout));
     mTimeoutTimer->Cancel();
     mTimeoutTimer = nullptr;
   }
@@ -846,9 +857,8 @@ nsUrlClassifierStreamUpdater::Notify(nsITimer* timer) {
     MOZ_LOG(gUrlClassifierStreamUpdaterLog, mozilla::LogLevel::Error,
             ("Safe Browsing timed out while waiting for the update server to "
              "respond."));
-    mozilla::Telemetry::Accumulate(
-        mozilla::Telemetry::URLCLASSIFIER_UPDATE_TIMEOUT, mTelemetryProvider,
-        static_cast<uint8_t>(eResponseTimeout));
+    mozilla::glean::urlclassifier::update_timeout.Get(mTelemetryProvider)
+        .AccumulateSingleSample(static_cast<uint8_t>(eResponseTimeout));
   }
 
   if (timer == mTimeoutTimer) {
@@ -858,9 +868,8 @@ nsUrlClassifierStreamUpdater::Notify(nsITimer* timer) {
     MOZ_LOG(gUrlClassifierStreamUpdaterLog, mozilla::LogLevel::Error,
             ("Safe Browsing timed out while waiting for the update server to "
              "finish."));
-    mozilla::Telemetry::Accumulate(
-        mozilla::Telemetry::URLCLASSIFIER_UPDATE_TIMEOUT, mTelemetryProvider,
-        static_cast<uint8_t>(eDownloadTimeout));
+    mozilla::glean::urlclassifier::update_timeout.Get(mTelemetryProvider)
+        .AccumulateSingleSample(static_cast<uint8_t>(eDownloadTimeout));
   }
 
   if (updateFailed) {

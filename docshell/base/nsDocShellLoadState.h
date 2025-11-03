@@ -8,8 +8,12 @@
 #define nsDocShellLoadState_h__
 
 #include "mozilla/dom/BrowsingContext.h"
+#include "mozilla/dom/NavigationBinding.h"
 #include "mozilla/dom/SessionHistoryEntry.h"
+#include "mozilla/dom/UserNavigationInvolvement.h"
+#include "mozilla/dom/LoadURIOptionsBinding.h"
 
+#include "nsIClassifiedChannel.h"
 #include "nsILoadInfo.h"
 
 // Helper Classes
@@ -19,7 +23,6 @@
 #include "nsDocShellLoadTypes.h"
 #include "nsTArrayForwardDeclare.h"
 
-class nsIContentSecurityPolicy;
 class nsIInputStream;
 class nsISHEntry;
 class nsIURI;
@@ -29,9 +32,8 @@ class nsIReferrerInfo;
 struct HTTPSFirstDowngradeData;
 namespace mozilla {
 class OriginAttributes;
-template <typename, class>
-class UniquePtr;
 namespace dom {
+class FormData;
 class DocShellLoadStateInit;
 }  // namespace dom
 }  // namespace mozilla
@@ -124,9 +126,13 @@ class nsDocShellLoadState final {
 
   void SetTriggeringStorageAccess(bool aTriggeringStorageAccess);
 
-  nsIContentSecurityPolicy* Csp() const;
+  mozilla::net::ClassificationFlags TriggeringClassificationFlags() const;
+  void SetTriggeringClassificationFlags(
+      mozilla::net::ClassificationFlags aFlags);
 
-  void SetCsp(nsIContentSecurityPolicy* aCsp);
+  nsIPolicyContainer* PolicyContainer() const;
+
+  void SetPolicyContainer(nsIPolicyContainer* aPolicyContainer);
 
   bool InheritPrincipal() const;
 
@@ -142,6 +148,10 @@ class nsDocShellLoadState final {
   bool NotifiedBeforeUnloadListeners() const;
 
   void SetNotifiedBeforeUnloadListeners(bool aNotifiedBeforeUnloadListeners);
+
+  bool ShouldNotForceReplaceInOnLoad() const;
+
+  void SetShouldNotForceReplaceInOnLoad(bool aShouldNotForceReplaceInOnLoad);
 
   bool ForceAllowDataURI() const;
 
@@ -171,6 +181,11 @@ class nsDocShellLoadState final {
   uint32_t LoadType() const;
 
   void SetLoadType(uint32_t aLoadType);
+
+  mozilla::dom::UserNavigationInvolvement UserNavigationInvolvement() const;
+
+  void SetUserNavigationInvolvement(
+      mozilla::dom::UserNavigationInvolvement aUserNavigationInvolvement);
 
   nsISHEntry* SHEntry() const;
 
@@ -349,6 +364,15 @@ class nsDocShellLoadState final {
     return mSchemelessInput;
   }
 
+  void SetForceMediaDocument(
+      mozilla::dom::ForceMediaDocument aForceMediaDocument) {
+    mForceMediaDocument = aForceMediaDocument;
+  }
+
+  mozilla::dom::ForceMediaDocument GetForceMediaDocument() const {
+    return mForceMediaDocument;
+  }
+
   void SetHttpsUpgradeTelemetry(
       nsILoadInfo::HTTPSUpgradeTelemetryType aHttpsUpgradeTelemetry) {
     mHttpsUpgradeTelemetry = aHttpsUpgradeTelemetry;
@@ -401,6 +425,23 @@ class nsDocShellLoadState final {
   void ClearLoadIsFromSessionHistory();
 
   void MaybeStripTrackerQueryStrings(mozilla::dom::BrowsingContext* aContext);
+
+  // This is used as the parameter for https://html.spec.whatwg.org/#navigate
+  void SetSourceElement(mozilla::dom::Element* aElement);
+  already_AddRefed<mozilla::dom::Element> GetSourceElement() const;
+
+  // This is used as the parameter for https://html.spec.whatwg.org/#navigate,
+  // but it's currently missing. See bug 1966674
+  nsIStructuredCloneContainer* GetNavigationAPIState() const;
+  void SetNavigationAPIState(nsIStructuredCloneContainer* aNavigationAPIState);
+
+  // This is used as the parameter for https://html.spec.whatwg.org/#navigate
+  mozilla::dom::NavigationType GetNavigationType() const;
+
+  // This is used as the parameter for https://html.spec.whatwg.org/#navigate
+  // It should only ever be set if the method is POST.
+  mozilla::dom::FormData* GetFormDataEntryList();
+  void SetFormDataEntryList(mozilla::dom::FormData* aFormDataEntryList);
 
  protected:
   // Destructor can't be defaulted or inlined, as header doesn't have all type
@@ -459,12 +500,17 @@ class nsDocShellLoadState final {
   uint64_t mTriggeringWindowId;
   bool mTriggeringStorageAccess;
 
-  // The CSP of the load, that is, the CSP of the entity responsible for causing
-  // the load to occur. Most likely this is the CSP of the document that started
-  // the load. In case the entity starting the load did not use a CSP, then mCsp
-  // can be null. Please note that this is also the CSP that will be applied to
-  // the load in case the load encounters a server side redirect.
-  nsCOMPtr<nsIContentSecurityPolicy> mCsp;
+  // The classification flags of the context responsible for causing
+  // the load to start.
+  mozilla::net::ClassificationFlags mTriggeringClassificationFlags;
+
+  // The policyContainer of the load, that is, the policyContainer of the entity
+  // responsible for causing the load to occur. Most likely this is the
+  // policyContainer of the document that started the load. In case the entity
+  // starting the load did not use a policyContainer, then mpPolicyContainer can
+  // be null. Please note that this is also the policyContainer that will be
+  // applied to the load in case the load encounters a server side redirect.
+  nsCOMPtr<nsIPolicyContainer> mPolicyContainer;
 
   // If a refresh is caused by http-equiv="refresh" we want to set
   // aResultPrincipalURI, but we do not want to overwrite the channel's
@@ -487,7 +533,13 @@ class nsDocShellLoadState final {
   // for a content docshell the load fails.
   bool mPrincipalIsExplicit;
 
+  // If this attribute is true, any potential unload listeners have been
+  // notified if applicable.
   bool mNotifiedBeforeUnloadListeners;
+
+  // If this attribute is true, navigations for subframes taking place inside of
+  // an onload handler will not be changed to replace loads.
+  bool mShouldNotForceReplaceInOnLoad;
 
   // Principal we're inheriting. If null, this means the principal should be
   // inherited from the current document. If set to NullPrincipal, the channel
@@ -531,6 +583,10 @@ class nsDocShellLoadState final {
   // Contains a load type as specified by the nsDocShellLoadTypes::load*
   // constants
   uint32_t mLoadType;
+
+  // https://html.spec.whatwg.org/#user-navigation-involvement
+  mozilla::dom::UserNavigationInvolvement mUserNavigationInvolvement =
+      mozilla::dom::UserNavigationInvolvement::None;
 
   // Active Session History entry (if loading from SH)
   nsCOMPtr<nsISHEntry> mSHEntry;
@@ -645,9 +701,19 @@ class nsDocShellLoadState final {
   nsILoadInfo::SchemelessInputType mSchemelessInput =
       nsILoadInfo::SchemelessInputTypeUnset;
 
+  // If not None, force the load to result in a specific media document kind.
+  mozilla::dom::ForceMediaDocument mForceMediaDocument =
+      mozilla::dom::ForceMediaDocument::None;
+
   // Solely for the use of collecting Telemetry for HTTPS upgrades.
   nsILoadInfo::HTTPSUpgradeTelemetryType mHttpsUpgradeTelemetry =
       nsILoadInfo::NOT_INITIALIZED;
+
+  nsWeakPtr mSourceElement;
+
+  nsCOMPtr<nsIStructuredCloneContainer> mNavigationAPIState;
+
+  RefPtr<mozilla::dom::FormData> mFormDataEntryList;
 };
 
 #endif /* nsDocShellLoadState_h__ */

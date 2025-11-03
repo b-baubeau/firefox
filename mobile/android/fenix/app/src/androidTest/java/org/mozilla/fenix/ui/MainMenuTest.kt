@@ -6,23 +6,25 @@ package org.mozilla.fenix.ui
 
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.core.net.toUri
-import mozilla.components.concept.engine.utils.EngineReleaseChannel
 import org.junit.Rule
 import org.junit.Test
 import org.mozilla.fenix.customannotations.SmokeTest
-import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.helpers.AppAndSystemHelper.assertNativeAppOpens
 import org.mozilla.fenix.helpers.AppAndSystemHelper.assertYoutubeAppOpens
 import org.mozilla.fenix.helpers.AppAndSystemHelper.clickSystemHomeScreenShortcutAddButton
-import org.mozilla.fenix.helpers.AppAndSystemHelper.runWithCondition
 import org.mozilla.fenix.helpers.Constants.PackageName.PRINT_SPOOLER
 import org.mozilla.fenix.helpers.DataGenerationHelper.generateRandomString
 import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
 import org.mozilla.fenix.helpers.MatcherHelper
 import org.mozilla.fenix.helpers.TestAssetHelper
 import org.mozilla.fenix.helpers.TestHelper.clickSnackbarButton
+import org.mozilla.fenix.helpers.TestHelper.closeApp
+import org.mozilla.fenix.helpers.TestHelper.exitMenu
 import org.mozilla.fenix.helpers.TestHelper.mDevice
+import org.mozilla.fenix.helpers.TestHelper.restartApp
+import org.mozilla.fenix.helpers.TestHelper.verifySnackBarText
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.nimbus.FxNimbus
 import org.mozilla.fenix.nimbus.Translations
 import org.mozilla.fenix.ui.robots.browserScreen
@@ -38,6 +40,9 @@ class MainMenuTest : TestSetup() {
 
     @get:Rule
     val composeTestRule = AndroidComposeTestRule(activityTestRule) { it.activity }
+
+    @get:Rule
+    val memoryLeaksRule = DetectMemoryLeaksRule()
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/233849
     @Test
@@ -66,9 +71,9 @@ class MainMenuTest : TestSetup() {
         homeScreen {
         }.openThreeDotMenu {
             verifyHomeThreeDotMainMenuItems()
-        }.openBookmarks {
-            verifyBookmarksMenuView()
-        }.goBack {
+        }.openBookmarksMenu(composeTestRule) {
+            verifyEmptyBookmarksMenuView()
+        }.goBackToHomeScreen {
         }.openThreeDotMenu {
         }.openHistory {
             verifyHistoryMenuView()
@@ -76,7 +81,7 @@ class MainMenuTest : TestSetup() {
         }.openThreeDotMenu {
         }.openDownloadsManager {
             verifyEmptyDownloadsList(composeTestRule)
-        }.goBack {
+        }.goBackToHomeScreen(composeTestRule) {
         }.openThreeDotMenu {
         }.openPasswords {
             verifySecurityPromptForLogins()
@@ -86,20 +91,16 @@ class MainMenuTest : TestSetup() {
         }.openThreeDotMenu {
         }.openAddonsManagerMenu {
             verifyAddonsListIsDisplayed(true)
-        }.goBack {
+        }.goBackToHomeScreen {
         }.openThreeDotMenu {
         }.openSyncSignIn {
             verifyTurnOnSyncMenu()
         }.goBack {}
         homeScreen {
         }.openThreeDotMenu {
-        }.openWhatsNew {
-            verifyWhatsNewURL()
-        }.goToHomescreen {
-        }.openThreeDotMenu {
         }.openHelp {
             verifyHelpUrl()
-        }.goToHomescreen {
+        }.goToHomescreen(composeTestRule) {
         }.openThreeDotMenu {
         }.openCustomizeHome {
             verifyHomePageView()
@@ -144,7 +145,7 @@ class MainMenuTest : TestSetup() {
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2284323
     @Test
-    fun openSyncAndSaveDataTest() {
+    fun openSignInTest() {
         val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
 
         navigationToolbar {
@@ -235,24 +236,6 @@ class MainMenuTest : TestSetup() {
             clickSnackbarButton(composeTestRule, "SWITCH")
         }.openThreeDotMenu {
             verifyDesktopSiteModeEnabled(false)
-        }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2283302
-    @Test
-    fun reportSiteIssueTest() {
-        runWithCondition(
-            // This test will not run on RC builds because the "Report site issue button" is not available.
-            activityTestRule.activity.components.core.engine.version.releaseChannel !== EngineReleaseChannel.RELEASE,
-        ) {
-            val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
-
-            navigationToolbar {
-            }.enterURLAndEnterToBrowser(defaultWebPage.url) {
-            }.openThreeDotMenu {
-            }.openReportSiteIssue {
-                verifyUrl("webcompat.com/issues/new")
-            }
         }
     }
 
@@ -380,6 +363,161 @@ class MainMenuTest : TestSetup() {
         }.clickShareButton {
         }.clickPrintButton {
             assertNativeAppOpens(PRINT_SPOOLER)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2937924
+    @Test
+    fun verifyTheWhatIsBrokenErrorMessageTest() {
+        val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
+
+        navigationToolbar {
+        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyWebCompatReporterViewItems(composeTestRule, defaultWebPage.url.toString())
+            verifyWhatIsBrokenField(composeTestRule)
+            verifySendButtonIsEnabled(composeTestRule, isEnabled = false)
+            clickChooseReasonField(composeTestRule)
+            clickSiteDoesNotLoadReason(composeTestRule)
+            verifyChooseReasonErrorMessageIsNotDisplayed(composeTestRule)
+            verifySendButtonIsEnabled(composeTestRule, isEnabled = true)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2937926
+    @Test
+    fun verifyThatTheBrokenSiteFormCanBeCanceledTest() {
+        val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
+
+        navigationToolbar {
+        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyWebCompatReporterViewItems(composeTestRule, defaultWebPage.url.toString())
+            clickChooseReasonField(composeTestRule)
+            clickSiteDoesNotLoadReason(composeTestRule)
+            clickBrokenSiteFormCancelButton(composeTestRule)
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyWhatIsBrokenField(composeTestRule)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2937927
+    @Test
+    fun verifyTheBrokenSiteFormSubmissionTest() {
+        val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
+
+        navigationToolbar {
+        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyWebCompatReporterViewItems(composeTestRule, defaultWebPage.url.toString())
+            clickChooseReasonField(composeTestRule)
+            clickSiteDoesNotLoadReason(composeTestRule)
+            describeBrokenSiteProblem(composeTestRule, problemDescription = "Prolonged page loading time")
+            clickBrokenSiteFormSendButton(composeTestRule)
+        }
+        browserScreen {
+            verifySnackBarText("Report sent")
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyWhatIsBrokenField(composeTestRule)
+            verifyBrokenSiteProblem(composeTestRule, problemDescription = "Prolonged page loading time", isDisplayed = false)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2937930
+    @Test
+    fun verifyThatTheBrokenSiteFormInfoPersistsTest() {
+        val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
+
+        navigationToolbar {
+        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyWebCompatReporterViewItems(composeTestRule, defaultWebPage.url.toString())
+            clickChooseReasonField(composeTestRule)
+            clickSiteDoesNotLoadReason(composeTestRule)
+            describeBrokenSiteProblem(composeTestRule, problemDescription = "Prolonged page loading time")
+        }.closeWebCompatReporter {
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyBrokenSiteProblem(composeTestRule, problemDescription = "Prolonged page loading time", isDisplayed = true)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2937931
+    @Test
+    fun verifyTheBrokenSiteFormIsEmptyWithoutSubmittingThePreviousOneTest() {
+        val firstWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
+        val secondWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 2)
+
+        navigationToolbar {
+        }.enterURLAndEnterToBrowser(firstWebPage.url) {
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyWebCompatReporterViewItems(composeTestRule, firstWebPage.url.toString())
+            clickChooseReasonField(composeTestRule)
+            clickSiteDoesNotLoadReason(composeTestRule)
+            describeBrokenSiteProblem(composeTestRule, problemDescription = "Prolonged page loading time")
+        }.closeWebCompatReporter {
+        }.openTabDrawer(composeTestRule) {
+        }.openNewTab {
+        }.submitQuery(secondWebPage.url.toString()) {
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyWhatIsBrokenField(composeTestRule)
+            verifyBrokenSiteProblem(composeTestRule, problemDescription = "Prolonged page loading time", isDisplayed = false)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2937932
+    @Test
+    fun verifyThatTheBrokenSiteFormInfoIsErasedWhenKillingTheAppTest() {
+        val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
+
+        navigationToolbar {
+        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyWebCompatReporterViewItems(composeTestRule, defaultWebPage.url.toString())
+            clickChooseReasonField(composeTestRule)
+            clickSiteDoesNotLoadReason(composeTestRule)
+            describeBrokenSiteProblem(composeTestRule, problemDescription = "Prolonged page loading time")
+        }
+        closeApp(composeTestRule.activityRule)
+        restartApp(composeTestRule.activityRule)
+
+        browserScreen {
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyWhatIsBrokenField(composeTestRule)
+            verifyBrokenSiteProblem(composeTestRule, problemDescription = "Prolonged page loading time", isDisplayed = false)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2937933
+    @Test
+    fun verifyReportBrokenSiteFormNotDisplayedWhenTelemetryIsDisabledTest() {
+        val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
+
+        homeScreen {
+        }.openThreeDotMenu {
+        }.openSettings {
+        }.openSettingsSubMenuDataCollection {
+            clickUsageAndTechnicalDataToggle(composeTestRule)
+            verifyUsageAndTechnicalDataToggle(composeTestRule, isChecked = false)
+        }
+
+        exitMenu()
+
+        navigationToolbar {
+        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
+        }.openThreeDotMenu {
+        }.openReportBrokenSite {
+            verifyUrl("webcompat.com/issues/new")
         }
     }
 }

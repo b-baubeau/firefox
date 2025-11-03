@@ -47,8 +47,8 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(MediaStreamTrackSource)
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 
 auto MediaStreamTrackSource::ApplyConstraints(
-    const dom::MediaTrackConstraints& aConstraints,
-    CallerType aCallerType) -> RefPtr<ApplyConstraintsPromise> {
+    const dom::MediaTrackConstraints& aConstraints, CallerType aCallerType)
+    -> RefPtr<ApplyConstraintsPromise> {
   return ApplyConstraintsPromise::CreateAndReject(
       MakeRefPtr<MediaMgrError>(MediaMgrError::Name::OverconstrainedError, ""),
       __func__);
@@ -164,6 +164,12 @@ class MediaStreamTrack::TrackSink : public MediaStreamTrackSource::Sink {
   void MutedChanged(bool aNewState) override {
     if (mTrack) {
       mTrack->MutedChanged(aNewState);
+    }
+  }
+
+  void ConstraintsChanged(const MediaTrackConstraints& aConstraints) override {
+    if (mTrack) {
+      mTrack->ConstraintsChanged(aConstraints);
     }
   }
 
@@ -368,7 +374,6 @@ already_AddRefed<Promise> MediaStreamTrack::ApplyConstraints(
             if (!mWindow || !mWindow->IsCurrentInnerWindow()) {
               return;  // Leave Promise pending after navigation by design.
             }
-            mConstraints = aConstraints;
             promise->MaybeResolve(false);
           },
           [this, self, promise](const RefPtr<MediaMgrError>& aError) {
@@ -468,6 +473,12 @@ void MediaStreamTrack::MutedChanged(bool aNewState) {
 
   nsString eventName = aNewState ? u"mute"_ns : u"unmute"_ns;
   DispatchTrustedEvent(eventName);
+}
+
+void MediaStreamTrack::ConstraintsChanged(
+    const MediaTrackConstraints& aConstraints) {
+  MOZ_ASSERT(NS_IsMainThread());
+  mConstraints = aConstraints;
 }
 
 void MediaStreamTrack::NotifyEnded() {

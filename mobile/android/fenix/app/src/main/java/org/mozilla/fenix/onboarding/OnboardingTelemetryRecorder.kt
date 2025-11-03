@@ -90,17 +90,6 @@ class OnboardingTelemetryRecorder {
                 )
             }
 
-            OnboardingPageUiData.Type.ADD_ONS -> {
-                Onboarding.addOnsCard.record(
-                    Onboarding.AddOnsCardExtra(
-                        action = ACTION_IMPRESSION,
-                        elementType = ET_ONBOARDING_CARD,
-                        sequenceId = sequenceId,
-                        sequencePosition = sequencePosition,
-                    ),
-                )
-            }
-
             OnboardingPageUiData.Type.TOOLBAR_PLACEMENT -> {
                 Onboarding.toolbarPlacementCard.record(
                     Onboarding.ToolbarPlacementCardExtra(
@@ -126,6 +115,16 @@ class OnboardingTelemetryRecorder {
             OnboardingPageUiData.Type.TERMS_OF_SERVICE -> {
                 Onboarding.termsOfServiceCard.record(
                     Onboarding.TermsOfServiceCardExtra(
+                        action = ACTION_IMPRESSION,
+                        elementType = ET_ONBOARDING_CARD,
+                        sequenceId = sequenceId,
+                        sequencePosition = sequencePosition,
+                    ),
+                )
+            }
+            OnboardingPageUiData.Type.MARKETING_DATA -> {
+                Onboarding.marketingDataCardViewed.record(
+                    Onboarding.MarketingDataCardViewedExtra(
                         action = ACTION_IMPRESSION,
                         elementType = ET_ONBOARDING_CARD,
                         sequenceId = sequenceId,
@@ -316,38 +315,10 @@ class OnboardingTelemetryRecorder {
     }
 
     /**
-     * Records an add-on was installed.
-     *  @param addOnId The id of the installed add-on.
-     */
-    fun onAddOnInstalled(addOnId: String) {
-        Onboarding.addOnInstalled.record(
-            Onboarding.AddOnInstalledExtra(
-                addOnId,
-            ),
-        )
-    }
-
-    /**
-     * Records the add-ons card primary button click event.
-     * @param sequenceId The identifier of the onboarding sequence shown to the user.
-     * @param sequencePosition The sequence position of the page for which the impression occurred.
-     */
-    fun onAddOnsButtonClick(sequenceId: String, sequencePosition: String) {
-        Onboarding.addOnsCardButtonPressed.record(
-            Onboarding.AddOnsCardButtonPressedExtra(
-                action = ACTION_CLICK,
-                elementType = ET_PRIMARY_BUTTON,
-                sequenceId = sequenceId,
-                sequencePosition = sequencePosition,
-            ),
-        )
-    }
-
-    /**
      * Records when the terms of service link is clicked.
      */
     fun onTermsOfServiceLinkClick() {
-        Onboarding.termsOfServiceCard.record()
+        Onboarding.termsOfServiceLinkClicked.record()
     }
 
     /**
@@ -369,6 +340,31 @@ class OnboardingTelemetryRecorder {
      */
     fun onTermsOfServiceManagerAcceptTermsButtonClick() {
         Onboarding.termsOfServiceAccepted.record()
+    }
+
+    /**
+     * Records the marketing data card continue button click event
+     * @param optIn If the user chose to opt in to marketing data collection
+     */
+    fun onMarketingDataContinueClicked(optIn: Boolean) {
+        Onboarding.marketingDataContinueClicked.record(
+            Onboarding.MarketingDataContinueClickedExtra(optIn = optIn),
+        )
+    }
+
+    /**
+     * Records when the marketing data learn more link clicked.
+     */
+    fun onMarketingDataLearnMoreClick() = Onboarding.marketingDataLearnMore.record()
+
+    /**
+     * Records the marketing data opt-in toggle event.
+     * @param optIn True if the user chose to opt in to marketing data collection.
+     */
+    fun onMarketingDataOptInToggled(optIn: Boolean) {
+        Onboarding.marketingDataOptInToggled.record(
+            Onboarding.MarketingDataOptInToggledExtra(optIn = optIn),
+        )
     }
 
     companion object {

@@ -262,10 +262,16 @@
         "IsPerUser": {
           "type": "boolean"
         },
+        "MaxConnectionsCount": {
+          "type": "number"
+        },
         "ShowBlockedResult": {
           "type": "boolean"
         },
         "DefaultResult": {
+          "type": "number"
+        },
+        "TimeoutResult": {
           "type": "number"
         },
         "BypassForSameTabOperations": {
@@ -279,6 +285,17 @@
               "properties": {
                 "Enabled": {
                   "type": "boolean"
+                },
+                "PlainTextOnly": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "Download": {
+              "type": "object",
+              "properties": {
+                "Enabled": {
+                  "type": "boolean"
                 }
               }
             },
@@ -286,6 +303,9 @@
               "type": "object",
               "properties": {
                 "Enabled": {
+                  "type": "boolean"
+                },
+                "PlainTextOnly": {
                   "type": "boolean"
                 }
               }
@@ -454,6 +474,15 @@
         },
         "TLS_RSA_WITH_3DES_EDE_CBC_SHA": {
           "type": "boolean"
+        },
+        "TLS_CHACHA20_POLY1305_SHA256": {
+          "type": "boolean"
+        },
+        "TLS_AES_128_GCM_SHA256": {
+          "type": "boolean"
+        },
+        "TLS_AES_256_GCM_SHA384": {
+          "type": "boolean"
         }
       }
     },
@@ -611,12 +640,25 @@
         "EmailTracking": {
           "type": "boolean"
         },
+        "SuspectedFingerprinting": {
+          "type": "boolean"
+        },
         "Exceptions": {
           "type": "array",
           "strict": false,
           "items": {
             "type": "origin"
           }
+        },
+        "Category": {
+          "type": "string",
+          "enum": ["standard", "strict"]
+        },
+        "BaselineExceptions": {
+          "type": "boolean"
+        },
+        "ConvenienceExceptions": {
+          "type": "boolean"
         }
       }
     },
@@ -747,6 +789,9 @@
             },
             "temporarily_allow_weak_signatures": {
               "type": "boolean"
+            },
+            "private_browsing": {
+              "type": "boolean"
             }
           }
         }
@@ -775,7 +820,13 @@
         "Pocket": {
           "type": "boolean"
         },
+        "Stories": {
+          "type": "boolean"
+        },
         "SponsoredPocket": {
+          "type": "boolean"
+        },
+        "SponsoredStories": {
           "type": "boolean"
         },
         "Snippets": {
@@ -797,6 +848,27 @@
           "type": "boolean"
         },
         "ImproveSuggest": {
+          "type": "boolean"
+        },
+        "Locked": {
+          "type": "boolean"
+        }
+      }
+    },
+
+    "GenerativeAI": {
+      "type": "object",
+      "properties": {
+        "Chatbot": {
+          "type": "boolean"
+        },
+        "LinkPreviews": {
+          "type": "boolean"
+        },
+        "TabGroups": {
+          "type": "boolean"
+        },
+        "Enabled": {
           "type": "boolean"
         },
         "Locked": {
@@ -1204,6 +1276,35 @@
               "type": "boolean"
             }
           }
+        },
+
+        "ScreenShare": {
+          "type": "object",
+          "properties": {
+            "Allow": {
+              "type": "array",
+              "strict": false,
+              "items": {
+                "type": "origin"
+              }
+            },
+
+            "Block": {
+              "type": "array",
+              "strict": false,
+              "items": {
+                "type": "origin"
+              }
+            },
+
+            "BlockNewRequests": {
+              "type": "boolean"
+            },
+
+            "Locked": {
+              "type": "boolean"
+            }
+          }
         }
       }
     },
@@ -1385,8 +1486,6 @@
     },
 
     "SearchEngines": {
-      "enterprise_only": true,
-
       "type": "object",
       "properties": {
         "Add": {
@@ -1474,6 +1573,10 @@
       "type": "boolean"
     },
 
+    "SkipTermsOfUse": {
+      "type": "boolean"
+    },
+
     "SSLVersionMax": {
       "type": "string",
       "enum": ["tls1", "tls1.1", "tls1.2", "tls1.3"]
@@ -1539,6 +1642,10 @@
     },
 
     "UseSystemPrintDialog": {
+      "type": "boolean"
+    },
+
+    "VisualSearchEnabled": {
       "type": "boolean"
     },
 

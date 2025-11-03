@@ -3,17 +3,17 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "mozilla/FloatingPoint.h"
-
-#include "nsReadableUtils.h"
-#include "txExecutionState.h"
 #include "txXSLTPatterns.h"
-#include "txNodeSetContext.h"
+
+#include "mozilla/FloatingPoint.h"
+#include "nsIContent.h"
+#include "nsReadableUtils.h"
+#include "nsWhitespaceTokenizer.h"
+#include "txExecutionState.h"
 #include "txForwardContext.h"
+#include "txNodeSetContext.h"
 #include "txXMLUtils.h"
 #include "txXSLTFunctions.h"
-#include "nsWhitespaceTokenizer.h"
-#include "nsIContent.h"
 
 using mozilla::UniquePtr;
 using mozilla::Unused;
@@ -329,12 +329,11 @@ void txIdPattern::toString(nsAString& aDest) {
 nsresult txKeyPattern::matches(const txXPathNode& aNode,
                                txIMatchContext* aContext, bool& aMatched) {
   txExecutionState* es = (txExecutionState*)aContext->getPrivateContext();
-  UniquePtr<txXPathNode> contextDoc(txXPathNodeUtils::getOwnerDocument(aNode));
-  NS_ENSURE_TRUE(contextDoc, NS_ERROR_FAILURE);
+  txXPathNode contextDoc(txXPathNodeUtils::getOwnerDocument(aNode));
 
   RefPtr<txNodeSet> nodes;
   nsresult rv =
-      es->getKeyNodes(mName, *contextDoc, mValue, true, getter_AddRefs(nodes));
+      es->getKeyNodes(mName, contextDoc, mValue, true, getter_AddRefs(nodes));
   NS_ENSURE_SUCCESS(rv, rv);
 
   aMatched = nodes->contains(aNode);

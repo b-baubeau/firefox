@@ -7,6 +7,8 @@
 #include "CookieCommons.h"
 #include "CookieLogging.h"
 #include "CookieParser.h"
+#include "CookieService.h"
+#include "CookieValidation.h"
 #include "mozilla/AppShutdown.h"
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/Components.h"
@@ -16,6 +18,7 @@
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/nsMixedContentBlocker.h"
 #include "mozilla/dom/Promise.h"
+#include "mozilla/dom/Promise-inl.h"
 #include "mozilla/net/CookieJarSettings.h"
 #include "mozilla/net/CookiePersistentStorage.h"
 #include "mozilla/net/CookiePrivateStorage.h"
@@ -25,7 +28,6 @@
 #include "mozilla/net/NeckoCommon.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/StoragePrincipalHelper.h"
-#include "mozilla/Telemetry.h"
 #include "mozIThirdPartyUtil.h"
 #include "nsICookiePermission.h"
 #include "nsIConsoleReportCollector.h"
@@ -77,7 +79,7 @@ void MigrateCookieLifetimePrefs() {
     // prefs, as it was merged into cookiesAndStorage as part of the effort for
     // the clear data revamp Bug 1853996
     mozilla::Preferences::SetBool(
-        "privacy.clearOnShutdown_v2.historyFormDataAndDownloads", false);
+        "privacy.clearOnShutdown_v2.browsingHistoryAndDownloads", false);
     mozilla::Preferences::SetBool("privacy.clearOnShutdown_v2.siteSettings",
                                   false);
   }
@@ -134,8 +136,6 @@ namespace net {
 
 static StaticRefPtr<CookieService> gCookieService;
 
-constexpr auto CONSOLE_REJECTION_CATEGORY = "cookiesRejection"_ns;
-
 namespace {
 
 // Return false if the cookie should be ignored for the current channel.
@@ -153,13 +153,14 @@ bool ProcessSameSiteCookieForForeignRequest(nsIChannel* aChannel,
   // Explicit SameSite=None cookies are always processed. When laxByDefault
   // is OFF then so are default cookies.
   if (aCookie->SameSite() == nsICookie::SAMESITE_NONE ||
-      (!aLaxByDefault && aCookie->IsDefaultSameSite())) {
+      (!aLaxByDefault && aCookie->SameSite() == nsICookie::SAMESITE_UNSET)) {
     return true;
   }
 
   // Lax-by-default cookies are processed even with an intermediate
   // cross-site redirect (they are treated like aIsSameSiteForeign = false).
-  if (aLaxByDefault && aCookie->IsDefaultSameSite() && aHadCrossSiteRedirects &&
+  if (aLaxByDefault && aCookie->SameSite() == nsICookie::SAMESITE_UNSET &&
+      aHadCrossSiteRedirects &&
       StaticPrefs::
           network_cookie_sameSite_laxByDefault_allowBoomerangRedirect()) {
     return true;
@@ -169,7 +170,7 @@ bool ProcessSameSiteCookieForForeignRequest(nsIChannel* aChannel,
 
   // 2 minutes of tolerance for 'SameSite=Lax by default' for cookies set
   // without a SameSite value when used for unsafe http methods.
-  if (aLaxByDefault && aCookie->IsDefaultSameSite() &&
+  if (aLaxByDefault && aCookie->SameSite() == nsICookie::SAMESITE_UNSET &&
       StaticPrefs::network_cookie_sameSite_laxPlusPOST_timeout() > 0 &&
       currentTimeInUsec - aCookie->CreationTime() <=
           (StaticPrefs::network_cookie_sameSite_laxPlusPOST_timeout() *
@@ -178,8 +179,9 @@ bool ProcessSameSiteCookieForForeignRequest(nsIChannel* aChannel,
     return true;
   }
 
-  MOZ_ASSERT((aLaxByDefault && aCookie->IsDefaultSameSite()) ||
-             aCookie->SameSite() == nsICookie::SAMESITE_LAX);
+  MOZ_ASSERT(
+      (aLaxByDefault && aCookie->SameSite() == nsICookie::SAMESITE_UNSET) ||
+      aCookie->SameSite() == nsICookie::SAMESITE_LAX);
   // We only have SameSite=Lax or lax-by-default cookies at this point.  These
   // are processed only if it's a top-level navigation
   return aIsSafeTopLevelNav;
@@ -258,6 +260,7 @@ nsresult CookieService::Init() {
   os->AddObserver(this, "profile-before-change", true);
   os->AddObserver(this, "profile-do-change", true);
   os->AddObserver(this, "last-pb-context-exited", true);
+  os->AddObserver(this, "browser-delayed-startup-finished", true);
 
   return NS_OK;
 }
@@ -325,6 +328,12 @@ CookieService::Observe(nsISupports* /*aSubject*/, const char* aTopic,
     // ready for us if and when we switch back to it.
     InitCookieStorages();
 
+  } else if (!strcmp(aTopic, "browser-delayed-startup-finished")) {
+    mThirdPartyCookieBlockingExceptions.Initialize();
+
+    RunOnShutdown([self = RefPtr{this}] {
+      self->mThirdPartyCookieBlockingExceptions.Shutdown();
+    });
   } else if (!strcmp(aTopic, "last-pb-context-exited")) {
     // Flush all the cookies stored by private browsing contexts
     OriginAttributesPattern pattern;
@@ -577,7 +586,9 @@ CookieService::SetCookieStringFromHttp(nsIURI* aHostURI,
 
   cookieParser.Parse(baseDomain, requireHostMatch, cookieStatus, cookieHeader,
                      dateHeader, true, isForeignAndNotAddon, mustBePartitioned,
-                     storagePrincipalOriginAttributes.IsPrivateBrowsing());
+                     storagePrincipalOriginAttributes.IsPrivateBrowsing(),
+                     loadInfo->GetIsOn3PCBExceptionList(),
+                     CookieCommons::GetCurrentTimeFromChannel(aChannel));
 
   if (!cookieParser.ContainsCookie()) {
     return NS_OK;
@@ -702,25 +713,95 @@ CookieService::Add(const nsACString& aHost, const nsACString& aPath,
                    bool aIsSecure, bool aIsHttpOnly, bool aIsSession,
                    int64_t aExpiry, JS::Handle<JS::Value> aOriginAttributes,
                    int32_t aSameSite, nsICookie::schemeType aSchemeMap,
-                   bool aIsPartitioned, JSContext* aCx) {
+                   bool aIsPartitioned, JSContext* aCx,
+                   nsICookieValidation** aValidation) {
+  NS_ENSURE_ARG_POINTER(aCx);
+  NS_ENSURE_ARG_POINTER(aValidation);
+
   OriginAttributes attrs;
 
   if (!aOriginAttributes.isObject() || !attrs.Init(aCx, aOriginAttributes)) {
     return NS_ERROR_INVALID_ARG;
   }
 
-  return AddNative(aHost, aPath, aName, aValue, aIsSecure, aIsHttpOnly,
-                   aIsSession, aExpiry, &attrs, aSameSite, aSchemeMap,
-                   aIsPartitioned, nullptr);
+  nsCOMPtr<nsICookieValidation> validation;
+  nsresult rv =
+      AddInternal(nullptr, aHost, aPath, aName, aValue, aIsSecure, aIsHttpOnly,
+                  aIsSession, aExpiry, &attrs, aSameSite, aSchemeMap,
+                  aIsPartitioned, /* from-http: */ true, nullptr,
+                  /* reject when invalid: */ true, getter_AddRefs(validation));
+  if (rv != NS_ERROR_ILLEGAL_VALUE || !validation ||
+      CookieValidation::Cast(validation)->Result() ==
+          nsICookieValidation::eOK) {
+    validation.forget(aValidation);
+    return rv;
+  }
+
+  validation.forget(aValidation);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+CookieService::AddForAddOn(const nsACString& aHost, const nsACString& aPath,
+                           const nsACString& aName, const nsACString& aValue,
+                           bool aIsSecure, bool aIsHttpOnly, bool aIsSession,
+                           int64_t aExpiry,
+                           JS::Handle<JS::Value> aOriginAttributes,
+                           int32_t aSameSite, nsICookie::schemeType aSchemeMap,
+                           bool aIsPartitioned, JSContext* aCx,
+                           nsICookieValidation** aValidation) {
+  NS_ENSURE_ARG_POINTER(aCx);
+  NS_ENSURE_ARG_POINTER(aValidation);
+
+  OriginAttributes attrs;
+
+  if (!aOriginAttributes.isObject() || !attrs.Init(aCx, aOriginAttributes)) {
+    return NS_ERROR_INVALID_ARG;
+  }
+
+  nsCOMPtr<nsICookieValidation> validation;
+  nsresult rv = AddInternal(nullptr, aHost, aPath, aName, aValue, aIsSecure,
+                            aIsHttpOnly, aIsSession, aExpiry, &attrs, aSameSite,
+                            aSchemeMap, aIsPartitioned, /* from-http: */
+                            true, nullptr, /* reject when invalid: */ false,
+                            getter_AddRefs(validation));
+  if (rv != NS_ERROR_ILLEGAL_VALUE || !validation ||
+      CookieValidation::Cast(validation)->Result() ==
+          nsICookieValidation::eOK) {
+    validation.forget(aValidation);
+    return rv;
+  }
+
+  validation.forget(aValidation);
+  return NS_OK;
 }
 
 NS_IMETHODIMP_(nsresult)
-CookieService::AddNative(const nsACString& aHost, const nsACString& aPath,
-                         const nsACString& aName, const nsACString& aValue,
-                         bool aIsSecure, bool aIsHttpOnly, bool aIsSession,
-                         int64_t aExpiry, OriginAttributes* aOriginAttributes,
-                         int32_t aSameSite, nsICookie::schemeType aSchemeMap,
-                         bool aIsPartitioned, const nsID* aOperationID) {
+CookieService::AddNative(nsIURI* aCookieURI, const nsACString& aHost,
+                         const nsACString& aPath, const nsACString& aName,
+                         const nsACString& aValue, bool aIsSecure,
+                         bool aIsHttpOnly, bool aIsSession, int64_t aExpiry,
+                         OriginAttributes* aOriginAttributes, int32_t aSameSite,
+                         nsICookie::schemeType aSchemeMap, bool aIsPartitioned,
+                         bool aFromHttp, const nsID* aOperationID,
+                         nsICookieValidation** aValidation) {
+  return AddInternal(aCookieURI, aHost, aPath, aName, aValue, aIsSecure,
+                     aIsHttpOnly, aIsSession, aExpiry, aOriginAttributes,
+                     aSameSite, aSchemeMap, aIsPartitioned, aFromHttp,
+                     aOperationID,
+                     /* reject when invalid: */ true, aValidation);
+}
+
+nsresult CookieService::AddInternal(
+    nsIURI* aCookieURI, const nsACString& aHost, const nsACString& aPath,
+    const nsACString& aName, const nsACString& aValue, bool aIsSecure,
+    bool aIsHttpOnly, bool aIsSession, int64_t aExpiry,
+    OriginAttributes* aOriginAttributes, int32_t aSameSite,
+    nsICookie::schemeType aSchemeMap, bool aIsPartitioned, bool aFromHttp,
+    const nsID* aOperationID, bool aRejectWhenInvalid,
+    nsICookieValidation** aValidation) {
+  NS_ENSURE_ARG_POINTER(aValidation);
+
   if (NS_WARN_IF(!aOriginAttributes)) {
     return NS_ERROR_FAILURE;
   }
@@ -741,29 +822,36 @@ CookieService::AddNative(const nsACString& aHost, const nsACString& aPath,
   NS_ENSURE_SUCCESS(rv, rv);
 
   int64_t currentTimeInUsec = PR_Now();
-  CookieKey key = CookieKey(baseDomain, *aOriginAttributes);
-
-  CookieStruct cookieData(nsCString(aName), nsCString(aValue), nsCString(aHost),
+  CookieStruct cookieData(nsCString(aName), nsCString(aValue), host,
                           nsCString(aPath), aExpiry, currentTimeInUsec,
                           Cookie::GenerateUniqueCreationTime(currentTimeInUsec),
                           aIsHttpOnly, aIsSession, aIsSecure, aIsPartitioned,
-                          aSameSite, aSameSite, aSchemeMap);
+                          aSameSite, aSchemeMap);
 
-  RefPtr<Cookie> cookie = Cookie::Create(cookieData, key.mOriginAttributes);
+  RefPtr<CookieValidation> cv = CookieValidation::Validate(cookieData);
+
+  if (aRejectWhenInvalid && cv->Result() != nsICookieValidation::eOK) {
+    cv.forget(aValidation);
+    return NS_ERROR_ILLEGAL_VALUE;
+  }
+
+  RefPtr<Cookie> cookie = Cookie::Create(cookieData, *aOriginAttributes);
   MOZ_ASSERT(cookie);
 
   CookieStorage* storage = PickStorage(*aOriginAttributes);
   storage->AddCookie(nullptr, baseDomain, *aOriginAttributes, cookie,
-                     currentTimeInUsec, nullptr, VoidCString(), true,
+                     currentTimeInUsec, aCookieURI, VoidCString(), aFromHttp,
                      !aOriginAttributes->mPartitionKey.IsEmpty(), nullptr,
                      aOperationID);
+
+  cv.forget(aValidation);
   return NS_OK;
 }
 
 nsresult CookieService::Remove(const nsACString& aHost,
                                const OriginAttributes& aAttrs,
                                const nsACString& aName, const nsACString& aPath,
-                               const nsID* aOperationID) {
+                               bool aFromHttp, const nsID* aOperationID) {
   // first, normalize the hostname, and fail if it contains illegal characters.
   nsAutoCString host(aHost);
   nsresult rv = NormalizeHost(host);
@@ -781,7 +869,7 @@ nsresult CookieService::Remove(const nsACString& aHost,
 
   CookieStorage* storage = PickStorage(aAttrs);
   storage->RemoveCookie(baseDomain, aAttrs, host, PromiseFlatCString(aName),
-                        PromiseFlatCString(aPath), aOperationID);
+                        PromiseFlatCString(aPath), aFromHttp, aOperationID);
 
   return NS_OK;
 }
@@ -796,19 +884,21 @@ CookieService::Remove(const nsACString& aHost, const nsACString& aName,
     return NS_ERROR_INVALID_ARG;
   }
 
-  return RemoveNative(aHost, aName, aPath, &attrs, nullptr);
+  return RemoveNative(aHost, aName, aPath, &attrs, /* from http: */ true,
+                      nullptr);
 }
 
 NS_IMETHODIMP_(nsresult)
 CookieService::RemoveNative(const nsACString& aHost, const nsACString& aName,
                             const nsACString& aPath,
-                            OriginAttributes* aOriginAttributes,
+                            OriginAttributes* aOriginAttributes, bool aFromHttp,
                             const nsID* aOperationID) {
   if (NS_WARN_IF(!aOriginAttributes)) {
     return NS_ERROR_FAILURE;
   }
 
-  nsresult rv = Remove(aHost, *aOriginAttributes, aName, aPath, aOperationID);
+  nsresult rv =
+      Remove(aHost, *aOriginAttributes, aName, aPath, aFromHttp, aOperationID);
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return rv;
   }
@@ -840,6 +930,9 @@ void CookieService::GetCookiesForURI(
       CookieCommons::GetCookieJarSettings(aChannel);
 
   nsCOMPtr<nsIConsoleReportCollector> crc = do_QueryInterface(aChannel);
+
+  nsCOMPtr<nsILoadInfo> loadInfo = aChannel ? aChannel->LoadInfo() : nullptr;
+  const bool on3pcdException = loadInfo && loadInfo->GetIsOn3PCBExceptionList();
 
   for (const auto& attrs : aOriginAttrsList) {
     CookieStorage* storage = PickStorage(attrs);
@@ -919,7 +1012,7 @@ void CookieService::GetCookiesForURI(
         nsMixedContentBlocker::IsPotentiallyTrustworthyOrigin(aHostURI);
 
     int64_t currentTimeInUsec = PR_Now();
-    int64_t currentTime = currentTimeInUsec / PR_USEC_PER_SEC;
+    int64_t currentTime = currentTimeInUsec / PR_USEC_PER_MSEC;
     bool stale = false;
 
     nsTArray<RefPtr<Cookie>> cookies;
@@ -968,13 +1061,16 @@ void CookieService::GetCookiesForURI(
       // Check if we need to block the cookie because of opt-in partitioning.
       // We will only allow partitioned cookies with "partitioned" attribution
       // if opt-in partitioning is enabled.
+      //
+      // Note: If the cookie is on the 3pcd exception list, we will include
+      // the cookie.
       if (aIsForeign && cookieJarSettings->GetPartitionForeign() &&
           (StaticPrefs::network_cookie_cookieBehavior_optInPartitioning() ||
            (attrs.IsPrivateBrowsing() &&
             StaticPrefs::
                 network_cookie_cookieBehavior_optInPartitioning_pbmode())) &&
           !(cookie->IsPartitioned() && cookie->RawIsPartitioned()) &&
-          !aStorageAccessPermissionGranted) {
+          !aStorageAccessPermissionGranted && !on3pcdException) {
         continue;
       }
 
@@ -1243,17 +1339,11 @@ CookieService::GetCookieNative(const nsACString& aHost, const nsACString& aPath,
       CookieCommons::GetBaseDomainFromHost(mTLDService, aHost, baseDomain);
   NS_ENSURE_SUCCESS(rv, rv);
 
-  CookieListIter iter{};
   CookieStorage* storage = PickStorage(*aOriginAttributes);
-  bool foundCookie = storage->FindCookie(baseDomain, *aOriginAttributes, aHost,
-                                         aName, aPath, iter);
 
-  if (foundCookie) {
-    RefPtr<Cookie> cookie = iter.Cookie();
-    NS_ENSURE_TRUE(cookie, NS_ERROR_NULL_POINTER);
-
-    cookie.forget(aCookie);
-  }
+  RefPtr<Cookie> cookie =
+      storage->FindCookie(baseDomain, *aOriginAttributes, aHost, aName, aPath);
+  cookie.forget(aCookie);
 
   return NS_OK;
 }
@@ -1464,7 +1554,8 @@ class RemoveAllSinceRunnable : public Runnable {
       auto* cookie = static_cast<Cookie*>(mList[mIndex].get());
       if (cookie->CreationTime() > mSinceWhen &&
           NS_FAILED(mSelf->Remove(cookie->Host(), cookie->OriginAttributesRef(),
-                                  cookie->Name(), cookie->Path(), nullptr))) {
+                                  cookie->Name(), cookie->Path(),
+                                  /* from http: */ true, nullptr))) {
         continue;
       }
     }
@@ -1609,36 +1700,25 @@ CookieStorage* CookieService::PickStorage(
   return mPersistentStorage;
 }
 
-bool CookieService::SetCookiesFromIPC(const nsACString& aBaseDomain,
-                                      const OriginAttributes& aAttrs,
-                                      nsIURI* aHostURI, bool aFromHttp,
-                                      bool aIsThirdParty,
-                                      const nsTArray<CookieStruct>& aCookies,
-                                      BrowsingContext* aBrowsingContext) {
+nsICookieValidation::ValidationError CookieService::SetCookiesFromIPC(
+    const nsACString& aBaseDomain, const OriginAttributes& aAttrs,
+    nsIURI* aHostURI, bool aFromHttp, bool aIsThirdParty,
+    const nsTArray<CookieStruct>& aCookies, BrowsingContext* aBrowsingContext) {
   if (!IsInitialized()) {
     // If we are probably shutting down, we can ignore this cookie.
-    return true;
+    return nsICookieValidation::eOK;
   }
 
   CookieStorage* storage = PickStorage(aAttrs);
   int64_t currentTimeInUsec = PR_Now();
 
   for (const CookieStruct& cookieData : aCookies) {
-    if (!CookieCommons::CheckPathSize(cookieData)) {
-      return false;
-    }
+    RefPtr<CookieValidation> validation = CookieValidation::ValidateForHost(
+        cookieData, aHostURI, aBaseDomain, false, aFromHttp);
+    MOZ_ASSERT(validation);
 
-    // reject cookie if it's over the size limit, per RFC2109
-    if (!CookieCommons::CheckNameAndValueSize(cookieData)) {
-      return false;
-    }
-
-    if (!CookieCommons::CheckName(cookieData)) {
-      return false;
-    }
-
-    if (!CookieCommons::CheckValue(cookieData)) {
-      return false;
+    if (validation->Result() != nsICookieValidation::eOK) {
+      return validation->Result();
     }
 
     // create a new Cookie and copy attributes
@@ -1656,7 +1736,7 @@ bool CookieService::SetCookiesFromIPC(const nsACString& aBaseDomain,
                        aBrowsingContext);
   }
 
-  return true;
+  return nsICookieValidation::eOK;
 }
 
 void CookieService::GetCookiesFromHost(
@@ -1721,6 +1801,80 @@ void CookieService::AddCookieFromDocument(
       ->AddCookie(&aCookieParser, aBaseDomain, aOriginAttributes, &aCookie,
                   aCurrentTimeInUsec, aDocumentURI, cookieString, false,
                   aThirdParty, aDocument->GetBrowsingContext());
+}
+
+/* static */
+void CookieService::Update3PCBExceptionInfo(nsIChannel* aChannel) {
+  MOZ_ASSERT(aChannel);
+  MOZ_ASSERT(XRE_IsParentProcess());
+
+  nsCOMPtr<nsILoadInfo> loadInfo = aChannel->LoadInfo();
+  RefPtr<CookieService> csSingleton = CookieService::GetSingleton();
+
+  // Bail out if the channel is a top-level loading. The exception is only
+  // applicable to third-party loading.
+  if (loadInfo->GetExternalContentPolicyType() ==
+      ExtContentPolicy::TYPE_DOCUMENT) {
+    return;
+  }
+
+  // Bail out earlier if the 3PCB exception service is not initialized.
+  if (!csSingleton->mThirdPartyCookieBlockingExceptions.IsInitialized()) {
+    return;
+  }
+
+  // If the channel is triggered by a system principal, we don't need to do
+  // anything because the channel is for loading system resources.
+  if (loadInfo->TriggeringPrincipal()->IsSystemPrincipal()) {
+    return;
+  }
+
+  bool isInExceptionList =
+      csSingleton->mThirdPartyCookieBlockingExceptions.CheckExceptionForChannel(
+          aChannel);
+
+  Unused << loadInfo->SetIsOn3PCBExceptionList(isInExceptionList);
+}
+
+NS_IMETHODIMP
+CookieService::AddThirdPartyCookieBlockingExceptions(
+    const nsTArray<RefPtr<nsIThirdPartyCookieExceptionEntry>>& aExceptions) {
+  for (const auto& ex : aExceptions) {
+    nsAutoCString exception;
+    MOZ_ALWAYS_SUCCEEDS(ex->Serialize(exception));
+    mThirdPartyCookieBlockingExceptions.Insert(exception);
+  }
+
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+CookieService::RemoveThirdPartyCookieBlockingExceptions(
+    const nsTArray<RefPtr<nsIThirdPartyCookieExceptionEntry>>& aExceptions) {
+  for (const auto& ex : aExceptions) {
+    nsAutoCString exception;
+    MOZ_ALWAYS_SUCCEEDS(ex->Serialize(exception));
+    mThirdPartyCookieBlockingExceptions.Remove(exception);
+  }
+
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+CookieService::TestGet3PCBExceptions(nsTArray<nsCString>& aExceptions) {
+  aExceptions.Clear();
+
+  mThirdPartyCookieBlockingExceptions.GetExceptions(aExceptions);
+
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+CookieService::MaybeCapExpiry(int64_t aExpiryInMSec, int64_t* aResult) {
+  NS_ENSURE_ARG_POINTER(aResult);
+  *aResult =
+      CookieCommons::MaybeCapExpiry(PR_Now() / PR_USEC_PER_MSEC, aExpiryInMSec);
+  return NS_OK;
 }
 
 }  // namespace net

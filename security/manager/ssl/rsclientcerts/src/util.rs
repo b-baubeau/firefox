@@ -4,10 +4,16 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use byteorder::{BigEndian, NativeEndian, ReadBytesExt, WriteBytesExt};
+use digest::{Digest, DynDigest};
+use pkcs11_bindings::*;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use std::convert::TryInto;
+use std::iter::zip;
 
 use crate::error::{Error, ErrorType};
 use crate::error_here;
+use crate::manager::CryptokiObject;
 
 /// Accessing fields of packed structs is unsafe (it may be undefined behavior if the field isn't
 /// aligned). Since we're implementing a PKCS#11 module, we already have to trust the caller not to
@@ -26,12 +32,9 @@ macro_rules! unsafe_packed_field_access {
 // The following ENCODED_OID_BYTES_* consist of the encoded bytes of an ASN.1
 // OBJECT IDENTIFIER specifying the indicated OID (in other words, the full
 // tag, length, and value).
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const ENCODED_OID_BYTES_SECP256R1: &[u8] =
     &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const ENCODED_OID_BYTES_SECP384R1: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
-#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const ENCODED_OID_BYTES_SECP521R1: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23];
 
 // The following OID_BYTES_* consist of the contents of the bytes of an ASN.1
@@ -45,6 +48,10 @@ pub const OID_BYTES_SHA_384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
 pub const OID_BYTES_SHA_512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const OID_BYTES_SHA_1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
+
+const OID_BYTES_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_BYTES_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const OID_BYTES_SECP256R1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 
 // This is a helper function to take a value and lay it out in memory how
 // PKCS#11 is expecting it.
@@ -78,6 +85,26 @@ pub fn read_rsa_modulus(public_key: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(modulus_value.to_vec())
 }
 
+/// Given a slice of DER bytes representing a SubjectPublicKeyInfo, extracts
+/// the bytes of the parameters of the algorithm. Does not verify that all
+/// input is consumed.
+/// PublicKeyInfo ::= SEQUENCE {
+///   algorithm   AlgorithmIdentifier,
+///   PublicKey   BIT STRING
+/// }
+///
+/// AlgorithmIdentifier ::= SEQUENCE {
+///   algorithm   OBJECT IDENTIFIER,
+///   parameters  ANY DEFINED BY algorithm OPTIONAL
+///  }
+#[cfg(target_os = "android")]
+pub fn read_spki_algorithm_parameters(spki: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut public_key_info = Sequence::new(spki)?;
+    let mut algorithm_identifier = public_key_info.read_sequence()?;
+    let _algorithm = algorithm_identifier.read_oid()?;
+    Ok(algorithm_identifier.read_rest().to_vec())
+}
+
 /// Given a slice of DER bytes representing a DigestInfo, extracts the bytes of
 /// the OID of the hash algorithm and the digest.
 /// DigestInfo ::= SEQUENCE {
@@ -106,13 +133,33 @@ pub fn read_digest_info(digest_info: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     Ok((oid, digest))
 }
 
+/// Converts a slice of DER bytes representing an ECDSA signature to the concatenation of the bytes
+/// of `r` and `s`, each 0-padded to `coordinate_width`. Also verifies that this consumes the
+/// entirety of the slice.
+///   Ecdsa-Sig-Value  ::=  SEQUENCE  {
+///        r     INTEGER,
+///        s     INTEGER  }
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+pub fn der_ec_sig_to_raw(encoded: &[u8], coordinate_width: usize) -> Result<Vec<u8>, Error> {
+    let (r, s) = read_ec_sig_point(encoded)?;
+    if r.len() > coordinate_width || s.len() > coordinate_width {
+        return Err(error_here!(ErrorType::InvalidInput));
+    }
+    let mut raw_signature = Vec::with_capacity(2 * coordinate_width);
+    raw_signature.resize(coordinate_width - r.len(), 0);
+    raw_signature.extend_from_slice(r);
+    raw_signature.resize((2 * coordinate_width) - s.len(), 0);
+    raw_signature.extend_from_slice(s);
+    Ok(raw_signature)
+}
+
 /// Given a slice of DER bytes representing an ECDSA signature, extracts the bytes of `r` and `s`
 /// as unsigned integers. Also verifies that this consumes the entirety of the slice.
 ///   Ecdsa-Sig-Value  ::=  SEQUENCE  {
 ///        r     INTEGER,
 ///        s     INTEGER  }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn read_ec_sig_point(signature: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+fn read_ec_sig_point(signature: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let mut sequence = Sequence::new(signature)?;
     let r = sequence.read_unsigned_integer()?;
     let s = sequence.read_unsigned_integer()?;
@@ -155,7 +202,7 @@ pub fn read_encoded_certificate_identifiers(
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), Error> {
     let mut certificate_sequence = Sequence::new(certificate)?;
     let mut tbs_certificate_sequence = certificate_sequence.read_sequence()?;
-    let _version = tbs_certificate_sequence.read_tagged_value(0)?;
+    let _version = tbs_certificate_sequence.read_optional_tagged_value(0)?;
     let serial_number = tbs_certificate_sequence.read_encoded_sequence_component(INTEGER)?;
     let _signature = tbs_certificate_sequence.read_sequence()?;
     let issuer =
@@ -164,6 +211,85 @@ pub fn read_encoded_certificate_identifiers(
     let subject =
         tbs_certificate_sequence.read_encoded_sequence_component(SEQUENCE | CONSTRUCTED)?;
     Ok((serial_number, issuer, subject))
+}
+
+pub struct RSAPrivateKey {
+    pub modulus: Vec<u8>,
+    pub private_exponent: Vec<u8>,
+}
+
+pub struct ECPrivateKey {
+    pub private_key: Vec<u8>,
+}
+
+pub enum PrivateKeyInfo {
+    RSA(RSAPrivateKey),
+    EC(ECPrivateKey),
+}
+
+/// PrivateKeyInfo ::= SEQUENCE {
+///  version                   Version,
+///  privateKeyAlgorithm       PrivateKeyAlgorithmIdentifier,
+///  privateKey                PrivateKey,
+///  attributes           [0]  IMPLICIT Attributes OPTIONAL }
+///
+/// Version ::= INTEGER
+///
+/// PrivateKeyAlgorithmIdentifier ::= AlgorithmIdentifier
+///
+/// PrivateKey ::= OCTET STRING
+///
+/// Attributes ::= SET OF Attribute
+///
+/// RSAPrivateKey ::= SEQUENCE {
+///     version           Version,
+///     modulus           INTEGER,  -- n
+///     publicExponent    INTEGER,  -- e
+///     privateExponent   INTEGER,  -- d
+///     prime1            INTEGER,  -- p
+///     prime2            INTEGER,  -- q
+///     exponent1         INTEGER,  -- d mod (p-1)
+///     exponent2         INTEGER,  -- d mod (q-1)
+///     coefficient       INTEGER,  -- (inverse of q) mod p
+///     otherPrimeInfos   OtherPrimeInfos OPTIONAL
+/// }
+///
+///  ECPrivateKey ::= SEQUENCE {
+///    version        INTEGER { ecPrivkeyVer1(1) } (ecPrivkeyVer1),
+///    privateKey     OCTET STRING,
+///    parameters [0] ECParameters {{ NamedCurve }} OPTIONAL,
+///    publicKey  [1] BIT STRING OPTIONAL
+/// }
+pub fn read_private_key_info(private_key_info: &[u8]) -> Result<PrivateKeyInfo, Error> {
+    let mut private_key_info = Sequence::new(private_key_info)?;
+    let _version = private_key_info.read_unsigned_integer()?;
+    let mut algorithm_identifier = private_key_info.read_sequence()?;
+    let algorithm = algorithm_identifier.read_oid()?;
+    let private_key_bytes = private_key_info.read_octet_string()?;
+    let mut private_key = Sequence::new(private_key_bytes)?;
+    if algorithm == OID_BYTES_RSA_ENCRYPTION {
+        let _version = private_key.read_unsigned_integer()?;
+        let modulus = private_key.read_unsigned_integer()?;
+        let _public_exponent = private_key.read_unsigned_integer()?;
+        let private_exponent = private_key.read_unsigned_integer()?;
+        return Ok(PrivateKeyInfo::RSA(RSAPrivateKey {
+            modulus: modulus.to_vec(),
+            private_exponent: private_exponent.to_vec(),
+        }));
+    }
+    if algorithm == OID_BYTES_EC_PUBLIC_KEY {
+        let algorithm_parameters = algorithm_identifier.read_oid()?;
+        // Currently, only secp256r1 is supported.
+        if algorithm_parameters != OID_BYTES_SECP256R1 {
+            return Err(error_here!(ErrorType::UnsupportedInput));
+        }
+        let _version = private_key.read_unsigned_integer()?;
+        let private_key_bytes = private_key.read_octet_string()?;
+        return Ok(PrivateKeyInfo::EC(ECPrivateKey {
+            private_key: private_key_bytes.to_vec(),
+        }));
+    }
+    Err(error_here!(ErrorType::UnsupportedInput))
 }
 
 /// Helper macro for reading some bytes from a slice while checking the slice is long enough.
@@ -255,11 +381,14 @@ impl<'a> Sequence<'a> {
         })
     }
 
-    fn read_tagged_value(&mut self, tag: u8) -> Result<&'a [u8], Error> {
-        let (_, _, tagged_value_bytes) = self
-            .contents
-            .read_tlv(CONTEXT_SPECIFIC | CONSTRUCTED | tag)?;
-        Ok(tagged_value_bytes)
+    fn read_optional_tagged_value(&mut self, tag: u8) -> Result<Option<&'a [u8]>, Error> {
+        let expected = CONTEXT_SPECIFIC | CONSTRUCTED | tag;
+        if self.contents.peek(expected) {
+            let (_, _, tagged_value_bytes) = self.contents.read_tlv(expected)?;
+            Ok(Some(tagged_value_bytes))
+        } else {
+            Ok(None)
+        }
     }
 
     fn read_encoded_sequence_component(&mut self, tag: u8) -> Result<Vec<u8>, Error> {
@@ -272,6 +401,11 @@ impl<'a> Sequence<'a> {
 
     fn at_end(&self) -> bool {
         self.contents.at_end()
+    }
+
+    #[cfg(target_os = "android")]
+    fn read_rest(&mut self) -> &[u8] {
+        self.contents.read_rest()
     }
 }
 
@@ -331,6 +465,363 @@ impl<'a> Der<'a> {
 
     fn at_end(&self) -> bool {
         self.contents.is_empty()
+    }
+
+    fn peek(&self, expected: u8) -> bool {
+        Some(&expected) == self.contents.first()
+    }
+
+    #[cfg(target_os = "android")]
+    fn read_rest(&mut self) -> &'a [u8] {
+        let contents = self.contents;
+        self.contents = &[];
+        contents
+    }
+}
+
+fn make_hasher(params: &CK_RSA_PKCS_PSS_PARAMS) -> Result<Box<dyn DynDigest>, Error> {
+    match params.hashAlg {
+        CKM_SHA256 => Ok(Box::new(sha2::Sha256::new())),
+        CKM_SHA384 => Ok(Box::new(sha2::Sha384::new())),
+        CKM_SHA512 => Ok(Box::new(sha2::Sha512::new())),
+        _ => Err(error_here!(ErrorType::LibraryFailure)),
+    }
+}
+
+// Implements MGF1 as per RFC 8017 appendix B.2.1.
+fn mgf(
+    mgf_seed: &[u8],
+    mask_len: usize,
+    h_len: usize,
+    params: &CK_RSA_PKCS_PSS_PARAMS,
+) -> Result<Vec<u8>, Error> {
+    // 1.  If maskLen > 2^32 hLen, output "mask too long" and stop.
+    // (in practice, `mask_len` is going to be much smaller than this, so use a
+    // smaller, fixed limit to avoid problems on systems where usize is 32
+    // bits)
+    if mask_len > 1 << 30 {
+        return Err(error_here!(ErrorType::LibraryFailure));
+    }
+    // 2.  Let T be the empty octet string.
+    let mut t = Vec::with_capacity(mask_len);
+    // 3.  For counter from 0 to \ceil (maskLen / hLen) - 1, do the
+    //     following:
+    for counter in 0..mask_len.div_ceil(h_len) {
+        // A.  Convert counter to an octet string C of length 4 octets:
+        //     C = I2OSP (counter, 4)
+        // (counter fits in u32 due to the length check earlier)
+        let c = u32::to_be_bytes(counter.try_into().unwrap());
+        // B.  Concatenate the hash of the seed mgfSeed and C to the octet
+        //     string T: T = T || Hash(mgfSeed || C)
+        let mut hasher = make_hasher(params)?;
+        hasher.update(mgf_seed);
+        hasher.update(&c);
+        t.extend_from_slice(&mut hasher.finalize());
+    }
+    // 4.  Output the leading maskLen octets of T as the octet string mask.
+    t.truncate(mask_len);
+    Ok(t)
+}
+
+pub fn modulus_bit_length(modulus: &[u8]) -> usize {
+    let mut bit_length = modulus.len() * 8;
+    for byte in modulus {
+        if *byte != 0 {
+            // `byte` is a u8, so `leading_zeros()` will be at most 7.
+            let leading_zeros: usize = byte.leading_zeros().try_into().unwrap();
+            bit_length -= leading_zeros;
+            return bit_length;
+        }
+        bit_length -= 8;
+    }
+    bit_length
+}
+
+// Implements EMSA-PSS-ENCODE as per RFC 8017 section 9.1.1.
+// This is necessary because while Android does support RSA-PSS, it expects to
+// be given the entire message to be signed, not just the hash of the message,
+// which is what NSS gives us.
+// Additionally, this is useful for tokens that do not support RSA-PSS.
+pub fn emsa_pss_encode(
+    m_hash: &[u8],
+    em_bits: usize,
+    params: &CK_RSA_PKCS_PSS_PARAMS,
+) -> Result<Vec<u8>, Error> {
+    let em_len = em_bits.div_ceil(8);
+    let s_len: usize = params
+        .sLen
+        .try_into()
+        .map_err(|_| error_here!(ErrorType::LibraryFailure))?;
+
+    //  1.   If the length of M is greater than the input limitation for
+    //       the hash function (2^61 - 1 octets for SHA-1), output
+    //       "message too long" and stop.
+    // 2.   Let mHash = Hash(M), an octet string of length hLen.
+
+    // 1 and 2 can be skipped because the message is already hashed as m_hash.
+
+    // 3.   If emLen < hLen + sLen + 2, output "encoding error" and stop.
+    if em_len < m_hash.len() + s_len + 2 {
+        return Err(error_here!(ErrorType::LibraryFailure));
+    }
+
+    // 4.   Generate a random octet string salt of length sLen; if sLen =
+    //      0, then salt is the empty string.
+    let salt = {
+        let mut salt = vec![0u8; s_len];
+        OsRng.fill_bytes(&mut salt);
+        salt
+    };
+
+    // 5.   Let M' = (0x)00 00 00 00 00 00 00 00 || mHash || salt;
+    //      M' is an octet string of length 8 + hLen + sLen with eight
+    //      initial zero octets.
+    // 6.   Let H = Hash(M'), an octet string of length hLen.
+    let mut hasher = make_hasher(params)?;
+    let h_len = hasher.output_size();
+    hasher.update(&[0, 0, 0, 0, 0, 0, 0, 0]);
+    hasher.update(m_hash);
+    hasher.update(&salt);
+    let h = hasher.finalize().to_vec();
+
+    // 7.   Generate an octet string PS consisting of emLen - sLen - hLen
+    //      - 2 zero octets.  The length of PS may be 0.
+    // 8.   Let DB = PS || 0x01 || salt; DB is an octet string of length
+    //      emLen - hLen - 1.
+    // (7 and 8 are unnecessary as separate steps - see step 10)
+
+    // 9.   Let dbMask = MGF(H, emLen - hLen - 1).
+    let mut db_mask = mgf(&h, em_len - h_len - 1, h_len, params)?;
+
+    // 10.  Let maskedDB = DB \xor dbMask.
+    // (in practice, this means xoring `0x01 || salt` with the last `s_len + 1`
+    // bytes of `db_mask`)
+    let salt_index = db_mask.len() - s_len;
+    db_mask[salt_index - 1] ^= 1;
+    for (db_mask_byte, salt_byte) in zip(&mut db_mask[salt_index..], &salt) {
+        *db_mask_byte ^= salt_byte;
+    }
+    let mut masked_db = db_mask;
+
+    // 11.  Set the leftmost 8emLen - emBits bits of the leftmost octet
+    //      in maskedDB to zero.
+    // (bit_diff can only be 0 through 7, so it fits in u32)
+    let bit_diff: u32 = ((8 * em_len) - em_bits).try_into().unwrap();
+    // (again, bit_diff can only b 0 through 7, so the shift is sound)
+    masked_db[0] &= 0xffu8.checked_shr(bit_diff).unwrap();
+
+    // 12.  Let EM = maskedDB || H || 0xbc.
+    let mut em = masked_db;
+    em.extend_from_slice(&h);
+    em.push(0xbc);
+
+    Ok(em)
+}
+
+/// A `CryptokiCert` holds all relevant information for a `CryptokiObject` with class
+/// `CKO_CERTIFICATE`.
+#[derive(Clone)]
+pub struct CryptokiCert {
+    /// PKCS #11 object class. Will be `CKO_CERTIFICATE`.
+    class: Vec<u8>,
+    /// Whether or not this is on a token. Will be `CK_TRUE`.
+    token: Vec<u8>,
+    /// An identifier unique to this certificate. This must be the same as the ID for the private
+    /// key, so for simplicity, this will be the sha256 hash of the bytes of the certificate.
+    id: Vec<u8>,
+    /// The bytes of a human-readable label for this certificate.
+    label: Vec<u8>,
+    /// The DER bytes of the certificate.
+    value: Vec<u8>,
+    /// The DER bytes of the issuer distinguished name of the certificate.
+    issuer: Vec<u8>,
+    /// The DER bytes of the serial number of the certificate.
+    serial_number: Vec<u8>,
+    /// The DER bytes of the subject distinguished name of the certificate.
+    subject: Vec<u8>,
+}
+
+impl CryptokiCert {
+    pub fn new(der: Vec<u8>, label: Vec<u8>) -> Result<CryptokiCert, Error> {
+        let id = sha2::Sha256::digest(&der).to_vec();
+        let (serial_number, issuer, subject) = read_encoded_certificate_identifiers(&der)?;
+        Ok(CryptokiCert {
+            class: serialize_uint(CKO_CERTIFICATE)?,
+            token: serialize_uint(CK_TRUE)?,
+            id,
+            label,
+            value: der,
+            issuer,
+            serial_number,
+            subject,
+        })
+    }
+}
+
+impl CryptokiObject for CryptokiCert {
+    fn matches(&self, attrs: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)]) -> bool {
+        for (attr_type, attr_value) in attrs {
+            let comparison = match *attr_type {
+                CKA_CLASS => &self.class,
+                CKA_TOKEN => &self.token,
+                CKA_LABEL => &self.label,
+                CKA_ID => &self.id,
+                CKA_VALUE => &self.value,
+                CKA_ISSUER => &self.issuer,
+                CKA_SERIAL_NUMBER => &self.serial_number,
+                CKA_SUBJECT => &self.subject,
+                _ => return false,
+            };
+            if attr_value.as_slice() != comparison {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn get_attribute(&self, attribute: CK_ATTRIBUTE_TYPE) -> Option<&[u8]> {
+        let result = match attribute {
+            CKA_CLASS => &self.class,
+            CKA_TOKEN => &self.token,
+            CKA_LABEL => &self.label,
+            CKA_ID => &self.id,
+            CKA_VALUE => &self.value,
+            CKA_ISSUER => &self.issuer,
+            CKA_SERIAL_NUMBER => &self.serial_number,
+            CKA_SUBJECT => &self.subject,
+            _ => return None,
+        };
+        Some(result)
+    }
+}
+
+#[allow(clippy::upper_case_acronyms)]
+#[derive(Clone, Copy, Debug)]
+pub enum KeyType {
+    EC(usize),
+    RSA,
+}
+
+/// A `CryptokiKey` holds all relevant information for a `CryptokiObject` with class
+/// `CKO_PRIVATE_KEY`.
+#[derive(Clone)]
+pub struct CryptokiKey {
+    /// PKCS #11 object class. Will be `CKO_PRIVATE_KEY`.
+    class: Vec<u8>,
+    /// Whether or not this is on a token. Will be `CK_TRUE`.
+    token: Vec<u8>,
+    /// An identifier unique to this key. This must be the same as the ID for a corresponding
+    /// certificate, so for simplicity, this will be the sha256 hash of the bytes of the
+    /// certificate.
+    id: Vec<u8>,
+    /// Whether or not this key is "private" (can it be exported?). Will be CK_TRUE (it can't be
+    /// exported).
+    private: Vec<u8>,
+    /// PKCS #11 key type. Will be `CKK_EC` for EC, and `CKK_RSA` for RSA.
+    key_type_attribute: Vec<u8>,
+    /// If this is an RSA key, this is the value of the modulus as an unsigned integer.
+    modulus: Option<Vec<u8>>,
+    /// If this is an EC key, this is the DER bytes of the OID identifying the curve the key is on.
+    ec_params: Option<Vec<u8>>,
+    /// An enum identifying this key's type.
+    key_type: KeyType,
+}
+
+impl CryptokiKey {
+    pub fn new(
+        modulus: Option<Vec<u8>>,
+        ec_params: Option<Vec<u8>>,
+        cert: &[u8],
+    ) -> Result<CryptokiKey, Error> {
+        let (key_type, key_type_attribute) = if modulus.is_some() {
+            (KeyType::RSA, CKK_RSA)
+        } else if let Some(ec_params) = ec_params.as_ref() {
+            // Only secp256r1, secp384r1, and secp521r1 are supported.
+            let coordinate_width = match ec_params.as_slice() {
+                ENCODED_OID_BYTES_SECP256R1 => 32,
+                ENCODED_OID_BYTES_SECP384R1 => 48,
+                ENCODED_OID_BYTES_SECP521R1 => 66,
+                _ => return Err(error_here!(ErrorType::UnsupportedInput)),
+            };
+            (KeyType::EC(coordinate_width), CKK_EC)
+        } else {
+            return Err(error_here!(ErrorType::LibraryFailure));
+        };
+        let id = sha2::Sha256::digest(cert).to_vec();
+        Ok(CryptokiKey {
+            class: serialize_uint(CKO_PRIVATE_KEY)?,
+            token: serialize_uint(CK_TRUE)?,
+            id,
+            private: serialize_uint(CK_TRUE)?,
+            key_type_attribute: serialize_uint(key_type_attribute)?,
+            modulus,
+            ec_params,
+            key_type,
+        })
+    }
+
+    pub fn modulus(&self) -> &Option<Vec<u8>> {
+        &self.modulus
+    }
+
+    pub fn ec_params(&self) -> &Option<Vec<u8>> {
+        &self.ec_params
+    }
+
+    pub fn key_type(&self) -> KeyType {
+        self.key_type
+    }
+}
+
+impl CryptokiObject for CryptokiKey {
+    fn matches(&self, attrs: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)]) -> bool {
+        for (attr_type, attr_value) in attrs {
+            let comparison = match *attr_type {
+                CKA_CLASS => &self.class,
+                CKA_TOKEN => &self.token,
+                CKA_ID => &self.id,
+                CKA_PRIVATE => &self.private,
+                CKA_KEY_TYPE => &self.key_type_attribute,
+                CKA_MODULUS => {
+                    if let Some(modulus) = &self.modulus {
+                        modulus
+                    } else {
+                        return false;
+                    }
+                }
+                CKA_EC_PARAMS => {
+                    if let Some(ec_params) = &self.ec_params {
+                        ec_params
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            };
+            if attr_value.as_slice() != comparison {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn get_attribute(&self, attribute: CK_ATTRIBUTE_TYPE) -> Option<&[u8]> {
+        match attribute {
+            CKA_CLASS => Some(&self.class),
+            CKA_TOKEN => Some(&self.token),
+            CKA_ID => Some(&self.id),
+            CKA_PRIVATE => Some(&self.private),
+            CKA_KEY_TYPE => Some(&self.key_type_attribute),
+            CKA_MODULUS => match &self.modulus {
+                Some(modulus) => Some(modulus.as_slice()),
+                None => None,
+            },
+            CKA_EC_PARAMS => match &self.ec_params {
+                Some(ec_params) => Some(ec_params.as_slice()),
+                None => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -474,6 +965,69 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    fn test_der_ec_sig_to_raw() {
+        let ec_sig_point = vec![
+            0x30, 0x45, 0x02, 0x20, 0x5c, 0x75, 0x51, 0x9f, 0x13, 0x11, 0x50, 0xcd, 0x5d, 0x8a,
+            0xde, 0x20, 0xa3, 0xbc, 0x06, 0x30, 0x91, 0xff, 0xb2, 0x73, 0x75, 0x5f, 0x31, 0x64,
+            0xec, 0xfd, 0xcb, 0x42, 0x80, 0x0a, 0x70, 0xe6, 0x02, 0x21, 0x00, 0x85, 0xfb, 0xb4,
+            0x75, 0x5d, 0xb5, 0x1c, 0x5f, 0x97, 0x52, 0x27, 0xd9, 0x71, 0x14, 0xc0, 0xbc, 0x67,
+            0x10, 0x4f, 0x72, 0x2e, 0x37, 0xb2, 0x78, 0x54, 0xfd, 0xd0, 0x9d, 0x51, 0xd4, 0x9f,
+            0xf2,
+        ];
+        let result = der_ec_sig_to_raw(&ec_sig_point, 32);
+        assert!(result.is_ok());
+        let expected = vec![
+            0x5c, 0x75, 0x51, 0x9f, 0x13, 0x11, 0x50, 0xcd, 0x5d, 0x8a, 0xde, 0x20, 0xa3, 0xbc,
+            0x06, 0x30, 0x91, 0xff, 0xb2, 0x73, 0x75, 0x5f, 0x31, 0x64, 0xec, 0xfd, 0xcb, 0x42,
+            0x80, 0x0a, 0x70, 0xe6, 0x85, 0xfb, 0xb4, 0x75, 0x5d, 0xb5, 0x1c, 0x5f, 0x97, 0x52,
+            0x27, 0xd9, 0x71, 0x14, 0xc0, 0xbc, 0x67, 0x10, 0x4f, 0x72, 0x2e, 0x37, 0xb2, 0x78,
+            0x54, 0xfd, 0xd0, 0x9d, 0x51, 0xd4, 0x9f, 0xf2,
+        ];
+        assert_eq!(result.unwrap(), expected);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    fn test_der_ec_sig_to_raw_long() {
+        let ec_sig = vec![
+            0x30, 0x45, 0x02, 0x20, 0x5c, 0x75, 0x51, 0x9f, 0x13, 0x11, 0x50, 0xcd, 0x5d, 0x8a,
+            0xde, 0x20, 0xa3, 0xbc, 0x06, 0x30, 0x91, 0xff, 0xb2, 0x73, 0x75, 0x5f, 0x31, 0x64,
+            0xec, 0xfd, 0xcb, 0x42, 0x80, 0x0a, 0x70, 0xe6, 0x02, 0x21, 0x00, 0x85, 0xfb, 0xb4,
+            0x75, 0x5d, 0xb5, 0x1c, 0x5f, 0x97, 0x52, 0x27, 0xd9, 0x71, 0x14, 0xc0, 0xbc, 0x67,
+            0x10, 0x4f, 0x72, 0x2e, 0x37, 0xb2, 0x78, 0x54, 0xfd, 0xd0, 0x9d, 0x51, 0xd4, 0x9f,
+            0xf2,
+        ];
+        let result = der_ec_sig_to_raw(&ec_sig, 16);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    fn test_der_ec_sig_to_raw_short() {
+        let ec_sig_point = vec![
+            0x30, 0x45, 0x02, 0x20, 0x5c, 0x75, 0x51, 0x9f, 0x13, 0x11, 0x50, 0xcd, 0x5d, 0x8a,
+            0xde, 0x20, 0xa3, 0xbc, 0x06, 0x30, 0x91, 0xff, 0xb2, 0x73, 0x75, 0x5f, 0x31, 0x64,
+            0xec, 0xfd, 0xcb, 0x42, 0x80, 0x0a, 0x70, 0xe6, 0x02, 0x21, 0x00, 0x85, 0xfb, 0xb4,
+            0x75, 0x5d, 0xb5, 0x1c, 0x5f, 0x97, 0x52, 0x27, 0xd9, 0x71, 0x14, 0xc0, 0xbc, 0x67,
+            0x10, 0x4f, 0x72, 0x2e, 0x37, 0xb2, 0x78, 0x54, 0xfd, 0xd0, 0x9d, 0x51, 0xd4, 0x9f,
+            0xf2,
+        ];
+        let result = der_ec_sig_to_raw(&ec_sig_point, 48);
+        assert!(result.is_ok());
+        let expected = vec![
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x5c, 0x75, 0x51, 0x9f, 0x13, 0x11, 0x50, 0xcd, 0x5d, 0x8a, 0xde, 0x20,
+            0xa3, 0xbc, 0x06, 0x30, 0x91, 0xff, 0xb2, 0x73, 0x75, 0x5f, 0x31, 0x64, 0xec, 0xfd,
+            0xcb, 0x42, 0x80, 0x0a, 0x70, 0xe6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x85, 0xfb, 0xb4, 0x75, 0x5d, 0xb5,
+            0x1c, 0x5f, 0x97, 0x52, 0x27, 0xd9, 0x71, 0x14, 0xc0, 0xbc, 0x67, 0x10, 0x4f, 0x72,
+            0x2e, 0x37, 0xb2, 0x78, 0x54, 0xfd, 0xd0, 0x9d, 0x51, 0xd4, 0x9f, 0xf2,
+        ];
+        assert_eq!(result.unwrap(), expected);
+    }
+
+    #[test]
     fn test_read_rsa_modulus() {
         let rsa_key = include_bytes!("../test/rsa.bin");
         let result = read_rsa_modulus(rsa_key);
@@ -512,6 +1066,35 @@ mod tests {
     }
 
     #[test]
+    fn test_read_v1_certificate_identifiers() {
+        let certificate = include_bytes!("../test/v1certificate.bin");
+        let result = read_encoded_certificate_identifiers(certificate);
+        assert!(result.is_ok());
+        let (serial_number, issuer, subject) = result.unwrap();
+        assert_eq!(
+            serial_number,
+            &[
+                0x02, 0x14, 0x51, 0x6b, 0x24, 0xaa, 0xf2, 0x7f, 0x56, 0x13, 0x5f, 0xc3, 0x8b, 0x5c,
+                0xa7, 0x00, 0x83, 0xa8, 0xee, 0xca, 0xad, 0xa0
+            ]
+        );
+        assert_eq!(
+            issuer,
+            &[
+                0x30, 0x12, 0x31, 0x10, 0x30, 0x0E, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x07, 0x54,
+                0x65, 0x73, 0x74, 0x20, 0x43, 0x41
+            ]
+        );
+        assert_eq!(
+            subject,
+            &[
+                0x30, 0x12, 0x31, 0x10, 0x30, 0x0E, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x07, 0x56,
+                0x31, 0x20, 0x43, 0x65, 0x72, 0x74
+            ]
+        );
+    }
+
+    #[test]
     #[cfg(target_os = "windows")]
     fn test_read_digest() {
         // SEQUENCE
@@ -525,9 +1108,10 @@ mod tests {
             0x88, 0x5c, 0xfe, 0x14, 0x5f, 0x3e, 0x93, 0xf0, 0xd1, 0xfa, 0x72, 0xbe, 0x98, 0x0c,
             0xc6, 0xec, 0x82, 0xc7, 0x0e, 0x14, 0x07, 0xc7, 0xd2,
         ];
-        let result = read_digest(&digest_info);
+        let result = read_digest_info(&digest_info);
         assert!(result.is_ok());
-        let digest = result.unwrap();
+        let (oid, digest) = result.unwrap();
+        assert_eq!(oid, &[0x60, 0x86, 0x48, 0x1, 0x65, 0x03, 0x04, 0x02, 0x01]);
         assert_eq!(
             digest,
             &[
@@ -536,5 +1120,97 @@ mod tests {
                 0x14, 0x07, 0xc7, 0xd2
             ]
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "android")]
+    fn test_read_spki_algorithm_parameters() {
+        let spki = [
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x4f,
+            0xbf, 0xbb, 0xbb, 0x61, 0xe0, 0xf8, 0xf9, 0xb1, 0xa6, 0x0a, 0x59, 0xac, 0x87, 0x04,
+            0xe2, 0xec, 0x05, 0x0b, 0x42, 0x3e, 0x3c, 0xf7, 0x2e, 0x92, 0x3f, 0x2c, 0x4f, 0x79,
+            0x4b, 0x45, 0x5c, 0x2a, 0x69, 0xd2, 0x33, 0x45, 0x6c, 0x36, 0xc4, 0x11, 0x9d, 0x07,
+            0x06, 0xe0, 0x0e, 0xed, 0xc8, 0xd1, 0x93, 0x90, 0xd7, 0x99, 0x1b, 0x7b, 0x2d, 0x07,
+            0xa3, 0x04, 0xea, 0xa0, 0x4a, 0xa6, 0xc0,
+        ];
+        let result = read_spki_algorithm_parameters(&spki);
+        assert!(result.is_ok());
+        let parameters = result.unwrap();
+        assert_eq!(&parameters, ENCODED_OID_BYTES_SECP256R1);
+    }
+
+    #[test]
+    fn test_read_private_key_info_rsa() {
+        let private_key_info_rsa = include_bytes!("../test/private-key-info-rsa.bin");
+        let result = read_private_key_info(private_key_info_rsa);
+        assert!(result.is_ok());
+        let private_key = result.unwrap();
+        assert!(matches!(private_key, PrivateKeyInfo::RSA(_)));
+        let PrivateKeyInfo::RSA(private_key_rsa) = private_key else {
+            unreachable!()
+        };
+        let expected_modulus = [
+            0xba, 0x88, 0x51, 0xa8, 0x44, 0x8e, 0x16, 0xd6, 0x41, 0xfd, 0x6e, 0xb6, 0x88, 0x06,
+            0x36, 0x10, 0x3d, 0x3c, 0x13, 0xd9, 0xea, 0xe4, 0x35, 0x4a, 0xb4, 0xec, 0xf5, 0x68,
+            0x57, 0x6c, 0x24, 0x7b, 0xc1, 0xc7, 0x25, 0xa8, 0xe0, 0xd8, 0x1f, 0xbd, 0xb1, 0x9c,
+            0x06, 0x9b, 0x6e, 0x1a, 0x86, 0xf2, 0x6b, 0xe2, 0xaf, 0x5a, 0x75, 0x6b, 0x6a, 0x64,
+            0x71, 0x08, 0x7a, 0xa5, 0x5a, 0xa7, 0x45, 0x87, 0xf7, 0x1c, 0xd5, 0x24, 0x9c, 0x02,
+            0x7e, 0xcd, 0x43, 0xfc, 0x1e, 0x69, 0xd0, 0x38, 0x20, 0x29, 0x93, 0xab, 0x20, 0xc3,
+            0x49, 0xe4, 0xdb, 0xb9, 0x4c, 0xc2, 0x6b, 0x6c, 0x0e, 0xed, 0x15, 0x82, 0x0f, 0xf1,
+            0x7e, 0xad, 0x69, 0x1a, 0xb1, 0xd3, 0x02, 0x3a, 0x8b, 0x2a, 0x41, 0xee, 0xa7, 0x70,
+            0xe0, 0x0f, 0x0d, 0x8d, 0xfd, 0x66, 0x0b, 0x2b, 0xb0, 0x24, 0x92, 0xa4, 0x7d, 0xb9,
+            0x88, 0x61, 0x79, 0x90, 0xb1, 0x57, 0x90, 0x3d, 0xd2, 0x3b, 0xc5, 0xe0, 0xb8, 0x48,
+            0x1f, 0xa8, 0x37, 0xd3, 0x88, 0x43, 0xef, 0x27, 0x16, 0xd8, 0x55, 0xb7, 0x66, 0x5a,
+            0xaa, 0x7e, 0x02, 0x90, 0x2f, 0x3a, 0x7b, 0x10, 0x80, 0x06, 0x24, 0xcc, 0x1c, 0x6c,
+            0x97, 0xad, 0x96, 0x61, 0x5b, 0xb7, 0xe2, 0x96, 0x12, 0xc0, 0x75, 0x31, 0xa3, 0x0c,
+            0x91, 0xdd, 0xb4, 0xca, 0xf7, 0xfc, 0xad, 0x1d, 0x25, 0xd3, 0x09, 0xef, 0xb9, 0x17,
+            0x0e, 0xa7, 0x68, 0xe1, 0xb3, 0x7b, 0x2f, 0x22, 0x6f, 0x69, 0xe3, 0xb4, 0x8a, 0x95,
+            0x61, 0x1d, 0xee, 0x26, 0xd6, 0x25, 0x9d, 0xab, 0x91, 0x08, 0x4e, 0x36, 0xcb, 0x1c,
+            0x24, 0x04, 0x2c, 0xbf, 0x16, 0x8b, 0x2f, 0xe5, 0xf1, 0x8f, 0x99, 0x17, 0x31, 0xb8,
+            0xb3, 0xfe, 0x49, 0x23, 0xfa, 0x72, 0x51, 0xc4, 0x31, 0xd5, 0x03, 0xac, 0xda, 0x18,
+            0x0a, 0x35, 0xed, 0x8d,
+        ];
+        assert_eq!(private_key_rsa.modulus, expected_modulus);
+        let expected_private_exponent = [
+            0x9e, 0xcb, 0xce, 0x38, 0x61, 0xa4, 0x54, 0xec, 0xb1, 0xe0, 0xfe, 0x8f, 0x85, 0xdd,
+            0x43, 0xc9, 0x2f, 0x58, 0x25, 0xce, 0x2e, 0x99, 0x78, 0x84, 0xd0, 0xe1, 0xa9, 0x49,
+            0xda, 0xa2, 0xc5, 0xac, 0x55, 0x9b, 0x24, 0x04, 0x50, 0xe5, 0xac, 0x9f, 0xe0, 0xc3,
+            0xe3, 0x1c, 0x0e, 0xef, 0xa6, 0x52, 0x5a, 0x65, 0xf0, 0xc2, 0x21, 0x94, 0x00, 0x4e,
+            0xe1, 0xab, 0x46, 0x3d, 0xde, 0x9e, 0xe8, 0x22, 0x87, 0xcc, 0x93, 0xe7, 0x46, 0xa9,
+            0x19, 0x29, 0xc5, 0xe6, 0xac, 0x3d, 0x88, 0x75, 0x3f, 0x6c, 0x25, 0xba, 0x59, 0x79,
+            0xe7, 0x3e, 0x5d, 0x8f, 0xb2, 0x39, 0x11, 0x1a, 0x3c, 0xda, 0xb8, 0xa4, 0xb0, 0xcd,
+            0xf5, 0xf9, 0xca, 0xb0, 0x5f, 0x12, 0x33, 0xa3, 0x83, 0x35, 0xc6, 0x4b, 0x55, 0x60,
+            0x52, 0x5e, 0x7e, 0x3b, 0x92, 0xad, 0x7c, 0x75, 0x04, 0xcf, 0x1d, 0xc7, 0xcb, 0x00,
+            0x57, 0x88, 0xaf, 0xcb, 0xe1, 0xe8, 0xf9, 0x5d, 0xf7, 0x40, 0x2a, 0x15, 0x15, 0x30,
+            0xd5, 0x80, 0x83, 0x46, 0x86, 0x4e, 0xb3, 0x70, 0xaa, 0x79, 0x95, 0x6a, 0x58, 0x78,
+            0x62, 0xcb, 0x53, 0x37, 0x91, 0x30, 0x7f, 0x70, 0xd9, 0x1c, 0x96, 0xd2, 0x2d, 0x00,
+            0x1a, 0x69, 0x00, 0x9b, 0x92, 0x3c, 0x68, 0x33, 0x88, 0xc9, 0xf3, 0x6c, 0xb9, 0xb5,
+            0xeb, 0xe6, 0x43, 0x02, 0x04, 0x1c, 0x78, 0xd9, 0x08, 0x20, 0x6b, 0x87, 0x00, 0x9c,
+            0xb8, 0xca, 0xba, 0xca, 0xd3, 0xdb, 0xdb, 0x27, 0x92, 0xfb, 0x91, 0x1b, 0x2c, 0xf4,
+            0xdb, 0x66, 0x03, 0x58, 0x5b, 0xe9, 0xae, 0x0c, 0xa3, 0xb8, 0xe6, 0x41, 0x7a, 0xa0,
+            0x4b, 0x06, 0xe4, 0x70, 0xea, 0x1a, 0x3b, 0x58, 0x1c, 0xa0, 0x3a, 0x67, 0x81, 0xc9,
+            0x31, 0x5b, 0x62, 0xb3, 0x0e, 0x60, 0x11, 0xf2, 0x24, 0x72, 0x59, 0x46, 0xee, 0xc5,
+            0x7c, 0x6d, 0x94, 0x41,
+        ];
+        assert_eq!(private_key_rsa.private_exponent, expected_private_exponent);
+    }
+
+    #[test]
+    fn test_read_private_key_info_ecdsa() {
+        let private_key_info_ecdsa = include_bytes!("../test/private-key-info-ecdsa.bin");
+        let result = read_private_key_info(private_key_info_ecdsa);
+        assert!(result.is_ok());
+        let private_key = result.unwrap();
+        assert!(matches!(private_key, PrivateKeyInfo::EC(_)));
+        let PrivateKeyInfo::EC(private_key_ec) = private_key else {
+            unreachable!()
+        };
+        let expected_private_key = [
+            0x21, 0x91, 0x40, 0x3d, 0x57, 0x10, 0xbf, 0x15, 0xa2, 0x65, 0x81, 0x8c, 0xd4, 0x2e,
+            0xd6, 0xfe, 0xdf, 0x09, 0xad, 0xd9, 0x2d, 0x78, 0xb1, 0x8e, 0x7a, 0x1e, 0x9f, 0xeb,
+            0x95, 0x52, 0x47, 0x02,
+        ];
+        assert_eq!(private_key_ec.private_key, expected_private_key);
     }
 }

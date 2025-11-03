@@ -43,8 +43,9 @@
 #include "nsNetUtil.h"
 #include "nsSerializationHelper.h"
 #include "mozilla/Attributes.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "mozilla/dom/PerformanceStorage.h"
+#include "mozilla/glean/NetwerkMetrics.h"
 #include "mozilla/ipc/InputStreamUtils.h"
 #include "mozilla/ipc/URIUtils.h"
 #include "mozilla/ipc/BackgroundUtils.h"
@@ -232,12 +233,14 @@ NS_IMETHODIMP_(MozExternalRefCountType) HttpChannelChild::Release() {
 
     // 3) Finally, we turn the reference into a regular smart pointer.
     RefPtr<HttpChannelChild> channel = dont_AddRef(this);
-    NS_DispatchToMainThread(NS_NewRunnableFunction(
+    MOZ_ASSERT(mRefCnt == 1);
+    NS_DispatchToCurrentThread(NS_NewRunnableFunction(
         "~HttpChannelChild>DoNotifyListener",
         [chan = std::move(channel)] { chan->DoNotifyListener(false); }));
-    // If NS_DispatchToMainThread failed then we're going to leak the runnable,
-    // and thus the channel, so there's no need to do anything else.
-    return mRefCnt;
+    // If NS_DispatchToCurrentThread failed then we're going to leak the
+    // runnable, and thus the channel, so there's no need to do anything else.
+    // this might be released at this point, so we can't access mRefCnt here.
+    return 1;
   }
 
   NS_LOG_RELEASE(this, count, "HttpChannelChild");
@@ -412,6 +415,7 @@ void HttpChannelChild::OnStartRequest(
   mIsRacing = aArgs.isRacing();
   mCacheEntryAvailable = aArgs.cacheEntryAvailable();
   mCacheEntryId = aArgs.cacheEntryId();
+  mCacheDisposition = aArgs.cacheDisposition();
   mCacheFetchCount = aArgs.cacheFetchCount();
   mProtocolVersion = aArgs.protocolVersion();
   mCacheExpirationTime = aArgs.cacheExpirationTime();
@@ -451,9 +455,9 @@ void HttpChannelChild::OnStartRequest(
   ClassOfService::ToString(mClassOfService, cosString);
   if (!mAsyncOpenTime.IsNull() &&
       !aArgs.timing().transactionPending().IsNull()) {
-    Telemetry::AccumulateTimeDelta(
-        Telemetry::NETWORK_ASYNC_OPEN_CHILD_TO_TRANSACTION_PENDING_EXP_MS,
-        cosString, mAsyncOpenTime, aArgs.timing().transactionPending());
+    glean::network::async_open_child_to_transaction_pending_exp.Get(cosString)
+        .AccumulateRawDuration(aArgs.timing().transactionPending() -
+                               mAsyncOpenTime);
     PerfStats::RecordMeasurement(
         PerfStats::Metric::HttpChannelAsyncOpenToTransactionPending,
         aArgs.timing().transactionPending() - mAsyncOpenTime);
@@ -461,9 +465,8 @@ void HttpChannelChild::OnStartRequest(
 
   const TimeStamp now = TimeStamp::Now();
   if (!aArgs.timing().responseStart().IsNull()) {
-    Telemetry::AccumulateTimeDelta(
-        Telemetry::NETWORK_RESPONSE_START_PARENT_TO_CONTENT_EXP_MS, cosString,
-        aArgs.timing().responseStart(), now);
+    glean::network::response_start_parent_to_content_exp.Get(cosString)
+        .AccumulateRawDuration(now - aArgs.timing().responseStart());
     PerfStats::RecordMeasurement(
         PerfStats::Metric::HttpChannelResponseStartParentToContent,
         now - aArgs.timing().responseStart());
@@ -489,8 +492,16 @@ void HttpChannelChild::OnStartRequest(
                                       false);
   }
 
-  if (!aArgs.cookieHeaders().IsEmpty()) {
-    SetCookieHeaders(aArgs.cookieHeaders());
+  RefPtr<CookieServiceChild> cookieService = CookieServiceChild::GetSingleton();
+
+  for (const CookieChange& cookieChange : aArgs.cookieChanges()) {
+    if (cookieChange.added()) {
+      Unused << cookieService->RecvAddCookie(
+          cookieChange.cookie(), cookieChange.originAttributes(), Nothing());
+    } else {
+      Unused << cookieService->RecvRemoveCookie(
+          cookieChange.cookie(), cookieChange.originAttributes(), Nothing());
+    }
   }
 
   // Note: this is where we would notify "http-on-after-examine-response"
@@ -1018,8 +1029,12 @@ void HttpChannelChild::OnStopRequest(
     nsAutoCString requestMethod;
     GetRequestMethod(requestMethod);
     nsAutoCString contentType;
+    mozilla::Maybe<mozilla::net::HttpVersion> httpVersion = Nothing();
+    mozilla::Maybe<uint32_t> responseStatus = Nothing();
     if (mResponseHead) {
       mResponseHead->ContentType(contentType);
+      httpVersion = Some(mResponseHead->Version());
+      responseStatus = Some(mResponseHead->Status());
     }
     int32_t priority = PRIORITY_NORMAL;
     GetPriority(&priority);
@@ -1028,8 +1043,9 @@ void HttpChannelChild::OnStopRequest(
         mLastStatusReported, now, mTransferSize, kCacheUnknown,
         mLoadInfo->GetInnerWindowID(),
         mLoadInfo->GetOriginAttributes().IsPrivateBrowsing(),
-        mRequestHead.Version(), mClassOfService.Flags(), &mTransactionTimings,
-        std::move(mSource), Some(nsDependentCString(contentType.get())));
+        mClassOfService.Flags(), mStatus, &mTransactionTimings,
+        std::move(mSource), httpVersion, responseStatus,
+        Some(nsDependentCString(contentType.get())));
   }
 
   TimeDuration channelCompletionDuration = now - mAsyncOpenTime;
@@ -1047,9 +1063,8 @@ void HttpChannelChild::OnStopRequest(
   if (!aTiming.responseEnd().IsNull()) {
     nsAutoCString cosString;
     ClassOfService::ToString(mClassOfService, cosString);
-    Telemetry::AccumulateTimeDelta(
-        Telemetry::NETWORK_RESPONSE_END_PARENT_TO_CONTENT_MS, cosString,
-        aTiming.responseEnd(), now);
+    glean::network::response_end_parent_to_content.Get(cosString)
+        .AccumulateRawDuration(now - aTiming.responseEnd());
     PerfStats::RecordMeasurement(
         PerfStats::Metric::HttpChannelResponseEndParentToContent,
         now - aTiming.responseEnd());
@@ -1602,9 +1617,11 @@ void HttpChannelChild::Redirect1Begin(
         NetworkLoadType::LOAD_REDIRECT, mLastStatusReported, TimeStamp::Now(),
         0, kCacheUnknown, mLoadInfo->GetInnerWindowID(),
         mLoadInfo->GetOriginAttributes().IsPrivateBrowsing(),
-        mRequestHead.Version(), mClassOfService.Flags(), &mTransactionTimings,
-        std::move(mSource), Some(nsDependentCString(contentType.get())),
-        newOriginalURI, redirectFlags, channelId);
+        mClassOfService.Flags(), mStatus, &mTransactionTimings,
+        std::move(mSource), Some(responseHead.Version()),
+        Some(responseHead.Status()),
+        Some(nsDependentCString(contentType.get())), newOriginalURI,
+        redirectFlags, channelId);
   }
 
   mSecurityInfo = securityInfo;
@@ -1925,7 +1942,7 @@ HttpChannelChild::CompleteRedirectSetup(nsIStreamListener* aListener) {
         mChannelCreationTimestamp, mLastStatusReported, 0, kCacheUnknown,
         mLoadInfo->GetInnerWindowID(),
         mLoadInfo->GetOriginAttributes().IsPrivateBrowsing(),
-        mRequestHead.Version(), mClassOfService.Flags());
+        mClassOfService.Flags(), mStatus);
   }
   StoreIsPending(true);
   StoreWasOpened(true);
@@ -2268,7 +2285,7 @@ nsresult HttpChannelChild::AsyncOpenInternal(nsIStreamListener* aListener) {
         mChannelCreationTimestamp, mLastStatusReported, 0, kCacheUnknown,
         mLoadInfo->GetInnerWindowID(),
         mLoadInfo->GetOriginAttributes().IsPrivateBrowsing(),
-        mRequestHead.Version(), mClassOfService.Flags());
+        mClassOfService.Flags(), mStatus);
   }
   StoreIsPending(true);
   StoreWasOpened(true);
@@ -2445,8 +2462,6 @@ nsresult HttpChannelChild::ContinueAsyncOpen() {
   openArgs.redirectMode() = mRedirectMode;
 
   openArgs.channelId() = mChannelId;
-
-  openArgs.integrityMetadata() = mIntegrityMetadata;
 
   openArgs.contentWindowId() = contentWindowId;
   openArgs.browserId() = mBrowserId;
@@ -3396,6 +3411,16 @@ void HttpChannelChild::ExplicitSetUploadStreamLength(
   MOZ_ASSERT(!LoadWasOpened());
   HttpBaseChannel::ExplicitSetUploadStreamLength(aContentLength,
                                                  aSetContentLengthHeader);
+}
+
+NS_IMETHODIMP
+HttpChannelChild::GetCacheDisposition(
+    nsICacheInfoChannel::CacheDisposition* aDisposition) {
+  if (!aDisposition) {
+    return NS_ERROR_INVALID_ARG;
+  }
+  *aDisposition = mCacheDisposition;
+  return NS_OK;
 }
 
 }  // namespace mozilla::net

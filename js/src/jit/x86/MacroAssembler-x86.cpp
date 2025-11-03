@@ -686,6 +686,34 @@ const MacroAssembler& MacroAssemblerX86::asMasm() const {
   return *static_cast<const MacroAssembler*>(this);
 }
 
+void MacroAssemblerX86::minMax32(Register lhs, Register rhs, Register dest,
+                                 bool isMax) {
+  if (rhs == dest) {
+    std::swap(lhs, rhs);
+  }
+
+  auto cond = isMax ? Assembler::GreaterThan : Assembler::LessThan;
+  if (lhs != dest) {
+    movl(lhs, dest);
+  }
+  cmpl(lhs, rhs);
+  cmovCCl(cond, rhs, dest);
+}
+
+void MacroAssemblerX86::minMax32(Register lhs, Imm32 rhs, Register dest,
+                                 bool isMax) {
+  auto cond =
+      isMax ? Assembler::GreaterThanOrEqual : Assembler::LessThanOrEqual;
+  if (lhs != dest) {
+    movl(lhs, dest);
+  }
+  Label done;
+  cmpl(rhs, lhs);
+  j(cond, &done);
+  move32(rhs, dest);
+  bind(&done);
+}
+
 void MacroAssembler::subFromStackPtr(Imm32 imm32) {
   if (imm32.value) {
     // On windows, we cannot skip very far down the stack without touching the
@@ -783,18 +811,16 @@ void MacroAssembler::callWithABIPost(uint32_t stackAdjust, ABIType result,
 
   // Calls to native functions in wasm pass through a thunk which already
   // fixes up the return value for us.
-  if (!callFromWasm) {
-    if (result == ABIType::Float64) {
-      reserveStack(sizeof(double));
-      fstp(Operand(esp, 0));
-      loadDouble(Operand(esp, 0), ReturnDoubleReg);
-      freeStack(sizeof(double));
-    } else if (result == ABIType::Float32) {
-      reserveStack(sizeof(float));
-      fstp32(Operand(esp, 0));
-      loadFloat32(Operand(esp, 0), ReturnFloat32Reg);
-      freeStack(sizeof(float));
-    }
+  if (result == ABIType::Float64) {
+    reserveStack(sizeof(double));
+    fstp(Operand(esp, 0));
+    loadDouble(Operand(esp, 0), ReturnDoubleReg);
+    freeStack(sizeof(double));
+  } else if (result == ABIType::Float32) {
+    reserveStack(sizeof(float));
+    fstp32(Operand(esp, 0));
+    loadFloat32(Operand(esp, 0), ReturnFloat32Reg);
+    freeStack(sizeof(float));
   }
 
   if (dynamicAlignment_) {
@@ -823,33 +849,6 @@ void MacroAssembler::callWithABINoProfiler(const Address& fun, ABIType result) {
 
 // ===============================================================
 // Move instructions
-
-void MacroAssembler::moveValue(const TypedOrValueRegister& src,
-                               const ValueOperand& dest) {
-  if (src.hasValue()) {
-    moveValue(src.valueReg(), dest);
-    return;
-  }
-
-  MIRType type = src.type();
-  AnyRegister reg = src.typedReg();
-
-  if (!IsFloatingPointType(type)) {
-    if (reg.gpr() != dest.payloadReg()) {
-      movl(reg.gpr(), dest.payloadReg());
-    }
-    mov(ImmWord(MIRTypeToTag(type)), dest.typeReg());
-    return;
-  }
-
-  ScratchDoubleScope scratch(*this);
-  FloatRegister freg = reg.fpu();
-  if (type == MIRType::Float32) {
-    convertFloat32ToDouble(freg, scratch);
-    freg = scratch;
-  }
-  boxDouble(freg, dest, scratch);
-}
 
 void MacroAssembler::moveValue(const ValueOperand& src,
                                const ValueOperand& dest) {
@@ -970,6 +969,7 @@ void MacroAssembler::branchValueIsNurseryCell(Condition cond,
 void MacroAssembler::branchTestValue(Condition cond, const ValueOperand& lhs,
                                      const Value& rhs, Label* label) {
   MOZ_ASSERT(cond == Equal || cond == NotEqual);
+  MOZ_ASSERT(!rhs.isNaN());
   if (rhs.isGCThing()) {
     cmpPtr(lhs.payloadReg(), ImmGCPtr(rhs.toGCThing()));
   } else {
@@ -988,6 +988,36 @@ void MacroAssembler::branchTestValue(Condition cond, const ValueOperand& lhs,
     j(NotEqual, label);
 
     cmp32(lhs.typeReg(), Imm32(rhs.toNunboxTag()));
+    j(NotEqual, label);
+  }
+}
+
+void MacroAssembler::branchTestNaNValue(Condition cond, const ValueOperand& val,
+                                        Register temp, Label* label) {
+  MOZ_ASSERT(cond == Equal || cond == NotEqual);
+
+  // When testing for NaN, we want to ignore the sign bit.
+  const uint32_t SignBit = mozilla::FloatingPoint<double>::kSignBit >> 32;
+  movl(val.typeReg(), temp);
+  andl(Imm32(~SignBit), temp);
+
+  // Compare against a NaN with sign bit 0.
+  static_assert(JS::detail::CanonicalizedNaNSignBit == 0);
+  Value expected = DoubleValue(JS::GenericNaN());
+  cmpPtr(val.payloadReg(), ImmWord(expected.toNunboxPayload()));
+
+  if (cond == Equal) {
+    Label done;
+    j(NotEqual, &done);
+    {
+      cmp32(temp, Imm32(expected.toNunboxTag()));
+      j(Equal, label);
+    }
+    bind(&done);
+  } else {
+    j(NotEqual, label);
+
+    cmp32(temp, Imm32(expected.toNunboxTag()));
     j(NotEqual, label);
   }
 }
@@ -1704,14 +1734,14 @@ void MacroAssembler::atomicFetchOp64(Synchronization, AtomicOp op,
 // ========================================================================
 // Convert floating point.
 
-bool MacroAssembler::convertUInt64ToDoubleNeedsTemp() { return HasSSE3(); }
+bool MacroAssembler::convertUInt64ToDoubleNeedsTemp() { return false; }
 
 void MacroAssembler::convertUInt64ToDouble(Register64 src, FloatRegister dest,
                                            Register temp) {
+  MOZ_ASSERT(temp == Register::Invalid());
+
   // SUBPD needs SSE2, HADDPD needs SSE3.
   if (!HasSSE3()) {
-    MOZ_ASSERT(temp == Register::Invalid());
-
     // Zero the dest register to break dependencies, see convertInt32ToDouble.
     zeroDouble(dest);
 
@@ -1877,21 +1907,22 @@ void MacroAssembler::patchNearAddressMove(CodeLocationLabel loc,
 }
 
 void MacroAssembler::wasmBoundsCheck64(Condition cond, Register64 index,
-                                       Register64 boundsCheckLimit, Label* ok) {
-  Label notOk;
+                                       Register64 boundsCheckLimit,
+                                       Label* label) {
+  Label ifFalse;
   cmp32(index.high, Imm32(0));
-  j(Assembler::NonZero, &notOk);
-  wasmBoundsCheck32(cond, index.low, boundsCheckLimit.low, ok);
-  bind(&notOk);
+  j(Assembler::NonZero, &ifFalse);
+  wasmBoundsCheck32(cond, index.low, boundsCheckLimit.low, label);
+  bind(&ifFalse);
 }
 
 void MacroAssembler::wasmBoundsCheck64(Condition cond, Register64 index,
-                                       Address boundsCheckLimit, Label* ok) {
-  Label notOk;
+                                       Address boundsCheckLimit, Label* label) {
+  Label ifFalse;
   cmp32(index.high, Imm32(0));
-  j(Assembler::NonZero, &notOk);
-  wasmBoundsCheck32(cond, index.low, boundsCheckLimit, ok);
-  bind(&notOk);
+  j(Assembler::NonZero, &ifFalse);
+  wasmBoundsCheck32(cond, index.low, boundsCheckLimit, label);
+  bind(&ifFalse);
 }
 
 void MacroAssembler::wasmMarkCallAsSlow() {

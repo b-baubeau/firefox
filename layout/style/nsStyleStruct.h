@@ -12,34 +12,38 @@
 #ifndef nsStyleStruct_h___
 #define nsStyleStruct_h___
 
+#include <cstddef>  // offsetof()
+
+#include "CounterStyleManager.h"
+#include "UniqueOrNonOwningPtr.h"
+#include "X11UndefineNone.h"
+#include "imgIContainer.h"
+#include "imgRequestProxy.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/Likely.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/WindowButtonType.h"
+#include "nsChangeHint.h"
 #include "nsColor.h"
 #include "nsCoord.h"
-#include "nsMargin.h"
 #include "nsFont.h"
+#include "nsMargin.h"
 #include "nsStyleAutoArray.h"
 #include "nsStyleConsts.h"
-#include "nsChangeHint.h"
 #include "nsTArray.h"
-#include "imgIContainer.h"
-#include "imgRequestProxy.h"
-#include "CounterStyleManager.h"
-#include <cstddef>  // offsetof()
-#include "X11UndefineNone.h"
 
 class nsIFrame;
 class nsIURI;
 class nsTextFrame;
 struct nsStyleDisplay;
 struct nsStyleVisibility;
+class nsComputedDOMStyle;
 namespace mozilla {
 class ComputedStyle;
 struct IntrinsicSize;
+struct ReflowInput;
 
 }  // namespace mozilla
 
@@ -167,6 +171,8 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleFont {
   mozilla::StyleMathVariant mMathVariant;
   // math-style support (used for MathML displaystyle)
   mozilla::StyleMathStyle mMathStyle;
+  // math-shift support (used for MathML cramped mode)
+  mozilla::StyleMathShift mMathShift;
 
   // Was mLanguage set based on a lang attribute in the document?
   bool mExplicitLanguage = false;
@@ -372,10 +378,108 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleBackground {
   mozilla::StyleColor mBackgroundColor;
 };
 
+using AnchorResolvedMargin =
+    mozilla::UniqueOrNonOwningPtr<const mozilla::StyleMargin>;
+
+// Resolved anchor positioning data.
+struct AnchorPosResolutionData {
+  // Size of the referenced anchor.
+  nsSize mSize;
+  // Origin of the referenced anchor, w.r.t. containing block at the time of
+  // resolution. Includes scroll offsets, for now.
+  // Nothing if the anchor did not resolve, or if the anchor was only referred
+  // to by its size.
+  mozilla::Maybe<nsPoint> mOrigin;
+};
+
+// Mapping from a referenced anchor to its resolution (If a valid anchor is
+// found).
+class AnchorPosReferencedAnchors {
+ private:
+  using Map =
+      nsTHashMap<RefPtr<const nsAtom>, mozilla::Maybe<AnchorPosResolutionData>>;
+
+ public:
+  using Value = mozilla::Maybe<AnchorPosResolutionData>;
+
+  AnchorPosReferencedAnchors() = default;
+  AnchorPosReferencedAnchors(const AnchorPosReferencedAnchors&) = delete;
+  AnchorPosReferencedAnchors(AnchorPosReferencedAnchors&&) = default;
+
+  AnchorPosReferencedAnchors& operator=(const AnchorPosReferencedAnchors&) =
+      delete;
+  AnchorPosReferencedAnchors& operator=(AnchorPosReferencedAnchors&&) = default;
+
+  struct Result {
+    bool mAlreadyResolved;
+    Value* mEntry;
+  };
+
+  Result InsertOrModify(const nsAtom* aAnchorName, bool aNeedOffset);
+  const Value* Lookup(const nsAtom* aAnchorName) const;
+
+  bool IsEmpty() const { return mMap.IsEmpty(); }
+
+  Map::const_iterator begin() const { return mMap.cbegin(); }
+  Map::const_iterator end() const { return mMap.cend(); }
+
+ private:
+  Map mMap;
+};
+
+// Base set of parameters required to resolve a reference to an anchor.
+struct AnchorPosResolutionParams {
+  // Frame of the anchor positioned element.
+  // If nullptr, skips anchor lookup and returns invalid, resolving fallbacks.
+  const nsIFrame* mFrame;
+  // Position property of the element in question.
+  mozilla::StylePositionProperty mPosition;
+  // Storage for referenced anchors. To be populated on abspos reflow, whenever
+  // the frame makes any anchor reference.
+  AnchorPosReferencedAnchors* const mReferencedAnchors = nullptr;
+
+  // Helper functions for creating anchor resolution parameters.
+  // Defined in corresponding header files.
+  static inline AnchorPosResolutionParams From(
+      const nsIFrame* aFrame,
+      AnchorPosReferencedAnchors* aReferencedAnchors = nullptr);
+  static inline AnchorPosResolutionParams From(const mozilla::ReflowInput* aRI);
+  static inline AnchorPosResolutionParams From(
+      const nsComputedDOMStyle* aComputedDOMStyle);
+};
+
+struct AnchorResolvedMarginHelper {
+  static const mozilla::StyleMargin& ZeroValue() {
+    static const auto value = mozilla::StyleMargin::LengthPercentage(
+        mozilla::StyleLengthPercentage::Zero());
+    return value;
+  }
+
+  static AnchorResolvedMargin FromUnresolved(
+      const mozilla::StyleMargin& aValue, mozilla::StylePhysicalAxis aAxis,
+      const AnchorPosResolutionParams& aParams) {
+    if (!aValue.HasAnchorPositioningFunction()) {
+      return AnchorResolvedMargin::NonOwning(&aValue);
+    }
+    return ResolveAnchor(aValue, aAxis, aParams);
+  }
+
+ private:
+  static AnchorResolvedMargin Zero() {
+    return AnchorResolvedMargin::NonOwning(&ZeroValue());
+  }
+
+  static AnchorResolvedMargin ResolveAnchor(
+      const mozilla::StyleMargin& aValue, mozilla::StylePhysicalAxis aAxis,
+      const AnchorPosResolutionParams& aParams);
+};
+
 struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleMargin {
   STYLE_STRUCT(nsStyleMargin)
   nsStyleMargin();
 
+  // Returns false if any margin is layout-dependent in any way.
+  // Percentage values and/or `anchor-size()` will do this.
   bool GetMargin(nsMargin& aMargin) const {
     bool convertsToLength = mMargin.All(
         [](const auto& aLength) { return aLength.ConvertsToLength(); });
@@ -385,7 +489,7 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleMargin {
     }
 
     for (const auto side : mozilla::AllPhysicalSides()) {
-      aMargin.Side(side) = GetMargin(side).AsLengthPercentage().ToLength();
+      aMargin.Side(side) = mMargin.Get(side).AsLengthPercentage().ToLength();
     }
     return true;
   }
@@ -399,25 +503,26 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleMargin {
 
   // Return true if either the start or end side in the axis is 'auto'.
   // (defined in WritingModes.h since we need the full WritingMode type)
-  inline bool HasBlockAxisAuto(mozilla::WritingMode aWM) const;
-  inline bool HasInlineAxisAuto(mozilla::WritingMode aWM) const;
-  inline bool HasAuto(mozilla::LogicalAxis, mozilla::WritingMode) const;
+  inline bool HasBlockAxisAuto(mozilla::WritingMode aWM,
+                               const AnchorPosResolutionParams& aParams) const;
+  inline bool HasInlineAxisAuto(mozilla::WritingMode aWM,
+                                const AnchorPosResolutionParams& aParams) const;
+  inline bool HasAuto(mozilla::LogicalAxis, mozilla::WritingMode,
+                      const AnchorPosResolutionParams& aParams) const;
 
-  // TODO(dshin): The following functions are used as shims to deal
-  // anchor size functions as if it's zero, before the computation
-  // is implemented.
-  static const mozilla::StyleMargin kZeroMargin;
-  const mozilla::StyleMargin& GetMargin(mozilla::Side aSide) const {
-    const auto& result = mMargin.Get(aSide);
-    if (MOZ_UNLIKELY(result.IsAnchorSizeFunction())) {
-      return kZeroMargin;
-    }
-    return result;
+  // Attempt to return the resolved margin, resolving anchor functions, and
+  // using a dummy percentage basis. If the resulting value returns true for
+  // `HasPercent`, percentage value needs to be resolved with a proper basis at
+  // a later point.
+  AnchorResolvedMargin GetMargin(
+      mozilla::Side aSide, const AnchorPosResolutionParams& aParams) const {
+    return AnchorResolvedMarginHelper::FromUnresolved(
+        mMargin.Get(aSide), mozilla::ToStylePhysicalAxis(aSide), aParams);
   }
 
   bool MarginEquals(const nsStyleMargin& aOther) const {
     for (const auto side : mozilla::AllPhysicalSides()) {
-      if (GetMargin(side) != aOther.GetMargin(side)) {
+      if (mMargin.Get(side) != aOther.mMargin.Get(side)) {
         return false;
       }
     }
@@ -426,8 +531,9 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleMargin {
 
   // As with other logical-coordinate accessors, definitions for these
   // are found in WritingModes.h.
-  inline const mozilla::StyleMargin& GetMargin(mozilla::LogicalSide aSide,
-                                               mozilla::WritingMode aWM) const;
+  inline AnchorResolvedMargin GetMargin(
+      mozilla::LogicalSide aSide, mozilla::WritingMode aWM,
+      const AnchorPosResolutionParams& aParams) const;
 
   mozilla::StyleRect<mozilla::StyleMargin> mMargin;
   mozilla::StyleRect<mozilla::StyleLength> mScrollMargin;
@@ -678,8 +784,6 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleList {
   nsChangeHint CalcDifference(const nsStyleList& aNewData,
                               const mozilla::ComputedStyle& aOldStyle) const;
 
-  already_AddRefed<nsIURI> GetListStyleImageURI() const;
-
   mozilla::StyleListStylePosition mListStylePosition;
 
   mozilla::StyleListStyleType mListStyleType;
@@ -701,6 +805,156 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStylePage {
   StylePageName mPage = StylePageName::Auto();
   // page-orientation property.
   StylePageOrientation mPageOrientation = StylePageOrientation::Upright;
+};
+
+using AnchorResolvedInset =
+    mozilla::UniqueOrNonOwningPtr<const mozilla::StyleInset>;
+
+// Set of parameters required to resolve the anchor's position offset in a
+// containing block.
+struct AnchorPosOffsetResolutionParams {
+  // Size of the containing block for the anchor positioned element.
+  // This needs to be set only if all of the following conditions are true:
+  //
+  //   * The resolution is happening during reflow (i.e. Containing block
+  //   doesn't have its rect set)
+  //   * The caller needs the correct size, not just its type (e.g. Just
+  //     checking `HasPercent()` of the inset resolved value)
+  const mozilla::LogicalSize* mCBSize;
+  AnchorPosResolutionParams mBaseParams;
+
+  static AnchorPosOffsetResolutionParams UseCBFrameSize(
+      const AnchorPosResolutionParams& aBaseParams) {
+    return {aBaseParams, nullptr};
+  }
+
+  static AnchorPosOffsetResolutionParams ExplicitCBFrameSize(
+      const AnchorPosResolutionParams& aBaseParams,
+      const mozilla::LogicalSize* aCBSize) {
+    return {aBaseParams, aCBSize};
+  }
+
+ private:
+  AnchorPosOffsetResolutionParams(const AnchorPosResolutionParams& aBaseParams,
+                                  const mozilla::LogicalSize* aCBSize)
+      : mCBSize{aCBSize}, mBaseParams{aBaseParams} {}
+};
+
+struct AnchorResolvedInsetHelper {
+  static const mozilla::StyleInset& AutoValue() {
+    static const auto value = mozilla::StyleInset::Auto();
+    return value;
+  }
+
+  static AnchorResolvedInset FromUnresolved(
+      const mozilla::StyleInset& aValue, mozilla::Side aSide,
+      const AnchorPosOffsetResolutionParams& aParams) {
+    if (!aValue.HasAnchorPositioningFunction()) {
+      return AnchorResolvedInset::NonOwning(&aValue);
+    }
+    return ResolveAnchor(aValue, mozilla::ToStylePhysicalSide(aSide), aParams);
+  }
+
+ private:
+  static AnchorResolvedInset Auto() {
+    return AnchorResolvedInset::NonOwning(&AutoValue());
+  }
+
+  static AnchorResolvedInset ResolveAnchor(
+      const mozilla::StyleInset& aValue, mozilla::StylePhysicalSide aSide,
+      const AnchorPosOffsetResolutionParams& aParams);
+};
+
+using AnchorResolvedSize =
+    mozilla::UniqueOrNonOwningPtr<const mozilla::StyleSize>;
+
+struct AnchorResolvedSizeHelper {
+  static const mozilla::StyleSize& ZeroValue() {
+    static const auto value = mozilla::StyleSize::LengthPercentage(
+        mozilla::StyleLengthPercentage::Zero());
+    return value;
+  }
+
+  static const mozilla::StyleSize& MinContentValue() {
+    static const auto value = mozilla::StyleSize::MinContent();
+    return value;
+  }
+
+  static const mozilla::StyleSize& AutoValue() {
+    static const auto value = mozilla::StyleSize::Auto();
+    return value;
+  }
+
+  static AnchorResolvedSize FromUnresolved(
+      const mozilla::StyleSize& aValue, mozilla::StylePhysicalAxis aAxis,
+      const AnchorPosResolutionParams& aParams) {
+    if (!aValue.HasAnchorPositioningFunction()) {
+      return AnchorResolvedSize::NonOwning(&aValue);
+    }
+    return ResolveAnchor(aValue, aAxis, aParams);
+  }
+
+  static AnchorResolvedSize Overridden(const mozilla::StyleSize& aSize) {
+    return AnchorResolvedSize::NonOwning(&aSize);
+  }
+
+  static AnchorResolvedSize Zero() {
+    return AnchorResolvedSize::NonOwning(&ZeroValue());
+  }
+
+  static AnchorResolvedSize MinContent() {
+    return AnchorResolvedSize::NonOwning(&MinContentValue());
+  }
+
+  static AnchorResolvedSize Auto() {
+    return AnchorResolvedSize::NonOwning(&AutoValue());
+  }
+
+  static AnchorResolvedSize LengthPercentage(
+      const mozilla::StyleLengthPercentage& aLP) {
+    return mozilla::MakeUniqueOfUniqueOrNonOwning<const mozilla::StyleSize>(
+        aLP);
+  }
+
+ private:
+  static AnchorResolvedSize ResolveAnchor(
+      const mozilla::StyleSize& aValue, mozilla::StylePhysicalAxis aAxis,
+      const AnchorPosResolutionParams& aParams);
+};
+
+using AnchorResolvedMaxSize =
+    mozilla::UniqueOrNonOwningPtr<const mozilla::StyleMaxSize>;
+
+struct AnchorResolvedMaxSizeHelper {
+  static const mozilla::StyleMaxSize& MaxContentValue() {
+    static const auto value = mozilla::StyleMaxSize::MaxContent();
+    return value;
+  }
+  static const mozilla::StyleMaxSize& NoneValue() {
+    static const auto value = mozilla::StyleMaxSize::None();
+    return value;
+  }
+
+  static AnchorResolvedMaxSize FromUnresolved(
+      const mozilla::StyleMaxSize& aValue, mozilla::StylePhysicalAxis aAxis,
+      const AnchorPosResolutionParams& aParams) {
+    if (!aValue.HasAnchorPositioningFunction()) {
+      return AnchorResolvedMaxSize::NonOwning(&aValue);
+    }
+    return ResolveAnchor(aValue, aAxis, aParams);
+  }
+  static AnchorResolvedMaxSize MaxContent() {
+    return AnchorResolvedMaxSize::NonOwning(&MaxContentValue());
+  }
+
+  static AnchorResolvedMaxSize None() {
+    return AnchorResolvedMaxSize::NonOwning(&NoneValue());
+  }
+
+ private:
+  static AnchorResolvedMaxSize ResolveAnchor(
+      const mozilla::StyleMaxSize& aValue, mozilla::StylePhysicalAxis aAxis,
+      const AnchorPosResolutionParams& aParams);
 };
 
 struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStylePosition {
@@ -726,10 +980,25 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStylePosition {
   // Returns whether we need to compute an hypothetical position if we were
   // absolutely positioned.
   bool NeedsHypotheticalPositionIfAbsPos() const {
-    return (GetInset(mozilla::eSideRight).IsAuto() &&
-            GetInset(mozilla::eSideLeft).IsAuto()) ||
-           (GetInset(mozilla::eSideTop).IsAuto() &&
-            GetInset(mozilla::eSideBottom).IsAuto());
+    // NOTE(dshin): By passing in nullptr for frames, we're guaranteeing that
+    // no anchor is found, instead considering fallbacks or anchor-invalid
+    // values. Since anchor resolved value can never be auto, this is
+    // guaranteed to be correct, if not pessimistic.
+    // TODO(dshin): Probably nicer if we try to resolve. Two tricky parts:
+    //   * `CalcDifference`: Need to pass in the changing frame somehow.
+    //   * Reflow cases where containing block is not yet set (Mainly when
+    //     `nsBlockFrame` is about to run another reflow for clearance)
+    const auto anchorResolutionParams =
+        AnchorPosOffsetResolutionParams::UseCBFrameSize(
+            {nullptr, mozilla::StylePositionProperty::Absolute});
+    return (GetAnchorResolvedInset(mozilla::eSideRight, anchorResolutionParams)
+                ->IsAuto() &&
+            GetAnchorResolvedInset(mozilla::eSideLeft, anchorResolutionParams)
+                ->IsAuto()) ||
+           (GetAnchorResolvedInset(mozilla::eSideTop, anchorResolutionParams)
+                ->IsAuto() &&
+            GetAnchorResolvedInset(mozilla::eSideBottom, anchorResolutionParams)
+                ->IsAuto());
   }
 
   const mozilla::StyleContainIntrinsicSize& ContainIntrinsicBSize(
@@ -821,93 +1090,76 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStylePosition {
   // given a WritingMode value. The definitions of these methods are
   // found in WritingModes.h (after the WritingMode class is fully
   // declared).
-  inline const StyleSize& ISize(WritingMode) const;
-  inline const StyleSize& MinISize(WritingMode) const;
-  inline const StyleMaxSize& MaxISize(WritingMode) const;
-  inline const StyleSize& BSize(WritingMode) const;
-  inline const StyleSize& MinBSize(WritingMode) const;
-  inline const StyleMaxSize& MaxBSize(WritingMode) const;
-  inline const StyleSize& Size(LogicalAxis, WritingMode) const;
-  inline const StyleSize& MinSize(LogicalAxis, WritingMode) const;
-  inline const StyleMaxSize& MaxSize(LogicalAxis, WritingMode) const;
-  inline bool ISizeDependsOnContainer(WritingMode) const;
-  inline bool MinISizeDependsOnContainer(WritingMode) const;
-  inline bool MaxISizeDependsOnContainer(WritingMode) const;
-  inline bool BSizeDependsOnContainer(WritingMode) const;
-  inline bool MinBSizeDependsOnContainer(WritingMode) const;
-  inline bool MaxBSizeDependsOnContainer(WritingMode) const;
+  inline AnchorResolvedSize ISize(WritingMode,
+                                  const AnchorPosResolutionParams&) const;
+  inline AnchorResolvedSize MinISize(WritingMode,
+                                     const AnchorPosResolutionParams&) const;
+  inline AnchorResolvedMaxSize MaxISize(WritingMode,
+                                        const AnchorPosResolutionParams&) const;
+  inline AnchorResolvedSize BSize(WritingMode,
+                                  const AnchorPosResolutionParams&) const;
+  inline AnchorResolvedSize MinBSize(WritingMode,
+                                     const AnchorPosResolutionParams&) const;
+  inline AnchorResolvedMaxSize MaxBSize(WritingMode,
+                                        const AnchorPosResolutionParams&) const;
+  inline AnchorResolvedSize Size(LogicalAxis, WritingMode,
+                                 const AnchorPosResolutionParams&) const;
+  inline AnchorResolvedSize MinSize(LogicalAxis, WritingMode,
+                                    const AnchorPosResolutionParams&) const;
+  inline AnchorResolvedMaxSize MaxSize(LogicalAxis, WritingMode,
+                                       const AnchorPosResolutionParams&) const;
+  static inline bool ISizeDependsOnContainer(const AnchorResolvedSize&);
+  static inline bool MinISizeDependsOnContainer(const AnchorResolvedSize&);
+  static inline bool MaxISizeDependsOnContainer(const AnchorResolvedMaxSize&);
+  static inline bool BSizeDependsOnContainer(const AnchorResolvedSize&);
+  static inline bool MinBSizeDependsOnContainer(const AnchorResolvedSize&);
+  static inline bool MaxBSizeDependsOnContainer(const AnchorResolvedMaxSize&);
 
-  // TODO(dshin): The following functions are used as shims to deal
-  // anchor positioning functions as if it's `auto`, before the computation
-  // is implemented.
-  static const mozilla::StyleInset kAutoInset;
-  const mozilla::StyleInset& GetInset(mozilla::Side aSide) const {
-    const auto& result = mOffset.Get(aSide);
-    if (MOZ_UNLIKELY(result.IsAnchorPositioningFunction())) {
-      return kAutoInset;
-    }
-    return result;
+  // TODO(dshin): These inset getters are to be removed when
+  // interleaving computation is implemented.
+  AnchorResolvedInset GetAnchorResolvedInset(
+      mozilla::Side aSide,
+      const AnchorPosOffsetResolutionParams& aParams) const {
+    return AnchorResolvedInsetHelper::FromUnresolved(mOffset.Get(aSide), aSide,
+                                                     aParams);
   }
 
-  bool InsetEquals(const nsStylePosition& aOther) const {
-    for (const auto side : mozilla::AllPhysicalSides()) {
-      if (GetInset(side) != aOther.GetInset(side)) {
-        return false;
-      }
-    }
-    return true;
+  inline AnchorResolvedInset GetAnchorResolvedInset(
+      mozilla::LogicalSide aSide, WritingMode aWM,
+      const AnchorPosOffsetResolutionParams& aParams) const;
+
+  AnchorResolvedSize GetWidth(const AnchorPosResolutionParams& aParams) const {
+    return AnchorResolvedSizeHelper::FromUnresolved(
+        mWidth, mozilla::StylePhysicalAxis::Horizontal, aParams);
   }
 
-  // As with other logical-coordinate accessors, definitions for these
-  // are found in WritingModes.h.
-  inline const mozilla::StyleInset& GetInset(mozilla::LogicalSide aSide,
-                                             WritingMode) const;
-
-  // TODO(dshin): These size getters can be removed when anchor
-  // size is actually calculated.
-  static const StyleSize kAutoSize;
-  static const StyleMaxSize kNoneMaxSize;
-
-  const StyleSize& GetWidth() const {
-    if (MOZ_UNLIKELY(mWidth.IsAnchorSizeFunction())) {
-      return kAutoSize;
-    }
-    return mWidth;
+  AnchorResolvedSize GetHeight(const AnchorPosResolutionParams& aParams) const {
+    return AnchorResolvedSizeHelper::FromUnresolved(
+        mHeight, mozilla::StylePhysicalAxis::Vertical, aParams);
   }
 
-  const StyleSize& GetHeight() const {
-    if (MOZ_UNLIKELY(mHeight.IsAnchorSizeFunction())) {
-      return kAutoSize;
-    }
-    return mHeight;
+  AnchorResolvedSize GetMinWidth(
+      const AnchorPosResolutionParams& aParams) const {
+    return AnchorResolvedSizeHelper::FromUnresolved(
+        mMinWidth, mozilla::StylePhysicalAxis::Horizontal, aParams);
   }
 
-  const StyleSize& GetMinWidth() const {
-    if (MOZ_UNLIKELY(mMinWidth.IsAnchorSizeFunction())) {
-      return kAutoSize;
-    }
-    return mMinWidth;
+  AnchorResolvedSize GetMinHeight(
+      const AnchorPosResolutionParams& aParams) const {
+    return AnchorResolvedSizeHelper::FromUnresolved(
+        mMinHeight, mozilla::StylePhysicalAxis::Vertical, aParams);
   }
 
-  const StyleSize& GetMinHeight() const {
-    if (MOZ_UNLIKELY(mMinHeight.IsAnchorSizeFunction())) {
-      return kAutoSize;
-    }
-    return mMinHeight;
+  AnchorResolvedMaxSize GetMaxWidth(
+      const AnchorPosResolutionParams& aParams) const {
+    return AnchorResolvedMaxSizeHelper::FromUnresolved(
+        mMaxWidth, mozilla::StylePhysicalAxis::Horizontal, aParams);
   }
 
-  const StyleMaxSize& GetMaxWidth() const {
-    if (MOZ_UNLIKELY(mMaxWidth.IsAnchorSizeFunction())) {
-      return kNoneMaxSize;
-    }
-    return mMaxWidth;
-  }
-
-  const StyleMaxSize& GetMaxHeight() const {
-    if (MOZ_UNLIKELY(mMaxHeight.IsAnchorSizeFunction())) {
-      return kNoneMaxSize;
-    }
-    return mMaxHeight;
+  AnchorResolvedMaxSize GetMaxHeight(
+      const AnchorPosResolutionParams& aParams) const {
+    return AnchorResolvedMaxSizeHelper::FromUnresolved(
+        mMaxHeight, mozilla::StylePhysicalAxis::Vertical, aParams);
   }
 
  private:
@@ -948,6 +1200,7 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleTextReset {
   mozilla::StyleInitialLetter mInitialLetter;
   mozilla::StyleColor mTextDecorationColor;
   mozilla::StyleTextDecorationLength mTextDecorationThickness;
+  mozilla::StyleTextDecorationTrim mTextDecorationTrim;
 };
 
 struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleText {
@@ -968,6 +1221,8 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleText {
  private:
   mozilla::StyleWordBreak mWordBreak = mozilla::StyleWordBreak::Normal;
   mozilla::StyleOverflowWrap mOverflowWrap = mozilla::StyleOverflowWrap::Normal;
+  mozilla::StyleTextAutospace mTextAutospace =
+      mozilla::StyleTextAutospace::NORMAL;
 
  public:
   mozilla::StyleHyphens mHyphens;
@@ -998,6 +1253,8 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleText {
 
   mozilla::StyleHyphenateCharacter mHyphenateCharacter =
       mozilla::StyleHyphenateCharacter::Auto();
+  mozilla::StyleHyphenateLimitChars mHyphenateLimitChars =
+      mozilla::StyleHyphenateLimitChars::Auto();
 
   mozilla::StyleTextSecurity mWebkitTextSecurity =
       mozilla::StyleTextSecurity::None;
@@ -1033,6 +1290,13 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleText {
       return mozilla::StyleOverflowWrap::Anywhere;
     }
     return mOverflowWrap;
+  }
+
+  mozilla::StyleTextAutospace EffectiveTextAutospace() const {
+    if (!mozilla::StaticPrefs::layout_css_text_autospace_enabled()) {
+      return mozilla::StyleTextAutospace::NO_AUTOSPACE;
+    }
+    return mTextAutospace;
   }
 
   bool WhiteSpaceIsSignificant() const {
@@ -1345,7 +1609,7 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleDisplay {
   mozilla::StyleContainerType mContainerType;
 
   bool IsQueryContainer() const {
-    return mContainerType != mozilla::StyleContainerType::Normal;
+    return mContainerType != mozilla::StyleContainerType::NORMAL;
   }
 
   // See WritingModes.h for the implementations.
@@ -1475,17 +1739,17 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleDisplay {
         // `appearance: textfield` should behave like `auto` on all elements
         // except <input type=search/number/password> elements, which we
         // identify using the internal -moz-default-appearance property.
-        if (mDefaultAppearance == mozilla::StyleAppearance::Searchfield ||
-            mDefaultAppearance == mozilla::StyleAppearance::NumberInput ||
+        if (mDefaultAppearance == mozilla::StyleAppearance::NumberInput ||
             mDefaultAppearance == mozilla::StyleAppearance::PasswordInput) {
           return mAppearance;
         }
         return mDefaultAppearance;
       case mozilla::StyleAppearance::MenulistButton:
         // `appearance: menulist-button` should behave like `auto` on all
-        // elements except for drop down selects, but since we have very little
-        // difference between menulist and menulist-button handling, we don't
-        // bother.
+        // elements except for drop down selects.
+        if (mDefaultAppearance == mozilla::StyleAppearance::Menulist) {
+          return mAppearance;
+        }
         return mDefaultAppearance;
       default:
         return mAppearance;
@@ -1545,6 +1809,8 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleDisplay {
     return mozilla::StylePositionProperty::Sticky == mPosition ||
            mozilla::StylePositionProperty::Fixed == mPosition;
   }
+
+  bool HasAnchorName() const { return !mAnchorName.IsEmpty(); }
 
   bool IsRubyDisplayType() const { return mDisplay.IsRuby(); }
 
@@ -1862,7 +2128,10 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleUIReset {
 
   mozilla::StyleFieldSizing mFieldSizing;
 
+  bool HasViewTransitionName() const { return !mViewTransitionName.IsNone(); }
+
   mozilla::StyleViewTransitionName mViewTransitionName;
+  mozilla::StyleViewTransitionClass mViewTransitionClass;
 };
 
 struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleUI {
@@ -1874,15 +2143,12 @@ struct MOZ_NEEDS_MEMMOVABLE_MEMBERS nsStyleUI {
   mozilla::StyleMozTheme mMozTheme;
 
  private:
-  mozilla::StyleUserInput mUserInput;
   mozilla::StyleUserFocus mUserFocus;
   mozilla::StylePointerEvents mPointerEvents;
   mozilla::StyleCursor mCursor;
 
  public:
   bool IsInert() const { return mInert == mozilla::StyleInert::Inert; }
-
-  mozilla::StyleUserInput UserInput() const { return mUserInput; }
 
   mozilla::StyleUserFocus UserFocus() const {
     return IsInert() ? mozilla::StyleUserFocus::None : mUserFocus;
@@ -2155,19 +2421,5 @@ struct nsSize_Simple {
 STATIC_ASSERT_TYPE_LAYOUTS_MATCH(nsSize, nsSize_Simple);
 STATIC_ASSERT_FIELD_OFFSET_MATCHES(nsSize, nsSize_Simple, width);
 STATIC_ASSERT_FIELD_OFFSET_MATCHES(nsSize, nsSize_Simple, height);
-
-/**
- * <div rustbindgen="true" replaces="mozilla::UniquePtr">
- *
- * TODO(Emilio): This is a workaround and we should be able to get rid of this
- * one.
- */
-template <typename T>
-struct UniquePtr_Simple {
-  T* mPtr;
-};
-
-STATIC_ASSERT_TYPE_LAYOUTS_MATCH(mozilla::UniquePtr<int>,
-                                 UniquePtr_Simple<int>);
 
 #endif /* nsStyleStruct_h___ */

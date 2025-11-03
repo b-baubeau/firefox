@@ -5,24 +5,28 @@
 package org.mozilla.fenix.utils
 
 import android.accessibilityservice.AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES
-import android.app.Application
+import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Context.MODE_PRIVATE
 import android.content.SharedPreferences
 import android.content.pm.ShortcutManager
-import android.os.Build
 import android.view.accessibility.AccessibilityManager
 import androidx.annotation.VisibleForTesting
 import androidx.annotation.VisibleForTesting.Companion.PRIVATE
+import androidx.core.content.edit
 import androidx.lifecycle.LifecycleOwner
+import androidx.preference.PreferenceManager
+import mozilla.components.concept.engine.Engine
 import mozilla.components.concept.engine.Engine.HttpsOnlyMode
 import mozilla.components.concept.engine.EngineSession.CookieBannerHandlingMode
 import mozilla.components.feature.sitepermissions.SitePermissionsRules
 import mozilla.components.feature.sitepermissions.SitePermissionsRules.Action
 import mozilla.components.feature.sitepermissions.SitePermissionsRules.AutoplayAction
-import mozilla.components.service.mars.contile.ContileTopSitesProvider
+import mozilla.components.lib.crash.store.CrashReportOption
+import mozilla.components.support.base.log.logger.Logger
 import mozilla.components.support.ktx.android.content.PreferencesHolder
 import mozilla.components.support.ktx.android.content.booleanPreference
+import mozilla.components.support.ktx.android.content.doesDeviceHaveHinge
 import mozilla.components.support.ktx.android.content.floatPreference
 import mozilla.components.support.ktx.android.content.intPreference
 import mozilla.components.support.ktx.android.content.longPreference
@@ -30,21 +34,23 @@ import mozilla.components.support.ktx.android.content.stringPreference
 import mozilla.components.support.ktx.android.content.stringSetPreference
 import mozilla.components.support.locale.LocaleManager
 import mozilla.components.support.utils.BrowsersCache
+import org.mozilla.experiments.nimbus.NimbusEventStore
 import org.mozilla.fenix.BuildConfig
 import org.mozilla.fenix.Config
 import org.mozilla.fenix.FeatureFlags
+import org.mozilla.fenix.GleanMetrics.TopSites
 import org.mozilla.fenix.R
 import org.mozilla.fenix.browser.browsingmode.BrowsingMode
-import org.mozilla.fenix.browser.tabstrip.isTabStripEnabled
-import org.mozilla.fenix.components.metrics.MozillaProductDetector
 import org.mozilla.fenix.components.settings.counterPreference
 import org.mozilla.fenix.components.settings.featureFlagPreference
 import org.mozilla.fenix.components.settings.lazyFeatureFlagPreference
 import org.mozilla.fenix.components.toolbar.ToolbarPosition
-import org.mozilla.fenix.components.toolbar.navbar.shouldAddNavigationBar
 import org.mozilla.fenix.debugsettings.addresses.SharedPrefsAddressesDebugLocalesRepository
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.ext.getPreferenceKey
+import org.mozilla.fenix.ext.pixelSizeFor
+import org.mozilla.fenix.home.pocket.ContentRecommendationsFeatureHelper
+import org.mozilla.fenix.home.topsites.TopSitesConfigConstants.TOP_SITES_MAX_COUNT
 import org.mozilla.fenix.nimbus.CookieBannersSection
 import org.mozilla.fenix.nimbus.FxNimbus
 import org.mozilla.fenix.nimbus.HomeScreenSection
@@ -61,9 +67,11 @@ import org.mozilla.fenix.settings.logins.SortingStrategy
 import org.mozilla.fenix.settings.registerOnSharedPreferenceChangeListener
 import org.mozilla.fenix.settings.sitepermissions.AUTOPLAY_BLOCK_ALL
 import org.mozilla.fenix.settings.sitepermissions.AUTOPLAY_BLOCK_AUDIBLE
+import org.mozilla.fenix.tabstray.DefaultTabManagementFeatureHelper
 import org.mozilla.fenix.wallpapers.Wallpaper
 import java.security.InvalidParameterException
 import java.util.UUID
+import java.util.concurrent.TimeUnit.MILLISECONDS
 
 private const val AUTOPLAY_USER_SETTING = "AUTOPLAY_USER_SETTING"
 
@@ -81,16 +89,16 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         private const val BLOCKED_INT = 0
         private const val ASK_TO_ALLOW_INT = 1
         private const val ALLOWED_INT = 2
-        private const val CFR_COUNT_CONDITION_FOCUS_INSTALLED = 1
-        private const val CFR_COUNT_CONDITION_FOCUS_NOT_INSTALLED = 3
         private const val INACTIVE_TAB_MINIMUM_TO_SHOW_AUTO_CLOSE_DIALOG = 20
 
+        const val THIRTY_SECONDS_MS = 30 * 1000L
         const val FOUR_HOURS_MS = 60 * 60 * 4 * 1000L
         const val ONE_MINUTE_MS = 60 * 1000L
         const val ONE_HOUR_MS = 60 * ONE_MINUTE_MS
         const val ONE_DAY_MS = 60 * 60 * 24 * 1000L
         const val TWO_DAYS_MS = 2 * ONE_DAY_MS
         const val THREE_DAYS_MS = 3 * ONE_DAY_MS
+        const val FIVE_DAYS_MS = 5 * ONE_DAY_MS
         const val ONE_WEEK_MS = 60 * 60 * 24 * 7 * 1000L
         const val ONE_MONTH_MS = (60 * 60 * 24 * 365 * 1000L) / 12
 
@@ -98,16 +106,22 @@ class Settings(private val appContext: Context) : PreferencesHolder {
          * The minimum number a search groups should contain.
          */
         @VisibleForTesting
-        internal var SEARCH_GROUP_MINIMUM_SITES: Int = 2
-
-        // The maximum number of top sites to display.
-        const val TOP_SITES_MAX_COUNT = 16
+        internal var searchGroupMinimumSites: Int = 2
 
         /**
-         * Only fetch top sites from the [ContileTopSitesProvider] when the number of default and
-         * pinned sites are below this maximum threshold.
+         * Minimum number of days between Set as default Browser prompt displays in home page.
          */
-        const val TOP_SITES_PROVIDER_MAX_THRESHOLD = 8
+        const val DAYS_BETWEEN_DEFAULT_BROWSER_PROMPTS: Int = 14
+
+        /**
+         * Maximum number of times the Set as default Browser prompt from home page can be displayed to the user.
+         */
+        const val MAX_NUMBER_OF_DEFAULT_BROWSER_PROMPTS: Int = 3
+
+        /**
+         * Number of app cold starts before displaying the Set as default Browser prompt from home page.
+         */
+        const val APP_COLD_STARTS_TO_SHOW_DEFAULT_PROMPT: Int = 4
 
         private fun Action.toInt() = when (this) {
             Action.BLOCKED -> BLOCKED_INT
@@ -134,7 +148,34 @@ class Settings(private val appContext: Context) : PreferencesHolder {
             ASK_TO_ALLOW_INT -> AutoplayAction.BLOCKED
             else -> throw InvalidParameterException("$this is not a valid SitePermissionsRules.AutoplayAction")
         }
+
+        /**
+         * DoH setting is set to "Default", corresponds to TRR_MODE_OFF (0) from GeckoView
+         */
+        private const val DOH_SETTINGS_DEFAULT = 0
+
+        /**
+         * DoH setting is set to "Increased", corresponds to TRR_MODE_FIRST (2) from GeckoView
+         */
+        private const val DOH_SETTINGS_INCREASED = 2
+
+        /**
+         * DoH setting is set to "Max", corresponds to TRR_MODE_ONLY (3) from GeckoView
+         */
+        private const val DOH_SETTINGS_MAX = 3
+
+        /**
+         * DoH is disabled, corresponds to TRR_MODE_DISABLED (5) from GeckoView
+         */
+        private const val DOH_SETTINGS_OFF = 5
+
+        /**
+         * Bug 1946867 - Currently "hardcoded" to the DoH TRR URI of Cloudflare
+         */
+        private const val CLOUDFLARE_URI = "https://mozilla.cloudflare-dns.com/dns-query"
     }
+
+    private val logger = Logger("Settings")
 
     @VisibleForTesting
     internal val isCrashReportEnabledInBuild: Boolean =
@@ -144,12 +185,140 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         appContext.getSharedPreferences(FENIX_PREFERENCES, MODE_PRIVATE)
 
     /**
+     * Indicates if the recent saved bookmarks functionality should be visible.
+     */
+    val showBookmarksHomeFeature: Boolean
+        get() = if (overrideUserSpecifiedHomepageSections) {
+            homescreenSections[HomeScreenSection.BOOKMARKS] == true
+        } else {
+            preferences.getBoolean(
+                appContext.getPreferenceKey(R.string.pref_key_customization_bookmarks),
+                homescreenSections[HomeScreenSection.BOOKMARKS] == true,
+            )
+        }
+
+    /**
+     * Indicates if the recent tabs functionality should be visible.
+     */
+    var showRecentTabsFeature: Boolean
+        get() = if (overrideUserSpecifiedHomepageSections) {
+            homescreenSections[HomeScreenSection.JUMP_BACK_IN] == true
+        } else {
+            preferences.getBoolean(
+                appContext.getPreferenceKey(R.string.pref_key_recent_tabs),
+                homescreenSections[HomeScreenSection.JUMP_BACK_IN] == true,
+            )
+        }
+        set(value) {
+            preferences.edit {
+                putBoolean(appContext.getPreferenceKey(R.string.pref_key_recent_tabs), value)
+            }
+        }
+
+    /**
+     * Indicates if the stories homescreen section should be shown.
+     */
+    var showPocketRecommendationsFeature by lazyFeatureFlagPreference(
+        appContext.getPreferenceKey(R.string.pref_key_pocket_homescreen_recommendations),
+        featureFlag = ContentRecommendationsFeatureHelper.isContentRecommendationsFeatureEnabled(appContext),
+        default = { homescreenSections[HomeScreenSection.POCKET] == true },
+    )
+
+    /**
+     * Indicates if the Pocket recommendations homescreen section should also show sponsored stories.
+     */
+    val showPocketSponsoredStories by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_pocket_sponsored_stories),
+        default = { homescreenSections[HomeScreenSection.POCKET_SPONSORED_STORIES] == true },
+        featureFlag = ContentRecommendationsFeatureHelper.isPocketSponsoredStoriesFeatureEnabled(appContext),
+    )
+
+    /**
+     * Indicates whether or not the "Recently Visited" section should be shown on the home screen.
+     */
+    var historyMetadataUIFeature: Boolean
+        get() = if (overrideUserSpecifiedHomepageSections) {
+            homescreenSections[HomeScreenSection.RECENT_EXPLORATIONS] == true
+        } else {
+            preferences.getBoolean(
+                appContext.getPreferenceKey(R.string.pref_key_history_metadata_feature),
+                homescreenSections[HomeScreenSection.RECENT_EXPLORATIONS] == true,
+            )
+        }
+        set(value) {
+            preferences.edit {
+                putBoolean(appContext.getPreferenceKey(R.string.pref_key_history_metadata_feature), value)
+            }
+        }
+
+    /**
+     * Indicates whether or not the "Synced Tabs" section should be shown on the home screen.
+     */
+    val showSyncedTabs: Boolean
+        get() = FxNimbus.features.homescreen.value().sectionsEnabled[HomeScreenSection.SYNCED_TABS] == true
+
+    /**
+     * Indicates whether or not the "Collections" section should be shown on the home screen.
+     */
+    val collections: Boolean
+        get() = FxNimbus.features.homescreen.value().sectionsEnabled[HomeScreenSection.COLLECTIONS] == true
+
+    /**
+     * Indicates whether or not the homepage header should be shown.
+     */
+    var showHomepageHeader by lazyFeatureFlagPreference(
+        appContext.getPreferenceKey(R.string.pref_key_enable_homepage_header),
+        featureFlag = true,
+        default = { homescreenSections[HomeScreenSection.HEADER] == true },
+    )
+
+    /**
      * Indicates whether or not top sites should be shown on the home screen.
      */
-    var showTopSitesFeature by lazyFeatureFlagPreference(
-        appContext.getPreferenceKey(R.string.pref_key_show_top_sites),
+    val showTopSitesFeature: Boolean
+        get() = if (overrideUserSpecifiedHomepageSections) {
+            homescreenSections[HomeScreenSection.TOP_SITES] == true
+        } else {
+            preferences.getBoolean(
+                appContext.getPreferenceKey(R.string.pref_key_show_top_sites),
+                homescreenSections[HomeScreenSection.TOP_SITES] == true,
+            )
+        }
+
+    private val homescreenSections: Map<HomeScreenSection, Boolean>
+        get() = FxNimbus.features.homescreen.value().sectionsEnabled
+
+    /**
+     * Indicates if the top sites homepage section settings should be visible
+     */
+    val showHomepageTopSitesSectionToggle: Boolean
+        get() = !overrideUserSpecifiedHomepageSections || enableHomepageSearchBar
+
+    /**
+     * Indicates if the recent tabs homepage section settings should be visible
+     */
+    val showHomepageRecentTabsSectionToggle: Boolean
+        get() = !overrideUserSpecifiedHomepageSections && !enableHomepageSearchBar
+
+    /**
+     * Indicates if the bookmarks homepage section settings should be visible
+     */
+    val showHomepageBookmarksSectionToggle: Boolean
+        get() = !overrideUserSpecifiedHomepageSections && !enableHomepageSearchBar
+
+    /**
+     * Indicates if the recently visited homepage section settings should be visible
+     */
+    val showHomepageRecentlyVisitedSectionToggle: Boolean
+        get() = !overrideUserSpecifiedHomepageSections && !enableHomepageSearchBar
+
+    /**
+     * Indicates if the user specified homepage section visibility should be ignored.
+     */
+    val overrideUserSpecifiedHomepageSections by lazyFeatureFlagPreference(
+        appContext.getPreferenceKey(R.string.pref_key_override_user_specified_homepage_sections),
         featureFlag = true,
-        default = { homescreenSections[HomeScreenSection.TOP_SITES] == true },
+        default = { FxNimbus.features.overrideUserSpecifiedHomepageSections.value().enabled },
     )
 
     var numberOfAppLaunches by intPreference(
@@ -157,9 +326,45 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         default = 0,
     )
 
-    var lastReviewPromptTimeInMillis by longPreference(
-        appContext.getPreferenceKey(R.string.pref_key_last_review_prompt_shown_time),
-        default = 0L,
+    /**
+     * In bug 1979885 we switched from manually tracking displaying review prompt
+     * to recording it as an event in Nimbus which let's us check if later
+     * with a JEXL expression.
+     *
+     * If a previously tracked value exists then this migrates it to an event.
+     */
+    fun migrateLastReviewPromptTimePrefIfNeeded(nimbusEventStore: NimbusEventStore) {
+        val oldKey = "pref_key_last_review_prompt_shown_time"
+
+        if (!preferences.contains(oldKey)) return
+
+        val lastReviewPromptTimeInMillis = try {
+            preferences.getLong(oldKey, 0L)
+        } catch (e: ClassCastException) {
+            logger.warn("Unexpected pref type when trying to migrate last review prompt time", e)
+            0
+        }
+
+        preferences.edit { remove(oldKey) }
+
+        if (lastReviewPromptTimeInMillis != 0L) {
+            val millisAgo = timeNowInMillis() - lastReviewPromptTimeInMillis
+            nimbusEventStore.recordPastEvent(
+                eventId = "review_prompt_shown",
+                timeAgo = millisAgo,
+                timeUnit = MILLISECONDS,
+            )
+        }
+    }
+
+    /**
+     * Indicates if the custom review prompt feature should be enabled. `True` if the feature is
+     * enabled, `false` otherwise.
+     */
+    var customReviewPromptFeatureEnabled by lazyFeatureFlagPreference(
+        appContext.getPreferenceKey(R.string.pref_key_custom_review_prompt_enabled),
+        featureFlag = true,
+        default = { FxNimbus.features.customReviewPrompt.value().enabled },
     )
 
     var lastCfrShownTimeInMillis by longPreference(
@@ -232,7 +437,8 @@ class Settings(private val appContext: Context) : PreferencesHolder {
 
     var contileContextId by stringPreference(
         appContext.getPreferenceKey(R.string.pref_key_contile_context_id),
-        default = "",
+        default = TopSites.contextId.generateAndSet().toString(),
+        persistDefaultIfNotExists = true,
     )
 
     var currentWallpaperName by stringPreference(
@@ -302,9 +508,32 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         default = false,
     )
 
+    val appIconSelection by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_app_icon_selection_enabled),
+        featureFlag = true,
+        default = { FxNimbus.features.appIconSelection.value().enabled },
+    )
+
+    var privateBrowsingLockedFeatureEnabled by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_private_browsing_locked_enabled),
+        featureFlag = true,
+        default = { FxNimbus.features.privateBrowsingLock.value().enabled },
+    )
+
+    var privateBrowsingModeLocked by booleanPreference(
+        appContext.getString(R.string.pref_key_private_browsing_locked),
+        false,
+    )
+
     var shouldReturnToBrowser by booleanPreference(
         appContext.getString(R.string.pref_key_return_to_browser),
         false,
+    )
+
+    var shouldShowMenuBanner by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_show_menu_banner),
+        default = { FxNimbus.features.menuRedesign.value().menuBanner },
+        featureFlag = true,
     )
 
     var defaultSearchEngineName by stringPreference(
@@ -334,6 +563,11 @@ class Settings(private val appContext: Context) : PreferencesHolder {
                 true,
             )
 
+    var crashReportChoice by stringPreference(
+        appContext.getPreferenceKey(R.string.pref_key_crash_reporting_choice),
+        default = CrashReportOption.Ask.toString(),
+    )
+
     val isRemoteDebuggingEnabled by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_remote_debugging),
         default = false,
@@ -349,9 +583,105 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         default = false,
     )
 
+    var hasMadeMarketingTelemetrySelection by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_marketing_telemetry_selection_made),
+        default = false,
+    )
+
+    var hasAcceptedTermsOfService by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_terms_accepted),
+        default = false,
+        persistDefaultIfNotExists = true,
+    )
+
+    /**
+     * Returns true if the terms of use feature flag is enabled
+     */
+    var isTermsOfUsePromptEnabled by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_terms_prompt_enabled),
+        default = { FxNimbus.features.termsOfUsePrompt.value().enabled },
+        featureFlag = true,
+    )
+
+    /**
+     * The maximum number of times the Terms of Use prompt should be displayed.
+     *
+     * Use a function to ensure the most up-to-date Nimbus value is retrieved.
+     */
+    fun getTermsOfUseMaxDisplayCount() = FxNimbus.features.termsOfUsePrompt.value().maxDisplayCount
+
+    /**
+     * The total number of times the Terms of Use prompt has been displayed.
+     */
+    var termsOfUsePromptDisplayedCount by intPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_terms_prompt_displayed_count),
+        default = 0,
+    )
+
+    /**
+     * Timestamp in milliseconds when the terms of use prompt was last shown to the user.
+     * A value of 0L indicates that the prompt has never been shown.
+     */
+    var lastTermsOfUsePromptTimeInMillis: Long by longPreference(
+        appContext.getPreferenceKey(R.string.pref_key_terms_last_prompt_time),
+        default = 0L,
+    )
+
+    /**
+     * Users who have not accepted ToS will see a popup asking them to accept.
+     * They can select "Not now" to postpone accepting.
+     */
+    var hasPostponedAcceptingTermsOfUse by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_terms_postponed),
+        default = false,
+    )
+
+    var isDebugTermsOfServiceTriggerTimeEnabled by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_debug_terms_trigger_time),
+        default = false,
+        persistDefaultIfNotExists = true,
+    )
+
+    /**
+     * Used to determine users who have interacted with any links from the Terms of Use prompt.
+     */
+    var hasClickedTermOfUsePromptLink by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_terms_clicked_link),
+        default = false,
+    )
+
+    /**
+     * Used to determine users who clicked the "remind me later" action.
+     */
+    var hasClickedTermOfUsePromptRemindMeLater by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_terms_clicked_remind_me_later),
+        default = false,
+    )
+
+    /**
+     * The daily usage ping is not normally tied to normal telemetry.  We set the default value to
+     * [isTelemetryEnabled] because this setting was added in early 2025 and we want to make
+     * sure that users who upgrade and had telemetry disabled don't start sending the
+     * daily usage ping telemetry.
+     */
+    var isDailyUsagePingEnabled by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_daily_usage_ping),
+        default = isTelemetryEnabled,
+        persistDefaultIfNotExists = true,
+    )
+
     var isExperimentationEnabled by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_experimentation_v2),
         default = isTelemetryEnabled,
+    )
+
+    /**
+     * This lets us know if the user has disabled experimentation manually so that we know
+     * if we should re-enable experimentation if the user disables and re-enables telemetry.
+     */
+    var hasUserDisabledExperimentation by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_user_disabled_experimentation),
+        default = false,
     )
 
     var isOverrideTPPopupsForPerformanceTest = false
@@ -362,10 +692,15 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     // this setting for the duration of the session only, i.e. `SecretDebugMenuTrigger` should never
     // be able to (indirectly) change the value of the shared pref.
     var showSecretDebugMenuThisSession: Boolean = false
-        get() = field || preferences.getBoolean(
-            appContext.getPreferenceKey(R.string.pref_key_persistent_debug_menu),
-            false,
-        )
+        get() = field || isDebugMenuPersistentlyRevealed
+
+    /**
+     * Preference for determining whether the debug menu setting is revealed persistently
+     */
+    val isDebugMenuPersistentlyRevealed: Boolean by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_persistent_debug_menu),
+        Config.channel.isDebug,
+    )
 
     val shouldShowSecurityPinWarningSync: Boolean
         get() = loginsSecureWarningSyncCount.underMaxCount()
@@ -402,6 +737,29 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         appContext.getPreferenceKey(R.string.pref_key_search_bookmarks),
         default = true,
     )
+
+    /**
+     * Indicates if the user has enabled shortcuts in Firefox Suggest.
+     */
+    val shortcutSuggestionsEnabled by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_show_shortcuts_suggestions),
+        default = false,
+    )
+
+    /**
+     * Returns true if shortcut suggestions feature should be shown to the user.
+     */
+    var isShortcutSuggestionsVisible by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_shortcuts_suggestions),
+        default = { FxNimbus.features.topSitesSuggestions.value().enabled },
+        featureFlag = true,
+    )
+
+    /**
+     * Returns true if shortcut suggestions should be shown to the user.
+     */
+    val shouldShowShortcutSuggestions: Boolean
+        get() = shortcutSuggestionsEnabled && isShortcutSuggestionsVisible
 
     val shouldShowSyncedTabsSuggestions by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_search_synced_tabs),
@@ -508,6 +866,27 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     )
 
     /**
+     * Indicates if the LNA (Local Network Access / Local Device Access) blocking is enabled
+     *
+     * This refers to whether or not we are blocking or allowing requests that originate from
+     * remote origins targeting either localhost addresses or local network addresses.
+     */
+    var isLnaBlockingEnabled by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_lna_blocking_enabled),
+        featureFlag = true,
+        default = { FxNimbus.features.lnaBlocking.value().enabled },
+    )
+
+    /**
+     * Indicates whether isolated content processes are enabled or not.
+     */
+    var isIsolatedProcessEnabled by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_isolated_process),
+        featureFlag = true,
+        default = { FxNimbus.features.isolatedContentProcesses.value().enabled },
+    )
+
+    /**
      * Indicates if the user should start on the home screen, based on the user's preferences.
      */
     fun shouldStartOnHome(): Boolean {
@@ -541,6 +920,15 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     var offerTranslation: Boolean by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_translations_offer),
         default = true,
+    )
+
+    /**
+     * Indicates if the user denies to ever see again the Remote Settings crash
+     * pull UI.
+     */
+    var crashPullNeverShowAgain: Boolean by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_crash_pull_never_show_again),
+        default = false,
     )
 
     @VisibleForTesting
@@ -592,6 +980,17 @@ class Settings(private val appContext: Context) : PreferencesHolder {
             appContext.getString(R.string.close_tabs_manually_summary)
         }
     }
+
+    var whatsappLinkSharingEnabled by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_link_sharing),
+        featureFlag = true,
+        default = { FxNimbus.features.sentFromFirefox.value().enabled },
+    )
+
+    var linkSharingSettingsSnackbarShown by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_link_sharing_settings_snackbar),
+        default = false,
+    )
 
     /**
      * Get the display string for the current open links in apps setting
@@ -695,7 +1094,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         val isDefaultBrowserNow = isDefaultBrowserBlocking()
         val wasDefaultBrowserOnLastResume =
             this.preferences.getBoolean(prefKey, isDefaultBrowserNow)
-        this.preferences.edit().putBoolean(prefKey, isDefaultBrowserNow).apply()
+        this.preferences.edit { putBoolean(prefKey, isDefaultBrowserNow) }
         return isDefaultBrowserNow && !wasDefaultBrowserOnLastResume
     }
 
@@ -763,16 +1162,40 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         false,
     )
 
+    var strictAllowListBaselineTrackingProtection by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_tracking_protection_strict_allow_list_baseline),
+        true,
+    )
+
+    var strictAllowListConvenienceTrackingProtection by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_tracking_protection_strict_allow_list_convenience),
+        false,
+    )
+
+    var customAllowListBaselineTrackingProtection by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_tracking_protection_custom_allow_list_baseline),
+        true,
+    )
+
+    var customAllowListConvenienceTrackingProtection by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_tracking_protection_custom_allow_list_convenience),
+        false,
+    )
+
     @VisibleForTesting(otherwise = PRIVATE)
     fun setStrictETP() {
-        preferences.edit().putBoolean(
-            appContext.getPreferenceKey(R.string.pref_key_tracking_protection_strict_default),
-            true,
-        ).apply()
-        preferences.edit().putBoolean(
-            appContext.getPreferenceKey(R.string.pref_key_tracking_protection_standard_option),
-            false,
-        ).apply()
+        preferences.edit {
+            putBoolean(
+                appContext.getPreferenceKey(R.string.pref_key_tracking_protection_strict_default),
+                true,
+            )
+        }
+        preferences.edit {
+            putBoolean(
+                appContext.getPreferenceKey(R.string.pref_key_tracking_protection_standard_option),
+                false,
+            )
+        }
         appContext.components.let {
             val policy = it.core.trackingProtectionPolicyFactory
                 .createTrackingProtectionPolicy()
@@ -793,15 +1216,6 @@ class Settings(private val appContext: Context) : PreferencesHolder {
 
     val enabledTotalCookieProtection: Boolean
         get() = mr2022Sections[Mr2022Section.TCP_FEATURE] == true
-
-    /**
-     * Indicates if the total cookie protection CRF should be shown.
-     */
-    var shouldShowEraseActionCFR by lazyFeatureFlagPreference(
-        appContext.getPreferenceKey(R.string.pref_key_should_show_erase_action_popup),
-        featureFlag = true,
-        default = { feltPrivateBrowsingEnabled },
-    )
 
     /**
      * Indicates if the cookie banners CRF should be shown.
@@ -908,12 +1322,12 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         set(value) {
             val lastKnownModeWasPrivate = (value == BrowsingMode.Private)
 
-            preferences.edit()
-                .putBoolean(
+            preferences.edit {
+                putBoolean(
                     appContext.getPreferenceKey(R.string.pref_key_last_known_mode_private),
                     lastKnownModeWasPrivate,
                 )
-                .apply()
+            }
 
             field = value
         }
@@ -959,8 +1373,24 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         persistDefaultIfNotExists = true,
     )
 
+    var shouldUseExpandedToolbar by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_toolbar_expanded),
+        default = false,
+        persistDefaultIfNotExists = true,
+    )
+
+    var shouldShowSimpleToolbarCustomization by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_simple_toolbar_customization),
+        default = { FxNimbus.features.toolbarRedesignOption.value().showSimpleCustomization },
+    )
+
+    var shouldShowExpandedToolbarCustomization by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_expanded_toolbar_customization),
+        default = { FxNimbus.features.toolbarRedesignOption.value().showExpandedCustomization },
+    )
+
     val toolbarPosition: ToolbarPosition
-        get() = if (appContext.isTabStripEnabled()) {
+        get() = if (isTabStripEnabled) {
             ToolbarPosition.TOP
         } else if (shouldUseBottomToolbar) {
             ToolbarPosition.BOTTOM
@@ -1004,7 +1434,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         preferences.getBoolean(type.getPreferenceKey(appContext), false)
 
     fun setDeleteDataOnQuit(type: DeleteBrowsingDataOnQuitType, value: Boolean) {
-        preferences.edit().putBoolean(type.getPreferenceKey(appContext), value).apply()
+        preferences.edit { putBoolean(type.getPreferenceKey(appContext), value) }
     }
 
     fun shouldDeleteAnyDataOnQuit() =
@@ -1015,10 +1445,12 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         false,
     )
 
-    fun recordPasswordsEncryptionKeyGenerated() = preferences.edit().putBoolean(
-        appContext.getPreferenceKey(R.string.pref_key_encryption_key_generated),
-        true,
-    ).apply()
+    fun recordPasswordsEncryptionKeyGenerated() = preferences.edit {
+        putBoolean(
+            appContext.getPreferenceKey(R.string.pref_key_encryption_key_generated),
+            true,
+        )
+    }
 
     @VisibleForTesting(otherwise = PRIVATE)
     internal val loginsSecureWarningSyncCount = counterPreference(
@@ -1056,6 +1488,30 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         default = false,
     )
 
+    /**
+     * Indicates if the user have enabled trending search in search suggestions.
+     */
+    @VisibleForTesting
+    internal var trendingSearchSuggestionsEnabled by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_show_trending_search_suggestions),
+        default = true,
+    )
+
+    /**
+     * Indicates if the user have enabled recent search in the search suggestions setting preference.
+     */
+    @VisibleForTesting
+    internal var recentSearchSuggestionsEnabled by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_show_recent_search_suggestions),
+        default = true,
+    )
+
+    /**
+     * Returns true if recent searches should be shown to the user.
+     */
+    val shouldShowRecentSearchSuggestions: Boolean
+        get() = recentSearchSuggestionsEnabled && isRecentSearchesVisible
+
     var showSearchSuggestionsInPrivateOnboardingFinished by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_show_search_suggestions_in_private_onboarding),
         default = false,
@@ -1079,7 +1535,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
             if (userNeedsToVisitInstallableSites) return false
 
             // ShortcutManager::pinnedShortcuts is only available on Oreo+
-            if (!userKnowsAboutPwas && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (!userKnowsAboutPwas) {
                 val manager = appContext.getSystemService(ShortcutManager::class.java)
                 val alreadyHavePwaInstalled = manager != null && manager.pinnedShortcuts.size > 0
 
@@ -1106,6 +1562,11 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     var shouldShowAutoCloseTabsBanner by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_should_show_auto_close_tabs_banner),
         default = true,
+    )
+
+    var shouldShowLockPbmBanner by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_should_show_lock_pbm_banner),
+        true,
     )
 
     var shouldShowInactiveTabsOnboardingPopup by booleanPreference(
@@ -1154,7 +1615,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     fun setAutoplayUserSetting(
         autoplaySetting: Int,
     ) {
-        preferences.edit().putInt(AUTOPLAY_USER_SETTING, autoplaySetting).apply()
+        preferences.edit { putInt(AUTOPLAY_USER_SETTING, autoplaySetting) }
     }
 
     /**
@@ -1180,7 +1641,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         feature: PhoneFeature,
         value: Action,
     ) {
-        preferences.edit().putInt(feature.getPreferenceKey(appContext), value.toInt()).apply()
+        preferences.edit { putInt(feature.getPreferenceKey(appContext), value.toInt()) }
     }
 
     fun getSitePermissionsCustomSettingsRules(): SitePermissionsRules {
@@ -1200,6 +1661,8 @@ class Settings(private val appContext: Context) : PreferencesHolder {
             persistentStorage = getSitePermissionsPhoneFeatureAction(PhoneFeature.PERSISTENT_STORAGE),
             crossOriginStorageAccess = getSitePermissionsPhoneFeatureAction(PhoneFeature.CROSS_ORIGIN_STORAGE_ACCESS),
             mediaKeySystemAccess = getSitePermissionsPhoneFeatureAction(PhoneFeature.MEDIA_KEY_SYSTEM_ACCESS),
+            localDeviceAccess = getSitePermissionsPhoneFeatureAction(PhoneFeature.LOCAL_DEVICE_ACCESS),
+            localNetworkAccess = getSitePermissionsPhoneFeatureAction(PhoneFeature.LOCAL_NETWORK_ACCESS),
         )
     }
 
@@ -1214,6 +1677,8 @@ class Settings(private val appContext: Context) : PreferencesHolder {
             PhoneFeature.PERSISTENT_STORAGE,
             PhoneFeature.CROSS_ORIGIN_STORAGE_ACCESS,
             PhoneFeature.MEDIA_KEY_SYSTEM_ACCESS,
+            PhoneFeature.LOCAL_DEVICE_ACCESS,
+            PhoneFeature.LOCAL_NETWORK_ACCESS,
         ).map { it.getPreferenceKey(appContext) }
 
         preferences.registerOnSharedPreferenceChangeListener(lifecycleOwner) { _, key ->
@@ -1260,9 +1725,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
      */
     fun setSearchWidgetInstalled(installed: Boolean) {
         val key = appContext.getPreferenceKey(R.string.pref_key_search_widget_installed_2)
-        preferences.edit()
-            .putBoolean(key, installed)
-            .apply()
+        preferences.edit { putBoolean(key, installed) }
     }
 
     /**
@@ -1281,8 +1744,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
 
         if (installedCount > 0) {
             setSearchWidgetInstalled(true)
-            preferences.edit()
-                .remove(oldKey).apply()
+            preferences.edit { remove(oldKey) }
         }
     }
 
@@ -1293,34 +1755,9 @@ class Settings(private val appContext: Context) : PreferencesHolder {
 
     fun incrementNumTimesPrivateModeOpened() = numTimesPrivateModeOpened.increment()
 
-    var showedPrivateModeContextualFeatureRecommender by booleanPreference(
-        appContext.getPreferenceKey(R.string.pref_key_showed_private_mode_cfr),
-        default = false,
-    )
-
     private val numTimesPrivateModeOpened = counterPreference(
         appContext.getPreferenceKey(R.string.pref_key_private_mode_opened),
     )
-
-    val shouldShowPrivateModeCfr: Boolean
-        get() {
-            if (!canShowCfr) return false
-            val focusInstalled = MozillaProductDetector
-                .getInstalledMozillaProducts(appContext as Application)
-                .contains(MozillaProductDetector.MozillaProducts.FOCUS.productName)
-
-            val showCondition = if (focusInstalled) {
-                numTimesPrivateModeOpened.value >= CFR_COUNT_CONDITION_FOCUS_INSTALLED
-            } else {
-                numTimesPrivateModeOpened.value >= CFR_COUNT_CONDITION_FOCUS_NOT_INSTALLED
-            }
-
-            if (showCondition && !showedPrivateModeContextualFeatureRecommender) {
-                return true
-            }
-
-            return false
-        }
 
     var openLinksInExternalAppOld by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_open_links_in_external_app_old),
@@ -1334,7 +1771,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         return when (openLinksInExternalApp) {
             appContext.getString(R.string.pref_key_open_links_in_apps_always) -> true
             appContext.getString(R.string.pref_key_open_links_in_apps_ask) -> true
-            /* Some applications will not work if custom tab never open links in apps, return true if it's custom tab */
+            // Some applications will not work if custom tab never open links in apps, return true if it's custom tab
             appContext.getString(R.string.pref_key_open_links_in_apps_never) -> isCustomTab
             else -> false
         }
@@ -1358,11 +1795,6 @@ class Settings(private val appContext: Context) : PreferencesHolder {
             true -> appContext.getString(R.string.pref_key_open_links_in_apps_ask)
             false -> appContext.getString(R.string.pref_key_open_links_in_apps_never)
         },
-    )
-
-    var allowDomesticChinaFxaServer by booleanPreference(
-        appContext.getPreferenceKey(R.string.pref_key_allow_domestic_china_fxa_server),
-        default = true,
     )
 
     var overrideFxAServer by stringPreference(
@@ -1508,6 +1940,12 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         default = true,
     )
 
+    var isTabStripEnabled by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_tab_strip_show),
+        default = FxNimbus.features.tabStrip.value().enabled &&
+                (isTabStripEligible(appContext) || FxNimbus.features.tabStrip.value().allowOnAllDevices),
+    )
+
     var isDynamicToolbarEnabled by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_dynamic_toolbar),
         default = true,
@@ -1518,11 +1956,32 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         default = true,
     )
 
+    /**
+     * Address Sync feature.
+     */
+    var isAddressSyncEnabled by featureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_address_sync),
+        default = FxNimbus.features.addressSync.value().enabled,
+        featureFlag = isAddressFeatureEnabled(appContext),
+    )
+
     var addressFeature by featureFlagPreference(
         appContext.getPreferenceKey(R.string.pref_key_show_address_feature),
         default = true,
         featureFlag = isAddressFeatureEnabled(appContext),
     )
+
+    /**
+     * Returns true if the the device has the prerequisites to enable the tab strip.
+     */
+    private fun isTabStripEligible(context: Context): Boolean {
+        // Tab Strip is currently disabled on foldable devices, while we work on improving the
+        // Homescreen / Toolbar / Browser screen to better support the feature. There is also
+        // an emulator bug that causes the doesDeviceHaveHinge check to return true on emulators,
+        // causing it to be disabled on emulator tablets for API 34 and below.
+        // https://issuetracker.google.com/issues/296162661
+        return context.isLargeScreenSize() && !context.doesDeviceHaveHinge()
+    }
 
     /**
      * Show the Addresses autofill feature.
@@ -1557,52 +2016,6 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         get() =
             FxNimbus.features.queryParameterStripping.value().sectionsEnabled
 
-    private val homescreenSections: Map<HomeScreenSection, Boolean>
-        get() =
-            FxNimbus.features.homescreen.value().sectionsEnabled
-
-    var historyMetadataUIFeature by lazyFeatureFlagPreference(
-        appContext.getPreferenceKey(R.string.pref_key_history_metadata_feature),
-        default = { homescreenSections[HomeScreenSection.RECENT_EXPLORATIONS] == true },
-        featureFlag = true,
-    )
-
-    /**
-     * Indicates if sync onboarding CFR should be shown.
-     */
-    var showSyncCFR by lazyFeatureFlagPreference(
-        appContext.getPreferenceKey(R.string.pref_key_should_show_sync_cfr),
-        featureFlag = true,
-        default = { mr2022Sections[Mr2022Section.SYNC_CFR] == true },
-    )
-
-    /**
-     * Indicates if home onboarding dialog should be shown.
-     */
-    var showHomeOnboardingDialog by lazyFeatureFlagPreference(
-        appContext.getPreferenceKey(R.string.pref_key_should_show_home_onboarding_dialog),
-        featureFlag = true,
-        default = { mr2022Sections[Mr2022Section.HOME_ONBOARDING_DIALOG_EXISTING_USERS] == true },
-    )
-
-    /**
-     * Indicates if the recent tabs functionality should be visible.
-     */
-    var showRecentTabsFeature by lazyFeatureFlagPreference(
-        appContext.getPreferenceKey(R.string.pref_key_recent_tabs),
-        featureFlag = true,
-        default = { homescreenSections[HomeScreenSection.JUMP_BACK_IN] == true },
-    )
-
-    /**
-     * Indicates if the recent saved bookmarks functionality should be visible.
-     */
-    var showBookmarksHomeFeature by lazyFeatureFlagPreference(
-        appContext.getPreferenceKey(R.string.pref_key_customization_bookmarks),
-        default = { homescreenSections[HomeScreenSection.BOOKMARKS] == true },
-        featureFlag = true,
-    )
-
     var signedInFxaAccount by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_fxa_signed_in),
         default = false,
@@ -1631,24 +2044,6 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     )
 
     /**
-     * Indicates if the Pocket recommended stories homescreen section should be shown.
-     */
-    var showPocketRecommendationsFeature by lazyFeatureFlagPreference(
-        appContext.getPreferenceKey(R.string.pref_key_pocket_homescreen_recommendations),
-        featureFlag = FeatureFlags.isPocketRecommendationsFeatureEnabled(appContext),
-        default = { homescreenSections[HomeScreenSection.POCKET] == true },
-    )
-
-    /**
-     * Indicates if the Pocket recommendations homescreen section should also show sponsored stories.
-     */
-    val showPocketSponsoredStories by lazyFeatureFlagPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_pocket_sponsored_stories),
-        default = { homescreenSections[HomeScreenSection.POCKET_SPONSORED_STORIES] == true },
-        featureFlag = FeatureFlags.isPocketSponsoredStoriesFeatureEnabled(appContext),
-    )
-
-    /**
      * Get the profile id to use in the sponsored stories communications with the Pocket endpoint.
      */
     val pocketSponsoredStoriesProfileId by stringPreference(
@@ -1658,11 +2053,12 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     )
 
     /**
-     * Indicates if Merino content recommendations should be shown.
+     * Whether or not the profile ID used in the sponsored stories communications with the Pocket
+     * endpoint has been migrated to the MARS endpoint.
      */
-    var showContentRecommendations by booleanPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_pocket_content_recommendations),
-        default = FeatureFlags.merinoContentRecommendations,
+    var hasPocketSponsoredStoriesProfileMigrated by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_pocket_sponsored_stories_profile_migrated),
+        default = false,
     )
 
     /**
@@ -1698,14 +2094,6 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     )
 
     /**
-     * Indicates if the MARS API integration is used for sponsored content.
-     */
-    var marsAPIEnabled by booleanPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_mars_api_enabled),
-        default = FeatureFlags.marsAPIEnabled,
-    )
-
-    /**
      * Indicates if the Contile functionality should be visible.
      */
     var showContileFeature by booleanPreference(
@@ -1729,12 +2117,17 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     /**
      * Returns whether onboarding should be shown to the user.
      *
+     * @param featureEnabled Boolean to indicate whether the feature is enabled.
      * @param hasUserBeenOnboarded Boolean to indicate whether the user has been onboarded.
      * @param isLauncherIntent Boolean to indicate whether the app was launched on tapping on the
      * app icon.
      */
-    fun shouldShowOnboarding(hasUserBeenOnboarded: Boolean, isLauncherIntent: Boolean): Boolean {
-        return if (!hasUserBeenOnboarded && isLauncherIntent) {
+    fun shouldShowOnboarding(
+        featureEnabled: Boolean = onboardingFeatureEnabled,
+        hasUserBeenOnboarded: Boolean,
+        isLauncherIntent: Boolean,
+    ): Boolean {
+        return if (featureEnabled && !hasUserBeenOnboarded && isLauncherIntent) {
             FxNimbus.features.junoOnboarding.recordExposure()
             true
         } else {
@@ -1742,44 +2135,57 @@ class Settings(private val appContext: Context) : PreferencesHolder {
         }
     }
 
-    val feltPrivateBrowsingEnabled by lazyFeatureFlagPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_should_enable_felt_privacy),
+    /**
+     * Indicates if the onboarding feature is enabled.
+     */
+    var onboardingFeatureEnabled = FeatureFlags.onboardingFeatureEnabled
+
+    /**
+     * Indicates if the onboarding redesign should be used.
+     */
+    var useOnboardingRedesign by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_use_onboarding_redesign),
         featureFlag = true,
-        default = {
-            FxNimbus.features.privateBrowsing.value().feltPrivacyEnabled
-        },
+        default = { FxNimbus.features.junoOnboarding.value().useOnboardingRedesign },
     )
 
     /**
-     * Indicates if the review quality check feature is enabled by the user.
+     * Indicates if the marketing onboarding card should be shown to the user.
      */
-    var isReviewQualityCheckEnabled by booleanPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_is_review_quality_check_enabled),
+    var shouldShowMarketingOnboarding by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_should_show_marketing_onboarding),
+        default = true,
+    )
+
+    var shouldUseComposableToolbar by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_composable_toolbar),
+        default = { FxNimbus.features.composableToolbar.value().enabled },
+        featureFlag = true,
+    )
+
+    /**
+     * Indicates if the user has access to the toolbar redesign option in settings.
+     */
+    var toolbarRedesignEnabled by booleanPreference(
+        appContext.getPreferenceKey(R.string.pref_key_enable_toolbar_redesign),
+        default = { FxNimbus.features.toolbarRedesignOption.value().showOptions },
+    )
+
+    /**
+     * Indicates if the search bar CFR should be displayed to the user.
+     */
+    var shouldShowSearchBarCFR by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_should_searchbar_cfr),
         default = false,
     )
 
     /**
-     * Indicates if the review quality check product recommendations option is enabled by the user.
+     * Indicates whether or not to use remote server search configuration.
      */
-    var isReviewQualityCheckProductRecommendationsEnabled by booleanPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_is_review_quality_check_product_recommendations_enabled),
-        default = false,
-    )
-
-    /**
-     * Indicates if the navigation bar CFR should be displayed to the user.
-     */
-    var shouldShowNavigationBarCFR by booleanPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_should_navbar_cfr),
-        default = true,
-    )
-
-    /**
-     * Indicates Navigation Bar's Navigation buttons CFR should be displayed to the user.
-     */
-    var shouldShowNavigationButtonsCFR by booleanPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_toolbar_navigation_cfr),
-        default = true,
+    var useRemoteSearchConfiguration by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_use_remote_search_configuration),
+        default = { FxNimbus.features.remoteSearchConfiguration.value().enabled },
+        featureFlag = true,
     )
 
     /**
@@ -1787,15 +2193,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
      */
     var shouldShowMenuCFR by booleanPreference(
         key = appContext.getPreferenceKey(R.string.pref_key_menu_cfr),
-        default = true,
-    )
-
-    /**
-     * Time in milliseconds since the user first opted in the review quality check feature.
-     */
-    var reviewQualityCheckOptInTimeInMillis by longPreference(
-        appContext.getPreferenceKey(R.string.pref_key_should_show_review_quality_opt_in_time),
-        default = 0L,
+        default = false,
     )
 
     /**
@@ -1876,30 +2274,6 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     )
 
     /**
-     * Indicates if the Tabs Tray to Compose changes are enabled.
-     */
-    var enableTabsTrayToCompose by booleanPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_enable_tabs_tray_to_compose),
-        default = FeatureFlags.composeTabsTray,
-    )
-
-    /**
-     * Indicates if the Compose Top Sites are enabled.
-     */
-    var enableComposeTopSites by booleanPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_enable_compose_top_sites),
-        default = FeatureFlags.composeTopSites,
-    )
-
-    /**
-     * Indicates if the Compose Homepage is enabled.
-     */
-    var enableComposeHomepage by booleanPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_enable_compose_homepage),
-        default = FeatureFlags.composeHomepage,
-    )
-
-    /**
      * Indicates if the menu redesign is enabled.
      */
     var enableMenuRedesign by lazyFeatureFlagPreference(
@@ -1911,17 +2285,54 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     /**
      * Indicates if the Homepage as a New Tab is enabled.
      */
-    var enableHomepageAsNewTab by booleanPreference(
+    var enableHomepageAsNewTab by lazyFeatureFlagPreference(
         key = appContext.getPreferenceKey(R.string.pref_key_enable_homepage_as_new_tab),
-        default = FeatureFlags.homepageAsNewTab,
+        default = { FxNimbus.features.homepageAsNewTab.value().enabled },
+        featureFlag = true,
+    )
+
+    /**
+     * Indicates if the Homepage Search Bar is enabled.
+     */
+    var enableHomepageSearchBar by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_homepage_searchbar),
+        default = { FxNimbus.features.homepageSearchBar.value().enabled },
+        featureFlag = true,
+    )
+
+    /**
+     * Indicates if the Homepage "Discover more" stories is enabled.
+     */
+    var enableDiscoverMoreStories by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_discover_more_stories),
+        default = FeatureFlags.DISCOVER_MORE_STORIES,
     )
 
     /**
      * Indicates if the Unified Trust Panel is enabled.
      */
-    var enableUnifiedTrustPanel by booleanPreference(
+    var enableUnifiedTrustPanel by lazyFeatureFlagPreference(
         key = appContext.getPreferenceKey(R.string.pref_key_enable_unified_trust_panel),
-        default = FeatureFlags.unifiedTrustPanel,
+        default = { FxNimbus.features.unifiedTrustPanel.value().enabled },
+        featureFlag = true,
+    )
+
+    /**
+     * Indicates if Trending Search Suggestions are enabled.
+     */
+    var isTrendingSearchesVisible by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_trending_searches),
+        default = { FxNimbus.features.trendingSearches.value().enabled },
+        featureFlag = true,
+    )
+
+    /**
+     * Indicates if Recent Search Suggestions are enabled.
+     */
+    var isRecentSearchesVisible by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_recent_searches),
+        default = { FxNimbus.features.recentSearches.value().enabled },
+        featureFlag = true,
     )
 
     /**
@@ -1964,7 +2375,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     /**
      * Indicates if the new Search settings UI is enabled.
      */
-    var enableUnifiedSearchSettingsUI: Boolean = showUnifiedSearchFeature && FeatureFlags.unifiedSearchSettings
+    var enableUnifiedSearchSettingsUI: Boolean = showUnifiedSearchFeature && FeatureFlags.UNIFIED_SEARCH_SETTINGS
 
     /**
      * Indicates if hidden engines were restored due to migration to unified search settings UI.
@@ -1982,7 +2393,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     var enableFxSuggest by lazyFeatureFlagPreference(
         key = appContext.getPreferenceKey(R.string.pref_key_enable_fxsuggest),
         default = { FxNimbus.features.fxSuggest.value().enabled },
-        featureFlag = FeatureFlags.fxSuggest,
+        featureFlag = FeatureFlags.FX_SUGGEST,
     )
 
     /**
@@ -2006,7 +2417,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     var showSponsoredSuggestions by lazyFeatureFlagPreference(
         key = appContext.getPreferenceKey(R.string.pref_key_show_sponsored_suggestions),
         default = { enableFxSuggest },
-        featureFlag = FeatureFlags.fxSuggest,
+        featureFlag = FeatureFlags.FX_SUGGEST,
     )
 
     /**
@@ -2017,7 +2428,7 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     var showNonSponsoredSuggestions by lazyFeatureFlagPreference(
         key = appContext.getPreferenceKey(R.string.pref_key_show_nonsponsored_suggestions),
         default = { enableFxSuggest },
-        featureFlag = FeatureFlags.fxSuggest,
+        featureFlag = FeatureFlags.FX_SUGGEST,
     )
 
     /**
@@ -2039,39 +2450,32 @@ class Settings(private val appContext: Context) : PreferencesHolder {
      * Returns the height of the bottom toolbar.
      *
      * The bottom toolbar can consist of:
-     *  - a navigation bar.
-     *  - a combination of a navigation and address bar.
-     *  - a combination of a navigation and address bar & a microsurvey.
      *  - a combination of address bar & a microsurvey.
      *  - be absent.
-     *
-     *  @param context to be used for [shouldAddNavigationBar] function
      */
-    fun getBottomToolbarHeight(context: Context): Int {
-        val isNavbarVisible = context.shouldAddNavigationBar()
+    fun getBottomToolbarHeight(): Int {
         val isMicrosurveyEnabled = shouldShowMicrosurveyPrompt
         val isToolbarAtBottom = toolbarPosition == ToolbarPosition.BOTTOM
 
-        val navbarHeight = appContext.resources.getDimensionPixelSize(R.dimen.browser_navbar_height)
-        val microsurveyHeight =
-            appContext.resources.getDimensionPixelSize(R.dimen.browser_microsurvey_height)
-        val toolbarHeight =
-            appContext.resources.getDimensionPixelSize(R.dimen.browser_toolbar_height)
-
-        return when {
-            isNavbarVisible && isMicrosurveyEnabled && isToolbarAtBottom ->
-                navbarHeight + microsurveyHeight + toolbarHeight
-
-            isNavbarVisible && isMicrosurveyEnabled -> navbarHeight + microsurveyHeight
-            isNavbarVisible && isToolbarAtBottom -> navbarHeight + toolbarHeight
-            isMicrosurveyEnabled && isToolbarAtBottom -> microsurveyHeight + toolbarHeight
-
-            isNavbarVisible -> navbarHeight
-            isMicrosurveyEnabled -> microsurveyHeight
-            isToolbarAtBottom -> toolbarHeight
-
-            else -> 0
+        val microsurveyHeight = if (isMicrosurveyEnabled) {
+            appContext.pixelSizeFor(R.dimen.browser_microsurvey_height)
+        } else {
+            0
         }
+
+        val toolbarHeight = if (isToolbarAtBottom) {
+            browserToolbarHeight
+        } else {
+            0
+        }
+
+        val navBarHeight = if (shouldUseExpandedToolbar) {
+            appContext.pixelSizeFor(R.dimen.browser_navbar_height)
+        } else {
+            0
+        }
+
+        return microsurveyHeight + toolbarHeight + navBarHeight
     }
 
     /**
@@ -2081,10 +2485,10 @@ class Settings(private val appContext: Context) : PreferencesHolder {
      */
     fun getTopToolbarHeight(includeTabStrip: Boolean): Int {
         val isToolbarAtTop = toolbarPosition == ToolbarPosition.TOP
-        val toolbarHeight = appContext.resources.getDimensionPixelSize(R.dimen.browser_toolbar_height)
+        val toolbarHeight = browserToolbarHeight
 
         return if (isToolbarAtTop && includeTabStrip) {
-            toolbarHeight + appContext.resources.getDimensionPixelSize(R.dimen.tab_strip_height)
+            toolbarHeight + appContext.pixelSizeFor(R.dimen.tab_strip_height)
         } else if (isToolbarAtTop) {
             toolbarHeight
         } else {
@@ -2093,34 +2497,15 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     }
 
     /**
-     * Returns the height of the bottom toolbar container.
-     *
-     * The bottom toolbar container can consist of a navigation bar, the microsurvey prompt
-     * a combination of a navigation and microsurvey prompt, or be absent.
+     * Returns the height of the browser toolbar height.
      */
-    fun getBottomToolbarContainerHeight(): Int {
-        val isNavBarEnabled = navigationToolbarEnabled
-        val isMicrosurveyEnabled = shouldShowMicrosurveyPrompt
-        val navbarHeight = appContext.resources.getDimensionPixelSize(R.dimen.browser_navbar_height)
-        val microsurveyHeight =
-            appContext.resources.getDimensionPixelSize(R.dimen.browser_microsurvey_height)
-
-        return when {
-            isNavBarEnabled && isMicrosurveyEnabled -> navbarHeight + microsurveyHeight
-            isNavBarEnabled -> navbarHeight
-            isMicrosurveyEnabled -> microsurveyHeight
-            else -> 0
-        }
-    }
-
-    /**
-     * Indicates if the user is shown the new navigation toolbar.
-     */
-    var navigationToolbarEnabled by lazyFeatureFlagPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_toolbar_show_navigation_toolbar),
-        default = { FxNimbus.features.navigationToolbar.value().enabled },
-        featureFlag = true,
-    )
+    val browserToolbarHeight: Int
+        get() = appContext.pixelSizeFor(
+            when (shouldUseComposableToolbar) {
+                true -> R.dimen.composable_browser_toolbar_height
+                false -> R.dimen.browser_toolbar_height
+            },
+        )
 
     /**
      * Indicates if the microsurvey feature is enabled.
@@ -2137,15 +2522,6 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     var shouldShowMicrosurveyPrompt by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_should_show_microsurvey_prompt),
         default = false,
-    )
-
-    /**
-     * Indicates if the Set as default browser prompt for existing users feature is enabled.
-     */
-    var setAsDefaultBrowserPromptForExistingUsersEnabled by lazyFeatureFlagPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_set_as_default_browser_prompt_enabled),
-        default = { FxNimbus.features.setAsDefaultPrompt.value().enabled },
-        featureFlag = true,
     )
 
     /**
@@ -2181,32 +2557,14 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     )
 
     /**
-     * Number of days between Set as default Browser prompts.
-     */
-    private val daysBetweenDefaultBrowserPrompts: Int
-        get() = FxNimbus.features.setAsDefaultPrompt.value().daysBetweenPrompts
-
-    /**
-     * Maximum number of times the Set as default Browser prompt can be displayed to the user.
-     */
-    private val maxNumberOfDefaultBrowserPrompts: Int
-        get() = FxNimbus.features.setAsDefaultPrompt.value().maxNumberOfTimesToDisplay
-
-    /**
-     * Number of app cold starts before displaying the Set as default Browser prompt.
-     */
-    private val appColdStartsToShowDefaultPrompt: Int
-        get() = FxNimbus.features.setAsDefaultPrompt.value().appColdStartsBetweenPrompts
-
-    /**
      * Indicates if the Set as default Browser prompt should be displayed to the user.
      */
     val shouldShowSetAsDefaultPrompt: Boolean
-        get() = setAsDefaultBrowserPromptForExistingUsersEnabled &&
+        get() =
             (System.currentTimeMillis() - lastSetAsDefaultPromptShownTimeInMillis) >
-            daysBetweenDefaultBrowserPrompts * ONE_DAY_MS &&
-            numberOfSetAsDefaultPromptShownTimes < maxNumberOfDefaultBrowserPrompts &&
-            coldStartsBetweenSetAsDefaultPrompts >= appColdStartsToShowDefaultPrompt
+                DAYS_BETWEEN_DEFAULT_BROWSER_PROMPTS * ONE_DAY_MS &&
+                numberOfSetAsDefaultPromptShownTimes < MAX_NUMBER_OF_DEFAULT_BROWSER_PROMPTS &&
+                coldStartsBetweenSetAsDefaultPrompts >= APP_COLD_STARTS_TO_SHOW_DEFAULT_PROMPT
 
     /**
      * Updates the relevant settings when the "Set as Default Browser" prompt is shown.
@@ -2241,28 +2599,200 @@ class Settings(private val appContext: Context) : PreferencesHolder {
     )
 
     /**
-     * A user preference indicating that crash reports should always be automatically sent. This can be updated
-     * through the unsubmitted crash dialog or through data choice preferences.
-     */
-    var crashReportAlwaysSend by booleanPreference(
-        appContext.getPreferenceKey(R.string.pref_key_crash_reporting_always_report),
-        default = false,
-    )
-
-    /**
      * Indicates whether or not we should use the new crash reporter dialog.
      */
     var useNewCrashReporterDialog by booleanPreference(
         appContext.getPreferenceKey(R.string.pref_key_use_new_crash_reporter),
+        default = Config.channel.isNightlyOrDebug,
+    )
+
+    /**
+     * Do not show crash pull dialog before this date.
+     * cf browser.crashReports.dontShowBefore on desktop
+     */
+    var crashPullDontShowBefore by longPreference(
+        appContext.getPreferenceKey(R.string.pref_key_crash_pull_dont_show_before),
+        default = 0,
+    )
+
+    var bookmarkListSortOrder by stringPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_bookmark_list_sort_order),
+        default = "",
+    )
+
+    var lastSavedInFolderGuid by stringPreference(
+        key = appContext.getPreferenceKey(R.string.pref_last_folder_saved_in),
+        default = "",
+    )
+
+    /**
+     * Indicates whether or not we should use the new compose logins UI
+     */
+    var enableComposeLogins by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_enable_compose_logins),
+        default = false,
+    )
+
+    var loginsListSortOrder by stringPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_logins_list_sort_order),
+        default = "",
+    )
+
+    /**
+     * Indicates whether or not to show the entry point for the DNS over HTTPS settings
+     */
+    val showDohEntryPoint by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_doh_settings_enabled),
+        default = { FxNimbus.features.doh.value().showUi },
+        featureFlag = true,
+    )
+
+    /**
+     * Stores the current DoH mode as an integer preference.
+     * - 0: Default mode
+     * - 2: Increased protection
+     * - 3: Maximum protection
+     * - 5: DoH is disabled
+     */
+    private var trrMode by intPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_doh_settings_mode),
+        default = DOH_SETTINGS_DEFAULT,
+    )
+
+    /**
+     * Stores the URI of the custom DoH provider selected by the user.
+     * Defaults to an empty string if no provider is set.
+     */
+    var dohProviderUrl by stringPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_doh_provider_uri),
+        default = "",
+    )
+
+    /**
+     * Stores the URI of the default DoH provider.
+     * Bug 1946867 - Currently "hardcoded" to "https://mozilla.cloudflare-dns.com/dns-query"
+     */
+    val dohDefaultProviderUrl by stringPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_doh_default_provider_uri),
+        default = CLOUDFLARE_URI,
+    )
+
+    /**
+     * Stores a set of domains that are excluded from using DNS over HTTPS.
+     */
+    var dohExceptionsList by stringSetPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_doh_exceptions_list_string),
+        default = emptySet(),
+    )
+
+    /**
+     * Retrieves the current DohSettingsMode based on trrMode
+     */
+    fun getDohSettingsMode(): Engine.DohSettingsMode {
+        return when (trrMode) {
+            DOH_SETTINGS_DEFAULT -> Engine.DohSettingsMode.DEFAULT
+            DOH_SETTINGS_INCREASED -> Engine.DohSettingsMode.INCREASED
+            DOH_SETTINGS_MAX -> Engine.DohSettingsMode.MAX
+            DOH_SETTINGS_OFF -> Engine.DohSettingsMode.OFF
+            else -> Engine.DohSettingsMode.DEFAULT
+        }
+    }
+
+    /**
+     * Updates trrMode by converting the given DohSettingsMode
+     */
+    fun setDohSettingsMode(mode: Engine.DohSettingsMode) {
+        trrMode = when (mode) {
+            Engine.DohSettingsMode.DEFAULT -> DOH_SETTINGS_DEFAULT
+            Engine.DohSettingsMode.INCREASED -> DOH_SETTINGS_INCREASED
+            Engine.DohSettingsMode.MAX -> DOH_SETTINGS_MAX
+            Engine.DohSettingsMode.OFF -> DOH_SETTINGS_OFF
+        }
+    }
+
+    /**
+     * Indicates if the user has completed the setup step for choosing the toolbar location
+     */
+    var hasCompletedSetupStepToolbar by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_setup_step_toolbar),
         default = false,
     )
 
     /**
-     * Indicates whether or not we should use the new bookmarks UI.
+     * Indicates if the user has completed the setup step for choosing the theme
      */
-    var useNewBookmarks by lazyFeatureFlagPreference(
-        key = appContext.getPreferenceKey(R.string.pref_key_use_new_bookmarks_ui),
-        default = { FxNimbus.features.bookmarks.value().newComposeUi },
+    var hasCompletedSetupStepTheme by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_setup_step_theme),
+        default = false,
+    )
+
+    /**
+     * Indicates if the user has completed the setup step for exploring extensions
+     */
+    var hasCompletedSetupStepExtensions by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_setup_step_extensions),
+        default = false,
+    )
+
+    /**
+     * Indicates if the user has completed the setup step for installing the search widget.
+     */
+    var hasCompletedSetupStepInstallSearchWidget by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_setup_step_install_search_widget),
+        default = false,
+    )
+
+    /**
+     * Indicates if this is the default browser.
+     */
+    var isDefaultBrowser by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_default_browser),
+        default = false,
+    )
+
+    /**
+     * Indicates if the sponsored tiles are suppressed.
+     */
+    var suppressSponsoredTopSitesEnabled by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_suppress_sponsored_tiles),
+        featureFlag = true,
+        default = { FxNimbus.features.suppressSponsoredTopSites.value().enabled },
+    )
+
+    /**
+     * Indicates whether or not to show the checklist feature.
+     */
+    var showSetupChecklist by lazyFeatureFlagPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_setup_checklist_complete),
+        default = {
+            FxNimbus.features.setupChecklist.value().enabled &&
+                    canShowAddSearchWidgetPrompt(AppWidgetManager.getInstance(appContext))
+        },
         featureFlag = true,
     )
+
+    /**
+     * Distribution ID that represents if the app was installed via a distribution deal
+     */
+    var distributionId by stringPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_distribution_id),
+        default = "",
+    )
+
+    /**
+     * Whether the Tab Manager enhancements are enabled.
+     */
+    var tabManagerEnhancementsEnabled by booleanPreference(
+        key = appContext.getPreferenceKey(R.string.pref_key_tab_manager_enhancements),
+        default = { DefaultTabManagementFeatureHelper.enhancementsEnabled },
+    )
+
+    /**
+     * Indicates whether the app should automatically clean up downloaded files.
+     */
+    fun shouldCleanUpDownloadsAutomatically(): Boolean {
+        val sharedPreferences = PreferenceManager.getDefaultSharedPreferences(appContext)
+        val cleanupPreferenceKey = appContext.getString(R.string.pref_key_downloads_clean_up_files_automatically)
+        return sharedPreferences.getBoolean(cleanupPreferenceKey, false)
+    }
 }

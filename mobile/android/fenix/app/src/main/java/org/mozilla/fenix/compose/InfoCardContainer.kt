@@ -17,9 +17,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.Card
-import androidx.compose.material.Icon
-import androidx.compose.material.Text
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,12 +34,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import mozilla.components.compose.base.annotation.LightDarkPreview
 import org.mozilla.fenix.R
 import org.mozilla.fenix.shopping.ui.ext.headingResource
 import org.mozilla.fenix.theme.FirefoxTheme
+import mozilla.components.ui.icons.R as iconsR
 
 private val cardShape = RoundedCornerShape(8.dp)
 private val defaultCardElevation = 5.dp
@@ -93,9 +95,9 @@ fun ExpandableInfoCardContainer(
             )
 
             val chevronDrawable = if (isExpanded) {
-                R.drawable.mozac_ic_chevron_up_20
+                iconsR.drawable.mozac_ic_chevron_up_20
             } else {
-                R.drawable.mozac_ic_chevron_down_20
+                iconsR.drawable.mozac_ic_chevron_down_20
             }
 
             Icon(
@@ -142,8 +144,8 @@ fun InfoCardContainer(
 ) {
     Card(
         shape = cardShape,
-        backgroundColor = backgroundColor,
-        elevation = elevation,
+        colors = CardDefaults.cardColors(containerColor = backgroundColor),
+        elevation = CardDefaults.cardElevation(defaultElevation = elevation),
         modifier = modifier,
     ) {
         Column(
@@ -154,7 +156,7 @@ fun InfoCardContainer(
     }
 }
 
-@LightDarkPreview
+@PreviewLightDark
 @Composable
 private fun InfoCardContainerPreview() {
     FirefoxTheme {

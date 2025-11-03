@@ -6,14 +6,14 @@
 /* eslint complexity: ["error", 53] */
 
 /**
+ * @import {OpenedConnection} from "resource://gre/modules/Sqlite.sys.mjs"
+ */
+
+/**
  * This module exports a provider that provides results from the Places
  * database, including history, bookmarks, and open tabs.
  */
 // Constants
-
-// AutoComplete query type constants.
-// Describes the various types of queries that we can process rows for.
-const QUERYTYPE_FILTERED = 0;
 
 // The default frecency value used when inserting matches with unknown frecency.
 const FRECENCY_DEFAULT = 1000;
@@ -21,35 +21,12 @@ const FRECENCY_DEFAULT = 1000;
 // The result is notified on a delay, to avoid rebuilding the panel at every match.
 const NOTIFYRESULT_DELAY_MS = 16;
 
-// Sqlite result row index constants.
-const QUERYINDEX_QUERYTYPE = 0;
-const QUERYINDEX_URL = 1;
-const QUERYINDEX_TITLE = 2;
-const QUERYINDEX_BOOKMARKED = 3;
-const QUERYINDEX_BOOKMARKTITLE = 4;
-const QUERYINDEX_TAGS = 5;
-//    QUERYINDEX_VISITCOUNT    = 6;
-//    QUERYINDEX_TYPED         = 7;
-const QUERYINDEX_PLACEID = 8;
-const QUERYINDEX_SWITCHTAB = 9;
-const QUERYINDEX_FRECENCY = 10;
-const QUERYINDEX_USERCONTEXTID = 11;
-const QUERYINDEX_LASTVIST = 12;
-
-// Constants to support an alternative frecency algorithm.
-const PAGES_USE_ALT_FRECENCY = Services.prefs.getBoolPref(
-  "places.frecency.pages.alternative.featureGate",
-  false
-);
-const PAGES_FRECENCY_FIELD = PAGES_USE_ALT_FRECENCY
-  ? "alt_frecency"
-  : "frecency";
-
 // This SQL query fragment provides the following:
 //   - whether the entry is bookmarked (QUERYINDEX_BOOKMARKED)
 //   - the bookmark title, if it is a bookmark (QUERYINDEX_BOOKMARKTITLE)
 //   - the tags associated with a bookmarked entry (QUERYINDEX_TAGS)
-const SQL_BOOKMARK_TAGS_FRAGMENT = `EXISTS(SELECT 1 FROM moz_bookmarks WHERE fk = h.id) AS bookmarked,
+const SQL_BOOKMARK_TAGS_FRAGMENT = `
+   EXISTS(SELECT 1 FROM moz_bookmarks WHERE fk = h.id) AS bookmarked,
    ( SELECT title FROM moz_bookmarks WHERE fk = h.id AND title NOTNULL
      ORDER BY lastModified DESC LIMIT 1
    ) AS btitle,
@@ -64,13 +41,18 @@ const SQL_BOOKMARK_TAGS_FRAGMENT = `EXISTS(SELECT 1 FROM moz_bookmarks WHERE fk 
 // NB: as a slight performance optimization, we only evaluate the "bookmarked"
 // condition once, and avoid evaluating "btitle" and "tags" when it is false.
 function defaultQuery(conditions = "") {
-  let query = `SELECT :query_type, h.url, h.title, ${SQL_BOOKMARK_TAGS_FRAGMENT},
-            h.visit_count, h.typed, h.id, t.open_count, ${PAGES_FRECENCY_FIELD}, t.userContextId, h.last_visit_date
+  let query = `
+     SELECT h.url, h.title, ${SQL_BOOKMARK_TAGS_FRAGMENT}, h.id, t.open_count,
+            ${lazy.PAGES_FRECENCY_FIELD} AS frecency, t.userContextId,
+            h.last_visit_date, NULLIF(t.groupId, '') groupId
      FROM moz_places h
      LEFT JOIN moz_openpages_temp t
             ON t.url = h.url
             AND (t.userContextId = :userContextId OR (t.userContextId <> -1 AND :userContextId IS NULL))
-     WHERE ${PAGES_FRECENCY_FIELD} <> 0
+     WHERE (
+        (:switchTabsEnabled AND t.open_count > 0) OR
+        ${lazy.PAGES_FRECENCY_FIELD} <> 0
+       )
        AND CASE WHEN bookmarked
          THEN
            AUTOCOMPLETE_MATCH(:searchString, h.url,
@@ -86,13 +68,15 @@ function defaultQuery(conditions = "") {
                               :matchBehavior, :searchBehavior, NULL)
          END
        ${conditions ? "AND" : ""} ${conditions}
-     ORDER BY ${PAGES_FRECENCY_FIELD} DESC, h.id DESC
+     ORDER BY ${lazy.PAGES_FRECENCY_FIELD} DESC, h.id DESC
      LIMIT :maxResults`;
   return query;
 }
 
-const SQL_SWITCHTAB_QUERY = `SELECT :query_type, t.url, t.url, NULL, NULL, NULL, NULL, NULL, NULL,
-          t.open_count, NULL, t.userContextId, NULL
+const SQL_SWITCHTAB_QUERY = `
+    SELECT t.url, t.url AS title, 0 AS bookmarked, NULL AS btitle,
+           NULL AS tags, NULL AS id, t.open_count, NULL AS frecency,
+           t.userContextId, NULL AS last_visit_date, NULLIF(t.groupId, '') groupId
    FROM moz_openpages_temp t
    LEFT JOIN moz_places h ON h.url_hash = hash(t.url) AND h.url = t.url
    WHERE h.id IS NULL
@@ -119,10 +103,17 @@ ChromeUtils.defineESModuleGetters(lazy, {
   Sqlite: "resource://gre/modules/Sqlite.sys.mjs",
   UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
   UrlbarProviderOpenTabs: "resource:///modules/UrlbarProviderOpenTabs.sys.mjs",
-  UrlbarProvidersManager: "resource:///modules/UrlbarProvidersManager.sys.mjs",
+  ProvidersManager: "resource:///modules/UrlbarProvidersManager.sys.mjs",
   UrlbarResult: "resource:///modules/UrlbarResult.sys.mjs",
   UrlbarSearchUtils: "resource:///modules/UrlbarSearchUtils.sys.mjs",
   UrlbarTokenizer: "resource:///modules/UrlbarTokenizer.sys.mjs",
+});
+
+// Constants to support an alternative frecency algorithm.
+ChromeUtils.defineLazyGetter(lazy, "PAGES_FRECENCY_FIELD", () => {
+  return lazy.PlacesUtils.history.isAlternativeFrecencyEnabled
+    ? "alt_frecency"
+    : "frecency";
 });
 
 function setTimeout(callback, ms) {
@@ -161,7 +152,7 @@ ChromeUtils.defineLazyGetter(lazy, "sourceToBehaviorMap", () => {
  *
  * @param   {string} url
  *          The url to use
- * @param   {UrlbarResult} match
+ * @param   {object} match
  *          The match object with the (optional) userContextId
  * @returns {string} map key
  */
@@ -185,7 +176,7 @@ function makeMapKeyForResult(url, match) {
  *
  * @param   {object} match
  *          The match object.
- * @returns {value} Some opaque key object.  Use ObjectUtils.deepEqual() to
+ * @returns {object} Some opaque key object.  Use ObjectUtils.deepEqual() to
  *          compare keys.
  */
 function makeKeyForMatch(match) {
@@ -263,7 +254,7 @@ function makeActionUrl(type, params) {
  *
  * @param {UrlbarQueryContext} context the query context.
  * @param {Array} matches The match objects.
- * @param {set} urls a Set containing all the found urls, userContextId tuple
+ * @param {Set} urls a Set containing all the found urls, userContextId tuple
  *        strings used to discard already added results.
  * @returns {Array} converted results
  */
@@ -290,6 +281,8 @@ function convertLegacyMatches(context, matches, urls) {
       firstToken: context.tokens[0],
       userContextId: match.userContextId,
       lastVisit: match.lastVisit,
+      tabGroup: match.tabGroup,
+      frecency: match.frecency,
     });
     // Should not happen, but better safe than sorry.
     if (!result) {
@@ -339,6 +332,8 @@ function makeUrlbarResult(tokens, info) {
           icon: info.icon,
           userContextId: info.userContextId,
           lastVisit: info.lastVisit,
+          tabGroup: info.tabGroup,
+          frecency: info.frecency,
         });
         if (lazy.UrlbarPrefs.get("secondaryActions.switchToTab")) {
           payload[0].action = UrlbarUtils.createTabSwitchSecondaryAction(
@@ -411,6 +406,7 @@ function makeUrlbarResult(tokens, info) {
       blockL10n,
       helpUrl,
       lastVisit: info.lastVisit,
+      frecency: info.frecency,
     })
   );
 }
@@ -429,8 +425,8 @@ const MATCH_TYPE = {
  *   The query context.
  * @param {Function} listener
  *   Called as: `listener(matches, searchOngoing)`
- * @param {PlacesProvider} provider
- *   The singleton that contains Places information
+ * @param {UrlbarProviderPlaces} provider
+ *   The UrlbarProviderPlaces instance that started this search.
  */
 function Search(queryContext, listener, provider) {
   // We want to store the original string for case sensitive searches.
@@ -653,7 +649,7 @@ Search.prototype = {
   /**
    * Execute the search and populate results.
    *
-   * @param {mozIStorageAsyncConnection} conn
+   * @param {OpenedConnection} conn
    *        The Sqlite connection.
    */
   async execute(conn) {
@@ -665,7 +661,7 @@ Search.prototype = {
     // Used by stop() to interrupt an eventual running statement.
     this.interrupt = () => {
       // Interrupt any ongoing statement to run the search sooner.
-      if (!lazy.UrlbarProvidersManager.interruptLevel) {
+      if (!lazy.ProvidersManager.interruptLevel) {
         conn.interrupt();
       }
     };
@@ -769,12 +765,8 @@ Search.prototype = {
   },
 
   _onResultRow(row, cancel) {
-    let queryType = row.getResultByIndex(QUERYINDEX_QUERYTYPE);
-    switch (queryType) {
-      case QUERYTYPE_FILTERED:
-        this._addFilteredQueryMatch(row);
-        break;
-    }
+    this._addFilteredQueryMatch(row);
+
     // If the search has been canceled by the user or by _addMatch, or we
     // fetched enough results, we can stop the underlying Sqlite query.
     let count = this._counts[MATCH_TYPE.GENERAL];
@@ -1114,21 +1106,20 @@ Search.prototype = {
   },
 
   _addFilteredQueryMatch(row) {
-    let placeId = row.getResultByIndex(QUERYINDEX_PLACEID);
-    let url = row.getResultByIndex(QUERYINDEX_URL);
-    let openPageCount = row.getResultByIndex(QUERYINDEX_SWITCHTAB) || 0;
-    let historyTitle = row.getResultByIndex(QUERYINDEX_TITLE) || "";
-    let bookmarked = row.getResultByIndex(QUERYINDEX_BOOKMARKED);
-    let bookmarkTitle = bookmarked
-      ? row.getResultByIndex(QUERYINDEX_BOOKMARKTITLE)
-      : null;
-    let tags = row.getResultByIndex(QUERYINDEX_TAGS) || "";
-    let frecency = row.getResultByIndex(QUERYINDEX_FRECENCY);
-    let userContextId = row.getResultByIndex(QUERYINDEX_USERCONTEXTID);
-    let lastVisitPRTime = row.getResultByIndex(QUERYINDEX_LASTVIST);
+    let placeId = row.getResultByName("id");
+    let url = row.getResultByName("url");
+    let openPageCount = row.getResultByName("open_count") || 0;
+    let historyTitle = row.getResultByName("title") || "";
+    let bookmarked = row.getResultByName("bookmarked");
+    let bookmarkTitle = bookmarked ? row.getResultByName("btitle") : null;
+    let tags = row.getResultByName("tags") || "";
+    let frecency = row.getResultByName("frecency");
+    let userContextId = row.getResultByName("userContextId");
+    let lastVisitPRTime = row.getResultByName("last_visit_date");
     let lastVisit = lastVisitPRTime
       ? lazy.PlacesUtils.toDate(lastVisitPRTime).getTime()
       : undefined;
+    let tabGroup = row.getResultByName("groupId");
 
     let match = {
       placeId,
@@ -1138,6 +1129,7 @@ Search.prototype = {
       frecency: frecency || FRECENCY_DEFAULT,
       userContextId,
       lastVisit,
+      tabGroup,
     };
     if (openPageCount > 0 && this.hasBehavior("openpage")) {
       if (
@@ -1289,7 +1281,6 @@ Search.prototype = {
   get _searchQuery() {
     let params = {
       parent: lazy.PlacesUtils.tagsFolderId,
-      query_type: QUERYTYPE_FILTERED,
       matchBehavior: this._matchBehavior,
       searchBehavior: this._behavior,
       // We only want to search the tokens that we are left with - not the
@@ -1298,6 +1289,7 @@ Search.prototype = {
       // Limit the query to the the maximum number of desired results.
       // This way we can avoid doing more work than needed.
       maxResults: this._maxResults,
+      switchTabsEnabled: this.hasBehavior("openpage"),
     };
     params.userContextId = lazy.UrlbarPrefs.get(
       "switchTabs.searchAllContainers"
@@ -1325,7 +1317,6 @@ Search.prototype = {
     return [
       SQL_SWITCHTAB_QUERY,
       {
-        query_type: QUERYTYPE_FILTERED,
         matchBehavior: this._matchBehavior,
         searchBehavior: this._behavior,
         // We only want to search the tokens that we are left with - not the
@@ -1342,8 +1333,12 @@ Search.prototype = {
     ];
   },
 
-  // The result is notified to the search listener on a timer, to chunk multiple
-  // match updates together and avoid rebuilding the popup at every new match.
+  /**
+   * The result is notified to the search listener on a timer, to chunk multiple
+   * match updates together and avoid rebuilding the popup at every new match.
+   *
+   * @type {?nsITimer}
+   */
   _notifyTimer: null,
 
   /**
@@ -1383,26 +1378,24 @@ Search.prototype = {
 };
 
 /**
+ * Promise resolved when the database initialization has completed, or null
+ * if it has never been requested. This is shared between all instances.
+ *
+ * @type {?Promise<OpenedConnection>}
+ */
+let _promiseDatabase = null;
+
+/**
  * Class used to create the provider.
  */
-class ProviderPlaces extends UrlbarProvider {
-  // Promise resolved when the database initialization has completed, or null
-  // if it has never been requested.
-  _promiseDatabase = null;
+export class UrlbarProviderPlaces extends UrlbarProvider {
+  /** @type {?PromiseWithResolvers<void>} */
+  #deferred = null;
+  /** @type {?Search} */
+  #currentSearch = null;
 
   /**
-   * Returns the name of this provider.
-   *
-   * @returns {string} the name of this provider.
-   */
-  get name() {
-    return "Places";
-  }
-
-  /**
-   * Returns the type of this provider.
-   *
-   * @returns {integer} one of the types from UrlbarUtils.PROVIDER_TYPE.*
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.PROFILE;
@@ -1416,8 +1409,8 @@ class ProviderPlaces extends UrlbarProvider {
    * @throws A javascript exception
    */
   getDatabaseHandle() {
-    if (!this._promiseDatabase) {
-      this._promiseDatabase = (async () => {
+    if (!_promiseDatabase) {
+      _promiseDatabase = (async () => {
         let conn = await lazy.PlacesUtils.promiseLargeCacheDBConnection();
 
         // We don't catch exceptions here as it is too late to block shutdown.
@@ -1425,7 +1418,7 @@ class ProviderPlaces extends UrlbarProvider {
           // Break a possible cycle through the
           // previous result, the controller and
           // ourselves.
-          this._currentSearch = null;
+          this.#currentSearch = null;
         });
 
         return conn;
@@ -1434,7 +1427,7 @@ class ProviderPlaces extends UrlbarProvider {
         this.logger.error(ex);
       });
     }
-    return this._promiseDatabase;
+    return _promiseDatabase;
   }
 
   /**
@@ -1443,9 +1436,8 @@ class ProviderPlaces extends UrlbarProvider {
    * with this provider, to save on resources.
    *
    * @param {UrlbarQueryContext} queryContext The query context object
-   * @returns {boolean} Whether this provider should be invoked for the search.
    */
-  isActive(queryContext) {
+  async isActive(queryContext) {
     if (
       !queryContext.trimmedSearchString &&
       queryContext.searchMode?.engineName
@@ -1475,18 +1467,18 @@ class ProviderPlaces extends UrlbarProvider {
         addCallback(this, result);
       }
     });
-    return this._deferred.promise;
+    return this.#deferred.promise;
   }
 
   /**
    * Cancels a running query.
    */
   cancelQuery() {
-    if (this._currentSearch) {
-      this._currentSearch.stop();
+    if (this.#currentSearch) {
+      this.#currentSearch.stop();
     }
-    if (this._deferred) {
-      this._deferred.resolve();
+    if (this.#deferred) {
+      this.#deferred.resolve();
     }
     // Don't notify since we are canceling this search.  This also means we
     // won't fire onSearchComplete for this search.
@@ -1502,7 +1494,7 @@ class ProviderPlaces extends UrlbarProvider {
    */
   finishSearch(notify = false) {
     // Clear state now to avoid race conditions, see below.
-    let search = this._currentSearch;
+    let search = this.#currentSearch;
     if (!search) {
       return;
     }
@@ -1529,13 +1521,14 @@ class ProviderPlaces extends UrlbarProvider {
     let { result } = details;
     if (details.selType == "dismiss") {
       switch (result.type) {
-        case UrlbarUtils.RESULT_TYPE.SEARCH:
+        case UrlbarUtils.RESULT_TYPE.SEARCH: {
           // URL restyled as a search suggestion. Generate the URL and remove it
           // from browsing history.
           let { url } = UrlbarUtils.getUrlFromResult(result);
           lazy.PlacesUtils.history.remove(url).catch(console.error);
           controller.removeResult(result);
           break;
+        }
         case UrlbarUtils.RESULT_TYPE.URL:
           // Remove browsing history entries from Places.
           lazy.PlacesUtils.history
@@ -1556,16 +1549,16 @@ class ProviderPlaces extends UrlbarProvider {
       }
     };
     this._startSearch(queryContext.searchString, listener, queryContext);
-    this._deferred = deferred;
+    this.#deferred = deferred;
   }
 
   _startSearch(searchString, listener, queryContext) {
     // Stop the search in case the controller has not taken care of it.
-    if (this._currentSearch) {
+    if (this.#currentSearch) {
       this.cancelQuery();
     }
 
-    let search = (this._currentSearch = new Search(
+    let search = (this.#currentSearch = new Search(
       queryContext,
       listener,
       this
@@ -1577,11 +1570,9 @@ class ProviderPlaces extends UrlbarProvider {
         this.logger.error(ex);
       })
       .then(() => {
-        if (search == this._currentSearch) {
+        if (search == this.#currentSearch) {
           this.finishSearch(true);
         }
       });
   }
 }
-
-export var UrlbarProviderPlaces = new ProviderPlaces();

@@ -4,23 +4,24 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "mozilla/Assertions.h"
-#include "mozilla/CheckedInt.h"
-#include "mozilla/Logging.h"
 #include "mozilla/dom/AudioData.h"
-#include "mozilla/dom/AudioDataBinding.h"
-#include "mozilla/dom/Promise.h"
-#include "mozilla/dom/StructuredCloneTags.h"
-#include "nsStringFwd.h"
-#include "nsFmtString.h"
 
 #include <utility>
 
 #include "AudioSampleFormat.h"
 #include "WebCodecsUtils.h"
 #include "js/StructuredClone.h"
+#include "mozilla/Assertions.h"
+#include "mozilla/CheckedInt.h"
+#include "mozilla/Logging.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/Result.h"
+#include "mozilla/dom/AudioDataBinding.h"
+#include "mozilla/dom/BufferSourceBinding.h"
+#include "mozilla/dom/Promise.h"
+#include "mozilla/dom/StructuredCloneTags.h"
+#include "nsFmtString.h"
+#include "nsStringFwd.h"
 
 extern mozilla::LazyLogModule gWebCodecsLog;
 
@@ -100,8 +101,7 @@ AudioData::AudioData(const AudioData& aOther)
 }
 
 Result<already_AddRefed<AudioDataResource>, nsresult>
-AudioDataResource::Construct(
-    const OwningMaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer& aInit) {
+AudioDataResource::Construct(const OwningAllowSharedBufferSource& aInit) {
   FallibleTArray<uint8_t> copied;
   uint8_t* rv = ProcessTypedArraysFixed(
       aInit, [&](const Span<uint8_t>& aData) -> uint8_t* {
@@ -252,6 +252,9 @@ uint32_t AudioData::NumberOfChannels() const {
 // https://w3c.github.io/webcodecs/#dom-audiodata-duration
 uint64_t AudioData::Duration() const {
   AssertIsOnOwningThread();
+  if (!mNumberOfFrames) {
+    return 0;
+  }
   // The spec isn't clear in which direction to convert to integer.
   // https://github.com/w3c/webcodecs/issues/726
   return static_cast<uint64_t>(
@@ -532,9 +535,9 @@ void DoCopy(Span<uint8_t> aSource, Span<uint8_t> aDest,
 }
 
 // https://w3c.github.io/webcodecs/#dom-audiodata-copyto
-void AudioData::CopyTo(
-    const MaybeSharedArrayBufferViewOrMaybeSharedArrayBuffer& aDestination,
-    const AudioDataCopyToOptions& aOptions, ErrorResult& aRv) {
+void AudioData::CopyTo(const AllowSharedBufferSource& aDestination,
+                       const AudioDataCopyToOptions& aOptions,
+                       ErrorResult& aRv) {
   AssertIsOnOwningThread();
 
   size_t destLength = ProcessTypedArraysFixed(

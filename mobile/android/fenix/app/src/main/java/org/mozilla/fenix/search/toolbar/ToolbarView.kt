@@ -17,9 +17,8 @@ import mozilla.components.support.ktx.android.content.res.resolveAttribute
 import mozilla.components.support.ktx.android.view.hideKeyboard
 import org.mozilla.fenix.GleanMetrics.Events
 import org.mozilla.fenix.R
-import org.mozilla.fenix.browser.tabstrip.isTabStripEnabled
 import org.mozilla.fenix.components.Components
-import org.mozilla.fenix.ext.settings
+import org.mozilla.fenix.ext.pixelSizeFor
 import org.mozilla.fenix.search.SearchEngineSource
 import org.mozilla.fenix.search.SearchFragmentState
 import org.mozilla.fenix.utils.Settings
@@ -77,11 +76,6 @@ class ToolbarView(
         view.apply {
             editMode()
 
-            if (context.settings().navigationToolbarEnabled) {
-                val toolbarPadding = context.resources.getDimensionPixelSize(R.dimen.toolbar_horizontal_margin_end)
-                setPadding(toolbarPadding, 0, toolbarPadding, 0)
-            }
-
             setOnUrlCommitListener {
                 // We're hiding the keyboard as early as possible to prevent the engine view
                 // from resizing in case the BrowserFragment is being displayed before the
@@ -132,10 +126,9 @@ class ToolbarView(
                     }
                 },
             )
-
-            if (context.isTabStripEnabled()) {
+            if (settings.isTabStripEnabled && fromHomeFragment) {
                 (layoutParams as ViewGroup.MarginLayoutParams).updateMargins(
-                    top = context.resources.getDimensionPixelSize(R.dimen.tab_strip_height),
+                    top = pixelSizeFor(R.dimen.tab_strip_height),
                 )
             }
         }

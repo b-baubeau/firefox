@@ -113,6 +113,8 @@
 
 #include "gfxPlatform.h"
 
+#include "mozilla/GeckoTrace.h"
+
 using base::AtExitManager;
 using mozilla::ipc::IOThreadParent;
 
@@ -125,7 +127,6 @@ namespace {
 static AtExitManager* sExitManager;
 static MessageLoop* sMessageLoop;
 static bool sCommandLineWasInitialized;
-static IOThreadParent* sIOThread;
 static mozilla::BackgroundHangMonitor* sMainHangMonitor;
 
 } /* anonymous namespace */
@@ -313,13 +314,6 @@ NS_InitXPCOM(nsIServiceManager** aResult, nsIFile* aBinDirectory,
     messageLoop->set_hang_timeouts(128, 8192);
   }
 
-  // Start the IPC I/O thread in the parent process. We'll have already started
-  // the IPC I/O thread if we're in a content process.
-  if (XRE_IsParentProcess()) {
-    sIOThread = new IOThreadParent();
-  }
-  MOZ_ASSERT(mozilla::ipc::IOThread::Get(), "An IOThread has been started");
-
   // Establish the main thread here.
   rv = nsThreadManager::get().Init();
   if (NS_WARN_IF(NS_FAILED(rv))) {
@@ -468,15 +462,15 @@ NS_InitXPCOM(nsIServiceManager** aResult, nsIFile* aBinDirectory,
   mozilla::InitPHCState();
 #endif
 
+#ifdef MOZ_MEMORY
+  // We did set up our main thread earlier and can read prefs now.
+  mozilla::TaskController::SetupIdleMemoryCleanup();
+#endif
+
   // After autoreg, but before we actually instantiate any components,
   // add any services listed in the "xpcom-directory-providers" category
   // to the directory service.
   nsDirectoryService::gService->RegisterCategoryProviders();
-
-  // Now that both the profiler and directory services have been started
-  // we can find the download directory, where the profiler can write
-  // profiles if necessary
-  profiler_lookup_async_signal_dump_directory();
 
   // Init mozilla::SharedThreadPool (which needs the service manager).
   mozilla::SharedThreadPool::InitStatics();
@@ -495,6 +489,8 @@ NS_InitXPCOM(nsIServiceManager** aResult, nsIFile* aBinDirectory,
   RegisterStrongMemoryReporter(new ICUReporter());
   RegisterStrongMemoryReporter(new OggReporter());
   xpc::SelfHostedShmem::GetSingleton().InitMemoryReporter();
+
+  mozilla::gecko_trace::Init();
 
   mozilla::Telemetry::Init();
 
@@ -557,6 +553,7 @@ NS_InitMinimalXPCOM() {
   }
 
   mozilla::SharedThreadPool::InitStatics();
+  mozilla::gecko_trace::Init();
   mozilla::Telemetry::Init();
   mozilla::BackgroundHangMonitor::Startup();
 
@@ -718,6 +715,8 @@ nsresult ShutdownXPCOM(nsIServiceManager* aServMgr) {
   // profiling purposes.
   PROFILER_CLEAR_JS_CONTEXT();
 
+  mozilla::dom::SharedScriptCache::PrepareForLastCC();
+
   bool shutdownCollect;
 #ifdef NS_FREE_PERMANENT_DATA
   shutdownCollect = true;
@@ -812,8 +811,7 @@ nsresult ShutdownXPCOM(nsIServiceManager* aServMgr) {
 
   NS_IF_RELEASE(gDebug);
 
-  delete sIOThread;
-  sIOThread = nullptr;
+  mozilla::ipc::IOThread::Shutdown();
 
   delete sMessageLoop;
   sMessageLoop = nullptr;

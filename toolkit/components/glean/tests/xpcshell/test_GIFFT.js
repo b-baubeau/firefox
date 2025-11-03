@@ -199,12 +199,34 @@ add_task(async function test_gifft_timing_dist() {
   );
 
   data = Telemetry.getHistogramById("TELEMETRY_TEST_EXPONENTIAL").snapshot();
-  // Suffers from same cast truncation issue of 9.... and 4.... values
-  Assert.greaterOrEqual(data.sum, 13, "Histogram's in milliseconds");
+  Assert.greaterOrEqual(
+    data.sum,
+    13 * NANOS_IN_MILLIS - EPSILON,
+    "Histogram's in nanos"
+  );
   Assert.equal(
     2,
     Object.entries(data.values).reduce((acc, [, count]) => acc + count, 0),
     "Only two samples"
+  );
+
+  // How about those raw sample APIs?
+  Glean.testOnly.whatTimeIsIt.accumulateSingleSample(42);
+  Glean.testOnly.whatTimeIsIt.accumulateSamples([255, 2047]);
+  data = Glean.testOnly.whatTimeIsIt.testGetValue();
+  Assert.equal(
+    data.sum,
+    (42 + 255 + 2047) * 1000,
+    "test.only.what_time_is_it is in microseconds and testGetValue returns you nanos."
+  );
+
+  data = Telemetry.getHistogramById(
+    "TELEMETRY_TEST_MIRROR_FOR_TIMING"
+  ).snapshot();
+  Assert.equal(
+    data.sum,
+    42 + 255 + 2047,
+    "Telemetry gives back exactly what's put in."
   );
 });
 
@@ -296,7 +318,7 @@ add_task(function test_gifft_labeled_counter() {
     undefined,
     Glean.testOnlyIpc.aLabeledCounter.__other__.testGetValue()
   );
-  Glean.testOnlyIpc.aLabeledCounter["1".repeat(72)].add(3);
+  Glean.testOnlyIpc.aLabeledCounter["1".repeat(112)].add(3);
   Assert.throws(
     () => Glean.testOnlyIpc.aLabeledCounter.__other__.testGetValue(),
     /DataError/,
@@ -310,7 +332,6 @@ add_task(function test_gifft_labeled_counter() {
     {
       a_label: 4,
       another_label: 2,
-      ["1".repeat(72)]: 3,
     },
     value
   );
@@ -475,7 +496,7 @@ add_task(async function test_gifft_labeled_boolean() {
     undefined,
     Glean.testOnly.mirrorsForLabeledBools.__other__.testGetValue()
   );
-  Glean.testOnly.mirrorsForLabeledBools["1".repeat(72)].set(true);
+  Glean.testOnly.mirrorsForLabeledBools["1".repeat(112)].set(true);
   Assert.throws(
     () => Glean.testOnly.mirrorsForLabeledBools.__other__.testGetValue(),
     /DataError/,
@@ -488,7 +509,6 @@ add_task(async function test_gifft_labeled_boolean() {
     {
       a_label: true,
       another_label: false,
-      ["1".repeat(72)]: true,
     },
     value
   );
@@ -747,7 +767,6 @@ add_task(async function test_gifft_labeled_timing_dist() {
   data = Telemetry.getKeyedHistogramById(
     "TELEMETRY_TEST_MIRROR_FOR_LABELED_TIMING"
   ).snapshot();
-  info(JSON.stringify(data));
   Assert.ok("down the drain" in data, "Has the key");
   data = data["down the drain"];
   // Suffers from same cast truncation issue of 9.... and 4.... values
@@ -757,6 +776,23 @@ add_task(async function test_gifft_labeled_timing_dist() {
     Object.entries(data.values).reduce((acc, [, count]) => acc + count, 0),
     "Only two samples"
   );
+
+  // Ensure that `labeled_timing_distribution` mirrors calls to
+  // * accumulateSamples
+  // * accumulateSingleSamples
+  Glean.testOnly.whereHasTheTimeGone["hourglass sands"].accumulateSamples([
+    1, 2, 3,
+  ]);
+  Glean.testOnly.whereHasTheTimeGone["hourglass sands"].accumulateSingleSample(
+    1
+  );
+
+  data = Telemetry.getKeyedHistogramById(
+    "TELEMETRY_TEST_MIRROR_FOR_LABELED_TIMING"
+  ).snapshot();
+  Assert.ok("hourglass sands" in data, "Has the key");
+  data = data["hourglass sands"];
+  Assert.equal(data.sum, 7);
 });
 
 add_task(async function test_gifft_labeled_quantity() {
@@ -771,21 +807,93 @@ add_task(async function test_gifft_labeled_quantity() {
   Assert.equal(1, Glean.testOnly.buttonJars.whoseGot.testGetValue());
   // What about invalid/__other__?
   Assert.equal(undefined, Glean.testOnly.buttonJars.__other__.testGetValue());
-  Glean.testOnly.buttonJars["1".repeat(72)].set(9000);
+  Glean.testOnly.buttonJars["1".repeat(112)].set(9000);
   Assert.throws(
     () => Glean.testOnly.buttonJars.__other__.testGetValue(),
     /DataError/,
     "Should throw because of a recording error."
   );
 
-  info(JSON.stringify(Telemetry.getSnapshotForKeyedScalars()));
   // In Telemetry there is no invalid label
   let value = keyedScalarValue("telemetry.test.mirror_for_labeled_quantity");
   Assert.deepEqual(
     {
       pants: 42,
       whoseGot: 1,
-      ["1".repeat(72)]: 9000,
+    },
+    value
+  );
+});
+
+add_task(function test_gifft_dual_labeled_counter() {
+  Assert.equal(
+    null,
+    Glean.testOnlyIpc.aDualLabeledCounter
+      .get("some key", "CommonLabel")
+      .testGetValue()
+  );
+  Assert.deepEqual(
+    {},
+    Telemetry.getKeyedHistogramById(
+      "TELEMETRY_TEST_MIRROR_FOR_DUAL_LABELED_COUNTER"
+    ).snapshot()
+  );
+  Assert.equal(
+    null,
+    Glean.testOnlyIpc.anotherDualLabeledCounter
+      .get("some key", "true")
+      .testGetValue()
+  );
+  Assert.deepEqual(
+    {},
+    Telemetry.getKeyedHistogramById(
+      "TELEMETRY_TEST_ANOTHER_MIRROR_FOR_DUAL_LABELED_COUNTER"
+    ).snapshot()
+  );
+
+  Glean.testOnlyIpc.aDualLabeledCounter.get("some key", "CommonLabel").add(1);
+  Glean.testOnlyIpc.anotherDualLabeledCounter.get("some key", "true").add(1);
+
+  Assert.equal(
+    1,
+    Glean.testOnlyIpc.aDualLabeledCounter
+      .get("some key", "CommonLabel")
+      .testGetValue()
+  );
+  Assert.equal(
+    1,
+    Glean.testOnlyIpc.anotherDualLabeledCounter
+      .get("some key", "true")
+      .testGetValue()
+  );
+
+  let value = Telemetry.getKeyedHistogramById(
+    "TELEMETRY_TEST_MIRROR_FOR_DUAL_LABELED_COUNTER"
+  ).snapshot();
+  Assert.deepEqual(
+    {
+      "some key": {
+        bucket_count: 51,
+        histogram_type: 5,
+        sum: 0,
+        range: [1, 50],
+        values: { 0: 1, 1: 0 },
+      },
+    },
+    value
+  );
+  value = Telemetry.getKeyedHistogramById(
+    "TELEMETRY_TEST_ANOTHER_MIRROR_FOR_DUAL_LABELED_COUNTER"
+  ).snapshot();
+  Assert.deepEqual(
+    {
+      "some key": {
+        bucket_count: 3,
+        histogram_type: 2,
+        sum: 1,
+        range: [1, 2],
+        values: { 0: 0, 1: 1, 2: 0 },
+      },
     },
     value
   );

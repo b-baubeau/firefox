@@ -51,8 +51,7 @@
 
 #if defined(MOZ_OXIDIZED_BREAKPAD)
 #  include "mozilla/toolkit/crashreporter/rust_minidump_writer_linux_ffi_generated.h"
-#  include <sys/signalfd.h>
-#endif
+#endif // defined(MOZ_OXIDIZED_BREAKPAD)
 
 #include "mozilla/Alignment.h"
 
@@ -62,20 +61,20 @@ namespace google_breakpad {
 
 CrashGenerationServer::CrashGenerationServer(
   const int listen_fd,
-  OnClientDumpRequestCallback dump_callback,
+#if defined(MOZ_OXIDIZED_BREAKPAD)
+  std::function<GetAuxvInfoCallback> get_auxv_info,
+#endif // defined(MOZ_OXIDIZED_BREAKPAD)
+  std::function<OnClientDumpRequestCallback> dump_callback,
   void* dump_context,
-  OnClientExitingCallback exit_callback,
-  void* exit_context,
-  bool generate_dumps,
   const string* dump_path) :
     server_fd_(listen_fd),
-    dump_callback_(dump_callback),
+#if defined(MOZ_OXIDIZED_BREAKPAD)
+    get_auxv_info_(std::move(get_auxv_info)),
+#endif // defined(MOZ_OXIDIZED_BREAKPAD)
+    dump_callback_(std::move(dump_callback)),
     dump_context_(dump_context),
-    exit_callback_(exit_callback),
-    exit_context_(exit_context),
-    generate_dumps_(generate_dumps),
-    started_(false),
-    reserved_fds_{-1, -1}
+    dump_dir_mutex_(PTHREAD_MUTEX_INITIALIZER),
+    started_(false)
 {
   if (dump_path)
     dump_dir_ = *dump_path;
@@ -110,8 +109,11 @@ CrashGenerationServer::Start()
   control_pipe_in_ = control_pipe[0];
   control_pipe_out_ = control_pipe[1];
 
-  if (pthread_create(&thread_, NULL,
-                     ThreadMain, reinterpret_cast<void*>(this)))
+  if (pthread_create(&thread_, nullptr,
+                    [](void* context) -> void* {
+                      reinterpret_cast<CrashGenerationServer*>(context)->Run();
+                      return nullptr;
+                    }, this))
     return false;
 
   started_ = true;
@@ -137,6 +139,14 @@ CrashGenerationServer::Stop()
   started_ = false;
 }
 
+void
+CrashGenerationServer::SetPath(const char* dump_path)
+{
+  pthread_mutex_lock(&dump_dir_mutex_);
+  this->dump_dir_ = string(dump_path);
+  pthread_mutex_unlock(&dump_dir_mutex_);
+}
+
 //static
 bool
 CrashGenerationServer::CreateReportChannel(int* server_fd, int* client_fd)
@@ -153,8 +163,6 @@ CrashGenerationServer::CreateReportChannel(int* server_fd, int* client_fd)
 
   if (fcntl(fds[1], F_SETFL, O_NONBLOCK))
     return false;
-  if (fcntl(fds[1], F_SETFD, FD_CLOEXEC))
-    return false;
 
   *client_fd = fds[0];
   *server_fd = fds[1];
@@ -166,8 +174,6 @@ CrashGenerationServer::CreateReportChannel(int* server_fd, int* client_fd)
 void
 CrashGenerationServer::Run()
 {
-  ReserveFileDescriptors();
-
   struct pollfd pollfds[2];
   memset(&pollfds, 0, sizeof(pollfds));
 
@@ -274,11 +280,6 @@ CrashGenerationServer::ClientEvent(short revents)
   if (!MakeMinidumpFilename(minidump_filename))
     return true;
 
-  // We won't re-reserve the file descriptors past this point. If we crash more
-  // than once we'll just accept that we might run out of file descriptors, but
-  // we don't want to make the situation worse by trying  to grab them again.
-  ReleaseFileDescriptors();
-
 #if defined(MOZ_OXIDIZED_BREAKPAD)
   ExceptionHandler::CrashContext* breakpad_cc =
       reinterpret_cast<ExceptionHandler::CrashContext*>(crash_context);
@@ -299,17 +300,29 @@ CrashGenerationServer::ClientEvent(short revents)
       break;
   }
 
-  // Ignoring the return-value here for now.
-  // The function always creates an empty minidump file even in case of an
-  // error. So we'll report that as well via the callback-functions.
-  bool res = write_minidump_linux_with_context(
-      minidump_filename.c_str(), crashing_pid, &breakpad_cc->context,
+  bool res = false;
+
+  MinidumpWriterContext* writer = minidump_writer_create(
+    minidump_filename.c_str(),
+    crashing_pid,
+    breakpad_cc->tid,
+    &error_msg
+  );
+  DirectAuxvDumpInfo auxvInfo = {};
+  if (writer && get_auxv_info_ && get_auxv_info_(crashing_pid, &auxvInfo)) {
+    minidump_writer_set_direct_auxv_dump_info(writer, &auxvInfo);
+  }
+  if (writer) {
+    const fpregset_t *float_state = nullptr;
+
 #  ifndef __arm__
-      reinterpret_cast<const fpregset_t *>(&breakpad_cc->float_state),
-#  else
-      nullptr,
-#  endif  // __arm__
-      &signalfd_si, breakpad_cc->tid, &error_msg);
+    float_state = reinterpret_cast<const fpregset_t *>(&breakpad_cc->float_state);
+#  endif
+
+    minidump_writer_set_crash_context(writer, &breakpad_cc->context, float_state, &signalfd_si);
+
+    res = minidump_writer_dump(writer, &error_msg);
+  }
 #else
   if (!google_breakpad::WriteMinidump(minidump_filename.c_str(),
                                       crashing_pid, crash_context,
@@ -332,10 +345,6 @@ CrashGenerationServer::ClientEvent(short revents)
   // Send the done signal to the process: it can exit now.
   // (Closing this will make the child's sys_read unblock and return 0.)
   close(signal_fd);
-
-  if (exit_callback_) {
-    exit_callback_(exit_context_, info);
-  }
 
   info.set_error_msg(nullptr);
   if (error_msg) {
@@ -377,44 +386,12 @@ CrashGenerationServer::MakeMinidumpFilename(string& outFilename)
     return false;
 
   char path[PATH_MAX];
+  pthread_mutex_lock(&dump_dir_mutex_);
   snprintf(path, sizeof(path), "%s/%s.dmp", dump_dir_.c_str(), guidString);
+  pthread_mutex_unlock(&dump_dir_mutex_);
 
   outFilename = path;
   return true;
-}
-
-void
-CrashGenerationServer::ReserveFileDescriptors() {
-  for (size_t i = 0; i < CrashGenerationServer::RESERVED_FDS_NUM; i++) {
-    assert(reserved_fds_[i] < 0);
-
-    // This fd is just taking up space in the file table, so it can be
-    // anything that's self-contained and simple to create.
-    int fds[2];
-    int rv = pipe2(fds, O_CLOEXEC);
-    if (rv == 0) {
-      close(fds[0]);
-      reserved_fds_[i] = fds[1];
-    }
-  }
-}
-
-void
-CrashGenerationServer::ReleaseFileDescriptors() {
-  for (size_t i = 0; i < CrashGenerationServer::RESERVED_FDS_NUM; i++) {
-    if (reserved_fds_[i] > 0) {
-      close(reserved_fds_[i]);
-      reserved_fds_[i] = -1;
-    }
-  }
-}
-
-// static
-void*
-CrashGenerationServer::ThreadMain(void *arg)
-{
-  reinterpret_cast<CrashGenerationServer*>(arg)->Run();
-  return NULL;
 }
 
 }  // namespace google_breakpad

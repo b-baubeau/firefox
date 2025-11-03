@@ -6,6 +6,11 @@
 
 #include "mozilla/dom/HTMLLinkElement.h"
 
+#include "DecoderDoctorDiagnostics.h"
+#include "DecoderTraits.h"
+#include "MediaContainerType.h"
+#include "MediaList.h"
+#include "imgLoader.h"
 #include "mozilla/AsyncEventDispatcher.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/Components.h"
@@ -15,33 +20,28 @@
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/dom/BindContext.h"
+#include "mozilla/dom/Document.h"
 #include "mozilla/dom/DocumentInlines.h"
-#include "mozilla/dom/HTMLLinkElementBinding.h"
 #include "mozilla/dom/HTMLDNSPrefetch.h"
+#include "mozilla/dom/HTMLLinkElementBinding.h"
 #include "mozilla/dom/ReferrerInfo.h"
 #include "mozilla/dom/ScriptLoader.h"
+#include "nsAttrValueInlines.h"
 #include "nsContentUtils.h"
 #include "nsDOMTokenList.h"
 #include "nsGenericHTMLElement.h"
 #include "nsGkAtoms.h"
 #include "nsIContentInlines.h"
-#include "mozilla/dom/Document.h"
+#include "nsIContentPolicy.h"
 #include "nsINode.h"
 #include "nsIPrefetchService.h"
 #include "nsISizeOf.h"
+#include "nsMimeTypes.h"
 #include "nsPIDOMWindow.h"
 #include "nsReadableUtils.h"
 #include "nsStyleConsts.h"
 #include "nsUnicharUtils.h"
 #include "nsWindowSizes.h"
-#include "nsIContentPolicy.h"
-#include "nsMimeTypes.h"
-#include "imgLoader.h"
-#include "MediaContainerType.h"
-#include "DecoderDoctorDiagnostics.h"
-#include "DecoderTraits.h"
-#include "MediaList.h"
-#include "nsAttrValueInlines.h"
 
 NS_IMPL_NS_NEW_HTML_ELEMENT(Link)
 
@@ -397,7 +397,7 @@ Maybe<LinkStyle::SheetInfo> HTMLLinkElement::GetStyleSheetInfo() {
       alternate ? HasAlternateRel::Yes : HasAlternateRel::No,
       IsInline::No,
       mExplicitlyEnabled ? IsExplicitlyEnabled::Yes : IsExplicitlyEnabled::No,
-      GetFetchPriority(),
+      Element::GetFetchPriority(),
   });
 }
 
@@ -478,6 +478,27 @@ void HTMLLinkElement::
           !net::CheckPreloadAttrs(asAttr, mimeType, media, OwnerDoc())) {
         // Ignore preload with a wrong or empty as attribute.
         net::WarnIgnoredPreload(*OwnerDoc(), *uri);
+        return;
+      }
+
+      // https://html.spec.whatwg.org/#translate-a-preload-destination
+      // If destination is not "fetch", "font", "image", "script", "style", or
+      // "track", then return null.
+      int16_t asValue = asAttr.GetEnumValue();
+      if (asValue != net::DESTINATION_FETCH &&
+          asValue != net::DESTINATION_FONT &&
+          asValue != net::DESTINATION_IMAGE &&
+          asValue != net::DESTINATION_SCRIPT &&
+          asValue != net::DESTINATION_STYLE &&
+          asValue != net::DESTINATION_TRACK) {
+        // TODO: Currently the spec doesn't define an event handler to be called
+        // , but this is under discussion.
+        // See: https://github.com/whatwg/html/issues/10940
+        //
+        // Post a "load" event here to match the legacy behavior.
+        RefPtr<AsyncEventDispatcher> asyncDispatcher = new AsyncEventDispatcher(
+            this, u"load"_ns, CanBubble::eNo, ChromeOnlyDispatch::eNo);
+        asyncDispatcher->PostDOMEvent();
         return;
       }
 
@@ -717,6 +738,13 @@ bool HTMLLinkElement::IsPotentiallyRenderBlocking() {
   // The default type for resources given by the stylesheet keyword is text/css.
   // A link element of this type is implicitly potentially render-blocking if
   // the element was created by its node document's parser.
+}
+
+nsresult HTMLLinkElement::CopyInnerTo(HTMLLinkElement* aDest) {
+  nsresult rv = Element::CopyInnerTo(aDest);
+  NS_ENSURE_SUCCESS(rv, rv);
+  MaybeStartCopyStyleSheetTo(aDest, aDest->OwnerDoc());
+  return NS_OK;
 }
 
 }  // namespace mozilla::dom

@@ -30,6 +30,8 @@ export default class MozCheckbox extends MozBaseInputElement {
     checked: { type: Boolean, reflect: true },
   };
 
+  static activatedProperty = "checked";
+
   constructor() {
     super();
     this.checked = false;
@@ -50,12 +52,13 @@ export default class MozCheckbox extends MozBaseInputElement {
       id="input"
       type="checkbox"
       name=${this.name}
-      value=${this.value}
+      .value=${this.value}
       .checked=${this.checked}
       @click=${this.handleStateChange}
       @change=${this.redispatchEvent}
-      .disabled=${this.disabled}
+      ?disabled=${this.disabled || this.parentDisabled}
       aria-describedby="description"
+      aria-label=${ifDefined(this.ariaLabel ?? undefined)}
       accesskey=${ifDefined(this.accessKey)}
     />`;
   }

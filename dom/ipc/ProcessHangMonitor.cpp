@@ -5,35 +5,36 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "mozilla/ProcessHangMonitor.h"
-#include "mozilla/ProcessHangMonitorIPC.h"
 
+#include "MainThreadUtils.h"
+#include "base/task.h"
+#include "base/thread.h"
 #include "jsapi.h"
-#include "xpcprivate.h"
-
+#include "mozilla/AppShutdown.h"
 #include "mozilla/Atomics.h"
 #include "mozilla/BackgroundHangMonitor.h"
 #include "mozilla/BasePrincipal.h"
-#include "mozilla/dom/CancelContentJSOptionsBinding.h"
-#include "mozilla/dom/CanonicalBrowsingContext.h"
-#include "mozilla/dom/ContentParent.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/Element.h"
-#include "mozilla/dom/ScriptSettings.h"
-#include "mozilla/dom/BrowserChild.h"
-#include "mozilla/dom/BrowserParent.h"
-#include "mozilla/ipc/Endpoint.h"
-#include "mozilla/ipc/ProcessChild.h"
-#include "mozilla/ipc/TaskFactory.h"
 #include "mozilla/Monitor.h"
 #include "mozilla/Preferences.h"
+#include "mozilla/ProcessHangMonitorIPC.h"
+#include "mozilla/ProfilerMarkers.h"
 #include "mozilla/StaticMonitor.h"
 #include "mozilla/StaticPrefs_browser.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPtr.h"
 #include "mozilla/Unused.h"
 #include "mozilla/WeakPtr.h"
-
-#include "MainThreadUtils.h"
+#include "mozilla/dom/BrowserChild.h"
+#include "mozilla/dom/BrowserParent.h"
+#include "mozilla/dom/CancelContentJSOptionsBinding.h"
+#include "mozilla/dom/CanonicalBrowsingContext.h"
+#include "mozilla/dom/ContentParent.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/Element.h"
+#include "mozilla/dom/ScriptSettings.h"
+#include "mozilla/ipc/Endpoint.h"
+#include "mozilla/ipc/ProcessChild.h"
+#include "mozilla/ipc/TaskFactory.h"
 #include "nsExceptionHandler.h"
 #include "nsFrameLoader.h"
 #include "nsIHangReport.h"
@@ -41,9 +42,7 @@
 #include "nsNetUtil.h"
 #include "nsQueryObject.h"
 #include "nsThreadUtils.h"
-
-#include "base/task.h"
-#include "base/thread.h"
+#include "xpcprivate.h"
 
 #ifdef XP_WIN
 // For IsDebuggerPresent()
@@ -387,7 +386,7 @@ bool HangMonitorChild::InterruptCallback() {
   MOZ_RELEASE_ASSERT(NS_IsMainThread());
 
   if (StaticPrefs::dom_abort_script_on_child_shutdown() &&
-      mozilla::ipc::ProcessChild::ExpectingShutdown()) {
+      mozilla::AppShutdown::IsShutdownImpending()) {
     // We preserve chrome JS from cancel, but not extension content JS.
     if (!nsContentUtils::IsCallerChrome()) {
       NS_WARNING(
@@ -422,8 +421,12 @@ bool HangMonitorChild::InterruptCallback() {
     if (browserChild) {
       js::AutoAssertNoContentJS nojs(mContext);
       if (paintWhileInterruptingJS.value()) {
+        AUTO_PROFILER_MARKER_UNTYPED(
+            "InterruptCallback: PaintWhileInterruptingJS", DOM, {});
         browserChild->PaintWhileInterruptingJS();
       } else {
+        AUTO_PROFILER_MARKER_UNTYPED(
+            "InterruptCallback: UnloadLayersWhileInterruptingJS", DOM, {});
         browserChild->UnloadLayersWhileInterruptingJS();
       }
     }
@@ -561,7 +564,7 @@ mozilla::ipc::IPCResult HangMonitorChild::RecvRequestContentJSInterrupt() {
 
   // In order to cancel JS execution on shutdown, we expect that
   // ProcessChild::NotifiedImpendingShutdown has been called before.
-  if (mozilla::ipc::ProcessChild::ExpectingShutdown()) {
+  if (AppShutdown::IsShutdownImpending()) {
     ProcessChild::AppendToIPCShutdownStateAnnotation(
         "HangMonitorChild::RecvRequestContentJSInterrupt (expected)"_ns);
   } else {
@@ -590,6 +593,7 @@ mozilla::ipc::IPCResult HangMonitorChild::RecvEndStartingDebugger() {
 
 mozilla::ipc::IPCResult HangMonitorChild::RecvPaintWhileInterruptingJS(
     const TabId& aTabId) {
+  PROFILER_MARKER_UNTYPED("PaintWhileInterruptingJS", DOM, {});
   MOZ_RELEASE_ASSERT(IsOnThread());
 
   {

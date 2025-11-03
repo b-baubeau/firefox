@@ -3,13 +3,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "gmock/gmock.h"
-#include "gtest/gtest.h"
-
 #include "AudioGenerator.h"
 #include "MediaEngineWebRTCAudio.h"
 #include "MediaTrackGraphImpl.h"
 #include "PrincipalHandle.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include "libwebrtcglue/SystemTime.h"
+#include "libwebrtcglue/WebrtcEnvironmentWrapper.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/NullPrincipal.h"
 #include "mozilla/UniquePtr.h"
@@ -66,6 +67,9 @@ TEST(TestAudioInputProcessing, Buffering)
   RefPtr track = AudioProcessingTrack::Create(graph);
 
   auto aip = MakeRefPtr<AudioInputProcessing>(channels);
+  auto envWrapper = WebrtcEnvironmentWrapper::Create(
+      mozilla::dom::RTCStatsTimestampMaker::Create());
+  aip->SetEnvironmentWrapper(track, std::move(envWrapper));
 
   const size_t frames = 72;
 
@@ -234,6 +238,10 @@ TEST(TestAudioInputProcessing, ProcessDataWithDifferentPrincipals)
   RefPtr track = AudioProcessingTrack::Create(graph);
 
   auto aip = MakeRefPtr<AudioInputProcessing>(channels);
+  auto envWrapper = WebrtcEnvironmentWrapper::Create(
+      mozilla::dom::RTCStatsTimestampMaker::Create());
+  aip->SetEnvironmentWrapper(track, std::move(envWrapper));
+
   AudioGenerator<AudioDataValue> generator(channels, rate);
 
   RefPtr<nsIPrincipal> dummy_principal =
@@ -347,6 +355,9 @@ TEST(TestAudioInputProcessing, Downmixing)
   RefPtr track = AudioProcessingTrack::Create(graph);
 
   auto aip = MakeRefPtr<AudioInputProcessing>(channels);
+  auto envWrapper = WebrtcEnvironmentWrapper::Create(
+      mozilla::dom::RTCStatsTimestampMaker::Create());
+  aip->SetEnvironmentWrapper(track, std::move(envWrapper));
 
   const size_t frames = 44100;
 

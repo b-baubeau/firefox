@@ -5,12 +5,13 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "mozilla/dom/SVGTextPathElement.h"
+
+#include "SVGElement.h"
 #include "mozilla/dom/SVGLengthBinding.h"
 #include "mozilla/dom/SVGTextContentElementBinding.h"
 #include "mozilla/dom/SVGTextPathElementBinding.h"
-#include "SVGElement.h"
-#include "nsGkAtoms.h"
 #include "nsError.h"
+#include "nsGkAtoms.h"
 
 NS_IMPL_NS_NEW_SVG_ELEMENT(TextPath)
 
@@ -55,7 +56,7 @@ SVGElement::EnumInfo SVGTextPathElement::sEnumInfo[4] = {
     // from SVGTextPathElement:
     {nsGkAtoms::method, sMethodMap, TEXTPATH_METHODTYPE_ALIGN},
     {nsGkAtoms::spacing, sSpacingMap, TEXTPATH_SPACINGTYPE_EXACT},
-    {nsGkAtoms::side_, sSideMap, TEXTPATH_SIDETYPE_LEFT}};
+    {nsGkAtoms::side, sSideMap, TEXTPATH_SIDETYPE_LEFT}};
 
 SVGElement::StringInfo SVGTextPathElement::sStringInfo[2] = {
     {nsGkAtoms::href, kNameSpaceID_None, true},

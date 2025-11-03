@@ -19,8 +19,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.Card
-import androidx.compose.material.Text
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,9 +30,9 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.rememberNestedScrollInteropConnection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.tooling.preview.PreviewScreenSizes
 import androidx.compose.ui.unit.dp
-import mozilla.components.compose.base.annotation.LightDarkPreview
 import org.mozilla.fenix.R
 import org.mozilla.fenix.compose.list.RadioButtonListItem
 import org.mozilla.fenix.theme.FirefoxTheme
@@ -59,9 +60,8 @@ fun MicrosurveyContent(
 ) {
     Card(
         border = BorderStroke(1.dp, FirefoxTheme.colors.borderPrimary),
-        elevation = 0.dp,
         shape = shape,
-        backgroundColor = backgroundColor,
+        colors = CardDefaults.cardColors(containerColor = backgroundColor),
         modifier = Modifier
             .wrapContentHeight()
             .fillMaxWidth()
@@ -117,7 +117,7 @@ private fun Header(icon: Int, question: String) {
  * Preview for [MicrosurveyContent].
  */
 @PreviewScreenSizes
-@LightDarkPreview
+@PreviewLightDark
 @Composable
 fun MicrosurveyContentPreview() {
     FirefoxTheme {

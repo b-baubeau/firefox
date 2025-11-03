@@ -82,6 +82,16 @@ struct ScratchDoubleScope : public AutoFloatRegisterScope {
       : AutoFloatRegisterScope(masm, ScratchDoubleReg) {}
 };
 
+struct ScratchFloat32Scope2 : public AutoFloatRegisterScope {
+  explicit ScratchFloat32Scope2(MacroAssembler& masm)
+      : AutoFloatRegisterScope(masm, ScratchFloat32Reg2) {}
+};
+
+struct ScratchDoubleScope2 : public AutoFloatRegisterScope {
+  explicit ScratchDoubleScope2(MacroAssembler& masm)
+      : AutoFloatRegisterScope(masm, ScratchDoubleReg2) {}
+};
+
 struct ScratchRegisterScope : public AutoRegisterScope {
   explicit ScratchRegisterScope(MacroAssembler& masm)
       : AutoRegisterScope(masm, ScratchRegister) {}
@@ -89,9 +99,9 @@ struct ScratchRegisterScope : public AutoRegisterScope {
 
 class MacroAssembler;
 
-static constexpr uint32_t ABIStackAlignment = 8;
+static constexpr uint32_t ABIStackAlignment = 16;
 static constexpr uint32_t CodeAlignment = 16;
-static constexpr uint32_t JitStackAlignment = 8;
+static constexpr uint32_t JitStackAlignment = 16;
 static constexpr uint32_t JitStackValueAlignment =
     JitStackAlignment / sizeof(Value);
 static const uint32_t WasmStackAlignment = 16;
@@ -131,10 +141,10 @@ class Assembler : public AssemblerShared,
 
  protected:
   using LabelOffset = int32_t;
-  using LabelCahe =
+  using LabelCache =
       HashMap<LabelOffset, BufferOffset, js::DefaultHasher<LabelOffset>,
               js::SystemAllocPolicy>;
-  LabelCahe label_cache_;
+  LabelCache label_cache_;
   void NoEnoughLabelCache() { enoughLabelCache_ = false; }
   CompactBufferWriter jumpRelocations_;
   CompactBufferWriter dataRelocations_;
@@ -360,11 +370,12 @@ class Assembler : public AssemblerShared,
   static int target_at(Instruction* instruction, BufferOffset pos,
                        bool is_internal, Instruction* instruction2 = nullptr);
   uint32_t next_link(Label* label, bool is_internal);
-  static uintptr_t target_address_at(Instruction* pos);
+  static uint64_t target_address_at(Instruction* pos);
   static void set_target_value_at(Instruction* pc, uint64_t target);
-  void target_at_put(BufferOffset pos, BufferOffset target_pos,
+  // Returns true if the target was successfully assembled and spewed.
+  bool target_at_put(BufferOffset pos, BufferOffset target_pos,
                      bool trampoline = false);
-  virtual int32_t branch_offset_helper(Label* L, OffsetSize bits);
+  int32_t branch_offset_helper(Label* L, OffsetSize bits);
   int32_t branch_long_offset(Label* L);
 
   // Determines if Label is bound and near enough so that branch instruction
@@ -379,27 +390,28 @@ class Assembler : public AssemblerShared,
       nop();
     }
   }
-  virtual void emit(Instr x) {
+  virtual BufferOffset emit(Instr x) {
     MOZ_ASSERT(hasCreator());
-    m_buffer.putInt(x);
-#ifdef DEBUG
+    BufferOffset offset = m_buffer.putInt(x);
+#if defined(DEBUG) || defined(JS_JITSPEW)
     if (!oom()) {
       DEBUG_PRINTF(
-          "0x%lx(%lx):",
+          "0x%" PRIx64 "(%" PRIxPTR "):",
           (uint64_t)editSrc(BufferOffset(currentOffset() - sizeof(Instr))),
           currentOffset() - sizeof(Instr));
       disassembleInstr(x, JitSpewEnabled(JitSpew_Codegen));
     }
 #endif
+    return offset;
   }
-  virtual void emit(ShortInstr x) { MOZ_CRASH(); }
-  virtual void emit(uint64_t x) { MOZ_CRASH(); }
-  virtual void emit(uint32_t x) {
+  virtual BufferOffset emit(ShortInstr x) { MOZ_CRASH(); }
+  virtual BufferOffset emit(uint64_t x) { MOZ_CRASH(); }
+  virtual BufferOffset emit(uint32_t x) {
     DEBUG_PRINTF(
-        "0x%lx(%lx): uint32_t: %d\n",
+        "0x%" PRIx64 "(%" PRIxPTR "): uint32_t: %" PRId32 "\n",
         (uint64_t)editSrc(BufferOffset(currentOffset() - sizeof(Instr))),
         currentOffset() - sizeof(Instr), x);
-    m_buffer.putInt(x);
+    return m_buffer.putInt(x);
   }
 
   void instr_at_put(BufferOffset offset, Instr instr) {
@@ -463,12 +475,21 @@ class Assembler : public AssemblerShared,
   void retarget(Label* label, Label* target);
   static uint32_t NopSize() { return 4; }
 
-  static uintptr_t GetPointer(uint8_t* instPtr) {
+  static uint64_t GetPointer(uint8_t* instPtr) {
     Instruction* inst = (Instruction*)instPtr;
     return Assembler::ExtractLoad64Value(inst);
   }
 
-  static bool HasRoundInstruction(RoundingMode) { return false; }
+  static bool HasRoundInstruction(RoundingMode mode) {
+    switch (mode) {
+      case RoundingMode::Up:
+      case RoundingMode::Down:
+      case RoundingMode::NearestTiesToEven:
+      case RoundingMode::TowardsZero:
+        return true;
+    }
+    MOZ_CRASH("unexpected mode");
+  }
 
   void verifyHeapAccessDisassembly(uint32_t begin, uint32_t end,
                                    const Disassembler::HeapAccess& heapAccess) {
@@ -510,35 +531,36 @@ class Assembler : public AssemblerShared,
   // Assembler Pseudo Instructions (Tables 25.2, 25.3, RISC-V Unprivileged ISA)
   void break_(uint32_t code, bool break_as_stop = false);
   void nop();
-  void RV_li(Register rd, intptr_t imm);
+  void RV_li(Register rd, int64_t imm);
   static int RV_li_count(int64_t imm, bool is_get_temp_reg = false);
   void GeneralLi(Register rd, int64_t imm);
-  static int GeneralLiCount(intptr_t imm, bool is_get_temp_reg = false);
-  void RecursiveLiImpl(Register rd, intptr_t imm);
-  void RecursiveLi(Register rd, intptr_t imm);
-  static int RecursiveLiCount(intptr_t imm);
-  static int RecursiveLiImplCount(intptr_t imm);
+  static int GeneralLiCount(int64_t imm, bool is_get_temp_reg = false);
+  void RecursiveLiImpl(Register rd, int64_t imm);
+  void RecursiveLi(Register rd, int64_t imm);
+  static int RecursiveLiCount(int64_t imm);
+  static int RecursiveLiImplCount(int64_t imm);
   // Returns the number of instructions required to load the immediate
-  static int li_estimate(intptr_t imm, bool is_get_temp_reg = false);
+  static int li_estimate(int64_t imm, bool is_get_temp_reg = false);
   // Loads an immediate, always using 8 instructions, regardless of the value,
   // so that it can be modified later.
-  void li_constant(Register rd, intptr_t imm);
-  void li_ptr(Register rd, intptr_t imm);
+  void li_constant(Register rd, int64_t imm);
+  void li_ptr(Register rd, int64_t imm);
 };
 
-class ABIArgGenerator {
+class ABIArgGenerator : public ABIArgGeneratorShared {
  public:
-  ABIArgGenerator()
-      : intRegIndex_(0), floatRegIndex_(0), stackOffset_(0), current_() {}
+  explicit ABIArgGenerator(ABIKind kind)
+      : ABIArgGeneratorShared(kind),
+        intRegIndex_(0),
+        floatRegIndex_(0),
+        current_() {}
+
   ABIArg next(MIRType);
   ABIArg& current() { return current_; }
-  uint32_t stackBytesConsumedSoFar() const { return stackOffset_; }
-  void increaseStackOffset(uint32_t bytes) { stackOffset_ += bytes; }
 
  protected:
   unsigned intRegIndex_;
   unsigned floatRegIndex_;
-  uint32_t stackOffset_;
   ABIArg current_;
 };
 
@@ -569,7 +591,7 @@ class UseScratchRegisterScope {
   Register Acquire();
   bool hasAvailable() const;
   void Include(const GeneralRegisterSet& list) {
-    *available_ = GeneralRegisterSet::Intersect(*available_, list);
+    *available_ = GeneralRegisterSet::Union(*available_, list);
   }
   void Exclude(const GeneralRegisterSet& list) {
     *available_ = GeneralRegisterSet::Subtract(*available_, list);
@@ -584,7 +606,7 @@ class UseScratchRegisterScope {
 class Operand {
  public:
   enum Tag { REG, FREG, MEM, IMM };
-  Operand(FloatRegister freg) : tag(FREG), rm_(freg.code()) {}
+  Operand(FloatRegister freg) : tag(FREG), rm_(freg.encoding()) {}
 
   explicit Operand(Register base, Imm32 off)
       : tag(MEM), rm_(base.code()), offset_(off.value) {}
@@ -595,7 +617,7 @@ class Operand {
   explicit Operand(const Address& addr)
       : tag(MEM), rm_(addr.base.code()), offset_(addr.offset) {}
 
-  explicit Operand(intptr_t immediate) : tag(IMM), rm_() { value_ = immediate; }
+  explicit Operand(int64_t immediate) : tag(IMM), rm_() { value_ = immediate; }
   // Register.
   Operand(const Register rm) : tag(REG), rm_(rm.code()) {}
   // Return true if this is a register operand.
@@ -603,7 +625,7 @@ class Operand {
   bool is_freg() const { return tag == FREG; }
   bool is_mem() const { return tag == MEM; }
   bool is_imm() const { return tag == IMM; }
-  inline intptr_t immediate() const {
+  inline int64_t immediate() const {
     MOZ_ASSERT(is_imm());
     return value_;
   }
@@ -633,7 +655,7 @@ class Operand {
   Tag tag;
   uint32_t rm_;
   int32_t offset_;
-  intptr_t value_;  // valid if rm_ == no_reg
+  int64_t value_;  // valid if rm_ == no_reg
 
   friend class Assembler;
   friend class MacroAssembler;
@@ -651,7 +673,7 @@ static inline bool GetIntArgReg(uint32_t usedIntArgs, Register* out) {
 
 static inline bool GetFloatArgReg(uint32_t usedFloatArgs, FloatRegister* out) {
   if (usedFloatArgs < NumFloatArgRegs) {
-    *out = FloatRegister::FromCode(fa0.code() + usedFloatArgs);
+    *out = FloatRegister::FromCode(fa0.encoding() + usedFloatArgs);
     return true;
   }
   return false;

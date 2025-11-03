@@ -17,8 +17,8 @@
 #include "ia2AccessibleTable.h"
 #include "ia2AccessibleTableCell.h"
 #include "LocalAccessible-inl.h"
+#include "mozilla/a11y/Compatibility.h"
 #include "mozilla/a11y/RemoteAccessible.h"
-#include "mozilla/StaticPrefs_accessibility.h"
 #include "MsaaAccessible.h"
 #include "MsaaRootAccessible.h"
 #include "nsAccessibilityService.h"
@@ -28,6 +28,9 @@
 #include "Pivot.h"
 #include "Relation.h"
 #include "RootAccessible.h"
+#include "TextLeafRange.h"
+#include "UiaText.h"
+#include "UiaTextRange.h"
 
 using namespace mozilla;
 using namespace mozilla::a11y;
@@ -88,13 +91,50 @@ class LabelTextLeafRule : public PivotRule {
 
 static void MaybeRaiseUiaLiveRegionEvent(Accessible* aAcc,
                                          uint32_t aGeckoEvent) {
-  if (!::UiaClientsAreListening()) {
-    return;
-  }
   if (Accessible* live = nsAccUtils::GetLiveRegionRoot(aAcc)) {
     auto* uia = MsaaAccessible::GetFrom(live);
     ::UiaRaiseAutomationEvent(uia, UIA_LiveRegionChangedEventId);
   }
+}
+
+static bool HasTextPattern(Accessible* aAcc) {
+  // The Text pattern must be supported for documents and editable text controls
+  // on the web:
+  // https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-textpattern-and-embedded-objects-overview#webpage-and-text-input-controls-in-edge
+  // It is also recommended that the Text pattern be supported for the Text
+  // control type:
+  // https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-about-text-and-textrange-patterns#control-types
+  // If we don't support this for the Text control type, when Narrator is
+  // continuously reading a document, it doesn't respect the starting position
+  // of the cursor and doesn't move the cursor as it reads. See bug 1949920.
+  constexpr uint64_t editableRootStates = states::EDITABLE | states::FOCUSABLE;
+  return aAcc->IsText() || (aAcc->IsDoc() && !aAcc->IsRoot()) ||
+         (aAcc->IsHyperText() &&
+          (aAcc->State() & editableRootStates) == editableRootStates);
+}
+
+static Accessible* GetTextContainer(Accessible* aDescendant) {
+  // "An element that implements the TextChild control pattern must be a child,
+  // or descendent, of an element that supports the Text control pattern."
+  // https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nn-uiautomationcore-itextchildprovider#remarks
+  for (Accessible* ancestor = aDescendant->Parent(); ancestor;
+       ancestor = ancestor->Parent()) {
+    if (HasTextPattern(ancestor)) {
+      return ancestor;
+    }
+  }
+  return nullptr;
+}
+
+static MsaaAccessible* GetTextPatternProviderFor(Accessible* aOrigin) {
+  if (HasTextPattern(aOrigin)) {
+    return MsaaAccessible::GetFrom(aOrigin);
+  }
+  return MsaaAccessible::GetFrom(GetTextContainer(aOrigin));
+}
+
+static bool MustSelectUsingDoAction(Accessible* aAcc) {
+  return IsRadio(aAcc) || aAcc->Role() == roles::PAGETAB;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -108,13 +148,18 @@ Accessible* uiaRawElmProvider::Acc() const {
 /* static */
 void uiaRawElmProvider::RaiseUiaEventForGeckoEvent(Accessible* aAcc,
                                                    uint32_t aGeckoEvent) {
-  if (!StaticPrefs::accessibility_uia_enable()) {
+  if (!Compatibility::IsUiaEnabled() || !::UiaClientsAreListening()) {
     return;
   }
   auto* uia = MsaaAccessible::GetFrom(aAcc);
   if (!uia) {
     return;
   }
+  // Some UIA events include or depend on data that might not be cached yet. We
+  // shouldn't request additional cache domains in this case because a client
+  // might not even care about these events. Instead, we use explicit client
+  // queries as a signal to request domains.
+  CacheDomainActivationBlocker cacheBlocker;
   PROPERTYID property = 0;
   _variant_t newVal;
   bool gotNewVal = false;
@@ -124,6 +169,12 @@ void uiaRawElmProvider::RaiseUiaEventForGeckoEvent(Accessible* aAcc,
     case nsIAccessibleEvent::EVENT_DESCRIPTION_CHANGE:
       property = UIA_FullDescriptionPropertyId;
       break;
+    case nsIAccessibleEvent::EVENT_DOCUMENT_LOAD_COMPLETE:
+      // There is a UiaRaiseAsyncContentLoadedEvent function, but the client API
+      // doesn't have a specialized event handler for this event. Also, Chromium
+      // uses UiaRaiseAutomationEvent for this event.
+      ::UiaRaiseAutomationEvent(uia, UIA_AsyncContentLoadedEventId);
+      return;
     case nsIAccessibleEvent::EVENT_FOCUS:
       ::UiaRaiseAutomationEvent(uia, UIA_AutomationFocusChangedEventId);
       return;
@@ -147,11 +198,13 @@ void uiaRawElmProvider::RaiseUiaEventForGeckoEvent(Accessible* aAcc,
       return;
     case nsIAccessibleEvent::EVENT_TEXT_CARET_MOVED:
     case nsIAccessibleEvent::EVENT_TEXT_SELECTION_CHANGED:
-      ::UiaRaiseAutomationEvent(uia, UIA_Text_TextSelectionChangedEventId);
+      ::UiaRaiseAutomationEvent(GetTextPatternProviderFor(aAcc),
+                                UIA_Text_TextSelectionChangedEventId);
       return;
     case nsIAccessibleEvent::EVENT_TEXT_INSERTED:
     case nsIAccessibleEvent::EVENT_TEXT_REMOVED:
-      ::UiaRaiseAutomationEvent(uia, UIA_Text_TextChangedEventId);
+      ::UiaRaiseAutomationEvent(GetTextPatternProviderFor(aAcc),
+                                UIA_Text_TextChangedEventId);
       MaybeRaiseUiaLiveRegionEvent(aAcc, aGeckoEvent);
       return;
     case nsIAccessibleEvent::EVENT_TEXT_VALUE_CHANGE:
@@ -167,7 +220,7 @@ void uiaRawElmProvider::RaiseUiaEventForGeckoEvent(Accessible* aAcc,
       gotNewVal = true;
       break;
   }
-  if (property && ::UiaClientsAreListening()) {
+  if (property) {
     // We can't get the old value. Thankfully, clients don't seem to need it.
     _variant_t oldVal;
     if (!gotNewVal) {
@@ -182,7 +235,7 @@ void uiaRawElmProvider::RaiseUiaEventForGeckoEvent(Accessible* aAcc,
 void uiaRawElmProvider::RaiseUiaEventForStateChange(Accessible* aAcc,
                                                     uint64_t aState,
                                                     bool aEnabled) {
-  if (!StaticPrefs::accessibility_uia_enable()) {
+  if (!Compatibility::IsUiaEnabled() || !::UiaClientsAreListening()) {
     return;
   }
   auto* uia = MsaaAccessible::GetFrom(aAcc);
@@ -222,11 +275,9 @@ void uiaRawElmProvider::RaiseUiaEventForStateChange(Accessible* aAcc,
       return;
   }
   MOZ_ASSERT(property);
-  if (::UiaClientsAreListening()) {
-    // We can't get the old value. Thankfully, clients don't seem to need it.
-    _variant_t oldVal;
-    ::UiaRaiseAutomationPropertyChangedEvent(uia, property, oldVal, newVal);
-  }
+  // We can't get the old value. Thankfully, clients don't seem to need it.
+  _variant_t oldVal;
+  ::UiaRaiseAutomationPropertyChangedEvent(uia, property, oldVal, newVal);
 }
 
 // IUnknown
@@ -252,6 +303,8 @@ uiaRawElmProvider::QueryInterface(REFIID aIid, void** aInterface) {
     *aInterface = static_cast<ISelectionItemProvider*>(this);
   } else if (aIid == IID_ISelectionProvider) {
     *aInterface = static_cast<ISelectionProvider*>(this);
+  } else if (aIid == IID_ITextChildProvider) {
+    *aInterface = static_cast<ITextChildProvider*>(this);
   } else if (aIid == IID_IToggleProvider) {
     *aInterface = static_cast<IToggleProvider*>(this);
   } else if (aIid == IID_IValueProvider) {
@@ -429,20 +482,19 @@ uiaRawElmProvider::GetPatternProvider(
         item.forget(aPatternProvider);
       }
       return S_OK;
-    case UIA_TextPatternId: {
-      // Only documents and editable text controls should have the Text pattern.
-      // https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-textpattern-and-embedded-objects-overview#webpage-and-text-input-controls-in-edge
-      constexpr uint64_t editableRootStates =
-          states::EDITABLE | states::FOCUSABLE;
-      if (acc->IsDoc() ||
-          (acc->IsHyperText() &&
-           (acc->State() & editableRootStates) == editableRootStates)) {
-        auto text =
-            GetPatternFromDerived<ia2AccessibleHypertext, ITextProvider>();
+    case UIA_TextChildPatternId:
+      if (GetTextContainer(acc)) {
+        RefPtr<ITextChildProvider> textChild = this;
+        textChild.forget(aPatternProvider);
+      }
+      return S_OK;
+    case UIA_TextPatternId:
+      if (HasTextPattern(acc)) {
+        RefPtr<ITextProvider> text =
+            new UiaText(static_cast<MsaaAccessible*>(this));
         text.forget(aPatternProvider);
       }
       return S_OK;
-    }
     case UIA_TogglePatternId:
       if (HasTogglePattern()) {
         RefPtr<IToggleProvider> toggle = this;
@@ -475,13 +527,14 @@ uiaRawElmProvider::GetPropertyValue(PROPERTYID aPropertyId,
   switch (aPropertyId) {
     // Accelerator Key / shortcut.
     case UIA_AcceleratorKeyPropertyId: {
-      if (!localAcc) {
-        // KeyboardShortcut is only currently relevant for LocalAccessible.
-        break;
-      }
       nsAutoString keyString;
 
-      localAcc->KeyboardShortcut().ToString(keyString);
+      if (!acc->GetStringARIAAttr(nsGkAtoms::aria_keyshortcuts, keyString)) {
+        if (localAcc) {
+          // KeyboardShortcut is only currently relevant for LocalAccessible.
+          localAcc->KeyboardShortcut().ToString(keyString);
+        }
+      }
 
       if (!keyString.IsEmpty()) {
         aPropertyValue->vt = VT_BSTR;
@@ -650,6 +703,12 @@ uiaRawElmProvider::GetPropertyValue(PROPERTYID aPropertyId,
       aPropertyValue->vt = VT_BOOL;
       aPropertyValue->boolVal =
           (acc->State() & states::FOCUSABLE) ? VARIANT_TRUE : VARIANT_FALSE;
+      return S_OK;
+
+    case UIA_IsOffscreenPropertyId:
+      aPropertyValue->vt = VT_BOOL;
+      aPropertyValue->boolVal =
+          (acc->State() & states::OFFSCREEN) ? VARIANT_TRUE : VARIANT_FALSE;
       return S_OK;
 
     case UIA_LabeledByPropertyId:
@@ -970,6 +1029,11 @@ uiaRawElmProvider::get_Value(__RPC__deref_out_opt BSTR* aRetVal) {
   }
   nsAutoString value;
   acc->Value(value);
+  if (value.IsEmpty() && acc->IsDoc()) {
+    // Exposing the URl via the Value pattern doesn't seem to be documented
+    // anywhere. However, Chromium does it, as does the IA2 -> UIA proxy.
+    nsAccUtils::DocumentURL(acc, value);
+  }
   *aRetVal = ::SysAllocStringLen(value.get(), value.Length());
   if (!*aRetVal) {
     return E_OUTOFMEMORY;
@@ -1135,7 +1199,7 @@ uiaRawElmProvider::Select() {
   if (!acc) {
     return CO_E_OBJNOTCONNECTED;
   }
-  if (IsRadio(acc)) {
+  if (MustSelectUsingDoAction(acc)) {
     acc->DoAction(0);
   } else {
     acc->TakeSelection();
@@ -1149,7 +1213,7 @@ uiaRawElmProvider::AddToSelection() {
   if (!acc) {
     return CO_E_OBJNOTCONNECTED;
   }
-  if (IsRadio(acc)) {
+  if (MustSelectUsingDoAction(acc)) {
     acc->DoAction(0);
   } else {
     acc->SetSelected(true);
@@ -1204,6 +1268,43 @@ uiaRawElmProvider::get_SelectionContainer(
   }
   RefPtr<IRawElementProviderSimple> uia = MsaaAccessible::GetFrom(container);
   uia.forget(aRetVal);
+  return S_OK;
+}
+
+// ITextChildProvider methods
+
+STDMETHODIMP
+uiaRawElmProvider::get_TextContainer(
+    __RPC__deref_out_opt IRawElementProviderSimple** aRetVal) {
+  if (!aRetVal) {
+    return E_INVALIDARG;
+  }
+  *aRetVal = nullptr;
+  Accessible* acc = Acc();
+  if (!acc) {
+    return CO_E_OBJNOTCONNECTED;
+  }
+  if (Accessible* container = GetTextContainer(acc)) {
+    RefPtr<IRawElementProviderSimple> uia = MsaaAccessible::GetFrom(container);
+    uia.forget(aRetVal);
+  }
+  return S_OK;
+}
+
+STDMETHODIMP
+uiaRawElmProvider::get_TextRange(
+    __RPC__deref_out_opt ITextRangeProvider** aRetVal) {
+  if (!aRetVal) {
+    return E_INVALIDARG;
+  }
+  *aRetVal = nullptr;
+  Accessible* acc = Acc();
+  if (!acc) {
+    return CO_E_OBJNOTCONNECTED;
+  }
+  TextLeafRange range = TextLeafRange::FromAccessible(acc);
+  RefPtr uiaRange = new UiaTextRange(range);
+  uiaRange.forget(aRetVal);
   return S_OK;
 }
 
@@ -1315,7 +1416,7 @@ bool uiaRawElmProvider::HasValuePattern() const {
   Accessible* acc = Acc();
   MOZ_ASSERT(acc);
   if (acc->HasNumericValue() || acc->IsCombobox() || acc->IsHTMLLink() ||
-      acc->IsTextField()) {
+      acc->IsTextField() || acc->IsDoc()) {
     return true;
   }
   const nsRoleMapEntry* roleMapEntry = acc->ARIARoleMap();

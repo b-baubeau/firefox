@@ -427,9 +427,6 @@ endif # WINNT && clang-cl
 ifdef ENABLE_STRIP
 	$(STRIP) $(STRIP_FLAGS) $@
 endif
-ifdef MOZ_POST_PROGRAM_COMMAND
-	$(MOZ_POST_PROGRAM_COMMAND) $@
-endif
 	$(call BUILDSTATUS,END_Program $(@F))
 
 $(HOST_PROGRAM): $(HOST_PROGOBJS) $(HOST_LIBS) $(HOST_EXTRA_DEPS) $(GLOBAL_DEPS) $(call mkdir_deps,$(DEPTH)/dist/host/bin)
@@ -471,9 +468,6 @@ endif # WINNT && clang-cl
 
 ifdef ENABLE_STRIP
 	$(STRIP) $(STRIP_FLAGS) $@
-endif
-ifdef MOZ_POST_PROGRAM_COMMAND
-	$(MOZ_POST_PROGRAM_COMMAND) $@
 endif
 	$(call BUILDSTATUS,END_Program $(@F))
 
@@ -887,12 +881,29 @@ endif
 
 endif
 
+# Usage:
+# xpi_package_rule(package-name,directory-to-package,relative-target-directory,parent-rule)
+# where:
+#     - package-name is the name of the xpi package, without suffix
+#     - directory-to-package is the path to the directory to package
+#     - relative-target-directory is the path to the directory where
+#       the archive is generated, relative to directory-to-package
+#     - parent-rule is the name(s) of the rule(s) this rule should be added to
+define xpi_package_rule
+$$(abspath $(3))/$(1).xpi: $$(call mkdir_deps,$(3) $$(MDDEPDIR))
+	@echo 'Packaging $(1).xpi...'
+	$$(call py_action,zip $(1).xpi,-C $(2) $$@ '*' --dep-target $$@ --dep-file $$(MDDEPDIR)/$(1).d)
+
+$(4):: $$(abspath $(3))/$(1).xpi
+
+-include $$(MDDEPDIR)/$(1).d
+
+endef
+
 # When you move this out of the tools tier, please remove the corresponding
 # hacks in recursivemake.py that check if Makefile.in sets the variable.
-ifneq ($(XPI_PKGNAME),)
-tools realchrome::
-	@echo 'Packaging $(XPI_PKGNAME).xpi...'
-	$(call py_action,zip $(XPI_PKGNAME).xpi,-C $(FINAL_TARGET) ../$(XPI_PKGNAME).xpi '*')
+ifdef XPI_PKGNAME
+$(eval $(call xpi_package_rule,$(XPI_PKGNAME),$(FINAL_TARGET),$(FINAL_TARGET)/..,tools realchrome))
 endif
 
 #############################################################################

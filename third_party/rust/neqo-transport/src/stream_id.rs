@@ -6,6 +6,8 @@
 
 // Stream ID and stream index handling.
 
+use std::fmt::{self, Display, Formatter};
+
 use neqo_common::Role;
 
 /// The type of stream, either Bi-Directional or Uni-Directional.
@@ -15,7 +17,7 @@ pub enum StreamType {
     UniDi,
 }
 
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Ord, PartialOrd, Hash)]
+#[derive(Debug, Eq, PartialEq, Clone, Copy, Ord, PartialOrd, Hash, Default)]
 pub struct StreamId(u64);
 
 impl StreamId {
@@ -104,6 +106,12 @@ impl StreamId {
         self.0 += 4;
     }
 
+    /// Return the stream index for this stream ID.
+    #[must_use]
+    pub const fn index(self) -> u64 {
+        self.0 >> 2
+    }
+
     /// This returns a bit that is shared by all streams created by this role.
     #[must_use]
     pub const fn role_bit(role: Role) -> u64 {
@@ -120,26 +128,14 @@ impl From<u64> for StreamId {
     }
 }
 
-impl From<&u64> for StreamId {
-    fn from(val: &u64) -> Self {
-        Self::new(*val)
-    }
-}
-
 impl PartialEq<u64> for StreamId {
     fn eq(&self, other: &u64) -> bool {
         self.as_u64() == *other
     }
 }
 
-impl AsRef<u64> for StreamId {
-    fn as_ref(&self) -> &u64 {
-        &self.0
-    }
-}
-
-impl ::std::fmt::Display for StreamId {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+impl Display for StreamId {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "{}", self.as_u64())
     }
 }

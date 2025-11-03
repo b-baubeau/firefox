@@ -7,6 +7,10 @@
 
 "use strict";
 
+ChromeUtils.defineESModuleGetters(this, {
+  SearchUIUtils: "moz-src:///browser/components/search/SearchUIUtils.sys.mjs",
+});
+
 var { ExtensionError } = ExtensionUtils;
 
 const dispositionMap = {
@@ -51,7 +55,7 @@ this.search = class extends ExtensionAPI {
               if (
                 favIconUrl &&
                 (favIconUrl.startsWith("blob:") ||
-                  (favIconUrl.startsWith("moz-extension:") &&
+                  (ExtensionUtils.isExtensionUrl(favIconUrl) &&
                     !favIconUrl.startsWith(context.extension.baseURL)))
               ) {
                 favIconUrl = await ExtensionUtils.makeDataURI(favIconUrl);
@@ -86,7 +90,8 @@ this.search = class extends ExtensionAPI {
             defaultDisposition: "NEW_TAB",
           });
 
-          await windowTracker.topWindow.BrowserSearch.loadSearchFromExtension({
+          await SearchUIUtils.loadSearchFromExtension({
+            window: windowTracker.topWindow,
             query: searchProperties.query,
             where,
             engine,
@@ -104,7 +109,8 @@ this.search = class extends ExtensionAPI {
             defaultDisposition: "CURRENT_TAB",
           });
 
-          await windowTracker.topWindow.BrowserSearch.loadSearchFromExtension({
+          await SearchUIUtils.loadSearchFromExtension({
+            window: windowTracker.topWindow,
             query: queryProperties.text,
             where,
             tab,

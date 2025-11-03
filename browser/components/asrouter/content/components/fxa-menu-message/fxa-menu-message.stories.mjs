@@ -16,17 +16,33 @@ export default {
 const Template = ({
   buttonText,
   imageURL,
+  logoURL,
   primaryText,
   secondaryText,
-  imageVerticalOffset,
+  primaryButtonSize,
+  imageVerticalTopOffset,
+  imageVerticalBottomOffset,
+  containerVerticalBottomOffset,
+  layout,
+  imageWidth,
+  logoWidth,
 }) => html`
   <moz-card style="width: 22.5rem;">
     <fxa-menu-message
-      buttonText="${buttonText}"
-      primaryText="${primaryText}"
-      secondaryText="${secondaryText}"
-      imageURL="${imageURL}"
-      style="--illustration-margin-block-offset: ${imageVerticalOffset}px"
+      buttonText=${buttonText}
+      primaryText=${primaryText}
+      primaryButtonSize=${primaryButtonSize}
+      secondaryText=${secondaryText}
+      imageURL=${imageURL}
+      logoURL=${logoURL}
+      style="
+        --illustration-margin-block-start-offset: ${imageVerticalTopOffset}px;
+        --illustration-margin-block-end-offset: ${imageVerticalBottomOffset}px;
+        --container-margin-block-end-offset: ${containerVerticalBottomOffset}px;
+        --image-width: ${imageWidth}px;
+        --logo-width: ${logoWidth}px;
+      "
+      layout=${layout}
     >
     </fxa-menu-message>
   </moz-card>
@@ -35,10 +51,17 @@ const Template = ({
 export const Default = Template.bind({});
 Default.args = {
   buttonText: "Sign up",
+  logoURL: "chrome://branding/content/about-logo.svg",
   imageURL:
     "chrome://browser/content/asrouter/assets/fox-with-box-on-cloud.svg",
   primaryText: "Bounce between devices",
+  primaryButtonSize: "default",
   secondaryText:
     "Sync and encrypt your bookmarks, passwords, and more on all your devices.",
-  imageVerticalOffset: -20,
+  imageVerticalTopOffset: -20,
+  imageVerticalBottomOffset: 0,
+  containerVerticalBottomOffset: 0,
+  layout: "column",
+  imageWidth: 120,
+  logoWidth: 18,
 };

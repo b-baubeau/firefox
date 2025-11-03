@@ -739,6 +739,9 @@ class DebuggerScript::GetPossibleBreakpointsMatcher {
       return false;
     }
     *result->addressOfValueForTranscode() = tmp;
+    if (!result->valid()) {
+      return false;
+    }
     return true;
   }
   bool parseSizeTValue(HandleValue value, size_t* result) {
@@ -867,9 +870,10 @@ class DebuggerScript::GetPossibleBreakpointsMatcher {
       }
 
       if (!parseColumnValue(minColumnValue, &minColumn)) {
-        JS_ReportErrorNumberASCII(
-            cx_, GetErrorMessage, nullptr, JSMSG_UNEXPECTED_TYPE,
-            "getPossibleBreakpoints' 'minColumn'", "not a positive integer");
+        JS_ReportErrorNumberASCII(cx_, GetErrorMessage, nullptr,
+                                  JSMSG_UNEXPECTED_TYPE,
+                                  "getPossibleBreakpoints' 'minColumn'",
+                                  "not a positive integer in valid range");
         return false;
       }
     }
@@ -893,9 +897,10 @@ class DebuggerScript::GetPossibleBreakpointsMatcher {
       }
 
       if (!parseColumnValue(maxColumnValue, &maxColumn)) {
-        JS_ReportErrorNumberASCII(
-            cx_, GetErrorMessage, nullptr, JSMSG_UNEXPECTED_TYPE,
-            "getPossibleBreakpoints' 'maxColumn'", "not a positive integer");
+        JS_ReportErrorNumberASCII(cx_, GetErrorMessage, nullptr,
+                                  JSMSG_UNEXPECTED_TYPE,
+                                  "getPossibleBreakpoints' 'maxColumn'",
+                                  "not a positive integer in valid range");
         return false;
       }
     }
@@ -1534,6 +1539,8 @@ static bool BytecodeIsEffectful(JSScript* script, size_t offset) {
     case JSOp::Ne:
     case JSOp::StrictEq:
     case JSOp::StrictNe:
+    case JSOp::StrictConstantEq:
+    case JSOp::StrictConstantNe:
     case JSOp::Lt:
     case JSOp::Le:
     case JSOp::Gt:
@@ -1697,15 +1704,6 @@ static bool BytecodeIsEffectful(JSScript* script, size_t offset) {
     case JSOp::GetRval:
     case JSOp::ThrowMsg:
     case JSOp::ForceInterpreter:
-#ifdef ENABLE_RECORD_TUPLE
-    case JSOp::InitRecord:
-    case JSOp::AddRecordProperty:
-    case JSOp::AddRecordSpread:
-    case JSOp::FinishRecord:
-    case JSOp::InitTuple:
-    case JSOp::AddTupleElement:
-    case JSOp::FinishTuple:
-#endif
       return false;
 
     case JSOp::InitAliasedLexical: {
@@ -2117,6 +2115,7 @@ struct DebuggerScript::SetBreakpointMatcher {
 
     if (!cx_->zone()->new_<Breakpoint>(dbg_, debuggerObject_, site, handler_)) {
       site->destroyIfEmpty(cx_->runtime()->gcContext());
+      ReportOutOfMemory(cx_);
       return false;
     }
     AddCellMemory(script, sizeof(Breakpoint), MemoryUse::Breakpoint);
@@ -2146,6 +2145,7 @@ struct DebuggerScript::SetBreakpointMatcher {
 
     if (!cx_->zone()->new_<Breakpoint>(dbg_, debuggerObject_, site, handler_)) {
       site->destroyIfEmpty(cx_->runtime()->gcContext());
+      ReportOutOfMemory(cx_);
       return false;
     }
     AddCellMemory(wasmInstance, sizeof(Breakpoint), MemoryUse::Breakpoint);

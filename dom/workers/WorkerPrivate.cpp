@@ -8,97 +8,9 @@
 
 #include <utility>
 
-#include "js/CallAndConstruct.h"  // JS_CallFunctionValue
-#include "js/CompilationAndEvaluation.h"
-#include "js/ContextOptions.h"
-#include "js/Exception.h"
-#include "js/friend/ErrorMessages.h"  // JSMSG_OUT_OF_MEMORY
-#include "js/LocaleSensitive.h"
-#include "js/MemoryMetrics.h"
-#include "js/SourceText.h"
 #include "MessageEventRunnable.h"
-#include "mozilla/AntiTrackingUtils.h"
-#include "mozilla/BasePrincipal.h"
-#include "mozilla/CycleCollectedJSContext.h"
-#include "mozilla/ExtensionPolicyService.h"
-#include "mozilla/Mutex.h"
-#include "mozilla/ProfilerLabels.h"
-#include "mozilla/Result.h"
-#include "mozilla/ScopeExit.h"
-#include "mozilla/StaticPrefs_browser.h"
-#include "mozilla/StaticPrefs_dom.h"
-#include "mozilla/dom/BrowsingContextGroup.h"
-#include "mozilla/dom/CallbackDebuggerNotification.h"
-#include "mozilla/dom/ClientManager.h"
-#include "mozilla/dom/ClientState.h"
-#include "mozilla/dom/ContentChild.h"
-#include "mozilla/dom/Console.h"
-#include "mozilla/dom/DocGroup.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/DOMTypes.h"
-#include "mozilla/dom/Event.h"
-#include "mozilla/dom/Exceptions.h"
-#include "mozilla/dom/FunctionBinding.h"
-#include "mozilla/dom/IndexedDatabaseManager.h"
-#include "mozilla/dom/MessageEvent.h"
-#include "mozilla/dom/MessageEventBinding.h"
-#include "mozilla/dom/MessagePort.h"
-#include "mozilla/dom/MessagePortBinding.h"
-#include "mozilla/dom/nsCSPContext.h"
-#include "mozilla/dom/nsCSPUtils.h"
-#include "mozilla/dom/Performance.h"
-#include "mozilla/dom/PerformanceStorageWorker.h"
-#include "mozilla/dom/PromiseDebugging.h"
-#include "mozilla/dom/ReferrerInfo.h"
-#include "mozilla/dom/RemoteWorkerChild.h"
-#include "mozilla/dom/RemoteWorkerNonLifeCycleOpControllerChild.h"
-#include "mozilla/dom/RemoteWorkerService.h"
-#include "mozilla/dom/RootedDictionary.h"
-#include "mozilla/dom/SimpleGlobalObject.h"
-#include "mozilla/dom/TimeoutHandler.h"
-#include "mozilla/dom/UseCounterMetrics.h"
-#include "mozilla/dom/WorkerBinding.h"
-#include "mozilla/dom/WorkerScope.h"
-#include "mozilla/dom/WorkerStatus.h"
-#include "mozilla/dom/WebTaskScheduler.h"
-#include "mozilla/dom/JSExecutionManager.h"
-#include "mozilla/dom/WindowContext.h"
-#include "mozilla/extensions/ExtensionBrowser.h"  // extensions::Create{AndDispatchInitWorkerContext,WorkerLoaded,WorkerDestroyed}Runnable
-#include "mozilla/extensions/WebExtensionPolicy.h"
-#include "mozilla/glean/GleanMetrics.h"
-#include "mozilla/ipc/BackgroundChild.h"
-#include "mozilla/ipc/PBackgroundChild.h"
-#include "mozilla/StorageAccess.h"
-#include "mozilla/StoragePrincipalHelper.h"
-#include "mozilla/Telemetry.h"
-#include "mozilla/ThreadEventQueue.h"
-#include "mozilla/ThreadSafety.h"
-#include "mozilla/ThrottledEventQueue.h"
-#include "nsCycleCollector.h"
-#include "nsGlobalWindowInner.h"
-#include "nsIDUtils.h"
-#include "nsNetUtil.h"
-#include "nsIFile.h"
-#include "nsIMemoryReporter.h"
-#include "nsIPermissionManager.h"
-#include "nsIProtocolHandler.h"
-#include "nsIScriptError.h"
-#include "nsIURI.h"
-#include "nsIURL.h"
-#include "nsIUUIDGenerator.h"
-#include "nsPrintfCString.h"
-#include "nsProxyRelease.h"
-#include "nsQueryObject.h"
-#include "nsRFPService.h"
-#include "nsSandboxFlags.h"
-#include "nsThreadUtils.h"
-#include "nsUTF8Utils.h"
-
 #include "RuntimeService.h"
 #include "ScriptLoader.h"
-#include "mozilla/dom/ServiceWorkerEvents.h"
-#include "mozilla/dom/ServiceWorkerManager.h"
-#include "mozilla/net/CookieJarSettings.h"
 #include "WorkerCSPEventListener.h"
 #include "WorkerDebugger.h"
 #include "WorkerDebuggerManager.h"
@@ -108,9 +20,102 @@
 #include "WorkerRef.h"
 #include "WorkerRunnable.h"
 #include "WorkerThread.h"
+#include "js/CallAndConstruct.h"  // JS_CallFunctionValue
+#include "js/CompilationAndEvaluation.h"
+#include "js/ContextOptions.h"
+#include "js/Exception.h"
+#include "js/LocaleSensitive.h"
+#include "js/MemoryMetrics.h"
+#include "js/SourceText.h"
+#include "js/friend/ErrorMessages.h"  // JSMSG_OUT_OF_MEMORY
+#include "mozilla/AntiTrackingUtils.h"
+#include "mozilla/BasePrincipal.h"
+#include "mozilla/CycleCollectedJSContext.h"
+#include "mozilla/ExtensionPolicyService.h"
+#include "mozilla/Mutex.h"
+#include "mozilla/ProfilerLabels.h"
+#include "mozilla/ProfilerMarkers.h"
+#include "mozilla/Result.h"
+#include "mozilla/ScopeExit.h"
+#include "mozilla/StaticPrefs_browser.h"
+#include "mozilla/StaticPrefs_dom.h"
+#include "mozilla/StorageAccess.h"
+#include "mozilla/StoragePrincipalHelper.h"
+#include "mozilla/ThreadEventQueue.h"
+#include "mozilla/ThreadSafety.h"
+#include "mozilla/ThrottledEventQueue.h"
+#include "mozilla/dom/BrowsingContextGroup.h"
+#include "mozilla/dom/CallbackDebuggerNotification.h"
+#include "mozilla/dom/ClientManager.h"
+#include "mozilla/dom/ClientState.h"
+#include "mozilla/dom/Console.h"
+#include "mozilla/dom/ContentChild.h"
+#include "mozilla/dom/DOMTypes.h"
+#include "mozilla/dom/DocGroup.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/DocumentInlines.h"
+#include "mozilla/dom/Event.h"
+#include "mozilla/dom/Exceptions.h"
+#include "mozilla/dom/FunctionBinding.h"
+#include "mozilla/dom/IndexedDatabaseManager.h"
+#include "mozilla/dom/JSExecutionManager.h"
+#include "mozilla/dom/MessageEvent.h"
+#include "mozilla/dom/MessageEventBinding.h"
+#include "mozilla/dom/MessagePort.h"
+#include "mozilla/dom/MessagePortBinding.h"
+#include "mozilla/dom/PRemoteWorkerDebuggerParent.h"
+#include "mozilla/dom/Performance.h"
+#include "mozilla/dom/PerformanceStorageWorker.h"
+#include "mozilla/dom/PolicyContainer.h"
+#include "mozilla/dom/PromiseDebugging.h"
+#include "mozilla/dom/ReferrerInfo.h"
+#include "mozilla/dom/RemoteWorkerChild.h"
+#include "mozilla/dom/RemoteWorkerDebuggerChild.h"
+#include "mozilla/dom/RemoteWorkerNonLifeCycleOpControllerChild.h"
+#include "mozilla/dom/RemoteWorkerService.h"
+#include "mozilla/dom/RootedDictionary.h"
+#include "mozilla/dom/ServiceWorkerEvents.h"
+#include "mozilla/dom/ServiceWorkerManager.h"
+#include "mozilla/dom/SimpleGlobalObject.h"
+#include "mozilla/dom/TimeoutHandler.h"
+#include "mozilla/dom/TimeoutManager.h"
+#include "mozilla/dom/UseCounterMetrics.h"
+#include "mozilla/dom/WebTaskScheduler.h"
+#include "mozilla/dom/WindowContext.h"
+#include "mozilla/dom/WorkerBinding.h"
+#include "mozilla/dom/WorkerScope.h"
+#include "mozilla/dom/WorkerStatus.h"
+#include "mozilla/dom/nsCSPContext.h"
+#include "mozilla/dom/nsCSPUtils.h"
+#include "mozilla/extensions/ExtensionBrowser.h"  // extensions::Create{AndDispatchInitWorkerContext,WorkerLoaded,WorkerDestroyed}Runnable
+#include "mozilla/extensions/WebExtensionPolicy.h"
+#include "mozilla/glean/DomUseCounterMetrics.h"
+#include "mozilla/ipc/BackgroundChild.h"
+#include "mozilla/ipc/PBackgroundChild.h"
+#include "mozilla/net/CookieJarSettings.h"
 #include "nsContentSecurityManager.h"
-
+#include "nsCycleCollector.h"
+#include "nsGlobalWindowInner.h"
+#include "nsIDUtils.h"
+#include "nsIEventTarget.h"
+#include "nsIFile.h"
+#include "nsIMemoryReporter.h"
+#include "nsIPermissionManager.h"
+#include "nsIProtocolHandler.h"
+#include "nsIScriptError.h"
+#include "nsIURI.h"
+#include "nsIURL.h"
+#include "nsIUUIDGenerator.h"
+#include "nsNetUtil.h"
+#include "nsPresContext.h"
+#include "nsPrintfCString.h"
+#include "nsProxyRelease.h"
+#include "nsQueryObject.h"
+#include "nsRFPService.h"
+#include "nsSandboxFlags.h"
 #include "nsThreadManager.h"
+#include "nsThreadUtils.h"
+#include "nsUTF8Utils.h"
 
 #ifdef XP_WIN
 #  undef PostMessage
@@ -535,6 +540,41 @@ class ChangeBackgroundStateRunnable final : public WorkerControlRunnable {
   }
 };
 
+class ChangePlaybackStateRunnable final : public WorkerControlRunnable {
+ public:
+  ChangePlaybackStateRunnable() = delete;
+  explicit ChangePlaybackStateRunnable(WorkerPrivate* aWorkerPrivate) = delete;
+  ChangePlaybackStateRunnable(WorkerPrivate* aWorkerPrivate,
+                              bool aIsPlayingAudio)
+      : WorkerControlRunnable("ChangePlaybackStateRunnable"),
+        mIsPlayingAudio(aIsPlayingAudio) {}
+
+ private:
+  virtual bool WorkerRun(JSContext* aCx,
+                         WorkerPrivate* aWorkerPrivate) override {
+    return aWorkerPrivate->ChangePlaybackStateInternal(mIsPlayingAudio);
+  }
+  bool mIsPlayingAudio = false;
+};
+
+class ChangeActivePeerConnectionsRunnable final : public WorkerControlRunnable {
+ public:
+  ChangeActivePeerConnectionsRunnable() = delete;
+  explicit ChangeActivePeerConnectionsRunnable(WorkerPrivate* aWorkerPrivate) =
+      delete;
+  ChangeActivePeerConnectionsRunnable(WorkerPrivate* aWorkerPrivate,
+                                      bool aHasPeerConnections)
+      : WorkerControlRunnable("ChangeActivePeerConnectionsRunnable"),
+        mConnections(aHasPeerConnections) {}
+
+ private:
+  virtual bool WorkerRun(JSContext* aCx,
+                         WorkerPrivate* aWorkerPrivate) override {
+    return aWorkerPrivate->ChangePeerConnectionsInternal(mConnections);
+  }
+  bool mConnections = false;
+};
+
 class PropagateStorageAccessPermissionGrantedRunnable final
     : public WorkerControlRunnable {
  public:
@@ -619,42 +659,6 @@ class ReportErrorToConsoleRunnable final : public WorkerParentThreadRunnable {
   const nsTArray<nsString> mParams;
   const mozilla::SourceLocation mLocation;
 };
-
-class RunExpiredTimoutsRunnable final : public WorkerThreadRunnable,
-                                        public nsITimerCallback {
- public:
-  NS_DECL_ISUPPORTS_INHERITED
-
-  explicit RunExpiredTimoutsRunnable(WorkerPrivate* aWorkerPrivate)
-      : WorkerThreadRunnable("RunExpiredTimoutsRunnable") {}
-
- private:
-  ~RunExpiredTimoutsRunnable() = default;
-
-  virtual bool PreDispatch(WorkerPrivate* aWorkerPrivate) override {
-    // Silence bad assertions.
-    return true;
-  }
-
-  virtual void PostDispatch(WorkerPrivate* aWorkerPrivate,
-                            bool aDispatchResult) override {
-    // Silence bad assertions.
-  }
-
-  // MOZ_CAN_RUN_SCRIPT_BOUNDARY until worker runnables are generally
-  // MOZ_CAN_RUN_SCRIPT.
-  MOZ_CAN_RUN_SCRIPT_BOUNDARY
-  virtual bool WorkerRun(JSContext* aCx,
-                         WorkerPrivate* aWorkerPrivate) override {
-    return aWorkerPrivate->RunExpiredTimeouts(aCx);
-  }
-
-  NS_IMETHOD
-  Notify(nsITimer* aTimer) override { return Run(); }
-};
-
-NS_IMPL_ISUPPORTS_INHERITED(RunExpiredTimoutsRunnable, WorkerThreadRunnable,
-                            nsITimerCallback)
 
 class DebuggerImmediateRunnable final : public WorkerThreadRunnable {
   RefPtr<dom::Function> mHandler;
@@ -885,6 +889,17 @@ class MemoryPressureRunnable final : public WorkerControlRunnable {
   }
 };
 
+class DisableRemoteDebuggerRunnable final : public WorkerControlRunnable {
+ public:
+  explicit DisableRemoteDebuggerRunnable(WorkerPrivate* aWorkerPrivate)
+      : WorkerControlRunnable("DisableRemoteDebuggerRunnable") {}
+
+  bool WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override {
+    aWorkerPrivate->DisableRemoteDebuggerOnWorkerThread();
+    return true;
+  }
+};
+
 #ifdef DEBUG
 static bool StartsWithExplicit(nsACString& s) {
   return StringBeginsWith(s, "explicit/"_ns);
@@ -1040,59 +1055,6 @@ class WorkerPrivate::EventTarget final : public nsISerialEventTarget {
 
  private:
   ~EventTarget() = default;
-};
-
-struct WorkerPrivate::TimeoutInfo {
-  TimeoutInfo()
-      : mId(0),
-        mNestingLevel(0),
-        mReason(Timeout::Reason::eTimeoutOrInterval),
-        mIsInterval(false),
-        mCanceled(false),
-        mOnChromeWorker(false) {
-    MOZ_COUNT_CTOR(mozilla::dom::WorkerPrivate::TimeoutInfo);
-  }
-
-  ~TimeoutInfo() { MOZ_COUNT_DTOR(mozilla::dom::WorkerPrivate::TimeoutInfo); }
-
-  bool operator==(const TimeoutInfo& aOther) const {
-    return mTargetTime == aOther.mTargetTime;
-  }
-
-  bool operator<(const TimeoutInfo& aOther) const {
-    return mTargetTime < aOther.mTargetTime;
-  }
-
-  void AccumulateNestingLevel(const uint32_t& aBaseLevel) {
-    if (aBaseLevel < StaticPrefs::dom_clamp_timeout_nesting_level_AtStartup()) {
-      mNestingLevel = aBaseLevel + 1;
-      return;
-    }
-    mNestingLevel = StaticPrefs::dom_clamp_timeout_nesting_level_AtStartup();
-  }
-
-  void CalculateTargetTime() {
-    auto target = mInterval;
-    // Don't clamp timeout for chrome workers
-    if (mNestingLevel >=
-            StaticPrefs::dom_clamp_timeout_nesting_level_AtStartup() &&
-        !mOnChromeWorker) {
-      target = TimeDuration::Max(
-          mInterval,
-          TimeDuration::FromMilliseconds(StaticPrefs::dom_min_timeout_value()));
-    }
-    mTargetTime = TimeStamp::Now() + target;
-  }
-
-  RefPtr<TimeoutHandler> mHandler;
-  mozilla::TimeStamp mTargetTime;
-  mozilla::TimeDuration mInterval;
-  int32_t mId;
-  uint32_t mNestingLevel;
-  Timeout::Reason mReason;
-  bool mIsInterval;
-  bool mCanceled;
-  bool mOnChromeWorker;
 };
 
 class WorkerJSContextStats final : public JS::RuntimeStats {
@@ -1434,19 +1396,20 @@ void WorkerPrivate::EvictFromBFCache() {
   runnable->Dispatch(this);
 }
 
-void WorkerPrivate::SetCsp(nsIContentSecurityPolicy* aCSP) {
+nsresult WorkerPrivate::SetCsp(nsIContentSecurityPolicy* aCSP) {
   AssertIsOnMainThread();
   if (!aCSP) {
-    return;
+    return NS_OK;
   }
   aCSP->EnsureEventTarget(mMainThreadEventTarget);
 
   mLoadInfo.mCSP = aCSP;
-  mLoadInfo.mCSPInfo = MakeUnique<CSPInfo>();
-  nsresult rv = CSPToCSPInfo(mLoadInfo.mCSP, mLoadInfo.mCSPInfo.get());
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    return;
+  auto ctx = WorkerCSPContext::CreateFromCSP(aCSP);
+  if (NS_WARN_IF(ctx.isErr())) {
+    return ctx.unwrapErr();
   }
+  mLoadInfo.mCSPContext = ctx.unwrap();
+  return NS_OK;
 }
 
 nsresult WorkerPrivate::SetCSPFromHeaderValues(
@@ -1509,46 +1472,32 @@ nsresult WorkerPrivate::SetCSPFromHeaderValues(
 
   mLoadInfo.mCSP = csp;
 
-  // Set evalAllowed, default value is set in GetAllowsEval
-  bool evalAllowed = false;
-  bool reportEvalViolations = false;
-  rv = csp->GetAllowsEval(&reportEvalViolations, &evalAllowed);
-  NS_ENSURE_SUCCESS(rv, rv);
-
-  mLoadInfo.mEvalAllowed = evalAllowed;
-  mLoadInfo.mReportEvalCSPViolations = reportEvalViolations;
-
-  // Set wasmEvalAllowed
-  bool wasmEvalAllowed = false;
-  bool reportWasmEvalViolations = false;
-  rv = csp->GetAllowsWasmEval(&reportWasmEvalViolations, &wasmEvalAllowed);
-  NS_ENSURE_SUCCESS(rv, rv);
-
-  // As for nsScriptSecurityManager::ContentSecurityPolicyPermitsJSAction,
-  // for MV2 extensions we have to allow wasm by default and report violations
-  // for historical reasons.
-  // TODO bug 1770909: remove this exception.
-  if (!wasmEvalAllowed && addonPolicy && addonPolicy->ManifestVersion() == 2) {
-    wasmEvalAllowed = true;
-    reportWasmEvalViolations = true;
+  auto ctx = WorkerCSPContext::CreateFromCSP(csp);
+  if (NS_WARN_IF(ctx.isErr())) {
+    return ctx.unwrapErr();
   }
-
-  mLoadInfo.mWasmEvalAllowed = wasmEvalAllowed;
-  mLoadInfo.mReportWasmEvalCSPViolations = reportWasmEvalViolations;
-
-  mLoadInfo.mCSPInfo = MakeUnique<CSPInfo>();
-  rv = CSPToCSPInfo(csp, mLoadInfo.mCSPInfo.get());
-  if (NS_WARN_IF(NS_FAILED(rv))) {
-    return rv;
-  }
+  mLoadInfo.mCSPContext = ctx.unwrap();
   return NS_OK;
+}
+
+bool WorkerPrivate::IsFrozenForWorkerThread() const {
+  auto data = mWorkerThreadAccessible.Access();
+  return data->mFrozen;
+}
+
+bool WorkerPrivate::IsFrozen() const {
+  AssertIsOnParentThread();
+  return mParentFrozen;
 }
 
 void WorkerPrivate::StoreCSPOnClient() {
   auto data = mWorkerThreadAccessible.Access();
   MOZ_ASSERT(data->mScope);
-  if (mLoadInfo.mCSPInfo) {
-    data->mScope->MutableClientSourceRef().SetCspInfo(*mLoadInfo.mCSPInfo);
+  if (mLoadInfo.mCSPContext) {
+    mozilla::ipc::PolicyContainerArgs policyContainerArgs;
+    policyContainerArgs.csp() = Some(mLoadInfo.mCSPContext->CSPInfo());
+    data->mScope->MutableClientSourceRef().SetPolicyContainerArgs(
+        policyContainerArgs);
   }
 }
 
@@ -1632,9 +1581,9 @@ nsresult WorkerPrivate::DispatchToParent(
     RefPtr<WorkerParentDebuggeeRunnable> debuggeeRunnable =
         runnable.forget().downcast<WorkerParentDebuggeeRunnable>();
     return DispatchDebuggeeToMainThread(debuggeeRunnable.forget(),
-                                        NS_DISPATCH_NORMAL);
+                                        NS_DISPATCH_FALLIBLE);
   }
-  return DispatchToMainThread(runnable.forget());
+  return DispatchToMainThread(runnable.forget(), NS_DISPATCH_FALLIBLE);
 }
 
 nsresult WorkerPrivate::DispatchLockHeld(
@@ -1655,7 +1604,11 @@ nsresult WorkerPrivate::DispatchLockHeld(
     return NS_ERROR_UNEXPECTED;
   }
 
-  if (runnable->IsDebuggeeRunnable() && !mDebuggerReady) {
+  // Postpone the debuggee runnable dispatching while remote debugger
+  // registration
+  if (runnable->IsDebuggeeRunnable() && !mDebuggerReady &&
+      !mRemoteDebuggerReady &&
+      (!mRemoteDebuggerRegistered && XRE_IsParentProcess())) {
     MOZ_RELEASE_ASSERT(!aSyncLoopTarget);
     mDelayedDebuggeeRunnables.AppendElement(runnable);
     return NS_OK;
@@ -1685,7 +1638,7 @@ nsresult WorkerPrivate::DispatchLockHeld(
         ("WorkerPrivate::DispatchLockHeld [%p] runnable %p dispatch to a "
          "SyncLoop(%p)",
          this, runnable.get(), aSyncLoopTarget));
-    rv = aSyncLoopTarget->Dispatch(runnable.forget(), NS_DISPATCH_NORMAL);
+    rv = aSyncLoopTarget->Dispatch(runnable.forget(), NS_DISPATCH_FALLIBLE);
   } else {
     // If mStatus is Pending, the WorkerPrivate initialization still can fail.
     // Append this WorkerThreadRunnable to WorkerPrivate::mPreStartRunnables,
@@ -1741,6 +1694,233 @@ void WorkerPrivate::DisableDebugger() {
 
   if (NS_FAILED(UnregisterWorkerDebugger(this))) {
     NS_WARNING("Failed to unregister worker debugger!");
+  }
+}
+
+void WorkerPrivate::BindRemoteWorkerDebuggerChild() {
+  AssertIsOnWorkerThread();
+  MOZ_ASSERT_DEBUG_OR_FUZZING(!mRemoteDebugger);
+
+  if (XRE_IsParentProcess()) {
+    return;
+  }
+
+  RefPtr<RemoteWorkerDebuggerChild> debugger =
+      MakeRefPtr<RemoteWorkerDebuggerChild>(this);
+  mDebuggerChildEp.Bind(debugger);
+  {
+    MutexAutoLock lock(mMutex);
+    MOZ_ASSERT_DEBUG_OR_FUZZING(!mRemoteDebugger);
+    mRemoteDebugger = std::move(debugger);
+    mDebuggerBindingCondVar.Notify();
+  }
+}
+
+void WorkerPrivate::CreateRemoteDebuggerEndpoints() {
+  AssertIsOnParentThread();
+
+  if (XRE_IsParentProcess()) {
+    return;
+  }
+
+  MutexAutoLock lock(mMutex);
+  MOZ_ASSERT_DEBUG_OR_FUZZING(!mRemoteDebugger &&
+                              !mDebuggerParentEp.IsValid() &&
+                              !mDebuggerChildEp.IsValid());
+
+  Unused << NS_WARN_IF(NS_FAILED(PRemoteWorkerDebugger::CreateEndpoints(
+      &mDebuggerParentEp, &mDebuggerChildEp)));
+}
+
+void WorkerPrivate::SetIsRemoteDebuggerRegistered(const bool& aRegistered) {
+  AssertIsOnWorkerThread();
+
+  if (XRE_IsParentProcess()) {
+    return;
+  }
+
+  if (aRegistered) {
+    MutexAutoLock lock(mMutex);
+    MOZ_ASSERT(mRemoteDebuggerRegistered != aRegistered);
+
+    mRemoteDebuggerRegistered = aRegistered;
+    bool debuggerRegistered = mDebuggerRegistered && mRemoteDebuggerRegistered;
+    if (mRemoteDebuggerReady && mDebuggerReady && debuggerRegistered) {
+      LOGV(
+          ("WorkerPrivate::SetIsRemoteDebuggerRegistered [%p] dispatching "
+           "the delayed debuggee runnables",
+           this));
+      // Dispatch all the delayed runnables without releasing the lock, to
+      // ensure that the order in which debuggee runnables execute is the same
+      // as the order in which they were originally dispatched.
+      auto pending = std::move(mDelayedDebuggeeRunnables);
+      for (uint32_t i = 0; i < pending.Length(); i++) {
+        RefPtr<WorkerRunnable> runnable = std::move(pending[i]);
+        Unused << NS_WARN_IF(
+            NS_FAILED(DispatchLockHeld(runnable.forget(), nullptr, lock)));
+      }
+      MOZ_RELEASE_ASSERT(mDelayedDebuggeeRunnables.IsEmpty());
+    }
+    mDebuggerBindingCondVar.Notify();
+    return;
+  }
+
+  RefPtr<RemoteWorkerDebuggerChild> unregisteredDebugger;
+  {
+    MutexAutoLock lock(mMutex);
+    // Can not call RemoteWorkerDebuggerChild::Close() with lock. It causes
+    // deadlock between mMutex and MessageChannel::mMonitor.
+    unregisteredDebugger = std::move(mRemoteDebugger);
+    // Force to set as unregistered, mRemoteDebuggerRegistered could be false
+    // here since Worker quickly shutdown or initialization fails in
+    // WorkerThreadPrimaryRunnable::Run().
+    mRemoteDebuggerRegistered = aRegistered;
+  }
+  if (unregisteredDebugger) {
+    unregisteredDebugger->Close();
+    unregisteredDebugger = nullptr;
+  }
+  {
+    MutexAutoLock lock(mMutex);
+    mDebuggerBindingCondVar.Notify();
+  }
+}
+
+void WorkerPrivate::SetIsRemoteDebuggerReady(const bool& aReady) {
+  AssertIsOnWorkerThread();
+  MutexAutoLock lock(mMutex);
+
+  if (XRE_IsParentProcess()) {
+    return;
+  }
+
+  if (mRemoteDebuggerReady == aReady) {
+    return;
+  }
+
+  bool debuggerRegistered = mDebuggerRegistered && mRemoteDebuggerRegistered;
+
+  if (!aReady && debuggerRegistered) {
+    // The debugger can only be marked as not ready during registration.
+    return;
+  }
+
+  mRemoteDebuggerReady = aReady;
+
+  if (mRemoteDebuggerReady && mDebuggerReady && debuggerRegistered) {
+    LOGV(
+        ("WorkerPrivate::SetIsRemoteDebuggerReady [%p] dispatching "
+         "the delayed debuggee runnables",
+         this));
+    // Dispatch all the delayed runnables without releasing the lock, to ensure
+    // that the order in which debuggee runnables execute is the same as the
+    // order in which they were originally dispatched.
+    auto pending = std::move(mDelayedDebuggeeRunnables);
+    for (uint32_t i = 0; i < pending.Length(); i++) {
+      RefPtr<WorkerRunnable> runnable = std::move(pending[i]);
+      Unused << NS_WARN_IF(
+          NS_FAILED(DispatchLockHeld(runnable.forget(), nullptr, lock)));
+    }
+    MOZ_RELEASE_ASSERT(mDelayedDebuggeeRunnables.IsEmpty());
+  }
+}
+
+void WorkerPrivate::SetIsQueued(const bool& aQueued) {
+  AssertIsOnParentThread();
+  mIsQueued = aQueued;
+}
+
+bool WorkerPrivate::IsQueued() const {
+  AssertIsOnParentThread();
+  return mIsQueued;
+}
+
+void WorkerPrivate::EnableRemoteDebugger() {
+  AssertIsOnParentThread();
+
+  // XXX Skip for ChromeWorker now, this should be removed after Devtool codes
+  // adapt to RemoteWorkerDebugger mechanism.
+  if (XRE_IsParentProcess()) {
+    return;
+  }
+
+  // Wait for RemoteWorkerDebuggerChild binding done in the worker thread.
+  mozilla::ipc::Endpoint<PRemoteWorkerDebuggerParent> parentEp;
+  {
+    MutexAutoLock lock(mMutex);
+    if (!mRemoteDebugger) {
+      mDebuggerBindingCondVar.Wait();
+    }
+    // If Worker Thread never run the event loop, i.e. JSContext initilaization
+    // fails, directly return for the cases. Because mRemoteDebugger is only
+    // created after initialization successfully, but mDebuggerBindingCondVar
+    // can get notified if the initialization fails.
+    if (!mRemoteDebugger) {
+      return;
+    }
+    parentEp = std::move(mDebuggerParentEp);
+  }
+
+  // Call IPC for RemoteWorkerDebuggerParent binding and registration.
+  RemoteWorkerDebuggerInfo info(
+      mIsChromeWorker, mWorkerKind, mScriptURL, WindowID(),
+      WrapNotNull(GetPrincipal()), IsServiceWorker() ? ServiceWorkerID() : 0,
+      Id(), mWorkerName,
+      GetParent() ? nsAutoString(GetParent()->Id()) : EmptyString());
+
+  MOZ_ASSERT_DEBUG_OR_FUZZING(parentEp.IsValid());
+  RemoteWorkerService::RegisterRemoteDebugger(std::move(info),
+                                              std::move(parentEp));
+  // Wait for register done
+  {
+    MutexAutoLock lock(mMutex);
+    if (!mRemoteDebuggerRegistered) {
+      mDebuggerBindingCondVar.Wait();
+    }
+    // Warning the case if the Worker shutdown before remote debugger
+    // registration down.
+    Unused << NS_WARN_IF(!mRemoteDebuggerRegistered);
+  }
+}
+
+void WorkerPrivate::DisableRemoteDebugger() {
+  AssertIsOnParentThread();
+
+  if (XRE_IsParentProcess()) {
+    return;
+  }
+
+  RefPtr<DisableRemoteDebuggerRunnable> r =
+      new DisableRemoteDebuggerRunnable(this);
+
+  if (r->Dispatch(this)) {
+    MutexAutoLock lock(mMutex);
+    if (mRemoteDebuggerRegistered) {
+      mDebuggerBindingCondVar.Wait();
+    }
+  }
+}
+
+void WorkerPrivate::DisableRemoteDebuggerOnWorkerThread(
+    const bool& aForShutdown) {
+  AssertIsOnWorkerThread();
+
+  if (XRE_IsParentProcess()) {
+    return;
+  }
+  RefPtr<RemoteWorkerDebuggerChild> remoteDebugger;
+  {
+    MutexAutoLock lock(mMutex);
+    remoteDebugger = mRemoteDebugger;
+  }
+  if (remoteDebugger) {
+    remoteDebugger->SendUnregister();
+  }
+
+  // Now notify the parent thread if it is blocked by waiting
+  // RemoteWorkerDebugger registration or unregsiteration.
+  if (aForShutdown) {
+    SetIsRemoteDebuggerRegistered(false);
   }
 }
 
@@ -1810,7 +1990,7 @@ nsresult WorkerPrivate::DispatchDebuggerRunnable(
       MOZ_ALWAYS_SUCCEEDS(timer->InitWithNamedFuncCallback(
           DebuggerInterruptTimerCallback, nullptr,
           DEBUGGER_RUNNABLE_INTERRUPT_AFTER_MS, nsITimer::TYPE_ONE_SHOT,
-          "dom:DebuggerInterruptTimer"));
+          "dom:DebuggerInterruptTimer"_ns));
     }
 
     // okay, we have our mutex back now, put the timer in place.
@@ -1969,6 +2149,8 @@ bool WorkerPrivate::Freeze(const nsPIDOMWindowInner* aWindow) {
     return true;
   }
 
+  // DisableRemoteDebugger();
+
   DisableDebugger();
 
   RefPtr<FreezeRunnable> runnable = new FreezeRunnable(this);
@@ -2011,10 +2193,15 @@ bool WorkerPrivate::Thaw(const nsPIDOMWindowInner* aWindow) {
     }
   }
 
+  // Create remote debugger endpoints here for child binding in ThawRunnable;
+  // CreateRemoteDebuggerEndpoints();
+  RefPtr<ThawRunnable> runnable = new ThawRunnable(this);
+  bool rv = runnable->Dispatch(this);
+  // EnableRemoteDebugger();
+
   EnableDebugger();
 
-  RefPtr<ThawRunnable> runnable = new ThawRunnable(this);
-  return runnable->Dispatch(this);
+  return rv;
 }
 
 void WorkerPrivate::ParentWindowPaused() {
@@ -2245,6 +2432,12 @@ void WorkerPrivate::OfflineStatusChangeEventInternal(bool aIsOffline) {
     return;
   }
 
+  if (ShouldResistFingerprinting(RFPTarget::NetworkConnection)) {
+    // We always report the worker as online if resistFingerprinting is
+    // enabled, regardless of the actual network status.
+    return;
+  }
+
   for (uint32_t index = 0; index < data->mChildWorkers.Length(); ++index) {
     data->mChildWorkers[index]->OfflineStatusChangeEvent(aIsOffline);
   }
@@ -2397,6 +2590,81 @@ void WorkerPrivate::UpdateOverridenLoadGroup(nsILoadGroup* aBaseLoadGroup) {
   mLoadInfo.mInterfaceRequestor->MaybeAddBrowserChild(aBaseLoadGroup);
 }
 
+void WorkerPrivate::UpdateIsOnContentBlockingAllowList(
+    bool aOnContentBlockingAllowList) {
+  AssertIsOnWorkerThread();
+  MOZ_DIAGNOSTIC_ASSERT(IsServiceWorker());
+
+  RefPtr<StrongWorkerRef> strongRef = StrongWorkerRef::Create(
+      this, "WorkerPrivate::UpdateIsOnContentBlockingAllowList");
+  if (!strongRef) {
+    return;
+  }
+  RefPtr<ThreadSafeWorkerRef> ref = new ThreadSafeWorkerRef(strongRef);
+  DispatchToMainThread(NS_NewRunnableFunction(
+      "WorkerPrivate::UpdateIsOnContentBlockingAllowList",
+      [ref = std::move(ref), aOnContentBlockingAllowList] {
+        ref->Private()
+            ->mLoadInfo.mCookieJarSettingsArgs.isOnContentBlockingAllowList() =
+            aOnContentBlockingAllowList;
+
+        nsCOMPtr<nsICookieJarSettings> workerCookieJarSettings;
+        net::CookieJarSettings::Deserialize(
+            ref->Private()->mLoadInfo.mCookieJarSettingsArgs,
+            getter_AddRefs(workerCookieJarSettings));
+        bool shouldResistFingerprinting =
+            nsContentUtils::ShouldResistFingerprinting_dangerous(
+                ref->Private()->mLoadInfo.mPrincipal,
+                "Service Workers exist outside a Document or Channel; as a "
+                "property of the domain (and origin attributes). We don't have "
+                "a "
+                "CookieJarSettings to perform the *nested check*, but we can "
+                "rely "
+                "on the FPI/dFPI partition key check. The WorkerPrivate's "
+                "ShouldResistFingerprinting function for the ServiceWorker "
+                "depends "
+                "on this boolean and will also consider an explicit RFPTarget.",
+                RFPTarget::IsAlwaysEnabledForPrecompute) &&
+            !nsContentUtils::ETPSaysShouldNotResistFingerprinting(
+                workerCookieJarSettings, false);
+
+        ref->Private()
+            ->mLoadInfo.mCookieJarSettingsArgs.shouldResistFingerprinting() =
+            shouldResistFingerprinting;
+        ref->Private()->mLoadInfo.mShouldResistFingerprinting =
+            shouldResistFingerprinting;
+      }));
+
+  /* From:
+    https://searchfox.org/mozilla-central/rev/964b8aa226c68bbf83c9ffc38984804734bb0de2/js/public/RealmOptions.h#316-318
+    > RealmCreationOptions specify fundamental realm characteristics that must
+    be specified when the realm is created, that can't be changed after the
+    realm is created.
+  */
+  /*
+  nsCString locale;
+  if (aEnabled) {
+    locale = nsRFPService::GetSpoofedJSLocale();
+  }
+
+  MutexAutoLock lock(mMutex);
+  mJSSettings.chromeRealmOptions.creationOptions().setForceUTC(aEnabled);
+  mJSSettings.chromeRealmOptions.creationOptions().setAlwaysUseFdlibm(aEnabled);
+  if (aEnabled) {
+    mJSSettings.chromeRealmOptions.creationOptions().setLocaleCopyZ(
+        locale.get());
+  }
+
+  mJSSettings.contentRealmOptions.creationOptions().setForceUTC(aEnabled);
+  mJSSettings.contentRealmOptions.creationOptions().setAlwaysUseFdlibm(
+      aEnabled);
+  if (aEnabled) {
+    mJSSettings.contentRealmOptions.creationOptions().setLocaleCopyZ(
+        locale.get());
+  }
+  */
+}
+
 bool WorkerPrivate::IsOnParentThread() const {
   if (GetParent()) {
     return GetParent()->IsOnWorkerThread();
@@ -2443,12 +2711,8 @@ WorkerPrivate::WorkerThreadAccessible::WorkerThreadAccessible(
       mDebuggerEventLoopLevel(0),
       mNonblockingCCBackgroundActorCount(0),
       mErrorHandlerRecursionCount(0),
-      mNextTimeoutId(1),
-      mCurrentTimerNestingLevel(0),
       mFrozen(false),
       mDebuggerInterruptRequested(false),
-      mTimerRunning(false),
-      mRunningExpiredTimeouts(false),
       mPeriodicGCTimerRunning(false),
       mIdleGCTimerRunning(false),
       mOnLine(aParent ? aParent->OnLine() : !NS_IsOffline()),
@@ -2517,6 +2781,13 @@ WorkerPrivate::WorkerPrivate(
       mWorkerHybridEventTarget(
           new WorkerEventTarget(this, WorkerEventTarget::Behavior::Hybrid)),
       mChildEp(std::move(aChildEp)),
+      mRemoteDebuggerRegistered(false),
+      mRemoteDebuggerReady(true),
+      mIsQueued(false),
+      mDebuggerBindingCondVar(mMutex,
+                              "WorkerPrivate RemoteDebuggerBindingCondVar"),
+      mWorkerDebuggerEventTarget(new WorkerEventTarget(
+          this, WorkerEventTarget::Behavior::DebuggerOnly)),
       mParentStatus(Pending),
       mStatus(Pending),
       mCreationTimeStamp(TimeStamp::Now()),
@@ -2542,7 +2813,8 @@ WorkerPrivate::WorkerPrivate(
       mAgentClusterOpenerPolicy(aAgentClusterOpenerPolicy),
       mIsPrivilegedAddonGlobal(false),
       mTopLevelWorkerFinishedRunnableCount(0),
-      mWorkerFinishedRunnableCount(0) {
+      mWorkerFinishedRunnableCount(0),
+      mFontVisibility(ComputeFontVisibility()) {
   LOG(WorkerLog(), ("WorkerPrivate::WorkerPrivate [%p]", this));
   MOZ_ASSERT_IF(!IsDedicatedWorker(), NS_IsMainThread());
 
@@ -2565,6 +2837,13 @@ WorkerPrivate::WorkerPrivate(
     if (aParent->IsRunningInBackground()) {
       mIsInBackground = true;
     }
+    if (aParent->IsPlayingAudio()) {
+      mIsPlayingAudio = true;
+    }
+
+    if (aParent->HasActivePeerConnections()) {
+      mHasActivePeerConnections = true;
+    }
 
     mIsPrivilegedAddonGlobal = aParent->mIsPrivilegedAddonGlobal;
   } else {
@@ -2580,12 +2859,12 @@ WorkerPrivate::WorkerPrivate(
           chromeRealmOptions, UsesSystemPrincipal(), mIsSecureContext,
           ShouldResistFingerprinting(RFPTarget::JSDateTimeUTC),
           ShouldResistFingerprinting(RFPTarget::JSMathFdlibm),
-          ShouldResistFingerprinting(RFPTarget::JSLocale));
+          ShouldResistFingerprinting(RFPTarget::JSLocale), ""_ns, u""_ns);
       xpc::InitGlobalObjectOptions(
           contentRealmOptions, UsesSystemPrincipal(), mIsSecureContext,
           ShouldResistFingerprinting(RFPTarget::JSDateTimeUTC),
           ShouldResistFingerprinting(RFPTarget::JSMathFdlibm),
-          ShouldResistFingerprinting(RFPTarget::JSLocale));
+          ShouldResistFingerprinting(RFPTarget::JSLocale), ""_ns, u""_ns);
 
       // Check if it's a privileged addon executing in order to allow access
       // to SharedArrayBuffer
@@ -2629,17 +2908,29 @@ WorkerPrivate::WorkerPrivate(
 
     // Our parent can get suspended after it initiates the async creation
     // of a new worker thread.  In this case suspend the new worker as well.
-    if (mLoadInfo.mWindow && mLoadInfo.mWindow->IsSuspended()) {
+    if (mLoadInfo.mWindow &&
+        nsGlobalWindowInner::Cast(mLoadInfo.mWindow)->IsSuspended()) {
       ParentWindowPaused();
     }
 
-    if (mLoadInfo.mWindow && mLoadInfo.mWindow->IsFrozen()) {
+    if (mLoadInfo.mWindow &&
+        nsGlobalWindowInner::Cast(mLoadInfo.mWindow)->IsFrozen()) {
       Freeze(mLoadInfo.mWindow);
     }
 
     if (mLoadInfo.mWindow && mLoadInfo.mWindow->GetOuterWindow() &&
         mLoadInfo.mWindow->GetOuterWindow()->IsBackground()) {
       mIsInBackground = true;
+    }
+
+    if (mLoadInfo.mWindow &&
+        nsGlobalWindowInner::Cast(mLoadInfo.mWindow)->IsPlayingAudio()) {
+      SetIsPlayingAudio(true);
+    }
+
+    if (mLoadInfo.mWindow && nsGlobalWindowInner::Cast(mLoadInfo.mWindow)
+                                 ->HasActivePeerConnections()) {
+      SetActivePeerConnections(true);
     }
   }
 
@@ -2684,6 +2975,8 @@ WorkerPrivate::WorkerPrivate(
 WorkerPrivate::~WorkerPrivate() {
   MOZ_DIAGNOSTIC_ASSERT(mTopLevelWorkerFinishedRunnableCount == 0);
   MOZ_DIAGNOSTIC_ASSERT(mWorkerFinishedRunnableCount == 0);
+
+  mWorkerDebuggerEventTarget->ForgetWorkerPrivate(this);
 
   mWorkerControlEventTarget->ForgetWorkerPrivate(this);
 
@@ -2837,6 +3130,10 @@ already_AddRefed<WorkerPrivate> WorkerPrivate::Constructor(
 
   worker->mDefaultLocale = std::move(defaultLocale);
 
+  // Create remote debugger endpoint here for child binding in
+  // WorkerThreadPrimaryRunnable
+  // worker->CreateRemoteDebuggerEndpoints();
+
   if (!runtimeService->RegisterWorker(*worker)) {
     aRv.Throw(NS_ERROR_UNEXPECTED);
     return nullptr;
@@ -2847,6 +3144,13 @@ already_AddRefed<WorkerPrivate> WorkerPrivate::Constructor(
   // ClearSelfAndParentEventTargetRef().
   worker->mSelfRef = worker;
   worker->mParentRef = MakeRefPtr<WorkerParentRef>(worker);
+
+  // Enable remote worker debugger when the worker is really scheduled.
+  /*
+  if (!worker->mIsQueued) {
+    worker->EnableRemoteDebugger();
+  }
+  */
 
   worker->EnableDebugger();
 
@@ -2897,6 +3201,29 @@ void WorkerPrivate::SetIsRunningInForeground() {
   LOG(WorkerLog(), ("SetIsRunningInForeground [%p]", this));
 }
 
+void WorkerPrivate::SetIsPlayingAudio(bool aIsPlayingAudio) {
+  AssertIsOnParentThread();
+
+  RefPtr<ChangePlaybackStateRunnable> runnable =
+      new ChangePlaybackStateRunnable(this, aIsPlayingAudio);
+  runnable->Dispatch(this);
+
+  AUTO_PROFILER_MARKER_UNTYPED("WorkerPrivate::SetIsPlayingAudio", DOM, {});
+  LOG(WorkerLog(), ("SetIsPlayingAudio [%p]", this));
+}
+
+void WorkerPrivate::SetActivePeerConnections(bool aHasPeerConnections) {
+  AssertIsOnParentThread();
+
+  RefPtr<ChangeActivePeerConnectionsRunnable> runnable =
+      new ChangeActivePeerConnectionsRunnable(this, aHasPeerConnections);
+  runnable->Dispatch(this);
+
+  AUTO_PROFILER_MARKER_UNTYPED("WorkerPrivate::SetActivePeerConnections", DOM,
+                               {});
+  LOG(WorkerLog(), ("SetActivePeerConnections [%p]", this));
+}
+
 nsresult WorkerPrivate::SetIsDebuggerReady(bool aReady) {
   AssertIsOnMainThread();
   MutexAutoLock lock(mMutex);
@@ -2912,7 +3239,10 @@ nsresult WorkerPrivate::SetIsDebuggerReady(bool aReady) {
 
   mDebuggerReady = aReady;
 
-  if (aReady && mDebuggerRegistered) {
+  bool debuggerRegistered = mDebuggerRegistered && (mRemoteDebuggerRegistered ||
+                                                    XRE_IsParentProcess());
+
+  if (aReady && debuggerRegistered) {
     // Dispatch all the delayed runnables without releasing the lock, to ensure
     // that the order in which debuggee runnables execute is the same as the
     // order in which they were originally dispatched.
@@ -3006,6 +3336,7 @@ nsresult WorkerPrivate::GetLoadInfo(
         aParent->GetOverriddenFingerprintingSettings();
     loadInfo.mParentController = aParent->GlobalScope()->GetController();
     loadInfo.mWatchedByDevTools = aParent->IsWatchedByDevTools();
+    loadInfo.mIsOn3PCBExceptionList = aParent->IsOn3PCBExceptionList();
   } else {
     AssertIsOnMainThread();
 
@@ -3153,6 +3484,7 @@ nsresult WorkerPrivate::GetLoadInfo(
               RFPTarget::IsAlwaysEnabledForPrecompute);
       loadInfo.mOverriddenFingerprintingSettings =
           document->GetOverriddenFingerprintingSettings();
+      loadInfo.mIsOn3PCBExceptionList = document->IsOn3PCBExceptionList();
 
       // This is an hack to deny the storage-access-permission for workers of
       // sub-iframes.
@@ -3225,6 +3557,7 @@ nsresult WorkerPrivate::GetLoadInfo(
 
       loadInfo.mOriginAttributes = OriginAttributes();
       loadInfo.mIsThirdPartyContext = false;
+      loadInfo.mIsOn3PCBExceptionList = false;
     }
 
     MOZ_ASSERT(loadInfo.mLoadingPrincipal);
@@ -3516,8 +3849,9 @@ void WorkerPrivate::DoRunLoop(JSContext* aCx) {
       if (data->mScope) {
         data->mScope->NoteTerminating();
         data->mScope->DisconnectGlobalTeardownObservers();
-        if (data->mScope->GetExistingScheduler()) {
-          data->mScope->GetExistingScheduler()->Disconnect();
+        if (WebTaskScheduler* scheduler =
+                data->mScope->GetExistingScheduler()) {
+          scheduler->Disconnect();
         }
       }
     }
@@ -3553,6 +3887,8 @@ void WorkerPrivate::DoRunLoop(JSContext* aCx) {
         // Flush uncaught rejections immediately, without
         // waiting for a next tick.
         PromiseDebugging::FlushUncaughtRejections();
+
+        // DisableRemoteDebuggerOnWorkerThread(true /*aForShutdown*/);
 
         ShutdownGCTimers();
 
@@ -3712,14 +4048,15 @@ nsISerialEventTarget* WorkerPrivate::MainThreadEventTargetForMessaging() {
   return mMainThreadEventTargetForMessaging;
 }
 
-nsresult WorkerPrivate::DispatchToMainThreadForMessaging(nsIRunnable* aRunnable,
-                                                         uint32_t aFlags) {
+nsresult WorkerPrivate::DispatchToMainThreadForMessaging(
+    nsIRunnable* aRunnable, nsIEventTarget::DispatchFlags aFlags) {
   nsCOMPtr<nsIRunnable> r = aRunnable;
   return DispatchToMainThreadForMessaging(r.forget(), aFlags);
 }
 
 nsresult WorkerPrivate::DispatchToMainThreadForMessaging(
-    already_AddRefed<nsIRunnable> aRunnable, uint32_t aFlags) {
+    already_AddRefed<nsIRunnable> aRunnable,
+    nsIEventTarget::DispatchFlags aFlags) {
   return mMainThreadEventTargetForMessaging->Dispatch(std::move(aRunnable),
                                                       aFlags);
 }
@@ -3728,19 +4065,21 @@ nsISerialEventTarget* WorkerPrivate::MainThreadEventTarget() {
   return mMainThreadEventTarget;
 }
 
-nsresult WorkerPrivate::DispatchToMainThread(nsIRunnable* aRunnable,
-                                             uint32_t aFlags) {
+nsresult WorkerPrivate::DispatchToMainThread(
+    nsIRunnable* aRunnable, nsIEventTarget::DispatchFlags aFlags) {
   nsCOMPtr<nsIRunnable> r = aRunnable;
   return DispatchToMainThread(r.forget(), aFlags);
 }
 
 nsresult WorkerPrivate::DispatchToMainThread(
-    already_AddRefed<nsIRunnable> aRunnable, uint32_t aFlags) {
+    already_AddRefed<nsIRunnable> aRunnable,
+    nsIEventTarget::DispatchFlags aFlags) {
   return mMainThreadEventTarget->Dispatch(std::move(aRunnable), aFlags);
 }
 
 nsresult WorkerPrivate::DispatchDebuggeeToMainThread(
-    already_AddRefed<WorkerRunnable> aRunnable, uint32_t aFlags) {
+    already_AddRefed<WorkerRunnable> aRunnable,
+    nsIEventTarget::DispatchFlags aFlags) {
   RefPtr<WorkerRunnable> debuggeeRunnable = std::move(aRunnable);
   MOZ_ASSERT_DEBUG_OR_FUZZING(debuggeeRunnable->IsDebuggeeRunnable());
   return mMainThreadDebuggeeEventTarget->Dispatch(debuggeeRunnable.forget(),
@@ -3866,7 +4205,7 @@ void WorkerPrivate::ScheduleTimeSliceExpiration(uint32_t aDelay) {
   // used for control events.
   MOZ_ALWAYS_SUCCEEDS(data->mTSTimer->InitWithNamedFuncCallback(
       [](nsITimer* Timer, void* aClosure) { return; }, nullptr, aDelay,
-      nsITimer::TYPE_ONE_SHOT, "TimeSliceExpirationTimer"));
+      nsITimer::TYPE_ONE_SHOT, "TimeSliceExpirationTimer"_ns));
 }
 
 void WorkerPrivate::CancelTimeSliceExpiration() {
@@ -3971,14 +4310,14 @@ void WorkerPrivate::SetGCTimerMode(GCTimerMode aMode) {
   uint32_t delay = 0;
   int16_t type = nsITimer::TYPE_ONE_SHOT;
   nsTimerCallbackFunc callback = nullptr;
-  const char* name = nullptr;
+  nsCString name;
   nsITimer* timer = nullptr;
 
   if (aMode == PeriodicTimer) {
     delay = PERIODIC_GC_TIMER_DELAY_SEC * 1000;
     type = nsITimer::TYPE_REPEATING_SLACK;
     callback = PeriodicGCTimerCallback;
-    name = "dom::PeriodicGCTimerCallback";
+    name.AssignLiteral("dom::PeriodicGCTimerCallback");
     timer = data->mPeriodicGCTimer;
     data->mPeriodicGCTimerRunning = true;
     LOG(WorkerLog(), ("Worker %p scheduled periodic GC timer\n", this));
@@ -3986,7 +4325,7 @@ void WorkerPrivate::SetGCTimerMode(GCTimerMode aMode) {
     delay = IDLE_GC_TIMER_DELAY_SEC * 1000;
     type = nsITimer::TYPE_ONE_SHOT;
     callback = IdleGCTimerCallback;
-    name = "dom::IdleGCTimerCallback";
+    name.AssignLiteral("dom::IdleGCTimerCallback");
     timer = data->mIdleGCTimer;
     data->mIdleGCTimerRunning = true;
     LOG(WorkerLog(), ("Worker %p scheduled idle GC timer\n", this));
@@ -4157,6 +4496,10 @@ void WorkerPrivate::ScheduleDeletion(WorkerRanOrNot aRanOrNot) {
     Unused << NS_WARN_IF(NS_HasPendingEvents(currentThread));
   }
 #endif
+
+  // Force to set mRemoteDebuggerRegistered as false and notify if the Worker is
+  // waiting for the registration done.
+  SetIsRemoteDebuggerRegistered(false);
 
   if (WorkerPrivate* parent = GetParent()) {
     RefPtr<WorkerFinishedRunnable> runnable =
@@ -4398,13 +4741,29 @@ bool WorkerPrivate::FreezeInternal() {
   for (uint32_t index = 0; index < data->mChildWorkers.Length(); index++) {
     data->mChildWorkers[index]->Freeze(nullptr);
   }
+  auto* timeoutManager =
+      data->mScope ? data->mScope->GetTimeoutManager() : nullptr;
+  if (timeoutManager) {
+    timeoutManager->Suspend();
+  }
 
   return true;
+}
+
+bool WorkerPrivate::HasActiveWorkerRefs() {
+  auto data = mWorkerThreadAccessible.Access();
+  auto* timeoutManager =
+      data->mScope ? data->mScope->GetTimeoutManager() : nullptr;
+  return !data->mChildWorkers.IsEmpty() ||
+         (timeoutManager && timeoutManager->HasTimeouts()) ||
+         !data->mWorkerRefs.IsEmpty();
 }
 
 bool WorkerPrivate::ThawInternal() {
   auto data = mWorkerThreadAccessible.Access();
   NS_ASSERTION(data->mFrozen, "Not yet frozen!");
+
+  // BindRemoteWorkerDebuggerChild();
 
   for (uint32_t index = 0; index < data->mChildWorkers.Length(); index++) {
     data->mChildWorkers[index]->Thaw(nullptr);
@@ -4417,6 +4776,12 @@ bool WorkerPrivate::ThawInternal() {
     data->mScope->MutableClientSourceRef().Thaw();
   }
 
+  auto* timeoutManager =
+      data->mScope ? data->mScope->GetTimeoutManager() : nullptr;
+  if (timeoutManager) {
+    timeoutManager->Resume();
+  }
+
   return true;
 }
 
@@ -4424,12 +4789,42 @@ bool WorkerPrivate::ChangeBackgroundStateInternal(bool aIsBackground) {
   AssertIsOnWorkerThread();
   mIsInBackground = aIsBackground;
   auto data = mWorkerThreadAccessible.Access();
+  if (StaticPrefs::dom_workers_throttling_enabled_AtStartup()) {
+    auto* timeoutManager =
+        data->mScope ? data->mScope->GetTimeoutManager() : nullptr;
+    if (timeoutManager) {
+      timeoutManager->UpdateBackgroundState();
+    }
+  }
+
   for (uint32_t index = 0; index < data->mChildWorkers.Length(); index++) {
     if (aIsBackground) {
       data->mChildWorkers[index]->SetIsRunningInBackground();
     } else {
       data->mChildWorkers[index]->SetIsRunningInForeground();
     }
+  }
+  return true;
+}
+
+bool WorkerPrivate::ChangePlaybackStateInternal(bool aIsPlayingAudio) {
+  AssertIsOnWorkerThread();
+  mIsPlayingAudio = aIsPlayingAudio;
+  auto data = mWorkerThreadAccessible.Access();
+
+  for (uint32_t index = 0; index < data->mChildWorkers.Length(); index++) {
+    data->mChildWorkers[index]->SetIsPlayingAudio(aIsPlayingAudio);
+  }
+  return true;
+}
+
+bool WorkerPrivate::ChangePeerConnectionsInternal(bool aHasPeerConnections) {
+  AssertIsOnWorkerThread();
+  mHasActivePeerConnections = aHasPeerConnections;
+  auto data = mWorkerThreadAccessible.Access();
+
+  for (uint32_t index = 0; index < data->mChildWorkers.Length(); index++) {
+    data->mChildWorkers[index]->SetActivePeerConnections(aHasPeerConnections);
   }
   return true;
 }
@@ -4452,16 +4847,25 @@ void WorkerPrivate::PropagateStorageAccessPermissionGrantedInternal() {
 
 void WorkerPrivate::TraverseTimeouts(nsCycleCollectionTraversalCallback& cb) {
   auto data = mWorkerThreadAccessible.Access();
-  for (uint32_t i = 0; i < data->mTimeouts.Length(); ++i) {
-    // TODO(erahm): No idea what's going on here.
-    TimeoutInfo* tmp = data->mTimeouts[i].get();
-    NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mHandler)
+  auto* timeoutManager =
+      data->mScope ? data->mScope->GetTimeoutManager() : nullptr;
+  if (timeoutManager) {
+    timeoutManager->ForEachUnorderedTimeout([&cb](Timeout* timeout) {
+      cb.NoteNativeChild(timeout, NS_CYCLE_COLLECTION_PARTICIPANT(Timeout));
+    });
   }
 }
 
 void WorkerPrivate::UnlinkTimeouts() {
   auto data = mWorkerThreadAccessible.Access();
-  data->mTimeouts.Clear();
+  auto* timeoutManager =
+      data->mScope ? data->mScope->GetTimeoutManager() : nullptr;
+  if (timeoutManager) {
+    timeoutManager->ClearAllTimeouts();
+    if (!timeoutManager->HasTimeouts()) {
+      UpdateCCFlag(CCFlag::EligibleForTimeout);
+    }
+  }
 }
 
 bool WorkerPrivate::AddChildWorker(WorkerPrivate& aChildWorker) {
@@ -4676,11 +5080,15 @@ void WorkerPrivate::UpdateCCFlag(const CCFlag aFlag) {
       break;
     }
     case CCFlag::EligibleForTimeout: {
-      MOZ_ASSERT(data->mTimeouts.IsEmpty());
+      auto* timeoutManager =
+          data->mScope ? data->mScope->GetTimeoutManager() : nullptr;
+      MOZ_ASSERT(timeoutManager && !timeoutManager->HasTimeouts());
       break;
     }
     case CCFlag::IneligibleForTimeout: {
-      MOZ_ASSERT(!data->mTimeouts.IsEmpty());
+      auto* timeoutManager =
+          data->mScope ? data->mScope->GetTimeoutManager() : nullptr;
+      MOZ_ASSERT(!timeoutManager || timeoutManager->HasTimeouts());
       break;
     }
     case CCFlag::CheckBackgroundActors: {
@@ -4709,8 +5117,15 @@ void WorkerPrivate::UpdateCCFlag(const CCFlag aFlag) {
     return totalCount > nonblockingActorCount;
   };
 
-  bool eligibleForCC = data->mChildWorkers.IsEmpty() &&
-                       data->mTimeouts.IsEmpty() &&
+  auto* timeoutManager =
+      data->mScope ? data->mScope->GetTimeoutManager() : nullptr;
+
+  bool noTimeouts{true};
+  if (timeoutManager) {
+    noTimeouts = !timeoutManager->HasTimeouts();
+  }
+
+  bool eligibleForCC = data->mChildWorkers.IsEmpty() && noTimeouts &&
                        !data->mNumWorkerRefsPreventingShutdownStart;
 
   // Only checking BackgroundActors when no strong WorkerRef, ChildWorker, and
@@ -4759,42 +5174,16 @@ bool WorkerPrivate::IsEligibleForCC() {
 void WorkerPrivate::CancelAllTimeouts() {
   auto data = mWorkerThreadAccessible.Access();
 
-  LOG(TimeoutsLog(), ("Worker %p CancelAllTimeouts.\n", this));
-
-  if (data->mTimerRunning) {
-    NS_ASSERTION(data->mTimer && data->mTimerRunnable, "Huh?!");
-    NS_ASSERTION(!data->mTimeouts.IsEmpty(), "Huh?!");
-
-    if (NS_FAILED(data->mTimer->Cancel())) {
-      NS_WARNING("Failed to cancel timer!");
-    }
-
-    for (uint32_t index = 0; index < data->mTimeouts.Length(); index++) {
-      data->mTimeouts[index]->mCanceled = true;
-    }
-
-    // If mRunningExpiredTimeouts, then the fact that they are all canceled now
-    // means that the currently executing RunExpiredTimeouts will deal with
-    // them.  Otherwise, we need to clean them up ourselves.
-    if (!data->mRunningExpiredTimeouts) {
-      data->mTimeouts.Clear();
+  auto* timeoutManager =
+      data->mScope ? data->mScope->GetTimeoutManager() : nullptr;
+  if (timeoutManager) {
+    timeoutManager->ClearAllTimeouts();
+    if (!timeoutManager->HasTimeouts()) {
       UpdateCCFlag(CCFlag::EligibleForTimeout);
     }
-
-    // Set mTimerRunning false even if mRunningExpiredTimeouts is true, so that
-    // if we get reentered under this same RunExpiredTimeouts call we don't
-    // assert above that !mTimeouts().IsEmpty(), because that's clearly false
-    // now.
-    data->mTimerRunning = false;
   }
-#ifdef DEBUG
-  else if (!data->mRunningExpiredTimeouts) {
-    NS_ASSERTION(data->mTimeouts.IsEmpty(), "Huh?!");
-  }
-#endif
 
-  data->mTimer = nullptr;
-  data->mTimerRunnable = nullptr;
+  LOG(TimeoutsLog(), ("Worker %p CancelAllTimeouts.\n", this));
 }
 
 already_AddRefed<nsISerialEventTarget> WorkerPrivate::CreateNewSyncLoop(
@@ -5254,7 +5643,19 @@ void WorkerPrivate::LeaveDebuggerEventLoop() {
 }
 
 void WorkerPrivate::PostMessageToDebugger(const nsAString& aMessage) {
+  AssertIsOnWorkerThread();
+
   mDebugger->PostMessageToDebugger(aMessage);
+  RefPtr<RemoteWorkerDebuggerChild> remoteDebugger;
+  {
+    MutexAutoLock lock(mMutex);
+    if (!mRemoteDebugger) {
+      return;
+    }
+    remoteDebugger = mRemoteDebugger;
+  }
+  MOZ_ASSERT_DEBUG_OR_FUZZING(remoteDebugger);
+  Unused << remoteDebugger->SendPostMessageToDebugger(nsAutoString(aMessage));
 }
 
 void WorkerPrivate::SetDebuggerImmediate(dom::Function& aHandler,
@@ -5271,7 +5672,42 @@ void WorkerPrivate::SetDebuggerImmediate(dom::Function& aHandler,
 void WorkerPrivate::ReportErrorToDebugger(const nsACString& aFilename,
                                           uint32_t aLineno,
                                           const nsAString& aMessage) {
+  AssertIsOnWorkerThread();
   mDebugger->ReportErrorToDebugger(aFilename, aLineno, aMessage);
+  RefPtr<RemoteWorkerDebuggerChild> remoteDebugger;
+  {
+    MutexAutoLock lock(mMutex);
+    if (!mRemoteDebugger) {
+      return;
+    }
+    remoteDebugger = mRemoteDebugger;
+  }
+  MOZ_ASSERT_DEBUG_OR_FUZZING(remoteDebugger);
+  Unused << remoteDebugger->SendReportErrorToDebugger(
+      RemoteWorkerDebuggerErrorInfo(nsAutoCString(aFilename), aLineno,
+                                    nsAutoString(aMessage)));
+}
+
+void WorkerPrivate::UpdateWindowIDToDebugger(const uint64_t& aWindowID,
+                                             const bool& aIsAdd) {
+  AssertIsOnWorkerThread();
+  // only need to update the remote debugger since local debugger grab the
+  // windowIDs information from RemoteWorkerChild directly.
+
+  RefPtr<RemoteWorkerDebuggerChild> remoteDebugger;
+  {
+    MutexAutoLock lock(mMutex);
+    if (!mRemoteDebugger) {
+      return;
+    }
+    remoteDebugger = mRemoteDebugger;
+  }
+  MOZ_ASSERT_DEBUG_OR_FUZZING(remoteDebugger);
+  if (aIsAdd) {
+    Unused << remoteDebugger->SendAddWindowID(aWindowID);
+  } else {
+    Unused << remoteDebugger->SendRemoveWindowID(aWindowID);
+  }
 }
 
 bool WorkerPrivate::NotifyInternal(WorkerStatus aStatus) {
@@ -5401,7 +5837,11 @@ void WorkerPrivate::ReportError(JSContext* aCx,
   }
 
   JS::ExceptionStack exnStack(aCx);
-  if (JS_IsExceptionPending(aCx)) {
+  // NOTE: This function is used both for errors and warnings, and warnings
+  //       can be reported while there's a pending exception.
+  //       Warnings are always reported with non-null JSErrorReport.
+  if (!aReport || !aReport->isWarning()) {
+    MOZ_ASSERT(JS_IsExceptionPending(aCx));
     if (!JS::StealPendingExceptionStack(aCx, &exnStack)) {
       JS_ClearPendingException(aCx);
       return;
@@ -5415,10 +5855,6 @@ void WorkerPrivate::ReportError(JSContext* aCx,
       JSAutoRealm ar(aCx, stackGlobal);
       report->SerializeWorkerStack(aCx, this, stack);
     }
-  } else {
-    // ReportError is also used for reporting warnings,
-    // so there won't be a pending exception.
-    MOZ_ASSERT(aReport && aReport->isWarning());
   }
 
   if (report->mMessage.IsEmpty() && aToStringResult) {
@@ -5473,312 +5909,45 @@ int32_t WorkerPrivate::SetTimeout(JSContext* aCx, TimeoutHandler* aHandler,
   auto data = mWorkerThreadAccessible.Access();
   MOZ_ASSERT(aHandler);
 
-  if (StaticPrefs::dom_workers_throttling_enabled() && XRE_IsContentProcess()) {
-    // todo(aiunusov): change the logic of setTimeout accordingly
-
-    WorkerGlobalScope* globalScope = GlobalScope();
-    auto* timeoutManager = globalScope->GetTimeoutManager();
-    int32_t timerId = -1;
-    nsresult rv = timeoutManager->SetTimeout(aHandler, aTimeout, aIsInterval,
-                                             aReason, &timerId);
-    if (NS_FAILED(rv)) {
-      aRv.Throw(NS_ERROR_FAILURE);
-    }
-    return timerId;
-  }
-
-  // Reasons that doesn't support cancellation will get -1 as their ids.
+  WorkerGlobalScope* globalScope = GlobalScope();
+  MOZ_DIAGNOSTIC_ASSERT(globalScope);
+  auto* timeoutManager = globalScope->GetTimeoutManager();
+  MOZ_DIAGNOSTIC_ASSERT(timeoutManager);
   int32_t timerId = -1;
-  if (aReason == Timeout::Reason::eTimeoutOrInterval) {
-    timerId = data->mNextTimeoutId;
-    data->mNextTimeoutId += 1;
-  }
-
-  WorkerStatus currentStatus;
+  WorkerStatus status;
   {
     MutexAutoLock lock(mMutex);
-    currentStatus = mStatus;
+    status = mStatus;
   }
-
-  // If the worker is trying to call setTimeout/setInterval and the parent
-  // thread has initiated the close process then just silently fail.
-  if (currentStatus >= Closing) {
+  // If the worker is trying to call setTimeout/setInterval and the
+  // worker itself which has initiated the close process.
+  if (status >= Closing) {
+    return timeoutManager->GetTimeoutId(aReason);
+  }
+  bool hadTimeouts = timeoutManager->HasTimeouts();
+  nsresult rv = timeoutManager->SetTimeout(aHandler, aTimeout, aIsInterval,
+                                           aReason, &timerId);
+  if (NS_FAILED(rv)) {
+    aRv.Throw(NS_ERROR_FAILURE);
     return timerId;
   }
-
-  auto newInfo = MakeUnique<TimeoutInfo>();
-  newInfo->mReason = aReason;
-  newInfo->mOnChromeWorker = mIsChromeWorker;
-  newInfo->mIsInterval = aIsInterval;
-  newInfo->mId = timerId;
-  if (newInfo->mReason == Timeout::Reason::eTimeoutOrInterval ||
-      newInfo->mReason == Timeout::Reason::eIdleCallbackTimeout) {
-    newInfo->AccumulateNestingLevel(data->mCurrentTimerNestingLevel);
+  if (!hadTimeouts) {
+    UpdateCCFlag(CCFlag::IneligibleForTimeout);
   }
-
-  if (MOZ_UNLIKELY(timerId == INT32_MAX)) {
-    NS_WARNING("Timeout ids overflowed!");
-    if (aReason == Timeout::Reason::eTimeoutOrInterval) {
-      data->mNextTimeoutId = 1;
-    }
-  }
-
-  newInfo->mHandler = aHandler;
-
-  // See if any of the optional arguments were passed.
-  aTimeout = std::max(0, aTimeout);
-  newInfo->mInterval = TimeDuration::FromMilliseconds(aTimeout);
-  newInfo->CalculateTargetTime();
-
-  const auto& insertedInfo = data->mTimeouts.InsertElementSorted(
-      std::move(newInfo), GetUniquePtrComparator(data->mTimeouts));
-
-  LOG(TimeoutsLog(), ("Worker %p has new timeout: delay=%d interval=%s\n", this,
-                      aTimeout, aIsInterval ? "yes" : "no"));
-
-  // If the timeout we just made is set to fire next then we need to update the
-  // timer, unless we're currently running timeouts.
-  if (insertedInfo == data->mTimeouts.Elements() &&
-      !data->mRunningExpiredTimeouts) {
-    if (!data->mTimer) {
-      data->mTimer = NS_NewTimer(GlobalScope()->SerialEventTarget());
-      if (!data->mTimer) {
-        aRv.Throw(NS_ERROR_UNEXPECTED);
-        return 0;
-      }
-
-      data->mTimerRunnable = new RunExpiredTimoutsRunnable(this);
-    }
-
-    if (!data->mTimerRunning) {
-      UpdateCCFlag(CCFlag::IneligibleForTimeout);
-      data->mTimerRunning = true;
-    }
-
-    if (!RescheduleTimeoutTimer(aCx)) {
-      aRv.Throw(NS_ERROR_FAILURE);
-      return 0;
-    }
-  }
-
   return timerId;
 }
 
 void WorkerPrivate::ClearTimeout(int32_t aId, Timeout::Reason aReason) {
   MOZ_ASSERT(aReason == Timeout::Reason::eTimeoutOrInterval,
              "This timeout reason doesn't support cancellation.");
-  if (StaticPrefs::dom_workers_throttling_enabled() && XRE_IsContentProcess()) {
-    WorkerGlobalScope* globalScope = GlobalScope();
-    auto* timeoutManager = globalScope->GetTimeoutManager();
-    timeoutManager->ClearTimeout(aId, aReason);
-    return;
-  }
-
-  auto data = mWorkerThreadAccessible.Access();
-
-  if (!data->mTimeouts.IsEmpty()) {
-    NS_ASSERTION(data->mTimerRunning, "Huh?!");
-
-    for (uint32_t index = 0; index < data->mTimeouts.Length(); index++) {
-      const auto& info = data->mTimeouts[index];
-      if (info->mId == aId && info->mReason == aReason) {
-        info->mCanceled = true;
-        break;
-      }
-    }
-  }
-}
-
-bool WorkerPrivate::RunExpiredTimeouts(JSContext* aCx) {
-  auto data = mWorkerThreadAccessible.Access();
-
-  // We may be called recursively (e.g. close() inside a timeout) or we could
-  // have been canceled while this event was pending, bail out if there is
-  // nothing to do.
-  if (data->mRunningExpiredTimeouts || !data->mTimerRunning) {
-    return true;
-  }
-
-  NS_ASSERTION(data->mTimer && data->mTimerRunnable, "Must have a timer!");
-  NS_ASSERTION(!data->mTimeouts.IsEmpty(), "Should have some work to do!");
-
-  bool retval = true;
-
-  auto comparator = GetUniquePtrComparator(data->mTimeouts);
-  JS::Rooted<JSObject*> global(aCx, JS::CurrentGlobalOrNull(aCx));
-
-  // We want to make sure to run *something*, even if the timer fired a little
-  // early. Fudge the value of now to at least include the first timeout.
-  const TimeStamp actual_now = TimeStamp::Now();
-  const TimeStamp now = std::max(actual_now, data->mTimeouts[0]->mTargetTime);
-
-  if (now != actual_now) {
-    LOG(TimeoutsLog(), ("Worker %p fudged timeout by %f ms.\n", this,
-                        (now - actual_now).ToMilliseconds()));
-#ifdef DEBUG
-    double microseconds = (now - actual_now).ToMicroseconds();
-    uint32_t allowedEarlyFiringMicroseconds;
-    data->mTimer->GetAllowedEarlyFiringMicroseconds(
-        &allowedEarlyFiringMicroseconds);
-    MOZ_ASSERT(microseconds < allowedEarlyFiringMicroseconds);
-#endif
-  }
-
-  AutoTArray<TimeoutInfo*, 10> expiredTimeouts;
-  for (uint32_t index = 0; index < data->mTimeouts.Length(); index++) {
-    TimeoutInfo* info = data->mTimeouts[index].get();
-    if (info->mTargetTime > now) {
-      break;
-    }
-    expiredTimeouts.AppendElement(info);
-  }
-
-  // Guard against recursion.
-  data->mRunningExpiredTimeouts = true;
-
-  MOZ_DIAGNOSTIC_ASSERT(data->mCurrentTimerNestingLevel == 0);
-
-  // Run expired timeouts.
-  for (uint32_t index = 0; index < expiredTimeouts.Length(); index++) {
-    TimeoutInfo*& info = expiredTimeouts[index];
-    AutoRestore<uint32_t> nestingLevel(data->mCurrentTimerNestingLevel);
-
-    if (info->mCanceled) {
-      continue;
-    }
-
-    // Set current timer nesting level to current running timer handler's
-    // nesting level
-    data->mCurrentTimerNestingLevel = info->mNestingLevel;
-
-    LOG(TimeoutsLog(),
-        ("Worker %p executing timeout with original delay %f ms.\n", this,
-         info->mInterval.ToMilliseconds()));
-
-    // Always check JS_IsExceptionPending if something fails, and if
-    // JS_IsExceptionPending returns false (i.e. uncatchable exception) then
-    // break out of the loop.
-
-    RefPtr<TimeoutHandler> handler(info->mHandler);
-
-    const char* reason;
-    switch (info->mReason) {
-      case Timeout::Reason::eTimeoutOrInterval:
-        if (info->mIsInterval) {
-          reason = "setInterval handler";
-        } else {
-          reason = "setTimeout handler";
-        }
-        break;
-      case Timeout::Reason::eDelayedWebTaskTimeout:
-        reason = "delayedWebTask handler";
-        break;
-      default:
-        MOZ_ASSERT(info->mReason == Timeout::Reason::eAbortSignalTimeout);
-        reason = "AbortSignal Timeout";
-    }
-    if (info->mReason == Timeout::Reason::eTimeoutOrInterval ||
-        info->mReason == Timeout::Reason::eDelayedWebTaskTimeout) {
-      RefPtr<WorkerGlobalScope> scope(this->GlobalScope());
-      CallbackDebuggerNotificationGuard guard(
-          scope, info->mIsInterval
-                     ? DebuggerNotificationType::SetIntervalCallback
-                     : DebuggerNotificationType::SetTimeoutCallback);
-
-      if (!handler->Call(reason)) {
-        retval = false;
-        break;
-      }
-    } else {
-      MOZ_ASSERT(info->mReason == Timeout::Reason::eAbortSignalTimeout);
-      MOZ_ALWAYS_TRUE(handler->Call(reason));
-    }
-
-    NS_ASSERTION(data->mRunningExpiredTimeouts, "Someone changed this!");
-  }
-
-  // No longer possible to be called recursively.
-  data->mRunningExpiredTimeouts = false;
-
-  // Now remove canceled and expired timeouts from the main list.
-  // NB: The timeouts present in expiredTimeouts must have the same order
-  // with respect to each other in mTimeouts.  That is, mTimeouts is just
-  // expiredTimeouts with extra elements inserted.  There may be unexpired
-  // timeouts that have been inserted between the expired timeouts if the
-  // timeout event handler called setTimeout/setInterval.
-  for (uint32_t index = 0, expiredTimeoutIndex = 0,
-                expiredTimeoutLength = expiredTimeouts.Length();
-       index < data->mTimeouts.Length();) {
-    const auto& info = data->mTimeouts[index];
-    if ((expiredTimeoutIndex < expiredTimeoutLength &&
-         info == expiredTimeouts[expiredTimeoutIndex] &&
-         ++expiredTimeoutIndex) ||
-        info->mCanceled) {
-      if (info->mIsInterval && !info->mCanceled) {
-        // Reschedule intervals.
-        // Reschedule a timeout, if needed, increase the nesting level.
-        info->AccumulateNestingLevel(info->mNestingLevel);
-        info->CalculateTargetTime();
-        // Don't resort the list here, we'll do that at the end.
-        ++index;
-      } else {
-        data->mTimeouts.RemoveElement(info);
-      }
-    } else {
-      // If info did not match the current entry in expiredTimeouts, it
-      // shouldn't be there at all.
-      NS_ASSERTION(!expiredTimeouts.Contains(info),
-                   "Our timeouts are out of order!");
-      ++index;
-    }
-  }
-
-  data->mTimeouts.Sort(comparator);
-
-  // Either signal the parent that we're no longer using timeouts or reschedule
-  // the timer.
-  if (data->mTimeouts.IsEmpty()) {
+  WorkerGlobalScope* globalScope = GlobalScope();
+  MOZ_DIAGNOSTIC_ASSERT(globalScope);
+  auto* timeoutManager = globalScope->GetTimeoutManager();
+  MOZ_DIAGNOSTIC_ASSERT(timeoutManager);
+  timeoutManager->ClearTimeout(aId, aReason);
+  if (!timeoutManager->HasTimeouts()) {
     UpdateCCFlag(CCFlag::EligibleForTimeout);
-    data->mTimerRunning = false;
-  } else if (retval && !RescheduleTimeoutTimer(aCx)) {
-    retval = false;
   }
-
-  return retval;
-}
-
-bool WorkerPrivate::RescheduleTimeoutTimer(JSContext* aCx) {
-  auto data = mWorkerThreadAccessible.Access();
-  MOZ_ASSERT(!data->mRunningExpiredTimeouts);
-  NS_ASSERTION(!data->mTimeouts.IsEmpty(), "Should have some timeouts!");
-  NS_ASSERTION(data->mTimer && data->mTimerRunnable, "Should have a timer!");
-
-  // NB: This is important! The timer may have already fired, e.g. if a timeout
-  // callback itself calls setTimeout for a short duration and then takes longer
-  // than that to finish executing. If that has happened, it's very important
-  // that we don't execute the event that is now pending in our event queue, or
-  // our code in RunExpiredTimeouts to "fudge" the timeout value will unleash an
-  // early timeout when we execute the event we're about to queue.
-  data->mTimer->Cancel();
-
-  double delta =
-      (data->mTimeouts[0]->mTargetTime - TimeStamp::Now()).ToMilliseconds();
-  uint32_t delay = delta > 0 ? static_cast<uint32_t>(std::ceil(
-                                   std::min(delta, double(UINT32_MAX))))
-                             : 0;
-
-  LOG(TimeoutsLog(),
-      ("Worker %p scheduled timer for %d ms, %zu pending timeouts\n", this,
-       delay, data->mTimeouts.Length()));
-
-  nsresult rv = data->mTimer->InitWithCallback(data->mTimerRunnable, delay,
-                                               nsITimer::TYPE_ONE_SHOT);
-  if (NS_FAILED(rv)) {
-    JS_ReportErrorASCII(aCx, "Failed to start timer!");
-    return false;
-  }
-
-  return true;
 }
 
 void WorkerPrivate::StartCancelingTimer() {
@@ -5894,6 +6063,13 @@ void WorkerPrivate::SetLowMemoryStateInternal(JSContext* aCx, bool aState) {
 
 void WorkerPrivate::SetCCCollectedAnything(bool collectedAnything) {
   mWorkerThreadAccessible.Access()->mCCCollectedAnything = collectedAnything;
+}
+
+uint32_t WorkerPrivate::GetCurrentTimerNestingLevel() const {
+  auto data = mWorkerThreadAccessible.Access();
+  return data->mScope
+             ? data->mScope->GetTimeoutManager()->GetNestingLevelForWorker()
+             : 0;
 }
 
 bool WorkerPrivate::isLastCCCollectedAnything() {
@@ -6272,9 +6448,7 @@ RefPtr<GenericPromise> WorkerPrivate::SetServiceWorkerSkipWaitingFlag() {
   return promise;
 }
 
-const nsAString& WorkerPrivate::Id() {
-  AssertIsOnMainThread();
-
+const nsString& WorkerPrivate::Id() {
   if (mId.IsEmpty()) {
     mId = ComputeWorkerPrivateId();
   }
@@ -6441,21 +6615,18 @@ NS_INTERFACE_MAP_END
 
 NS_IMETHODIMP
 WorkerPrivate::EventTarget::DispatchFromScript(nsIRunnable* aRunnable,
-                                               uint32_t aFlags) {
-  nsCOMPtr<nsIRunnable> event(aRunnable);
-  return Dispatch(event.forget(), aFlags);
+                                               DispatchFlags aFlags) {
+  return Dispatch(do_AddRef(aRunnable), aFlags);
 }
 
 NS_IMETHODIMP
 WorkerPrivate::EventTarget::Dispatch(already_AddRefed<nsIRunnable> aRunnable,
-                                     uint32_t aFlags) {
+                                     DispatchFlags aFlags) {
   // May be called on any thread!
-  nsCOMPtr<nsIRunnable> event(aRunnable);
 
-  // Workers only support asynchronous dispatch for now.
-  if (NS_WARN_IF(aFlags != NS_DISPATCH_NORMAL)) {
-    return NS_ERROR_UNEXPECTED;
-  }
+  // NOTE: This nsIEventTarget implementation never leaks aRunnable, even if
+  // NS_DISPATCH_FALLIBLE is not set.
+  nsCOMPtr<nsIRunnable> event(aRunnable);
 
   RefPtr<WorkerRunnable> workerRunnable;
 
@@ -6565,6 +6736,46 @@ WorkerPrivate::AutoPushEventLoopGlobal::~AutoPushEventLoopGlobal() {
 #endif
   data->mCurrentEventLoopGlobal = std::move(mOldEventLoopGlobal);
 }
+
+// FontVisibilityProvider implementation
+FontVisibility WorkerPrivate::GetFontVisibility() const {
+  return mFontVisibility;
+}
+
+void WorkerPrivate::ReportBlockedFontFamily(const nsCString& aMsg) const {
+  nsContentUtils::ReportToConsoleNonLocalized(NS_ConvertUTF8toUTF16(aMsg),
+                                              nsIScriptError::warningFlag,
+                                              "Security"_ns, GetDocument());
+}
+
+bool WorkerPrivate::IsChrome() const { return IsChromeWorker(); }
+
+bool WorkerPrivate::IsPrivateBrowsing() const {
+  return mLoadInfo.mOriginAttributes.IsPrivateBrowsing();
+}
+
+nsICookieJarSettings* WorkerPrivate::GetCookieJarSettings() const {
+  return CookieJarSettings();
+}
+
+Maybe<FontVisibility> WorkerPrivate::MaybeInheritFontVisibility() const {
+  if (mParent) {
+    // If we have a parent, we inherit the parent's font visibility.
+    return Some(mParent->GetFontVisibility());
+  }
+
+  dom::Document* doc = GetDocument();
+  if (!doc) {
+    return Nothing();
+  }
+
+  nsPresContext* presContext = doc->GetPresContext();
+  NS_ENSURE_TRUE(presContext, Nothing());
+
+  return Some(presContext->GetFontVisibility());
+}
+
+void WorkerPrivate::UserFontSetUpdated(gfxUserFontEntry*) {}
 
 // -----------------------------------------------------------------------------
 // AutoSyncLoopHolder

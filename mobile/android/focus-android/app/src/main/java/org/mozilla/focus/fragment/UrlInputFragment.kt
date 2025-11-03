@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.appcompat.content.res.AppCompatResources
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.view.OneShotPreDrawListener
 import androidx.core.view.isVisible
 import androidx.fragment.app.activityViewModels
@@ -36,7 +37,6 @@ import org.mozilla.focus.GleanMetrics.BrowserSearch
 import org.mozilla.focus.GleanMetrics.SearchBar
 import org.mozilla.focus.GleanMetrics.SearchWidget
 import org.mozilla.focus.R
-import org.mozilla.focus.activity.MainActivity
 import org.mozilla.focus.databinding.FragmentUrlinputBinding
 import org.mozilla.focus.ext.components
 import org.mozilla.focus.ext.defaultSearchEngineName
@@ -151,8 +151,6 @@ class UrlInputFragment :
             customDomainsProvider.initialize(it.applicationContext)
         }
 
-        // Hide status bar background if the parent activity can be casted to MainActivity
-        (requireActivity() as? MainActivity)?.hideStatusBarBackground()
         StatusBarUtils.getStatusBarHeight(binding.landingLayout) {
             adjustViewToStatusBarHeight(it)
         }
@@ -169,7 +167,7 @@ class UrlInputFragment :
             requireComponents.appStore.state.showSearchWidgetSnackbar
         ) {
             ViewUtils.showBrandedSnackbar(view, R.string.promote_search_widget_snackbar_message, 0)
-            SearchWidget.widgetWasAdded.record(mozilla.telemetry.glean.private.NoExtras())
+            SearchWidget.widgetWasAdded.record(NoExtras())
             requireComponents.appStore.dispatch(AppAction.ShowSearchWidgetSnackBar(false))
         }
     }
@@ -210,17 +208,20 @@ class UrlInputFragment :
         savedInstanceState: Bundle?,
     ): View {
         _binding = FragmentUrlinputBinding.inflate(inflater, container, false)
-
-        binding.topSites.setContent {
-            FocusTheme {
-                TopSitesOverlay()
-            }
-        }
         return binding.root
     }
 
     @Suppress("LongMethod")
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        binding.topSites.apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                FocusTheme {
+                    TopSitesOverlay()
+                }
+            }
+        }
+
         childFragmentManager.beginTransaction()
             .replace(binding.searchViewContainer.id, SearchSuggestionsFragment.create())
             .commit()
@@ -504,14 +505,14 @@ class UrlInputFragment :
     }
 
     internal fun onCommit(input: String) {
-        if (input.trim { it <= ' ' }.isNotEmpty()) {
+        if (input.trim().isNotEmpty()) {
             handleCrashTrigger(input)
 
             binding.browserToolbar.hideKeyboard()
 
             val isUrl = URLStringUtils.isURLLike(input)
             if (isUrl) {
-                openUrl(URLStringUtils.toNormalizedURL(input))
+                openUrl(input)
             } else {
                 search(input)
             }
@@ -544,7 +545,7 @@ class UrlInputFragment :
             search(query)
         } else {
             if (URLStringUtils.isURLLike(query)) {
-                openUrl(URLStringUtils.toNormalizedURL(query))
+                openUrl(query)
             } else {
                 search(query)
             }
@@ -570,7 +571,8 @@ class UrlInputFragment :
     }
 
     private fun openUrl(url: String) {
-        when (url) {
+        val normalizedUrl = URLStringUtils.toNormalizedURL(url)
+        when (normalizedUrl) {
             "focus:about" -> {
                 requireComponents.appStore.dispatch(
                     AppAction.OpenSettings(Screen.Settings.Page.About),
@@ -581,15 +583,20 @@ class UrlInputFragment :
 
         val tab = tab
         if (tab != null) {
-            requireComponents.sessionUseCases.loadUrl(url, tab.id)
+            requireComponents.sessionUseCases.loadUrl(
+                normalizedUrl,
+                tab.id,
+                originalInput = url,
+            )
 
             requireComponents.appStore.dispatch(AppAction.FinishEdit(tab.id))
         } else {
             requireComponents.tabsUseCases.addTab(
-                url,
+                normalizedUrl,
                 source = SessionState.Source.Internal.UserEntered,
                 selectTab = true,
                 private = true,
+                originalInput = url,
             )
         }
 
@@ -609,7 +616,7 @@ class UrlInputFragment :
     internal fun onTextChange(text: String) {
         searchSuggestionsViewModel.setSearchQuery(text)
 
-        if (text.trim { it <= ' ' }.isEmpty()) {
+        if (text.trim().isEmpty()) {
             binding.searchViewContainer.isVisible = false
 
             if (!isOverlay) {

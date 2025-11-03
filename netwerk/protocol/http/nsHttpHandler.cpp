@@ -70,8 +70,7 @@
 #include "mozilla/net/SocketProcessParent.h"
 #include "mozilla/net/SocketProcessChild.h"
 #include "mozilla/ipc/URIUtils.h"
-#include "mozilla/glean/GleanMetrics.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "mozilla/Unused.h"
 #include "mozilla/AntiTrackingRedirectHeuristic.h"
 #include "mozilla/DynamicFpiRedirectHeuristic.h"
@@ -125,6 +124,7 @@
 #define DOM_SECURITY_PREFIX "dom.security"
 
 #define ACCEPT_HEADER_STYLE "text/css,*/*;q=0.1"
+#define ACCEPT_HEADER_JSON "application/json,*/*;q=0.5"
 #define ACCEPT_HEADER_ALL "*/*"
 
 #define UA_PREF(_pref) UA_PREF_PREFIX _pref
@@ -358,8 +358,6 @@ nsresult nsHttpHandler::Init() {
 
   // This preference is only used in parent process.
   if (!IsNeckoChild()) {
-    mActiveTabPriority =
-        Preferences::GetBool(HTTP_PREF("active_tab_priority"), true);
     if (XRE_IsParentProcess()) {
       std::bitset<3> usageOfHTTPSRRPrefs;
       usageOfHTTPSRRPrefs[0] = StaticPrefs::network_dns_upgrade_with_https_rr();
@@ -442,7 +440,7 @@ nsresult nsHttpHandler::Init() {
   mMisc.AssignLiteral("rv:" MOZILLA_UAVERSION);
 
   // Generate the spoofed User Agent for fingerprinting resistance.
-  nsRFPService::GetSpoofedUserAgent(mSpoofedUserAgent, true);
+  nsRFPService::GetSpoofedUserAgent(mSpoofedUserAgent);
 
   mSessionStartTime = NowInSeconds();
   mHandlerActive = true;
@@ -675,6 +673,8 @@ nsresult nsHttpHandler::AddStandardRequestHeaders(
     accept.Assign(mImageAcceptHeader);
   } else if (aContentPolicyType == ExtContentPolicy::TYPE_STYLESHEET) {
     accept.Assign(ACCEPT_HEADER_STYLE);
+  } else if (aContentPolicyType == ExtContentPolicy::TYPE_JSON) {
+    accept.Assign(ACCEPT_HEADER_JSON);
   } else {
     accept.Assign(ACCEPT_HEADER_ALL);
   }
@@ -1884,14 +1884,18 @@ void nsHttpHandler::PrefsChanged(const char* pref) {
     rv = Preferences::GetCString(HTTP_PREF("http3.alt-svc-mapping-for-testing"),
                                  altSvcMappings);
     if (NS_SUCCEEDED(rv)) {
-      for (const nsACString& tokenSubstring :
-           nsCCharSeparatedTokenizer(altSvcMappings, ',').ToRange()) {
-        nsAutoCString token{tokenSubstring};
-        int32_t index = token.Find(";");
-        if (index != kNotFound) {
-          mAltSvcMappingTemptativeMap.InsertOrUpdate(
-              Substring(token, 0, index),
-              MakeUnique<nsCString>(Substring(token, index + 1)));
+      if (altSvcMappings.IsEmpty()) {
+        mAltSvcMappingTemptativeMap.Clear();
+      } else {
+        for (const nsACString& tokenSubstring :
+             nsCCharSeparatedTokenizer(altSvcMappings, ',').ToRange()) {
+          nsAutoCString token{tokenSubstring};
+          int32_t index = token.Find(";");
+          if (index != kNotFound) {
+            mAltSvcMappingTemptativeMap.InsertOrUpdate(
+                Substring(token, 0, index),
+                MakeUnique<nsCString>(Substring(token, index + 1)));
+          }
         }
       }
     }
@@ -2039,7 +2043,7 @@ nsHttpHandler::NewChannel(nsIURI* uri, nsILoadInfo* aLoadInfo,
   NS_ENSURE_ARG_POINTER(result);
 
   // Verify that we have been given a valid scheme
-  if (!uri->SchemeIs("http") && !uri->SchemeIs("https")) {
+  if (!net::SchemeIsHttpOrHttps(uri)) {
     NS_WARNING("Invalid URI scheme");
     return NS_ERROR_UNEXPECTED;
   }
@@ -2072,13 +2076,9 @@ nsresult nsHttpHandler::SetupChannelInternal(
 
   uint32_t caps = mCapabilities;
 
-  uint64_t channelId;
-  nsresult rv = NewChannelId(channelId);
-  NS_ENSURE_SUCCESS(rv, rv);
-
-  rv = httpChannel->Init(uri, caps, proxyInfo, proxyResolveFlags, proxyURI,
-                         channelId, aLoadInfo->GetExternalContentPolicyType(),
-                         aLoadInfo);
+  uint64_t channelId = NewChannelId();
+  nsresult rv = httpChannel->Init(uri, caps, proxyInfo, proxyResolveFlags,
+                                  proxyURI, channelId, aLoadInfo);
   if (NS_FAILED(rv)) return rv;
 
   httpChannel.forget(result);
@@ -2208,9 +2208,9 @@ nsHttpHandler::Observe(nsISupports* subject, const char* topic,
     // want to do telemetry twice.
     if (XRE_IsParentProcess()) {
       if (!StaticPrefs::privacy_donottrackheader_enabled()) {
-        Telemetry::Accumulate(Telemetry::DNT_USAGE, 2);
+        glean::http::dnt_usage.AccumulateSingleSample(2);
       } else {
-        Telemetry::Accumulate(Telemetry::DNT_USAGE, 1);
+        glean::http::dnt_usage.AccumulateSingleSample(1);
       }
     }
 
@@ -2408,9 +2408,20 @@ nsresult nsHttpHandler::SpeculativeConnectInternal(
   nsAutoCString username;
   aURI->GetUsername(username);
 
-  RefPtr<nsHttpConnectionInfo> ci =
-      new nsHttpConnectionInfo(host, port, ""_ns, username, nullptr,
-                               originAttributes, aURI->SchemeIs("https"));
+  RefPtr<AltSvcMapping> mapping;
+  if (username.IsEmpty()) {
+    mapping = gHttpHandler->GetAltServiceMapping(
+        scheme, host, port, originAttributes.IsPrivateBrowsing(),
+        originAttributes, true, true);
+  }
+
+  RefPtr<nsHttpConnectionInfo> ci;
+  if (mapping) {
+    mapping->GetConnectionInfo(getter_AddRefs(ci), nullptr, originAttributes);
+  } else {
+    ci = new nsHttpConnectionInfo(host, port, ""_ns, username, nullptr,
+                                  originAttributes, aURI->SchemeIs("https"));
+  }
   ci->SetAnonymous(anonymous);
   if (originAttributes.IsPrivateBrowsing()) {
     ci->SetPrivate(true);
@@ -2439,6 +2450,7 @@ nsresult nsHttpHandler::SpeculativeConnectInternal(
     }
   }
 
+  LOG(("MaybeSpeculativeConnectWithHTTPSRR for ci=%s", ci->HashKey().get()));
   // When ech is enabled, always do speculative connect with HTTPS RR.
   return MaybeSpeculativeConnectWithHTTPSRR(ci, aCallbacks, 0,
                                             EchConfigEnabled());
@@ -2621,14 +2633,12 @@ void nsHttpHandler::ShutdownConnectionManager() {
   }
 }
 
-nsresult nsHttpHandler::NewChannelId(uint64_t& channelId) {
-  channelId =
-      // channelId is sometimes passed to JavaScript code (e.g. devtools),
-      // values should not exceed safe JavaScript integer range (2^53 – 1).
-      // Since the uniqueProcessId starts at 0, this should be safe to use
-      // unless we create more than 2^22 processes.
-      ((mUniqueProcessId << 31) & 0xFFFFFFFF80000000LL) | mNextChannelId++;
-  return NS_OK;
+uint64_t nsHttpHandler::NewChannelId() {
+  // channelId is sometimes passed to JavaScript code (e.g. devtools),
+  // values should not exceed safe JavaScript integer range (2^53 – 1).
+  // Since the uniqueProcessId starts at 0, this should be safe to use
+  // unless we create more than 2^22 processes.
+  return ((mUniqueProcessId << 31) & 0xFFFFFFFF80000000LL) | mNextChannelId++;
 }
 
 void nsHttpHandler::NotifyActiveTabLoadOptimization() {
@@ -2735,16 +2745,8 @@ bool nsHttpHandler::IsHttp3Enabled() {
 }
 
 bool nsHttpHandler::IsHttp3VersionSupported(const nsACString& version) {
-  if (!StaticPrefs::network_http_http3_support_version1() &&
-      version.EqualsLiteral("h3")) {
-    return false;
-  }
-  for (const auto& Http3Version : kHttp3Versions) {
-    if (version.Equals(Http3Version)) {
-      return true;
-    }
-  }
-  return false;
+  return (StaticPrefs::network_http_http3_support_version1() &&
+          version.EqualsLiteral("h3"));
 }
 
 bool nsHttpHandler::IsHttp3SupportedByServer(
@@ -2760,15 +2762,7 @@ bool nsHttpHandler::IsHttp3SupportedByServer(
     return false;
   }
 
-  for (const auto& Http3Version : kHttp3Versions) {
-    nsAutoCString value(Http3Version);
-    value.Append("="_ns);
-    if (strstr(altSvc.get(), value.get())) {
-      return true;
-    }
-  }
-
-  return false;
+  return altSvc.Find("h3=") != -1;
 }
 
 nsresult nsHttpHandler::InitiateTransaction(HttpTransactionShell* aTrans,
@@ -2879,8 +2873,7 @@ void nsHttpHandler::MaybeAddAltSvcForTesting(
     return;
   }
 
-  bool isHttps = false;
-  if (NS_FAILED(aUri->SchemeIs("https", &isHttps)) || !isHttps) {
+  if (!aUri->SchemeIs("https")) {
     // Only set for HTTPS.
     return;
   }
@@ -2902,13 +2895,14 @@ void nsHttpHandler::MaybeAddAltSvcForTesting(
     aUri->GetPort(&originPort);
     LOG(("nsHttpHandler::MaybeAddAltSvcForTesting for %s map: %s",
          originHost.get(), PromiseFlatCString(*map).get()));
-    AltSvcMapping::ProcessHeader(
-        *map, nsCString("https"), originHost, originPort, aUsername,
-        aPrivateBrowsing, aCallbacks, nullptr, 0, aOriginAttributes, true);
+    AltSvcMapping::ProcessHeader(*map, nsCString("https"), originHost,
+                                 originPort, aUsername, aPrivateBrowsing,
+                                 aCallbacks, nullptr, 0, aOriginAttributes,
+                                 nullptr, true);
   }
 }
 
-bool nsHttpHandler::EchConfigEnabled(bool aIsHttp3) const {
+bool nsHttpHandler::EchConfigEnabled(bool aIsHttp3) {
   if (sParentalControlsEnabled) {
     return false;
   }

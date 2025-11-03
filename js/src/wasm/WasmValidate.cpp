@@ -198,162 +198,48 @@ bool wasm::CheckIsSubtypeOf(Decoder& d, const CodeMetadata& codeMeta,
 
 // Function body validation.
 
-struct NopOpDumper {
-  void dumpOpBegin(OpBytes op) {}
-  void dumpOpEnd() {}
-  void dumpTypeIndex(uint32_t typeIndex) {}
-  void dumpFuncIndex(uint32_t funcIndex) {}
-  void dumpTableIndex(uint32_t tableIndex) {}
-  void dumpGlobalIndex(uint32_t globalIndex) {}
-  void dumpMemoryIndex(uint32_t memoryIndex) {}
-  void dumpElemIndex(uint32_t elemIndex) {}
-  void dumpDataIndex(uint32_t dataIndex) {}
-  void dumpTagIndex(uint32_t tagIndex) {}
-  void dumpLocalIndex(uint32_t localIndex) {}
-  void dumpResultType(ResultType type) {}
-  void dumpI32Const(int32_t constant) {}
-  void dumpI64Const(int64_t constant) {}
-  void dumpF32Const(float constant) {}
-  void dumpF64Const(double constant) {}
-  void dumpV128Const(V128 constant) {}
-  void dumpVectorMask(V128 mask) {}
-  void dumpRefType(RefType type) {}
-  void dumpValType(ValType type) {}
-  void dumpTryTableCatches(const TryTableCatchVector& catches) {}
-  void dumpLinearMemoryAddress(LinearMemoryAddress<Nothing> addr) {}
-  void dumpBlockDepth(uint32_t relativeDepth) {}
-  void dumpBlockDepths(const Uint32Vector& relativeDepths) {}
-  void dumpFieldIndex(uint32_t fieldIndex) {}
-  void dumpNumElements(uint32_t numElements) {}
-  void dumpLaneIndex(uint32_t laneIndex) {}
-};
-
-#ifdef DEBUG
-struct OpDumper {
-  IndentedPrinter& out;
-  explicit OpDumper(IndentedPrinter& out) : out(out) {}
-
-  void dumpOpBegin(OpBytes op) { out.put(op.toString()); }
-  void dumpOpEnd() { out.put("\n"); }
-  void dumpTypeIndex(uint32_t typeIndex) { out.printf(" %" PRIu32, typeIndex); }
-  void dumpFuncIndex(uint32_t funcIndex) { out.printf(" %" PRIu32, funcIndex); }
-  void dumpTableIndex(uint32_t tableIndex) {
-    out.printf(" %" PRIu32, tableIndex);
-  }
-  void dumpGlobalIndex(uint32_t globalIndex) {
-    out.printf(" %" PRIu32, globalIndex);
-  }
-  void dumpMemoryIndex(uint32_t memoryIndex) {
-    out.printf(" %" PRIu32, memoryIndex);
-  }
-  void dumpElemIndex(uint32_t elemIndex) { out.printf(" %" PRIu32, elemIndex); }
-  void dumpDataIndex(uint32_t dataIndex) { out.printf(" %" PRIu32, dataIndex); }
-  void dumpTagIndex(uint32_t tagIndex) { out.printf(" %" PRIu32, tagIndex); }
-  void dumpLocalIndex(uint32_t localIndex) {
-    out.printf(" %" PRIu32, localIndex);
-  }
-  void dumpResultType(ResultType type) {
-    for (uint32_t i = 0; i < type.length(); i++) {
-      dumpValType(type[i]);
-    }
-  }
-  void dumpI32Const(int32_t constant) { out.printf(" %" PRId32, constant); }
-  void dumpI64Const(int64_t constant) { out.printf(" %" PRId64, constant); }
-  void dumpF32Const(float constant) { out.printf(" %f", constant); }
-  void dumpF64Const(double constant) { out.printf(" %lf", constant); }
-  void dumpV128Const(V128 constant) {
-    out.printf("i8x16 %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
-               constant.bytes[0], constant.bytes[1], constant.bytes[2],
-               constant.bytes[3], constant.bytes[4], constant.bytes[5],
-               constant.bytes[6], constant.bytes[7], constant.bytes[8],
-               constant.bytes[9], constant.bytes[10], constant.bytes[11],
-               constant.bytes[12], constant.bytes[13], constant.bytes[14],
-               constant.bytes[15]);
-  }
-  void dumpVectorMask(V128 mask) {
-    out.printf("%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", mask.bytes[0],
-               mask.bytes[1], mask.bytes[2], mask.bytes[3], mask.bytes[4],
-               mask.bytes[5], mask.bytes[6], mask.bytes[7], mask.bytes[8],
-               mask.bytes[9], mask.bytes[10], mask.bytes[11], mask.bytes[12],
-               mask.bytes[13], mask.bytes[14], mask.bytes[15]);
-  }
-  void dumpRefType(RefType type) {
-    out.put(" ");
-    wasm::Dump(type, out);
-  }
-  void dumpValType(ValType type) {
-    out.put(" ");
-    wasm::Dump(type, out);
-  }
-  void dumpTryTableCatches(const TryTableCatchVector& catches) {
-    for (uint32_t i = 0; i < catches.length(); i++) {
-      const TryTableCatch& tryCatch = catches[i];
-      if (tryCatch.tagIndex == CatchAllIndex) {
-        if (tryCatch.captureExnRef) {
-          out.put(" (catch_all_ref ");
-        } else {
-          out.put(" (catch_all ");
-        }
-      } else {
-        if (tryCatch.captureExnRef) {
-          out.printf(" (catch_ref %d ", tryCatch.tagIndex);
-        } else {
-          out.printf(" (catch %d ", tryCatch.tagIndex);
-        }
-      }
-      dumpBlockDepth(tryCatch.labelRelativeDepth);
-      out.put(")");
-    }
-  }
-  void dumpLinearMemoryAddress(LinearMemoryAddress<Nothing> addr) {
-    if (addr.memoryIndex != 0) {
-      out.printf(" (memory %d)", addr.memoryIndex);
-    }
-    if (addr.offset != 0) {
-      out.printf(" offset=%" PRIu64, addr.offset);
-    }
-    if (addr.align != 0) {
-      out.printf(" align=%d", addr.align);
-    }
-  }
-  void dumpBlockDepth(uint32_t relativeDepth) {
-    out.printf(" %d", relativeDepth);
-  }
-  void dumpBlockDepths(const Uint32Vector& relativeDepths) {
-    for (uint32_t i = 0; i < relativeDepths.length(); i++) {
-      out.printf(" %d", relativeDepths[i]);
-    }
-  }
-  void dumpFieldIndex(uint32_t fieldIndex) { out.printf(" %d", fieldIndex); }
-  void dumpNumElements(uint32_t numElements) { out.printf(" %d", numElements); }
-  void dumpLaneIndex(uint32_t laneIndex) { out.printf(" %d", laneIndex); }
-};
-#endif
-
-template <typename DumpT>
-static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
-                        const CodeMetadata& codeMeta, const uint8_t* bodyEnd) {
+template <class T>
+bool wasm::ValidateOps(ValidatingOpIter& iter, T& dumper,
+                       const CodeMetadata& codeMeta) {
   while (true) {
     OpBytes op;
     if (!iter.readOp(&op)) {
       return false;
     }
-    dumper.dumpOpBegin(op);
+
+    // End instructions get handled differently since we don't actually want to
+    // dump the final `end`. Also, Else instructions need to have their
+    // indentation managed when dumping.
+    if (op.b0 != uint16_t(Op::End)) {
+      if (op.b0 == uint64_t(Op::Else)) {
+        dumper.endScope();
+      }
+      dumper.dumpOpBegin(op);
+      if (op.b0 == uint64_t(Op::Else)) {
+        dumper.startScope();
+      }
+    }
 
     Nothing nothing;
     NothingVector nothings{};
-    ResultType unusedType;
+    BlockType blockType;
+    ResultType resultType;
 
     switch (op.b0) {
       case uint16_t(Op::End): {
         LabelKind unusedKind;
-        if (!iter.readEnd(&unusedKind, &unusedType, &nothings, &nothings)) {
+        if (!iter.readEnd(&unusedKind, &resultType, &nothings, &nothings)) {
           return false;
         }
         iter.popEnd();
         if (iter.controlStackEmpty()) {
           return true;
         }
+
+        // Only dump `end` if it was not the final `end` of the expression.
+        dumper.endScope();
+        dumper.dumpOpBegin(op);
+
         break;
       }
       case uint16_t(Op::Nop): {
@@ -384,8 +270,8 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
                                    &unusedArgs)) {
           return false;
         }
-        dumper.dumpTypeIndex(funcTypeIndex);
         dumper.dumpTableIndex(tableIndex);
+        dumper.dumpTypeIndex(funcTypeIndex, /*asTypeUse=*/true);
         break;
       }
       case uint16_t(Op::ReturnCall): {
@@ -404,8 +290,8 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
                                          &unusedArgs)) {
           return false;
         }
-        dumper.dumpTypeIndex(funcTypeIndex);
         dumper.dumpTableIndex(tableIndex);
+        dumper.dumpTypeIndex(funcTypeIndex, /*asTypeUse=*/true);
         break;
       }
       case uint16_t(Op::CallRef): {
@@ -532,28 +418,31 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
         break;
       }
       case uint16_t(Op::Block): {
-        if (!iter.readBlock(&unusedType)) {
+        if (!iter.readBlock(&blockType)) {
           return false;
         }
-        dumper.dumpResultType(unusedType);
+        dumper.dumpBlockType(blockType);
+        dumper.startScope();
         break;
       }
       case uint16_t(Op::Loop): {
-        if (!iter.readLoop(&unusedType)) {
+        if (!iter.readLoop(&blockType)) {
           return false;
         }
-        dumper.dumpResultType(unusedType);
+        dumper.dumpBlockType(blockType);
+        dumper.startScope();
         break;
       }
       case uint16_t(Op::If): {
-        if (!iter.readIf(&unusedType, &nothing)) {
+        if (!iter.readIf(&blockType, &nothing)) {
           return false;
         }
-        dumper.dumpResultType(unusedType);
+        dumper.dumpBlockType(blockType);
+        dumper.startScope();
         break;
       }
       case uint16_t(Op::Else): {
-        if (!iter.readElse(&unusedType, &unusedType, &nothings)) {
+        if (!iter.readElse(&resultType, &resultType, &nothings)) {
           return false;
         }
         break;
@@ -988,7 +877,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
       }
       case uint16_t(Op::Br): {
         uint32_t depth;
-        if (!iter.readBr(&depth, &unusedType, &nothings)) {
+        if (!iter.readBr(&depth, &resultType, &nothings)) {
           return false;
         }
         dumper.dumpBlockDepth(depth);
@@ -996,7 +885,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
       }
       case uint16_t(Op::BrIf): {
         uint32_t depth;
-        if (!iter.readBrIf(&depth, &unusedType, &nothings, &nothing)) {
+        if (!iter.readBrIf(&depth, &resultType, &nothings, &nothing)) {
           return false;
         }
         dumper.dumpBlockDepth(depth);
@@ -1005,7 +894,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
       case uint16_t(Op::BrTable): {
         Uint32Vector depths;
         uint32_t defaultDepth;
-        if (!iter.readBrTable(&depths, &defaultDepth, &unusedType, &nothings,
+        if (!iter.readBrTable(&depths, &defaultDepth, &resultType, &nothings,
                               &nothing)) {
           return false;
         }
@@ -1258,7 +1147,6 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             if (!iter.readRefCast(false, &srcType, &destType, &nothing)) {
               return false;
             }
-            dumper.dumpRefType(srcType);
             dumper.dumpRefType(destType);
             break;
           }
@@ -1268,7 +1156,6 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             if (!iter.readRefCast(true, &srcType, &destType, &nothing)) {
               return false;
             }
-            dumper.dumpRefType(srcType);
             dumper.dumpRefType(destType);
             break;
           }
@@ -1277,7 +1164,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             RefType srcType;
             RefType destType;
             if (!iter.readBrOnCast(true, &relativeDepth, &srcType, &destType,
-                                   &unusedType, &nothings)) {
+                                   &resultType, &nothings)) {
               return false;
             }
             dumper.dumpBlockDepth(relativeDepth);
@@ -1290,7 +1177,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             RefType srcType;
             RefType destType;
             if (!iter.readBrOnCast(false, &relativeDepth, &srcType, &destType,
-                                   &unusedType, &nothings)) {
+                                   &resultType, &nothings)) {
               return false;
             }
             dumper.dumpBlockDepth(relativeDepth);
@@ -1794,8 +1681,8 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             if (!iter.readLoadLane(1, &addr, &laneIndex, &nothing)) {
               return false;
             }
-            dumper.dumpLaneIndex(laneIndex);
             dumper.dumpLinearMemoryAddress(addr);
+            dumper.dumpLaneIndex(laneIndex);
             break;
           }
 
@@ -1804,8 +1691,8 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             if (!iter.readLoadLane(2, &addr, &laneIndex, &nothing)) {
               return false;
             }
-            dumper.dumpLaneIndex(laneIndex);
             dumper.dumpLinearMemoryAddress(addr);
+            dumper.dumpLaneIndex(laneIndex);
             break;
           }
 
@@ -1814,8 +1701,8 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             if (!iter.readLoadLane(4, &addr, &laneIndex, &nothing)) {
               return false;
             }
-            dumper.dumpLaneIndex(laneIndex);
             dumper.dumpLinearMemoryAddress(addr);
+            dumper.dumpLaneIndex(laneIndex);
             break;
           }
 
@@ -1824,8 +1711,8 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             if (!iter.readLoadLane(8, &addr, &laneIndex, &nothing)) {
               return false;
             }
-            dumper.dumpLaneIndex(laneIndex);
             dumper.dumpLinearMemoryAddress(addr);
+            dumper.dumpLaneIndex(laneIndex);
             break;
           }
 
@@ -1834,8 +1721,8 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             if (!iter.readStoreLane(1, &addr, &laneIndex, &nothing)) {
               return false;
             }
-            dumper.dumpLaneIndex(laneIndex);
             dumper.dumpLinearMemoryAddress(addr);
+            dumper.dumpLaneIndex(laneIndex);
             break;
           }
 
@@ -1844,8 +1731,8 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             if (!iter.readStoreLane(2, &addr, &laneIndex, &nothing)) {
               return false;
             }
-            dumper.dumpLaneIndex(laneIndex);
             dumper.dumpLinearMemoryAddress(addr);
+            dumper.dumpLaneIndex(laneIndex);
             break;
           }
 
@@ -1854,8 +1741,8 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             if (!iter.readStoreLane(4, &addr, &laneIndex, &nothing)) {
               return false;
             }
-            dumper.dumpLaneIndex(laneIndex);
             dumper.dumpLinearMemoryAddress(addr);
+            dumper.dumpLaneIndex(laneIndex);
             break;
           }
 
@@ -1864,8 +1751,8 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
             if (!iter.readStoreLane(8, &addr, &laneIndex, &nothing)) {
               return false;
             }
-            dumper.dumpLaneIndex(laneIndex);
             dumper.dumpLinearMemoryAddress(addr);
+            dumper.dumpLaneIndex(laneIndex);
             break;
           }
 
@@ -1878,7 +1765,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
           case uint32_t(SimdOp::I16x8RelaxedLaneSelect):
           case uint32_t(SimdOp::I32x4RelaxedLaneSelect):
           case uint32_t(SimdOp::I64x2RelaxedLaneSelect):
-          case uint32_t(SimdOp::I32x4DotI8x16I7x16AddS): {
+          case uint32_t(SimdOp::I32x4RelaxedDotI8x16I7x16AddS): {
             if (!codeMeta.v128RelaxedEnabled()) {
               return iter.unrecognizedOpcode(&op);
             }
@@ -1893,7 +1780,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
           case uint32_t(SimdOp::F64x2RelaxedMin):
           case uint32_t(SimdOp::F64x2RelaxedMax):
           case uint32_t(SimdOp::I16x8RelaxedQ15MulrS):
-          case uint32_t(SimdOp::I16x8DotI8x16I7x16S): {
+          case uint32_t(SimdOp::I16x8RelaxedDotI8x16I7x16S): {
             if (!codeMeta.v128RelaxedEnabled()) {
               return iter.unrecognizedOpcode(&op);
             }
@@ -2085,7 +1972,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
       }
       case uint16_t(Op::BrOnNull): {
         uint32_t depth;
-        if (!iter.readBrOnNull(&depth, &unusedType, &nothings, &nothing)) {
+        if (!iter.readBrOnNull(&depth, &resultType, &nothings, &nothing)) {
           return false;
         }
         dumper.dumpBlockDepth(depth);
@@ -2093,7 +1980,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
       }
       case uint16_t(Op::BrOnNonNull): {
         uint32_t depth;
-        if (!iter.readBrOnNonNull(&depth, &unusedType, &nothings, &nothing)) {
+        if (!iter.readBrOnNonNull(&depth, &resultType, &nothings, &nothing)) {
           return false;
         }
         dumper.dumpBlockDepth(depth);
@@ -2118,7 +2005,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
         if (!iter.readRefNull(&type)) {
           return false;
         }
-        dumper.dumpRefType(type);
+        dumper.dumpHeapType(type);
         break;
       }
       case uint16_t(Op::RefIsNull): {
@@ -2129,16 +2016,16 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
         break;
       }
       case uint16_t(Op::Try): {
-        if (!iter.readTry(&unusedType)) {
+        if (!iter.readTry(&blockType)) {
           return false;
         }
-        dumper.dumpResultType(unusedType);
+        dumper.dumpBlockType(blockType);
         break;
       }
       case uint16_t(Op::Catch): {
         LabelKind unusedKind;
         uint32_t tagIndex;
-        if (!iter.readCatch(&unusedKind, &tagIndex, &unusedType, &unusedType,
+        if (!iter.readCatch(&unusedKind, &tagIndex, &resultType, &resultType,
                             &nothings)) {
           return false;
         }
@@ -2147,7 +2034,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
       }
       case uint16_t(Op::CatchAll): {
         LabelKind unusedKind;
-        if (!iter.readCatchAll(&unusedKind, &unusedType, &unusedType,
+        if (!iter.readCatchAll(&unusedKind, &resultType, &resultType,
                                &nothings)) {
           return false;
         }
@@ -2155,7 +2042,7 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
       }
       case uint16_t(Op::Delegate): {
         uint32_t depth;
-        if (!iter.readDelegate(&depth, &unusedType, &nothings)) {
+        if (!iter.readDelegate(&depth, &resultType, &nothings)) {
           return false;
         }
         iter.popDelegate();
@@ -2179,20 +2066,14 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
         break;
       }
       case uint16_t(Op::ThrowRef): {
-        if (!codeMeta.exnrefEnabled()) {
-          return iter.unrecognizedOpcode(&op);
-        }
         if (!iter.readThrowRef(&nothing)) {
           return false;
         }
         break;
       }
       case uint16_t(Op::TryTable): {
-        if (!codeMeta.exnrefEnabled()) {
-          return iter.unrecognizedOpcode(&op);
-        }
         TryTableCatchVector catches;
-        if (!iter.readTryTable(&unusedType, &catches)) {
+        if (!iter.readTryTable(&blockType, &catches)) {
           return false;
         }
         dumper.dumpTryTableCatches(catches);
@@ -2519,6 +2400,13 @@ static bool ValidateOps(ValidatingOpIter& iter, DumpT& dumper,
   MOZ_CRASH("unreachable");
 }
 
+template bool wasm::ValidateOps<NopOpDumper>(ValidatingOpIter& iter,
+                                             NopOpDumper& dumper,
+                                             const CodeMetadata& codeMeta);
+template bool wasm::ValidateOps<OpDumper>(ValidatingOpIter& iter,
+                                          OpDumper& dumper,
+                                          const CodeMetadata& codeMeta);
+
 bool wasm::ValidateFunctionBody(const CodeMetadata& codeMeta,
                                 uint32_t funcIndex, uint32_t bodySize,
                                 Decoder& d) {
@@ -2537,38 +2425,12 @@ bool wasm::ValidateFunctionBody(const CodeMetadata& codeMeta,
     return false;
   }
 
-  if (!ValidateOps(iter, visitor, codeMeta, bodyEnd)) {
+  if (!ValidateOps(iter, visitor, codeMeta)) {
     return false;
   }
 
   return iter.endFunction(bodyEnd);
 }
-
-#ifdef DEBUG
-bool wasm::DumpFunctionBody(const CodeMetadata& codeMeta, uint32_t funcIndex,
-                            const uint8_t* bodyBegin, uint32_t bodySize,
-                            IndentedPrinter& out, UniqueChars* error) {
-  const uint8_t* bodyEnd = bodyBegin + bodySize;
-  Decoder d(bodyBegin, bodyEnd, 0, error);
-
-  ValTypeVector locals;
-  if (!DecodeLocalEntriesWithParams(d, codeMeta, funcIndex, &locals)) {
-    return false;
-  }
-
-  ValidatingOpIter iter(codeMeta, d, locals);
-  if (!iter.startFunction(funcIndex)) {
-    return false;
-  }
-
-  OpDumper visitor(out);
-  if (!ValidateOps(iter, visitor, codeMeta, bodyEnd)) {
-    return false;
-  }
-
-  return iter.endFunction(bodyEnd);
-}
-#endif
 
 // Section macros.
 
@@ -2970,16 +2832,9 @@ static bool DecodeLimits(Decoder& d, LimitsKind kind, Limits* limits) {
     limits->shared = Shareable::False;
   }
 
-#ifdef ENABLE_WASM_MEMORY64
   limits->addressType = (flags & uint8_t(LimitsFlags::IsI64))
                             ? AddressType::I64
                             : AddressType::I32;
-#else
-  limits->addressType = AddressType::I32;
-  if (flags & uint8_t(LimitsFlags::IsI64)) {
-    return d.fail("i64 is not supported for memory or table limits");
-  }
-#endif
 
   uint64_t initial;
   if (!DecodeLimitBound(d, limits->addressType, &initial)) {
@@ -3007,13 +2862,24 @@ static bool DecodeLimits(Decoder& d, LimitsKind kind, Limits* limits) {
   return true;
 }
 
-static bool DecodeTableTypeAndLimits(Decoder& d, CodeMetadata* codeMeta) {
+// Combined decoding for both table types and the augmented form of table types
+// that can include init expressions:
+//
+// https://wasm-dsl.github.io/spectec/core/binary/types.html#table-types
+// https://wasm-dsl.github.io/spectec/core/binary/modules.html#table-section
+//
+// Only defined tables are therefore allowed to have init expressions, not
+// imported tables.
+static bool DecodeTableType(Decoder& d, CodeMetadata* codeMeta, bool isImport) {
   bool initExprPresent = false;
   uint8_t typeCode;
   if (!d.peekByte(&typeCode)) {
     return d.fail("expected type code");
   }
   if (typeCode == (uint8_t)TypeCode::TableHasInitExpr) {
+    if (isImport) {
+      return d.fail("imported tables cannot have initializer expressions");
+    }
     d.uncheckedReadFixedU8();
     uint8_t flags;
     if (!d.readFixedU8(&flags) || flags != 0) {
@@ -3030,10 +2896,6 @@ static bool DecodeTableTypeAndLimits(Decoder& d, CodeMetadata* codeMeta) {
   Limits limits;
   if (!DecodeLimits(d, LimitsKind::Table, &limits)) {
     return false;
-  }
-
-  if (limits.addressType == AddressType::I64 && !codeMeta->memory64Enabled()) {
-    return d.fail("memory64 is disabled");
   }
 
   // If there's a maximum, check it is in range.  The check to exclude
@@ -3059,14 +2921,14 @@ static bool DecodeTableTypeAndLimits(Decoder& d, CodeMetadata* codeMeta) {
     }
     initExpr = Some(std::move(initializer));
   } else {
-    if (!tableElemType.isNullable()) {
+    if (!tableElemType.isNullable() && !isImport) {
       return d.fail("table with non-nullable references requires initializer");
     }
   }
 
   return codeMeta->tables.emplaceBack(limits, tableElemType,
                                       std::move(initExpr),
-                                      /* isAsmJS */ false);
+                                      /* isAsmJS */ false, isImport);
 }
 
 static bool DecodeGlobalType(Decoder& d, const SharedTypeContext& types,
@@ -3091,10 +2953,6 @@ static bool DecodeGlobalType(Decoder& d, const SharedTypeContext& types,
 
 static bool DecodeMemoryTypeAndLimits(Decoder& d, CodeMetadata* codeMeta,
                                       MemoryDescVector* memories) {
-  if (!codeMeta->features().multiMemory && codeMeta->numMemories() == 1) {
-    return d.fail("already have default memory");
-  }
-
   if (codeMeta->numMemories() >= MaxMemories) {
     return d.fail("too many memories");
   }
@@ -3117,10 +2975,6 @@ static bool DecodeMemoryTypeAndLimits(Decoder& d, CodeMetadata* codeMeta,
   if (limits.shared == Shareable::True &&
       codeMeta->sharedMemoryEnabled() == Shareable::False) {
     return d.fail("shared memory is disabled");
-  }
-
-  if (limits.addressType == AddressType::I64 && !codeMeta->memory64Enabled()) {
-    return d.fail("memory64 is disabled");
   }
 
   return memories->emplaceBack(MemoryDesc(limits));
@@ -3187,16 +3041,17 @@ static bool DecodeImport(Decoder& d, CodeMetadata* codeMeta,
       break;
     }
     case DefinitionKind::Table: {
-      if (!DecodeTableTypeAndLimits(d, codeMeta)) {
+      if (!DecodeTableType(d, codeMeta, /*isImport=*/true)) {
         return false;
       }
-      codeMeta->tables.back().isImported = true;
       break;
     }
     case DefinitionKind::Memory: {
       if (!DecodeMemoryTypeAndLimits(d, codeMeta, &codeMeta->memories)) {
         return false;
       }
+      codeMeta->memories.back().importIndex =
+          Some(moduleMeta->imports.length());
       break;
     }
     case DefinitionKind::Global: {
@@ -3411,7 +3266,7 @@ static bool DecodeTableSection(Decoder& d, CodeMetadata* codeMeta) {
   }
 
   for (uint32_t i = 0; i < numTables; ++i) {
-    if (!DecodeTableTypeAndLimits(d, codeMeta)) {
+    if (!DecodeTableType(d, codeMeta, /*isImport=*/false)) {
       return false;
     }
   }
@@ -3431,10 +3286,6 @@ static bool DecodeMemorySection(Decoder& d, CodeMetadata* codeMeta) {
   uint32_t numMemories;
   if (!d.readVarU32(&numMemories)) {
     return d.fail("failed to read number of memories");
-  }
-
-  if (!codeMeta->features().multiMemory && numMemories > 1) {
-    return d.fail("the number of memories must be at most one");
   }
 
   for (uint32_t i = 0; i < numMemories; ++i) {
@@ -3941,11 +3792,15 @@ bool wasm::StartsCodeSection(const uint8_t* begin, const uint8_t* end,
     }
 
     if (id == uint8_t(SectionId::Code)) {
+      if (range.size() > MaxCodeSectionBytes) {
+        return false;
+      }
+
       *codeSection = range;
       return true;
     }
 
-    if (!d.readBytes(range.size)) {
+    if (!d.readBytes(range.size())) {
       return false;
     }
   }
@@ -4036,7 +3891,9 @@ static bool DecodeBranchHintingSection(Decoder& d, CodeMetadata* codeMeta) {
     codeMeta->branchHints.setFailedAndClear();
   }
 
-  d.finishCustomSection(BranchHintingSectionName, *range);
+  if (!d.finishCustomSection(BranchHintingSectionName, *range)) {
+    codeMeta->branchHints.setFailedAndClear();
+  }
   return true;
 }
 #endif
@@ -4110,7 +3967,7 @@ bool wasm::DecodeModuleEnvironment(Decoder& d, CodeMetadata* codeMeta,
   }
 
   if (codeMeta->codeSectionRange &&
-      codeMeta->codeSectionRange->size > MaxCodeSectionBytes) {
+      codeMeta->codeSectionRange->size() > MaxCodeSectionBytes) {
     return d.fail("code section too big");
   }
 
@@ -4276,9 +4133,9 @@ static bool DecodeModuleNameSubsection(Decoder& d,
     return d.fail("failed to read module name length");
   }
 
-  MOZ_ASSERT(d.currentOffset() >= nameSection.payloadOffset);
+  MOZ_ASSERT(d.currentOffset() >= nameSection.payload.start);
   moduleName.offsetInNamePayload =
-      d.currentOffset() - nameSection.payloadOffset;
+      d.currentOffset() - nameSection.payload.start;
 
   const uint8_t* bytes;
   if (!d.readBytes(moduleName.length, &bytes)) {
@@ -4290,7 +4147,7 @@ static bool DecodeModuleNameSubsection(Decoder& d,
   }
 
   // Only save the module name if the whole subsection validates.
-  codeMeta->moduleName.emplace(moduleName);
+  codeMeta->nameSection->moduleName = moduleName;
   return true;
 }
 
@@ -4338,9 +4195,9 @@ static bool DecodeFunctionNameSubsection(Decoder& d,
       return false;
     }
 
-    MOZ_ASSERT(d.currentOffset() >= nameSection.payloadOffset);
+    MOZ_ASSERT(d.currentOffset() >= nameSection.payload.start);
     funcName.offsetInNamePayload =
-        d.currentOffset() - nameSection.payloadOffset;
+        d.currentOffset() - nameSection.payload.start;
 
     if (!d.readBytes(funcName.length)) {
       return d.fail("unable to read function name bytes");
@@ -4353,9 +4210,8 @@ static bool DecodeFunctionNameSubsection(Decoder& d,
     return false;
   }
 
-  // To encourage fully valid function names subsections; only save names if
-  // the entire subsection decoded correctly.
-  codeMeta->funcNames = std::move(funcNames);
+  // Only save names if the entire subsection decoded correctly.
+  codeMeta->nameSection->funcNames = std::move(funcNames);
   return true;
 }
 
@@ -4369,8 +4225,10 @@ static bool DecodeNameSection(Decoder& d, CodeMetadata* codeMeta,
     return true;
   }
 
-  codeMeta->nameCustomSectionIndex =
-      Some(codeMeta->customSectionRanges.length() - 1);
+  codeMeta->nameSection.emplace((NameSection){
+      .customSectionIndex =
+          uint32_t(codeMeta->customSectionRanges.length() - 1),
+  });
   const CustomSectionRange& nameSection = codeMeta->customSectionRanges.back();
 
   // Once started, custom sections do not report validation errors.
@@ -4383,14 +4241,16 @@ static bool DecodeNameSection(Decoder& d, CodeMetadata* codeMeta,
     goto finish;
   }
 
-  while (d.currentOffset() < range->end()) {
+  while (d.currentOffset() < range->end) {
     if (!d.skipNameSubsection()) {
       goto finish;
     }
   }
 
 finish:
-  d.finishCustomSection(NameSectionName, *range);
+  if (!d.finishCustomSection(NameSectionName, *range)) {
+    codeMeta->nameSection = mozilla::Nothing();
+  }
   return true;
 }
 
@@ -4406,10 +4266,6 @@ bool wasm::DecodeModuleTail(Decoder& d, CodeMetadata* codeMeta,
 
   while (!d.done()) {
     if (!d.skipCustomSection(codeMeta)) {
-      if (d.resilientMode()) {
-        d.clearError();
-        return true;
-      }
       return false;
     }
   }
@@ -4419,10 +4275,8 @@ bool wasm::DecodeModuleTail(Decoder& d, CodeMetadata* codeMeta,
 
 // Validate algorithm.
 
-bool wasm::Validate(JSContext* cx, const ShareableBytes& bytecode,
+bool wasm::Validate(JSContext* cx, const BytecodeSource& bytecode,
                     const FeatureOptions& options, UniqueChars* error) {
-  Decoder d(bytecode.vector, 0, error);
-
   FeatureArgs features = FeatureArgs::build(cx, options);
   SharedCompileArgs compileArgs = CompileArgs::buildForValidation(features);
   if (!compileArgs) {
@@ -4434,16 +4288,46 @@ bool wasm::Validate(JSContext* cx, const ShareableBytes& bytecode,
   }
   MutableCodeMetadata codeMeta = moduleMeta->codeMeta;
 
-  if (!DecodeModuleEnvironment(d, codeMeta, moduleMeta)) {
+  Decoder envDecoder(bytecode.envSpan(), bytecode.envRange().start, error);
+  if (!DecodeModuleEnvironment(envDecoder, codeMeta, moduleMeta)) {
     return false;
   }
 
-  if (!DecodeCodeSection(d, codeMeta)) {
-    return false;
-  }
+  if (bytecode.hasCodeSection()) {
+    // DecodeModuleEnvironment will stop and return true if there is an unknown
+    // section before the code section. We must check this and return an error.
+    if (!moduleMeta->codeMeta->codeSectionRange) {
+      envDecoder.fail("unknown section before code section");
+      return false;
+    }
 
-  if (!DecodeModuleTail(d, codeMeta, moduleMeta)) {
-    return false;
+    // Our pre-parse that split the module should ensure that after we've
+    // parsed the environment there are no bytes left.
+    MOZ_RELEASE_ASSERT(envDecoder.done());
+
+    Decoder codeDecoder(bytecode.codeSpan(), bytecode.codeRange().start, error);
+    if (!DecodeCodeSection(codeDecoder, codeMeta)) {
+      return false;
+    }
+    // Our pre-parse that split the module should ensure that after we've
+    // parsed the code section there are no bytes left.
+    MOZ_RELEASE_ASSERT(codeDecoder.done());
+
+    Decoder tailDecoder(bytecode.tailSpan(), bytecode.tailRange().start, error);
+    if (!DecodeModuleTail(tailDecoder, codeMeta, moduleMeta)) {
+      return false;
+    }
+    // Decoding the module tail should consume all remaining bytes.
+    MOZ_RELEASE_ASSERT(tailDecoder.done());
+  } else {
+    if (!DecodeCodeSection(envDecoder, codeMeta)) {
+      return false;
+    }
+    if (!DecodeModuleTail(envDecoder, codeMeta, moduleMeta)) {
+      return false;
+    }
+    // Decoding the module tail should consume all remaining bytes.
+    MOZ_RELEASE_ASSERT(envDecoder.done());
   }
 
   MOZ_ASSERT(!*error, "unreported error in decoding");

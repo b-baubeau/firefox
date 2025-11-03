@@ -4,10 +4,10 @@
 
 package mozilla.components.browser.engine.gecko
 
-import android.net.Uri
 import android.os.Build
 import android.view.WindowManager
 import androidx.annotation.VisibleForTesting
+import androidx.core.net.toUri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,10 +36,6 @@ import mozilla.components.concept.engine.manifest.WebAppManifest
 import mozilla.components.concept.engine.manifest.WebAppManifestParser
 import mozilla.components.concept.engine.request.RequestInterceptor
 import mozilla.components.concept.engine.request.RequestInterceptor.InterceptionResponse
-import mozilla.components.concept.engine.shopping.Highlight
-import mozilla.components.concept.engine.shopping.ProductAnalysis
-import mozilla.components.concept.engine.shopping.ProductAnalysisStatus
-import mozilla.components.concept.engine.shopping.ProductRecommendation
 import mozilla.components.concept.engine.translate.TranslationError
 import mozilla.components.concept.engine.translate.TranslationOperation
 import mozilla.components.concept.engine.translate.TranslationOptions
@@ -57,7 +53,6 @@ import mozilla.components.support.base.facts.Action
 import mozilla.components.support.base.facts.Fact
 import mozilla.components.support.base.facts.collect
 import mozilla.components.support.base.log.logger.Logger
-import mozilla.components.support.ktx.kotlin.decode
 import mozilla.components.support.ktx.kotlin.isEmail
 import mozilla.components.support.ktx.kotlin.isExtensionUrl
 import mozilla.components.support.ktx.kotlin.isGeoLocation
@@ -75,7 +70,6 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSession.NavigationDelegate
 import org.mozilla.geckoview.GeckoSession.PermissionDelegate.ContentPermission
-import org.mozilla.geckoview.GeckoSession.Recommendation
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.WebRequestError
 import org.mozilla.geckoview.WebResponse
@@ -179,10 +173,12 @@ class GeckoEngineSession(
         parent: EngineSession?,
         flags: LoadUrlFlags,
         additionalHeaders: Map<String, String>?,
+        originalInput: String?,
+        textDirectiveUserActivation: Boolean,
     ) {
         notifyObservers { onLoadUrl() }
 
-        val scheme = Uri.parse(url).normalizeScheme().scheme
+        val scheme = url.toUri().normalizeScheme().scheme
         if (BLOCKED_SCHEMES.contains(scheme) && !shouldLoadJSSchemes(scheme, flags)) {
             logger.error("URL scheme not allowed. Aborting load.")
             return
@@ -195,6 +191,8 @@ class GeckoEngineSession(
         val loader = GeckoSession.Loader()
             .uri(url)
             .flags(flags.getGeckoFlags())
+            .originalInput(originalInput)
+            .textDirectiveUserActivation(textDirectiveUserActivation)
 
         if (additionalHeaders != null) {
             val headerFilter = if (flags.contains(ALLOW_ADDITIONAL_HEADERS)) {
@@ -383,6 +381,13 @@ class GeckoEngineSession(
     }
 
     /**
+     * See [EngineSession.flushSessionState]
+     */
+    override fun flushSessionState() {
+        geckoSession.flushSessionState()
+    }
+
+    /**
      * See [EngineSession.updateTrackingProtection]
      */
     override fun updateTrackingProtection(policy: TrackingProtectionPolicy) {
@@ -462,6 +467,9 @@ class GeckoEngineSession(
 
         val newViewportMode = if (enable) {
             overrideUrl = currentUrl?.let { checkForMobileSite(it) }
+            if (overrideUrl == null && pageLoadingUrl != currentUrl) {
+                overrideUrl = pageLoadingUrl
+            }
             GeckoSessionSettings.VIEWPORT_MODE_DESKTOP
         } else {
             GeckoSessionSettings.VIEWPORT_MODE_MOBILE
@@ -522,7 +530,7 @@ class GeckoEngineSession(
         val mPrefix = "m."
         val mobilePrefix = "mobile."
 
-        val uri = Uri.parse(url)
+        val uri = url.toUri()
         val authority = uri.authority?.lowercase(Locale.ROOT) ?: return null
 
         val foundPrefix = when {
@@ -532,7 +540,7 @@ class GeckoEngineSession(
         }
 
         foundPrefix?.let {
-            val mobileUri = Uri.parse(url).buildUpon().authority(authority.substring(it.length))
+            val mobileUri = url.toUri().buildUpon().authority(authority.substring(it.length))
             overrideUrl = mobileUri.toString()
         }
 
@@ -605,6 +613,13 @@ class GeckoEngineSession(
             WebAppManifest.DisplayMode.STANDALONE -> GeckoSessionSettings.DISPLAY_MODE_STANDALONE
             else -> GeckoSessionSettings.DISPLAY_MODE_BROWSER
         }
+    }
+
+    /**
+     * See [EngineSession.onPipModeChanged].
+     */
+    override fun onPipModeChanged(enabled: Boolean) {
+        geckoSession.compositorController.onPipModeChanged(enabled)
     }
 
     /**
@@ -685,288 +700,20 @@ class GeckoEngineSession(
     }
 
     /**
-     * See [EngineSession.requestProductRecommendations]
+     * See [EngineSession.sendMoreWebCompatInfo].
      */
-    override fun requestProductRecommendations(
-        url: String,
-        onResult: (List<ProductRecommendation>) -> Unit,
+    override fun sendMoreWebCompatInfo(
+        info: JSONObject,
+        onResult: () -> Unit,
         onException: (Throwable) -> Unit,
     ) {
-        geckoSession.requestRecommendations(url).then(
-            { response: List<Recommendation>? ->
-                if (response == null) {
-                    logger.error("Invalid value: unable to get analysis result from Gecko Engine.")
-                    onException(
-                        java.lang.IllegalStateException(
-                            "Invalid value: unable to get analysis result from Gecko Engine.",
-                        ),
-                    )
-                    return@then GeckoResult()
-                }
-
-                val productRecommendations = response.map { it: Recommendation ->
-                    ProductRecommendation(
-                        url = it.url,
-                        analysisUrl = it.analysisUrl,
-                        adjustedRating = it.adjustedRating,
-                        sponsored = it.sponsored,
-                        imageUrl = it.imageUrl,
-                        aid = it.aid,
-                        name = it.name,
-                        grade = it.grade,
-                        price = it.price,
-                        currency = it.currency,
-                    )
-                }
-                onResult(productRecommendations)
-                GeckoResult<ProductRecommendation>()
+        geckoSession.sendMoreWebCompatInfo(info).then(
+            {
+                onResult()
+                GeckoResult<Void>()
             },
             { throwable ->
-                logger.error("Requesting product analysis failed.", throwable)
-                onException(throwable)
-                GeckoResult()
-            },
-        )
-    }
-
-    /**
-     * See [EngineSession.requestProductAnalysis]
-     */
-    @Suppress("ComplexCondition")
-    override fun requestProductAnalysis(
-        url: String,
-        onResult: (ProductAnalysis) -> Unit,
-        onException: (Throwable) -> Unit,
-    ) {
-        geckoSession.requestAnalysis(url).then(
-            { response ->
-                if (response == null) {
-                    logger.error(
-                        "Invalid value: unable to get analysis result from Gecko Engine.",
-                    )
-                    onException(
-                        java.lang.IllegalStateException(
-                            "Invalid value: unable to get analysis result from Gecko Engine.",
-                        ),
-                    )
-                    return@then GeckoResult()
-                }
-
-                val highlights = if (
-                    response.highlights?.quality == null &&
-                    response.highlights?.price == null &&
-                    response.highlights?.shipping == null &&
-                    response.highlights?.appearance == null &&
-                    response.highlights?.competitiveness == null
-                ) {
-                    null
-                } else {
-                    Highlight(
-                        response.highlights?.quality?.toList(),
-                        response.highlights?.price?.toList(),
-                        response.highlights?.shipping?.toList(),
-                        response.highlights?.appearance?.toList(),
-                        response.highlights?.competitiveness?.toList(),
-                    )
-                }
-
-                val analysisResult = ProductAnalysis(
-                    productId = response.productId,
-                    analysisURL = response.analysisURL,
-                    grade = response.grade,
-                    adjustedRating = response.adjustedRating,
-                    needsAnalysis = response.needsAnalysis,
-                    pageNotSupported = response.pageNotSupported,
-                    notEnoughReviews = response.notEnoughReviews,
-                    lastAnalysisTime = response.lastAnalysisTime,
-                    deletedProductReported = response.deletedProductReported,
-                    deletedProduct = response.deletedProduct,
-                    highlights = highlights,
-                )
-
-                onResult(analysisResult)
-                GeckoResult<ProductAnalysis>()
-            },
-            { throwable ->
-                logger.error("Requesting product analysis failed.", throwable)
-                onException(throwable)
-                GeckoResult()
-            },
-        )
-    }
-
-    /**
-     * See [EngineSession.reanalyzeProduct]
-     */
-    override fun reanalyzeProduct(
-        url: String,
-        onResult: (String) -> Unit,
-        onException: (Throwable) -> Unit,
-    ) {
-        geckoSession.requestCreateAnalysis(url).then(
-            { response ->
-                val errorMessage = "Invalid value: unable to reanalyze product from Gecko Engine."
-                if (response == null) {
-                    logger.error(errorMessage)
-                    onException(
-                        java.lang.IllegalStateException(errorMessage),
-                    )
-                    return@then GeckoResult()
-                }
-                onResult(response)
-                GeckoResult<String>()
-            },
-            { throwable ->
-                logger.error("Request to reanalyze product failed.", throwable)
-                onException(throwable)
-                GeckoResult()
-            },
-        )
-    }
-
-    /**
-     * See [EngineSession.requestAnalysisStatus]
-     */
-    override fun requestAnalysisStatus(
-        url: String,
-        onResult: (ProductAnalysisStatus) -> Unit,
-        onException: (Throwable) -> Unit,
-    ) {
-        geckoSession.requestAnalysisStatus(url).then(
-            { response ->
-                val errorMessage = "Invalid value: unable to request analysis status from Gecko Engine."
-                if (response == null) {
-                    logger.error(errorMessage)
-                    onException(
-                        java.lang.IllegalStateException(errorMessage),
-                    )
-                    return@then GeckoResult()
-                }
-                val analysisStatusResult = ProductAnalysisStatus(
-                    status = response.status,
-                    progress = response.progress,
-                )
-                onResult(analysisStatusResult)
-                GeckoResult<ProductAnalysisStatus>()
-            },
-            { throwable ->
-                logger.error("Request for product analysis status failed.", throwable)
-                onException(throwable)
-                GeckoResult()
-            },
-        )
-    }
-
-    /**
-     * See [EngineSession.sendClickAttributionEvent]
-     */
-    override fun sendClickAttributionEvent(
-        aid: String,
-        onResult: (Boolean) -> Unit,
-        onException: (Throwable) -> Unit,
-    ) {
-        geckoSession.sendClickAttributionEvent(aid).then(
-            { response ->
-                val errorMessage = "Invalid value: unable to send click attribution event through Gecko Engine."
-                if (response == null) {
-                    logger.error(errorMessage)
-                    onException(
-                        java.lang.IllegalStateException(errorMessage),
-                    )
-                    return@then GeckoResult()
-                }
-                onResult(response)
-                GeckoResult<Boolean>()
-            },
-            { throwable ->
-                logger.error("Sending click attribution event failed.", throwable)
-                onException(throwable)
-                GeckoResult()
-            },
-        )
-    }
-
-    /**
-     * See [EngineSession.sendImpressionAttributionEvent]
-     */
-    override fun sendImpressionAttributionEvent(
-        aid: String,
-        onResult: (Boolean) -> Unit,
-        onException: (Throwable) -> Unit,
-    ) {
-        geckoSession.sendImpressionAttributionEvent(aid).then(
-            { response ->
-                val errorMessage = "Invalid value: unable to send impression attribution event through Gecko Engine."
-                if (response == null) {
-                    logger.error(errorMessage)
-                    onException(
-                        java.lang.IllegalStateException(errorMessage),
-                    )
-                    return@then GeckoResult()
-                }
-                onResult(response)
-                GeckoResult<Boolean>()
-            },
-            { throwable ->
-                logger.error("Sending impression attribution event failed.", throwable)
-                onException(throwable)
-                GeckoResult()
-            },
-        )
-    }
-
-    /**
-     * See [EngineSession.sendPlacementAttributionEvent]
-     */
-    override fun sendPlacementAttributionEvent(
-        aid: String,
-        onResult: (Boolean) -> Unit,
-        onException: (Throwable) -> Unit,
-    ) {
-        geckoSession.sendPlacementAttributionEvent(aid).then(
-            { response ->
-                val errorMessage = "Invalid value: unable to send placement attribution event through Gecko Engine."
-                if (response == null) {
-                    logger.error(errorMessage)
-                    onException(
-                        java.lang.IllegalStateException(errorMessage),
-                    )
-                    return@then GeckoResult()
-                }
-                onResult(response)
-                GeckoResult<Boolean>()
-            },
-            { throwable ->
-                logger.error("Sending placement attribution event failed.", throwable)
-                onException(throwable)
-                GeckoResult()
-            },
-        )
-    }
-
-    /**
-     * See [EngineSession.reportBackInStock]
-     */
-    override fun reportBackInStock(
-        url: String,
-        onResult: (String) -> Unit,
-        onException: (Throwable) -> Unit,
-    ) {
-        geckoSession.reportBackInStock(url).then(
-            { response ->
-                val errorMessage = "Invalid value: unable to report back in stock from Gecko Engine."
-                if (response == null) {
-                    logger.error(errorMessage)
-                    onException(
-                        java.lang.IllegalStateException(errorMessage),
-                    )
-                    return@then GeckoResult()
-                }
-                onResult(response)
-                GeckoResult<String>()
-            },
-            { throwable ->
-                logger.error("Request for reporting back in stock failed.", throwable)
+                logger.error("Sending more web compat info failed.", throwable)
                 onException(throwable)
                 GeckoResult()
             },
@@ -1003,8 +750,7 @@ class GeckoEngineSession(
                 onTranslateComplete(TranslationOperation.TRANSLATE)
             }
             GeckoResult<Void>()
-        }, {
-                throwable ->
+        }, { throwable ->
             logger.error("Request for translation failed: ", throwable)
             notifyObservers {
                 onTranslateException(
@@ -1035,8 +781,7 @@ class GeckoEngineSession(
                 onTranslateComplete(TranslationOperation.RESTORE)
             }
             GeckoResult<Void>()
-        }, {
-                throwable ->
+        }, { throwable ->
             logger.error("Request for translation failed: ", throwable)
             notifyObservers {
                 onTranslateException(TranslationOperation.RESTORE, throwable.intoTranslationError())
@@ -1057,8 +802,7 @@ class GeckoEngineSession(
             return
         }
 
-        geckoSession.sessionTranslation!!.neverTranslateSiteSetting.then({
-                response ->
+        geckoSession.sessionTranslation!!.neverTranslateSiteSetting.then({ response ->
             if (response == null) {
                 logger.error("Did not receive a site setting response.")
                 onException(
@@ -1068,8 +812,7 @@ class GeckoEngineSession(
             }
             onResult(response)
             GeckoResult<Boolean>()
-        }, {
-                throwable ->
+        }, { throwable ->
             logger.error("Request for site translation preference failed: ", throwable)
             onException(throwable.intoTranslationError())
             GeckoResult()
@@ -1092,8 +835,7 @@ class GeckoEngineSession(
         geckoSession.sessionTranslation!!.setNeverTranslateSiteSetting(setting).then({
             onResult()
             GeckoResult<Boolean>()
-        }, {
-                throwable ->
+        }, { throwable ->
             logger.error("Request for setting site translation preference failed: ", throwable)
             onException(throwable.intoTranslationError())
             GeckoResult()
@@ -1164,8 +906,6 @@ class GeckoEngineSession(
             notifyObservers {
                 onCookieBannerChange(CookieBannerHandlingStatus.NO_DETECTED)
             }
-            // Reset the status of current page being product or not when user navigates away.
-            notifyObservers { onProductUrlChange(false) }
             // Reset the status of the translation state for the page
             notifyObservers { onTranslatePageChange() }
             notifyObservers { onLocationChange(url, hasUserGesture) }
@@ -1281,14 +1021,17 @@ class GeckoEngineSession(
                     request.isRedirect,
                     request.isDirectNavigation,
                     isSubframeRequest,
-                )?.takeUnless {
-                    it is InterceptionResponse.AppIntent && request.isDirectNavigation
-                }?.apply {
+                )?.apply {
                     when (this) {
                         is InterceptionResponse.AppIntent -> {
                             appRedirectUrl = lastLoadRequestUri
                             notifyObservers {
-                                onLaunchIntentRequest(url = url, appIntent = appIntent)
+                                onLaunchIntentRequest(
+                                    url = url,
+                                    appIntent = appIntent,
+                                    fallbackUrl = fallbackUrl,
+                                    appName = appName,
+                                )
                             }
                         }
 
@@ -1551,7 +1294,7 @@ class GeckoEngineSession(
                         url = url,
                         contentLength = contentLength,
                         contentType = DownloadUtils.sanitizeMimeType(contentType),
-                        fileName = fileName.sanitizeFileName().decode(),
+                        fileName = fileName.sanitizeFileName(),
                         response = response,
                         isPrivate = privateMode,
                         openInApp = webResponse.requestExternalApp,
@@ -1729,7 +1472,7 @@ class GeckoEngineSession(
             val geckoResult = GeckoResult<Int>()
             val uri = geckoContentPermission.uri
             val type = geckoContentPermission.permission
-            val request = GeckoPermissionRequest.Content(uri, type, geckoContentPermission, geckoResult)
+            val request = GeckoPermissionRequest.Content(uri, type, geckoContentPermission, mutableListOf(geckoResult))
             notifyObservers { onContentPermissionRequest(request) }
             return geckoResult
         }
@@ -1757,7 +1500,7 @@ class GeckoEngineSession(
         ) {
             val request = GeckoPermissionRequest.App(
                 permissions?.toList() ?: emptyList(),
-                callback,
+                mutableListOf(callback),
             )
             notifyObservers { onAppPermissionRequest(request) }
         }
@@ -1810,7 +1553,6 @@ class GeckoEngineSession(
         this.geckoSession = geckoSessionProvider()
 
         defaultSettings?.trackingProtectionPolicy?.let { updateTrackingProtection(it) }
-        defaultSettings?.desktopModeEnabled?.let { toggleDesktopMode(enable = it, reload = false) }
         defaultSettings?.requestInterceptor?.let { settings.requestInterceptor = it }
         defaultSettings?.historyTrackingDelegate?.let { settings.historyTrackingDelegate = it }
         defaultSettings?.testingModeEnabled?.let {
@@ -1846,7 +1588,7 @@ class GeckoEngineSession(
         internal const val ABOUT_BLANK = "about:blank"
         internal const val JS_SCHEME = "javascript"
         internal val BLOCKED_SCHEMES =
-            listOf("file", "resource", JS_SCHEME) // See 1684761 and 1684947
+            listOf("file", "resource", "fido", JS_SCHEME) // See 1684761 and 1684947
 
         /**
          * Provides an ErrorType corresponding to the error code provided.

@@ -7,6 +7,7 @@
 #include "mozilla/dom/ScriptSettings.h"
 
 #include <utility>
+
 #include "MainThreadUtils.h"
 #include "js/CharacterEncoding.h"
 #include "js/CompilationAndEvaluation.h"
@@ -231,6 +232,13 @@ nsIGlobalObject* GetCurrentGlobal() {
   }
 
   return xpc::NativeGlobal(global);
+}
+
+WebTaskSchedulingState* GetWebTaskSchedulingState() {
+  if (const nsIGlobalObject* global = GetEntryGlobal()) {
+    return global->GetWebTaskSchedulingState();
+  }
+  return nullptr;
 }
 
 nsIPrincipal* GetWebIDLCallerPrincipal() {

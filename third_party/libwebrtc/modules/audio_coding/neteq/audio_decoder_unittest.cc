@@ -8,26 +8,35 @@
  *  be found in the AUTHORS file in the root of the source tree.
  */
 
+#include "api/audio_codecs/audio_decoder.h"
+
 #include <stdlib.h>
 
 #include <array>
+#include <cstdint>
 #include <memory>
-#include <string>
+#include <optional>
+#include <tuple>
+#include <utility>
 #include <vector>
 
+#include "api/array_view.h"
+#include "api/audio_codecs/audio_encoder.h"
+#include "api/audio_codecs/g722/audio_encoder_g722_config.h"
 #include "api/audio_codecs/opus/audio_encoder_opus.h"
+#include "api/audio_codecs/opus/audio_encoder_opus_config.h"
 #include "api/environment/environment_factory.h"
 #include "modules/audio_coding/codecs/g711/audio_decoder_pcm.h"
 #include "modules/audio_coding/codecs/g711/audio_encoder_pcm.h"
 #include "modules/audio_coding/codecs/g722/audio_decoder_g722.h"
 #include "modules/audio_coding/codecs/g722/audio_encoder_g722.h"
-#include "modules/audio_coding/codecs/ilbc/audio_decoder_ilbc.h"
-#include "modules/audio_coding/codecs/ilbc/audio_encoder_ilbc.h"
 #include "modules/audio_coding/codecs/opus/audio_decoder_opus.h"
 #include "modules/audio_coding/codecs/pcm16b/audio_decoder_pcm16b.h"
 #include "modules/audio_coding/codecs/pcm16b/audio_encoder_pcm16b.h"
+#include "modules/audio_coding/neteq/tools/input_audio_file.h"
 #include "modules/audio_coding/neteq/tools/resample_input_audio_file.h"
-#include "rtc_base/system/arch.h"
+#include "rtc_base/buffer.h"
+#include "rtc_base/checks.h"
 #include "test/explicit_key_value_config.h"
 #include "test/gtest.h"
 #include "test/testsupport/file_utils.h"
@@ -94,15 +103,14 @@ double MseInputOutput(const std::vector<int16_t>& input,
 class AudioDecoderTest : public ::testing::Test {
  protected:
   AudioDecoderTest()
-      : input_audio_(
-            webrtc::test::ResourcePath("audio_coding/testfile32kHz", "pcm"),
-            32000),
+      : input_audio_(test::ResourcePath("audio_coding/testfile32kHz", "pcm"),
+                     32000),
         codec_input_rate_hz_(32000),  // Legacy default value.
         frame_size_(0),
         data_length_(0),
         channels_(1),
         payload_type_(17),
-        decoder_(NULL) {}
+        decoder_(nullptr) {}
 
   ~AudioDecoderTest() override {}
 
@@ -115,7 +123,7 @@ class AudioDecoderTest : public ::testing::Test {
 
   void TearDown() override {
     delete decoder_;
-    decoder_ = NULL;
+    decoder_ = nullptr;
   }
 
   virtual void InitEncoder() {}
@@ -124,7 +132,7 @@ class AudioDecoderTest : public ::testing::Test {
   // implementations are gone.
   virtual int EncodeFrame(const int16_t* input,
                           size_t input_len_samples,
-                          rtc::Buffer* output) {
+                          Buffer* output) {
     AudioEncoder::EncodedInfo encoded_info;
     const size_t samples_per_10ms = audio_encoder_->SampleRateHz() / 100;
     RTC_CHECK_EQ(samples_per_10ms * audio_encoder_->Num10MsFramesInNextPacket(),
@@ -140,13 +148,12 @@ class AudioDecoderTest : public ::testing::Test {
                                                  samples_per_10ms, channels_,
                                                  interleaved_input.get());
 
-      encoded_info =
-          audio_encoder_->Encode(0,
-                                 rtc::ArrayView<const int16_t>(
-                                     interleaved_input.get(),
-                                     audio_encoder_->NumChannels() *
-                                         audio_encoder_->SampleRateHz() / 100),
-                                 output);
+      encoded_info = audio_encoder_->Encode(
+          0,
+          ArrayView<const int16_t>(interleaved_input.get(),
+                                   audio_encoder_->NumChannels() *
+                                       audio_encoder_->SampleRateHz() / 100),
+          output);
     }
     EXPECT_EQ(payload_type_, encoded_info.payload_type);
     return static_cast<int>(encoded_info.encoded_bytes);
@@ -177,7 +184,7 @@ class AudioDecoderTest : public ::testing::Test {
       ASSERT_GE(input.size() - processed_samples, frame_size_);
       ASSERT_TRUE(input_audio_.Read(frame_size_, codec_input_rate_hz_,
                                     &input[processed_samples]));
-      rtc::Buffer encoded;
+      Buffer encoded;
       size_t enc_len =
           EncodeFrame(&input[processed_samples], frame_size_, &encoded);
       // Make sure that frame_size_ * channels_ samples are allocated and free.
@@ -187,8 +194,8 @@ class AudioDecoderTest : public ::testing::Test {
           decoder_->ParsePayload(std::move(encoded), /*timestamp=*/0);
       RTC_CHECK_EQ(parse_result.size(), size_t{1});
       auto decode_result = parse_result[0].frame->Decode(
-          rtc::ArrayView<int16_t>(&decoded[processed_samples * channels_],
-                                  frame_size_ * channels_ * sizeof(int16_t)));
+          ArrayView<int16_t>(&decoded[processed_samples * channels_],
+                             frame_size_ * channels_ * sizeof(int16_t)));
       RTC_CHECK(decode_result.has_value());
       EXPECT_EQ(frame_size_ * channels_, decode_result->num_decoded_samples);
       encoded_bytes += enc_len;
@@ -217,7 +224,7 @@ class AudioDecoderTest : public ::testing::Test {
     std::unique_ptr<int16_t[]> input(new int16_t[frame_size_]);
     ASSERT_TRUE(
         input_audio_.Read(frame_size_, codec_input_rate_hz_, input.get()));
-    std::array<rtc::Buffer, 2> encoded;
+    std::array<Buffer, 2> encoded;
     EncodeFrame(input.get(), frame_size_, &encoded[0]);
     // Make a copy.
     encoded[1].SetData(encoded[0].data(), encoded[0].size());
@@ -242,7 +249,7 @@ class AudioDecoderTest : public ::testing::Test {
     std::unique_ptr<int16_t[]> input(new int16_t[frame_size_]);
     ASSERT_TRUE(
         input_audio_.Read(frame_size_, codec_input_rate_hz_, input.get()));
-    rtc::Buffer encoded;
+    Buffer encoded;
     EncodeFrame(input.get(), frame_size_, &encoded);
     decoder_->Reset();
     std::vector<int16_t> output(frame_size_ * channels_);
@@ -313,40 +320,6 @@ class AudioDecoderPcm16BTest : public AudioDecoderTest {
   }
 };
 
-class AudioDecoderIlbcTest : public AudioDecoderTest {
- protected:
-  AudioDecoderIlbcTest() : AudioDecoderTest() {
-    codec_input_rate_hz_ = 8000;
-    frame_size_ = 240;
-    data_length_ = 10 * frame_size_;
-    decoder_ = new AudioDecoderIlbcImpl;
-    RTC_DCHECK(decoder_);
-    AudioEncoderIlbcConfig config;
-    config.frame_size_ms = 30;
-    audio_encoder_.reset(new AudioEncoderIlbcImpl(config, payload_type_));
-  }
-
-  // Overload the default test since iLBC's function WebRtcIlbcfix_NetEqPlc does
-  // not return any data. It simply resets a few states and returns 0.
-  void DecodePlcTest() {
-    InitEncoder();
-    std::unique_ptr<int16_t[]> input(new int16_t[frame_size_]);
-    ASSERT_TRUE(
-        input_audio_.Read(frame_size_, codec_input_rate_hz_, input.get()));
-    rtc::Buffer encoded;
-    size_t enc_len = EncodeFrame(input.get(), frame_size_, &encoded);
-    AudioDecoder::SpeechType speech_type;
-    decoder_->Reset();
-    std::unique_ptr<int16_t[]> output(new int16_t[frame_size_ * channels_]);
-    size_t dec_len = decoder_->Decode(
-        encoded.data(), enc_len, codec_input_rate_hz_,
-        frame_size_ * channels_ * sizeof(int16_t), output.get(), &speech_type);
-    EXPECT_EQ(frame_size_, dec_len);
-    // Simply call DecodePlc and verify that we get 0 as return value.
-    EXPECT_EQ(0U, decoder_->DecodePlc(1, output.get()));
-  }
-};
-
 class AudioDecoderG722Test : public AudioDecoderTest {
  protected:
   AudioDecoderG722Test() : AudioDecoderTest() {
@@ -385,7 +358,7 @@ class AudioDecoderOpusTest
   AudioDecoderOpusTest() : AudioDecoderTest() {
     channels_ = opus_num_channels_;
     codec_input_rate_hz_ = opus_sample_rate_hz_;
-    frame_size_ = rtc::CheckedDivExact(opus_sample_rate_hz_, 100);
+    frame_size_ = CheckedDivExact(opus_sample_rate_hz_, 100);
     data_length_ = 10 * frame_size_;
     decoder_ = new AudioDecoderOpusImpl(
         ExplicitKeyValueConfig(""), opus_num_channels_, opus_sample_rate_hz_);
@@ -458,25 +431,6 @@ TEST_F(AudioDecoderPcm16BTest, EncodeDecode) {
 TEST_F(AudioDecoderPcm16BTest, SetTargetBitrate) {
   TestSetAndGetTargetBitratesWithFixedCodec(audio_encoder_.get(),
                                             codec_input_rate_hz_ * 16);
-}
-
-// TODO(bugs.webrtc.org/345525069): Either fix/enable or remove iLBC.
-#if defined(__has_feature) && __has_feature(undefined_behavior_sanitizer)
-TEST_F(AudioDecoderIlbcTest, DISABLED_EncodeDecode) {
-#else
-TEST_F(AudioDecoderIlbcTest, EncodeDecode) {
-#endif
-  int tolerance = 6808;
-  double mse = 2.13e6;
-  int delay = 80;  // Delay from input to output.
-  EncodeDecodeTest(500, tolerance, mse, delay);
-  ReInitTest();
-  EXPECT_TRUE(decoder_->HasDecodePlc());
-  DecodePlcTest();
-}
-
-TEST_F(AudioDecoderIlbcTest, SetTargetBitrate) {
-  TestSetAndGetTargetBitratesWithFixedCodec(audio_encoder_.get(), 13333);
 }
 
 // TODO(bugs.webrtc.org/345525069): Either fix/enable or remove G722.

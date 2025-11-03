@@ -396,6 +396,15 @@ void MacroAssemblerMIPS64::ma_daddu(Register rd, Register rs, Imm32 imm) {
   }
 }
 
+void MacroAssemblerMIPS64::ma_daddu(Register rd, Register rs, ImmWord imm) {
+  if (Imm16::IsInSignedRange(imm.value)) {
+    as_daddiu(rd, rs, imm.value);
+  } else {
+    ma_li(ScratchRegister, imm);
+    as_daddu(rd, rs, ScratchRegister);
+  }
+}
+
 void MacroAssemblerMIPS64::ma_daddu(Register rd, Register rs) {
   as_daddu(rd, rd, rs);
 }
@@ -506,8 +515,45 @@ void MacroAssemblerMIPS64::ma_addPtrTestCarry(Condition cond, Register rd,
   }
 }
 
+void MacroAssemblerMIPS64::ma_addPtrTestSigned(Condition cond, Register rd,
+                                               Register rj, Register rk,
+                                               Label* taken) {
+  MOZ_ASSERT(cond == Assembler::Signed || cond == Assembler::NotSigned);
+
+  as_daddu(rd, rj, rk);
+  ma_b(rd, rd, taken, cond);
+}
+
+void MacroAssemblerMIPS64::ma_addPtrTestSigned(Condition cond, Register rd,
+                                               Register rj, Imm32 imm,
+                                               Label* taken) {
+  MOZ_ASSERT(cond == Assembler::Signed || cond == Assembler::NotSigned);
+
+  ma_daddu(rd, rj, imm);
+  ma_b(rd, rd, taken, cond);
+}
+
+void MacroAssemblerMIPS64::ma_addPtrTestSigned(Condition cond, Register rd,
+                                               Register rj, ImmWord imm,
+                                               Label* taken) {
+  MOZ_ASSERT(cond == Assembler::Signed || cond == Assembler::NotSigned);
+
+  SecondScratchRegisterScope scratch2(asMasm());
+  ma_li(scratch2, imm);
+  ma_addPtrTestSigned(cond, rd, rj, scratch2, taken);
+}
+
 // Subtract.
 void MacroAssemblerMIPS64::ma_dsubu(Register rd, Register rs, Imm32 imm) {
+  if (Imm16::IsInSignedRange(-imm.value)) {
+    as_daddiu(rd, rs, -imm.value);
+  } else {
+    ma_li(ScratchRegister, imm);
+    as_dsubu(rd, rs, ScratchRegister);
+  }
+}
+
+void MacroAssemblerMIPS64::ma_dsubu(Register rd, Register rs, ImmWord imm) {
   if (Imm16::IsInSignedRange(-imm.value)) {
     as_daddiu(rd, rs, -imm.value);
   } else {
@@ -568,15 +614,18 @@ void MacroAssemblerMIPS64::ma_subPtrTestOverflow(Register rd, Register rs,
   ma_subPtrTestOverflow(rd, rs, ScratchRegister, overflow);
 }
 
-void MacroAssemblerMIPS64::ma_dmult(Register rs, Imm32 imm) {
-  ma_li(ScratchRegister, imm);
+void MacroAssemblerMIPS64::ma_dmulu(Register rd, Register rs, Register rt) {
 #ifdef MIPSR6
-  as_dmul(rs, ScratchRegister, SecondScratchReg);
-  as_dmuh(rs, ScratchRegister, rs);
-  ma_move(rs, SecondScratchReg);
+  as_dmulu(rd, rs, rt);
 #else
-  as_dmult(rs, ScratchRegister);
+  as_dmultu(rs, rt);
+  as_mflo(rd);
 #endif
+}
+
+void MacroAssemblerMIPS64::ma_dmulu(Register rd, Register rs, ImmWord imm) {
+  ma_li(ScratchRegister, imm);
+  ma_dmulu(rd, rs, ScratchRegister);
 }
 
 void MacroAssemblerMIPS64::ma_mulPtrTestOverflow(Register rd, Register rs,
@@ -672,6 +721,31 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_load(Register dest, Address address,
   return fco;
 }
 
+void MacroAssemblerMIPS64::ma_store(ImmWord imm, const BaseIndex& dest,
+                                    LoadStoreSize size,
+                                    LoadStoreExtension extension) {
+  SecondScratchRegisterScope scratch2(asMasm());
+
+  // Make sure that SecondScratchReg contains absolute address so that
+  // offset is 0.
+  asMasm().computeEffectiveAddress(dest, scratch2);
+  // Scrach register is free now, use it for loading imm value
+  ScratchRegisterScope scratch(asMasm());
+  ma_li(scratch, ImmWord(imm.value));
+
+  // with offset=0 ScratchRegister will not be used in ma_store()
+  // so we can use it as a parameter here
+  ma_store(scratch, Address(scratch2, 0), size, extension);
+}
+
+void MacroAssemblerMIPS64::ma_store(ImmWord imm, Address address,
+                                    LoadStoreSize size,
+                                    LoadStoreExtension extension) {
+  SecondScratchRegisterScope scratch2(asMasm());
+  ma_li(scratch2, imm);
+  ma_store(scratch2, address, size, extension);
+}
+
 FaultingCodeOffset MacroAssemblerMIPS64::ma_store(
     Register data, Address address, LoadStoreSize size,
     LoadStoreExtension extension) {
@@ -680,22 +754,23 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_store(
   FaultingCodeOffset fco;
 
   if (isLoongson() && !Imm16::IsInSignedRange(address.offset)) {
-    ma_li(ScratchRegister, Imm32(address.offset));
+    ScratchRegisterScope scratch(asMasm());
+    ma_li(scratch, Imm32(address.offset));
     base = address.base;
 
     fco = FaultingCodeOffset(currentOffset());
     switch (size) {
       case SizeByte:
-        as_gssbx(data, base, ScratchRegister, 0);
+        as_gssbx(data, base, scratch, 0);
         break;
       case SizeHalfWord:
-        as_gsshx(data, base, ScratchRegister, 0);
+        as_gsshx(data, base, scratch, 0);
         break;
       case SizeWord:
-        as_gsswx(data, base, ScratchRegister, 0);
+        as_gsswx(data, base, scratch, 0);
         break;
       case SizeDouble:
-        as_gssdx(data, base, ScratchRegister, 0);
+        as_gssdx(data, base, scratch, 0);
         break;
       default:
         MOZ_CRASH("Invalid argument for ma_store");
@@ -704,6 +779,8 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_store(
   }
 
   if (!Imm16::IsInSignedRange(address.offset)) {
+    // assert on scratch ownership
+    ScratchRegisterScope scratch(asMasm());
     ma_li(ScratchRegister, Imm32(address.offset));
     as_daddu(ScratchRegister, address.base, ScratchRegister);
     base = ScratchRegister;
@@ -733,12 +810,32 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_store(
   return fco;
 }
 
+void MacroAssemblerMIPS64Compat::computeScaledAddress32(
+    const BaseIndex& address, Register dest) {
+  Register base = address.base;
+  Register index = address.index;
+  int32_t shift = Imm32::ShiftOf(address.scale).value;
+  ScratchRegisterScope scratch(asMasm());
+  if (shift && base == zero) {
+    MOZ_ASSERT(shift <= 4);
+    ma_sll(dest, index, Imm32(shift));
+  } else if (shift) {
+    Register tmp = dest == base ? scratch : dest;
+    MOZ_ASSERT(shift <= 4);
+    ma_sll(tmp, index, Imm32(shift));
+    as_addu(dest, base, tmp);
+  } else {
+    as_addu(dest, base, index);
+  }
+}
+
 void MacroAssemblerMIPS64Compat::computeScaledAddress(const BaseIndex& address,
                                                       Register dest) {
   int32_t shift = Imm32::ShiftOf(address.scale).value;
+  ScratchRegisterScope scratch(asMasm());
   if (shift) {
-    ma_dsll(ScratchRegister, address.index, Imm32(shift));
-    as_daddu(dest, address.base, ScratchRegister);
+    ma_dsll(scratch, address.index, Imm32(shift));
+    as_daddu(dest, address.base, scratch);
   } else {
     as_daddu(dest, address.base, address.index);
   }
@@ -765,7 +862,7 @@ void MacroAssemblerMIPS64::ma_push(Register r) {
     r = ScratchRegister;
   }
 
-  as_daddiu(StackPointer, StackPointer, (int32_t) - sizeof(intptr_t));
+  as_daddiu(StackPointer, StackPointer, -int32_t(sizeof(intptr_t)));
   as_sd(r, StackPointer, 0);
 }
 
@@ -951,6 +1048,13 @@ void MacroAssemblerMIPS64::ma_cmp_set(Register rd, Register rs, ImmPtr imm,
   ma_cmp_set(rd, rs, ImmWord(uintptr_t(imm.value)), c);
 }
 
+void MacroAssemblerMIPS64::ma_cmp_set(Register rd, Register rs, ImmGCPtr imm,
+                                      Condition c) {
+  ScratchRegisterScope scratch(asMasm());
+  ma_li(scratch, imm);
+  ma_cmp_set(rd, rs, scratch, c);
+}
+
 void MacroAssemblerMIPS64::ma_cmp_set(Register rd, Address address, Register rt,
                                       Condition c) {
   SecondScratchRegisterScope scratch2(asMasm());
@@ -1077,17 +1181,27 @@ FaultingCodeOffset MacroAssemblerMIPS64::ma_ss(FloatRegister ft,
 }
 
 void MacroAssemblerMIPS64::ma_pop(FloatRegister f) {
-  as_ldc1(f, StackPointer, 0);
+  if (f.isDouble()) {
+    as_ldc1(f, StackPointer, 0);
+  } else {
+    MOZ_ASSERT(f.isSingle(), "simd128 not supported");
+    as_lwc1(f, StackPointer, 0);
+  }
   as_daddiu(StackPointer, StackPointer, sizeof(double));
 }
 
 void MacroAssemblerMIPS64::ma_push(FloatRegister f) {
-  as_daddiu(StackPointer, StackPointer, (int32_t) - sizeof(double));
-  as_sdc1(f, StackPointer, 0);
+  as_daddiu(StackPointer, StackPointer, -int32_t(sizeof(double)));
+  if (f.isDouble()) {
+    as_sdc1(f, StackPointer, 0);
+  } else {
+    MOZ_ASSERT(f.isSingle(), "simd128 not supported");
+    as_swc1(f, StackPointer, 0);
+  }
 }
 
 bool MacroAssemblerMIPS64Compat::buildOOLFakeExitFrame(void* fakeReturnAddr) {
-  asMasm().PushFrameDescriptor(FrameType::IonJS);  // descriptor_
+  asMasm().Push(FrameDescriptor(FrameType::IonJS));  // descriptor_
   asMasm().Push(ImmPtr(fakeReturnAddr));
   asMasm().Push(FramePointer);
   return true;
@@ -1315,8 +1429,7 @@ FaultingCodeOffset MacroAssemblerMIPS64Compat::store32(Register src,
 
 template <typename T>
 void MacroAssemblerMIPS64Compat::storePtr(ImmWord imm, T address) {
-  ma_li(SecondScratchReg, imm);
-  ma_store(SecondScratchReg, address, SizeDouble);
+  ma_store(imm, address, SizeDouble);
 }
 
 template void MacroAssemblerMIPS64Compat::storePtr<Address>(ImmWord imm,
@@ -1584,6 +1697,46 @@ void MacroAssemblerMIPS64Compat::boxNonDouble(JSValueType type, Register src,
                                               const ValueOperand& dest) {
   MOZ_ASSERT(src != dest.valueReg());
   boxValue(type, src, dest.valueReg());
+}
+
+void MacroAssemblerMIPS64Compat::boxNonDouble(Register type, Register src,
+                                              const ValueOperand& dest) {
+  boxValue(type, src, dest.valueReg());
+}
+
+void MacroAssemblerMIPS64Compat::boxValue(Register type, Register src,
+                                          Register dest) {
+  MOZ_ASSERT(src != dest);
+
+#ifdef DEBUG
+  // Ensure |src| is sign-extended.
+  Label check, done;
+  ma_b(type, Imm32(JSVAL_TYPE_INT32), &check, Assembler::Equal, ShortJump);
+  ma_b(type, Imm32(JSVAL_TYPE_BOOLEAN), &check, Assembler::Equal, ShortJump);
+  ma_b(type, Imm32(JSVAL_TYPE_NULL), &check, Assembler::Equal, ShortJump);
+  ma_b(type, Imm32(JSVAL_TYPE_UNDEFINED), &done, Assembler::NotEqual,
+       ShortJump);
+  {
+    bind(&check);
+
+    ScratchRegisterScope scratch(asMasm());
+    ma_sll(scratch, src, Imm32(0));
+    ma_b(src, scratch, &done, Assembler::Equal, ShortJump);
+    breakpoint();
+  }
+  bind(&done);
+
+  // GCThing types aren't currently supported, because ma_dins truncates
+  // payloads above UINT32_MAX.
+  Label ok;
+  ma_b(type, Imm32(JSVAL_TYPE_NULL), &ok, Assembler::BelowOrEqual, ShortJump);
+  breakpoint();
+  bind(&ok);
+#endif
+
+  ma_or(dest, type, Imm32(JSVAL_TAG_MAX_DOUBLE));
+  ma_dsll(dest, dest, Imm32(JSVAL_TAG_SHIFT));
+  ma_dins(dest, src, Imm32(0), Imm32(32));
 }
 
 void MacroAssemblerMIPS64Compat::loadConstantFloat32(float f,
@@ -2187,30 +2340,6 @@ void MacroAssembler::callWithABINoProfiler(const Address& fun, ABIType result) {
 // ===============================================================
 // Move
 
-void MacroAssembler::moveValue(const TypedOrValueRegister& src,
-                               const ValueOperand& dest) {
-  if (src.hasValue()) {
-    moveValue(src.valueReg(), dest);
-    return;
-  }
-
-  MIRType type = src.type();
-  AnyRegister reg = src.typedReg();
-
-  if (!IsFloatingPointType(type)) {
-    boxNonDouble(ValueTypeFromMIRType(type), reg.gpr(), dest);
-    return;
-  }
-
-  FloatRegister scratch = ScratchDoubleReg;
-  FloatRegister freg = reg.fpu();
-  if (type == MIRType::Float32) {
-    convertFloat32ToDouble(freg, scratch);
-    freg = scratch;
-  }
-  boxDouble(freg, dest, scratch);
-}
-
 void MacroAssembler::moveValue(const ValueOperand& src,
                                const ValueOperand& dest) {
   if (src == dest) {
@@ -2266,10 +2395,38 @@ void MacroAssembler::branchValueIsNurseryCellImpl(Condition cond,
 void MacroAssembler::branchTestValue(Condition cond, const ValueOperand& lhs,
                                      const Value& rhs, Label* label) {
   MOZ_ASSERT(cond == Equal || cond == NotEqual);
-  ScratchRegisterScope scratch(*this);
-  MOZ_ASSERT(lhs.valueReg() != scratch);
-  moveValue(rhs, ValueOperand(scratch));
-  ma_b(lhs.valueReg(), scratch, label, cond);
+  MOZ_ASSERT(!rhs.isNaN());
+
+  if (!rhs.isGCThing()) {
+    ma_b(lhs.valueReg(), ImmWord(rhs.asRawBits()), label, cond);
+  } else {
+    ScratchRegisterScope scratch(*this);
+    MOZ_ASSERT(lhs.valueReg() != scratch);
+    moveValue(rhs, ValueOperand(scratch));
+    ma_b(lhs.valueReg(), scratch, label, cond);
+  }
+}
+
+void MacroAssembler::branchTestNaNValue(Condition cond, const ValueOperand& val,
+                                        Register temp, Label* label) {
+  MOZ_ASSERT(cond == Equal || cond == NotEqual);
+  ScratchRegisterScope scratch(asMasm());
+  MOZ_ASSERT(val.valueReg() != scratch);
+
+  // When testing for NaN, we want to ignore the sign bit.
+  if (hasR2()) {
+    // Clear the sign bit by extracting the lower 63 bits.
+    ma_dext(temp, val.valueReg(), Imm32(0), Imm32(63));
+  } else {
+    // Clear the sign bit by shifting left and then right.
+    ma_dsll(temp, val.valueReg(), Imm32(1));
+    ma_dsrl(temp, temp, Imm32(1));
+  }
+
+  // Compare against a NaN with sign bit 0.
+  static_assert(JS::detail::CanonicalizedNaNSignBit == 0);
+  moveValue(DoubleValue(JS::GenericNaN()), ValueOperand(scratch));
+  ma_b(temp, scratch, label, cond);
 }
 
 // ========================================================================
@@ -2306,27 +2463,29 @@ void MacroAssembler::PushBoxed(FloatRegister reg) {
 }
 
 void MacroAssembler::wasmBoundsCheck32(Condition cond, Register index,
-                                       Register boundsCheckLimit, Label* ok) {
-  ma_b(index, boundsCheckLimit, ok, cond);
+                                       Register boundsCheckLimit,
+                                       Label* label) {
+  ma_b(index, boundsCheckLimit, label, cond);
 }
 
 void MacroAssembler::wasmBoundsCheck32(Condition cond, Register index,
-                                       Address boundsCheckLimit, Label* ok) {
+                                       Address boundsCheckLimit, Label* label) {
   SecondScratchRegisterScope scratch2(*this);
   load32(boundsCheckLimit, scratch2);
-  ma_b(index, scratch2, ok, cond);
+  ma_b(index, scratch2, label, cond);
 }
 
 void MacroAssembler::wasmBoundsCheck64(Condition cond, Register64 index,
-                                       Register64 boundsCheckLimit, Label* ok) {
-  ma_b(index.reg, boundsCheckLimit.reg, ok, cond);
+                                       Register64 boundsCheckLimit,
+                                       Label* label) {
+  ma_b(index.reg, boundsCheckLimit.reg, label, cond);
 }
 
 void MacroAssembler::wasmBoundsCheck64(Condition cond, Register64 index,
-                                       Address boundsCheckLimit, Label* ok) {
+                                       Address boundsCheckLimit, Label* label) {
   SecondScratchRegisterScope scratch2(*this);
   loadPtr(boundsCheckLimit, scratch2);
-  ma_b(index.reg, scratch2, ok, cond);
+  ma_b(index.reg, scratch2, label, cond);
 }
 
 void MacroAssembler::widenInt32(Register r) {
@@ -2338,6 +2497,7 @@ void MacroAssembler::wasmTruncateDoubleToUInt32(FloatRegister input,
                                                 Register output,
                                                 bool isSaturating,
                                                 Label* oolEntry) {
+  branchDouble(Assembler::DoubleUnordered, input, input, oolEntry);
   as_truncld(ScratchDoubleReg, input);
   moveFromDouble(ScratchDoubleReg, output);
   ma_dsrl(ScratchRegister, output, Imm32(32));
@@ -2349,6 +2509,7 @@ void MacroAssembler::wasmTruncateFloat32ToUInt32(FloatRegister input,
                                                  Register output,
                                                  bool isSaturating,
                                                  Label* oolEntry) {
+  branchFloat(Assembler::DoubleUnordered, input, input, oolEntry);
   as_truncls(ScratchDoubleReg, input);
   moveFromDouble(ScratchDoubleReg, output);
   ma_dsrl(ScratchRegister, output, Imm32(32));
@@ -2406,6 +2567,9 @@ void MacroAssembler::wasmTruncateDoubleToUInt64(
 
   Label done;
 
+  // Guard against NaN.
+  branchDouble(Assembler::DoubleUnordered, input, input, oolEntry);
+
   as_truncld(ScratchDoubleReg, input);
   // ma_li INT64_MAX
   ma_li(SecondScratchReg, Imm32(-1));
@@ -2460,6 +2624,9 @@ void MacroAssembler::wasmTruncateFloat32ToUInt64(
   Register output = output_.reg;
 
   Label done;
+
+  // Guard against NaN.
+  branchFloat(Assembler::DoubleUnordered, input, input, oolEntry);
 
   as_truncls(ScratchDoubleReg, input);
   // ma_li INT64_MAX
@@ -2522,12 +2689,12 @@ void MacroAssemblerMIPS64Compat::wasmLoadI64Impl(
   }
 
   asMasm().memoryBarrierBefore(access.sync());
+  FaultingCodeOffset fco = asMasm().ma_load(
+      output.reg, address, static_cast<LoadStoreSize>(8 * byteSize),
+      isSigned ? SignExtend : ZeroExtend);
   asMasm().append(access,
                   wasm::TrapMachineInsnForLoad(Scalar::byteSize(access.type())),
-                  FaultingCodeOffset(currentOffset()));
-  asMasm().ma_load(output.reg, address,
-                   static_cast<LoadStoreSize>(8 * byteSize),
-                   isSigned ? SignExtend : ZeroExtend);
+                  fco);
   asMasm().memoryBarrierAfter(access.sync());
 }
 
@@ -2558,12 +2725,12 @@ void MacroAssemblerMIPS64Compat::wasmStoreI64Impl(
   }
 
   asMasm().memoryBarrierBefore(access.sync());
+  FaultingCodeOffset fco = asMasm().ma_store(
+      value.reg, address, static_cast<LoadStoreSize>(8 * byteSize),
+      isSigned ? SignExtend : ZeroExtend);
   asMasm().append(
       access, wasm::TrapMachineInsnForStore(Scalar::byteSize(access.type())),
-      FaultingCodeOffset(currentOffset()));
-  asMasm().ma_store(value.reg, address,
-                    static_cast<LoadStoreSize>(8 * byteSize),
-                    isSigned ? SignExtend : ZeroExtend);
+      fco);
   asMasm().memoryBarrierAfter(access.sync());
 }
 

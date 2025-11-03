@@ -1,5 +1,6 @@
+import io
+
 import buildconfig
-import six
 import yaml
 from mozbuild.preprocessor import Preprocessor
 
@@ -34,7 +35,7 @@ def load_yaml(yaml_path):
     # the YAML file.
     pp = Preprocessor()
     pp.context.update(buildconfig.defines["ALLDEFINES"])
-    pp.out = six.StringIO()
+    pp.out = io.StringIO()
     pp.do_filter("substitution")
     pp.do_include(yaml_path)
     contents = pp.out.getvalue()
@@ -105,6 +106,14 @@ def specTypeToValType(specType):
     raise ValueError()
 
 
+def failureTrap(op):
+    if not "fail_trap" in op:
+        if op["fail_mode"] == "Infallible":
+            return "Limit"
+        return "ThrowReported"
+    return op["fail_trap"]
+
+
 def main(c_out, yaml_path):
     data = load_yaml(yaml_path)
 
@@ -118,7 +127,7 @@ def main(c_out, yaml_path):
             inlineOp = f"BuiltinInlineOp::{op['inline_op']}"
         contents += (
             f"    M({op['op']}, \"{op['export']}\", "
-            f"{sa['name']}, {sa['type']}, {op['entry']}, {cppBool(op['uses_memory'])}, {inlineOp}, {i})\\\n"
+            f"{sa['name']}, {sa['type']}, {cppBool(sa['needs_thunk'])}, {op['entry']}, {cppBool(op['uses_memory'])}, {inlineOp}, {i})\\\n"
         )
     contents += "\n"
 
@@ -165,5 +174,9 @@ def main(c_out, yaml_path):
         # Define DECLARE_BUILTIN_MODULE_FUNC_FAILMODE_<op> as:
         # `FailureMode::X`.
         contents += f"#define DECLARE_BUILTIN_MODULE_FUNC_FAILMODE_{op['op']} FailureMode::{op['fail_mode']}\n"
+
+        # Define DECLARE_BUILTIN_MODULE_FUNC_FAILTRAP_<op> as:
+        # `Trap::X`.
+        contents += f"#define DECLARE_BUILTIN_MODULE_FUNC_FAILTRAP_{op['op']} Trap::{failureTrap(op)}\n"
 
     generate_header(c_out, "wasm_WasmBuiltinModuleGenerated_h", contents)

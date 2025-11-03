@@ -19,6 +19,7 @@
 #include "SimpleMap.h"
 #include "VPXDecoder.h"
 #include "VideoUtils.h"
+#include "mozilla/Maybe.h"
 #include "mozilla/fallible.h"
 #include "mozilla/gfx/Matrix.h"
 #include "mozilla/gfx/Types.h"
@@ -27,7 +28,6 @@
 #include "mozilla/java/SampleBufferWrappers.h"
 #include "mozilla/java/SampleWrappers.h"
 #include "mozilla/java/SurfaceAllocatorWrappers.h"
-#include "mozilla/Maybe.h"
 #include "nsPromiseFlatString.h"
 #include "nsThreadUtils.h"
 #include "prlog.h"
@@ -72,6 +72,16 @@ static bool areSmpte432ColorPrimariesBuggy() {
     const auto socManufacturer =
         java::sdk::Build::SOC_MANUFACTURER()->ToString();
     if (socManufacturer.EqualsASCII("Google")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool areBT709ColorPrimariesMisreported() {
+  if (jni::GetAPIVersion() >= 33) {
+    const auto socModel = java::sdk::Build::SOC_MODEL()->ToString();
+    if (socModel.EqualsASCII("Tensor") || socModel.EqualsASCII("GS201")) {
       return true;
     }
   }
@@ -398,20 +408,40 @@ class RemoteVideoDecoder final : public RemoteDataDecoder {
     ok = mInputInfos.Find(presentationTimeUs, inputInfo);
     bool isEOS = !!(flags & java::sdk::MediaCodec::BUFFER_FLAG_END_OF_STREAM);
     if (!ok && !isEOS) {
+      LOG("No corresponding input");
       // Ignore output with no corresponding input.
       return;
     }
 
+    LOG("flags=%" PRIx32 " size=%" PRIi32 " presentationTimeUs=%" PRIi64, flags,
+        size, presentationTimeUs);
     if (ok && (size > 0 || presentationTimeUs >= 0)) {
+      bool forceBT709ColorSpace = false;
       // On certain devices SMPTE 432 color primaries are rendered incorrectly,
       // so we force BT709 to be used instead.
       // Color space 10 comes from the video in bug 1866020 and corresponds to
       // libstagefright's kColorStandardDCI_P3.
       // 65800 comes from the video in bug 1879720 and is vendor-specific.
       static bool isSmpte432Buggy = areSmpte432ColorPrimariesBuggy();
-      bool forceBT709ColorSpace =
-          isSmpte432Buggy &&
-          (mColorSpace == Some(10) || mColorSpace == Some(65800));
+      if (isSmpte432Buggy &&
+          (mColorSpace == Some(10) || mColorSpace == Some(65800))) {
+        forceBT709ColorSpace = true;
+      }
+
+      // On certain devices the av1 decoder intermittently misreports some BT709
+      // video frames as having BT609 color primaries. This results in a
+      // flickering effect during playback whilst alternating between frames
+      // which the GPU believes have different color spaces. To work around this
+      // we force BT709 conversion to be used for all frames which the decoder
+      // believes are BT601, as long as our demuxer has reported the color
+      // primaries as BT709. See bug 1933055.
+      static bool isBT709Misreported = areBT709ColorPrimariesMisreported();
+      if (isBT709Misreported && mMediaInfoFlag & MediaInfoFlag::VIDEO_AV1 &&
+          mConfig.mColorPrimaries == Some(gfx::ColorSpace2::BT709) &&
+          // 4 = kColorStandardBT601_525
+          mColorSpace == Some(4)) {
+        forceBT709ColorSpace = true;
+      }
 
       RefPtr<layers::Image> img = new layers::SurfaceTextureImage(
           mSurfaceHandle, inputInfo.mImageSize, false /* NOT continuous */,
@@ -806,7 +836,6 @@ class RemoteAudioDecoder final : public RemoteDataDecoder {
     }
 
     if (isEOS) {
-      LOG("EOS: drain complete");
       DrainComplete();
     }
   }
@@ -902,15 +931,11 @@ RefPtr<MediaDataDecoder::DecodePromise> RemoteDataDecoder::Drain() {
                                           __func__);
   }
   RefPtr<DecodePromise> p = mDrainPromise.Ensure(__func__);
-  if (GetState() == State::DRAINED) {
+  if (GetState() == State::DRAINING || GetState() == State::DRAINED) {
+    // Drain operation already in progress or complete.
     // There's no operation to perform other than returning any already
     // decoded data.
     ReturnDecodedData();
-    return p;
-  }
-
-  if (GetState() == State::DRAINING) {
-    // Draining operation already pending, let it complete its course.
     return p;
   }
 
@@ -1120,13 +1145,28 @@ void RemoteDataDecoder::ReturnDecodedData() {
   MOZ_ASSERT(GetState() != State::SHUTDOWN);
 
   // We only want to clear mDecodedData when we have resolved the promises.
+  LOG("have decode promise=%i, have drain promise=%i, state=%i",
+      static_cast<int>(!mDecodePromise.IsEmpty()),
+      static_cast<int>(!mDrainPromise.IsEmpty()), static_cast<int>(GetState()));
+  MOZ_ASSERT(mDecodePromise.IsEmpty() || mDrainPromise.IsEmpty());
+
   if (!mDecodePromise.IsEmpty()) {
-    mDecodePromise.Resolve(std::move(mDecodedData), __func__);
-    mDecodedData = DecodedData();
-  } else if (!mDrainPromise.IsEmpty() &&
-             (!mDecodedData.IsEmpty() || GetState() == State::DRAINED)) {
-    mDrainPromise.Resolve(std::move(mDecodedData), __func__);
-    mDecodedData = DecodedData();
+    // Return successfully decoded samples, even if there is an error, which
+    // can be returned for a subsequent decode or drain request.
+    if (!mDecodedData.IsEmpty() || mDecodeError.isNothing()) {
+      mDecodePromise.Resolve(std::move(mDecodedData), __func__);
+      MOZ_ASSERT(mDecodedData.IsEmpty());
+    } else if (mDecodeError.isSome()) {
+      mDecodePromise.Reject(mDecodeError.extract(), __func__);
+    }
+  } else if (!mDrainPromise.IsEmpty()) {
+    if (!mDecodedData.IsEmpty() ||
+        (GetState() == State::DRAINED && mDecodeError.isNothing())) {
+      mDrainPromise.Resolve(std::move(mDecodedData), __func__);
+      MOZ_ASSERT(mDecodedData.IsEmpty());
+    } else if (mDecodeError.isSome()) {
+      mDrainPromise.Reject(mDecodeError.extract(), __func__);
+    }
   }
 }
 
@@ -1139,6 +1179,7 @@ void RemoteDataDecoder::DrainComplete() {
     Unused << rv;
     return;
   }
+  LOG("EOS");
   AssertOnThread();
   if (GetState() == State::SHUTDOWN) {
     return;
@@ -1160,16 +1201,25 @@ void RemoteDataDecoder::Error(const MediaResult& aError) {
     return;
   }
 
+  LOG("ErrorName=%s Message=%s", aError.ErrorName().get(),
+      aError.Message().get());
   // If we know we need a new decoder (eg because RemoteVideoDecoder's mSurface
   // has been released due to a GPU process crash) then override the error to
   // request a new decoder.
-  const MediaResult& error =
-      NeedsNewDecoder()
-          ? MediaResult(NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER, __func__)
-          : aError;
+  if (NeedsNewDecoder()) {
+    mDecodeError =
+        Some(MediaResult(NS_ERROR_DOM_MEDIA_NEED_NEW_DECODER, __func__));
+  } else if (!mDecodeError.isSome()) {
+    mDecodeError.emplace(aError);
+  }  // else keep the first error to report.
 
-  mDecodePromise.RejectIfExists(error, __func__);
-  mDrainPromise.RejectIfExists(error, __func__);
+  ReturnDecodedData();
+}
+
+void RemoteDataDecoder::SetState(RemoteDataDecoder::State aState) {
+  LOG("%i", static_cast<int>(aState));
+  AssertOnThread();
+  mState = aState;
 }
 
 }  // namespace mozilla

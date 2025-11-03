@@ -6,7 +6,6 @@ package mozilla.components.browser.toolbar
 
 import android.content.Context
 import android.graphics.drawable.Drawable
-import android.util.AttributeSet
 import android.view.View
 import android.view.ViewParent
 import android.view.accessibility.AccessibilityEvent
@@ -23,9 +22,9 @@ import mozilla.components.browser.toolbar.display.MenuButton
 import mozilla.components.browser.toolbar.edit.EditToolbar
 import mozilla.components.concept.toolbar.AutocompleteDelegate
 import mozilla.components.concept.toolbar.Toolbar
-import mozilla.components.concept.toolbar.Toolbar.SiteSecurity
+import mozilla.components.concept.toolbar.Toolbar.SiteInfo
 import mozilla.components.concept.toolbar.Toolbar.SiteTrackingProtection
-import mozilla.components.support.ktx.kotlin.MAX_URI_LENGTH
+import mozilla.components.support.base.utils.MAX_URI_LENGTH
 import mozilla.components.support.test.argumentCaptor
 import mozilla.components.support.test.mock
 import mozilla.components.support.test.robolectric.testContext
@@ -50,7 +49,6 @@ import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoMoreInteractions
 import org.mockito.Mockito.`when`
-import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 
 @RunWith(AndroidJUnit4::class)
@@ -220,6 +218,7 @@ class BrowserToolbarTest {
 
         verify(root, times(5)).requestSendAccessibilityEvent(any(), captor.capture())
 
+        @Suppress("DEPRECATION")
         assertEquals(AccessibilityEvent.TYPE_ANNOUNCEMENT, captor.allValues[0].eventType)
         assertEquals(testContext.getString(R.string.mozac_browser_toolbar_progress_loading), captor.allValues[0].text[0])
 
@@ -262,6 +261,7 @@ class BrowserToolbarTest {
 
         verify(root, times(1)).requestSendAccessibilityEvent(any(), captor.capture())
 
+        @Suppress("DEPRECATION")
         assertEquals(AccessibilityEvent.TYPE_ANNOUNCEMENT, captor.allValues[0].eventType)
         assertEquals(testContext.getString(R.string.mozac_browser_toolbar_progress_loading), captor.allValues[0].text[0])
     }
@@ -757,9 +757,7 @@ class BrowserToolbarTest {
 
     @Test
     fun `titleView fading is set properly with non-null attrs`() {
-        val attributeSet: AttributeSet = Robolectric.buildAttributeSet().build()
-
-        val toolbar = BrowserToolbar(testContext, attributeSet)
+        val toolbar = BrowserToolbar(testContext, null)
         val titleView = toolbar.display.views.origin.titleView
         val edgeLength = testContext.resources.getDimensionPixelSize(R.dimen.mozac_browser_toolbar_url_fading_edge_size)
 
@@ -820,11 +818,11 @@ class BrowserToolbarTest {
     fun `siteSecure updates the display`() {
         val toolbar = BrowserToolbar(testContext)
         toolbar.display = spy(toolbar.display)
-        assertEquals(SiteSecurity.INSECURE, toolbar.siteSecure)
+        assertEquals(SiteInfo.INSECURE, toolbar.siteInfo)
 
-        toolbar.siteSecure = SiteSecurity.SECURE
+        toolbar.siteInfo = SiteInfo.SECURE
 
-        verify(toolbar.display).siteSecurity = SiteSecurity.SECURE
+        verify(toolbar.display).siteInfo = SiteInfo.SECURE
     }
 
     @Test

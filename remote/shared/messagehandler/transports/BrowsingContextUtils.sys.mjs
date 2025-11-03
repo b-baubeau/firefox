@@ -9,6 +9,36 @@ ChromeUtils.defineESModuleGetters(lazy, {
   PollPromise: "chrome://remote/content/shared/Sync.sys.mjs",
 });
 
+/**
+ * A browsing context might be replaced before reaching the parent process,
+ * instead we serialize enough information to retrieve the navigable in the
+ * parent process.
+ *
+ * If the browsing context is top level, then the browserId can be used to
+ * find the browser element and the new browsing context.
+ * Otherwise (frames) the browsing context should not be replaced and the
+ * browsing context id should be enough to find the browsing context.
+ *
+ * Should be used when preparing an event payload from the content to the
+ * parent process.
+ *
+ * @param {BrowsingContext} browsingContext
+ *     The browsing context for which we want to get details.
+ * @returns {object}
+ *     An object that returns the following properties:
+ *       - browserId: browser id for this browsing context
+ *       - browsingContextId: browsing context id
+ *       - isTopBrowsingContext: flag that indicates if the browsing context is
+ *         top level
+ */
+export function getBrowsingContextDetails(browsingContext) {
+  return {
+    browserId: browsingContext.browserId,
+    browsingContextId: browsingContext.id,
+    isTopBrowsingContext: browsingContext.parent === null,
+  };
+}
+
 function isExtensionContext(browsingContext) {
   let principal;
   try {
@@ -71,16 +101,31 @@ export function isInitialDocument(browsingContext) {
  * @param {object=} options
  * @param {string=} options.browserId
  *    The id of the browser to filter the browsing contexts by (optional).
+ * @param {string=} options.userContext
+ *    The id of the user context to filter the browsing contexts by (optional).
  *
  * @returns {boolean}
  *     True if the browsing context is valid, false otherwise.
  */
 export function isBrowsingContextCompatible(browsingContext, options = {}) {
-  const { browserId } = options;
+  const { browserId, userContext } = options;
+
+  if (!BrowsingContext.isInstance(browsingContext)) {
+    return false;
+  }
 
   // If a browserId was provided, skip browsing contexts which are not
   // associated with this browserId.
   if (browserId !== undefined && browsingContext.browserId !== browserId) {
+    return false;
+  }
+
+  // If a userContext was provided, skip browsing contexts which are not
+  // associated with this userContext.
+  if (
+    userContext !== undefined &&
+    browsingContext.originAttributes.userContextId !== userContext
+  ) {
     return false;
   }
 

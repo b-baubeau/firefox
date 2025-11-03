@@ -5,8 +5,9 @@
 // except according to those terms.
 
 use std::{
+    fmt::{self, Display, Formatter},
     mem,
-    ops::{Deref, Div},
+    ops::{Deref, Div as _},
 };
 
 use neqo_common::{qtrace, Header};
@@ -19,7 +20,7 @@ use crate::{
         HEADER_FIELD_LITERAL_NAME_REF_DYNAMIC_POST, HEADER_FIELD_LITERAL_NAME_REF_STATIC,
         NO_PREFIX,
     },
-    qpack_send_buf::QpackData,
+    qpack_send_buf::Data,
     reader::{parse_utf8, ReceiverBufferWrapper},
     table::HeaderTable,
     Error, Res,
@@ -27,15 +28,15 @@ use crate::{
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct HeaderEncoder {
-    buf: QpackData,
+    buf: Data,
     base: u64,
     use_huffman: bool,
     max_entries: u64,
     max_dynamic_index_ref: Option<u64>,
 }
 
-impl ::std::fmt::Display for HeaderEncoder {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+impl Display for HeaderEncoder {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "HeaderEncoder")
     }
 }
@@ -43,7 +44,7 @@ impl ::std::fmt::Display for HeaderEncoder {
 impl HeaderEncoder {
     pub fn new(base: u64, use_huffman: bool, max_entries: u64) -> Self {
         Self {
-            buf: QpackData::default(),
+            buf: Data::default(),
             base,
             use_huffman,
             max_entries,
@@ -51,16 +52,8 @@ impl HeaderEncoder {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub fn read(&mut self, r: usize) {
-        self.buf.read(r);
-    }
-
     pub fn encode_indexed_static(&mut self, index: u64) {
-        qtrace!([self], "encode static index {}.", index);
+        qtrace!("[{self}] encode static index {index}");
         self.buf
             .encode_prefixed_encoded_int(HEADER_FIELD_INDEX_STATIC, index);
     }
@@ -76,7 +69,7 @@ impl HeaderEncoder {
     }
 
     pub fn encode_indexed_dynamic(&mut self, index: u64) {
-        qtrace!([self], "encode dynamic index {}.", index);
+        qtrace!("[{self}] encode dynamic index {index}");
         if index < self.base {
             self.buf
                 .encode_prefixed_encoded_int(HEADER_FIELD_INDEX_DYNAMIC, self.base - index - 1);
@@ -88,13 +81,7 @@ impl HeaderEncoder {
     }
 
     pub fn encode_literal_with_name_ref(&mut self, is_static: bool, index: u64, value: &[u8]) {
-        qtrace!(
-            [self],
-            "encode literal with name ref - index={}, static={}, value={:x?}",
-            index,
-            is_static,
-            value
-        );
+        qtrace!("[{self}] encode literal with name ref - index={index}, static={is_static}, value={value:x?}");
         if is_static {
             self.buf
                 .encode_prefixed_encoded_int(HEADER_FIELD_LITERAL_NAME_REF_STATIC, index);
@@ -116,12 +103,7 @@ impl HeaderEncoder {
     }
 
     pub fn encode_literal_with_name_literal(&mut self, name: &[u8], value: &[u8]) {
-        qtrace!(
-            [self],
-            "encode literal with name literal - name={:x?}, value={:x?}.",
-            name,
-            value
-        );
+        qtrace!("[{self}] encode literal with name literal - name={name:x?}, value={value:x?}");
         self.buf
             .encode_literal(self.use_huffman, HEADER_FIELD_LITERAL_NAME_LITERAL, name);
         self.buf.encode_literal(self.use_huffman, NO_PREFIX, value);
@@ -148,13 +130,9 @@ impl HeaderEncoder {
                     }
                 });
         qtrace!(
-            [self],
-            "encode header block prefix max_dynamic_index_ref={:?}, base={}, enc_insert_cnt={}, delta={}, prefix={:?}.",
+            "[{self}] encode header block prefix max_dynamic_index_ref={:?}, base={}, enc_insert_cnt={enc_insert_cnt}, delta={delta}, prefix={prefix:?}",
             self.max_dynamic_index_ref,
-            self.base,
-            enc_insert_cnt,
-            delta,
-            prefix
+            self.base
         );
 
         self.buf
@@ -178,8 +156,8 @@ pub struct HeaderDecoder<'a> {
     req_insert_cnt: u64,
 }
 
-impl ::std::fmt::Display for HeaderDecoder<'_> {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+impl Display for HeaderDecoder<'_> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "HeaderDecoder")
     }
 }
@@ -206,7 +184,7 @@ impl<'a> HeaderDecoder<'a> {
     ) -> Res<bool> {
         Error::map_error(
             self.read_base(max_entries, total_num_of_inserts),
-            Error::DecompressionFailed,
+            Error::Decompression,
         )?;
         Ok(self.req_insert_cnt != 0)
     }
@@ -219,13 +197,12 @@ impl<'a> HeaderDecoder<'a> {
     ) -> Res<HeaderDecoderResult> {
         Error::map_error(
             self.read_base(max_entries, total_num_of_inserts),
-            Error::DecompressionFailed,
+            Error::Decompression,
         )?;
 
         if table.base() < self.req_insert_cnt {
             qtrace!(
-                [self],
-                "decoding is blocked, requested inserts count={}",
+                "[{self}] decoding is blocked, requested inserts count={}",
                 self.req_insert_cnt
             );
             return Ok(HeaderDecoderResult::Blocked(self.req_insert_cnt));
@@ -233,48 +210,48 @@ impl<'a> HeaderDecoder<'a> {
         let mut h: Vec<Header> = Vec::new();
 
         while !self.buf.done() {
-            let b = Error::map_error(self.buf.peek(), Error::DecompressionFailed)?;
+            let b = Error::map_error(self.buf.peek(), Error::Decompression)?;
             if HEADER_FIELD_INDEX_STATIC.cmp_prefix(b) {
                 h.push(Error::map_error(
                     self.read_indexed_static(),
-                    Error::DecompressionFailed,
+                    Error::Decompression,
                 )?);
             } else if HEADER_FIELD_INDEX_DYNAMIC.cmp_prefix(b) {
                 h.push(Error::map_error(
                     self.read_indexed_dynamic(table),
-                    Error::DecompressionFailed,
+                    Error::Decompression,
                 )?);
             } else if HEADER_FIELD_INDEX_DYNAMIC_POST.cmp_prefix(b) {
                 h.push(Error::map_error(
                     self.read_indexed_dynamic_post(table),
-                    Error::DecompressionFailed,
+                    Error::Decompression,
                 )?);
             } else if HEADER_FIELD_LITERAL_NAME_REF_STATIC.cmp_prefix(b) {
                 h.push(Error::map_error(
                     self.read_literal_with_name_ref_static(),
-                    Error::DecompressionFailed,
+                    Error::Decompression,
                 )?);
             } else if HEADER_FIELD_LITERAL_NAME_REF_DYNAMIC.cmp_prefix(b) {
                 h.push(Error::map_error(
                     self.read_literal_with_name_ref_dynamic(table),
-                    Error::DecompressionFailed,
+                    Error::Decompression,
                 )?);
             } else if HEADER_FIELD_LITERAL_NAME_LITERAL.cmp_prefix(b) {
                 h.push(Error::map_error(
                     self.read_literal_with_name_literal(),
-                    Error::DecompressionFailed,
+                    Error::Decompression,
                 )?);
             } else if HEADER_FIELD_LITERAL_NAME_REF_DYNAMIC_POST.cmp_prefix(b) {
                 h.push(Error::map_error(
                     self.read_literal_with_name_ref_dynamic_post(table),
-                    Error::DecompressionFailed,
+                    Error::Decompression,
                 )?);
             } else {
                 unreachable!("All prefixes are covered");
             }
         }
 
-        qtrace!([self], "done decoding header block.");
+        qtrace!("[{self}] done decoding header block");
         Ok(HeaderDecoderResult::Headers(h))
     }
 
@@ -291,17 +268,16 @@ impl<'a> HeaderDecoder<'a> {
         let base_delta = self.buf.read_prefixed_int(1)?;
         self.base = if s {
             if self.req_insert_cnt <= base_delta {
-                return Err(Error::DecompressionFailed);
+                return Err(Error::Decompression);
             }
             self.req_insert_cnt - base_delta - 1
         } else {
             self.req_insert_cnt
                 .checked_add(base_delta)
-                .ok_or(Error::DecompressionFailed)?
+                .ok_or(Error::Decompression)?
         };
         qtrace!(
-            [self],
-            "requested inserts count is {} and base is {}",
+            "[{self}] requested inserts count is {} and base is {}",
             self.req_insert_cnt,
             self.base
         );
@@ -312,18 +288,18 @@ impl<'a> HeaderDecoder<'a> {
         if encoded == 0 {
             Ok(0)
         } else if max_entries == 0 {
-            Err(Error::DecompressionFailed)
+            Err(Error::Decompression)
         } else {
             let full_range = 2 * max_entries;
             if encoded > full_range {
-                return Err(Error::DecompressionFailed);
+                return Err(Error::Decompression);
             }
             let max_value = total_num_of_inserts + max_entries;
             let max_wrapped = max_value.div(full_range) * full_range;
             let mut req_insert_cnt = max_wrapped + encoded - 1;
             if req_insert_cnt > max_value {
                 if req_insert_cnt < full_range {
-                    return Err(Error::DecompressionFailed);
+                    return Err(Error::Decompression);
                 }
                 req_insert_cnt -= full_range;
             }
@@ -335,7 +311,7 @@ impl<'a> HeaderDecoder<'a> {
         let index = self
             .buf
             .read_prefixed_int(HEADER_FIELD_INDEX_STATIC.len())?;
-        qtrace!([self], "decoder static indexed {}.", index);
+        qtrace!("[{self}] decoder static indexed {index}");
         let entry = HeaderTable::get_static(index)?;
         Ok(Header::new(
             parse_utf8(entry.name())?,
@@ -347,7 +323,7 @@ impl<'a> HeaderDecoder<'a> {
         let index = self
             .buf
             .read_prefixed_int(HEADER_FIELD_INDEX_DYNAMIC.len())?;
-        qtrace!([self], "decoder dynamic indexed {}.", index);
+        qtrace!("[{self}] decoder dynamic indexed {index}");
         let entry = table.get_dynamic(index, self.base, false)?;
         Ok(Header::new(
             parse_utf8(entry.name())?,
@@ -359,7 +335,7 @@ impl<'a> HeaderDecoder<'a> {
         let index = self
             .buf
             .read_prefixed_int(HEADER_FIELD_INDEX_DYNAMIC_POST.len())?;
-        qtrace!([self], "decode post-based {}.", index);
+        qtrace!("[{self}] decode post-based {index}");
         let entry = table.get_dynamic(index, self.base, true)?;
         Ok(Header::new(
             parse_utf8(entry.name())?,
@@ -368,10 +344,7 @@ impl<'a> HeaderDecoder<'a> {
     }
 
     fn read_literal_with_name_ref_static(&mut self) -> Res<Header> {
-        qtrace!(
-            [self],
-            "read literal with name reference to the static table."
-        );
+        qtrace!("[{self}] read literal with name reference to the static table");
 
         let index = self
             .buf
@@ -384,10 +357,7 @@ impl<'a> HeaderDecoder<'a> {
     }
 
     fn read_literal_with_name_ref_dynamic(&mut self, table: &HeaderTable) -> Res<Header> {
-        qtrace!(
-            [self],
-            "read literal with name reference ot the dynamic table."
-        );
+        qtrace!("[{self}] read literal with name reference of the dynamic table");
 
         let index = self
             .buf
@@ -400,7 +370,7 @@ impl<'a> HeaderDecoder<'a> {
     }
 
     fn read_literal_with_name_ref_dynamic_post(&mut self, table: &HeaderTable) -> Res<Header> {
-        qtrace!([self], "decoder literal with post-based index.");
+        qtrace!("[{self}] decoder literal with post-based index");
 
         let index = self
             .buf
@@ -413,7 +383,7 @@ impl<'a> HeaderDecoder<'a> {
     }
 
     fn read_literal_with_name_literal(&mut self) -> Res<Header> {
-        qtrace!([self], "decode literal with name literal.");
+        qtrace!("[{self}] decode literal with name literal");
 
         let name = self
             .buf
@@ -915,7 +885,7 @@ mod tests {
         fill_table(&mut table);
         let mut decoder_h = HeaderDecoder::new(&[0x0, 0x87, 0x01, 0x02, 0x03]);
         assert_eq!(
-            Error::DecompressionFailed,
+            Error::Decompression,
             decoder_h.decode_header_block(&table, 1000, 0).unwrap_err()
         );
     }
@@ -933,7 +903,7 @@ mod tests {
             0x03,
         ]);
         assert_eq!(
-            Error::DecompressionFailed,
+            Error::Decompression,
             decoder_h.decode_header_block(&table, 1000, 0).unwrap_err()
         );
     }

@@ -2,13 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   AddressResult: "resource://autofill/ProfileAutoCompleteResult.sys.mjs",
+  AutofillFormFactory:
+    "resource://gre/modules/shared/AutofillFormFactory.sys.mjs",
   AutofillTelemetry: "resource://gre/modules/shared/AutofillTelemetry.sys.mjs",
   CreditCardResult: "resource://autofill/ProfileAutoCompleteResult.sys.mjs",
   GenericAutocompleteItem: "resource://gre/modules/FillHelpers.sys.mjs",
@@ -18,33 +19,41 @@ ChromeUtils.defineESModuleGetters(lazy, {
   FormAutofillContent: "resource://autofill/FormAutofillContent.sys.mjs",
   FormAutofillHandler:
     "resource://gre/modules/shared/FormAutofillHandler.sys.mjs",
+  FORM_CHANGE_REASON:
+    "resource://gre/modules/shared/FormAutofillHandler.sys.mjs",
   FormAutofillUtils: "resource://gre/modules/shared/FormAutofillUtils.sys.mjs",
   FormLikeFactory: "resource://gre/modules/FormLikeFactory.sys.mjs",
   FormScenarios: "resource://gre/modules/FormScenarios.sys.mjs",
   FormStateManager: "resource://gre/modules/shared/FormStateManager.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   FORM_SUBMISSION_REASON: "resource://gre/actors/FormHandlerChild.sys.mjs",
+  clearTimeout: "resource://gre/modules/Timer.sys.mjs",
+  setTimeout: "resource://gre/modules/Timer.sys.mjs",
 });
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "DELEGATE_AUTOCOMPLETE",
-  "toolkit.autocomplete.delegate",
-  false
-);
 
 /**
  * Handles content's interactions for the frame.
  */
 export class FormAutofillChild extends JSWindowActorChild {
-  // Flag to indicate whethere there is an ongoing autofilling process.
-  #autofillInProgress = false;
-
   /**
    * Keep track of autofill handlers that are waiting for the parent process
    * to send back the identified result.
    */
   #handlerWaitingForDetectedComplete = new Set();
+
+  /**
+   * Keep track of handler that are waiting for the
+   * notification to re-fill fields after a form change
+   */
+  #handlerWaitingForFillOnFormChangeComplete = new Set();
+
+  /**
+   * Keep track of handler that are waiting for the parent process
+   * to complete the previous form submission action. This is needed
+   * to prevent the field update heuristics from changing the detected field
+   * details while the form submission heuristics is trying to capture them.
+   */
+  #handlerWaitingForFormSubmissionComplete = new Set();
 
   constructor() {
     super();
@@ -77,8 +86,10 @@ export class FormAutofillChild extends JSWindowActorChild {
    *
    * @param {Array<FieldDetail>} fieldDetails
    *        An array of the identified fields.
+   * @param {boolean} isUpdate flags whether the field detection process
+   *                           is run due to a form change
    */
-  onFieldsDetectedComplete(fieldDetails) {
+  onFieldsDetectedComplete(fieldDetails, isUpdate = false) {
     if (!fieldDetails.length) {
       return;
     }
@@ -88,7 +99,18 @@ export class FormAutofillChild extends JSWindowActorChild {
     );
     this.#handlerWaitingForDetectedComplete.delete(handler);
 
+    if (isUpdate) {
+      if (this.#handlerWaitingForFormSubmissionComplete.has(handler)) {
+        // The form change was detected before the form submission, but was probably initiated
+        // by it, so don't touch the fieldDetails in this case.
+        return;
+      }
+      handler.updateFormByElement(fieldDetails[0].element);
+      this._fieldDetailsManager.addFormHandlerByElementEntries(handler);
+    }
+
     handler.setIdentifiedFieldDetails(fieldDetails);
+    handler.setUpDynamicFormChangeObserver();
 
     let addressFields = [];
     let creditcardFields = [];
@@ -115,10 +137,20 @@ export class FormAutofillChild extends JSWindowActorChild {
     [...addressFields, ...creditcardFields].forEach(fieldDetail => {
       this.#markAsAutofillField(fieldDetail);
 
-      if (fieldDetail.element == lazy.FormAutofillContent.focusedInput) {
+      if (
+        fieldDetail.element == lazy.FormAutofillContent.focusedElement &&
+        !isUpdate
+      ) {
         this.showPopupIfEmpty(fieldDetail.element, fieldDetail.fieldName);
       }
     });
+
+    if (isUpdate) {
+      // The fields detection was re-run because of a form change, this means
+      // FormAutofillChild already registered its interest in form submissions
+      // in the initial field detection process
+      return;
+    }
 
     // Do not need to listen to form submission event because if the address fields do not contain
     // 'street-address' or `address-linx`, we will not save the address.
@@ -148,6 +180,40 @@ export class FormAutofillChild extends JSWindowActorChild {
   }
 
   /**
+   * Disconnect all remaining form change observer that are still set up
+   * for the form that was submitted.
+   *
+   * @param {string} rootElementId
+   */
+  onFormSubmissionComplete(rootElementId) {
+    const handler =
+      this._fieldDetailsManager.getFormHandlerByRootElementId(rootElementId);
+    handler.clearFormChangeObservers();
+    this.#handlerWaitingForFormSubmissionComplete.delete(handler);
+  }
+
+  /**
+   * Filling the fields again, because a form change was detected by this or
+   * another FormAutofillChild immediately after an autocompletion process
+   * (see handler.fillOnFormChangeData.isWithinDynamicFormChangeThreshold).
+   *
+   * @param {string} focusedId  element id of focused element that triggered
+   *                           the initial autocompletion process
+   * @param {Array<string>} ids element ids of detected fields that will be filled
+   * @param {object} profile profile that was used on first autcompletion process
+   *
+   * @returns {object} filled fields
+   */
+  fillFieldsOnFormChange(focusedId, ids, profile) {
+    const result = this.fillFields(focusedId, ids, profile, true);
+
+    const handler = this.#getHandlerByElementId(ids[0]);
+    this.#handlerWaitingForFillOnFormChangeComplete.delete(handler);
+
+    return result;
+  }
+
+  /**
    * Identifies elements that are in the associated form of the passed element.
    *
    * @param {Element} element
@@ -164,9 +230,22 @@ export class FormAutofillChild extends JSWindowActorChild {
 
     const handler = this._fieldDetailsManager.getOrCreateFormHandler(element);
 
-    // If the child process is still waiting for the parent to send to
-    // `onFieldsDetectedComplete` message, bail out.
-    if (this.#handlerWaitingForDetectedComplete.has(handler)) {
+    if (
+      this.#handlerWaitingForDetectedComplete.has(handler) ||
+      this.#handlerWaitingForFillOnFormChangeComplete.has(handler) ||
+      this.#handlerWaitingForFormSubmissionComplete.has(handler)
+    ) {
+      // Bail out if the child process is still waiting for the parent to send a
+      // `onFieldsDetectedComplete` or `onFieldsUpdatedComplete` message,
+      // or a form submission is currently still getting processed.
+      return;
+    }
+
+    if (handler.fillOnFormChangeData.isWithinDynamicFormChangeThreshold) {
+      // Received the focus event immediately after an autofill action, which was not
+      // initiated by a user but by the site due to the form change. Bail out here,
+      // because we will receive the form-changed-event anyway and should not process the
+      // field detection here, since this would block the second autofill process.
       return;
     }
 
@@ -183,8 +262,10 @@ export class FormAutofillChild extends JSWindowActorChild {
         handler.getFieldDetailByElement(element)?.fieldName ?? "";
       this.showPopupIfEmpty(element, fieldName);
     } else {
-      const detectedFields = lazy.FormAutofillHandler.collectFormFields(
-        handler.form
+      const includeIframe = this.browsingContext == this.browsingContext.top;
+      let detectedFields = lazy.FormAutofillHandler.collectFormFieldDetails(
+        handler.form,
+        includeIframe
       );
 
       // If none of the detected fields are credit card or address fields,
@@ -234,7 +315,10 @@ export class FormAutofillChild extends JSWindowActorChild {
     } else {
       // Ignore form as long as the frame is not the top-level, which means
       // we can just pick any of the eligible elements to identify.
-      element = this.document.querySelector("input, select, iframe");
+      element = lazy.FormAutofillUtils.queryEligibleElements(
+        this.document,
+        true
+      )[0];
     }
 
     if (!element) {
@@ -244,10 +328,12 @@ export class FormAutofillChild extends JSWindowActorChild {
     const handler = this._fieldDetailsManager.getOrCreateFormHandler(element);
 
     // We don't have to call 'updateFormIfNeeded' like we do in
-    // 'identifyFieldsWhenFocused' because 'collectFormFields' doesn't use cached
+    // 'identifyFieldsWhenFocused' because 'collectFormFieldDetails' doesn't use cached
     // result.
-    const detectedFields = lazy.FormAutofillHandler.collectFormFields(
-      handler.form
+    const includeIframe = isTop;
+    const detectedFields = lazy.FormAutofillHandler.collectFormFieldDetails(
+      handler.form,
+      includeIframe
     );
 
     if (detectedFields.length) {
@@ -371,10 +457,14 @@ export class FormAutofillChild extends JSWindowActorChild {
         this.onFocusIn(evt.target);
         break;
       }
+      case "form-changed": {
+        const { form, changes } = evt.detail;
+        this.onFormChange(form, changes);
+        break;
+      }
       case "form-submission-detected": {
-        const formElement = evt.detail.form;
-        const formSubmissionReason = evt.detail.reason;
-        this.onFormSubmission(formElement, formSubmissionReason);
+        const { form, reason } = evt.detail;
+        this.onFormSubmission(form, reason);
         break;
       }
 
@@ -385,12 +475,13 @@ export class FormAutofillChild extends JSWindowActorChild {
   }
 
   onFocusIn(element) {
-    // When autofilling, we focus on the element before setting the autofill value
-    // (See FormAutofillHandler.fillFieldValue). We ignore the focus event for this
-    // case to avoid showing popup while autofilling.
+    const handler = this._fieldDetailsManager.getFormHandler(element);
+    // When autofilling and clearing a field, we focus on the element before modifying the value.
+    // (See FormAutofillHandler.fillFieldValue and FormAutofillHandler.clearFilledFields).
+    // We ignore the focus event for those case to avoid showing popup while autofilling or clearing.
     if (
       !lazy.FormAutofillUtils.isCreditCardOrAddressFieldType(element) ||
-      this.#autofillInProgress
+      handler?.isAutofillInProgress
     ) {
       return;
     }
@@ -403,7 +494,7 @@ export class FormAutofillChild extends JSWindowActorChild {
         this._hasDOMContentLoadedHandler = true;
         doc.addEventListener(
           "DOMContentLoaded",
-          () => this.onFocusIn(lazy.FormAutofillContent.focusedInput),
+          () => this.onFocusIn(lazy.FormAutofillContent.focusedElement),
           { once: true }
         );
       }
@@ -411,7 +502,7 @@ export class FormAutofillChild extends JSWindowActorChild {
     }
 
     if (
-      lazy.DELEGATE_AUTOCOMPLETE ||
+      AppConstants.MOZ_GECKOVIEW ||
       !lazy.FormAutofillContent.savedFieldNames
     ) {
       this.debug("onFocusIn: savedFieldNames are not known yet");
@@ -422,6 +513,166 @@ export class FormAutofillChild extends JSWindowActorChild {
     }
 
     this.identifyFieldsWhenFocused(element);
+  }
+
+  /**
+   * A "form-changed" event was dispatched, because the observed document/form
+   * added or removed child nodes or an observed element changed its visibility state.
+   * A new field detection process will be initiated in the parent, if the collected fieldDetails
+   * from the current form/document differ from the previous state.
+   *
+   * @param {HTMLFormElement|HTMLDocument} form or document (if form-less) that contains the
+   *                                            elements that were added/removed/became (in-)visible
+   * @param {object} changes Change details keyed by lazy.FORM_CHANGE_REASON:
+   *                          - NODES_ADDED: HTMLElement[] - nodes added
+   *                          - NODES_REMOVED: HTMLElement[] - nodes removed
+   *                          - ELEMENT_VISIBLE: HTMLElement[] - elements that became visible
+   *                          - ELEMENT_INVISIBLE: HTMLElement[] - elements that became invisible
+   *                          - SELECT_OPTIONS_CHANGED: HTMLSelectElement[] - select elements with modified options
+   *                          A form-change event is single-reasoned for visibility changes and can be multi-reasoned for mutations.
+   */
+  async onFormChange(form, changes) {
+    if (!lazy.FormAutofill.detectDynamicFormChanges) {
+      return;
+    }
+
+    this.debug(
+      `Handling form change - infered by reason(s): ${Object.keys(changes)}`
+    );
+
+    // Ignore "form-changed" events with reason "visibile-element-became-invisible" if
+    // the affected element is disconnected. This element change is already handled by a
+    // "form-changed" event with reason "nodes-removed".
+    const invisibleElement =
+      changes[lazy.FORM_CHANGE_REASON.ELEMENT_INVISIBLE]?.[0];
+    if (invisibleElement && !invisibleElement.isConnected) {
+      return;
+    }
+
+    const formRootElementId = lazy.FormAutofillUtils.getElementIdentifier(form);
+    const handler =
+      this._fieldDetailsManager.getFormHandlerByRootElementId(
+        formRootElementId
+      );
+
+    if (
+      this.#handlerWaitingForFormSubmissionComplete.has(handler) ||
+      !form.isConnected ||
+      (HTMLFormElement.isInstance(form) &&
+        !Array.from(form.elements).find(e => e.checkVisibility()))
+    ) {
+      // Bail out if a form submission is happening, or the whole form is disconnected or invisible,
+      // because then we're suspecting a form submission of reason "form-removal-after-fetch" next.
+      // In these cases avoid updating the fieldDetails since the form submission heuristics rely on them
+      return;
+    }
+
+    // Not resetting the field state for elements that became invisible because the handler
+    // keeps tracking them if they were previously autocompleted. Their field state
+    // will be updated on a clearing action
+    const removedElements = changes[lazy.FORM_CHANGE_REASON.NODES_REMOVED];
+    removedElements?.forEach(element => {
+      handler.resetFieldStateWhenRemoved(element);
+    });
+
+    if (
+      this.#handlerWaitingForDetectedComplete.has(handler) ||
+      this.#handlerWaitingForFillOnFormChangeComplete.has(handler)
+    ) {
+      // The child is still waiting for the parent to complete
+      // a previous fields detection or a previous re-filling on form change.
+      return;
+    }
+
+    let currentForm;
+    if (HTMLFormElement.isInstance(form)) {
+      currentForm = lazy.AutofillFormFactory.createFromForm(form);
+    }
+
+    if (!currentForm) {
+      const findAnchorElement = elements => {
+        return elements.find(
+          element =>
+            element.isConnected &&
+            // createFromField needs an input, select or iframe element
+            (lazy.FormAutofillUtils.isCreditCardOrAddressFieldType(element) ||
+              HTMLIFrameElement.isInstance(element))
+        );
+      };
+
+      let anchorElement = findAnchorElement(handler.form.elements);
+
+      if (!anchorElement) {
+        // Unable to find an anchor element under the previously tracked fields.
+        // So going over the elements that were added/became visible on form change
+        const addedElements = changes[lazy.FORM_CHANGE_REASON.ADDED_NODES];
+        const visibleElements =
+          changes[lazy.FORM_CHANGE_REASON.ELEMENT_VISIBLE];
+        anchorElement = findAnchorElement([addedElements, visibleElements]);
+      }
+      if (anchorElement) {
+        currentForm = lazy.AutofillFormFactory.createFromField(anchorElement);
+      } else {
+        currentForm = lazy.AutofillFormFactory.createFromDocumentRoot(form);
+      }
+    }
+
+    const currentFields =
+      lazy.FormAutofillHandler.collectFormFieldDetails(currentForm);
+
+    const changedSelectElements =
+      changes[lazy.FORM_CHANGE_REASON.SELECT_OPTIONS_CHANGED] ?? [];
+    if (
+      currentFields.length == handler.fieldDetails.length &&
+      currentFields.every(
+        (field, idx) => field.element === handler.fieldDetails[idx].element
+      ) &&
+      !changedSelectElements.length
+    ) {
+      // All detected fields (including options from detected <select> fields)
+      // remain unchanged, so don't notify the parent and the subtree children
+      return;
+    }
+
+    // Merging previous fields with current fields to preserve the previous element ids
+    // which are needed for the parent to not capture duplicates in filledResult.
+    const mergedFields = currentFields.map(currentField => {
+      const prevField = handler.getFieldDetailByElement(currentField.element);
+      return prevField ?? currentField;
+    });
+
+    this._fieldDetailsManager.removeFormHandlerByElementEntries(handler);
+
+    this.sendAsyncMessage(
+      "FormAutofill:OnFieldsUpdated",
+      mergedFields.map(field => field.toVanillaObject())
+    );
+
+    this.#handlerWaitingForDetectedComplete.add(handler);
+
+    if (
+      lazy.FormAutofill.fillOnDynamicFormChanges &&
+      handler.fillOnFormChangeData.isWithinDynamicFormChangeThreshold &&
+      !this.#handlerWaitingForFillOnFormChangeComplete.has(handler)
+    ) {
+      const previouslyFocusedId =
+        handler.fillOnFormChangeData.previouslyFocusedId;
+      const prevFocusedElement =
+        lazy.FormAutofillUtils.getElementByIdentifier(previouslyFocusedId);
+
+      // Determine the element that will be re-focused after the autofill action (ideally that
+      // should be the previously focused one). It is also used by the parent to retrieve the section that should be filled.
+      // If the previous one was removed in the form change, then just take the first element of the newly detected fields.
+      const elementToFocus = prevFocusedElement.isConnected
+        ? previouslyFocusedId
+        : mergedFields[0].elementId;
+
+      this.#handlerWaitingForFillOnFormChangeComplete.add(handler);
+      this.sendAsyncMessage("FormAutofill:FieldsUpdatedDuringAutofill", {
+        elementId: elementToFocus,
+        profile: handler.fillOnFormChangeData.previouslyUsedProfile,
+      });
+    }
   }
 
   /**
@@ -452,16 +703,31 @@ export class FormAutofillChild extends JSWindowActorChild {
     switch (message.name) {
       case "FormAutofill:FillFields": {
         const { focusedId, ids, profile } = message.data;
+
+        // Retrieving the handler before filling,
+        // since the filling could trigger a form change and fields removal
+        const handler = this.#getHandlerByElementId(focusedId);
         const result = this.fillFields(focusedId, ids, profile);
+        this.prepareFillingFieldsOnFormChange(handler, focusedId, ids, profile);
 
         // Return the autofilled result to the parent. The result
         // is used by both tests and telemetry.
         return result;
       }
+      case "FormAutofill:FillFieldsOnFormChange": {
+        const { focusedId, ids, profile } = message.data;
+        // Site might clear some fields on form change, so let any other task complete first.
+        return new Promise(resolve => {
+          lazy.setTimeout(() => {
+            const result = this.fillFieldsOnFormChange(focusedId, ids, profile);
+            // Not preparing for another filling on form change to avoid infinite loops
+            resolve(result);
+          }, 0);
+        });
+      }
       case "FormAutofill:ClearFilledFields": {
-        const { ids } = message.data;
-        const handler = this.#getHandlerByElementId(ids[0]);
-        handler?.clearFilledFields(ids);
+        const { focusedId, ids } = message.data;
+        this.clearFields(focusedId, ids);
         break;
       }
       case "FormAutofill:PreviewFields": {
@@ -499,6 +765,20 @@ export class FormAutofillChild extends JSWindowActorChild {
           lazy.FieldDetail.fromVanillaObject(fd)
         );
         this.onFieldsDetectedComplete(fieldDetails);
+        break;
+      }
+      case "FormAutofill:onFieldsUpdatedComplete": {
+        const { fds } = message.data;
+        const fieldDetails = fds.map(fd =>
+          lazy.FieldDetail.fromVanillaObject(fd)
+        );
+        const isUpdate = true;
+        this.onFieldsDetectedComplete(fieldDetails, isUpdate);
+        break;
+      }
+      case "FormAutofill:onFormSubmissionComplete": {
+        const { rootElementId } = message.data;
+        this.onFormSubmissionComplete(rootElementId);
         break;
       }
     }
@@ -545,6 +825,10 @@ export class FormAutofillChild extends JSWindowActorChild {
       return;
     }
 
+    if (this.#handlerWaitingForFormSubmissionComplete.has(handler)) {
+      return;
+    }
+
     const formFilledData = handler.collectFormFilledData();
     if (!formFilledData) {
       this.debug("Form handler could not obtain filled data");
@@ -561,6 +845,8 @@ export class FormAutofillChild extends JSWindowActorChild {
       rootElementId: handler.rootElementId,
       formFilledData,
     });
+
+    this.#handlerWaitingForFormSubmissionComplete.add(handler);
   }
 
   /**
@@ -568,7 +854,7 @@ export class FormAutofillChild extends JSWindowActorChild {
    */
   onFilledModified(fieldDetail, previousState, newState) {
     const element = fieldDetail.element;
-    if (HTMLInputElement.isInstance(element)) {
+    if (lazy.FormAutofillUtils.isTextControl(element)) {
       // If the user manually blanks a credit card field, then
       // we want the popup to be activated.
       if (
@@ -590,12 +876,25 @@ export class FormAutofillChild extends JSWindowActorChild {
     }
   }
 
+  clearFields(focusedId, elementIds) {
+    const handler = this.#getHandlerByElementId(elementIds[0]);
+    handler?.clearFilledFields(focusedId, elementIds);
+
+    // Explicitly calling showPopupIfEmpty here, because FormAutofillChild is ignoring
+    // all focus events during the autofilling/clearing process.
+    const focusedElement =
+      lazy.FormAutofillUtils.getElementByIdentifier(focusedId);
+    const fieldName =
+      handler.getFieldDetailByElement(focusedElement)?.fieldName ?? "";
+    this.showPopupIfEmpty(focusedElement, fieldName);
+  }
+
   async fillFields(focusedId, elementIds, profile) {
-    this.#autofillInProgress = true;
     let result = new Map();
+    let handler;
     try {
       Services.obs.notifyObservers(null, "autofill-fill-starting");
-      const handler = this.#getHandlerByElementId(elementIds[0]);
+      handler = this.#getHandlerByElementId(elementIds[0]);
       handler.fillFields(focusedId, elementIds, profile);
 
       // Return the autofilled result to the parent. The result
@@ -605,21 +904,80 @@ export class FormAutofillChild extends JSWindowActorChild {
       Services.obs.notifyObservers(null, "autofill-fill-complete");
     } catch {}
 
-    this.#autofillInProgress = false;
     return result;
   }
 
   /**
-   * Returns all the identified fields for this document.
-   * This function is only used by about:autofill extension.
+   * Caches necessary data in handler.fillOnFormChangeData in order to fill any fields that
+   * are additonally detected after a form changed dynamically. This data is cleared after
+   * a predefined timeout threshold (see lazy.FormAutofill.fillOnDynamicFormChangeTimeout).
+   * The timeout gets cancelled early and the data cleared if a "click" or "keydown" event
+   * is dispatched on the form.
    */
-  inspectFields() {
-    const elements = Array.from(
-      this.document.querySelectorAll("input, select")
+  prepareFillingFieldsOnFormChange(handler, focusedId, elementIds, profile) {
+    if (!lazy.FormAutofill.fillOnDynamicFormChanges) {
+      return;
+    }
+
+    // TODO bug 1953231:
+    // FormAutofillParent should keep of which profile is used for which section, e.g. by introducing profile
+    // ids. It's not ideal that we are cachine the whole used profile data in the child and then send it back to
+    // the parent when filling after a form change. The parent should let the child know what profile to use.
+    handler.fillOnFormChangeData.previouslyUsedProfile = profile;
+    handler.fillOnFormChangeData.previouslyFocusedId = focusedId;
+    handler.fillOnFormChangeData.isWithinDynamicFormChangeThreshold = true;
+
+    const clearFillOnFormChangeTimeoutID = lazy.setTimeout(
+      () => {
+        handler.clearFillOnFormChangeData();
+        try {
+          userActedEvents.forEach(event => {
+            handler.form.rootElement.removeEventListener(
+              event,
+              onUserInteractionListener
+            );
+          });
+        } catch (e) {
+          // handler.form.rootElement might already be a dead object by now
+        }
+      },
+      // Note: The longer the timeout, the higher the possibility that all dynamic form
+      //       changes have occured. Default timeout is 1000ms and should not be increased
+      //       to avoid accidentially filling on non-script/user actions.
+      lazy.FormAutofill.fillOnDynamicFormChangeTimeout
     );
 
+    const onUserInteractionListener = () => {
+      // User interacted with the form after it was filled
+      lazy.clearTimeout(clearFillOnFormChangeTimeoutID);
+      handler.clearFillOnFormChangeData();
+    };
+    const userActedEvents = ["click", "keydown"];
+    userActedEvents.forEach(event => {
+      handler.form.rootElement.addEventListener(
+        event,
+        onUserInteractionListener,
+        { once: true }
+      );
+    });
+  }
+
+  /**
+   * Returns all the identified fields for this document.
+   * This function is only used by the autofill developer tool extension.
+   */
+  inspectFields() {
+    const isTop = this.browsingContext == this.browsingContext.top;
+    const elements = lazy.FormAutofillUtils.queryEligibleElements(
+      this.document,
+      isTop
+    );
+
+    // Unlike the case when users click on a field and we only run our heuristic
+    // on fields within the same form as the focused field, for inspection,
+    // we want to inspect all the forms in this page.
     const roots = new Set();
-    const fieldDetails = [];
+    let fieldDetails = [];
     for (const element of elements) {
       const formLike = lazy.FormLikeFactory.createFromField(element);
       if (roots.has(formLike.rootElement)) {
@@ -629,14 +987,30 @@ export class FormAutofillChild extends JSWindowActorChild {
       const handler = new lazy.FormAutofillHandler(formLike);
 
       // Fields that cannot be recognized will still be reported with this API.
-      const fields = lazy.FormAutofillHandler.collectFormFields(handler.form);
+      const includeIframe = isTop;
+      const fields = lazy.FormAutofillHandler.collectFormFieldDetails(
+        handler.form,
+        includeIframe,
+        false
+      );
       fieldDetails.push(...fields);
     }
 
-    // For inspection, we want to return the field according to their order
-    return elements
+    // The 'fieldDetails' array are grouped by form so might not follow their
+    // order in the DOM tree. We rebuild the array based on their order in
+    // the document.
+    fieldDetails = elements
       .map(element => fieldDetails.find(field => field.element == element))
-      .filter(field => !!field);
+      .filter(field => !!field && field.element);
+
+    // Add a data attribute with a unique identifier to allow the inspector
+    // to link the element with its associated 'FieldDetail' information.
+    for (const fd of fieldDetails) {
+      const INSPECT_ATTRIBUTE = "data-moz-autofill-inspect-id";
+      fd.inspectId = fd.element.getAttribute(INSPECT_ATTRIBUTE);
+    }
+
+    return fieldDetails;
   }
 
   #markAsAutofillField(fieldDetail) {
@@ -644,7 +1018,7 @@ export class FormAutofillChild extends JSWindowActorChild {
 
     // Since Form Autofill popup is only for input element, any non-Input
     // element should be excluded here.
-    if (!HTMLInputElement.isInstance(element)) {
+    if (!lazy.FormAutofillUtils.isTextControl(element)) {
       return;
     }
 
@@ -660,7 +1034,7 @@ export class FormAutofillChild extends JSWindowActorChild {
   /**
    * Get the search options when searching for autocomplete entries in the parent
    *
-   * @param {HTMLInputElement} input - The input element to search for autocomplete entries
+   * @param {HTMLElement} input - The input or textarea element to search for autocomplete entries
    * @returns {object} the search options for the input
    */
   getAutoCompleteSearchOption(input) {
@@ -682,7 +1056,7 @@ export class FormAutofillChild extends JSWindowActorChild {
    * Ask the provider whether it might have autocomplete entry to show
    * for the given input.
    *
-   * @param {HTMLInputElement} input - The input element to search for autocomplete entries
+   * @param {HTMLElement} input - The input or textarea element to search for autocomplete entries
    * @returns {boolean} true if we shold search for autocomplete entries
    */
   shouldSearchForAutoComplete(input) {
@@ -702,8 +1076,12 @@ export class FormAutofillChild extends JSWindowActorChild {
       return false;
     }
 
-    // No profile can fill the currently-focused input.
-    if (!lazy.FormAutofillContent.savedFieldNames.has(fieldName)) {
+    // No profile can fill the currently-focused input
+    // temporarily excluding "address-housenumber" until it is added to the savedFieldNames set properly
+    if (
+      !lazy.FormAutofillContent.savedFieldNames.has(fieldName) &&
+      fieldName != "address-housenumber"
+    ) {
       return false;
     }
 
@@ -714,7 +1092,7 @@ export class FormAutofillChild extends JSWindowActorChild {
    * Convert the search result to autocomplete results
    *
    * @param {string} searchString - The string to search for
-   * @param {HTMLInputElement} input - The input element to search for autocomplete entries
+   * @param {HTMLElement} input - The input or textarea element to search for autocomplete entries
    * @param {Array<object>} records - autocomplete records
    * @returns {AutocompleteResult}
    */

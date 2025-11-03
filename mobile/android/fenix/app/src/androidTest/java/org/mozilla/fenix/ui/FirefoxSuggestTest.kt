@@ -15,6 +15,7 @@ import org.mozilla.fenix.helpers.DataGenerationHelper.getSponsoredFxSuggestPlace
 import org.mozilla.fenix.helpers.HomeActivityTestRule
 import org.mozilla.fenix.helpers.TestHelper
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.navigationToolbar
 
 /**
@@ -33,6 +34,9 @@ class FirefoxSuggestTest : TestSetup() {
             isWallpaperOnboardingEnabled = false,
         ),
     ) { it.activity }
+
+    @get:Rule
+    val memoryLeaksRule = DetectMemoryLeaksRule()
 
     private val sponsoredKeyWords: Map<String, List<String>> =
         mapOf(
@@ -108,7 +112,7 @@ class FirefoxSuggestTest : TestSetup() {
             navigationToolbar {
             }.clickUrlbar {
                 typeSearch(searchTerm = sponsoredKeyWord)
-                verifySearchEngineSuggestionResults(
+                verifySponsoredSuggestionsResults(
                     rule = activityTestRule,
                     searchSuggestions = arrayOf(
                         "Firefox Suggest",
@@ -130,7 +134,7 @@ class FirefoxSuggestTest : TestSetup() {
             navigationToolbar {
             }.clickUrlbar {
                 typeSearch(searchTerm = sponsoredKeyWord.dropLast(1))
-                verifySearchEngineSuggestionResults(
+                verifySponsoredSuggestionsResults(
                     rule = activityTestRule,
                     searchSuggestions = arrayOf(
                         "Firefox Suggest",
@@ -152,7 +156,7 @@ class FirefoxSuggestTest : TestSetup() {
             navigationToolbar {
             }.clickUrlbar {
                 typeSearch(searchTerm = sponsoredKeyWord)
-                verifySearchEngineSuggestionResults(
+                verifySponsoredSuggestionsResults(
                     rule = activityTestRule,
                     searchSuggestions = arrayOf(
                         "Firefox Suggest",
@@ -178,7 +182,7 @@ class FirefoxSuggestTest : TestSetup() {
             }.clickUrlbar {
                 typeSearch(searchTerm = sponsoredKeyWord)
                 deleteSearchKeywordCharacters(numberOfDeletionSteps = 1)
-                verifySearchEngineSuggestionResults(
+                verifySponsoredSuggestionsResults(
                     rule = activityTestRule,
                     searchSuggestions = arrayOf(
                         "Firefox Suggest",
@@ -203,7 +207,7 @@ class FirefoxSuggestTest : TestSetup() {
             navigationToolbar {
             }.clickUrlbar {
                 typeSearch(searchTerm = nonSponsoredKeyWord)
-                verifySearchEngineSuggestionResults(
+                verifySponsoredSuggestionsResults(
                     rule = activityTestRule,
                     searchSuggestions = arrayOf(
                         "Firefox Suggest",
@@ -230,7 +234,7 @@ class FirefoxSuggestTest : TestSetup() {
             navigationToolbar {
             }.clickUrlbar {
                 typeSearch(searchTerm = nonSponsoredKeyWord.dropLast(1))
-                verifySearchEngineSuggestionResults(
+                verifySponsoredSuggestionsResults(
                     rule = activityTestRule,
                     searchSuggestions = arrayOf(
                         "Firefox Suggest",
@@ -251,7 +255,7 @@ class FirefoxSuggestTest : TestSetup() {
             navigationToolbar {
             }.clickUrlbar {
                 typeSearch(searchTerm = nonSponsoredKeyWord)
-                verifySearchEngineSuggestionResults(
+                verifySponsoredSuggestionsResults(
                     rule = activityTestRule,
                     searchSuggestions = arrayOf(
                         "Firefox Suggest",

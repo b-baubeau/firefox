@@ -10,16 +10,21 @@ defines: [assert.deepEqual]
 
 assert.deepEqual = function(actual, expected, message) {
   var format = assert.deepEqual.format;
-  assert(
-    assert.deepEqual._compare(actual, expected),
-    `Expected ${format(actual)} to be structurally equal to ${format(expected)}. ${(message || '')}`
-  );
+  var mustBeTrue = assert.deepEqual._compare(actual, expected);
+
+  // format can be slow when `actual` or `expected` are large objects, like for
+  // example the global object, so only call it when the assertion will fail.
+  if (mustBeTrue !== true) {
+    message = `Expected ${format(actual)} to be structurally equal to ${format(expected)}. ${(message || '')}`;
+  }
+
+  assert(mustBeTrue, message);
 };
 
 (function() {
 let getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 let join = arr => arr.join(', ');
-function stringFromTemplate(strings, ...subs) {
+function stringFromTemplate(strings, subs) {
   let parts = strings.map((str, i) => `${i === 0 ? '' : subs[i - 1]}${str}`);
   return parts.join('');
 }
@@ -82,7 +87,7 @@ assert.deepEqual.format = function(value, seen) {
     function acceptMappers(...mappers) {
       function toString() {
         let renderings = subs.map((sub, i) => (mappers[i] || String)(sub));
-        let rendered = stringFromTemplate(strings, ...renderings);
+        let rendered = stringFromTemplate(strings, renderings);
         if (usage.used) rendered += ` as #${usage.id}`;
         return rendered;
       }
@@ -96,7 +101,7 @@ assert.deepEqual.format = function(value, seen) {
 
   let format = assert.deepEqual.format;
   function lazyString(strings, ...subs) {
-    return { toString: () => stringFromTemplate(strings, ...subs) };
+    return { toString: () => stringFromTemplate(strings, subs) };
   }
 
   if (typeof value === 'function') {
@@ -460,65 +465,63 @@ var TemporalHelpers = {
    */
   CalendarEras: {
     buddhist: [
-      { era: "buddhist", aliases: ["be"] },
-    ],
-    chinese: [
-      { era: "chinese" },
+      { era: "be" },
     ],
     coptic: [
-      { era: "coptic" },
-      { era: "coptic-inverse" },
-    ],
-    dangi: [
-      { era: "dangi" },
+      { era: "am" },
     ],
     ethiopic: [
-      { era: "ethiopic", aliases: ["incar"] },
-      { era: "ethioaa", aliases: ["ethiopic-amete-alem", "mundi"] },
+      { era: "aa", aliases: ["mundi"] },
+      { era: "am", aliases: ["incar"] },
     ],
     ethioaa: [
-      { era: "ethioaa", aliases: ["ethiopic-amete-alem", "mundi"] },
+      { era: "aa", aliases: ["mundi"] },
     ],
     gregory: [
-      { era: "gregory", aliases: ["ce", "ad"] },
-      { era: "gregory-inverse", aliases: ["bc", "bce"] },
+      { era: "bce", aliases: ["bc"] },
+      { era: "ce", aliases: ["ad"] },
     ],
     hebrew: [
-      { era: "hebrew", aliases: ["am"] },
+      { era: "am" },
     ],
     indian: [
-      { era: "indian", aliases: ["saka"] },
+      { era: "shaka" },
     ],
     islamic: [
-      { era: "islamic", aliases: ["ah"] },
+      { era: "ah" },
+      { era: "bh" },
     ],
     "islamic-civil": [
-      { era: "islamic-civil", aliases: ["islamicc", "ah"] },
+      { era: "bh" },
+      { era: "ah" },
     ],
     "islamic-rgsa": [
-      { era: "islamic-rgsa", aliases: ["ah"] },
+      { era: "bh" },
+      { era: "ah" },
     ],
     "islamic-tbla": [
-      { era: "islamic-tbla", aliases: ["ah"] },
+      { era: "bh" },
+      { era: "ah" },
     ],
     "islamic-umalqura": [
-      { era: "islamic-umalqura", aliases: ["ah"] },
+      { era: "bh" },
+      { era: "ah" },
     ],
     japanese: [
+      { era: "bce", aliases: ["bc"] },
+      { era: "ce", aliases: ["ad"] },
       { era: "heisei" },
-      { era: "japanese", aliases: ["gregory", "ad", "ce"] },
-      { era: "japanese-inverse", aliases: ["gregory-inverse", "bc", "bce"] },
       { era: "meiji" },
       { era: "reiwa" },
       { era: "showa" },
       { era: "taisho" },
     ],
     persian: [
-      { era: "persian", aliases: ["ap"] },
+      { era: "ap" },
     ],
     roc: [
       { era: "roc", aliases: ["minguo"] },
-      { era: "roc-inverse", aliases: ["before-roc"] },
+      { era: "broc", aliases: ["before-roc", "minguo-qian"] },
     ],
   },
 
@@ -532,7 +535,7 @@ var TemporalHelpers = {
       assert.sameValue(eraName, undefined);
       return undefined;
     }
-    assert(Object.hasOwn(TemporalHelpers.CalendarEras, calendarId));
+    assert(Object.prototype.hasOwnProperty.call(TemporalHelpers.CalendarEras, calendarId));
 
     if (eraName === undefined) {
       return undefined;
@@ -768,7 +771,7 @@ var TemporalHelpers = {
     assert(expected instanceof Temporal.ZonedDateTime, `${prefix}expected value should be a Temporal.ZonedDateTime`);
     assert(actual instanceof Temporal.ZonedDateTime, `${prefix}instanceof`);
     assert(actual.equals(expected), `${prefix}equals method`);
-    assert.sameValue(actual.timeZone, expected.timeZone, `${prefix}time zone same value:`);
+    assert.sameValue(actual.timeZoneId, expected.timeZoneId, `${prefix}time zone same value:`);
     assert.sameValue(
       actual.calendarId,
       expected.calendarId,
@@ -1504,6 +1507,10 @@ var TemporalHelpers = {
         "11-18[U-CA=iso8601]",
         "11-18[u-CA=iso8601]",
         "11-18[FOO=bar]",
+        "-999999-01-01[u-ca=gregory]",
+        "-999999-01-01[u-ca=chinese]",
+        "+999999-01-01[u-ca=gregory]",
+        "+999999-01-01[u-ca=chinese]",
       ];
     },
 
@@ -1535,6 +1542,10 @@ var TemporalHelpers = {
         "1976-10-01",
         "--10-01",
         "--1001",
+        "-999999-10-01",
+        "-999999-10-01[u-ca=iso8601]",
+        "+999999-10-01",
+        "+999999-10-01[u-ca=iso8601]",
       ];
     },
 
@@ -1596,6 +1607,8 @@ var TemporalHelpers = {
         "1976-11[U-CA=iso8601]",
         "1976-11[u-CA=iso8601]",
         "1976-11[FOO=bar]",
+        "+999999-01",
+        "-999999-01",
       ];
     },
 

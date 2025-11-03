@@ -9,7 +9,6 @@
  */
 
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
-import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 /**
  * Fission-compatible JSProcess implementations.
@@ -50,6 +49,18 @@ let JSPROCESSACTORS = {
     },
   },
 
+  // A single process (shared with translations) that manages machine learning engines.
+  MLEngine: {
+    remoteTypes: ["inference"],
+    parent: {
+      esModuleURI: "resource://gre/actors/MLEngineParent.sys.mjs",
+    },
+    child: {
+      esModuleURI: "resource://gre/actors/MLEngineChild.sys.mjs",
+    },
+    enablePreference: "browser.ml.enable",
+  },
+
   ProcessConduits: {
     parent: {
       esModuleURI: "resource://gre/modules/ConduitsParent.sys.mjs",
@@ -57,6 +68,18 @@ let JSPROCESSACTORS = {
     child: {
       esModuleURI: "resource://gre/modules/ConduitsChild.sys.mjs",
     },
+  },
+
+  // A single process (shared with MLEngine) that controls all of the translations.
+  TranslationsEngine: {
+    remoteTypes: ["inference"],
+    parent: {
+      esModuleURI: "resource://gre/actors/TranslationsEngineParent.sys.mjs",
+    },
+    child: {
+      esModuleURI: "resource://gre/actors/TranslationsEngineChild.sys.mjs",
+    },
+    enablePreference: "browser.translations.enable",
   },
 };
 
@@ -240,13 +263,11 @@ let JSWINDOWACTORS = {
       "https://www.google.com/recaptcha/api2/*",
       "https://www.google.com/recaptcha/enterprise/*",
       // CF Turnstile
-      "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/*",
+      "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/*",
       // DataDome Captcha
       "https://geo.captcha-delivery.com/captcha/*",
       // hCaptcha
       "https://newassets.hcaptcha.com/captcha/v1/*",
-      // AWS WAF Captcha
-      "https://*.amazonaws.com/latest*",
       // Arkose Labs Captcha
       "https://client-api.arkoselabs.com/fc/assets/ec-game-core/game-core/*",
       // Mochitest
@@ -290,47 +311,38 @@ let JSWINDOWACTORS = {
     messageManagerGroups: ["browsers"],
     // Cookie banners can be shown in sub-frames so we need to include them.
     allFrames: true,
-    // Holds lazy pref getters.
-    _prefs: {},
-    // Remember current register state to avoid duplicate calls to register /
-    // unregister.
-    _isRegistered: false,
     onAddActor(register, unregister) {
-      // Register / unregister on pref changes.
-      let onPrefChange = () => {
-        if (
-          this._prefs["cookiebanners.bannerClicking.enabled"] &&
-          (this._prefs["cookiebanners.service.mode"] != 0 ||
-            this._prefs["cookiebanners.service.mode.privateBrowsing"] != 0)
-        ) {
-          if (!this._isRegistered) {
+      let isRegistered = false;
+
+      const maybeRegister = () => {
+        const isEnabled = Services.prefs.getBoolPref(
+          "cookiebanners.bannerClicking.enabled",
+          false
+        );
+        const mode = Services.prefs.getIntPref("cookiebanners.service.mode", 0);
+        const privateBrowsing = Services.prefs.getIntPref(
+          "cookiebanners.service.mode.privateBrowsing"
+        );
+        if (isEnabled && (mode != 0 || privateBrowsing != 0)) {
+          if (!isRegistered) {
             register();
-            this._isRegistered = true;
+            isRegistered = true;
           }
-        } else if (this._isRegistered) {
+        } else if (isRegistered) {
           unregister();
-          this._isRegistered = false;
+          isRegistered = false;
         }
       };
 
-      // Add lazy pref getters with pref observers so we can dynamically enable
-      // or disable the actor.
       [
         "cookiebanners.bannerClicking.enabled",
         "cookiebanners.service.mode",
         "cookiebanners.service.mode.privateBrowsing",
       ].forEach(prefName => {
-        XPCOMUtils.defineLazyPreferenceGetter(
-          this._prefs,
-          prefName,
-          prefName,
-          null,
-          onPrefChange
-        );
+        Services.prefs.addObserver(prefName, maybeRegister);
       });
 
-      // Check initial state.
-      onPrefChange();
+      maybeRegister();
     },
   },
 
@@ -444,22 +456,6 @@ let JSWINDOWACTORS = {
     },
   },
 
-  // A single process (shared with translations) that manages machine learning engines.
-  MLEngine: {
-    parent: {
-      esModuleURI: "resource://gre/actors/MLEngineParent.sys.mjs",
-    },
-    child: {
-      esModuleURI: "resource://gre/actors/MLEngineChild.sys.mjs",
-      events: {
-        DOMContentLoaded: { createActor: true },
-      },
-    },
-    includeChrome: true,
-    matches: ["chrome://global/content/ml/MLEngine.html"],
-    enablePreference: "browser.ml.enable",
-  },
-
   NetError: {
     parent: {
       esModuleURI: "resource://gre/actors/NetErrorParent.sys.mjs",
@@ -476,54 +472,17 @@ let JSWINDOWACTORS = {
     allFrames: true,
   },
 
-  PictureInPictureLauncher: {
+  PopupAndRedirectBlocking: {
     parent: {
-      esModuleURI: "resource://gre/modules/PictureInPicture.sys.mjs",
+      esModuleURI:
+        "resource://gre/actors/PopupAndRedirectBlockingParent.sys.mjs",
     },
     child: {
-      esModuleURI: "resource://gre/actors/PictureInPictureChild.sys.mjs",
-      events: {
-        MozTogglePictureInPicture: { capture: true },
-      },
-    },
-
-    allFrames: true,
-  },
-
-  PictureInPicture: {
-    parent: {
-      esModuleURI: "resource://gre/modules/PictureInPicture.sys.mjs",
-    },
-    child: {
-      esModuleURI: "resource://gre/actors/PictureInPictureChild.sys.mjs",
-    },
-
-    allFrames: true,
-  },
-
-  PictureInPictureToggle: {
-    parent: {
-      esModuleURI: "resource://gre/modules/PictureInPicture.sys.mjs",
-    },
-    child: {
-      esModuleURI: "resource://gre/actors/PictureInPictureChild.sys.mjs",
-      events: {
-        UAWidgetSetupOrChange: {},
-        contextmenu: { capture: true },
-      },
-    },
-
-    allFrames: true,
-  },
-
-  PopupBlocking: {
-    parent: {
-      esModuleURI: "resource://gre/actors/PopupBlockingParent.sys.mjs",
-    },
-    child: {
-      esModuleURI: "resource://gre/actors/PopupBlockingChild.sys.mjs",
+      esModuleURI:
+        "resource://gre/actors/PopupAndRedirectBlockingChild.sys.mjs",
       events: {
         DOMPopupBlocked: { capture: true },
+        DOMRedirectBlocked: { capture: true },
         // Only listen for the `pageshow` event after the actor has already been
         // created for some other reason.
         pageshow: { createActor: false },
@@ -641,27 +600,13 @@ let JSWINDOWACTORS = {
       "http://*/*",
       "https://*/*",
       "file:///*",
+      "moz-extension://*",
 
       // The actor is explicitly loaded by this page,
       // so it needs to be allowed for it.
       "about:translations",
     ],
-    enablePreference: "browser.translations.enable",
-  },
-
-  // A single process that controls all of the translations.
-  TranslationsEngine: {
-    parent: {
-      esModuleURI: "resource://gre/actors/TranslationsEngineParent.sys.mjs",
-    },
-    child: {
-      esModuleURI: "resource://gre/actors/TranslationsEngineChild.sys.mjs",
-      events: {
-        DOMContentLoaded: { createActor: true },
-      },
-    },
-    includeChrome: true,
-    matches: ["chrome://global/content/translations/translations-engine.html"],
+    messageManagerGroups: ["browsers"],
     enablePreference: "browser.translations.enable",
   },
 
@@ -754,6 +699,46 @@ if (AppConstants.platform != "android") {
     includeChrome: true,
     allFrames: true,
   };
+
+  JSWINDOWACTORS.PictureInPictureLauncher = {
+    parent: {
+      esModuleURI: "resource://gre/modules/PictureInPicture.sys.mjs",
+    },
+    child: {
+      esModuleURI: "resource://gre/actors/PictureInPictureChild.sys.mjs",
+      events: {
+        MozTogglePictureInPicture: { capture: true },
+      },
+    },
+    messageManagerGroups: ["browsers"],
+    allFrames: true,
+  };
+
+  JSWINDOWACTORS.PictureInPicture = {
+    parent: {
+      esModuleURI: "resource://gre/modules/PictureInPicture.sys.mjs",
+    },
+    child: {
+      esModuleURI: "resource://gre/actors/PictureInPictureChild.sys.mjs",
+    },
+    messageManagerGroups: ["browsers", "pip-player"],
+    allFrames: true,
+  };
+
+  JSWINDOWACTORS.PictureInPictureToggle = {
+    parent: {
+      esModuleURI: "resource://gre/modules/PictureInPicture.sys.mjs",
+    },
+    child: {
+      esModuleURI: "resource://gre/actors/PictureInPictureChild.sys.mjs",
+      events: {
+        UAWidgetSetupOrChange: {},
+        contextmenu: { capture: true },
+      },
+    },
+    messageManagerGroups: ["browsers"],
+    allFrames: true,
+  };
 }
 
 export var ActorManagerParent = {
@@ -784,24 +769,22 @@ export var ActorManagerParent = {
       // If enablePreference is set, only register the actor while the
       // preference is set to true.
       if (actor.enablePreference) {
-        let actorNameProp = actorName + "_Preference";
-        XPCOMUtils.defineLazyPreferenceGetter(
-          this,
-          actorNameProp,
-          actor.enablePreference,
-          false,
-          (prefName, prevValue, isEnabled) => {
-            if (isEnabled) {
-              register(actorName, actor);
-            } else {
-              unregister(actorName, actor);
-            }
-            if (actor.onPreferenceChanged) {
-              actor.onPreferenceChanged(prefName, prevValue, isEnabled);
-            }
+        Services.prefs.addObserver(actor.enablePreference, () => {
+          const isEnabled = Services.prefs.getBoolPref(
+            actor.enablePreference,
+            false
+          );
+          if (isEnabled) {
+            register(actorName, actor);
+          } else {
+            unregister(actorName, actor);
           }
-        );
-        if (!this[actorNameProp]) {
+          if (actor.onPreferenceChanged) {
+            actor.onPreferenceChanged(isEnabled);
+          }
+        });
+
+        if (!Services.prefs.getBoolPref(actor.enablePreference, false)) {
           continue;
         }
       }

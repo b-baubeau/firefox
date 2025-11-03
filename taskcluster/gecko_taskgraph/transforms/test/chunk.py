@@ -2,10 +2,9 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import json
-
 import taskgraph
 from taskgraph.transforms.base import TransformSequence
+from taskgraph.util import json
 from taskgraph.util.attributes import keymatch
 from taskgraph.util.copy import deepcopy
 from taskgraph.util.treeherder import join_symbol, split_symbol
@@ -230,8 +229,8 @@ def resolve_dynamic_chunks(config, tasks):
         matches = keymatch(DYNAMIC_CHUNK_MULTIPLIER, key)
         if len(matches) > 1:
             raise Exception(
-                "Multiple matching values for {} found while "
-                "determining dynamic chunk multiplier!".format(key)
+                f"Multiple matching values for {key} found while "
+                "determining dynamic chunk multiplier!"
             )
         elif matches:
             total = total * matches[0]

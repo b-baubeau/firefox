@@ -4,9 +4,8 @@
 
 package org.mozilla.fenix.utils
 
-import android.content.Context
+import androidx.core.content.edit
 import io.mockk.every
-import io.mockk.mockkStatic
 import io.mockk.spyk
 import mozilla.components.concept.engine.Engine.HttpsOnlyMode.DISABLED
 import mozilla.components.concept.engine.Engine.HttpsOnlyMode.ENABLED
@@ -26,13 +25,13 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.mozilla.fenix.browser.browsingmode.BrowsingMode
 import org.mozilla.fenix.components.toolbar.ToolbarPosition
-import org.mozilla.fenix.components.toolbar.navbar.shouldAddNavigationBar
-import org.mozilla.fenix.helpers.FenixRobolectricTestRunner
+import org.mozilla.fenix.nimbus.FakeNimbusEventStore
 import org.mozilla.fenix.settings.PhoneFeature
 import org.mozilla.fenix.settings.deletebrowsingdata.DeleteBrowsingDataOnQuitType
+import org.robolectric.RobolectricTestRunner
 import java.util.Calendar
 
-@RunWith(FenixRobolectricTestRunner::class)
+@RunWith(RobolectricTestRunner::class)
 class SettingsTest {
 
     lateinit var settings: Settings
@@ -47,6 +46,8 @@ class SettingsTest {
         persistentStorage = ASK_TO_ALLOW,
         mediaKeySystemAccess = ASK_TO_ALLOW,
         crossOriginStorageAccess = ASK_TO_ALLOW,
+        localDeviceAccess = ASK_TO_ALLOW,
+        localNetworkAccess = ASK_TO_ALLOW,
     )
 
     @Before
@@ -587,6 +588,30 @@ class SettingsTest {
     }
 
     @Test
+    fun getSitePermissionsCustomSettingsRules_localDeviceAccess() {
+        // When
+        settings.setSitePermissionsPhoneFeatureAction(PhoneFeature.LOCAL_DEVICE_ACCESS, BLOCKED)
+
+        // Then
+        assertEquals(
+            defaultPermissions.copy(localDeviceAccess = BLOCKED),
+            settings.getSitePermissionsCustomSettingsRules(),
+        )
+    }
+
+    @Test
+    fun getSitePermissionsCustomSettingsRules_localNetworkAccess() {
+        // When
+        settings.setSitePermissionsPhoneFeatureAction(PhoneFeature.LOCAL_NETWORK_ACCESS, BLOCKED)
+
+        // Then
+        assertEquals(
+            defaultPermissions.copy(localNetworkAccess = BLOCKED),
+            settings.getSitePermissionsCustomSettingsRules(),
+        )
+    }
+
+    @Test
     fun getSitePermissionsCustomSettingsRules_autoplayAudible() {
         settings.setSitePermissionsPhoneFeatureAction(PhoneFeature.AUTOPLAY_AUDIBLE, ALLOWED)
 
@@ -832,22 +857,11 @@ class SettingsTest {
     }
 
     @Test
-    fun `GIVEN hasUserBeenOnboarded is false and isLauncherIntent is false THEN shouldShowOnboarding returns false`() {
+    fun `GIVEN feature is disabled, hasUserBeenOnboarded is true and isLauncherIntent is true THEN shouldShowOnboarding returns false`() {
         val settings = spyk(settings)
 
         val actual = settings.shouldShowOnboarding(
-            hasUserBeenOnboarded = false,
-            isLauncherIntent = false,
-        )
-
-        assertFalse(actual)
-    }
-
-    @Test
-    fun `GIVEN hasUserBeenOnboarded is true THEN shouldShowOnboarding returns false`() {
-        val settings = spyk(settings)
-
-        val actual = settings.shouldShowOnboarding(
+            featureEnabled = false,
             hasUserBeenOnboarded = true,
             isLauncherIntent = true,
         )
@@ -856,10 +870,37 @@ class SettingsTest {
     }
 
     @Test
-    fun `GIVEN hasUserBeenOnboarded is false and isLauncherIntent is true THEN shouldShowOnboarding returns true`() {
+    fun `GIVEN feature is enabled, hasUserBeenOnboarded is false and isLauncherIntent is false THEN shouldShowOnboarding returns false`() {
         val settings = spyk(settings)
 
         val actual = settings.shouldShowOnboarding(
+            featureEnabled = true,
+            hasUserBeenOnboarded = false,
+            isLauncherIntent = false,
+        )
+
+        assertFalse(actual)
+    }
+
+    @Test
+    fun `GIVEN feature is enabled, hasUserBeenOnboarded is true THEN shouldShowOnboarding returns false`() {
+        val settings = spyk(settings)
+
+        val actual = settings.shouldShowOnboarding(
+            featureEnabled = true,
+            hasUserBeenOnboarded = true,
+            isLauncherIntent = true,
+        )
+
+        assertFalse(actual)
+    }
+
+    @Test
+    fun `GIVEN feature is enabled, hasUserBeenOnboarded is false and isLauncherIntent is true THEN shouldShowOnboarding returns true`() {
+        val settings = spyk(settings)
+
+        val actual = settings.shouldShowOnboarding(
+            featureEnabled = true,
             hasUserBeenOnboarded = false,
             isLauncherIntent = true,
         )
@@ -1001,121 +1042,43 @@ class SettingsTest {
     }
 
     @Test
-    fun `GIVEN navigation toolbar is enabled and microsurvey are enabled WHEN getBottomToolbarContainerHeight THEN returns the combined navbar & microsurvey height`() {
+    fun `GIVEN composable toolbar is enabled WHEN querying the toolbar height THEN get the height of the composable toolbar`() {
         val settings = spyk(settings)
-        every { settings.navigationToolbarEnabled } returns true
-        every { settings.shouldShowMicrosurveyPrompt } returns true
+        every { settings.shouldUseComposableToolbar } returns true
 
-        val bottomToolbarContainerHeight = settings.getBottomToolbarContainerHeight()
-
-        assertEquals(180, bottomToolbarContainerHeight)
+        assertEquals(64, settings.browserToolbarHeight)
     }
 
     @Test
-    fun `GIVEN only navigation toolbar is enabled  WHEN getBottomToolbarContainerHeight THEN returns navbar height`() {
+    fun `GIVEN composable toolbar is not enabled WHEN querying the toolbar heigh THEN get the height of the toolbar view`() {
         val settings = spyk(settings)
-        every { settings.navigationToolbarEnabled } returns true
+        every { settings.shouldUseComposableToolbar } returns false
 
-        val bottomToolbarContainerHeight = settings.getBottomToolbarContainerHeight()
-
-        assertEquals(49, bottomToolbarContainerHeight)
-    }
-
-    @Test
-    fun `GIVEN only microsurvey is enabled WHEN getBottomToolbarContainerHeight THEN returns microsurvey height`() {
-        val settings = spyk(settings)
-        every { settings.navigationToolbarEnabled } returns false
-        every { settings.shouldShowMicrosurveyPrompt } returns true
-
-        val bottomToolbarContainerHeight = settings.getBottomToolbarContainerHeight()
-
-        assertEquals(131, bottomToolbarContainerHeight)
-    }
-
-    @Test
-    fun `GIVEN that both navigation toolbar and microsurvey are not enabled WHEN getBottomToolbarContainerHeight THEN returns zero height`() {
-        val settings = spyk(settings)
-        every { settings.navigationToolbarEnabled } returns false
-        every { settings.shouldShowMicrosurveyPrompt } returns false
-
-        val bottomToolbarContainerHeight = settings.getBottomToolbarContainerHeight()
-
-        assertEquals(0, bottomToolbarContainerHeight)
-    }
-
-    @Test
-    fun `GIVEN all of address bar, navbar and microsurvey are shown at bottom WHEN getBottomToolbarHeight THEN returns the combined height`() {
-        val settings = spyk(settings)
-        every { settings.shouldShowMicrosurveyPrompt } returns true
-        every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
-
-        mockkStatic(Context::shouldAddNavigationBar) {
-            every { any<Context>().shouldAddNavigationBar(true) } returns true
-
-            val bottomToolbarHeight = settings.getBottomToolbarHeight(testContext)
-
-            assertEquals(236, bottomToolbarHeight)
-        }
-    }
-
-    @Test
-    fun `GIVEN the navbar and the microsurvey are shown WHEN getBottomToolbarHeight THEN returns the combined height`() {
-        val settings = spyk(settings)
-        every { settings.shouldShowMicrosurveyPrompt } returns true
-        every { settings.toolbarPosition } returns ToolbarPosition.TOP
-
-        mockkStatic(Context::shouldAddNavigationBar) {
-            every { any<Context>().shouldAddNavigationBar(true) } returns true
-
-            val bottomToolbarHeight = settings.getBottomToolbarHeight(testContext)
-
-            assertEquals(180, bottomToolbarHeight)
-        }
-    }
-
-    @Test
-    fun `GIVEN the address bar and the navbar are shown at bottom WHEN getBottomToolbarHeight THEN returns the combined height`() {
-        val settings = spyk(settings)
-        every { settings.shouldShowMicrosurveyPrompt } returns false
-        every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
-
-        mockkStatic(Context::shouldAddNavigationBar) {
-            every { any<Context>().shouldAddNavigationBar(true) } returns true
-
-            val bottomToolbarHeight = settings.getBottomToolbarHeight(testContext)
-
-            assertEquals(105, bottomToolbarHeight)
-        }
+        assertEquals(56, settings.browserToolbarHeight)
     }
 
     @Test
     fun `GIVEN the address bar and the microsurvey are shown at bottom WHEN getBottomToolbarHeight THEN returns the combined height`() {
         val settings = spyk(settings)
+        every { settings.shouldUseComposableToolbar } returns false
         every { settings.shouldShowMicrosurveyPrompt } returns true
         every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
 
-        mockkStatic(Context::shouldAddNavigationBar) {
-            every { any<Context>().shouldAddNavigationBar(true) } returns false
+        val bottomToolbarHeight = settings.getBottomToolbarHeight()
 
-            val bottomToolbarHeight = settings.getBottomToolbarHeight(testContext)
-
-            assertEquals(187, bottomToolbarHeight)
-        }
+        assertEquals(187, bottomToolbarHeight)
     }
 
     @Test
-    fun `GIVEN just the navbar is shown at bottom WHEN getBottomToolbarHeight THEN returns it's height`() {
+    fun `GIVEN the composable toolbar and the microsurvey are shown at bottom WHEN getBottomToolbarHeight THEN returns the combined height`() {
         val settings = spyk(settings)
-        every { settings.shouldShowMicrosurveyPrompt } returns false
-        every { settings.toolbarPosition } returns ToolbarPosition.TOP
+        every { settings.shouldUseComposableToolbar } returns true
+        every { settings.shouldShowMicrosurveyPrompt } returns true
+        every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
 
-        mockkStatic(Context::shouldAddNavigationBar) {
-            every { any<Context>().shouldAddNavigationBar(true) } returns true
+        val bottomToolbarHeight = settings.getBottomToolbarHeight()
 
-            val bottomToolbarHeight = settings.getBottomToolbarHeight(testContext)
-
-            assertEquals(49, bottomToolbarHeight)
-        }
+        assertEquals(195, bottomToolbarHeight)
     }
 
     @Test
@@ -1124,27 +1087,225 @@ class SettingsTest {
         every { settings.shouldShowMicrosurveyPrompt } returns true
         every { settings.toolbarPosition } returns ToolbarPosition.TOP
 
-        mockkStatic(Context::shouldAddNavigationBar) {
-            every { any<Context>().shouldAddNavigationBar(true) } returns false
+        val bottomToolbarHeight = settings.getBottomToolbarHeight()
 
-            val bottomToolbarHeight = settings.getBottomToolbarHeight(testContext)
-
-            assertEquals(131, bottomToolbarHeight)
-        }
+        assertEquals(131, bottomToolbarHeight)
     }
 
     @Test
     fun `GIVEN just the addressbar is shown at bottom WHEN getBottomToolbarHeight THEN returns it's height`() {
         val settings = spyk(settings)
+        every { settings.shouldUseComposableToolbar } returns false
         every { settings.shouldShowMicrosurveyPrompt } returns false
         every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
 
-        mockkStatic(Context::shouldAddNavigationBar) {
-            every { any<Context>().shouldAddNavigationBar(true) } returns false
+        val bottomToolbarHeight = settings.getBottomToolbarHeight()
 
-            val bottomToolbarHeight = settings.getBottomToolbarHeight(testContext)
+        assertEquals(56, bottomToolbarHeight)
+    }
 
-            assertEquals(56, bottomToolbarHeight)
-        }
+    @Test
+    fun `GIVEN just the composable toolbar shown at bottom WHEN getBottomToolbarHeight THEN returns it's height`() {
+        val settings = spyk(settings)
+        every { settings.shouldUseComposableToolbar } returns true
+        every { settings.shouldShowMicrosurveyPrompt } returns false
+        every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
+
+        val bottomToolbarHeight = settings.getBottomToolbarHeight()
+
+        assertEquals(64, bottomToolbarHeight)
+    }
+
+    @Test
+    fun `GIVEN the address bar, navigation bar and the microsurvey are shown at bottom WHEN getBottomToolbarHeight THEN returns the combined height`() {
+        val settings = spyk(settings)
+        every { settings.shouldUseComposableToolbar } returns false
+        every { settings.shouldShowMicrosurveyPrompt } returns true
+        every { settings.shouldUseExpandedToolbar } returns true
+        every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
+
+        val bottomToolbarHeight = settings.getBottomToolbarHeight()
+
+        assertEquals(247, bottomToolbarHeight)
+    }
+
+    @Test
+    fun `GIVEN the composable toolbar, navigation bar and the microsurvey are shown at bottom WHEN getBottomToolbarHeight THEN returns the combined height`() {
+        val settings = spyk(settings)
+        every { settings.shouldUseComposableToolbar } returns true
+        every { settings.shouldShowMicrosurveyPrompt } returns true
+        every { settings.shouldUseExpandedToolbar } returns true
+        every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
+
+        val bottomToolbarHeight = settings.getBottomToolbarHeight()
+
+        assertEquals(255, bottomToolbarHeight)
+    }
+
+    @Test
+    fun `GIVEN navigation bar and microsurvey is shown at bottom WHEN getBottomToolbarHeight THEN returns the combined height`() {
+        val settings = spyk(settings)
+        every { settings.shouldShowMicrosurveyPrompt } returns true
+        every { settings.shouldUseExpandedToolbar } returns true
+        every { settings.toolbarPosition } returns ToolbarPosition.TOP
+
+        val bottomToolbarHeight = settings.getBottomToolbarHeight()
+
+        assertEquals(191, bottomToolbarHeight)
+    }
+
+    @Test
+    fun `GIVEN the addressbar and navigation bar is shown at bottom WHEN getBottomToolbarHeight THEN returns the combined height`() {
+        val settings = spyk(settings)
+        every { settings.shouldUseComposableToolbar } returns false
+        every { settings.shouldShowMicrosurveyPrompt } returns false
+        every { settings.shouldUseExpandedToolbar } returns true
+        every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
+
+        val bottomToolbarHeight = settings.getBottomToolbarHeight()
+
+        assertEquals(116, bottomToolbarHeight)
+    }
+
+    @Test
+    fun `GIVEN the composable toolbar and navigation bar are shown at bottom WHEN getBottomToolbarHeight THEN returns the combined height`() {
+        val settings = spyk(settings)
+        every { settings.shouldUseComposableToolbar } returns true
+        every { settings.shouldShowMicrosurveyPrompt } returns false
+        every { settings.shouldUseExpandedToolbar } returns true
+        every { settings.toolbarPosition } returns ToolbarPosition.BOTTOM
+
+        val bottomToolbarHeight = settings.getBottomToolbarHeight()
+
+        assertEquals(124, bottomToolbarHeight)
+    }
+
+    @Test
+    fun `GIVEN recent search is enable THEN should show recent searches only if recent search is visible`() {
+        val settings = spyk(settings)
+        every { settings.recentSearchSuggestionsEnabled } returns true
+        every { settings.isRecentSearchesVisible } returns true
+
+        assertTrue(settings.shouldShowRecentSearchSuggestions)
+
+        every { settings.isRecentSearchesVisible } returns false
+        every { settings.recentSearchSuggestionsEnabled } returns true
+        assertFalse(settings.shouldShowRecentSearchSuggestions)
+
+        every { settings.isRecentSearchesVisible } returns true
+        every { settings.recentSearchSuggestionsEnabled } returns false
+        assertFalse(settings.shouldShowRecentSearchSuggestions)
+    }
+
+    @Test
+    fun `GIVEN shortcut suggestions is enable THEN should show shortcut suggestions only if shortcut suggestions is visible`() {
+        val settings = spyk(settings)
+        every { settings.shortcutSuggestionsEnabled } returns true
+        every { settings.isShortcutSuggestionsVisible } returns true
+        assertTrue(settings.shouldShowShortcutSuggestions)
+
+        every { settings.shortcutSuggestionsEnabled } returns true
+        every { settings.isShortcutSuggestionsVisible } returns false
+        assertFalse(settings.shouldShowShortcutSuggestions)
+
+        every { settings.shortcutSuggestionsEnabled } returns false
+        every { settings.isShortcutSuggestionsVisible } returns true
+        assertFalse(settings.shouldShowShortcutSuggestions)
+    }
+
+    @Test
+    fun `GIVEN the conditions to show a prompt are not met WHEN checking prompt eligibility THEN shouldShowSetAsDefaultPrompt is false`() {
+        settings.numberOfSetAsDefaultPromptShownTimes = 0
+        settings.lastSetAsDefaultPromptShownTimeInMillis = System.currentTimeMillis()
+        settings.coldStartsBetweenSetAsDefaultPrompts = 5
+
+        assertFalse(settings.shouldShowSetAsDefaultPrompt)
+    }
+
+    @Test
+    fun `GIVEN the prompt has been shown maximum times WHEN checking prompt eligibility THEN shouldShowSetAsDefaultPrompt is false`() {
+        settings.numberOfSetAsDefaultPromptShownTimes = 3 // Maximum number of times the prompt can be shown based on the design criteria
+        settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
+        settings.coldStartsBetweenSetAsDefaultPrompts = 5
+
+        assertFalse(settings.shouldShowSetAsDefaultPrompt)
+    }
+
+    @Test
+    fun `GIVEN the time since last prompt is too short WHEN checking prompt eligibility THEN shouldShowSetAsDefaultPrompt is false`() {
+        settings.numberOfSetAsDefaultPromptShownTimes = 1
+        settings.lastSetAsDefaultPromptShownTimeInMillis = System.currentTimeMillis() - 1000
+        settings.coldStartsBetweenSetAsDefaultPrompts = 5
+
+        assertFalse(settings.shouldShowSetAsDefaultPrompt)
+    }
+
+    @Test
+    fun `GIVEN not enough cold starts WHEN checking prompt eligibility THEN shouldShowSetAsDefaultPrompt is false`() {
+        settings.numberOfSetAsDefaultPromptShownTimes = 1
+        settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
+        settings.coldStartsBetweenSetAsDefaultPrompts = 1
+
+        assertFalse(settings.shouldShowSetAsDefaultPrompt)
+    }
+
+    @Test
+    fun `GIVEN enough cold starts and conditions met WHEN checking prompt eligibility THEN shouldShowSetAsDefaultPrompt is true`() {
+        settings.numberOfSetAsDefaultPromptShownTimes = 1
+        settings.lastSetAsDefaultPromptShownTimeInMillis = 0L
+        settings.coldStartsBetweenSetAsDefaultPrompts = 5 // More than required cold starts
+
+        assertTrue(settings.shouldShowSetAsDefaultPrompt)
+    }
+
+    @Test
+    fun `GIVEN previously stored pref_key_last_review_prompt_shown_time value WHEN calling migrateLastReviewPromptTimePrefIfNeeded THEN migrate the value`() {
+        val oldKey = "pref_key_last_review_prompt_shown_time"
+        val lastReviewPromptTimeInMillis = 300_000L
+        val timeNowInMillis = 500_000L
+        val eventStore = FakeNimbusEventStore()
+
+        val settings = spyk(settings)
+        every { settings.timeNowInMillis() } returns timeNowInMillis
+
+        settings.preferences.edit { putLong(oldKey, lastReviewPromptTimeInMillis) }
+
+        assertEquals(lastReviewPromptTimeInMillis, settings.preferences.getLong(oldKey, 0))
+        eventStore.assertNoPastEvents()
+
+        settings.migrateLastReviewPromptTimePrefIfNeeded(eventStore)
+
+        assertFalse(settings.preferences.contains(oldKey))
+        eventStore.assertSinglePastEventEquals(
+            eventId = "review_prompt_shown",
+            secondsAgo = (timeNowInMillis - lastReviewPromptTimeInMillis) / 1000,
+        )
+    }
+
+    @Test
+    fun `GIVEN none previously stored pref_key_last_review_prompt_shown_time value WHEN calling migrateLastReviewPromptTimePrefIfNeeded THEN migration should not happen`() {
+        val oldKey = "pref_key_last_review_prompt_shown_time"
+        val eventStore = FakeNimbusEventStore()
+
+        assertFalse(settings.preferences.contains(oldKey))
+        eventStore.assertNoPastEvents()
+
+        settings.migrateLastReviewPromptTimePrefIfNeeded(eventStore)
+
+        eventStore.assertNoPastEvents()
+    }
+
+    @Test
+    fun `GIVEN previously stored pref_key_last_review_prompt_shown_time value is a String WHEN calling migrateLastReviewPromptTimePrefIfNeeded THEN crash should not happen`() {
+        val oldKey = "pref_key_last_review_prompt_shown_time"
+        val eventStore = FakeNimbusEventStore()
+
+        settings.preferences.edit { putString(oldKey, "something unexpected") }
+        eventStore.assertNoPastEvents()
+
+        settings.migrateLastReviewPromptTimePrefIfNeeded(eventStore)
+
+        assertFalse(settings.preferences.contains(oldKey))
+        eventStore.assertNoPastEvents()
     }
 }

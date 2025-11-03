@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import math
 import os
 import re
 import subprocess
@@ -20,7 +21,6 @@ try:
 except ImportError:
     import pathlib2 as pathlib
 
-APS_PREF = "privacy.partition.always_partition_third_party_non_cookie_storage"
 CB_PBM_PREF = "network.cookie.cookieBehavior.pbmode"
 CB_PREF = "network.cookie.cookieBehavior"
 INJECTIONS_PREF = "extensions.webcompat.perform_injections"
@@ -31,6 +31,9 @@ SHIMS_PREF = "extensions.webcompat.enable_shims"
 STRICT_ETP_PREF = "privacy.trackingprotection.enabled"
 UA_OVERRIDES_PREF = "extensions.webcompat.perform_ua_overrides"
 SYSTEM_ADDON_UPDATES_PREF = "extensions.systemAddon.update.enabled"
+DOWNLOAD_TO_TEMP_PREF = "browser.download.start_downloads_in_tmp_dir"
+DELETE_DOWNLOADS_PREF = "browser.helperApps.deleteTempFileOnExit"
+PLATFORM_OVERRIDE_PREF = "extensions.webcompat.platform_override"
 
 
 class WebDriver:
@@ -50,7 +53,7 @@ class WebDriver:
     def command_line_driver(self):
         raise NotImplementedError
 
-    def capabilities(self, test_config):
+    def capabilities(self, request, test_config):
         raise NotImplementedError
 
     def __enter__(self):
@@ -77,11 +80,12 @@ class FirefoxWebDriver(WebDriver):
             rv.append("-v")
         return rv
 
-    def capabilities(self, test_config):
+    def capabilities(self, request, test_config):
         prefs = {}
 
-        if "aps" in test_config:
-            prefs[APS_PREF] = test_config["aps"]
+        override = request.config.getoption("platform_override")
+        if override:
+            prefs[PLATFORM_OVERRIDE_PREF] = override
 
         if "use_interventions" in test_config:
             value = test_config["use_interventions"]
@@ -98,14 +102,18 @@ class FirefoxWebDriver(WebDriver):
         if "use_strict_etp" in test_config:
             prefs[STRICT_ETP_PREF] = test_config["use_strict_etp"]
 
-        if "no_overlay_scrollbars" in test_config:
+        if test_config.get("no_overlay_scrollbars"):
             prefs["widget.gtk.overlay-scrollbars.enabled"] = False
+            prefs["widget.windows.overlay-scrollbars.enabled"] = False
+
+        if test_config.get("enable_moztransform"):
+            prefs["layout.css.prefixes.transforms"] = True
+        elif test_config.get("disable_moztransform"):
+            prefs["layout.css.prefixes.transforms"] = False
 
         # keep system addon updates off to prevent bug 1882562
         prefs[SYSTEM_ADDON_UPDATES_PREF] = False
 
-        # remote/cdp/CDP.sys.mjs sets cookieBehavior to 0,
-        # which we definitely do not want, so set it back to 5.
         cookieBehavior = 4 if test_config.get("without_tcp") else 5
         prefs[CB_PREF] = cookieBehavior
         prefs[CB_PBM_PREF] = cookieBehavior
@@ -114,12 +122,17 @@ class FirefoxWebDriver(WebDriver):
         # default permission for notificaitons to PERM_DENY_ACTION.
         prefs[NOTIFICATIONS_PERMISSIONS_PREF] = 2
 
-        fx_options = {"prefs": prefs}
+        # if any downloads happen, put them in a temporary folder.
+        prefs[DOWNLOAD_TO_TEMP_PREF] = True
+        # also delete those files afterward.
+        prefs[DELETE_DOWNLOADS_PREF] = True
+
+        fx_options = {"args": ["--remote-allow-system-access"], "prefs": prefs}
 
         if self.browser_binary:
             fx_options["binary"] = self.browser_binary
             if self.headless:
-                fx_options["args"] = ["--headless"]
+                fx_options["args"].append("--headless")
 
         if self.device_serial:
             fx_options["androidDeviceSerial"] = self.device_serial
@@ -155,8 +168,10 @@ def bug_number(request):
 
 
 @pytest.fixture
-def in_headless_mode(request):
-    return request.config.getoption("headless")
+def in_headless_mode(request, session):
+    # Android cannot be headless even if we request it on the commandline.
+    if session.capabilities["platformName"] == "android":
+        return False
 
 
 @pytest.fixture
@@ -239,7 +254,27 @@ def event_loop():
 
 @pytest.fixture(scope="function")
 async def client(request, session, event_loop):
-    return Client(request, session, event_loop)
+    client = Client(request, session, event_loop)
+    yield client
+
+    # force-cancel any active downloads to prevent dialogs on exit
+    with client.using_context("chrome"):
+        client.execute_async_script(
+            """
+            const done = arguments[0];
+            const { Downloads } = ChromeUtils.importESModule(
+              "resource://gre/modules/Downloads.sys.mjs"
+            );
+            Downloads.getList(Downloads.ALL).then(list => {
+              list.getAll().then(downloads => {
+                Promise.allSettled(downloads.map(download => [
+                  list.remove(download),
+                  download.finalize(true)
+                ]).flat()).then(done);
+              });
+            });
+        """
+        )
 
 
 def install_addon(session, addon_file_path):
@@ -288,12 +323,13 @@ def install_addon(session, addon_file_path):
 
 
 @pytest.fixture(scope="function")
-async def session(driver, test_config):
-    caps = driver.capabilities(test_config)
+async def session(driver, request, test_config):
+    caps = driver.capabilities(request, test_config)
     caps.update(
         {
             "acceptInsecureCerts": True,
             "webSocketUrl": True,
+            "unhandledPromptBehavior": "dismiss",
         }
     )
     caps = {"alwaysMatch": caps}
@@ -323,12 +359,37 @@ async def session(driver, test_config):
     yield session
 
     await session.bidi_session.end()
-    session.end()
+    try:
+        session.end()
+    except webdriver.error.UnknownErrorException:
+        pass
 
 
 @pytest.fixture(autouse=True)
-def platform(session):
-    return session.capabilities["platformName"]
+def firefox_version(session):
+    raw = session.capabilities["browserVersion"]
+    clean = re.findall(r"(\d+(\.\d+)?)", raw)[0][0]
+    return float(clean)
+
+
+@pytest.fixture(autouse=True)
+def platform(request, session, test_config):
+    return (
+        request.config.getoption("platform_override")
+        or session.capabilities["platformName"]
+    )
+
+
+@pytest.fixture(autouse=True)
+def channel(session):
+    ver = session.capabilities["browserVersion"]
+    if "a" in ver:
+        return "nightly"
+    elif "b" in ver:
+        return "beta"
+    elif "esr" in ver:
+        return "esr"
+    return "stable"
 
 
 @pytest.fixture(autouse=True)
@@ -357,12 +418,47 @@ def need_visible_scrollbars(bug_number, check_visible_scrollbars, request, sessi
 
 
 @pytest.fixture(autouse=True)
+def only_firefox_versions(bug_number, firefox_version, request):
+    if request.node.get_closest_marker("only_firefox_versions"):
+        kwargs = request.node.get_closest_marker("only_firefox_versions").kwargs
+
+        min = float(kwargs["min"]) if "min" in kwargs else 0.0
+        if firefox_version < min:
+            pytest.skip(
+                f"Bug #{bug_number} skipped on this Firefox version ({firefox_version} < {min})"
+            ) @ pytest.fixture(autouse=True)
+
+        if "max" in kwargs:
+            max = kwargs["max"]
+
+            # if we don't care about the minor version, ignore it
+            bad = False
+            if isinstance(max, float):
+                bad = firefox_version > max
+            else:
+                bad = math.floor(firefox_version) > max
+
+            if bad:
+                pytest.skip(
+                    f"Bug #{bug_number} skipped on this Firefox version ({firefox_version} > {max})"
+                ) @ pytest.fixture(autouse=True)
+
+
+@pytest.fixture(autouse=True)
 def only_platforms(bug_number, platform, request, session):
+    is_fenix = "org.mozilla.fenix" in session.capabilities.get("moz:profile", "")
+    actualPlatform = session.capabilities["platformName"]
+    actualPlatformRequired = request.node.get_closest_marker("actual_platform_required")
+    if actualPlatformRequired and request.config.getoption("platform_override"):
+        pytest.skip(
+            f"Bug #{bug_number} skipped; needs to be run on the actual platform, won't work while overriding"
+        )
     if request.node.get_closest_marker("only_platforms"):
         plats = request.node.get_closest_marker("only_platforms").args
         for only in plats:
-            if only == platform:
-                return
+            if only == platform or (only == "fenix" and is_fenix):
+                if actualPlatform == platform or not actualPlatformRequired:
+                    return
         pytest.skip(
             f"Bug #{bug_number} skipped on platform ({platform}, test only for {' or '.join(plats)})"
         )
@@ -370,10 +466,34 @@ def only_platforms(bug_number, platform, request, session):
 
 @pytest.fixture(autouse=True)
 def skip_platforms(bug_number, platform, request, session):
+    is_fenix = "org.mozilla.fenix" in session.capabilities.get("moz:profile", "")
     if request.node.get_closest_marker("skip_platforms"):
         plats = request.node.get_closest_marker("skip_platforms").args
         for skipped in plats:
-            if skipped == platform:
+            if skipped == platform or (skipped == "fenix" and is_fenix):
                 pytest.skip(
                     f"Bug #{bug_number} skipped on platform ({platform}, test skipped for {' and '.join(plats)})"
+                )
+
+
+@pytest.fixture(autouse=True)
+def only_channels(bug_number, channel, request, session):
+    if request.node.get_closest_marker("only_channels"):
+        channels = request.node.get_closest_marker("only_channels").args
+        for only in channels:
+            if only == channel:
+                return
+        pytest.skip(
+            f"Bug #{bug_number} skipped on channel ({channel}, test only for {' or '.join(channels)})"
+        )
+
+
+@pytest.fixture(autouse=True)
+def skip_channels(bug_number, channel, request, session):
+    if request.node.get_closest_marker("skip_channels"):
+        channels = request.node.get_closest_marker("skip_channels").args
+        for skipped in channels:
+            if skipped == channel:
+                pytest.skip(
+                    f"Bug #{bug_number} skipped on channel ({channel}, test skipped for {' and '.join(channels)})"
                 )

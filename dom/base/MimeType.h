@@ -8,8 +8,8 @@
 #define mozilla_dom_MimeType_h
 
 #include "mozilla/TextUtils.h"
-#include "nsTHashMap.h"
 #include "nsTArray.h"
+#include "nsTHashMap.h"
 
 template <typename char_type>
 struct HashKeyType;
@@ -64,6 +64,9 @@ class TMimeType final {
 
   // Returns the `<mType>/<mSubtype>`
   void GetEssence(nsTSubstring<char_type>& aOutput) const;
+
+  // Returns the `<mSubtype>`
+  void GetSubtype(nsTSubstring<char_type>& aOutput) const;
 
   bool IsBase64() const { return mIsBase64; }
 

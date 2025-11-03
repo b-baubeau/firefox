@@ -47,6 +47,7 @@
 #include "jit/ExecutableAllocator.h"
 #include "jit/riscv64/disasm/Disasm-riscv64.h"
 #include "vm/Realm.h"
+#include "wasm/WasmFrame.h"
 
 using mozilla::DebugOnly;
 namespace js {
@@ -469,7 +470,8 @@ void Assembler::li_ptr(Register rd, int64_t imm) {
   // Initialize rd with an address
   // Pointers are 48 bits
   // 6 fixed instructions are generated
-  DEBUG_PRINTF("li_ptr(%d, %lx <%ld>)\n", ToNumber(rd), imm, imm);
+  DEBUG_PRINTF("li_ptr(%d, %" PRIx64 " <%" PRId64 ">)\n", ToNumber(rd), imm,
+               imm);
   MOZ_ASSERT((imm & 0xfff0000000000000ll) == 0);
   int64_t a6 = imm & 0x3f;                      // bits 0:5. 6 bits
   int64_t b11 = (imm >> 6) & 0x7ff;             // bits 6:11. 11 bits
@@ -488,7 +490,8 @@ void Assembler::li_ptr(Register rd, int64_t imm) {
 void Assembler::li_constant(Register rd, int64_t imm) {
   m_buffer.enterNoNops();
   m_buffer.assertNoPoolAndNoNops();
-  DEBUG_PRINTF("li_constant(%d, %lx <%ld>)\n", ToNumber(rd), imm, imm);
+  DEBUG_PRINTF("li_constant(%d, %" PRIx64 " <%" PRId64 ">)\n", ToNumber(rd),
+               imm, imm);
   lui(rd, (imm + (1LL << 47) + (1LL << 35) + (1LL << 23) + (1LL << 11)) >>
               48);  // Bits 63:48
   addiw(rd, rd,
@@ -564,7 +567,7 @@ int Assembler::disassembleInstr(Instr instr, bool enable_spew) {
   return size;
 }
 
-uintptr_t Assembler::target_address_at(Instruction* pc) {
+uint64_t Assembler::target_address_at(Instruction* pc) {
   Instruction* instr0 = pc;
   DEBUG_PRINTF("target_address_at: pc: 0x%p\t", instr0);
   Instruction* instr1 = pc + 1 * kInstrSize;
@@ -591,8 +594,8 @@ uintptr_t Assembler::target_address_at(Instruction* pc) {
     addr <<= 6;
     addr |= (int64_t)instr5->Imm12Value();
 
-    DEBUG_PRINTF("addr: %lx\n", addr);
-    return static_cast<uintptr_t>(addr);
+    DEBUG_PRINTF("addr: %" PRIx64 "\n", addr);
+    return static_cast<uint64_t>(addr);
   }
   // We should never get here, force a bad address if we do.
   MOZ_CRASH("RISC-V  UNREACHABLE");
@@ -651,7 +654,7 @@ uint64_t Assembler::ExtractLoad64Value(Instruction* inst0) {
       MOZ_ASSERT(instr6->Imm12Value() == 12);
       imm <<= 12;
       imm += (int64_t)instr7->Imm12Value();
-      DEBUG_PRINTF("imm:%lx\n", imm);
+      DEBUG_PRINTF("imm:%" PRIx64 "\n", imm);
       return imm;
     } else {
       FLAG_riscv_debug = true;
@@ -690,7 +693,7 @@ uint64_t Assembler::ExtractLoad64Value(Instruction* inst0) {
 }
 
 void Assembler::UpdateLoad64Value(Instruction* pc, uint64_t value) {
-  DEBUG_PRINTF("\tUpdateLoad64Value: pc: %p\tvalue: %lx\n", pc, value);
+  DEBUG_PRINTF("\tUpdateLoad64Value: pc: %p\tvalue: %" PRIx64 "\n", pc, value);
   Instruction* instr1 = pc + 1 * kInstrSize;
   if (IsJal(*reinterpret_cast<Instr*>(pc))) {
     pc = pc + pc->Imm20JValue();
@@ -767,7 +770,8 @@ void Assembler::UpdateLoad64Value(Instruction* pc, uint64_t value) {
 }
 
 void Assembler::set_target_value_at(Instruction* pc, uint64_t target) {
-  DEBUG_PRINTF("\tset_target_value_at: pc: %p\ttarget: %lx\n", pc, target);
+  DEBUG_PRINTF("\tset_target_value_at: pc: %p\ttarget: %" PRIx64 "\n", pc,
+               target);
   uint32_t* p = reinterpret_cast<uint32_t*>(pc);
   MOZ_ASSERT((target & 0xffff000000000000ll) == 0);
 #ifdef DEBUG
@@ -869,10 +873,10 @@ void Assembler::PatchWrite_Imm32(CodeLocationLabel label, Imm32 imm) {
   *(raw - 1) = imm.value;
 }
 
-void Assembler::target_at_put(BufferOffset pos, BufferOffset target_pos,
+bool Assembler::target_at_put(BufferOffset pos, BufferOffset target_pos,
                               bool trampoline) {
   if (m_buffer.oom()) {
-    return;
+    return true;
   }
   DEBUG_PRINTF("\ttarget_at_put: %p (%d) to %p (%d)\n",
                reinterpret_cast<Instr*>(editSrc(pos)), pos.getOffset(),
@@ -883,11 +887,18 @@ void Assembler::target_at_put(BufferOffset pos, BufferOffset target_pos,
   Instr instr = instruction->InstructionBits();
   switch (instruction->InstructionOpcodeType()) {
     case BRANCH: {
+      if (!is_intn(pos.getOffset() - target_pos.getOffset(),
+                   kBranchOffsetBits)) {
+        return false;
+      }
       instr = SetBranchOffset(pos.getOffset(), target_pos.getOffset(), instr);
       instr_at_put(pos, instr);
     } break;
     case JAL: {
       MOZ_ASSERT(IsJal(instr));
+      if (!is_intn(pos.getOffset() - target_pos.getOffset(), kJumpOffsetBits)) {
+        return false;
+      }
       instr = SetJalOffset(pos.getOffset(), target_pos.getOffset(), instr);
       instr_at_put(pos, instr);
     } break;
@@ -931,6 +942,7 @@ void Assembler::target_at_put(BufferOffset pos, BufferOffset target_pos,
       UNIMPLEMENTED_RISCV();
       break;
   }
+  return true;
 }
 
 const int kEndOfChain = -1;
@@ -1137,11 +1149,16 @@ int32_t Assembler::branch_long_offset(Label* L) {
     target_pos = L->offset();
   } else {
     if (L->used()) {
-      LabelCahe::Ptr p = label_cache_.lookup(L->offset());
+      LabelCache::Ptr p = label_cache_.lookup(L->offset());
       MOZ_ASSERT(p);
       MOZ_ASSERT(p->key() == L->offset());
       target_pos = p->value().getOffset();
-      target_at_put(BufferOffset(target_pos), next_instr_offset);
+      if (!target_at_put(BufferOffset(target_pos), next_instr_offset)) {
+        DEBUG_PRINTF("\tLabel  %p can't be added to link: %d -> %d\n", L,
+                     BufferOffset(target_pos).getOffset(),
+                     next_instr_offset.getOffset());
+        return kEndOfJumpChain;
+      }
       DEBUG_PRINTF("\tLabel  %p added to link: %d\n", L,
                    next_instr_offset.getOffset());
       bool ok = label_cache_.put(L->offset(), next_instr_offset);
@@ -1189,11 +1206,16 @@ int32_t Assembler::branch_offset_helper(Label* L, OffsetSize bits) {
     m_buffer.registerBranchDeadline(OffsetSizeToImmBranchRangeType(bits),
                                     deadline);
     if (L->used()) {
-      LabelCahe::Ptr p = label_cache_.lookup(L->offset());
+      LabelCache::Ptr p = label_cache_.lookup(L->offset());
       MOZ_ASSERT(p);
       MOZ_ASSERT(p->key() == L->offset());
       target_pos = p->value().getOffset();
-      target_at_put(BufferOffset(target_pos), next_instr_offset);
+      if (!target_at_put(BufferOffset(target_pos), next_instr_offset)) {
+        DEBUG_PRINTF("\tLabel  %p can't be added to link: %d -> %d\n", L,
+                     BufferOffset(target_pos).getOffset(),
+                     next_instr_offset.getOffset());
+        return kEndOfJumpChain;
+      }
       DEBUG_PRINTF("\tLabel  %p added to link: %d\n", L,
                    next_instr_offset.getOffset());
       bool ok = label_cache_.put(L->offset(), next_instr_offset);

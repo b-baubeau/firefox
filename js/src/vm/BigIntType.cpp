@@ -111,6 +111,7 @@
 #include "vm/JSONPrinter.h"  // js::JSONPrinter
 #include "vm/StaticStrings.h"
 
+#include "gc/BufferAllocator-inl.h"
 #include "gc/GCContext-inl.h"
 #include "gc/Nursery-inl.h"
 #include "vm/JSContext-inl.h"
@@ -166,8 +167,6 @@ BigInt* BigInt::createUninitialized(JSContext* cx, size_t digitLength,
       x->setLengthAndFlags(0, 0);
       return nullptr;
     }
-
-    AddCellMemory(x, digitLength * sizeof(Digit), js::MemoryUse::BigIntDigits);
   }
 
   return x;
@@ -178,14 +177,6 @@ void BigInt::initializeDigitsToZero() {
   std::uninitialized_fill_n(digs.begin(), digs.Length(), 0);
 }
 
-void BigInt::finalize(JS::GCContext* gcx) {
-  MOZ_ASSERT(isTenured());
-  if (hasHeapDigits()) {
-    size_t size = digitLength() * sizeof(Digit);
-    gcx->free_(this, heapDigits_, size, js::MemoryUse::BigIntDigits);
-  }
-}
-
 js::HashNumber BigInt::hash() const {
   js::HashNumber h =
       mozilla::HashBytes(digits().data(), digitLength() * sizeof(Digit));
@@ -193,7 +184,7 @@ js::HashNumber BigInt::hash() const {
 }
 
 size_t BigInt::sizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf) const {
-  return hasInlineDigits() ? 0 : mallocSizeOf(heapDigits_);
+  return hasInlineDigits() ? 0 : gc::GetAllocSize(zone(), heapDigits_);
 }
 
 size_t BigInt::sizeOfExcludingThisInNursery(
@@ -210,7 +201,7 @@ size_t BigInt::sizeOfExcludingThisInNursery(
     return RoundUp(digitLength() * sizeof(Digit), sizeof(Value));
   }
 
-  return mallocSizeOf(heapDigits_);
+  return gc::GetAllocSize(zone(), heapDigits_);
 }
 
 BigInt* BigInt::zero(JSContext* cx, gc::Heap heap) {
@@ -854,8 +845,10 @@ bool BigInt::absoluteDivWithBigIntDivisor(
   const unsigned n = divisor->digitLength();
   const unsigned m = dividend->digitLength() - n;
 
+  RootedTuple<BigInt*, BigInt*, BigInt*, BigInt*> roots(cx);
+
   // The quotient to be computed.
-  RootedBigInt q(cx);
+  RootedField<BigInt*, 0> q(roots);
   if (quotient) {
     q = createUninitialized(cx, m + 1, isNegative);
     if (!q) {
@@ -865,7 +858,8 @@ bool BigInt::absoluteDivWithBigIntDivisor(
 
   // In each iteration, `qhatv` holds `divisor` * `current quotient digit`.
   // "v" is the book's name for `divisor`, `qhat` the current quotient digit.
-  RootedBigInt qhatv(cx, createUninitialized(cx, n + 1, isNegative));
+  RootedField<BigInt*, 1> qhatv(roots,
+                                createUninitialized(cx, n + 1, isNegative));
   if (!qhatv) {
     return false;
   }
@@ -878,7 +872,7 @@ bool BigInt::absoluteDivWithBigIntDivisor(
   Digit lastDigit = divisor->digit(n - 1);
   unsigned shift = DigitLeadingZeroes(lastDigit);
 
-  RootedBigInt shiftedDivisor(cx);
+  RootedField<BigInt*, 2> shiftedDivisor(roots);
   if (shift > 0) {
     shiftedDivisor = absoluteLeftShiftAlwaysCopy(cx, divisor, shift,
                                                  LeftShiftMode::SameSizeResult);
@@ -891,9 +885,9 @@ bool BigInt::absoluteDivWithBigIntDivisor(
 
   // Holds the (continuously updated) remaining part of the dividend, which
   // eventually becomes the remainder.
-  RootedBigInt u(cx,
-                 absoluteLeftShiftAlwaysCopy(cx, dividend, shift,
-                                             LeftShiftMode::AlwaysAddOneDigit));
+  RootedField<BigInt*, 3> u(
+      roots, absoluteLeftShiftAlwaysCopy(cx, dividend, shift,
+                                         LeftShiftMode::AlwaysAddOneDigit));
   if (!u) {
     return false;
   }
@@ -1455,16 +1449,6 @@ JSLinearString* BigInt::toStringGeneric(JSContext* cx, HandleBigInt x,
                                maximumCharactersRequired - writePos);
 }
 
-static void FreeDigits(JSContext* cx, BigInt* bi, BigInt::Digit* digits,
-                       size_t nbytes) {
-  if (bi->isTenured()) {
-    MOZ_ASSERT(!cx->nursery().isInside(digits));
-    js_free(digits);
-  } else {
-    cx->nursery().freeBuffer(digits, nbytes);
-  }
-}
-
 BigInt* BigInt::destructivelyTrimHighZeroDigits(JSContext* cx, BigInt* x) {
   if (x->isZero()) {
     MOZ_ASSERT(!x->isNegative());
@@ -1491,24 +1475,19 @@ BigInt* BigInt::destructivelyTrimHighZeroDigits(JSContext* cx, BigInt* x) {
     MOZ_ASSERT(x->hasHeapDigits());
 
     size_t oldLength = x->digitLength();
-    Digit* newdigits = js::ReallocateCellBuffer<Digit>(
-        cx, x, x->heapDigits_, oldLength, newLength, js::MallocArena);
+    Digit* newdigits = ReallocateCellBuffer<Digit>(cx, x, x->heapDigits_,
+                                                   oldLength, newLength);
     if (!newdigits) {
       return nullptr;
     }
     x->heapDigits_ = newdigits;
-
-    RemoveCellMemory(x, oldLength * sizeof(Digit), js::MemoryUse::BigIntDigits);
-    AddCellMemory(x, newLength * sizeof(Digit), js::MemoryUse::BigIntDigits);
   } else {
     if (x->hasHeapDigits()) {
       Digit digits[InlineDigitsLength];
       std::copy_n(x->heapDigits_, InlineDigitsLength, digits);
-
-      size_t nbytes = x->digitLength() * sizeof(Digit);
-      FreeDigits(cx, x, x->heapDigits_, nbytes);
-      RemoveCellMemory(x, nbytes, js::MemoryUse::BigIntDigits);
-
+      if (!cx->nursery().isInside(x->heapDigits_)) {
+        FreeBuffer(x->zone(), x->heapDigits_);
+      }
       std::copy_n(digits, InlineDigitsLength, x->inlineDigits_);
     }
   }
@@ -1556,9 +1535,50 @@ bool BigInt::calculateMaximumDigitsRequired(JSContext* cx, uint8_t radix,
   return true;
 }
 
+static BigInt::Digit PowerOf(BigInt::Digit base, size_t n) {
+  MOZ_ASSERT(n > 0);
+  mozilla::CheckedInt<BigInt::Digit> result = base;
+  for (size_t i = 1; i < n; i++) {
+    result *= base;
+  }
+  MOZ_ASSERT(result.isValid(), "unexpected overflow");
+  return result.value();
+}
+
 template <typename CharT>
-BigInt* BigInt::parseLiteralDigits(JSContext* cx,
-                                   const Range<const CharT> chars,
+static bool ParseLiteralDigit(Range<const CharT> chars, unsigned radix,
+                              BigInt::Digit* result) {
+  MOZ_ASSERT(chars.length() > 0);
+  RangedPtr<const CharT> start = chars.begin();
+  RangedPtr<const CharT> end = chars.end();
+
+  mozilla::CheckedInt<BigInt::Digit> d = 0;
+  for (; start < end; start++) {
+    uint32_t digit;
+    CharT c = *start;
+    if (c >= '0' && c <= '9') {
+      digit = c - '0';
+    } else if (c >= 'a' && c <= 'z') {
+      digit = c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'Z') {
+      digit = c - 'A' + 10;
+    } else {
+      return false;
+    }
+    if (MOZ_UNLIKELY(digit >= radix)) {
+      return false;
+    }
+
+    d = d * radix + digit;
+  }
+  MOZ_ASSERT(d.isValid(), "unexpected overflow");
+
+  *result = d.value();
+  return true;
+}
+
+template <typename CharT>
+BigInt* BigInt::parseLiteralDigits(JSContext* cx, Range<const CharT> chars,
                                    unsigned radix, bool isNegative,
                                    bool* haveParseError, gc::Heap heap) {
   static_assert(
@@ -1579,14 +1599,23 @@ BigInt* BigInt::parseLiteralDigits(JSContext* cx,
     }
   }
 
-  unsigned limit0 = '0' + std::min(radix, 10u);
-  unsigned limita = 'a' + (radix - 10);
-  unsigned limitA = 'A' + (radix - 10);
-
   size_t length;
   if (!calculateMaximumDigitsRequired(cx, radix, end - start, &length)) {
     return nullptr;
   }
+  MOZ_ASSERT(length > 0);
+
+  // Fast path for the single digit case.
+  if (length == 1) {
+    BigInt::Digit digit = 0;
+    if (!ParseLiteralDigit(chars, radix, &digit)) {
+      *haveParseError = true;
+      return nullptr;
+    }
+    MOZ_ASSERT(digit > 0);
+    return BigInt::createFromDigit(cx, digit, isNegative, heap);
+  }
+
   BigInt* result = createUninitialized(cx, length, isNegative, heap);
   if (!result) {
     return nullptr;
@@ -1594,22 +1623,51 @@ BigInt* BigInt::parseLiteralDigits(JSContext* cx,
 
   result->initializeDigitsToZero();
 
-  for (; start < end; start++) {
-    uint32_t digit;
-    CharT c = *start;
-    if (c >= '0' && c < limit0) {
-      digit = c - '0';
-    } else if (c >= 'a' && c < limita) {
-      digit = c - 'a' + 10;
-    } else if (c >= 'A' && c < limitA) {
-      digit = c - 'A' + 10;
-    } else {
+  // Numbers in radix 2, 4, and 16 can be directly stored into the result when
+  // parsing from right to left.
+  uint8_t log2 = mozilla::FloorLog2(radix);
+  if (mozilla::IsPowerOfTwo(log2)) {
+    size_t chunkChars = BigInt::DigitBits >> mozilla::FloorLog2(log2);
+
+    size_t i = 0;
+    RangedPtr<const CharT> to = end;
+    while (to > start) {
+      RangedPtr<const CharT> from = to - std::min(to - start, chunkChars);
+
+      Digit chunk = 0;
+      if (!ParseLiteralDigit(Range{from, to}, radix, &chunk)) {
+        *haveParseError = true;
+        return nullptr;
+      }
+
+      result->setDigit(i++, chunk);
+      to = from;
+    }
+    MOZ_ASSERT(i == length, "unexpected over allocation");
+    MOZ_ASSERT(result->digit(length - 1) > 0, "unexpected leading zero");
+
+    return result;
+  }
+
+  size_t chunkChars = toStringInfo[radix].maxExponentInDigit;
+  Digit chunkMultiplier = toStringInfo[radix].maxPowerInDigit;
+
+  while (start < end) {
+    RangedPtr<const CharT> limit = start + std::min(end - start, chunkChars);
+
+    Digit chunk = 0;
+    if (!ParseLiteralDigit(Range{start, limit}, radix, &chunk)) {
       *haveParseError = true;
       return nullptr;
     }
 
-    result->inplaceMultiplyAdd(static_cast<Digit>(radix),
-                               static_cast<Digit>(digit));
+    BigInt::Digit multiplier = chunkMultiplier;
+    if ((limit - start) < chunkChars) {
+      multiplier = PowerOf(radix, limit - start);
+      MOZ_ASSERT(multiplier < chunkMultiplier);
+    }
+    result->inplaceMultiplyAdd(multiplier, chunk);
+    start = limit;
   }
 
   return destructivelyTrimHighZeroDigits(cx, result);
@@ -1617,7 +1675,7 @@ BigInt* BigInt::parseLiteralDigits(JSContext* cx,
 
 // BigInt proposal section 7.2
 template <typename CharT>
-BigInt* BigInt::parseLiteral(JSContext* cx, const Range<const CharT> chars,
+BigInt* BigInt::parseLiteral(JSContext* cx, Range<const CharT> chars,
                              bool* haveParseError, js::gc::Heap heap) {
   RangedPtr<const CharT> start = chars.begin();
   const RangedPtr<const CharT> end = chars.end();
@@ -1884,8 +1942,15 @@ BigInt* BigInt::mul(JSContext* cx, HandleBigInt x, HandleBigInt y) {
   }
   result->initializeDigitsToZero();
 
-  for (size_t i = 0; i < x->digitLength(); i++) {
-    multiplyAccumulate(y, x->digit(i), result, i);
+  // Reorder operands to minimize calls to multiplyAccumulate.
+  BigInt* left = x;
+  BigInt* right = y;
+  if (left->digitLength() < right->digitLength()) {
+    std::swap(left, right);
+  }
+
+  for (size_t i = 0; i < right->digitLength(); i++) {
+    multiplyAccumulate(left, right->digit(i), result, i);
   }
 
   return destructivelyTrimHighZeroDigits(cx, result);
@@ -4006,26 +4071,6 @@ BigInt* JS::StringToBigInt(JSContext* cx, const Range<const char16_t>& chars) {
   return StringToBigIntHelper(cx, chars);
 }
 
-static inline BigInt* SimpleStringToBigIntHelper(
-    JSContext* cx, mozilla::Span<const Latin1Char> chars, uint8_t radix,
-    bool* haveParseError) {
-  if (chars.Length() > 1) {
-    if (chars[0] == '+') {
-      return BigInt::parseLiteralDigits(
-          cx, Range<const Latin1Char>{chars.From(1)}, radix,
-          /* isNegative = */ false, haveParseError);
-    }
-    if (chars[0] == '-') {
-      return BigInt::parseLiteralDigits(
-          cx, Range<const Latin1Char>{chars.From(1)}, radix,
-          /* isNegative = */ true, haveParseError);
-    }
-  }
-
-  return BigInt::parseLiteralDigits(cx, Range<const Latin1Char>{chars}, radix,
-                                    /* isNegative = */ false, haveParseError);
-}
-
 BigInt* JS::SimpleStringToBigInt(JSContext* cx, mozilla::Span<const char> chars,
                                  uint8_t radix) {
   if (chars.empty()) {
@@ -4040,8 +4085,16 @@ BigInt* JS::SimpleStringToBigInt(JSContext* cx, mozilla::Span<const char> chars,
 
   mozilla::Span<const Latin1Char> latin1{
       reinterpret_cast<const Latin1Char*>(chars.data()), chars.size()};
+
+  bool isNegative = false;
+  if (chars.size() > 1 && (chars[0] == '-' || chars[0] == '+')) {
+    isNegative = chars[0] == '-';
+    latin1 = latin1.From(1);
+  }
+
   bool haveParseError = false;
-  BigInt* bi = SimpleStringToBigIntHelper(cx, latin1, radix, &haveParseError);
+  BigInt* bi = BigInt::parseLiteralDigits(cx, mozilla::Range{latin1}, radix,
+                                          isNegative, &haveParseError);
   if (!bi) {
     if (haveParseError) {
       JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,

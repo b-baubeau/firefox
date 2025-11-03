@@ -109,7 +109,7 @@ dbtest_main()
 
     Echo "test opening the database readonly in an empty directory"
     mkdir $EMPTY_DIR
-    ${BINDIR}/tstclnt -h  ${HOST}  -d $EMPTY_DIR
+    ${BINDIR}/tstclnt -h ${HOST} -d $EMPTY_DIR
     ret=$?
     if [ $ret -ne 1 ]; then
       html_failed "Tstclnt succeded in an empty directory $ret"
@@ -257,7 +257,13 @@ dbtest_main()
     fi
     # import a token private key and make sure the corresponding public key is
     # created
-    ${BINDIR}/pk11importtest -d ${CONFLICT_DIR} -f ${R_PWFILE}
+    IMPORT_OPTIONS=""
+    if [ -n "$NSS_DISABLE_DSA" ]; then
+        IMPORT_OPTIONS="-D noDSA"
+    fi
+    Echo "Importing Token Private Key"
+    echo "pk11importtest ${IMPORT_OPTIONS} -d ${CONFLICT_DIR} -f ${R_PWFILE}"
+    ${BINDIR}/pk11importtest ${IMPORT_OPTIONS} -d ${CONFLICT_DIR} -f ${R_PWFILE}
     ret=$?
     if [ $ret -ne 0 ]; then
       html_failed "Importing Token Private Key does not create the corrresponding Public Key"

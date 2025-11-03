@@ -231,7 +231,12 @@ class NodeHTTP2ServerCode extends BaseNodeHTTPServerCode {
     );
 
     global.sessionCount = 0;
-    global.server.on("session", () => {
+    global.sessions = new Set();
+    global.server.on("session", session => {
+      global.sessions.add(session);
+      session.on("close", () => {
+        global.sessions.delete(session);
+      });
       global.sessionCount++;
     });
 
@@ -490,11 +495,14 @@ class NodeHTTPSProxyServer extends BaseHTTPProxy {
 // HTTP2 proxy
 
 class HTTP2ProxyCode {
-  static async startServer(port, auth) {
+  static async startServer(port, auth, maxConcurrentStreams) {
     const fs = require("fs");
     const options = {
       key: fs.readFileSync(__dirname + "/proxy-cert.key"),
       cert: fs.readFileSync(__dirname + "/proxy-cert.pem"),
+      settings: {
+        maxConcurrentStreams,
+      },
     };
     const http2 = require("http2");
     global.proxy = http2.createSecureServer(options);
@@ -646,7 +654,7 @@ class NodeHTTP2ProxyServer extends BaseHTTPProxy {
   /// Starts the server
   /// @port - default 0
   ///    when provided, will attempt to listen on that port.
-  async start(port = 0, auth) {
+  async start(port = 0, auth, maxConcurrentStreams = 100) {
     this.processId = await NodeServer.fork();
 
     await this.execute(BaseProxyCode);
@@ -654,14 +662,14 @@ class NodeHTTP2ProxyServer extends BaseHTTPProxy {
     await this.execute(ADB);
     await this.execute(`global.connect_handler = null;`);
     this._port = await this.execute(
-      `HTTP2ProxyCode.startServer(${port}, ${auth})`
+      `HTTP2ProxyCode.startServer(${port}, ${auth}, ${maxConcurrentStreams})`
     );
 
     this.registerFilter();
   }
 
   async socketCount(port) {
-    let count = this.execute(`HTTP2ProxyCode.socketCount(${port})`);
+    let count = await this.execute(`HTTP2ProxyCode.socketCount(${port})`);
     return count;
   }
 }
@@ -732,13 +740,14 @@ class NodeWebSocketServer extends BaseNodeServer {
 // This code is inspired by
 // https://github.com/szmarczak/http2-wrapper/blob/master/examples/ws/server.js
 class NodeWebSocketHttp2ServerCode extends BaseNodeHTTPServerCode {
-  static async startServer(port) {
+  static async startServer(port, fallbackToH1) {
     const fs = require("fs");
     const options = {
       key: fs.readFileSync(__dirname + "/http2-cert.key"),
       cert: fs.readFileSync(__dirname + "/http2-cert.pem"),
       settings: {
-        enableConnectProtocol: true,
+        enableConnectProtocol: !fallbackToH1,
+        allowHTTP1: fallbackToH1,
       },
     };
     const http2 = require("http2");
@@ -779,14 +788,14 @@ class NodeWebSocketHttp2Server extends BaseNodeServer {
   /// Starts the server
   /// @port - default 0
   ///    when provided, will attempt to listen on that port.
-  async start(port = 0) {
+  async start(port = 0, fallbackToH1 = false) {
     this.processId = await NodeServer.fork();
 
     await this.execute(BaseNodeHTTPServerCode);
     await this.execute(NodeWebSocketHttp2ServerCode);
     await this.execute(ADB);
     this._port = await this.execute(
-      `NodeWebSocketHttp2ServerCode.startServer(${port})`
+      `NodeWebSocketHttp2ServerCode.startServer(${port}, ${fallbackToH1})`
     );
     await this.execute(`global.path_handlers = {};`);
     await this.execute(`global.wsInputHandler = null;`);
@@ -977,6 +986,6 @@ class HTTP3Server {
       return ports[0];
     }
 
-    return -1;
+    return undefined;
   }
 }

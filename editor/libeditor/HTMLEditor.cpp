@@ -6,12 +6,14 @@
 #include "HTMLEditor.h"
 #include "HTMLEditHelpers.h"
 #include "HTMLEditorInlines.h"
+#include "HTMLEditorNestedClasses.h"
 
-#include "AutoRangeArray.h"
+#include "AutoClonedRangeArray.h"
 #include "AutoSelectionRestorer.h"
 #include "CSSEditUtils.h"
 #include "EditAction.h"
 #include "EditorBase.h"
+#include "EditorDOMAPIWrapper.h"
 #include "EditorDOMPoint.h"
 #include "EditorLineBreak.h"
 #include "EditorUtils.h"
@@ -24,7 +26,8 @@
 #include "PendingStyles.h"
 #include "ReplaceTextTransaction.h"
 #include "SplitNodeTransaction.h"
-#include "WSRunObject.h"
+#include "WhiteSpaceVisibilityKeeper.h"
+#include "WSRunScanner.h"
 
 #include "mozilla/ComposerCommandsUpdater.h"
 #include "mozilla/ContentIterator.h"
@@ -34,14 +37,13 @@
 #include "mozilla/FlushType.h"
 #include "mozilla/IMEStateManager.h"
 #include "mozilla/IntegerRange.h"  // for IntegerRange
-#include "mozilla/InternalMutationEvent.h"
 #include "mozilla/mozInlineSpellChecker.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/StaticPrefs_editor.h"
 #include "mozilla/StyleSheet.h"
 #include "mozilla/StyleSheetInlines.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/EditorLibeditorMetrics.h"
 #include "mozilla/TextControlElement.h"
 #include "mozilla/TextEditor.h"
 #include "mozilla/TextEvents.h"
@@ -51,6 +53,7 @@
 #include "mozilla/dom/AncestorIterator.h"
 #include "mozilla/dom/Attr.h"
 #include "mozilla/dom/BorrowedAttrInfo.h"
+#include "mozilla/dom/CharacterDataBuffer.h"
 #include "mozilla/dom/DocumentFragment.h"
 #include "mozilla/dom/DocumentInlines.h"
 #include "mozilla/dom/Element.h"
@@ -87,7 +90,6 @@
 #include "nsPrintfCString.h"
 #include "nsPIDOMWindow.h"
 #include "nsStyledElement.h"
-#include "nsTextFragment.h"
 #include "nsUnicharUtils.h"
 
 namespace mozilla {
@@ -258,25 +260,24 @@ HTMLEditor::HTMLEditor(const Document& aDocument)
       mDefaultParagraphSeparator(ParagraphSeparator::div) {}
 
 HTMLEditor::~HTMLEditor() {
-  Telemetry::Accumulate(Telemetry::HTMLEDITORS_WITH_BEFOREINPUT_LISTENERS,
-                        MayHaveBeforeInputEventListenersForTelemetry() ? 1 : 0);
-  Telemetry::Accumulate(
-      Telemetry::HTMLEDITORS_OVERRIDDEN_BY_BEFOREINPUT_LISTENERS,
-      mHasBeforeInputBeenCanceled ? 1 : 0);
-  Telemetry::Accumulate(
-      Telemetry::
-          HTMLEDITORS_WITH_MUTATION_LISTENERS_WITHOUT_BEFOREINPUT_LISTENERS,
-      !MayHaveBeforeInputEventListenersForTelemetry() &&
-              MayHaveMutationEventListeners()
-          ? 1
-          : 0);
-  Telemetry::Accumulate(
-      Telemetry::
-          HTMLEDITORS_WITH_MUTATION_OBSERVERS_WITHOUT_BEFOREINPUT_LISTENERS,
-      !MayHaveBeforeInputEventListenersForTelemetry() &&
-              MutationObserverHasObservedNodeForTelemetry()
-          ? 1
-          : 0);
+  glean::htmleditors::with_beforeinput_listeners
+      .EnumGet(static_cast<glean::htmleditors::WithBeforeinputListenersLabel>(
+          MayHaveBeforeInputEventListenersForTelemetry() ? 1 : 0))
+      .Add();
+  glean::htmleditors::overridden_by_beforeinput_listeners
+      .EnumGet(static_cast<
+               glean::htmleditors::OverriddenByBeforeinputListenersLabel>(
+          mHasBeforeInputBeenCanceled ? 1 : 0))
+      .Add();
+  glean::htmleditors::with_mutation_observers_without_beforeinput_listeners
+      .EnumGet(static_cast<
+               glean::htmleditors::
+                   WithMutationObserversWithoutBeforeinputListenersLabel>(
+          !MayHaveBeforeInputEventListenersForTelemetry() &&
+                  MutationObserverHasObservedNodeForTelemetry()
+              ? 1
+              : 0))
+      .Add();
 
   mPendingStylesToApplyToNewContent = nullptr;
 
@@ -401,16 +402,6 @@ nsresult HTMLEditor::Init(Document& aDocument,
   // init the type-in state
   mPendingStylesToApplyToNewContent = new PendingStyles();
 
-  if (!IsInteractionAllowed()) {
-    nsCOMPtr<nsIURI> uaURI;
-    rv = NS_NewURI(getter_AddRefs(uaURI),
-                   "resource://gre/res/EditorOverride.css");
-    NS_ENSURE_SUCCESS(rv, rv);
-
-    rv = document->LoadAdditionalStyleSheet(Document::eAgentSheet, uaURI);
-    NS_ENSURE_SUCCESS(rv, rv);
-  }
-
   AutoEditActionDataSetter editActionData(*this, EditAction::eInitializing);
   if (NS_WARN_IF(!editActionData.CanHandle())) {
     return NS_ERROR_FAILURE;
@@ -463,15 +454,6 @@ void HTMLEditor::PreDestroy() {
   RefPtr<Document> document = GetDocument();
   if (document) {
     document->RemoveMutationObserver(this);
-
-    if (!IsInteractionAllowed()) {
-      nsCOMPtr<nsIURI> uaURI;
-      nsresult rv = NS_NewURI(getter_AddRefs(uaURI),
-                              "resource://gre/res/EditorOverride.css");
-      if (NS_SUCCEEDED(rv)) {
-        document->RemoveAdditionalStyleSheet(Document::eAgentSheet, uaURI);
-      }
-    }
   }
 
   // Clean up after our anonymous content -- we don't want these nodes to
@@ -482,9 +464,10 @@ void HTMLEditor::PreDestroy() {
     // We have to keep UI elements of anonymous content until PresShell
     // is destroyed.
     RefPtr<HTMLEditor> self = this;
-    nsContentUtils::AddScriptRunner(
-        NS_NewRunnableFunction("HTMLEditor::PreDestroy",
-                               [self]() { self->HideAnonymousEditingUIs(); }));
+    nsContentUtils::AddScriptRunner(NS_NewRunnableFunction(
+        "HTMLEditor::PreDestroy", [self]() MOZ_CAN_RUN_SCRIPT_BOUNDARY_LAMBDA {
+          self->HideAnonymousEditingUIs();
+        }));
   } else {
     // PresShell is alive or already gone.
     HideAnonymousEditingUIs();
@@ -493,6 +476,19 @@ void HTMLEditor::PreDestroy() {
   mPaddingBRElementForEmptyEditor = nullptr;
 
   PreDestroyInternal();
+}
+
+bool HTMLEditor::IsStyleEditable() const {
+  if (IsInDesignMode()) {
+    return true;
+  }
+  if (IsPlaintextMailComposer()) {
+    return false;
+  }
+  const Element* const editingHost = ComputeEditingHost(LimitInBodyElement::No);
+  // Let's return true if there is no focused editing host for the backward
+  // compatibility.
+  return !editingHost || !editingHost->IsContentEditablePlainTextOnly();
 }
 
 NS_IMETHODIMP HTMLEditor::GetDocumentCharacterSet(nsACString& aCharacterSet) {
@@ -859,8 +855,8 @@ nsresult HTMLEditor::FocusedElementOrDocumentBecomesNotEditable(
                            "HTMLEditor::OnFocus() failed, but ignored");
     } else if (focusedTextControlElement &&
                focusedTextControlElement->IsSingleLineTextControlOrTextArea()) {
-      if (RefPtr<TextEditor> textEditor =
-              focusedTextControlElement->GetTextEditorWithoutCreation()) {
+      if (const RefPtr<TextEditor> textEditor =
+              focusedTextControlElement->GetExtantTextEditor()) {
         textEditor->OnFocus(*focusedElement);
       }
     }
@@ -1062,7 +1058,7 @@ nsresult HTMLEditor::CollapseSelectionToEndOfLastLeafNodeOfDocument() const {
 }
 
 void HTMLEditor::InitializeSelectionAncestorLimit(
-    nsIContent& aAncestorLimit) const {
+    Element& aAncestorLimit) const {
   MOZ_ASSERT(IsEditActionDataAvailable());
 
   // Hack for initializing selection.
@@ -1180,7 +1176,7 @@ nsresult HTMLEditor::MaybeCollapseSelectionAtFirstEditableNode(
         // Chromium collapses selection to start of the editing host when this
         // is the last leaf content.  So, we don't need special handling here.
         leafContent = HTMLEditUtils::GetNextLeafContentOrNextBlockElement(
-            *leafElement, *editingHost,
+            *leafElement,
             {LeafNodeType::LeafNodeOrNonEditableNode,
              LeafNodeType::LeafNodeOrChildBlock},
             BlockInlineCheck::UseComputedDisplayStyle, editingHost);
@@ -1193,7 +1189,7 @@ nsresult HTMLEditor::MaybeCollapseSelectionAtFirstEditableNode(
       // the visible character.
       const WSScanResult scanResultInTextNode =
           WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-              editingHost, EditorRawDOMPoint(text, 0),
+              WSRunScanner::Scan::EditableNodes, EditorRawDOMPoint(text, 0),
               BlockInlineCheck::UseComputedDisplayStyle);
       if ((scanResultInTextNode.InVisibleOrCollapsibleCharacters() ||
            scanResultInTextNode.ReachedPreformattedLineBreak()) &&
@@ -1206,7 +1202,7 @@ nsresult HTMLEditor::MaybeCollapseSelectionAtFirstEditableNode(
       }
       // If it's an invisible text node, keep scanning next leaf.
       leafContent = HTMLEditUtils::GetNextLeafContentOrNextBlockElement(
-          *leafContent, *editingHost,
+          *leafContent,
           {LeafNodeType::LeafNodeOrNonEditableNode,
            LeafNodeType::LeafNodeOrChildBlock},
           BlockInlineCheck::UseComputedDisplayStyle, editingHost);
@@ -1253,7 +1249,7 @@ nsresult HTMLEditor::MaybeCollapseSelectionAtFirstEditableNode(
     // Otherwise, we must meet an empty block element or a data node like
     // comment node.  Let's ignore it.
     leafContent = HTMLEditUtils::GetNextLeafContentOrNextBlockElement(
-        *leafContent, *editingHost,
+        *leafContent,
         {LeafNodeType::LeafNodeOrNonEditableNode,
          LeafNodeType::LeafNodeOrChildBlock},
         BlockInlineCheck::UseComputedDisplayStyle, editingHost);
@@ -1755,346 +1751,6 @@ void HTMLEditor::CollapseSelectionToDeepestNonTableFirstChild(nsINode* aNode) {
       "EditorBase::CollapseSelectionToStartOf() failed, but ignored");
 }
 
-nsresult HTMLEditor::ReplaceHeadContentsWithSourceWithTransaction(
-    const nsAString& aSourceToInsert) {
-  MOZ_ASSERT(IsEditActionDataAvailable());
-
-  // don't do any post processing, rules get confused
-  IgnoredErrorResult ignoredError;
-  AutoEditSubActionNotifier startToHandleEditSubAction(
-      *this, EditSubAction::eReplaceHeadWithHTMLSource, nsIEditor::eNone,
-      ignoredError);
-  if (NS_WARN_IF(ignoredError.ErrorCodeIs(NS_ERROR_EDITOR_DESTROYED))) {
-    return ignoredError.StealNSResult();
-  }
-  NS_WARNING_ASSERTION(
-      !ignoredError.Failed(),
-      "HTMLEditor::OnStartToHandleTopLevelEditSubAction() failed, but ignored");
-
-  CommitComposition();
-
-  // Do not use AutoEditSubActionNotifier -- rules code won't let us insert in
-  // <head>.  Use the head node as a parent and delete/insert directly.
-  // XXX We're using AutoEditSubActionNotifier above...
-  RefPtr<Document> document = GetDocument();
-  if (NS_WARN_IF(!document)) {
-    return NS_ERROR_NOT_INITIALIZED;
-  }
-
-  RefPtr<nsContentList> headElementList =
-      document->GetElementsByTagName(u"head"_ns);
-  if (NS_WARN_IF(!headElementList)) {
-    return NS_ERROR_FAILURE;
-  }
-
-  RefPtr<Element> primaryHeadElement = headElementList->Item(0)->AsElement();
-  if (NS_WARN_IF(!primaryHeadElement)) {
-    return NS_ERROR_FAILURE;
-  }
-
-  // First, make sure there are no return chars in the source.  Bad things
-  // happen if you insert returns (instead of dom newlines, \n) into an editor
-  // document.
-  nsAutoString inputString(aSourceToInsert);
-
-  // Windows linebreaks: Map CRLF to LF:
-  inputString.ReplaceSubstring(u"\r\n"_ns, u"\n"_ns);
-
-  // Mac linebreaks: Map any remaining CR to LF:
-  inputString.ReplaceSubstring(u"\r"_ns, u"\n"_ns);
-
-  AutoPlaceholderBatch treatAsOneTransaction(
-      *this, ScrollSelectionIntoView::Yes, __FUNCTION__);
-
-  // Get the first range in the selection, for context:
-  RefPtr<const nsRange> range = SelectionRef().GetRangeAt(0);
-  if (NS_WARN_IF(!range)) {
-    return NS_ERROR_FAILURE;
-  }
-
-  ErrorResult error;
-  RefPtr<DocumentFragment> documentFragment =
-      range->CreateContextualFragment(inputString, error);
-
-  // XXXX BUG 50965: This is not returning the text between <title>...</title>
-  // Special code is needed in JS to handle title anyway, so it doesn't matter!
-
-  if (error.Failed()) {
-    NS_WARNING("nsRange::CreateContextualFragment() failed");
-    return error.StealNSResult();
-  }
-  if (NS_WARN_IF(!documentFragment)) {
-    NS_WARNING(
-        "nsRange::CreateContextualFragment() didn't create DocumentFragment");
-    return NS_ERROR_FAILURE;
-  }
-
-  // First delete all children in head
-  while (nsCOMPtr<nsIContent> child = primaryHeadElement->GetFirstChild()) {
-    nsresult rv = DeleteNodeWithTransaction(*child);
-    if (NS_FAILED(rv)) {
-      NS_WARNING("EditorBase::DeleteNodeWithTransaction() failed");
-      return rv;
-    }
-  }
-
-  // Now insert the new nodes
-  int32_t offsetOfNewNode = 0;
-
-  // Loop over the contents of the fragment and move into the document
-  while (nsCOMPtr<nsIContent> child = documentFragment->GetFirstChild()) {
-    Result<CreateContentResult, nsresult> insertChildContentResult =
-        InsertNodeWithTransaction(
-            *child, EditorDOMPoint(primaryHeadElement, offsetOfNewNode++));
-    if (MOZ_UNLIKELY(insertChildContentResult.isErr())) {
-      NS_WARNING("EditorBase::InsertNodeWithTransaction() failed");
-      return insertChildContentResult.unwrapErr();
-    }
-    // We probably don't need to adjust selection here, although we've done it
-    // unless AutoTransactionsConserveSelection is created in a caller.
-    insertChildContentResult.inspect().IgnoreCaretPointSuggestion();
-  }
-
-  return NS_OK;
-}
-
-NS_IMETHODIMP HTMLEditor::RebuildDocumentFromSource(
-    const nsAString& aSourceString) {
-  CommitComposition();
-
-  AutoEditActionDataSetter editActionData(*this, EditAction::eSetHTML);
-  nsresult rv = editActionData.CanHandleAndMaybeDispatchBeforeInputEvent();
-  if (NS_FAILED(rv)) {
-    NS_WARNING_ASSERTION(rv == NS_ERROR_EDITOR_ACTION_CANCELED,
-                         "CanHandleAndMaybeDispatchBeforeInputEvent(), failed");
-    return EditorBase::ToGenericNSResult(rv);
-  }
-
-  RefPtr<Element> rootElement = GetRoot();
-  if (NS_WARN_IF(!rootElement)) {
-    return NS_ERROR_NULL_POINTER;
-  }
-
-  // Find where the <body> tag starts.
-  nsReadingIterator<char16_t> beginbody;
-  nsReadingIterator<char16_t> endbody;
-  aSourceString.BeginReading(beginbody);
-  aSourceString.EndReading(endbody);
-  bool foundbody =
-      CaseInsensitiveFindInReadable(u"<body"_ns, beginbody, endbody);
-
-  nsReadingIterator<char16_t> beginhead;
-  nsReadingIterator<char16_t> endhead;
-  aSourceString.BeginReading(beginhead);
-  aSourceString.EndReading(endhead);
-  bool foundhead =
-      CaseInsensitiveFindInReadable(u"<head"_ns, beginhead, endhead);
-  // a valid head appears before the body
-  if (foundbody && beginhead.get() > beginbody.get()) {
-    foundhead = false;
-  }
-
-  nsReadingIterator<char16_t> beginclosehead;
-  nsReadingIterator<char16_t> endclosehead;
-  aSourceString.BeginReading(beginclosehead);
-  aSourceString.EndReading(endclosehead);
-
-  // Find the index after "<head>"
-  bool foundclosehead = CaseInsensitiveFindInReadable(
-      u"</head>"_ns, beginclosehead, endclosehead);
-  // a valid close head appears after a found head
-  if (foundhead && beginhead.get() > beginclosehead.get()) {
-    foundclosehead = false;
-  }
-  // a valid close head appears before a found body
-  if (foundbody && beginclosehead.get() > beginbody.get()) {
-    foundclosehead = false;
-  }
-
-  // Time to change the document
-  AutoPlaceholderBatch treatAsOneTransaction(
-      *this, ScrollSelectionIntoView::Yes, __FUNCTION__);
-
-  nsReadingIterator<char16_t> endtotal;
-  aSourceString.EndReading(endtotal);
-
-  if (foundhead) {
-    if (foundclosehead) {
-      nsresult rv = ReplaceHeadContentsWithSourceWithTransaction(
-          Substring(beginhead, beginclosehead));
-      if (NS_FAILED(rv)) {
-        NS_WARNING(
-            "HTMLEditor::ReplaceHeadContentsWithSourceWithTransaction() "
-            "failed");
-        return rv;
-      }
-    } else if (foundbody) {
-      nsresult rv = ReplaceHeadContentsWithSourceWithTransaction(
-          Substring(beginhead, beginbody));
-      if (NS_FAILED(rv)) {
-        NS_WARNING(
-            "HTMLEditor::ReplaceHeadContentsWithSourceWithTransaction() "
-            "failed");
-        return rv;
-      }
-    } else {
-      // XXX Without recourse to some parser/content sink/docshell hackery we
-      // don't really know where the head ends and the body begins so we assume
-      // that there is no body
-      nsresult rv = ReplaceHeadContentsWithSourceWithTransaction(
-          Substring(beginhead, endtotal));
-      if (NS_FAILED(rv)) {
-        NS_WARNING(
-            "HTMLEditor::ReplaceHeadContentsWithSourceWithTransaction() "
-            "failed");
-        return rv;
-      }
-    }
-  } else {
-    nsReadingIterator<char16_t> begintotal;
-    aSourceString.BeginReading(begintotal);
-    constexpr auto head = u"<head>"_ns;
-    if (foundclosehead) {
-      nsresult rv = ReplaceHeadContentsWithSourceWithTransaction(
-          head + Substring(begintotal, beginclosehead));
-      if (NS_FAILED(rv)) {
-        NS_WARNING(
-            "HTMLEditor::ReplaceHeadContentsWithSourceWithTransaction() "
-            "failed");
-        return rv;
-      }
-    } else if (foundbody) {
-      nsresult rv = ReplaceHeadContentsWithSourceWithTransaction(
-          head + Substring(begintotal, beginbody));
-      if (NS_FAILED(rv)) {
-        NS_WARNING(
-            "HTMLEditor::ReplaceHeadContentsWithSourceWithTransaction() "
-            "failed");
-        return rv;
-      }
-    } else {
-      // XXX Without recourse to some parser/content sink/docshell hackery we
-      // don't really know where the head ends and the body begins so we assume
-      // that there is no head
-      nsresult rv = ReplaceHeadContentsWithSourceWithTransaction(head);
-      if (NS_FAILED(rv)) {
-        NS_WARNING(
-            "HTMLEditor::ReplaceHeadContentsWithSourceWithTransaction() "
-            "failed");
-        return rv;
-      }
-    }
-  }
-
-  rv = SelectAll();
-  if (NS_FAILED(rv)) {
-    NS_WARNING("EditorBase::SelectAll() failed");
-    return rv;
-  }
-
-  if (!foundbody) {
-    constexpr auto body = u"<body>"_ns;
-    // XXX Without recourse to some parser/content sink/docshell hackery we
-    // don't really know where the head ends and the body begins
-    if (foundclosehead) {
-      // assume body starts after the head ends
-      nsresult rv = LoadHTML(body + Substring(endclosehead, endtotal));
-      if (NS_FAILED(rv)) {
-        NS_WARNING("HTMLEditor::LoadHTML() failed");
-        return rv;
-      }
-    } else if (foundhead) {
-      // assume there is no body
-      nsresult rv = LoadHTML(body);
-      if (NS_FAILED(rv)) {
-        NS_WARNING("HTMLEditor::LoadHTML() failed");
-        return rv;
-      }
-    } else {
-      // assume there is no head, the entire source is body
-      nsresult rv = LoadHTML(body + aSourceString);
-      if (NS_FAILED(rv)) {
-        NS_WARNING("HTMLEditor::LoadHTML() failed");
-        return rv;
-      }
-    }
-
-    RefPtr<Element> divElement = CreateElementWithDefaults(*nsGkAtoms::div);
-    if (!divElement) {
-      NS_WARNING(
-          "HTMLEditor::CreateElementWithDefaults(nsGkAtoms::div) failed");
-      return NS_ERROR_FAILURE;
-    }
-    CloneAttributesWithTransaction(*rootElement, *divElement);
-
-    nsresult rv = MaybeCollapseSelectionAtFirstEditableNode(false);
-    NS_WARNING_ASSERTION(
-        NS_SUCCEEDED(rv),
-        "HTMLEditor::MaybeCollapseSelectionAtFirstEditableNode(false) failed");
-    return rv;
-  }
-
-  rv = LoadHTML(Substring(beginbody, endtotal));
-  if (NS_FAILED(rv)) {
-    NS_WARNING("HTMLEditor::LoadHTML() failed");
-    return rv;
-  }
-
-  // Now we must copy attributes user might have edited on the <body> tag
-  // because InsertHTML (actually, CreateContextualFragment()) will never
-  // return a body node in the DOM fragment
-
-  // We already know where "<body" begins
-  nsReadingIterator<char16_t> beginclosebody = beginbody;
-  nsReadingIterator<char16_t> endclosebody;
-  aSourceString.EndReading(endclosebody);
-  if (!FindInReadable(u">"_ns, beginclosebody, endclosebody)) {
-    NS_WARNING("'>' was not found");
-    return NS_ERROR_FAILURE;
-  }
-
-  // Truncate at the end of the body tag.  Kludge of the year: fool the parser
-  // by replacing "body" with "div" so we get a node
-  nsAutoString bodyTag;
-  bodyTag.AssignLiteral("<div ");
-  bodyTag.Append(Substring(endbody, endclosebody));
-
-  RefPtr<const nsRange> range = SelectionRef().GetRangeAt(0);
-  if (NS_WARN_IF(!range)) {
-    return NS_ERROR_FAILURE;
-  }
-
-  ErrorResult error;
-  RefPtr<DocumentFragment> documentFragment =
-      range->CreateContextualFragment(bodyTag, error);
-  if (error.Failed()) {
-    NS_WARNING("nsRange::CreateContextualFragment() failed");
-    return error.StealNSResult();
-  }
-  if (!documentFragment) {
-    NS_WARNING(
-        "nsRange::CreateContextualFragment() didn't create DocumentFagement");
-    return NS_ERROR_FAILURE;
-  }
-
-  nsCOMPtr<nsIContent> firstChild = documentFragment->GetFirstChild();
-  if (!firstChild || !firstChild->IsElement()) {
-    NS_WARNING("First child of DocumentFragment was not an Element node");
-    return NS_ERROR_FAILURE;
-  }
-
-  // Copy all attributes from the div child to current body element
-  CloneAttributesWithTransaction(*rootElement,
-                                 MOZ_KnownLive(*firstChild->AsElement()));
-
-  // place selection at first editable content
-  rv = MaybeCollapseSelectionAtFirstEditableNode(false);
-  NS_WARNING_ASSERTION(
-      NS_SUCCEEDED(rv),
-      "HTMLEditor::MaybeCollapseSelectionAtFirstEditableNode(false) failed");
-  return rv;
-}
-
 NS_IMETHODIMP HTMLEditor::InsertElementAtSelection(Element* aElement,
                                                    bool aDeleteSelection) {
   InsertElementOptions options;
@@ -2243,15 +1899,33 @@ nsresult HTMLEditor::InsertElementAtSelectionAsAction(
   if (!SelectionRef().GetAnchorNode()) {
     return NS_OK;
   }
+  if (NS_WARN_IF(!SelectionRef().GetAnchorNode()->IsInclusiveDescendantOf(
+          editingHost))) {
+    return NS_ERROR_FAILURE;
+  }
 
   EditorRawDOMPoint atAnchor(SelectionRef().AnchorRef());
   // Adjust position based on the node we are going to insert.
   EditorDOMPoint pointToInsert =
-      HTMLEditUtils::GetBetterInsertionPointFor<EditorDOMPoint>(
-          *aElement, atAnchor, *editingHost);
+      HTMLEditUtils::GetBetterInsertionPointFor<EditorDOMPoint>(*aElement,
+                                                                atAnchor);
   if (!pointToInsert.IsSet()) {
     NS_WARNING("HTMLEditUtils::GetBetterInsertionPointFor() failed");
     return NS_ERROR_FAILURE;
+  }
+  Result<EditorDOMPoint, nsresult> pointToInsertOrError =
+      WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesToSplitAt(
+          *this, pointToInsert,
+          {WhiteSpaceVisibilityKeeper::NormalizeOption::
+               StopIfFollowingWhiteSpacesStartsWithNBSP});
+  if (MOZ_UNLIKELY(pointToInsertOrError.isErr())) {
+    NS_WARNING(
+        "WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesToSplitAt() failed");
+    return pointToInsertOrError.propagateErr();
+  }
+  pointToInsert = pointToInsertOrError.unwrap();
+  if (NS_WARN_IF(!pointToInsert.IsSetAndValidInComposedDoc())) {
+    return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
   }
 
   if (aOptions.contains(InsertElementOption::SplitAncestorInlineElements)) {
@@ -2290,8 +1964,7 @@ nsresult HTMLEditor::InsertElementAtSelectionAsAction(
     if (MOZ_LIKELY(aElement->IsInComposedDoc())) {
       const auto afterElement = EditorDOMPoint::After(*aElement);
       if (MOZ_LIKELY(afterElement.IsInContentNode())) {
-        nsresult rv =
-            EnsureNoFollowingUnnecessaryLineBreak(afterElement, *editingHost);
+        nsresult rv = EnsureNoFollowingUnnecessaryLineBreak(afterElement);
         if (NS_FAILED(rv)) {
           NS_WARNING(
               "HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak() failed");
@@ -2680,7 +2353,11 @@ nsresult HTMLEditor::GetBackgroundColorState(bool* aMixed,
   if (IsCSSEnabled()) {
     // if we are in CSS mode, we have to check if the containing block defines
     // a background color
-    nsresult rv = GetCSSBackgroundColorState(aMixed, aOutColor, true);
+    nsresult rv = GetCSSBackgroundColorState(
+        aMixed, aOutColor,
+        {RetrievingBackgroundColorOption::OnlyBlockBackgroundColor,
+         RetrievingBackgroundColorOption::
+             DefaultColorIfNoSpecificBackgroundColor});
     NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                          "HTMLEditor::GetCSSBackgroundColorState() failed");
     return EditorBase::ToGenericNSResult(rv);
@@ -2700,7 +2377,7 @@ NS_IMETHODIMP HTMLEditor::GetHighlightColorState(bool* aMixed,
 
   *aMixed = false;
   aOutColor.AssignLiteral("transparent");
-  if (!IsCSSEnabled()) {
+  if (!IsCSSEnabled() && IsMailEditor()) {
     return NS_OK;
   }
 
@@ -2712,15 +2389,19 @@ NS_IMETHODIMP HTMLEditor::GetHighlightColorState(bool* aMixed,
   // in CSS mode, text background can be added by the Text Highlight button
   // we need to query the background of the selection without looking for
   // the block container of the ranges in the selection
-  nsresult rv = GetCSSBackgroundColorState(aMixed, aOutColor, false);
+  RetrievingBackgroundColorOptions options;
+  if (IsMailEditor()) {
+    options += RetrievingBackgroundColorOption::StopAtInclusiveAncestorBlock;
+  }
+  nsresult rv = GetCSSBackgroundColorState(aMixed, aOutColor, options);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                        "HTMLEditor::GetCSSBackgroundColorState() failed");
   return rv;
 }
 
-nsresult HTMLEditor::GetCSSBackgroundColorState(bool* aMixed,
-                                                nsAString& aOutColor,
-                                                bool aBlockLevel) {
+nsresult HTMLEditor::GetCSSBackgroundColorState(
+    bool* aMixed, nsAString& aOutColor,
+    RetrievingBackgroundColorOptions aOptions) {
   MOZ_ASSERT(IsEditActionDataAvailable());
 
   if (NS_WARN_IF(!aMixed)) {
@@ -2760,7 +2441,8 @@ nsresult HTMLEditor::GetCSSBackgroundColorState(bool* aMixed,
     return NS_ERROR_FAILURE;
   }
 
-  if (aBlockLevel) {
+  if (aOptions.contains(
+          RetrievingBackgroundColorOption::OnlyBlockBackgroundColor)) {
     // we are querying the block background (and not the text background), let's
     // climb to the block container.  Note that background color of ancestor
     // of editing host may be what the caller wants to know.  Therefore, we
@@ -2778,11 +2460,11 @@ nsresult HTMLEditor::GetCSSBackgroundColorState(bool* aMixed,
           *blockElement, HTMLEditUtils::ClosestBlockElement,
           BlockInlineCheck::UseComputedDisplayOutsideStyle);
       DebugOnly<nsresult> rvIgnored = CSSEditUtils::GetComputedProperty(
-          *blockElement, *nsGkAtoms::backgroundColor, aOutColor);
+          *blockElement, *nsGkAtoms::background_color, aOutColor);
       if (NS_WARN_IF(Destroyed())) {
         return NS_ERROR_EDITOR_DESTROYED;
       }
-      if (MayHaveMutationEventListeners() &&
+      if (MaybeNodeRemovalsObservedByDevTools() &&
           NS_WARN_IF(nextBlockElement !=
                      HTMLEditUtils::GetAncestorElement(
                          *blockElement, HTMLEditUtils::ClosestBlockElement,
@@ -2791,64 +2473,75 @@ nsresult HTMLEditor::GetCSSBackgroundColorState(bool* aMixed,
       }
       NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
                            "CSSEditUtils::GetComputedProperty(nsGkAtoms::"
-                           "backgroundColor) failed, but ignored");
+                           "background_color) failed, but ignored");
       // look at parent if the queried color is transparent and if the node to
       // examine is not the root of the document
-      if (!aOutColor.EqualsLiteral("transparent") &&
-          !aOutColor.EqualsLiteral("rgba(0, 0, 0, 0)")) {
-        break;
+      if (!HTMLEditUtils::IsTransparentCSSColor(aOutColor)) {
+        return NS_OK;
+      }
+      if (aOptions.contains(
+              RetrievingBackgroundColorOption::StopAtInclusiveAncestorBlock)) {
+        aOutColor.AssignLiteral("transparent");
+        return NS_OK;
       }
       blockElement = std::move(nextBlockElement);
     }
 
-    if (aOutColor.EqualsLiteral("transparent") ||
-        aOutColor.EqualsLiteral("rgba(0, 0, 0, 0)")) {
-      // we have hit the root of the document and the color is still transparent
-      // ! Grumble... Let's look at the default background color because that's
-      // the color we are looking for
+    if (aOptions.contains(RetrievingBackgroundColorOption::
+                              DefaultColorIfNoSpecificBackgroundColor) &&
+        HTMLEditUtils::IsTransparentCSSColor(aOutColor)) {
       CSSEditUtils::GetDefaultBackgroundColor(aOutColor);
     }
-  } else {
-    // no, we are querying the text background for the Text Highlight button
-    if (contentToExamine->IsText()) {
-      // if the node of interest is a text node, let's climb a level
-      contentToExamine = contentToExamine->GetParent();
+    return NS_OK;
+  }
+
+  // no, we are querying the text background for the Text Highlight button
+  if (contentToExamine->IsText()) {
+    // if the node of interest is a text node, let's climb a level
+    contentToExamine = contentToExamine->GetParent();
+  }
+  // Return default value due to no parent node
+  if (!contentToExamine) {
+    return NS_OK;
+  }
+
+  for (RefPtr<Element> element :
+       contentToExamine->InclusiveAncestorsOfType<Element>()) {
+    // is the node to examine a block ?
+    if (aOptions.contains(
+            RetrievingBackgroundColorOption::StopAtInclusiveAncestorBlock) &&
+        HTMLEditUtils::IsBlockElement(
+            *element, BlockInlineCheck::UseComputedDisplayOutsideStyle)) {
+      // yes it is a block; in that case, the text background color is
+      // transparent
+      aOutColor.AssignLiteral("transparent");
+      break;
     }
-    // Return default value due to no parent node
-    if (!contentToExamine) {
+
+    // no, it's not; let's retrieve the computed style of background-color
+    // for the node to examine
+    nsCOMPtr<nsINode> parentNode = element->GetParentNode();
+    DebugOnly<nsresult> rvIgnored = CSSEditUtils::GetComputedProperty(
+        *element, *nsGkAtoms::background_color, aOutColor);
+    if (NS_WARN_IF(Destroyed())) {
+      return NS_ERROR_EDITOR_DESTROYED;
+    }
+    if (NS_WARN_IF(parentNode != element->GetParentNode())) {
+      return NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE;
+    }
+    NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
+                         "CSSEditUtils::GetComputedProperty(nsGkAtoms::"
+                         "background_color) failed, but ignored");
+    if (!HTMLEditUtils::IsTransparentCSSColor(aOutColor)) {
+      HTMLEditUtils::GetNormalizedCSSColorValue(
+          aOutColor, HTMLEditUtils::ZeroAlphaColor::RGBAValue, aOutColor);
       return NS_OK;
     }
-
-    for (RefPtr<Element> element =
-             contentToExamine->GetAsElementOrParentElement();
-         element; element = element->GetParentElement()) {
-      // is the node to examine a block ?
-      if (HTMLEditUtils::IsBlockElement(
-              *element, BlockInlineCheck::UseComputedDisplayOutsideStyle)) {
-        // yes it is a block; in that case, the text background color is
-        // transparent
-        aOutColor.AssignLiteral("transparent");
-        break;
-      }
-
-      // no, it's not; let's retrieve the computed style of background-color
-      // for the node to examine
-      nsCOMPtr<nsINode> parentNode = element->GetParentNode();
-      DebugOnly<nsresult> rvIgnored = CSSEditUtils::GetComputedProperty(
-          *element, *nsGkAtoms::backgroundColor, aOutColor);
-      if (NS_WARN_IF(Destroyed())) {
-        return NS_ERROR_EDITOR_DESTROYED;
-      }
-      if (NS_WARN_IF(parentNode != element->GetParentNode())) {
-        return NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE;
-      }
-      NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
-                           "CSSEditUtils::GetComputedProperty(nsGkAtoms::"
-                           "backgroundColor) failed, but ignored");
-      if (!aOutColor.EqualsLiteral("transparent")) {
-        break;
-      }
-    }
+  }
+  if (aOptions.contains(RetrievingBackgroundColorOption::
+                            DefaultColorIfNoSpecificBackgroundColor) &&
+      HTMLEditUtils::IsTransparentCSSColor(aOutColor)) {
+    CSSEditUtils::GetDefaultBackgroundColor(aOutColor);
   }
   return NS_OK;
 }
@@ -3141,7 +2834,7 @@ nsresult HTMLEditor::FormatBlockContainerAsSubAction(
   // FormatBlockContainerWithTransaction() creates AutoSelectionRestorer.
   // Therefore, even if it returns NS_OK, editor might have been destroyed
   // at restoring Selection.
-  AutoRangeArray selectionRanges(SelectionRef());
+  AutoClonedSelectionRangeArray selectionRanges(SelectionRef());
   Result<RefPtr<Element>, nsresult> suggestBlockElementToPutCaretOrError =
       FormatBlockContainerWithTransaction(selectionRanges, aTagName,
                                           aFormatBlockMode, aEditingHost);
@@ -3175,7 +2868,7 @@ nsresult HTMLEditor::FormatBlockContainerAsSubAction(
     if (pointToPutCaret.IsSet()) {
       nsresult rv = selectionRanges.Collapse(pointToPutCaret);
       if (NS_FAILED(rv)) {
-        NS_WARNING("AutoRangeArray::Collapse() failed");
+        NS_WARNING("AutoClonedRangeArray::Collapse() failed");
         return rv;
       }
     }
@@ -3189,7 +2882,7 @@ nsresult HTMLEditor::FormatBlockContainerAsSubAction(
     }
     NS_WARNING_ASSERTION(
         NS_SUCCEEDED(rv),
-        "AutoRangeArray::ApplyTo(SelectionRef()) failed, but ignored");
+        "AutoClonedSelectionRangeArray::ApplyTo() failed, but ignored");
     return rv;
   }
 
@@ -3213,7 +2906,7 @@ nsresult HTMLEditor::FormatBlockContainerAsSubAction(
     nsresult rv =
         selectionRanges.Collapse(pointInBlockElementOrError.inspect());
     if (NS_FAILED(rv)) {
-      NS_WARNING("AutoRangeArray::Collapse() failed");
+      NS_WARNING("AutoClonedRangeArray::Collapse() failed");
       return rv;
     }
   }
@@ -3224,7 +2917,7 @@ nsresult HTMLEditor::FormatBlockContainerAsSubAction(
   }
   NS_WARNING_ASSERTION(
       NS_SUCCEEDED(rv),
-      "AutoRangeArray::ApplyTo(SelectionRef()) failed, but ignored");
+      "AutoClonedSelectionRangeArray::ApplyTo() failed, but ignored");
   return rv;
 }
 
@@ -3392,7 +3085,7 @@ Element* HTMLEditor::GetInclusiveAncestorByTagNameInternal(
       if (HTMLEditUtils::IsNamedAnchor(element)) {
         return element;
       }
-    } else if (&aTagName == nsGkAtoms::list_) {
+    } else if (&aTagName == nsGkAtoms::list) {
       // Match "ol", "ul", or "dl" for lists
       if (HTMLEditUtils::IsAnyListElement(element)) {
         return element;
@@ -3507,7 +3200,7 @@ already_AddRefed<Element> HTMLEditor::GetSelectedElement(const nsAtom* aTagName,
   }
 
   // Optimization for a single selected element
-  if (startRef.Container() == endRef.Container()) {
+  if (startRef.GetContainer() == endRef.GetContainer()) {
     nsIContent* startContent = startRef.GetChildAtOffset();
     nsIContent* endContent = endRef.GetChildAtOffset();
     if (startContent && endContent &&
@@ -3530,11 +3223,11 @@ already_AddRefed<Element> HTMLEditor::GetSelectedElement(const nsAtom* aTagName,
     }
   }
 
-  if (isLinkTag && startRef.Container()->IsContent() &&
-      endRef.Container()->IsContent()) {
+  if (isLinkTag && startRef.GetContainer()->IsContent() &&
+      endRef.GetContainer()->IsContent()) {
     // Link node must be the same for both ends of selection.
     Element* parentLinkOfStart = GetInclusiveAncestorByTagNameInternal(
-        *nsGkAtoms::href, *startRef.Container()->AsContent());
+        *nsGkAtoms::href, *startRef.GetContainer()->AsContent());
     if (parentLinkOfStart) {
       if (SelectionRef().IsCollapsed()) {
         // We have just a caret in the link.
@@ -3542,7 +3235,7 @@ already_AddRefed<Element> HTMLEditor::GetSelectedElement(const nsAtom* aTagName,
       }
       // Link node must be the same for both ends of selection.
       Element* parentLinkOfEnd = GetInclusiveAncestorByTagNameInternal(
-          *nsGkAtoms::href, *endRef.Container()->AsContent());
+          *nsGkAtoms::href, *endRef.GetContainer()->AsContent());
       if (parentLinkOfStart == parentLinkOfEnd) {
         return do_AddRef(parentLinkOfStart);
       }
@@ -3752,7 +3445,7 @@ nsresult HTMLEditor::CopyAttributes(WithTransaction aWithTransaction,
   }
   struct MOZ_STACK_CLASS AttrCache {
     int32_t mNamespaceID;
-    OwningNonNull<nsAtom> mName;
+    const OwningNonNull<nsAtom> mName;
     nsString mValue;
   };
   AutoTArray<AttrCache, 16> srcAttrs;
@@ -3774,10 +3467,12 @@ nsresult HTMLEditor::CopyAttributes(WithTransaction aWithTransaction,
                        attr.mName, attr.mValue)) {
         continue;
       }
-      DebugOnly<nsresult> rvIgnored = aDestElement.SetAttr(
-          attr.mNamespaceID, attr.mName, attr.mValue, false);
-      NS_WARNING_ASSERTION(NS_SUCCEEDED(rvIgnored),
-                           "Element::SetAttr() failed, but ignored");
+      DebugOnly<nsresult> rvIgnored =
+          AutoElementAttrAPIWrapper(*this, aDestElement)
+              .SetAttr(MOZ_KnownLive(attr.mName), attr.mValue, false);
+      NS_WARNING_ASSERTION(
+          NS_SUCCEEDED(rvIgnored) && rvIgnored != NS_ERROR_EDITOR_DESTROYED,
+          "AutoElementAttrAPIWrapper::SetAttr() failed, but ignored");
     }
     if (NS_WARN_IF(Destroyed())) {
       return NS_ERROR_EDITOR_DESTROYED;
@@ -3793,7 +3488,7 @@ already_AddRefed<Element> HTMLEditor::CreateElementWithDefaults(
   // NOTE: Despite of public method, this can be called for internal use.
 
   // Although this creates an element, but won't change the DOM tree nor
-  // transaction.  So, EditAtion::eNotEditing is proper value here.  If
+  // transaction.  So, EditAction::eNotEditing is proper value here.  If
   // this is called for internal when there is already AutoEditActionDataSetter
   // instance, this would be initialized with its EditAction value.
   AutoEditActionDataSetter editActionData(*this, EditAction::eNotEditing);
@@ -4068,6 +3763,7 @@ Result<CaretPoint, nsresult>
 HTMLEditor::DeleteEmptyInclusiveAncestorInlineElements(
     nsIContent& aContent, const Element& aEditingHost) {
   MOZ_ASSERT(IsEditActionDataAvailable());
+  MOZ_ASSERT(HTMLEditUtils::IsRemovableFromParentNode(aContent));
 
   constexpr static HTMLEditUtils::EmptyCheckOptions kOptionsToCheckInline =
       HTMLEditUtils::EmptyCheckOptions{
@@ -4114,14 +3810,18 @@ HTMLEditor::DeleteEmptyInclusiveAncestorInlineElements(
 
   const nsCOMPtr<nsIContent> nextSibling = content->GetNextSibling();
   const nsCOMPtr<nsINode> parentNode = content->GetParentNode();
+  MOZ_ASSERT(parentNode);
   nsresult rv = DeleteNodeWithTransaction(content);
   if (NS_FAILED(rv)) {
     NS_WARNING("EditorBase::DeleteNodeWithTransaction() failed");
     return Err(rv);
   }
-  if (NS_WARN_IF(nextSibling && nextSibling->GetParentNode() != parentNode)) {
+  if (NS_WARN_IF(nextSibling && nextSibling->GetParentNode() != parentNode) ||
+      NS_WARN_IF(!HTMLEditUtils::IsSimplyEditableNode(*parentNode))) {
     return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
   }
+  // Note that even if nextSibling is not editable, we can put caret before it
+  // unless parentNode is not editable.
   return CaretPoint(nextSibling ? EditorDOMPoint(nextSibling)
                                 : EditorDOMPoint::AtEndOf(*parentNode));
 }
@@ -4195,6 +3895,23 @@ Result<CaretPoint, nsresult> HTMLEditor::DeleteTextWithTransaction(
 }
 
 Result<InsertTextResult, nsresult> HTMLEditor::ReplaceTextWithTransaction(
+    dom::Text& aTextNode, const ReplaceWhiteSpacesData& aData) {
+  Result<InsertTextResult, nsresult> insertTextResultOrError =
+      ReplaceTextWithTransaction(aTextNode, aData.mReplaceStartOffset,
+                                 aData.ReplaceLength(),
+                                 aData.mNormalizedString);
+  if (MOZ_UNLIKELY(insertTextResultOrError.isErr()) ||
+      aData.mNewOffsetAfterReplace > aTextNode.TextDataLength()) {
+    return insertTextResultOrError;
+  }
+  InsertTextResult insertTextResult = insertTextResultOrError.unwrap();
+  insertTextResult.IgnoreCaretPointSuggestion();
+  EditorDOMPoint pointToPutCaret(&aTextNode, aData.mNewOffsetAfterReplace);
+  return InsertTextResult(std::move(insertTextResult),
+                          std::move(pointToPutCaret));
+}
+
+Result<InsertTextResult, nsresult> HTMLEditor::ReplaceTextWithTransaction(
     Text& aTextNode, uint32_t aOffset, uint32_t aLength,
     const nsAString& aStringToInsert) {
   MOZ_ASSERT(IsEditActionDataAvailable());
@@ -4212,12 +3929,8 @@ Result<InsertTextResult, nsresult> HTMLEditor::ReplaceTextWithTransaction(
   }
 
   if (!aLength) {
-    RefPtr<Document> document = GetDocument();
-    if (NS_WARN_IF(!document)) {
-      return Err(NS_ERROR_NOT_INITIALIZED);
-    }
     Result<InsertTextResult, nsresult> insertTextResult =
-        InsertTextWithTransaction(*document, aStringToInsert,
+        InsertTextWithTransaction(aStringToInsert,
                                   EditorDOMPoint(&aTextNode, aOffset),
                                   InsertTextTo::ExistingTextNodeIfAvailable);
     NS_WARNING_ASSERTION(insertTextResult.isOk(),
@@ -4272,9 +3985,10 @@ Result<InsertTextResult, nsresult> HTMLEditor::ReplaceTextWithTransaction(
     auto [begin, end] = ComputeInsertedRange(pointToInsert, aStringToInsert);
     if (begin.IsSet() && end.IsSet()) {
       TopLevelEditSubActionDataRef().DidDeleteText(
-          *this, begin.To<EditorRawDOMPoint>());
+          *this, begin.RefOrTo<EditorRawDOMPoint>());
       TopLevelEditSubActionDataRef().DidInsertText(
-          *this, begin.To<EditorRawDOMPoint>(), end.To<EditorRawDOMPoint>());
+          *this, begin.RefOrTo<EditorRawDOMPoint>(),
+          end.RefOrTo<EditorRawDOMPoint>());
     }
 
     // XXX Should we update endOfInsertedText here?
@@ -4299,21 +4013,72 @@ Result<InsertTextResult, nsresult> HTMLEditor::ReplaceTextWithTransaction(
       transaction->SuggestPointToPutCaret<EditorDOMPoint>());
 }
 
+Result<InsertTextResult, nsresult>
+HTMLEditor::InsertOrReplaceTextWithTransaction(
+    const EditorDOMPoint& aPointToInsert,
+    const NormalizedStringToInsertText& aData) {
+  MOZ_ASSERT(aPointToInsert.IsInContentNodeAndValid());
+  MOZ_ASSERT_IF(aData.ReplaceLength(), aPointToInsert.IsInTextNode());
+
+  Result<InsertTextResult, nsresult> insertTextResultOrError =
+      !aData.ReplaceLength()
+          ? InsertTextWithTransaction(aData.mNormalizedString, aPointToInsert,
+                                      InsertTextTo::SpecifiedPoint)
+          : ReplaceTextWithTransaction(
+                MOZ_KnownLive(*aPointToInsert.ContainerAs<Text>()),
+                aData.mReplaceStartOffset, aData.ReplaceLength(),
+                aData.mNormalizedString);
+  if (MOZ_UNLIKELY(insertTextResultOrError.isErr())) {
+    NS_WARNING(!aData.ReplaceLength()
+                   ? "HTMLEditor::InsertTextWithTransaction() failed"
+                   : "HTMLEditor::ReplaceTextWithTransaction() failed");
+    return insertTextResultOrError;
+  }
+  InsertTextResult insertTextResult = insertTextResultOrError.unwrap();
+  if (!aData.ReplaceLength()) {
+    auto pointToPutCaret = [&]() -> EditorDOMPoint {
+      return insertTextResult.HasCaretPointSuggestion()
+                 ? insertTextResult.UnwrapCaretPoint()
+                 : insertTextResult.EndOfInsertedTextRef();
+    }();
+    return InsertTextResult(std::move(insertTextResult),
+                            std::move(pointToPutCaret));
+  }
+  insertTextResult.IgnoreCaretPointSuggestion();
+  Text* const insertedTextNode =
+      insertTextResult.EndOfInsertedTextRef().GetContainerAs<Text>();
+  if (NS_WARN_IF(!insertedTextNode) ||
+      NS_WARN_IF(!insertedTextNode->IsInComposedDoc()) ||
+      NS_WARN_IF(!HTMLEditUtils::IsSimplyEditableNode(*insertedTextNode))) {
+    return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
+  }
+  const uint32_t expectedEndOffset = aData.EndOffsetOfInsertedText();
+  if (NS_WARN_IF(expectedEndOffset > insertedTextNode->TextDataLength())) {
+    return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
+  }
+  // We need to return end point of the insertion string instead of end of
+  // replaced following white-spaces.
+  EditorDOMPoint endOfNewString(insertedTextNode, expectedEndOffset);
+  EditorDOMPoint pointToPutCaret = endOfNewString;
+  return InsertTextResult(std::move(endOfNewString),
+                          CaretPoint(std::move(pointToPutCaret)));
+}
+
 Result<InsertTextResult, nsresult> HTMLEditor::InsertTextWithTransaction(
-    Document& aDocument, const nsAString& aStringToInsert,
-    const EditorDOMPoint& aPointToInsert, InsertTextTo aInsertTextTo) {
+    const nsAString& aStringToInsert, const EditorDOMPoint& aPointToInsert,
+    InsertTextTo aInsertTextTo) {
   if (NS_WARN_IF(!aPointToInsert.IsSet())) {
     return Err(NS_ERROR_INVALID_ARG);
   }
 
   // Do nothing if the node is read-only
-  if (MOZ_UNLIKELY(NS_WARN_IF(!HTMLEditUtils::IsSimplyEditableNode(
-          *aPointToInsert.GetContainer())))) {
+  if (NS_WARN_IF(!HTMLEditUtils::IsSimplyEditableNode(
+          *aPointToInsert.GetContainer()))) {
     return Err(NS_ERROR_FAILURE);
   }
 
-  return EditorBase::InsertTextWithTransaction(aDocument, aStringToInsert,
-                                               aPointToInsert, aInsertTextTo);
+  return EditorBase::InsertTextWithTransaction(aStringToInsert, aPointToInsert,
+                                               aInsertTextTo);
 }
 
 Result<EditorDOMPoint, nsresult> HTMLEditor::PrepareToInsertLineBreak(
@@ -4333,12 +4098,30 @@ Result<EditorDOMPoint, nsresult> HTMLEditor::PrepareToInsertLineBreak(
            EditorUtils::IsNewLinePreformatted(aContent);
   };
 
+  // If we're being initialized, we cannot normalize white-spaces because the
+  // normalizer may remove invisible `Text`, but it's not allowed during the
+  // initialization.
+  // FIXME: Anyway, we should not do this at initialization. This is required
+  // only for making users can put caret into empty table cells and list items.
+  const bool canNormalizeWhiteSpaces = mInitSucceeded;
+
   if (!aPointToInsert.IsInTextNode()) {
     if (NS_WARN_IF(
             !CanInsertLineBreak(*aPointToInsert.ContainerAs<nsIContent>()))) {
       return Err(NS_ERROR_FAILURE);
     }
-    return aPointToInsert;
+    if (!canNormalizeWhiteSpaces) {
+      return aPointToInsert;
+    }
+    Result<EditorDOMPoint, nsresult> pointToInsertOrError =
+        WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesToSplitAt(
+            *this, aPointToInsert,
+            {WhiteSpaceVisibilityKeeper::NormalizeOption::
+                 StopIfPrecedingWhiteSpacesEndsWithNBP});
+    if (NS_WARN_IF(pointToInsertOrError.isErr())) {
+      return pointToInsertOrError.propagateErr();
+    }
+    return pointToInsertOrError.unwrap();
   }
 
   // If the text node is not in an element node, we cannot insert a line break
@@ -4350,21 +4133,36 @@ Result<EditorDOMPoint, nsresult> HTMLEditor::PrepareToInsertLineBreak(
     return Err(NS_ERROR_FAILURE);
   }
 
-  if (aPointToInsert.IsStartOfContainer()) {
+  Result<EditorDOMPoint, nsresult> pointToInsertOrError =
+      canNormalizeWhiteSpaces
+          ? WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesToSplitAt(
+                *this, aPointToInsert,
+                {WhiteSpaceVisibilityKeeper::NormalizeOption::
+                     StopIfPrecedingWhiteSpacesEndsWithNBP})
+          : aPointToInsert;
+  if (NS_WARN_IF(pointToInsertOrError.isErr())) {
+    return pointToInsertOrError.propagateErr();
+  }
+  const EditorDOMPoint pointToInsert = pointToInsertOrError.unwrap();
+  if (!pointToInsert.IsInTextNode()) {
+    return pointToInsert.ParentPoint();
+  }
+
+  if (pointToInsert.IsStartOfContainer()) {
     // Insert before the text node.
-    return aPointToInsert.ParentPoint();
+    return pointToInsert.ParentPoint();
   }
 
-  if (aPointToInsert.IsEndOfContainer()) {
+  if (pointToInsert.IsEndOfContainer()) {
     // Insert after the text node.
-    return EditorDOMPoint::After(*aPointToInsert.ContainerAs<Text>());
+    return EditorDOMPoint::After(*pointToInsert.ContainerAs<Text>());
   }
 
-  MOZ_DIAGNOSTIC_ASSERT(aPointToInsert.IsSetAndValid());
+  MOZ_DIAGNOSTIC_ASSERT(pointToInsert.IsSetAndValid());
 
   // Unfortunately, we need to split the text node at the offset.
   Result<SplitNodeResult, nsresult> splitTextNodeResult =
-      SplitNodeWithTransaction(aPointToInsert);
+      SplitNodeWithTransaction(pointToInsert);
   if (MOZ_UNLIKELY(splitTextNodeResult.isErr())) {
     NS_WARNING("HTMLEditor::SplitNodeWithTransaction() failed");
     return splitTextNodeResult.propagateErr();
@@ -4438,22 +4236,21 @@ Result<CreateLineBreakResult, nsresult> HTMLEditor::InsertLineBreak(
       -> Result<EditorLineBreak, nsresult> {
     if (aLineBreakType == LineBreakType::BRElement) {
       Result<CreateElementResult, nsresult> insertBRElementResultOrError =
-          CreateAndInsertElement(aWithTransaction, *nsGkAtoms::br,
-                                 pointToInsert);
+          InsertBRElement(aWithTransaction, BRElementType::Normal,
+                          pointToInsert);
       if (MOZ_UNLIKELY(insertBRElementResultOrError.isErr())) {
         NS_WARNING(
-            nsPrintfCString("HTMLEditor::CreateAndInsertElement(%s) failed",
-                            ToString(aWithTransaction).c_str())
+            nsPrintfCString(
+                "EditorBase::InsertBRElement(%s, BRElementType::Normal) failed",
+                ToString(aWithTransaction).c_str())
                 .get());
         return insertBRElementResultOrError.propagateErr();
       }
-      insertBRElementResultOrError.inspect().IgnoreCaretPointSuggestion();
-      const auto* brElement = HTMLBRElement::FromNode(
-          insertBRElementResultOrError.unwrap().GetNewNode());
-      if (NS_WARN_IF(!brElement)) {
-        return Err(NS_ERROR_FAILURE);
-      }
-      return EditorLineBreak(*brElement);
+      CreateElementResult insertBRElementResult =
+          insertBRElementResultOrError.unwrap();
+      MOZ_ASSERT(insertBRElementResult.Handled());
+      insertBRElementResult.IgnoreCaretPointSuggestion();
+      return EditorLineBreak(insertBRElementResult.UnwrapNewNode());
     }
     MOZ_ASSERT(aLineBreakType == LineBreakType::Linefeed);
     RefPtr<Text> newTextNode = CreateTextNode(u"\n"_ns);
@@ -4488,7 +4285,7 @@ Result<CreateLineBreakResult, nsresult> HTMLEditor::InsertLineBreak(
           pointToInsert.GetContainer(), pointToInsert.Offset()));
     }
     if (NS_WARN_IF(!newTextNode->TextDataLength() ||
-                   newTextNode->TextFragment().CharAt(0) != '\n')) {
+                   newTextNode->DataBuffer().CharAt(0) != '\n')) {
       return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
     }
     return EditorLineBreak(std::move(newTextNode), 0u);
@@ -4519,9 +4316,25 @@ Result<CreateLineBreakResult, nsresult> HTMLEditor::InsertLineBreak(
 }
 
 nsresult HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak(
-    const EditorDOMPoint& aNextOrAfterModifiedPoint,
-    const Element& aEditingHost) {
+    const EditorDOMPoint& aNextOrAfterModifiedPoint) {
   MOZ_ASSERT(aNextOrAfterModifiedPoint.IsInContentNode());
+
+  // If the point is in a mailcite in plaintext mail composer (it is a <span>
+  // styled as block), we should not treat its padding <br> as unnecessary
+  // because it's required by the serializer to give next content of the
+  // mailcite has its own line.
+  if (IsPlaintextMailComposer()) {
+    const Element* const blockElement =
+        HTMLEditUtils::GetInclusiveAncestorElement(
+            *aNextOrAfterModifiedPoint.ContainerAs<nsIContent>(),
+            HTMLEditUtils::ClosestEditableBlockElement,
+            BlockInlineCheck::UseComputedDisplayStyle);
+    if (blockElement && HTMLEditUtils::IsMailCite(*blockElement) &&
+        HTMLEditUtils::IsInlineContent(*blockElement,
+                                       BlockInlineCheck::UseHTMLDefaultStyle)) {
+      return NS_OK;
+    }
+  }
 
   const bool isWhiteSpacePreformatted = EditorUtils::IsWhiteSpacePreformatted(
       *aNextOrAfterModifiedPoint.ContainerAs<nsIContent>());
@@ -4531,8 +4344,9 @@ nsresult HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak(
 
   const Maybe<EditorLineBreak> unnecessaryLineBreak =
       HTMLEditUtils::GetFollowingUnnecessaryLineBreak<EditorLineBreak>(
-          aNextOrAfterModifiedPoint, aEditingHost);
-  if (MOZ_LIKELY(unnecessaryLineBreak.isNothing())) {
+          aNextOrAfterModifiedPoint);
+  if (MOZ_LIKELY(unnecessaryLineBreak.isNothing() ||
+                 !unnecessaryLineBreak->IsDeletableFromComposedDoc())) {
     return NS_OK;
   }
   if (unnecessaryLineBreak->IsHTMLBRElement()) {
@@ -4564,17 +4378,18 @@ nsresult HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak(
         return true;
     }
   };
-  const nsTextFragment& textFragment =
-      unnecessaryLineBreak->TextRef().TextFragment();
-  const uint32_t length = textFragment.GetLength();
-  const DebugOnly<const char16_t> lastChar = textFragment.CharAt(length - 1);
+  const CharacterDataBuffer& characterDataBuffer =
+      unnecessaryLineBreak->TextRef().DataBuffer();
+  const uint32_t length = characterDataBuffer.GetLength();
+  const DebugOnly<const char16_t> lastChar =
+      characterDataBuffer.CharAt(length - 1);
   MOZ_ASSERT(lastChar == HTMLEditUtils::kNewLine);
   const bool textNodeHasVisibleChar = [&]() {
     if (length == 1u) {
       return false;
     }
     for (const uint32_t offset : Reversed(IntegerRange(length - 1))) {
-      if (IsVisibleChar(textFragment.CharAt(offset))) {
+      if (IsVisibleChar(characterDataBuffer.CharAt(offset))) {
         return true;
       }
     }
@@ -4744,33 +4559,25 @@ HTMLEditor::ReplaceContainerWithTransactionInternal(
       containerElementToDelete->GetNextSibling();
   AutoReplaceContainerSelNotify selStateNotify(RangeUpdaterRef(), aOldContainer,
                                                *newContainer);
-  {
-    AutoTArray<OwningNonNull<nsIContent>, 32> arrayOfChildren;
-    HTMLEditUtils::CollectChildren(
-        aOldContainer, arrayOfChildren, 0u,
-        // Move non-editable children too because its container, aElement, is
-        // editable so that all children must be removable node.
-        {});
+  if (aOldContainer.HasChildren()) {
     // TODO: Remove AutoTransactionsConserveSelection here.  It's not necessary
     //       in normal cases.  However, it may be required for nested edit
     //       actions which may be caused by legacy mutation event listeners or
     //       chrome script.
-    AutoTransactionsConserveSelection conserveSelection(*this);
-    // Move all children from the old container to the new container.
-    // For making all MoveNodeTransactions have a reference node in the current
-    // parent, move nodes from last one to preceding ones.
-    for (const OwningNonNull<nsIContent>& child : Reversed(arrayOfChildren)) {
-      Result<MoveNodeResult, nsresult> moveChildResult =
-          MoveNodeWithTransaction(MOZ_KnownLive(child),  // due to bug 1622253.
-                                  EditorDOMPoint(newContainer, 0u));
-      if (MOZ_UNLIKELY(moveChildResult.isErr())) {
-        NS_WARNING("HTMLEditor::MoveNodeWithTransaction() failed");
-        return moveChildResult.propagateErr();
-      }
-      // We'll suggest new caret point which is suggested by new container
-      // element insertion result.  Therefore, we need to do nothing here.
-      moveChildResult.inspect().IgnoreCaretPointSuggestion();
+    // Move non-editable children too because its container, aElement, is
+    // editable so that all children must be removable node.
+    const OwningNonNull<nsIContent> firstChild = *aOldContainer.GetFirstChild();
+    const OwningNonNull<nsIContent> lastChild = *aOldContainer.GetLastChild();
+    Result<MoveNodeResult, nsresult> moveChildrenResultOrError =
+        MoveSiblingsWithTransaction(firstChild, lastChild,
+                                    EditorDOMPoint(newContainer, 0));
+    if (MOZ_UNLIKELY(moveChildrenResultOrError.isErr())) {
+      NS_WARNING("HTMLEditor::MoveSiblingsWithTransaction() failed");
+      return moveChildrenResultOrError.propagateErr();
     }
+    // We'll suggest new caret point which is suggested by new container
+    // element insertion result.  Therefore, we need to do nothing here.
+    moveChildrenResultOrError.inspect().IgnoreCaretPointSuggestion();
   }
 
   // Delete containerElementToDelete from the DOM tree to make it not referred
@@ -4814,272 +4621,43 @@ Result<EditorDOMPoint, nsresult> HTMLEditor::RemoveContainerWithTransaction(
   // Notify our internal selection state listener.
   AutoRemoveContainerSelNotify selNotify(RangeUpdaterRef(),
                                          EditorRawDOMPoint(&aElement));
-
-  AutoTArray<OwningNonNull<nsIContent>, 32> arrayOfChildren;
-  HTMLEditUtils::CollectChildren(
-      aElement, arrayOfChildren, 0u,
-      // Move non-editable children too because its container, aElement, is
-      // editable so that all children must be removable node.
-      {});
-  const OwningNonNull<nsINode> parentNode = *aElement.GetParentNode();
-  nsCOMPtr<nsIContent> previousChild = aElement.GetPreviousSibling();
-  // For making all MoveNodeTransactions have a referenc node in the current
-  // parent, move nodes from last one to preceding ones.
-  for (const OwningNonNull<nsIContent>& child : Reversed(arrayOfChildren)) {
-    if (MOZ_UNLIKELY(!HTMLEditUtils::IsRemovableNode(child))) {
-      continue;
+  const nsCOMPtr<nsINode> parentNode = aElement.GetParentNode();
+  const nsCOMPtr<nsIContent> nextSibling = aElement.GetNextSibling();
+  EditorDOMPoint pointToPutCaret;
+  // FIXME: If we'd improve the range updater to be able to track moving nodes
+  // after removing the container first, we should do that because
+  // IMEContentObserver can run faster.
+  if (aElement.HasChildren()) {
+    const OwningNonNull<nsIContent> firstChild = *aElement.GetFirstChild();
+    const OwningNonNull<nsIContent> lastChild = *aElement.GetLastChild();
+    Result<MoveNodeResult, nsresult> moveChildrenResultOrError =
+        MoveSiblingsWithTransaction(firstChild, lastChild,
+                                    nextSibling
+                                        ? EditorDOMPoint(nextSibling)
+                                        : EditorDOMPoint::AtEndOf(*parentNode));
+    if (MOZ_UNLIKELY(moveChildrenResultOrError.isErr())) {
+      NS_WARNING("HTMLEditor::MoveSiblingsWithTransaction() failed");
+      return moveChildrenResultOrError.propagateErr();
     }
-    Result<MoveNodeResult, nsresult> moveChildResult = MoveNodeWithTransaction(
-        MOZ_KnownLive(child),  // due to bug 1622253.
-        previousChild ? EditorDOMPoint::After(previousChild)
-                      : EditorDOMPoint(parentNode, 0u));
-    if (MOZ_UNLIKELY(moveChildResult.isErr())) {
-      NS_WARNING("HTMLEditor::MoveNodeWithTransaction() failed");
-      return moveChildResult.propagateErr();
+    pointToPutCaret = moveChildrenResultOrError.unwrap().UnwrapCaretPoint();
+  }
+  {
+    AutoTrackDOMPoint trackPointToPutCaret(RangeUpdaterRef(), &pointToPutCaret);
+    nsresult rv = DeleteNodeWithTransaction(aElement);
+    if (NS_FAILED(rv)) {
+      NS_WARNING("EditorBase::DeleteNodeWithTransaction() failed");
+      return Err(rv);
     }
-    // If the reference node was moved to different container, try to recover
-    // the original position.
-    if (previousChild &&
-        MOZ_UNLIKELY(previousChild->GetParentNode() != parentNode)) {
-      if (MOZ_UNLIKELY(child->GetParentNode() != parentNode)) {
-        NS_WARNING(
-            "Neither the reference (previous) sibling nor the moved child was "
-            "in the expected parent node");
-        moveChildResult.inspect().IgnoreCaretPointSuggestion();
-        return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
-      }
-      previousChild = child->GetPreviousSibling();
-    }
-    // We'll need to put caret at next sibling of aElement if nobody moves
-    // content nodes under the parent node except us.
-    moveChildResult.inspect().IgnoreCaretPointSuggestion();
-  }
-
-  if (aElement.GetParentNode() && aElement.GetParentNode() != parentNode) {
-    NS_WARNING(
-        "The removing element has already been moved to another element");
-    return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
-  }
-
-  NS_WARNING_ASSERTION(!aElement.GetFirstChild(),
-                       "The removing container still has some children, but "
-                       "they are removed by removing the container");
-
-  auto GetNextSiblingOf =
-      [](const nsTArray<OwningNonNull<nsIContent>>& aArrayOfMovedContent,
-         const nsINode& aExpectedParentNode) -> nsIContent* {
-    for (const OwningNonNull<nsIContent>& movedChild :
-         Reversed(aArrayOfMovedContent)) {
-      if (movedChild != &aExpectedParentNode) {
-        continue;  // Ignore moved node which was moved to different place
-      }
-      return movedChild->GetNextSibling();
-    }
-    // XXX If all nodes were moved by web apps, we cannot suggest "collect"
-    //     position without computing the index of aElement.  However, I
-    //     don't think that it's necessary for the web apps in the wild.
-    return nullptr;
-  };
-
-  nsCOMPtr<nsIContent> nextSibling =
-      aElement.GetParentNode() ? aElement.GetNextSibling()
-                               : GetNextSiblingOf(arrayOfChildren, *parentNode);
-
-  nsresult rv = DeleteNodeWithTransaction(aElement);
-  if (NS_FAILED(rv)) {
-    NS_WARNING("HTMLEditor::DeleteNodeTransaction() failed");
-    return Err(rv);
-  }
-
-  if (nextSibling && nextSibling->GetParentNode() != parentNode) {
-    nextSibling = GetNextSiblingOf(arrayOfChildren, *parentNode);
-  }
-  return nextSibling ? EditorDOMPoint(nextSibling)
-                     : EditorDOMPoint::AtEndOf(*parentNode);
-}
-
-MOZ_CAN_RUN_SCRIPT_BOUNDARY void HTMLEditor::ContentAppended(
-    nsIContent* aFirstNewContent) {
-  DoContentInserted(aFirstNewContent, ContentNodeIs::Appended);
-}
-
-MOZ_CAN_RUN_SCRIPT_BOUNDARY void HTMLEditor::ContentInserted(
-    nsIContent* aChild) {
-  DoContentInserted(aChild, ContentNodeIs::Inserted);
-}
-
-bool HTMLEditor::IsInObservedSubtree(nsIContent* aChild) {
-  if (!aChild) {
-    return false;
-  }
-
-  // FIXME(emilio, bug 1596856): This should probably work if the root is in the
-  // same shadow tree as the child, probably? I don't know what the
-  // contenteditable-in-shadow-dom situation is.
-  if (Element* root = GetRoot()) {
-    // To be super safe here, check both ChromeOnlyAccess and NAC / Shadow DOM.
-    // That catches (also unbound) native anonymous content and ShadowDOM.
-    if (root->ChromeOnlyAccess() != aChild->ChromeOnlyAccess() ||
-        root->IsInNativeAnonymousSubtree() !=
-            aChild->IsInNativeAnonymousSubtree() ||
-        root->IsInShadowTree() != aChild->IsInShadowTree()) {
-      return false;
+    if (NS_WARN_IF(nextSibling && nextSibling->GetParentNode() != parentNode)) {
+      return Err(NS_ERROR_EDITOR_DESTROYED);
     }
   }
-
-  return !aChild->ChromeOnlyAccess() && !aChild->IsInShadowTree() &&
-         !aChild->IsInNativeAnonymousSubtree();
-}
-
-void HTMLEditor::DoContentInserted(nsIContent* aChild,
-                                   ContentNodeIs aContentNodeIs) {
-  MOZ_ASSERT(aChild);
-  nsINode* container = aChild->GetParentNode();
-  MOZ_ASSERT(container);
-
-  if (!IsInObservedSubtree(aChild)) {
-    return;
+  if (pointToPutCaret.IsSetAndValidInComposedDoc()) {
+    return pointToPutCaret;
   }
-
-  // XXX Why do we need this? This method is a helper of mutation observer.
-  //     So, the callers of mutation observer should guarantee that this won't
-  //     be deleted at least during the call.
-  RefPtr<HTMLEditor> kungFuDeathGrip(this);
-
-  AutoEditActionDataSetter editActionData(*this, EditAction::eNotEditing);
-  if (NS_WARN_IF(!editActionData.CanHandle())) {
-    return;
-  }
-
-  if (ShouldReplaceRootElement()) {
-    // Forget maybe disconnected root element right now because nobody should
-    // work with it.
-    mRootElement = nullptr;
-    if (mPendingRootElementUpdatedRunner) {
-      return;
-    }
-    mPendingRootElementUpdatedRunner = NewRunnableMethod(
-        "HTMLEditor::NotifyRootChanged", this, &HTMLEditor::NotifyRootChanged);
-    nsContentUtils::AddScriptRunner(
-        do_AddRef(mPendingRootElementUpdatedRunner));
-    return;
-  }
-
-  // We don't need to handle our own modifications
-  if (!GetTopLevelEditSubAction() && container->IsEditable()) {
-    if (EditorUtils::IsPaddingBRElementForEmptyEditor(*aChild)) {
-      // Ignore insertion of the padding <br> element.
-      return;
-    }
-    nsresult rv = OnDocumentModified();
-    if (NS_WARN_IF(rv == NS_ERROR_EDITOR_DESTROYED)) {
-      return;
-    }
-    NS_WARNING_ASSERTION(
-        NS_SUCCEEDED(rv),
-        "HTMLEditor::OnDocumentModified() failed, but ignored");
-
-    // Update spellcheck for only the newly-inserted node (bug 743819)
-    if (mInlineSpellChecker) {
-      nsIContent* endContent = aChild;
-      if (aContentNodeIs == ContentNodeIs::Appended) {
-        nsIContent* child = nullptr;
-        for (child = aChild; child; child = child->GetNextSibling()) {
-          if (child->InclusiveDescendantMayNeedSpellchecking(this)) {
-            break;
-          }
-        }
-        if (!child) {
-          // No child needed spellchecking, return.
-          return;
-        }
-
-        // Maybe more than 1 child was appended.
-        endContent = container->GetLastChild();
-      } else if (!aChild->InclusiveDescendantMayNeedSpellchecking(this)) {
-        return;
-      }
-
-      RefPtr<nsRange> range = nsRange::Create(aChild);
-      range->SelectNodesInContainer(container, aChild, endContent);
-      DebugOnly<nsresult> rvIgnored =
-          mInlineSpellChecker->SpellCheckRange(range);
-      NS_WARNING_ASSERTION(
-          rvIgnored == NS_ERROR_NOT_INITIALIZED || NS_SUCCEEDED(rvIgnored),
-          "mozInlineSpellChecker::SpellCheckRange() failed, but ignored");
-    }
-  }
-}
-
-MOZ_CAN_RUN_SCRIPT_BOUNDARY void HTMLEditor::ContentWillBeRemoved(
-    nsIContent* aChild) {
-  if (mLastCollapsibleWhiteSpaceAppendedTextNode == aChild) {
-    mLastCollapsibleWhiteSpaceAppendedTextNode = nullptr;
-  }
-
-  if (!IsInObservedSubtree(aChild)) {
-    return;
-  }
-
-  // XXX Why do we need to do this?  This method is a mutation observer's
-  //     method.  Therefore, the caller should guarantee that this won't be
-  //     deleted during the call.
-  RefPtr<HTMLEditor> kungFuDeathGrip(this);
-
-  AutoEditActionDataSetter editActionData(*this, EditAction::eNotEditing);
-  if (NS_WARN_IF(!editActionData.CanHandle())) {
-    return;
-  }
-
-  // FYI: mRootElement may be the <body> of the document or the root element.
-  // Therefore, we don't need to check it across shadow DOM boundaries.
-  if (mRootElement && mRootElement->IsInclusiveDescendantOf(aChild)) {
-    // Forget the disconnected root element right now because nobody should work
-    // with it.
-    mRootElement = nullptr;
-    if (mPendingRootElementUpdatedRunner) {
-      return;
-    }
-    mPendingRootElementUpdatedRunner = NewRunnableMethod(
-        "HTMLEditor::NotifyRootChanged", this, &HTMLEditor::NotifyRootChanged);
-    nsContentUtils::AddScriptRunner(
-        do_AddRef(mPendingRootElementUpdatedRunner));
-    return;
-  }
-
-  // We don't need to handle our own modifications
-  if (!GetTopLevelEditSubAction() && aChild->GetParentNode()->IsEditable()) {
-    if (aChild && EditorUtils::IsPaddingBRElementForEmptyEditor(*aChild)) {
-      // Ignore removal of the padding <br> element for empty editor.
-      return;
-    }
-
-    nsresult rv = OnDocumentModified(aChild);
-    if (NS_WARN_IF(rv == NS_ERROR_EDITOR_DESTROYED)) {
-      return;
-    }
-    NS_WARNING_ASSERTION(
-        NS_SUCCEEDED(rv),
-        "HTMLEditor::OnDocumentModified() failed, but ignored");
-  }
-}
-
-MOZ_CAN_RUN_SCRIPT_BOUNDARY void HTMLEditor::CharacterDataChanged(
-    nsIContent* aContent, const CharacterDataChangeInfo& aInfo) {
-  if (!mInlineSpellChecker || !aContent->IsEditable() ||
-      !IsInObservedSubtree(aContent) ||
-      GetTopLevelEditSubAction() != EditSubAction::eNone) {
-    return;
-  }
-
-  nsIContent* parent = aContent->GetParent();
-  if (!parent || !parent->InclusiveDescendantMayNeedSpellchecking(this)) {
-    return;
-  }
-
-  RefPtr<nsRange> range = nsRange::Create(aContent);
-  range->SelectNodesInContainer(parent, aContent, aContent);
-  DebugOnly<nsresult> rvIgnored = mInlineSpellChecker->SpellCheckRange(range);
+  return nextSibling && nextSibling->GetParentNode() == parentNode
+             ? EditorDOMPoint(nextSibling)
+             : EditorDOMPoint::AtEndOf(*parentNode);
 }
 
 nsresult HTMLEditor::SelectEntireDocument() {
@@ -5166,22 +4744,13 @@ nsresult HTMLEditor::SelectAllInternal() {
       return bodyOrDocumentElement;
     }();
 
-    // If the element to be selected is <input type="text"> or <textarea>,
-    // GetSelectionRootContent() returns its anonymous <div> element, but we
-    // want to select all of the document or selection limiter.  Therefore,
-    // we should use its parent to compute the selection root.
-    if (elementToBeSelected->HasIndependentSelection()) {
-      Element* parentElement = elementToBeSelected->GetParentElement();
-      if (MOZ_LIKELY(parentElement)) {
-        elementToBeSelected = parentElement;
-      }
-    }
-
     // Then, compute the selection root content to select all including
     // elementToBeSelected.
     RefPtr<PresShell> presShell = GetPresShell();
     nsIContent* computedSelectionRootContent =
-        elementToBeSelected->GetSelectionRootContent(presShell);
+        elementToBeSelected->GetSelectionRootContent(
+            presShell, nsINode::IgnoreOwnIndependentSelection::Yes,
+            nsINode::AllowCrossShadowBoundary::No);
     if (NS_WARN_IF(!computedSelectionRootContent)) {
       return nullptr;
     }
@@ -5286,10 +4855,10 @@ nsresult HTMLEditor::CollapseAdjacentTextNodes(nsRange& aRange) {
       continue;
     }
     Result<JoinNodesResult, nsresult> joinNodesResultOrError =
-        JoinNodesWithTransaction(MOZ_KnownLive(leftTextNode),
-                                 MOZ_KnownLive(rightTextNode));
+        JoinTextNodesWithNormalizeWhiteSpaces(MOZ_KnownLive(leftTextNode),
+                                              MOZ_KnownLive(rightTextNode));
     if (MOZ_UNLIKELY(joinNodesResultOrError.isErr())) {
-      NS_WARNING("HTMLEditor::JoinNodesWithTransaction() failed");
+      NS_WARNING("HTMLEditor::JoinTextNodesWithNormalizeWhiteSpaces() failed");
       return joinNodesResultOrError.unwrapErr();
     }
   }
@@ -5312,7 +4881,7 @@ nsresult HTMLEditor::SetSelectionAtDocumentStart() {
 }
 
 /**
- * Remove aNode, reparenting any children into the parent of aNode.  In
+ * Remove aNode, re-parenting any children into the parent of aNode.  In
  * addition, insert any br's needed to preserve identity of removed block.
  */
 Result<EditorDOMPoint, nsresult>
@@ -5631,7 +5200,7 @@ Result<SplitNodeResult, nsresult> HTMLEditor::DoSplitNode(
   if (NS_WARN_IF(!aStartOfRightNode.IsInContentNode())) {
     return Err(NS_ERROR_INVALID_ARG);
   }
-  MOZ_ASSERT(aStartOfRightNode.IsSetAndValid());
+  MOZ_DIAGNOSTIC_ASSERT(aStartOfRightNode.IsSetAndValid());
 
   // Remember all selection points.
   AutoTArray<SavedRange, 10> savedRanges;
@@ -5662,29 +5231,28 @@ Result<SplitNodeResult, nsresult> HTMLEditor::DoSplitNode(
     }
   }
 
-  nsCOMPtr<nsINode> parent = aStartOfRightNode.GetContainerParent();
-  if (NS_WARN_IF(!parent)) {
+  const nsCOMPtr<nsINode> containerParentNode =
+      aStartOfRightNode.GetContainerParent();
+  if (NS_WARN_IF(!containerParentNode)) {
     return Err(NS_ERROR_FAILURE);
   }
 
-  // Fix the child before mutation observer may touch the DOM tree.
-  nsIContent* firstChildOfRightNode = aStartOfRightNode.GetChild();
-  IgnoredErrorResult error;
-  parent->InsertBefore(
-      aNewNode, aStartOfRightNode.GetContainer()->GetNextSibling(), error);
-  if (MOZ_UNLIKELY(error.Failed())) {
-    NS_WARNING("nsINode::InsertBefore() failed");
-    return Err(error.StealNSResult());
-  }
-
-  MOZ_DIAGNOSTIC_ASSERT_IF(aStartOfRightNode.IsInTextNode(), aNewNode.IsText());
-  MOZ_DIAGNOSTIC_ASSERT_IF(!aStartOfRightNode.IsInTextNode(),
-                           !aNewNode.IsText());
+  // For the performance of IMEContentObserver, we should move all data into
+  // aNewNode first because IMEContentObserver needs to compute moved content
+  // length only once when aNewNode is connected.
 
   // If we are splitting a text node, we need to move its some data to the
   // new text node.
-  if (aStartOfRightNode.IsInTextNode()) {
-    if (!aStartOfRightNode.IsEndOfContainer()) {
+  MOZ_DIAGNOSTIC_ASSERT_IF(aStartOfRightNode.IsInTextNode(), aNewNode.IsText());
+  MOZ_DIAGNOSTIC_ASSERT_IF(!aStartOfRightNode.IsInTextNode(),
+                           !aNewNode.IsText());
+  const nsCOMPtr<nsIContent> firstChildOfRightNode =
+      aStartOfRightNode.GetChild();
+  nsresult rv = [&]() MOZ_NEVER_INLINE_DEBUG MOZ_CAN_RUN_SCRIPT {
+    if (aStartOfRightNode.IsEndOfContainer()) {
+      return NS_OK;  // No content which should be moved into aNewNode.
+    }
+    if (aStartOfRightNode.IsInTextNode()) {
       Text* originalTextNode = aStartOfRightNode.ContainerAs<Text>();
       Text* newTextNode = aNewNode.AsText();
       nsAutoString movingText;
@@ -5709,49 +5277,59 @@ Result<SplitNodeResult, nsresult> HTMLEditor::DoSplitNode(
       DoSetText(MOZ_KnownLive(*newTextNode), movingText, error);
       NS_WARNING_ASSERTION(!error.Failed(),
                            "EditorBase::DoSetText() failed, but ignored");
+      return NS_OK;
     }
-  }
-  // If the node has been moved to different parent, we should do nothing
-  // since web apps should handle everything in such case.
-  else if (firstChildOfRightNode &&
-           aStartOfRightNode.GetContainer() !=
-               firstChildOfRightNode->GetParentNode()) {
-    NS_WARNING(
-        "The web app interrupted us and touched the DOM tree, we stopped "
-        "splitting anything");
-  } else {
-    // If the right node is new one and there is no children or splitting at
-    // end of the node, we need to do nothing.
-    if (!firstChildOfRightNode) {
-      // Do nothing.
-    }
+
     // If the right node is new one and splitting at start of the container,
     // we need to move all children to the new right node.
-    else if (!firstChildOfRightNode->GetPreviousSibling()) {
+    if (!firstChildOfRightNode->GetPreviousSibling()) {
       // XXX Why do we ignore an error while moving nodes from the right
       //     node to the left node?
-      nsresult rv = MoveAllChildren(*aStartOfRightNode.GetContainer(),
-                                    EditorRawDOMPoint(&aNewNode, 0u));
-      if (NS_WARN_IF(rv == NS_ERROR_EDITOR_DESTROYED)) {
-        return Err(NS_ERROR_EDITOR_DESTROYED);
-      }
+      nsresult rv = MoveAllChildren(
+          // MOZ_KnownLive because aStartOfRightNode grabs the container.
+          MOZ_KnownLive(*aStartOfRightNode.GetContainer()),
+          EditorRawDOMPoint(&aNewNode, 0u));
       NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                           "HTMLEditor::MoveAllChildren() failed, but ignored");
+                           "HTMLEditor::MoveAllChildren() failed");
+      return rv;
     }
+
     // If the right node is new one and splitting at middle of the node, we need
     // to move inclusive next siblings of the split point to the new right node.
-    else {
-      // XXX Why do we ignore an error while moving nodes from the right node
-      //     to the left node?
-      nsresult rv = MoveInclusiveNextSiblings(*firstChildOfRightNode,
-                                              EditorRawDOMPoint(&aNewNode, 0u));
-      if (NS_WARN_IF(rv == NS_ERROR_EDITOR_DESTROYED)) {
-        return Err(NS_ERROR_EDITOR_DESTROYED);
-      }
-      NS_WARNING_ASSERTION(
-          NS_SUCCEEDED(rv),
-          "HTMLEditor::MoveInclusiveNextSiblings() failed, but ignored");
+    // XXX Why do we ignore an error while moving nodes from the right node
+    //     to the left node?
+    nsresult rv = MoveInclusiveNextSiblings(*firstChildOfRightNode,
+                                            EditorRawDOMPoint(&aNewNode, 0u));
+    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                         "HTMLEditor::MoveInclusiveNextSiblings() failed");
+    return rv;
+  }();
+
+  // To avoid a dataloss bug, we should try to insert aNewNode even if we've
+  // already been destroyed.
+  if (NS_WARN_IF(!aStartOfRightNode.GetContainerParent())) {
+    return NS_WARN_IF(Destroyed()) ? Err(NS_ERROR_EDITOR_DESTROYED)
+                                   : Err(NS_ERROR_FAILURE);
+  }
+
+  // Finally, we should insert aNewNode which already has proper data or
+  // children.
+  {
+    const nsCOMPtr<nsIContent> nextSibling =
+        aStartOfRightNode.GetContainer()->GetNextSibling();
+    AutoNodeAPIWrapper nodeWrapper(*this, *containerParentNode);
+    nsresult rv = nodeWrapper.InsertBefore(aNewNode, nextSibling);
+    if (NS_FAILED(rv)) {
+      NS_WARNING("AutoNodeAPIWrapper::InsertBefore() failed");
+      return Err(rv);
     }
+    NS_WARNING_ASSERTION(
+        nodeWrapper.IsExpectedResult(),
+        "Inserting new node caused other mutations, but ignored");
+  }
+  if (NS_FAILED(rv)) {
+    NS_WARNING("Moving children from left node to right node failed");
+    return Err(rv);
   }
 
   // Handle selection
@@ -5765,6 +5343,7 @@ Result<SplitNodeResult, nsresult> HTMLEditor::DoSplitNode(
   const bool allowedTransactionsToChangeSelection =
       AllowsTransactionsToChangeSelection();
 
+  IgnoredErrorResult error;
   RefPtr<Selection> previousSelection;
   for (SavedRange& savedRange : savedRanges) {
     // If we have not seen the selection yet, clear all of its ranges.
@@ -5836,8 +5415,9 @@ Result<SplitNodeResult, nsresult> HTMLEditor::DoSplitNode(
   // XXX We cannot check all descendants in the right node and the new left
   //     node for performance reason.  I think that if caller needs to access
   //     some of the descendants, they should check by themselves.
-  if (NS_WARN_IF(parent != aStartOfRightNode.GetContainer()->GetParentNode()) ||
-      NS_WARN_IF(parent != aNewNode.GetParentNode()) ||
+  if (NS_WARN_IF(containerParentNode !=
+                 aStartOfRightNode.GetContainer()->GetParentNode()) ||
+      NS_WARN_IF(containerParentNode != aNewNode.GetParentNode()) ||
       NS_WARN_IF(aNewNode.GetPreviousSibling() !=
                  aStartOfRightNode.GetContainer())) {
     return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
@@ -6028,17 +5608,29 @@ nsresult HTMLEditor::DoJoinNodes(nsIContent& aContentToKeep,
   }
 
   // OK, ready to do join now.
-  nsresult rv = [&]() MOZ_CAN_RUN_SCRIPT {
+  nsresult rv = [&]() MOZ_NEVER_INLINE_DEBUG MOZ_CAN_RUN_SCRIPT {
     // If it's a text node, just shuffle around some text.
     if (aContentToKeep.IsText() && aContentToRemove.IsText()) {
       nsAutoString rightText;
-      nsAutoString leftText;
       aContentToRemove.AsText()->GetData(rightText);
-      aContentToKeep.AsText()->GetData(leftText);
-      leftText += rightText;
+      // Delete the node first to minimize the text change range from
+      // IMEContentObserver of view.
+      {
+        AutoNodeAPIWrapper nodeWrapper(*this, aContentToRemove);
+        if (NS_FAILED(nodeWrapper.Remove())) {
+          NS_WARNING("AutoNodeAPIWrapper::Remove() failed, but ignored");
+        } else {
+          NS_WARNING_ASSERTION(
+              nodeWrapper.IsExpectedResult(),
+              "Deleting node caused other mutations, but ignored");
+        }
+      }
+      // Even if we've already destroyed, let's update aContentToKeep for
+      // avoiding a dataloss bug.
       IgnoredErrorResult ignoredError;
-      DoSetText(MOZ_KnownLive(*aContentToKeep.AsText()), leftText,
-                ignoredError);
+      DoInsertText(MOZ_KnownLive(*aContentToKeep.AsText()),
+                   aContentToKeep.AsText()->TextDataLength(), rightText,
+                   ignoredError);
       if (NS_WARN_IF(Destroyed())) {
         return NS_ERROR_EDITOR_DESTROYED;
       }
@@ -6049,28 +5641,38 @@ nsresult HTMLEditor::DoJoinNodes(nsIContent& aContentToKeep,
     // Otherwise it's an interior node, so shuffle around the children.
     AutoTArray<OwningNonNull<nsIContent>, 64> arrayOfChildContents;
     HTMLEditUtils::CollectAllChildren(aContentToRemove, arrayOfChildContents);
-
-    for (const OwningNonNull<nsIContent>& child : arrayOfChildContents) {
-      IgnoredErrorResult error;
-      aContentToKeep.AppendChild(child, error);
-      if (NS_WARN_IF(Destroyed())) {
-        return NS_ERROR_EDITOR_DESTROYED;
-      }
-      if (error.Failed()) {
-        NS_WARNING("nsINode::AppendChild() failed");
-        return error.StealNSResult();
+    // Delete the node first to minimize the text change range from
+    // IMEContentObserver of view.
+    {
+      AutoNodeAPIWrapper nodeWrapper(*this, aContentToRemove);
+      if (NS_FAILED(nodeWrapper.Remove())) {
+        NS_WARNING("AutoNodeAPIWrapper::Remove() failed, but ignored");
+      } else {
+        NS_WARNING_ASSERTION(
+            nodeWrapper.IsExpectedResult(),
+            "Deleting node caused other mutations, but ignored");
       }
     }
-    return NS_OK;
-  }();
-
-  // Delete the extra node.
-  if (NS_SUCCEEDED(rv)) {
-    aContentToRemove.Remove();
+    // Even if we've already destroyed, let's update aContentToKeep for avoiding
+    // a dataloss bug.
+    nsresult rv = NS_OK;
+    for (const OwningNonNull<nsIContent>& child : arrayOfChildContents) {
+      AutoNodeAPIWrapper nodeWrapper(*this, aContentToKeep);
+      nsresult rvInner = nodeWrapper.AppendChild(MOZ_KnownLive(child));
+      if (NS_FAILED(rvInner)) {
+        NS_WARNING("AutoNodeAPIWrapper::AppendChild() failed");
+        rv = rvInner;
+      } else {
+        NS_WARNING_ASSERTION(
+            nodeWrapper.IsExpectedResult(),
+            "Appending child caused other mutations, but ignored");
+      }
+    }
     if (NS_WARN_IF(Destroyed())) {
       return NS_ERROR_EDITOR_DESTROYED;
     }
-  }
+    return rv;
+  }();
 
   if (MOZ_LIKELY(oldPointAtRightContent.IsSet())) {
     DebugOnly<nsresult> rvIgnored = RangeUpdaterRef().SelAdjJoinNodes(
@@ -6229,8 +5831,138 @@ Result<MoveNodeResult, nsresult> HTMLEditor::MoveNodeWithTransaction(
   TopLevelEditSubActionDataRef().DidInsertContent(*this, aContentToMove);
 
   return MoveNodeResult::HandledResult(
-      moveNodeTransaction->SuggestNextInsertionPoint<EditorDOMPoint>(),
-      moveNodeTransaction->SuggestPointToPutCaret<EditorDOMPoint>());
+      moveNodeTransaction->SuggestNextInsertionPoint().To<EditorDOMPoint>(),
+      moveNodeTransaction->SuggestPointToPutCaret().To<EditorDOMPoint>());
+}
+
+Result<MoveNodeResult, nsresult> HTMLEditor::MoveSiblingsWithTransaction(
+    nsIContent& aFirstContentToMove, nsIContent& aLastContentToMove,
+    const EditorDOMPoint& aPointToInsert) {
+  MOZ_ASSERT(aPointToInsert.IsSetAndValid());
+  MOZ_ASSERT(aFirstContentToMove.GetParentNode() ==
+             aLastContentToMove.GetParentNode());
+  if (&aFirstContentToMove == &aLastContentToMove) {
+    Result<MoveNodeResult, nsresult> moveNodeResultOrError =
+        MoveNodeWithTransaction(aFirstContentToMove, aPointToInsert);
+    NS_WARNING_ASSERTION(moveNodeResultOrError.isOk(),
+                         "HTMLEditor::MoveNodeWithTransaction() failed");
+    return moveNodeResultOrError;
+  }
+
+  MOZ_ASSERT(*aFirstContentToMove.ComputeIndexInParentNode() <
+             *aLastContentToMove.ComputeIndexInParentNode());
+
+  // Don't do anything if it's already in right place.
+  {
+    const EditorDOMPoint atFirstContent(&aFirstContentToMove);
+    if (NS_WARN_IF(!atFirstContent.IsSet())) {
+      return Err(NS_ERROR_FAILURE);
+    }
+    const EditorDOMPoint atLastContent(&aLastContentToMove);
+    if (NS_WARN_IF(!atLastContent.IsSet())) {
+      return Err(NS_ERROR_FAILURE);
+    }
+    if (aPointToInsert.GetContainer() == atFirstContent.GetContainer() &&
+        atFirstContent.EqualsOrIsBefore(aPointToInsert) &&
+        aPointToInsert.EqualsOrIsBefore(
+            atLastContent.NextPoint<EditorRawDOMPoint>())) {
+      return MoveNodeResult::IgnoredResult(atLastContent.NextPoint());
+    }
+  }
+
+  const RefPtr<MoveSiblingsTransaction> moveSiblingsTransaction =
+      MoveSiblingsTransaction::MaybeCreate(*this, aFirstContentToMove,
+                                           aLastContentToMove, aPointToInsert);
+  if (MOZ_UNLIKELY(!moveSiblingsTransaction)) {
+    NS_WARNING("MoveNodeTransaction::MaybeCreate() failed");
+    return Err(NS_ERROR_FAILURE);
+  }
+
+  IgnoredErrorResult ignoredError;
+  AutoEditSubActionNotifier startToHandleEditSubAction(
+      *this, EditSubAction::eMoveNode, nsIEditor::eNext, ignoredError);
+  if (NS_WARN_IF(ignoredError.ErrorCodeIs(NS_ERROR_EDITOR_DESTROYED))) {
+    return Err(ignoredError.StealNSResult());
+  }
+  NS_WARNING_ASSERTION(
+      !ignoredError.Failed(),
+      "TextEditor::OnStartToHandleTopLevelEditSubAction() failed, but ignored");
+
+  // WillDeleteContent will extend the changed range to contain all points where
+  // the moved nodes were.  Therefore, we need to call it only for the first and
+  // and the last one.
+  TopLevelEditSubActionDataRef().WillDeleteContent(*this, aFirstContentToMove);
+  TopLevelEditSubActionDataRef().WillDeleteContent(*this, aLastContentToMove);
+
+  nsresult rv = DoTransactionInternal(moveSiblingsTransaction);
+  Maybe<CopyableAutoTArray<OwningNonNull<nsIContent>, 64>> movedSiblings;
+  if (NS_SUCCEEDED(rv)) {
+    if (mTextServicesDocument) {
+      movedSiblings.emplace(moveSiblingsTransaction->TargetSiblings());
+      const OwningNonNull<TextServicesDocument> textServicesDocument =
+          *mTextServicesDocument;
+      for (const OwningNonNull<nsIContent>& movedContent :
+           movedSiblings.ref()) {
+        textServicesDocument->DidDeleteContent(MOZ_KnownLive(*movedContent));
+      }
+    }
+  }
+
+  if (!mActionListeners.IsEmpty()) {
+    if (!movedSiblings) {
+      movedSiblings.emplace(moveSiblingsTransaction->TargetSiblings());
+    }
+    for (auto& listener : mActionListeners.Clone()) {
+      for (const OwningNonNull<nsIContent>& movedContent :
+           movedSiblings.ref()) {
+        DebugOnly<nsresult> rvIgnored =
+            listener->DidDeleteNode(MOZ_KnownLive(movedContent), rv);
+        NS_WARNING_ASSERTION(
+            NS_SUCCEEDED(rvIgnored),
+            "nsIEditActionListener::DidDeleteNode() failed, but ignored");
+      }
+    }
+  }
+
+  if (MOZ_UNLIKELY(Destroyed())) {
+    NS_WARNING(
+        "MoveNodeTransaction::DoTransaction() caused destroying the editor");
+    return Err(NS_ERROR_EDITOR_DESTROYED);
+  }
+
+  if (NS_FAILED(rv)) {
+    NS_WARNING("MoveNodeTransaction::DoTransaction() failed");
+    return Err(rv);
+  }
+
+  nsIContent* const firstMovedContentInExpectedContainer =
+      moveSiblingsTransaction->GetFirstMovedContent();
+  nsIContent* const lastMovedContentInExpectedContainer =
+      moveSiblingsTransaction->GetLastMovedContent();
+  if (!firstMovedContentInExpectedContainer) {
+    return MoveNodeResult::IgnoredResult(aPointToInsert);
+  }
+  MOZ_ASSERT(lastMovedContentInExpectedContainer);
+
+  // DidInsertContent will extend the changed range to contain all moved
+  // contents.  Therefore, we need to call it only for the first and and the
+  // last one.
+  TopLevelEditSubActionDataRef().DidInsertContent(
+      *this, *firstMovedContentInExpectedContainer);
+  if (firstMovedContentInExpectedContainer ==
+      lastMovedContentInExpectedContainer) {
+    // Only one node was moved.
+    return MoveNodeResult::HandledResult(
+        moveSiblingsTransaction->SuggestNextInsertionPoint()
+            .To<EditorDOMPoint>(),
+        moveSiblingsTransaction->SuggestPointToPutCaret().To<EditorDOMPoint>());
+  }
+  TopLevelEditSubActionDataRef().DidInsertContent(
+      *this, *lastMovedContentInExpectedContainer);
+  return MoveNodeResult::HandledResult(
+      *firstMovedContentInExpectedContainer,
+      moveSiblingsTransaction->SuggestNextInsertionPoint().To<EditorDOMPoint>(),
+      moveSiblingsTransaction->SuggestPointToPutCaret().To<EditorDOMPoint>());
 }
 
 Result<RefPtr<Element>, nsresult> HTMLEditor::DeleteSelectionAndCreateElement(
@@ -6401,10 +6133,16 @@ nsresult HTMLEditor::SetAttributeOrEquivalent(Element* aElement,
       }
     }
     if (aSuppressTransaction) {
-      nsresult rv =
-          aElement->SetAttr(kNameSpaceID_None, aAttribute, aValue, true);
-      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "Element::SetAttr() failed");
-      return rv;
+      AutoElementAttrAPIWrapper elementWrapper(*this, *aElement);
+      nsresult rv = elementWrapper.SetAttr(aAttribute, aValue, true);
+      if (NS_FAILED(rv)) {
+        NS_WARNING("AutoElementAttrAPIWrapper::SetAttr() failed");
+        return rv;
+      }
+      NS_WARNING_ASSERTION(
+          elementWrapper.IsExpectedResult(aValue),
+          "Setting attribute caused other mutations, but ignored");
+      return NS_OK;
     }
     nsresult rv = SetAttributeWithTransaction(*aElement, *aAttribute, aValue);
     NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
@@ -6437,10 +6175,16 @@ nsresult HTMLEditor::SetAttributeOrEquivalent(Element* aElement,
         }
 
         if (aSuppressTransaction) {
-          nsresult rv =
-              aElement->UnsetAttr(kNameSpaceID_None, aAttribute, true);
-          NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "Element::UnsetAttr() failed");
-          return rv;
+          AutoElementAttrAPIWrapper elementWrapper(*this, *aElement);
+          nsresult rv = elementWrapper.UnsetAttr(aAttribute, true);
+          if (NS_FAILED(rv)) {
+            NS_WARNING("AutoElementAttrAPIWrapper::UnsetAttr() failed");
+            return rv;
+          }
+          NS_WARNING_ASSERTION(
+              elementWrapper.IsExpectedResult(EmptyString()),
+              "Removing attribute caused other mutations, but ignored");
+          return NS_OK;
         }
         nsresult rv = RemoveAttributeWithTransaction(*aElement, *aAttribute);
         NS_WARNING_ASSERTION(
@@ -6465,11 +6209,17 @@ nsresult HTMLEditor::SetAttributeOrEquivalent(Element* aElement,
     }
     existingValue.Append(aValue);
     if (aSuppressTransaction) {
-      nsresult rv = aElement->SetAttr(kNameSpaceID_None, nsGkAtoms::style,
-                                      existingValue, true);
-      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                           "Element::SetAttr(nsGkAtoms::style) failed");
-      return rv;
+      AutoElementAttrAPIWrapper elementWrapper(*this, *aElement);
+      nsresult rv =
+          elementWrapper.SetAttr(nsGkAtoms::style, existingValue, true);
+      if (NS_FAILED(rv)) {
+        NS_WARNING("AutoElementAttrAPIWrapper::SetAttr() failed");
+        return rv;
+      }
+      NS_WARNING_ASSERTION(
+          elementWrapper.IsExpectedResult(existingValue),
+          "Setting style attribute caused other mutations, but ignored");
+      return NS_OK;
     }
     nsresult rv = SetAttributeWithTransaction(*aElement, *nsGkAtoms::style,
                                               existingValue);
@@ -6482,10 +6232,16 @@ nsresult HTMLEditor::SetAttributeOrEquivalent(Element* aElement,
   // we have no CSS equivalence for this attribute and it is not the style
   // attribute; let's set it the good'n'old HTML way
   if (aSuppressTransaction) {
-    nsresult rv =
-        aElement->SetAttr(kNameSpaceID_None, aAttribute, aValue, true);
-    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "Element::SetAttr() failed");
-    return rv;
+    AutoElementAttrAPIWrapper elementWrapper(*this, *aElement);
+    nsresult rv = elementWrapper.SetAttr(aAttribute, aValue, true);
+    if (NS_FAILED(rv)) {
+      NS_WARNING("AutoElementAttrAPIWrapper::SetAttr() failed");
+      return rv;
+    }
+    NS_WARNING_ASSERTION(
+        elementWrapper.IsExpectedResult(aValue),
+        "Setting attribute caused other mutations, but ignored");
+    return NS_OK;
   }
   nsresult rv = SetAttributeWithTransaction(*aElement, *aAttribute, aValue);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
@@ -6527,10 +6283,16 @@ nsresult HTMLEditor::RemoveAttributeOrEquivalent(Element* aElement,
   }
 
   if (aSuppressTransaction) {
-    nsresult rv = aElement->UnsetAttr(kNameSpaceID_None, aAttribute,
-                                      /* aNotify = */ true);
-    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "Element::UnsetAttr() failed");
-    return rv;
+    AutoElementAttrAPIWrapper elementWrapper(*this, *aElement);
+    nsresult rv = elementWrapper.UnsetAttr(aAttribute, true);
+    if (NS_FAILED(rv)) {
+      NS_WARNING("AutoElementAttrAPIWrapper::UnsetAttr() failed");
+      return rv;
+    }
+    NS_WARNING_ASSERTION(
+        elementWrapper.IsExpectedResult(EmptyString()),
+        "Removing attribute caused other mutations, but ignored");
+    return NS_OK;
   }
   nsresult rv = RemoveAttributeWithTransaction(*aElement, *aAttribute);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
@@ -6592,7 +6354,7 @@ nsresult HTMLEditor::SetBlockBackgroundColorWithCSSAsSubAction(
   //       mutation event listeners.  We should try to delete this in a bug.
   AutoTransactionsConserveSelection dontChangeMySelection(*this);
 
-  AutoRangeArray selectionRanges(SelectionRef());
+  AutoClonedSelectionRangeArray selectionRanges(SelectionRef());
   MOZ_ALWAYS_TRUE(selectionRanges.SaveAndTrackRanges(*this));
   for (const OwningNonNull<nsRange>& domRange : selectionRanges.Ranges()) {
     EditorDOMRange range(domRange);
@@ -6818,7 +6580,8 @@ nsresult HTMLEditor::SetBlockBackgroundColorWithCSSAsSubAction(
   if (NS_WARN_IF(Destroyed())) {
     return NS_ERROR_EDITOR_DESTROYED;
   }
-  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "AutoRangeArray::ApplyTo() failed");
+  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                       "AutoClonedSelectionRangeArray::ApplyTo() failed");
   return rv;
 }
 
@@ -7052,8 +6815,8 @@ Element* HTMLEditor::GetSelectionContainerElement() const {
       // when only one node is selected.  However, it simply returns start
       // node of Selection with additional cost.  So, we do not need to call
       // it anymore.
-      if (startRef.Container()->IsElement() &&
-          startRef.Container() == endRef.Container() &&
+      if (startRef.GetContainer()->IsElement() &&
+          startRef.GetContainer() == endRef.GetContainer() &&
           startRef.GetChildAtOffset() &&
           startRef.GetChildAtOffset()->GetNextSibling() ==
               endRef.GetChildAtOffset()) {
@@ -7171,7 +6934,7 @@ NS_IMETHODIMP HTMLEditor::SetWrapWidth(int32_t aWrapColumn) {
   }
 
   // Ought to set a style sheet here...
-  RefPtr<Element> rootElement = GetRoot();
+  const RefPtr<Element> rootElement = GetRoot();
   if (NS_WARN_IF(!rootElement)) {
     return NS_ERROR_NOT_INITIALIZED;
   }
@@ -7211,11 +6974,16 @@ NS_IMETHODIMP HTMLEditor::SetWrapWidth(int32_t aWrapColumn) {
     styleValue.AppendLiteral("white-space: pre;");
   }
 
-  nsresult rv = rootElement->SetAttr(kNameSpaceID_None, nsGkAtoms::style,
-                                     styleValue, true);
-  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                       "Element::SetAttr(nsGkAtoms::style) failed");
-  return rv;
+  AutoElementAttrAPIWrapper elementWrapper(*this, *rootElement);
+  nsresult rv = elementWrapper.SetAttr(nsGkAtoms::style, styleValue, true);
+  if (NS_FAILED(rv)) {
+    NS_WARNING("AutoElementAttrAPIWrapper::SetAttr() failed");
+    return rv;
+  }
+  NS_WARNING_ASSERTION(
+      elementWrapper.IsExpectedResult(styleValue),
+      "Setting style attribute caused other mutations, but ignored");
+  return NS_OK;
 }
 
 Element* HTMLEditor::GetFocusedElement() const {
@@ -7362,10 +7130,12 @@ Element* HTMLEditor::ComputeEditingHostInternal(
     }
     if (Element* focusedElementInWindow = innerWindow->GetFocusedElement()) {
       if (focusedElementInWindow->ChromeOnlyAccess()) {
-        focusedElementInWindow =
-            Element::FromNodeOrNull(const_cast<nsIContent*>(
-                focusedElementInWindow
-                    ->GetChromeOnlyAccessSubtreeRootParent()));
+        focusedElementInWindow = Element::FromNodeOrNull(
+            // XXX Should we use
+            // nsIContent::FindFirstNonChromeOnlyAccessContent() instead of
+            // nsINode::GetClosestNativeAnonymousSubtreeRootParentOrHost()?
+            focusedElementInWindow
+                ->GetClosestNativeAnonymousSubtreeRootParentOrHost());
       }
       if (focusedElementInWindow) {
         return focusedElementInWindow->IsEditable() ? focusedElementInWindow
@@ -7433,7 +7203,7 @@ void HTMLEditor::NotifyEditingHostMaybeChanged() {
   }
 
   // Compute current editing host.
-  nsIContent* editingHost = ComputeEditingHost();
+  Element* const editingHost = ComputeEditingHost();
   if (NS_WARN_IF(!editingHost)) {
     return;
   }
@@ -7469,65 +7239,6 @@ EventTarget* HTMLEditor::GetDOMEventTarget() const {
     return win->GetParentTarget();
   }
   return nullptr;
-}
-
-bool HTMLEditor::ShouldReplaceRootElement() const {
-  if (!mRootElement) {
-    // If we don't know what is our root element, we should find our root.
-    return true;
-  }
-
-  // If we temporary set document root element to mRootElement, but there is
-  // body element now, we should replace the root element by the body element.
-  return mRootElement != GetBodyElement();
-}
-
-void HTMLEditor::NotifyRootChanged() {
-  MOZ_ASSERT(mPendingRootElementUpdatedRunner,
-             "HTMLEditor::NotifyRootChanged() should be called via a runner");
-  mPendingRootElementUpdatedRunner = nullptr;
-
-  nsCOMPtr<nsIMutationObserver> kungFuDeathGrip(this);
-
-  AutoEditActionDataSetter editActionData(*this, EditAction::eNotEditing);
-  if (NS_WARN_IF(!editActionData.CanHandle())) {
-    return;
-  }
-
-  RemoveEventListeners();
-  nsresult rv = InstallEventListeners();
-  if (NS_FAILED(rv)) {
-    NS_WARNING("HTMLEditor::InstallEventListeners() failed, but ignored");
-    return;
-  }
-
-  UpdateRootElement();
-
-  if (MOZ_LIKELY(mRootElement)) {
-    rv = MaybeCollapseSelectionAtFirstEditableNode(false);
-    if (NS_FAILED(rv)) {
-      NS_WARNING(
-          "HTMLEditor::MaybeCollapseSelectionAtFirstEditableNode(false) "
-          "failed, "
-          "but ignored");
-      return;
-    }
-
-    // When this editor has focus, we need to reset the selection limiter to
-    // new root.  Otherwise, that is going to be done when this gets focus.
-    nsCOMPtr<nsINode> node = GetFocusedNode();
-    if (node) {
-      DebugOnly<nsresult> rvIgnored = InitializeSelection(*node);
-      NS_WARNING_ASSERTION(
-          NS_SUCCEEDED(rvIgnored),
-          "EditorBase::InitializeSelection() failed, but ignored");
-    }
-
-    SyncRealTimeSpell();
-  }
-
-  RefPtr<Element> newRootElement(mRootElement);
-  IMEStateManager::OnUpdateHTMLEditorRootElement(*this, newRootElement);
 }
 
 Element* HTMLEditor::GetBodyElement() const {
@@ -7728,194 +7439,6 @@ already_AddRefed<Element> HTMLEditor::GetInputEventTargetElement() const {
     }
   }
   return nullptr;
-}
-
-nsresult HTMLEditor::OnModifyDocument(const DocumentModifiedEvent& aRunner) {
-  MOZ_ASSERT(mPendingDocumentModifiedRunner,
-             "HTMLEditor::OnModifyDocument() should be called via a runner");
-  MOZ_ASSERT(&aRunner == mPendingDocumentModifiedRunner);
-  mPendingDocumentModifiedRunner = nullptr;
-
-  Maybe<AutoEditActionDataSetter> editActionData;
-  if (!IsEditActionDataAvailable()) {
-    editActionData.emplace(*this,
-                           EditAction::eCreatePaddingBRElementForEmptyEditor);
-    if (NS_WARN_IF(!editActionData->CanHandle())) {
-      return NS_ERROR_NOT_AVAILABLE;
-    }
-  }
-
-  // EnsureNoPaddingBRElementForEmptyEditor() below may cause a flush, which
-  // could destroy the editor
-  nsAutoScriptBlockerSuppressNodeRemoved scriptBlocker;
-
-  {
-    // When this is called, there is no toplevel edit sub-action. Then,
-    // InsertNodeWithTransaction() or ReplaceTextWithTransaction() will set it.
-    // Then, OnEndHandlingTopLevelEditSubActionInternal() will call
-    // WhiteSpaceVisibilityKeeper::NormalizeVisibleWhiteSpacesAt() and may reset
-    // the hack here.  Therefore, we need to make it sure that
-    // OnEndHandlingTopLevelEditSubActionInternal() does nothing later.
-    IgnoredErrorResult error;
-    AutoEditSubActionNotifier topLevelEditSubAction(
-        *this, EditSubAction::eMaintainWhiteSpaceVisibility, eNone, error);
-    NS_WARNING_ASSERTION(!error.Failed(),
-                         "Failed to set the toplevel edit sub-action to "
-                         "maintain white-space visibility, but ignored");
-
-    // If user typed a white-space at end of a text node recently, we should try
-    // to make it keep visible even after mutations caused by the web apps
-    // because only we use U+0020 as trailing visible white-space with <br>.
-    // Therefore, web apps may not take care of the white-space visibility.
-    // FIXME: Once we do this, the transaction should be merged to the last
-    // transaction for making an undoing deletes the inserted text too.
-    if (mLastCollapsibleWhiteSpaceAppendedTextNode &&
-        MOZ_LIKELY(
-            mLastCollapsibleWhiteSpaceAppendedTextNode->IsInComposedDoc() &&
-            mLastCollapsibleWhiteSpaceAppendedTextNode->IsEditable() &&
-            mLastCollapsibleWhiteSpaceAppendedTextNode->TextDataLength())) {
-      const auto atLastChar = EditorRawDOMPointInText::AtEndOf(
-          *mLastCollapsibleWhiteSpaceAppendedTextNode);
-      if (MOZ_LIKELY(atLastChar.IsPreviousCharCollapsibleASCIISpace())) {
-        if (const RefPtr<Element> editingHost = ComputeEditingHostInternal(
-                mLastCollapsibleWhiteSpaceAppendedTextNode,
-                LimitInBodyElement::No)) {
-          Result<CreateLineBreakResult, nsresult> insertPaddingBRResultOrError =
-              InsertPaddingBRElementIfNeeded(atLastChar.To<EditorDOMPoint>(),
-                                             eNoStrip, *editingHost);
-          if (MOZ_UNLIKELY(insertPaddingBRResultOrError.isErr())) {
-            if (insertPaddingBRResultOrError.inspectErr() ==
-                NS_ERROR_EDITOR_DESTROYED) {
-              NS_WARNING(
-                  "HTMLEditor::InsertPaddingBRElementIfNeeded(nsIEditor::"
-                  "eNoStrip) destroyed the editor");
-              return insertPaddingBRResultOrError.unwrapErr();
-            }
-            NS_WARNING(
-                "HTMLEditor::InsertPaddingBRElementIfNeeded(nsIEditor::"
-                "eNoStrip) failed, but ignored");
-          } else {
-            // We should not update selection for the mutation to maintain the
-            // white-space visibility.
-            insertPaddingBRResultOrError.unwrap().IgnoreCaretPointSuggestion();
-          }
-        }
-      }
-    }
-
-    // If padding <br> element which made preceding collapsible ASCII
-    // white-space visible was removed by web app, we need to replace the
-    // white-space with an NBSP to make it keep visible until bug 503838 is
-    // fixed.
-    if (!aRunner.NewInvisibleWhiteSpacesRef().IsEmpty()) {
-      AutoSelectionRestorer restoreSelection(this);
-      bool doRestoreSelection = false;
-      for (const EditorDOMPointInText& atCollapsibleWhiteSpace :
-           aRunner.NewInvisibleWhiteSpacesRef()) {
-        if (!atCollapsibleWhiteSpace.IsInComposedDoc() ||
-            !atCollapsibleWhiteSpace.IsAtLastContent() ||
-            !HTMLEditUtils::IsSimplyEditableNode(
-                *atCollapsibleWhiteSpace.ContainerAs<Text>()) ||
-            !atCollapsibleWhiteSpace.IsCharCollapsibleASCIISpace()) {
-          continue;
-        }
-        const Element* const editingHost =
-            atCollapsibleWhiteSpace.ContainerAs<Text>()->GetEditingHost();
-        if (MOZ_UNLIKELY(!editingHost)) {
-          continue;
-        }
-        const WSScanResult nextThing =
-            WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-                editingHost,
-                atCollapsibleWhiteSpace.AfterContainer<EditorRawDOMPoint>(),
-                BlockInlineCheck::UseComputedDisplayStyle);
-        if (!nextThing.ReachedBlockBoundary()) {
-          continue;
-        }
-        Result<InsertTextResult, nsresult> replaceToNBSPResultOrError =
-            ReplaceTextWithTransaction(
-                MOZ_KnownLive(*atCollapsibleWhiteSpace.ContainerAs<Text>()),
-                atCollapsibleWhiteSpace.Offset(), 1u, u"\xA0"_ns);
-        if (MOZ_UNLIKELY(replaceToNBSPResultOrError.isErr())) {
-          NS_WARNING("HTMLEditor::ReplaceTextWithTransaction() failed");
-          continue;
-        }
-        doRestoreSelection = true;
-        replaceToNBSPResultOrError.unwrap().IgnoreCaretPointSuggestion();
-      }
-      if (!doRestoreSelection) {
-        restoreSelection.Abort();
-      }
-    }
-  }
-
-  // Delete our padding <br> element for empty editor, if we have one, since
-  // the document might not be empty any more.
-  nsresult rv = EnsureNoPaddingBRElementForEmptyEditor();
-  if (NS_WARN_IF(rv == NS_ERROR_EDITOR_DESTROYED)) {
-    return rv;
-  }
-  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                       "EditorBase::EnsureNoPaddingBRElementForEmptyEditor() "
-                       "failed, but ignored");
-
-  // Try to recreate the padding <br> element for empty editor if needed.
-  rv = MaybeCreatePaddingBRElementForEmptyEditor();
-  if (NS_WARN_IF(rv == NS_ERROR_EDITOR_DESTROYED)) {
-    return NS_ERROR_EDITOR_DESTROYED;
-  }
-  NS_WARNING_ASSERTION(
-      NS_SUCCEEDED(rv),
-      "EditorBase::MaybeCreatePaddingBRElementForEmptyEditor() failed");
-
-  return rv;
-}
-
-/*****************************************************************************
- * mozilla::HTMLEditor::DocumentModifiedEvent
- *****************************************************************************/
-
-void HTMLEditor::DocumentModifiedEvent::MaybeAppendNewInvisibleWhiteSpace(
-    const nsIContent* aContentWillBeRemoved) {
-  // If the web app deletes a padding `<br>` which is required for the previous
-  // collapsible white-space, we need to replace the collapsible white-space
-  // with an NBSP until bug 503838 gets fixed.  For here, we should just store
-  // the candidate white-space which becomes invisible.
-  // FIXME: This does not work well if a padding `<br>` is removed with its
-  // parent.
-  if (!aContentWillBeRemoved || !aContentWillBeRemoved->IsInComposedDoc() ||
-      !HTMLEditUtils::IsSimplyEditableNode(*aContentWillBeRemoved) ||
-      !aContentWillBeRemoved->IsHTMLElement(nsGkAtoms::br)) {
-    return;
-  }
-  const Element* const editingHost =
-      const_cast<nsIContent*>(aContentWillBeRemoved)->GetEditingHost();
-  if (MOZ_UNLIKELY(!editingHost)) {
-    return;
-  }
-  const WSScanResult nextThing =
-      WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-          editingHost, EditorRawDOMPoint::After(*aContentWillBeRemoved),
-          BlockInlineCheck::UseComputedDisplayStyle);
-  if (!nextThing.ReachedBlockBoundary()) {
-    return;
-  }
-  const WSScanResult previousThing =
-      WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-          editingHost, EditorRawDOMPoint(aContentWillBeRemoved),
-          BlockInlineCheck::UseComputedDisplayOutsideStyle);
-  if (!previousThing.ContentIsText() || !previousThing.IsContentEditable()) {
-    return;
-  }
-  const auto atCollapsibleWhiteSpace =
-      previousThing.PointAtReachedContent<EditorRawDOMPoint>();
-  MOZ_ASSERT(atCollapsibleWhiteSpace.IsAtLastContent());
-  if (!atCollapsibleWhiteSpace.IsCharCollapsibleASCIISpace()) {
-    return;
-  }
-  mNewInvisibleWhiteSpaces.AppendElement(
-      EditorDOMPointInText(atCollapsibleWhiteSpace.ContainerAs<Text>(),
-                           atCollapsibleWhiteSpace.Offset()));
 }
 
 }  // namespace mozilla

@@ -4,19 +4,19 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "mozilla/StaticPtr.h"
-#include "mozilla/ipc/BackgroundParent.h"
-#include "mozilla/jni/GeckoBundleUtils.h"
-
 #include "AndroidWebAuthnService.h"
+
 #include "JavaBuiltins.h"
 #include "JavaExceptions.h"
-#include "WebAuthnPromiseHolder.h"
 #include "WebAuthnEnumStrings.h"
+#include "WebAuthnPromiseHolder.h"
 #include "WebAuthnResult.h"
 #include "mozilla/StaticPrefs_security.h"
+#include "mozilla/StaticPtr.h"
+#include "mozilla/ipc/BackgroundParent.h"
 #include "mozilla/java/WebAuthnTokenManagerWrappers.h"
 #include "mozilla/jni/Conversions.h"
+#include "mozilla/jni/GeckoBundleUtils.h"
 
 namespace mozilla {
 namespace jni {
@@ -158,15 +158,11 @@ AndroidWebAuthnService::MakeCredential(uint64_t aTransactionId,
         // Unfortunately, GMS's FIDO2 API has no option for Passkey. If using
         // residentKey, credential will be synced with Passkey via Google
         // account or credential provider service. So this is experimental.
-        Maybe<bool> credPropsResponse;
         if (requestedCredProps &&
             StaticPrefs::
                 security_webauthn_webauthn_enable_android_fido2_residentkey()) {
           GECKOBUNDLE_PUT(authSelBundle, "residentKey",
                           jni::StringParam(residentKey));
-          bool residentKeyRequired = residentKey.EqualsLiteral(
-              MOZ_WEBAUTHN_RESIDENT_KEY_REQUIREMENT_REQUIRED);
-          credPropsResponse = Some(residentKeyRequired);
         }
 
         nsString userVerification;
@@ -196,6 +192,9 @@ AndroidWebAuthnService::MakeCredential(uint64_t aTransactionId,
         GECKOBUNDLE_FINISH(authSelBundle);
 
         GECKOBUNDLE_START(extensionsBundle);
+        GECKOBUNDLE_PUT(extensionsBundle, "credProps",
+                        requestedCredProps ? java::sdk::Boolean::TRUE()
+                                           : java::sdk::Boolean::FALSE());
         GECKOBUNDLE_FINISH(extensionsBundle);
 
         auto result = java::WebAuthnTokenManager::WebAuthnMakeCredential(
@@ -208,11 +207,7 @@ AndroidWebAuthnService::MakeCredential(uint64_t aTransactionId,
                    true>::FromGeckoResult(geckoResult)
             ->Then(
                 GetCurrentSerialEventTarget(), __func__,
-                [aPromise, credPropsResponse = std::move(credPropsResponse)](
-                    RefPtr<WebAuthnRegisterResult>&& aValue) {
-                  if (credPropsResponse.isSome()) {
-                    Unused << aValue->SetCredPropsRk(credPropsResponse.ref());
-                  }
+                [aPromise](RefPtr<WebAuthnRegisterResult>&& aValue) {
                   aPromise->Resolve(aValue);
                 },
                 [aPromise](AndroidWebAuthnError&& aValue) {
@@ -296,8 +291,10 @@ AndroidWebAuthnService::GetAssertion(uint64_t aTransactionId,
         GECKOBUNDLE_PUT(assertionBundle, "timeout",
                         java::sdk::Double::New(timeout));
 
-        // User Verification Requirement is not currently used in the
-        // Android FIDO API.
+        nsString userVerification;
+        Unused << aArgs->GetUserVerification(userVerification);
+        GECKOBUNDLE_PUT(assertionBundle, "userVerification",
+                        jni::StringParam(userVerification));
 
         GECKOBUNDLE_FINISH(assertionBundle);
 
@@ -395,49 +392,51 @@ AndroidWebAuthnService::SelectionCallback(uint64_t aTransactionId,
 
 NS_IMETHODIMP
 AndroidWebAuthnService::AddVirtualAuthenticator(
-    const nsACString& protocol, const nsACString& transport,
-    bool hasResidentKey, bool hasUserVerification, bool isUserConsenting,
-    bool isUserVerified, uint64_t* _retval) {
+    const nsACString& aProtocol, const nsACString& aTransport,
+    bool aHasResidentKey, bool aHasUserVerification, bool aIsUserConsenting,
+    bool aIsUserVerified, nsACString& aRetval) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
-AndroidWebAuthnService::RemoveVirtualAuthenticator(uint64_t authenticatorId) {
+AndroidWebAuthnService::RemoveVirtualAuthenticator(
+    const nsACString& aAuthenticatorId) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
-AndroidWebAuthnService::AddCredential(uint64_t authenticatorId,
-                                      const nsACString& credentialId,
-                                      bool isResidentCredential,
-                                      const nsACString& rpId,
-                                      const nsACString& privateKey,
-                                      const nsACString& userHandle,
-                                      uint32_t signCount) {
+AndroidWebAuthnService::AddCredential(const nsACString& aAuthenticatorId,
+                                      const nsACString& aCredentialId,
+                                      bool aIsResidentCredential,
+                                      const nsACString& aRpId,
+                                      const nsACString& aPrivateKey,
+                                      const nsACString& aUserHandle,
+                                      uint32_t aSignCount) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
 AndroidWebAuthnService::GetCredentials(
-    uint64_t authenticatorId,
-    nsTArray<RefPtr<nsICredentialParameters>>& _retval) {
+    const nsACString& aAuthenticatorId,
+    nsTArray<RefPtr<nsICredentialParameters>>& _aRetval) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
-AndroidWebAuthnService::RemoveCredential(uint64_t authenticatorId,
-                                         const nsACString& credentialId) {
+AndroidWebAuthnService::RemoveCredential(const nsACString& aAuthenticatorId,
+                                         const nsACString& aCredentialId) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
-AndroidWebAuthnService::RemoveAllCredentials(uint64_t authenticatorId) {
+AndroidWebAuthnService::RemoveAllCredentials(
+    const nsACString& aAuthenticatorId) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
 NS_IMETHODIMP
-AndroidWebAuthnService::SetUserVerified(uint64_t authenticatorId,
-                                        bool isUserVerified) {
+AndroidWebAuthnService::SetUserVerified(const nsACString& aAuthenticatorId,
+                                        bool aIsUserVerified) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 
@@ -445,7 +444,7 @@ NS_IMETHODIMP
 AndroidWebAuthnService::Listen() { return NS_ERROR_NOT_IMPLEMENTED; }
 
 NS_IMETHODIMP
-AndroidWebAuthnService::RunCommand(const nsACString& cmd) {
+AndroidWebAuthnService::RunCommand(const nsACString& aCmd) {
   return NS_ERROR_NOT_IMPLEMENTED;
 }
 

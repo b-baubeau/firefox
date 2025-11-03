@@ -6,22 +6,22 @@
 
 #include "nsMathMLmencloseFrame.h"
 
+#include <algorithm>
+
 #include "gfx2DGlue.h"
+#include "gfxContext.h"
 #include "gfxUtils.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/Element.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/StaticPrefs_mathml.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/Element.h"
 #include "mozilla/gfx/2D.h"
 #include "mozilla/gfx/PathHelpers.h"
+#include "nsDisplayList.h"
 #include "nsLayoutUtils.h"
+#include "nsMathMLChar.h"
 #include "nsPresContext.h"
 #include "nsWhitespaceTokenizer.h"
-
-#include "nsDisplayList.h"
-#include "gfxContext.h"
-#include "nsMathMLChar.h"
-#include <algorithm>
 
 using namespace mozilla;
 using namespace mozilla::gfx;
@@ -148,7 +148,7 @@ void nsMathMLmencloseFrame::InitNotations() {
 
   nsAutoString value;
 
-  if (mContent->AsElement()->GetAttr(nsGkAtoms::notation_, value)) {
+  if (mContent->AsElement()->GetAttr(nsGkAtoms::notation, value)) {
     // parse the notation attribute
     nsWhitespaceTokenizer tokenizer(value);
 
@@ -595,8 +595,8 @@ nscoord nsMathMLmencloseFrame::FixInterFrameSpacing(
 
 nsresult nsMathMLmencloseFrame::AttributeChanged(int32_t aNameSpaceID,
                                                  nsAtom* aAttribute,
-                                                 int32_t aModType) {
-  if (aNameSpaceID == kNameSpaceID_None && aAttribute == nsGkAtoms::notation_) {
+                                                 AttrModType aModType) {
+  if (aNameSpaceID == kNameSpaceID_None && aAttribute == nsGkAtoms::notation) {
     InitNotations();
     PresShell()->FrameNeedsReflow(this, IntrinsicDirty::FrameAndAncestors,
                                   NS_FRAME_IS_DIRTY);

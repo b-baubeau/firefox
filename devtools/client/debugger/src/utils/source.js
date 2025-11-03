@@ -18,8 +18,7 @@ import { getRelativePath } from "../utils/sources-tree/utils";
 import { endTruncateStr } from "./utils";
 import { truncateMiddleText } from "../utils/text";
 import { memoizeLast } from "../utils/memoizeLast";
-import { renderWasmText } from "./wasm";
-import { toEditorLine } from "./editor/index";
+import { toWasmSourceLine, getEditor } from "./editor/index";
 export { isMinified } from "./isMinified";
 
 import { isFulfilled } from "./async-value";
@@ -162,14 +161,6 @@ export function isJavaScript(source, content) {
   );
 }
 
-/**
- * @memberof utils/source
- * @static
- */
-export function isPretty(source) {
-  return isPrettyURL(source.url);
-}
-
 export function isPrettyURL(url) {
   return url ? url.endsWith(":formatted") : false;
 }
@@ -297,27 +288,6 @@ export function getFileURL(source, truncate = true) {
   return resolveFileURL(url, getUnicodeUrl, truncate);
 }
 
-/**
- * Returns amount of lines in the source. If source is a WebAssembly binary,
- * the function returns amount of bytes.
- */
-export function getSourceLineCount(content) {
-  if (content.type === "wasm") {
-    const { binary } = content.value;
-    return binary.length;
-  }
-
-  let count = 0;
-
-  for (let i = 0; i < content.value.length; ++i) {
-    if (content.value[i] === "\n") {
-      ++count;
-    }
-  }
-
-  return count + 1;
-}
-
 function getNthLine(str, lineNum) {
   let startIndex = -1;
 
@@ -346,9 +316,9 @@ export const getLineText = memoizeLast((sourceId, asyncContent, line) => {
   const content = asyncContent.value;
 
   if (content.type === "wasm") {
-    const editorLine = toEditorLine(sourceId, line);
-    const lines = renderWasmText(sourceId, content);
-    return lines[editorLine] || "";
+    const editor = getEditor();
+    const lines = editor.renderWasmText(content);
+    return lines[toWasmSourceLine(line)] || "";
   }
 
   const lineText = getNthLine(content.value, line - 1);
@@ -369,29 +339,16 @@ export function getTextAtPosition(sourceId, asyncContent, location) {
  *        The reducer source object.
  * @param {Boolean} isBlackBoxed
  *        To be set to true, when the given source is blackboxed.
- * @param {Boolean} hasPrettyTab
- *        To be set to true, if the given source isn't the pretty printed one,
  *        but another tab for that source is opened pretty printed.
  * @return String
  *        The classname to use.
  */
-export function getSourceClassnames(
-  source,
-  isBlackBoxed,
-  hasPrettyTab = false
-) {
+export function getSourceClassnames(source, isBlackBoxed) {
   // Conditionals should be ordered by priority of icon!
   const defaultClassName = "file";
 
   if (!source || !source.url) {
     return defaultClassName;
-  }
-
-  // In the SourceTree, we don't show the pretty printed sources,
-  // but still want to show the pretty print icon when a pretty printed tab
-  // for the current source is opened.
-  if (isPretty(source) || hasPrettyTab) {
-    return "prettyPrint";
   }
 
   if (isBlackBoxed) {

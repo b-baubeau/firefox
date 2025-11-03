@@ -4,8 +4,6 @@
 
 package mozilla.components.lib.crash
 
-import android.app.ActivityOptions
-import android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -33,7 +31,6 @@ import mozilla.components.lib.crash.service.CrashReporterService
 import mozilla.components.lib.crash.service.CrashTelemetryService
 import mozilla.components.lib.crash.service.SendCrashReportService
 import mozilla.components.lib.crash.service.SendCrashTelemetryService
-import mozilla.components.support.base.android.NotificationsDelegate
 import mozilla.components.support.base.log.logger.Logger
 
 /**
@@ -63,9 +60,9 @@ private class BreadcrumbList(val maxBreadCrumbs: Int) {
  * in on nightly was unexpectedly high. In order to avoid an unmanageable volume when we turned the
  * feature on in the Release channel, we decided to only send crashes that were as new as the feature
  * itself.
- * This timestamp is equivalent to October 28th, 2024 00:00:00 GMT
+ * This timestamp is equivalent to Mon Aug 18 2025 00:00:00 GMT+0000
  */
-private const val START_OF_134_NIGHTLY_TIMESTAMP = 1730073600000L
+private const val START_OF_144_NIGHTLY_TIMESTAMP = 1755475200000L
 
 /**
  *
@@ -105,7 +102,6 @@ class CrashReporter internal constructor(
     private val nonFatalCrashIntent: PendingIntent? = null,
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO),
     private val maxBreadCrumbs: Int = 30,
-    private val notificationsDelegate: NotificationsDelegate,
     private val runtimeTagProviders: List<RuntimeTagProvider> = emptyList(),
     databaseProvider: () -> CrashDatabase,
     private val useLegacyReporting: Boolean = true,
@@ -121,7 +117,6 @@ class CrashReporter internal constructor(
         nonFatalCrashIntent: PendingIntent? = null,
         scope: CoroutineScope = CoroutineScope(Dispatchers.IO),
         maxBreadCrumbs: Int = 30,
-        notificationsDelegate: NotificationsDelegate,
         runtimeTagProviders: List<RuntimeTagProvider> = emptyList(),
         useLegacyReporting: Boolean = true,
     ) : this(
@@ -133,7 +128,6 @@ class CrashReporter internal constructor(
         nonFatalCrashIntent = nonFatalCrashIntent,
         scope = scope,
         maxBreadCrumbs = maxBreadCrumbs,
-        notificationsDelegate = notificationsDelegate,
         runtimeTagProviders = runtimeTagProviders,
         databaseProvider = { CrashDatabase.get(context) },
         useLegacyReporting = useLegacyReporting,
@@ -160,7 +154,10 @@ class CrashReporter internal constructor(
     /**
      * Install this [CrashReporter] instance. At this point the component will be setup to collect crash reports.
      */
-    fun install(applicationContext: Context): CrashReporter {
+    fun install(
+        applicationContext: Context,
+        handleCaughtExceptionSideEffects: (() -> Unit)? = null,
+    ): CrashReporter {
         instance = this
 
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
@@ -168,6 +165,7 @@ class CrashReporter internal constructor(
             context = applicationContext,
             crashReporter = this,
             defaultExceptionHandler = defaultHandler,
+            handleCaughtException = handleCaughtExceptionSideEffects,
         )
         Thread.setDefaultUncaughtExceptionHandler(handler)
 
@@ -180,7 +178,7 @@ class CrashReporter internal constructor(
      * @param timestampMillis Timestamp in milliseconds to retrieve reports after. Defaults to the start
      * of the Fenix 134 cycle when this feature went live.
      */
-    suspend fun hasUnsentCrashReportsSince(timestampMillis: Long = START_OF_134_NIGHTLY_TIMESTAMP): Boolean {
+    suspend fun hasUnsentCrashReportsSince(timestampMillis: Long = START_OF_144_NIGHTLY_TIMESTAMP): Boolean {
         return database.crashDao().numberOfUnsentCrashesSince(timestampMillis) > 0
     }
 
@@ -191,8 +189,18 @@ class CrashReporter internal constructor(
      * @param timestampMillis Timestamp in milliseconds to retrieve reports after. Defaults to the start
      * of the Fenix 134 cycle when this feature went live.
      */
-    suspend fun unsentCrashReportsSince(timestampMillis: Long = START_OF_134_NIGHTLY_TIMESTAMP): List<Crash> {
+    suspend fun unsentCrashReportsSince(timestampMillis: Long = START_OF_144_NIGHTLY_TIMESTAMP): List<Crash> {
         return database.crashDao().getCrashesWithoutReportsSince(timestampMillis)
+            .map { it.toCrash() }
+    }
+
+    /**
+     * Fetches specific crash reports that are identified by they ID.
+     *
+     * @param crashIDs The list of strings representing the crash IDs to find.
+     */
+    suspend fun findCrashReports(crashIDs: Array<String>): List<Crash> {
+        return database.crashDao().getCrashesFromID(crashIDs)
             .map { it.toCrash() }
     }
 
@@ -335,9 +343,6 @@ class CrashReporter internal constructor(
             val onFinished = null
             val handler = null
             val requiredPermission = null
-            val activityOptions = ActivityOptions.makeBasic()
-            activityOptions.pendingIntentBackgroundActivityStartMode =
-                MODE_BACKGROUND_ACTIVITY_START_ALLOWED
 
             nonFatalCrashIntent?.send(
                 context,
@@ -346,7 +351,6 @@ class CrashReporter internal constructor(
                 onFinished,
                 handler,
                 requiredPermission,
-                activityOptions.toBundle(),
             )
         } else {
             nonFatalCrashIntent?.send(context, 0, additionalIntent)
@@ -373,7 +377,7 @@ class CrashReporter internal constructor(
 
     @VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
     internal fun showNotification(context: Context, crash: Crash) {
-        val notification = CrashNotification(context, crash, promptConfiguration, notificationsDelegate)
+        val notification = CrashNotification(context, crash, promptConfiguration)
         notification.show()
     }
 
@@ -402,7 +406,8 @@ class CrashReporter internal constructor(
             // and can notify the app. Background child process crashes will be recovered from
             // automatically, and main process crashes cannot be recovered from, so we do not
             // send the intent for those.
-            crash is Crash.NativeCodeCrash && crash.processType == Crash.NativeCodeCrash.PROCESS_TYPE_FOREGROUND_CHILD
+            crash is Crash.NativeCodeCrash &&
+                crash.processVisibility == Crash.NativeCodeCrash.PROCESS_VISIBILITY_FOREGROUND_CHILD
         }
     }
 
@@ -434,10 +439,12 @@ class CrashReporter internal constructor(
         internal val appName: String = "App",
         internal val organizationName: String = "Mozilla",
         internal val message: String? = null,
-        @StyleRes internal val theme: Int = R.style.Theme_Mozac_CrashReporter,
+        @param:StyleRes internal val theme: Int = R.style.Theme_Mozac_CrashReporter,
     )
 
     companion object {
+        const val RELEASE_RUNTIME_TAG = "release"
+
         @Volatile
         private var instance: CrashReporter? = null
 

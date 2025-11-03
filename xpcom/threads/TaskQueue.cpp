@@ -82,8 +82,13 @@ TaskQueue::~TaskQueue() {
 
 NS_IMPL_ADDREF_INHERITED(TaskQueue, SupportsThreadSafeWeakPtr<TaskQueue>)
 NS_IMPL_RELEASE_INHERITED(TaskQueue, SupportsThreadSafeWeakPtr<TaskQueue>)
-NS_IMPL_QUERY_INTERFACE(TaskQueue, nsIDirectTaskDispatcher,
-                        nsISerialEventTarget, nsIEventTarget)
+
+NS_INTERFACE_MAP_BEGIN(TaskQueue)
+  NS_INTERFACE_MAP_ENTRY(nsIDirectTaskDispatcher)
+  NS_INTERFACE_MAP_ENTRY(nsISerialEventTarget)
+  NS_INTERFACE_MAP_ENTRY(nsIEventTarget)
+  NS_INTERFACE_MAP_ENTRY_CONCRETE(TaskQueue)
+NS_INTERFACE_MAP_END
 
 TaskDispatcher& TaskQueue::TailDispatcher() {
   MOZ_ASSERT(IsCurrentThreadIn());
@@ -94,7 +99,8 @@ TaskDispatcher& TaskQueue::TailDispatcher() {
 // Note aRunnable is passed by ref to support conditional ownership transfer.
 // See Dispatch() in TaskQueue.h for more details.
 nsresult TaskQueue::DispatchLocked(nsCOMPtr<nsIRunnable>& aRunnable,
-                                   uint32_t aFlags, DispatchReason aReason) {
+                                   DispatchFlags aFlags,
+                                   DispatchReason aReason) {
   mQueueMonitor.AssertCurrentThreadOwns();
 
   // Continue to allow dispatches after shutdown until the last message has been
@@ -107,14 +113,11 @@ nsresult TaskQueue::DispatchLocked(nsCOMPtr<nsIRunnable>& aRunnable,
   if (aReason != TailDispatch && (currentThread = GetCurrent()) &&
       RequiresTailDispatch(currentThread) &&
       currentThread->IsTailDispatcherAvailable()) {
-    MOZ_ASSERT(aFlags == NS_DISPATCH_NORMAL,
-               "Tail dispatch doesn't support flags");
     return currentThread->TailDispatcher().AddTask(this, aRunnable.forget());
   }
 
-  profiler_add_marker("TaskQueue::DispatchLocked",
-                      baseprofiler::category::OTHER, MarkerTiming::InstantNow(),
-                      FlowMarker{}, Flow::FromPointer(aRunnable.get()));
+  PROFILER_MARKER("TaskQueue::DispatchLocked", OTHER, {}, FlowMarker,
+                  Flow::FromPointer(aRunnable.get()));
   LogRunnable::LogDispatch(aRunnable);
   mTasks.Push({std::move(aRunnable), aFlags});
 
@@ -122,7 +125,8 @@ nsresult TaskQueue::DispatchLocked(nsCOMPtr<nsIRunnable>& aRunnable,
     return NS_OK;
   }
   RefPtr<nsIRunnable> runner(new Runner(this));
-  nsresult rv = mTarget->Dispatch(runner.forget(), aFlags);
+  nsresult rv =
+      mTarget->Dispatch(runner.forget(), aFlags | NS_DISPATCH_FALLIBLE);
   if (NS_FAILED(rv)) {
     NS_WARNING("Failed to dispatch runnable to run TaskQueue");
     return rv;
@@ -218,6 +222,7 @@ void TaskQueue::MaybeResolveShutdown() {
     // Disconnect from our target as we won't try to dispatch any more events.
     mTrackerEntry = nullptr;
     mTarget = nullptr;
+    mObserver = nullptr;
   }
 }
 
@@ -231,8 +236,15 @@ bool TaskQueue::IsCurrentThreadIn() const {
   return in;
 }
 
+void TaskQueue::SetObserver(Observer* aObserver) {
+  MonitorAutoLock mon(mQueueMonitor);
+  MOZ_ASSERT_IF(aObserver, !mObserver);
+  mObserver = std::move(aObserver);
+}
+
 nsresult TaskQueue::Runner::Run() {
   TaskStruct event;
+  RefPtr<Observer> observer;
   {
     MonitorAutoLock mon(mQueue->mQueueMonitor);
     MOZ_ASSERT(mQueue->mIsRunning);
@@ -243,6 +255,7 @@ nsresult TaskQueue::Runner::Run() {
       return NS_OK;
     }
     event = mQueue->mTasks.Pop();
+    observer = mQueue->mObserver;
   }
   MOZ_ASSERT(event.event);
 
@@ -252,8 +265,7 @@ nsresult TaskQueue::Runner::Run() {
   // designed to be threadsafe, it will be, provided we're only calling it
   // in this task queue.
   {
-    AutoTaskGuard g(mQueue);
-    SerialEventTargetGuard tg(mQueue);
+    AutoTaskGuard g(mQueue, observer);
     {
       LogRunnable::Run log(event.event);
 
@@ -288,8 +300,9 @@ nsresult TaskQueue::Runner::Run() {
   nsresult rv;
   {
     MonitorAutoLock mon(mQueue->mQueueMonitor);
-    rv = mQueue->mTarget->Dispatch(
-        this, mQueue->mTasks.FirstElement().flags | NS_DISPATCH_AT_END);
+    rv = mQueue->mTarget->Dispatch(this, mQueue->mTasks.FirstElement().flags |
+                                             NS_DISPATCH_AT_END |
+                                             NS_DISPATCH_FALLIBLE);
   }
   if (NS_FAILED(rv)) {
     // Failed to dispatch, shutdown!

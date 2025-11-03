@@ -15,11 +15,10 @@ ChromeUtils.defineESModuleGetters(lazy, {
   BrowserUIUtils: "resource:///modules/BrowserUIUtils.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
   ExperimentAPI: "resource://nimbus/ExperimentAPI.sys.mjs",
-  ExperimentFakes: "resource://testing-common/NimbusTestUtils.sys.mjs",
-  ExperimentManager: "resource://nimbus/lib/ExperimentManager.sys.mjs",
   FormHistoryTestUtils:
     "resource://testing-common/FormHistoryTestUtils.sys.mjs",
   NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
+  NimbusTestUtils: "resource://testing-common/NimbusTestUtils.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   TestUtils: "resource://testing-common/TestUtils.sys.mjs",
   UrlbarController: "resource:///modules/UrlbarController.sys.mjs",
@@ -30,11 +29,11 @@ ChromeUtils.defineESModuleGetters(lazy, {
 
 export var UrlbarTestUtils = {
   /**
-   * This maps the categories used by the FX_URLBAR_SELECTED_RESULT_METHOD and
-   * FX_SEARCHBAR_SELECTED_RESULT_METHOD histograms to their indexes in the
-   * `labels` array.  This only needs to be used by tests that need to map from
-   * category names to indexes in histogram snapshots.  Actual app code can use
-   * these category names directly when they add to a histogram.
+   * This maps the categories used by the FX_SEARCHBAR_SELECTED_RESULT_METHOD
+   * histogram to its indexes in the `labels` array. This only needs to be
+   * used by tests that need to map from category names to indexes in histogram
+   * snapshots. Actual app code can use these category names directly when
+   * they add to a histogram.
    */
   SELECTED_RESULT_METHODS: {
     enter: 0,
@@ -85,7 +84,6 @@ export var UrlbarTestUtils = {
    * Waits to a search to be complete.
    *
    * @param {object} win The window containing the urlbar
-   * @returns {Promise} Resolved when done.
    */
   async promiseSearchComplete(win) {
     let waitForQuery = () => {
@@ -93,6 +91,7 @@ export var UrlbarTestUtils = {
         () => win.gURLBar.lastQueryContextPromise
       );
     };
+    /** @type {UrlbarQueryContext} */
     let context = await waitForQuery();
     if (win.gURLBar.searchMode) {
       // Search mode may start a second query.
@@ -142,7 +141,7 @@ export var UrlbarTestUtils = {
     selectionStart = -1,
     selectionEnd = -1,
     reopenOnBlur = true,
-  } = {}) {
+  }) {
     if (this.SimpleTest) {
       await this.SimpleTest.promiseFocus(window);
     } else {
@@ -200,7 +199,7 @@ export var UrlbarTestUtils = {
    *
    * @param {object} win The window containing the urlbar
    * @param {number} index The index to look for
-   * @returns {HtmlElement|XulElement} the result's element.
+   * @throws {Error} When the index exceeds the number of available results
    */
   async waitForAutocompleteResultAt(win, index) {
     // TODO Bug 1530338: Quantum Bar doesn't yet implement lazy results replacement.
@@ -228,7 +227,7 @@ export var UrlbarTestUtils = {
    * @param {object} win The window containing the urlbar
    * @param {string} buttonName The name of the button, e.g. "menu", "0", etc.
    * @param {number} resultIndex The index of the result
-   * @returns {HtmlElement} The button
+   * @returns {HTMLSpanElement} The button
    */
   getButtonForResultIndex(win, buttonName, resultIndex) {
     return this.getRowAt(win, resultIndex).querySelector(
@@ -272,7 +271,11 @@ export var UrlbarTestUtils = {
     } = {}
   ) {
     this.Assert?.ok(win.gURLBar.view.isOpen, "view should be open");
-    let menuButton = this.getButtonForResultIndex(win, "menu", resultIndex);
+    let menuButton = this.getButtonForResultIndex(
+      win,
+      "result-menu",
+      resultIndex
+    );
     this.Assert?.ok(
       menuButton,
       `found the menu button at result index ${resultIndex}`
@@ -325,20 +328,20 @@ export var UrlbarTestUtils = {
    *   The options object.
    * @param {object} options.window
    *   The window containing the urlbar.
-   * @param {string} options.accesskey
+   * @param {string} [options.accesskey]
    *   The access key of the menu item to return.
-   * @param {string} options.command
+   * @param {string} [options.command]
    *   The command name of the menu item to return.
-   * @param {number} options.resultIndex
+   * @param {number} [options.resultIndex]
    *   The index of the result. Defaults to the current selected index.
-   * @param {boolean} options.openByMouse
+   * @param {boolean} [options.openByMouse]
    *   Whether to open the menu by mouse or keyboard.
-   * @param {Array} options.submenuSelectors
+   * @param {Array} [options.submenuSelectors]
    *   If the command is in the top-level result menu, leave this as an empty
    *   array. If it's in a submenu, set this to an array where each element i is
    *   a selector that can be used to get the i'th menu item that opens a
    *   submenu.
-   * @returns {DOMElement}
+   * @returns {Promise<XULElement>}
    *   Returns the menu item element.
    */
   async openResultMenuAndGetItem({
@@ -462,9 +465,9 @@ export var UrlbarTestUtils = {
    *   submenu, and the last element is the command name.
    * @param {object} options
    *   The options object.
-   * @param {number} options.resultIndex
+   * @param {number} [options.resultIndex]
    *   The index of the result. Defaults to the current selected index.
-   * @param {boolean} options.openByMouse
+   * @param {boolean} [options.openByMouse]
    *   Whether to open the menu by mouse or keyboard.
    */
   async openResultMenuAndClickItem(
@@ -527,7 +530,7 @@ export var UrlbarTestUtils = {
    *
    * @param {object} win The window containing the urlbar
    * @param {number} index The index to look for
-   * @returns {object} An object with numerous properties describing the result.
+   * @returns {Promise<object>} An object with numerous properties describing the result.
    */
   async getDetailsOfResultAt(win, index) {
     let element = await this.waitForAutocompleteResultAt(win, index);
@@ -641,12 +644,18 @@ export var UrlbarTestUtils = {
    * Selects the element at the index specified.
    *
    * @param {object} win The window containing the urlbar.
-   * @param {index} index The index to select.
+   * @param {number} index The index to select.
    */
   setSelectedRowIndex(win, index) {
     win.gURLBar.view.selectedRowIndex = index;
   },
 
+  /**
+   * Gets the results container div for the address bar.
+   *
+   * @param {Window} win
+   * @returns {HTMLDivElement}
+   */
   getResultsContainer(win) {
     return win.gURLBar.view.panel.querySelector(".urlbarView-results");
   },
@@ -665,8 +674,10 @@ export var UrlbarTestUtils = {
   /**
    * Ensures at least one search suggestion is present.
    *
-   * @param {object} win The window containing the urlbar
-   * @returns {boolean} whether at least one search suggestion is present.
+   * @param {Window} win The window containing the urlbar
+   * @returns {Promise<number>}
+   *   The index of the first suggestion
+   * @throws {Error} When the index exceeds the number of available results
    */
   promiseSuggestionsPresent(win) {
     // TODO Bug 1530338: Quantum Bar doesn't yet implement lazy results replacement. When
@@ -719,9 +730,9 @@ export var UrlbarTestUtils = {
     }
     this.info("Waiting for the urlbar view to open");
     await new Promise(resolve => {
-      win.gURLBar.controller.addQueryListener({
+      win.gURLBar.controller.addListener({
         onViewOpen() {
-          win.gURLBar.controller.removeQueryListener(this);
+          win.gURLBar.controller.removeListener(this);
           resolve();
         },
       });
@@ -743,9 +754,9 @@ export var UrlbarTestUtils = {
         resolve();
         return;
       }
-      win.gURLBar.controller.addQueryListener({
+      win.gURLBar.controller.addListener({
         onViewClose() {
-          win.gURLBar.controller.removeQueryListener(this);
+          win.gURLBar.controller.removeListener(this);
           resolve();
         },
       });
@@ -766,7 +777,7 @@ export var UrlbarTestUtils = {
   /**
    * Open the input field context menu and run a task on it.
    *
-   * @param {nsIWindow} win the current window
+   * @param {Window} win the current window
    * @param {Function} task a task function to run, gets the contextmenu popup
    *        as argument.
    */
@@ -844,9 +855,20 @@ export var UrlbarTestUtils = {
         "browser.urlbar.placeholderName" +
         (lazy.PrivateBrowsingUtils.isWindowPrivate(window) ? ".private" : "");
       let engineName = Services.prefs.getStringPref(prefName, "");
-      let expectedPlaceholder = engineName
-        ? { id: "urlbar-placeholder-with-name", args: { name: engineName } }
-        : { id: "urlbar-placeholder", args: null };
+      let keywordEnabled = Services.prefs.getBoolPref("keyword.enabled");
+
+      let expectedPlaceholder;
+      if (keywordEnabled && engineName) {
+        expectedPlaceholder = {
+          id: "urlbar-placeholder-with-name",
+          args: { name: engineName },
+        };
+      } else if (keywordEnabled && !engineName) {
+        expectedPlaceholder = { id: "urlbar-placeholder" };
+      } else {
+        expectedPlaceholder = { id: "urlbar-placeholder-keyword-disabled" };
+      }
+
       await lazy.BrowserTestUtils.waitForCondition(() => {
         let l10nAttributes = window.document.l10n.getAttributes(
           window.gURLBar.inputField
@@ -918,23 +940,20 @@ export var UrlbarTestUtils = {
       this.Assert.ok(false, "Unexpected searchMode");
     }
 
-    for (let element of [
-      window.gURLBar._searchModeIndicatorTitle,
-      window.gURLBar._searchModeLabel,
-    ]) {
-      if (expectedTextContent) {
-        this.Assert.equal(
-          element.textContent,
-          expectedTextContent,
-          "Expected textContent"
-        );
-      }
-      this.Assert.deepEqual(
-        window.document.l10n.getAttributes(element),
-        expectedL10n,
-        "Expected l10n"
+    if (expectedTextContent) {
+      this.Assert.equal(
+        window.gURLBar._searchModeIndicatorTitle.textContent,
+        expectedTextContent,
+        "Expected textContent"
       );
     }
+    this.Assert.deepEqual(
+      window.document.l10n.getAttributes(
+        window.gURLBar._searchModeIndicatorTitle
+      ),
+      expectedL10n,
+      "Expected l10n"
+    );
 
     // Check the input's placeholder.
     let expectedPlaceholderL10n;
@@ -1104,9 +1123,9 @@ export var UrlbarTestUtils = {
    *   The window to operate on.
    * @param {object} options
    *   Options object
-   * @param {boolean} options.backspace
+   * @param {boolean} [options.backspace]
    *   Exits search mode by backspacing at the beginning of the search string.
-   * @param {boolean} options.clickClose
+   * @param {boolean} [options.clickClose]
    *   Exits search mode by clicking the close button on the search mode
    *   indicator.
    * @param {boolean} [options.waitForSearch]
@@ -1214,6 +1233,7 @@ export var UrlbarTestUtils = {
       Object.assign(
         {
           input: {
+            isAddressbar: true,
             isPrivate: false,
             onFirstResult() {
               return false;
@@ -1248,16 +1268,13 @@ export var UrlbarTestUtils = {
   /**
    * Enrolls in a mock Nimbus feature.
    *
-   * If you call UrlbarPrefs.updateFirefoxSuggestScenario() from an xpcshell
-   * test, you must call this first to intialize the Nimbus urlbar feature.
-   *
    * @param {object} value
    *   Define any desired Nimbus variables in this object.
    * @param {string} [feature]
    *   The feature to init.
    * @param {string} [enrollmentType]
    *   The enrollment type, either "rollout" (default) or "config".
-   * @returns {Function}
+   * @returns {Promise<() => Promise<void>>}
    *   A cleanup function that will unenroll the feature, returns a promise.
    */
   async initNimbusFeature(
@@ -1265,36 +1282,46 @@ export var UrlbarTestUtils = {
     feature = "urlbar",
     enrollmentType = "rollout"
   ) {
-    this.info("initNimbusFeature awaiting ExperimentManager.onStartup");
-    await lazy.ExperimentManager.onStartup();
+    this.info("initNimbusFeature awaiting ExperimentAPI.init");
+    const initializedExperimentAPI = await lazy.ExperimentAPI.init();
 
     this.info("initNimbusFeature awaiting ExperimentAPI.ready");
     await lazy.ExperimentAPI.ready();
 
     this.info(
-      `initNimbusFeature awaiting ExperimentFakes.enrollWithFeatureConfig`
+      `initNimbusFeature awaiting NimbusTestUtils.enrollWithFeatureConfig`
     );
-    const doCleanup = await lazy.ExperimentFakes.enrollWithFeatureConfig(
-      {
-        featureId: lazy.NimbusFeatures[feature].featureId,
-        value: { enabled: true, ...value },
-      },
-      {
-        isRollout: enrollmentType === "rollout",
-      }
-    );
+    const doExperimentCleanup =
+      await lazy.NimbusTestUtils.enrollWithFeatureConfig(
+        {
+          featureId: lazy.NimbusFeatures[feature].featureId,
+          value,
+        },
+        {
+          isRollout: enrollmentType === "rollout",
+        }
+      );
 
     this.info("initNimbusFeature done");
 
+    const cleanup = async () => {
+      await doExperimentCleanup();
+      if (initializedExperimentAPI) {
+        // Only reset if we're in an xpcshell-test and actually initialized the
+        // ExperimentAPI.
+        lazy.ExperimentAPI._resetForTests();
+      }
+    };
+
     this.registerCleanupFunction?.(async () => {
-      // If `doCleanup()` has already been called (i.e., by the caller), it will
+      // If `cleanup()` has already been called (i.e., by the caller), it will
       // throw an error here.
       try {
-        doCleanup();
+        await cleanup();
       } catch (error) {}
     });
 
-    return doCleanup;
+    return cleanup;
   },
 
   /**
@@ -1340,7 +1367,7 @@ export var UrlbarTestUtils = {
    *      and ">" chars.
    * @param {string} [options.additionalMsg]
    *   Additional message to use for Assert.equal.
-   * @param {int} [options.selectionType]
+   * @param {number} [options.selectionType]
    *   The selectionType for which the input should be checked.
    */
   async checkFormatting(
@@ -1373,28 +1400,80 @@ export var UrlbarTestUtils = {
   },
 
   searchModeSwitcherPopup(win) {
-    return win.document.getElementById("searchmode-switcher-popup");
+    return win.gURLBar.querySelector(".searchmode-switcher-popup");
   },
 
   async openSearchModeSwitcher(win) {
     let popup = this.searchModeSwitcherPopup(win);
-    let promiseMenuOpen = lazy.BrowserTestUtils.waitForEvent(
-      popup,
-      "popupshown"
-    );
-    let button = win.document.getElementById("urlbar-searchmode-switcher");
+    let button = win.gURLBar.querySelector(".searchmode-switcher");
     this.Assert.ok(lazy.BrowserTestUtils.isVisible(button));
     await this.EventUtils.promiseElementReadyForUserInput(button, win);
+
+    let promiseMenuOpen = lazy.BrowserTestUtils.waitForPopupEvent(
+      popup,
+      "shown"
+    );
+    let rebuildPromise = lazy.BrowserTestUtils.waitForEvent(popup, "rebuild");
     this.EventUtils.synthesizeMouseAtCenter(button, {}, win);
-    await promiseMenuOpen;
+    await Promise.all([promiseMenuOpen, rebuildPromise]);
+
     return popup;
   },
 
   searchModeSwitcherPopupClosed(win) {
-    return lazy.BrowserTestUtils.waitForEvent(
+    return lazy.BrowserTestUtils.waitForPopupEvent(
       this.searchModeSwitcherPopup(win),
+      "hidden"
+    );
+  },
+
+  async openTrustPanel(win) {
+    let btn = win.document.getElementById("trust-icon");
+    let popupShown = lazy.BrowserTestUtils.waitForEvent(
+      win.document,
+      "popupshown"
+    );
+    this.EventUtils.synthesizeMouseAtCenter(btn, {}, win);
+    await popupShown;
+  },
+
+  async openTrustPanelSubview(win, viewId) {
+    let view = win.document.getElementById(viewId);
+    let shown = lazy.BrowserTestUtils.waitForEvent(view, "ViewShown");
+    this.EventUtils.synthesizeMouseAtCenter(
+      win.document.getElementById("trustpanel-popup-connection"),
+      {},
+      win
+    );
+    await shown;
+  },
+
+  async closeTrustPanel(win) {
+    let popupHidden = lazy.BrowserTestUtils.waitForEvent(
+      win.document,
       "popuphidden"
     );
+    this.EventUtils.synthesizeKey("VK_ESCAPE", {}, win);
+    await popupHidden;
+  },
+
+  async selectMenuItem(menupopup, targetSelector) {
+    let target = menupopup.querySelector(targetSelector);
+    let selected;
+    for (let i = 0; i < menupopup.children.length; i++) {
+      this.EventUtils.synthesizeKey("KEY_ArrowDown", {}, menupopup.ownerGlobal);
+      await lazy.BrowserTestUtils.waitForCondition(() => {
+        let current = menupopup.querySelector("[_moz-menuactive]");
+        if (selected != current) {
+          selected = current;
+          return true;
+        }
+        return false;
+      });
+      if (selected == target) {
+        break;
+      }
+    }
   },
 };
 
@@ -1496,11 +1575,11 @@ class TestProvider extends UrlbarProvider {
    *
    * @param {object} options
    *   Constructor options
-   * @param {Array} options.results
+   * @param {Array} [options.results]
    *   An array of UrlbarResult objects that will be the provider's results.
    * @param {string} [options.name]
    *   The provider's name.  Provider names should be unique.
-   * @param {UrlbarUtils.PROVIDER_TYPE} [options.type]
+   * @param {Values<typeof UrlbarUtils.PROVIDER_TYPE>} [options.type]
    *   The provider's type.
    * @param {number} [options.priority]
    *   The provider's priority.  Built-in providers have a priority of zero.
@@ -1528,7 +1607,7 @@ class TestProvider extends UrlbarProvider {
    *   If given, we'll await on this before returning results.
    */
   constructor({
-    results,
+    results = [],
     name = "TestProvider" + Services.uuid.generateUUID(),
     type = UrlbarUtils.PROVIDER_TYPE.PROFILE,
     priority = 0,
@@ -1559,7 +1638,7 @@ class TestProvider extends UrlbarProvider {
     // As this has been a common source of mistakes, auto-upgrade the provider
     // type to heuristic if any result is heuristic.
     if (!type && this.results?.some(r => r.heuristic)) {
-      this.type = UrlbarUtils.PROVIDER_TYPE.HEURISTIC;
+      this._type = UrlbarUtils.PROVIDER_TYPE.HEURISTIC;
     }
 
     if (onEngagement) {
@@ -1591,7 +1670,7 @@ class TestProvider extends UrlbarProvider {
     return this.priority;
   }
 
-  isActive(_context) {
+  async isActive(_context) {
     return true;
   }
 

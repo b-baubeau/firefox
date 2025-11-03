@@ -7,29 +7,24 @@
 #include "HTMLEditor.h"
 #include "HTMLEditorNestedClasses.h"
 
-#include <algorithm>
 #include <utility>
 
-#include "AutoRangeArray.h"
+#include "AutoClonedRangeArray.h"
 #include "CSSEditUtils.h"
 #include "EditAction.h"
+#include "EditorDOMAPIWrapper.h"
 #include "EditorDOMPoint.h"
 #include "EditorLineBreak.h"
 #include "EditorUtils.h"
 #include "HTMLEditHelpers.h"
 #include "HTMLEditorInlines.h"
 #include "HTMLEditUtils.h"
-#include "WSRunObject.h"
+#include "WhiteSpaceVisibilityKeeper.h"
+#include "WSRunScanner.h"
 
 #include "ErrorList.h"
-#include "js/ErrorReport.h"
 #include "mozilla/Assertions.h"
-#include "mozilla/CheckedInt.h"
-#include "mozilla/ComputedStyle.h"  // for ComputedStyle
 #include "mozilla/ContentIterator.h"
-#include "mozilla/EditorDOMPoint.h"
-#include "mozilla/EditorForwards.h"
-#include "mozilla/InternalMutationEvent.h"
 #include "mozilla/Logging.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/OwningNonNull.h"
@@ -41,8 +36,6 @@
 #include "mozilla/dom/ElementInlines.h"  // for Element::IsContentEditablePlainTextOnly
 #include "mozilla/dom/HTMLBRElement.h"
 #include "mozilla/dom/Selection.h"
-#include "mozilla/mozalloc.h"
-#include "nsAString.h"
 #include "nsAtom.h"
 #include "nsComputedDOMStyle.h"  // for nsComputedDOMStyle
 #include "nsContentUtils.h"
@@ -64,6 +57,8 @@
 namespace mozilla {
 
 using namespace dom;
+using EditablePointOption = HTMLEditUtils::EditablePointOption;
+using EditablePointOptions = HTMLEditUtils::EditablePointOptions;
 using EmptyCheckOption = HTMLEditUtils::EmptyCheckOption;
 using InvisibleWhiteSpaces = HTMLEditUtils::InvisibleWhiteSpaces;
 using LeafNodeType = HTMLEditUtils::LeafNodeType;
@@ -83,1111 +78,334 @@ HTMLEditor::DeleteTextAndTextNodesWithTransaction(
     const EditorDOMPointInText& aEndPoint,
     TreatEmptyTextNodes aTreatEmptyTextNodes);
 
-/*****************************************************************************
- * AutoSetTemporaryAncestorLimiter
- ****************************************************************************/
+bool HTMLEditor::AutoDeleteRangesHandler::
+    CanFallbackToDeleteRangeWithTransaction(
+        const nsRange& aRangeToDelete) const {
+  return !IsHandlingRecursively() &&
+         (!aRangeToDelete.Collapsed() ||
+          EditorBase::HowToHandleCollapsedRangeFor(
+              mOriginalDirectionAndAmount) !=
+              EditorBase::HowToHandleCollapsedRange::Ignore);
+}
 
-class MOZ_RAII AutoSetTemporaryAncestorLimiter final {
- public:
-  AutoSetTemporaryAncestorLimiter(const HTMLEditor& aHTMLEditor,
-                                  Selection& aSelection,
-                                  nsINode& aStartPointNode,
-                                  AutoRangeArray* aRanges = nullptr) {
-    MOZ_ASSERT(aSelection.GetType() == SelectionType::eNormal);
+bool HTMLEditor::AutoDeleteRangesHandler::
+    CanFallbackToDeleteRangesWithTransaction(
+        const AutoClonedSelectionRangeArray& aRangesToDelete) const {
+  return !IsHandlingRecursively() && !aRangesToDelete.Ranges().IsEmpty() &&
+         (!aRangesToDelete.IsCollapsed() ||
+          EditorBase::HowToHandleCollapsedRangeFor(
+              mOriginalDirectionAndAmount) !=
+              EditorBase::HowToHandleCollapsedRange::Ignore);
+}
 
-    if (aSelection.GetAncestorLimiter()) {
-      return;
+Result<CaretPoint, nsresult>
+HTMLEditor::AutoDeleteRangesHandler::FallbackToDeleteRangesWithTransaction(
+    HTMLEditor& aHTMLEditor, AutoClonedSelectionRangeArray& aRangesToDelete,
+    const Element& aEditingHost) const {
+  MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
+  MOZ_ASSERT(CanFallbackToDeleteRangesWithTransaction(aRangesToDelete));
+
+  const auto stripWrappers = [&]() -> nsIEditor::EStripWrappers {
+    if (mOriginalStripWrappers == nsIEditor::eStrip &&
+        aEditingHost.IsContentEditablePlainTextOnly()) {
+      return nsIEditor::eNoStrip;
     }
+    return mOriginalStripWrappers;
+  }();
 
-    Element* selectionRootElement =
-        aHTMLEditor.FindSelectionRoot(aStartPointNode);
-    if (!selectionRootElement) {
-      return;
-    }
-    aHTMLEditor.InitializeSelectionAncestorLimit(*selectionRootElement);
-    mSelection = &aSelection;
-    // Setting ancestor limiter may change ranges which were outer of
-    // the new limiter.  Therefore, we need to reinitialize aRanges.
-    if (aRanges) {
-      aRanges->Initialize(aSelection);
-    }
-  }
-
-  ~AutoSetTemporaryAncestorLimiter() {
-    if (mSelection) {
-      mSelection->SetAncestorLimiter(nullptr);
-    }
-  }
-
- private:
-  RefPtr<Selection> mSelection;
-};
-
-/*****************************************************************************
- * AutoDeleteRangesHandler
- ****************************************************************************/
-
-class MOZ_STACK_CLASS HTMLEditor::AutoDeleteRangesHandler final {
- public:
-  explicit AutoDeleteRangesHandler(
-      const AutoDeleteRangesHandler* aParent = nullptr)
-      : mParent(aParent),
-        mOriginalDirectionAndAmount(nsIEditor::eNone),
-        mOriginalStripWrappers(nsIEditor::eNoStrip) {}
-
-  /**
-   * ComputeRangesToDelete() computes actual deletion ranges.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult ComputeRangesToDelete(
-      const HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      AutoRangeArray& aRangesToDelete, const Element& aEditingHost);
-
-  /**
-   * Deletes content in or around aRangesToDelete.
-   * NOTE: This method creates SelectionBatcher.  Therefore, each caller
-   *       needs to check if the editor is still available even if this returns
-   *       NS_OK.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult> Run(
-      HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      nsIEditor::EStripWrappers aStripWrappers, AutoRangeArray& aRangesToDelete,
-      const Element& aEditingHost);
-
- private:
-  [[nodiscard]] bool IsHandlingRecursively() const {
-    return mParent != nullptr;
-  }
-
-  [[nodiscard]] bool CanFallbackToDeleteRangeWithTransaction(
-      const nsRange& aRangeToDelete) const {
-    return !IsHandlingRecursively() &&
-           (!aRangeToDelete.Collapsed() ||
-            EditorBase::HowToHandleCollapsedRangeFor(
-                mOriginalDirectionAndAmount) !=
-                EditorBase::HowToHandleCollapsedRange::Ignore);
-  }
-
-  [[nodiscard]] bool CanFallbackToDeleteRangesWithTransaction(
-      const AutoRangeArray& aRangesToDelete) const {
-    return !IsHandlingRecursively() && !aRangesToDelete.Ranges().IsEmpty() &&
-           (!aRangesToDelete.IsCollapsed() ||
-            EditorBase::HowToHandleCollapsedRangeFor(
-                mOriginalDirectionAndAmount) !=
-                EditorBase::HowToHandleCollapsedRange::Ignore);
-  }
-
-  /**
-   * HandleDeleteAroundCollapsedRanges() handles deletion with collapsed
-   * ranges.  Callers must guarantee that this is called only when
-   * aRangesToDelete.IsCollapsed() returns true.
-   *
-   * @param aDirectionAndAmount Direction of the deletion.
-   * @param aStripWrappers      Must be eStrip or eNoStrip.
-   * @param aRangesToDelete     Ranges to delete.  This `IsCollapsed()` must
-   *                            return true.
-   * @param aWSRunScannerAtCaret        Scanner instance which scanned from
-   *                                    caret point.
-   * @param aScanFromCaretPointResult   Scan result of aWSRunScannerAtCaret
-   *                                    toward aDirectionAndAmount.
-   * @param aEditingHost        The editing host.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult>
-  HandleDeleteAroundCollapsedRanges(
-      HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      nsIEditor::EStripWrappers aStripWrappers, AutoRangeArray& aRangesToDelete,
-      const WSRunScanner& aWSRunScannerAtCaret,
-      const WSScanResult& aScanFromCaretPointResult,
-      const Element& aEditingHost);
-  nsresult ComputeRangesToDeleteAroundCollapsedRanges(
-      const HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      AutoRangeArray& aRangesToDelete, const WSRunScanner& aWSRunScannerAtCaret,
-      const WSScanResult& aScanFromCaretPointResult,
-      const Element& aEditingHost) const;
-
-  /**
-   * HandleDeleteNonCollapsedRanges() handles deletion with non-collapsed
-   * ranges.  Callers must guarantee that this is called only when
-   * aRangesToDelete.IsCollapsed() returns false.
-   *
-   * @param aDirectionAndAmount         Direction of the deletion.
-   * @param aStripWrappers              Must be eStrip or eNoStrip.
-   * @param aRangesToDelete             The ranges to delete.
-   * @param aSelectionWasCollapsed      If the caller extended `Selection`
-   *                                    from collapsed, set this to `Yes`.
-   *                                    Otherwise, i.e., `Selection` is not
-   *                                    collapsed from the beginning, set
-   *                                    this to `No`.
-   * @param aEditingHost                The editing host.
-   */
-  enum class SelectionWasCollapsed { Yes, No };
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult>
-  HandleDeleteNonCollapsedRanges(HTMLEditor& aHTMLEditor,
-                                 nsIEditor::EDirection aDirectionAndAmount,
-                                 nsIEditor::EStripWrappers aStripWrappers,
-                                 AutoRangeArray& aRangesToDelete,
-                                 SelectionWasCollapsed aSelectionWasCollapsed,
-                                 const Element& aEditingHost);
-  nsresult ComputeRangesToDeleteNonCollapsedRanges(
-      const HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      AutoRangeArray& aRangesToDelete,
-      SelectionWasCollapsed aSelectionWasCollapsed,
-      const Element& aEditingHost) const;
-
-  /**
-   * Handle deletion of collapsed ranges in a text node.
-   *
-   * @param aDirectionAndAmount Must be eNext or ePrevious.
-   * @param aCaretPosition      The position where caret is.  This container
-   *                            must be a text node.
-   * @param aEditingHost        The editing host.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<CaretPoint, nsresult>
-  HandleDeleteTextAroundCollapsedRanges(
-      HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      AutoRangeArray& aRangesToDelete, const Element& aEditingHost);
-  nsresult ComputeRangesToDeleteTextAroundCollapsedRanges(
-      nsIEditor::EDirection aDirectionAndAmount,
-      AutoRangeArray& aRangesToDelete, const Element& aEditingHost) const;
-
-  /**
-   * Handles deletion of collapsed selection at white-spaces in a text node.
-   *
-   * @param aDirectionAndAmount Direction of the deletion.
-   * @param aPointToDelete      The point to delete.  I.e., typically, caret
-   *                            position.
-   * @param aEditingHost        The editing host.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<CaretPoint, nsresult>
-  HandleDeleteCollapsedSelectionAtWhiteSpaces(
-      HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      const EditorDOMPoint& aPointToDelete, const Element& aEditingHost);
-
-  /**
-   * Handle deletion of collapsed selection in a text node.
-   *
-   * @param aDirectionAndAmount Direction of the deletion.
-   * @param aRangesToDelete     Computed selection ranges to delete.
-   * @param aPointAtDeletingChar   The visible char position which you want to
-   *                               delete.
-   * @param aEditingHost        The editing host.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<CaretPoint, nsresult>
-  HandleDeleteCollapsedSelectionAtVisibleChar(
-      HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      AutoRangeArray& aRangesToDelete,
-      const EditorDOMPoint& aPointAtDeletingChar, const Element& aEditingHost);
-
-  /**
-   * Handle deletion of atomic elements like <br>, <hr>, <img>, <input>, etc and
-   * data nodes except text node (e.g., comment node). Note that don't call this
-   * directly with `<hr>` element.
-   *
-   * @param aAtomicContent      The atomic content to be deleted.
-   * @param aCaretPoint         The caret point (i.e., selection start or
-   *                            end).
-   * @param aWSRunScannerAtCaret WSRunScanner instance which was initialized
-   *                             with the caret point.
-   * @param aEditingHost        The editing host.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<CaretPoint, nsresult>
-  HandleDeleteAtomicContent(HTMLEditor& aHTMLEditor, nsIContent& aAtomicContent,
-                            const EditorDOMPoint& aCaretPoint,
-                            const WSRunScanner& aWSRunScannerAtCaret,
-                            const Element& aEditingHost);
-  nsresult ComputeRangesToDeleteAtomicContent(
-      Element* aEditingHost, const nsIContent& aAtomicContent,
-      AutoRangeArray& aRangesToDelete) const;
-
-  /**
-   * GetAtomicContnetToDelete() returns better content that is deletion of
-   * atomic element.  If aScanFromCaretPointResult is special, since this
-   * point may not be editable, we look for better point to remove atomic
-   * content.
-   *
-   * @param aDirectionAndAmount       Direction of the deletion.
-   * @param aWSRunScannerAtCaret      WSRunScanner instance which was
-   *                                  initialized with the caret point.
-   * @param aScanFromCaretPointResult Scan result of aWSRunScannerAtCaret
-   *                                  toward aDirectionAndAmount.
-   */
-  static nsIContent* GetAtomicContentToDelete(
-      nsIEditor::EDirection aDirectionAndAmount,
-      const WSRunScanner& aWSRunScannerAtCaret,
-      const WSScanResult& aScanFromCaretPointResult) MOZ_NONNULL_RETURN;
-
-  /**
-   * HandleDeleteAtOtherBlockBoundary() handles deletion at other block boundary
-   * (i.e., immediately before or after a block). If this does not join blocks,
-   * `Run()` may be called recursively with creating another instance.
-   *
-   * @param aDirectionAndAmount Direction of the deletion.
-   * @param aStripWrappers      Must be eStrip or eNoStrip.
-   * @param aOtherBlockElement  The block element which follows the caret or
-   *                            is followed by caret.
-   * @param aCaretPoint         The caret point (i.e., selection start or
-   *                            end).
-   * @param aWSRunScannerAtCaret WSRunScanner instance which was initialized
-   *                             with the caret point.
-   * @param aRangesToDelete     Ranges to delete of the caller.  This should
-   *                            be collapsed and the point should match with
-   *                            aCaretPoint.
-   * @param aEditingHost        The editing host.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult>
-  HandleDeleteAtOtherBlockBoundary(
-      HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      nsIEditor::EStripWrappers aStripWrappers, Element& aOtherBlockElement,
-      const EditorDOMPoint& aCaretPoint, WSRunScanner& aWSRunScannerAtCaret,
-      AutoRangeArray& aRangesToDelete, const Element& aEditingHost);
-
-  /**
-   * ExtendOrShrinkRangeToDelete() extends aRangeToDelete if there are
-   * an invisible <br> element and/or some parent empty elements.
-   *
-   * @param aFrameSelection     If the caller wants range in selection limiter,
-   *                            set this to non-nullptr which knows the limiter.
-   * @param aRangeToDelete       The range to be extended for deletion.  This
-   *                            must not be collapsed, must be positioned.
-   */
-  template <typename EditorDOMRangeType>
-  Result<EditorRawDOMRange, nsresult> ExtendOrShrinkRangeToDelete(
-      const HTMLEditor& aHTMLEditor, const nsFrameSelection* aFrameSelection,
-      const EditorDOMRangeType& aRangeToDelete) const;
-
-  /**
-   * Extend the start boundary of aRangeToDelete to contain ancestor inline
-   * elements which will be empty once the content in aRangeToDelete is removed
-   * from the tree.
-   *
-   * NOTE: This is designed for deleting inline elements which become empty if
-   * aRangeToDelete which crosses a block boundary of right block child.
-   * Therefore, you may need to improve this method if you want to use this in
-   * the other cases.
-   *
-   * @param aRangeToDelete      [in/out] The range to delete.  This start
-   *                            boundary may be modified.
-   * @param aEditingHost        The editing host.
-   * @return                    true if aRangeToDelete is modified.
-   *                            false if aRangeToDelete is not modified.
-   *                            error if aRangeToDelete gets unexpected
-   *                            situation.
-   */
-  static Result<bool, nsresult>
-  ExtendRangeToContainAncestorInlineElementsAtStart(
-      nsRange& aRangeToDelete, const Element& aEditingHost);
-
-  /**
-   * A helper method for ExtendOrShrinkRangeToDelete().  This returns shrunken
-   * range if aRangeToDelete selects all over list elements which have some list
-   * item elements to avoid to delete all list items from the list element.
-   */
-  MOZ_NEVER_INLINE_DEBUG static EditorRawDOMRange
-  GetRangeToAvoidDeletingAllListItemsIfSelectingAllOverListElements(
-      const EditorRawDOMRange& aRangeToDelete);
-
-  /**
-   * DeleteUnnecessaryNodes() removes unnecessary nodes around aRange.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
-  DeleteUnnecessaryNodes(HTMLEditor& aHTMLEditor, const EditorDOMRange& aRange,
-                         const Element& aEditingHost);
-
-  /**
-   * If aContent is a text node that contains only collapsed white-space or
-   * empty and editable.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
-  DeleteNodeIfInvisibleAndEditableTextNode(HTMLEditor& aHTMLEditor,
-                                           nsIContent& aContent);
-
-  /**
-   * DeleteParentBlocksIfEmpty() removes parent block elements if they
-   * don't have visible contents.  Note that due performance issue of
-   * WhiteSpaceVisibilityKeeper, this call may be expensive.  And also note that
-   * this removes a empty block with a transaction.  So, please make sure that
-   * you've already created `AutoPlaceholderBatch`.
-   *
-   * @param aPoint      The point whether this method climbing up the DOM
-   *                    tree to remove empty parent blocks.
-   * @return            NS_OK if one or more empty block parents are deleted.
-   *                    NS_SUCCESS_EDITOR_ELEMENT_NOT_FOUND if the point is
-   *                    not in empty block.
-   *                    Or NS_ERROR_* if something unexpected occurs.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
-  DeleteParentBlocksWithTransactionIfEmpty(HTMLEditor& aHTMLEditor,
-                                           const EditorDOMPoint& aPoint);
-
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<CaretPoint, nsresult>
-  FallbackToDeleteRangeWithTransaction(HTMLEditor& aHTMLEditor,
-                                       nsRange& aRangeToDelete) const {
-    MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
-    MOZ_ASSERT(CanFallbackToDeleteRangeWithTransaction(aRangeToDelete));
-    Result<CaretPoint, nsresult> caretPointOrError =
-        aHTMLEditor.DeleteRangeWithTransaction(mOriginalDirectionAndAmount,
-                                               mOriginalStripWrappers,
-                                               aRangeToDelete);
-    NS_WARNING_ASSERTION(caretPointOrError.isOk(),
-                         "EditorBase::DeleteRangeWithTransaction() failed");
-    return caretPointOrError;
-  }
-
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<CaretPoint, nsresult>
-  FallbackToDeleteRangesWithTransaction(HTMLEditor& aHTMLEditor,
-                                        AutoRangeArray& aRangesToDelete) const {
-    MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
-    MOZ_ASSERT(CanFallbackToDeleteRangesWithTransaction(aRangesToDelete));
-    Result<CaretPoint, nsresult> caretPointOrError =
-        aHTMLEditor.DeleteRangesWithTransaction(mOriginalDirectionAndAmount,
-                                                mOriginalStripWrappers,
-                                                aRangesToDelete);
-    NS_WARNING_ASSERTION(caretPointOrError.isOk(),
-                         "HTMLEditor::DeleteRangesWithTransaction() failed");
-    return caretPointOrError;
-  }
-
-  /**
-   * Compute target range(s) which will be called by
-   * `EditorBase::DeleteRangeWithTransaction()` or
-   * `HTMLEditor::DeleteRangesWithTransaction()`.
-   * TODO: We should not use it for consistency with each deletion handler
-   *       in this and nested classes.
-   */
-  nsresult ComputeRangeToDeleteRangeWithTransaction(
-      const HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      nsRange& aRange, const Element& aEditingHost) const;
-  nsresult ComputeRangesToDeleteRangesWithTransaction(
-      const HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-      AutoRangeArray& aRangesToDelete, const Element& aEditingHost) const {
-    MOZ_ASSERT(!aRangesToDelete.Ranges().IsEmpty());
-    const EditorBase::HowToHandleCollapsedRange howToHandleCollapsedRange =
-        EditorBase::HowToHandleCollapsedRangeFor(aDirectionAndAmount);
-    if (NS_WARN_IF(aRangesToDelete.IsCollapsed() &&
-                   howToHandleCollapsedRange ==
-                       EditorBase::HowToHandleCollapsedRange::Ignore)) {
-      return NS_ERROR_FAILURE;
-    }
-
-    for (const OwningNonNull<nsRange>& range : aRangesToDelete.Ranges()) {
-      if (range->Collapsed()) {
+  {
+    AutoTrackDOMRange firstRangeTracker(aHTMLEditor.RangeUpdaterRef(),
+                                        &aRangesToDelete.FirstRangeRef());
+    for (OwningNonNull<nsRange>& range : Reversed(aRangesToDelete.Ranges())) {
+      if (MOZ_UNLIKELY(!range->IsPositioned() || range->Collapsed())) {
         continue;
       }
-      nsresult rv = ComputeRangeToDeleteRangeWithTransaction(
-          aHTMLEditor, aDirectionAndAmount, range, aEditingHost);
-      if (NS_FAILED(rv)) {
+      Maybe<AutoTrackDOMRange> trackRange;
+      if (range != aRangesToDelete.FirstRangeRef()) {
+        trackRange.emplace(aHTMLEditor.RangeUpdaterRef(), &range);
+      }
+      Result<EditorDOMRange, nsresult> rangeToDeleteOrError =
+          WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToJoin(
+              aHTMLEditor, EditorDOMRange(range));
+      if (MOZ_UNLIKELY(rangeToDeleteOrError.isErr())) {
         NS_WARNING(
-            "AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction("
+            "WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToJoin("
             ") failed");
-        return rv;
+        return rangeToDeleteOrError.propagateErr();
+      }
+      trackRange.reset();
+      EditorDOMRange rangeToDelete = rangeToDeleteOrError.unwrap();
+      if (MOZ_LIKELY(rangeToDelete.IsPositionedAndValidInComposedDoc())) {
+        nsresult rv =
+            range->SetStartAndEnd(rangeToDelete.StartRef().ToRawRangeBoundary(),
+                                  rangeToDelete.EndRef().ToRawRangeBoundary());
+        if (NS_FAILED(rv)) {
+          NS_WARNING("nsRange::SetStartAndEnd() failed");
+          return Err(rv);
+        }
       }
     }
+  }
+  aRangesToDelete.RemoveCollapsedRanges();
+  if (MOZ_UNLIKELY(aRangesToDelete.IsCollapsed())) {
+    return CaretPoint(
+        EditorDOMPoint(aRangesToDelete.FirstRangeRef()->StartRef()));
+  }
+
+  Result<CaretPoint, nsresult> caretPointOrError =
+      aHTMLEditor.DeleteRangesWithTransaction(mOriginalDirectionAndAmount,
+                                              stripWrappers, aRangesToDelete);
+  NS_WARNING_ASSERTION(caretPointOrError.isOk(),
+                       "HTMLEditor::DeleteRangesWithTransaction() failed");
+  return caretPointOrError;
+}
+
+nsresult
+HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteRangesWithTransaction(
+    const HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
+    AutoClonedSelectionRangeArray& aRangesToDelete,
+    const Element& aEditingHost) const {
+  MOZ_ASSERT(!aRangesToDelete.Ranges().IsEmpty());
+  const EditorBase::HowToHandleCollapsedRange howToHandleCollapsedRange =
+      EditorBase::HowToHandleCollapsedRangeFor(aDirectionAndAmount);
+  if (NS_WARN_IF(aRangesToDelete.IsCollapsed() &&
+                 howToHandleCollapsedRange ==
+                     EditorBase::HowToHandleCollapsedRange::Ignore)) {
+    return NS_ERROR_FAILURE;
+  }
+
+  const auto stripWrappers = [&]() -> nsIEditor::EStripWrappers {
+    if (mOriginalStripWrappers == nsIEditor::eStrip &&
+        aEditingHost.IsContentEditablePlainTextOnly()) {
+      return nsIEditor::eNoStrip;
+    }
+    return mOriginalStripWrappers;
+  }();
+
+  aRangesToDelete.ExtendRangeToContainSurroundingInvisibleWhiteSpaces(
+      stripWrappers);
+  if (MOZ_UNLIKELY(aRangesToDelete.IsCollapsed() &&
+                   howToHandleCollapsedRange ==
+                       EditorBase::HowToHandleCollapsedRange::Ignore)) {
     return NS_OK;
   }
 
-  nsresult FallbackToComputeRangeToDeleteRangeWithTransaction(
-      const HTMLEditor& aHTMLEditor, nsRange& aRangeToDelete,
-      const Element& aEditingHost) const {
-    MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
-    MOZ_ASSERT(CanFallbackToDeleteRangeWithTransaction(aRangeToDelete));
+  for (const OwningNonNull<nsRange>& range : aRangesToDelete.Ranges()) {
+    if (range->Collapsed()) {
+      continue;
+    }
     nsresult rv = ComputeRangeToDeleteRangeWithTransaction(
-        aHTMLEditor, mOriginalDirectionAndAmount, aRangeToDelete, aEditingHost);
-    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                         "AutoDeleteRangesHandler::"
-                         "ComputeRangeToDeleteRangeWithTransaction() failed");
-    return rv;
+        aHTMLEditor, aDirectionAndAmount, range, aEditingHost);
+    if (NS_FAILED(rv)) {
+      NS_WARNING(
+          "AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction() "
+          "failed");
+      return rv;
+    }
   }
-  nsresult FallbackToComputeRangesToDeleteRangesWithTransaction(
-      const HTMLEditor& aHTMLEditor, AutoRangeArray& aRangesToDelete,
-      const Element& aEditingHost) const {
-    MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
-    MOZ_ASSERT(CanFallbackToDeleteRangesWithTransaction(aRangesToDelete));
-    nsresult rv = ComputeRangesToDeleteRangesWithTransaction(
-        aHTMLEditor, mOriginalDirectionAndAmount, aRangesToDelete,
-        aEditingHost);
-    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                         "AutoDeleteRangesHandler::"
-                         "ComputeRangesToDeleteRangesWithTransaction() failed");
-    return rv;
+  return NS_OK;
+}
+
+Result<EditActionResult, nsresult>
+HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::Run(
+    HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
+    nsIEditor::EStripWrappers aStripWrappers, const EditorDOMPoint& aCaretPoint,
+    nsRange& aRangeToDelete, const Element& aEditingHost) {
+  switch (mMode) {
+    case Mode::JoinCurrentBlock: {
+      Result<EditActionResult, nsresult> result =
+          HandleDeleteAtCurrentBlockBoundary(aHTMLEditor, aDirectionAndAmount,
+                                             aCaretPoint, aEditingHost);
+      NS_WARNING_ASSERTION(result.isOk(),
+                           "AutoBlockElementsJoiner::"
+                           "HandleDeleteAtCurrentBlockBoundary() failed");
+      return result;
+    }
+    case Mode::JoinOtherBlock: {
+      Result<EditActionResult, nsresult> result =
+          HandleDeleteAtOtherBlockBoundary(aHTMLEditor, aDirectionAndAmount,
+                                           aStripWrappers, aCaretPoint,
+                                           aRangeToDelete, aEditingHost);
+      NS_WARNING_ASSERTION(
+          result.isOk(),
+          "AutoBlockElementsJoiner::HandleDeleteAtOtherBlockBoundary() failed");
+      return result;
+    }
+    case Mode::DeleteBRElement:
+    case Mode::DeletePrecedingBRElementOfBlock:
+    case Mode::DeletePrecedingPreformattedLineBreak: {
+      Result<EditActionResult, nsresult> result = HandleDeleteLineBreak(
+          aHTMLEditor, aDirectionAndAmount, aCaretPoint, aEditingHost);
+      NS_WARNING_ASSERTION(
+          result.isOk(),
+          "AutoBlockElementsJoiner::HandleDeleteLineBreak() failed");
+      return result;
+    }
+    case Mode::JoinBlocksInSameParent:
+    case Mode::DeleteContentInRange:
+    case Mode::DeleteNonCollapsedRange:
+    case Mode::DeletePrecedingLinesAndContentInRange:
+      MOZ_ASSERT_UNREACHABLE("This mode should be handled in the other Run()");
+      return Err(NS_ERROR_UNEXPECTED);
+    case Mode::NotInitialized:
+      return EditActionResult::IgnoredResult();
   }
+  return Err(NS_ERROR_NOT_INITIALIZED);
+}
 
-  class MOZ_STACK_CLASS AutoBlockElementsJoiner final {
-   public:
-    AutoBlockElementsJoiner() = delete;
-    explicit AutoBlockElementsJoiner(
-        AutoDeleteRangesHandler& aDeleteRangesHandler)
-        : mDeleteRangesHandler(&aDeleteRangesHandler),
-          mDeleteRangesHandlerConst(aDeleteRangesHandler) {}
-    explicit AutoBlockElementsJoiner(
-        const AutoDeleteRangesHandler& aDeleteRangesHandler)
-        : mDeleteRangesHandler(nullptr),
-          mDeleteRangesHandlerConst(aDeleteRangesHandler) {}
-
-    /**
-     * PrepareToDeleteAtCurrentBlockBoundary() considers left content and right
-     * content which are joined for handling deletion at current block boundary
-     * (i.e., at start or end of the current block).
-     *
-     * @param aHTMLEditor               The HTML editor.
-     * @param aDirectionAndAmount       Direction of the deletion.
-     * @param aCurrentBlockElement      The current block element.
-     * @param aCaretPoint               The caret point (i.e., selection start
-     *                                  or end).
-     * @param aEditingHost              The editing host.
-     * @return                          true if can continue to handle the
-     *                                  deletion.
-     */
-    bool PrepareToDeleteAtCurrentBlockBoundary(
-        const HTMLEditor& aHTMLEditor,
-        nsIEditor::EDirection aDirectionAndAmount,
-        Element& aCurrentBlockElement, const EditorDOMPoint& aCaretPoint,
-        const Element& aEditingHost);
-
-    /**
-     * PrepareToDeleteAtOtherBlockBoundary() considers left content and right
-     * content which are joined for handling deletion at other block boundary
-     * (i.e., immediately before or after a block).
-     *
-     * @param aHTMLEditor               The HTML editor.
-     * @param aDirectionAndAmount       Direction of the deletion.
-     * @param aOtherBlockElement        The block element which follows the
-     *                                  caret or is followed by caret.
-     * @param aCaretPoint               The caret point (i.e., selection start
-     *                                  or end).
-     * @param aWSRunScannerAtCaret      WSRunScanner instance which was
-     *                                  initialized with the caret point.
-     * @return                          true if can continue to handle the
-     *                                  deletion.
-     */
-    bool PrepareToDeleteAtOtherBlockBoundary(
-        const HTMLEditor& aHTMLEditor,
-        nsIEditor::EDirection aDirectionAndAmount, Element& aOtherBlockElement,
-        const EditorDOMPoint& aCaretPoint,
-        const WSRunScanner& aWSRunScannerAtCaret);
-
-    /**
-     * PrepareToDeleteNonCollapsedRange() considers left block element and
-     * right block element which are inclusive ancestor block element of
-     * start and end container of aRangeToDelete
-     *
-     * @param aHTMLEditor               The HTML editor.
-     * @param aRangeToDelete            The range to delete.  Must not be
-     *                                  collapsed.
-     * @param aEditingHost              The editing host.
-     * @return                          true if can continue to handle the
-     *                                  deletion.
-     */
-    bool PrepareToDeleteNonCollapsedRange(const HTMLEditor& aHTMLEditor,
-                                          const nsRange& aRangeToDelete,
-                                          const Element& aEditingHost);
-
-    /**
-     * Run() executes the joining.
-     *
-     * @param aHTMLEditor               The HTML editor.
-     * @param aDirectionAndAmount       Direction of the deletion.
-     * @param aStripWrappers            Must be eStrip or eNoStrip.
-     * @param aCaretPoint               The caret point (i.e., selection start
-     *                                  or end).
-     * @param aRangeToDelete            The range to delete.  This should be
-     *                                  collapsed and match with aCaretPoint.
-     */
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult> Run(
-        HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-        nsIEditor::EStripWrappers aStripWrappers,
-        const EditorDOMPoint& aCaretPoint, nsRange& aRangeToDelete,
-        const Element& aEditingHost) {
-      switch (mMode) {
-        case Mode::JoinCurrentBlock: {
-          Result<EditActionResult, nsresult> result =
-              HandleDeleteAtCurrentBlockBoundary(
-                  aHTMLEditor, aDirectionAndAmount, aCaretPoint, aEditingHost);
-          NS_WARNING_ASSERTION(result.isOk(),
-                               "AutoBlockElementsJoiner::"
-                               "HandleDeleteAtCurrentBlockBoundary() failed");
-          return result;
-        }
-        case Mode::JoinOtherBlock: {
-          Result<EditActionResult, nsresult> result =
-              HandleDeleteAtOtherBlockBoundary(aHTMLEditor, aDirectionAndAmount,
-                                               aStripWrappers, aCaretPoint,
-                                               aRangeToDelete, aEditingHost);
-          NS_WARNING_ASSERTION(result.isOk(),
-                               "AutoBlockElementsJoiner::"
-                               "HandleDeleteAtOtherBlockBoundary() failed");
-          return result;
-        }
-        case Mode::DeleteBRElement:
-        case Mode::DeletePrecedingBRElementOfBlock:
-        case Mode::DeletePrecedingPreformattedLineBreak: {
-          Result<EditActionResult, nsresult> result = HandleDeleteLineBreak(
-              aHTMLEditor, aDirectionAndAmount, aCaretPoint, aEditingHost);
-          NS_WARNING_ASSERTION(
-              result.isOk(),
-              "AutoBlockElementsJoiner::HandleDeleteLineBreak() failed");
-          return result;
-        }
-        case Mode::JoinBlocksInSameParent:
-        case Mode::DeleteContentInRange:
-        case Mode::DeleteNonCollapsedRange:
-        case Mode::DeletePrecedingLinesAndContentInRange:
-          MOZ_ASSERT_UNREACHABLE(
-              "This mode should be handled in the other Run()");
-          return Err(NS_ERROR_UNEXPECTED);
-        case Mode::NotInitialized:
-          return EditActionResult::IgnoredResult();
-      }
-      return Err(NS_ERROR_NOT_INITIALIZED);
+nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
+    ComputeRangeToDelete(const HTMLEditor& aHTMLEditor,
+                         nsIEditor::EDirection aDirectionAndAmount,
+                         const EditorDOMPoint& aCaretPoint,
+                         nsRange& aRangeToDelete,
+                         const Element& aEditingHost) const {
+  switch (mMode) {
+    case Mode::JoinCurrentBlock: {
+      nsresult rv = ComputeRangeToDeleteAtCurrentBlockBoundary(
+          aHTMLEditor, aCaretPoint, aRangeToDelete, aEditingHost);
+      NS_WARNING_ASSERTION(
+          NS_SUCCEEDED(rv),
+          "AutoBlockElementsJoiner::ComputeRangeToDeleteAtCurrentBlockBoundary("
+          ") failed");
+      return rv;
     }
-
-    nsresult ComputeRangeToDelete(const HTMLEditor& aHTMLEditor,
-                                  nsIEditor::EDirection aDirectionAndAmount,
-                                  const EditorDOMPoint& aCaretPoint,
-                                  nsRange& aRangeToDelete,
-                                  const Element& aEditingHost) const {
-      switch (mMode) {
-        case Mode::JoinCurrentBlock: {
-          nsresult rv = ComputeRangeToDeleteAtCurrentBlockBoundary(
-              aHTMLEditor, aCaretPoint, aRangeToDelete, aEditingHost);
-          NS_WARNING_ASSERTION(
-              NS_SUCCEEDED(rv),
-              "AutoBlockElementsJoiner::"
-              "ComputeRangeToDeleteAtCurrentBlockBoundary() failed");
-          return rv;
-        }
-        case Mode::JoinOtherBlock: {
-          nsresult rv = ComputeRangeToDeleteAtOtherBlockBoundary(
-              aHTMLEditor, aDirectionAndAmount, aCaretPoint, aRangeToDelete,
-              aEditingHost);
-          NS_WARNING_ASSERTION(
-              NS_SUCCEEDED(rv),
-              "AutoBlockElementsJoiner::"
-              "ComputeRangeToDeleteAtOtherBlockBoundary() failed");
-          return rv;
-        }
-        case Mode::DeleteBRElement:
-        case Mode::DeletePrecedingBRElementOfBlock:
-        case Mode::DeletePrecedingPreformattedLineBreak: {
-          nsresult rv = ComputeRangeToDeleteLineBreak(
-              aHTMLEditor, aRangeToDelete, aEditingHost,
-              ComputeRangeFor::GetTargetRanges);
-          NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                               "AutoBlockElementsJoiner::"
-                               "ComputeRangeToDeleteLineBreak() failed");
-          return rv;
-        }
-        case Mode::JoinBlocksInSameParent:
-        case Mode::DeleteContentInRange:
-        case Mode::DeleteNonCollapsedRange:
-        case Mode::DeletePrecedingLinesAndContentInRange:
-          MOZ_ASSERT_UNREACHABLE(
-              "This mode should be handled in the other "
-              "ComputeRangesToDelete()");
-          return NS_ERROR_UNEXPECTED;
-        case Mode::NotInitialized:
-          return NS_OK;
-      }
-      return NS_ERROR_NOT_IMPLEMENTED;
+    case Mode::JoinOtherBlock: {
+      nsresult rv = ComputeRangeToDeleteAtOtherBlockBoundary(
+          aHTMLEditor, aDirectionAndAmount, aCaretPoint, aRangeToDelete,
+          aEditingHost);
+      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                           "AutoBlockElementsJoiner::"
+                           "ComputeRangeToDeleteAtOtherBlockBoundary() failed");
+      return rv;
     }
-
-    /**
-     * Run() executes the joining.
-     *
-     * @param aHTMLEditor               The HTML editor.
-     * @param aDirectionAndAmount       Direction of the deletion.
-     * @param aStripWrappers            Whether delete or keep new empty
-     *                                  ancestor elements.
-     * @param aRangeToDelete            The range to delete.  Must not be
-     *                                  collapsed.
-     * @param aSelectionWasCollapsed    Whether selection was or was not
-     *                                  collapsed when starting to handle
-     *                                  deletion.
-     */
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult> Run(
-        HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-        nsIEditor::EStripWrappers aStripWrappers, nsRange& aRangeToDelete,
-        AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
-        const Element& aEditingHost) {
-      switch (mMode) {
-        case Mode::JoinCurrentBlock:
-        case Mode::JoinOtherBlock:
-        case Mode::DeleteBRElement:
-        case Mode::DeletePrecedingBRElementOfBlock:
-        case Mode::DeletePrecedingPreformattedLineBreak:
-          MOZ_ASSERT_UNREACHABLE(
-              "This mode should be handled in the other Run()");
-          return Err(NS_ERROR_UNEXPECTED);
-        case Mode::JoinBlocksInSameParent: {
-          Result<EditActionResult, nsresult> result =
-              JoinBlockElementsInSameParent(
-                  aHTMLEditor, aDirectionAndAmount, aStripWrappers,
-                  aRangeToDelete, aSelectionWasCollapsed, aEditingHost);
-          NS_WARNING_ASSERTION(result.isOk(),
-                               "AutoBlockElementsJoiner::"
-                               "JoinBlockElementsInSameParent() failed");
-          return result;
-        }
-        case Mode::DeleteContentInRange: {
-          Result<EditActionResult, nsresult> result = DeleteContentInRange(
-              aHTMLEditor, aDirectionAndAmount, aStripWrappers, aRangeToDelete,
-              aEditingHost);
-          NS_WARNING_ASSERTION(
-              result.isOk(),
-              "AutoBlockElementsJoiner::DeleteContentInRange() failed");
-          return result;
-        }
-        case Mode::DeleteNonCollapsedRange:
-        case Mode::DeletePrecedingLinesAndContentInRange: {
-          Result<EditActionResult, nsresult> result =
-              HandleDeleteNonCollapsedRange(
-                  aHTMLEditor, aDirectionAndAmount, aStripWrappers,
-                  aRangeToDelete, aSelectionWasCollapsed, aEditingHost);
-          NS_WARNING_ASSERTION(result.isOk(),
-                               "AutoBlockElementsJoiner::"
-                               "HandleDeleteNonCollapsedRange() failed");
-          return result;
-        }
-        case Mode::NotInitialized:
-          MOZ_ASSERT_UNREACHABLE(
-              "Call Run() after calling a preparation method");
-          return EditActionResult::IgnoredResult();
-      }
-      return Err(NS_ERROR_NOT_INITIALIZED);
+    case Mode::DeleteBRElement:
+    case Mode::DeletePrecedingBRElementOfBlock:
+    case Mode::DeletePrecedingPreformattedLineBreak: {
+      nsresult rv = ComputeRangeToDeleteLineBreak(
+          aHTMLEditor, aRangeToDelete, aEditingHost,
+          ComputeRangeFor::GetTargetRanges);
+      NS_WARNING_ASSERTION(
+          NS_SUCCEEDED(rv),
+          "AutoBlockElementsJoiner::ComputeRangeToDeleteLineBreak() failed");
+      return rv;
     }
+    case Mode::JoinBlocksInSameParent:
+    case Mode::DeleteContentInRange:
+    case Mode::DeleteNonCollapsedRange:
+    case Mode::DeletePrecedingLinesAndContentInRange:
+      MOZ_ASSERT_UNREACHABLE(
+          "This mode should be handled in the other ComputeRangesToDelete()");
+      return NS_ERROR_UNEXPECTED;
+    case Mode::NotInitialized:
+      return NS_OK;
+  }
+  return NS_ERROR_NOT_IMPLEMENTED;
+}
 
-    nsresult ComputeRangeToDelete(
+Result<EditActionResult, nsresult>
+HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::Run(
+    HTMLEditor& aHTMLEditor, const LimitersAndCaretData& aLimitersAndCaretData,
+    nsIEditor::EDirection aDirectionAndAmount,
+    nsIEditor::EStripWrappers aStripWrappers, nsRange& aRangeToDelete,
+    AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
+    const Element& aEditingHost) {
+  switch (mMode) {
+    case Mode::JoinCurrentBlock:
+    case Mode::JoinOtherBlock:
+    case Mode::DeleteBRElement:
+    case Mode::DeletePrecedingBRElementOfBlock:
+    case Mode::DeletePrecedingPreformattedLineBreak:
+      MOZ_ASSERT_UNREACHABLE("This mode should be handled in the other Run()");
+      return Err(NS_ERROR_UNEXPECTED);
+    case Mode::JoinBlocksInSameParent: {
+      Result<EditActionResult, nsresult> result = JoinBlockElementsInSameParent(
+          aHTMLEditor, aLimitersAndCaretData, aDirectionAndAmount,
+          aStripWrappers, aRangeToDelete, aSelectionWasCollapsed, aEditingHost);
+      NS_WARNING_ASSERTION(
+          result.isOk(),
+          "AutoBlockElementsJoiner::JoinBlockElementsInSameParent() failed");
+      return result;
+    }
+    case Mode::DeleteContentInRange: {
+      Result<EditActionResult, nsresult> result = DeleteContentInRange(
+          aHTMLEditor, aLimitersAndCaretData, aDirectionAndAmount,
+          aStripWrappers, aRangeToDelete, aEditingHost);
+      NS_WARNING_ASSERTION(
+          result.isOk(),
+          "AutoBlockElementsJoiner::DeleteContentInRange() failed");
+      return result;
+    }
+    case Mode::DeleteNonCollapsedRange:
+    case Mode::DeletePrecedingLinesAndContentInRange: {
+      Result<EditActionResult, nsresult> result = HandleDeleteNonCollapsedRange(
+          aHTMLEditor, aDirectionAndAmount, aStripWrappers, aRangeToDelete,
+          aSelectionWasCollapsed, aEditingHost);
+      NS_WARNING_ASSERTION(
+          result.isOk(),
+          "AutoBlockElementsJoiner::HandleDeleteNonCollapsedRange() failed");
+      return result;
+    }
+    case Mode::NotInitialized:
+      MOZ_ASSERT_UNREACHABLE("Call Run() after calling a preparation method");
+      return EditActionResult::IgnoredResult();
+  }
+  return Err(NS_ERROR_NOT_INITIALIZED);
+}
+
+nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
+    ComputeRangeToDelete(
         const HTMLEditor& aHTMLEditor,
+        const AutoClonedSelectionRangeArray& aRangesToDelete,
         nsIEditor::EDirection aDirectionAndAmount, nsRange& aRangeToDelete,
         AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
         const Element& aEditingHost) const {
-      switch (mMode) {
-        case Mode::JoinCurrentBlock:
-        case Mode::JoinOtherBlock:
-        case Mode::DeleteBRElement:
-        case Mode::DeletePrecedingBRElementOfBlock:
-        case Mode::DeletePrecedingPreformattedLineBreak:
-          MOZ_ASSERT_UNREACHABLE(
-              "This mode should be handled in the other "
-              "ComputeRangesToDelete()");
-          return NS_ERROR_UNEXPECTED;
-        case Mode::JoinBlocksInSameParent: {
-          nsresult rv = ComputeRangeToJoinBlockElementsInSameParent(
-              aHTMLEditor, aDirectionAndAmount, aRangeToDelete, aEditingHost);
-          NS_WARNING_ASSERTION(
-              NS_SUCCEEDED(rv),
-              "AutoBlockElementsJoiner::"
-              "ComputeRangesToJoinBlockElementsInSameParent() failed");
-          return rv;
-        }
-        case Mode::DeleteContentInRange: {
-          nsresult rv = ComputeRangeToDeleteContentInRange(
-              aHTMLEditor, aDirectionAndAmount, aRangeToDelete, aEditingHost);
-          NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                               "AutoBlockElementsJoiner::"
-                               "ComputeRangesToDeleteContentInRanges() failed");
-          return rv;
-        }
-        case Mode::DeleteNonCollapsedRange:
-        case Mode::DeletePrecedingLinesAndContentInRange: {
-          nsresult rv = ComputeRangeToDeleteNonCollapsedRange(
-              aHTMLEditor, aDirectionAndAmount, aRangeToDelete,
-              aSelectionWasCollapsed, aEditingHost);
-          NS_WARNING_ASSERTION(
-              NS_SUCCEEDED(rv),
-              "AutoBlockElementsJoiner::"
-              "ComputeRangesToDeleteNonCollapsedRanges() failed");
-          return rv;
-        }
-        case Mode::NotInitialized:
-          MOZ_ASSERT_UNREACHABLE(
-              "Call ComputeRangesToDelete() after calling a preparation "
-              "method");
-          return NS_ERROR_NOT_INITIALIZED;
-      }
+  switch (mMode) {
+    case Mode::JoinCurrentBlock:
+    case Mode::JoinOtherBlock:
+    case Mode::DeleteBRElement:
+    case Mode::DeletePrecedingBRElementOfBlock:
+    case Mode::DeletePrecedingPreformattedLineBreak:
+      MOZ_ASSERT_UNREACHABLE(
+          "This mode should be handled in the other ComputeRangesToDelete()");
+      return NS_ERROR_UNEXPECTED;
+    case Mode::JoinBlocksInSameParent: {
+      nsresult rv = ComputeRangeToJoinBlockElementsInSameParent(
+          aHTMLEditor, aDirectionAndAmount, aRangeToDelete, aEditingHost);
+      NS_WARNING_ASSERTION(
+          NS_SUCCEEDED(rv),
+          "AutoBlockElementsJoiner::"
+          "ComputeRangesToJoinBlockElementsInSameParent() failed");
+      return rv;
+    }
+    case Mode::DeleteContentInRange: {
+      nsresult rv = ComputeRangeToDeleteContentInRange(
+          aHTMLEditor, aDirectionAndAmount, aRangeToDelete, aEditingHost);
+      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                           "AutoBlockElementsJoiner::"
+                           "ComputeRangesToDeleteContentInRanges() failed");
+      return rv;
+    }
+    case Mode::DeleteNonCollapsedRange:
+    case Mode::DeletePrecedingLinesAndContentInRange: {
+      nsresult rv = ComputeRangeToDeleteNonCollapsedRange(
+          aHTMLEditor, aDirectionAndAmount, aRangeToDelete,
+          aSelectionWasCollapsed, aEditingHost);
+      NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                           "AutoBlockElementsJoiner::"
+                           "ComputeRangesToDeleteNonCollapsedRanges() failed");
+      return rv;
+    }
+    case Mode::NotInitialized:
+      MOZ_ASSERT_UNREACHABLE(
+          "Call ComputeRangesToDelete() after calling a preparation method");
       return NS_ERROR_NOT_INITIALIZED;
-    }
-
-    nsIContent* GetLeafContentInOtherBlockElement() const {
-      MOZ_ASSERT(mMode == Mode::JoinOtherBlock);
-      return mLeafContentInOtherBlock;
-    }
-
-   private:
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult>
-    HandleDeleteAtCurrentBlockBoundary(
-        HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-        const EditorDOMPoint& aCaretPoint, const Element& aEditingHost);
-    nsresult ComputeRangeToDeleteAtCurrentBlockBoundary(
-        const HTMLEditor& aHTMLEditor, const EditorDOMPoint& aCaretPoint,
-        nsRange& aRangeToDelete, const Element& aEditingHost) const;
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult>
-    HandleDeleteAtOtherBlockBoundary(HTMLEditor& aHTMLEditor,
-                                     nsIEditor::EDirection aDirectionAndAmount,
-                                     nsIEditor::EStripWrappers aStripWrappers,
-                                     const EditorDOMPoint& aCaretPoint,
-                                     nsRange& aRangeToDelete,
-                                     const Element& aEditingHost);
-    // FYI: This method may modify selection, but it won't cause running
-    //      script because of `AutoHideSelectionChanges` which blocks
-    //      selection change listeners and the selection change event
-    //      dispatcher.
-    MOZ_CAN_RUN_SCRIPT_BOUNDARY nsresult
-    ComputeRangeToDeleteAtOtherBlockBoundary(
-        const HTMLEditor& aHTMLEditor,
-        nsIEditor::EDirection aDirectionAndAmount,
-        const EditorDOMPoint& aCaretPoint, nsRange& aRangeToDelete,
-        const Element& aEditingHost) const;
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult>
-    JoinBlockElementsInSameParent(
-        HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-        nsIEditor::EStripWrappers aStripWrappers, nsRange& aRangeToDelete,
-        AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
-        const Element& aEditingHost);
-    nsresult ComputeRangeToJoinBlockElementsInSameParent(
-        const HTMLEditor& aHTMLEditor,
-        nsIEditor::EDirection aDirectionAndAmount, nsRange& aRangeToDelete,
-        const Element& aEditingHost) const;
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult>
-    HandleDeleteLineBreak(HTMLEditor& aHTMLEditor,
-                          nsIEditor::EDirection aDirectionAndAmount,
-                          const EditorDOMPoint& aCaretPoint,
-                          const Element& aEditingHost);
-    enum class ComputeRangeFor : bool { GetTargetRanges, ToDeleteTheRange };
-    nsresult ComputeRangeToDeleteLineBreak(
-        const HTMLEditor& aHTMLEditor, nsRange& aRangeToDelete,
-        const Element& aEditingHost, ComputeRangeFor aComputeRangeFor) const;
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult>
-    DeleteContentInRange(HTMLEditor& aHTMLEditor,
-                         nsIEditor::EDirection aDirectionAndAmount,
-                         nsIEditor::EStripWrappers aStripWrappers,
-                         nsRange& aRangeToDelete, const Element& aEditingHost);
-    nsresult ComputeRangeToDeleteContentInRange(
-        const HTMLEditor& aHTMLEditor,
-        nsIEditor::EDirection aDirectionAndAmount, nsRange& aRange,
-        const Element& aEditingHost) const;
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult>
-    HandleDeleteNonCollapsedRange(
-        HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-        nsIEditor::EStripWrappers aStripWrappers, nsRange& aRangeToDelete,
-        AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
-        const Element& aEditingHost);
-    nsresult ComputeRangeToDeleteNonCollapsedRange(
-        const HTMLEditor& aHTMLEditor,
-        nsIEditor::EDirection aDirectionAndAmount, nsRange& aRangeToDelete,
-        AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
-        const Element& aEditingHost) const;
-
-    /**
-     * JoinNodesDeepWithTransaction() joins aLeftNode and aRightNode "deeply".
-     * First, they are joined simply, then, new right node is assumed as the
-     * child at length of the left node before joined and new left node is
-     * assumed as its previous sibling.  Then, they will be joined again.
-     * And then, these steps are repeated.
-     *
-     * @param aLeftContent    The node which will be removed form the tree.
-     * @param aRightContent   The node which will be inserted the contents of
-     *                        aRightContent.
-     * @return                The point of the first child of the last right
-     * node. The result is always set if this succeeded.
-     */
-    MOZ_CAN_RUN_SCRIPT Result<EditorDOMPoint, nsresult>
-    JoinNodesDeepWithTransaction(HTMLEditor& aHTMLEditor,
-                                 nsIContent& aLeftContent,
-                                 nsIContent& aRightContent);
-
-    enum class PutCaretTo : bool { StartOfRange, EndOfRange };
-
-    /**
-     * DeleteNodesEntirelyInRangeButKeepTableStructure() removes each node in
-     * aArrayOfContent.  However, if some nodes are part of a table, removes all
-     * children of them instead.  I.e., this does not make damage to table
-     * structure at the range, but may remove table entirely if it's in the
-     * range.
-     */
-    MOZ_CAN_RUN_SCRIPT Result<DeleteRangeResult, nsresult>
-    DeleteNodesEntirelyInRangeButKeepTableStructure(
-        HTMLEditor& aHTMLEditor,
-        const nsTArray<OwningNonNull<nsIContent>>& aArrayOfContent,
-        PutCaretTo aPutCaretTo);
-    bool NeedsToJoinNodesAfterDeleteNodesEntirelyInRangeButKeepTableStructure(
-        const HTMLEditor& aHTMLEditor,
-        const nsTArray<OwningNonNull<nsIContent>>& aArrayOfContents,
-        AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed)
-        const;
-    Result<bool, nsresult>
-    ComputeRangeToDeleteNodesEntirelyInRangeButKeepTableStructure(
-        const HTMLEditor& aHTMLEditor, nsRange& aRange,
-        AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed)
-        const;
-
-    /**
-     * DeleteContentButKeepTableStructure() removes aContent if it's an element
-     * which is part of a table structure.  If it's a part of table structure,
-     * removes its all children recursively.  I.e., this may delete all of a
-     * table, but won't break table structure partially.
-     *
-     * @param aContent            The content which or whose all children should
-     *                            be removed.
-     */
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<DeleteRangeResult, nsresult>
-    DeleteContentButKeepTableStructure(HTMLEditor& aHTMLEditor,
-                                       nsIContent& aContent);
-
-    /**
-     * DeleteTextAtStartAndEndOfRange() removes text if start and/or end of
-     * aRange is in a text node.
-     */
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<DeleteRangeResult, nsresult>
-    DeleteTextAtStartAndEndOfRange(HTMLEditor& aHTMLEditor, nsRange& aRange,
-                                   PutCaretTo aPutCaretTo);
-
-    /**
-     * Return a block element which is an inclusive ancestor of the container of
-     * aPoint if aPoint is start of ancestor blocks.  For example, if `<div
-     * id=div1>abc<div id=div2><div id=div3>[]def</div></div></div>`, return
-     * #div2.
-     */
-    template <typename EditorDOMPointType>
-    static Result<Element*, nsresult>
-    GetMostDistantBlockAncestorIfPointIsStartAtBlock(
-        const EditorDOMPointType& aPoint, const Element& aEditingHost,
-        const Element* aAncestorLimiter = nullptr);
-
-    /**
-     * Extend aRangeToDelete to contain new empty inline ancestors and contain
-     * an invisible <br> element before right child block which causes an empty
-     * line but the range starts after it.
-     */
-    void ExtendRangeToDeleteNonCollapsedRange(
-        const HTMLEditor& aHTMLEditor, nsRange& aRangeToDelete,
-        const Element& aEditingHost, ComputeRangeFor aComputeRangeFor) const;
-
-    class MOZ_STACK_CLASS AutoInclusiveAncestorBlockElementsJoiner final {
-     public:
-      AutoInclusiveAncestorBlockElementsJoiner() = delete;
-      AutoInclusiveAncestorBlockElementsJoiner(
-          nsIContent& aInclusiveDescendantOfLeftBlockElement,
-          nsIContent& aInclusiveDescendantOfRightBlockElement)
-          : mInclusiveDescendantOfLeftBlockElement(
-                aInclusiveDescendantOfLeftBlockElement),
-            mInclusiveDescendantOfRightBlockElement(
-                aInclusiveDescendantOfRightBlockElement),
-            mCanJoinBlocks(false),
-            mFallbackToDeleteLeafContent(false) {}
-
-      bool IsSet() const { return mLeftBlockElement && mRightBlockElement; }
-      bool IsSameBlockElement() const {
-        return mLeftBlockElement && mLeftBlockElement == mRightBlockElement;
-      }
-
-      /**
-       * Prepare for joining inclusive ancestor block elements.  When this
-       * returns false, the deletion should be canceled.
-       */
-      Result<bool, nsresult> Prepare(const HTMLEditor& aHTMLEditor,
-                                     const Element& aEditingHost);
-
-      /**
-       * When this returns true, this can join the blocks with `Run()`.
-       */
-      bool CanJoinBlocks() const { return mCanJoinBlocks; }
-
-      /**
-       * When this returns true, `Run()` must return "ignored" so that
-       * caller can skip calling `Run()`.  This is available only when
-       * `CanJoinBlocks()` returns `true`.
-       * TODO: This should be merged into `CanJoinBlocks()` in the future.
-       */
-      bool ShouldDeleteLeafContentInstead() const {
-        MOZ_ASSERT(CanJoinBlocks());
-        return mFallbackToDeleteLeafContent;
-      }
-
-      /**
-       * ComputeRangesToDelete() extends aRangeToDelete includes the element
-       * boundaries between joining blocks.  If they won't be joined, this
-       * collapses the range to aCaretPoint.
-       */
-      nsresult ComputeRangeToDelete(const HTMLEditor& aHTMLEditor,
-                                    const EditorDOMPoint& aCaretPoint,
-                                    nsRange& aRangeToDelete) const;
-
-      /**
-       * Join inclusive ancestor block elements which are found by preceding
-       * Prepare() call.
-       * The right element is always joined to the left element.
-       * If the elements are the same type and not nested within each other,
-       * JoinEditableNodesWithTransaction() is called (example, joining two
-       * list items together into one).
-       * If the elements are not the same type, or one is a descendant of the
-       * other, we instead destroy the right block placing its children into
-       * left block.
-       */
-      [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<DeleteRangeResult, nsresult> Run(
-          HTMLEditor& aHTMLEditor, const Element& aEditingHost);
-
-     private:
-      /**
-       * This method returns true when
-       * `MergeFirstLineOfRightBlockElementIntoDescendantLeftBlockElement()`,
-       * `MergeFirstLineOfRightBlockElementIntoAncestorLeftBlockElement()` and
-       * `MergeFirstLineOfRightBlockElementIntoLeftBlockElement()` handle it
-       * with the `if` block of their main blocks.
-       */
-      bool CanMergeLeftAndRightBlockElements() const {
-        if (!IsSet()) {
-          return false;
-        }
-        // `MergeFirstLineOfRightBlockElementIntoDescendantLeftBlockElement()`
-        if (mPointContainingTheOtherBlockElement.GetContainer() ==
-            mRightBlockElement) {
-          return mNewListElementTagNameOfRightListElement.isSome();
-        }
-        // `MergeFirstLineOfRightBlockElementIntoAncestorLeftBlockElement()`
-        if (mPointContainingTheOtherBlockElement.GetContainer() ==
-            mLeftBlockElement) {
-          return mNewListElementTagNameOfRightListElement.isSome() &&
-                 !mRightBlockElement->GetChildCount();
-        }
-        MOZ_ASSERT(!mPointContainingTheOtherBlockElement.IsSet());
-        // `MergeFirstLineOfRightBlockElementIntoLeftBlockElement()`
-        return mNewListElementTagNameOfRightListElement.isSome() ||
-               mLeftBlockElement->NodeInfo()->NameAtom() ==
-                   mRightBlockElement->NodeInfo()->NameAtom();
-      }
-
-      OwningNonNull<nsIContent> mInclusiveDescendantOfLeftBlockElement;
-      OwningNonNull<nsIContent> mInclusiveDescendantOfRightBlockElement;
-      RefPtr<Element> mLeftBlockElement;
-      RefPtr<Element> mRightBlockElement;
-      Maybe<nsAtom*> mNewListElementTagNameOfRightListElement;
-      EditorDOMPoint mPointContainingTheOtherBlockElement;
-      RefPtr<dom::HTMLBRElement> mPrecedingInvisibleBRElement;
-      bool mCanJoinBlocks;
-      bool mFallbackToDeleteLeafContent;
-    };  // HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
-        // AutoInclusiveAncestorBlockElementsJoiner
-
-    enum class Mode {
-      NotInitialized,
-      JoinCurrentBlock,
-      JoinOtherBlock,
-      JoinBlocksInSameParent,
-      DeleteBRElement,
-      // The instance will handle only the <br> element immediately before a
-      // block.
-      DeletePrecedingBRElementOfBlock,
-      // The instance will handle only the preceding preformatted line break
-      // before a block.
-      DeletePrecedingPreformattedLineBreak,
-      DeleteContentInRange,
-      DeleteNonCollapsedRange,
-      // The instance will handle preceding lines of the right block and content
-      // in the range in the right block.
-      DeletePrecedingLinesAndContentInRange,
-    };
-    AutoDeleteRangesHandler* mDeleteRangesHandler;
-    const AutoDeleteRangesHandler& mDeleteRangesHandlerConst;
-    nsCOMPtr<nsIContent> mLeftContent;
-    nsCOMPtr<nsIContent> mRightContent;
-    nsCOMPtr<nsIContent> mLeafContentInOtherBlock;
-    // mSkippedInvisibleContents stores all content nodes which are skipped at
-    // scanning mLeftContent and mRightContent.  The content nodes should be
-    // removed at deletion.
-    AutoTArray<OwningNonNull<nsIContent>, 8> mSkippedInvisibleContents;
-    RefPtr<dom::HTMLBRElement> mBRElement;
-    EditorDOMPointInText mPreformattedLineBreak;
-    Mode mMode = Mode::NotInitialized;
-  };  // HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner
-
-  class MOZ_STACK_CLASS AutoEmptyBlockAncestorDeleter final {
-   public:
-    /**
-     * ScanEmptyBlockInclusiveAncestor() scans an inclusive ancestor element
-     * which is empty and a block element.  Then, stores the result and
-     * returns the found empty block element.
-     *
-     * @param aHTMLEditor         The HTMLEditor.
-     * @param aStartContent       Start content to look for empty ancestors.
-     */
-    [[nodiscard]] Element* ScanEmptyBlockInclusiveAncestor(
-        const HTMLEditor& aHTMLEditor, nsIContent& aStartContent);
-
-    /**
-     * ComputeTargetRanges() computes "target ranges" for deleting
-     * `mEmptyInclusiveAncestorBlockElement`.
-     */
-    nsresult ComputeTargetRanges(const HTMLEditor& aHTMLEditor,
-                                 nsIEditor::EDirection aDirectionAndAmount,
-                                 const Element& aEditingHost,
-                                 AutoRangeArray& aRangesToDelete) const;
-
-    /**
-     * Deletes found empty block element by `ScanEmptyBlockInclusiveAncestor()`.
-     * If found one is a list item element, calls
-     * `MaybeInsertBRElementBeforeEmptyListItemElement()` before deleting
-     * the list item element.
-     * If found empty ancestor is not a list item element,
-     * `GetNewCaretPosition()` will be called to determine new caret position.
-     * Finally, removes the empty block ancestor.
-     *
-     * @param aHTMLEditor         The HTMLEditor.
-     * @param aDirectionAndAmount If found empty ancestor block is a list item
-     *                            element, this is ignored.  Otherwise:
-     *                            - If eNext, eNextWord or eToEndOfLine,
-     *                              collapse Selection to after found empty
-     *                              ancestor.
-     *                            - If ePrevious, ePreviousWord or
-     *                              eToBeginningOfLine, collapse Selection to
-     *                              end of previous editable node.
-     *                            - Otherwise, eNone is allowed but does
-     *                              nothing.
-     * @param aEditingHost        The editing host.
-     */
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<DeleteRangeResult, nsresult> Run(
-        HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-        const Element& aEditingHost);
-
-   private:
-    /**
-     * MaybeReplaceSubListWithNewListItem() replaces
-     * mEmptyInclusiveAncestorBlockElement with new list item element
-     * (containing <br>) if:
-     * - mEmptyInclusiveAncestorBlockElement is a list element
-     * - The parent of mEmptyInclusiveAncestorBlockElement is a list element
-     * - The parent becomes empty after deletion
-     * If this does not perform the replacement, returns "ignored".
-     */
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<DeleteRangeResult, nsresult>
-    MaybeReplaceSubListWithNewListItem(HTMLEditor& aHTMLEditor);
-
-    /**
-     * MaybeInsertBRElementBeforeEmptyListItemElement() inserts a `<br>` element
-     * if `mEmptyInclusiveAncestorBlockElement` is a list item element which
-     * is first editable element in its parent, and its grand parent is not a
-     * list element, inserts a `<br>` element before the empty list item.
-     */
-    [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<CreateLineBreakResult, nsresult>
-    MaybeInsertBRElementBeforeEmptyListItemElement(HTMLEditor& aHTMLEditor);
-
-    /**
-     * GetNewCaretPosition() returns new caret position after deleting
-     * `mEmptyInclusiveAncestorBlockElement`.
-     */
-    [[nodiscard]] Result<CaretPoint, nsresult> GetNewCaretPosition(
-        const HTMLEditor& aHTMLEditor,
-        nsIEditor::EDirection aDirectionAndAmount) const;
-
-    RefPtr<Element> mEmptyInclusiveAncestorBlockElement;
-  };  // HTMLEditor::AutoDeleteRangesHandler::AutoEmptyBlockAncestorDeleter
-
-  const AutoDeleteRangesHandler* const mParent;
-  nsIEditor::EDirection mOriginalDirectionAndAmount;
-  nsIEditor::EStripWrappers mOriginalStripWrappers;
-};  // HTMLEditor::AutoDeleteRangesHandler
+  }
+  return NS_ERROR_NOT_INITIALIZED;
+}
 
 nsresult HTMLEditor::ComputeTargetRanges(
     nsIEditor::EDirection aDirectionAndAmount,
-    AutoRangeArray& aRangesToDelete) const {
+    AutoClonedSelectionRangeArray& aRangesToDelete) const {
   MOZ_ASSERT(IsEditActionDataAvailable());
 
   Element* editingHost = ComputeEditingHost();
@@ -1245,7 +463,7 @@ Result<EditActionResult, nsresult> HTMLEditor::HandleDeleteSelection(
     return Err(NS_ERROR_EDITOR_NO_EDITABLE_RANGE);
   }
 
-  RefPtr<Element> editingHost = ComputeEditingHost();
+  const RefPtr<Element> editingHost = ComputeEditingHost();
   if (MOZ_UNLIKELY(!editingHost)) {
     return Err(NS_ERROR_EDITOR_NO_EDITABLE_RANGE);
   }
@@ -1271,8 +489,15 @@ Result<EditActionResult, nsresult> HTMLEditor::HandleDeleteSelection(
     return EditActionResult::HandledResult();
   }
 
-  AutoRangeArray rangesToDelete(SelectionRef());
+  AutoClonedSelectionRangeArray rangesToDelete(SelectionRef());
   rangesToDelete.EnsureOnlyEditableRanges(*editingHost);
+  // AutoClonedSelectionRangeArray::ExtendAnchorFocusRangeFor() need to use
+  // NodeIsInLimiters() to extend the range for deletion.  But if focus event
+  // doesn't receive yet, ancestor hasn't been set yet.  So we need to set
+  // ancestor limiter to editing host, <body> or something else in such case.
+  if (!rangesToDelete.GetAncestorLimiter()) {
+    rangesToDelete.SetAncestorLimiter(FindSelectionRoot(*editingHost));
+  }
   if (MOZ_UNLIKELY(rangesToDelete.Ranges().IsEmpty())) {
     NS_WARNING(
         "There is no range which we can delete entire the ranges or around the "
@@ -1345,11 +570,17 @@ Result<EditorDOMPoint, nsresult> HTMLEditor::DeleteLineBreakWithTransaction(
 Result<CaretPoint, nsresult> HTMLEditor::DeleteRangesWithTransaction(
     nsIEditor::EDirection aDirectionAndAmount,
     nsIEditor::EStripWrappers aStripWrappers,
-    const AutoRangeArray& aRangesToDelete) {
+    AutoClonedRangeArray& aRangesToDelete) {
   const RefPtr<Element> editingHost =
       ComputeEditingHost(LimitInBodyElement::No);
   if (NS_WARN_IF(!editingHost)) {
     return Err(NS_ERROR_UNEXPECTED);
+  }
+
+  aRangesToDelete.ExtendRangeToContainSurroundingInvisibleWhiteSpaces(
+      aStripWrappers);
+  if (MOZ_UNLIKELY(aRangesToDelete.IsCollapsed())) {
+    return CaretPoint(EditorDOMPoint(aRangesToDelete.FocusRef()));
   }
 
   Result<CaretPoint, nsresult> result = EditorBase::DeleteRangesWithTransaction(
@@ -1361,6 +592,8 @@ Result<CaretPoint, nsresult> HTMLEditor::DeleteRangesWithTransaction(
   const bool isDeleteSelection =
       GetTopLevelEditSubAction() == EditSubAction::eDeleteSelectedContent;
   EditorDOMPoint pointToPutCaret = result.unwrap().UnwrapCaretPoint();
+  MOZ_ASSERT_IF(pointToPutCaret.IsSet(), HTMLEditUtils::IsSimplyEditableNode(
+                                             *pointToPutCaret.GetContainer()));
   {
     AutoTrackDOMPoint trackCaretPoint(RangeUpdaterRef(), &pointToPutCaret);
     for (const auto& range : aRangesToDelete.Ranges()) {
@@ -1374,27 +607,41 @@ Result<CaretPoint, nsresult> HTMLEditor::DeleteRangesWithTransaction(
       EditorDOMPoint pointToInsertLineBreak(range->StartRef());
       // Don't remove empty inline elements in the plaintext-only mode because
       // nobody can restore the style again.
-      if (aStripWrappers == nsIEditor::eStrip &&
-          !editingHost->IsContentEditablePlainTextOnly()) {
+      if (aStripWrappers == nsIEditor::eStrip) {
         const OwningNonNull<nsIContent> maybeEmptyContent =
             *pointToInsertLineBreak.ContainerAs<nsIContent>();
-        Result<CaretPoint, nsresult> caretPointOrError =
-            DeleteEmptyInclusiveAncestorInlineElements(maybeEmptyContent,
-                                                       *editingHost);
-        if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-          NS_WARNING(
-              "HTMLEditor::DeleteEmptyInclusiveAncestorInlineElements() "
-              "failed");
-          return caretPointOrError.propagateErr();
-        }
-        if (NS_WARN_IF(!range->IsPositioned() ||
-                       !range->GetStartContainer()->IsContent())) {
+        if (MOZ_UNLIKELY(
+                !HTMLEditUtils::IsRemovableFromParentNode(maybeEmptyContent))) {
           continue;
         }
-        caretPointOrError.unwrap().MoveCaretPointTo(
-            pointToInsertLineBreak, {SuggestCaret::OnlyIfHasSuggestion});
-        if (NS_WARN_IF(!pointToInsertLineBreak.IsSetAndValidInComposedDoc())) {
-          continue;
+        // If the `Text` becomes invisible but has collapsible white-spaces, we
+        // shouldn't delete it because the deletion deletes only before or after
+        // the white-space to keep the white-space visible.
+        if (!maybeEmptyContent->IsText() ||
+            !maybeEmptyContent->AsText()->TextDataLength()) {
+          Result<CaretPoint, nsresult> caretPointOrError =
+              DeleteEmptyInclusiveAncestorInlineElements(maybeEmptyContent,
+                                                         *editingHost);
+          if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
+            NS_WARNING(
+                "HTMLEditor::DeleteEmptyInclusiveAncestorInlineElements() "
+                "failed");
+            return caretPointOrError.propagateErr();
+          }
+          if (NS_WARN_IF(!range->IsPositioned() ||
+                         !range->GetStartContainer()->IsContent())) {
+            continue;
+          }
+          MOZ_ASSERT_IF(
+              caretPointOrError.inspect().HasCaretPointSuggestion(),
+              HTMLEditUtils::IsSimplyEditableNode(
+                  *caretPointOrError.inspect().CaretPointRef().GetContainer()));
+          caretPointOrError.unwrap().MoveCaretPointTo(
+              pointToInsertLineBreak, {SuggestCaret::OnlyIfHasSuggestion});
+          if (NS_WARN_IF(
+                  !pointToInsertLineBreak.IsSetAndValidInComposedDoc())) {
+            continue;
+          }
         }
       }
 
@@ -1413,9 +660,27 @@ Result<CaretPoint, nsresult> HTMLEditor::DeleteRangesWithTransaction(
         if (NS_WARN_IF(!pointToInsertLineBreak.IsSetAndValidInComposedDoc())) {
           continue;
         }
+        MOZ_ASSERT(HTMLEditUtils::IsSimplyEditableNode(
+            *pointToInsertLineBreak.GetContainer()));
       }
 
       if (isDeleteSelection) {
+        {
+          AutoTrackDOMPoint trackPointToInsertLineBreak(
+              RangeUpdaterRef(), &pointToInsertLineBreak);
+          nsresult rv =
+              EnsureNoFollowingUnnecessaryLineBreak(pointToInsertLineBreak);
+          if (NS_FAILED(rv)) {
+            NS_WARNING(
+                "HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak() failed");
+            return Err(rv);
+          }
+          trackPointToInsertLineBreak.FlushAndStopTracking();
+          if (NS_WARN_IF(!pointToInsertLineBreak
+                              .IsInContentNodeAndValidInComposedDoc())) {
+            return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
+          }
+        }
         Result<CreateLineBreakResult, nsresult> insertPaddingBRElementOrError =
             InsertPaddingBRElementIfNeeded(
                 pointToInsertLineBreak,
@@ -1436,7 +701,8 @@ Result<CaretPoint, nsresult> HTMLEditor::DeleteRangesWithTransaction(
 
 nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
     const HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-    AutoRangeArray& aRangesToDelete, const Element& aEditingHost) {
+    AutoClonedSelectionRangeArray& aRangesToDelete,
+    const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(!aRangesToDelete.Ranges().IsEmpty());
 
@@ -1446,7 +712,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
   if (aHTMLEditor.mPaddingBRElementForEmptyEditor) {
     nsresult rv = aRangesToDelete.Collapse(
         EditorRawDOMPoint(aHTMLEditor.mPaddingBRElementForEmptyEditor));
-    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "AutoRangeArray::Collapse() failed");
+    NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                         "AutoClonedRangeArray::Collapse() failed");
     return rv;
   }
 
@@ -1459,16 +726,12 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
     if (NS_WARN_IF(!startPoint.IsSet())) {
       return NS_ERROR_FAILURE;
     }
-    RefPtr<Element> editingHost = aHTMLEditor.ComputeEditingHost();
-    if (NS_WARN_IF(!editingHost)) {
-      return NS_ERROR_FAILURE;
-    }
     if (startPoint.IsInContentNode()) {
       AutoEmptyBlockAncestorDeleter deleter;
       if (deleter.ScanEmptyBlockInclusiveAncestor(
               aHTMLEditor, *startPoint.ContainerAs<nsIContent>())) {
         nsresult rv = deleter.ComputeTargetRanges(
-            aHTMLEditor, aDirectionAndAmount, *editingHost, aRangesToDelete);
+            aHTMLEditor, aDirectionAndAmount, aEditingHost, aRangesToDelete);
         NS_WARNING_ASSERTION(
             NS_SUCCEEDED(rv),
             "AutoEmptyBlockAncestorDeleter::ComputeTargetRanges() failed");
@@ -1489,19 +752,12 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
       return NS_SUCCESS_DOM_NO_OPERATION;
     }
 
-    // AutoRangeArray::ExtendAnchorFocusRangeFor() will use `nsFrameSelection`
-    // to extend the range for deletion.  But if focus event doesn't receive
-    // yet, ancestor isn't set.  So we must set root element of editor to
-    // ancestor temporarily.
-    AutoSetTemporaryAncestorLimiter autoSetter(
-        aHTMLEditor, aHTMLEditor.SelectionRef(), *startPoint.GetContainer(),
-        &aRangesToDelete);
-
     Result<nsIEditor::EDirection, nsresult> extendResult =
         aRangesToDelete.ExtendAnchorFocusRangeFor(aHTMLEditor,
                                                   aDirectionAndAmount);
     if (extendResult.isErr()) {
-      NS_WARNING("AutoRangeArray::ExtendAnchorFocusRangeFor() failed");
+      NS_WARNING(
+          "AutoClonedSelectionRangeArray::ExtendAnchorFocusRangeFor() failed");
       return extendResult.unwrapErr();
     }
 
@@ -1511,11 +767,11 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
     Result<bool, nsresult> shrunkenResult =
         aRangesToDelete.ShrinkRangesIfStartFromOrEndAfterAtomicContent(
             aHTMLEditor, aDirectionAndAmount,
-            AutoRangeArray::IfSelectingOnlyOneAtomicContent::Collapse,
-            editingHost);
+            AutoClonedRangeArray::IfSelectingOnlyOneAtomicContent::Collapse);
     if (shrunkenResult.isErr()) {
       NS_WARNING(
-          "AutoRangeArray::ShrinkRangesIfStartFromOrEndAfterAtomicContent() "
+          "AutoClonedRangeArray::"
+          "ShrinkRangesIfStartFromOrEndAfterAtomicContent() "
           "failed");
       return shrunkenResult.unwrapErr();
     }
@@ -1531,7 +787,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
         return NS_SUCCESS_DOM_NO_OPERATION;
       }
       nsresult rv = FallbackToComputeRangesToDeleteRangesWithTransaction(
-          aHTMLEditor, aRangesToDelete, *editingHost);
+          aHTMLEditor, aRangesToDelete, aEditingHost);
       NS_WARNING_ASSERTION(
           NS_SUCCEEDED(rv),
           "AutoDeleteRangesHandler::"
@@ -1549,8 +805,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
                                           EditorType::HTML)) {
         return NS_SUCCESS_DOM_NO_OPERATION;
       }
-      WSRunScanner wsRunScannerAtCaret(
-          editingHost, caretPoint,
+      const WSRunScanner wsRunScannerAtCaret(
+          WSRunScanner::Scan::EditableNodes, caretPoint,
           BlockInlineCheck::UseComputedDisplayOutsideStyle);
       const WSScanResult scanFromCaretPointResult =
           aDirectionAndAmount == nsIEditor::eNext
@@ -1567,8 +823,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
       MOZ_ASSERT(scanFromCaretPointResult.GetContent());
 
       if (scanFromCaretPointResult.ReachedBRElement()) {
-        if (scanFromCaretPointResult.BRElementPtr() ==
-            wsRunScannerAtCaret.GetEditingHost()) {
+        if (scanFromCaretPointResult.BRElementPtr() == &aEditingHost) {
           return NS_OK;
         }
         if (!scanFromCaretPointResult.IsContentEditable()) {
@@ -1622,7 +877,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
             nsresult rv = aRangesToDelete.SelectNode(
                 *scanFromCaretPointResult.BRElementPtr());
             NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                                 "AutoRangeArray::SelectNode() failed");
+                                 "AutoClonedRangeArray::SelectNode() failed");
             return rv;
           }
 
@@ -1681,7 +936,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDelete(
 
 Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
     HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-    nsIEditor::EStripWrappers aStripWrappers, AutoRangeArray& aRangesToDelete,
+    nsIEditor::EStripWrappers aStripWrappers,
+    AutoClonedSelectionRangeArray& aRangesToDelete,
     const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(aStripWrappers == nsIEditor::eStrip ||
@@ -1698,12 +954,12 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
   // selectionWasCollapsed is used later to determine whether we should join
   // blocks in HandleDeleteNonCollapsedRanges(). We don't really care about
   // collapsed because it will be modified by
-  // AutoRangeArray::ExtendAnchorFocusRangeFor() later.
+  // AutoClonedSelectionRangeArray::ExtendAnchorFocusRangeFor() later.
   // AutoBlockElementsJoiner::AutoInclusiveAncestorBlockElementsJoiner should
   // happen if the original selection is collapsed and the cursor is at the end
   // of a block element, in which case
-  // AutoRangeArray::ExtendAnchorFocusRangeFor() would always make the selection
-  // not collapsed.
+  // AutoClonedSelectionRangeArray::ExtendAnchorFocusRangeFor() would always
+  // make the selection not collapsed.
   SelectionWasCollapsed selectionWasCollapsed = aRangesToDelete.IsCollapsed()
                                                     ? SelectionWasCollapsed::Yes
                                                     : SelectionWasCollapsed::No;
@@ -1746,12 +1002,6 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
     }
 
     // Test for distance between caret and text that will be deleted.
-    // Note that this call modifies `nsFrameSelection` without modifying
-    // `Selection`.  However, it does not have problem for now because
-    // it'll be referred by `AutoRangeArray::ExtendAnchorFocusRangeFor()`
-    // before modifying `Selection`.
-    // XXX This looks odd.  `ExtendAnchorFocusRangeFor()` will extend
-    //     anchor-focus range, but here refers the first range.
     AutoCaretBidiLevelManager bidiLevelManager(aHTMLEditor, aDirectionAndAmount,
                                                startPoint);
     if (MOZ_UNLIKELY(bidiLevelManager.Failed())) {
@@ -1763,14 +1013,6 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
     if (bidiLevelManager.Canceled()) {
       return EditActionResult::CanceledResult();
     }
-
-    // AutoRangeArray::ExtendAnchorFocusRangeFor() will use `nsFrameSelection`
-    // to extend the range for deletion.  But if focus event doesn't receive
-    // yet, ancestor isn't set.  So we must set root element of editor to
-    // ancestor temporarily.
-    AutoSetTemporaryAncestorLimiter autoSetter(
-        aHTMLEditor, aHTMLEditor.SelectionRef(), *startPoint.GetContainer(),
-        &aRangesToDelete);
 
     // Calling `ExtendAnchorFocusRangeFor()` and
     // `ShrinkRangesIfStartFromOrEndAfterAtomicContent()` may move caret to
@@ -1791,7 +1033,8 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
         aRangesToDelete.ExtendAnchorFocusRangeFor(aHTMLEditor,
                                                   aDirectionAndAmount);
     if (MOZ_UNLIKELY(extendResult.isErr())) {
-      NS_WARNING("AutoRangeArray::ExtendAnchorFocusRangeFor() failed");
+      NS_WARNING(
+          "AutoClonedSelectionRangeArray::ExtendAnchorFocusRangeFor() failed");
       return extendResult.propagateErr();
     }
     if (caretPoint.isSome() &&
@@ -1807,11 +1050,11 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
     Result<bool, nsresult> shrunkenResult =
         aRangesToDelete.ShrinkRangesIfStartFromOrEndAfterAtomicContent(
             aHTMLEditor, aDirectionAndAmount,
-            AutoRangeArray::IfSelectingOnlyOneAtomicContent::Collapse,
-            &aEditingHost);
+            AutoClonedRangeArray::IfSelectingOnlyOneAtomicContent::Collapse);
     if (MOZ_UNLIKELY(shrunkenResult.isErr())) {
       NS_WARNING(
-          "AutoRangeArray::ShrinkRangesIfStartFromOrEndAfterAtomicContent() "
+          "AutoClonedRangeArray::"
+          "ShrinkRangesIfStartFromOrEndAfterAtomicContent() "
           "failed");
       return shrunkenResult.propagateErr();
     }
@@ -1826,7 +1069,8 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
         return EditActionResult::IgnoredResult();
       }
       Result<CaretPoint, nsresult> caretPointOrError =
-          FallbackToDeleteRangesWithTransaction(aHTMLEditor, aRangesToDelete);
+          FallbackToDeleteRangesWithTransaction(aHTMLEditor, aRangesToDelete,
+                                                aEditingHost);
       if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
         NS_WARNING(
             "AutoDeleteRangesHandler::FallbackToDeleteRangesWithTransaction() "
@@ -1856,8 +1100,8 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
               *caretPoint.ref().ContainerAs<nsIContent>(), EditorType::HTML)) {
         return EditActionResult::CanceledResult();
       }
-      WSRunScanner wsRunScannerAtCaret(
-          &aEditingHost, caretPoint.ref(),
+      const WSRunScanner wsRunScannerAtCaret(
+          WSRunScanner::Scan::EditableNodes, caretPoint.ref(),
           BlockInlineCheck::UseComputedDisplayOutsideStyle);
       const WSScanResult scanFromCaretPointResult =
           aDirectionAndAmount == nsIEditor::eNext
@@ -1905,15 +1149,16 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
           if (NS_WARN_IF(!caretPoint->IsSetAndValid())) {
             return Err(NS_ERROR_FAILURE);
           }
-          AutoRangeArray rangesToDelete(caretPoint.ref());
-          if (aHTMLEditor.MayHaveMutationEventListeners(
-                  NS_EVENT_BITS_MUTATION_SUBTREEMODIFIED |
-                  NS_EVENT_BITS_MUTATION_NODEREMOVED |
-                  NS_EVENT_BITS_MUTATION_NODEREMOVEDFROMDOCUMENT)) {
+          AutoClonedSelectionRangeArray rangesToDelete(
+              caretPoint.ref(), aRangesToDelete.LimitersAndCaretDataRef());
+          if (NS_WARN_IF(rangesToDelete.Ranges().IsEmpty())) {
+            return Err(NS_ERROR_FAILURE);
+          }
+          if (aHTMLEditor.MaybeNodeRemovalsObservedByDevTools()) {
             // Let's check whether there is new invisible `<br>` element
             // for avoiding infinite recursive calls.
-            WSRunScanner wsRunScannerAtCaret(
-                &aEditingHost, caretPoint.ref(),
+            const WSRunScanner wsRunScannerAtCaret(
+                WSRunScanner::Scan::EditableNodes, caretPoint.ref(),
                 BlockInlineCheck::UseComputedDisplayOutsideStyle);
             const WSScanResult scanFromCaretPointResult =
                 aDirectionAndAmount == nsIEditor::eNext
@@ -1967,7 +1212,8 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::Run(
 nsresult
 HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAroundCollapsedRanges(
     const HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-    AutoRangeArray& aRangesToDelete, const WSRunScanner& aWSRunScannerAtCaret,
+    AutoClonedSelectionRangeArray& aRangesToDelete,
+    const WSRunScanner& aWSRunScannerAtCaret,
     const WSScanResult& aScanFromCaretPointResult,
     const Element& aEditingHost) const {
   if (aScanFromCaretPointResult.InCollapsibleWhiteSpaces() ||
@@ -1979,11 +1225,11 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAroundCollapsedRanges(
     nsresult rv = aRangesToDelete.Collapse(
         aScanFromCaretPointResult.Point_Deprecated<EditorRawDOMPoint>());
     if (MOZ_UNLIKELY(NS_FAILED(rv))) {
-      NS_WARNING("AutoRangeArray::Collapse() failed");
+      NS_WARNING("AutoClonedRangeArray::Collapse() failed");
       return NS_ERROR_FAILURE;
     }
-    rv = ComputeRangesToDeleteTextAroundCollapsedRanges(
-        aDirectionAndAmount, aRangesToDelete, aEditingHost);
+    rv = ComputeRangesToDeleteTextAroundCollapsedRanges(aDirectionAndAmount,
+                                                        aRangesToDelete);
     NS_WARNING_ASSERTION(
         NS_SUCCEEDED(rv),
         "AutoDeleteRangesHandler::"
@@ -1995,8 +1241,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAroundCollapsedRanges(
       aScanFromCaretPointResult.ReachedBRElement() ||
       aScanFromCaretPointResult.ReachedHRElement() ||
       aScanFromCaretPointResult.ReachedNonEditableOtherBlockElement()) {
-    if (aScanFromCaretPointResult.GetContent() ==
-        aWSRunScannerAtCaret.GetEditingHost()) {
+    if (aScanFromCaretPointResult.GetContent() == &aEditingHost) {
       return NS_OK;
     }
     nsIContent* atomicContent = GetAtomicContentToDelete(
@@ -2007,8 +1252,8 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAroundCollapsedRanges(
           "removable atomic content");
       return NS_ERROR_FAILURE;
     }
-    nsresult rv = ComputeRangesToDeleteAtomicContent(
-        aWSRunScannerAtCaret.GetEditingHost(), *atomicContent, aRangesToDelete);
+    nsresult rv =
+        ComputeRangesToDeleteAtomicContent(*atomicContent, aRangesToDelete);
     NS_WARNING_ASSERTION(
         NS_SUCCEEDED(rv),
         "AutoDeleteRangesHandler::ComputeRangesToDeleteAtomicContent() failed");
@@ -2077,7 +1322,8 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAroundCollapsedRanges(
 Result<EditActionResult, nsresult>
 HTMLEditor::AutoDeleteRangesHandler::HandleDeleteAroundCollapsedRanges(
     HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-    nsIEditor::EStripWrappers aStripWrappers, AutoRangeArray& aRangesToDelete,
+    nsIEditor::EStripWrappers aStripWrappers,
+    AutoClonedSelectionRangeArray& aRangesToDelete,
     const WSRunScanner& aWSRunScannerAtCaret,
     const WSScanResult& aScanFromCaretPointResult,
     const Element& aEditingHost) {
@@ -2089,93 +1335,37 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteAroundCollapsedRanges(
       *aWSRunScannerAtCaret.ScanStartRef().ContainerAs<nsIContent>(),
       EditorType::HTML));
 
-  if (StaticPrefs::editor_white_space_normalization_blink_compatible()) {
-    if (aScanFromCaretPointResult.InCollapsibleWhiteSpaces() ||
-        aScanFromCaretPointResult.InNonCollapsibleCharacters() ||
-        aScanFromCaretPointResult.ReachedPreformattedLineBreak()) {
-      // This means that if aDirectionAndAmount == nsIEditor::eNext, collapse
-      // selection at the found character.  Otherwise, collapse selection after
-      // the found character.
-      nsresult rv = aRangesToDelete.Collapse(
-          aScanFromCaretPointResult.Point_Deprecated<EditorRawDOMPoint>());
-      if (NS_FAILED(rv)) {
-        NS_WARNING("AutoRangeArray::Collapse() failed");
-        return Err(NS_ERROR_FAILURE);
-      }
-      Result<CaretPoint, nsresult> caretPointOrError =
-          HandleDeleteTextAroundCollapsedRanges(
-              aHTMLEditor, aDirectionAndAmount, aRangesToDelete, aEditingHost);
-      if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-        NS_WARNING(
-            "AutoDeleteRangesHandler::HandleDeleteTextAroundCollapsedRanges() "
-            "failed");
-        return caretPointOrError.propagateErr();
-      }
-      rv = caretPointOrError.unwrap().SuggestCaretPointTo(
-          aHTMLEditor, {SuggestCaret::OnlyIfHasSuggestion,
-                        SuggestCaret::OnlyIfTransactionsAllowedToDoIt,
-                        SuggestCaret::AndIgnoreTrivialError});
-      if (NS_FAILED(rv)) {
-        NS_WARNING("CaretPoint::SuggestCaretPointTo() failed");
-        return Err(rv);
-      }
-      NS_WARNING_ASSERTION(
-          rv != NS_SUCCESS_EDITOR_BUT_IGNORED_TRIVIAL_ERROR,
-          "CaretPoint::SuggestCaretPoint() failed, but ignored");
-      return EditActionResult::HandledResult();
-    }
-  }
-
   if (aScanFromCaretPointResult.InCollapsibleWhiteSpaces() ||
+      aScanFromCaretPointResult.InNonCollapsibleCharacters() ||
       aScanFromCaretPointResult.ReachedPreformattedLineBreak()) {
-    Result<CaretPoint, nsresult> caretPointOrError =
-        HandleDeleteCollapsedSelectionAtWhiteSpaces(
-            aHTMLEditor, aDirectionAndAmount,
-            aWSRunScannerAtCaret.ScanStartRef(), aEditingHost);
-    if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-      NS_WARNING(
-          "AutoDeleteRangesHandler::"
-          "HandleDeleteCollapsedSelectionAtWhiteSpaces() failed");
-      return caretPointOrError.propagateErr();
-    }
-    nsresult rv = caretPointOrError.unwrap().SuggestCaretPointTo(
-        aHTMLEditor, {SuggestCaret::OnlyIfHasSuggestion});
+    // This means that if aDirectionAndAmount == nsIEditor::eNext, collapse
+    // selection at the found character.  Otherwise, collapse selection after
+    // the found character.
+    nsresult rv = aRangesToDelete.Collapse(
+        aScanFromCaretPointResult.Point_Deprecated<EditorRawDOMPoint>());
     if (NS_FAILED(rv)) {
-      NS_WARNING("CaretPoint::SuggestCaretPointTo() failed");
-      return Err(rv);
-    }
-    NS_WARNING_ASSERTION(
-        rv != NS_SUCCESS_EDITOR_BUT_IGNORED_TRIVIAL_ERROR,
-        "CaretPoint::SuggestCaretPointTo() failed, but ignored");
-    return EditActionResult::HandledResult();
-  }
-
-  if (aScanFromCaretPointResult.InNonCollapsibleCharacters()) {
-    if (NS_WARN_IF(!aScanFromCaretPointResult.ContentIsText())) {
+      NS_WARNING("AutoClonedRangeArray::Collapse() failed");
       return Err(NS_ERROR_FAILURE);
     }
     Result<CaretPoint, nsresult> caretPointOrError =
-        HandleDeleteCollapsedSelectionAtVisibleChar(
-            aHTMLEditor, aDirectionAndAmount, aRangesToDelete,
-            // This means that if aDirectionAndAmount == nsIEditor::eNext,
-            // at the found character.  Otherwise, after the found character.
-            aScanFromCaretPointResult.Point_Deprecated<EditorDOMPoint>(),
-            aEditingHost);
+        HandleDeleteTextAroundCollapsedRanges(aHTMLEditor, aDirectionAndAmount,
+                                              aRangesToDelete, aEditingHost);
     if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
       NS_WARNING(
-          "AutoDeleteRangesHandler::"
-          "HandleDeleteCollapsedSelectionAtVisibleChar() failed");
+          "AutoDeleteRangesHandler::HandleDeleteTextAroundCollapsedRanges() "
+          "failed");
       return caretPointOrError.propagateErr();
     }
-    nsresult rv = caretPointOrError.unwrap().SuggestCaretPointTo(
-        aHTMLEditor, {SuggestCaret::OnlyIfHasSuggestion});
+    rv = caretPointOrError.unwrap().SuggestCaretPointTo(
+        aHTMLEditor, {SuggestCaret::OnlyIfHasSuggestion,
+                      SuggestCaret::OnlyIfTransactionsAllowedToDoIt,
+                      SuggestCaret::AndIgnoreTrivialError});
     if (NS_FAILED(rv)) {
       NS_WARNING("CaretPoint::SuggestCaretPointTo() failed");
       return Err(rv);
     }
-    NS_WARNING_ASSERTION(
-        rv != NS_SUCCESS_EDITOR_BUT_IGNORED_TRIVIAL_ERROR,
-        "CaretPoint::SuggestCaretPointTo() failed, but ignored");
+    NS_WARNING_ASSERTION(rv != NS_SUCCESS_EDITOR_BUT_IGNORED_TRIVIAL_ERROR,
+                         "CaretPoint::SuggestCaretPoint() failed, but ignored");
     return EditActionResult::HandledResult();
   }
 
@@ -2281,7 +1471,7 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteAroundCollapsedRanges(
 nsresult HTMLEditor::AutoDeleteRangesHandler::
     ComputeRangesToDeleteTextAroundCollapsedRanges(
         nsIEditor::EDirection aDirectionAndAmount,
-        AutoRangeArray& aRangesToDelete, const Element& aEditingHost) const {
+        AutoClonedSelectionRangeArray& aRangesToDelete) const {
   MOZ_ASSERT(aDirectionAndAmount == nsIEditor::eNext ||
              aDirectionAndAmount == nsIEditor::ePrevious);
 
@@ -2295,8 +1485,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::
   EditorDOMRangeInTexts rangeToDelete;
   if (aDirectionAndAmount == nsIEditor::eNext) {
     Result<EditorDOMRangeInTexts, nsresult> result =
-        WSRunScanner::GetRangeInTextNodesToForwardDeleteFrom(caretPosition,
-                                                             aEditingHost);
+        WSRunScanner::GetRangeInTextNodesToForwardDeleteFrom(
+            WSRunScanner::Scan::EditableNodes, caretPosition);
     if (result.isErr()) {
       NS_WARNING(
           "WSRunScanner::GetRangeInTextNodesToForwardDeleteFrom() failed");
@@ -2308,8 +1498,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::
     }
   } else {
     Result<EditorDOMRangeInTexts, nsresult> result =
-        WSRunScanner::GetRangeInTextNodesToBackspaceFrom(caretPosition,
-                                                         aEditingHost);
+        WSRunScanner::GetRangeInTextNodesToBackspaceFrom(
+            WSRunScanner::Scan::EditableNodes, caretPosition);
     if (result.isErr()) {
       NS_WARNING("WSRunScanner::GetRangeInTextNodesToBackspaceFrom() failed");
       return result.unwrapErr();
@@ -2333,13 +1523,14 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::
 Result<CaretPoint, nsresult>
 HTMLEditor::AutoDeleteRangesHandler::HandleDeleteTextAroundCollapsedRanges(
     HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-    AutoRangeArray& aRangesToDelete, const Element& aEditingHost) {
+    AutoClonedSelectionRangeArray& aRangesToDelete,
+    const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(aDirectionAndAmount == nsIEditor::eNext ||
              aDirectionAndAmount == nsIEditor::ePrevious);
 
   nsresult rv = ComputeRangesToDeleteTextAroundCollapsedRanges(
-      aDirectionAndAmount, aRangesToDelete, aEditingHost);
+      aDirectionAndAmount, aRangesToDelete);
   if (NS_FAILED(rv)) {
     return Err(NS_ERROR_FAILURE);
   }
@@ -2358,352 +1549,71 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteTextAroundCollapsedRanges(
     return Err(NS_ERROR_FAILURE);
   }
 
+  // If deleting some characters makes the last line before a block boundary
+  // empty, we need to put a line break.
+  const bool becomesEmptyLine = [&]() {
+    if (!rangeToDelete.StartRef().IsStartOfContainer() ||
+        !rangeToDelete.EndRef().IsEndOfContainer()) {
+      return false;
+    }
+    const WSScanResult previousThing =
+        WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
+            WSRunScanner::Scan::All, rangeToDelete.StartRef(),
+            BlockInlineCheck::UseComputedDisplayOutsideStyle);
+    if (!previousThing.ReachedLineBoundary() ||
+        previousThing.ReachedBlockBoundary()) {
+      return false;
+    }
+    WSScanResult nextThing =
+        WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
+            WSRunScanner::Scan::All, rangeToDelete.EndRef(),
+            BlockInlineCheck::UseComputedDisplayOutsideStyle);
+    if (nextThing.ReachedBRElement() ||
+        nextThing.ReachedPreformattedLineBreak()) {
+      nextThing = WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
+          WSRunScanner::Scan::All,
+          nextThing.PointAfterReachedContent<EditorRawDOMPoint>(),
+          BlockInlineCheck::UseComputedDisplayOutsideStyle);
+    }
+    return nextThing.ReachedBlockBoundary();
+  }();
+
   Result<CaretPoint, nsresult> caretPointOrError =
       aHTMLEditor.DeleteTextAndNormalizeSurroundingWhiteSpaces(
           rangeToDelete.StartRef().AsInText(),
           rangeToDelete.EndRef().AsInText(),
-          TreatEmptyTextNodes::RemoveAllEmptyInlineAncestors,
+          !aEditingHost.IsContentEditablePlainTextOnly()
+              ? TreatEmptyTextNodes::RemoveAllEmptyInlineAncestors
+              : TreatEmptyTextNodes::Remove,
           aDirectionAndAmount == nsIEditor::eNext ? DeleteDirection::Forward
                                                   : DeleteDirection::Backward,
           aEditingHost);
-  aHTMLEditor.TopLevelEditSubActionDataRef().mDidNormalizeWhitespaces = true;
-  NS_WARNING_ASSERTION(
-      caretPointOrError.isOk(),
-      "HTMLEditor::DeleteTextAndNormalizeSurroundingWhiteSpaces() failed");
-  return caretPointOrError;
-}
-
-Result<CaretPoint, nsresult> HTMLEditor::AutoDeleteRangesHandler::
-    HandleDeleteCollapsedSelectionAtWhiteSpaces(
-        HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-        const EditorDOMPoint& aPointToDelete, const Element& aEditingHost) {
-  MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
-  MOZ_ASSERT(!StaticPrefs::editor_white_space_normalization_blink_compatible());
-
-  EditorDOMPoint pointToPutCaret;
-  if (aDirectionAndAmount == nsIEditor::eNext) {
-    Result<CaretPoint, nsresult> caretPointOrError =
-        WhiteSpaceVisibilityKeeper::DeleteInclusiveNextWhiteSpace(
-            aHTMLEditor, aPointToDelete, aEditingHost);
-    if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-      NS_WARNING(
-          "WhiteSpaceVisibilityKeeper::DeleteInclusiveNextWhiteSpace() failed");
-      return caretPointOrError;
-    }
-    caretPointOrError.unwrap().MoveCaretPointTo(
-        pointToPutCaret, aHTMLEditor,
-        {SuggestCaret::OnlyIfHasSuggestion,
-         SuggestCaret::OnlyIfTransactionsAllowedToDoIt});
-  } else {
-    Result<CaretPoint, nsresult> caretPointOrError =
-        WhiteSpaceVisibilityKeeper::DeletePreviousWhiteSpace(
-            aHTMLEditor, aPointToDelete, aEditingHost);
-    if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-      NS_WARNING(
-          "WhiteSpaceVisibilityKeeper::DeletePreviousWhiteSpace() failed");
-      return caretPointOrError;
-    }
-    caretPointOrError.unwrap().MoveCaretPointTo(
-        pointToPutCaret, aHTMLEditor,
-        {SuggestCaret::OnlyIfHasSuggestion,
-         SuggestCaret::OnlyIfTransactionsAllowedToDoIt});
+  if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
+    NS_WARNING(
+        "HTMLEditor::DeleteTextAndNormalizeSurroundingWhiteSpaces() failed");
+    return caretPointOrError;
   }
-
-  if (MOZ_LIKELY(pointToPutCaret.IsInContentNode())) {
-    AutoTrackDOMPoint trackPointToPutCaret(aHTMLEditor.RangeUpdaterRef(),
-                                           &pointToPutCaret);
-    nsresult rv = aHTMLEditor.EnsureNoFollowingUnnecessaryLineBreak(
-        pointToPutCaret, aEditingHost);
-    if (NS_FAILED(rv)) {
-      NS_WARNING("HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak() failed");
-      return Err(rv);
-    }
-    trackPointToPutCaret.FlushAndStopTracking();
-    if (NS_WARN_IF(!pointToPutCaret.IsSet())) {
-      return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
-    }
+  if (!becomesEmptyLine) {
+    return caretPointOrError;
   }
-
-  auto newCaretPosition =
-      aHTMLEditor.GetFirstSelectionStartPoint<EditorDOMPoint>();
-  if (MOZ_UNLIKELY(!newCaretPosition.IsSet())) {
-    NS_WARNING("There was no selection range");
-    return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
+  const EditorDOMPoint pointToPutLineBreak =
+      caretPointOrError.unwrap().UnwrapCaretPoint();
+  const Maybe<LineBreakType> lineBreakType =
+      aHTMLEditor.GetPreferredLineBreakType(
+          *pointToPutLineBreak.ContainerAs<nsIContent>(), aEditingHost);
+  if (NS_WARN_IF(lineBreakType.isNothing())) {
+    return Err(NS_ERROR_FAILURE);
   }
-  const bool isDeleteSelection = aHTMLEditor.GetTopLevelEditSubAction() ==
-                                 EditSubAction::eDeleteSelectedContent;
-  AutoTrackDOMPoint trackCaretPoint(aHTMLEditor.RangeUpdaterRef(),
-                                    &pointToPutCaret);
-  if (isDeleteSelection) {
-    // Don't remove empty inline elements in the plaintext-only mode because
-    // nobody can restore the style again.
-    if (MOZ_LIKELY(newCaretPosition.IsInContentNode()) &&
-        !aEditingHost.IsContentEditablePlainTextOnly()) {
-      Result<CaretPoint, nsresult> caretPointOrError =
-          aHTMLEditor.DeleteEmptyInclusiveAncestorInlineElements(
-              MOZ_KnownLive(*newCaretPosition.ContainerAs<nsIContent>()),
-              aEditingHost);
-      if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-        NS_WARNING(
-            "HTMLEditor::DeleteEmptyInclusiveAncestorInlineElements() failed");
-        return caretPointOrError.propagateErr();
-      }
-      caretPointOrError.unwrap().MoveCaretPointTo(
-          newCaretPosition, {SuggestCaret::OnlyIfHasSuggestion});
-      if (NS_WARN_IF(!newCaretPosition.IsSetAndValidInComposedDoc())) {
-        return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
-      }
-    }
+  Result<CreateLineBreakResult, nsresult> lineBreakOrError =
+      aHTMLEditor.InsertLineBreak(WithTransaction::Yes, *lineBreakType,
+                                  pointToPutLineBreak, nsIEditor::ePrevious);
+  if (MOZ_UNLIKELY(lineBreakOrError.isErr())) {
+    NS_WARNING(
+        "HTMLEditor::InsertLineBreak(WithTransaction::Yes, "
+        "nsIEditor::ePrevious) failed");
+    return lineBreakOrError.propagateErr();
   }
-  if ((aHTMLEditor.IsMailEditor() || aHTMLEditor.IsPlaintextMailComposer()) &&
-      MOZ_LIKELY(newCaretPosition.IsInContentNode())) {
-    AutoTrackDOMPoint trackNewCaretPosition(aHTMLEditor.RangeUpdaterRef(),
-                                            &newCaretPosition);
-    nsresult rv = aHTMLEditor.DeleteMostAncestorMailCiteElementIfEmpty(
-        MOZ_KnownLive(*newCaretPosition.ContainerAs<nsIContent>()));
-    if (NS_FAILED(rv)) {
-      NS_WARNING(
-          "HTMLEditor::DeleteMostAncestorMailCiteElementIfEmpty() failed");
-      return Err(rv);
-    }
-    trackNewCaretPosition.FlushAndStopTracking();
-    if (NS_WARN_IF(!newCaretPosition.IsSetAndValidInComposedDoc())) {
-      return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
-    }
-  }
-  if (isDeleteSelection) {
-    Result<CreateLineBreakResult, nsresult> insertPaddingBRElementOrError =
-        aHTMLEditor.InsertPaddingBRElementIfNeeded(
-            newCaretPosition,
-            aEditingHost.IsContentEditablePlainTextOnly() ? nsIEditor::eNoStrip
-                                                          : nsIEditor::eStrip,
-            aEditingHost);
-    if (MOZ_UNLIKELY(insertPaddingBRElementOrError.isErr())) {
-      NS_WARNING("HTMLEditor::InsertPaddingBRElementIfNeeded() failed");
-      return insertPaddingBRElementOrError.propagateErr();
-    }
-    trackCaretPoint.FlushAndStopTracking();
-    if (!pointToPutCaret.IsInTextNode()) {
-      insertPaddingBRElementOrError.unwrap().MoveCaretPointTo(
-          pointToPutCaret, {SuggestCaret::OnlyIfHasSuggestion});
-    } else {
-      insertPaddingBRElementOrError.unwrap().IgnoreCaretPointSuggestion();
-    }
-  }
-  trackCaretPoint.FlushAndStopTracking();
-  return CaretPoint(std::move(pointToPutCaret));
-}
-
-Result<CaretPoint, nsresult> HTMLEditor::AutoDeleteRangesHandler::
-    HandleDeleteCollapsedSelectionAtVisibleChar(
-        HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-        AutoRangeArray& aRangesToDelete,
-        const EditorDOMPoint& aPointAtDeletingChar,
-        const Element& aEditingHost) {
-  MOZ_ASSERT(aHTMLEditor.IsTopLevelEditSubActionDataAvailable());
-  MOZ_ASSERT(!StaticPrefs::editor_white_space_normalization_blink_compatible());
-  MOZ_ASSERT(aPointAtDeletingChar.IsSet());
-  MOZ_ASSERT(aPointAtDeletingChar.IsInTextNode());
-
-  OwningNonNull<Text> visibleTextNode =
-      *aPointAtDeletingChar.ContainerAs<Text>();
-  EditorDOMPoint startToDelete, endToDelete;
-  // FIXME: This does not care grapheme cluster of complicate character
-  // sequence like Emoji.
-  // TODO: Investigate what happens if a grapheme cluster which should be
-  // delete once is split to multiple text nodes.
-  // TODO: We should stop using this path, instead, we should extend the range
-  // before calling this method.
-  if (aDirectionAndAmount == nsIEditor::ePrevious) {
-    if (MOZ_UNLIKELY(aPointAtDeletingChar.IsStartOfContainer())) {
-      return Err(NS_ERROR_UNEXPECTED);
-    }
-    startToDelete = aPointAtDeletingChar.PreviousPoint();
-    endToDelete = aPointAtDeletingChar;
-    // Bug 1068979: delete both codepoints if surrogate pair
-    if (!startToDelete.IsStartOfContainer()) {
-      const nsTextFragment* text = &visibleTextNode->TextFragment();
-      if (text->IsLowSurrogateFollowingHighSurrogateAt(
-              startToDelete.Offset())) {
-        startToDelete.RewindOffset();
-      }
-    }
-  } else {
-    if (NS_WARN_IF(aRangesToDelete.Ranges().IsEmpty()) ||
-        NS_WARN_IF(aRangesToDelete.FirstRangeRef()->GetStartContainer() !=
-                   aPointAtDeletingChar.GetContainer()) ||
-        NS_WARN_IF(aRangesToDelete.FirstRangeRef()->GetEndContainer() !=
-                   aPointAtDeletingChar.GetContainer())) {
-      return Err(NS_ERROR_FAILURE);
-    }
-    startToDelete = aRangesToDelete.FirstRangeRef()->StartRef();
-    endToDelete = aRangesToDelete.FirstRangeRef()->EndRef();
-  }
-
-  {
-    Result<CaretPoint, nsresult> caretPointOrError =
-        WhiteSpaceVisibilityKeeper::PrepareToDeleteRangeAndTrackPoints(
-            aHTMLEditor, &startToDelete, &endToDelete, aEditingHost);
-    if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-      NS_WARNING(
-          "WhiteSpaceVisibilityKeeper::PrepareToDeleteRangeAndTrackPoints() "
-          "failed");
-      return caretPointOrError.propagateErr();
-    }
-    // Ignore caret position because we'll set caret position below
-    caretPointOrError.unwrap().IgnoreCaretPointSuggestion();
-  }
-
-  if (aHTMLEditor.MayHaveMutationEventListeners(
-          NS_EVENT_BITS_MUTATION_NODEREMOVED |
-          NS_EVENT_BITS_MUTATION_NODEREMOVEDFROMDOCUMENT |
-          NS_EVENT_BITS_MUTATION_ATTRMODIFIED |
-          NS_EVENT_BITS_MUTATION_CHARACTERDATAMODIFIED) &&
-      (NS_WARN_IF(!startToDelete.IsSetAndValid()) ||
-       NS_WARN_IF(!startToDelete.IsInTextNode()) ||
-       NS_WARN_IF(!endToDelete.IsSetAndValid()) ||
-       NS_WARN_IF(!endToDelete.IsInTextNode()) ||
-       NS_WARN_IF(startToDelete.ContainerAs<Text>() != visibleTextNode) ||
-       NS_WARN_IF(endToDelete.ContainerAs<Text>() != visibleTextNode) ||
-       NS_WARN_IF(startToDelete.Offset() >= endToDelete.Offset()))) {
-    NS_WARNING("Mutation event listener changed the DOM tree");
-    return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
-  }
-
-  EditorDOMPoint pointToPutCaret = startToDelete;
-  {
-    AutoTrackDOMPoint trackPointToPutCaret(aHTMLEditor.RangeUpdaterRef(),
-                                           &pointToPutCaret);
-    Result<CaretPoint, nsresult> caretPointOrError =
-        aHTMLEditor.DeleteTextWithTransaction(
-            visibleTextNode, startToDelete.Offset(),
-            endToDelete.Offset() - startToDelete.Offset());
-    if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-      NS_WARNING("HTMLEditor::DeleteTextWithTransaction() failed");
-      return caretPointOrError.propagateErr();
-    }
-    trackPointToPutCaret.FlushAndStopTracking();
-    caretPointOrError.unwrap().MoveCaretPointTo(
-        pointToPutCaret, aHTMLEditor, {SuggestCaret::OnlyIfHasSuggestion});
-  }
-
-  // XXX When Backspace key is pressed, Chromium removes following empty
-  //     text nodes when removing the last character of the non-empty text
-  //     node.  However, Edge never removes empty text nodes even if
-  //     selection is in the following empty text node(s).  For now, we
-  //     should keep our traditional behavior same as Edge for backward
-  //     compatibility.
-  // XXX When Delete key is pressed, Edge removes all preceding empty
-  //     text nodes when removing the first character of the non-empty
-  //     text node.  Chromium removes only selected empty text node and
-  //     following empty text nodes and the first character of the
-  //     non-empty text node.  For now, we should keep our traditional
-  //     behavior same as Chromium for backward compatibility.
-  {
-    AutoTrackDOMPoint trackPointToPutCaret(aHTMLEditor.RangeUpdaterRef(),
-                                           &pointToPutCaret);
-    nsresult rv =
-        DeleteNodeIfInvisibleAndEditableTextNode(aHTMLEditor, visibleTextNode);
-    if (NS_WARN_IF(rv == NS_ERROR_EDITOR_DESTROYED)) {
-      return Err(NS_ERROR_EDITOR_DESTROYED);
-    }
-    NS_WARNING_ASSERTION(
-        NS_SUCCEEDED(rv),
-        "AutoDeleteRangesHandler::DeleteNodeIfInvisibleAndEditableTextNode() "
-        "failed, but ignored");
-  }
-
-  if (NS_WARN_IF(!pointToPutCaret.IsSet())) {
-    return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
-  }
-
-  if (MOZ_LIKELY(pointToPutCaret.IsInContentNode())) {
-    AutoTrackDOMPoint trackPointToPutCaret(aHTMLEditor.RangeUpdaterRef(),
-                                           &pointToPutCaret);
-    nsresult rv = aHTMLEditor.EnsureNoFollowingUnnecessaryLineBreak(
-        pointToPutCaret, aEditingHost);
-    if (NS_FAILED(rv)) {
-      NS_WARNING("HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak() failed");
-      return Err(rv);
-    }
-  }
-  if (NS_WARN_IF(!pointToPutCaret.IsSet())) {
-    return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
-  }
-
-  // XXX `Selection` may be modified by mutation event listeners so
-  //     that we should use EditorDOMPoint::AtEndOf(visibleTextNode)
-  //     instead.  (Perhaps, we don't and/or shouldn't need to do this
-  //     if the text node is preformatted.)
-  const bool isDeleteSelection = aHTMLEditor.GetTopLevelEditSubAction() ==
-                                 EditSubAction::eDeleteSelectedContent;
-  if (isDeleteSelection) {
-    // Don't remove empty inline elements in the plaintext-only mode because
-    // nobody can restore the style again.
-    if (MOZ_LIKELY(pointToPutCaret.IsInContentNode()) &&
-        !aEditingHost.IsContentEditablePlainTextOnly()) {
-      AutoTrackDOMPoint trackPointToPutCaret(aHTMLEditor.RangeUpdaterRef(),
-                                             &pointToPutCaret);
-      Result<CaretPoint, nsresult> caretPointOrError =
-          aHTMLEditor.DeleteEmptyInclusiveAncestorInlineElements(
-              MOZ_KnownLive(*pointToPutCaret.ContainerAs<nsIContent>()),
-              aEditingHost);
-      if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-        NS_WARNING(
-            "HTMLEditor::DeleteEmptyInclusiveAncestorInlineElements() failed");
-        return caretPointOrError;
-      }
-      trackPointToPutCaret.FlushAndStopTracking();
-      caretPointOrError.unwrap().MoveCaretPointTo(
-          pointToPutCaret, {SuggestCaret::OnlyIfHasSuggestion});
-      if (NS_WARN_IF(!pointToPutCaret.IsSetAndValidInComposedDoc())) {
-        return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
-      }
-    }
-  }
-
-  if ((aHTMLEditor.IsMailEditor() || aHTMLEditor.IsPlaintextMailComposer()) &&
-      MOZ_LIKELY(pointToPutCaret.IsInContentNode())) {
-    AutoTrackDOMPoint trackPointToPutCaret(aHTMLEditor.RangeUpdaterRef(),
-                                           &pointToPutCaret);
-    nsresult rv = aHTMLEditor.DeleteMostAncestorMailCiteElementIfEmpty(
-        MOZ_KnownLive(*pointToPutCaret.ContainerAs<nsIContent>()));
-    if (NS_FAILED(rv)) {
-      NS_WARNING(
-          "HTMLEditor::DeleteMostAncestorMailCiteElementIfEmpty() failed");
-      return Err(rv);
-    }
-    trackPointToPutCaret.FlushAndStopTracking();
-    if (NS_WARN_IF(!pointToPutCaret.IsSetAndValidInComposedDoc())) {
-      return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
-    }
-  }
-
-  if (isDeleteSelection) {
-    AutoTrackDOMPoint trackPointToPutCaret(aHTMLEditor.RangeUpdaterRef(),
-                                           &pointToPutCaret);
-    Result<CreateLineBreakResult, nsresult> insertPaddingBRElementOrError =
-        aHTMLEditor.InsertPaddingBRElementIfNeeded(
-            pointToPutCaret,
-            aEditingHost.IsContentEditablePlainTextOnly() ? nsIEditor::eNoStrip
-                                                          : nsIEditor::eStrip,
-            aEditingHost);
-    if (MOZ_UNLIKELY(insertPaddingBRElementOrError.isErr())) {
-      NS_WARNING("HTMLEditor::InsertPaddingBRElementIfNeeded() failed");
-      return insertPaddingBRElementOrError.propagateErr();
-    }
-    trackPointToPutCaret.FlushAndStopTracking();
-    if (!pointToPutCaret.IsInTextNode()) {
-      insertPaddingBRElementOrError.unwrap().MoveCaretPointTo(
-          pointToPutCaret, {SuggestCaret::OnlyIfHasSuggestion});
-    } else {
-      insertPaddingBRElementOrError.unwrap().IgnoreCaretPointSuggestion();
-    }
-  }
-  // Remember that we did a ranged delete for the benefit of
-  // AfterEditInner().
-  aHTMLEditor.TopLevelEditSubActionDataRef().mDidDeleteNonCollapsedRange = true;
-  return CaretPoint(std::move(pointToPutCaret));
+  return CaretPoint(lineBreakOrError.unwrap().UnwrapCaretPoint());
 }
 
 // static
@@ -2740,11 +1650,11 @@ nsIContent* HTMLEditor::AutoDeleteRangesHandler::GetAtomicContentToDelete(
 
 nsresult
 HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAtomicContent(
-    Element* aEditingHost, const nsIContent& aAtomicContent,
-    AutoRangeArray& aRangesToDelete) const {
+    const nsIContent& aAtomicContent,
+    AutoClonedSelectionRangeArray& aRangesToDelete) const {
   EditorDOMRange rangeToDelete =
-      WSRunScanner::GetRangesForDeletingAtomicContent(aEditingHost,
-                                                      aAtomicContent);
+      WSRunScanner::GetRangesForDeletingAtomicContent(
+          WSRunScanner::Scan::EditableNodes, aAtomicContent);
   if (!rangeToDelete.IsPositioned()) {
     NS_WARNING("WSRunScanner::GetRangeForDeleteAContentNode() failed");
     return NS_ERROR_FAILURE;
@@ -2756,7 +1666,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteAtomicContent(
   nsresult rv = aRangesToDelete.SetStartAndEnd(rangeToDelete.StartRef(),
                                                rangeToDelete.EndRef());
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                       "AutoRangeArray::SetStartAndEnd() failed");
+                       "AutoClonedRangeArray::SetStartAndEnd() failed");
   return rv;
 }
 
@@ -2767,7 +1677,7 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteAtomicContent(
     const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(!HTMLEditUtils::IsInvisibleBRElement(aAtomicContent));
-  MOZ_ASSERT(&aAtomicContent != aWSRunScannerAtCaret.GetEditingHost());
+  MOZ_ASSERT(!aAtomicContent.IsEditingHost());
 
   EditorDOMPoint pointToPutCaret = aCaretPoint;
   {
@@ -2795,8 +1705,8 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteAtomicContent(
   if (MOZ_LIKELY(pointToPutCaret.IsInContentNode())) {
     AutoTrackDOMPoint trackPointToPutCaret(aHTMLEditor.RangeUpdaterRef(),
                                            &pointToPutCaret);
-    nsresult rv = aHTMLEditor.EnsureNoFollowingUnnecessaryLineBreak(
-        pointToPutCaret, aEditingHost);
+    nsresult rv =
+        aHTMLEditor.EnsureNoFollowingUnnecessaryLineBreak(pointToPutCaret);
     if (NS_FAILED(rv)) {
       NS_WARNING("HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak() failed");
       return Err(rv);
@@ -2974,17 +1884,14 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     return false;
   }
 
+  mOtherBlockElement = &aOtherBlockElement;
   // First find the adjacent node in the block
+  mLeafContentInOtherBlock =
+      ComputeLeafContentInOtherBlockElement(aDirectionAndAmount);
   if (aDirectionAndAmount == nsIEditor::ePrevious) {
-    mLeafContentInOtherBlock = HTMLEditUtils::GetLastLeafContent(
-        aOtherBlockElement, {LeafNodeType::OnlyEditableLeafNode},
-        BlockInlineCheck::Unused, &aOtherBlockElement);
     mLeftContent = mLeafContentInOtherBlock;
     mRightContent = aCaretPoint.GetContainerAs<nsIContent>();
   } else {
-    mLeafContentInOtherBlock = HTMLEditUtils::GetFirstLeafContent(
-        aOtherBlockElement, {LeafNodeType::OnlyEditableLeafNode},
-        BlockInlineCheck::Unused, &aOtherBlockElement);
     mLeftContent = aCaretPoint.GetContainerAs<nsIContent>();
     mRightContent = mLeafContentInOtherBlock;
   }
@@ -3007,6 +1914,18 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
   }
 
   return mLeftContent && mRightContent;
+}
+nsIContent* HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
+    ComputeLeafContentInOtherBlockElement(
+        nsIEditor::EDirection aDirectionAndAmount) const {
+  MOZ_ASSERT(mOtherBlockElement);
+  return aDirectionAndAmount == nsIEditor::ePrevious
+             ? HTMLEditUtils::GetLastLeafContent(
+                   *mOtherBlockElement, {LeafNodeType::OnlyEditableLeafNode},
+                   BlockInlineCheck::Unused, mOtherBlockElement)
+             : HTMLEditUtils::GetFirstLeafContent(
+                   *mOtherBlockElement, {LeafNodeType::OnlyEditableLeafNode},
+                   BlockInlineCheck::Unused, mOtherBlockElement);
 }
 
 nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
@@ -3124,8 +2043,9 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
             aHTMLEditor.GetEditAction())) {
       return EditorDOMPoint();
     }
-    WSRunScanner scanner(&aEditingHost, EditorRawDOMPoint(mBRElement),
-                         BlockInlineCheck::UseComputedDisplayOutsideStyle);
+    const WSRunScanner scanner(
+        WSRunScanner::Scan::EditableNodes, EditorRawDOMPoint(mBRElement),
+        BlockInlineCheck::UseComputedDisplayOutsideStyle);
     const WSScanResult maybePreviousText =
         scanner.ScanPreviousVisibleNodeOrBlockBoundaryFrom(
             EditorRawDOMPoint(mBRElement));
@@ -3176,6 +2096,28 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     return Err(NS_ERROR_FAILURE);
   }
 
+  if ((mMode == Mode::DeletePrecedingBRElementOfBlock ||
+       mMode == Mode::DeletePrecedingPreformattedLineBreak) &&
+      pointToPutCaret.IsSetAndValidInComposedDoc()) {
+    // If we're deleting only the preceding lines of a block, we should
+    // normalize the white-spaces at start of the block for compatibility
+    // with the other browsers.
+    AutoTrackDOMPoint trackPointToPutCaret(aHTMLEditor.RangeUpdaterRef(),
+                                           &pointToPutCaret);
+    Result<EditorDOMPoint, nsresult> atFirstVisibleThingOrError =
+        WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesAfter(
+            aHTMLEditor, pointToPutCaret, {});
+    if (MOZ_UNLIKELY(atFirstVisibleThingOrError.isErr())) {
+      NS_WARNING(
+          "WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesAfter() failed");
+      return atFirstVisibleThingOrError.propagateErr();
+    }
+    trackPointToPutCaret.FlushAndStopTracking();
+    if (NS_WARN_IF(!pointToPutCaret.IsSetAndValidInComposedDoc())) {
+      return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
+    }
+  }
+
   if (pointToPutCaret.IsSet()) {
     nsresult rv = aHTMLEditor.CollapseSelectionTo(pointToPutCaret);
     if (NS_WARN_IF(rv == NS_ERROR_EDITOR_DESTROYED)) {
@@ -3206,9 +2148,39 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
   EditorRawDOMPoint newCaretPosition =
       HTMLEditUtils::GetGoodCaretPointFor<EditorRawDOMPoint>(
           *mLeafContentInOtherBlock, aDirectionAndAmount);
-  if (MOZ_UNLIKELY(!newCaretPosition.IsSet())) {
+  if (MOZ_UNLIKELY(!newCaretPosition.IsInContentNode())) {
     NS_WARNING("HTMLEditUtils::GetGoodCaretPointFor() failed");
     return Err(NS_ERROR_FAILURE);
+  }
+  // If we're deleting only a line break and move caret to left block, we
+  // want to normalize the white-spaces at end of the left block for the
+  // compatibility with the other browsers.
+  WSScanResult nextThingOfCaretPoint =
+      WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
+          WSRunScanner::Scan::All, newCaretPosition,
+          BlockInlineCheck::UseComputedDisplayOutsideStyle);
+  if (nextThingOfCaretPoint.ReachedBRElement() ||
+      nextThingOfCaretPoint.ReachedPreformattedLineBreak()) {
+    nextThingOfCaretPoint =
+        WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
+            WSRunScanner::Scan::All,
+            nextThingOfCaretPoint.PointAfterReachedContent<EditorRawDOMPoint>(),
+            BlockInlineCheck::UseComputedDisplayOutsideStyle);
+  }
+  if (nextThingOfCaretPoint.ReachedBlockBoundary()) {
+    const EditorDOMPoint atBlockBoundary =
+        nextThingOfCaretPoint.ReachedCurrentBlockBoundary()
+            ? EditorDOMPoint::AtEndOf(*nextThingOfCaretPoint.ElementPtr())
+            : EditorDOMPoint(nextThingOfCaretPoint.ElementPtr());
+    Result<EditorDOMPoint, nsresult> afterLastVisibleThingOrError =
+        WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesBefore(
+            aHTMLEditor, atBlockBoundary, {});
+    if (MOZ_UNLIKELY(afterLastVisibleThingOrError.isErr())) {
+      NS_WARNING(
+          "WhiteSpaceVisibilityKeeper::NormalizeWhiteSpacesBefore() "
+          "failed");
+      return afterLastVisibleThingOrError.propagateErr();
+    }
   }
   rv = aHTMLEditor.CollapseSelectionTo(newCaretPosition);
   if (NS_WARN_IF(rv == NS_ERROR_EDITOR_DESTROYED)) {
@@ -3299,7 +2271,11 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                        "EditorBase::CollapseSelectionTo() failed");
   if (NS_SUCCEEDED(rv)) {
-    AutoRangeArray rangeArray(aHTMLEditor.SelectionRef());
+    AutoClonedSelectionRangeArray rangeArray(aHTMLEditor.SelectionRef());
+    if (!rangeArray.GetAncestorLimiter()) {
+      rangeArray.SetAncestorLimiter(
+          aHTMLEditor.FindSelectionRoot(aEditingHost));
+    }
     AutoDeleteRangesHandler anotherHandler(mDeleteRangesHandlerConst);
     rv = anotherHandler.ComputeRangesToDelete(aHTMLEditor, aDirectionAndAmount,
                                               rangeArray, aEditingHost);
@@ -3423,6 +2399,15 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
                  "returning handled, but returned ignored");
   }
 #endif  // #ifdef DEBUG
+  // Even if AutoInclusiveAncestorBlockElementsJoiner claims "ignored",
+  // invisible white-spaces may have been normalized.  So,
+  // mLeafContentInOtherBlock could've been removed from the DOM.  Therefore, we
+  // need to update mLeafContentInOtherBlock.
+  if (mLeafContentInOtherBlock &&
+      !mLeafContentInOtherBlock->IsInComposedDoc()) {
+    mLeafContentInOtherBlock =
+        ComputeLeafContentInOtherBlockElement(aDirectionAndAmount);
+  }
   // If we're deleting selection (not replacing with new content) and
   // AutoInclusiveAncestorBlockElementsJoiner computed new caret position,
   // we should use it.  Otherwise, we should keep the our traditional behavior.
@@ -3460,7 +2445,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
   // If AutoInclusiveAncestorBlockElementsJoiner didn't handle it and it's not
   // canceled, user may want to modify the start leaf node or the last leaf
   // node of the block.
-  if (unwrappedMoveFirstLineResult.Ignored() &&
+  if (unwrappedMoveFirstLineResult.Ignored() && mLeafContentInOtherBlock &&
       mLeafContentInOtherBlock != aCaretPoint.GetContainer()) {
     // If it's ignored, it didn't modify the DOM tree.  In this case, user
     // must want to delete nearest leaf node in the other block element.
@@ -3481,7 +2466,11 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       NS_WARNING("EditorBase::CollapseSelectionTo() failed");
       return Err(rv);
     }
-    AutoRangeArray rangesToDelete(aHTMLEditor.SelectionRef());
+    AutoClonedSelectionRangeArray rangesToDelete(aHTMLEditor.SelectionRef());
+    if (!rangesToDelete.GetAncestorLimiter()) {
+      rangesToDelete.SetAncestorLimiter(
+          aHTMLEditor.FindSelectionRoot(aEditingHost));
+    }
     AutoDeleteRangesHandler anotherHandler(mDeleteRangesHandler);
     Result<EditActionResult, nsresult> fallbackResult =
         anotherHandler.Run(aHTMLEditor, aDirectionAndAmount, aStripWrappers,
@@ -3616,7 +2605,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
       }
       const WSScanResult prevVisibleThingBeforeCurrentBlock =
           WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-              &aEditingHost,
+              WSRunScanner::Scan::EditableNodes,
               EditorRawDOMPoint(
                   inclusiveAncestorOfRightChildBlockOrError.inspect()),
               BlockInlineCheck::UseComputedDisplayOutsideStyle);
@@ -3635,7 +2624,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
       MOZ_ASSERT(atPrecedingLineBreak.IsSet());
       const WSScanResult prevVisibleThingBeforeLineBreak =
           WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-              &aEditingHost, atPrecedingLineBreak,
+              WSRunScanner::Scan::EditableNodes, atPrecedingLineBreak,
               BlockInlineCheck::UseComputedDisplayOutsideStyle);
       if (prevVisibleThingBeforeLineBreak.ReachedBRElement() ||
           prevVisibleThingBeforeLineBreak.ReachedPreformattedLineBreak() ||
@@ -3759,6 +2748,10 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     return moveFirstLineResult.propagateErr();
   }
   DeleteRangeResult unwrappedMoveFirstLineResult = moveFirstLineResult.unwrap();
+  MOZ_ASSERT_IF(
+      unwrappedMoveFirstLineResult.HasCaretPointSuggestion(),
+      HTMLEditUtils::IsSimplyEditableNode(
+          *unwrappedMoveFirstLineResult.CaretPointRef().GetContainer()));
 #ifdef DEBUG
   if (joiner.ShouldDeleteLeafContentInstead()) {
     NS_ASSERTION(unwrappedMoveFirstLineResult.Ignored(),
@@ -3785,6 +2778,12 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       }
     }
     mSkippedInvisibleContents.Clear();
+    trackMoveFirstLineResult.FlushAndStopTracking();
+    if (unwrappedMoveFirstLineResult.HasCaretPointSuggestion() &&
+        NS_WARN_IF(!HTMLEditUtils::IsSimplyEditableNode(
+            *unwrappedMoveFirstLineResult.CaretPointRef().GetContainer()))) {
+      unwrappedMoveFirstLineResult.ForgetCaretPointSuggestion();
+    }
   }
 
   // If we're deleting selection (not replacing with new content) and
@@ -3798,9 +2797,10 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
         unwrappedMoveFirstLineResult.UnwrapCaretPoint();
     // Don't remove empty inline elements in the plaintext-only mode because
     // nobody can restore the style again.
-    if (pointToPutCaret.IsSetAndValidInComposedDoc() &&
-        pointToPutCaret.IsInContentNode() &&
-        !aEditingHost.IsContentEditablePlainTextOnly()) {
+    if (pointToPutCaret.IsInContentNodeAndValidInComposedDoc() &&
+        !aEditingHost.IsContentEditablePlainTextOnly() &&
+        MOZ_LIKELY(HTMLEditUtils::IsRemovableFromParentNode(
+            *pointToPutCaret.ContainerAs<nsIContent>()))) {
       AutoTrackDOMPoint trackCaretPoint(aHTMLEditor.RangeUpdaterRef(),
                                         &pointToPutCaret);
       Result<CaretPoint, nsresult> caretPointOrError =
@@ -3874,6 +2874,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     return EditActionResult::HandledResult();
   }
   unwrappedMoveFirstLineResult.IgnoreCaretPointSuggestion();
+  tracker.FlushAndStopTracking();
   nsresult rv = aHTMLEditor.CollapseSelectionTo(pointToPutCaret);
   if (NS_WARN_IF(rv == NS_ERROR_EDITOR_DESTROYED)) {
     return Err(NS_ERROR_EDITOR_DESTROYED);
@@ -3889,7 +2890,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
 nsresult
 HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteNonCollapsedRanges(
     const HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-    AutoRangeArray& aRangesToDelete,
+    AutoClonedSelectionRangeArray& aRangesToDelete,
     AutoDeleteRangesHandler::SelectionWasCollapsed aSelectionWasCollapsed,
     const Element& aEditingHost) const {
   MOZ_ASSERT(!aRangesToDelete.IsCollapsed());
@@ -3900,13 +2901,8 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteNonCollapsedRanges(
   }
 
   if (aRangesToDelete.Ranges().Length() == 1) {
-    nsFrameSelection* frameSelection =
-        aHTMLEditor.SelectionRef().GetFrameSelection();
-    if (NS_WARN_IF(!frameSelection)) {
-      return NS_ERROR_FAILURE;
-    }
     Result<EditorRawDOMRange, nsresult> result = ExtendOrShrinkRangeToDelete(
-        aHTMLEditor, frameSelection,
+        aHTMLEditor, aRangesToDelete.LimitersAndCaretDataRef(),
         EditorRawDOMRange(aRangesToDelete.FirstRangeRef()));
     if (MOZ_UNLIKELY(result.isErr())) {
       NS_WARNING(
@@ -3933,7 +2929,7 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteNonCollapsedRanges(
     EditorDOMRange firstRange(aRangesToDelete.FirstRangeRef());
     EditorDOMRange extendedRange =
         WSRunScanner::GetRangeContainingInvisibleWhiteSpacesAtRangeBoundaries(
-            aHTMLEditor.ComputeEditingHost(),
+            WSRunScanner::Scan::EditableNodes,
             EditorDOMRange(aRangesToDelete.FirstRangeRef()));
     if (firstRange != extendedRange) {
       nsresult rv = aRangesToDelete.FirstRangeRef()->SetStartAndEnd(
@@ -3983,9 +2979,9 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteNonCollapsedRanges(
                                                  aEditingHost)) {
       return NS_ERROR_FAILURE;
     }
-    nsresult rv =
-        joiner.ComputeRangeToDelete(aHTMLEditor, aDirectionAndAmount, range,
-                                    aSelectionWasCollapsed, aEditingHost);
+    nsresult rv = joiner.ComputeRangeToDelete(
+        aHTMLEditor, aRangesToDelete, aDirectionAndAmount, range,
+        aSelectionWasCollapsed, aEditingHost);
     if (NS_FAILED(rv)) {
       NS_WARNING("AutoBlockElementsJoiner::ComputeRangeToDelete() failed");
       return rv;
@@ -3997,7 +2993,8 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangesToDeleteNonCollapsedRanges(
 Result<EditActionResult, nsresult>
 HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
     HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
-    nsIEditor::EStripWrappers aStripWrappers, AutoRangeArray& aRangesToDelete,
+    nsIEditor::EStripWrappers aStripWrappers,
+    AutoClonedSelectionRangeArray& aRangesToDelete,
     SelectionWasCollapsed aSelectionWasCollapsed, const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsTopLevelEditSubActionDataAvailable());
   MOZ_ASSERT(!aRangesToDelete.IsCollapsed());
@@ -4013,13 +3010,8 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
   // Else we have a non-collapsed selection.  First adjust the selection.
   // XXX Why do we extend selection only when there is only one range?
   if (aRangesToDelete.Ranges().Length() == 1) {
-    nsFrameSelection* frameSelection =
-        aHTMLEditor.SelectionRef().GetFrameSelection();
-    if (NS_WARN_IF(!frameSelection)) {
-      return Err(NS_ERROR_FAILURE);
-    }
     Result<EditorRawDOMRange, nsresult> result = ExtendOrShrinkRangeToDelete(
-        aHTMLEditor, frameSelection,
+        aHTMLEditor, aRangesToDelete.LimitersAndCaretDataRef(),
         EditorRawDOMRange(aRangesToDelete.FirstRangeRef()));
     if (MOZ_UNLIKELY(result.isErr())) {
       NS_WARNING(
@@ -4060,20 +3052,42 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
     {
       AutoTrackDOMRange firstRangeTracker(aHTMLEditor.RangeUpdaterRef(),
                                           &aRangesToDelete.FirstRangeRef());
-      Result<CaretPoint, nsresult> caretPointOrError =
-          WhiteSpaceVisibilityKeeper::PrepareToDeleteRange(
-              aHTMLEditor, EditorDOMRange(aRangesToDelete.FirstRangeRef()),
-              aEditingHost);
-      if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-        NS_WARNING("WhiteSpaceVisibilityKeeper::PrepareToDeleteRange() failed");
-        return caretPointOrError.propagateErr();
+      for (OwningNonNull<nsRange>& range : Reversed(aRangesToDelete.Ranges())) {
+        if (MOZ_UNLIKELY(!range->IsPositioned() || range->Collapsed())) {
+          continue;
+        }
+        Maybe<AutoTrackDOMRange> trackRange;
+        if (range != aRangesToDelete.FirstRangeRef()) {
+          trackRange.emplace(aHTMLEditor.RangeUpdaterRef(), &range);
+        }
+        Result<EditorDOMRange, nsresult> rangeToDeleteOrError =
+            WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToJoin(
+                aHTMLEditor, EditorDOMRange(range));
+        if (MOZ_UNLIKELY(rangeToDeleteOrError.isErr())) {
+          NS_WARNING(
+              "WhiteSpaceVisibilityKeeper::"
+              "NormalizeSurroundingWhiteSpacesToJoin() failed");
+          return rangeToDeleteOrError.propagateErr();
+        }
+        trackRange.reset();
+        EditorDOMRange rangeToDelete = rangeToDeleteOrError.unwrap();
+        if (MOZ_LIKELY(rangeToDelete.IsPositionedAndValidInComposedDoc())) {
+          nsresult rv = range->SetStartAndEnd(
+              rangeToDelete.StartRef().ToRawRangeBoundary(),
+              rangeToDelete.EndRef().ToRawRangeBoundary());
+          if (NS_FAILED(rv)) {
+            NS_WARNING("nsRange::SetStartAndEnd() failed");
+            return Err(rv);
+          }
+        }
       }
-      // Ignore caret point suggestion because there was
-      // AutoTransactionsConserveSelection.
-      caretPointOrError.unwrap().IgnoreCaretPointSuggestion();
+    }
+    aRangesToDelete.RemoveCollapsedRanges();
+    if (MOZ_UNLIKELY(aRangesToDelete.IsCollapsed())) {
+      return EditActionResult::HandledResult();
     }
     if (NS_WARN_IF(!aRangesToDelete.FirstRangeRef()->IsPositioned()) ||
-        (aHTMLEditor.MayHaveMutationEventListeners() &&
+        (aHTMLEditor.MaybeNodeRemovalsObservedByDevTools() &&
          NS_WARN_IF(!aRangesToDelete.IsFirstRangeEditable(aEditingHost)))) {
       NS_WARNING(
           "WhiteSpaceVisibilityKeeper::PrepareToDeleteRange() made the first "
@@ -4090,33 +3104,36 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
     // If we've already removed all contents in the range, we shouldn't
     // delete anything around the caret.
     if (!aRangesToDelete.FirstRangeRef()->Collapsed()) {
-      {
-        AutoTrackDOMRange firstRangeTracker(aHTMLEditor.RangeUpdaterRef(),
-                                            &aRangesToDelete.FirstRangeRef());
-        Result<CaretPoint, nsresult> caretPointOrError =
-            aHTMLEditor.DeleteRangesWithTransaction(
-                aDirectionAndAmount, aStripWrappers, aRangesToDelete);
-        if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-          NS_WARNING("HTMLEditor::DeleteRangesWithTransaction() failed");
-          return caretPointOrError.propagateErr();
+      const auto stripWrappers = [&]() -> nsIEditor::EStripWrappers {
+        if (mOriginalStripWrappers == nsIEditor::eStrip &&
+            aEditingHost.IsContentEditablePlainTextOnly()) {
+          return nsIEditor::eNoStrip;
         }
-        nsresult rv = caretPointOrError.inspect().SuggestCaretPointTo(
-            aHTMLEditor, {SuggestCaret::OnlyIfHasSuggestion,
-                          SuggestCaret::OnlyIfTransactionsAllowedToDoIt,
-                          SuggestCaret::AndIgnoreTrivialError});
-        if (NS_FAILED(rv)) {
-          NS_WARNING("CaretPoint::SuggestCaretPointTo() failed");
-          return Err(rv);
-        }
-        NS_WARNING_ASSERTION(
-            rv != NS_SUCCESS_EDITOR_BUT_IGNORED_TRIVIAL_ERROR,
-            "CaretPoint::SuggestCaretPointTo() failed, but ignored");
+        return mOriginalStripWrappers;
+      }();
+      AutoTrackDOMRange firstRangeTracker(aHTMLEditor.RangeUpdaterRef(),
+                                          &aRangesToDelete.FirstRangeRef());
+      Result<CaretPoint, nsresult> caretPointOrError =
+          aHTMLEditor.DeleteRangesWithTransaction(
+              aDirectionAndAmount, stripWrappers, aRangesToDelete);
+      if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
+        NS_WARNING("HTMLEditor::DeleteRangesWithTransaction() failed");
+        return caretPointOrError.propagateErr();
       }
+      firstRangeTracker.FlushAndStopTracking();
+      nsresult rv = caretPointOrError.inspect().SuggestCaretPointTo(
+          aHTMLEditor, {SuggestCaret::OnlyIfHasSuggestion,
+                        SuggestCaret::OnlyIfTransactionsAllowedToDoIt,
+                        SuggestCaret::AndIgnoreTrivialError});
+      if (NS_FAILED(rv)) {
+        NS_WARNING("CaretPoint::SuggestCaretPointTo() failed");
+        return Err(rv);
+      }
+      NS_WARNING_ASSERTION(
+          rv != NS_SUCCESS_EDITOR_BUT_IGNORED_TRIVIAL_ERROR,
+          "CaretPoint::SuggestCaretPointTo() failed, but ignored");
       if (NS_WARN_IF(!aRangesToDelete.FirstRangeRef()->IsPositioned()) ||
-          (aHTMLEditor.MayHaveMutationEventListeners(
-               NS_EVENT_BITS_MUTATION_NODEREMOVED |
-               NS_EVENT_BITS_MUTATION_NODEREMOVEDFROMDOCUMENT |
-               NS_EVENT_BITS_MUTATION_SUBTREEMODIFIED) &&
+          (aHTMLEditor.MaybeNodeRemovalsObservedByDevTools() &&
            NS_WARN_IF(!aRangesToDelete.IsFirstRangeEditable(aEditingHost)))) {
         NS_WARNING(
             "HTMLEditor::DeleteRangesWithTransaction() made the first range "
@@ -4191,8 +3208,9 @@ HTMLEditor::AutoDeleteRangesHandler::HandleDeleteNonCollapsedRanges(
       return Err(NS_ERROR_FAILURE);
     }
     Result<EditActionResult, nsresult> result =
-        joiner.Run(aHTMLEditor, aDirectionAndAmount, aStripWrappers,
-                   MOZ_KnownLive(range), aSelectionWasCollapsed, aEditingHost);
+        joiner.Run(aHTMLEditor, aRangesToDelete.LimitersAndCaretDataRef(),
+                   aDirectionAndAmount, aStripWrappers, MOZ_KnownLive(range),
+                   aSelectionWasCollapsed, aEditingHost);
     if (MOZ_UNLIKELY(result.isErr())) {
       NS_WARNING("AutoBlockElementsJoiner::Run() failed");
       return result;
@@ -4252,7 +3270,8 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     // rough check.
     const WSScanResult nextVisibleThingOfEndBoundary =
         WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-            &aEditingHost, EditorRawDOMPoint(aRangeToDelete.EndRef()),
+            WSRunScanner::Scan::EditableNodes,
+            EditorRawDOMPoint(aRangeToDelete.EndRef()),
             BlockInlineCheck::UseComputedDisplayOutsideStyle);
     if (!nextVisibleThingOfEndBoundary.ReachedCurrentBlockBoundary()) {
       MOZ_ASSERT(mLeftContent->IsElement());
@@ -4265,7 +3284,8 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
       if (MOZ_LIKELY(mostDistantBlockOrError.inspect())) {
         const WSScanResult prevVisibleThingOfStartBoundary =
             WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-                &aEditingHost, EditorRawDOMPoint(aRangeToDelete.StartRef()),
+                WSRunScanner::Scan::EditableNodes,
+                EditorRawDOMPoint(aRangeToDelete.StartRef()),
                 BlockInlineCheck::UseComputedDisplayOutsideStyle);
         if (prevVisibleThingOfStartBoundary.ReachedBRElement()) {
           // If the range start after a <br> followed by the block boundary,
@@ -4273,7 +3293,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
           // not a part of empty line like `<div>abc<br>{<div>]def`.
           const WSScanResult nextVisibleThingOfBR =
               WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-                  &aEditingHost,
+                  WSRunScanner::Scan::EditableNodes,
                   EditorRawDOMPoint::After(
                       *prevVisibleThingOfStartBoundary.GetContent()),
                   BlockInlineCheck::UseComputedDisplayOutsideStyle);
@@ -4287,7 +3307,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
           }
           const WSScanResult prevVisibleThingOfBR =
               WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-                  &aEditingHost,
+                  WSRunScanner::Scan::EditableNodes,
                   EditorRawDOMPoint(
                       prevVisibleThingOfStartBoundary.GetContent()),
                   BlockInlineCheck::UseComputedDisplayOutsideStyle);
@@ -4302,7 +3322,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
                        .ReachedPreformattedLineBreak()) {
           const WSScanResult nextVisibleThingOfLineBreak =
               WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-                  &aEditingHost,
+                  WSRunScanner::Scan::EditableNodes,
                   prevVisibleThingOfStartBoundary
                       .PointAfterReachedContent<EditorRawDOMPoint>(),
                   BlockInlineCheck::UseComputedDisplayOutsideStyle);
@@ -4317,7 +3337,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
           }
           const WSScanResult prevVisibleThingOfLineBreak =
               WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-                  &aEditingHost,
+                  WSRunScanner::Scan::EditableNodes,
                   prevVisibleThingOfStartBoundary
                       .PointAtReachedContent<EditorRawDOMPoint>(),
                   BlockInlineCheck::UseComputedDisplayOutsideStyle);
@@ -4334,7 +3354,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
                      mLeftContent);
           const WSScanResult firstVisibleThingInBlock =
               WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-                  &aEditingHost,
+                  WSRunScanner::Scan::EditableNodes,
                   EditorRawDOMPoint(
                       prevVisibleThingOfStartBoundary.ElementPtr(), 0),
                   BlockInlineCheck::UseComputedDisplayOutsideStyle);
@@ -4347,7 +3367,7 @@ bool HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
         } else if (prevVisibleThingOfStartBoundary.ReachedOtherBlockElement()) {
           const WSScanResult firstVisibleThingAfterBlock =
               WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-                  &aEditingHost,
+                  WSRunScanner::Scan::EditableNodes,
                   EditorRawDOMPoint::After(
                       *prevVisibleThingOfStartBoundary.ElementPtr()),
                   BlockInlineCheck::UseComputedDisplayOutsideStyle);
@@ -4404,7 +3424,9 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
 
 Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     AutoBlockElementsJoiner::DeleteContentInRange(
-        HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
+        HTMLEditor& aHTMLEditor,
+        const LimitersAndCaretData& aLimitersAndCaretData,
+        nsIEditor::EDirection aDirectionAndAmount,
         nsIEditor::EStripWrappers aStripWrappers, nsRange& aRangeToDelete,
         const Element& aEditingHost) {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
@@ -4429,10 +3451,26 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
           *aRangeToDelete.GetStartContainer()->AsContent()->GetEditingHost(),
           BlockInlineCheck::UseComputedDisplayOutsideStyle));
 
-  {
-    AutoRangeArray rangesToDelete(aRangeToDelete);
-    AutoTrackDOMRange firstRangeTracker(aHTMLEditor.RangeUpdaterRef(),
-                                        &rangesToDelete.FirstRangeRef());
+  const OwningNonNull<nsRange> rangeToDelete(aRangeToDelete);
+  Result<EditorDOMRange, nsresult> rangeToDeleteOrError =
+      WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToJoin(
+          aHTMLEditor, EditorDOMRange(rangeToDelete));
+  if (MOZ_UNLIKELY(rangeToDeleteOrError.isErr())) {
+    NS_WARNING(
+        "WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToJoin() "
+        "failed");
+    return rangeToDeleteOrError.propagateErr();
+  }
+  nsresult rv = rangeToDeleteOrError.unwrap().SetToRange(rangeToDelete);
+  if (NS_FAILED(rv)) {
+    NS_WARNING("EditorDOMRange::SetToRange() failed");
+    return Err(rv);
+  }
+  if (!rangeToDelete->Collapsed()) {
+    AutoClonedSelectionRangeArray rangesToDelete(*rangeToDelete,
+                                                 aLimitersAndCaretData);
+    AutoTrackDOMRange trackRangeToDelete(aHTMLEditor.RangeUpdaterRef(),
+                                         &rangeToDelete);
     Result<CaretPoint, nsresult> caretPointOrError =
         aHTMLEditor.DeleteRangesWithTransaction(aDirectionAndAmount,
                                                 aStripWrappers, rangesToDelete);
@@ -4458,18 +3496,20 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     }
   }
 
-  if (NS_WARN_IF(!aRangeToDelete.IsPositioned())) {
+  if (NS_WARN_IF(!rangeToDelete->IsPositioned())) {
     return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
   }
 
-  EditorDOMRange rangeToCleanUp(aRangeToDelete);
-  AutoTrackDOMRange trackRangeToCleanUp(aHTMLEditor.RangeUpdaterRef(),
-                                        &rangeToCleanUp);
-  nsresult rv = mDeleteRangesHandler->DeleteUnnecessaryNodes(
-      aHTMLEditor, rangeToCleanUp, aEditingHost);
-  if (NS_FAILED(rv)) {
-    NS_WARNING("AutoDeleteRangesHandler::DeleteUnnecessaryNodes() failed");
-    return Err(rv);
+  EditorDOMRange rangeToCleanUp(*rangeToDelete);
+  {
+    AutoTrackDOMRange trackRangeToCleanUp(aHTMLEditor.RangeUpdaterRef(),
+                                          &rangeToCleanUp);
+    nsresult rv = mDeleteRangesHandler->DeleteUnnecessaryNodes(
+        aHTMLEditor, rangeToCleanUp, aEditingHost);
+    if (NS_FAILED(rv)) {
+      NS_WARNING("AutoDeleteRangesHandler::DeleteUnnecessaryNodes() failed");
+      return Err(rv);
+    }
   }
   const auto& pointToPutCaret =
       !nsIEditor::DirectionIsBackspace(aDirectionAndAmount) ||
@@ -4516,7 +3556,9 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
 
 Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     AutoBlockElementsJoiner::JoinBlockElementsInSameParent(
-        HTMLEditor& aHTMLEditor, nsIEditor::EDirection aDirectionAndAmount,
+        HTMLEditor& aHTMLEditor,
+        const LimitersAndCaretData& aLimitersAndCaretData,
+        nsIEditor::EDirection aDirectionAndAmount,
         nsIEditor::EStripWrappers aStripWrappers, nsRange& aRangeToDelete,
         SelectionWasCollapsed aSelectionWasCollapsed,
         const Element& aEditingHost) {
@@ -4537,25 +3579,44 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       aSelectionWasCollapsed == SelectionWasCollapsed::Yes &&
       nsIEditor::DirectionIsBackspace(aDirectionAndAmount);
 
-  AutoRangeArray rangesToDelete(aRangeToDelete);
-  Result<CaretPoint, nsresult> caretPointOrError =
-      aHTMLEditor.DeleteRangesWithTransaction(aDirectionAndAmount,
-                                              aStripWrappers, rangesToDelete);
-  if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
-    NS_WARNING("HTMLEditor::DeleteRangesWithTransaction() failed");
-    return caretPointOrError.propagateErr();
+  const OwningNonNull<nsRange> rangeToDelete(aRangeToDelete);
+  Result<EditorDOMRange, nsresult> rangeToDeleteOrError =
+      WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToJoin(
+          aHTMLEditor, EditorDOMRange(*rangeToDelete));
+  if (MOZ_UNLIKELY(rangeToDeleteOrError.isErr())) {
+    NS_WARNING(
+        "WhiteSpaceVisibilityKeeper::NormalizeSurroundingWhiteSpacesToJoin() "
+        "failed");
+    return rangeToDeleteOrError.propagateErr();
   }
-
-  nsresult rv = caretPointOrError.inspect().SuggestCaretPointTo(
-      aHTMLEditor, {SuggestCaret::OnlyIfHasSuggestion,
-                    SuggestCaret::OnlyIfTransactionsAllowedToDoIt,
-                    SuggestCaret::AndIgnoreTrivialError});
+  nsresult rv = rangeToDeleteOrError.unwrap().SetToRange(rangeToDelete);
   if (NS_FAILED(rv)) {
-    NS_WARNING("CaretPoint::SuggestCaretPointTo() failed");
+    NS_WARNING("EditorDOMRange::SetToRange() failed");
     return Err(rv);
   }
-  NS_WARNING_ASSERTION(rv != NS_SUCCESS_EDITOR_BUT_IGNORED_TRIVIAL_ERROR,
-                       "CaretPoint::SuggestCaretPointTo() failed, but ignored");
+  if (!rangeToDelete->Collapsed()) {
+    AutoClonedSelectionRangeArray rangesToDelete(rangeToDelete,
+                                                 aLimitersAndCaretData);
+    Result<CaretPoint, nsresult> caretPointOrError =
+        aHTMLEditor.DeleteRangesWithTransaction(aDirectionAndAmount,
+                                                aStripWrappers, rangesToDelete);
+    if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
+      NS_WARNING("HTMLEditor::DeleteRangesWithTransaction() failed");
+      return caretPointOrError.propagateErr();
+    }
+
+    nsresult rv = caretPointOrError.inspect().SuggestCaretPointTo(
+        aHTMLEditor, {SuggestCaret::OnlyIfHasSuggestion,
+                      SuggestCaret::OnlyIfTransactionsAllowedToDoIt,
+                      SuggestCaret::AndIgnoreTrivialError});
+    if (NS_FAILED(rv)) {
+      NS_WARNING("CaretPoint::SuggestCaretPointTo() failed");
+      return Err(rv);
+    }
+    NS_WARNING_ASSERTION(
+        rv != NS_SUCCESS_EDITOR_BUT_IGNORED_TRIVIAL_ERROR,
+        "CaretPoint::SuggestCaretPointTo() failed, but ignored");
+  }
 
   if (NS_WARN_IF(!mLeftContent->GetParentNode()) ||
       NS_WARN_IF(!mRightContent->GetParentNode()) ||
@@ -4566,7 +3627,8 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
 
   auto startOfRightContent =
       HTMLEditUtils::GetDeepestEditableStartPointOf<EditorDOMPoint>(
-          *mRightContent);
+          *mRightContent, {EditablePointOption::RecognizeInvisibleWhiteSpaces,
+                           EditablePointOption::StopAtComment});
   AutoTrackDOMPoint trackStartOfRightContent(aHTMLEditor.RangeUpdaterRef(),
                                              &startOfRightContent);
   Result<EditorDOMPoint, nsresult> atFirstChildOfTheLastRightNodeOrError =
@@ -4588,10 +3650,10 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
   // node because the other browsers insert following inputs into there.
   if (MayEditActionDeleteAroundCollapsedSelection(
           aHTMLEditor.GetEditAction())) {
-    WSRunScanner scanner(&aEditingHost, startOfRightContent,
-                         BlockInlineCheck::UseComputedDisplayOutsideStyle);
     const WSScanResult maybePreviousText =
-        scanner.ScanPreviousVisibleNodeOrBlockBoundaryFrom(startOfRightContent);
+        WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
+            WSRunScanner::Scan::All, startOfRightContent,
+            BlockInlineCheck::UseComputedDisplayOutsideStyle, &aEditingHost);
     if (maybePreviousText.IsContentEditable() &&
         maybePreviousText.InVisibleOrCollapsibleCharacters()) {
       nsresult rv = aHTMLEditor.CollapseSelectionTo(
@@ -4828,6 +3890,7 @@ Result<DeleteRangeResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       NS_WARNING("HTMLEditor::DeleteTextWithTransaction() failed");
       return caretPointOrError.propagateErr();
     }
+    trackRange.FlushAndStopTracking();
     const EditorDOMPoint atRemovedText =
         caretPointOrError.unwrap().UnwrapCaretPoint();
     if (NS_WARN_IF(!atRemovedText.IsSetAndValidInComposedDoc())) {
@@ -4868,6 +3931,7 @@ Result<DeleteRangeResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       NS_WARNING("HTMLEditor::DeleteTextWithTransaction() failed");
       return caretPointOrError.propagateErr();
     }
+    trackRange.FlushAndStopTracking();
     const EditorDOMPoint atRemovedText =
         caretPointOrError.unwrap().UnwrapCaretPoint();
     if (NS_WARN_IF(!atRemovedText.IsSetAndValidInComposedDoc())) {
@@ -4933,8 +3997,8 @@ Result<Element*, nsresult> HTMLEditor::AutoDeleteRangesHandler::
 
   const WSScanResult prevVisibleThing =
       WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-          aAncestorLimiter, aPoint,
-          BlockInlineCheck::UseComputedDisplayOutsideStyle);
+          WSRunScanner::Scan::EditableNodes, aPoint,
+          BlockInlineCheck::UseComputedDisplayOutsideStyle, aAncestorLimiter);
   if (!ReachedCurrentBlockBoundaryWhichWeCanCross(prevVisibleThing)) {
     return nullptr;
   }
@@ -4944,8 +4008,8 @@ Result<Element*, nsresult> HTMLEditor::AutoDeleteRangesHandler::
   for (Element* ancestorBlock = prevVisibleThing.ElementPtr(); ancestorBlock;) {
     const WSScanResult prevVisibleThing =
         WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-            aAncestorLimiter, EditorRawDOMPoint(ancestorBlock),
-            BlockInlineCheck::UseComputedDisplayOutsideStyle);
+            WSRunScanner::Scan::EditableNodes, EditorRawDOMPoint(ancestorBlock),
+            BlockInlineCheck::UseComputedDisplayOutsideStyle, aAncestorLimiter);
     if (!ReachedCurrentBlockBoundaryWhichWeCanCross(prevVisibleThing)) {
       return ancestorBlock;
     }
@@ -5011,7 +4075,8 @@ void HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
 
   const WSScanResult prevVisibleThingOfStartBoundary =
       WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-          &aEditingHost, EditorRawDOMPoint(aRangeToDelete.StartRef()),
+          WSRunScanner::Scan::EditableNodes,
+          EditorRawDOMPoint(aRangeToDelete.StartRef()),
           BlockInlineCheck::UseComputedDisplayOutsideStyle);
   // If the range starts after an invisible <br> of empty line immediately
   // before the most distant inclusive ancestor of the right block like
@@ -5021,13 +4086,13 @@ void HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
       prevVisibleThingOfStartBoundary.ReachedPreformattedLineBreak()) {
     const WSScanResult prevVisibleThingOfPreviousLineBreak =
         WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-            &aEditingHost,
+            WSRunScanner::Scan::EditableNodes,
             prevVisibleThingOfStartBoundary
                 .PointAtReachedContent<EditorRawDOMPoint>(),
             BlockInlineCheck::UseComputedDisplayOutsideStyle);
     const WSScanResult nextVisibleThingOfPreviousBR =
         WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-            &aEditingHost,
+            WSRunScanner::Scan::EditableNodes,
             prevVisibleThingOfStartBoundary
                 .PointAfterReachedContent<EditorRawDOMPoint>(),
             BlockInlineCheck::UseComputedDisplayOutsideStyle);
@@ -5058,8 +4123,9 @@ void HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
       while (true) {
         WSScanResult scanResult =
             WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-                mLeftContent->AsElement(), scanStartPoint,
-                BlockInlineCheck::UseComputedDisplayOutsideStyle);
+                WSRunScanner::Scan::EditableNodes, scanStartPoint,
+                BlockInlineCheck::UseComputedDisplayOutsideStyle,
+                mLeftContent->AsElement());
         if (scanResult.ReachedBlockBoundary() ||
             scanResult.ReachedInlineEditingHostBoundary()) {
           return lastScanResult;
@@ -5072,7 +4138,7 @@ void HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
     if (lastVisibleThingBeforeRightChildBlock.GetContent()) {
       const nsIContent* commonAncestor = nsIContent::FromNode(
           nsContentUtils::GetClosestCommonInclusiveAncestor(
-              aRangeToDelete.StartRef().Container(),
+              aRangeToDelete.StartRef().GetContainer(),
               lastVisibleThingBeforeRightChildBlock.GetContent()));
       MOZ_ASSERT(commonAncestor);
       if (commonAncestor &&
@@ -5211,7 +4277,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       mMode != Mode::DeletePrecedingLinesAndContentInRange &&
       HTMLEditUtils::PointIsImmediatelyBeforeCurrentBlockBoundary(
           EditorRawDOMPoint(aRangeToDelete.StartRef()),
-          HTMLEditUtils::IgnoreInvisibleLineBreak::Yes, aEditingHost);
+          HTMLEditUtils::IgnoreInvisibleLineBreak::Yes);
   const PutCaretTo putCaretTo = [&]() {
     // When we delete only preceding lines of the right child block, we should
     // put caret into start of the right block.
@@ -5273,6 +4339,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       return deleteSurroundingTextResultOrError.propagateErr();
     }
     trackDeleteResult.FlushAndStopTracking();
+    trackRangeToDelete.FlushAndStopTracking();
 
     DeleteRangeResult deleteSurroundingTextResult =
         deleteSurroundingTextResultOrError.unwrap();
@@ -5289,7 +4356,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       }
       auto pointToPutCaret =
           HTMLEditUtils::GetDeepestEditableStartPointOf<EditorDOMPoint>(
-              *mRightContent);
+              *mRightContent, {});
       MOZ_ASSERT(pointToPutCaret.IsSet());
       deleteResult |= CaretPoint(std::move(pointToPutCaret));
     }
@@ -5349,6 +4416,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       return moveFirstLineResultOrError.propagateErr();
     }
     trackDeleteContentResult.FlushAndStopTracking();
+    trackRangeToDelete.FlushAndStopTracking();
     DeleteRangeResult moveFirstLineResult = moveFirstLineResultOrError.unwrap();
 #ifdef DEBUG
     if (joiner.ShouldDeleteLeafContentInstead()) {
@@ -5435,8 +4503,8 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
                 aHTMLEditor.RangeUpdaterRef(), &moveFirstLineResult);
             AutoTrackDOMPoint trackPointToPutCaret(
                 aHTMLEditor.RangeUpdaterRef(), &pointToPutCaret);
-            nsresult rv = aHTMLEditor.EnsureNoFollowingUnnecessaryLineBreak(
-                aPoint, aEditingHost);
+            nsresult rv =
+                aHTMLEditor.EnsureNoFollowingUnnecessaryLineBreak(aPoint);
             NS_WARNING_ASSERTION(
                 NS_SUCCEEDED(rv),
                 "HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak() failed");
@@ -5488,20 +4556,42 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
   // maintain padding line break at end of moved content.
   if (moveFirstLineResult.Handled() &&
       moveFirstLineResult.DeleteRangeRef().IsPositioned()) {
-    nsresult rv;
-    if (NS_WARN_IF(
-            NS_FAILED(rv = EnsureNoFollowingUnnecessaryLineBreak(
-                          moveFirstLineResult.DeleteRangeRef().EndRef())))) {
+    nsresult rv = EnsureNoFollowingUnnecessaryLineBreak(
+        moveFirstLineResult.DeleteRangeRef().EndRef());
+    if (NS_FAILED(rv)) {
+      NS_WARNING("EnsureNoFollowingUnnecessaryLineBreak() failed");
       return Err(rv);
     }
-    Result<CaretPoint, nsresult> caretPointOrError =
-        InsertPaddingBRElementIfNeeded(
-            moveFirstLineResult.DeleteRangeRef().EndRef());
-    if (NS_WARN_IF(caretPointOrError.isErr())) {
-      return caretPointOrError.propagateErr();
+    // If we moved a child block of the first line (although this is
+    // logically wrong...), we should not put a <br> after that.
+    const bool movedLineEndsWithBlockBoundary = [&]() {
+      Element* const commonAncestor =
+          Element::FromNodeOrNull(moveFirstLineResult.DeleteRangeRef()
+                                      .GetClosestCommonInclusiveAncestor());
+      nsIContent* const previousVisibleLeafOrChildBlock =
+          HTMLEditUtils::GetPreviousNonEmptyLeafContentOrPreviousBlockElement(
+              moveFirstLineResult.DeleteRangeRef().EndRef(),
+              {LeafNodeType::LeafNodeOrChildBlock},
+              BlockInlineCheck::UseComputedDisplayOutsideStyle, commonAncestor);
+      if (!previousVisibleLeafOrChildBlock) {
+        return false;
+      }
+      return HTMLEditUtils::IsBlockElement(
+                 *previousVisibleLeafOrChildBlock,
+                 BlockInlineCheck::UseComputedDisplayOutsideStyle) &&
+             moveFirstLineResult.DeleteRangeRef().StartRef().EqualsOrIsBefore(
+                 EditorRawDOMPoint::After(*previousVisibleLeafOrChildBlock));
+    }();
+    if (MOZ_LIKELY(!movedLineEndsWithBlockBoundary)) {
+      Result<CaretPoint, nsresult> caretPointOrError =
+          InsertPaddingBRElementIfNeeded(
+              moveFirstLineResult.DeleteRangeRef().EndRef());
+      if (NS_WARN_IF(caretPointOrError.isErr())) {
+        return caretPointOrError.propagateErr();
+      }
+      caretPointOrError.unwrap().MoveCaretPointTo(
+          pointToPutCaret, {SuggestCaret::OnlyIfHasSuggestion});
     }
-    caretPointOrError.unwrap().MoveCaretPointTo(
-        pointToPutCaret, {SuggestCaret::OnlyIfHasSuggestion});
   }
   // If we only deleted content in the range, we need to maintain padding line
   // breaks at both deleted range boundaries.
@@ -5526,7 +4616,7 @@ Result<EditActionResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
             }
             WSScanResult nextThing =
                 WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-                    &aEditingHost,
+                    WSRunScanner::Scan::EditableNodes,
                     deleteContentResult.DeleteRangeRef().EndRef(),
                     BlockInlineCheck::UseComputedDisplayOutsideStyle);
             return nextThing.ReachedBRElement() ||
@@ -5611,8 +4701,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::DeleteUnnecessaryNodes(
                 range.EndRef().IsStartOfContainer()));
     AutoTrackDOMRange trackRange(aHTMLEditor.RangeUpdaterRef(), &range);
 
-    nsresult rv =
-        DeleteParentBlocksWithTransactionIfEmpty(aHTMLEditor, range.StartRef());
+    nsresult rv = DeleteParentBlocksWithTransactionIfEmpty(
+        aHTMLEditor, range.StartRef(), aEditingHost);
     if (NS_FAILED(rv)) {
       NS_WARNING(
           "HTMLEditor::DeleteParentBlocksWithTransactionIfEmpty() failed");
@@ -5675,8 +4765,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::DeleteUnnecessaryNodes(
 
   if (MOZ_LIKELY(range.EndRef().IsInContentNode())) {
     AutoTrackDOMRange trackRange(aHTMLEditor.RangeUpdaterRef(), &range);
-    nsresult rv = aHTMLEditor.EnsureNoFollowingUnnecessaryLineBreak(
-        range.EndRef(), aEditingHost);
+    nsresult rv =
+        aHTMLEditor.EnsureNoFollowingUnnecessaryLineBreak(range.EndRef());
     if (NS_FAILED(rv)) {
       NS_WARNING("HTMLEditor::EnsureNoFollowingUnnecessaryLineBreak() failed");
       return Err(rv);
@@ -5712,30 +4802,32 @@ HTMLEditor::AutoDeleteRangesHandler::DeleteNodeIfInvisibleAndEditableTextNode(
 
 nsresult
 HTMLEditor::AutoDeleteRangesHandler::DeleteParentBlocksWithTransactionIfEmpty(
-    HTMLEditor& aHTMLEditor, const EditorDOMPoint& aPoint) {
+    HTMLEditor& aHTMLEditor, const EditorDOMPoint& aPoint,
+    const Element& aEditingHost) {
   MOZ_ASSERT(aPoint.IsSet());
   MOZ_ASSERT(aHTMLEditor.mPlaceholderBatch);
 
+  const WSRunScanner scanner(WSRunScanner::Scan::All, aPoint,
+                             BlockInlineCheck::UseComputedDisplayOutsideStyle,
+                             &aEditingHost);
+
   // First, check there is visible contents before the point in current block.
-  RefPtr<Element> editingHost = aHTMLEditor.ComputeEditingHost();
-  WSRunScanner wsScannerForPoint(
-      editingHost, aPoint, BlockInlineCheck::UseComputedDisplayOutsideStyle);
-  if (!wsScannerForPoint.StartsFromCurrentBlockBoundary() &&
-      !wsScannerForPoint.StartsFromInlineEditingHostBoundary()) {
+  const WSScanResult prevVisibleThing =
+      scanner.ScanPreviousVisibleNodeOrBlockBoundaryFrom(aPoint);
+  if (!prevVisibleThing.ReachedCurrentBlockBoundary() &&
+      !prevVisibleThing.ReachedInlineEditingHostBoundary()) {
     // If there is visible node before the point, we shouldn't remove the
     // parent block.
     return NS_SUCCESS_EDITOR_ELEMENT_NOT_FOUND;
   }
-  if (NS_WARN_IF(!wsScannerForPoint.GetStartReasonContent()) ||
-      NS_WARN_IF(!wsScannerForPoint.GetStartReasonContent()->GetParentNode())) {
-    return NS_ERROR_FAILURE;
-  }
-  if (editingHost == wsScannerForPoint.GetStartReasonContent()) {
+  MOZ_ASSERT(prevVisibleThing.ElementPtr());
+  if (&aEditingHost == prevVisibleThing.ElementPtr() ||
+      HTMLEditUtils::IsRemovableFromParentNode(
+          *prevVisibleThing.ElementPtr())) {
     // If we reach editing host, there is no parent blocks which can be removed.
     return NS_SUCCESS_EDITOR_ELEMENT_NOT_FOUND;
   }
-  if (HTMLEditUtils::IsTableCellOrCaption(
-          *wsScannerForPoint.GetStartReasonContent())) {
+  if (HTMLEditUtils::IsTableCellOrCaption(*prevVisibleThing.ElementPtr())) {
     // If we reach a <td>, <th> or <caption>, we shouldn't remove it even
     // becomes empty because removing such element changes the structure of
     // the <table>.
@@ -5743,84 +4835,88 @@ HTMLEditor::AutoDeleteRangesHandler::DeleteParentBlocksWithTransactionIfEmpty(
   }
 
   // Next, check there is visible contents after the point in current block.
-  const WSScanResult forwardScanFromPointResult =
-      wsScannerForPoint.ScanInclusiveNextVisibleNodeOrBlockBoundaryFrom(aPoint);
-  if (forwardScanFromPointResult.Failed()) {
+  const WSScanResult nextVisibleThing =
+      scanner.ScanInclusiveNextVisibleNodeOrBlockBoundaryFrom(aPoint);
+  if (nextVisibleThing.Failed()) {
     NS_WARNING("WSRunScanner::ScanNextVisibleNodeOrBlockBoundaryFrom() failed");
     return NS_ERROR_FAILURE;
   }
-  if (forwardScanFromPointResult.ReachedBRElement()) {
+  if (nextVisibleThing.ReachedBRElement()) {
     // XXX In my understanding, this is odd.  The end reason may not be
     //     same as the reached <br> element because the equality is
     //     guaranteed only when ReachedCurrentBlockBoundary() returns true.
     //     However, looks like that this code assumes that
     //     GetEndReasonContent() returns the (or a) <br> element.
-    NS_ASSERTION(wsScannerForPoint.GetEndReasonContent() ==
-                     forwardScanFromPointResult.BRElementPtr(),
-                 "End reason is not the reached <br> element");
     // If the <br> element is visible, we shouldn't remove the parent block.
-    if (HTMLEditUtils::IsVisibleBRElement(
-            *wsScannerForPoint.GetEndReasonContent())) {
+    if (HTMLEditUtils::IsVisibleBRElement(*nextVisibleThing.BRElementPtr())) {
       return NS_SUCCESS_EDITOR_ELEMENT_NOT_FOUND;
     }
-    if (wsScannerForPoint.GetEndReasonContent()->GetNextSibling()) {
-      const WSScanResult scanResult =
+    if (nextVisibleThing.BRElementPtr()->GetNextSibling()) {
+      const WSScanResult nextVisibleThingAfterBR =
           WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
-              editingHost,
-              EditorRawDOMPoint::After(
-                  *wsScannerForPoint.GetEndReasonContent()),
+              WSRunScanner::Scan::All,
+              EditorRawDOMPoint::After(*nextVisibleThing.BRElementPtr()),
               BlockInlineCheck::UseComputedDisplayOutsideStyle);
-      if (scanResult.Failed()) {
+      if (MOZ_UNLIKELY(nextVisibleThingAfterBR.Failed())) {
         NS_WARNING("WSRunScanner::ScanNextVisibleNodeOrBlockBoundary() failed");
         return NS_ERROR_FAILURE;
       }
-      if (!scanResult.ReachedCurrentBlockBoundary() &&
-          !scanResult.ReachedInlineEditingHostBoundary()) {
+      if (!nextVisibleThingAfterBR.ReachedCurrentBlockBoundary() &&
+          !nextVisibleThingAfterBR.ReachedInlineEditingHostBoundary()) {
         // If we couldn't reach the block's end after the invisible <br>,
         // that means that there is visible content.
         return NS_SUCCESS_EDITOR_ELEMENT_NOT_FOUND;
       }
     }
-  } else if (!forwardScanFromPointResult.ReachedCurrentBlockBoundary() &&
-             !forwardScanFromPointResult.ReachedInlineEditingHostBoundary()) {
+  } else if (!nextVisibleThing.ReachedCurrentBlockBoundary() &&
+             !nextVisibleThing.ReachedInlineEditingHostBoundary()) {
     // If we couldn't reach the block's end, the block has visible content.
     return NS_SUCCESS_EDITOR_ELEMENT_NOT_FOUND;
   }
 
   // Delete the parent block.
-  EditorDOMPoint nextPoint(
-      wsScannerForPoint.GetStartReasonContent()->GetParentNode(), 0);
+  const nsCOMPtr<nsIContent> nextSibling =
+      prevVisibleThing.ElementPtr()->GetNextSibling();
+  const nsCOMPtr<nsINode> parentNode =
+      prevVisibleThing.ElementPtr()->GetParentNode();
   nsresult rv = aHTMLEditor.DeleteNodeWithTransaction(
-      MOZ_KnownLive(*wsScannerForPoint.GetStartReasonContent()));
+      // MOZ_KnownLive because of grabbed by prevVisibleThing.
+      MOZ_KnownLive(*prevVisibleThing.ElementPtr()));
   if (NS_FAILED(rv)) {
     NS_WARNING("EditorBase::DeleteNodeWithTransaction() failed");
     return rv;
   }
   // If we reach editing host, return NS_OK.
-  if (nextPoint.GetContainer() == editingHost) {
+  if (parentNode == &aEditingHost) {
     return NS_OK;
   }
 
   // Otherwise, we need to check whether we're still in empty block or not.
 
-  // If we have mutation event listeners, the next point is now outside of
-  // editing host or editing hos has been changed.
-  if (aHTMLEditor.MayHaveMutationEventListeners(
-          NS_EVENT_BITS_MUTATION_NODEREMOVED |
-          NS_EVENT_BITS_MUTATION_NODEREMOVEDFROMDOCUMENT |
-          NS_EVENT_BITS_MUTATION_SUBTREEMODIFIED)) {
-    Element* newEditingHost = aHTMLEditor.ComputeEditingHost();
-    if (NS_WARN_IF(!newEditingHost) ||
-        NS_WARN_IF(newEditingHost != editingHost)) {
+  // If the mutations in the document is observed by DevTools, the next point
+  // may be now outside of editing host or editing hos has been changed.
+  if (aHTMLEditor.MaybeNodeRemovalsObservedByDevTools()) {
+    if (NS_WARN_IF(nextSibling &&
+                   !nextSibling->IsInclusiveDescendantOf(&aEditingHost)) ||
+        NS_WARN_IF(!parentNode->IsInclusiveDescendantOf(&aEditingHost))) {
       return NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE;
     }
-    if (NS_WARN_IF(!EditorUtils::IsDescendantOf(*nextPoint.GetContainer(),
-                                                *newEditingHost))) {
+    Element* newEditingHost = aHTMLEditor.ComputeEditingHost();
+    if (NS_WARN_IF(!newEditingHost) ||
+        NS_WARN_IF(newEditingHost != &aEditingHost)) {
+      return NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE;
+    }
+    if (NS_WARN_IF(
+            !EditorUtils::IsDescendantOf(*parentNode, *newEditingHost))) {
       return NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE;
     }
   }
 
-  rv = DeleteParentBlocksWithTransactionIfEmpty(aHTMLEditor, nextPoint);
+  const EditorDOMPoint nextPoint = nextSibling
+                                       ? EditorDOMPoint(nextSibling)
+                                       : EditorDOMPoint::AtEndOf(parentNode);
+  rv = DeleteParentBlocksWithTransactionIfEmpty(aHTMLEditor, nextPoint,
+                                                aEditingHost);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                        "AutoDeleteRangesHandler::"
                        "DeleteParentBlocksWithTransactionIfEmpty() failed");
@@ -5849,12 +4945,12 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction(
 
   const auto ExtendRangeToSelectCharacterForward =
       [](nsRange& aRange, const EditorRawDOMPointInText& aCaretPoint) -> void {
-    const nsTextFragment& textFragment =
-        aCaretPoint.ContainerAs<Text>()->TextFragment();
-    if (!textFragment.GetLength()) {
+    const CharacterDataBuffer& characterDataBuffer =
+        aCaretPoint.ContainerAs<Text>()->DataBuffer();
+    if (!characterDataBuffer.GetLength()) {
       return;
     }
-    if (textFragment.IsHighSurrogateFollowedByLowSurrogateAt(
+    if (characterDataBuffer.IsHighSurrogateFollowedByLowSurrogateAt(
             aCaretPoint.Offset())) {
       DebugOnly<nsresult> rvIgnored = aRange.SetStartAndEnd(
           aCaretPoint.ContainerAs<Text>(), aCaretPoint.Offset(),
@@ -5874,12 +4970,12 @@ HTMLEditor::AutoDeleteRangesHandler::ComputeRangeToDeleteRangeWithTransaction(
     if (aCaretPoint.IsStartOfContainer()) {
       return;
     }
-    const nsTextFragment& textFragment =
-        aCaretPoint.ContainerAs<Text>()->TextFragment();
-    if (!textFragment.GetLength()) {
+    const CharacterDataBuffer& characterDataBuffer =
+        aCaretPoint.ContainerAs<Text>()->DataBuffer();
+    if (!characterDataBuffer.GetLength()) {
       return;
     }
-    if (textFragment.IsLowSurrogateFollowingHighSurrogateAt(
+    if (characterDataBuffer.IsLowSurrogateFollowingHighSurrogateAt(
             aCaretPoint.Offset() - 1)) {
       DebugOnly<nsresult> rvIgnored = aRange.SetStartAndEnd(
           aCaretPoint.ContainerAs<Text>(), aCaretPoint.Offset() - 2,
@@ -6134,9 +5230,12 @@ Result<CaretPoint, nsresult> HTMLEditor::DeleteTextAndTextNodesWithTransaction(
                                                &pointToPutCaret);
         nsresult rv = DeleteEmptyContentNodeWithTransaction(
             MOZ_KnownLive(*aEndPoint.template ContainerAs<Text>()));
-        NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                             "DeleteEmptyContentNodeWithTransaction() failed");
-        return Err(rv);
+        if (NS_FAILED(rv)) {
+          NS_WARNING("DeleteEmptyContentNodeWithTransaction() failed");
+          return Err(rv);
+        }
+        trackPointToPutCaret.FlushAndStopTracking();
+        return CaretPoint(std::move(pointToPutCaret));
       }
       AutoTrackDOMPoint trackPointToPutCaret(RangeUpdaterRef(),
                                              &pointToPutCaret);
@@ -6150,7 +5249,7 @@ Result<CaretPoint, nsresult> HTMLEditor::DeleteTextAndTextNodesWithTransaction(
       trackPointToPutCaret.FlushAndStopTracking();
       caretPointOrError.unwrap().MoveCaretPointTo(
           pointToPutCaret, {SuggestCaret::OnlyIfHasSuggestion});
-      return CaretPoint(pointToPutCaret);
+      return CaretPoint(std::move(pointToPutCaret));
     }
 
     nsresult rv =
@@ -6161,7 +5260,7 @@ Result<CaretPoint, nsresult> HTMLEditor::DeleteTextAndTextNodesWithTransaction(
     }
   }
 
-  return CaretPoint(pointToPutCaret);
+  return CaretPoint(std::move(pointToPutCaret));
 }
 
 Result<EditorDOMPoint, nsresult> HTMLEditor::AutoDeleteRangesHandler::
@@ -6318,7 +5417,7 @@ Result<bool, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       mRightBlockElement) {
     mPrecedingInvisibleBRElement =
         WSRunScanner::GetPrecedingBRElementUnlessVisibleContentFound(
-            aHTMLEditor.ComputeEditingHost(),
+            WSRunScanner::Scan::EditableNodes,
             EditorDOMPoint::AtEndOf(mLeftBlockElement),
             BlockInlineCheck::UseComputedDisplayOutsideStyle);
     // `WhiteSpaceVisibilityKeeper::
@@ -6349,7 +5448,7 @@ Result<bool, nsresult> HTMLEditor::AutoDeleteRangesHandler::
              mLeftBlockElement) {
     mPrecedingInvisibleBRElement =
         WSRunScanner::GetPrecedingBRElementUnlessVisibleContentFound(
-            aHTMLEditor.ComputeEditingHost(),
+            WSRunScanner::Scan::EditableNodes,
             mPointContainingTheOtherBlockElement,
             BlockInlineCheck::UseComputedDisplayOutsideStyle);
     // `WhiteSpaceVisibilityKeeper::
@@ -6385,7 +5484,7 @@ Result<bool, nsresult> HTMLEditor::AutoDeleteRangesHandler::
   } else {
     mPrecedingInvisibleBRElement =
         WSRunScanner::GetPrecedingBRElementUnlessVisibleContentFound(
-            aHTMLEditor.ComputeEditingHost(),
+            WSRunScanner::Scan::EditableNodes,
             EditorDOMPoint::AtEndOf(mLeftBlockElement),
             BlockInlineCheck::UseComputedDisplayOutsideStyle);
     // `WhiteSpaceVisibilityKeeper::
@@ -6422,8 +5521,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
   }
   EditorDOMRange range =
       WSRunScanner::GetRangeForDeletingBlockElementBoundaries(
-          aHTMLEditor, *mLeftBlockElement, *mRightBlockElement,
-          pointContainingTheOtherBlock);
+          WSRunScanner::Scan::EditableNodes, *mLeftBlockElement,
+          *mRightBlockElement, pointContainingTheOtherBlock);
   if (!range.IsPositioned()) {
     NS_WARNING(
         "WSRunScanner::GetRangeForDeletingBlockElementBoundaries() failed");
@@ -6466,7 +5565,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoBlockElementsJoiner::
       aRangeToDelete.SetStartAndEnd(range.StartRef().ToRawRangeBoundary(),
                                     range.EndRef().ToRawRangeBoundary());
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                       "AutoRangeArray::SetStartAndEnd() failed");
+                       "AutoClonedRangeArray::SetStartAndEnd() failed");
   return rv;
 }
 
@@ -6497,7 +5596,9 @@ Result<DeleteRangeResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
               movedLineRange.StartRef().GetChildAs<Element>()) {
         maybeDeepStartOfRightContent =
             HTMLEditUtils::GetDeepestEditableStartPointOf<EditorDOMPoint>(
-                *firstMovedElement);
+                *firstMovedElement,
+                {EditablePointOption::RecognizeInvisibleWhiteSpaces,
+                 EditablePointOption::StopAtComment});
       } else {
         maybeDeepStartOfRightContent = movedLineRange.StartRef();
       }
@@ -6511,11 +5612,10 @@ Result<DeleteRangeResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
     // We should put caret to end of preceding text node if there is.
     // Then, users can type text into it like the other browsers.
     auto pointToPutCaret = [&]() -> EditorDOMPoint {
-      WSRunScanner scanner(&aEditingHost, maybeDeepStartOfRightContent,
-                           BlockInlineCheck::UseComputedDisplayStyle);
       const WSScanResult maybePreviousText =
-          scanner.ScanPreviousVisibleNodeOrBlockBoundaryFrom(
-              maybeDeepStartOfRightContent);
+          WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
+              WSRunScanner::Scan::All, maybeDeepStartOfRightContent,
+              BlockInlineCheck::UseComputedDisplayStyle, &aEditingHost);
       if (maybePreviousText.IsContentEditable() &&
           maybePreviousText.InVisibleOrCollapsibleCharacters()) {
         return maybePreviousText.PointAfterReachedContent<EditorDOMPoint>();
@@ -6537,7 +5637,8 @@ Result<DeleteRangeResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
             startOfRightContent.GetChildAs<Element>()) {
       startOfRightContent =
           HTMLEditUtils::GetDeepestEditableStartPointOf<EditorDOMPoint>(
-              *element);
+              *element, {EditablePointOption::RecognizeInvisibleWhiteSpaces,
+                         EditablePointOption::StopAtComment});
     }
     AutoTrackDOMPoint trackStartOfRightBlock(aHTMLEditor.RangeUpdaterRef(),
                                              &startOfRightContent);
@@ -6572,7 +5673,9 @@ Result<DeleteRangeResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
       mLeftBlockElement) {
     EditorDOMPoint startOfRightContent =
         HTMLEditUtils::GetDeepestEditableStartPointOf<EditorDOMPoint>(
-            *mRightBlockElement);
+            *mRightBlockElement,
+            {EditablePointOption::RecognizeInvisibleWhiteSpaces,
+             EditablePointOption::StopAtComment});
     AutoTrackDOMPoint trackStartOfRightBlock(aHTMLEditor.RangeUpdaterRef(),
                                              &startOfRightContent);
     Result<MoveNodeResult, nsresult> moveFirstLineResult =
@@ -6603,7 +5706,9 @@ Result<DeleteRangeResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
   MOZ_ASSERT(!mPointContainingTheOtherBlockElement.IsSet());
   EditorDOMPoint startOfRightContent =
       HTMLEditUtils::GetDeepestEditableStartPointOf<EditorDOMPoint>(
-          *mRightBlockElement);
+          *mRightBlockElement,
+          {EditablePointOption::RecognizeInvisibleWhiteSpaces,
+           EditablePointOption::StopAtComment});
   AutoTrackDOMPoint trackStartOfRightBlock(aHTMLEditor.RangeUpdaterRef(),
                                            &startOfRightContent);
   Result<MoveNodeResult, nsresult> moveFirstLineResult =
@@ -6633,8 +5738,8 @@ HTMLEditor::AutoMoveOneLineHandler::CanMoveOrDeleteSomethingInLine(
     return Err(NS_ERROR_INVALID_ARG);
   }
 
-  RefPtr<nsRange> oneLineRange =
-      AutoRangeArray::CreateRangeWrappingStartAndEndLinesContainingBoundaries(
+  RefPtr<nsRange> oneLineRange = AutoClonedRangeArray::
+      CreateRangeWrappingStartAndEndLinesContainingBoundaries(
           aPointInHardLine, aPointInHardLine,
           EditSubAction::eMergeBlockContents,
           BlockInlineCheck::UseComputedDisplayOutsideStyle, aEditingHost);
@@ -6667,13 +5772,29 @@ HTMLEditor::AutoMoveOneLineHandler::CanMoveOrDeleteSomethingInLine(
     }
   }
 
+  EditorRawDOMPoint startPoint(oneLineRange->StartRef());
+  EditorRawDOMPoint endPoint(oneLineRange->EndRef());
+  // If the range contains only block start boundaries, there is no content to
+  // move.
+  if (nsIContent* const startContent = startPoint.GetChild()) {
+    if (HTMLEditUtils::IsBlockElement(
+            *startContent, BlockInlineCheck::UseComputedDisplayOutsideStyle)) {
+      const WSScanResult prevThing =
+          WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
+              WSRunScanner::Scan::All, endPoint,
+              BlockInlineCheck::UseComputedDisplayOutsideStyle);
+      if (prevThing.ReachedCurrentBlockBoundary() &&
+          prevThing.ElementPtr()->IsInclusiveDescendantOf(startContent)) {
+        return false;
+      }
+    }
+  }
+
   nsINode* commonAncestor = oneLineRange->GetClosestCommonInclusiveAncestor();
   // Currently, we move non-editable content nodes too.
-  EditorRawDOMPoint startPoint(oneLineRange->StartRef());
   if (!startPoint.IsEndOfContainer()) {
     return true;
   }
-  EditorRawDOMPoint endPoint(oneLineRange->EndRef());
   if (!endPoint.IsStartOfContainer()) {
     return true;
   }
@@ -6767,7 +5888,7 @@ nsresult HTMLEditor::AutoMoveOneLineHandler::Prepare(
           aPointInHardLine.GetContainerAs<nsIContent>(),
           mDestInclusiveAncestorBlock);
 
-  AutoRangeArray rangesToWrapTheLine(aPointInHardLine);
+  AutoClonedRangeArray rangesToWrapTheLine(aPointInHardLine);
   rangesToWrapTheLine.ExtendRangesToWrapLines(
       EditSubAction::eMergeBlockContents,
       BlockInlineCheck::UseComputedDisplayOutsideStyle,
@@ -6801,7 +5922,7 @@ HTMLEditor::AutoMoveOneLineHandler::SplitToMakeTheLineIsolated(
     HTMLEditor& aHTMLEditor, const nsIContent& aNewContainer,
     const Element& aEditingHost,
     nsTArray<OwningNonNull<nsIContent>>& aOutArrayOfContents) const {
-  AutoRangeArray rangesToWrapTheLine(mLineRange);
+  AutoClonedRangeArray rangesToWrapTheLine(mLineRange);
   Result<EditorDOMPoint, nsresult> splitResult =
       rangesToWrapTheLine
           .SplitTextAtEndBoundariesAndInlineAncestorsAtBothBoundaries(
@@ -6809,7 +5930,7 @@ HTMLEditor::AutoMoveOneLineHandler::SplitToMakeTheLineIsolated(
               aEditingHost, &aNewContainer);
   if (MOZ_UNLIKELY(splitResult.isErr())) {
     NS_WARNING(
-        "AutoRangeArray::"
+        "AutoClonedRangeArray::"
         "SplitTextAtEndBoundariesAndInlineAncestorsAtBothBoundaries() failed");
     return Err(splitResult.unwrapErr());
   }
@@ -6819,10 +5940,10 @@ HTMLEditor::AutoMoveOneLineHandler::SplitToMakeTheLineIsolated(
   }
   nsresult rv = rangesToWrapTheLine.CollectEditTargetNodes(
       aHTMLEditor, aOutArrayOfContents, EditSubAction::eMergeBlockContents,
-      AutoRangeArray::CollectNonEditableNodes::Yes);
+      AutoClonedRangeArray::CollectNonEditableNodes::Yes);
   if (NS_FAILED(rv)) {
     NS_WARNING(
-        "AutoRangeArray::CollectEditTargetNodes(EditSubAction::"
+        "AutoClonedRangeArray::CollectEditTargetNodes(EditSubAction::"
         "eMergeBlockContents, CollectNonEditableNodes::Yes) failed");
     return Err(rv);
   }
@@ -7113,7 +6234,7 @@ Result<MoveNodeResult, nsresult> HTMLEditor::AutoMoveOneLineHandler::Run(
     }
     // And also if pointToInsert has been made invalid with removing preceding
     // children, we should move the content to the end of the container.
-    else if (aHTMLEditor.MayHaveMutationEventListeners() &&
+    else if (aHTMLEditor.MaybeNodeRemovalsObservedByDevTools() &&
              MOZ_UNLIKELY(!moveContentsInLineResult.NextInsertionPointRef()
                                .IsSetAndValid())) {
       mPointToInsert.SetToEndOf(mPointToInsert.GetContainer());
@@ -7127,7 +6248,7 @@ Result<MoveNodeResult, nsresult> HTMLEditor::AutoMoveOneLineHandler::Run(
           moveContentsInLineResult.NextInsertionPointRef().IsSet());
       mPointToInsert = moveContentsInLineResult.NextInsertionPointRef();
       pointToInsert = NextInsertionPointRef();
-      if (!aHTMLEditor.MayHaveMutationEventListeners() ||
+      if (!aHTMLEditor.MaybeNodeRemovalsObservedByDevTools() ||
           movedContentRange.EndRef().IsBefore(pointToInsert)) {
         MOZ_ASSERT(pointToInsert.IsSet());
         MOZ_ASSERT(
@@ -7213,10 +6334,11 @@ nsresult HTMLEditor::AutoMoveOneLineHandler::
           !HTMLEditUtils::IsSimplyEditableNode(*lastTextNode)) {
         return nullptr;
       }
-      const nsTextFragment& textFragment = lastTextNode->TextFragment();
+      const CharacterDataBuffer& characterDataBuffer =
+          lastTextNode->DataBuffer();
       const char16_t lastCh =
-          textFragment.GetLength()
-              ? textFragment.CharAt(textFragment.GetLength() - 1u)
+          characterDataBuffer.GetLength()
+              ? characterDataBuffer.CharAt(characterDataBuffer.GetLength() - 1u)
               : 0;
       return lastCh == HTMLEditUtils::kNewLine &&
                      !EditorUtils::IsNewLinePreformatted(*lastTextNode)
@@ -7270,7 +6392,8 @@ nsresult HTMLEditor::AutoMoveOneLineHandler::
                 ScanLineBreak::BeforeBlock)
           : HTMLEditUtils::GetUnnecessaryLineBreak<EditorLineBreak>(
                 *mDestInclusiveAncestorBlock, ScanLineBreak::AtEndOfBlock);
-  if (lastLineBreak.isNothing()) {
+  if (lastLineBreak.isNothing() ||
+      !lastLineBreak->IsDeletableFromComposedDoc()) {
     return NS_OK;
   }
   const auto atUnnecessaryLineBreak = lastLineBreak->To<EditorRawDOMPoint>();
@@ -7503,7 +6626,7 @@ Result<MoveNodeResult, nsresult> HTMLEditor::MoveNodeOrChildrenWithTransaction(
       return Err(rv);
     }
   }
-  if (!MayHaveMutationEventListeners()) {
+  if (!MaybeNodeRemovalsObservedByDevTools()) {
     return std::move(unwrappedMoveNodeResult);
   }
   // Mutation event listener may make `offset` value invalid with
@@ -7569,15 +6692,20 @@ nsresult HTMLEditor::MoveAllChildren(nsINode& aContainer,
   if (!aContainer.HasChildren()) {
     return NS_OK;
   }
-  nsIContent* firstChild = aContainer.GetFirstChild();
+  nsIContent* const firstChild = aContainer.GetFirstChild();
   if (NS_WARN_IF(!firstChild)) {
     return NS_ERROR_FAILURE;
   }
-  nsIContent* lastChild = aContainer.GetLastChild();
+  nsIContent* const lastChild = aContainer.GetLastChild();
   if (NS_WARN_IF(!lastChild)) {
     return NS_ERROR_FAILURE;
   }
-  nsresult rv = MoveChildrenBetween(*firstChild, *lastChild, aPointToInsert);
+  nsresult rv = MoveChildrenBetween(
+      // MOZ_KnownLive is okay for here because MoveChildrenBetween() will grab
+      // all children with an array of strong pointer.  Therefore, we don't need
+      // to guarantee the lifetime of firstChild and lastChild here unless we'd
+      // start to refer after this call.
+      MOZ_KnownLive(*firstChild), MOZ_KnownLive(*lastChild), aPointToInsert);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                        "HTMLEditor::MoveChildrenBetween() failed");
   return rv;
@@ -7607,9 +6735,9 @@ nsresult HTMLEditor::MoveChildrenBetween(
     return NS_ERROR_INVALID_ARG;
   }
 
-  nsCOMPtr<nsIContent> newContainer = aPointToInsert.ContainerAs<nsIContent>();
+  const nsCOMPtr<nsIContent> newContainer =
+      aPointToInsert.ContainerAs<nsIContent>();
   nsCOMPtr<nsIContent> nextNode = aPointToInsert.GetChild();
-  IgnoredErrorResult error;
   for (size_t i = children.Length(); i > 0; --i) {
     nsCOMPtr<nsIContent>& child = children[i - 1];
     if (child->GetParentNode() != oldContainer) {
@@ -7620,38 +6748,26 @@ nsresult HTMLEditor::MoveChildrenBetween(
     if (NS_WARN_IF(!HTMLEditUtils::IsRemovableNode(*child))) {
       return NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE;
     }
-    oldContainer->RemoveChild(*child, error);
-    if (NS_WARN_IF(Destroyed())) {
-      return NS_ERROR_EDITOR_DESTROYED;
-    }
-    if (error.Failed()) {
-      NS_WARNING("nsINode::RemoveChild() failed");
-      return error.StealNSResult();
-    }
-    if (nextNode) {
-      // If we're not appending the children to the new container, we should
-      // check if referring next node of insertion point is still in the new
-      // container.
-      EditorRawDOMPoint pointToInsert(nextNode);
-      if (NS_WARN_IF(!pointToInsert.IsSet()) ||
-          NS_WARN_IF(pointToInsert.GetContainer() != newContainer)) {
-        // The next node of insertion point has been moved by mutation observer.
-        // Let's stop moving the remaining nodes.
-        // XXX Or should we move remaining children after the last moved child?
-        return NS_ERROR_FAILURE;
+    {
+      nsresult rv = AutoNodeAPIWrapper(*this, *oldContainer)
+                        .RemoveChild(MOZ_KnownLive(*child));
+      if (NS_FAILED(rv)) {
+        NS_WARNING("AutoNodeAPIWrapper::RemoveChild() failed");
+        return rv;
       }
     }
-    if (NS_WARN_IF(
-            !EditorUtils::IsEditableContent(*newContainer, EditorType::HTML))) {
-      return NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE;
+    if (NS_WARN_IF(nextNode && nextNode->GetParentNode() != newContainer) ||
+        NS_WARN_IF(newContainer->IsInComposedDoc() &&
+                   !HTMLEditUtils::IsSimplyEditableNode(*newContainer))) {
+      return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
     }
-    newContainer->InsertBefore(*child, nextNode, error);
-    if (NS_WARN_IF(Destroyed())) {
-      return NS_ERROR_EDITOR_DESTROYED;
-    }
-    if (error.Failed()) {
-      NS_WARNING("nsINode::InsertBefore() failed");
-      return error.StealNSResult();
+    {
+      nsresult rv = AutoNodeAPIWrapper(*this, *newContainer)
+                        .InsertBefore(MOZ_KnownLive(*child), nextNode);
+      if (NS_FAILED(rv)) {
+        NS_WARNING("AutoNodeAPIWrapper::InsertBefore() failed");
+        return rv;
+      }
     }
     // If the child was inserted or appended properly, the following children
     // should be inserted before it.  Otherwise, keep using current position.
@@ -7667,16 +6783,21 @@ nsresult HTMLEditor::MovePreviousSiblings(
   if (NS_WARN_IF(!aChild.GetParentNode())) {
     return NS_ERROR_INVALID_ARG;
   }
-  nsIContent* firstChild = aChild.GetParentNode()->GetFirstChild();
+  nsIContent* const firstChild = aChild.GetParentNode()->GetFirstChild();
   if (NS_WARN_IF(!firstChild)) {
     return NS_ERROR_FAILURE;
   }
-  nsIContent* lastChild =
+  nsIContent* const lastChild =
       &aChild == firstChild ? firstChild : aChild.GetPreviousSibling();
   if (NS_WARN_IF(!lastChild)) {
     return NS_ERROR_FAILURE;
   }
-  nsresult rv = MoveChildrenBetween(*firstChild, *lastChild, aPointToInsert);
+  nsresult rv = MoveChildrenBetween(
+      // MOZ_KnownLive is okay for here because MoveChildrenBetween() will grab
+      // all children with an array of strong pointer.  Therefore, we don't need
+      // to guarantee the lifetime of firstChild and lastChild here unless we'd
+      // start to refer after this call.
+      MOZ_KnownLive(*firstChild), MOZ_KnownLive(*lastChild), aPointToInsert);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                        "HTMLEditor::MoveChildrenBetween() failed");
   return rv;
@@ -7687,11 +6808,16 @@ nsresult HTMLEditor::MoveInclusiveNextSiblings(
   if (NS_WARN_IF(!aChild.GetParentNode())) {
     return NS_ERROR_INVALID_ARG;
   }
-  nsIContent* lastChild = aChild.GetParentNode()->GetLastChild();
+  nsIContent* const lastChild = aChild.GetParentNode()->GetLastChild();
   if (NS_WARN_IF(!lastChild)) {
     return NS_ERROR_FAILURE;
   }
-  nsresult rv = MoveChildrenBetween(aChild, *lastChild, aPointToInsert);
+  nsresult rv = MoveChildrenBetween(
+      // MOZ_KnownLive is okay for here because MoveChildrenBetween() will grab
+      // all children with an array of strong pointer.  Therefore, we don't need
+      // to guarantee the lifetime of lastChild here unless we'd start to refer
+      // after this call.
+      aChild, MOZ_KnownLive(*lastChild), aPointToInsert);
   NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
                        "HTMLEditor::MoveChildrenBetween() failed");
   return rv;
@@ -7896,7 +7022,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoEmptyBlockAncestorDeleter::
     ComputeTargetRanges(const HTMLEditor& aHTMLEditor,
                         nsIEditor::EDirection aDirectionAndAmount,
                         const Element& aEditingHost,
-                        AutoRangeArray& aRangesToDelete) const {
+                        AutoClonedSelectionRangeArray& aRangesToDelete) const {
   MOZ_ASSERT(mEmptyInclusiveAncestorBlockElement);
 
   // We'll delete `mEmptyInclusiveAncestorBlockElement` node from the tree, but
@@ -7911,9 +7037,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoEmptyBlockAncestorDeleter::
       EditorRawDOMPoint startPoint =
           HTMLEditUtils::GetPreviousEditablePoint<EditorRawDOMPoint>(
               *mEmptyInclusiveAncestorBlockElement, &aEditingHost,
-              // In this case, we don't join block elements so that we won't
-              // delete invisible trailing whitespaces in the previous element.
-              InvisibleWhiteSpaces::Preserve,
+              // We'ill delete invisible white-spaces later.
+              InvisibleWhiteSpaces::Ignore,
               // In this case, we won't join table cells so that we should
               // get a range which is in a table cell even if it's in a
               // table.
@@ -7928,7 +7053,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoEmptyBlockAncestorDeleter::
           startPoint,
           EditorRawDOMPoint::AtEndOf(mEmptyInclusiveAncestorBlockElement));
       NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                           "AutoRangeArray::SetStartAndEnd() failed");
+                           "AutoClonedRangeArray::SetStartAndEnd() failed");
       return rv;
     }
     case nsIEditor::eNext:
@@ -7937,9 +7062,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoEmptyBlockAncestorDeleter::
       EditorRawDOMPoint endPoint =
           HTMLEditUtils::GetNextEditablePoint<EditorRawDOMPoint>(
               *mEmptyInclusiveAncestorBlockElement, &aEditingHost,
-              // In this case, we don't join block elements so that we won't
-              // delete invisible trailing whitespaces in the next element.
-              InvisibleWhiteSpaces::Preserve,
+              // We'ill delete invisible white-spaces.
+              InvisibleWhiteSpaces::Ignore,
               // In this case, we won't join table cells so that we should
               // get a range which is in a table cell even if it's in a
               // table.
@@ -7953,7 +7077,7 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoEmptyBlockAncestorDeleter::
       nsresult rv = aRangesToDelete.SetStartAndEnd(
           EditorRawDOMPoint(mEmptyInclusiveAncestorBlockElement, 0), endPoint);
       NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
-                           "AutoRangeArray::SetStartAndEnd() failed");
+                           "AutoClonedRangeArray::SetStartAndEnd() failed");
       return rv;
     }
     default:
@@ -7963,7 +7087,8 @@ nsresult HTMLEditor::AutoDeleteRangesHandler::AutoEmptyBlockAncestorDeleter::
   // No direction, let's select the element to be deleted.
   nsresult rv =
       aRangesToDelete.SelectNode(*mEmptyInclusiveAncestorBlockElement);
-  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv), "AutoRangeArray::SelectNode() failed");
+  NS_WARNING_ASSERTION(NS_SUCCEEDED(rv),
+                       "AutoClonedRangeArray::SelectNode() failed");
   return rv;
 }
 
@@ -8157,27 +7282,36 @@ HTMLEditor::AutoDeleteRangesHandler::AutoEmptyBlockAncestorDeleter::Run(
       !HTMLEditUtils::IsListItem(mEmptyInclusiveAncestorBlockElement) &&
       pointToPutCaret.GetContainer() ==
           mEmptyInclusiveAncestorBlockElement->GetParentNode();
-  nsCOMPtr<nsINode> parentNode =
-      mEmptyInclusiveAncestorBlockElement->GetParentNode();
-  nsCOMPtr<nsIContent> nextSibling =
-      mEmptyInclusiveAncestorBlockElement->GetNextSibling();
+  EditorDOMPoint atEmptyInclusiveAncestorBlockElement(
+      mEmptyInclusiveAncestorBlockElement);
   {
+    AutoTrackDOMPoint trackEmptyBlockPoint(
+        aHTMLEditor.RangeUpdaterRef(), &atEmptyInclusiveAncestorBlockElement);
     AutoTrackDOMPoint trackPointToPutCaret(aHTMLEditor.RangeUpdaterRef(),
                                            &pointToPutCaret);
-    nsresult rv = aHTMLEditor.DeleteNodeWithTransaction(
-        MOZ_KnownLive(*mEmptyInclusiveAncestorBlockElement));
-    if (NS_FAILED(rv)) {
-      NS_WARNING("EditorBase::DeleteNodeWithTransaction() failed");
-      return Err(rv);
+    Result<CaretPoint, nsresult> caretPointOrError =
+        WhiteSpaceVisibilityKeeper::DeleteContentNodeAndJoinTextNodesAroundIt(
+            aHTMLEditor, MOZ_KnownLive(*mEmptyInclusiveAncestorBlockElement),
+            pointToPutCaret, aEditingHost);
+    if (MOZ_UNLIKELY(caretPointOrError.isErr())) {
+      NS_WARNING(
+          "WhiteSpaceVisibilityKeeper::"
+          "DeleteContentNodeAndJoinTextNodesAroundIt() failed");
+      return caretPointOrError.propagateErr();
     }
-    if (NS_WARN_IF(!parentNode->IsInComposedDoc()) ||
-        NS_WARN_IF(nextSibling && nextSibling->GetParentNode() != parentNode)) {
+    caretPointOrError.unwrap().MoveCaretPointTo(
+        pointToPutCaret, {SuggestCaret::OnlyIfHasSuggestion});
+    trackEmptyBlockPoint.FlushAndStopTracking();
+    trackPointToPutCaret.FlushAndStopTracking();
+    if (NS_WARN_IF(!atEmptyInclusiveAncestorBlockElement
+                        .IsInContentNodeAndValidInComposedDoc()) ||
+        NS_WARN_IF(pointToPutCaret.IsSet() &&
+                   !pointToPutCaret.IsInContentNodeAndValidInComposedDoc())) {
       return Err(NS_ERROR_EDITOR_UNEXPECTED_DOM_TREE);
     }
   }
-  auto pointToInsertLineBreak = nextSibling
-                                    ? EditorDOMPoint(nextSibling)
-                                    : EditorDOMPoint::AtEndOf(*parentNode);
+  EditorDOMPoint pointToInsertLineBreak =
+      std::move(atEmptyInclusiveAncestorBlockElement);
   DeleteRangeResult deleteNodeResult(pointToInsertLineBreak,
                                      std::move(pointToPutCaret));
   if ((aHTMLEditor.IsMailEditor() || aHTMLEditor.IsPlaintextMailComposer()) &&
@@ -8301,7 +7435,8 @@ Result<DeleteRangeResult, nsresult> HTMLEditor::AutoDeleteRangesHandler::
 template <typename EditorDOMRangeType>
 Result<EditorRawDOMRange, nsresult>
 HTMLEditor::AutoDeleteRangesHandler::ExtendOrShrinkRangeToDelete(
-    const HTMLEditor& aHTMLEditor, const nsFrameSelection* aFrameSelection,
+    const HTMLEditor& aHTMLEditor,
+    const LimitersAndCaretData& aLimitersAndCaretData,
     const EditorDOMRangeType& aRangeToDelete) const {
   MOZ_ASSERT(aHTMLEditor.IsEditActionDataAvailable());
   MOZ_ASSERT(!aRangeToDelete.Collapsed());
@@ -8374,16 +7509,12 @@ HTMLEditor::AutoDeleteRangesHandler::ExtendOrShrinkRangeToDelete(
     for (;;) {
       const WSScanResult backwardScanFromStartResult =
           WSRunScanner::ScanPreviousVisibleNodeOrBlockBoundary(
-              closestEditingHost, rangeToDelete.StartRef(),
+              WSRunScanner::Scan::EditableNodes, rangeToDelete.StartRef(),
               BlockInlineCheck::UseComputedDisplayOutsideStyle);
       if (!backwardScanFromStartResult.ReachedCurrentBlockBoundary() &&
           !backwardScanFromStartResult.ReachedInlineEditingHostBoundary()) {
         break;
       }
-      MOZ_ASSERT(backwardScanFromStartResult.GetContent() ==
-                 WSRunScanner(closestEditingHost, rangeToDelete.StartRef(),
-                              BlockInlineCheck::UseComputedDisplayOutsideStyle)
-                     .GetStartReasonContent());
       // We want to keep looking up.  But stop if we are crossing table
       // element boundaries, or if we hit the root.
       if (HTMLEditUtils::IsAnyTableElement(
@@ -8411,8 +7542,8 @@ HTMLEditor::AutoDeleteRangesHandler::ExtendOrShrinkRangeToDelete(
       rangeToDelete.SetStart(backwardScanFromStartResult
                                  .PointAtReachedContent<EditorRawDOMPoint>());
     }
-    if (aFrameSelection && !aFrameSelection->IsValidSelectionPoint(
-                               rangeToDelete.StartRef().GetContainer())) {
+    if (!aLimitersAndCaretData.NodeIsInLimiters(
+            rangeToDelete.StartRef().GetContainer())) {
       NS_WARNING("Computed start container was out of selection limiter");
       return Err(NS_ERROR_FAILURE);
     }
@@ -8427,23 +7558,14 @@ HTMLEditor::AutoDeleteRangesHandler::ExtendOrShrinkRangeToDelete(
   if (rangeToDelete.EndRef().GetContainer() !=
       closestBlockAncestorOrInlineEditingHost) {
     for (;;) {
-      WSRunScanner wsScannerAtEnd(
-          closestEditingHost, rangeToDelete.EndRef(),
-          BlockInlineCheck::UseComputedDisplayOutsideStyle);
       const WSScanResult forwardScanFromEndResult =
-          wsScannerAtEnd.ScanInclusiveNextVisibleNodeOrBlockBoundaryFrom(
-              rangeToDelete.EndRef());
+          WSRunScanner::ScanInclusiveNextVisibleNodeOrBlockBoundary(
+              WSRunScanner::Scan::All, rangeToDelete.EndRef(),
+              BlockInlineCheck::UseComputedDisplayOutsideStyle,
+              closestBlockAncestorOrInlineEditingHost);
       if (forwardScanFromEndResult.ReachedBRElement()) {
-        // XXX In my understanding, this is odd.  The end reason may not be
-        //     same as the reached <br> element because the equality is
-        //     guaranteed only when ReachedCurrentBlockBoundary() returns true.
-        //     However, looks like that this code assumes that
-        //     GetEndReasonContent() returns the (or a) <br> element.
-        NS_ASSERTION(wsScannerAtEnd.GetEndReasonContent() ==
-                         forwardScanFromEndResult.BRElementPtr(),
-                     "End reason is not the reached <br> element");
         if (HTMLEditUtils::IsVisibleBRElement(
-                *wsScannerAtEnd.GetEndReasonContent())) {
+                *forwardScanFromEndResult.BRElementPtr())) {
           break;
         }
         if (!atFirstInvisibleBRElement.IsSet()) {
@@ -8451,15 +7573,13 @@ HTMLEditor::AutoDeleteRangesHandler::ExtendOrShrinkRangeToDelete(
               rangeToDelete.EndRef().To<EditorDOMPoint>();
         }
         rangeToDelete.SetEnd(
-            EditorRawDOMPoint::After(*wsScannerAtEnd.GetEndReasonContent()));
+            EditorRawDOMPoint::After(*forwardScanFromEndResult.BRElementPtr()));
         continue;
       }
 
       if (forwardScanFromEndResult.ReachedCurrentBlockBoundary() ||
           forwardScanFromEndResult.ReachedInlineEditingHostBoundary()) {
         MOZ_ASSERT(forwardScanFromEndResult.ContentIsElement());
-        MOZ_ASSERT(forwardScanFromEndResult.GetContent() ==
-                   wsScannerAtEnd.GetEndReasonContent());
         // We want to keep looking up.  But stop if we are crossing table
         // element boundaries, or if we hit the root.
         if (HTMLEditUtils::IsAnyTableElement(
@@ -8483,8 +7603,8 @@ HTMLEditor::AutoDeleteRangesHandler::ExtendOrShrinkRangeToDelete(
       break;
     }
 
-    if (aFrameSelection && !aFrameSelection->IsValidSelectionPoint(
-                               rangeToDelete.EndRef().GetContainer())) {
+    if (!aLimitersAndCaretData.NodeIsInLimiters(
+            rangeToDelete.EndRef().GetContainer())) {
       NS_WARNING("Computed end container was out of selection limiter");
       return Err(NS_ERROR_FAILURE);
     }
@@ -8515,8 +7635,8 @@ HTMLEditor::AutoDeleteRangesHandler::ExtendOrShrinkRangeToDelete(
         return rangeToDelete;
       }
       // Otherwise, the new range should end at the invisible `<br>`.
-      if (aFrameSelection && !aFrameSelection->IsValidSelectionPoint(
-                                 atFirstInvisibleBRElement.GetContainer())) {
+      if (!aLimitersAndCaretData.NodeIsInLimiters(
+              atFirstInvisibleBRElement.GetContainer())) {
         NS_WARNING(
             "Computed end container (`<br>` element) was out of selection "
             "limiter");
@@ -8546,7 +7666,9 @@ EditorRawDOMRange HTMLEditor::AutoDeleteRangesHandler::
       return EditorRawDOMPoint(firstListItemElement);
     }
     return HTMLEditUtils::GetDeepestEditableStartPointOf<EditorRawDOMPoint>(
-        *firstListItemElement);
+        *firstListItemElement,
+        {EditablePointOption::RecognizeInvisibleWhiteSpaces,
+         EditablePointOption::StopAtComment});
   };
 
   auto GetDeepestEditableEndPointOfList = [](Element& aListElement) {
@@ -8560,7 +7682,9 @@ EditorRawDOMRange HTMLEditor::AutoDeleteRangesHandler::
       return EditorRawDOMPoint::After(*lastListItemElement);
     }
     return HTMLEditUtils::GetDeepestEditableEndPointOf<EditorRawDOMPoint>(
-        *lastListItemElement);
+        *lastListItemElement,
+        {EditablePointOption::RecognizeInvisibleWhiteSpaces,
+         EditablePointOption::StopAtComment});
   };
 
   Element* const startListElement =

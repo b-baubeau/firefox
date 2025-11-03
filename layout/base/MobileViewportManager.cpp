@@ -6,6 +6,8 @@
 
 #include "MobileViewportManager.h"
 
+#include "UnitTransforms.h"
+#include "gfxPlatform.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/ToString.h"
 #include "mozilla/dom/Document.h"
@@ -16,7 +18,6 @@
 #include "nsLayoutUtils.h"
 #include "nsViewManager.h"
 #include "nsViewportInfo.h"
-#include "UnitTransforms.h"
 
 mozilla::LazyLogModule MobileViewportManager::gLog("apz.mobileviewport");
 #define MVM_LOG(...) \
@@ -648,6 +649,12 @@ void MobileViewportManager::RefreshViewportSize(bool aForceAdjustResolution) {
     return;
   }
 
+  // Now it's time to update the keyboard height
+  if (mPendingKeyboardHeight) {
+    mKeyboardHeight = *mPendingKeyboardHeight;
+    mPendingKeyboardHeight.reset();
+  }
+
   nsViewportInfo viewportInfo =
       mContext->GetViewportInfo(GetLayoutDisplaySize());
   MVM_LOG("%p: viewport info has zooms min=%f max=%f default=%f,valid=%d\n",
@@ -760,10 +767,11 @@ ParentLayerSize MobileViewportManager::GetCompositionSizeWithoutDynamicToolbar()
 
 void MobileViewportManager::UpdateKeyboardHeight(
     ScreenIntCoord aKeyboardHeight) {
-  if (aKeyboardHeight == mKeyboardHeight) {
+  if (mPendingKeyboardHeight == Some(aKeyboardHeight)) {
     return;
   }
-  mKeyboardHeight = aKeyboardHeight;
+
+  mPendingKeyboardHeight = Some(aKeyboardHeight);
   mInvalidViewport = true;
 }
 

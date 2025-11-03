@@ -154,6 +154,32 @@ addAccessibleTask(
 );
 
 /**
+ * Test embeds while a modal dialog is displayed which blocks all UI and
+ * documents behind it.
+ */
+addAccessibleTask(`test`, async function testEmbedsModal(browser, tabDoc) {
+  const root = getRootAccessible(document);
+  testRelation(root, RELATION_EMBEDS, tabDoc);
+  ok(tabDoc.parent, "tabDoc has a parent");
+
+  info("Showing modal");
+  const modal = document.createElement("dialog");
+  let shown = waitForEvent(EVENT_SHOW, modal);
+  document.body.append(modal);
+  modal.showModal();
+  await shown;
+  ok(!tabDoc.parent, "tabDoc has no parent");
+  testRelation(root, RELATION_EMBEDS, null);
+
+  info("Removing modal");
+  let hidden = waitForEvent(EVENT_HIDE, modal);
+  modal.remove();
+  await hidden;
+  ok(tabDoc.parent, "tabDoc has a parent");
+  testRelation(root, RELATION_EMBEDS, tabDoc);
+});
+
+/**
  * Test CONTAINING_TAB_PANE
  */
 addAccessibleTask(
@@ -288,4 +314,23 @@ addAccessibleTask(
     await testCachedRelation(accDoc, RELATION_NODE_CHILD_OF, accDoc.parent);
   },
   { topLevel: true, chrome: true }
+);
+
+/*
+ * Test relation caching for LABELLED_BY and LABEL_FOR with legend/fieldset.
+ */
+addAccessibleTask(
+  `
+  <fieldset id="fs">
+    <legend id="leg">legend</legend>
+    inner content
+  </fieldset>`,
+  async function testFieldsetLegendLabels(browser, accDoc) {
+    const fs = findAccessibleChildByID(accDoc, "fs");
+    const leg = findAccessibleChildByID(accDoc, "leg");
+
+    await testCachedRelation(fs, RELATION_LABELLED_BY, leg);
+    await testCachedRelation(leg, RELATION_LABEL_FOR, fs);
+  },
+  { chrome: true, iframe: true, remoteIframe: true }
 );

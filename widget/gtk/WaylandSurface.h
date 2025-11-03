@@ -26,6 +26,7 @@ class MessageLoop;
 namespace mozilla::widget {
 
 class WaylandBuffer;
+class BufferTransaction;
 
 // WaylandSurface is a wrapper for Wayland rendering target
 // which is wl_surface / wl_subsurface.
@@ -42,30 +43,34 @@ class WaylandSurface final {
   void SetLoggingWidget(void* aWidget) { mLoggingWidget = aWidget; }
 #endif
 
-  void InitialFrameCallbackHandler(struct wl_callback* aCallback);
-  void AddOrFireInitialDrawCallback(
-      const std::function<void(void)>& aInitialDrawCB);
-  void ClearInitialDrawCallbacks();
+  void ReadyToDrawFrameCallbackHandler(struct wl_callback* aCallback);
+  void AddOrFireReadyToDrawCallback(const std::function<void(void)>& aDrawCB);
+  void ClearReadyToDrawCallbacks();
 
   void FrameCallbackHandler(struct wl_callback* aCallback, uint32_t aTime,
                             bool aRoutedFromChildSurface);
-  // Run only once at most.
-  void AddOneTimeFrameCallbackLocked(
-      const WaylandSurfaceLock& aProofOfLock,
-      const std::function<void(wl_callback*, uint32_t)>& aFrameCallbackHandler);
 
   // Run frame callback repeatedly. Callback is removed on Unmap.
   // If aEmulateFrameCallback is set to true and WaylandSurface is mapped and
   // ready to draw and we don't have buffer attached yet,
   // fire aFrameCallbackHandler without frame callback from
   // compositor in sFrameCheckTimeoutMs.
-  void AddPersistentFrameCallbackLocked(
+  void SetFrameCallbackLocked(
       const WaylandSurfaceLock& aProofOfLock,
       const std::function<void(wl_callback*, uint32_t)>& aFrameCallbackHandler,
       bool aEmulateFrameCallback = false);
 
+  // Clears frame callback handler. It's used if frame callback handler
+  // contains strong reference to WaylandSurface class owner
+  // which we want to clear.
+  void ClearFrameCallbackHandlerLocked(const WaylandSurfaceLock& aProofOfLock);
+
   // Enable/Disable any frame callback emission (includes emulated ones).
-  void SetFrameCallbackState(bool aEnabled);
+  void SetFrameCallbackStateLocked(const WaylandSurfaceLock& aProofOfLock,
+                                   bool aEnabled);
+  void SetFrameCallbackStateHandlerLocked(
+      const WaylandSurfaceLock& aProofOfLock,
+      const std::function<void(bool)>& aFrameCallbackStateHandler);
 
   // Create and resize EGL window.
   // GetEGLWindow() takes unscaled window size as we derive size from GdkWindow.
@@ -74,29 +79,45 @@ class WaylandSurface final {
   // SetEGLWindowSize() takes scaled size - it's called from rendering code
   // which uses scaled sizes.
   bool SetEGLWindowSize(nsIntSize aScaledSize);
-  bool HasEGLWindow() { return !!mEGLWindow; }
-
-  bool DoesCommitToParentSurface() { return mCommitToParentSurface; }
+  bool HasEGLWindow() const { return !!mEGLWindow; }
 
   // Read to draw means we got frame callback from parent surface
   // where we attached to.
-  bool IsReadyToDraw() { return mIsReadyToDraw; }
+  bool IsReadyToDraw() const { return mIsReadyToDraw; }
   // Mapped means we have all internals created.
-  bool IsMapped() { return mIsMapped; }
+  bool IsMapped() const { return mIsMapped; }
+  // Indicate that Wayland surface uses Gdk resources which
+  // need to be released on main thread by GdkCleanUpLocked().
+  // It may be called after Unmap() to make sure
+  // Gtk resources are not allocated again.
+  bool IsPendingGdkCleanup() const { return mIsPendingGdkCleanup; }
 
-  bool IsOpaqueSurfaceHandlerSetLocked(const WaylandSurfaceLock& aProofOfLock) {
-    return mIsOpaqueSurfaceHandlerSet;
-  }
+  bool IsOpaqueSurfaceHandlerSet() const { return mIsOpaqueSurfaceHandlerSet; }
+
+  bool HasBufferAttached() const { return mBufferAttached; }
 
   // Mapped as direct surface of MozContainer
-  bool MapLocked(const WaylandSurfaceLock& aProofOfLock, GdkWindow* aGdkWindow,
+  bool MapLocked(const WaylandSurfaceLock& aProofOfLock,
                  wl_surface* aParentWLSurface,
-                 gfx::IntPoint aSubsurfacePosition, bool aCommitToParent);
+                 gfx::IntPoint aSubsurfacePosition);
   // Mapped as child of WaylandSurface (used by layers)
-  bool MapLocked(const WaylandSurfaceLock& aProofOfLock, GdkWindow* aGdkWindow,
+  bool MapLocked(const WaylandSurfaceLock& aProofOfLock,
                  WaylandSurfaceLock* aParentWaylandSurfaceLock,
                  gfx::IntPoint aSubsurfacePosition);
-  void Unmap();
+  // Unmap surface which hides it
+  void UnmapLocked(WaylandSurfaceLock& aSurfaceLock);
+
+  // Clean up Gdk resources, on main thread only
+  void GdkCleanUpLocked(const WaylandSurfaceLock& aProofOfLock);
+
+  // Allow to register and run unmap callback.
+  // Unmap callback needs to be called *before* UnmapLocked() call
+  // on main thread.
+  void SetUnmapCallbackLocked(const WaylandSurfaceLock& aProofOfLock,
+                              const std::function<void(void)>& aUnmapCB);
+  void ClearUnmapCallbackLocked(const WaylandSurfaceLock& aProofOfLock);
+
+  void RunUnmapCallback();
 
   // Create Viewport to manage surface transformations.
   // aFollowsSizeChanges if set, Viewport destination size
@@ -104,24 +125,25 @@ class WaylandSurface final {
   bool CreateViewportLocked(const WaylandSurfaceLock& aProofOfLock,
                             bool aFollowsSizeChanges);
 
-  void AddInitialDrawCallbackLocked(
+  void AddReadyToDrawCallbackLocked(
       const WaylandSurfaceLock& aProofOfLock,
       const std::function<void(void)>& aInitialDrawCB);
 
   // Attach WaylandBuffer which shows WaylandBuffer content
   // on screen.
-  bool AttachLocked(const WaylandSurfaceLock& aProofOfLock,
-                    RefPtr<WaylandBuffer> aWaylandBuffer);
-  // Notify WaylandSurface that WaylandBuffer wes released by Wayland compositor
-  // and can be reused. We remove WaylandBuffer from 'tracked buffers'
-  // internal list.
-  void DetachedLocked(const WaylandSurfaceLock& aProofOfLock,
-                      RefPtr<WaylandBuffer> aWaylandBuffer);
+  bool AttachLocked(const WaylandSurfaceLock& aSurfaceLock,
+                    RefPtr<WaylandBuffer> aBuffer);
+  bool IsBufferAttached(WaylandBuffer* aBuffer);
 
   // If there's any WaylandBuffer recently attached, detach it.
   // It makes the WaylandSurface invisible and it doesn't have any
   // content.
   void RemoveAttachedBufferLocked(const WaylandSurfaceLock& aProofOfLock);
+
+  // Remove deleted transaction from WaylandSurface, it may release
+  // referenced WaylandBuffer.
+  void RemoveTransactionLocked(const WaylandSurfaceLock& aSurfaceLock,
+                               RefPtr<BufferTransaction> aTransaction);
 
   // CommitLocked() is needed to call after some of *Locked() method
   // to submit the action to Wayland compositor by wl_surface_commit().
@@ -135,11 +157,16 @@ class WaylandSurface final {
   void CommitLocked(const WaylandSurfaceLock& aProofOfLock,
                     bool aForceCommit = false, bool aForceDisplayFlush = false);
 
+  void EnableDMABufFormatsLocked(
+      const WaylandSurfaceLock& aProofOfLock,
+      const std::function<void(DMABufFormats*)>& aFormatRefreshCB);
+  void DisableDMABufFormatsLocked(const WaylandSurfaceLock& aProofOfLock);
+
   // Place this WaylandSurface above aLowerSurface
   void PlaceAboveLocked(const WaylandSurfaceLock& aProofOfLock,
                         WaylandSurfaceLock& aLowerSurfaceLock);
   void MoveLocked(const WaylandSurfaceLock& aProofOfLock,
-                  gfx::IntPoint& aPosition);
+                  gfx::IntPoint aPosition);
   void SetViewPortSourceRectLocked(const WaylandSurfaceLock& aProofOfLock,
                                    gfx::Rect aRect);
   void SetViewPortDestLocked(const WaylandSurfaceLock& aProofOfLock,
@@ -151,6 +178,8 @@ class WaylandSurface final {
   void SetOpaqueRegionLocked(const WaylandSurfaceLock& aProofOfLock,
                              const gfx::IntRegion& aRegion);
   void SetOpaqueLocked(const WaylandSurfaceLock& aProofOfLock);
+  void ClearOpaqueRegionLocked(const WaylandSurfaceLock& aProofOfLock);
+  void OpaqueCallbackHandler();
 
   bool DisableUserInputLocked(const WaylandSurfaceLock& aProofOfLock);
   void InvalidateRegionLocked(const WaylandSurfaceLock& aProofOfLock,
@@ -162,25 +191,20 @@ class WaylandSurface final {
       std::function<void(void)> aFractionalScaleCallback, bool aManageViewport);
   bool EnableCeiledScaleLocked(const WaylandSurfaceLock& aProofOfLock);
 
-  bool IsFractionalScaleLocked(const WaylandSurfaceLock& aProofOfLock) {
+  bool IsFractionalScaleLocked(const WaylandSurfaceLock& aProofOfLock) const {
     return mScaleType == ScaleType::Disabled;
   }
-  bool IsCeiledScaleLocked(const WaylandSurfaceLock& aProofOfLock) {
+  bool IsCeiledScaleLocked(const WaylandSurfaceLock& aProofOfLock) const {
     return mScaleType == ScaleType::Ceiled;
   }
-  bool IsScaleEnabledLocked(const WaylandSurfaceLock& aProofOfLock) {
+  bool IsScaleEnabledLocked(const WaylandSurfaceLock& aProofOfLock) const {
     return mScaleType != ScaleType::Disabled;
   }
 
   // Returns scale as float point number. If WaylandSurface is not mapped,
-  // return fractional scale of parent surface.
-  // Returns sNoScale is we can't get it.
+  // return fractional scale of parent surface or monitor.
   static constexpr const double sNoScale = -1;
   double GetScale();
-
-  // The same as GetScale() but returns monitor scale if window scale is
-  // missing.
-  double GetScaleSafe();
 
   // Called when screen ceiled scale changed or set initial scale before we map
   // and paint the surface.
@@ -192,15 +216,39 @@ class WaylandSurface final {
                                      struct wp_fractional_scale_v1* info,
                                      uint32_t wire_scale);
 
-  static void OpaqueSurfaceHandler(GdkFrameClock* aClock, void* aData);
+  static void AfterPaintHandler(GdkFrameClock* aClock, void* aData);
 
   // See https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/3111 why we use it.
-  // If child surface covers whole area of parent surface,
-  // Tell Gdk that this WaylandSurface may cover whole area of parent
-  // surface. In such case
+  // If child surface covers whole area of parent surface and it's opaque,
+  // parent surface will not get any events (frame callbacks) from compositor
+  // as it's considered as invisible.
+  //
+  // Firefox uses the parent wl_surface (owned by GdkWindow) to get input
+  // events. Without gdk_wayland_window_add_frame_callback_surface() call,
+  // Gdk is not getting any events from compostor and we're frozen.
+  //
+  // So gdk_wayland_window_add_frame_callback_surface() registers wl_surface
+  // owned by WaylandSurface to GtkWindow and requests frame callback
+  // for it. Such frame callback is then routed to GdkWindow and it's used
+  // to fire events like native GdkWindow ones.
+  //
+  // To make sure WaylandSurface's wl_surface frame callback is generated,
+  // we need to commit the wl_surface regularly as Gdk registers frame callback
+  // for it at on_frame_clock_after_paint() event of GdkWindow.
   bool AddOpaqueSurfaceHandlerLocked(const WaylandSurfaceLock& aProofOfLock,
-                                     bool aRegisterCommitHandler = true);
+                                     GdkWindow* aGdkWindow,
+                                     bool aRegisterCommitHandler);
   bool RemoveOpaqueSurfaceHandlerLocked(const WaylandSurfaceLock& aProofOfLock);
+
+  // Additional callback to call from on_frame_clock_after_paint()
+  // and before this wl_surface is commited.
+  // It can be used to update subsurfaces from main thread.
+  void SetGdkCommitCallbackLocked(
+      const WaylandSurfaceLock& aProofOfLock,
+      const std::function<void(void)>& aGdkCommitCB);
+  void ClearGdkCommitCallbackLocked(const WaylandSurfaceLock& aProofOfLock);
+
+  RefPtr<DMABufFormats> GetDMABufFormats() const { return mFormats; }
 
   GdkWindow* GetGdkWindow() const;
 
@@ -209,14 +257,34 @@ class WaylandSurface final {
   void SetParentLocked(const WaylandSurfaceLock& aProofOfLock,
                        RefPtr<WaylandSurface> aParent);
 
+  bool EnableColorManagementLocked(const WaylandSurfaceLock& aProofOfLock);
+  void SetColorRepresentationLocked(const WaylandSurfaceLock& aProofOfLock,
+                                    mozilla::gfx::YUVColorSpace aColorSpace,
+                                    bool aFullRange);
+
+  static void ImageDescriptionFailed(
+      void* aData, struct wp_image_description_v1* aImageDescription,
+      uint32_t aCause, const char* aMsg);
+  static void ImageDescriptionReady(
+      void* aData, struct wp_image_description_v1* aImageDescription,
+      uint32_t aIdentity);
+
+  void AssertCurrentThreadOwnsMutex();
+
+  void ForceCommit() { mSurfaceNeedsCommit = true; }
+  void SetCommitStateLocked(const WaylandSurfaceLock& aProofOfLock,
+                            bool aCommitAllowed) {
+    mCommitAllowed = aCommitAllowed;
+  }
+
  private:
   ~WaylandSurface();
 
-  bool MapLocked(const WaylandSurfaceLock& aProofOfLock, GdkWindow* aGdkWindow,
+  bool MapLocked(const WaylandSurfaceLock& aProofOfLock,
                  wl_surface* aParentWLSurface,
                  WaylandSurfaceLock* aParentWaylandSurfaceLock,
-                 gfx::IntPoint aSubsurfacePosition, bool aCommitToParent,
-                 bool aSubsurfaceDesync, bool aRegisterAsOpaqueSurface);
+                 gfx::IntPoint aSubsurfacePosition, bool aSubsurfaceDesync,
+                 bool aUseReadyToDrawCallback = true);
 
   void SetSizeLocked(const WaylandSurfaceLock& aProofOfLock,
                      gfx::IntSize aSizeScaled, gfx::IntSize aUnscaledSize);
@@ -227,14 +295,18 @@ class WaylandSurface final {
   void Commit(WaylandSurfaceLock* aProofOfLock, bool aForceCommit,
               bool aForceDisplayFlush);
 
-  bool CheckAndRemoveWaylandBuffer(WaylandBuffer* aWaylandBuffer, bool aRemove);
+  // Get buffer transaction for WaylandBuffer, create new or recycle one.
+  BufferTransaction* GetNextTransactionLocked(
+      const WaylandSurfaceLock& aSurfaceLock, WaylandBuffer* aBuffer);
+  // Force release/detele all transactions and wl_buffers attached to them.
+  void ReleaseAllWaylandTransactionsLocked(WaylandSurfaceLock& aSurfaceLock);
 
-  void RequestFrameCallbackLocked(const WaylandSurfaceLock& aProofOfLock,
-                                  bool aRequestEmulated);
+  void RequestFrameCallbackLocked(const WaylandSurfaceLock& aProofOfLock);
   void ClearFrameCallbackLocked(const WaylandSurfaceLock& aProofOfLock);
-  bool IsEmulatedFrameCallbackPending() const;
+  bool HasEmulatedFrameCallbackLocked(
+      const WaylandSurfaceLock& aProofOfLock) const;
 
-  void ClearInitialDrawCallbacksLocked(const WaylandSurfaceLock& aProofOfLock);
+  void ClearReadyToDrawCallbacksLocked(const WaylandSurfaceLock& aProofOfLock);
 
   void ClearScaleLocked(const WaylandSurfaceLock& aProofOfLock);
 
@@ -242,9 +314,19 @@ class WaylandSurface final {
   // used for diagnostics/logging only.
   void* mLoggingWidget = nullptr;
 
-  // TODO: Change to non-atomic and request lock?
+  // WaylandSurface mapped - we have valid wl_surface where we can paint to.
   mozilla::Atomic<bool, mozilla::Relaxed> mIsMapped{false};
+
+  // Wayland shows only subsurfaces of visible parent surfaces.
+  // mIsReadyToDraw means our parent wl_surface has content so
+  // this WaylandSurface can be visible on screen and get get frame callback.
   mozilla::Atomic<bool, mozilla::Relaxed> mIsReadyToDraw{false};
+
+  // We used Gdk functions which needs clean up in main thread.
+  mozilla::Atomic<bool, mozilla::Relaxed> mIsPendingGdkCleanup{false};
+
+  std::function<void(void)> mGdkCommitCallback;
+  std::function<void(void)> mUnmapCallback;
 
   // Scaled surface size, ceiled or fractional.
   // This reflects real surface size which we paint.
@@ -268,31 +350,31 @@ class WaylandSurface final {
 
   // wl_surface setup/states
   wl_surface* mSurface = nullptr;
-  bool mSurfaceNeedsCommit = false;
+  mozilla::Atomic<bool, mozilla::Relaxed> mSurfaceNeedsCommit{false};
+  bool mCommitAllowed = true;
+
+  // When subsurface is desynced, we need to commit to parent surface
+  // to see the change in subsurface (this one).
+  // In such case we set mSurfaceNeedsCommit to parent for it.
+  bool mSubsurfaceDesync = true;
+
   wl_subsurface* mSubsurface = nullptr;
   gfx::IntPoint mSubsurfacePosition{-1, -1};
 
-  // Wayland buffers attached to this surface AND held by Wayland compositor.
+  // Wayland buffers recently attached to this surface or held by
+  // Wayland compositor.
   // There may be more than one buffer attached, for instance if
   // previous buffer is hold by compositor. We need to keep
   // there buffers live until compositor notify us that we
   // can release them.
-  AutoTArray<RefPtr<WaylandBuffer>, 3> mAttachedBuffers;
+  AutoTArray<RefPtr<BufferTransaction>, 3> mBufferTransactions;
+  uintptr_t mLatestAttachedBuffer = 0;
 
   // Indicates mSurface has buffer attached so we can attach subsurface
   // to it and expect to get frame callbacks from Wayland compositor.
   // We set it at AttachLocked() or when we get first frame callback
   // (when EGL is used).
-  bool mBufferAttached = false;
-
-  // It's kind of special case here where mSurface equal to mParentSurface
-  // so we directly paint to parent surface without subsurface.
-  // It's used when Wayland compositor doesn't support subsurfaces like D&D
-  // popups. This rendering setup is fragile and we want to use it as less as
-  // possible because we usually don't have control over parent surface.
-  // Calling code needs to make sure mParentSurface is valid and not
-  // used by Gtk/GtkWidget for instance.
-  bool mCommitToParentSurface = false;
+  mozilla::Atomic<bool, mozilla::Relaxed> mBufferAttached{false};
 
   mozilla::Atomic<wl_egl_window*, mozilla::Relaxed> mEGLWindow{nullptr};
 
@@ -307,26 +389,26 @@ class WaylandSurface final {
 
   // Frame callback registered to parent surface. When we get it we know
   // parent surface is ready and we can paint.
-  wl_callback* mInitialFrameCallback = nullptr;
-  std::vector<std::function<void(void)>> mInitialDrawCallbacks;
+  wl_callback* mReadyToDrawFrameCallback = nullptr;
+  std::vector<std::function<void(void)>> mReadyToDrawCallbacks;
 
   // Frame callbacks of this surface
   wl_callback* mFrameCallback = nullptr;
 
   struct FrameCallback {
-    std::function<void(wl_callback*, uint32_t)> mCb;
+    std::function<void(wl_callback*, uint32_t)> mCb = nullptr;
     bool mEmulated = false;
+    bool IsSet() const { return !!mCb; }
   };
 
   bool mFrameCallbackEnabled = true;
-  // Frame callback handlers called every frame
-  std::vector<FrameCallback> mPersistentFrameCallbackHandlers;
-  // Frame callback handlers called only once
-  std::vector<FrameCallback> mOneTimeFrameCallbackHandlers;
+  std::function<void(bool)> mFrameCallbackStateHandler = nullptr;
 
-  xx_color_management_surface_v4* mColorSurface = nullptr;
-  xx_image_description_v4* mImageDescription = nullptr;
-  xx_image_description_creator_params_v4* mImageCreatorParams = nullptr;
+  // Frame callback handler called every frame
+  FrameCallback mFrameCallbackHandler;
+
+  wl_region* mPendingOpaqueRegion = nullptr;
+  wl_callback* mOpaqueRegionFrameCallback = nullptr;
 
   // WaylandSurface is used from Compositor/Rendering/Main threads.
   mozilla::Mutex mMutex{"WaylandSurface"};
@@ -334,15 +416,15 @@ class WaylandSurface final {
 
   // We may mark part of mSurface as opaque (non-transparent) if it's supported
   // by Gtk which allows compositor to skip painting of covered parts.
-  bool mIsOpaqueSurfaceHandlerSet = false;
+  mozilla::Atomic<bool, mozilla::Relaxed> mIsOpaqueSurfaceHandlerSet{false};
   gulong mGdkAfterPaintId = 0;
   static bool sIsOpaqueRegionEnabled;
   static void (*sGdkWaylandWindowAddCallbackSurface)(GdkWindow*,
                                                      struct wl_surface*);
   static void (*sGdkWaylandWindowRemoveCallbackSurface)(GdkWindow*,
                                                         struct wl_surface*);
-  guint mFrameCheckTimerID = 0;
-  constexpr static int sFrameCheckTimeoutMs = (int)(1000.0 / 60.0);
+  guint mEmulatedFrameCallbackTimerID = 0;
+  constexpr static int sEmulatedFrameCallbackTimeoutMs = (int)(1000.0 / 60.0);
 
   // We use two scale systems in Firefox/Wayland. Ceiled (integer) scale and
   // fractional scale. Ceiled scale is easy to implement but comes with
@@ -388,6 +470,19 @@ class WaylandSurface final {
   // mFractionalScaleCallback is called from
   // wp_fractional_scale_v1_add_listener when scale is changed.
   std::function<void(void)> mFractionalScaleCallback = []() {};
+
+  bool mUseDMABufFormats = false;
+  // Wayland display notifies us when available DRM formats are are changed.
+  // For instance if wl_surface becomes fullscreen we may get DRM formats
+  // for direct scanout.
+  std::function<void(DMABufFormats*)> mDMABufFormatRefreshCallback;
+  RefPtr<DMABufFormats> mFormats;
+
+  // HDR support
+  bool mHDRSet = false;
+  wp_color_management_surface_v1* mColorSurface = nullptr;
+  wp_color_representation_surface_v1* mColorRepresentationSurface = nullptr;
+  wp_image_description_v1* mImageDescription = nullptr;
 };
 
 }  // namespace mozilla::widget

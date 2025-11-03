@@ -14,6 +14,8 @@
 
 ["include:../../../../../browser/components/backup/tests/marionette/manifest.toml"]
 
+["include:../../../../../browser/components/customizableui/test/marionette/manifest.toml"]
+
 ["include:../../../../../browser/components/migration/tests/marionette/manifest.toml"]
 
 ["include:../../../../../browser/components/places/tests/marionette/manifest.toml"]
@@ -31,6 +33,8 @@
 ["include:../../../../../dom/cache/test/marionette/manifest.toml"]
 
 ["include:../../../../../dom/indexedDB/test/marionette/manifest.toml"]
+
+["include:../../../../../dom/notification/test/marionette/manifest.toml"]
 
 ["include:../../../../../dom/quota/test/marionette/manifest.toml"]
 

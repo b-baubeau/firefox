@@ -109,6 +109,8 @@ internal class LinkingMiddleware(
                 parent = parentEngineSession,
                 loadFlags = tab.engineState.initialLoadFlags,
                 additionalHeaders = tab.engineState.initialAdditionalHeaders,
+                originalInput = tab.originalInput,
+                textDirectiveUserActivation = tab.engineState.initialTextDirectiveUserActivation,
             )
         }
 
@@ -121,12 +123,16 @@ internal class LinkingMiddleware(
         parent: EngineSession? = null,
         loadFlags: EngineSession.LoadUrlFlags,
         additionalHeaders: Map<String, String>? = null,
+        originalInput: String? = null,
+        textDirectiveUserActivation: Boolean = false,
     ) = scope.launch {
         engineSession.loadUrl(
             url = url,
             parent = parent,
             flags = loadFlags,
             additionalHeaders = additionalHeaders,
+            originalInput = originalInput,
+            textDirectiveUserActivation = textDirectiveUserActivation,
         )
     }
 

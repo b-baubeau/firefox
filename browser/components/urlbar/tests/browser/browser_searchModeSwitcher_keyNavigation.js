@@ -118,21 +118,11 @@ add_task(
 );
 
 async function focusOnURLbar(focus) {
-  // We intentionally turn off this a11y check, because the following click is
-  // purposefully targeting a non-interactive element.
-  AccessibilityUtils.setEnv({ mustHaveAccessibleRule: false });
-  EventUtils.synthesizeMouseAtCenter(document.getElementById("browser"), {});
-  AccessibilityUtils.resetEnv();
-  await BrowserTestUtils.waitForCondition(() =>
-    document.activeElement.closest("#browser")
-  );
-
-  focus();
-
-  await BrowserTestUtils.waitForCondition(
-    () => document.activeElement.id == "urlbar-input" && gURLBar.view.isOpen,
-    "Wait for urlbar gets focus"
-  );
+  gURLBar.focus();
+  gURLBar.blur();
+  await UrlbarTestUtils.promisePopupOpen(window, () => {
+    focus();
+  });
 }
 
 /**
@@ -148,6 +138,7 @@ async function test_open_switcher(openKey) {
   await focusSwitcher();
   EventUtils.synthesizeKey(openKey);
   await promiseMenuOpen;
+  Assert.ok(true, "Search mode switcher was opened");
 
   EventUtils.synthesizeKey("KEY_Escape");
 }
@@ -164,7 +155,7 @@ async function test_dont_open_switcher(dontOpenKey) {
   let opened = () => {
     popupOpened = true;
   };
-  info("Pressing key that should not open the switcher");
+  info(`Pressing key that should not open the switcher (${dontOpenKey})`);
   popup.addEventListener("popupshown", opened);
   await focusSwitcher();
   EventUtils.synthesizeKey(dontOpenKey);
@@ -209,33 +200,71 @@ async function test_navigate_switcher(navKey, navTimes, searchMode) {
 }
 
 // TODO: Don't let tests depend on the actual search config.
+let googleSearchMode = {
+  engineName: "Google",
+  entry: "searchbutton",
+  isGeneralPurposeEngine: true,
+  isPreview: false,
+  source: 3,
+};
 let amazonSearchMode = {
   engineName: "Amazon.com",
   entry: "searchbutton",
-  isPreview: false,
   isGeneralPurposeEngine: true,
+  isPreview: false,
 };
 let bingSearchMode = {
   engineName: "Bing",
-  isGeneralPurposeEngine: true,
-  source: 3,
-  isPreview: false,
   entry: "searchbutton",
+  isGeneralPurposeEngine: true,
+  isPreview: false,
+  source: 3,
 };
 
 add_task(async function test_keyboard_nav() {
   await test_open_switcher("KEY_Enter");
-  await test_open_switcher("KEY_ArrowDown");
   await test_open_switcher(" ");
+  await test_open_switcher("KEY_ArrowDown");
 
   await test_dont_open_switcher("a");
-  await test_dont_open_switcher("KEY_ArrowUp");
   await test_dont_open_switcher("x");
 
-  await test_navigate_switcher("KEY_Tab", 1, amazonSearchMode);
-  await test_navigate_switcher("KEY_ArrowDown", 1, amazonSearchMode);
-  await test_navigate_switcher("KEY_Tab", 2, bingSearchMode);
-  await test_navigate_switcher("KEY_ArrowDown", 2, bingSearchMode);
+  await test_navigate_switcher("KEY_ArrowDown", 1, googleSearchMode);
+  await test_navigate_switcher("KEY_ArrowDown", 2, amazonSearchMode);
+  await test_navigate_switcher("KEY_ArrowDown", 3, bingSearchMode);
+});
+
+add_task(async function test_open_switcher_with_page() {
+  info("Open a page");
+  await BrowserTestUtils.withNewTab(
+    {
+      gBrowser,
+      url: "https://example.com/",
+    },
+    async function () {
+      info("Click on the urlbar to select all text");
+      await focusOnURLbar(() =>
+        EventUtils.synthesizeMouseAtCenter(gURLBar.inputField, {})
+      );
+      info("Input a char to show the Unified Search Button");
+      EventUtils.synthesizeKey("a");
+
+      info("Move the focus to the button");
+      EventUtils.synthesizeKey("KEY_Tab", { shiftKey: true });
+      await TestUtils.waitForCondition(
+        () => document.activeElement.id == "urlbar-searchmode-switcher"
+      );
+
+      info("Do the focus test");
+      let popup = UrlbarTestUtils.searchModeSwitcherPopup(window);
+      let promiseHidden = BrowserTestUtils.waitForEvent(popup, "popuphidden");
+      await test_open_switcher(" ");
+
+      info("Close the Unified Search popup");
+      EventUtils.synthesizeKey("KEY_Escape");
+      await promiseHidden;
+    }
+  );
 });
 
 add_task(async function test_focus_on_switcher_by_tab() {
@@ -262,16 +291,12 @@ add_task(async function test_focus_on_switcher_by_tab() {
   let promiseMenuOpen = BrowserTestUtils.waitForEvent(popup, "popupshown");
   EventUtils.synthesizeKey("KEY_Enter");
   await promiseMenuOpen;
-  Assert.notEqual(
+  Assert.equal(
     document.activeElement.id,
     "urlbar-searchmode-switcher",
-    "Dedicated Search button loses the focus"
+    "Dedicated Search button still has focus"
   );
-  Assert.equal(
-    gURLBar.view.panel.hasAttribute("hide-temporarily"),
-    true,
-    "Urlbar view panel is closed"
-  );
+  Assert.equal(gURLBar.view.isOpen, false, "Urlbar view panel is closed");
   Assert.equal(gURLBar.value, input, "Inputted value still be on urlbar");
 
   info("Close the switcher popup by Escape");
@@ -498,5 +523,52 @@ add_task(async function test_esc_on_UnifiedSearchButton() {
     "The urlbar result view should be closed"
   );
 
+  gURLBar.handleRevert();
+});
+
+add_task(async function test_ctrl_tab() {
+  info("Prepare multiple tabs");
+  let mainTab = gBrowser.selectedTab;
+  let newTab1 = BrowserTestUtils.addTab(gBrowser);
+  let newTab2 = BrowserTestUtils.addTab(gBrowser);
+
+  info("Open urlbar results");
+  const query = "abc";
+  await UrlbarTestUtils.promiseAutocompleteResultPopup({
+    window,
+    value: query,
+  });
+
+  const testData = [
+    {
+      shiftKey: false,
+      expectedOrder: [newTab1, newTab2, mainTab],
+    },
+    {
+      shiftKey: true,
+      expectedOrder: [newTab2, newTab1, mainTab],
+    },
+  ];
+
+  for (let { shiftKey, expectedOrder } of testData) {
+    for (let nextTab of expectedOrder) {
+      EventUtils.synthesizeKey("KEY_Tab", { ctrlKey: true, shiftKey });
+      await BrowserTestUtils.waitForCondition(
+        () => gBrowser.selectedTab == nextTab
+      );
+      Assert.ok(true, "Expected tab is selected");
+      let expectedInput = nextTab == mainTab ? query : "";
+      Assert.equal(gURLBar.value, expectedInput, "Urlbar value is correct");
+      Assert.equal(
+        gURLBar.view.isOpen,
+        !!expectedInput,
+        "Urlbar view is opened as expected"
+      );
+    }
+  }
+
+  gBrowser.removeTab(newTab1);
+  gBrowser.removeTab(newTab2);
+  gURLBar.view.close();
   gURLBar.handleRevert();
 });

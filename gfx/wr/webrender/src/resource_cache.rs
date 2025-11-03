@@ -501,6 +501,23 @@ pub struct ResourceCache {
 
     /// A pool of render targets for use by the render task graph
     render_target_pool: Vec<RenderTarget>,
+
+    /// An empty (1x1 transparent) image used when a stacking context snapshot
+    /// is missing.
+    ///
+    /// For now it acts as a catch-all solution for cases where WebRender fails
+    /// to produce a texture cache item for a snapshotted tacking context.
+    /// These cases include:
+    /// - Empty stacking contexts.
+    /// - Stacking contexts that are more aggressively culled out than they
+    ///   should, for example when they are in a perspective transform that
+    ///   cannot be projected to screen space.
+    /// - Likely other cases we have not found yet.
+    /// Over time it would be better to handle each of these cases explicitly
+    /// and make it a hard error to fail to snapshot a stacking context.
+    fallback_handle: TextureCacheHandle,
+    debug_fallback_panic: bool,
+    debug_fallback_pink: bool,
 }
 
 impl ResourceCache {
@@ -538,6 +555,9 @@ impl ResourceCache {
             image_templates_memory: 0,
             font_templates_memory: 0,
             render_target_pool: Vec::new(),
+            fallback_handle: TextureCacheHandle::invalid(),
+            debug_fallback_panic: false,
+            debug_fallback_pink: false,
         }
     }
 
@@ -647,7 +667,34 @@ impl ResourceCache {
 
         let render_task = rg_builder.get_task_mut(task_id);
 
-        let mut texture_cache_handle = TextureCacheHandle::invalid();
+        // Note: We are defaulting to `ImageRendering::Auto` and only support
+        // this mode here, because the desired rendering mode is known later
+        // when an image display item will read the produced snapshot. In theory,
+        // multiple image items with different rendering modes could refer to
+        // the snapshot's image key, or they could first appear in a later frame
+        // So delaying snapshotting logic until the we know about the rendering
+        // mode would, in addition to adding complexity, only work in certain
+        // cases.
+        // If supporting more rendering modes is important for snapshots, we could
+        // consider specifying it in the stacking context's snapshot params so
+        // that we have the information early enough.
+        // Here and in other parts of the code, this restriction manifests itself
+        // in the expectation that we are dealing with `ImageResult::UntiledAuto`
+        // which implicitly specifies the rendering mode.
+
+        // Make sure to update the existing image info and texture cache handle
+        // instead of overwriting them if they already exist for this key.
+        let image_result = self.cached_images.entry(image_key).or_insert_with(|| {
+            ImageResult::UntiledAuto(CachedImageInfo {
+                texture_cache_handle: TextureCacheHandle::invalid(),
+                dirty_rect: ImageDirtyRect::All,
+                manual_eviction: true,
+            })
+        });
+
+        let ImageResult::UntiledAuto(ref mut info) = *image_result else {
+            unreachable!("Expected untiled image with auto filter for snapshot");
+        };
 
         let flags = if is_opaque {
             ImageDescriptorFlags::IS_OPAQUE
@@ -661,12 +708,20 @@ impl ResourceCache {
             self.texture_cache.shared_color_expected_format(),
             flags,
         );
- 
+
+        // TODO(bug 1975123) We currently do not have a way to ensure that an
+        // atlas texture used as a destination for the snapshot will not be
+        // also used as an input by a primitive of the snapshot.
+        // We can't both read and write the same texture in a draw call
+        // so we work around it by preventing the snapshot from being placed
+        // in a texture atlas.
+        let force_standalone_texture = true;
+
         // Allocate space in the texture cache, but don't supply
         // and CPU-side data to be uploaded.
         let user_data = [0.0; 4];
         self.texture_cache.update(
-            &mut texture_cache_handle,
+            &mut info.texture_cache_handle,
             descriptor,
             TextureFilter::Linear,
             None,
@@ -677,13 +732,14 @@ impl ResourceCache {
             render_task.uv_rect_kind(),
             Eviction::Manual,
             TargetShader::Default,
+            force_standalone_texture,
         );
 
         // Get the allocation details in the texture cache, and store
         // this in the render task. The renderer will draw this task
         // into the appropriate rect of the texture cache on this frame.
         let (texture_id, uv_rect, _, _, _) =
-            self.texture_cache.get_cache_location(&texture_cache_handle);
+            self.texture_cache.get_cache_location(&info.texture_cache_handle);
 
         render_task.location = RenderTaskLocation::Static {
             surface: StaticRenderTaskSurface::TextureCache {
@@ -692,15 +748,6 @@ impl ResourceCache {
             },
             rect: uv_rect.to_i32(),
         };
-
-        self.cached_images.insert(
-            image_key,
-            ImageResult::UntiledAuto(CachedImageInfo {
-                texture_cache_handle,
-                dirty_rect: ImageDirtyRect::All,
-                manual_eviction: true,
-            })
-        );
 
         self.resources.image_templates
             .get_mut(image_key)
@@ -1053,7 +1100,7 @@ impl ResourceCache {
     /// returns the size in device pixel of the image or tile.
     pub fn request_image(
         &mut self,
-        request: ImageRequest,
+        mut request: ImageRequest,
         gpu_cache: &mut GpuCache,
     ) -> DeviceIntSize {
         debug_assert_eq!(self.state, State::AddResources);
@@ -1075,6 +1122,14 @@ impl ResourceCache {
         // Images that don't use the texture cache can early out.
         if !template.data.uses_texture_cache() {
             return size;
+        }
+
+        if template.data.is_snapshot() {
+            // We only Support `Auto` for snapshots. This is because we have
+            // to make the decision about the filtering mode earlier when
+            // producing the snapshot.
+            // See the comment at the top of `render_as_image`.
+            request.rendering = ImageRendering::Auto;
         }
 
         let side_size =
@@ -1342,7 +1397,22 @@ impl ResourceCache {
     pub fn get_cached_image(&self, request: ImageRequest) -> Result<CacheItem, ()> {
         debug_assert_eq!(self.state, State::QueryResources);
         let image_info = self.get_image_info(request)?;
-        Ok(self.get_texture_cache_item(&image_info.texture_cache_handle))
+
+        if let Ok(item) = self.get_texture_cache_item(&image_info.texture_cache_handle) {
+            // Common path.
+            return Ok(item);
+        }
+
+        if self.resources.image_templates
+            .get(request.key)
+            .map_or(false, |img| img.data.is_snapshot()) {
+            if self.debug_fallback_panic {
+                panic!("Missing snapshot image");
+            }
+            return self.get_texture_cache_item(&self.fallback_handle);
+        }
+
+        panic!("Requested image missing from the texture cache");
     }
 
     pub fn get_cached_render_task(
@@ -1364,8 +1434,12 @@ impl ResourceCache {
     }
 
     #[inline]
-    pub fn get_texture_cache_item(&self, handle: &TextureCacheHandle) -> CacheItem {
-        self.texture_cache.get(handle)
+    pub fn get_texture_cache_item(&self, handle: &TextureCacheHandle) -> Result<CacheItem, ()> {
+        if let Some(item) = self.texture_cache.try_get(handle) {
+            return Ok(item);
+        }
+
+        Err(())
     }
 
     pub fn get_image_properties(&self, image_key: ImageKey) -> Option<ImageProperties> {
@@ -1462,6 +1536,7 @@ impl ResourceCache {
                             UvRectKind::Rect,
                             Eviction::Auto,
                             TargetShader::Text,
+                            false,
                         );
                         GlyphCacheEntry::Cached(CachedGlyphInfo {
                             texture_cache_handle,
@@ -1480,6 +1555,35 @@ impl ResourceCache {
 
     fn update_texture_cache(&mut self, gpu_cache: &mut GpuCache) {
         profile_scope!("update_texture_cache");
+
+        if self.fallback_handle == TextureCacheHandle::invalid() {
+            let fallback_color = if self.debug_fallback_pink {
+                vec![255, 0, 255, 255]
+            } else {
+                vec![0, 0, 0, 0]
+            };
+            self.texture_cache.update(
+                &mut self.fallback_handle,
+                ImageDescriptor {
+                    size: size2(1, 1),
+                    stride: None,
+                    format: ImageFormat::BGRA8,
+                    flags: ImageDescriptorFlags::empty(),
+                    offset: 0,
+                },
+                TextureFilter::Linear,
+                Some(CachedImageData::Raw(Arc::new(fallback_color))),
+                [0.0; 4],
+                DirtyRect::All,
+                gpu_cache,
+                None,
+                UvRectKind::Rect,
+                Eviction::Manual,
+                TargetShader::Default,
+                false,
+            );
+        }
+
         for request in self.pending_image_requests.drain() {
             let image_template = self.resources.image_templates.get_mut(request.key).unwrap();
             debug_assert!(image_template.data.uses_texture_cache());
@@ -1594,6 +1698,7 @@ impl ResourceCache {
                     UvRectKind::Rect,
                     eviction,
                     TargetShader::Default,
+                    false,
                 );
             }
         }
@@ -1753,6 +1858,13 @@ impl ResourceCache {
         GLYPH_FLASHING.store(flags.contains(DebugFlags::GLYPH_FLASHING), std::sync::atomic::Ordering::Relaxed);
         self.texture_cache.set_debug_flags(flags);
         self.picture_textures.set_debug_flags(flags);
+        self.debug_fallback_panic = flags.contains(DebugFlags::MISSING_SNAPSHOT_PANIC);
+        let fallback_pink = flags.contains(DebugFlags::MISSING_SNAPSHOT_PINK);
+
+        if fallback_pink != self.debug_fallback_pink && self.fallback_handle != TextureCacheHandle::invalid() {
+            self.texture_cache.evict_handle(&self.fallback_handle);
+        }
+        self.debug_fallback_pink = fallback_pink;
     }
 
     pub fn clear(&mut self, what: ClearCache) {
@@ -2191,7 +2303,8 @@ impl ResourceCache {
                     other_paths.insert(key, short_path);
                 }
                 CachedImageData::Snapshot => {
-                    unimplemented!();
+                    let short_path = format!("snapshots/{}", external_images.len() + 1);
+                    other_paths.insert(key, short_path.clone());
                 }
                 CachedImageData::External(ref ext) => {
                     let short_path = format!("externals/{}", external_images.len() + 1);
@@ -2396,25 +2509,34 @@ impl ResourceCache {
         info!("\timage templates...");
         let mut external_images = Vec::new();
         for (key, template) in resources.image_templates {
-            let data = match config.deserialize_for_resource::<PlainExternalImage, _>(&template.data) {
-                Some(plain) => {
-                    let ext_data = plain.external;
-                    external_images.push(plain);
-                    CachedImageData::External(ext_data)
-                }
-                None => {
-                    let arc = match raw_map.entry(template.data) {
-                        Entry::Occupied(e) => {
-                            e.get().clone()
-                        }
-                        Entry::Vacant(e) => {
-                            let buffer = fs::read(root.join(e.key()))
-                                .expect(&format!("Unable to open {}", e.key()));
-                            e.insert(Arc::new(buffer))
-                                .clone()
-                        }
-                    };
-                    CachedImageData::Raw(arc)
+            let data = if template.data.starts_with("snapshots/") {
+                // TODO(nical): If a snapshot was captured in a previous frame,
+                // we have to serialize/deserialize the image itself.
+                CachedImageData::Snapshot
+            } else {
+                match config.deserialize_for_resource::<PlainExternalImage, _>(&template.data) {
+                    Some(plain) => {
+                        let ext_data = plain.external;
+                        external_images.push(plain);
+                        CachedImageData::External(ext_data)
+                    }
+                    None => {
+                        let arc = match raw_map.entry(template.data) {
+                            Entry::Occupied(e) => e.get().clone(),
+                            Entry::Vacant(e) => {
+                                match fs::read(root.join(e.key())) {
+                                    Ok(buffer) => {
+                                        e.insert(Arc::new(buffer)).clone()
+                                    }
+                                    Err(err) => {
+                                        log::warn!("Unable to open {}: {err:?}", e.key());
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+                        CachedImageData::Raw(arc)
+                    }
                 }
             };
 

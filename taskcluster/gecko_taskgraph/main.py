@@ -4,7 +4,6 @@
 
 import argparse
 import atexit
-import json
 import logging
 import os
 import shutil
@@ -13,7 +12,7 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
-from typing import Any, List
+from typing import Any
 
 import appdirs
 import yaml
@@ -220,20 +219,21 @@ def show_taskgraph(options):
         # branch or bookmark (which are both available on the VCS object)
         # as `branch` is preferable to a specific revision.
         cur_ref = repo.branch or repo.head_ref[:12]
+        cur_ref_file = cur_ref.replace("/", "_")
 
         diffdir = tempfile.mkdtemp()
         atexit.register(
             shutil.rmtree, diffdir
         )  # make sure the directory gets cleaned up
         options["output_file"] = os.path.join(
-            diffdir, f"{options['graph_attr']}_{cur_ref}"
+            diffdir, f"{options['graph_attr']}_{cur_ref_file}"
         )
         print(f"Generating {options['graph_attr']} @ {cur_ref}", file=sys.stderr)
 
     overrides = {
         "target-kinds": options.get("target_kinds"),
     }
-    parameters: List[Any[str, Parameters]] = options.pop("parameters")
+    parameters: list[Any[str, Parameters]] = options.pop("parameters")
     if not parameters:
         parameters = [
             parameters_loader(None, strict=False, overrides=overrides)
@@ -295,11 +295,12 @@ def show_taskgraph(options):
         else:
             base_ref = options["diff"]
 
+        base_ref_file = base_ref.replace("/", "_")
         try:
             repo.update(base_ref)
             base_ref = repo.head_ref[:12]
             options["output_file"] = os.path.join(
-                diffdir, f"{options['graph_attr']}_{base_ref}"
+                diffdir, f"{options['graph_attr']}_{base_ref_file}"
             )
             print(f"Generating {options['graph_attr']} @ {base_ref}", file=sys.stderr)
             generate_taskgraph(options, parameters, overrides, logdir)
@@ -317,8 +318,10 @@ def show_taskgraph(options):
 
         non_fatal_failures = []
         for spec in parameters:
-            base_path = os.path.join(diffdir, f"{options['graph_attr']}_{base_ref}")
-            cur_path = os.path.join(diffdir, f"{options['graph_attr']}_{cur_ref}")
+            base_path = os.path.join(
+                diffdir, f"{options['graph_attr']}_{base_ref_file}"
+            )
+            cur_path = os.path.join(diffdir, f"{options['graph_attr']}_{cur_ref_file}")
 
             params_name = None
             if len(parameters) > 1:
@@ -342,9 +345,8 @@ def show_taskgraph(options):
                 # CalledProcessError with a returncode > 1.
                 proc = subprocess.run(
                     diffcmd + [base_path, cur_path],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    universal_newlines=True,
+                    capture_output=True,
+                    text=True,
                     check=True,
                 )
                 diff_output = proc.stdout
@@ -383,7 +385,7 @@ def show_taskgraph(options):
             )
 
     if len(parameters) > 1:
-        print("See '{}' for logs".format(logdir), file=sys.stderr)
+        print(f"See '{logdir}' for logs", file=sys.stderr)
 
 
 @command("build-image", help="Build a Docker image")
@@ -431,7 +433,7 @@ def build_image(args):
     "or mozilla-inbound)",
 )
 def load_image(args):
-    from gecko_taskgraph.docker import load_image_by_name, load_image_by_task_id
+    from taskgraph.docker import load_image_by_name, load_image_by_task_id
 
     if not args.get("image_name") and not args.get("task_id"):
         print("Specify either IMAGE-NAME or TASK-ID")
@@ -455,7 +457,7 @@ def load_image(args):
     "contents of the tree.",
 )
 def image_digest(args):
-    from gecko_taskgraph.docker import get_image_digest
+    from taskgraph.docker import get_image_digest
 
     try:
         digest = get_image_digest(args["image_name"])
@@ -529,6 +531,8 @@ def decision(options):
     help="root of the taskgraph definition relative to topsrcdir",
 )
 def action_callback(options):
+    from taskgraph.util import json
+
     from gecko_taskgraph.actions import trigger_action_callback
     from gecko_taskgraph.actions.util import get_parameters
 
@@ -579,7 +583,7 @@ def action_callback(options):
 def test_action_callback(options):
     import taskgraph.parameters
     from taskgraph.config import load_graph_config
-    from taskgraph.util import yaml
+    from taskgraph.util import json, yaml
 
     import gecko_taskgraph.actions
 

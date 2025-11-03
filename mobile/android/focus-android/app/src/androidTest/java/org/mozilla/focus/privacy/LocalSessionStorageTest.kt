@@ -33,8 +33,8 @@ class LocalSessionStorageTest : TestSetup() {
         const val LOCAL_STORAGE_MISS = "Local storage empty"
     }
 
-    @get: Rule
-    var mActivityTestRule = MainActivityFirstrunTestRule(showFirstRun = false)
+    @get:Rule
+    val mActivityTestRule = MainActivityFirstrunTestRule(showFirstRun = false)
 
     @Before
     override fun setUp() {

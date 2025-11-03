@@ -17,19 +17,16 @@
 #include "js/RootingAPI.h"  // JS::Rooted
 #include "js/Value.h"       // JS::Int32Value, JS::SameType, JS::Value
 #include "vm/BigIntType.h"  // JS::BigInt
+#include "vm/ConstantCompareOperand.h"
 #include "vm/JSContext.h"   // CHECK_THREAD
 #include "vm/JSObject.h"    // js::ToPrimitive
 #include "vm/StringType.h"  // js::EqualStrings
-#ifdef ENABLE_RECORD_TUPLE
-#  include "vm/RecordType.h"
-#  include "vm/TupleType.h"
-#endif
 
 #include "builtin/Boolean-inl.h"  // js::EmulatesUndefined
 #include "vm/JSContext-inl.h"     // JSContext::check
 
-static bool EqualGivenSameType(JSContext* cx, JS::Handle<JS::Value> lval,
-                               JS::Handle<JS::Value> rval, bool* equal) {
+static bool EqualGivenSameType(JSContext* cx, const JS::Value& lval,
+                               const JS::Value& rval, bool* equal) {
   MOZ_ASSERT(JS::SameType(lval, rval));
 
   if (lval.isString()) {
@@ -46,41 +43,9 @@ static bool EqualGivenSameType(JSContext* cx, JS::Handle<JS::Value> lval,
     return true;
   }
 
-#ifdef ENABLE_RECORD_TUPLE
-  // Record & Tuple proposal, section 3.2.6 (Strict Equality Comparison), step 3
-  //  - https://tc39.es/proposal-record-tuple/#sec-strict-equality-comparison
-  //
-  // When computing equality, records and tuples are compared using the
-  // SameValueZero algorithm.
-  //
-  // NOTE: Since Records and Tuples are impemented as ExtendedPrimitives,
-  // "SameType" refers to the fact that both lval and rval are
-  // ExtendedPrimitives. They can still be different types (for example, a
-  // Record and a Tuple).
-  if (lval.isExtendedPrimitive()) {
-    JSObject* lobj = &lval.toExtendedPrimitive();
-    JSObject* robj = &rval.toExtendedPrimitive();
-
-    if (lobj->getClass() != robj->getClass()) {
-      *equal = false;
-      return true;
-    }
-
-    if (lobj->is<js::RecordType>()) {
-      return js::RecordType::sameValueZero(cx, &lobj->as<js::RecordType>(),
-                                           &robj->as<js::RecordType>(), equal);
-    }
-    if (lobj->is<js::TupleType>()) {
-      return js::TupleType::sameValueZero(cx, &lobj->as<js::TupleType>(),
-                                          &robj->as<js::TupleType>(), equal);
-    }
-    MOZ_CRASH("Unknown ExtendedPrimitive type");
-  }
-#endif
-
   // Note: we can do a bitwise comparison even for Int32Value because both
   // Values have the same type.
-  MOZ_ASSERT(CanUseBitwiseCompareForStrictlyEqual(lval) || lval.isInt32());
+  MOZ_ASSERT(js::CanUseBitwiseCompareForStrictlyEqual(lval) || lval.isInt32());
 
   *equal = (lval.asRawBits() == rval.asRawBits());
   MOZ_ASSERT_IF(lval.isUndefined() || lval.isNull(), *equal);
@@ -225,8 +190,25 @@ JS_PUBLIC_API bool JS::LooselyEqual(JSContext* cx, Handle<Value> value1,
   return js::LooselyEqual(cx, value1, value2, equal);
 }
 
-bool js::StrictlyEqual(JSContext* cx, JS::Handle<JS::Value> lval,
-                       JS::Handle<JS::Value> rval, bool* equal) {
+bool js::ConstantStrictEqual(const JS::Value& val, uint16_t operand) {
+  ConstantCompareOperand constant =
+      ConstantCompareOperand::fromRawValue(operand);
+
+  switch (constant.type()) {
+    case ConstantCompareOperand::EncodedType::Int32:
+      return val.isNumber() && val.toNumber() == double(constant.toInt32());
+    case ConstantCompareOperand::EncodedType::Boolean:
+      return val == BooleanValue(constant.toBoolean());
+    case ConstantCompareOperand::EncodedType::Undefined:
+      return val.isUndefined();
+    case ConstantCompareOperand::EncodedType::Null:
+      return val.isNull();
+  }
+  MOZ_CRASH("Unknown constant compare operand type");
+}
+
+bool js::StrictlyEqual(JSContext* cx, const JS::Value& lval,
+                       const JS::Value& rval, bool* equal) {
   if (SameType(lval, rval)) {
     return EqualGivenSameType(cx, lval, rval, equal);
   }
@@ -257,8 +239,8 @@ static inline bool IsNaN(const JS::Value& v) {
   return v.isDouble() && std::isnan(v.toDouble());
 }
 
-bool js::SameValue(JSContext* cx, JS::Handle<JS::Value> v1,
-                   JS::Handle<JS::Value> v2, bool* same) {
+bool js::SameValue(JSContext* cx, const JS::Value& v1, const JS::Value& v2,
+                   bool* same) {
   if (IsNegativeZero(v1)) {
     *same = IsNegativeZero(v2);
     return true;
@@ -269,76 +251,8 @@ bool js::SameValue(JSContext* cx, JS::Handle<JS::Value> v1,
     return true;
   }
 
-#ifdef ENABLE_RECORD_TUPLE
-  if (v1.isExtendedPrimitive()) {
-    JSObject* lobj = &v1.toExtendedPrimitive();
-    JSObject* robj = &v2.toExtendedPrimitive();
-
-    if (lobj->getClass() != robj->getClass()) {
-      *same = false;
-      return true;
-    }
-
-    if (lobj->is<js::RecordType>()) {
-      return js::RecordType::sameValue(cx, &lobj->as<js::RecordType>(),
-                                       &robj->as<js::RecordType>(), same);
-    }
-    if (lobj->is<js::TupleType>()) {
-      return js::TupleType::sameValue(cx, &lobj->as<js::TupleType>(),
-                                      &robj->as<js::TupleType>(), same);
-    }
-    MOZ_CRASH("Unknown ExtendedPrimitive type");
-  }
-#endif
-
   return js::SameValueZero(cx, v1, v2, same);
 }
-
-#ifdef ENABLE_RECORD_TUPLE
-bool js::SameValueZeroLinear(const JS::Value& lval, const JS::Value& rval) {
-  if (lval.isNumber() && rval.isNumber()) {
-    return IsNaN(lval) ? IsNaN(rval) : lval.toNumber() == rval.toNumber();
-  }
-
-  if (lval.type() != rval.type()) {
-    return false;
-  }
-
-  switch (lval.type()) {
-    case ValueType::Double:
-      return IsNaN(lval) ? IsNaN(rval) : lval.toDouble() == rval.toDouble();
-
-    case ValueType::BigInt:
-      // BigInt values are considered equal if they represent the same
-      // mathematical value.
-      return BigInt::equal(lval.toBigInt(), rval.toBigInt());
-
-    case ValueType::String:
-      MOZ_ASSERT(lval.toString()->isLinear() && rval.toString()->isLinear());
-      return EqualStrings(&lval.toString()->asLinear(),
-                          &rval.toString()->asLinear());
-
-    case ValueType::ExtendedPrimitive: {
-      JSObject& lobj = lval.toExtendedPrimitive();
-      JSObject& robj = rval.toExtendedPrimitive();
-      if (lobj.getClass() != robj.getClass()) {
-        return false;
-      }
-      if (lobj.is<RecordType>()) {
-        return RecordType::sameValueZero(&lobj.as<RecordType>(),
-                                         &robj.as<RecordType>());
-      }
-      MOZ_ASSERT(lobj.is<TupleType>());
-      return TupleType::sameValueZero(&lobj.as<TupleType>(),
-                                      &robj.as<TupleType>());
-    }
-
-    default:
-      MOZ_ASSERT(CanUseBitwiseCompareForStrictlyEqual(lval));
-      return lval.asRawBits() == rval.asRawBits();
-  }
-}
-#endif
 
 JS_PUBLIC_API bool JS::SameValue(JSContext* cx, Handle<Value> value1,
                                  Handle<Value> value2, bool* same) {
@@ -349,7 +263,7 @@ JS_PUBLIC_API bool JS::SameValue(JSContext* cx, Handle<Value> value1,
   return js::SameValue(cx, value1, value2, same);
 }
 
-bool js::SameValueZero(JSContext* cx, Handle<Value> v1, Handle<Value> v2,
+bool js::SameValueZero(JSContext* cx, const Value& v1, const Value& v2,
                        bool* same) {
   if (IsNaN(v1) && IsNaN(v2)) {
     *same = true;

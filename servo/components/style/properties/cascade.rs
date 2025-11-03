@@ -30,7 +30,7 @@ use crate::stylist::Stylist;
 #[cfg(feature = "gecko")]
 use crate::values::specified::length::FontBaseSize;
 use crate::values::{computed, specified};
-use fxhash::FxHashMap;
+use rustc_hash::FxHashMap;
 use servo_arc::Arc;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -437,8 +437,8 @@ fn tweak_when_ignoring_colors(
     if context
         .builder
         .pseudo
-        .map_or(false, |p| p.is_color_swatch()) &&
-        longhand_id == LonghandId::BackgroundColor
+        .map_or(false, |p| p.is_color_swatch())
+        && longhand_id == LonghandId::BackgroundColor
     {
         return;
     }
@@ -495,8 +495,8 @@ fn tweak_when_ignoring_colors(
                 .builder
                 .get_parent_inherited_text()
                 .clone_color()
-                .alpha ==
-                0.0
+                .alpha
+                == 0.0
             {
                 let color = context.builder.device.default_color();
                 declarations_to_apply_unless_overridden.push(PropertyDeclaration::Color(
@@ -761,49 +761,63 @@ impl<'b> Cascade<'b> {
             return;
         }
 
-        let has_writing_mode = apply!(WritingMode) | apply!(Direction) | apply!(TextOrientation);
+        let has_writing_mode = apply!(WritingMode) | apply!(Direction);
+        #[cfg(feature = "gecko")]
+        let has_writing_mode = has_writing_mode | apply!(TextOrientation);
+
         if has_writing_mode {
             context.builder.writing_mode = WritingMode::new(context.builder.get_inherited_box())
         }
 
         if apply!(Zoom) {
-            context.builder.effective_zoom = context
-                .builder
-                .inherited_effective_zoom()
-                .compute_effective(context.builder.specified_zoom());
-            // NOTE(emilio): This is a bit of a hack, but matches the shipped WebKit and Blink
-            // behavior for now. Ideally, in the future, we have a pass over all
-            // implicitly-or-explicitly-inherited properties that can contain lengths and
-            // re-compute them properly, see https://github.com/w3c/csswg-drafts/issues/9397.
-            self.recompute_font_size_for_zoom_change(&mut context.builder);
+            context.builder.recompute_effective_zooms();
+            if !context.builder.effective_zoom_for_inheritance.is_one() {
+                // NOTE(emilio): This is a bit of a hack, but matches the shipped WebKit and Blink
+                // behavior for now. Ideally, in the future, we have a pass over all
+                // implicitly-or-explicitly-inherited properties that can contain lengths and
+                // re-compute them properly, see https://github.com/w3c/csswg-drafts/issues/9397.
+                // TODO(emilio): we need to eagerly do this for line-height as well, probably.
+                self.recompute_font_size_for_zoom_change(&mut context.builder);
+            }
         }
 
         // Compute font-family.
         let has_font_family = apply!(FontFamily);
         let has_lang = apply!(XLang);
-        if has_lang {
-            self.recompute_initial_font_family_if_needed(&mut context.builder);
-        }
-        if has_font_family {
-            self.prioritize_user_fonts_if_needed(&mut context.builder);
+        #[cfg(feature = "gecko")]
+        {
+            if has_lang {
+                self.recompute_initial_font_family_if_needed(&mut context.builder);
+            }
+            if has_font_family {
+                self.prioritize_user_fonts_if_needed(&mut context.builder);
+            }
+
+            // Compute font-size.
+            if apply!(XTextScale) {
+                self.unzoom_fonts_if_needed(&mut context.builder);
+            }
+            let has_font_size = apply!(FontSize);
+            let has_math_depth = apply!(MathDepth);
+            let has_min_font_size_ratio = apply!(MozMinFontSizeRatio);
+
+            if has_math_depth && has_font_size {
+                self.recompute_math_font_size_if_needed(context);
+            }
+            if has_lang || has_font_family {
+                self.recompute_keyword_font_size_if_needed(context);
+            }
+            if has_font_size || has_min_font_size_ratio || has_lang || has_font_family {
+                self.constrain_font_size_if_needed(&mut context.builder);
+            }
         }
 
-        // Compute font-size.
-        if apply!(XTextScale) {
-            self.unzoom_fonts_if_needed(&mut context.builder);
-        }
-        let has_font_size = apply!(FontSize);
-        let has_math_depth = apply!(MathDepth);
-        let has_min_font_size_ratio = apply!(MozMinFontSizeRatio);
-
-        if has_math_depth && has_font_size {
-            self.recompute_math_font_size_if_needed(context);
-        }
-        if has_lang || has_font_family {
-            self.recompute_keyword_font_size_if_needed(context);
-        }
-        if has_font_size || has_min_font_size_ratio || has_lang || has_font_family {
-            self.constrain_font_size_if_needed(&mut context.builder);
+        #[cfg(feature = "servo")]
+        {
+            apply!(FontSize);
+            if has_lang || has_font_family {
+                self.recompute_keyword_font_size_if_needed(context);
+            }
         }
 
         // Compute the rest of the first-available-font-affecting properties.
@@ -867,6 +881,24 @@ impl<'b> Cascade<'b> {
                 }
             }
         }
+
+        if !context.builder.effective_zoom_for_inheritance.is_one() {
+            self.recompute_zoom_dependent_inherited_lengths(context);
+        }
+    }
+
+    #[cold]
+    fn recompute_zoom_dependent_inherited_lengths(&self, context: &mut computed::Context) {
+        debug_assert!(self.seen.contains(LonghandId::Zoom));
+        for prop in LonghandIdSet::zoom_dependent_inherited_properties().iter() {
+            if self.seen.contains(prop) {
+                continue;
+            }
+            let declaration = PropertyDeclaration::css_wide_keyword(prop, CSSWideKeyword::Inherit);
+            unsafe {
+                self.do_apply_declaration(context, prop, &declaration);
+            }
+        }
     }
 
     fn apply_one_longhand(
@@ -904,20 +936,29 @@ impl<'b> Cascade<'b> {
                 &mut self.declarations_to_apply_unless_overridden,
             );
         }
-
-        let is_unset = match declaration.get_css_wide_keyword() {
-            Some(keyword) => match keyword {
-                CSSWideKeyword::RevertLayer | CSSWideKeyword::Revert => {
+        let can_skip_apply = match declaration.get_css_wide_keyword() {
+            Some(keyword) => {
+                if matches!(
+                    keyword,
+                    CSSWideKeyword::RevertLayer | CSSWideKeyword::Revert
+                ) {
                     let origin_revert = keyword == CSSWideKeyword::Revert;
                     // We intentionally don't want to insert it into `self.seen`, `reverted` takes
                     // care of rejecting other declarations as needed.
                     self.reverted_set.insert(longhand_id);
                     self.reverted.insert(longhand_id, (priority, origin_revert));
                     return;
-                },
-                CSSWideKeyword::Unset => true,
-                CSSWideKeyword::Inherit => longhand_id.inherited(),
-                CSSWideKeyword::Initial => !longhand_id.inherited(),
+                }
+
+                let inherited = longhand_id.inherited();
+                let zoomed = !context.builder.effective_zoom_for_inheritance.is_one()
+                    && longhand_id.zoom_dependent();
+                match keyword {
+                    CSSWideKeyword::Revert | CSSWideKeyword::RevertLayer => unreachable!(),
+                    CSSWideKeyword::Unset => !zoomed || !inherited,
+                    CSSWideKeyword::Inherit => inherited && !zoomed,
+                    CSSWideKeyword::Initial => !inherited,
+                }
             },
             None => false,
         };
@@ -927,11 +968,9 @@ impl<'b> Cascade<'b> {
             self.author_specified.insert(longhand_id);
         }
 
-        if is_unset {
-            return;
+        if !can_skip_apply {
+            unsafe { self.do_apply_declaration(context, longhand_id, &declaration) }
         }
-
-        unsafe { self.do_apply_declaration(context, longhand_id, &declaration) }
     }
 
     #[inline]
@@ -1035,6 +1074,7 @@ impl<'b> Cascade<'b> {
             builder.add_flags(ComputedValueFlags::HAS_AUTHOR_SPECIFIED_WORD_SPACING);
         }
 
+        #[cfg(feature = "gecko")]
         if self
             .author_specified
             .contains(LonghandId::FontSynthesisWeight)
@@ -1042,6 +1082,7 @@ impl<'b> Cascade<'b> {
             builder.add_flags(ComputedValueFlags::HAS_AUTHOR_SPECIFIED_FONT_SYNTHESIS_WEIGHT);
         }
 
+        #[cfg(feature = "gecko")]
         if self
             .author_specified
             .contains(LonghandId::FontSynthesisStyle)
@@ -1087,11 +1128,11 @@ impl<'b> Cascade<'b> {
         // style specified viewport units / used font-relative lengths, this one
         // would as well.  It matches the same rules, so it is the right thing
         // to do anyways, even if it's only used on inherited properties.
-        let bits_to_copy = ComputedValueFlags::HAS_AUTHOR_SPECIFIED_BORDER_BACKGROUND |
-            ComputedValueFlags::DEPENDS_ON_SELF_FONT_METRICS |
-            ComputedValueFlags::DEPENDS_ON_INHERITED_FONT_METRICS |
-            ComputedValueFlags::USES_CONTAINER_UNITS |
-            ComputedValueFlags::USES_VIEWPORT_UNITS;
+        let bits_to_copy = ComputedValueFlags::HAS_AUTHOR_SPECIFIED_BORDER_BACKGROUND
+            | ComputedValueFlags::DEPENDS_ON_SELF_FONT_METRICS
+            | ComputedValueFlags::DEPENDS_ON_INHERITED_FONT_METRICS
+            | ComputedValueFlags::USES_CONTAINER_UNITS
+            | ComputedValueFlags::USES_VIEWPORT_UNITS;
         builder.add_flags(style.flags & bits_to_copy);
 
         true
@@ -1144,8 +1185,8 @@ impl<'b> Cascade<'b> {
 
         // Check the use_document_fonts setting for content, but for chrome
         // documents they're treated as always enabled.
-        if static_prefs::pref!("browser.display.use_document_fonts") != 0 ||
-            builder.device.chrome_rules_enabled_for_document()
+        if static_prefs::pref!("browser.display.use_document_fonts") != 0
+            || builder.device.chrome_rules_enabled_for_document()
         {
             return;
         }
@@ -1177,7 +1218,6 @@ impl<'b> Cascade<'b> {
     }
 
     /// Some keyword sizes depend on the font family and language.
-    #[cfg(feature = "gecko")]
     fn recompute_keyword_font_size_if_needed(&self, context: &mut computed::Context) {
         use crate::values::computed::ToComputedValue;
 
@@ -1196,6 +1236,7 @@ impl<'b> Cascade<'b> {
                 },
             };
 
+            #[cfg(feature = "gecko")]
             if font.mScriptUnconstrainedSize == new_size.computed_size {
                 return;
             }
@@ -1259,7 +1300,7 @@ impl<'b> Cascade<'b> {
         // NOTE(emilio): Intentionally not using the effective zoom here, since all the inherited
         // zooms are already applied.
         let old_size = builder.get_font().clone_font_size();
-        let new_size = old_size.zoom(builder.resolved_specified_zoom());
+        let new_size = old_size.zoom(builder.effective_zoom_for_inheritance);
         if old_size == new_size {
             return;
         }
@@ -1275,8 +1316,8 @@ impl<'b> Cascade<'b> {
         use crate::values::generics::NonNegative;
 
         // Do not do anything if font-size: math or math-depth is not set.
-        if context.builder.get_font().clone_font_size().keyword_info.kw !=
-            specified::FontSizeKeyword::Math
+        if context.builder.get_font().clone_font_size().keyword_info.kw
+            != specified::FontSizeKeyword::Math
         {
             return;
         }
@@ -1333,6 +1374,8 @@ impl<'b> Cascade<'b> {
         }
 
         let (new_size, new_unconstrained_size) = {
+            use crate::values::specified::font::QueryFontMetricsFlags;
+
             let builder = &context.builder;
             let font = builder.get_font();
             let parent_font = builder.get_parent_font();
@@ -1354,7 +1397,7 @@ impl<'b> Cascade<'b> {
                 let font_metrics = context.query_font_metrics(
                     FontBaseSize::InheritedStyle,
                     FontMetricsOrientation::Horizontal,
-                    /* retrieve_math_scales = */ true,
+                    QueryFontMetricsFlags::NEEDS_MATH_SCALES,
                 );
                 scale_factor_for_math_depth_change(
                     parent_font.mMathDepth as i32,

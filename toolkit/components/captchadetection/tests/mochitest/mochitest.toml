@@ -5,7 +5,6 @@ prefs = [
 ]
 scheme="https"
 support-files = [
-  "GleanTest.js",
   "CaptchaTestingUtils.js"
 ]
 
@@ -13,12 +12,6 @@ support-files = [
 support-files = [
   "arkose_labs_api.sjs",
   "arkose_labs.html"
-]
-
-["test_aws_waf.html"]
-support-files = [
-  "aws_waf_api.sjs",
-  "aws_waf.html"
 ]
 
 ["test_cf_turnstile_fail.html"]

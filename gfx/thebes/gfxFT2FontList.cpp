@@ -32,7 +32,9 @@
 #include "gfxUserFontSet.h"
 #include "gfxFontUtils.h"
 #include "SharedFontList-impl.h"
+#define StandardFonts
 #include "StandardFonts-android.inc"
+#undef StandardFonts
 #include "harfbuzz/hb-ot.h"  // for name ID constants
 
 #include "nsServiceManagerUtils.h"
@@ -53,7 +55,7 @@
 #include "mozilla/EndianUtils.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/scache/StartupCache.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/GfxMetrics.h"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -103,7 +105,7 @@ already_AddRefed<SharedFTFace> FT2FontEntry::GetFTFace(bool aCommit) {
   RefPtr<SharedFTFace> face;
   if (mFilename[0] != '/') {
     RefPtr<nsZipArchive> reader = Omnijar::GetReader(Omnijar::Type::GRE);
-    nsZipItem* item = reader->GetItem(mFilename.get());
+    nsZipItem* item = reader->GetItem(mFilename);
     NS_ASSERTION(item, "failed to find zip entry");
 
     uint32_t bufSize = item->RealSize();
@@ -414,9 +416,20 @@ nsresult FT2FontEntry::ReadCMAP(FontInfoData* aFontInfoData) {
         charmap->ClearRange(sr->rangeStart, sr->rangeEnd);
       }
     }
+
+    // Bug 1980258: the Cutive Mono font, widely present on Android, has
+    // spurious blank glyphs for several codepoints. Mask them out, to avoid
+    // the risk of font fallback using it (resulting in blank characters).
+    if (FamilyName().EqualsLiteral("Cutive Mono")) {
+      charmap->ClearRange(0x0080, 0x009f);  // C1 controls: not all present,
+                                            // but let's just mask the block.
+      charmap->clear(0x2074);               // superscript four
+      charmap->clear(0xfb00);               // ff ligature
+      charmap->ClearRange(0xfb03, 0xfb04);  // ffi, ffl
+    }
   }
 
-#ifdef MOZ_WIDGET_ANDROID
+#if defined(MOZ_WIDGET_ANDROID) && !defined(NIGHTLY_BUILD)
   // Hack for the SamsungDevanagari font, bug 1012365:
   // pretend the font supports U+0972.
   if (!charmap->test(0x0972) && charmap->test(0x0905) &&
@@ -468,7 +481,7 @@ hb_face_t* FT2FontEntry::CreateHBFace() const {
     // A relative path means an omnijar resource, which we may need to
     // decompress to a temporary buffer.
     RefPtr<nsZipArchive> reader = Omnijar::GetReader(Omnijar::Type::GRE);
-    nsZipItem* item = reader->GetItem(mFilename.get());
+    nsZipItem* item = reader->GetItem(mFilename);
     MOZ_ASSERT(item, "failed to find zip entry");
     if (item) {
       // TODO(jfkthame):
@@ -1510,7 +1523,7 @@ void gfxFT2FontList::AppendFacesFromOmnijarEntry(nsZipArchive* aArchive,
     }
   }
 
-  nsZipItem* item = aArchive->GetItem(aEntryName.get());
+  nsZipItem* item = aArchive->GetItem(aEntryName);
   NS_ASSERTION(item, "failed to find zip entry");
 
   uint32_t bufSize = item->RealSize();
@@ -1577,17 +1590,15 @@ void gfxFT2FontList::FindFonts() {
   bool useSystemFontAPI = !gfxAndroidPlatform::IsFontAPIDisabled();
 
   if (useSystemFontAPI) {
-    gfxAndroidPlatform::WaitForInitializeFontAPI();
-
     bool noFontByFontAPI = true;
-    AndroidSystemFontIterator iter;
-    if (iter.Init()) {
+    if (__builtin_available(android 29, *)) {
+      gfxAndroidPlatform::WaitForInitializeFontAPI();
+      AndroidSystemFontIterator iter;
       while (Maybe<AndroidFont> androidFont = iter.Next()) {
-        if (const char* fontPath = androidFont->GetFontFilePath()) {
-          noFontByFontAPI = false;
-          AppendFacesFromFontFile(nsDependentCString(fontPath),
-                                  mFontNameCache.get(), kStandard);
-        }
+        const char* _Nonnull fontPath = androidFont->GetFontFilePath();
+        noFontByFontAPI = false;
+        AppendFacesFromFontFile(nsDependentCString(fontPath),
+                                mFontNameCache.get(), kStandard);
       }
     }
 
@@ -1618,11 +1629,8 @@ void gfxFT2FontList::FindFonts() {
   if (StaticPrefs::gfx_bundled_fonts_activate_AtStartup() > 0 ||
       (StaticPrefs::gfx_bundled_fonts_activate_AtStartup() < 0 &&
        !nsMemory::IsLowMemoryPlatform())) {
-    TimeStamp start = TimeStamp::Now();
+    auto timer = glean::fontlist::bundledfonts_activate.Measure();
     FindFontsInOmnijar(mFontNameCache.get());
-    TimeStamp end = TimeStamp::Now();
-    Telemetry::Accumulate(Telemetry::FONTLIST_BUNDLEDFONTS_ACTIVATE,
-                          (end - start).ToMilliseconds());
   }
 
   // Look for downloaded fonts in a profile-agnostic "fonts" directory.
@@ -1862,22 +1870,23 @@ gfxFontEntry* gfxFT2FontList::CreateFontEntry(fontlist::Face* aFace,
 // called for each family name, based on the assumption that the
 // first part of the full name is the family name
 
-gfxFontEntry* gfxFT2FontList::LookupLocalFont(nsPresContext* aPresContext,
-                                              const nsACString& aFontName,
-                                              WeightRange aWeightForEntry,
-                                              StretchRange aStretchForEntry,
-                                              SlantStyleRange aStyleForEntry) {
+gfxFontEntry* gfxFT2FontList::LookupLocalFont(
+    FontVisibilityProvider* aFontVisibilityProvider,
+    const nsACString& aFontName, WeightRange aWeightForEntry,
+    StretchRange aStretchForEntry, SlantStyleRange aStyleForEntry) {
   AutoLock lock(mLock);
 
   if (SharedFontList()) {
-    return LookupInSharedFaceNameList(aPresContext, aFontName, aWeightForEntry,
-                                      aStretchForEntry, aStyleForEntry);
+    return LookupInSharedFaceNameList(aFontVisibilityProvider, aFontName,
+                                      aWeightForEntry, aStretchForEntry,
+                                      aStyleForEntry);
   }
 
   // walk over list of names
   FT2FontEntry* fontEntry = nullptr;
-  FontVisibility level =
-      aPresContext ? aPresContext->GetFontVisibility() : FontVisibility::User;
+  FontVisibility level = aFontVisibilityProvider
+                             ? aFontVisibilityProvider->GetFontVisibility()
+                             : FontVisibility::User;
 
   for (const RefPtr<gfxFontFamily>& fontFamily : mFontFamilies.Values()) {
     if (!IsVisibleToCSS(*fontFamily, level)) {
@@ -1932,13 +1941,13 @@ searchDone:
 }
 
 FontFamily gfxFT2FontList::GetDefaultFontForPlatform(
-    nsPresContext* aPresContext, const gfxFontStyle* aStyle,
+    FontVisibilityProvider* aFontVisibilityProvider, const gfxFontStyle* aStyle,
     nsAtom* aLanguage) {
   FontFamily ff;
 #if defined(MOZ_WIDGET_ANDROID)
-  ff = FindFamily(aPresContext, "Roboto"_ns);
+  ff = FindFamily(aFontVisibilityProvider, "Roboto"_ns);
   if (ff.IsNull()) {
-    ff = FindFamily(aPresContext, "Droid Sans"_ns);
+    ff = FindFamily(aFontVisibilityProvider, "Droid Sans"_ns);
   }
 #endif
   /* TODO: what about Qt or other platforms that may use this? */

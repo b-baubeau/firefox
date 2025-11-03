@@ -25,7 +25,6 @@
 #include "nsSimpleNestedURI.h"
 #include "nsSocketTransport2.h"
 #include "nsTArray.h"
-#include "nsIConsoleService.h"
 #include "nsIUploadChannel2.h"
 #include "nsXULAppAPI.h"
 #include "nsIProtocolProxyCallback.h"
@@ -45,11 +44,12 @@
 #include "mozilla/LoadInfo.h"
 #include "mozilla/net/NeckoCommon.h"
 #include "mozilla/Services.h"
-#include "mozilla/Telemetry.h"
 #include "mozilla/net/DNS.h"
 #include "mozilla/ipc/URIUtils.h"
+#include "mozilla/net/CacheControlParser.h"
 #include "mozilla/net/NeckoChild.h"
 #include "mozilla/net/NeckoParent.h"
+#include "mozilla/dom/ChromeUtilsBinding.h"
 #include "mozilla/dom/ClientInfo.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/nsHTTPSOnlyUtils.h"
@@ -65,11 +65,12 @@
 #include "nsContentUtils.h"
 #include "mozilla/StaticPrefs_network.h"
 #include "mozilla/StaticPrefs_security.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NetwerkMetrics.h"
 #include "nsNSSComponent.h"
 #include "IPv4Parser.h"
 #include "ssl.h"
 #include "StaticComponents.h"
+#include "SuspendableChannelWrapper.h"
 
 #ifdef MOZ_WIDGET_ANDROID
 #  include <regex>
@@ -98,9 +99,14 @@ using mozilla::dom::ServiceWorkerDescriptor;
 #define WEBRTC_PREF_PREFIX "media.peerconnection."
 #define NETWORK_DNS_PREF "network.dns."
 #define FORCE_EXTERNAL_PREF_PREFIX "network.protocol-handler.external."
+// prefs for overriding IPAddress->IpAddressSpace mapping
+#define PREF_LNA_IP_ADDR_SPACE_PUBLIC \
+  "network.lna.address_space.public.override"
+#define PREF_LNA_IP_ADDR_SPACE_PRIVATE \
+  "network.lna.address_space.private.override"
+#define PREF_LNA_IP_ADDR_SPACE_LOCAL "network.lna.address_space.local.override"
 
 nsIOService* gIOService;
-static bool gHasWarnedUploadChannel2;
 static bool gCaptivePortalEnabled = false;
 static LazyLogModule gIOServiceLog("nsIOService");
 #undef LOG
@@ -225,6 +231,9 @@ static const char* gCallbackPrefs[] = {
     NETWORK_CAPTIVE_PORTAL_PREF,
     FORCE_EXTERNAL_PREF_PREFIX,
     SIMPLE_URI_SCHEMES_PREF,
+    PREF_LNA_IP_ADDR_SPACE_PUBLIC,
+    PREF_LNA_IP_ADDR_SPACE_PRIVATE,
+    PREF_LNA_IP_ADDR_SPACE_LOCAL,
     nullptr,
 };
 
@@ -239,10 +248,14 @@ static const char* gCallbackPrefsForSocketProcess[] = {
     "network.disable-localhost-when-offline",
     "network.proxy.parse_pac_on_socket_process",
     "network.proxy.allow_hijacking_localhost",
+    "network.proxy.testing_localhost_is_secure_when_hijacked",
     "network.connectivity-service.",
     "network.captive-portal-service.testMode",
     "network.socket.ip_addr_any.disabled",
     "network.socket.attach_mock_network_layer",
+    "network.lna.enabled",
+    "network.lna.blocking",
+    "network.lna.address_space.private.override",
     nullptr,
 };
 
@@ -881,21 +894,12 @@ nsresult nsIOService::AsyncOnChannelRedirect(
     MOZ_ASSERT(!scheme.IsEmpty());
 
     if (oldChan->IsDocument()) {
-      Telemetry::AccumulateCategoricalKeyed(
-          scheme, Telemetry::LABELS_NETWORK_HTTP_REDIRECT_TO_SCHEME::topLevel);
-#ifndef ANDROID
       mozilla::glean::networking::http_redirect_to_scheme_top_level.Get(scheme)
           .Add(1);
-#endif
     } else {
-      Telemetry::AccumulateCategoricalKeyed(
-          scheme,
-          Telemetry::LABELS_NETWORK_HTTP_REDIRECT_TO_SCHEME::subresource);
-#ifndef ANDROID
       mozilla::glean::networking::http_redirect_to_scheme_subresource
           .Get(scheme)
           .Add(1);
-#endif
     }
   }
   return NS_OK;
@@ -903,7 +907,7 @@ nsresult nsIOService::AsyncOnChannelRedirect(
 
 bool nsIOService::UsesExternalProtocolHandler(const nsACString& aScheme) {
   if (aScheme == "file"_ns || aScheme == "chrome"_ns ||
-      aScheme == "resource"_ns) {
+      aScheme == "resource"_ns || aScheme == "moz-src"_ns) {
     // Don't allow file:, chrome: or resource: URIs to be handled with
     // nsExternalProtocolHandler, since internally we rely on being able to
     // use and read from these URIs.
@@ -1156,14 +1160,13 @@ nsresult nsIOService::NewChannelFromURIWithClientAndController(
     const Maybe<ClientInfo>& aLoadingClientInfo,
     const Maybe<ServiceWorkerDescriptor>& aController, uint32_t aSecurityFlags,
     nsContentPolicyType aContentPolicyType, uint32_t aSandboxFlags,
-    bool aSkipCheckForBrokenURLOrZeroSized, nsIChannel** aResult) {
+    nsIChannel** aResult) {
   return NewChannelFromURIWithProxyFlagsInternal(
       aURI,
       nullptr,  // aProxyURI
       0,        // aProxyFlags
       aLoadingNode, aLoadingPrincipal, aTriggeringPrincipal, aLoadingClientInfo,
-      aController, aSecurityFlags, aContentPolicyType, aSandboxFlags,
-      aSkipCheckForBrokenURLOrZeroSized, aResult);
+      aController, aSecurityFlags, aContentPolicyType, aSandboxFlags, aResult);
 }
 
 NS_IMETHODIMP
@@ -1182,11 +1185,10 @@ nsresult nsIOService::NewChannelFromURIWithProxyFlagsInternal(
     const Maybe<ClientInfo>& aLoadingClientInfo,
     const Maybe<ServiceWorkerDescriptor>& aController, uint32_t aSecurityFlags,
     nsContentPolicyType aContentPolicyType, uint32_t aSandboxFlags,
-    bool aSkipCheckForBrokenURLOrZeroSized, nsIChannel** result) {
-  nsCOMPtr<nsILoadInfo> loadInfo = new LoadInfo(
+    nsIChannel** result) {
+  nsCOMPtr<nsILoadInfo> loadInfo = MOZ_TRY(LoadInfo::Create(
       aLoadingPrincipal, aTriggeringPrincipal, aLoadingNode, aSecurityFlags,
-      aContentPolicyType, aLoadingClientInfo, aController, aSandboxFlags,
-      aSkipCheckForBrokenURLOrZeroSized);
+      aContentPolicyType, aLoadingClientInfo, aController, aSandboxFlags));
   return NewChannelFromURIWithProxyFlagsInternal(aURI, aProxyURI, aProxyFlags,
                                                  loadInfo, result);
 }
@@ -1230,30 +1232,6 @@ nsresult nsIOService::NewChannelFromURIWithProxyFlagsInternal(
   if (loadInfo->GetLoadingSandboxed()) {
     channel->SetOwner(nullptr);
   }
-
-  // Some extensions override the http protocol handler and provide their own
-  // implementation. The channels returned from that implementation doesn't
-  // seem to always implement the nsIUploadChannel2 interface, presumably
-  // because it's a new interface.
-  // Eventually we should remove this and simply require that http channels
-  // implement the new interface.
-  // See bug 529041
-  if (!gHasWarnedUploadChannel2 && scheme.EqualsLiteral("http")) {
-    nsCOMPtr<nsIUploadChannel2> uploadChannel2 = do_QueryInterface(channel);
-    if (!uploadChannel2) {
-      nsCOMPtr<nsIConsoleService> consoleService;
-      consoleService = mozilla::components::Console::Service();
-      if (consoleService) {
-        consoleService->LogStringMessage(
-            u"Http channel implementation "
-            "doesn't support nsIUploadChannel2. An extension has "
-            "supplied a non-functional http protocol handler. This will "
-            "break behavior and in future releases not work at all.");
-      }
-      gHasWarnedUploadChannel2 = true;
-    }
-  }
-
   channel.forget(result);
   return NS_OK;
 }
@@ -1268,7 +1246,7 @@ nsIOService::NewChannelFromURIWithProxyFlags(
       aURI, aProxyURI, aProxyFlags, aLoadingNode, aLoadingPrincipal,
       aTriggeringPrincipal, Maybe<ClientInfo>(),
       Maybe<ServiceWorkerDescriptor>(), aSecurityFlags, aContentPolicyType, 0,
-      /* aSkipCheckForBrokenURLOrZeroSized = */ false, result);
+      result);
 }
 
 NS_IMETHODIMP
@@ -1287,6 +1265,17 @@ nsIOService::NewChannel(const nsACString& aSpec, const char* aCharset,
   return NewChannelFromURI(uri, aLoadingNode, aLoadingPrincipal,
                            aTriggeringPrincipal, aSecurityFlags,
                            aContentPolicyType, result);
+}
+
+NS_IMETHODIMP
+nsIOService::NewSuspendableChannelWrapper(
+    nsIChannel* aInnerChannel, nsISuspendableChannelWrapper** result) {
+  NS_ENSURE_ARG_POINTER(aInnerChannel);
+
+  nsCOMPtr<nsISuspendableChannelWrapper> wrapper =
+      new SuspendableChannelWrapper(aInnerChannel);
+  wrapper.forget(result);
+  return NS_OK;
 }
 
 NS_IMETHODIMP
@@ -1450,6 +1439,11 @@ nsIOService::SetConnectivity(bool aConnectivity) {
   if (XRE_IsParentProcess()) {
     return NS_ERROR_NOT_AVAILABLE;
   }
+  return SetConnectivityInternal(aConnectivity);
+}
+
+NS_IMETHODIMP
+nsIOService::SetConnectivityForTesting(bool aConnectivity) {
   return SetConnectivityInternal(aConnectivity);
 }
 
@@ -1646,6 +1640,42 @@ void nsIOService::PrefsChanged(const char* pref) {
     mSimpleURIUnknownSchemes.ParseAndMergePrefSchemes();
     // runs on parent and child, no need to broadcast
   }
+
+  if (!pref || strncmp(pref, PREF_LNA_IP_ADDR_SPACE_PUBLIC,
+                       strlen(PREF_LNA_IP_ADDR_SPACE_PUBLIC)) == 0) {
+    AutoWriteLock lock(mLock);
+    UpdateAddressSpaceOverrideList(PREF_LNA_IP_ADDR_SPACE_PUBLIC,
+                                   mPublicAddressSpaceOverridesList);
+  }
+
+  if (!pref || strncmp(pref, PREF_LNA_IP_ADDR_SPACE_PRIVATE,
+                       strlen(PREF_LNA_IP_ADDR_SPACE_PRIVATE)) == 0) {
+    AutoWriteLock lock(mLock);
+    UpdateAddressSpaceOverrideList(PREF_LNA_IP_ADDR_SPACE_PRIVATE,
+                                   mPrivateAddressSpaceOverridesList);
+  }
+  if (!pref || strncmp(pref, PREF_LNA_IP_ADDR_SPACE_LOCAL,
+                       strlen(PREF_LNA_IP_ADDR_SPACE_LOCAL)) == 0) {
+    AutoWriteLock lock(mLock);
+    UpdateAddressSpaceOverrideList(PREF_LNA_IP_ADDR_SPACE_LOCAL,
+                                   mLocalAddressSpaceOverrideList);
+  }
+}
+
+void nsIOService::UpdateAddressSpaceOverrideList(
+    const char* aPrefName, nsTArray<nsCString>& aTargetList) {
+  nsAutoCString aAddressSpaceOverrides;
+  Preferences::GetCString(aPrefName, aAddressSpaceOverrides);
+
+  nsTArray<nsCString> addressSpaceOverridesArray;
+  nsCCharSeparatedTokenizer tokenizer(aAddressSpaceOverrides, ',');
+  while (tokenizer.hasMoreTokens()) {
+    nsAutoCString token(tokenizer.nextToken());
+    token.StripWhitespace();
+    addressSpaceOverridesArray.AppendElement(token);
+  }
+
+  aTargetList = std::move(addressSpaceOverridesArray);
 }
 
 void nsIOService::ParsePortList(const char* pref, bool remove) {
@@ -2104,7 +2134,7 @@ nsresult nsIOService::SpeculativeConnectInternal(
     nsIInterfaceRequestor* aCallbacks, bool aAnonymous) {
   NS_ENSURE_ARG(aURI);
 
-  if (!aURI->SchemeIs("http") && !aURI->SchemeIs("https")) {
+  if (!SchemeIsHttpOrHttps(aURI)) {
     // We don't speculatively connect to non-HTTP[S] URIs.
     return NS_OK;
   }
@@ -2143,10 +2173,10 @@ nsresult nsIOService::SpeculativeConnectInternal(
   // connection from http to https.
   nsCOMPtr<nsIURI> httpsURI;
   if (aURI->SchemeIs("http")) {
-    nsCOMPtr<nsILoadInfo> httpsOnlyCheckLoadInfo =
-        new LoadInfo(loadingPrincipal, loadingPrincipal, nullptr,
-                     nsILoadInfo::SEC_ONLY_FOR_EXPLICIT_CONTENTSEC_CHECK,
-                     nsIContentPolicy::TYPE_SPECULATIVE);
+    nsCOMPtr<nsILoadInfo> httpsOnlyCheckLoadInfo = MOZ_TRY(
+        LoadInfo::Create(loadingPrincipal, loadingPrincipal, nullptr,
+                         nsILoadInfo::SEC_ONLY_FOR_EXPLICIT_CONTENTSEC_CHECK,
+                         nsIContentPolicy::TYPE_SPECULATIVE));
 
     // Check if https-only, or https-first would upgrade the request
     if (nsHTTPSOnlyUtils::ShouldUpgradeRequest(aURI, httpsOnlyCheckLoadInfo) ||
@@ -2179,6 +2209,20 @@ nsresult nsIOService::SpeculativeConnectInternal(
     channel->GetLoadFlags(&loadFlags);
     loadFlags |= nsIRequest::LOAD_ANONYMOUS;
     channel->SetLoadFlags(loadFlags);
+  }
+
+  if (!aCallbacks) {
+    // Proxy filters are registered, but no callbacks were provided.
+    // When proxyDNS is true, this speculative connection would likely leak a
+    // DNS lookup, so we should return early to avoid that.
+    bool hasProxyFilterRegistered = false;
+    Unused << pps->GetHasProxyFilterRegistered(&hasProxyFilterRegistered);
+    if (hasProxyFilterRegistered) {
+      return NS_ERROR_FAILURE;
+    }
+  } else {
+    rv = channel->SetNotificationCallbacks(aCallbacks);
+    NS_ENSURE_SUCCESS(rv, rv);
   }
 
   nsCOMPtr<nsICancelable> cancelable;
@@ -2333,6 +2377,56 @@ nsIOService::SetSimpleURIUnknownRemoteSchemes(
   return NS_OK;
 }
 
+// Check for any address space overrides for Local Network Access Checks
+// The override prefs should be set only for tests (controlled by
+// network_lna_blocking pref).
+NS_IMETHODIMP
+nsIOService::GetOverridenIpAddressSpace(
+    nsILoadInfo::IPAddressSpace* aIpAddressSpace, const NetAddr& aAddr) {
+  nsAutoCString addrPortString;
+
+  if (!StaticPrefs::network_lna_enabled()) {
+    return NS_ERROR_FAILURE;
+  }
+
+  {
+    AutoReadLock lock(mLock);
+    if (mPublicAddressSpaceOverridesList.IsEmpty() &&
+        mPrivateAddressSpaceOverridesList.IsEmpty() &&
+        mLocalAddressSpaceOverrideList.IsEmpty()) {
+      return NS_ERROR_FAILURE;
+    }
+  }
+
+  aAddr.ToAddrPortString(addrPortString);
+  addrPortString.StripWhitespace();
+  AutoReadLock lock(mLock);
+
+  for (const auto& ipAddr : mPublicAddressSpaceOverridesList) {
+    if (addrPortString.Equals(ipAddr)) {
+      *aIpAddressSpace = nsILoadInfo::IPAddressSpace::Public;
+      return NS_OK;
+    }
+  }
+
+  for (const auto& ipAddr : mPrivateAddressSpaceOverridesList) {
+    if (addrPortString.Equals(ipAddr)) {
+      *aIpAddressSpace = nsILoadInfo::IPAddressSpace::Private;
+      return NS_OK;
+    }
+  }
+
+  for (const auto& ipAddr : mLocalAddressSpaceOverrideList) {
+    if (addrPortString.Equals(ipAddr)) {
+      *aIpAddressSpace = nsILoadInfo::IPAddressSpace::Local;
+      return NS_OK;
+    }
+  }
+
+  *aIpAddressSpace = nsILoadInfo::IPAddressSpace::Unknown;
+  return NS_ERROR_FAILURE;
+}
+
 NS_IMETHODIMP
 nsIOService::IsSimpleURIUnknownScheme(const nsACString& aScheme,
                                       bool* _retval) {
@@ -2343,6 +2437,78 @@ nsIOService::IsSimpleURIUnknownScheme(const nsACString& aScheme,
 NS_IMETHODIMP
 nsIOService::GetSimpleURIUnknownRemoteSchemes(nsTArray<nsCString>& _retval) {
   mSimpleURIUnknownSchemes.GetRemoteSchemes(_retval);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsIOService::AddEssentialDomainMapping(const nsACString& aFrom,
+                                       const nsACString& aTo) {
+  MOZ_ASSERT(NS_IsMainThread());
+  mEssentialDomainMapping.InsertOrUpdate(aFrom, aTo);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsIOService::ClearEssentialDomainMapping() {
+  MOZ_ASSERT(NS_IsMainThread());
+  mEssentialDomainMapping.Clear();
+  return NS_OK;
+}
+
+bool nsIOService::GetFallbackDomain(const nsACString& aDomain,
+                                    nsACString& aFallbackDomain) {
+  MOZ_ASSERT(NS_IsMainThread());
+  if (auto entry = mEssentialDomainMapping.Lookup(aDomain)) {
+    aFallbackDomain = entry.Data();
+    return true;
+  }
+  return false;
+}
+
+NS_IMETHODIMP
+nsIOService::ParseCacheControlHeader(const nsACString& aCacheControlHeader,
+                                     JSContext* cx,
+                                     JS::MutableHandle<JS::Value> _retval) {
+  MOZ_ASSERT(NS_IsMainThread());
+
+  mozilla::dom::HTTPCacheControlParseResult result;
+  CacheControlParser parser(aCacheControlHeader);
+
+  bool didParseValue = false;
+
+  uint32_t maxAge = 0;
+  didParseValue = parser.MaxAge(&maxAge);
+  if (didParseValue) {
+    result.mMaxAge = maxAge;
+  }
+
+  uint32_t maxStale = 0;
+  didParseValue = parser.MaxStale(&maxStale);
+  if (didParseValue) {
+    result.mMaxStale = maxStale;
+  }
+
+  uint32_t minFresh = 0;
+  didParseValue = parser.MaxStale(&minFresh);
+  if (didParseValue) {
+    result.mMinFresh = minFresh;
+  }
+
+  uint32_t staleWhileRevalidate = 0;
+  didParseValue = parser.StaleWhileRevalidate(&staleWhileRevalidate);
+  if (didParseValue) {
+    result.mStaleWhileRevalidate = staleWhileRevalidate;
+  }
+
+  result.mNoCache = parser.NoCache();
+  result.mNoStore = parser.NoStore();
+  result.mPublic = parser.Public();
+  result.mPrivate = parser.Private();
+  result.mImmutable = parser.Immutable();
+
+  if (!ToJSValue(cx, result, _retval)) {
+    return NS_ERROR_FAILURE;
+  }
   return NS_OK;
 }
 

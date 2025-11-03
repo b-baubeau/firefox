@@ -10,16 +10,15 @@
 #include "gfxUtils.h"
 #include "mozilla/Likely.h"
 #include "mozilla/PresShell.h"
-#include "mozilla/dom/MutationEventBinding.h"
-#include "mozilla/gfx/2D.h"
-#include "nsLayoutUtils.h"
-#include "nsPresContext.h"
-#include "nsNameSpaceManager.h"
-#include "nsGkAtoms.h"
-#include "nsDisplayList.h"
-#include "nsIScriptError.h"
-#include "nsContentUtils.h"
 #include "mozilla/dom/MathMLElement.h"
+#include "mozilla/gfx/2D.h"
+#include "nsContentUtils.h"
+#include "nsDisplayList.h"
+#include "nsGkAtoms.h"
+#include "nsIScriptError.h"
+#include "nsLayoutUtils.h"
+#include "nsNameSpaceManager.h"
+#include "nsPresContext.h"
 
 using namespace mozilla;
 using namespace mozilla::gfx;
@@ -706,7 +705,7 @@ nsresult nsMathMLContainerFrame::ReLayoutChildren(nsIFrame* aParentFrame) {
 // and properties such as the scriptlevel depends on those rules.
 // Hence for things to work, callers must use Append/Insert/etc wisely.
 
-nsresult nsMathMLContainerFrame::ChildListChanged(int32_t aModType) {
+nsresult nsMathMLContainerFrame::ChildListChanged() {
   // If this is an embellished frame we need to rebuild the
   // embellished hierarchy by walking-up to the parent of the
   // outermost embellished container.
@@ -728,7 +727,7 @@ void nsMathMLContainerFrame::AppendFrames(ChildListID aListID,
                                           nsFrameList&& aFrameList) {
   MOZ_ASSERT(aListID == FrameChildListID::Principal);
   mFrames.AppendFrames(this, std::move(aFrameList));
-  ChildListChanged(dom::MutationEvent_Binding::ADDITION);
+  ChildListChanged();
 }
 
 void nsMathMLContainerFrame::InsertFrames(
@@ -736,7 +735,7 @@ void nsMathMLContainerFrame::InsertFrames(
     const nsLineList::iterator* aPrevFrameLine, nsFrameList&& aFrameList) {
   MOZ_ASSERT(aListID == FrameChildListID::Principal);
   mFrames.InsertFrames(this, aPrevFrame, std::move(aFrameList));
-  ChildListChanged(dom::MutationEvent_Binding::ADDITION);
+  ChildListChanged();
 }
 
 void nsMathMLContainerFrame::RemoveFrame(DestroyContext& aContext,
@@ -744,7 +743,7 @@ void nsMathMLContainerFrame::RemoveFrame(DestroyContext& aContext,
                                          nsIFrame* aOldFrame) {
   MOZ_ASSERT(aListID == FrameChildListID::Principal);
   mFrames.DestroyFrame(aContext, aOldFrame);
-  ChildListChanged(dom::MutationEvent_Binding::REMOVAL);
+  ChildListChanged();
 }
 
 void nsMathMLContainerFrame::GatherAndStoreOverflow(ReflowOutput* aMetrics) {
@@ -1194,7 +1193,7 @@ class nsMathMLContainerFrame::RowChildFrameIterator {
     GetItalicCorrection(mReflowOutput.mBoundingMetrics, leftCorrection,
                         rightCorrection);
     if (!mChildFrame->GetPrevSibling() &&
-        mParentFrame->GetContent()->IsMathMLElement(nsGkAtoms::msqrt_)) {
+        mParentFrame->GetContent()->IsMathMLElement(nsGkAtoms::msqrt)) {
       // Remove leading correction in <msqrt> because the sqrt glyph itself is
       // there first.
       if (!mRTL) {
@@ -1335,7 +1334,7 @@ static nscoord AddInterFrameSpacingToSize(ReflowOutput& aDesiredSize,
   if (MOZ_UNLIKELY(!parentContent)) {
     return 0;
   }
-  if (parentContent->IsAnyOfMathMLElements(nsGkAtoms::math, nsGkAtoms::mtd_)) {
+  if (parentContent->IsAnyOfMathMLElements(nsGkAtoms::math, nsGkAtoms::mtd)) {
     gap = GetInterFrameSpacingFor(aFrame->StyleFont()->mMathDepth, parent,
                                   aFrame);
     // add our own italic correction

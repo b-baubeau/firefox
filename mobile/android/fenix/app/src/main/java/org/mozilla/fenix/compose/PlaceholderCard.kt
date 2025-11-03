@@ -14,22 +14,25 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
-import androidx.compose.material.Card
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.Surface
-import androidx.compose.material.Text
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
+import mozilla.components.compose.base.button.PrimaryButton
+import mozilla.components.compose.base.modifier.dashedBorder
 import org.mozilla.fenix.R
-import org.mozilla.fenix.compose.button.PrimaryButton
-import org.mozilla.fenix.compose.ext.dashedBorder
 import org.mozilla.fenix.theme.FirefoxTheme
+import mozilla.components.ui.icons.R as iconsR
 
 /**
  * Card for presenting placeholder information or CTAs.
@@ -54,7 +57,7 @@ fun PlaceholderCard(
                     dashWidth = 4.dp,
                 )
                 .then(modifier),
-            backgroundColor = FirefoxTheme.colors.layer1,
+            colors = CardDefaults.cardColors(containerColor = Color.Transparent),
         ) {
             Column(
                 Modifier
@@ -81,7 +84,7 @@ private fun PlaceholderCardPreview() {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .wrapContentHeight(),
-                            horizontalArrangement = Arrangement.Absolute.SpaceBetween,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -95,7 +98,7 @@ private fun PlaceholderCardPreview() {
                                 modifier = Modifier.size(20.dp),
                             ) {
                                 Icon(
-                                    painter = painterResource(R.drawable.mozac_ic_cross_20),
+                                    painter = painterResource(iconsR.drawable.mozac_ic_cross_20),
                                     contentDescription = stringResource(
                                         R.string.remove_home_collection_placeholder_content_description,
                                     ),

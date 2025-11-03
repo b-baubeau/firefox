@@ -43,6 +43,12 @@ layoutdebug-reflow-counts =
 layoutdebug-paged-mode =
     .label = Paged Mode
     .accesskey = g
+layoutdebug-deterministic-frame-dumping =
+    .label = Deterministic Frame Dumping
+    .accesskey = D
+layoutdebug-anonymous-subtree-dumping =
+    .label = Anonymous Subtree Dumping
+    .accesskey = A
 
 ## Dump Menu
 
@@ -67,6 +73,9 @@ layoutdebug-dump-views =
 layoutdebug-dump-counter-manager =
     .label = CSS Counters
     .accesskey = n
+layoutdebug-dump-retained-display-list =
+    .label = Retained Display List
+    .accesskey = L
 layoutdebug-dump-style-sheets =
     .label = Style Sheets
     .accesskey = S

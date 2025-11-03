@@ -180,7 +180,8 @@ class RemoteAccessible : public Accessible, public HyperTextAccessibleBase {
   // Methods that potentially access a cache.
 
   virtual ENameValueFlag Name(nsString& aName) const override;
-  virtual void Description(nsString& aDescription) const override;
+  virtual EDescriptionValueFlag Description(
+      nsString& aDescription) const override;
   virtual void Value(nsString& aValue) const override;
 
   virtual double CurValue() const override;
@@ -205,11 +206,11 @@ class RemoteAccessible : public Accessible, public HyperTextAccessibleBase {
 
   virtual nsAtom* TagName() const override;
 
-  virtual already_AddRefed<nsAtom> InputType() const override;
-
   virtual already_AddRefed<nsAtom> DisplayStyle() const override;
 
   virtual float Opacity() const override;
+
+  virtual WritingMode GetWritingMode() const override;
 
   virtual void LiveRegionAttributes(nsAString* aLive, nsAString* aRelevant,
                                     Maybe<bool>* aAtomic,
@@ -231,6 +232,9 @@ class RemoteAccessible : public Accessible, public HyperTextAccessibleBase {
       int32_t aSelectionNum) override;
 
   virtual Maybe<int32_t> GetIntARIAAttr(nsAtom* aAttrName) const override;
+
+  virtual bool GetStringARIAAttr(nsAtom* aAttrName,
+                                 nsAString& aAttrValue) const override;
 
   virtual void Language(nsAString& aLocale) override;
 
@@ -276,7 +280,6 @@ class RemoteAccessible : public Accessible, public HyperTextAccessibleBase {
 
   virtual void TakeFocus() const override;
   virtual void ScrollTo(uint32_t aHow) const override;
-  virtual void SetCaretOffset(int32_t aOffset) override;
 
   /**
    * Allow the platform to store a pointers worth of data on us.
@@ -357,7 +360,7 @@ class RemoteAccessible : public Accessible, public HyperTextAccessibleBase {
   Maybe<const nsTArray<int32_t>&> GetCachedTextLines();
   nsRect GetCachedCharRect(int32_t aOffset);
   RefPtr<const AccAttributes> GetCachedTextAttributes();
-  RefPtr<const AccAttributes> GetCachedARIAAttributes() const;
+  const AccAttributes* GetCachedARIAAttributes() const;
 
   nsString GetCachedHTMLNameAttribute() const;
 
@@ -389,6 +392,9 @@ class RemoteAccessible : public Accessible, public HyperTextAccessibleBase {
   virtual void ScrollSubstringToPoint(int32_t aStartOffset, int32_t aEndOffset,
                                       uint32_t aCoordinateType, int32_t aX,
                                       int32_t aY) override;
+
+  virtual std::pair<mozilla::LayoutDeviceIntRect, nsIWidget*> GetCaretRect()
+      override;
 
   /**
    * Invalidate cached HyperText offsets. This should be called whenever a

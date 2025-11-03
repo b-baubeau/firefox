@@ -10,6 +10,10 @@ pdfjs.jar:
  content/web/standard_fonts/	(content/web/standard_fonts/*)
  content/web/images/	(content/web/images/annotation-*.svg)
  content/web/images/loading-icon.gif	(content/web/images/loading-icon.gif)
+ content/web/wasm/openjpeg.wasm (content/web/wasm/openjpeg.wasm)
+ content/web/wasm/openjpeg_nowasm_fallback.js (content/web/wasm/openjpeg_nowasm_fallback.js)
+ content/web/wasm/qcms_bg.wasm (content/web/wasm/qcms_bg.wasm)
+ content/web/iccs/ (content/web/iccs/*.icc)
 #ifdef ANDROID
  content/GeckoViewPdfjsParent.sys.mjs (content/GeckoViewPdfjsParent.sys.mjs)
  content/GeckoViewPdfjsChild.sys.mjs (content/GeckoViewPdfjsChild.sys.mjs)
@@ -34,4 +38,5 @@ pdfjs.jar:
  content/web/images/	(content/web/images/altText*.svg)
  content/web/images/	(content/web/images/editor-toolbar-*.svg)
  content/web/images/	(content/web/images/messageBar_*.svg)
+ content/web/images/	(content/web/images/comment-*.svg)
 #endif

@@ -11,18 +11,17 @@
 #ifndef nsMenuPopupFrame_h__
 #define nsMenuPopupFrame_h__
 
+#include "Units.h"
 #include "mozilla/Attributes.h"
-#include "mozilla/gfx/Types.h"
 #include "mozilla/StaticPrefs_ui.h"
 #include "mozilla/TimeStamp.h"
+#include "mozilla/gfx/Types.h"
 #include "nsAtom.h"
+#include "nsBlockFrame.h"
 #include "nsCOMPtr.h"
+#include "nsExpirationState.h"
 #include "nsIDOMEventListener.h"
 #include "nsXULPopupManager.h"
-
-#include "nsBlockFrame.h"
-
-#include "Units.h"
 
 class nsIWidget;
 
@@ -46,21 +45,21 @@ enum ConsumeOutsideClicksResult {
   ConsumeOutsideClicks_Never = 2  // Never consume clicks
 };
 
-// How a popup may be flipped. Flipping to the outside edge is like how
-// a submenu would work. The entire popup is flipped to the opposite side
-// of the anchor.
-enum FlipStyle {
-  FlipStyle_None = 0,
-  FlipStyle_Outside = 1,
-  FlipStyle_Inside = 2
+// How a popup may be flipped. Flipping to the outside edge is like how a
+// submenu would work. The entire popup is flipped to the opposite side of the
+// anchor.
+enum class FlipStyle {
+  None = 0,
+  Outside = 1,
+  Inside = 2,
 };
 
 // Values for the flip attribute
-enum FlipType {
-  FlipType_Default = 0,
-  FlipType_None = 1,  // don't try to flip or translate to stay onscreen
-  FlipType_Both = 2,  // flip in both directions
-  FlipType_Slide = 3  // allow the arrow to "slide" instead of resizing
+enum class FlipType {
+  Default = 0,
+  None = 1,   // don't try to flip or translate to stay onscreen
+  Both = 2,   // flip in both directions
+  Slide = 3,  // allow the arrow to "slide" instead of resizing
 };
 
 enum class MenuPopupAnchorType : uint8_t {
@@ -181,11 +180,13 @@ class nsMenuPopupFrame final : public nsBlockFrame {
     Opacity,
     Shadow,
     Transform,
+    MicaBackdrop,
   };
   using WidgetStyleFlags = mozilla::EnumSet<WidgetStyle>;
   static constexpr WidgetStyleFlags AllWidgetStyleFlags() {
     return {WidgetStyle::ColorScheme, WidgetStyle::InputRegion,
-            WidgetStyle::Opacity, WidgetStyle::Shadow, WidgetStyle::Transform};
+            WidgetStyle::Opacity,     WidgetStyle::Shadow,
+            WidgetStyle::Transform,   WidgetStyle::MicaBackdrop};
   }
   void PropagateStyleToWidget(WidgetStyleFlags = AllWidgetStyleFlags()) const;
 
@@ -194,15 +195,18 @@ class nsMenuPopupFrame final : public nsBlockFrame {
             nsIFrame* aPrevInFlow) override;
 
   nsresult AttributeChanged(int32_t aNameSpaceID, nsAtom* aAttribute,
-                            int32_t aModType) override;
+                            AttrModType aModType) override;
 
   // FIXME: This shouldn't run script (this can end up calling HidePopup).
   MOZ_CAN_RUN_SCRIPT_BOUNDARY void Destroy(DestroyContext&) override;
 
   bool HasRemoteContent() const;
 
-  // Whether we should create a widget on Init().
-  bool ShouldCreateWidgetUpfront() const;
+  // Whether this is a drag popup to show drag feedback.
+  bool IsDragPopup() const;
+
+  // Whether we should have a widget even when we're not shown.
+  bool ShouldHaveWidgetWhenHidden() const;
 
   // Whether we should expand the menu to take the size of the parent menulist.
   bool ShouldExpandToInflowParentOrAnchor() const;
@@ -537,11 +541,25 @@ class nsMenuPopupFrame final : public nsBlockFrame {
   const nsRect& GetUntransformedAnchorRect() const {
     return mUntransformedAnchorRect;
   }
-  int GetPopupAlignment() const { return mPopupAlignment; }
-  int GetPopupAnchor() const { return mPopupAnchor; }
+  int8_t GetUntransformedPopupAlignment() const {
+    return mUntransformedPopupAlignment;
+  }
+  int8_t GetUntransformedPopupAnchor() const {
+    return mUntransformedPopupAnchor;
+  }
+
+  int8_t GetPopupAlignment() const { return mPopupAlignment; }
+  int8_t GetPopupAnchor() const { return mPopupAnchor; }
   FlipType GetFlipType() const { return mFlip; }
 
-  void WidgetPositionOrSizeDidChange();
+  uint64_t GetAPZFocusSequenceNumber() const { return mAPZFocusSequenceNumber; }
+
+  void UpdateAPZFocusSequenceNumber(uint64_t aNewNumber) {
+    mAPZFocusSequenceNumber = aNewNumber;
+  }
+
+  void DestroyWidgetIfNeeded();
+  nsExpirationState* GetExpirationState() { return &mExpirationState; }
 
  protected:
   nsString mIncrementalString;  // for incremental typing navigation
@@ -589,15 +607,21 @@ class nsMenuPopupFrame final : public nsBlockFrame {
   // position of our widget didn't change.
   mozilla::LayoutDeviceIntPoint mLastClientOffset;
 
+  // The focus sequence number of the last processed input event
+  uint64_t mAPZFocusSequenceNumber = 0;
+
   PopupType mPopupType = PopupType::Panel;  // type of popup
   nsPopupState mPopupState = ePopupClosed;  // open state of the popup
 
   // popup alignment relative to the anchor node
+  // The untransformed variants are needed for Wayland
+  int8_t mUntransformedPopupAlignment = POPUPALIGNMENT_NONE;
+  int8_t mUntransformedPopupAnchor = POPUPALIGNMENT_NONE;
   int8_t mPopupAlignment = POPUPALIGNMENT_NONE;
   int8_t mPopupAnchor = POPUPALIGNMENT_NONE;
   int8_t mPosition = POPUPPOSITION_UNKNOWN;
 
-  FlipType mFlip = FlipType_Default;  // Whether to flip
+  FlipType mFlip = FlipType::Default;  // Whether to flip
 
   // Whether we were moved by the move-to-rect Wayland callback. In that case,
   // we stop updating the anchor so that we can end up with a stable position.
@@ -640,8 +664,9 @@ class nsMenuPopupFrame final : public nsBlockFrame {
 
   nsRect mOverrideConstraintRect;
 
-  static mozilla::TimeStamp sLastKeyTime;
+  nsExpirationState mExpirationState;
 
+  static mozilla::TimeStamp sLastKeyTime;
 };  // class nsMenuPopupFrame
 
 #endif

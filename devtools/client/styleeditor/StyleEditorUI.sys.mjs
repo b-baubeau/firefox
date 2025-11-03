@@ -277,7 +277,7 @@ export class StyleEditorUI extends EventEmitter {
         if (!this.selectedEditor) {
           return;
         }
-
+        this.#prettyPrintButton.classList.add("pretty");
         this.selectedEditor.prettifySourceText();
       },
       eventListenersConfig
@@ -650,31 +650,60 @@ export class StyleEditorUI extends EventEmitter {
   }
 
   #getInlineStyleSheetsCount() {
-    return this.editors.filter(editor => !editor.styleSheet.href).length;
+    let count = 0;
+    for (const editor of this.editors) {
+      if (!editor.styleSheet.href && !editor.styleSheet.constructed) {
+        count++;
+      }
+    }
+    return count;
   }
 
   #getNewStyleSheetsCount() {
-    return this.editors.filter(editor => editor.isNew).length;
+    let count = 0;
+    for (const editor of this.editors) {
+      if (editor.isNew) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  #getConstructedSheetsCount() {
+    let count = 0;
+    for (const editor of this.editors) {
+      if (editor.styleSheet.constructed) {
+        count++;
+      }
+    }
+    return count;
   }
 
   /**
-   * Finds the index to be shown in the Style Editor for inline or
-   * user-created style sheets, returns undefined if not of either type.
+   * Finds the index to be shown in the Style Editor for inline, constructed or
+   * user-created style sheets, returns undefined if not any of those.
    *
-   * @param {StyleSheet}  styleSheet
+   * @param {StyleSheet} styleSheet
    *        Object representing stylesheet
-   * @return {(Number|undefined)}
-   *         Optional Integer representing the index of the current stylesheet
-   *         among all stylesheets of its type (inline or user-created)
+   * @return {Number}
+   *         1-based Integer representing the index of the current stylesheet
+   *         among all stylesheets of its type (inline, constructed or user-created).
+   *         Defaults to 0 when non-applicable (e.g. for stylesheet with href)
    */
   #getNextFriendlyIndex(styleSheet) {
     if (styleSheet.href) {
-      return undefined;
+      return 0;
     }
 
-    return styleSheet.isNew
-      ? this.#getNewStyleSheetsCount()
-      : this.#getInlineStyleSheetsCount();
+    if (styleSheet.isNew) {
+      return this.#getNewStyleSheetsCount() + 1;
+    }
+
+    if (styleSheet.constructed) {
+      return this.#getConstructedSheetsCount() + 1;
+    }
+
+    return this.#getInlineStyleSheetsCount() + 1;
   }
 
   /**
@@ -905,7 +934,7 @@ export class StyleEditorUI extends EventEmitter {
 
     const isSystem = !!editor.styleSheet.system;
     if (isSystem) {
-      summary.classList.add("stylesheet-system");
+      summary.classList.add("stylesheet-readonly");
     }
 
     this.#nav.appendChild(summary);
@@ -1315,23 +1344,40 @@ export class StyleEditorUI extends EventEmitter {
 
   /**
    * Update the pretty print button.
-   * The button will be disabled if the selected file is an original file.
+   * The button will be disabled if:
+   * - the selected file is read-only
+   * - OR the selected file is an original file
    */
   #updatePrettyPrintButton() {
-    const disable =
-      !this.selectedEditor || !!this.selectedEditor.styleSheet.isOriginalSource;
+    const isReadOnly = !!this.selectedEditor?.sourceEditor?.config?.readOnly;
+    const isOriginalSource =
+      !!this.selectedEditor?.styleSheet?.isOriginalSource;
+
+    const disable = !this.selectedEditor || isOriginalSource || isReadOnly;
 
     // Only update the button if its state needs it
     if (disable !== this.#prettyPrintButton.hasAttribute("disabled")) {
       this.#prettyPrintButton.toggleAttribute("disabled");
-      const l10nString = disable
-        ? "styleeditor-pretty-print-button-disabled"
-        : "styleeditor-pretty-print-button";
-      this.#window.document.l10n.setAttributes(
-        this.#prettyPrintButton,
-        l10nString
-      );
     }
+    this.#prettyPrintButton.classList.toggle(
+      "pretty",
+      this.selectedEditor?.isPrettyPrinted || false
+    );
+    let l10nString;
+    if (disable) {
+      if (isReadOnly) {
+        l10nString = "styleeditor-pretty-print-button-disabled-read-only";
+      } else if (isOriginalSource) {
+        l10nString = "styleeditor-pretty-print-button-disabled";
+      }
+    } else {
+      l10nString = "styleeditor-pretty-print-button";
+    }
+
+    this.#window.document.l10n.setAttributes(
+      this.#prettyPrintButton,
+      l10nString
+    );
   }
 
   /**
@@ -1612,7 +1658,14 @@ export class StyleEditorUI extends EventEmitter {
         continue;
       }
 
-      if (resource.name === "will-navigate") {
+      if (
+        resource.name === "will-navigate" &&
+        // When selecting a document in the Browser Toolbox iframe picker, we're getting
+        // a will-navigate event. In such case, we don't want to clear the list (see Bug 1981937)
+        (!this.#commands.targetCommand.descriptorFront
+          .isBrowserProcessDescriptor ||
+          !resource.isFrameSwitching)
+      ) {
         this.#startLoadingStyleSheets();
         this.#clear();
       } else if (resource.name === "dom-complete") {

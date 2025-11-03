@@ -9,11 +9,12 @@
 
 #include "mozilla/RefPtr.h"
 #include "mozilla/WeakPtr.h"
+#include "mozilla/dom/Document.h"
 #include "mozilla/dom/PWindowGlobalChild.h"
+#include "mozilla/dom/WindowGlobalActor.h"
+#include "mozilla/dom/WindowProxyHolder.h"
 #include "nsRefPtrHashtable.h"
 #include "nsWrapperCache.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/WindowGlobalActor.h"
 
 class nsGlobalWindowInner;
 class nsDocShell;
@@ -53,6 +54,8 @@ class WindowGlobalChild final : public WindowGlobalActor,
   dom::WindowContext* WindowContext() const { return mWindowContext; }
   nsGlobalWindowInner* GetWindowGlobal() const { return mWindowGlobal; }
 
+  Nullable<WindowProxyHolder> GetContentWindow();
+
   // Has this actor been shut down
   bool IsClosed() { return !CanSend(); }
   void Destroy();
@@ -79,6 +82,9 @@ class WindowGlobalChild final : public WindowGlobalActor,
   int64_t BeforeUnloadListeners() { return mBeforeUnloadListeners; }
   void BeforeUnloadAdded();
   void BeforeUnloadRemoved();
+
+  void NavigateAdded();
+  void NavigateRemoved();
 
   bool IsCurrentGlobal();
 
@@ -156,8 +162,9 @@ class WindowGlobalChild final : public WindowGlobalActor,
 
   // IPC messages
   mozilla::ipc::IPCResult RecvRawMessage(
-      const JSActorMessageMeta& aMeta, const Maybe<ClonedMessageData>& aData,
-      const Maybe<ClonedMessageData>& aStack);
+      const JSActorMessageMeta& aMeta,
+      const UniquePtr<ClonedMessageData>& aData,
+      const UniquePtr<ClonedMessageData>& aStack);
 
   MOZ_CAN_RUN_SCRIPT_BOUNDARY
   mozilla::ipc::IPCResult RecvMakeFrameLocal(
@@ -198,8 +205,9 @@ class WindowGlobalChild final : public WindowGlobalActor,
   mozilla::ipc::IPCResult RecvNotifyPermissionChange(const nsCString& aType,
                                                      uint32_t aPermission);
 
-  mozilla::ipc::IPCResult RecvNavigateForIdentityCredentialDiscovery(
-      const nsCString& aURI, const IdentityLoginTargetType& aType);
+  // TODO: Use MOZ_CAN_RUN_SCRIPT when it gains IPDL support (bug 1539864)
+  MOZ_CAN_RUN_SCRIPT_BOUNDARY mozilla::ipc::IPCResult RecvProcessCloseRequest(
+      const MaybeDiscarded<dom::BrowsingContext>& aFrameContext);
 
   virtual void ActorDestroy(ActorDestroyReason aWhy) override;
 

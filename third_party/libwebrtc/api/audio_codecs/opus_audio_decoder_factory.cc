@@ -34,7 +34,8 @@ struct NotAdvertised {
   static std::optional<Config> SdpToConfig(const SdpAudioFormat& audio_format) {
     return T::SdpToConfig(audio_format);
   }
-  static void AppendSupportedDecoders(std::vector<AudioCodecSpec>* specs) {
+  static void AppendSupportedDecoders(
+      std::vector<AudioCodecSpec>* /* specs */) {
     // Don't advertise support for anything.
   }
   static std::unique_ptr<AudioDecoder> MakeAudioDecoder(
@@ -46,7 +47,7 @@ struct NotAdvertised {
 
 }  // namespace
 
-rtc::scoped_refptr<AudioDecoderFactory> CreateOpusAudioDecoderFactory() {
+scoped_refptr<AudioDecoderFactory> CreateOpusAudioDecoderFactory() {
   return CreateAudioDecoderFactory<
       AudioDecoderOpus, NotAdvertised<AudioDecoderMultiChannelOpus>>();
 }

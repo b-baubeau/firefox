@@ -9,15 +9,18 @@ const TOP_PAGE = DOMAIN + PATH + "empty_file.html";
 
 async function test_sidebar_hidden_on_popup() {
   await SpecialPowers.pushPrefEnv({
-    set: [["sidebar.verticalTabs", true]],
+    set: [[VERTICAL_TABS_PREF, true]],
   });
+  await waitForTabstripOrientation("vertical");
   const win = await BrowserTestUtils.openNewBrowserWindow();
   const { document } = win;
 
   const sidebar = document.getElementById("sidebar-main");
-  await BrowserTestUtils.waitForCondition(
-    () => BrowserTestUtils.isVisible(sidebar),
-    "Sidebar is visible"
+  info("Waiting for sidebar to be visible");
+  await BrowserTestUtils.waitForMutationCondition(
+    sidebar,
+    { attributes: true, attributeFilter: ["hidden"] },
+    () => BrowserTestUtils.isVisible(sidebar)
   );
   is(sidebar.hidden, false, "Sidebar is shown initially");
 
@@ -46,6 +49,12 @@ async function test_sidebar_hidden_on_popup() {
     ),
     "All View > Sidebar menu items are disabled on popup"
   );
+
+  // Try to show the sidebar launcher using the keyboard shortcut
+  popup.document.getElementById("toggleSidebarKb").doCommand();
+  // Give popup window a chance to display the sidebar (which it shouldn't).
+  await new Promise(resolve => ChromeUtils.idleDispatch(resolve));
+  ok(popupSidebar.hidden, "Sidebar is still hidden on popup window");
 
   // Bug 1925451 - Check that vertical tabs are visible in new window after opening popup
   await BrowserTestUtils.closeWindow(popup);

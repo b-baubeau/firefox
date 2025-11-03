@@ -36,6 +36,10 @@
     "webpack-cli": "5.1.4",
     "yamscripts": "0.1.0"
   },
+  "overrides": {
+    "globals": "13.24.0",
+    "cheerio": "1.0.0-rc.12"
+  },
   "engines": {
     "firefox": ">=122.0 <=*",
     "//": "when changing node versions, also edit .nvmrc",
@@ -68,6 +72,7 @@
     "lint:stylelint": "(cd $npm_package_config_mc_root && ./mach lint -l stylelint $npm_package_config_asrouter_path)",
     "test": "npm run testmc",
     "tdd": "npm run tddmc",
+    "try": "node ./bin/try-runner.js",
     "fix": "npm-run-all fix:*",
     "fix:eslint": "npm run lint:eslint -- --fix",
     "fix:stylelint": "npm run lint:stylelint -- --fix",

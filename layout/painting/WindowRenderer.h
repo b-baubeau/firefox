@@ -7,13 +7,13 @@
 #ifndef MOZILLA_PAINTING_WINDOWRENDERER_H
 #define MOZILLA_PAINTING_WINDOWRENDERER_H
 
-#include "mozilla/webrender/webrender_ffi.h"
-#include "mozilla/layers/LayersTypes.h"
-#include "mozilla/dom/Animation.h"  // for Animation
-#include "mozilla/layers/ScrollableLayerGuid.h"  // for ScrollableLayerGuid, ScrollableLayerGuid::ViewID
-#include "mozilla/ScrollPositionUpdate.h"  // for ScrollPositionUpdate
-#include "nsRefPtrHashtable.h"             // for nsRefPtrHashtable
 #include "gfxContext.h"
+#include "mozilla/ScrollPositionUpdate.h"  // for ScrollPositionUpdate
+#include "mozilla/dom/Animation.h"         // for Animation
+#include "mozilla/layers/LayersTypes.h"
+#include "mozilla/layers/ScrollableLayerGuid.h"  // for ScrollableLayerGuid, ScrollableLayerGuid::ViewID
+#include "mozilla/webrender/webrender_ffi.h"
+#include "nsRefPtrHashtable.h"  // for nsRefPtrHashtable
 
 namespace mozilla {
 namespace layers {
@@ -243,7 +243,7 @@ class FallbackRenderer : public WindowRenderer {
  public:
   FallbackRenderer* AsFallback() override { return this; }
 
-  void SetTarget(gfxContext* aContext, layers::BufferMode aDoubleBuffering);
+  void SetTarget(gfxContext* aContext);
 
   bool BeginTransaction(const nsCString& aURL = nsCString()) override;
 
@@ -255,7 +255,7 @@ class FallbackRenderer : public WindowRenderer {
     return layers::LayersBackend::LAYERS_NONE;
   }
 
-  virtual void GetBackendName(nsAString& name) override {
+  void GetBackendName(nsAString& name) override {
     name.AssignLiteral("Fallback");
   }
 
@@ -266,8 +266,7 @@ class FallbackRenderer : public WindowRenderer {
                               int32_t aAppUnitsPerDevPixel,
                               EndTransactionFlags aFlags);
 
-  gfxContext* mTarget;
-  layers::BufferMode mBufferMode;
+  gfxContext* mTarget = nullptr;
 };
 
 }  // namespace mozilla

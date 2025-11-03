@@ -18,7 +18,7 @@ import mozilla.components.feature.readerview.ReaderViewFeature.Companion.READER_
 import mozilla.components.feature.readerview.ReaderViewFeature.Companion.READER_VIEW_EXTENSION_URL
 import mozilla.components.lib.state.Middleware
 import mozilla.components.lib.state.MiddlewareContext
-import mozilla.components.support.webextensions.WebExtensionController
+import mozilla.components.support.webextensions.BuiltInWebExtensionController
 
 /**
  * [Middleware] implementation for translating [BrowserAction]s to
@@ -28,7 +28,7 @@ import mozilla.components.support.webextensions.WebExtensionController
 class ReaderViewMiddleware : Middleware<BrowserState, BrowserAction> {
 
     @VisibleForTesting
-    internal var extensionController = WebExtensionController(
+    internal var extensionController = BuiltInWebExtensionController(
         READER_VIEW_EXTENSION_ID,
         READER_VIEW_EXTENSION_URL,
         READER_VIEW_CONTENT_PORT,
@@ -76,6 +76,10 @@ class ReaderViewMiddleware : Middleware<BrowserState, BrowserAction> {
                 // https://bugzilla.mozilla.org/show_bug.cgi?id=1550144
                 // https://bugzilla.mozilla.org/show_bug.cgi?id=1322304
                 // https://github.com/mozilla-mobile/android-components/issues/2879
+                // Update: Aug-2025
+                // Change made to UpdateUrlAction so when the source page (not viewed in reader
+                // mode) has the same url, we clear the reader mode status on url update.
+                // https://bugzilla.mozilla.org/show_bug.cgi?id=1970308
                 val tab = context.state.findTab(action.sessionId)
                 if (isReaderUrl(tab, action.url)) {
                     val urlReplaced = tab?.readerState?.activeUrl?.let { activeUrl ->
@@ -85,12 +89,10 @@ class ReaderViewMiddleware : Middleware<BrowserState, BrowserAction> {
                     context.dispatch(ReaderAction.UpdateReaderActiveAction(action.sessionId, true))
                     !urlReplaced
                 } else {
-                    if (action.url != tab?.readerState?.activeUrl) {
-                        context.dispatch(ReaderAction.UpdateReaderActiveAction(action.sessionId, false))
-                        context.dispatch(ReaderAction.UpdateReaderableAction(action.sessionId, false))
-                        context.dispatch(ReaderAction.UpdateReaderableCheckRequiredAction(action.sessionId, true))
-                        context.dispatch(ReaderAction.ClearReaderActiveUrlAction(action.sessionId))
-                    }
+                    context.dispatch(ReaderAction.UpdateReaderActiveAction(action.sessionId, false))
+                    context.dispatch(ReaderAction.UpdateReaderableAction(action.sessionId, false))
+                    context.dispatch(ReaderAction.UpdateReaderableCheckRequiredAction(action.sessionId, true))
+                    context.dispatch(ReaderAction.ClearReaderActiveUrlAction(action.sessionId))
                     true
                 }
             }

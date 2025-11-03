@@ -23,8 +23,6 @@
 #  include "jit/arm/MacroAssembler-arm.h"
 #elif defined(JS_CODEGEN_ARM64)
 #  include "jit/arm64/MacroAssembler-arm64.h"
-#elif defined(JS_CODEGEN_MIPS32)
-#  include "jit/mips32/MacroAssembler-mips32.h"
 #elif defined(JS_CODEGEN_MIPS64)
 #  include "jit/mips64/MacroAssembler-mips64.h"
 #elif defined(JS_CODEGEN_LOONG64)
@@ -99,9 +97,8 @@
 //   }
 //   ////}}} check_macroassembler_style
 
-#define ALL_ARCH mips32, mips64, arm, arm64, x86, x64, loong64, riscv64, wasm32
-#define ALL_SHARED_ARCH \
-  arm, arm64, loong64, riscv64, x86_shared, mips_shared, wasm32
+#define ALL_ARCH mips64, arm, arm64, x86, x64, loong64, riscv64, wasm32
+#define ALL_SHARED_ARCH arm, arm64, loong64, mips64, riscv64, x86_shared, wasm32
 
 // * How this macro works:
 //
@@ -144,9 +141,7 @@
 #define DEFINED_ON_x86_shared
 #define DEFINED_ON_arm
 #define DEFINED_ON_arm64
-#define DEFINED_ON_mips32
 #define DEFINED_ON_mips64
-#define DEFINED_ON_mips_shared
 #define DEFINED_ON_loong64
 #define DEFINED_ON_riscv64
 #define DEFINED_ON_wasm32
@@ -169,16 +164,9 @@
 #elif defined(JS_CODEGEN_ARM64)
 #  undef DEFINED_ON_arm64
 #  define DEFINED_ON_arm64 define
-#elif defined(JS_CODEGEN_MIPS32)
-#  undef DEFINED_ON_mips32
-#  define DEFINED_ON_mips32 define
-#  undef DEFINED_ON_mips_shared
-#  define DEFINED_ON_mips_shared define
 #elif defined(JS_CODEGEN_MIPS64)
 #  undef DEFINED_ON_mips64
 #  define DEFINED_ON_mips64 define
-#  undef DEFINED_ON_mips_shared
-#  define DEFINED_ON_mips_shared define
 #elif defined(JS_CODEGEN_LOONG64)
 #  undef DEFINED_ON_loong64
 #  define DEFINED_ON_loong64 define
@@ -225,8 +213,6 @@
 #define PER_SHARED_ARCH DEFINED_ON(ALL_SHARED_ARCH)
 #define OOL_IN_HEADER
 
-class JSLinearString;
-
 namespace JS {
 struct ExpandoAndGeneration;
 }
@@ -253,6 +239,7 @@ enum class Trap;
 namespace jit {
 
 // Defined in JitFrames.h
+class FrameDescriptor;
 enum class ExitFrameType : uint8_t;
 
 class AutoSaveLiveRegisters;
@@ -372,7 +359,9 @@ class MacroAssembler : public MacroAssemblerSpecific {
   CompileRuntime* maybeRuntime_ = nullptr;
 
   // Information about the current Realm. This is nullptr for Wasm compilations
-  // and when compiling JitRuntime trampolines.
+  // and when compiling runtime-wide jitcode that will live in the Atom zone:
+  // for example, trampolines, the baseline interpreter, and (if
+  // self_hosted_cache is enabled) self-hosted baseline code.
   CompileRealm* maybeRealm_ = nullptr;
 
   // Labels for handling exceptions and failures.
@@ -397,9 +386,10 @@ class MacroAssembler : public MacroAssemblerSpecific {
   size_t instructionsSize() const { return size(); }
 
   CompileRealm* realm() const {
-    MOZ_ASSERT(maybeRealm_);
-    return maybeRealm_;
+    MOZ_ASSERT(maybeRealm());
+    return maybeRealm();
   }
+  CompileRealm* maybeRealm() const { return maybeRealm_; }
   CompileRuntime* runtime() const {
     MOZ_ASSERT(maybeRuntime_);
     return maybeRuntime_;
@@ -525,13 +515,9 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // layout.
 
   // The size of the area used by PushRegsInMask.
-  static size_t PushRegsInMaskSizeInBytes(LiveRegisterSet set)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+  static size_t PushRegsInMaskSizeInBytes(LiveRegisterSet set) PER_SHARED_ARCH;
 
-  void PushRegsInMask(LiveRegisterSet set)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+  void PushRegsInMask(LiveRegisterSet set) PER_SHARED_ARCH;
   void PushRegsInMask(LiveGeneralRegisterSet set);
 
   // Like PushRegsInMask, but instead of pushing the registers, store them to
@@ -541,15 +527,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // PushRegsInMaskSizeInBytes for this |set|.  In other words, |dest.base|
   // must point to either the lowest address in the save area, or some address
   // below that.
-  void storeRegsInMask(LiveRegisterSet set, Address dest, Register scratch)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+  void storeRegsInMask(LiveRegisterSet set, Address dest,
+                       Register scratch) PER_SHARED_ARCH;
 
   void PopRegsInMask(LiveRegisterSet set);
   void PopRegsInMask(LiveGeneralRegisterSet set);
-  void PopRegsInMaskIgnore(LiveRegisterSet set, LiveRegisterSet ignore)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+  void PopRegsInMaskIgnore(LiveRegisterSet set,
+                           LiveRegisterSet ignore) PER_SHARED_ARCH;
 
   // ===============================================================
   // Stack manipulation functions -- single registers/values.
@@ -577,6 +561,8 @@ class MacroAssembler : public MacroAssemblerSpecific {
   inline CodeOffset PushWithPatch(ImmWord word);
   inline CodeOffset PushWithPatch(ImmPtr imm);
 
+  using MacroAssemblerSpecific::push;
+
   void Pop(const Operand op) DEFINED_ON(x86_shared);
   void Pop(Register reg) PER_SHARED_ARCH;
   void Pop(FloatRegister t) PER_SHARED_ARCH;
@@ -584,7 +570,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void Pop(const Register64 reg);
   void PopFlags() DEFINED_ON(x86_shared);
   void PopStackPtr()
-      DEFINED_ON(arm, mips_shared, x86_shared, loong64, riscv64, wasm32);
+      DEFINED_ON(arm, mips64, x86_shared, loong64, riscv64, wasm32);
 
   // Move the stack pointer based on the requested amount.
   void adjustStack(int amount);
@@ -592,11 +578,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
   // Move the stack pointer to the specified position. It assumes the SP
   // register is not valid -- it uses FP to set the position.
-  void freeStackTo(uint32_t framePushed)
-      DEFINED_ON(x86_shared, arm, arm64, loong64, mips64, riscv64);
-
-  // Warning: This method does not update the framePushed() counter.
-  void freeStack(Register amount);
+  void freeStackTo(uint32_t framePushed) PER_SHARED_ARCH;
 
  private:
   // ===============================================================
@@ -646,9 +628,9 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
   // These do not adjust framePushed().
   void pushReturnAddress()
-      DEFINED_ON(mips_shared, arm, arm64, loong64, riscv64, wasm32);
+      DEFINED_ON(mips64, arm, arm64, loong64, riscv64, wasm32);
   void popReturnAddress()
-      DEFINED_ON(mips_shared, arm, arm64, loong64, riscv64, wasm32);
+      DEFINED_ON(mips64, arm, arm64, loong64, riscv64, wasm32);
 
   // Useful for dealing with two-valued returns.
   void moveRegPair(Register src0, Register src1, Register dst0, Register dst1,
@@ -667,7 +649,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   CodeOffset farJumpWithPatch() PER_SHARED_ARCH;
   void patchFarJump(CodeOffset farJump, uint32_t targetOffset) PER_SHARED_ARCH;
   static void patchFarJump(uint8_t* farJump, uint8_t* target)
-      DEFINED_ON(arm, arm64, x86_shared, loong64, mips_shared);
+      DEFINED_ON(arm, arm64, x86_shared, loong64, mips64, riscv64);
 
   // Emit a nop that can be patched to and from a nop and a call with int32
   // relative displacement.
@@ -685,8 +667,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // release-asserted).
   CodeOffset moveNearAddressWithPatch(Register dest) PER_ARCH;
   static void patchNearAddressMove(CodeLocationLabel loc,
-                                   CodeLocationLabel target)
-      DEFINED_ON(x86, x64, arm, arm64, loong64, riscv64, wasm32, mips_shared);
+                                   CodeLocationLabel target) PER_ARCH;
 
   // Creates a move of a patchable 32-bit value into `dest`.  On 64-bit
   // targets, the value (`n`) is extended to 64 bits using the target
@@ -694,9 +675,9 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // target behaviour is only provided for `n` in the range 0 .. 2^31-1
   // inclusive.
   CodeOffset move32WithPatch(Register dest)
-      DEFINED_ON(x86_shared, arm, arm64, loong64, mips_shared);
+      DEFINED_ON(x86_shared, arm, arm64, loong64, mips64, riscv64);
   void patchMove32(CodeOffset offset, Imm32 n)
-      DEFINED_ON(x86_shared, arm, arm64, loong64, mips_shared);
+      DEFINED_ON(x86_shared, arm, arm64, loong64, mips64, riscv64);
 
  public:
   // ===============================================================
@@ -815,6 +796,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // operations should be emitted while setting arguments.
   void passABIArg(const MoveOperand& from, ABIType type);
   inline void passABIArg(Register reg);
+  void passABIArg(Register64 reg);
   inline void passABIArg(FloatRegister reg, ABIType type);
 
   inline void callWithABI(
@@ -837,8 +819,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
  private:
   // Reinitialize the variables which have to be cleared before making a call
   // with callWithABI.
-  template <class ABIArgGeneratorT>
-  void setupABICallHelper();
+  void setupABICallHelper(ABIKind kind);
 
   // Reinitialize the variables which have to be cleared before making a call
   // with native abi.
@@ -857,6 +838,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // Restore the stack to its state before the setup function call.
   void callWithABIPost(uint32_t stackAdjust, ABIType result,
                        bool callFromWasm = false) PER_ARCH;
+
+#ifdef JS_CHECK_UNSAFE_CALL_WITH_ABI
+  // Set the JSContext::inUnsafeCallWithABI flag using InstanceReg.
+  void wasmCheckUnsafeCallWithABIPre();
+  // Check JSContext::inUnsafeCallWithABI was cleared as expected.
+  void wasmCheckUnsafeCallWithABIPost();
+#endif
 
   // Create the signature to be able to decode the arguments of a native
   // function, when calling a function within the simulator.
@@ -911,17 +899,17 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
   // The frame descriptor is the second field of all Jit frames, pushed before
   // calling the Jit function. See CommonFrameLayout::descriptor_.
-  inline void pushFrameDescriptor(FrameType type);
-  inline void PushFrameDescriptor(FrameType type);
+  inline void push(FrameDescriptor descriptor);
+  inline void Push(FrameDescriptor descriptor);
 
   // For JitFrameLayout, the descriptor also stores the number of arguments
   // passed by the caller. See MakeFrameDescriptorForJitCall.
-  inline void pushFrameDescriptorForJitCall(FrameType type, uint32_t argc);
   inline void pushFrameDescriptorForJitCall(FrameType type, Register argc,
-                                            Register scratch);
-  inline void PushFrameDescriptorForJitCall(FrameType type, uint32_t argc);
+                                            Register scratch,
+                                            bool hasInlineICScript = false);
   inline void PushFrameDescriptorForJitCall(FrameType type, Register argc,
-                                            Register scratch);
+                                            Register scratch,
+                                            bool hasInlineICScript = false);
 
   // Load the number of actual arguments from the frame's JitFrameLayout.
   inline void loadNumActualArgs(Register framePtr, Register dest);
@@ -1035,8 +1023,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // destination.
   inline void moveValue(const ConstantOrRegister& src,
                         const ValueOperand& dest);
-  void moveValue(const TypedOrValueRegister& src,
-                 const ValueOperand& dest) PER_ARCH;
+  void moveValue(const TypedOrValueRegister& src, const ValueOperand& dest);
   void moveValue(const ValueOperand& src, const ValueOperand& dest) PER_ARCH;
   void moveValue(const Value& src, const ValueOperand& dest) PER_ARCH;
 
@@ -1063,12 +1050,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
   inline void and32(Register src, Register dest) PER_SHARED_ARCH;
   inline void and32(Imm32 imm, Register dest) PER_SHARED_ARCH;
-  inline void and32(Imm32 imm, Register src, Register dest) DEFINED_ON(arm64);
+  inline void and32(Imm32 imm, Register src, Register dest) PER_SHARED_ARCH;
   inline void and32(Imm32 imm, const Address& dest) PER_SHARED_ARCH;
   inline void and32(const Address& src, Register dest) PER_SHARED_ARCH;
 
   inline void andPtr(Register src, Register dest) PER_ARCH;
   inline void andPtr(Imm32 imm, Register dest) PER_ARCH;
+  inline void andPtr(Imm32 imm, Register src, Register dest) PER_ARCH;
 
   inline void and64(Imm64 imm, Register64 dest) PER_ARCH;
   inline void or64(Imm64 imm, Register64 dest) PER_ARCH;
@@ -1076,10 +1064,12 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
   inline void or32(Register src, Register dest) PER_SHARED_ARCH;
   inline void or32(Imm32 imm, Register dest) PER_SHARED_ARCH;
+  inline void or32(Imm32 imm, Register src, Register dest) PER_SHARED_ARCH;
   inline void or32(Imm32 imm, const Address& dest) PER_SHARED_ARCH;
 
   inline void orPtr(Register src, Register dest) PER_ARCH;
   inline void orPtr(Imm32 imm, Register dest) PER_ARCH;
+  inline void orPtr(Imm32 imm, Register src, Register dest) PER_ARCH;
 
   inline void and64(Register64 src, Register64 dest) PER_ARCH;
   inline void or64(Register64 src, Register64 dest) PER_ARCH;
@@ -1087,11 +1077,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
   inline void xor32(Register src, Register dest) PER_SHARED_ARCH;
   inline void xor32(Imm32 imm, Register dest) PER_SHARED_ARCH;
+  inline void xor32(Imm32 imm, Register src, Register dest) PER_SHARED_ARCH;
   inline void xor32(Imm32 imm, const Address& dest) PER_SHARED_ARCH;
   inline void xor32(const Address& src, Register dest) PER_SHARED_ARCH;
 
   inline void xorPtr(Register src, Register dest) PER_ARCH;
   inline void xorPtr(Imm32 imm, Register dest) PER_ARCH;
+  inline void xorPtr(Imm32 imm, Register src, Register dest) PER_ARCH;
 
   inline void and64(const Operand& src, Register64 dest)
       DEFINED_ON(x64, mips64, loong64, riscv64);
@@ -1137,12 +1129,10 @@ class MacroAssembler : public MacroAssemblerSpecific {
   inline void addPtr(Imm32 imm, Register src, Register dest) DEFINED_ON(arm64);
   inline void addPtr(ImmWord imm, Register dest) PER_ARCH;
   inline void addPtr(ImmPtr imm, Register dest);
-  inline void addPtr(Imm32 imm, const Address& dest)
-      DEFINED_ON(mips_shared, arm, arm64, x86, x64, loong64, riscv64, wasm32);
+  inline void addPtr(Imm32 imm, const Address& dest) PER_ARCH;
   inline void addPtr(Imm32 imm, const AbsoluteAddress& dest)
       DEFINED_ON(x86, x64);
-  inline void addPtr(const Address& src, Register dest)
-      DEFINED_ON(mips_shared, arm, arm64, x86, x64, loong64, riscv64, wasm32);
+  inline void addPtr(const Address& src, Register dest) PER_ARCH;
 
   inline void add64(Register64 src, Register64 dest) PER_ARCH;
   inline void add64(Imm32 imm, Register64 dest) PER_ARCH;
@@ -1166,12 +1156,10 @@ class MacroAssembler : public MacroAssemblerSpecific {
   inline void sub32(Imm32 imm, Register dest) PER_SHARED_ARCH;
 
   inline void subPtr(Register src, Register dest) PER_ARCH;
-  inline void subPtr(Register src, const Address& dest)
-      DEFINED_ON(mips_shared, arm, arm64, x86, x64, loong64, riscv64, wasm32);
+  inline void subPtr(Register src, const Address& dest) PER_ARCH;
   inline void subPtr(Imm32 imm, Register dest) PER_ARCH;
-  inline void subPtr(ImmWord imm, Register dest) DEFINED_ON(x64);
-  inline void subPtr(const Address& addr, Register dest)
-      DEFINED_ON(mips_shared, arm, arm64, x86, x64, loong64, riscv64, wasm32);
+  inline void subPtr(ImmWord imm, Register dest) DEFINED_ON(x86, x64);
+  inline void subPtr(const Address& addr, Register dest) PER_ARCH;
 
   inline void sub64(Register64 src, Register64 dest) PER_ARCH;
   inline void sub64(Imm64 imm, Register64 dest) PER_ARCH;
@@ -1193,6 +1181,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
                                 Register dest) PER_ARCH;
 
   inline void mulPtr(Register rhs, Register srcDest) PER_ARCH;
+  inline void mulPtr(ImmWord rhs, Register srcDest) DEFINED_ON(x86, x64);
 
   inline void mul64(const Operand& src, const Register64& dest) DEFINED_ON(x64);
   inline void mul64(const Operand& src, const Register64& dest,
@@ -1200,7 +1189,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
       DEFINED_ON(x64, mips64, loong64, riscv64);
   inline void mul64(Imm64 imm, const Register64& dest) PER_ARCH;
   inline void mul64(Imm64 imm, const Register64& dest, const Register temp)
-      DEFINED_ON(x86, x64, arm, mips32, mips64, loong64, riscv64);
+      DEFINED_ON(x86, x64, arm, mips64, loong64, riscv64);
   inline void mul64(const Register64& src, const Register64& dest,
                     const Register temp) PER_ARCH;
   inline void mul64(const Register64& src1, const Register64& src2,
@@ -1213,15 +1202,15 @@ class MacroAssembler : public MacroAssemblerSpecific {
   inline void mulFloat32(FloatRegister src, FloatRegister dest) PER_SHARED_ARCH;
   inline void mulDouble(FloatRegister src, FloatRegister dest) PER_SHARED_ARCH;
 
-  inline void mulDoublePtr(ImmPtr imm, Register temp, FloatRegister dest)
-      DEFINED_ON(mips_shared, arm, arm64, x86, x64, loong64, riscv64, wasm32);
+  inline void mulDoublePtr(ImmPtr imm, Register temp,
+                           FloatRegister dest) PER_ARCH;
 
   // Perform an integer division, returning the integer part rounded toward
   // zero. rhs must not be zero, and the division must not overflow.
   //
   // On ARM, the chip must have hardware division instructions.
   inline void quotient32(Register rhs, Register srcDest, bool isUnsigned)
-      DEFINED_ON(mips_shared, arm, arm64, loong64, riscv64, wasm32);
+      DEFINED_ON(mips64, arm, arm64, loong64, riscv64, wasm32);
 
   inline void quotient64(Register rhs, Register srcDest, bool isUnsigned)
       DEFINED_ON(arm64, loong64, mips64, riscv64);
@@ -1235,7 +1224,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   //
   // On ARM, the chip must have hardware division instructions.
   inline void remainder32(Register rhs, Register srcDest, bool isUnsigned)
-      DEFINED_ON(mips_shared, arm, arm64, loong64, riscv64, wasm32);
+      DEFINED_ON(mips64, arm, arm64, loong64, riscv64, wasm32);
 
   inline void remainder64(Register rhs, Register srcDest, bool isUnsigned)
       DEFINED_ON(arm64, loong64, mips64, riscv64);
@@ -1253,7 +1242,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // rhs is preserved, srdDest is clobbered.
   void flexibleRemainder32(Register rhs, Register srcDest, bool isUnsigned,
                            const LiveRegisterSet& volatileLiveRegs)
-      DEFINED_ON(mips_shared, arm, arm64, x86_shared, loong64, riscv64, wasm32);
+      PER_SHARED_ARCH;
   void flexibleRemainderPtr(Register rhs, Register srcDest, bool isUnsigned,
                             const LiveRegisterSet& volatileLiveRegs) PER_ARCH;
 
@@ -1266,7 +1255,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // rhs is preserved, srdDest is clobbered.
   void flexibleQuotient32(Register rhs, Register srcDest, bool isUnsigned,
                           const LiveRegisterSet& volatileLiveRegs)
-      DEFINED_ON(mips_shared, arm, arm64, x86_shared, loong64, riscv64);
+      PER_SHARED_ARCH;
   void flexibleQuotientPtr(Register rhs, Register srcDest, bool isUnsigned,
                            const LiveRegisterSet& volatileLiveRegs) PER_ARCH;
 
@@ -1278,10 +1267,9 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // instructions on ARM (will call out to a runtime routine).
   //
   // rhs is preserved, srdDest and remOutput are clobbered.
-  void flexibleDivMod32(Register rhs, Register srcDest, Register remOutput,
-                        bool isUnsigned,
-                        const LiveRegisterSet& volatileLiveRegs)
-      DEFINED_ON(mips_shared, arm, arm64, x86_shared, loong64, riscv64, wasm32);
+  void flexibleDivMod32(
+      Register rhs, Register srcDest, Register remOutput, bool isUnsigned,
+      const LiveRegisterSet& volatileLiveRegs) PER_SHARED_ARCH;
 
   inline void divFloat32(FloatRegister src, FloatRegister dest) PER_SHARED_ARCH;
   inline void divDouble(FloatRegister src, FloatRegister dest) PER_SHARED_ARCH;
@@ -1344,6 +1332,18 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void randomDouble(Register rng, FloatRegister dest, Register64 temp0,
                     Register64 temp1);
 
+  inline void min32(Register lhs, Register rhs, Register result) PER_ARCH;
+  inline void min32(Register lhs, Imm32 rhs, Register result) PER_ARCH;
+
+  inline void max32(Register lhs, Register rhs, Register result) PER_ARCH;
+  inline void max32(Register lhs, Imm32 rhs, Register result) PER_ARCH;
+
+  inline void minPtr(Register lhs, Register rhs, Register result) PER_ARCH;
+  inline void minPtr(Register lhs, ImmWord rhs, Register result) PER_ARCH;
+
+  inline void maxPtr(Register lhs, Register rhs, Register result) PER_ARCH;
+  inline void maxPtr(Register lhs, ImmWord rhs, Register result) PER_ARCH;
+
   // srcDest = {min,max}{Float32,Double}(srcDest, other)
   // For min and max, handle NaN specially if handleNaN is true.
 
@@ -1372,15 +1372,12 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void powPtr(Register base, Register power, Register dest, Register temp1,
               Register temp2, Label* onOver);
 
+  // Inline implementation of Math.round.
+  void roundFloat32(FloatRegister src, FloatRegister dest);
+  void roundDouble(FloatRegister src, FloatRegister dest);
+
   void sameValueDouble(FloatRegister left, FloatRegister right,
                        FloatRegister temp, Register dest);
-
-  void branchIfNotRegExpPrototypeOptimizable(Register proto, Register temp,
-                                             const GlobalObject* maybeGlobal,
-                                             Label* label);
-  void branchIfNotRegExpInstanceOptimizable(Register regexp, Register temp,
-                                            const GlobalObject* maybeGlobal,
-                                            Label* label);
 
   void loadRegExpLastIndex(Register regexp, Register string, Register lastIndex,
                            Label* notFoundZeroLastIndex);
@@ -1402,14 +1399,22 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // in the range [0,31].
 
   inline void lshift32(Imm32 shift, Register srcDest) PER_SHARED_ARCH;
+  inline void lshift32(Imm32 shift, Register src,
+                       Register dest) PER_SHARED_ARCH;
   inline void rshift32(Imm32 shift, Register srcDest) PER_SHARED_ARCH;
+  inline void rshift32(Imm32 shift, Register src,
+                       Register dest) PER_SHARED_ARCH;
   inline void rshift32Arithmetic(Imm32 shift, Register srcDest) PER_SHARED_ARCH;
+  inline void rshift32Arithmetic(Imm32 shift, Register src,
+                                 Register dest) PER_SHARED_ARCH;
 
   inline void lshiftPtr(Imm32 imm, Register dest) PER_ARCH;
+  inline void lshiftPtr(Imm32 imm, Register src, Register dest) PER_ARCH;
   inline void rshiftPtr(Imm32 imm, Register dest) PER_ARCH;
-  inline void rshiftPtr(Imm32 imm, Register src, Register dest)
-      DEFINED_ON(arm64);
+  inline void rshiftPtr(Imm32 imm, Register src, Register dest) PER_ARCH;
   inline void rshiftPtrArithmetic(Imm32 imm, Register dest) PER_ARCH;
+  inline void rshiftPtrArithmetic(Imm32 imm, Register src,
+                                  Register dest) PER_ARCH;
 
   inline void lshift64(Imm32 imm, Register64 dest) PER_ARCH;
   inline void rshift64(Imm32 imm, Register64 dest) PER_ARCH;
@@ -1504,9 +1509,8 @@ class MacroAssembler : public MacroAssemblerSpecific {
                        Register dest) PER_SHARED_ARCH;
 
   template <typename T1, typename T2>
-  inline void cmp32Set(Condition cond, T1 lhs, T2 rhs, Register dest)
-      DEFINED_ON(x86_shared, arm, arm64, mips32, mips64, loong64, riscv64,
-                 wasm32);
+  inline void cmp32Set(Condition cond, T1 lhs, T2 rhs,
+                       Register dest) PER_SHARED_ARCH;
 
   inline void cmp64Set(Condition cond, Register64 lhs, Register64 rhs,
                        Register dest) PER_ARCH;
@@ -1553,11 +1557,9 @@ class MacroAssembler : public MacroAssemblerSpecific {
                        Label* label) PER_SHARED_ARCH;
 
   inline void branch32(Condition cond, const AbsoluteAddress& lhs, Register rhs,
-                       Label* label)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                       Label* label) PER_ARCH;
   inline void branch32(Condition cond, const AbsoluteAddress& lhs, Imm32 rhs,
-                       Label* label)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                       Label* label) PER_ARCH;
 
   inline void branch32(Condition cond, const BaseIndex& lhs, Register rhs,
                        Label* label) DEFINED_ON(arm, x86_shared);
@@ -1570,8 +1572,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
                        Label* label) DEFINED_ON(x86_shared);
 
   inline void branch32(Condition cond, wasm::SymbolicAddress lhs, Imm32 rhs,
-                       Label* label)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                       Label* label) PER_ARCH;
 
   // The supported condition are Equal, NotEqual, LessThan(orEqual),
   // GreaterThan(orEqual), Below(orEqual) and Above(orEqual). When a fail label
@@ -1618,23 +1619,19 @@ class MacroAssembler : public MacroAssemblerSpecific {
                         Label* label) PER_SHARED_ARCH;
 
   inline void branchPtr(Condition cond, const AbsoluteAddress& lhs,
-                        Register rhs, Label* label)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                        Register rhs, Label* label) PER_ARCH;
   inline void branchPtr(Condition cond, const AbsoluteAddress& lhs, ImmWord rhs,
-                        Label* label)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                        Label* label) PER_ARCH;
 
   inline void branchPtr(Condition cond, wasm::SymbolicAddress lhs, Register rhs,
-                        Label* label)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                        Label* label) PER_ARCH;
 
   // Given a pointer to a GC Cell, retrieve the StoreBuffer pointer from its
   // chunk header, or nullptr if it is in the tenured heap.
   void loadStoreBuffer(Register ptr, Register buffer) PER_ARCH;
 
   void branchPtrInNurseryChunk(Condition cond, Register ptr, Register temp,
-                               Label* label)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                               Label* label) PER_ARCH;
   void branchPtrInNurseryChunk(Condition cond, const Address& address,
                                Register temp, Label* label) DEFINED_ON(x86);
   void branchValueIsNurseryCell(Condition cond, const Address& address,
@@ -1652,14 +1649,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
   // Truncate a double/float32 to int32 and when it doesn't fit an int32 it will
   // jump to the failure label. This particular variant is allowed to return the
-  // value module 2**32, which isn't implemented on all architectures. E.g. the
-  // x64 variants will do this only in the int64_t range.
+  // value module 2**32, which isn't implemented on all architectures.
   inline void branchTruncateFloat32MaybeModUint32(FloatRegister src,
-                                                  Register dest, Label* fail)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                                                  Register dest,
+                                                  Label* fail) PER_ARCH;
   inline void branchTruncateDoubleMaybeModUint32(FloatRegister src,
-                                                 Register dest, Label* fail)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                                                 Register dest,
+                                                 Label* fail) PER_ARCH;
 
   // Truncate a double/float32 to intptr and when it doesn't fit jump to the
   // failure label.
@@ -1671,8 +1667,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // Truncate a double/float32 to int32 and when it doesn't fit jump to the
   // failure label.
   inline void branchTruncateFloat32ToInt32(FloatRegister src, Register dest,
-                                           Label* fail)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                                           Label* fail) PER_ARCH;
   inline void branchTruncateDoubleToInt32(FloatRegister src, Register dest,
                                           Label* fail) PER_ARCH;
 
@@ -1735,8 +1730,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   inline void branchTest32(Condition cond, const Address& lhs, Imm32 rhh,
                            Label* label) PER_SHARED_ARCH;
   inline void branchTest32(Condition cond, const AbsoluteAddress& lhs,
-                           Imm32 rhs, Label* label)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                           Imm32 rhs, Label* label) PER_ARCH;
 
   inline void branchTestPtr(Condition cond, Register lhs, Register rhs,
                             Label* label) PER_SHARED_ARCH;
@@ -1843,21 +1837,6 @@ class MacroAssembler : public MacroAssemblerSpecific {
                                  Register scratch, Register spectreRegToZero,
                                  Label* label);
 
- private:
-  inline void branchTestClass(Condition cond, Register clasp,
-                              std::pair<const JSClass*, const JSClass*> classes,
-                              Label* label);
-
- public:
-  inline void branchTestObjClass(
-      Condition cond, Register obj,
-      std::pair<const JSClass*, const JSClass*> classes, Register scratch,
-      Register spectreRegToZero, Label* label);
-  inline void branchTestObjClassNoSpectreMitigations(
-      Condition cond, Register obj,
-      std::pair<const JSClass*, const JSClass*> classes, Register scratch,
-      Label* label);
-
   inline void branchTestObjShape(Condition cond, Register obj,
                                  const Shape* shape, Register scratch,
                                  Register spectreRegToZero, Label* label);
@@ -1930,9 +1909,8 @@ class MacroAssembler : public MacroAssemblerSpecific {
                                   Label* label) PER_SHARED_ARCH;
   inline void branchTestInt32(Condition cond, Register tag,
                               Label* label) PER_SHARED_ARCH;
-  inline void branchTestDouble(Condition cond, Register tag, Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+  inline void branchTestDouble(Condition cond, Register tag,
+                               Label* label) PER_SHARED_ARCH;
   inline void branchTestNumber(Condition cond, Register tag,
                                Label* label) PER_SHARED_ARCH;
   inline void branchTestBoolean(Condition cond, Register tag,
@@ -1963,77 +1941,59 @@ class MacroAssembler : public MacroAssemblerSpecific {
   inline void branchTestUndefined(Condition cond, const BaseIndex& address,
                                   Label* label) PER_SHARED_ARCH;
   inline void branchTestUndefined(Condition cond, const ValueOperand& value,
-                                  Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                                  Label* label) PER_SHARED_ARCH;
 
   inline void branchTestInt32(Condition cond, const Address& address,
                               Label* label) PER_SHARED_ARCH;
   inline void branchTestInt32(Condition cond, const BaseIndex& address,
                               Label* label) PER_SHARED_ARCH;
   inline void branchTestInt32(Condition cond, const ValueOperand& value,
-                              Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                              Label* label) PER_SHARED_ARCH;
 
   inline void branchTestDouble(Condition cond, const Address& address,
                                Label* label) PER_SHARED_ARCH;
   inline void branchTestDouble(Condition cond, const BaseIndex& address,
                                Label* label) PER_SHARED_ARCH;
   inline void branchTestDouble(Condition cond, const ValueOperand& value,
-                               Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                               Label* label) PER_SHARED_ARCH;
 
   inline void branchTestNumber(Condition cond, const ValueOperand& value,
-                               Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                               Label* label) PER_SHARED_ARCH;
 
   inline void branchTestBoolean(Condition cond, const Address& address,
                                 Label* label) PER_SHARED_ARCH;
   inline void branchTestBoolean(Condition cond, const BaseIndex& address,
                                 Label* label) PER_SHARED_ARCH;
   inline void branchTestBoolean(Condition cond, const ValueOperand& value,
-                                Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                                Label* label) PER_SHARED_ARCH;
 
   inline void branchTestString(Condition cond, const Address& address,
                                Label* label) PER_SHARED_ARCH;
   inline void branchTestString(Condition cond, const BaseIndex& address,
                                Label* label) PER_SHARED_ARCH;
   inline void branchTestString(Condition cond, const ValueOperand& value,
-                               Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                               Label* label) PER_SHARED_ARCH;
 
   inline void branchTestSymbol(Condition cond, const Address& address,
                                Label* label) PER_SHARED_ARCH;
   inline void branchTestSymbol(Condition cond, const BaseIndex& address,
                                Label* label) PER_SHARED_ARCH;
   inline void branchTestSymbol(Condition cond, const ValueOperand& value,
-                               Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                               Label* label) PER_SHARED_ARCH;
 
   inline void branchTestBigInt(Condition cond, const Address& address,
                                Label* label) PER_SHARED_ARCH;
   inline void branchTestBigInt(Condition cond, const BaseIndex& address,
                                Label* label) PER_SHARED_ARCH;
   inline void branchTestBigInt(Condition cond, const ValueOperand& value,
-                               Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                               Label* label) PER_SHARED_ARCH;
 
   inline void branchTestNull(Condition cond, const Address& address,
                              Label* label) PER_SHARED_ARCH;
   inline void branchTestNull(Condition cond, const BaseIndex& address,
                              Label* label) PER_SHARED_ARCH;
   inline void branchTestNull(Condition cond, const ValueOperand& value,
-                             Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                             Label* label) PER_SHARED_ARCH;
 
   // Clobbers the ScratchReg on x64.
   inline void branchTestObject(Condition cond, const Address& address,
@@ -2041,9 +2001,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   inline void branchTestObject(Condition cond, const BaseIndex& address,
                                Label* label) PER_SHARED_ARCH;
   inline void branchTestObject(Condition cond, const ValueOperand& value,
-                               Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                               Label* label) PER_SHARED_ARCH;
 
   inline void branchTestGCThing(Condition cond, const Address& address,
                                 Label* label) PER_SHARED_ARCH;
@@ -2053,18 +2011,14 @@ class MacroAssembler : public MacroAssemblerSpecific {
                                 Label* label) PER_SHARED_ARCH;
 
   inline void branchTestPrimitive(Condition cond, const ValueOperand& value,
-                                  Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                                  Label* label) PER_SHARED_ARCH;
 
   inline void branchTestMagic(Condition cond, const Address& address,
                               Label* label) PER_SHARED_ARCH;
   inline void branchTestMagic(Condition cond, const BaseIndex& address,
                               Label* label) PER_SHARED_ARCH;
   inline void branchTestMagic(Condition cond, const ValueOperand& value,
-                              Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                              Label* label) PER_SHARED_ARCH;
 
   inline void branchTestMagic(Condition cond, const Address& valaddr,
                               JSWhyMagic why, Label* label) PER_ARCH;
@@ -2074,28 +2028,25 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
   void branchTestValue(Condition cond, const ValueOperand& lhs,
                        const Value& rhs, Label* label) PER_ARCH;
+  void branchTestNaNValue(Condition cond, const ValueOperand& val,
+                          Register temp, Label* label) PER_ARCH;
 
-  inline void branchTestValue(Condition cond, const BaseIndex& lhs,
+  template <typename T>
+  inline void branchTestValue(Condition cond, const T& lhs,
                               const ValueOperand& rhs, Label* label) PER_ARCH;
 
   // Checks if given Value is evaluated to true or false in a condition.
   // The type of the value should match the type of the method.
   inline void branchTestInt32Truthy(bool truthy, const ValueOperand& value,
-                                    Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, x86_shared,
-                 wasm32);
+                                    Label* label) PER_SHARED_ARCH;
   inline void branchTestDoubleTruthy(bool truthy, FloatRegister reg,
                                      Label* label) PER_SHARED_ARCH;
   inline void branchTestBooleanTruthy(bool truthy, const ValueOperand& value,
                                       Label* label) PER_ARCH;
   inline void branchTestStringTruthy(bool truthy, const ValueOperand& value,
-                                     Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                                     Label* label) PER_SHARED_ARCH;
   inline void branchTestBigIntTruthy(bool truthy, const ValueOperand& value,
-                                     Label* label)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, wasm32,
-                 x86_shared);
+                                     Label* label) PER_SHARED_ARCH;
 
   // Create an unconditional branch to the address given as argument.
   inline void branchToComputedAddress(const BaseIndex& address) PER_ARCH;
@@ -2207,16 +2158,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
   inline void fallibleUnboxBigInt(const T& src, Register dest, Label* fail);
 
   inline void cmp32Move32(Condition cond, Register lhs, Imm32 rhs, Register src,
-                          Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, wasm32, mips_shared, x86_shared);
+                          Register dest) PER_SHARED_ARCH;
 
   inline void cmp32Move32(Condition cond, Register lhs, Register rhs,
-                          Register src, Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, wasm32, mips_shared, x86_shared);
+                          Register src, Register dest) PER_SHARED_ARCH;
 
   inline void cmp32Move32(Condition cond, Register lhs, const Address& rhs,
-                          Register src, Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, wasm32, mips_shared, x86_shared);
+                          Register src, Register dest) PER_SHARED_ARCH;
 
   inline void cmpPtrMovePtr(Condition cond, Register lhs, Imm32 rhs,
                             Register src, Register dest) PER_ARCH;
@@ -2228,45 +2176,36 @@ class MacroAssembler : public MacroAssemblerSpecific {
                             Register src, Register dest) PER_ARCH;
 
   inline void cmp32Load32(Condition cond, Register lhs, const Address& rhs,
-                          const Address& src, Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, mips_shared, x86_shared);
+                          const Address& src, Register dest) PER_SHARED_ARCH;
 
   inline void cmp32Load32(Condition cond, Register lhs, Register rhs,
-                          const Address& src, Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, mips_shared, x86_shared);
+                          const Address& src, Register dest) PER_SHARED_ARCH;
 
   inline void cmp32Load32(Condition cond, Register lhs, Imm32 rhs,
-                          const Address& src, Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, wasm32, mips_shared, x86_shared);
+                          const Address& src, Register dest) PER_SHARED_ARCH;
 
   inline void cmp32LoadPtr(Condition cond, const Address& lhs, Imm32 rhs,
-                           const Address& src, Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, wasm32, mips_shared, x86, x64);
+                           const Address& src, Register dest) PER_ARCH;
 
   inline void cmp32MovePtr(Condition cond, Register lhs, Imm32 rhs,
-                           Register src, Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, wasm32, mips_shared, x86, x64);
+                           Register src, Register dest) PER_ARCH;
 
   inline void test32LoadPtr(Condition cond, const Address& addr, Imm32 mask,
-                            const Address& src, Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, wasm32, mips_shared, x86, x64);
+                            const Address& src, Register dest) PER_ARCH;
 
   inline void test32MovePtr(Condition cond, Register operand, Imm32 mask,
-                            Register src, Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, wasm32, mips_shared, x86, x64);
+                            Register src, Register dest) PER_ARCH;
 
   inline void test32MovePtr(Condition cond, const Address& addr, Imm32 mask,
-                            Register src, Register dest)
-      DEFINED_ON(arm, arm64, loong64, riscv64, wasm32, mips_shared, x86, x64);
+                            Register src, Register dest) PER_ARCH;
 
   // Conditional move for Spectre mitigations.
-  inline void spectreMovePtr(Condition cond, Register src, Register dest)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+  inline void spectreMovePtr(Condition cond, Register src,
+                             Register dest) PER_ARCH;
 
   // Zeroes dest if the condition is true.
   inline void spectreZeroRegister(Condition cond, Register scratch,
-                                  Register dest)
-      DEFINED_ON(arm, arm64, mips_shared, x86_shared, loong64, riscv64, wasm32);
+                                  Register dest) PER_SHARED_ARCH;
 
   // Performs a bounds check and zeroes the index register if out-of-bounds
   // (to mitigate Spectre).
@@ -2277,79 +2216,58 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
  public:
   inline void spectreBoundsCheck32(Register index, Register length,
-                                   Register maybeScratch, Label* failure)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                                   Register maybeScratch,
+                                   Label* failure) PER_ARCH;
   inline void spectreBoundsCheck32(Register index, const Address& length,
-                                   Register maybeScratch, Label* failure)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                                   Register maybeScratch,
+                                   Label* failure) PER_ARCH;
 
   inline void spectreBoundsCheckPtr(Register index, Register length,
-                                    Register maybeScratch, Label* failure)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                                    Register maybeScratch,
+                                    Label* failure) PER_ARCH;
   inline void spectreBoundsCheckPtr(Register index, const Address& length,
-                                    Register maybeScratch, Label* failure)
-      DEFINED_ON(arm, arm64, mips_shared, x86, x64, loong64, riscv64, wasm32);
+                                    Register maybeScratch,
+                                    Label* failure) PER_ARCH;
 
   // ========================================================================
   // Canonicalization primitives.
   inline void canonicalizeDouble(FloatRegister reg);
-  inline void canonicalizeDoubleIfDeterministic(FloatRegister reg);
 
   inline void canonicalizeFloat(FloatRegister reg);
-  inline void canonicalizeFloatIfDeterministic(FloatRegister reg);
 
  public:
   // ========================================================================
   // Memory access primitives.
-  inline FaultingCodeOffset storeUncanonicalizedDouble(FloatRegister src,
-                                                       const Address& dest)
-      DEFINED_ON(x86_shared, arm, arm64, mips32, mips64, loong64, riscv64,
-                 wasm32);
-  inline FaultingCodeOffset storeUncanonicalizedDouble(FloatRegister src,
-                                                       const BaseIndex& dest)
-      DEFINED_ON(x86_shared, arm, arm64, mips32, mips64, loong64, riscv64,
-                 wasm32);
-  inline FaultingCodeOffset storeUncanonicalizedDouble(FloatRegister src,
-                                                       const Operand& dest)
+  inline FaultingCodeOffset storeDouble(FloatRegister src,
+                                        const Address& dest) PER_SHARED_ARCH;
+  inline FaultingCodeOffset storeDouble(FloatRegister src,
+                                        const BaseIndex& dest) PER_SHARED_ARCH;
+  inline FaultingCodeOffset storeDouble(FloatRegister src, const Operand& dest)
       DEFINED_ON(x86_shared);
-
-  template <class T>
-  inline FaultingCodeOffset storeDouble(FloatRegister src, const T& dest);
 
   template <class T>
   inline void boxDouble(FloatRegister src, const T& dest);
 
   using MacroAssemblerSpecific::boxDouble;
 
-  inline FaultingCodeOffset storeUncanonicalizedFloat32(FloatRegister src,
-                                                        const Address& dest)
-      DEFINED_ON(x86_shared, arm, arm64, mips32, mips64, loong64, riscv64,
-                 wasm32);
-  inline FaultingCodeOffset storeUncanonicalizedFloat32(FloatRegister src,
-                                                        const BaseIndex& dest)
-      DEFINED_ON(x86_shared, arm, arm64, mips32, mips64, loong64, riscv64,
-                 wasm32);
-  inline FaultingCodeOffset storeUncanonicalizedFloat32(FloatRegister src,
-                                                        const Operand& dest)
+  inline FaultingCodeOffset storeFloat32(FloatRegister src,
+                                         const Address& dest) PER_SHARED_ARCH;
+  inline FaultingCodeOffset storeFloat32(FloatRegister src,
+                                         const BaseIndex& dest) PER_SHARED_ARCH;
+  inline FaultingCodeOffset storeFloat32(FloatRegister src, const Operand& dest)
       DEFINED_ON(x86_shared);
 
-  template <class T>
-  inline FaultingCodeOffset storeFloat32(FloatRegister src, const T& dest);
-
-  inline FaultingCodeOffset storeUncanonicalizedFloat16(FloatRegister src,
-                                                        const Address& dest,
-                                                        Register scratch)
-      DEFINED_ON(x86_shared, arm, arm64, mips_shared, loong64, riscv64, wasm32);
-  inline FaultingCodeOffset storeUncanonicalizedFloat16(FloatRegister src,
-                                                        const BaseIndex& dest,
-                                                        Register scratch)
-      DEFINED_ON(x86_shared, arm, arm64, mips_shared, loong64, riscv64, wasm32);
+  inline FaultingCodeOffset storeFloat16(FloatRegister src, const Address& dest,
+                                         Register scratch) PER_SHARED_ARCH;
+  inline FaultingCodeOffset storeFloat16(FloatRegister src,
+                                         const BaseIndex& dest,
+                                         Register scratch) PER_SHARED_ARCH;
 
   template <typename T>
   void storeUnboxedValue(const ConstantOrRegister& value, MIRType valueType,
                          const T& dest) PER_ARCH;
 
-  inline void memoryBarrier(MemoryBarrierBits barrier) PER_SHARED_ARCH;
+  inline void memoryBarrier(MemoryBarrier barrier) PER_SHARED_ARCH;
 
  public:
   // ========================================================================
@@ -3813,22 +3731,18 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // limited to something much larger.
 
   void wasmBoundsCheck32(Condition cond, Register index,
-                         Register boundsCheckLimit, Label* ok)
-      DEFINED_ON(arm, arm64, mips32, mips64, x86_shared, loong64, riscv64,
-                 wasm32);
+                         Register boundsCheckLimit,
+                         Label* label) PER_SHARED_ARCH;
 
   void wasmBoundsCheck32(Condition cond, Register index,
-                         Address boundsCheckLimit, Label* ok)
-      DEFINED_ON(arm, arm64, mips32, mips64, x86_shared, loong64, riscv64,
-                 wasm32);
+                         Address boundsCheckLimit,
+                         Label* label) PER_SHARED_ARCH;
 
   void wasmBoundsCheck64(Condition cond, Register64 index,
-                         Register64 boundsCheckLimit, Label* ok)
-      DEFINED_ON(arm64, mips64, x64, x86, arm, loong64, riscv64, wasm32);
+                         Register64 boundsCheckLimit, Label* label) PER_ARCH;
 
   void wasmBoundsCheck64(Condition cond, Register64 index,
-                         Address boundsCheckLimit, Label* ok)
-      DEFINED_ON(arm64, mips64, x64, x86, arm, loong64, riscv64, wasm32);
+                         Address boundsCheckLimit, Label* label) PER_ARCH;
 
   // Each wasm load/store instruction appends its own wasm::Trap::OutOfBounds.
   void wasmLoad(const wasm::MemoryAccessDesc& access, Operand srcAddr,
@@ -3848,16 +3762,16 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // Scalar::Int64.
   void wasmLoad(const wasm::MemoryAccessDesc& access, Register memoryBase,
                 Register ptr, Register ptrScratch, AnyRegister output)
-      DEFINED_ON(arm, loong64, riscv64, mips_shared);
+      DEFINED_ON(arm, loong64, riscv64, mips64);
   void wasmLoadI64(const wasm::MemoryAccessDesc& access, Register memoryBase,
                    Register ptr, Register ptrScratch, Register64 output)
-      DEFINED_ON(arm, mips32, mips64, loong64, riscv64);
+      DEFINED_ON(arm, mips64, loong64, riscv64);
   void wasmStore(const wasm::MemoryAccessDesc& access, AnyRegister value,
                  Register memoryBase, Register ptr, Register ptrScratch)
-      DEFINED_ON(arm, loong64, riscv64, mips_shared);
+      DEFINED_ON(arm, loong64, riscv64, mips64);
   void wasmStoreI64(const wasm::MemoryAccessDesc& access, Register64 value,
                     Register memoryBase, Register ptr, Register ptrScratch)
-      DEFINED_ON(arm, mips32, mips64, loong64, riscv64);
+      DEFINED_ON(arm, mips64, loong64, riscv64);
 
   // These accept general memoryBase + ptr + offset (in `access`); the offset is
   // always smaller than the guard region.  They will insert an additional add
@@ -3876,38 +3790,36 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // `ptr` will always be updated.
   void wasmUnalignedLoad(const wasm::MemoryAccessDesc& access,
                          Register memoryBase, Register ptr, Register ptrScratch,
-                         Register output, Register tmp)
-      DEFINED_ON(mips32, mips64);
+                         Register output, Register tmp) DEFINED_ON(mips64);
 
   // MIPS: `ptr` will always be updated.
   void wasmUnalignedLoadFP(const wasm::MemoryAccessDesc& access,
                            Register memoryBase, Register ptr,
                            Register ptrScratch, FloatRegister output,
-                           Register tmp1) DEFINED_ON(mips32, mips64);
+                           Register tmp1) DEFINED_ON(mips64);
 
   // `ptr` will always be updated.
   void wasmUnalignedLoadI64(const wasm::MemoryAccessDesc& access,
                             Register memoryBase, Register ptr,
                             Register ptrScratch, Register64 output,
-                            Register tmp) DEFINED_ON(mips32, mips64);
+                            Register tmp) DEFINED_ON(mips64);
 
   // MIPS: `ptr` will always be updated.
   void wasmUnalignedStore(const wasm::MemoryAccessDesc& access, Register value,
                           Register memoryBase, Register ptr,
-                          Register ptrScratch, Register tmp)
-      DEFINED_ON(mips32, mips64);
+                          Register ptrScratch, Register tmp) DEFINED_ON(mips64);
 
   // `ptr` will always be updated.
   void wasmUnalignedStoreFP(const wasm::MemoryAccessDesc& access,
                             FloatRegister floatValue, Register memoryBase,
                             Register ptr, Register ptrScratch, Register tmp)
-      DEFINED_ON(mips32, mips64);
+      DEFINED_ON(mips64);
 
   // `ptr` will always be updated.
   void wasmUnalignedStoreI64(const wasm::MemoryAccessDesc& access,
                              Register64 value, Register memoryBase,
                              Register ptr, Register ptrScratch, Register tmp)
-      DEFINED_ON(mips32, mips64);
+      DEFINED_ON(mips64);
 
   // wasm specific methods, used in both the wasm baseline compiler and ion.
 
@@ -3921,8 +3833,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void oolWasmTruncateCheckF64ToI32(FloatRegister input, Register output,
                                     TruncFlags flags,
                                     const wasm::TrapSiteDesc& trapSiteDesc,
-                                    Label* rejoin)
-      DEFINED_ON(arm, arm64, x86_shared, mips_shared, loong64, riscv64, wasm32);
+                                    Label* rejoin) PER_SHARED_ARCH;
 
   void wasmTruncateFloat32ToUInt32(FloatRegister input, Register output,
                                    bool isSaturating, Label* oolEntry) PER_ARCH;
@@ -3932,8 +3843,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void oolWasmTruncateCheckF32ToI32(FloatRegister input, Register output,
                                     TruncFlags flags,
                                     const wasm::TrapSiteDesc& trapSiteDesc,
-                                    Label* rejoin)
-      DEFINED_ON(arm, arm64, x86_shared, mips_shared, loong64, riscv64, wasm32);
+                                    Label* rejoin) PER_SHARED_ARCH;
 
   // The truncate-to-int64 methods will always bind the `oolRejoin` label
   // after the last emitted instruction.
@@ -3948,8 +3858,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void oolWasmTruncateCheckF64ToI64(FloatRegister input, Register64 output,
                                     TruncFlags flags,
                                     const wasm::TrapSiteDesc& trapSiteDesc,
-                                    Label* rejoin)
-      DEFINED_ON(arm, arm64, x86_shared, mips_shared, loong64, riscv64, wasm32);
+                                    Label* rejoin) PER_SHARED_ARCH;
 
   void wasmTruncateFloat32ToInt64(FloatRegister input, Register64 output,
                                   bool isSaturating, Label* oolEntry,
@@ -3962,8 +3871,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void oolWasmTruncateCheckF32ToI64(FloatRegister input, Register64 output,
                                     TruncFlags flags,
                                     const wasm::TrapSiteDesc& trapSiteDesc,
-                                    Label* rejoin)
-      DEFINED_ON(arm, arm64, x86_shared, mips_shared, loong64, riscv64, wasm32);
+                                    Label* rejoin) PER_SHARED_ARCH;
 
   // This function takes care of loading the callee's instance and pinned regs
   // but it is the caller's responsibility to save/restore instance or pinned
@@ -3985,21 +3893,16 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void wasmCollapseFrameFast(const ReturnCallAdjustmentInfo& retCallInfo);
 
   void wasmCheckSlowCallsite(Register ra, Label* notSlow, Register temp1,
-                             Register temp2)
-      DEFINED_ON(x86, x64, arm, arm64, loong64, mips64, riscv64);
+                             Register temp2) PER_ARCH;
 
   // Places slow class marker for tail calls.
-  void wasmMarkCallAsSlow()
-      DEFINED_ON(x86, x64, arm, arm64, loong64, mips64, riscv64);
+  void wasmMarkCallAsSlow() PER_ARCH;
 
   // Combines slow class marker with actual assembler call.
   CodeOffset wasmMarkedSlowCall(const wasm::CallSiteDesc& desc,
-                                const Register reg)
-      DEFINED_ON(x86_shared, arm, arm64, loong64, mips64, riscv64);
+                                const Register reg) PER_SHARED_ARCH;
 
-#ifdef ENABLE_WASM_MEMORY64
   void wasmClampTable64Address(Register64 address, Register out);
-#endif
 
   // WasmTableCallIndexReg must contain the index of the indirect call.  This is
   // for wasm calls only.
@@ -4015,10 +3918,8 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // null check into the rest of the call instructions.
   void wasmCallIndirect(const wasm::CallSiteDesc& desc,
                         const wasm::CalleeDesc& callee,
-                        Label* boundsCheckFailedLabel,
-                        Label* nullCheckFailedLabel,
-                        mozilla::Maybe<uint32_t> tableSize,
-                        CodeOffset* fastCallOffset, CodeOffset* slowCallOffset);
+                        Label* nullCheckFailedLabel, CodeOffset* fastCallOffset,
+                        CodeOffset* slowCallOffset);
 
   // WasmTableCallIndexReg must contain the index of the indirect call.  This is
   // for wasm calls only.
@@ -4028,9 +3929,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // null check into the rest of the call instructions.
   void wasmReturnCallIndirect(const wasm::CallSiteDesc& desc,
                               const wasm::CalleeDesc& callee,
-                              Label* boundsCheckFailedLabel,
                               Label* nullCheckFailedLabel,
-                              mozilla::Maybe<uint32_t> tableSize,
                               const ReturnCallAdjustmentInfo& retCallInfo);
 
   // This function takes care of loading the callee's instance and address from
@@ -4054,7 +3953,8 @@ class MacroAssembler : public MacroAssemblerSpecific {
   CodeOffset wasmCallBuiltinInstanceMethod(const wasm::CallSiteDesc& desc,
                                            const ABIArg& instanceArg,
                                            wasm::SymbolicAddress builtin,
-                                           wasm::FailureMode failureMode);
+                                           wasm::FailureMode failureMode,
+                                           wasm::Trap failureTrap);
 
   // Performs the appropriate check based on the instance call's FailureMode,
   // and traps if the check fails. The resultRegister should likely be
@@ -4062,6 +3962,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // after the call.
   void wasmTrapOnFailedInstanceCall(Register resultRegister,
                                     wasm::FailureMode failureMode,
+                                    wasm::Trap failureTrap,
                                     const wasm::TrapSiteDesc& trapSiteDesc);
 
   // Performs a bounds check for ranged wasm operations like memory.fill or
@@ -4085,7 +3986,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // Will select one of the other branchWasmRefIsSubtype* functions depending on
   // destType. See each function for the register allocation requirements, as
   // well as which registers will be preserved.
-  void branchWasmRefIsSubtype(Register ref, wasm::RefType sourceType,
+  void branchWasmRefIsSubtype(Register ref, wasm::MaybeRefType sourceType,
                               wasm::RefType destType, Label* label,
                               bool onSuccess, Register superSTV,
                               Register scratch1, Register scratch2);
@@ -4139,11 +4040,12 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // `superSTV` is statically known, which is the case for all wasm
   // instructions.
   //
-  // `scratch` is required iff the `superDepth` is >=
-  // wasm::MinSuperTypeVectorLength. `subSTV` is clobbered by this method.
-  // `superSTV` is preserved.
+  // `scratch` is required iff the destination type is not final and the
+  // `superDepth` is >= wasm::MinSuperTypeVectorLength. `subSTV` is clobbered by
+  // this method if the destination type is not final. `superSTV` is always
+  // preserved.
   void branchWasmSTVIsSubtype(Register subSTV, Register superSTV,
-                              Register scratch, uint32_t superDepth,
+                              Register scratch, const wasm::TypeDef* destType,
                               Label* label, bool onSuccess);
 
   // Same as branchWasmSTVIsSubtype, but looks up a dynamic position in the
@@ -4214,26 +4116,26 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // `typeDefData` will be preserved. `instance` and `result` may be the same
   // register, in which case `instance` will be clobbered.
   void wasmNewStructObject(Register instance, Register result,
-                           Register typeDefData, Register temp1, Register temp2,
-                           Label* fail, gc::AllocKind allocKind,
-                           bool zeroFields);
+                           Register allocSite, Register temp1,
+                           size_t offsetOfTypeDefData, Label* fail,
+                           gc::AllocKind allocKind, bool zeroFields);
   // Allocates a wasm array with a dynamic number of elements.
   //
   // `numElements` and `typeDefData` will be preserved. `instance` and `result`
   // may be the same register, in which case `instance` will be clobbered.
   void wasmNewArrayObject(Register instance, Register result,
-                          Register numElements, Register typeDefData,
-                          Register temp, Label* fail, uint32_t elemSize,
-                          bool zeroFields);
+                          Register numElements, Register allocSite,
+                          Register temp, size_t offsetOfTypeDefData,
+                          Label* fail, uint32_t elemSize, bool zeroFields);
   // Allocates a wasm array with a fixed number of elements.
   //
   // `typeDefData` will be preserved. `instance` and `result` may be the same
   // register, in which case `instance` will be clobbered.
   void wasmNewArrayObjectFixed(Register instance, Register result,
-                               Register typeDefData, Register temp1,
-                               Register temp2, Label* fail,
-                               uint32_t numElements, uint32_t storageBytes,
-                               bool zeroFields);
+                               Register allocSite, Register temp1,
+                               Register temp2, size_t offsetOfTypeDefData,
+                               Label* fail, uint32_t numElements,
+                               uint32_t storageBytes, bool zeroFields);
 
   // This function handles nursery allocations for wasm. For JS, see
   // MacroAssembler::bumpPointerAllocate.
@@ -4244,15 +4146,15 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // See also the dynamically-sized version,
   // MacroAssembler::wasmBumpPointerAllocateDynamic.
   void wasmBumpPointerAllocate(Register instance, Register result,
-                               Register typeDefData, Register temp1,
-                               Register temp2, Label* fail, uint32_t size);
+                               Register allocSite, Register temp1, Label* fail,
+                               uint32_t size);
   // This function handles nursery allocations for wasm of dynamic size. For
   // fixed-size allocations, see MacroAssembler::wasmBumpPointerAllocate.
   //
   // `typeDefData` and `size` will be preserved. `instance` and `result` may be
   // the same register, in which case `instance` will be clobbered.
   void wasmBumpPointerAllocateDynamic(Register instance, Register result,
-                                      Register typeDefData, Register size,
+                                      Register allocSite, Register size,
                                       Register temp1, Label* fail);
 
   // Compute ptr += (indexTemp32 << shift) where shift can be any value < 32.
@@ -4330,13 +4232,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
                        const Address& mem, Register expected,
                        Register replacement, Register valueTemp,
                        Register offsetTemp, Register maskTemp, Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void compareExchange(Scalar::Type type, Synchronization sync,
                        const BaseIndex& mem, Register expected,
                        Register replacement, Register valueTemp,
                        Register offsetTemp, Register maskTemp, Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   // x86: `expected` and `output` must be edx:eax; `replacement` is ecx:ebx.
   // x64: `output` must be rax.
@@ -4368,12 +4270,12 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void atomicExchange(Scalar::Type type, Synchronization sync,
                       const Address& mem, Register value, Register valueTemp,
                       Register offsetTemp, Register maskTemp, Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void atomicExchange(Scalar::Type type, Synchronization sync,
                       const BaseIndex& mem, Register value, Register valueTemp,
                       Register offsetTemp, Register maskTemp, Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   // x86: `value` must be ecx:ebx; `output` must be edx:eax.
   // ARM: `value` and `output` must be distinct and (even,odd) pairs.
@@ -4419,12 +4321,12 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void atomicFetchOp(Scalar::Type type, Synchronization sync, AtomicOp op,
                      Register value, const Address& mem, Register valueTemp,
                      Register offsetTemp, Register maskTemp, Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void atomicFetchOp(Scalar::Type type, Synchronization sync, AtomicOp op,
                      Register value, const BaseIndex& mem, Register valueTemp,
                      Register offsetTemp, Register maskTemp, Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   // x86:
   //   `temp` must be ecx:ebx; `output` must be edx:eax.
@@ -4524,14 +4426,14 @@ class MacroAssembler : public MacroAssemblerSpecific {
                            Register replacement, Register valueTemp,
                            Register offsetTemp, Register maskTemp,
                            Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void wasmCompareExchange(const wasm::MemoryAccessDesc& access,
                            const BaseIndex& mem, Register expected,
                            Register replacement, Register valueTemp,
                            Register offsetTemp, Register maskTemp,
                            Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void wasmAtomicExchange(const wasm::MemoryAccessDesc& access,
                           const Address& mem, Register value, Register output)
@@ -4545,13 +4447,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
                           const Address& mem, Register value,
                           Register valueTemp, Register offsetTemp,
                           Register maskTemp, Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void wasmAtomicExchange(const wasm::MemoryAccessDesc& access,
                           const BaseIndex& mem, Register value,
                           Register valueTemp, Register offsetTemp,
                           Register maskTemp, Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void wasmAtomicFetchOp(const wasm::MemoryAccessDesc& access, AtomicOp op,
                          Register value, const Address& mem, Register temp,
@@ -4572,14 +4474,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void wasmAtomicFetchOp(const wasm::MemoryAccessDesc& access, AtomicOp op,
                          Register value, const Address& mem, Register valueTemp,
                          Register offsetTemp, Register maskTemp,
-                         Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+                         Register output) DEFINED_ON(mips64, loong64, riscv64);
 
   void wasmAtomicFetchOp(const wasm::MemoryAccessDesc& access, AtomicOp op,
                          Register value, const BaseIndex& mem,
                          Register valueTemp, Register offsetTemp,
                          Register maskTemp, Register output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   // Read-modify-write with memory.  Return no value.
   //
@@ -4606,13 +4507,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
                           Register value, const Address& mem,
                           Register valueTemp, Register offsetTemp,
                           Register maskTemp)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void wasmAtomicEffectOp(const wasm::MemoryAccessDesc& access, AtomicOp op,
                           Register value, const BaseIndex& mem,
                           Register valueTemp, Register offsetTemp,
                           Register maskTemp)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   // 64-bit wide operations.
 
@@ -4621,15 +4522,14 @@ class MacroAssembler : public MacroAssemblerSpecific {
   //
   // x86: `temp` must be ecx:ebx; `output` must be edx:eax.
   // ARM: `temp` should be invalid; `output` must be (even,odd) pair.
-  // MIPS32: `temp` should be invalid.
 
   void wasmAtomicLoad64(const wasm::MemoryAccessDesc& access,
                         const Address& mem, Register64 temp, Register64 output)
-      DEFINED_ON(arm, mips32, x86, wasm32);
+      DEFINED_ON(arm, x86, wasm32);
 
   void wasmAtomicLoad64(const wasm::MemoryAccessDesc& access,
                         const BaseIndex& mem, Register64 temp,
-                        Register64 output) DEFINED_ON(arm, mips32, x86, wasm32);
+                        Register64 output) DEFINED_ON(arm, x86, wasm32);
 
   // x86: `expected` must be the same as `output`, and must be edx:eax.
   // x86: `replacement` must be ecx:ebx.
@@ -4667,17 +4567,16 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // ARM: Registers must be distinct; `temp` and `output` must be (even,odd)
   // pairs.
   // MIPS: Registers must be distinct.
-  // MIPS32: `temp` should be invalid.
 
   void wasmAtomicFetchOp64(const wasm::MemoryAccessDesc& access, AtomicOp op,
                            Register64 value, const Address& mem,
                            Register64 temp, Register64 output)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, x64);
+      DEFINED_ON(arm, arm64, mips64, loong64, riscv64, x64);
 
   void wasmAtomicFetchOp64(const wasm::MemoryAccessDesc& access, AtomicOp op,
                            Register64 value, const BaseIndex& mem,
                            Register64 temp, Register64 output)
-      DEFINED_ON(arm, arm64, mips32, mips64, loong64, riscv64, x64);
+      DEFINED_ON(arm, arm64, mips64, loong64, riscv64, x64);
 
   void wasmAtomicFetchOp64(const wasm::MemoryAccessDesc& access, AtomicOp op,
                            const Address& value, const Address& mem,
@@ -4730,14 +4629,14 @@ class MacroAssembler : public MacroAssemblerSpecific {
                          Register replacement, Register valueTemp,
                          Register offsetTemp, Register maskTemp, Register temp,
                          AnyRegister output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void compareExchangeJS(Scalar::Type arrayType, Synchronization sync,
                          const BaseIndex& mem, Register expected,
                          Register replacement, Register valueTemp,
                          Register offsetTemp, Register maskTemp, Register temp,
                          AnyRegister output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void atomicExchangeJS(Scalar::Type arrayType, Synchronization sync,
                         const Address& mem, Register value, Register temp,
@@ -4751,13 +4650,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
                         const Address& mem, Register value, Register valueTemp,
                         Register offsetTemp, Register maskTemp, Register temp,
                         AnyRegister output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void atomicExchangeJS(Scalar::Type arrayType, Synchronization sync,
                         const BaseIndex& mem, Register value,
                         Register valueTemp, Register offsetTemp,
                         Register maskTemp, Register temp, AnyRegister output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void atomicFetchOpJS(Scalar::Type arrayType, Synchronization sync,
                        AtomicOp op, Register value, const Address& mem,
@@ -4783,13 +4682,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
                        AtomicOp op, Register value, const Address& mem,
                        Register valueTemp, Register offsetTemp,
                        Register maskTemp, Register temp, AnyRegister output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void atomicFetchOpJS(Scalar::Type arrayType, Synchronization sync,
                        AtomicOp op, Register value, const BaseIndex& mem,
                        Register valueTemp, Register offsetTemp,
                        Register maskTemp, Register temp, AnyRegister output)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+      DEFINED_ON(mips64, loong64, riscv64);
 
   void atomicEffectOpJS(Scalar::Type arrayType, Synchronization sync,
                         AtomicOp op, Register value, const Address& mem,
@@ -4810,14 +4709,12 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void atomicEffectOpJS(Scalar::Type arrayType, Synchronization sync,
                         AtomicOp op, Register value, const Address& mem,
                         Register valueTemp, Register offsetTemp,
-                        Register maskTemp)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+                        Register maskTemp) DEFINED_ON(mips64, loong64, riscv64);
 
   void atomicEffectOpJS(Scalar::Type arrayType, Synchronization sync,
                         AtomicOp op, Register value, const BaseIndex& mem,
                         Register valueTemp, Register offsetTemp,
-                        Register maskTemp)
-      DEFINED_ON(mips_shared, loong64, riscv64);
+                        Register maskTemp) DEFINED_ON(mips64, loong64, riscv64);
 
   void atomicIsLockFreeJS(Register value, Register output);
 
@@ -4858,6 +4755,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   // Unsafe here means the caller is responsible for Spectre mitigations if
   // needed. Prefer branchTestObjClass or one of the other masm helpers!
   inline void loadObjClassUnsafe(Register obj, Register dest);
+  inline void loadObjShapeUnsafe(Register obj, Register dest);
 
   template <typename EmitPreBarrier>
   inline void storeObjShape(Register shape, Register obj,
@@ -5169,12 +5067,16 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void switchToWasmInstanceRealm(Register scratch1, Register scratch2);
   void debugAssertContextRealm(const void* realm, Register scratch);
 
+  void guardObjectHasSameRealm(Register obj, Register scratch, Label* fail);
+
   template <typename ValueType>
   void storeLocalAllocSite(ValueType value, Register scratch);
 
+  void loadBaselineCompileQueue(Register dest);
+
   void loadJitActivation(Register dest);
 
-  void guardSpecificAtom(Register str, JSAtom* atom, Register scratch,
+  void guardSpecificAtom(Register str, JSOffThreadAtom* atom, Register scratch,
                          const LiveRegisterSet& volatileRegs, Label* fail);
 
   void guardStringToInt32(Register str, Register output, Register scratch,
@@ -5334,15 +5236,14 @@ class MacroAssembler : public MacroAssemblerSpecific {
                           AnyRegister dest, Register temp1, Register temp2,
                           Label* fail, LiveRegisterSet volatileLiveReg);
 
-  template <typename T>
-  void loadFromTypedArray(Scalar::Type arrayType, const T& src,
+  void loadFromTypedArray(Scalar::Type arrayType, const BaseIndex& src,
                           const ValueOperand& dest, Uint32Mode uint32Mode,
                           Register temp, Label* fail,
                           LiveRegisterSet volatileLiveReg);
 
-  template <typename T>
-  void loadFromTypedBigIntArray(Scalar::Type arrayType, const T& src,
-                                Register bigInt, Register64 temp);
+  void loadFromTypedBigIntArray(Scalar::Type arrayType, const BaseIndex& src,
+                                const ValueOperand& dest, Register bigInt,
+                                Register64 temp);
 
   template <typename S, typename T>
   void storeToTypedIntArray(Scalar::Type arrayType, const S& value,
@@ -5366,17 +5267,15 @@ class MacroAssembler : public MacroAssemblerSpecific {
     }
   }
 
+  template <typename T>
   void storeToTypedFloatArray(Scalar::Type arrayType, FloatRegister value,
-                              const BaseIndex& dest, Register temp,
-                              LiveRegisterSet volatileLiveRegs);
-  void storeToTypedFloatArray(Scalar::Type arrayType, FloatRegister value,
-                              const Address& dest, Register temp,
+                              const T& dest, Register temp,
                               LiveRegisterSet volatileLiveRegs);
 
-  void storeToTypedBigIntArray(Scalar::Type arrayType, Register64 value,
-                               const BaseIndex& dest);
-  void storeToTypedBigIntArray(Scalar::Type arrayType, Register64 value,
-                               const Address& dest);
+  template <typename S, typename T>
+  void storeToTypedBigIntArray(const S& value, const T& dest) {
+    store64(value, dest);
+  }
 
   void memoryBarrierBefore(Synchronization sync);
   void memoryBarrierAfter(Synchronization sync);
@@ -5457,10 +5356,16 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
  public:
   void branchIfClassIsNotTypedArray(Register clasp, Label* notTypedArray);
-  void branchIfClassIsNotFixedLengthTypedArray(Register clasp,
-                                               Label* notTypedArray);
+  void branchIfClassIsNotNonResizableTypedArray(Register clasp,
+                                                Label* notTypedArray);
   void branchIfClassIsNotResizableTypedArray(Register clasp,
                                              Label* notTypedArray);
+
+  void branchIfIsNotArrayBuffer(Register obj, Register temp, Label* label);
+  void branchIfIsNotSharedArrayBuffer(Register obj, Register temp,
+                                      Label* label);
+  void branchIfIsArrayBufferMaybeShared(Register obj, Register temp,
+                                        Label* label);
 
  private:
   enum class BranchIfDetached { No, Yes };
@@ -5497,6 +5402,10 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void iteratorClose(Register obj, Register temp1, Register temp2,
                      Register temp3);
   void registerIterator(Register enumeratorsList, Register iter, Register temp);
+
+  void prepareOOBStoreElement(Register object, Register index,
+                              Register elements, Register spectreTemp,
+                              Label* failure, LiveRegisterSet volatileLiveRegs);
 
   void toHashableNonGCThing(ValueOperand value, ValueOperand result,
                             FloatRegister tempFloat);
@@ -5679,7 +5588,8 @@ class MacroAssembler : public MacroAssemblerSpecific {
  public:
   void createGCObject(Register result, Register temp,
                       const TemplateObject& templateObj, gc::Heap initialHeap,
-                      Label* fail, bool initContents = true);
+                      Label* fail, bool initContents = true,
+                      const AllocSiteInput& allocSite = AllocSiteInput());
 
   void createPlainGCObject(Register result, Register shape, Register temp,
                            Register temp2, uint32_t numFixedSlots,
@@ -5699,17 +5609,20 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
   void createFunctionClone(Register result, Register canonical,
                            Register envChain, Register temp,
-                           gc::AllocKind allocKind, Label* fail);
+                           gc::AllocKind allocKind, Label* fail,
+                           const AllocSiteInput& allocSite);
 
   void initGCThing(Register obj, Register temp,
                    const TemplateObject& templateObj, bool initContents = true);
 
-  enum class TypedArrayLength { Fixed, Dynamic };
+  void initTypedArraySlots(Register obj, Register length, Register temp1,
+                           Register temp2, LiveRegisterSet liveRegs,
+                           Label* fail,
+                           const FixedLengthTypedArrayObject* templateObj);
 
-  void initTypedArraySlots(Register obj, Register temp, Register lengthReg,
-                           LiveRegisterSet liveRegs, Label* fail,
-                           FixedLengthTypedArrayObject* templateObj,
-                           TypedArrayLength lengthKind);
+  void initTypedArraySlotsInline(
+      Register obj, Register temp,
+      const FixedLengthTypedArrayObject* templateObj);
 
   void newGCString(Register result, Register temp, gc::Heap initialHeap,
                    Label* fail);
@@ -5719,23 +5632,26 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void newGCBigInt(Register result, Register temp, gc::Heap initialHeap,
                    Label* fail);
 
+  void preserveWrapper(Register wrapper, Register temp1, Register temp2,
+                       const LiveRegisterSet& liveRegs);
+
  private:
   void branchIfNotStringCharsEquals(Register stringChars,
-                                    const JSLinearString* linear, Label* label);
+                                    const JSOffThreadAtom* str, Label* label);
 
  public:
-  // Returns true if |linear| is a (non-empty) string which can be compared
+  // Returns true if |str| is a (non-empty) string which can be compared
   // using |compareStringChars|.
-  static bool canCompareStringCharsInline(const JSLinearString* linear);
+  static bool canCompareStringCharsInline(const JSOffThreadAtom* str);
 
   // Load the string characters in preparation for |compareStringChars|.
-  void loadStringCharsForCompare(Register input, const JSLinearString* linear,
+  void loadStringCharsForCompare(Register input, const JSOffThreadAtom* str,
                                  Register stringChars, Label* fail);
 
   // Compare string characters based on the equality operator. The string
-  // characters must be at least as long as the length of |linear|.
+  // characters must be at least as long as the length of |str|.
   void compareStringChars(JSOp op, Register stringChars,
-                          const JSLinearString* linear, Register result);
+                          const JSOffThreadAtom* str, Register result);
 
   // Compares two strings for equality based on the JSOP.
   // This checks for identical pointers, atoms and length and fails for
@@ -5771,7 +5687,8 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
   void emitExtractValueFromMegamorphicCacheEntry(
       Register obj, Register entry, Register scratch1, Register scratch2,
-      ValueOperand output, Label* cacheHit, Label* cacheMiss);
+      ValueOperand output, Label* cacheHit, Label* cacheMiss,
+      Label* cacheHitGetter);
 
   template <typename IdOperandType>
   void emitMegamorphicCacheLookupByValueCommon(
@@ -5781,7 +5698,8 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void emitMegamorphicCacheLookup(PropertyKey id, Register obj,
                                   Register scratch1, Register scratch2,
                                   Register outEntryPtr, ValueOperand output,
-                                  Label* cacheHit);
+                                  Label* cacheHit,
+                                  Label* cacheHitGetter = nullptr);
 
   // NOTE: |id| must either be a ValueOperand or a Register. If it is a
   // Register, we assume that it is an atom.
@@ -5789,7 +5707,8 @@ class MacroAssembler : public MacroAssemblerSpecific {
   void emitMegamorphicCacheLookupByValue(IdOperandType id, Register obj,
                                          Register scratch1, Register scratch2,
                                          Register outEntryPtr,
-                                         ValueOperand output, Label* cacheHit);
+                                         ValueOperand output, Label* cacheHit,
+                                         Label* cacheHitGetter = nullptr);
 
   void emitMegamorphicCacheLookupExists(ValueOperand id, Register obj,
                                         Register scratch1, Register scratch2,
@@ -5854,9 +5773,6 @@ class MacroAssembler : public MacroAssemblerSpecific {
                                              sync, obj, output, scratch);
   }
 
-  void loadResizableTypedArrayByteOffsetMaybeOutOfBoundsIntPtr(
-      Register obj, Register output, Register scratch);
-
   void dateFillLocalTimeSlots(Register obj, Register scratch,
                               const LiveRegisterSet& volatileRegs);
 
@@ -5905,7 +5821,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
   inline void addStackPtrTo(T t);
 
   void subFromStackPtr(Imm32 imm32)
-      DEFINED_ON(mips32, mips64, loong64, riscv64, wasm32, arm, x86, x64);
+      DEFINED_ON(mips64, loong64, riscv64, wasm32, arm, x86, x64);
   void subFromStackPtr(Register reg);
 
   template <typename T>
@@ -5986,9 +5902,7 @@ class MacroAssembler : public MacroAssemblerSpecific {
 
  public:
   void loadJitCodeRaw(Register func, Register dest);
-  void loadBaselineJitCodeRaw(Register func, Register dest,
-                              Label* failure = nullptr);
-  void storeICScriptInJSContext(Register icScript);
+  void loadJitCodeRawNoIon(Register func, Register dest, Register scratch);
 
   void loadBaselineFramePtr(Register framePtr, Register dest);
 
@@ -6064,43 +5978,23 @@ class MacroAssembler : public MacroAssemblerSpecific {
   //
   // Functions for converting values to int.
   //
-  void convertDoubleToInt(FloatRegister src, Register output,
-                          FloatRegister temp, Label* truncateFail, Label* fail,
-                          IntConversionBehavior behavior);
-
-  // Strings may be handled by providing labels to jump to when the behavior
-  // is truncation or clamping. The subroutine, usually an OOL call, is
-  // passed the unboxed string in |stringReg| and should convert it to a
-  // double store into |temp|.
-  void convertValueToInt(
-      ValueOperand value, Label* handleStringEntry, Label* handleStringRejoin,
-      Label* truncateDoubleSlow, Register stringReg, FloatRegister temp,
-      Register output, Label* fail, IntConversionBehavior behavior,
-      IntConversionInputKind conversion = IntConversionInputKind::Any);
 
   // This carries over the MToNumberInt32 operation on the ValueOperand
   // input; see comment at the top of this class.
-  void convertValueToInt32(
-      ValueOperand value, FloatRegister temp, Register output, Label* fail,
-      bool negativeZeroCheck,
-      IntConversionInputKind conversion = IntConversionInputKind::Any) {
-    convertValueToInt(
-        value, nullptr, nullptr, nullptr, InvalidReg, temp, output, fail,
-        negativeZeroCheck ? IntConversionBehavior::NegativeZeroCheck
-                          : IntConversionBehavior::Normal,
-        conversion);
-  }
+  void convertValueToInt32(ValueOperand value, FloatRegister temp,
+                           Register output, Label* fail, bool negativeZeroCheck,
+                           IntConversionInputKind conversion);
 
   // This carries over the MTruncateToInt32 operation on the ValueOperand
   // input; see the comment at the top of this class.
+  //
+  // Strings may be handled by providing labels to jump to. The subroutine,
+  // usually an OOL call, is passed the unboxed string in |stringReg| and should
+  // convert it to a double store into |temp|.
   void truncateValueToInt32(ValueOperand value, Label* handleStringEntry,
                             Label* handleStringRejoin,
                             Label* truncateDoubleSlow, Register stringReg,
-                            FloatRegister temp, Register output, Label* fail) {
-    convertValueToInt(value, handleStringEntry, handleStringRejoin,
-                      truncateDoubleSlow, stringReg, temp, output, fail,
-                      IntConversionBehavior::Truncate);
-  }
+                            FloatRegister temp, Register output, Label* fail);
 
   void truncateValueToInt32(ValueOperand value, FloatRegister temp,
                             Register output, Label* fail) {
@@ -6109,13 +6003,13 @@ class MacroAssembler : public MacroAssemblerSpecific {
   }
 
   // Convenience functions for clamping values to uint8.
+  //
+  // Strings are handled by providing labels to jump to. The subroutine, usually
+  // an OOL call, is passed the unboxed string in |stringReg| and should convert
+  // it to a double store into |temp|.
   void clampValueToUint8(ValueOperand value, Label* handleStringEntry,
                          Label* handleStringRejoin, Register stringReg,
-                         FloatRegister temp, Register output, Label* fail) {
-    convertValueToInt(value, handleStringEntry, handleStringRejoin, nullptr,
-                      stringReg, temp, output, fail,
-                      IntConversionBehavior::ClampToUint8);
-  }
+                         FloatRegister temp, Register output, Label* fail);
 
   [[nodiscard]] bool icBuildOOLFakeExitFrame(void* fakeReturnAddr,
                                              AutoSaveLiveRegisters& save);
@@ -6161,11 +6055,11 @@ class MOZ_RAII WasmMacroAssembler : public MacroAssembler {
   ~WasmMacroAssembler() { assertNoGCThings(); }
 };
 
-// Heap-allocated MacroAssembler used for Ion off-thread code generation.
+// Heap-allocated MacroAssembler used for off-thread code generation.
 // GC cancels off-thread compilations.
-class IonHeapMacroAssembler : public MacroAssembler {
+class OffThreadMacroAssembler : public MacroAssembler {
  public:
-  IonHeapMacroAssembler(TempAllocator& alloc, CompileRealm* realm);
+  OffThreadMacroAssembler(TempAllocator& alloc, CompileRealm* realm);
 };
 
 //{{{ check_macroassembler_style

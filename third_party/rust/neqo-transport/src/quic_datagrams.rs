@@ -8,14 +8,11 @@
 
 use std::{cmp::min, collections::VecDeque};
 
-use neqo_common::Encoder;
+use neqo_common::{Buffer, Encoder};
 
 use crate::{
-    events::OutgoingDatagramOutcome,
-    frame::{FRAME_TYPE_DATAGRAM, FRAME_TYPE_DATAGRAM_WITH_LEN},
-    packet::PacketBuilder,
-    recovery::RecoveryToken,
-    ConnectionEvents, Error, Res, Stats,
+    events::OutgoingDatagramOutcome, frame::FrameType, packet, recovery, ConnectionEvents, Error,
+    Res, Stats,
 };
 
 pub const MAX_QUIC_DATAGRAM: u64 = 65535;
@@ -32,15 +29,6 @@ impl From<Option<u64>> for DatagramTracking {
     }
 }
 
-impl From<DatagramTracking> for Option<u64> {
-    fn from(v: DatagramTracking) -> Self {
-        match v {
-            DatagramTracking::Id(id) => Some(id),
-            DatagramTracking::None => None,
-        }
-    }
-}
-
 struct QuicDatagram {
     data: Vec<u8>,
     tracking: DatagramTracking,
@@ -53,7 +41,6 @@ impl QuicDatagram {
 }
 
 impl AsRef<[u8]> for QuicDatagram {
-    #[must_use]
     fn as_ref(&self) -> &[u8] {
         &self.data[..]
     }
@@ -98,32 +85,34 @@ impl QuicDatagrams {
         self.remote_datagram_size = min(v, MAX_QUIC_DATAGRAM);
     }
 
-    /// This function tries to write a datagram frame into a packet.
-    /// If the frame does not fit into the packet, the datagram will
-    /// be dropped and a `DatagramLost` event will be posted.
-    pub fn write_frames(
+    /// This function tries to write a datagram frame into a packet. If the
+    /// frame does not fit into the packet, the datagram will be dropped and a
+    /// [`OutgoingDatagramOutcome::DroppedTooBig`] event will be posted.
+    pub fn write_frames<B: Buffer>(
         &mut self,
-        builder: &mut PacketBuilder,
-        tokens: &mut Vec<RecoveryToken>,
+        builder: &mut packet::Builder<B>,
+        tokens: &mut recovery::Tokens,
         stats: &mut Stats,
     ) {
         while let Some(dgram) = self.datagrams.pop_front() {
             let len = dgram.as_ref().len();
             if builder.remaining() > len {
                 // We need 1 more than `len` for the Frame type.
-                let length_len = Encoder::varint_len(u64::try_from(len).unwrap());
+                let length_len =
+                    Encoder::varint_len(u64::try_from(len).expect("usize fits in u64"));
                 // Include a length if there is space for another frame after this one.
-                if builder.remaining() >= 1 + length_len + len + PacketBuilder::MINIMUM_FRAME_SIZE {
-                    builder.encode_varint(FRAME_TYPE_DATAGRAM_WITH_LEN);
+                if builder.remaining() >= 1 + length_len + len + packet::Builder::MINIMUM_FRAME_SIZE
+                {
+                    builder.encode_varint(FrameType::DatagramWithLen);
                     builder.encode_vvec(dgram.as_ref());
                 } else {
-                    builder.encode_varint(FRAME_TYPE_DATAGRAM);
+                    builder.encode_varint(FrameType::Datagram);
                     builder.encode(dgram.as_ref());
                     builder.mark_full();
                 }
                 debug_assert!(builder.len() <= builder.limit());
                 stats.frame_tx.datagram += 1;
-                tokens.push(RecoveryToken::Datagram(*dgram.tracking()));
+                tokens.push(recovery::Token::Datagram(*dgram.tracking()));
             } else if tokens.is_empty() {
                 // If the packet is empty, except packet headers, and the
                 // datagram cannot fit, drop it.
@@ -139,12 +128,12 @@ impl QuicDatagrams {
         }
     }
 
-    /// Returns true if there was an unsent datagram that has been dismissed.
+    /// Add a datagram to the send queue.
     ///
     /// # Error
     ///
     /// The function returns `TooMuchData` if the supply buffer is bigger than
-    /// the allowed remote datagram size. The funcion does not check if the
+    /// the allowed remote datagram size. The function does not check if the
     /// datagram can fit into a packet (i.e. MTU limit). This is checked during
     /// creation of an actual packet and the datagram will be dropped if it does
     /// not fit into the packet.
@@ -161,7 +150,7 @@ impl QuicDatagrams {
             self.conn_events.datagram_outcome(
                 self.datagrams
                     .pop_front()
-                    .ok_or(Error::InternalError)?
+                    .ok_or(Error::Internal)?
                     .tracking(),
                 OutgoingDatagramOutcome::DroppedQueueFull,
             );

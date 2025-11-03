@@ -41,7 +41,7 @@ role HTMLFormAccessible::NativeRole() const {
 
 void HTMLFormAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
                                              nsAtom* aAttribute,
-                                             int32_t aModType,
+                                             AttrModType aModType,
                                              const nsAttrValue* aOldValue,
                                              uint64_t aOldState) {
   HyperTextAccessible::DOMAttributeChanged(aNameSpaceID, aAttribute, aModType,
@@ -54,7 +54,7 @@ void HTMLFormAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
     for (uint32_t i = 0; i < length; i++) {
       if (LocalAccessible* acc = mDoc->GetAccessible(controls->Item(i))) {
         if (acc->IsTextField() && !acc->IsPassword()) {
-          if (!acc->Elm()->HasAttr(nsGkAtoms::list_) &&
+          if (!acc->Elm()->HasAttr(nsGkAtoms::list) &&
               !acc->Elm()->AttrValueIs(kNameSpaceID_None,
                                        nsGkAtoms::autocomplete, nsGkAtoms::OFF,
                                        eIgnoreCase)) {
@@ -89,7 +89,7 @@ void HTMLRadioButtonAccessible::GetPositionAndSetSize(int32_t* aPosInSet,
 }
 
 void HTMLRadioButtonAccessible::DOMAttributeChanged(
-    int32_t aNameSpaceID, nsAtom* aAttribute, int32_t aModType,
+    int32_t aNameSpaceID, nsAtom* aAttribute, AttrModType aModType,
     const nsAttrValue* aOldValue, uint64_t aOldState) {
   if (aAttribute == nsGkAtoms::name) {
     // If our name changed, it's possible our MEMBER_OF relation
@@ -206,9 +206,8 @@ uint64_t HTMLButtonAccessible::NativeState() const {
     if (!popoverAcc || !popoverAcc->IsAncestorOf(this)) {
       if (popover->IsPopoverOpen()) {
         state |= states::EXPANDED;
-      } else {
-        state |= states::COLLAPSED;
       }
+      state |= states::EXPANDABLE;
     }
   }
 
@@ -247,7 +246,7 @@ ENameValueFlag HTMLButtonAccessible::NativeName(nsString& aName) const {
 
 void HTMLButtonAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
                                                nsAtom* aAttribute,
-                                               int32_t aModType,
+                                               AttrModType aModType,
                                                const nsAttrValue* aOldValue,
                                                uint64_t aOldState) {
   HyperTextAccessible::DOMAttributeChanged(aNameSpaceID, aAttribute, aModType,
@@ -289,8 +288,15 @@ role HTMLTextFieldAccessible::NativeRole() const {
   if (mType == eHTMLTextPasswordFieldType) {
     return roles::PASSWORD_TEXT;
   }
-  if (mContent->AsElement()->HasAttr(nsGkAtoms::list_)) {
+  dom::Element* el = mContent->AsElement();
+  if (el->HasAttr(nsGkAtoms::list)) {
     return roles::EDITCOMBOBOX;
+  }
+  if (const nsAttrValue* attr = el->GetParsedAttr(nsGkAtoms::type)) {
+    RefPtr<nsAtom> inputType = attr->GetAsAtom();
+    if (inputType == nsGkAtoms::search) {
+      return roles::SEARCHBOX;
+    }
   }
   return roles::ENTRY;
 }
@@ -360,7 +366,7 @@ void HTMLTextFieldAccessible::Value(nsString& aValue) const {
 }
 
 bool HTMLTextFieldAccessible::AttributeChangesState(nsAtom* aAttribute) {
-  if (aAttribute == nsGkAtoms::readonly || aAttribute == nsGkAtoms::list_ ||
+  if (aAttribute == nsGkAtoms::readonly || aAttribute == nsGkAtoms::list ||
       aAttribute == nsGkAtoms::autocomplete) {
     return true;
   }
@@ -402,7 +408,7 @@ uint64_t HTMLTextFieldAccessible::NativeState() const {
   }
 
   // Expose autocomplete state if it has associated autocomplete list.
-  if (mContent->AsElement()->HasAttr(nsGkAtoms::list_)) {
+  if (mContent->AsElement()->HasAttr(nsGkAtoms::list)) {
     return state | states::SUPPORTS_AUTOCOMPLETION | states::HASPOPUP;
   }
 
@@ -462,7 +468,7 @@ already_AddRefed<EditorBase> HTMLTextFieldAccessible::GetEditor() const {
 
 void HTMLTextFieldAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
                                                   nsAtom* aAttribute,
-                                                  int32_t aModType,
+                                                  AttrModType aModType,
                                                   const nsAttrValue* aOldValue,
                                                   uint64_t aOldState) {
   if (aAttribute == nsGkAtoms::placeholder) {
@@ -681,7 +687,7 @@ ENameValueFlag HTMLGroupboxAccessible::NativeName(nsString& aName) const {
   }
 
   aName.CompressWhitespace();
-  return eNameOK;
+  return aName.IsEmpty() ? eNameOK : eNameFromRelations;
 }
 
 Relation HTMLGroupboxAccessible::RelationByType(RelationType aType) const {
@@ -730,7 +736,7 @@ ENameValueFlag HTMLFigureAccessible::NativeName(nsString& aName) const {
   }
 
   aName.CompressWhitespace();
-  return eNameOK;
+  return aName.IsEmpty() ? eNameOK : eNameFromRelations;
 }
 
 Relation HTMLFigureAccessible::RelationByType(RelationType aType) const {
@@ -870,7 +876,7 @@ bool HTMLProgressAccessible::SetCurValue(double aValue) {
 
 void HTMLProgressAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
                                                  nsAtom* aAttribute,
-                                                 int32_t aModType,
+                                                 AttrModType aModType,
                                                  const nsAttrValue* aOldValue,
                                                  uint64_t aOldState) {
   LeafAccessible::DOMAttributeChanged(aNameSpaceID, aAttribute, aModType,
@@ -1030,7 +1036,7 @@ int32_t HTMLMeterAccessible::ValueRegion() const {
 
 void HTMLMeterAccessible::DOMAttributeChanged(int32_t aNameSpaceID,
                                               nsAtom* aAttribute,
-                                              int32_t aModType,
+                                              AttrModType aModType,
                                               const nsAttrValue* aOldValue,
                                               uint64_t aOldState) {
   LeafAccessible::DOMAttributeChanged(aNameSpaceID, aAttribute, aModType,

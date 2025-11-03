@@ -40,9 +40,12 @@ namespace mozilla::wr {
 void wr_compositor_add_surface(void* aCompositor, wr::NativeSurfaceId aId,
                                const wr::CompositorSurfaceTransform* aTransform,
                                wr::DeviceIntRect aClipRect,
-                               wr::ImageRendering aImageRendering) {
+                               wr::ImageRendering aImageRendering,
+                               wr::DeviceIntRect aRoundedClipRect,
+                               wr::ClipRadius aRoundedClipRadius) {
   RenderCompositor* compositor = static_cast<RenderCompositor*>(aCompositor);
-  compositor->AddSurface(aId, *aTransform, aClipRect, aImageRendering);
+  compositor->AddSurface(aId, *aTransform, aClipRect, aImageRendering,
+                         aRoundedClipRect, aRoundedClipRadius);
 }
 
 void wr_compositor_begin_frame(void* aCompositor) {
@@ -75,9 +78,11 @@ void wr_compositor_create_external_surface(void* aCompositor,
 void wr_compositor_create_swapchain_surface(void* aCompositor,
                                             wr::NativeSurfaceId aId,
                                             wr::DeviceIntSize aSize,
-                                            bool aIsOpaque) {
+                                            bool aIsOpaque,
+                                            bool aNeedsSyncDcompCommit) {
   RenderCompositor* compositor = static_cast<RenderCompositor*>(aCompositor);
-  compositor->CreateSwapChainSurface(aId, aSize, aIsOpaque);
+  compositor->CreateSwapChainSurface(aId, aSize, aIsOpaque,
+                                     aNeedsSyncDcompCommit);
 }
 
 void wr_compositor_resize_swapchain(void* aCompositor, wr::NativeSurfaceId aId,
@@ -105,15 +110,18 @@ void wr_compositor_destroy_tile(void* aCompositor, wr::NativeSurfaceId aId,
   compositor->DestroyTile(aId, aX, aY);
 }
 
-void wr_compositor_bind_swapchain(void* aCompositor, wr::NativeSurfaceId aId) {
+void wr_compositor_bind_swapchain(void* aCompositor, wr::NativeSurfaceId aId,
+                                  const wr::DeviceIntRect* aDirtyRects,
+                                  size_t aNumDirtyRects) {
   RenderCompositor* compositor = static_cast<RenderCompositor*>(aCompositor);
-  compositor->BindSwapChain(aId);
+  compositor->BindSwapChain(aId, aDirtyRects, aNumDirtyRects);
 }
 
-void wr_compositor_present_swapchain(void* aCompositor,
-                                     wr::NativeSurfaceId aId) {
+void wr_compositor_present_swapchain(void* aCompositor, wr::NativeSurfaceId aId,
+                                     const wr::DeviceIntRect* aDirtyRects,
+                                     size_t aNumDirtyRects) {
   RenderCompositor* compositor = static_cast<RenderCompositor*>(aCompositor);
-  compositor->PresentSwapChain(aId);
+  compositor->PresentSwapChain(aId, aDirtyRects, aNumDirtyRects);
 }
 
 void wr_compositor_destroy_surface(void* aCompositor, NativeSurfaceId aId) {
@@ -160,6 +168,12 @@ void wr_compositor_get_window_visibility(void* aCompositor,
   compositor->GetWindowVisibility(aVisibility);
 }
 
+void wr_compositor_get_window_properties(void* aCompositor,
+                                         WindowProperties* aProperties) {
+  RenderCompositor* compositor = static_cast<RenderCompositor*>(aCompositor);
+  compositor->GetWindowProperties(aProperties);
+}
+
 void wr_compositor_unbind(void* aCompositor) {
   RenderCompositor* compositor = static_cast<RenderCompositor*>(aCompositor);
   compositor->Unbind();
@@ -199,7 +213,10 @@ UniquePtr<RenderCompositor> RenderCompositor::Create(
       return RenderCompositorNativeSWGL::Create(aWidget, aError);
     }
 #elif defined(MOZ_WAYLAND)
-    if (gfx::gfxVars::UseWebRenderCompositor()) {
+    // Some widgets on Wayland (D&D popups for instance) can't use native
+    // compositor due to system limitations.
+    if (gfx::gfxVars::UseWebRenderCompositor() &&
+        aWidget->GetCompositorOptions().AllowNativeCompositor()) {
       return RenderCompositorNativeSWGL::Create(aWidget, aError);
     }
 #endif
@@ -225,7 +242,8 @@ UniquePtr<RenderCompositor> RenderCompositor::Create(
 #endif
 
 #if defined(MOZ_WAYLAND)
-  if (gfx::gfxVars::UseWebRenderCompositor()) {
+  if (gfx::gfxVars::UseWebRenderCompositor() &&
+      aWidget->GetCompositorOptions().AllowNativeCompositor()) {
     return RenderCompositorNativeOGL::Create(aWidget, aError);
   }
 #endif
@@ -274,6 +292,10 @@ void RenderCompositor::GetWindowVisibility(WindowVisibility* aVisibility) {
   }
   aVisibility->is_fully_occluded = widget->GetWindowIsFullyOccluded();
 #endif
+}
+
+void RenderCompositor::GetWindowProperties(WindowProperties* aProperties) {
+  aProperties->is_opaque = true;
 }
 
 gfx::DeviceResetReason RenderCompositor::IsContextLost(bool aForce) {

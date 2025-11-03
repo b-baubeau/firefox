@@ -5,6 +5,7 @@
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "WebAuthnArgs.h"
+
 #include "WebAuthnEnumStrings.h"
 #include "WebAuthnUtil.h"
 #include "mozilla/dom/PWebAuthnTransactionParent.h"
@@ -15,7 +16,7 @@ NS_IMPL_ISUPPORTS(WebAuthnRegisterArgs, nsIWebAuthnRegisterArgs)
 
 NS_IMETHODIMP
 WebAuthnRegisterArgs::GetOrigin(nsAString& aOrigin) {
-  aOrigin = mInfo.Origin();
+  aOrigin = NS_ConvertUTF8toUTF16(mOrigin);
   return NS_OK;
 }
 
@@ -27,13 +28,13 @@ WebAuthnRegisterArgs::GetChallenge(nsTArray<uint8_t>& aChallenge) {
 
 NS_IMETHODIMP
 WebAuthnRegisterArgs::GetClientDataJSON(nsACString& aClientDataJSON) {
-  aClientDataJSON = mInfo.ClientDataJSON();
+  aClientDataJSON = mClientDataJSON;
   return NS_OK;
 }
 
 NS_IMETHODIMP
 WebAuthnRegisterArgs::GetClientDataHash(nsTArray<uint8_t>& aClientDataHash) {
-  nsresult rv = HashCString(mInfo.ClientDataJSON(), aClientDataHash);
+  nsresult rv = HashCString(mClientDataJSON, aClientDataHash);
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return NS_ERROR_FAILURE;
   }
@@ -43,7 +44,7 @@ WebAuthnRegisterArgs::GetClientDataHash(nsTArray<uint8_t>& aClientDataHash) {
 
 NS_IMETHODIMP
 WebAuthnRegisterArgs::GetRpId(nsAString& aRpId) {
-  aRpId = mInfo.RpId();
+  aRpId = NS_ConvertUTF8toUTF16(mInfo.RpId());
   return NS_OK;
 }
 
@@ -97,6 +98,25 @@ WebAuthnRegisterArgs::GetExcludeListTransports(
   for (const WebAuthnScopedCredential& cred : mInfo.ExcludeList()) {
     aExcludeListTransports.AppendElement(cred.transports());
   }
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+WebAuthnRegisterArgs::GetCredentialProtectionPolicy(
+    nsACString& aCredentialProtectionPolicy) {
+  if (mCredentialProtectionPolicy.isSome()) {
+    aCredentialProtectionPolicy =
+        GetEnumString(mCredentialProtectionPolicy.ref());
+    return NS_OK;
+  }
+  return NS_ERROR_NOT_AVAILABLE;
+}
+
+NS_IMETHODIMP
+WebAuthnRegisterArgs::GetEnforceCredentialProtectionPolicy(
+    bool* aEnforceCredentialProtectionPolicy) {
+  *aEnforceCredentialProtectionPolicy = mEnforceCredentialProtectionPolicy;
+
   return NS_OK;
 }
 
@@ -210,17 +230,33 @@ WebAuthnRegisterArgs::GetAttestationConveyancePreference(
   return NS_OK;
 }
 
+NS_IMETHODIMP
+WebAuthnRegisterArgs::GetPrivateBrowsing(bool* aPrivateBrowsing) {
+  *aPrivateBrowsing = mPrivateBrowsing;
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+WebAuthnRegisterArgs::GetLargeBlobSupportRequired(
+    bool* aLargeBlobSupportRequired) {
+  if (mLargeBlobSupportRequired.isSome()) {
+    *aLargeBlobSupportRequired = mLargeBlobSupportRequired.ref();
+    return NS_OK;
+  }
+  return NS_ERROR_NOT_AVAILABLE;
+}
+
 NS_IMPL_ISUPPORTS(WebAuthnSignArgs, nsIWebAuthnSignArgs)
 
 NS_IMETHODIMP
 WebAuthnSignArgs::GetOrigin(nsAString& aOrigin) {
-  aOrigin = mInfo.Origin();
+  aOrigin = NS_ConvertUTF8toUTF16(mOrigin);
   return NS_OK;
 }
 
 NS_IMETHODIMP
 WebAuthnSignArgs::GetRpId(nsAString& aRpId) {
-  aRpId = mInfo.RpId();
+  aRpId = NS_ConvertUTF8toUTF16(mInfo.RpId());
   return NS_OK;
 }
 
@@ -232,13 +268,13 @@ WebAuthnSignArgs::GetChallenge(nsTArray<uint8_t>& aChallenge) {
 
 NS_IMETHODIMP
 WebAuthnSignArgs::GetClientDataJSON(nsACString& aClientDataJSON) {
-  aClientDataJSON = mInfo.ClientDataJSON();
+  aClientDataJSON = mClientDataJSON;
   return NS_OK;
 }
 
 NS_IMETHODIMP
 WebAuthnSignArgs::GetClientDataHash(nsTArray<uint8_t>& aClientDataHash) {
-  nsresult rv = HashCString(mInfo.ClientDataJSON(), aClientDataHash);
+  nsresult rv = HashCString(mClientDataJSON, aClientDataHash);
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return NS_ERROR_FAILURE;
   }
@@ -280,10 +316,10 @@ WebAuthnSignArgs::GetHmacCreateSecret(bool* aHmacCreateSecret) {
 
 NS_IMETHODIMP
 WebAuthnSignArgs::GetAppId(nsAString& aAppId) {
-  if (mAppId.isNothing()) {
+  if (mInfo.AppId().isNothing()) {
     return NS_ERROR_NOT_AVAILABLE;
   }
-  aAppId = mAppId.ref();
+  aAppId = NS_ConvertUTF8toUTF16(mInfo.AppId().ref());
   return NS_OK;
 }
 
@@ -423,6 +459,30 @@ NS_IMETHODIMP
 WebAuthnSignArgs::GetConditionallyMediated(bool* aConditionallyMediated) {
   *aConditionallyMediated = mInfo.ConditionallyMediated();
   return NS_OK;
+}
+
+NS_IMETHODIMP
+WebAuthnSignArgs::GetPrivateBrowsing(bool* aPrivateBrowsing) {
+  *aPrivateBrowsing = mPrivateBrowsing;
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+WebAuthnSignArgs::GetLargeBlobRead(bool* aLargeBlobRead) {
+  if (mLargeBlobRead.isSome()) {
+    *aLargeBlobRead = mLargeBlobRead.ref();
+    return NS_OK;
+  }
+  return NS_ERROR_NOT_AVAILABLE;
+}
+
+NS_IMETHODIMP
+WebAuthnSignArgs::GetLargeBlobWrite(nsTArray<uint8_t>& aLargeBlobWrite) {
+  if (mLargeBlobRead.isSome() && mLargeBlobRead.ref() == false) {
+    aLargeBlobWrite.Assign(mLargeBlobWrite);
+    return NS_OK;
+  }
+  return NS_ERROR_NOT_AVAILABLE;
 }
 
 }  // namespace mozilla::dom

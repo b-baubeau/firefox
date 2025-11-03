@@ -7,20 +7,26 @@
  * dynamically adding menubar menu items for the View -> Sidebar menu,
  * and provides APIs for sidebar extensions, etc.
  */
-const defaultTools = {
+
+const { DeferredTask } = ChromeUtils.importESModule(
+  "resource://gre/modules/DeferredTask.sys.mjs"
+);
+
+const toolsNameMap = {
   viewGenaiChatSidebar: "aichat",
-  viewReviewCheckerSidebar: "reviewchecker",
+  viewGenaiPageAssistSidebar: "aipageassist",
   viewTabsSidebar: "syncedtabs",
   viewHistorySidebar: "history",
   viewBookmarksSidebar: "bookmarks",
+  viewCPMSidebar: "passwords",
 };
-
-const LAUNCHER_MINIMUM_WIDTH = 100;
-const SIDEBAR_MAXIMUM_WIDTH = "75vw";
+const EXPAND_ON_HOVER_DEBOUNCE_RATE_MS = 200;
+const EXPAND_ON_HOVER_DEBOUNCE_TIMEOUT_MS = 1000;
+const LAUNCHER_SPLITTER_WIDTH = 4;
 
 var SidebarController = {
-  makeSidebar({ elementId, ...rest }) {
-    return {
+  makeSidebar({ elementId, ...rest }, commandID) {
+    const sidebar = {
       get sourceL10nEl() {
         return document.getElementById(elementId);
       },
@@ -30,16 +36,34 @@ var SidebarController = {
       },
       ...rest,
     };
+
+    const toolID = toolsNameMap[commandID];
+    if (toolID) {
+      XPCOMUtils.defineLazyPreferenceGetter(
+        sidebar,
+        "attention",
+        `sidebar.notification.badge.${toolID}`,
+        false,
+        (_pref, _prev) => this.handleToolBadges(toolID)
+      );
+      sidebar.attention;
+    }
+
+    return sidebar;
   },
 
   registerPrefSidebar(pref, commandID, config) {
-    const sidebar = this.makeSidebar(config);
+    const sidebar = this.makeSidebar(config, commandID);
     this._sidebars.set(commandID, sidebar);
 
     let switcherMenuitem;
     const updateMenus = visible => {
-      // Hide the sidebar if it is open and should not be visible.
-      if (!visible && this.isOpen && this.currentID == commandID) {
+      // Hide the sidebar if it is open and should not be visible,
+      // and unset the current command and lastOpenedId so they do not
+      // re-open the next time the sidebar does.
+      if (!visible && this._state.command == commandID) {
+        this._state.command = "";
+        this.lastOpenedId = null;
         this.hide();
       }
 
@@ -88,6 +112,7 @@ var SidebarController = {
       [
         "viewHistorySidebar",
         this.makeSidebar({
+          name: "history",
           elementId: "sidebar-switcher-history",
           url: this.sidebarRevampEnabled
             ? "chrome://browser/content/sidebar/sidebar-history.html"
@@ -109,6 +134,7 @@ var SidebarController = {
       [
         "viewTabsSidebar",
         this.makeSidebar({
+          name: "syncedtabs",
           elementId: "sidebar-switcher-tabs",
           url: this.sidebarRevampEnabled
             ? "chrome://browser/content/sidebar/sidebar-syncedtabs.html"
@@ -127,6 +153,7 @@ var SidebarController = {
       [
         "viewBookmarksSidebar",
         this.makeSidebar({
+          name: "bookmarks",
           elementId: "sidebar-switcher-bookmarks",
           url: "chrome://browser/content/places/bookmarksSidebar.xhtml",
           menuId: "menu_bookmarksSidebar",
@@ -146,6 +173,7 @@ var SidebarController = {
       "browser.ml.chat.enabled",
       "viewGenaiChatSidebar",
       {
+        name: "aichat",
         elementId: "sidebar-switcher-genai-chat",
         url: "chrome://browser/content/genai/chat.html",
         keyId: "viewGenaiChatSidebarKb",
@@ -155,42 +183,46 @@ var SidebarController = {
         revampL10nId: "sidebar-menu-genai-chat-label",
         iconUrl: "chrome://global/skin/icons/highlights.svg",
         gleanClickEvent: Glean.sidebar.chatbotIconClick,
+        toolContextMenuId: "aichat",
       }
     );
 
-    if (!PrivateBrowsingUtils.isWindowPrivate(window)) {
-      this.registerPrefSidebar(
-        "browser.shopping.experience2023.integratedSidebar",
-        "viewReviewCheckerSidebar",
-        {
-          elementId: "sidebar-switcher-review-checker",
-          url: "chrome://browser/content/shopping/review-checker.xhtml",
-          menuId: "menu_reviewCheckerSidebar",
-          menuL10nId: "menu-view-review-checker",
-          revampL10nId: "sidebar-menu-review-checker-label",
-          iconUrl: "chrome://browser/content/shopping/assets/shopping.svg",
-        }
-      );
-    }
+    this.registerPrefSidebar(
+      "browser.ml.pageAssist.enabled",
+      "viewGenaiPageAssistSidebar",
+      {
+        name: "aipageassist",
+        elementId: "sidebar-switcher-genai-page-assist",
+        url: "chrome://browser/content/genai/pageAssist.html",
+        menuId: "menu_genaiPageAssistSidebar",
+        menuL10nId: "menu-view-genai-page-assist",
+        revampL10nId: "sidebar-menu-genai-page-assist-label",
+        iconUrl: "chrome://browser/skin/reader-mode.svg",
+      }
+    );
 
-    if (!this.sidebarRevampEnabled) {
-      this.registerPrefSidebar(
-        "browser.contextual-password-manager.enabled",
-        "viewMegalistSidebar",
-        {
-          elementId: "sidebar-switcher-megalist",
-          url: "chrome://global/content/megalist/megalist.html",
-          menuId: "menu_megalistSidebar",
-          menuL10nId: "menu-view-megalist-sidebar",
-          revampL10nId: "sidebar-menu-megalist",
-        }
-      );
-    } else {
+    this.registerPrefSidebar(
+      "browser.contextual-password-manager.enabled",
+      "viewCPMSidebar",
+      {
+        name: "passwords",
+        elementId: "sidebar-switcher-megalist",
+        url: "chrome://global/content/megalist/megalist.html",
+        menuId: "menu_megalistSidebar",
+        menuL10nId: "menu-view-contextual-password-manager",
+        revampL10nId: "sidebar-menu-contextual-password-manager-label",
+        iconUrl: "chrome://browser/skin/login.svg",
+        gleanEvent: Glean.contextualManager.sidebarToggle,
+      }
+    );
+
+    if (this.sidebarRevampEnabled) {
       this._sidebars.set("viewCustomizeSidebar", {
         url: "chrome://browser/content/sidebar/sidebar-customize.html",
         revampL10nId: "sidebar-menu-customize-label",
         iconUrl: "chrome://global/skin/icons/settings.svg",
         gleanEvent: Glean.sidebarCustomize.panelToggle,
+        visible: false,
       });
     }
 
@@ -225,13 +257,17 @@ var SidebarController = {
   },
   POSITION_START_PREF: "sidebar.position_start",
   DEFAULT_SIDEBAR_ID: "viewBookmarksSidebar",
+  VISIBILITY_PREF: "sidebar.visibility",
   TOOLS_PREF: "sidebar.main.tools",
+  INSTALLED_EXTENSIONS: "sidebar.installed.extensions",
 
   // lastOpenedId is set in show() but unlike currentID it's not cleared out on hide
   // and isn't persisted across windows
   lastOpenedId: null,
 
   _box: null,
+  _pinnedTabsContainer: null,
+  _pinnedTabsItemsWrapper: null,
   // The constructor of this label accesses the browser element due to the
   // control="sidebar" attribute, so avoid getting this label during startup.
   get _title() {
@@ -273,6 +309,13 @@ var SidebarController = {
     return this._uninitializing;
   },
 
+  get inSingleTabWindow() {
+    return (
+      !window.toolbar.visible ||
+      window.document.documentElement.hasAttribute("taskbartab")
+    );
+  },
+
   get sidebarContainer() {
     if (!this._sidebarContainer) {
       // This is the *parent* of the `sidebar-main` component.
@@ -289,6 +332,13 @@ var SidebarController = {
     return this._sidebarMain;
   },
 
+  get contentArea() {
+    if (!this._contentArea) {
+      this._contentArea = document.getElementById("tabbrowser-tabbox");
+    }
+    return this._contentArea;
+  },
+
   get toolbarButton() {
     if (!this._toolbarButton) {
       this._toolbarButton = document.getElementById("sidebar-button");
@@ -300,6 +350,18 @@ var SidebarController = {
     return this._launcherSplitter.getAttribute("state") === "dragging";
   },
 
+  get isPinnedTabsDragging() {
+    return this._pinnedTabsSplitter.getAttribute("state") === "dragging";
+  },
+
+  get sidebarTools() {
+    return this.sidebarRevampTools ? this.sidebarRevampTools.split(",") : [];
+  },
+
+  get sidebarExtensions() {
+    return this.installedExtensions ? this.installedExtensions.split(",") : [];
+  },
+
   init() {
     // Initialize global state manager.
     this.SidebarManager;
@@ -309,10 +371,20 @@ var SidebarController = {
       this._state = new this.SidebarState(this);
     }
 
+    this._pinnedTabsContainer = document.getElementById(
+      "pinned-tabs-container"
+    );
+    this._pinnedTabsItemsWrapper =
+      this._pinnedTabsContainer.shadowRoot.querySelector(
+        "[part=items-wrapper]"
+      );
     this._box = document.getElementById("sidebar-box");
     this._splitter = document.getElementById("sidebar-splitter");
     this._launcherSplitter = document.getElementById(
       "sidebar-launcher-splitter"
+    );
+    this._pinnedTabsSplitter = document.getElementById(
+      "vertical-pinned-tabs-splitter"
     );
     this._reversePositionButton = document.getElementById(
       "sidebar-reverse-position"
@@ -320,6 +392,7 @@ var SidebarController = {
     this._switcherPanel = document.getElementById("sidebarMenu-popup");
     this._switcherTarget = document.getElementById("sidebar-switcher-target");
     this._switcherArrow = document.getElementById("sidebar-switcher-arrow");
+    this._hoverBlockerCount = 0;
     if (
       Services.prefs.getBoolPref(
         "browser.tabs.allow_transparent_browser",
@@ -346,14 +419,13 @@ var SidebarController = {
     }
     if (this._mainResizeObserver) {
       this._mainResizeObserver.disconnect();
+      this._mainResizeObserverAdded = false;
     }
     this._mainResizeObserver = new ResizeObserver(([entry]) =>
       this._handleLauncherResize(entry)
     );
 
-    CustomizableUI.addListener(this);
-
-    if (this.sidebarRevampEnabled) {
+    if (this.sidebarRevampEnabled && !BrowserHandler.kiosk) {
       if (!customElements.get("sidebar-main")) {
         ChromeUtils.importESModule(
           "chrome://browser/content/sidebar/sidebar-main.mjs",
@@ -361,7 +433,10 @@ var SidebarController = {
         );
       }
       this.revampComponentsLoaded = true;
-      this._state.initializeState();
+      this._state.initializeState(this._showLauncherAfterInit);
+      // clear the flag after we've used it
+      delete this._showLauncherAfterInit;
+
       document.getElementById("sidebar-header").hidden = true;
       if (!this._mainResizeObserverAdded) {
         this._mainResizeObserver.observe(this.sidebarMain);
@@ -383,6 +458,7 @@ var SidebarController = {
         this._splitter.addEventListener("command", this._browserResizeObserver);
       }
       this._enableLauncherDragging();
+      this._enablePinnedTabsSplitterDragging();
 
       // Record Glean metrics.
       this.recordVisibilitySetting();
@@ -403,6 +479,7 @@ var SidebarController = {
         this._switcherListenersAdded = true;
       }
       this._disableLauncherDragging();
+      this._disablePinnedTabsDragging();
     }
     // We need to update the tab strip for vertical tabs during init
     // as there will be no tabstrip-orientation-change event
@@ -425,16 +502,19 @@ var SidebarController = {
     }
 
     requestIdleCallback(() => {
-      const isPopup = !window.toolbar.visible;
       const windowPrivacyMatches =
         !window.opener || this.windowPrivacyMatches(window.opener, window);
       // If other sources (like session store or source window) haven't set the
       // UI state at this point, load the backup state. (Do not load the backup
       // state if this is a popup, or we are coming from a window of a different
       // privacy level.)
-      if (!this.uiStateInitialized && !isPopup && windowPrivacyMatches) {
+      if (
+        !this.uiStateInitialized &&
+        !this.inSingleTabWindow &&
+        (this.sidebarRevampEnabled || windowPrivacyMatches)
+      ) {
         const backupState = this.SidebarManager.getBackupState();
-        this.setUIState(backupState);
+        this.initializeUIState(backupState);
       }
     });
     this._initDeferred.resolve();
@@ -478,6 +558,16 @@ var SidebarController = {
     }
     this._splitter.removeEventListener("command", this._browserResizeObserver);
     this._disableLauncherDragging();
+    this._disablePinnedTabsDragging();
+  },
+
+  /**
+   * Keep track when sidebar.revamp is enabled by the user via about:preferences UI
+   *
+   * @param {boolean} isEnabled
+   */
+  enabledViaSettings(isEnabled = false) {
+    this._showLauncherAfterInit = isEnabled;
   },
 
   /**
@@ -486,49 +576,65 @@ var SidebarController = {
    * @param {ResizeObserverEntry} entry
    */
   _handleLauncherResize(entry) {
-    let sidebarBox = document.getElementById("sidebar-box");
-    let launcherWidth = entry.contentBoxSize[0].inlineSize;
-    sidebarBox.style.maxWidth = `calc(${SIDEBAR_MAXIMUM_WIDTH} - ${launcherWidth}px)`;
-    this._state.launcherWidth = launcherWidth;
+    this._state.launcherWidth = entry.contentBoxSize[0].inlineSize;
     if (this.isLauncherDragging) {
       this._state.launcherDragActive = true;
+    }
+    if (this._state.visibilitySetting === "expand-on-hover") {
+      this.setLauncherCollapsedWidth();
     }
   },
 
   getUIState() {
+    if (this.inSingleTabWindow) {
+      return null;
+    }
     return this._state.getProperties();
   },
 
   /**
-   * Update and store the UI state of the sidebar for this window.
+   * Load the UI state information given by session store, backup state, or
+   * adopted window.
    *
    * @param {SidebarStateProps} state
    */
-  async setUIState(state) {
-    // TODO: Bug 1935482 - Replace legacy properties with SidebarState properties
+  async initializeUIState(state) {
     if (!state) {
       return;
     }
-    const shouldOpenSidebar =
+    const isValidSidebar = !state.command || this.sidebars.has(state.command);
+    if (!isValidSidebar) {
+      state.command = "";
+    }
+
+    const hasOpenPanel =
+      state.panelOpen &&
       state.command &&
       this.sidebars.has(state.command) &&
       this.currentID !== state.command;
-    if (shouldOpenSidebar) {
-      // there's a sidebar to show, so ignore the contradictory hidden property
+    if (hasOpenPanel) {
+      // There's a panel to show, so ignore the contradictory hidden property.
       delete state.hidden;
     }
-    if (shouldOpenSidebar && !this.isOpen) {
-      await this.showInitially(state.command);
-    }
     await this.promiseInitialized;
-    this._state.updateState({
-      panelWidth: state.width,
-      launcherWidth: state.launcherWidth,
-      expandedLauncherWidth: state.expandedLauncherWidth,
-      launcherExpanded: state.expanded,
-      launcherVisible: !state.hidden,
-    });
+    await this.waitUntilStable(); // Finish currently scheduled tasks.
+    await this._state.loadInitialState(state);
+    await this.waitUntilStable(); // Finish newly scheduled tasks.
+    this.updateToolbarButton();
+    if (this.sidebarRevampVisibility === "expand-on-hover") {
+      await this.toggleExpandOnHover(true);
+    }
     this.uiStateInitialized = true;
+  },
+
+  /**
+   * Toggle the vertical tabs preference.
+   */
+  toggleVerticalTabs() {
+    Services.prefs.setBoolPref(
+      "sidebar.verticalTabs",
+      !this.sidebarVerticalTabsEnabled
+    );
   },
 
   /**
@@ -541,7 +647,7 @@ var SidebarController = {
           // The <tree> component used in history and bookmarks, but it does not
           // support live switching the app locale. Reload the entire sidebar to
           // invalidate any old text.
-          this.hide();
+          this.hide({ dismissPanel: false });
           this.showInitially(this.lastOpenedId);
           break;
         }
@@ -570,7 +676,8 @@ var SidebarController = {
     let observer = this._observer;
     if (!observer) {
       observer = new MutationObserver(() => {
-        this.title = this.sidebars.get(this.lastOpenedId).title;
+        // it's possible for lastOpenedId to be null here
+        this.title = this.sidebars.get(this.lastOpenedId)?.title;
       });
       // Re-use the observer.
       this._observer = observer;
@@ -671,6 +778,7 @@ var SidebarController = {
    */
   setPosition() {
     // First reset all ordinals to match DOM ordering.
+    let contentArea = document.getElementById("tabbrowser-tabbox");
     let browser = document.getElementById("browser");
     [...browser.children].forEach((node, i) => {
       node.style.order = i + 1;
@@ -678,31 +786,30 @@ var SidebarController = {
     let sidebarContainer = document.getElementById("sidebar-main");
     let sidebarMain = document.querySelector("sidebar-main");
     if (!this._positionStart) {
-      // DOM ordering is:     sidebar-main |  launcher-splitter | sidebar-box  | splitter | tabbrowser-tabbox |
-      // Want to display as:  |   tabbrowser-tabbox  | splitter |  sidebar-box  | launcher-splitter | sidebar-main
-      // So we just swap box and tabbrowser-tabbox ordering and move sidebar-main to the end
-      let tabbox = document.getElementById("tabbrowser-tabbox");
-      let boxOrdinal = this._box.style.order;
-      this._box.style.order = tabbox.style.order;
-
-      tabbox.style.order = boxOrdinal;
-      const launcherSplitterOrdinal = parseInt(this._box.style.order) + 1;
-      this._launcherSplitter.style.order = launcherSplitterOrdinal;
-      // the launcher should be on the right of the launcher-splitter
-      sidebarContainer.style.order = launcherSplitterOrdinal + 1;
-      // Indicate we've switched ordering to the box
-      this._box.toggleAttribute("positionend", true);
-      sidebarMain.toggleAttribute("positionend", true);
-      sidebarContainer.toggleAttribute("positionend", true);
-      this.toolbarButton &&
-        this.toolbarButton.toggleAttribute("positionend", true);
-    } else {
-      this._box.toggleAttribute("positionend", false);
-      sidebarMain.toggleAttribute("positionend", false);
-      sidebarContainer.toggleAttribute("positionend", false);
-      this.toolbarButton &&
-        this.toolbarButton.toggleAttribute("positionend", false);
+      // DOM ordering is:     sidebar-main | launcher-splitter | sidebar-box | splitter | tabbrowser-tabbox
+      // Want to display as:  tabbrowser-tabbox | splitter |  sidebar-box  | launcher-splitter | sidebar-main
+      // First switch order of sidebar-main and tabbrowser-tabbox
+      let mainOrdinal = this.sidebarContainer.style.order;
+      this.sidebarContainer.style.order = contentArea.style.order;
+      contentArea.style.order = mainOrdinal;
+      // Then swap launcher-splitter and splitter
+      let splitterOrdinal = this._splitter.style.order;
+      this._splitter.style.order = this._launcherSplitter.style.order;
+      this._launcherSplitter.style.order = splitterOrdinal;
     }
+    // Indicate we've switched ordering to the box
+    this._box.toggleAttribute("sidebar-positionend", !this._positionStart);
+    sidebarMain.toggleAttribute("sidebar-positionend", !this._positionStart);
+    contentArea.toggleAttribute("sidebar-positionend", !this._positionStart);
+    sidebarContainer.toggleAttribute(
+      "sidebar-positionend",
+      !this._positionStart
+    );
+    this.toolbarButton &&
+      this.toolbarButton.toggleAttribute(
+        "sidebar-positionend",
+        !this._positionStart
+      );
 
     this.hideSwitcherPanel();
 
@@ -719,7 +826,7 @@ var SidebarController = {
     await this.promiseInitialized;
     let wasOpen = this.isOpen;
     if (wasOpen) {
-      this.hide();
+      this.hide({ dismissPanel: false });
     }
     // Reset sidebars map but preserve any existing extensions
     let extensionsArr = [];
@@ -735,19 +842,19 @@ var SidebarController = {
     if (!this.sidebarRevampEnabled) {
       this._state.launcherVisible = false;
       document.getElementById("sidebar-header").hidden = false;
-      // Disable vertical tabs if revamped sidebar is turned off
-      if (this.sidebarVerticalTabsEnabled) {
-        Services.prefs.setBoolPref("sidebar.verticalTabs", false);
-      }
-    } else {
-      this._state.launcherVisible = true;
     }
     if (!this._sidebars.get(this.lastOpenedId)) {
       this.lastOpenedId = this.DEFAULT_SIDEBAR_ID;
+      wasOpen = false;
     }
     this.updateToolbarButton();
     this._inited = false;
     this.init();
+
+    // Reopen the panel in the new or old sidebar now that we've inited
+    if (wasOpen) {
+      this.toggle();
+    }
   },
 
   /**
@@ -768,21 +875,17 @@ var SidebarController = {
     }
 
     // If window is a popup, hide the sidebar
-    if (!window.toolbar.visible && this.sidebarRevampEnabled) {
+    if (this.inSingleTabWindow && this.sidebarRevampEnabled) {
       document.getElementById("sidebar-main").hidden = true;
       return false;
     }
-
-    // Set sidebar command even if hidden, so that we keep the same sidebar
-    // even if it's currently closed.
-    let commandID = sourceController._box.getAttribute("sidebarcommand");
-    if (commandID) {
-      this._box.setAttribute("sidebarcommand", commandID);
-    }
-
-    // Adopt the other window's UI state.
-    const sourceState = sourceController.getUIState();
-    await this.setUIState(sourceState);
+    // Adopt the other window's UI state (it too could be a popup)
+    // We get the properties directly forom the SidebarState instance as in this case
+    // we need the command property even if no panel is currently open.
+    const sourceState = sourceController.inPopup
+      ? null
+      : sourceController._state?.getProperties();
+    await this.initializeUIState(sourceState);
 
     return true;
   },
@@ -798,6 +901,11 @@ var SidebarController = {
    * If loading a sidebar was delayed on startup, start the load now.
    */
   async startDelayedLoad() {
+    if (this.inSingleTabWindow) {
+      this._state.launcherVisible = false;
+      return;
+    }
+
     let sourceWindow = window.opener;
     // No source window means this is the initial window.  If we're being
     // opened from another window, check that it is one we might open a sidebar
@@ -806,7 +914,8 @@ var SidebarController = {
       if (
         sourceWindow.closed ||
         sourceWindow.location.protocol != "chrome:" ||
-        !this.windowPrivacyMatches(sourceWindow, window)
+        (!this.sidebarRevampEnabled &&
+          !this.windowPrivacyMatches(sourceWindow, window))
       ) {
         return;
       }
@@ -823,17 +932,15 @@ var SidebarController = {
       return;
     }
 
-    let commandID = this._box.getAttribute("sidebarcommand");
+    let commandID = this._state.command;
     if (commandID && this.sidebars.has(commandID)) {
       this.showInitially(commandID);
     } else {
       this._box.removeAttribute("checked");
-      // Remove the |sidebarcommand| attribute, because the element it
+      // Update the state, because the element it
       // refers to no longer exists, so we should assume this sidebar
       // panel has been uninstalled. (249883)
-      // We use setAttribute rather than removeAttribute so it persists
-      // correctly.
-      this._box.setAttribute("sidebarcommand", "");
+      this._state.command = "";
       // On a startup in which the startup cache was invalidated (e.g. app update)
       // extensions will not be started prior to delayedLoad, thus the
       // sidebarcommand element will not exist yet.  Store the commandID so
@@ -877,14 +984,14 @@ var SidebarController = {
    * True if the sidebar is currently open.
    */
   get isOpen() {
-    return !this._box.hidden;
+    return this._box ? !this._box.hidden : false;
   },
 
   /**
    * The ID of the current sidebar.
    */
   get currentID() {
-    return this.isOpen ? this._box.getAttribute("sidebarcommand") : "";
+    return this.isOpen ? this._state.command : "";
   },
 
   /**
@@ -896,6 +1003,14 @@ var SidebarController = {
       return null;
     }
     return document.getElementById(sidebar.contextMenuId);
+  },
+
+  get launcherVisible() {
+    return this._state?.launcherVisible;
+  },
+
+  get launcherEverVisible() {
+    return this._state?.launcherEverVisible;
   },
 
   get title() {
@@ -928,7 +1043,7 @@ var SidebarController = {
     // have a persisted command either, or the command doesn't exist anymore, then
     // fallback to a default sidebar.
     if (!commandID) {
-      commandID = this._box.getAttribute("sidebarcommand");
+      commandID = this._state.command;
     }
     if (!commandID || !this.sidebars.has(commandID)) {
       if (this.sidebarRevampEnabled && this.sidebars.size) {
@@ -939,20 +1054,59 @@ var SidebarController = {
     }
 
     if (this.isOpen && commandID == this.currentID) {
-      this.hide(triggerNode);
+      // Revamp sidebar: this case is a dismissal of the current sidebar panel. The launcher should stay open
+      // For legacy sidebar, this is a "sidebar" toggle and the current panel should be remembered
+      this.hide({ triggerNode, dismissPanel: this.sidebarRevampEnabled });
+      this.updateToolbarButton();
       return Promise.resolve();
     }
     return this.show(commandID, triggerNode);
   },
 
+  _getRects(animatingElements) {
+    return animatingElements.map(e => [
+      e.hidden,
+      e.getBoundingClientRect().toJSON(),
+    ]);
+  },
+
+  /**
+   * Wait for Lit updates and ongoing animations to complete.
+   *
+   * @returns {Promise}
+   */
+  async waitUntilStable() {
+    if (!this.sidebarRevampEnabled) {
+      // Legacy sidebar doesn't have animations, nothing to await.
+      return null;
+    }
+    const tasks = [this.sidebarMain.updateComplete];
+    if (this._ongoingAnimations?.length) {
+      tasks.push(
+        ...this._ongoingAnimations.map(animation => animation.finished)
+      );
+    }
+    return Promise.allSettled(tasks);
+  },
+
   async _animateSidebarMain() {
     let tabbox = document.getElementById("tabbrowser-tabbox");
-    let animatingElements = [
-      this.sidebarContainer,
-      this._box,
-      this._splitter,
-      tabbox,
-    ];
+    let animatingElements;
+    let expandOnHoverEnabled = document.documentElement.hasAttribute(
+      "sidebar-expand-on-hover"
+    );
+    if (expandOnHoverEnabled) {
+      animatingElements = [this.sidebarContainer];
+
+      this._addHoverStateBlocker();
+    } else {
+      animatingElements = [
+        this.sidebarContainer,
+        this._box,
+        this._splitter,
+        tabbox,
+      ];
+    }
     let resetElements = () => {
       for (let el of animatingElements) {
         el.style.minWidth =
@@ -962,30 +1116,32 @@ var SidebarController = {
           el.style.display =
             "";
       }
+      this.sidebarContainer.toggleAttribute(
+        "sidebar-ongoing-animations",
+        false
+      );
+      this._box.toggleAttribute("sidebar-ongoing-animations", false);
+      tabbox.toggleAttribute("sidebar-ongoing-animations", false);
     };
     if (this._ongoingAnimations.length) {
       this._ongoingAnimations.forEach(a => a.cancel());
       this._ongoingAnimations = [];
       resetElements();
     }
-    let getRects = () => {
-      return animatingElements.map(e => [
-        e.hidden,
-        e.getBoundingClientRect().toJSON(),
-      ]);
-    };
-    let fromRects = getRects();
 
-    // We need to wait for rAF for lit to re-render, and us to get the final
-    // width. This is a bit unfortunate but alas...
-    let toRects = await new Promise(resolve => {
-      requestAnimationFrame(() => {
-        resolve(getRects());
-      });
+    let fromRects = this._getRects(animatingElements);
+
+    // We need to wait for lit to re-render, and us to get the final width.
+    // This is a bit unfortunate but alas...
+    await new Promise(resolve => {
+      queueMicrotask(() => resolve(this.sidebarMain.updateComplete));
     });
+    let toRects = this._getRects(animatingElements);
 
     const options = {
-      duration: this._animationDurationMs,
+      duration: document.documentElement.hasAttribute("sidebar-expand-on-hover")
+        ? this._animationExpandOnHoverDurationMs
+        : this._animationDurationMs,
       easing: "ease-in-out",
     };
     let animations = [];
@@ -1029,6 +1185,7 @@ var SidebarController = {
       if (isHidden && !wasHidden) {
         el.style.display = "flex";
       }
+
       if (widthGrowth < 0) {
         el.style.minWidth = el.style.maxWidth = from.width + "px";
         el.style["margin-" + (sidebarOnLeft ? "right" : "left")] =
@@ -1045,9 +1202,10 @@ var SidebarController = {
             ? fromTranslate + widthGrowth
             : fromTranslate - widthGrowth;
         }
-      } else if (isSidebar && !this._positionStart) {
+      } else if (isSidebar) {
         fromTranslate += sidebarOnLeft ? -widthGrowth : widthGrowth;
       }
+
       animations.push(
         el.animate(
           [
@@ -1062,44 +1220,108 @@ var SidebarController = {
       }
       // We want to keep the buttons in place during the animation, for which
       // we might need to compensate.
-      animations.push(
-        this.sidebarMain.animate(
-          [{ translate: "0" }, { translate: `${-toTranslate}px 0 0` }],
-          options
-        )
-      );
+      if (!this._state.launcherExpanded) {
+        animations.push(
+          this.sidebarMain.animate(
+            [{ translate: "0" }, { translate: `${-toTranslate}px 0 0` }],
+            options
+          )
+        );
+      } else {
+        animations.push(
+          this.sidebarMain.animate(
+            [{ translate: `${-fromTranslate}px 0 0` }, { translate: "0" }],
+            options
+          )
+        );
+      }
     }
     this._ongoingAnimations = animations;
+    this.sidebarContainer.toggleAttribute("sidebar-ongoing-animations", true);
+    this.sidebarMain.toggleAttribute("sidebar-ongoing-animations", true);
+    this._box.toggleAttribute("sidebar-ongoing-animations", true);
+    tabbox.toggleAttribute("sidebar-ongoing-animations", true);
     await Promise.allSettled(animations.map(a => a.finished));
     if (this._ongoingAnimations === animations) {
       this._ongoingAnimations = [];
       resetElements();
     }
+
+    if (expandOnHoverEnabled) {
+      await this._removeHoverStateBlocker();
+    }
   },
 
+  /**
+   * For sidebar.revamp=true only, handle the keyboard or sidebar-button command to toggle the sidebar state
+   */
   async handleToolbarButtonClick() {
+    if (this.inSingleTabWindow || this.uninitializing) {
+      return;
+    }
+
+    const initialExpandedValue = this._state.launcherExpanded;
+
+    // What toggle means depends on the sidebar.visibility pref.
+    const expandOnToggle = ["always-show", "expand-on-hover"].includes(
+      this.sidebarRevampVisibility
+    );
+
+    // when the launcher is toggled open by the user, we disable expand-on-hover interactions.
+    if (this.sidebarRevampVisibility === "expand-on-hover") {
+      await this.toggleExpandOnHover(initialExpandedValue);
+    }
+
     if (this._animationEnabled && !window.gReduceMotion) {
       this._animateSidebarMain();
     }
-    this._state.updateVisibility(!this._state.launcherVisible, true);
+
+    if (expandOnToggle) {
+      // just expand/collapse the launcher
+      this._state.updateVisibility(true, !initialExpandedValue);
+      this.updateToolbarButton();
+      return;
+    }
+
+    const shouldShowLauncher = !this._state.launcherVisible;
+    // show/hide the launcher
+    this._state.updateVisibility(shouldShowLauncher);
+    // if we're showing and there was panel open, open it again
+    if (shouldShowLauncher && this._state.command) {
+      await this.show(this._state.command);
+    } else if (!shouldShowLauncher) {
+      // hide the open panel. It will re-open next time as we don't change the command value
+      this.hide({ dismissPanel: false });
+    }
+    this.updateToolbarButton();
   },
 
   /**
    * Update `checked` state and tooltip text of the toolbar button.
    */
   updateToolbarButton(toolbarButton = this.toolbarButton) {
-    if (!toolbarButton) {
+    if (!toolbarButton || this.inSingleTabWindow) {
       return;
     }
     if (!this.sidebarRevampEnabled) {
       toolbarButton.dataset.l10nId = "show-sidebars";
+      toolbarButton.checked = this.isOpen;
     } else {
       let sidebarToggleKey = document.getElementById("toggleSidebarKb");
       const shortcut = ShortcutUtils.prettifyShortcut(sidebarToggleKey);
       toolbarButton.dataset.l10nArgs = JSON.stringify({ shortcut });
-      toolbarButton.toggleAttribute("expanded", this.sidebarMain.expanded);
+      // we need to use the pref rather than SidebarController's getter here
+      // as the getter might not have the new value yet
+      const isVerticalTabs = Services.prefs.getBoolPref("sidebar.verticalTabs");
+      if (isVerticalTabs) {
+        toolbarButton.toggleAttribute("expanded", this.sidebarMain.expanded);
+      } else {
+        toolbarButton.toggleAttribute("expanded", false);
+      }
+      this.handleToolBadges();
       switch (this.sidebarRevampVisibility) {
         case "always-show":
+        case "expand-on-hover":
           // Toolbar button controls expanded state.
           toolbarButton.checked = this.sidebarMain.expanded;
           toolbarButton.dataset.l10nId = toolbarButton.checked
@@ -1118,6 +1340,113 @@ var SidebarController = {
   },
 
   /**
+   * Handles badges display for the toolbar and sidebar.
+   * Check if a tool(toolID) has requested a badge from pref (i.e) sidebar.notification.badge.{toolID})
+   * Ensure that badges are shown or cleared based on the sidebar visibility and user interaction.
+   *
+   * @param {string|null} toolID
+   */
+  handleToolBadges(toolID = null) {
+    const toolPrefList = this.SidebarManager.getBadgeTools();
+
+    for (const pref of toolPrefList) {
+      if (toolID && toolID !== pref) {
+        continue;
+      }
+
+      const badgePref = Services.prefs.getBoolPref(
+        `sidebar.notification.badge.${pref}`,
+        false
+      );
+      const commandID = [...this.toolsAndExtensions.keys()].find(
+        id => toolsNameMap[id] === pref
+      );
+
+      if (!commandID) {
+        continue;
+      }
+
+      const isSidebarClosed = !this._state?.launcherVisible;
+      const isCurrentView = this._state?.command === commandID;
+
+      // Don't show sidebar badge if sidebar is open and user is already viewing the tool panel
+      if (badgePref && isCurrentView && this.isOpen) {
+        this.dismissSidebarBadge(commandID);
+      }
+
+      // Show badge on toolbar if we would have shown it on a visible tool but sidebar is closed
+      const tool = this.toolsAndExtensions.get(commandID);
+      if (
+        this.sidebarRevampEnabled &&
+        badgePref &&
+        !tool.disabled &&
+        !tool.hidden &&
+        isSidebarClosed
+      ) {
+        this._showToolbarButtonBadge();
+      } else {
+        this._clearToolbarButtonBadge();
+      }
+
+      window.dispatchEvent(new CustomEvent("SidebarItemChanged"));
+    }
+  },
+
+  _addHoverStateBlocker() {
+    this._hoverBlockerCount++;
+    MousePosTracker.removeListener(this);
+  },
+
+  async _removeHoverStateBlocker() {
+    if (this._hoverBlockerCount == 1) {
+      // Manually check mouse position
+      let isHovered;
+      MousePosTracker._callListener({
+        onMouseEnter: () => (isHovered = true),
+        onMouseLeave: () => (isHovered = false),
+        getMouseTargetRect: () => this.getMouseTargetRect(),
+      });
+
+      // Collapse sidebar if needed
+      if (this._state.launcherExpanded && !isHovered) {
+        if (this._animationEnabled && !window.gReduceMotion) {
+          this._animateSidebarMain();
+        }
+        this._state.launcherExpanded = false;
+        await this.waitUntilStable();
+      }
+
+      // Re-add MousePosTracker listener
+      MousePosTracker.addListener(this);
+    }
+    if (this._hoverBlockerCount > 0) {
+      this._hoverBlockerCount--;
+    }
+  },
+
+  _showToolbarButtonBadge() {
+    const badgeEl = this.toolbarButton?.querySelector(".toolbarbutton-badge");
+    return badgeEl?.classList.add("feature-callout");
+  },
+
+  _clearToolbarButtonBadge() {
+    const badgeEl = this.toolbarButton?.querySelector(".toolbarbutton-badge");
+    return badgeEl?.classList.remove("feature-callout");
+  },
+
+  /**
+   * Set badge toolID pref false on clicking the tool icon
+   *
+   * @param {string} view
+   */
+  dismissSidebarBadge(view) {
+    const prefName = `sidebar.notification.badge.${toolsNameMap[view]}`;
+    if (Services.prefs.getBoolPref(prefName, false)) {
+      Services.prefs.setBoolPref(prefName, false);
+    }
+  },
+
+  /**
    * Enable the splitter which can be used to resize the launcher.
    */
   _enableLauncherDragging() {
@@ -1126,10 +1455,9 @@ var SidebarController = {
       // Nothing to do.
       return;
     }
-    this._panelResizeObserver = new ResizeObserver(([entry]) => {
-      const panelWidth = entry.contentBoxSize[0].inlineSize;
-      this.sidebarContainer.style.maxWidth = `calc(${SIDEBAR_MAXIMUM_WIDTH} - ${panelWidth}px)`;
-    });
+    this._panelResizeObserver = new ResizeObserver(
+      ([entry]) => (this._state.panelWidth = entry.contentBoxSize[0].inlineSize)
+    );
     this._panelResizeObserver.observe(this._box);
 
     this._launcherDropHandler = () => (this._state.launcherDragActive = false);
@@ -1139,6 +1467,47 @@ var SidebarController = {
     );
 
     this._launcherSplitter.hidden = false;
+  },
+
+  /**
+   * Enable the splitter which can be used to resize the pinned tabs container.
+   */
+  _enablePinnedTabsSplitterDragging() {
+    if (!this._pinnedTabsSplitter.hidden) {
+      // Already showing the launcher splitter with observers connected.
+      // Nothing to do.
+      return;
+    }
+    this._pinnedTabsResizeObserver = new ResizeObserver(() => {
+      if (this.isPinnedTabsDragging) {
+        this._state.pinnedTabsDragActive = true;
+      }
+    });
+
+    this._itemsWrapperResizeObserver = new ResizeObserver(async () => {
+      await window.promiseDocumentFlushed(() => {
+        // Adjust pinned tabs container height if needed
+        requestAnimationFrame(() => {
+          // If we are currently moving tabs, don't resize
+          if (this._pinnedTabsContainer.hasAttribute("dragActive")) {
+            return;
+          }
+
+          this.updatePinnedTabsHeightOnResize();
+        });
+      });
+    });
+    this._pinnedTabsResizeObserver.observe(this._pinnedTabsContainer);
+    this._itemsWrapperResizeObserver.observe(this._pinnedTabsItemsWrapper);
+
+    this._pinnedTabsDropHandler = () =>
+      (this._state.pinnedTabsDragActive = false);
+    this._pinnedTabsSplitter.addEventListener(
+      "command",
+      this._pinnedTabsDropHandler
+    );
+
+    this._pinnedTabsSplitter.hidden = false;
   },
 
   /**
@@ -1156,10 +1525,38 @@ var SidebarController = {
     this._launcherSplitter.hidden = true;
   },
 
+  /**
+   * Disable the pinned tabs splitter and remove any active observers.
+   */
+  _disablePinnedTabsDragging() {
+    if (this._pinnedTabsResizeObserver) {
+      this._pinnedTabsResizeObserver.disconnect();
+    }
+    if (this._itemsWrapperResizeObserver) {
+      this._itemsWrapperResizeObserver.disconnect();
+    }
+
+    this._pinnedTabsSplitter.hidden = true;
+  },
+
   _loadSidebarExtension(commandID) {
     let sidebar = this.sidebars.get(commandID);
-    if (typeof sidebar.onload === "function") {
+    if (typeof sidebar?.onload === "function") {
       sidebar.onload();
+    }
+  },
+
+  updatePinnedTabsHeightOnResize() {
+    let itemsWrapperHeight = window.windowUtils.getBoundsWithoutFlushing(
+      this._pinnedTabsItemsWrapper
+    ).height;
+    if (this._state.pinnedTabsHeight > itemsWrapperHeight) {
+      this._state.pinnedTabsHeight = itemsWrapperHeight;
+      if (this._state.launcherExpanded) {
+        this._state.expandedPinnedTabsHeight = this._state.pinnedTabsHeight;
+      } else {
+        this._state.collapsedPinnedTabsHeight = this._state.pinnedTabsHeight;
+      }
     }
   },
 
@@ -1169,14 +1566,11 @@ var SidebarController = {
   refreshTools() {
     let changed = false;
     const tools = new Set(this.sidebarRevampTools.split(","));
-    this.toolsAndExtensions.forEach((tool, commandID) => {
-      const toolID = defaultTools[commandID];
-      if (toolID) {
-        const expected = !tools.has(toolID);
-        if (tool.disabled != expected) {
-          tool.disabled = expected;
-          changed = true;
-        }
+    this.toolsAndExtensions.forEach(tool => {
+      const expected = !tools.has(tool.name);
+      if (tool.disabled != expected) {
+        tool.disabled = expected;
+        changed = true;
       }
     });
     if (changed) {
@@ -1190,30 +1584,28 @@ var SidebarController = {
    * @param {string} commandID
    */
   toggleTool(commandID) {
-    let toggledTool = this.toolsAndExtensions.get(commandID);
+    const toggledTool = this.toolsAndExtensions.get(commandID);
+    const toolName = toggledTool.name;
     toggledTool.disabled = !toggledTool.disabled;
+
     if (!toggledTool.disabled) {
       // If re-enabling tool, remove from the map and add it to the end
       this.toolsAndExtensions.delete(commandID);
       this.toolsAndExtensions.set(commandID, toggledTool);
     }
-    // Tools are persisted via a pref.
-    if (!Object.hasOwn(toggledTool, "extensionId")) {
-      const tools = new Set(this.sidebarRevampTools.split(","));
-      const updatedTools = tools.has(defaultTools[commandID])
-        ? Array.from(tools).filter(
-            tool => !!tool && tool != defaultTools[commandID]
-          )
-        : [
-            ...Array.from(tools).filter(tool => !!tool),
-            defaultTools[commandID],
-          ];
-      Services.prefs.setStringPref(this.TOOLS_PREF, updatedTools.join());
+
+    this.SidebarManager.updateToolsPref(toolName, toggledTool.disabled);
+
+    if (toggledTool.disabled) {
+      this.dismissSidebarBadge(commandID);
     }
     window.dispatchEvent(new CustomEvent("SidebarItemChanged"));
   },
 
   addOrUpdateExtension(commandID, extension) {
+    if (this.inSingleTabWindow) {
+      return;
+    }
     if (this.toolsAndExtensions.has(commandID)) {
       // Update existing extension
       let extensionToUpdate = this.toolsAndExtensions.get(commandID);
@@ -1223,13 +1615,15 @@ var SidebarController = {
       window.dispatchEvent(new CustomEvent("SidebarItemChanged"));
     } else {
       // Add new extension
+      const name = extension.extensionId;
       this.toolsAndExtensions.set(commandID, {
         view: commandID,
         extensionId: extension.extensionId,
         icon: extension.icon,
         iconUrl: extension.iconUrl,
         tooltiptext: extension.label,
-        disabled: false,
+        disabled: !this.sidebarTools.includes(name), // name is the extensionID
+        name,
       });
       window.dispatchEvent(new CustomEvent("SidebarItemAdded"));
     }
@@ -1243,6 +1637,23 @@ var SidebarController = {
    * @param {object} props
    */
   registerExtension(commandID, props) {
+    const sidebarTools = this.sidebarTools;
+    const installedExtensions = this.sidebarExtensions;
+    const name = props.extensionId;
+
+    // An extension that is newly installed will be added to the sidebar.main.tools
+    // pref by default until a user deselects it; separately we update our list of
+    // sidebar extensions to ensure it keeps track of what's been installed.
+    if (!installedExtensions.includes(name) && !sidebarTools.includes(name)) {
+      sidebarTools.push(name);
+      installedExtensions.push(name);
+      Services.prefs.setStringPref(this.TOOLS_PREF, sidebarTools.join());
+      Services.prefs.setStringPref(
+        this.INSTALLED_EXTENSIONS,
+        installedExtensions.join()
+      );
+    }
+
     const sidebar = {
       title: props.title,
       url: "chrome://browser/content/webext-panels.xhtml",
@@ -1256,6 +1667,7 @@ var SidebarController = {
       // The following properties are specific to extensions
       extensionId: props.extensionId,
       onload: props.onload,
+      name,
     };
     this.sidebars.set(commandID, sidebar);
 
@@ -1304,7 +1716,7 @@ var SidebarController = {
     if (sidebar.menuL10nId) {
       menuitem.dataset.l10nId = sidebar.menuL10nId;
     }
-    if (!window.toolbar.visible) {
+    if (this.inSingleTabWindow) {
       menuitem.setAttribute("disabled", "true");
     }
     return menuitem;
@@ -1364,16 +1776,20 @@ var SidebarController = {
     const extensions = [];
     for (const [commandID, sidebar] of this.sidebars.entries()) {
       if (Object.hasOwn(sidebar, "extensionId")) {
+        const disabled = !this.sidebarTools.includes(sidebar.name);
+
         extensions.push({
           commandID,
           view: commandID,
           extensionId: sidebar.extensionId,
           iconUrl: sidebar.iconUrl,
           tooltiptext: sidebar.label,
-          disabled: false,
+          disabled,
+          name: sidebar.name,
         });
       }
     }
+
     return extensions;
   },
 
@@ -1383,16 +1799,15 @@ var SidebarController = {
    * @returns {Array}
    */
   getTools() {
-    return Object.keys(defaultTools)
+    return Object.keys(toolsNameMap)
       .filter(commandID => this.sidebars.get(commandID))
       .map(commandID => {
         const sidebar = this.sidebars.get(commandID);
-        const disabled = !this.sidebarRevampTools
-          .split(",")
-          .includes(defaultTools[commandID]);
+        const disabled = !this.sidebarTools.includes(toolsNameMap[commandID]);
         return {
           commandID,
           view: commandID,
+          name: sidebar.name,
           iconUrl: sidebar.iconUrl,
           l10nId: sidebar.revampL10nId,
           disabled,
@@ -1400,6 +1815,10 @@ var SidebarController = {
           get hidden() {
             return !(sidebar.visible ?? true);
           },
+          get attention() {
+            return sidebar.attention ?? false;
+          },
+          contextMenu: sidebar.toolContextMenuId,
         };
       });
   },
@@ -1410,15 +1829,21 @@ var SidebarController = {
    * @param {string} commandID
    */
   removeExtension(commandID) {
+    if (this.inSingleTabWindow) {
+      return;
+    }
     const sidebar = this.sidebars.get(commandID);
     if (!sidebar) {
       return;
     }
     if (this.currentID === commandID) {
-      this.hide();
+      // If the extension removal is a update, we don't want to forget this panel.
+      // So, let the sidebarAction extension API code remove the lastOpenedId as needed
+      this.hide({ dismissPanel: false });
     }
     document.getElementById(sidebar.menuId)?.remove();
     document.getElementById(sidebar.switcherMenuId)?.remove();
+
     this.sidebars.delete(commandID);
     this.toolsAndExtensions.delete(commandID);
     window.dispatchEvent(new CustomEvent("SidebarItemRemoved"));
@@ -1435,7 +1860,10 @@ var SidebarController = {
    * @returns {Promise<boolean>}
    */
   async show(commandID, triggerNode) {
-    if (this.currentID) {
+    if (this.inSingleTabWindow) {
+      return false;
+    }
+    if (this.currentID && commandID !== this.currentID) {
       // If there is currently a panel open, we are about to hide it in order
       // to show another one, so record a "hide" event on the current panel.
       this._recordPanelToggle(this.currentID, false);
@@ -1454,6 +1882,7 @@ var SidebarController = {
         updateToggleControlLabel(triggerNode);
       }
       this.updateToolbarButton();
+      this.dismissSidebarBadge(commandID);
 
       this._fireFocusedEvent();
       return true;
@@ -1469,6 +1898,9 @@ var SidebarController = {
    * @returns {Promise<boolean>}
    */
   async showInitially(commandID) {
+    if (this.inSingleTabWindow) {
+      return false;
+    }
     this._recordPanelToggle(commandID, true);
 
     // Extensions without private window access wont be in the
@@ -1491,6 +1923,9 @@ var SidebarController = {
    */
   _show(commandID) {
     return new Promise(resolve => {
+      const willShowEvent = new CustomEvent("SidebarWillShow");
+      this.browser.contentWindow?.dispatchEvent(willShowEvent);
+
       this._state.panelOpen = true;
       if (this.sidebarRevampEnabled) {
         this._box.dispatchEvent(
@@ -1504,7 +1939,7 @@ var SidebarController = {
       this._box.hidden = this._splitter.hidden = false;
 
       this._box.setAttribute("checked", "true");
-      this._box.setAttribute("sidebarcommand", commandID);
+      this._state.command = commandID;
 
       let { icon, url, title, sourceL10nEl, contextMenuId } =
         this.sidebars.get(commandID);
@@ -1574,10 +2009,12 @@ var SidebarController = {
   /**
    * Hide the sidebar.
    *
-   * @param {DOMNode} [triggerNode] Node, usually a button, that triggered the
-   *                                hiding of the sidebar.
+   * @param {object} options - Parameter object.
+   * @param {DOMNode} options.triggerNode - Node, usually a button, that triggered the
+   *                                        hiding of the sidebar.
+   * @param {boolean} options.dismissPanel -Only close the panel or close the whole sidebar (the default.)
    */
-  hide(triggerNode) {
+  hide({ triggerNode, dismissPanel = this.sidebarRevampEnabled } = {}) {
     if (!this.isOpen) {
       return;
     }
@@ -1593,6 +2030,13 @@ var SidebarController = {
     this.hideSwitcherPanel();
     this._recordPanelToggle(this.currentID, false);
     this._state.panelOpen = false;
+    if (dismissPanel) {
+      // The user is explicitly closing this panel so we don't want it to
+      // automatically re-open next time the sidebar is shown
+      this._state.command = "";
+      this.lastOpenedId = null;
+    }
+
     if (this.sidebarRevampEnabled) {
       this._box.dispatchEvent(new CustomEvent("sidebar-hide"));
     }
@@ -1626,6 +2070,9 @@ var SidebarController = {
    */
   _recordPanelToggle(commandID, opened) {
     const sidebar = this.sidebars.get(commandID);
+    if (!sidebar) {
+      return;
+    }
     const isExtension = sidebar && Object.hasOwn(sidebar, "extensionId");
     const version = this.sidebarRevampEnabled ? "new" : "old";
     if (isExtension) {
@@ -1694,13 +2141,6 @@ var SidebarController = {
     }
   },
 
-  onWidgetRemoved(aWidgetId) {
-    if (aWidgetId == "sidebar-button") {
-      Services.prefs.setStringPref("sidebar.visibility", "hide-sidebar");
-      this._state.updateVisibility(false, false, true);
-    }
-  },
-
   toggleTabstrip() {
     let toVerticalTabs = CustomizableUI.verticalTabsEnabled;
     let tabStrip = gBrowser.tabContainer;
@@ -1718,6 +2158,7 @@ var SidebarController = {
     if (toVerticalTabs) {
       arrowScrollbox.setAttribute("orient", "vertical");
       tabStrip.setAttribute("orient", "vertical");
+      this._clearToolbarButtonBadge();
     } else {
       arrowScrollbox.setAttribute("orient", "horizontal");
       tabStrip.removeAttribute("expanded");
@@ -1731,6 +2172,166 @@ var SidebarController = {
     // Re-render sidebar-main so that templating is updated
     // for proper keyboard navigation for Tools
     this.sidebarMain.requestUpdate();
+    if (
+      !this.verticalTabsEnabled &&
+      this.sidebarRevampVisibility == "hide-sidebar"
+    ) {
+      // the sidebar.visibility pref didn't change so launcherExpanded hasn't
+      // been updated; we need to set it here to un-expand the launcher
+      this._state.launcherExpanded = false;
+    }
+  },
+
+  debouncedMouseEnter() {
+    const contentArea = document.getElementById("tabbrowser-tabbox");
+    this._box.toggleAttribute("sidebar-launcher-hovered", true);
+    contentArea.toggleAttribute("sidebar-launcher-hovered", true);
+    this._state.launcherHoverActive = true;
+    if (this._animationEnabled && !window.gReduceMotion) {
+      this._animateSidebarMain();
+    }
+    this._state.launcherExpanded = true;
+    this._mouseEnterDeferred.resolve();
+  },
+
+  onMouseLeave() {
+    if (!this._state.launcherExpanded) {
+      return;
+    }
+    this.mouseEnterTask.disarm();
+    this._mouseEnterDeferred.resolve();
+    const contentArea = document.getElementById("tabbrowser-tabbox");
+    this._box.toggleAttribute("sidebar-launcher-hovered", false);
+    contentArea.toggleAttribute("sidebar-launcher-hovered", false);
+    this._state.launcherHoverActive = false;
+    if (this._animationEnabled && !window.gReduceMotion) {
+      this._animateSidebarMain();
+    }
+    this._state.launcherExpanded = false;
+  },
+
+  onMouseEnter() {
+    if (this._state.launcherExpanded) {
+      return;
+    }
+    this._mouseEnterDeferred = Promise.withResolvers();
+    this.mouseEnterTask = new DeferredTask(
+      () => {
+        this.debouncedMouseEnter();
+      },
+      EXPAND_ON_HOVER_DEBOUNCE_RATE_MS,
+      EXPAND_ON_HOVER_DEBOUNCE_TIMEOUT_MS
+    );
+    this.mouseEnterTask?.arm();
+  },
+
+  get expandOnHoverComplete() {
+    return this._mouseEnterDeferred?.promise || Promise.resolve();
+  },
+
+  async setLauncherCollapsedWidth() {
+    let browserEl = document.getElementById("browser");
+    if (this.getUIState().launcherExpanded) {
+      this._state.launcherExpanded = false;
+    }
+    await this.waitUntilStable();
+    let collapsedWidth = await new Promise(resolve => {
+      requestAnimationFrame(() => {
+        resolve(this._getRects([this.sidebarMain])[0][1].width);
+      });
+    });
+
+    browserEl.style.setProperty(
+      "--sidebar-launcher-collapsed-width",
+      `${collapsedWidth}px`
+    );
+  },
+
+  getMouseTargetRect() {
+    let launcherRect = window.windowUtils.getBoundsWithoutFlushing(
+      SidebarController.sidebarMain
+    );
+    return {
+      top: launcherRect.top,
+      bottom: launcherRect.bottom,
+      left: this._positionStart
+        ? launcherRect.left
+        : launcherRect.left + LAUNCHER_SPLITTER_WIDTH,
+      right: this._positionStart
+        ? launcherRect.right - LAUNCHER_SPLITTER_WIDTH
+        : launcherRect.right,
+    };
+  },
+
+  async handleEvent(e) {
+    switch (e.type) {
+      case "popupshown":
+        /* Temporarily remove MousePosTracker listener when a context menu is open */
+        if (e.composedTarget.id !== "tab-preview-panel") {
+          this._addHoverStateBlocker();
+        }
+        break;
+      case "popuphidden":
+        if (e.composedTarget.id !== "tab-preview-panel") {
+          await this._removeHoverStateBlocker();
+        }
+        break;
+      default:
+        break;
+    }
+  },
+
+  async toggleExpandOnHover(isEnabled, isDragEnded) {
+    document.documentElement.toggleAttribute(
+      "sidebar-expand-on-hover",
+      isEnabled
+    );
+    if (isEnabled) {
+      if (!this._state) {
+        this._state = new this.SidebarState(this);
+      }
+      await this.waitUntilStable();
+      MousePosTracker.addListener(this);
+      if (!isDragEnded) {
+        await this.setLauncherCollapsedWidth();
+      }
+      document.addEventListener("popupshown", this);
+      document.addEventListener("popuphidden", this);
+      // Reset user-preferred height
+      this.sidebarMain.buttonsWrapper.style.height = this._state
+        .launcherExpanded
+        ? ""
+        : "0";
+    } else {
+      this._removeHoverStateBlocker();
+      MousePosTracker.removeListener(this);
+      if (!this.mouseOverTask?.isFinalized) {
+        this.mouseOverTask?.finalize();
+      }
+      document.removeEventListener("popupshown", this);
+      document.removeEventListener("popuphidden", this);
+      // Add back user-preferred height if defined
+      if (
+        this._state.launcherExpanded &&
+        this._state.expandedToolsHeight !== undefined &&
+        this.sidebarMain.buttonGroup
+      ) {
+        this.sidebarMain.buttonGroup.style.height =
+          this._state.expandedToolsHeight;
+      } else if (
+        !this._state.launcherExpanded &&
+        this._state.collapsedToolsHeight !== undefined &&
+        this.sidebarMain.buttonGroup
+      ) {
+        this.sidebarMain.buttonGroup.style.height =
+          this._state.collapsedToolsHeight;
+      }
+    }
+
+    document.documentElement.toggleAttribute(
+      "sidebar-expand-on-hover",
+      isEnabled
+    );
   },
 
   /**
@@ -1739,9 +2340,13 @@ var SidebarController = {
    * @param {string} [value] - The preference value.
    */
   recordVisibilitySetting(value = this.sidebarRevampVisibility) {
-    Glean.sidebar.displaySettings.set(
-      value === "always-show" ? "always" : "hide"
-    );
+    let visibilitySetting = "hide";
+    if (value === "always-show") {
+      visibilitySetting = "always";
+    } else if (value === "expand-on-hover") {
+      visibilitySetting = "expand-on-hover";
+    }
+    Glean.sidebar.displaySettings.set(visibilitySetting);
   },
 
   /**
@@ -1764,8 +2369,9 @@ var SidebarController = {
 };
 
 ChromeUtils.defineESModuleGetters(SidebarController, {
-  SidebarManager: "resource:///modules/SidebarManager.sys.mjs",
-  SidebarState: "resource:///modules/SidebarState.sys.mjs",
+  SidebarManager:
+    "moz-src:///browser/components/sidebar/SidebarManager.sys.mjs",
+  SidebarState: "moz-src:///browser/components/sidebar/SidebarState.sys.mjs",
 });
 
 // Add getters related to the position here, since we will want them
@@ -1776,7 +2382,10 @@ XPCOMUtils.defineLazyPreferenceGetter(
   SidebarController.POSITION_START_PREF,
   true,
   (_aPreference, _previousValue, newValue) => {
-    if (!SidebarController.uninitializing) {
+    if (
+      !SidebarController.uninitializing &&
+      !SidebarController.inSingleTabWindow
+    ) {
       SidebarController.setPosition();
       SidebarController.recordPositionSetting(newValue);
     }
@@ -1796,6 +2405,12 @@ XPCOMUtils.defineLazyPreferenceGetter(
 );
 XPCOMUtils.defineLazyPreferenceGetter(
   SidebarController,
+  "_animationExpandOnHoverDurationMs",
+  "sidebar.animation.expand-on-hover.duration-ms",
+  400
+);
+XPCOMUtils.defineLazyPreferenceGetter(
+  SidebarController,
   "sidebarRevampEnabled",
   "sidebar.revamp",
   false,
@@ -1810,35 +2425,90 @@ XPCOMUtils.defineLazyPreferenceGetter(
   SidebarController,
   "sidebarRevampTools",
   "sidebar.main.tools",
-  "aichat,syncedtabs,history",
+  "",
   () => {
-    if (!SidebarController.uninitializing) {
+    if (
+      !SidebarController.inSingleTabWindow &&
+      !SidebarController.uninitializing
+    ) {
       SidebarController.refreshTools();
     }
   }
 );
 XPCOMUtils.defineLazyPreferenceGetter(
   SidebarController,
+  "installedExtensions",
+  "sidebar.installed.extensions",
+  ""
+);
+
+XPCOMUtils.defineLazyPreferenceGetter(
+  SidebarController,
   "sidebarRevampVisibility",
   "sidebar.visibility",
   "always-show",
   (_aPreference, _previousValue, newValue) => {
-    if (!SidebarController.uninitializing) {
-      SidebarController.updateToolbarButton();
+    if (
+      !SidebarController.inSingleTabWindow &&
+      !SidebarController.uninitializing
+    ) {
+      SidebarController.toggleExpandOnHover(newValue === "expand-on-hover");
       SidebarController.recordVisibilitySetting(newValue);
-      SidebarController._state.revampVisibility = newValue;
-      SidebarController._state.updateVisibility(newValue != "hide-sidebar");
+      if (SidebarController._state) {
+        // we need to use the pref rather than SidebarController's getter here
+        // as the getter might not have the new value yet
+        const isVerticalTabs = Services.prefs.getBoolPref(
+          "sidebar.verticalTabs"
+        );
+        SidebarController._state.revampVisibility = newValue;
+        if (
+          SidebarController._animationEnabled &&
+          !window.gReduceMotion &&
+          newValue !== "expand-on-hover"
+        ) {
+          SidebarController._animateSidebarMain();
+        }
+
+        // launcher is always initially expanded with vertical tabs unless we're doing expand-on-hover
+        let forceExpand = false;
+        if (
+          isVerticalTabs &&
+          ["always-show", "hide-sidebar"].includes(newValue)
+        ) {
+          forceExpand = true;
+        }
+
+        // horizontal tabs and hide-sidebar = visible initially.
+        // vertical tab and hide-sidebar = not visible initially
+        let showLauncher = true;
+        if (newValue == "hide-sidebar" && isVerticalTabs) {
+          showLauncher = false;
+        }
+        SidebarController._state.updateVisibility(showLauncher, forceExpand);
+      }
+      SidebarController.updateToolbarButton();
     }
   }
 );
+
 XPCOMUtils.defineLazyPreferenceGetter(
   SidebarController,
   "sidebarVerticalTabsEnabled",
   "sidebar.verticalTabs",
   false,
   (_aPreference, _previousValue, newValue) => {
-    if (!SidebarController.uninitializing) {
+    if (
+      !SidebarController.uninitializing &&
+      !SidebarController.inSingleTabWindow
+    ) {
       SidebarController.recordTabsLayoutSetting(newValue);
+      if (newValue) {
+        SidebarController._enablePinnedTabsSplitterDragging();
+      } else {
+        SidebarController._disablePinnedTabsDragging();
+      }
+      SidebarController._state.updatePinnedTabsHeight();
+      SidebarController._state.updateToolsHeight();
     }
   }
 );

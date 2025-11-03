@@ -9,10 +9,6 @@ const { CFRMessageProvider } = ChromeUtils.importESModule(
   "resource:///modules/asrouter/CFRMessageProvider.sys.mjs"
 );
 
-const { TelemetryFeed } = ChromeUtils.importESModule(
-  "resource://activity-stream/lib/TelemetryFeed.sys.mjs"
-);
-
 const createDummyRecommendation = ({
   action,
   category,
@@ -95,7 +91,7 @@ const createDummyRecommendation = ({
 };
 
 function checkCFRAddonsElements(notification) {
-  Assert.ok(notification.hidden === false, "Panel should be visible");
+  Assert.strictEqual(notification.hidden, false, "Panel should be visible");
   Assert.equal(
     notification.getAttribute("data-notification-category"),
     "addon_recommendation",
@@ -190,12 +186,6 @@ add_task(async function test_cfr_notification_show() {
     set: [["browser.newtabpage.activity-stream.telemetry", true]],
   });
 
-  let pingSubmitted = false;
-  GleanPings.messagingSystem.testBeforeNextSubmit(() => {
-    pingSubmitted = true;
-    Assert.equal(Glean.messagingSystem.source.testGetValue(), "CFR");
-  });
-
   // addRecommendation checks that scheme starts with http and host matches
   let browser = gBrowser.selectedBrowser;
   BrowserTestUtils.startLoadingURIString(browser, "http://example.com/");
@@ -208,17 +198,26 @@ add_task(async function test_cfr_notification_show() {
   );
 
   const oldFocus = document.activeElement;
-  const showPanel = BrowserTestUtils.waitForEvent(
-    PopupNotifications.panel,
-    "popupshown"
-  );
-  // Open the panel
-  document.getElementById("contextual-feature-recommendation").click();
-  await showPanel;
 
-  Assert.ok(
+  await GleanPings.messagingSystem.testSubmission(
+    () => {
+      Assert.equal(Glean.messagingSystem.source.testGetValue(), "CFR");
+    },
+    async () => {
+      // Open the panel
+      const showPanel = BrowserTestUtils.waitForEvent(
+        PopupNotifications.panel,
+        "popupshown"
+      );
+      document.getElementById("contextual-feature-recommendation").click();
+      await showPanel;
+    }
+  );
+
+  Assert.strictEqual(
     document.getElementById("contextual-feature-recommendation-notification")
-      .hidden === false,
+      .hidden,
+    false,
     "Panel should be visible"
   );
   Assert.equal(
@@ -248,7 +247,6 @@ add_task(async function test_cfr_notification_show() {
     "Should have removed the notification"
   );
 
-  Assert.ok(pingSubmitted, "Recorded an event");
   Services.fog.testResetFOG();
 });
 
@@ -284,9 +282,10 @@ add_task(async function test_cfr_notification_show() {
   document.getElementById("contextual-feature-recommendation").click();
   await showPanel;
 
-  Assert.ok(
+  Assert.strictEqual(
     document.getElementById("contextual-feature-recommendation-notification")
-      .hidden === false,
+      .hidden,
+    false,
     "Panel should be visible"
   );
 
@@ -335,8 +334,9 @@ add_task(async function test_cfr_notification_minimize() {
     () => gURLBar.hasAttribute("cfr-recommendation-state"),
     "Wait for the notification to show up and have a state"
   );
-  Assert.ok(
-    gURLBar.getAttribute("cfr-recommendation-state") === "expanded",
+  Assert.strictEqual(
+    gURLBar.getAttribute("cfr-recommendation-state"),
+    "expanded",
     "CFR recomendation state is correct"
   );
 
@@ -383,8 +383,9 @@ add_task(async function test_cfr_notification_minimize_2() {
     () => gURLBar.hasAttribute("cfr-recommendation-state"),
     "Wait for the notification to show up and have a state"
   );
-  Assert.ok(
-    gURLBar.getAttribute("cfr-recommendation-state") === "expanded",
+  Assert.strictEqual(
+    gURLBar.getAttribute("cfr-recommendation-state"),
+    "expanded",
     "CFR recomendation state is correct"
   );
 
@@ -452,9 +453,10 @@ add_task(async function test_cfr_addon_install() {
   document.getElementById("contextual-feature-recommendation").click();
   await showPanel;
 
-  Assert.ok(
+  Assert.strictEqual(
     document.getElementById("contextual-feature-recommendation-notification")
-      .hidden === false,
+      .hidden,
+    false,
     "Panel should be visible"
   );
   checkCFRAddonsElements(
@@ -552,9 +554,10 @@ add_task(async function test_cfr_addon_and_features_show() {
   document.getElementById("contextual-feature-recommendation").click();
   await showPanel;
 
-  Assert.ok(
+  Assert.strictEqual(
     document.getElementById("contextual-feature-recommendation-notification")
-      .hidden === false,
+      .hidden,
+    false,
     "Panel should be visible"
   );
   checkCFRAddonsElements(
@@ -585,7 +588,7 @@ add_task(async function test_onLocationChange_cb() {
   let count = 0;
   const triggerHandler = () => ++count;
   const TEST_URL =
-    "https://example.com/browser/browser/components/newtab/test/browser/blue_page.html";
+    "https://example.com/browser/browser/extensions/newtab/test/browser/blue_page.html";
   const browser = gBrowser.selectedBrowser;
 
   await ASRouterTriggerListeners.get("openURL").init(triggerHandler, [
@@ -747,22 +750,6 @@ add_task(async function test_cfr_doorhanger_in_private_window() {
     set: [["browser.newtabpage.activity-stream.telemetry", true]],
   });
 
-  let pingSubmitted = false;
-  GleanPings.messagingSystem.testBeforeNextSubmit(() => {
-    pingSubmitted = true;
-    Assert.equal(Glean.messagingSystem.source.testGetValue(), "CFR");
-    Assert.equal(
-      Glean.messagingSystem.messageId.testGetValue(),
-      "n/a",
-      "Omitted message_id consistent with CFR telemetry policy"
-    );
-    Assert.equal(
-      Glean.messagingSystem.clientId.testGetValue(),
-      undefined,
-      "Omitted client_id consistent with CFR telemetry policy"
-    );
-  });
-
   const win = await BrowserTestUtils.openNewBrowserWindow({ private: true });
 
   const tab = await BrowserTestUtils.openNewForegroundTab(
@@ -785,12 +772,30 @@ add_task(async function test_cfr_doorhanger_in_private_window() {
     "CFR should be shown in a private window if show_in_private_browsing is true"
   );
 
-  const shownPromise = BrowserTestUtils.waitForEvent(
-    win.PopupNotifications.panel,
-    "popupshown"
+  await GleanPings.messagingSystem.testSubmission(
+    () => {
+      Assert.equal(Glean.messagingSystem.source.testGetValue(), "CFR");
+      Assert.equal(
+        Glean.messagingSystem.messageId.testGetValue(),
+        "n/a",
+        "Omitted message_id consistent with CFR telemetry policy"
+      );
+      Assert.equal(
+        Glean.messagingSystem.clientId.testGetValue(),
+        undefined,
+        "Omitted client_id consistent with CFR telemetry policy"
+      );
+    },
+    async () => {
+      const shownPromise = BrowserTestUtils.waitForEvent(
+        win.PopupNotifications.panel,
+        "popupshown"
+      );
+
+      win.document.getElementById("contextual-feature-recommendation").click();
+      await shownPromise;
+    }
   );
-  win.document.getElementById("contextual-feature-recommendation").click();
-  await shownPromise;
 
   const hiddenPromise = BrowserTestUtils.waitForEvent(
     win.PopupNotifications.panel,
@@ -803,7 +808,6 @@ add_task(async function test_cfr_doorhanger_in_private_window() {
   button.click();
   await hiddenPromise;
 
-  Assert.ok(pingSubmitted, "Submitted a CFR messaging system ping");
   await BrowserTestUtils.closeWindow(win);
   Services.fog.testResetFOG();
 });

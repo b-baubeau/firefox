@@ -19,7 +19,7 @@
 
 #include "ASpdySession.h"
 #include "mozilla/StaticPrefs_network.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/NetwerkMetrics.h"
 #include "HttpConnectionUDP.h"
 #include "nsHttpHandler.h"
 #include "Http3Session.h"
@@ -86,6 +86,15 @@ nsresult HttpConnectionUDP::Init(nsHttpConnectionInfo* info,
                                            &peerAddr);
   if (NS_FAILED(rv)) {
     return rv;
+  }
+
+  // We are disabling 0.0.0.0 for non-test purposes.
+  // See https://github.com/whatwg/fetch/pull/1763 for context.
+  if (peerAddr.IsIPAddrAny()) {
+    if (StaticPrefs::network_socket_ip_addr_any_disabled()) {
+      LOG(("Connection refused because of 0.0.0.0 IP address\n"));
+      return NS_ERROR_CONNECTION_REFUSED;
+    }
   }
 
   mSocket = do_CreateInstance("@mozilla.org/network/udp-socket;1", &rv);
@@ -191,6 +200,24 @@ nsresult HttpConnectionUDP::Activate(nsAHttpTransaction* trans, uint32_t caps,
   LOG1(("HttpConnectionUDP::Activate [this=%p trans=%p caps=%x]\n", this, trans,
         caps));
 
+  nsHttpTransaction* hTrans = trans->QueryHttpTransaction();
+  nsHttpConnectionInfo* transCI = trans->ConnectionInfo();
+  NetAddr peerAddr;
+  if (!transCI->UsingProxy() && hTrans &&
+      NS_SUCCEEDED(GetPeerAddr(&peerAddr))) {
+    // set the targetIpAddressSpace in the transaction object, this might be
+    // needed by the channel for determining the kind of LNA permissions and/or
+    // LNA telemetry
+    if (!hTrans->AllowedToConnectToIpAddressSpace(
+            peerAddr.GetIpAddressSpace())) {
+      // we could probably fail early and avoid recreating the H3 session
+      // See Bug 1968908
+      CloseTransaction(mHttp3Session, NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED);
+      trans->Close(NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED);
+      return NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED;
+    }
+  }
+
   if (!mExperienced && !trans->IsNullTransaction()) {
     mHasFirstHttpTransaction = true;
     // For QUIC we have HttpConnecitonUDP before the actual connection
@@ -201,7 +228,6 @@ nsresult HttpConnectionUDP::Activate(nsAHttpTransaction* trans, uint32_t caps,
     }
     if (mBootstrappedTimingsSet) {
       mBootstrappedTimingsSet = false;
-      nsHttpTransaction* hTrans = trans->QueryHttpTransaction();
       if (hTrans) {
         hTrans->BootstrapTimings(mBootstrappedTimings);
       }
@@ -357,10 +383,6 @@ nsresult HttpConnectionUDP::OnHeadersAvailable(nsAHttpTransaction* trans,
     }
   }
 
-  nsAutoCString server;
-  Unused << responseHead->GetHeader(nsHttp::Server, server);
-  mHttp3Session->SetServer(server);
-
   return NS_OK;
 }
 
@@ -453,7 +475,7 @@ nsresult HttpConnectionUDP::MaybeForceSendIO() {
   return NS_NewTimerWithFuncCallback(
       getter_AddRefs(mForceSendTimer), HttpConnectionUDP::ForceSendIO, this,
       kForceDelay, nsITimer::TYPE_ONE_SHOT,
-      "net::HttpConnectionUDP::MaybeForceSendIO");
+      "net::HttpConnectionUDP::MaybeForceSendIO"_ns);
 }
 
 // trigger an asynchronous read
@@ -642,14 +664,10 @@ void HttpConnectionUDP::SetEvent(nsresult aStatus) {
       break;
     case NS_NET_STATUS_CONNECTING_TO:
       mBootstrappedTimings.connectStart = TimeStamp::Now();
+      mBootstrappedTimings.secureConnectionStart =
+          mBootstrappedTimings.connectStart;
       break;
     case NS_NET_STATUS_CONNECTED_TO:
-      mBootstrappedTimings.connectEnd = TimeStamp::Now();
-      break;
-    case NS_NET_STATUS_TLS_HANDSHAKE_STARTING:
-      mBootstrappedTimings.secureConnectionStart = TimeStamp::Now();
-      break;
-    case NS_NET_STATUS_TLS_HANDSHAKE_ENDED:
       mBootstrappedTimings.connectEnd = TimeStamp::Now();
       break;
     default:
@@ -710,6 +728,13 @@ nsIRequest::TRRMode HttpConnectionUDP::EffectiveTRRMode() {
 }
 
 TRRSkippedReason HttpConnectionUDP::TRRSkipReason() { return mTRRSkipReason; }
+
+Http3Stats HttpConnectionUDP::GetStats() {
+  if (!mHttp3Session) {
+    return Http3Stats();
+  }
+  return mHttp3Session->GetStats();
+}
 
 }  // namespace net
 }  // namespace mozilla

@@ -1,19 +1,25 @@
-use std::mem::ManuallyDrop;
-use std::sync::Arc;
+use alloc::{string::ToString as _, sync::Arc, vec::Vec};
+use core::mem::{size_of, ManuallyDrop};
 
 #[cfg(feature = "trace")]
 use crate::device::trace;
-use crate::lock::{rank, Mutex};
-use crate::resource::{Fallible, TrackingData};
-use crate::snatch::Snatchable;
-use crate::weak_vec::WeakVec;
+use crate::device::DeviceError;
 use crate::{
-    device::{Device, DeviceError},
+    api_log,
+    device::Device,
     global::Global,
+    hal_label,
     id::{self, BlasId, TlasId},
     lock::RwLock,
+    lock::{rank, Mutex},
+    ray_tracing::BlasPrepareCompactError,
     ray_tracing::{CreateBlasError, CreateTlasError},
-    resource, LabelHelpers,
+    resource,
+    resource::{
+        BlasCompactCallback, BlasCompactState, Fallible, InvalidResourceError, TrackingData,
+    },
+    snatch::Snatchable,
+    LabelHelpers,
 };
 use hal::AccelerationStructureTriangleIndices;
 use wgt::Features;
@@ -24,8 +30,25 @@ impl Device {
         blas_desc: &resource::BlasDescriptor,
         sizes: wgt::BlasGeometrySizeDescriptors,
     ) -> Result<Arc<resource::Blas>, CreateBlasError> {
+        self.check_is_valid()?;
+        self.require_features(Features::EXPERIMENTAL_RAY_QUERY)?;
+
+        if blas_desc
+            .flags
+            .contains(wgt::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN)
+        {
+            self.require_features(Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)?;
+        }
+
         let size_info = match &sizes {
             wgt::BlasGeometrySizeDescriptors::Triangles { descriptors } => {
+                if descriptors.len() as u32 > self.limits.max_blas_geometry_count {
+                    return Err(CreateBlasError::TooManyGeometries(
+                        self.limits.max_blas_geometry_count,
+                        descriptors.len() as u32,
+                    ));
+                }
+
                 let mut entries =
                     Vec::<hal::AccelerationStructureTriangles<dyn hal::DynBuffer>>::with_capacity(
                         descriptors.len(),
@@ -54,6 +77,26 @@ impl Device {
                             self.features.allowed_vertex_formats_for_blas(),
                         ));
                     }
+
+                    let mut transform = None;
+
+                    if blas_desc
+                        .flags
+                        .contains(wgt::AccelerationStructureFlags::USE_TRANSFORM)
+                    {
+                        transform = Some(wgpu_hal::AccelerationStructureTriangleTransform {
+                            buffer: self.zero_buffer.as_ref(),
+                            offset: 0,
+                        })
+                    }
+
+                    if desc.vertex_count > self.limits.max_blas_primitive_count {
+                        return Err(CreateBlasError::TooManyPrimitives(
+                            self.limits.max_blas_primitive_count,
+                            desc.vertex_count,
+                        ));
+                    }
+
                     entries.push(hal::AccelerationStructureTriangles::<dyn hal::DynBuffer> {
                         vertex_buffer: None,
                         vertex_format: desc.vertex_format,
@@ -61,7 +104,7 @@ impl Device {
                         vertex_count: desc.vertex_count,
                         vertex_stride: 0,
                         indices,
-                        transform: None,
+                        transform,
                         flags: desc.flags,
                     });
                 }
@@ -82,9 +125,31 @@ impl Device {
                     label: blas_desc.label.as_deref(),
                     size: size_info.acceleration_structure_size,
                     format: hal::AccelerationStructureFormat::BottomLevel,
+                    allow_compaction: blas_desc
+                        .flags
+                        .contains(wgpu_types::AccelerationStructureFlags::ALLOW_COMPACTION),
                 })
         }
-        .map_err(DeviceError::from_hal)?;
+        .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?;
+
+        let compaction_buffer = if blas_desc
+            .flags
+            .contains(wgpu_types::AccelerationStructureFlags::ALLOW_COMPACTION)
+        {
+            Some(ManuallyDrop::new(unsafe {
+                self.raw()
+                    .create_buffer(&hal::BufferDescriptor {
+                        label: Some("(wgpu internal) compaction read-back buffer"),
+                        size: size_of::<wgpu_types::BufferAddress>() as wgpu_types::BufferAddress,
+                        usage: wgpu_types::BufferUses::ACCELERATION_STRUCTURE_QUERY
+                            | wgpu_types::BufferUses::MAP_READ,
+                        memory_flags: hal::MemoryFlags::PREFER_COHERENT,
+                    })
+                    .map_err(DeviceError::from_hal)?
+            }))
+        } else {
+            None
+        };
 
         let handle = unsafe {
             self.raw()
@@ -102,6 +167,8 @@ impl Device {
             label: blas_desc.label.to_string(),
             built_index: RwLock::new(rank::BLAS_BUILT_INDEX, None),
             tracking_data: TrackingData::new(self.tracker_indices.blas_s.clone()),
+            compaction_buffer,
+            compacted_state: Mutex::new(rank::BLAS_COMPACTION_STATE, BlasCompactState::Idle),
         }))
     }
 
@@ -109,6 +176,32 @@ impl Device {
         self: &Arc<Self>,
         desc: &resource::TlasDescriptor,
     ) -> Result<Arc<resource::Tlas>, CreateTlasError> {
+        self.check_is_valid()?;
+        self.require_features(Features::EXPERIMENTAL_RAY_QUERY)?;
+
+        if desc.max_instances > self.limits.max_tlas_instance_count {
+            return Err(CreateTlasError::TooManyInstances(
+                self.limits.max_tlas_instance_count,
+                desc.max_instances,
+            ));
+        }
+
+        if desc
+            .flags
+            .contains(wgt::AccelerationStructureFlags::USE_TRANSFORM)
+        {
+            return Err(CreateTlasError::DisallowedFlag(
+                wgt::AccelerationStructureFlags::USE_TRANSFORM,
+            ));
+        }
+
+        if desc
+            .flags
+            .contains(wgt::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN)
+        {
+            self.require_features(Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)?;
+        }
+
         let size_info = unsafe {
             self.raw().get_acceleration_structure_build_sizes(
                 &hal::GetAccelerationStructureBuildSizesDescriptor {
@@ -130,22 +223,23 @@ impl Device {
                     label: desc.label.as_deref(),
                     size: size_info.acceleration_structure_size,
                     format: hal::AccelerationStructureFormat::TopLevel,
+                    allow_compaction: false,
                 })
         }
-        .map_err(DeviceError::from_hal)?;
+        .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?;
 
         let instance_buffer_size =
             self.alignments.raw_tlas_instance_size * desc.max_instances.max(1) as usize;
         let instance_buffer = unsafe {
             self.raw().create_buffer(&hal::BufferDescriptor {
-                label: Some("(wgpu-core) instances_buffer"),
+                label: hal_label(Some("(wgpu-core) instances_buffer"), self.instance_flags),
                 size: instance_buffer_size as u64,
-                usage: hal::BufferUses::COPY_DST
-                    | hal::BufferUses::TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT,
+                usage: wgt::BufferUses::COPY_DST
+                    | wgt::BufferUses::TOP_LEVEL_ACCELERATION_STRUCTURE_INPUT,
                 memory_flags: hal::MemoryFlags::PREFER_COHERENT,
             })
         }
-        .map_err(DeviceError::from_hal)?;
+        .map_err(|e| self.handle_hal_error_with_nonfatal_oom(e))?;
 
         Ok(Arc::new(resource::Tlas {
             raw: Snatchable::new(raw),
@@ -159,7 +253,6 @@ impl Device {
             label: desc.label.to_string(),
             max_instance_count: desc.max_instances,
             tracking_data: TrackingData::new(self.tracker_indices.tlas_s.clone()),
-            bind_groups: Mutex::new(rank::TLAS_BIND_GROUPS, WeakVec::new()),
         }))
     }
 }
@@ -174,23 +267,10 @@ impl Global {
     ) -> (BlasId, Option<u64>, Option<CreateBlasError>) {
         profiling::scope!("Device::create_blas");
 
-        let hub = &self.hub;
-        let fid = hub.blas_s.prepare(id_in);
+        let fid = self.hub.blas_s.prepare(id_in);
 
-        let device_guard = hub.devices.read();
         let error = 'error: {
-            let device = device_guard.get(device_id);
-            match device.check_is_valid() {
-                Ok(_) => {}
-                Err(err) => break 'error CreateBlasError::Device(err),
-            };
-
-            if !device
-                .features
-                .contains(Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE)
-            {
-                break 'error CreateBlasError::MissingFeature;
-            }
+            let device = self.hub.devices.get(device_id);
 
             #[cfg(feature = "trace")]
             if let Some(trace) = device.trace.lock().as_mut() {
@@ -207,8 +287,8 @@ impl Global {
             };
             let handle = blas.handle;
 
-            let id = fid.assign(Fallible::Valid(blas.clone()));
-            log::info!("Created blas {:?} with {:?}", id, desc);
+            let id = fid.assign(Fallible::Valid(blas));
+            api_log!("Device::create_blas -> {id:?}");
 
             return (id, Some(handle), None);
         };
@@ -225,23 +305,10 @@ impl Global {
     ) -> (TlasId, Option<CreateTlasError>) {
         profiling::scope!("Device::create_tlas");
 
-        let hub = &self.hub;
-        let fid = hub.tlas_s.prepare(id_in);
+        let fid = self.hub.tlas_s.prepare(id_in);
 
-        let device_guard = hub.devices.read();
         let error = 'error: {
-            let device = device_guard.get(device_id);
-            match device.check_is_valid() {
-                Ok(_) => {}
-                Err(e) => break 'error CreateTlasError::Device(e),
-            }
-
-            if !device
-                .features
-                .contains(Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE)
-            {
-                break 'error CreateTlasError::MissingFeature;
-            }
+            let device = self.hub.devices.get(device_id);
 
             #[cfg(feature = "trace")]
             if let Some(trace) = device.trace.lock().as_mut() {
@@ -257,7 +324,7 @@ impl Global {
             };
 
             let id = fid.assign(Fallible::Valid(tlas));
-            log::info!("Created tlas {:?} with {:?}", id, desc);
+            api_log!("Device::create_tlas -> {id:?}");
 
             return (id, None);
         };
@@ -266,90 +333,70 @@ impl Global {
         (id, Some(error))
     }
 
-    pub fn blas_destroy(&self, blas_id: BlasId) -> Result<(), resource::DestroyError> {
-        profiling::scope!("Blas::destroy");
-        log::info!("Blas::destroy {blas_id:?}");
-
-        let hub = &self.hub;
-
-        let blas = hub.blas_s.get(blas_id).get()?;
-        let _device = &blas.device;
-
-        #[cfg(feature = "trace")]
-        if let Some(trace) = _device.trace.lock().as_mut() {
-            trace.add(trace::Action::FreeBlas(blas_id));
-        }
-
-        blas.destroy()
-    }
-
     pub fn blas_drop(&self, blas_id: BlasId) {
         profiling::scope!("Blas::drop");
-        log::debug!("blas {:?} is dropped", blas_id);
+        api_log!("Blas::drop {blas_id:?}");
 
-        let hub = &self.hub;
-
-        let _blas = match hub.blas_s.remove(blas_id).get() {
-            Ok(blas) => blas,
-            Err(_) => {
-                return;
-            }
-        };
+        let _blas = self.hub.blas_s.remove(blas_id);
 
         #[cfg(feature = "trace")]
-        {
-            let mut lock = _blas.device.trace.lock();
-
-            if let Some(t) = lock.as_mut() {
+        if let Ok(blas) = _blas.get() {
+            if let Some(t) = blas.device.trace.lock().as_mut() {
                 t.add(trace::Action::DestroyBlas(blas_id));
             }
         }
     }
 
-    pub fn tlas_destroy(&self, tlas_id: TlasId) -> Result<(), resource::DestroyError> {
-        profiling::scope!("Tlas::destroy");
-
-        let hub = &self.hub;
-
-        log::info!("Tlas {:?} is destroyed", tlas_id);
-        let tlas_guard = hub.tlas_s.write();
-        let tlas = tlas_guard
-            .get(tlas_id)
-            .get()
-            .map_err(resource::DestroyError::InvalidResource)?
-            .clone();
-        drop(tlas_guard);
-
-        let _device = &mut tlas.device.clone();
-
-        #[cfg(feature = "trace")]
-        if let Some(trace) = _device.trace.lock().as_mut() {
-            trace.add(trace::Action::FreeTlas(tlas_id));
-        }
-
-        tlas.destroy()
-    }
-
     pub fn tlas_drop(&self, tlas_id: TlasId) {
         profiling::scope!("Tlas::drop");
-        log::debug!("tlas {:?} is dropped", tlas_id);
+        api_log!("Tlas::drop {tlas_id:?}");
 
-        let hub = &self.hub;
-
-        let _tlas = match hub.tlas_s.remove(tlas_id).get() {
-            Ok(tlas) => tlas,
-            Err(_) => {
-                return;
-            }
-        };
+        let _tlas = self.hub.tlas_s.remove(tlas_id);
 
         #[cfg(feature = "trace")]
-        {
-            let mut lock = _tlas.device.trace.lock();
-
-            if let Some(t) = lock.as_mut() {
+        if let Ok(tlas) = _tlas.get() {
+            if let Some(t) = tlas.device.trace.lock().as_mut() {
                 t.add(trace::Action::DestroyTlas(tlas_id));
             }
         }
+    }
+
+    pub fn blas_prepare_compact_async(
+        &self,
+        blas_id: BlasId,
+        callback: Option<BlasCompactCallback>,
+    ) -> Result<crate::SubmissionIndex, BlasPrepareCompactError> {
+        profiling::scope!("Blas::prepare_compact_async");
+        api_log!("Blas::prepare_compact_async {blas_id:?}");
+
+        let hub = &self.hub;
+
+        let compact_result = match hub.blas_s.get(blas_id).get() {
+            Ok(blas) => blas.prepare_compact_async(callback),
+            Err(e) => Err((callback, e.into())),
+        };
+
+        match compact_result {
+            Ok(submission_index) => Ok(submission_index),
+            Err((mut callback, err)) => {
+                if let Some(callback) = callback.take() {
+                    callback(Err(err.clone()));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn ready_for_compaction(&self, blas_id: BlasId) -> Result<bool, InvalidResourceError> {
+        profiling::scope!("Blas::prepare_compact_async");
+        api_log!("Blas::prepare_compact_async {blas_id:?}");
+
+        let hub = &self.hub;
+
+        let blas = hub.blas_s.get(blas_id).get()?;
+
+        let lock = blas.compacted_state.lock();
+
+        Ok(matches!(*lock, BlasCompactState::Ready { .. }))
     }
 }

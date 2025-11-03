@@ -29,12 +29,10 @@ use app_units::Au;
 use euclid::default::Size2D;
 use euclid::Scale;
 #[cfg(feature = "servo")]
-use fxhash::FxHashMap;
+use rustc_hash::FxHashMap;
 use selectors::context::SelectorCaches;
 #[cfg(feature = "gecko")]
 use servo_arc::Arc;
-#[cfg(feature = "servo")]
-use servo_atoms::Atom;
 use std::fmt;
 use std::ops;
 use std::time::{Duration, Instant};
@@ -42,6 +40,8 @@ use style_traits::CSSPixel;
 use style_traits::DevicePixel;
 #[cfg(feature = "servo")]
 use style_traits::SpeculativePainter;
+#[cfg(feature = "servo")]
+use stylo_atoms::Atom;
 
 pub use selectors::matching::QuirksMode;
 
@@ -358,7 +358,11 @@ impl fmt::Display for TraversalStatistics {
         )?;
         writeln!(f, "[PERF],declarations,{}", self.declarations)?;
         writeln!(f, "[PERF],stylist_rebuilds,{}", self.stylist_rebuilds)?;
-        writeln!(f, "[PERF],traversal_time_ms,{}", self.traversal_time.as_secs_f64() * 1000.)?;
+        writeln!(
+            f,
+            "[PERF],traversal_time_ms,{}",
+            self.traversal_time.as_secs_f64() * 1000.
+        )?;
         writeln!(f, "[PERF] perf block end")
     }
 }
@@ -422,18 +426,6 @@ bitflags! {
     }
 }
 
-#[cfg(feature = "gecko")]
-bitflags! {
-    /// Represents which tasks are performed in a SequentialTask as a result of
-    /// animation-only restyle.
-    pub struct PostAnimationTasks: u8 {
-        /// Display property was changed from none in animation-only restyle so
-        /// that we need to resolve styles for descendants in a subsequent
-        /// normal restyle.
-        const DISPLAY_CHANGED_FROM_NONE_FOR_SMIL = 0x01;
-    }
-}
-
 /// A task to be run in sequential mode on the parent (non-worker) thread. This
 /// is used by the style system to queue up work which is not safe to do during
 /// the parallel traversal.
@@ -456,26 +448,13 @@ pub enum SequentialTask<E: TElement> {
         /// The tasks which are performed in this SequentialTask.
         tasks: UpdateAnimationsTasks,
     },
-
-    /// Performs one of a number of possible tasks as a result of animation-only
-    /// restyle.
-    ///
-    /// Currently we do only process for resolving descendant elements that were
-    /// display:none subtree for SMIL animation.
-    #[cfg(feature = "gecko")]
-    PostAnimation {
-        /// The target element.
-        el: SendElement<E>,
-        /// The tasks which are performed in this SequentialTask.
-        tasks: PostAnimationTasks,
-    },
 }
 
 impl<E: TElement> SequentialTask<E> {
     /// Executes this task.
     pub fn execute(self) {
         use self::SequentialTask::*;
-        debug_assert_eq!(thread_state::get(), ThreadState::LAYOUT);
+        debug_assert!(thread_state::get().contains(ThreadState::LAYOUT));
         match self {
             Unused(_) => unreachable!(),
             #[cfg(feature = "gecko")]
@@ -485,10 +464,6 @@ impl<E: TElement> SequentialTask<E> {
                 tasks,
             } => {
                 el.update_animations(before_change_style, tasks);
-            },
-            #[cfg(feature = "gecko")]
-            PostAnimation { el, tasks } => {
-                el.process_post_animation(tasks);
             },
         }
     }
@@ -505,17 +480,6 @@ impl<E: TElement> SequentialTask<E> {
         UpdateAnimations {
             el: unsafe { SendElement::new(el) },
             before_change_style,
-            tasks,
-        }
-    }
-
-    /// Creates a task to do post-process for a given element as a result of
-    /// animation-only restyle.
-    #[cfg(feature = "gecko")]
-    pub fn process_post_animation(el: E, tasks: PostAnimationTasks) -> Self {
-        use self::SequentialTask::*;
-        PostAnimation {
-            el: unsafe { SendElement::new(el) },
             tasks,
         }
     }
@@ -551,7 +515,7 @@ where
     E: TElement,
 {
     fn drop(&mut self) {
-        debug_assert_eq!(thread_state::get(), ThreadState::LAYOUT);
+        debug_assert!(thread_state::get().contains(ThreadState::LAYOUT));
         for task in self.0.drain(..) {
             task.execute()
         }

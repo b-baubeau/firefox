@@ -32,8 +32,6 @@ ProcessChild* ProcessChild::gProcessChild;
 StaticMutex ProcessChild::gIPCShutdownStateLock;
 MOZ_CONSTINIT nsCString ProcessChild::gIPCShutdownStateAnnotation;
 
-static Atomic<bool> sExpectingShutdown(false);
-
 ProcessChild::ProcessChild(IPC::Channel::ChannelHandle aClientChannel,
                            ProcessId aParentPid, const nsID& aMessageChannelId)
     : mUILoop(MessageLoop::current()),
@@ -57,22 +55,18 @@ void ProcessChild::AddPlatformBuildID(geckoargs::ChildProcessArgs& aExtraArgs) {
 
 /* static */
 bool ProcessChild::InitPrefs(int aArgc, char* aArgv[]) {
-  Maybe<SharedMemoryHandle> prefsHandle =
+  Maybe<ReadOnlySharedMemoryHandle> prefsHandle =
       geckoargs::sPrefsHandle.Get(aArgc, aArgv);
-  Maybe<SharedMemoryHandle> prefMapHandle =
+  Maybe<ReadOnlySharedMemoryHandle> prefMapHandle =
       geckoargs::sPrefMapHandle.Get(aArgc, aArgv);
-  Maybe<uint64_t> prefsLen = geckoargs::sPrefsLen.Get(aArgc, aArgv);
-  Maybe<uint64_t> prefMapSize = geckoargs::sPrefMapSize.Get(aArgc, aArgv);
 
-  if (prefsLen.isNothing() || prefMapSize.isNothing() ||
-      prefsHandle.isNothing() || prefMapHandle.isNothing()) {
+  if (prefsHandle.isNothing() || prefMapHandle.isNothing()) {
     return false;
   }
 
   SharedPreferenceDeserializer deserializer;
   return deserializer.DeserializeFromSharedMemory(std::move(*prefsHandle),
-                                                  std::move(*prefMapHandle),
-                                                  *prefsLen, *prefMapSize);
+                                                  std::move(*prefMapHandle));
 }
 
 #ifdef ENABLE_TESTS
@@ -109,13 +103,10 @@ ProcessChild::~ProcessChild() {
 
 /* static */
 void ProcessChild::NotifiedImpendingShutdown() {
-  sExpectingShutdown = true;
+  AppShutdown::SetImpendingShutdown();
   ProcessChild::AppendToIPCShutdownStateAnnotation(
       "NotifiedImpendingShutdown"_ns);
 }
-
-/* static */
-bool ProcessChild::ExpectingShutdown() { return sExpectingShutdown; }
 
 /* static */
 void ProcessChild::QuickExit() {

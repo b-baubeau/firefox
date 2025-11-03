@@ -11,6 +11,7 @@
 #include "HelpersSkia.h"
 
 #include "mozilla/CheckedInt.h"
+#include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/Vector.h"
 
 #include "skia/include/core/SkBitmap.h"
@@ -37,9 +38,9 @@
 #include <algorithm>
 #include <cmath>
 
-#ifdef MOZ_WIDGET_COCOA
+#ifdef XP_DARWIN
 #  include "BorrowedContext.h"
-#  include <ApplicationServices/ApplicationServices.h>
+#  include <CoreGraphics/CGBitmapContext.h>
 #endif
 
 #ifdef XP_WIN
@@ -475,6 +476,9 @@ static void SetPaintPattern(SkPaint& aPaint, const Pattern& aPattern,
       break;
     }
     case PatternType::LINEAR_GRADIENT: {
+      if (StaticPrefs::gfx_skia_dithering_AtStartup()) {
+        aPaint.setDither(true);
+      }
       const LinearGradientPattern& pat =
           static_cast<const LinearGradientPattern&>(aPattern);
       GradientStopsSkia* stops =
@@ -588,15 +592,19 @@ static void SetPaintPattern(SkPaint& aPaint, const Pattern& aPattern,
     }
     case PatternType::SURFACE: {
       const SurfacePattern& pat = static_cast<const SurfacePattern&>(aPattern);
+      Matrix offsetMatrix = pat.mMatrix;
+      if (pat.mSurface) {
+        offsetMatrix.PreTranslate(pat.mSurface->GetRect().TopLeft());
+      }
       sk_sp<SkImage> image =
-          GetSkImageForSurface(pat.mSurface, &aLock, aBounds, &pat.mMatrix);
+          GetSkImageForSurface(pat.mSurface, &aLock, aBounds, &offsetMatrix);
       if (!image) {
         aPaint.setColor(SK_ColorTRANSPARENT);
         break;
       }
 
       SkMatrix mat;
-      GfxMatrixToSkiaMatrix(pat.mMatrix, mat);
+      GfxMatrixToSkiaMatrix(offsetMatrix, mat);
       if (aMatrix) {
         mat.postConcat(*aMatrix);
       }
@@ -855,10 +863,12 @@ void DrawTargetSkia::FillRect(const Rect& aRect, const Pattern& aPattern,
              kOpaque_SkAlphaType) &&
         !pat.mMatrix.HasNonAxisAlignedTransform()) {
       // Bound the sampling to smaller of the bounds or the sampling rect.
-      IntRect srcRect(IntPoint(0, 0), pat.mSurface->GetSize());
+      IntRect surfaceBounds = pat.mSurface->GetRect();
+      IntRect srcRect(IntPoint(0, 0), surfaceBounds.Size());
       if (!pat.mSamplingRect.IsEmpty()) {
         srcRect = srcRect.Intersect(pat.mSamplingRect);
       }
+      srcRect.MoveBy(surfaceBounds.TopLeft());
       // Transform the destination rectangle by the inverse of the pattern
       // matrix so that it is in pattern space like the source rectangle.
       Rect patRect = aRect - pat.mMatrix.GetTranslation();
@@ -1027,7 +1037,7 @@ void DrawTargetSkia::Fill(const Path* aPath, const Pattern& aPattern,
   mCanvas->drawPath(skiaPath->GetPath(), paint.mPaint);
 }
 
-#ifdef MOZ_WIDGET_COCOA
+#ifdef XP_DARWIN
 static inline CGAffineTransform GfxMatrixToCGAffineTransform(const Matrix& m) {
   CGAffineTransform t;
   t.a = m._11;
@@ -1753,10 +1763,12 @@ void DrawTargetSkia::CopySurface(SourceSurface* aSurface,
   }
 
   // Ensure the source rect intersects the surface bounds.
-  IntRect srcRect = aSourceRect.Intersect(SkIRectToIntRect(srcPixmap.bounds()));
+  IntRect offsetSrcRect = aSourceRect - aSurface->GetRect().TopLeft();
+  IntRect srcRect =
+      offsetSrcRect.Intersect(SkIRectToIntRect(srcPixmap.bounds()));
   // Move the destination offset to match the altered source rect.
   IntPoint dstOffset =
-      aDestination + (srcRect.TopLeft() - aSourceRect.TopLeft());
+      aDestination + (srcRect.TopLeft() - offsetSrcRect.TopLeft());
   // Then ensure the dest rect intersect the canvas bounds.
   IntRect dstRect = IntRect(dstOffset, srcRect.Size()).Intersect(GetRect());
   // Move the source rect to match the altered dest rect.
@@ -1789,8 +1801,11 @@ bool DrawTargetSkia::Init(const IntSize& aSize, SurfaceFormat aFormat) {
   // we need to have surfaces that have a stride aligned to 4 for interop with
   // cairo
   SkImageInfo info = MakeSkiaImageInfo(aSize, aFormat);
+  if (info.bytesPerPixel() != BytesPerPixel(aFormat)) {
+    return false;
+  }
   size_t stride = GetAlignedStride<4>(info.width(), info.bytesPerPixel());
-  if (!stride) {
+  if (!stride || stride < info.minRowBytes64()) {
     return false;
   }
   SkSurfaceProps props(0, GetSkPixelGeometry());
@@ -1859,9 +1874,14 @@ bool DrawTargetSkia::Init(unsigned char* aData, const IntSize& aSize,
   MOZ_ASSERT((aFormat != SurfaceFormat::B8G8R8X8) || aUninitialized ||
              VerifyRGBXFormat(aData, aSize, aStride, aFormat));
 
+  SkImageInfo info = MakeSkiaImageInfo(aSize, aFormat);
+  if (info.bytesPerPixel() != BytesPerPixel(aFormat) || aStride <= 0 ||
+      size_t(aStride) < info.minRowBytes64()) {
+    return false;
+  }
+
   SkSurfaceProps props(0, GetSkPixelGeometry());
-  mSurface = AsRefPtr(SkSurfaces::WrapPixels(MakeSkiaImageInfo(aSize, aFormat),
-                                             aData, aStride, &props));
+  mSurface = AsRefPtr(SkSurfaces::WrapPixels(info, aData, aStride, &props));
   if (!mSurface) {
     return false;
   }
@@ -1885,6 +1905,13 @@ bool DrawTargetSkia::Init(RefPtr<DataSourceSurface>&& aSurface) {
   IntSize size = aSurface->GetSize();
   MOZ_ASSERT((format != SurfaceFormat::B8G8R8X8) ||
              VerifyRGBXFormat(map->GetData(), size, map->GetStride(), format));
+
+  SkImageInfo info = MakeSkiaImageInfo(size, format);
+  if (info.bytesPerPixel() != BytesPerPixel(format) ||
+      size_t(map->GetStride()) < info.minRowBytes64()) {
+    delete map;
+    return false;
+  }
 
   SkSurfaceProps props(0, GetSkPixelGeometry());
   mSurface = AsRefPtr(SkSurfaces::WrapPixels(

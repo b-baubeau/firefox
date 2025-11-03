@@ -35,6 +35,8 @@ use crate::renderer::{
     upload::UploadTexturePool,
     shade::{Shaders, SharedShaders},
 };
+#[cfg(feature = "debugger")]
+use crate::debugger::Debugger;
 
 use std::{
     mem,
@@ -76,7 +78,7 @@ pub trait SceneBuilderHooks {
     /// This is called after each scene swap occurs. The PipelineInfo contains
     /// the updated epochs and pipelines removed in the new scene compared to
     /// the old scene.
-    fn post_scene_swap(&self, document_id: &Vec<DocumentId>, info: PipelineInfo);
+    fn post_scene_swap(&self, document_id: &Vec<DocumentId>, info: PipelineInfo, schedule_frame: bool);
     /// This is called after a resource update operation on the scene builder
     /// thread, in the case where resource updates were applied without a scene
     /// build.
@@ -202,6 +204,9 @@ pub struct WebRenderOptions {
     /// make the result look quite close to the high-quality zoom, except for glyphs.
     pub low_quality_pinch_zoom: bool,
     pub max_shared_surface_size: i32,
+    /// If true, open a debug socket to listen for remote debugger.
+    /// Relies on `debugger` cargo feature being enabled.
+    pub enable_debugger: bool,
 }
 
 impl WebRenderOptions {
@@ -274,6 +279,7 @@ impl Default for WebRenderOptions {
             reject_software_rasterizer: false,
             low_quality_pinch_zoom: false,
             max_shared_surface_size: 2048,
+            enable_debugger: false,
         }
     }
 }
@@ -391,7 +397,14 @@ pub fn create_webrender_instance(
 
     let shaders = match shaders {
         Some(shaders) => Rc::clone(shaders),
-        None => Rc::new(RefCell::new(Shaders::new(&mut device, gl_type, &options)?)),
+        None => {
+            let mut shaders = Shaders::new(&mut device, gl_type, &options)?;
+            if options.precache_flags.intersects(ShaderPrecacheFlags::ASYNC_COMPILE | ShaderPrecacheFlags::FULL_COMPILE) {
+                let mut pending_shaders = shaders.precache_all(options.precache_flags);
+                while shaders.resume_precache(&mut device, &mut pending_shaders)? {}
+            }
+            Rc::new(RefCell::new(shaders))
+        }
     };
 
     let dither_matrix_texture = if options.enable_dithering {
@@ -562,6 +575,7 @@ pub fn create_webrender_instance(
         is_software,
         low_quality_pinch_zoom: options.low_quality_pinch_zoom,
         max_shared_surface_size: options.max_shared_surface_size,
+        enable_dithering: options.enable_dithering,
     };
     info!("WR {:?}", config);
 
@@ -814,11 +828,15 @@ pub fn create_webrender_instance(
         consecutive_oom_frames: 0,
         target_frame_publish_id: None,
         pending_result_msg: None,
+        layer_compositor_frame_state_in_prev_frame: None,
+        #[cfg(feature = "debugger")]
+        debugger: Debugger::new(),
     };
 
     // We initially set the flags to default and then now call set_debug_flags
     // to ensure any potential transition when enabling a flag is run.
     renderer.set_debug_flags(debug_flags);
+    renderer.profiler.set_ui("Default");
 
     let sender = RenderApiSender::new(
         api_tx,
@@ -827,5 +845,11 @@ pub fn create_webrender_instance(
         blob_image_handler,
         fonts,
     );
+
+    #[cfg(feature = "debugger")]
+    if options.enable_debugger {
+        crate::debugger::start(sender.create_api());
+    }
+
     Ok((renderer, sender))
 }

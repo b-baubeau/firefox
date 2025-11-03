@@ -7,7 +7,6 @@ package org.mozilla.fenix.search
 import android.content.DialogInterface
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.text.SpannableString
 import androidx.annotation.VisibleForTesting
 import androidx.appcompat.app.AlertDialog
@@ -25,9 +24,11 @@ import org.mozilla.fenix.GleanMetrics.Events
 import org.mozilla.fenix.GleanMetrics.UnifiedSearch
 import org.mozilla.fenix.HomeActivity
 import org.mozilla.fenix.R
-import org.mozilla.fenix.components.Core
 import org.mozilla.fenix.components.metrics.MetricsUtils
-import org.mozilla.fenix.crashes.CrashListActivity
+import org.mozilla.fenix.components.search.BOOKMARKS_SEARCH_ENGINE_ID
+import org.mozilla.fenix.components.search.HISTORY_SEARCH_ENGINE_ID
+import org.mozilla.fenix.components.search.TABS_SEARCH_ENGINE_ID
+import org.mozilla.fenix.components.usecases.FenixBrowserUseCases
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.ext.navigateSafe
 import org.mozilla.fenix.ext.telemetryName
@@ -63,14 +64,15 @@ class SearchDialogController(
     private val activity: HomeActivity,
     private val store: BrowserStore,
     private val tabsUseCases: TabsUseCases,
+    private val fenixBrowserUseCases: FenixBrowserUseCases,
     private val fragmentStore: SearchFragmentStore,
     private val navController: NavController,
     private val settings: Settings,
-    private val dismissDialog: () -> Unit,
-    private val clearToolbarFocus: () -> Unit,
-    private val focusToolbar: () -> Unit,
-    private val clearToolbar: () -> Unit,
-    private val dismissDialogAndGoBack: () -> Unit,
+    var dismissDialog: (() -> Unit)?,
+    var clearToolbarFocus: (() -> Unit)?,
+    var focusToolbar: (() -> Unit)?,
+    var clearToolbar: (() -> Unit)?,
+    var dismissDialogAndGoBack: (() -> Unit)?,
 ) : SearchController {
 
     override fun handleUrlCommitted(url: String, fromHomeScreen: Boolean) {
@@ -84,14 +86,18 @@ class SearchDialogController(
                 // The list of past crashes can be accessed via "settings > about", but desktop and
                 // fennec users may be used to navigating to "about:crashes". So we intercept this here
                 // and open the crash list activity instead.
-                activity.startActivity(Intent(activity, CrashListActivity::class.java))
-                store.dispatch(AwesomeBarAction.EngagementFinished(abandoned = false))
+                val directions = SearchDialogFragmentDirections.actionCrashListFragment()
+                navController.navigate(directions)
             }
             "about:addons" -> {
                 val directions =
                     SearchDialogFragmentDirections.actionGlobalAddonsManagementFragment()
                 navController.navigateSafe(R.id.searchDialogFragment, directions)
                 store.dispatch(AwesomeBarAction.EngagementFinished(abandoned = false))
+            }
+            "about:glean" -> {
+                val directions = SearchDialogFragmentDirections.actionGleanDebugToolsFragment()
+                navController.navigate(directions)
             }
             "moz://a" -> openSearchOrUrl(
                 SupportUtils.getMozillaPageUrl(SupportUtils.MozillaPage.MANIFESTO),
@@ -103,11 +109,11 @@ class SearchDialogController(
                     store.dispatch(AwesomeBarAction.EngagementFinished(abandoned = true))
                 }
         }
-        dismissDialog()
+        dismissDialog?.invoke()
     }
 
     private fun openSearchOrUrl(url: String) {
-        clearToolbarFocus()
+        clearToolbarFocus?.invoke()
 
         val searchEngine = fragmentStore.state.searchEngineSource.searchEngine
         val isDefaultEngine = searchEngine == fragmentStore.state.defaultEngine
@@ -117,12 +123,17 @@ class SearchDialogController(
             fragmentStore.state.tabId == null
         }
 
-        activity.openToBrowserAndLoad(
+        navController.navigateSafe(
+            R.id.searchDialogFragment,
+            SearchDialogFragmentDirections.actionGlobalBrowser(),
+        )
+
+        fenixBrowserUseCases.loadUrlOrSearch(
             searchTermOrURL = url,
             newTab = newTab,
-            from = BrowserDirection.FromSearchDialog,
-            engine = searchEngine,
             forceSearch = !isDefaultEngine,
+            private = activity.browsingModeManager.mode.isPrivate,
+            searchEngine = searchEngine,
         )
 
         if (url.isUrl() || searchEngine == null) {
@@ -145,34 +156,27 @@ class SearchDialogController(
     }
 
     override fun handleEditingCancelled() {
-        clearToolbarFocus()
-        dismissDialogAndGoBack()
+        clearToolbarFocus?.invoke()
+        dismissDialogAndGoBack?.invoke()
         store.dispatch(AwesomeBarAction.EngagementFinished(abandoned = true))
     }
 
     override fun handleTextChanged(text: String) {
         fragmentStore.dispatch(SearchFragmentAction.UpdateQuery(text))
 
-        // For felt private browsing mode we're no longer going to prompt the user to enable search
-        // suggestions while using private browsing mode. The preference to enable them will still
-        // remain in settings.
-        val isFeltPrivacyEnabled = settings.feltPrivateBrowsingEnabled
-
-        if (!isFeltPrivacyEnabled) {
-            fragmentStore.dispatch(
-                SearchFragmentAction.AllowSearchSuggestionsInPrivateModePrompt(
-                    text.isNotEmpty() &&
-                        activity.browsingModeManager.mode.isPrivate &&
-                        settings.shouldShowSearchSuggestions &&
-                        !settings.shouldShowSearchSuggestionsInPrivate &&
-                        !settings.showSearchSuggestionsInPrivateOnboardingFinished,
-                ),
-            )
-        }
+        fragmentStore.dispatch(
+            SearchFragmentAction.AllowSearchSuggestionsInPrivateModePrompt(
+                text.isNotEmpty() &&
+                    activity.browsingModeManager.mode.isPrivate &&
+                    settings.shouldShowSearchSuggestions &&
+                    !settings.shouldShowSearchSuggestionsInPrivate &&
+                    !settings.showSearchSuggestionsInPrivateOnboardingFinished,
+            ),
+        )
     }
 
     override fun handleUrlTapped(url: String, flags: LoadUrlFlags) {
-        clearToolbarFocus()
+        clearToolbarFocus?.invoke()
 
         activity.openToBrowserAndLoad(
             searchTermOrURL = url,
@@ -191,7 +195,7 @@ class SearchDialogController(
     }
 
     override fun handleSearchTermsTapped(searchTerms: String) {
-        clearToolbarFocus()
+        clearToolbarFocus?.invoke()
 
         val searchEngine = fragmentStore.state.searchEngineSource.searchEngine
 
@@ -225,17 +229,17 @@ class SearchDialogController(
     }
 
     override fun handleSearchShortcutEngineSelected(searchEngine: SearchEngine) {
-        focusToolbar()
+        focusToolbar?.invoke()
 
         when {
-            searchEngine.type == SearchEngine.Type.APPLICATION && searchEngine.id == Core.HISTORY_SEARCH_ENGINE_ID -> {
+            searchEngine.type == SearchEngine.Type.APPLICATION && searchEngine.id == HISTORY_SEARCH_ENGINE_ID -> {
                 fragmentStore.dispatch(SearchFragmentAction.SearchHistoryEngineSelected(searchEngine))
             }
             searchEngine.type == SearchEngine.Type.APPLICATION &&
-                searchEngine.id == Core.BOOKMARKS_SEARCH_ENGINE_ID -> {
+                searchEngine.id == BOOKMARKS_SEARCH_ENGINE_ID -> {
                 fragmentStore.dispatch(SearchFragmentAction.SearchBookmarksEngineSelected(searchEngine))
             }
-            searchEngine.type == SearchEngine.Type.APPLICATION && searchEngine.id == Core.TABS_SEARCH_ENGINE_ID -> {
+            searchEngine.type == SearchEngine.Type.APPLICATION && searchEngine.id == TABS_SEARCH_ENGINE_ID -> {
                 fragmentStore.dispatch(SearchFragmentAction.SearchTabsEngineSelected(searchEngine))
             }
             searchEngine == store.state.search.selectedOrDefaultSearchEngine -> {
@@ -262,14 +266,14 @@ class SearchDialogController(
     }
 
     override fun handleClickSearchEngineSettings() {
-        clearToolbarFocus()
+        clearToolbarFocus?.invoke()
         val directions = SearchDialogFragmentDirections.actionGlobalSearchEngineFragment()
         navController.navigateSafe(R.id.searchDialogFragment, directions)
         store.dispatch(AwesomeBarAction.EngagementFinished(abandoned = true))
     }
 
     override fun handleExistingSessionSelected(tabId: String) {
-        clearToolbarFocus()
+        clearToolbarFocus?.invoke()
 
         tabsUseCases.selectTab(tabId)
 
@@ -295,7 +299,7 @@ class SearchDialogController(
     }
 
     override fun handleSearchEngineSuggestionClicked(searchEngine: SearchEngine) {
-        clearToolbar()
+        clearToolbar?.invoke()
         handleSearchShortcutEngineSelected(searchEngine)
     }
 
@@ -314,21 +318,10 @@ class SearchDialogController(
             )
             setMessage(spannableText)
             setNegativeButton(R.string.camera_permissions_needed_negative_button_text) { _, _ ->
-                dismissDialog()
+                dismissDialog?.invoke()
             }
-            setPositiveButton(R.string.camera_permissions_needed_positive_button_text) {
-                    dialog: DialogInterface, _ ->
-                val intent: Intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                } else {
-                    SupportUtils.createCustomTabIntent(
-                        activity,
-                        SupportUtils.getSumoURLForTopic(
-                            activity,
-                            SupportUtils.SumoTopic.QR_CAMERA_ACCESS,
-                        ),
-                    )
-                }
+            setPositiveButton(R.string.camera_permissions_needed_positive_button_text) { dialog: DialogInterface, _ ->
+                val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
                 val uri = Uri.fromParts("package", activity.packageName, null)
                 intent.data = uri
                 dialog.cancel()

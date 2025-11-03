@@ -11,13 +11,11 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.net.Uri
-import android.os.Build
 import androidx.annotation.VisibleForTesting
 import androidx.core.net.toUri
 import mozilla.components.support.utils.ext.getPackageInfoCompat
 import mozilla.components.support.utils.ext.queryIntentActivitiesCompat
 import mozilla.components.support.utils.ext.resolveActivityCompat
-import java.util.HashMap
 
 /**
  * Helpful tools for dealing with other browsers on this device.
@@ -339,7 +337,7 @@ class Browsers private constructor(
         private const val SAMPLE_BROWSER_HTTPS_URL = "https://www.mozilla.org/index.html"
 
         // Sample URL handled by traditional web browsers. Used to find installed (basic) web browsers.
-        private val SAMPLE_BROWSER_URI = Uri.parse(SAMPLE_BROWSER_HTTP_URL)
+        private val SAMPLE_BROWSER_URI = SAMPLE_BROWSER_HTTP_URL.toUri()
 
         /**
          * Returns `true` is the provided [packageName] matches a known browser.
@@ -359,7 +357,7 @@ class Browsers private constructor(
          * Collect information about all installed browsers that can handle the specified URL and return a [Browsers]
          * object containing that data.
          */
-        fun forUrl(context: Context, url: String) = Browsers(context, Uri.parse(url))
+        fun forUrl(context: Context, url: String) = Browsers(context, url.toUri())
 
         /**
          * Finds all the [ResolveInfo] for the installed browsers.
@@ -373,11 +371,7 @@ class Browsers private constructor(
             val httpIntent = Intent.parseUri(SAMPLE_BROWSER_HTTP_URL, Intent.URI_INTENT_SCHEME)
             val httpsIntent = Intent.parseUri(SAMPLE_BROWSER_HTTPS_URL, Intent.URI_INTENT_SCHEME)
 
-            val flag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                PackageManager.MATCH_ALL
-            } else {
-                PackageManager.MATCH_DEFAULT_ONLY
-            }
+            val flag = PackageManager.MATCH_ALL
 
             val httpResults = packageManager.queryIntentActivitiesCompat(httpIntent, flag)
                 .filter {
@@ -413,13 +407,9 @@ class Browsers private constructor(
                 addCategory(Intent.CATEGORY_BROWSABLE)
             }
 
-            val flag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                PackageManager.MATCH_ALL
-            } else {
-                PackageManager.MATCH_DEFAULT_ONLY
-            }
+            val flag = PackageManager.MATCH_ALL
+
             return packageManager.queryIntentActivitiesCompat(intent, flag)
-                .orEmpty()
                 .filter {
                     it.activityInfo.exported && (
                         includeThisApp ||

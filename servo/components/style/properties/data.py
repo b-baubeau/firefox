@@ -102,11 +102,12 @@ STYLE_RULE = 1 << 0
 PAGE_RULE = 1 << 1
 KEYFRAME_RULE = 1 << 2
 POSITION_TRY_RULE = 1 << 3
+SCOPE_RULE = 1 << 4
 
-ALL_RULES = STYLE_RULE | PAGE_RULE | KEYFRAME_RULE
-DEFAULT_RULES = STYLE_RULE | KEYFRAME_RULE
+ALL_RULES = STYLE_RULE | PAGE_RULE | KEYFRAME_RULE | SCOPE_RULE
+DEFAULT_RULES = STYLE_RULE | KEYFRAME_RULE | SCOPE_RULE
 DEFAULT_RULES_AND_PAGE = DEFAULT_RULES | PAGE_RULE
-DEFAULT_RULES_EXCEPT_KEYFRAME = STYLE_RULE
+DEFAULT_RULES_EXCEPT_KEYFRAME = STYLE_RULE | SCOPE_RULE
 DEFAULT_RULES_AND_POSITION_TRY = DEFAULT_RULES | POSITION_TRY_RULE
 
 # Rule name to value dict
@@ -115,6 +116,7 @@ RULE_VALUES = {
     "Page": PAGE_RULE,
     "Keyframe": KEYFRAME_RULE,
     "PositionTry": POSITION_TRY_RULE,
+    "Scope": SCOPE_RULE,
 }
 
 
@@ -373,7 +375,7 @@ class Longhand(Property):
         ignored_when_colors_disabled=False,
         simple_vector_bindings=False,
         vector=False,
-        servo_restyle_damage="repaint",
+        servo_restyle_damage="rebuild_box",
         affects=None,
     ):
         Property.__init__(
@@ -520,6 +522,47 @@ class Longhand(Property):
             ty = "Box<{}>".format(ty)
         return ty
 
+    def is_zoom_dependent(self):
+        if not self.predefined_type:
+            return False
+        # TODO: Get this from SpecifiedValueInfo or so instead; see bug 1887627.
+        return self.predefined_type in {
+            "BorderSpacing",
+            "FontSize",
+            "Inset",
+            "Length",
+            "LengthPercentage",
+            "LengthPercentageOrAuto",
+            "LetterSpacing",
+            "LineHeight",
+            "LineWidth",
+            "MaxSize",
+            "NonNegativeLength",
+            "NonNegativeLengthOrAuto",
+            "NonNegativeLengthOrNumber",
+            "NonNegativeLengthOrNumberRect",
+            "NonNegativeLengthPercentage",
+            "NonNegativeLengthPercentageOrNormal",
+            "Position",
+            "PositionOrAuto",
+            "SimpleShadow",
+            "Size",
+            "SVGLength",
+            "SVGStrokeDashArray",
+            "SVGWidth",
+            "TextDecorationLength",
+            "TextDecorationTrim",
+            "TextIndent",
+            "WordSpacing",
+        }
+
+    def is_inherited_zoom_dependent_property(self):
+        if self.logical:
+            return False
+        if not self.style_struct.inherited:
+            return False
+        return self.is_zoom_dependent()
+
     def specified_is_copy(self):
         if self.is_vector or self.boxed:
             return False
@@ -554,6 +597,7 @@ class Longhand(Property):
                 "FontStretch",
                 "FontStyle",
                 "FontSynthesis",
+                "FontSynthesisStyle",
                 "FontVariantEastAsian",
                 "FontVariantLigatures",
                 "FontVariantNumeric",
@@ -566,6 +610,7 @@ class Longhand(Property):
                 "Integer",
                 "PositionArea",
                 "PositionAreaKeyword",
+                "PositionProperty",
                 "JustifyContent",
                 "JustifyItems",
                 "JustifySelf",
@@ -608,6 +653,7 @@ class Longhand(Property):
                 "ScrollSnapType",
                 "TextAlign",
                 "TextAlignLast",
+                "TextAutospace",
                 "TextDecorationLine",
                 "TextEmphasisPosition",
                 "TextJustify",
@@ -616,10 +662,10 @@ class Longhand(Property):
                 "TouchAction",
                 "TransformStyle",
                 "UserFocus",
-                "UserInput",
                 "UserSelect",
                 "VectorEffect",
                 "WordBreak",
+                "WritingModeProperty",
                 "XSpan",
                 "XTextScale",
                 "ZIndex",

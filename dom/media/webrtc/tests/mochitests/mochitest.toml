@@ -33,9 +33,11 @@ support-files = [
 ]
 prefs = [
   "focusmanager.testmode=true", # emulate focus
-  "privacy.partition.network_state=false",
   "network.proxy.allow_hijacking_localhost=true",
   "media.devices.enumerate.legacy.enabled=false",
+]
+skip-if = ["os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11' && asan", # high frequency leaks on shutdown
+"isolated_process" # Bug 1709948
 ]
 
 ["test_1488832.html"]
@@ -75,6 +77,8 @@ run-sequentially = "sets prefs that may disrupt other tests"
 
 ["test_ondevicechange_resistfingerprinting.html"]
 run-sequentially = "sets prefs that may disrupt other tests"
+
+["test_rvfc_timestamp_alignment.html"]
 
 ["test_setSinkId-echoCancellation.html"]
 skip-if = ["os == 'android'"] # bug 1473346 - no setSinkId()

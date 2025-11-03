@@ -9,11 +9,7 @@ import {
   when,
 } from "chrome://global/content/vendor/lit.all.mjs";
 import { MozLitElement } from "chrome://global/content/lit-utils.mjs";
-import {
-  getLogger,
-  placeLinkOnClipboard,
-  MAX_TABS_FOR_RECENT_BROWSING,
-} from "./helpers.mjs";
+import { getLogger, MAX_TABS_FOR_RECENT_BROWSING } from "./helpers.mjs";
 import { searchTabList } from "./search-helpers.mjs";
 import { ViewPage, ViewPageContent } from "./viewpage.mjs";
 // eslint-disable-next-line import/no-unassigned-import
@@ -23,12 +19,14 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   BookmarkList: "resource://gre/modules/BookmarkList.sys.mjs",
+  BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
   ContextualIdentityService:
     "resource://gre/modules/ContextualIdentityService.sys.mjs",
   NewTabUtils: "resource://gre/modules/NewTabUtils.sys.mjs",
   NonPrivateTabs: "resource:///modules/OpenTabs.sys.mjs",
   getTabsTargetForWindow: "resource:///modules/OpenTabs.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
+  TabMetrics: "moz-src:///browser/components/tabbrowser/TabMetrics.sys.mjs",
 });
 
 ChromeUtils.defineLazyGetter(lazy, "fxAccounts", () => {
@@ -60,7 +58,7 @@ class OpenTabsInView extends ViewPage {
   static queries = {
     viewCards: { all: "view-opentabs-card" },
     optionsContainer: ".open-tabs-options",
-    searchTextbox: "fxview-search-textbox",
+    searchTextbox: "moz-input-search",
   };
 
   initialWindowsReady = false;
@@ -108,7 +106,7 @@ class OpenTabsInView extends ViewPage {
 
     if (this.recentBrowsing) {
       this.recentBrowsingElement.addEventListener(
-        "fxview-search-textbox-query",
+        "MozInputSearch:search",
         this
       );
     }
@@ -147,7 +145,7 @@ class OpenTabsInView extends ViewPage {
 
     if (this.recentBrowsing) {
       this.recentBrowsingElement.removeEventListener(
-        "fxview-search-textbox-query",
+        "MozInputSearch:search",
         this
       );
     }
@@ -224,15 +222,11 @@ class OpenTabsInView extends ViewPage {
       <div class="sticky-container bottom-fade">
         <h2 class="page-header" data-l10n-id="firefoxview-opentabs-header"></h2>
         <div class="open-tabs-options">
-          <div>
-            <fxview-search-textbox
-              data-l10n-id="firefoxview-search-text-box-opentabs"
-              data-l10n-attrs="placeholder"
-              @fxview-search-textbox-query=${this.onSearchQuery}
-              .size=${this.searchTextboxSize}
-              pageName=${this.recentBrowsing ? "recentbrowsing" : "opentabs"}
-            ></fxview-search-textbox>
-          </div>
+          <moz-input-search
+            data-l10n-id="firefoxview-search-text-box-opentabs"
+            data-l10n-attrs="placeholder"
+            @MozInputSearch:search=${this.onSearchQuery}
+          ></moz-input-search>
           <div class="open-tabs-sort-wrapper">
             <div class="open-tabs-sort-option">
               <input
@@ -276,12 +270,12 @@ class OpenTabsInView extends ViewPage {
               class=${cardClasses}
               .tabs=${currentWindowTabs}
               .paused=${this.paused}
-              data-inner-id="${this.currentWindow.windowGlobalChild
-                .innerWindowId}"
+              data-inner-id=${this.currentWindow.windowGlobalChild
+                .innerWindowId}
               data-l10n-id="firefoxview-opentabs-current-window-header"
-              data-l10n-args="${JSON.stringify({
+              data-l10n-args=${JSON.stringify({
                 winID: currentWindowIndex,
-              })}"
+              })}
               .searchQuery=${this.searchQuery}
               .bookmarkList=${this.bookmarkList}
             ></view-opentabs-card>
@@ -294,9 +288,9 @@ class OpenTabsInView extends ViewPage {
               class=${cardClasses}
               .tabs=${tabs}
               .paused=${this.paused}
-              data-inner-id="${win.windowGlobalChild.innerWindowId}"
+              data-inner-id=${win.windowGlobalChild.innerWindowId}
               data-l10n-id="firefoxview-opentabs-window-header"
-              data-l10n-args="${JSON.stringify({ winID })}"
+              data-l10n-args=${JSON.stringify({ winID })}
               .searchQuery=${this.searchQuery}
               .bookmarkList=${this.bookmarkList}
             ></view-opentabs-card>
@@ -307,6 +301,11 @@ class OpenTabsInView extends ViewPage {
   }
 
   onSearchQuery(e) {
+    if (!this.recentBrowsing) {
+      Glean.firefoxviewNext.searchInitiatedSearch.record({
+        page: "opentabs",
+      });
+    }
     this.searchQuery = e.detail.query;
   }
 
@@ -340,7 +339,7 @@ class OpenTabsInView extends ViewPage {
   }
 
   handleEvent({ detail, type }) {
-    if (this.recentBrowsing && type === "fxview-search-textbox-query") {
+    if (this.recentBrowsing && type === "MozInputSearch:search") {
       this.onSearchQuery({ detail });
       return;
     }
@@ -453,6 +452,15 @@ class OpenTabsInViewCard extends ViewPageContent {
     );
   }
 
+  isShowMoreLinkVisible() {
+    if (!this.classList.contains("height-limited")) {
+      return false;
+    }
+
+    let tabCount = (this.searchQuery ? this.searchResults : this.tabs).length;
+    return tabCount > OpenTabsInViewCard.MAX_TABS_FOR_COMPACT_HEIGHT;
+  }
+
   toggleShowMore(event) {
     if (
       event.type == "click" ||
@@ -497,20 +505,19 @@ class OpenTabsInViewCard extends ViewPageContent {
       window: this.title || "Window 1 (Current)",
     });
     if (this.searchQuery) {
-      const searchesHistogram = Services.telemetry.getKeyedHistogramById(
-        "FIREFOX_VIEW_CUMULATIVE_SEARCHES"
-      );
-      searchesHistogram.add(
-        this.recentBrowsing ? "recentbrowsing" : "opentabs",
-        this.cumulativeSearches
-      );
+      Glean.firefoxview.cumulativeSearches[
+        this.recentBrowsing ? "recentbrowsing" : "opentabs"
+      ].accumulateSingleSample(this.cumulativeSearches);
       this.cumulativeSearches = 0;
     }
   }
 
   closeTab(event) {
     const tab = event.originalTarget.tabElement;
-    tab?.ownerGlobal.gBrowser.removeTab(tab);
+    tab?.ownerGlobal.gBrowser.removeTab(
+      tab,
+      lazy.TabMetrics.userTriggeredContext()
+    );
 
     Glean.firefoxviewNext.closeOpenTabTabs.record();
   }
@@ -581,12 +588,10 @@ class OpenTabsInViewCard extends ViewPageContent {
             html` <div
               @click=${this.toggleShowMore}
               @keydown=${this.toggleShowMore}
-              data-l10n-id="${this.showMore
+              data-l10n-id=${this.showMore
                 ? "firefoxview-show-less"
-                : "firefoxview-show-more"}"
-              ?hidden=${!this.classList.contains("height-limited") ||
-              this.tabs.length <=
-                OpenTabsInViewCard.MAX_TABS_FOR_COMPACT_HEIGHT}
+                : "firefoxview-show-more"}
+              ?hidden=${!this.isShowMoreLinkVisible()}
               slot="footer"
               tabindex="0"
               role="link"
@@ -713,7 +718,7 @@ class OpenTabsContextMenu extends MozLitElement {
   }
 
   copyLink(e) {
-    placeLinkOnClipboard(this.triggerNode.title, this.triggerNode.url);
+    lazy.BrowserUtils.copyLink(this.triggerNode.url, this.triggerNode.title);
     this.ownerViewPage.recordContextMenuTelemetry("copy-link", e);
   }
 

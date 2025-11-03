@@ -1,9 +1,5 @@
 [DEFAULT]
-skip-if = [
-  "os == 'linux' && os_version == '18.04' && asan", # bug 1662229 - task exception
-  "os == 'linux' && os_version == '18.04' && tsan", # bug 1662229 - task exception
-  "debug", # bug 1884982 - takes 20+ minutes to run on debug
-]
+skip-if = ["debug"] # bug 1884982 - takes 20+ minutes to run on debug
 prefs = [
   "dom.storage_access.prompt.testing=true", # Disable the Storage Access API prompts for all of the tests in this directory
   "dom.storage_access.prompt.testing.allow=true",
@@ -12,6 +8,7 @@ prefs = [
   "network.cookie.sameSite.laxByDefault=false", # Bug 1617611: Fix all the tests broken by "cookies SameSite=lax by default"
   "dom.security.https_first=false", # Disable https-first because of explicit http/https testing
   "dom.storage_access.dont_grant_insecure_contexts=true", # Enable constraining storage access api to secure contexts
+  "network.lna.block_trackers=false",
 ]
 support-files = [
   "container.html",
@@ -71,11 +68,9 @@ support-files = [
 
 ["browser_allowListNotifications.js"]
 
-["browser_allowListNotifications_alwaysPartition.js"]
-support-files = ["subResources.sjs"]
+["browser_allowListPreference.js"]
 
 ["browser_allowListSeparationInPrivateAndNormalWindows.js"]
-skip-if = ["os == 'mac' && !debug"] # Bug 1503778, 1577362
 
 ["browser_allowPermissionForTracker.js"]
 
@@ -95,15 +90,23 @@ skip-if = ["os == 'mac' && !debug"] # Bug 1503778, 1577362
 
 ["browser_firstPartyCookieRejectionHonoursAllowList.js"]
 
-["browser_hasStorageAccess.js"]
+["browser_fixed_ABA_partitionKey.js"]
 
-["browser_hasStorageAccess_alwaysPartition.js"]
+["browser_foreignWorker_eventSource.js"]
+support-files= [
+  "eventsource_worker.js",
+  "eventsource_message.sjs",
+]
+
+["browser_hasStorageAccess.js"]
 
 ["browser_iframe_document_open.js"]
 
 ["browser_imageCache4.js"]
 
 ["browser_imageCache8.js"]
+
+["browser_initial_aboutblank_mixed_context.js"]
 
 ["browser_localStorageEvents.js"]
 
@@ -113,9 +116,17 @@ skip-if = ["os == 'mac' && !debug"] # Bug 1503778, 1577362
 
 ["browser_nimbus_thirdPartyTrackerCookieBlocking.js"]
 
+["browser_noStorageAccessAutoGrant_thirdPartyTracker.js"]
+
 ["browser_onBeforeRequestNotificationForTrackingResources.js"]
 
 ["browser_onModifyRequestNotificationForTrackingResources.js"]
+
+["browser_partitionKey_XSLT.js"]
+support-files= [
+  "file_xslt.xml",
+  "file_xslt.xsl",
+]
 
 ["browser_partitionedABA.js"]
 
@@ -168,17 +179,10 @@ support-files = [
 
 ["browser_permissionInNormalWindows.js"]
 
-["browser_permissionInNormalWindows_alwaysPartition.js"]
-
 ["browser_permissionInPrivateWindows.js"]
 
-["browser_permissionInPrivateWindows_alwaysPartition.js"]
-
 ["browser_permissionPropagation.js"]
-skip-if = [
-  "os == 'linux' && bits == 64", # Bug 1645505
-  "os == 'win' && debug", # Bug 1645505
-]
+skip-if = ["os == 'win' && debug"] # Bug 1645505
 
 ["browser_referrerDefaultPolicy.js"]
 support-files = ["referrer.sjs"]
@@ -191,6 +195,8 @@ support-files = ["tracker.js"]
 ["browser_serviceWorkersWithStorageAccessGranted.js"]
 
 ["browser_siteSpecificWorkArounds.js"]
+
+["browser_siteSpecificWorkAroundsComplex.js"]
 
 ["browser_socialtracking.js"]
 
@@ -224,11 +230,11 @@ support-files = [
   "!/browser/components/originattributes/test/browser/file_thirdPartyChild.worker.xhr.html",
   "!/browser/components/originattributes/test/browser/file_thirdPartyChild.xhr.html",
 ]
+skip-if = ["os == 'mac' && os_version == '15.30' && arch == 'aarch64' && debug"] # Bug 1775745
 
 ["browser_staticPartition_network.js"]
 
 ["browser_staticPartition_saveAs.js"]
-skip-if = ["os == 'linux' && bits == 64"] # Bug 1775746
 support-files = [
   "file_saveAsImage.sjs",
   "file_saveAsVideo.sjs",
@@ -239,7 +245,6 @@ support-files = [
 ["browser_staticPartition_tls_session.js"]
 
 ["browser_staticPartition_websocket.js"]
-skip-if = ["os == 'mac' && verify"] # Bug 1721210
 support-files = ["file_ws_handshake_delay_wsh.py"]
 
 ["browser_storageAccessAutograntFromFedCM.js"]
@@ -254,11 +259,11 @@ support-files = ["file_ws_handshake_delay_wsh.py"]
 
 ["browser_storageAccessGrantedGivesUserInteraction.js"]
 
+["browser_storageAccessHeuristicsExcludeTrackers.js"]
+
 ["browser_storageAccessPrivilegeAPI.js"]
 
 ["browser_storageAccessPromiseRejectHandlerUserInteraction.js"]
-
-["browser_storageAccessPromiseRejectHandlerUserInteraction_alwaysPartition.js"]
 
 ["browser_storageAccessPromiseResolveHandlerUserInteraction.js"]
 
@@ -266,15 +271,9 @@ support-files = ["file_ws_handshake_delay_wsh.py"]
 
 ["browser_storageAccessRemovalNavigateSubframe.js"]
 
-["browser_storageAccessRemovalNavigateSubframe_alwaysPartition.js"]
-
 ["browser_storageAccessRemovalNavigateTopframe.js"]
 
-["browser_storageAccessRemovalNavigateTopframe_alwaysPartition.js"]
-
 ["browser_storageAccessSandboxed.js"]
-
-["browser_storageAccessSandboxed_alwaysPartition.js"]
 
 ["browser_storageAccessScopeDifferentSite.js"]
 
@@ -285,8 +284,6 @@ support-files = ["file_ws_handshake_delay_wsh.py"]
 ["browser_storageAccessScopeSameSiteWrite.js"]
 
 ["browser_storageAccessThirdPartyChecks.js"]
-
-["browser_storageAccessThirdPartyChecks_alwaysPartition.js"]
 support-files = [
   "trackingPage.html",
   "trackingAPI.js",
@@ -327,22 +324,38 @@ support-files = ["subResources.sjs"]
 ["browser_subResourcesPartitioned.js"]
 support-files = ["subResources.sjs"]
 
-["browser_subResourcesPartitioned_alwaysPartition.js"]
-support-files = ["subResources.sjs"]
+["browser_thirdPartyChecks_sandboxed_context.js"]
+support-files = [
+  "sandboxedWithImg.html",
+  "sandboxedWithImg.html^headers^",
+  "setCookieImg.jpg",
+  "setCookieImg.jpg^headers^",
+]
 
 ["browser_thirdPartyStorageRejectionForCORS.js"]
 
+["browser_triggeringClassificationFlags.js"]
+support-files = [
+  "empty_size.mp3",
+  "empty_size.mp3^headers^",
+  "fetch.html",
+  "fetch.html^headers^",
+  "file_ws_handshake_delay_wsh.py",
+  "short.mp4",
+  "short.mp4^headers^",
+  "style.css",
+  "style.css^headers^",
+  "test.font.woff",
+  "test.font.woff^headers^",
+  "triggerLoads.sjs",
+]
+
 ["browser_urlDecorationStripping.js"]
 
-["browser_urlDecorationStripping_alwaysPartition.js"]
-tags = "remote-settings"
-
 ["browser_urlQueryStringStripping.js"]
-skip-if = ["os == 'linux' && asan"]  # Bug 1713909 - new Fission platform triage
 support-files = ["file_stripping.html"]
 
 ["browser_urlQueryStringStrippingWithEncoding.js"]
-skip-if = ["os == 'linux' && asan"]
 support-files = ["file_stripping.html"]
 
 ["browser_urlQueryStringStripping_allowList.js"]
@@ -365,6 +378,15 @@ support-files = ["file_stripping.html"]
 ["browser_userInteraction.js"]
 
 ["browser_viewsource_localhost_request.js"]
+
+["browser_workerFetch_trackingProtection.js"]
+support-files = [
+  "corsAllowed.html",
+  "corsAllowed.html^headers^",
+  "sharedWorkerFetch.js",
+  "serviceWorkerFetch.js",
+  "workerFetch.js",
+]
 
 ["browser_workerPropagation.js"]
 support-files = ["workerIframe.html"]

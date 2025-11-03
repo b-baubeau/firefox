@@ -4,18 +4,20 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-#![allow(clippy::cast_possible_truncation)]
-#![allow(clippy::cast_sign_loss)]
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "OK in tests."
+)]
 
 use std::{
-    net::{IpAddr, Ipv4Addr},
     ops::Sub,
     time::{Duration, Instant},
 };
 
-use neqo_common::IpTosEcn;
 use test_fixture::now;
 
+use super::{IP_ADDR, MTU, RTT};
 use crate::{
     cc::{
         classic_cc::ClassicCongestionControl,
@@ -23,16 +25,13 @@ use crate::{
             convert_to_f64, Cubic, CUBIC_ALPHA, CUBIC_BETA_USIZE_DIVIDEND,
             CUBIC_BETA_USIZE_DIVISOR, CUBIC_C, CUBIC_FAST_CONVERGENCE,
         },
-        CongestionControl,
+        CongestionControl as _,
     },
-    packet::PacketType,
+    packet,
     pmtud::Pmtud,
-    recovery::SentPacket,
+    recovery::{self, sent},
     rtt::RttEstimate,
 };
-
-const IP_ADDR: IpAddr = IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0));
-const RTT: Duration = Duration::from_millis(100);
 
 const fn cwnd_after_loss(cwnd: usize) -> usize {
     cwnd * CUBIC_BETA_USIZE_DIVIDEND / CUBIC_BETA_USIZE_DIVISOR
@@ -44,13 +43,12 @@ const fn cwnd_after_loss_slow_start(cwnd: usize, mtu: usize) -> usize {
 
 fn fill_cwnd(cc: &mut ClassicCongestionControl<Cubic>, mut next_pn: u64, now: Instant) -> u64 {
     while cc.bytes_in_flight() < cc.cwnd() {
-        let sent = SentPacket::new(
-            PacketType::Short,
+        let sent = sent::Packet::new(
+            packet::Type::Short,
             next_pn,
-            IpTosEcn::default(),
             now,
             true,
-            Vec::new(),
+            recovery::Tokens::new(),
             cc.max_datagram_size(),
         );
         cc.on_packet_sent(&sent, now);
@@ -60,27 +58,25 @@ fn fill_cwnd(cc: &mut ClassicCongestionControl<Cubic>, mut next_pn: u64, now: In
 }
 
 fn ack_packet(cc: &mut ClassicCongestionControl<Cubic>, pn: u64, now: Instant) {
-    let acked = SentPacket::new(
-        PacketType::Short,
+    let acked = sent::Packet::new(
+        packet::Type::Short,
         pn,
-        IpTosEcn::default(),
         now,
         true,
-        Vec::new(),
+        recovery::Tokens::new(),
         cc.max_datagram_size(),
     );
-    cc.on_packets_acked(&[acked], &RttEstimate::from_duration(RTT), now);
+    cc.on_packets_acked(&[acked], &RttEstimate::new(RTT), now);
 }
 
 fn packet_lost(cc: &mut ClassicCongestionControl<Cubic>, pn: u64) {
     const PTO: Duration = Duration::from_millis(120);
-    let p_lost = SentPacket::new(
-        PacketType::Short,
+    let p_lost = sent::Packet::new(
+        packet::Type::Short,
         pn,
-        IpTosEcn::default(),
         now(),
         true,
-        Vec::new(),
+        recovery::Tokens::new(),
         cc.max_datagram_size(),
     );
     cc.on_packets_lost(None, None, PTO, &[p_lost], now());
@@ -95,7 +91,7 @@ fn expected_tcp_acks(cwnd_rtt_start: usize, mtu: usize) -> u64 {
 
 #[test]
 fn tcp_phase() {
-    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR));
+    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR, MTU));
 
     // change to congestion avoidance state.
     cubic.set_ssthresh(1);
@@ -183,7 +179,7 @@ fn tcp_phase() {
     assert!(num_acks2 < expected_ack_tcp_increase2);
 
     // The time needed to increase cwnd by MAX_DATAGRAM_SIZE using the cubic equation will be
-    // calculates from: W_cubic(elapsed_time + t_to_increase) - W_cubic(elapsed_time) =
+    // calculated from: W_cubic(elapsed_time + t_to_increase) - W_cubic(elapsed_time) =
     // MAX_DATAGRAM_SIZE => CUBIC_C * (elapsed_time + t_to_increase)^3 * MAX_DATAGRAM_SIZE +
     // CWND_INITIAL - CUBIC_C * elapsed_time^3 * MAX_DATAGRAM_SIZE + CWND_INITIAL =
     // MAX_DATAGRAM_SIZE => t_to_increase = cbrt((1 + CUBIC_C * elapsed_time^3) / CUBIC_C) -
@@ -202,8 +198,8 @@ fn tcp_phase() {
 
 #[test]
 fn cubic_phase() {
-    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR));
-    let cwnd_initial_f64: f64 = convert_to_f64(cubic.cwnd_initial());
+    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR, MTU));
+    let cwnd_initial_f64 = convert_to_f64(cubic.cwnd_initial());
     // Set last_max_cwnd to a higher number make sure that cc is the cubic phase (cwnd is calculated
     // by the cubic equation).
     cubic.set_last_max_cwnd(cwnd_initial_f64 * 10.0);
@@ -257,7 +253,7 @@ fn assert_within<T: Sub<Output = T> + PartialOrd + Copy>(value: T, expected: T, 
 
 #[test]
 fn congestion_event_slow_start() {
-    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR));
+    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR, MTU));
 
     _ = fill_cwnd(&mut cubic, 0, now());
     ack_packet(&mut cubic, 0, now());
@@ -274,7 +270,7 @@ fn congestion_event_slow_start() {
     packet_lost(&mut cubic, 1);
 
     // last_max_cwnd is equal to cwnd before decrease.
-    let cwnd_initial_f64: f64 = convert_to_f64(cubic.cwnd_initial());
+    let cwnd_initial_f64 = convert_to_f64(cubic.cwnd_initial());
     assert_within(
         cubic.last_max_cwnd(),
         cwnd_initial_f64 + convert_to_f64(cubic.max_datagram_size()),
@@ -288,7 +284,7 @@ fn congestion_event_slow_start() {
 
 #[test]
 fn congestion_event_congestion_avoidance() {
-    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR));
+    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR, MTU));
 
     // Set ssthresh to something small to make sure that cc is in the congection avoidance phase.
     cubic.set_ssthresh(1);
@@ -305,20 +301,20 @@ fn congestion_event_congestion_avoidance() {
     // Trigger a congestion_event in slow start phase
     packet_lost(&mut cubic, 1);
 
-    let cwnd_initial_f64: f64 = convert_to_f64(cubic.cwnd_initial());
+    let cwnd_initial_f64 = convert_to_f64(cubic.cwnd_initial());
     assert_within(cubic.last_max_cwnd(), cwnd_initial_f64, f64::EPSILON);
     assert_eq!(cubic.cwnd(), cwnd_after_loss(cubic.cwnd_initial()));
 }
 
 #[test]
 fn congestion_event_congestion_avoidance_2() {
-    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR));
+    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR, MTU));
 
     // Set ssthresh to something small to make sure that cc is in the congection avoidance phase.
     cubic.set_ssthresh(1);
 
     // Set last_max_cwnd to something higher than cwnd so that the fast convergence is triggered.
-    let cwnd_initial_f64: f64 = convert_to_f64(cubic.cwnd_initial());
+    let cwnd_initial_f64 = convert_to_f64(cubic.cwnd_initial());
     cubic.set_last_max_cwnd(cwnd_initial_f64 * 10.0);
 
     _ = fill_cwnd(&mut cubic, 0, now());
@@ -341,13 +337,13 @@ fn congestion_event_congestion_avoidance_2() {
 #[test]
 fn congestion_event_congestion_avoidance_no_overflow() {
     const PTO: Duration = Duration::from_millis(120);
-    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR));
+    let mut cubic = ClassicCongestionControl::new(Cubic::default(), Pmtud::new(IP_ADDR, MTU));
 
     // Set ssthresh to something small to make sure that cc is in the congection avoidance phase.
     cubic.set_ssthresh(1);
 
     // Set last_max_cwnd to something higher than cwnd so that the fast convergence is triggered.
-    let cwnd_initial_f64: f64 = convert_to_f64(cubic.cwnd_initial());
+    let cwnd_initial_f64 = convert_to_f64(cubic.cwnd_initial());
     cubic.set_last_max_cwnd(cwnd_initial_f64 * 10.0);
 
     _ = fill_cwnd(&mut cubic, 0, now());

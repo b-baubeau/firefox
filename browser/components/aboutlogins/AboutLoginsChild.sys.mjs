@@ -121,13 +121,17 @@ export class AboutLoginsChild extends JSWindowActorChild {
        * @param resolve Callback that is called with result of authentication.
        * @param messageId The string ID that corresponds to a string stored in aboutLogins.ftl.
        *                  This string will be displayed only when the OS auth dialog is used.
+       * @param reason The reason for requesting reauthentication, used for telemetry.
        */
-      async promptForPrimaryPassword(resolve, messageId) {
+      async promptForPrimaryPassword(resolve, messageId, reason) {
         gPrimaryPasswordPromise = {
           resolve,
         };
 
-        that.sendAsyncMessage("AboutLogins:PrimaryPasswordRequest", messageId);
+        that.sendAsyncMessage("AboutLogins:PrimaryPasswordRequest", {
+          messageId,
+          reason,
+        });
 
         return gPrimaryPasswordPromise;
       },
@@ -237,6 +241,7 @@ export class AboutLoginsChild extends JSWindowActorChild {
     });
   }
 
+  // eslint-disable-next-line consistent-return
   receiveMessage(message) {
     switch (message.name) {
       case "AboutLogins:ImportReportData":
@@ -251,6 +256,21 @@ export class AboutLoginsChild extends JSWindowActorChild {
       case "AboutLogins:Setup":
         this.#setup(message.data);
         break;
+      case "AboutLogins:WaitForFocus": {
+        return new Promise(resolve => {
+          if (!this.document.hasFocus()) {
+            this.document.ownerGlobal.addEventListener(
+              "focus",
+              () => {
+                resolve();
+              },
+              { once: true }
+            );
+          } else {
+            resolve();
+          }
+        });
+      }
       default:
         this.#passMessageDataToContent(message);
     }

@@ -221,6 +221,15 @@ class WebPlatformTest(TestingMixin, MercurialScript, CodeCoverageMixin, AndroidM
                     "help": "Sets the timeout multiplier (0.25 for `--backlog` tests by default)",
                 },
             ],
+            [
+                ["--no-update-status-on-crash"],
+                {
+                    "action": "store_false",
+                    "dest": "update_status_on_crash",
+                    "default": True,
+                    "help": "Sets whether to update the test status if a crash dump is detected",
+                },
+            ],
         ]
         + copy.deepcopy(testing_config_options)
         + copy.deepcopy(code_coverage_config_options)
@@ -316,11 +325,8 @@ class WebPlatformTest(TestingMixin, MercurialScript, CodeCoverageMixin, AndroidM
 
         webtransport_requirements = os.path.join(
             dirs["abs_test_install_dir"],
-            "web-platform",
-            "tests",
-            "tools",
-            "webtransport",
-            "requirements.txt",
+            "config",
+            "wpt_ci_requirements.txt",
         )
 
         self.register_virtualenv_module(requirements=[webtransport_requirements])
@@ -411,13 +417,13 @@ class WebPlatformTest(TestingMixin, MercurialScript, CodeCoverageMixin, AndroidM
         else:
             cmd += ["--binary=%s" % self.binary_path, "--product=firefox"]
 
-        cmd += ["--install-fonts"]
+        cmd += ["--no-install-fonts"]
 
         for test_type in test_types:
             cmd.append("--test-type=%s" % test_type)
 
         if c["extra_prefs"]:
-            cmd.extend(["--setpref={}".format(p) for p in c["extra_prefs"]])
+            cmd.extend([f"--setpref={p}" for p in c["extra_prefs"]])
 
         if c["disable_fission"]:
             cmd.append("--disable-fission")
@@ -443,6 +449,11 @@ class WebPlatformTest(TestingMixin, MercurialScript, CodeCoverageMixin, AndroidM
         elif c["backlog"]:
             cmd.append("--timeout-multiplier=0.25")
 
+        if c["update_status_on_crash"]:
+            cmd.append("--update-status-on-crash")
+        else:
+            cmd.append("--no-update-status-on-crash")
+
         test_paths = set()
         if not (self.verify_enabled or self.per_test_coverage):
             # mozharness_test_paths is a set of test groups (directories) to run
@@ -461,11 +472,11 @@ class WebPlatformTest(TestingMixin, MercurialScript, CodeCoverageMixin, AndroidM
                 if not os.path.exists(path):
                     self.critical("Unable to locate web-platform-test groups file.")
 
-                cmd.append("--test-groups={}".format(path))
+                cmd.append(f"--test-groups={path}")
 
                 for key in mozharness_test_paths.keys():
                     if "web-platform" not in key:
-                        self.info("Ignoring test_paths for {} harness".format(key))
+                        self.info(f"Ignoring test_paths for {key} harness")
                         continue
                     paths = mozharness_test_paths.get(key, [])
                     for p in paths:
@@ -473,7 +484,7 @@ class WebPlatformTest(TestingMixin, MercurialScript, CodeCoverageMixin, AndroidM
                             # Assume this is a filesystem path rather than a test id
                             path = os.path.relpath(p, "testing/web-platform")
                             if ".." in path:
-                                self.fatal("Invalid WPT path: {}".format(path))
+                                self.fatal(f"Invalid WPT path: {path}")
                             path = os.path.join(dirs["abs_wpttest_dir"], path)
                         else:
                             path = p

@@ -7,12 +7,6 @@ support-files = [
   "engine.xml",
   "system.xpi",
   "restartless.xpi",
-  "testUnicodePDB32.dll",
-  "testNoPDB32.dll",
-  "testUnicodePDB64.dll",
-  "testNoPDB64.dll",
-  "testUnicodePDBAArch64.dll",
-  "testNoPDBAArch64.dll",
   "!/toolkit/mozapps/extensions/test/xpcshell/head_addons.js",
   "../../../../mozapps/extensions/test/xpinstall/amosigned.xpi",
   "../../../../mozapps/extensions/test/xpcshell/data/webext-implicit-id.xpi",
@@ -40,17 +34,12 @@ tags = "addons"
 
 ["test_MigratePendingPings.js"]
 
-["test_ModulesPing.js"]
-skip-if = [
-  "os == 'mac' && os_version == '10.15' && processor == 'x86_64'", # Bug 1713329
-  "os == 'mac' && os_version == '11.20' && arch == 'aarch64'", # Bug 1707747
-  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'", # Bug 1929422
-]
-
 ["test_PingAPI.js"]
 
 ["test_PingSender.js"]
 skip-if = ["os == 'android'"]
+
+["test_PrefMigrationForTOU.js"]
 
 ["test_RDDScalars.js"]
 skip-if = ["os == 'android'"] # RDD is not a thing on Android?
@@ -64,7 +53,9 @@ tags = "addons"
 ["test_SyncPingIntegration.js"]
 skip-if = ["os == 'android'"]
 
-["test_TelemetryAndroidEnvironment.js"]
+["test_TOUNotificationFlow.js"]
+skip-if = ["os == 'android'"]
+# The TOU notification flow is desktop only
 
 ["test_TelemetryClientID_reset.js"]
 skip-if = ["os == 'android'"] # Disabled as Android/GeckoView doesn't run TelemetryController
@@ -93,15 +84,11 @@ skip-if = [
   "os == 'win' && msix", # https://bugzilla.mozilla.org/show_bug.cgi?id=1807929
 ]
 
-["test_TelemetryFlagClear.js"]
-
 ["test_TelemetryHistograms.js"]
 
-["test_TelemetryLateWrites.js"]
-
-["test_TelemetryLockCount.js"]
-
 ["test_TelemetryReportingPolicy.js"]
+skip-if = ["os == 'android'"]
+# Desktop only
 tags = "addons"
 
 ["test_TelemetryScalars.js"]
@@ -127,23 +114,26 @@ skip-if = ["os == 'android'"]
 
 ["test_TelemetrySession_activeTicks.js"]
 
-["test_TelemetryStopwatch.js"]
-
 ["test_TelemetryTimestamps.js"]
 
 ["test_TelemetryUtils.js"]
 
 ["test_ThirdPartyModulesPing.js"]
-run-if = ["(os == 'win' && !msix)"] # Disabled for MSIX due to https://bugzilla.mozilla.org/show_bug.cgi?id=1807929
+run-if = ["(os == 'win' && !msix && !artifact)"] # Disabled for MSIX due to https://bugzilla.mozilla.org/show_bug.cgi?id=1807929, disabled for artifact for bug 1982870.
 
 ["test_UninstallPing.js"]
 support-files = ["file_UninstallPing.worker.js"]
 run-if = ["os == 'win'"]
 
+["test_UsageReporting.js"]
+tags = "coverage"
+run-if = ["appname == 'firefox'"]
+skip-if = ["artifact"] # See bug 1945662.
+
 ["test_UserInteraction.js"]
 
 ["test_UserInteraction_annotations.js"]
-# BHR is disabled on tsan, asan, android and outside of Nightly.
+# BHR is disabled on tsan, asan and outside of Nightly.
 run-sequentially = "very high failure rate in parallel"
 skip-if = [
   "debug",
@@ -156,6 +146,7 @@ skip-if = [
   "win11_2009 && bits == 32 && !debug", #  Bug 1781452
   "os == 'linux' && !debug", #  Bug 1781452
   "os == 'mac' && os_version == '14.70' && processor == 'x86_64'", # Bug 1929422
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'", # Bug 1707747
 ]
 
 ["test_UtilityScalars.js"]

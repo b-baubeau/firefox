@@ -20,7 +20,7 @@ Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/58f47eacaf10d12e2
  11 files changed, 27 insertions(+), 27 deletions(-)
 
 diff --git a/BUILD.gn b/BUILD.gn
-index 0ec7001941..87881380da 100644
+index 0e27d825e6..c0ebead069 100644
 --- a/BUILD.gn
 +++ b/BUILD.gn
 @@ -443,12 +443,12 @@ config("common_config") {
@@ -48,7 +48,7 @@ index 0ec7001941..87881380da 100644
      if (mips_float_abi == "hard") {
        defines += [ "MIPS_FPU_LE" ]
 diff --git a/common_audio/BUILD.gn b/common_audio/BUILD.gn
-index 66895ccd0e..f6d06f6ad9 100644
+index 0dd84213a9..f2a950efdf 100644
 --- a/common_audio/BUILD.gn
 +++ b/common_audio/BUILD.gn
 @@ -66,7 +66,7 @@ rtc_library("common_audio") {
@@ -87,7 +87,7 @@ index 66895ccd0e..f6d06f6ad9 100644
      sources += [
        "signal_processing/complex_bit_reverse.c",
        "signal_processing/filter_ar_fast_q12.c",
-@@ -231,7 +231,7 @@ rtc_library("fir_filter_factory") {
+@@ -232,7 +232,7 @@ rtc_library("fir_filter_factory") {
      "../rtc_base/system:arch",
      "../system_wrappers",
    ]
@@ -96,7 +96,7 @@ index 66895ccd0e..f6d06f6ad9 100644
      deps += [ ":common_audio_sse2" ]
      deps += [ ":common_audio_avx2" ]
    }
-@@ -240,7 +240,7 @@ rtc_library("fir_filter_factory") {
+@@ -241,7 +241,7 @@ rtc_library("fir_filter_factory") {
    }
  }
  
@@ -105,7 +105,7 @@ index 66895ccd0e..f6d06f6ad9 100644
    rtc_library("common_audio_sse2") {
      sources = [
        "fir_filter_sse.cc",
-@@ -289,7 +289,7 @@ if (rtc_build_with_neon) {
+@@ -290,7 +290,7 @@ if (rtc_build_with_neon) {
        "resampler/sinc_resampler_neon.cc",
      ]
  
@@ -114,7 +114,7 @@ index 66895ccd0e..f6d06f6ad9 100644
        # Enable compilation for the NEON instruction set.
        suppressed_configs += [ "//build/config/compiler:compiler_arm_fpu" ]
        cflags = [ "-mfpu=neon" ]
-@@ -312,7 +312,7 @@ if (rtc_build_with_neon) {
+@@ -313,7 +313,7 @@ if (rtc_build_with_neon) {
        "signal_processing/min_max_operations_neon.c",
      ]
  
@@ -172,7 +172,7 @@ index ac862c65a8..e66ed2796e 100644
    } else {
      sources += [ "spl_sqrt_floor.c" ]
 diff --git a/modules/audio_processing/aec3/BUILD.gn b/modules/audio_processing/aec3/BUILD.gn
-index 39e24c9324..411c0d27ca 100644
+index 65aa6a9542..afd80a29cf 100644
 --- a/modules/audio_processing/aec3/BUILD.gn
 +++ b/modules/audio_processing/aec3/BUILD.gn
 @@ -123,7 +123,7 @@ rtc_library("aec3") {
@@ -184,7 +184,7 @@ index 39e24c9324..411c0d27ca 100644
      suppressed_configs += [ "//build/config/compiler:compiler_arm_fpu" ]
      cflags = [ "-mfpu=neon" ]
    }
-@@ -159,7 +159,7 @@ rtc_library("aec3") {
+@@ -160,7 +160,7 @@ rtc_library("aec3") {
      "//third_party/abseil-cpp/absl/strings:string_view",
    ]
  
@@ -193,7 +193,7 @@ index 39e24c9324..411c0d27ca 100644
      deps += [ ":aec3_avx2" ]
    }
  }
-@@ -249,7 +249,7 @@ rtc_source_set("fft_data") {
+@@ -250,7 +250,7 @@ rtc_source_set("fft_data") {
    ]
  }
  
@@ -224,10 +224,10 @@ index 80f2901049..a77f04aba5 100644
    } else {
      sources += [ "aecm_core_c.cc" ]
 diff --git a/modules/audio_processing/agc/BUILD.gn b/modules/audio_processing/agc/BUILD.gn
-index f5bb27217a..b8363ad79e 100644
+index 61a450922f..f794b07bcb 100644
 --- a/modules/audio_processing/agc/BUILD.gn
 +++ b/modules/audio_processing/agc/BUILD.gn
-@@ -82,7 +82,7 @@ rtc_library("legacy_agc") {
+@@ -83,7 +83,7 @@ rtc_library("legacy_agc") {
    ]
  
    if (rtc_build_with_neon) {
@@ -237,7 +237,7 @@ index f5bb27217a..b8363ad79e 100644
        suppressed_configs += [ "//build/config/compiler:compiler_arm_fpu" ]
        cflags = [ "-mfpu=neon" ]
 diff --git a/modules/audio_processing/agc2/rnn_vad/BUILD.gn b/modules/audio_processing/agc2/rnn_vad/BUILD.gn
-index 47b9466a44..f99fe509d1 100644
+index 154ac79205..fd03ebc283 100644
 --- a/modules/audio_processing/agc2/rnn_vad/BUILD.gn
 +++ b/modules/audio_processing/agc2/rnn_vad/BUILD.gn
 @@ -18,7 +18,7 @@ rtc_library("rnn_vad") {
@@ -250,7 +250,7 @@ index 47b9466a44..f99fe509d1 100644
      cflags = [ "-mfpu=neon" ]
    }
 diff --git a/modules/audio_processing/ns/BUILD.gn b/modules/audio_processing/ns/BUILD.gn
-index 31ad61156d..6587fd14f3 100644
+index e90ef0e06a..0e96125f40 100644
 --- a/modules/audio_processing/ns/BUILD.gn
 +++ b/modules/audio_processing/ns/BUILD.gn
 @@ -43,7 +43,7 @@ rtc_static_library("ns") {
@@ -263,7 +263,7 @@ index 31ad61156d..6587fd14f3 100644
      cflags = [ "-mfpu=neon" ]
    }
 diff --git a/modules/desktop_capture/BUILD.gn b/modules/desktop_capture/BUILD.gn
-index e39700419d..1047f30ee4 100644
+index 9b1b39ac3e..bf4a5ebdb1 100644
 --- a/modules/desktop_capture/BUILD.gn
 +++ b/modules/desktop_capture/BUILD.gn
 @@ -10,7 +10,7 @@ import("//build/config/linux/gtk/gtk.gni")
@@ -276,10 +276,10 @@ index e39700419d..1047f30ee4 100644
  config("x11_config") {
    if (rtc_use_x11_extensions) {
 diff --git a/webrtc.gni b/webrtc.gni
-index 1913a28759..152bca57ba 100644
+index ec55e54b9d..a11f4b9ab9 100644
 --- a/webrtc.gni
 +++ b/webrtc.gni
-@@ -172,13 +172,13 @@ declare_args() {
+@@ -169,13 +169,13 @@ declare_args() {
  
    # Selects fixed-point code where possible.
    rtc_prefer_fixed_point = false
@@ -293,5 +293,5 @@ index 1913a28759..152bca57ba 100644
 -      (current_cpu == "arm" && arm_use_neon) || current_cpu == "arm64"
 +      (target_cpu == "arm" && arm_use_neon) || target_cpu == "arm64"
  
-   # Enable this to build OpenH264 encoder/FFmpeg decoder. This is supported on
-   # all platforms except Android and iOS. Because FFmpeg can be built
+   # Enable this to build OpenH264 encoder/FFmpeg decoder. When building WebRTC
+   # as part of Chromium, this is delegated to `media_use_openh264`. When

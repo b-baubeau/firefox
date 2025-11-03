@@ -29,10 +29,10 @@ use style_traits::{CssWriter, ParseError, ToCss};
 
 pub use crate::values::computed::Length as MozScriptMinSize;
 pub use crate::values::specified::font::MozScriptSizeMultiplier;
-pub use crate::values::specified::font::{FontPalette, FontSynthesis};
+pub use crate::values::specified::font::{FontPalette, FontSynthesis, FontSynthesisStyle};
 pub use crate::values::specified::font::{
-    FontVariantAlternates, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric, XLang,
-    XTextScale,
+    FontVariantAlternates, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
+    QueryFontMetricsFlags, XLang, XTextScale,
 };
 pub use crate::values::specified::Integer as SpecifiedInteger;
 pub use crate::values::specified::Number as SpecifiedNumber;
@@ -802,13 +802,13 @@ impl ToComputedValue for specified::FontSizeAdjust {
     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
         use crate::font_metrics::FontMetricsOrientation;
 
-        let font_metrics = |vertical| {
+        let font_metrics = |vertical, flags| {
             let orient = if vertical {
                 FontMetricsOrientation::MatchContextPreferVertical
             } else {
                 FontMetricsOrientation::Horizontal
             };
-            let metrics = context.query_font_metrics(FontBaseSize::CurrentStyle, orient, false);
+            let metrics = context.query_font_metrics(FontBaseSize::CurrentStyle, orient, flags);
             let font_size = context.style().get_font().clone_font_size().used_size.0;
             (metrics, font_size)
         };
@@ -817,13 +817,13 @@ impl ToComputedValue for specified::FontSizeAdjust {
         // returns the fallback value, or if that is negative, resolves using ascent instead
         // of the missing field (this is the fallback for cap-height).
         macro_rules! resolve {
-            ($basis:ident, $value:expr, $vertical:expr, $field:ident, $fallback:expr) => {{
+            ($basis:ident, $value:expr, $vertical:expr, $field:ident, $fallback:expr, $flags:expr) => {{
                 match $value {
                     specified::FontSizeAdjustFactor::Number(f) => {
                         FontSizeAdjust::$basis(f.to_computed_value(context))
                     },
                     specified::FontSizeAdjustFactor::FromFont => {
-                        let (metrics, font_size) = font_metrics($vertical);
+                        let (metrics, font_size) = font_metrics($vertical, $flags);
                         let ratio = if let Some(metric) = metrics.$field {
                             metric / font_size
                         } else if $fallback >= 0.0 {
@@ -843,13 +843,56 @@ impl ToComputedValue for specified::FontSizeAdjust {
 
         match *self {
             Self::None => FontSizeAdjust::None,
-            Self::ExHeight(val) => resolve!(ExHeight, val, false, x_height, 0.5),
-            Self::CapHeight(val) => {
-                resolve!(CapHeight, val, false, cap_height, -1.0 /* fall back to ascent */)
+            Self::ExHeight(val) => {
+                resolve!(
+                    ExHeight,
+                    val,
+                    false,
+                    x_height,
+                    0.5,
+                    QueryFontMetricsFlags::empty()
+                )
             },
-            Self::ChWidth(val) => resolve!(ChWidth, val, false, zero_advance_measure, 0.5),
-            Self::IcWidth(val) => resolve!(IcWidth, val, false, ic_width, 1.0),
-            Self::IcHeight(val) => resolve!(IcHeight, val, true, ic_width, 1.0),
+            Self::CapHeight(val) => {
+                resolve!(
+                    CapHeight,
+                    val,
+                    false,
+                    cap_height,
+                    -1.0, /* fall back to ascent */
+                    QueryFontMetricsFlags::empty()
+                )
+            },
+            Self::ChWidth(val) => {
+                resolve!(
+                    ChWidth,
+                    val,
+                    false,
+                    zero_advance_measure,
+                    0.5,
+                    QueryFontMetricsFlags::NEEDS_CH
+                )
+            },
+            Self::IcWidth(val) => {
+                resolve!(
+                    IcWidth,
+                    val,
+                    false,
+                    ic_width,
+                    1.0,
+                    QueryFontMetricsFlags::NEEDS_IC
+                )
+            },
+            Self::IcHeight(val) => {
+                resolve!(
+                    IcHeight,
+                    val,
+                    true,
+                    ic_width,
+                    1.0,
+                    QueryFontMetricsFlags::NEEDS_IC
+                )
+            },
         }
     }
 
@@ -917,13 +960,7 @@ where
     }
 
     fn from_computed_value(computed: &Self::ComputedValue) -> Self {
-        Self(
-            computed
-                .0
-                .iter()
-                .map(T::from_computed_value)
-                .collect()
-        )
+        Self(computed.0.iter().map(T::from_computed_value).collect())
     }
 }
 
@@ -1050,8 +1087,8 @@ impl ToComputedValue for specified::MathDepth {
 
 /// - Use a signed 8.8 fixed-point value (representable range -128.0..128)
 ///
-/// Values of <angle> below -90 or above 90 not permitted, so we use out of
-/// range values to represent normal | oblique
+/// Values of <angle> below -90 or above 90 are not permitted, so we use an out
+/// of range value to represent `italic`.
 pub const FONT_STYLE_FRACTION_BITS: u16 = 8;
 
 /// This is an alias which is useful mostly as a cbindgen / C++ inference
@@ -1060,10 +1097,9 @@ pub type FontStyleFixedPoint = FixedPoint<i16, FONT_STYLE_FRACTION_BITS>;
 
 /// The computed value of `font-style`.
 ///
-/// - Define out of range values min value (-128.0) as meaning 'normal'
-/// - Define max value (127.99609375) as 'italic'
-/// - Other values represent 'oblique <angle>'
-/// - Note that 'oblique 0deg' is distinct from 'normal' (should it be?)
+/// - Define angle of zero degrees as `normal`
+/// - Define out-of-range value 100 degrees as `italic`
+/// - Other values represent `oblique <angle>`
 ///
 /// cbindgen:derive-lt
 /// cbindgen:derive-lte
@@ -1086,13 +1122,14 @@ pub type FontStyleFixedPoint = FixedPoint<i16, FONT_STYLE_FRACTION_BITS>;
 pub struct FontStyle(FontStyleFixedPoint);
 
 impl FontStyle {
-    /// The normal keyword.
+    /// The `normal` keyword, equal to `oblique` with angle zero.
     pub const NORMAL: FontStyle = FontStyle(FontStyleFixedPoint {
-        value: 100 << FONT_STYLE_FRACTION_BITS,
+        value: 0 << FONT_STYLE_FRACTION_BITS,
     });
+
     /// The italic keyword.
     pub const ITALIC: FontStyle = FontStyle(FontStyleFixedPoint {
-        value: 101 << FONT_STYLE_FRACTION_BITS,
+        value: 100 << FONT_STYLE_FRACTION_BITS,
     });
 
     /// The default angle for `font-style: oblique`.
@@ -1121,7 +1158,6 @@ impl FontStyle {
 
     /// Returns the oblique angle for this style.
     pub fn oblique_degrees(&self) -> f32 {
-        debug_assert_ne!(*self, Self::NORMAL);
         debug_assert_ne!(*self, Self::ITALIC);
         self.0.to_float()
     }
@@ -1138,12 +1174,12 @@ impl ToCss for FontStyle {
         if *self == Self::ITALIC {
             return dest.write_str("italic");
         }
-        if *self == Self::OBLIQUE {
-            return dest.write_str("oblique");
+        dest.write_str("oblique")?;
+        if *self != Self::OBLIQUE {
+            // It's not the default oblique amount, so append the angle in degrees.
+            dest.write_char(' ')?;
+            Angle::from_degrees(self.oblique_degrees()).to_css(dest)?;
         }
-        dest.write_str("oblique ")?;
-        let angle = Angle::from_degrees(self.oblique_degrees());
-        angle.to_css(dest)?;
         Ok(())
     }
 }
@@ -1153,12 +1189,6 @@ impl ToAnimatedValue for FontStyle {
 
     #[inline]
     fn to_animated_value(self, _: &crate::values::animated::Context) -> Self::AnimatedValue {
-        if self == Self::NORMAL {
-            // This allows us to animate between normal and oblique values. Per spec,
-            // https://drafts.csswg.org/css-fonts-4/#font-style-prop:
-            //   Animation type: by computed value type; 'normal' animates as 'oblique 0deg'
-            return generics::FontStyle::Oblique(Angle::from_degrees(0.0));
-        }
         if self == Self::ITALIC {
             return generics::FontStyle::Italic;
         }
@@ -1168,16 +1198,8 @@ impl ToAnimatedValue for FontStyle {
     #[inline]
     fn from_animated_value(animated: Self::AnimatedValue) -> Self {
         match animated {
-            generics::FontStyle::Normal => Self::NORMAL,
             generics::FontStyle::Italic => Self::ITALIC,
-            generics::FontStyle::Oblique(ref angle) => {
-                if angle.degrees() == 0.0 {
-                    // Reverse the conversion done in to_animated_value()
-                    Self::NORMAL
-                } else {
-                    Self::oblique(angle.degrees())
-                }
-            },
+            generics::FontStyle::Oblique(ref angle) => Self::oblique(angle.degrees()),
         }
     }
 }
@@ -1205,7 +1227,7 @@ pub type FontStretchFixedPoint = FixedPoint<u16, FONT_STRETCH_FRACTION_BITS>;
 #[derive(
     Clone, ComputeSquaredDistance, Copy, Debug, MallocSizeOf, PartialEq, PartialOrd, ToResolvedValue,
 )]
-#[cfg_attr(feature = "servo", derive(Deserialize, Serialize))]
+#[cfg_attr(feature = "servo", derive(Deserialize, Hash, Serialize))]
 #[repr(C)]
 pub struct FontStretch(pub FontStretchFixedPoint);
 

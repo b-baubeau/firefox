@@ -21,11 +21,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material.Checkbox
-import androidx.compose.material.CheckboxDefaults
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.Text
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
@@ -36,21 +36,23 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.createBitmap
 import mozilla.components.browser.state.search.SearchEngine
 import mozilla.components.browser.state.state.BrowserState
 import mozilla.components.browser.state.state.SearchState
 import mozilla.components.browser.state.state.availableSearchEngines
 import mozilla.components.browser.state.store.BrowserStore
-import mozilla.components.compose.base.annotation.LightDarkPreview
+import mozilla.components.compose.base.menu.DropdownMenu
+import mozilla.components.compose.base.menu.MenuItem
+import mozilla.components.compose.base.menu.MenuItem.FixedItem.Level
+import mozilla.components.compose.base.text.Text
 import mozilla.components.lib.state.ext.observeAsComposableState
 import org.mozilla.fenix.R
-import org.mozilla.fenix.compose.menu.DropdownMenu
-import org.mozilla.fenix.compose.menu.MenuItem
-import org.mozilla.fenix.compose.menu.MenuItem.FixedItem.Level
-import org.mozilla.fenix.compose.text.Text
 import org.mozilla.fenix.theme.FirefoxTheme
+import mozilla.components.ui.icons.R as iconsR
 
 /**
  * Top-level UI for search shortcuts settings.
@@ -236,7 +238,7 @@ private fun AddEngineButton(
             modifier = Modifier
                 .size(24.dp)
                 .align(Alignment.CenterVertically),
-            painter = painterResource(id = R.drawable.ic_new),
+            painter = painterResource(id = iconsR.drawable.mozac_ic_plus_24),
             contentDescription = stringResource(
                 id = R.string.search_engine_add_custom_search_engine_button_content_description,
             ),
@@ -259,7 +261,7 @@ private fun AddEngineButton(
     }
 }
 
-@LightDarkPreview
+@PreviewLightDark
 @Composable
 private fun SearchEngineShortcutsPreview() {
     FirefoxTheme {
@@ -282,7 +284,7 @@ private fun SearchEngineShortcutsPreview() {
 }
 
 private fun generateFakeEnginesList(): List<SearchEngine> {
-    val dummyBitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+    val dummyBitmap = createBitmap(1, 1, Bitmap.Config.ARGB_8888)
     dummyBitmap.eraseColor(Color.BLUE)
 
     return listOf(
@@ -306,7 +308,7 @@ private fun generateFakeEngines(
     return SearchEngine(
         id = id,
         name = name,
-        icon = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+        icon = createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
             eraseColor(Color.BLUE)
         },
         type = type,

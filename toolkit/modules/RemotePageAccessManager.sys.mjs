@@ -48,7 +48,6 @@ export let RemotePageAccessManager = {
         "security.certerrors.permanentOverride",
         "security.enterprise_roots.auto-enabled",
         "security.certerror.hideAddException",
-        "network.trr.display_fallback_warning",
         "security.certerrors.felt-privacy-v1",
       ],
       RPMGetIntPref: [
@@ -59,7 +58,6 @@ export let RemotePageAccessManager = {
       RPMGetAppBuildID: ["*"],
       RPMGetInnerMostURI: ["*"],
       RPMIsWindowPrivate: ["*"],
-      RPMAddToHistogram: ["*"],
     },
     "about:home": {
       RPMSendAsyncMessage: ["ActivityStream:ContentToMain"],
@@ -85,7 +83,6 @@ export let RemotePageAccessManager = {
         "Browser:SSLErrorGoBack",
         "Browser:PrimeMitm",
         "Browser:ResetEnterpriseRootsPref",
-        "ReportBlockingError",
         "DisplayOfflineSupportPage",
         "OpenTRRPreferences",
       ],
@@ -99,22 +96,13 @@ export let RemotePageAccessManager = {
       ],
       RPMGetBoolPref: [
         "security.certerror.hideAddException",
-        "security.xfocsp.errorReporting.automatic",
-        "security.xfocsp.errorReporting.enabled",
-        "security.xfocsp.hideOpenInNewWindow",
-        "network.trr.display_fallback_warning",
         "security.certerrors.felt-privacy-v1",
       ],
-      RPMSetPref: [
-        "security.xfocsp.errorReporting.automatic",
-        "network.trr.display_fallback_warning",
-      ],
-      RPMAddToHistogram: ["*"],
       RPMGetInnerMostURI: ["*"],
       RPMGetHttpResponseHeader: ["*"],
       RPMIsTRROnlyFailure: ["*"],
       RPMIsFirefox: ["*"],
-      RPMIsNativeFallbackFailure: ["*"],
+      RPMHasConnectivity: ["*"],
       RPMGetTRRSkipReason: ["*"],
       RPMGetTRRDomain: ["*"],
       RPMIsSiteSpecificTRRError: ["*"],
@@ -126,29 +114,6 @@ export let RemotePageAccessManager = {
     "about:newtab": {
       RPMSendAsyncMessage: ["ActivityStream:ContentToMain"],
       RPMAddMessageListener: ["ActivityStream:MainToContent"],
-    },
-    "about:pocket-saved": {
-      RPMSendAsyncMessage: ["*"],
-      RPMAddMessageListener: ["*"],
-      RPMRemoveMessageListener: ["*"],
-      RPMGetStringPref: ["extensions.pocket.site"],
-    },
-    "about:pocket-signup": {
-      RPMSendAsyncMessage: ["*"],
-      RPMAddMessageListener: ["*"],
-      RPMRemoveMessageListener: ["*"],
-      RPMGetStringPref: ["extensions.pocket.site"],
-    },
-    "about:pocket-home": {
-      RPMSendAsyncMessage: ["*"],
-      RPMAddMessageListener: ["*"],
-      RPMRemoveMessageListener: ["*"],
-      RPMGetStringPref: ["extensions.pocket.site"],
-    },
-    "about:pocket-style-guide": {
-      RPMSendAsyncMessage: ["*"],
-      RPMAddMessageListener: ["*"],
-      RPMRemoveMessageListener: ["*"],
     },
     "about:privatebrowsing": {
       RPMSendAsyncMessage: [
@@ -165,10 +130,7 @@ export let RemotePageAccessManager = {
       ],
       RPMAddMessageListener: ["*"],
       RPMRemoveMessageListener: ["*"],
-      RPMGetFormatURLPref: [
-        "app.support.baseURL",
-        "browser.privatebrowsing.vpnpromourl",
-      ],
+      RPMGetFormatURLPref: ["app.support.baseURL"],
       RPMIsWindowPrivate: ["*"],
       RPMGetBoolPref: ["browser.privatebrowsing.felt-privacy-v1"],
     },
@@ -180,24 +142,28 @@ export let RemotePageAccessManager = {
       RPMSendQuery: [
         "Profiles:GetEditProfileContent",
         "Profiles:UpdateProfileTheme",
+        "Profiles:UpdateProfileAvatar",
       ],
       RPMSendAsyncMessage: [
         "Profiles:UpdateProfileName",
-        "Profiles:UpdateProfileAvatar",
         "Profiles:OpenDeletePage",
         "Profiles:CloseProfileTab",
+        "Profiles:MoreThemes",
+        "Profiles:PageHide",
       ],
     },
     "about:newprofile": {
       RPMSendQuery: [
         "Profiles:GetNewProfileContent",
         "Profiles:UpdateProfileTheme",
+        "Profiles:UpdateProfileAvatar",
       ],
       RPMSendAsyncMessage: [
         "Profiles:UpdateProfileName",
-        "Profiles:UpdateProfileAvatar",
-        "Profiles:DeleteNewProfile",
+        "Profiles:DeleteProfile",
         "Profiles:CloseProfileTab",
+        "Profiles:MoreThemes",
+        "Profiles:PageHide",
       ],
       RPMGetBoolPref: ["browser.profiles.profile-name.updated"],
       RPMGetFormatURLPref: ["app.support.baseURL"],
@@ -268,21 +234,6 @@ export let RemotePageAccessManager = {
         "browser.contentblocking.report.cryptominer.url",
       ],
       RPMRecordGleanEvent: ["securityUiProtections"],
-    },
-    "about:shoppingsidebar": {
-      RPMSetPref: [
-        "browser.shopping.experience2023.optedIn",
-        "browser.shopping.experience2023.active",
-        "browser.shopping.experience2023.ads.userEnabled",
-        "browser.shopping.experience2023.sidebarClosedCount",
-        "browser.shopping.experience2023.showKeepSidebarClosedMessage",
-        "browser.shopping.experience2023.autoOpen.userEnabled",
-      ],
-      RPMGetFormatURLPref: ["app.support.baseURL"],
-      RPMGetIntPref: ["browser.shopping.experience2023.sidebarClosedCount"],
-      RPMGetBoolPref: [
-        "browser.shopping.experience2023.showKeepSidebarClosedMessage",
-      ],
     },
     "about:tabcrashed": {
       RPMSendAsyncMessage: ["Load", "closeTab", "restoreTab", "restoreAll"],

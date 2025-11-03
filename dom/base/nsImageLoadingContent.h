@@ -13,24 +13,25 @@
 #ifndef nsImageLoadingContent_h__
 #define nsImageLoadingContent_h__
 
+#include "Units.h"
 #include "imgINotificationObserver.h"
 #include "mozilla/CORSMode.h"
 #include "mozilla/TimeStamp.h"
-#include "nsCOMPtr.h"
-#include "nsIContentPolicy.h"
-#include "nsIImageLoadingContent.h"
-#include "nsIRequest.h"
 #include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/Promise.h"
 #include "mozilla/dom/RustTypes.h"
 #include "nsAttrValue.h"
-#include "Units.h"
+#include "nsCOMPtr.h"
+#include "nsIContentPolicy.h"
+#include "nsIImageLoadingContent.h"
+#include "nsIRequest.h"
 
 class nsINode;
 class nsIURI;
 class nsPresContext;
 class nsIContent;
 class imgRequestProxy;
+class ImageLoadTask;
 
 namespace mozilla {
 class AsyncEventDispatcher;
@@ -51,6 +52,7 @@ enum class FetchPriority : uint8_t;
 
 class nsImageLoadingContent : public nsIImageLoadingContent {
  protected:
+  friend class ImageLoadTask;
   template <typename T>
   using Maybe = mozilla::Maybe<T>;
   using Nothing = mozilla::Nothing;
@@ -240,6 +242,17 @@ class nsImageLoadingContent : public nsIImageLoadingContent {
   virtual mozilla::dom::FetchPriority GetFetchPriorityForImage() const;
 
   /**
+   * Get the natural size of the current request, as defined here:
+   * https://html.spec.whatwg.org/multipage/images.html#preferred-density-corrected-dimensions
+   *
+   * By default, we return the density-corrected natural size, though we skip
+   * density-correction if DoDensityCorrection::No is passed.
+   */
+  enum class DoDensityCorrection : bool { No, Yes };
+  mozilla::CSSIntSize NaturalSize(
+      DoDensityCorrection = DoDensityCorrection::Yes);
+
+  /**
    * Get width and height of the current request, using given image request if
    * attributes are unset.
    */
@@ -263,8 +276,13 @@ class nsImageLoadingContent : public nsIImageLoadingContent {
     Sync,
   };
 
-  static const nsAttrValue::EnumTable kDecodingTable[];
-  static const nsAttrValue::EnumTable* kDecodingTableDefault;
+  static constexpr nsAttrValue::EnumTableEntry kDecodingTable[] = {
+      {"auto", nsImageLoadingContent::ImageDecodingType::Auto},
+      {"async", nsImageLoadingContent::ImageDecodingType::Async},
+      {"sync", nsImageLoadingContent::ImageDecodingType::Sync},
+  };
+  static constexpr const nsAttrValue::EnumTableEntry* kDecodingTableDefault =
+      &nsImageLoadingContent::kDecodingTable[0];
 
  private:
   /**
@@ -532,6 +550,18 @@ class nsImageLoadingContent : public nsIImageLoadingContent {
   uint32_t mRequestGeneration;
 
  protected:
+  void QueueImageTask(nsIURI* aURI, nsIPrincipal* aSrcTriggeringPrincipal,
+                      bool aForceAsync, bool aAlwaysLoad, bool aNotify);
+  void QueueImageTask(nsIURI* aURI, bool aAlwaysLoad, bool aNotify) {
+    QueueImageTask(aURI, nullptr, false, aAlwaysLoad, aNotify);
+  }
+
+  void ClearImageLoadTask();
+
+  virtual void LoadSelectedImage(bool aAlwaysLoad, bool aStopLazyLoading) = 0;
+
+  RefPtr<ImageLoadTask> mPendingImageLoadTask;
+
   bool mLoadingEnabled : 1;
   /**
    * Flag to indicate whether the channel should be mark as urgent-start.
@@ -543,9 +573,6 @@ class nsImageLoadingContent : public nsIImageLoadingContent {
 
   // Represents the image is deferred loading until this element gets visible.
   bool mLazyLoading : 1;
-
-  // Whether we have a pending load task scheduled (HTMLImageElement only).
-  bool mHasPendingLoadTask : 1;
 
   // If true, force frames to synchronously decode images on draw.
   bool mSyncDecodingHint : 1;

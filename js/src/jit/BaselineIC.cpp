@@ -113,7 +113,7 @@ AllocatableGeneralRegisterSet BaselineICAvailableGeneralRegs(size_t numInputs) {
 #if defined(JS_CODEGEN_ARM)
   MOZ_ASSERT(!regs.has(ICTailCallReg));
   regs.take(BaselineSecondScratchReg);
-#elif defined(JS_CODEGEN_MIPS32) || defined(JS_CODEGEN_MIPS64)
+#elif defined(JS_CODEGEN_MIPS64)
   MOZ_ASSERT(!regs.has(ICTailCallReg));
   MOZ_ASSERT(!regs.has(BaselineSecondScratchReg));
 #elif defined(JS_CODEGEN_ARM64)
@@ -167,11 +167,11 @@ void FallbackICSpew(JSContext* cx, ICFallbackStub* stub, const char* fmt, ...) {
 }
 #endif  // JS_JITSPEW
 
-void ICEntry::trace(JSTracer* trc) {
+void ICEntry::trace(JSTracer* trc, ICFallbackStub* fallbackStub) {
   ICStub* stub = firstStub();
 
   // Trace CacheIR stubs.
-  while (!stub->isFallback()) {
+  while (stub != fallbackStub) {
     stub->toCacheIRStub()->trace(trc);
     stub = stub->toCacheIRStub()->next();
   }
@@ -180,24 +180,14 @@ void ICEntry::trace(JSTracer* trc) {
   MOZ_ASSERT(stub->usesTrampolineCode());
 }
 
-inline ICFallbackStub* GetFallbackStub(ICEntry* entry) {
-  ICStub* stub = entry->firstStub();
-  while (!stub->isFallback()) {
-    stub = stub->toCacheIRStub()->next();
-  }
-  return stub->toFallbackStub();
-}
-
-bool ICEntry::traceWeak(JSTracer* trc) {
+bool ICEntry::traceWeak(JSTracer* trc, ICFallbackStub* fallbackStub) {
   // Trace CacheIR stubs and remove those containing weak pointers to dead GC
   // things.  Prebarriers are not necessary because this happens as part of GC.
-
-  ICFallbackStub* fallbackStub = GetFallbackStub(this);
 
   ICStub* stub = firstStub();
   ICCacheIRStub* prev = nullptr;
   bool allSurvived = true;
-  while (!stub->isFallback()) {
+  while (stub != fallbackStub) {
     ICCacheIRStub* cacheIRStub = stub->toCacheIRStub();
     if (!cacheIRStub->traceWeak(trc)) {
       fallbackStub->unlinkStubUnbarriered(this, prev, cacheIRStub);
@@ -377,6 +367,8 @@ class MOZ_STATIC_CLASS OpToFallbackKindTable {
     setKind(JSOp::CloseIter, BaselineICFallbackKind::CloseIter);
     setKind(JSOp::OptimizeGetIterator,
             BaselineICFallbackKind::OptimizeGetIterator);
+
+    setKind(JSOp::GetImport, BaselineICFallbackKind::GetImport);
   }
 };
 
@@ -2655,10 +2647,7 @@ bool DoOptimizeGetIteratorFallback(JSContext* cx, BaselineFrame* frame,
   TryAttachStub<OptimizeGetIteratorIRGenerator>("OptimizeGetIterator", cx,
                                                 frame, stub, value);
 
-  bool result;
-  if (!OptimizeGetIterator(cx, value, &result)) {
-    return false;
-  }
+  bool result = OptimizeGetIterator(value, cx);
   res.setBoolean(result);
   return true;
 }
@@ -2673,6 +2662,36 @@ bool FallbackICCodeCompiler::emit_OptimizeGetIterator() {
   using Fn = bool (*)(JSContext*, BaselineFrame*, ICFallbackStub*, HandleValue,
                       MutableHandleValue);
   return tailCallVM<Fn, DoOptimizeGetIteratorFallback>(masm);
+}
+
+//
+// GetImport_Fallback
+//
+
+bool DoGetImportFallback(JSContext* cx, BaselineFrame* frame,
+                         ICFallbackStub* stub, MutableHandleValue res) {
+  stub->incrementEnteredCount();
+  MaybeNotifyWarp(frame->outerScript(), stub);
+  FallbackICSpew(cx, stub, "GetImport");
+
+  RootedObject envChain(cx, frame->environmentChain());
+  RootedScript script(cx, frame->script());
+  jsbytecode* pc = StubOffsetToPc(stub, script);
+
+  TryAttachStub<GetImportIRGenerator>("GetImport", cx, frame, stub);
+
+  return GetImportOperation(cx, envChain, script, pc, res);
+}
+
+bool FallbackICCodeCompiler::emit_GetImport() {
+  EmitRestoreTailCallReg(masm);
+
+  masm.push(ICStubReg);
+  pushStubPayload(masm, R0.scratchReg());
+
+  using Fn =
+      bool (*)(JSContext*, BaselineFrame*, ICFallbackStub*, MutableHandleValue);
+  return tailCallVM<Fn, DoGetImportFallback>(masm);
 }
 
 bool JitRuntime::generateBaselineICFallbackCode(JSContext* cx) {

@@ -12,7 +12,7 @@ from voluptuous import Optional
 
 from gecko_taskgraph.transforms.task import task_description_schema
 from gecko_taskgraph.util.attributes import copy_attributes_from_dependent_job
-from gecko_taskgraph.util.scriptworker import get_signing_cert_scope
+from gecko_taskgraph.util.scriptworker import get_signing_type
 
 checksums_signing_description_schema = Schema(
     {
@@ -73,11 +73,11 @@ def make_checksums_signing_description(config, jobs):
                 "paths": [
                     "public/target-source.checksums",
                 ],
-                "formats": ["autograph_gpg"],
+                "formats": ["gcp_prod_autograph_gpg"],
             }
         ]
 
-        signing_cert_scope = get_signing_cert_scope(config)
+        signing_type = get_signing_type(config)
 
         task = {
             "label": label,
@@ -85,12 +85,9 @@ def make_checksums_signing_description(config, jobs):
             "worker-type": "linux-signing",
             "worker": {
                 "implementation": "scriptworker-signing",
+                "signing-type": signing_type,
                 "upstream-artifacts": upstream_artifacts,
-                "max-run-time": 3600,
             },
-            "scopes": [
-                signing_cert_scope,
-            ],
             "dependencies": dependencies,
             "attributes": attributes,
             "run-on-projects": dep_job.attributes.get("run_on_projects"),

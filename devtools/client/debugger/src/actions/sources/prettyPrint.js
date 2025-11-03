@@ -6,23 +6,30 @@ import { generatedToOriginalId } from "devtools/client/shared/source-map-loader/
 
 import assert from "../../utils/assert";
 import { recordEvent } from "../../utils/telemetry";
-import { updateBreakpointsForNewPrettyPrintedSource } from "../breakpoints/index";
+import {
+  updateBreakpointPositionsForNewPrettyPrintedSource,
+  updateBreakpointsForNewPrettyPrintedSource,
+} from "../breakpoints/index";
 
 import { getPrettySourceURL, isJavaScript } from "../../utils/source";
 import { isFulfilled, fulfilled } from "../../utils/async-value";
-import { getOriginalLocation } from "../../utils/source-maps";
+import {
+  getOriginalLocation,
+  getGeneratedLocation,
+} from "../../utils/source-maps";
 import { prefs } from "../../utils/prefs";
 import {
   loadGeneratedSourceText,
   loadOriginalSourceText,
 } from "./loadSourceText";
+import { removeSources } from "./removeSources";
 import { mapFrames } from "../pause/index";
 import { selectSpecificLocation } from "../sources/index";
 import { createPrettyPrintOriginalSource } from "../../client/firefox/create";
 
 import {
   getFirstSourceActorForGeneratedSource,
-  getSourceFromId,
+  getSource,
   getSelectedLocation,
 } from "../../selectors/index";
 
@@ -31,9 +38,22 @@ import { memoizeableAction } from "../../utils/memoizableAction";
 
 import DevToolsUtils from "devtools/shared/DevToolsUtils";
 
+/**
+ * Replace all line breaks with standard \n line breaks for easier parsing.
+ */
 const LINE_BREAK_REGEX = /\r\n?|\n|\u2028|\u2029/g;
+function sanitizeLineBreaks(str) {
+  return str.replace(LINE_BREAK_REGEX, "\n");
+}
+
+/**
+ * Retrieve all line breaks in the provided string.
+ * Note: this assumes the line breaks were previously sanitized with
+ * `sanitizeLineBreaks` defined above.
+ */
+const SIMPLE_LINE_BREAK_REGEX = /\n/g;
 function matchAllLineBreaks(str) {
-  return Array.from(str.matchAll(LINE_BREAK_REGEX));
+  return Array.from(str.matchAll(SIMPLE_LINE_BREAK_REGEX));
 }
 
 function getPrettyOriginalSourceURL(generatedSource) {
@@ -117,7 +137,11 @@ async function prettyPrintHtmlFile({
 }) {
   const url = getPrettyOriginalSourceURL(generatedSource);
   const contentValue = content.value;
-  const htmlFileText = contentValue.value;
+
+  // Original source may contain unix-style & windows-style breaks.
+  // SpiderMonkey works a sanitized version of the source using only \n (unix).
+  // Sanitize before parsing the source to align with SpiderMonkey.
+  const htmlFileText = sanitizeLineBreaks(contentValue.value);
   const prettyPrintWorkerResult = { code: htmlFileText };
 
   const allLineBreaks = matchAllLineBreaks(htmlFileText);
@@ -226,7 +250,7 @@ function createPrettySource(source, sourceActor) {
   return async ({ dispatch }) => {
     const url = getPrettyOriginalSourceURL(source);
     const id = generatedToOriginalId(source.id, url);
-    const prettySource = createPrettyPrintOriginalSource(id, url);
+    const prettySource = createPrettyPrintOriginalSource(id, url, source);
 
     dispatch({
       type: "ADD_ORIGINAL_SOURCES",
@@ -273,7 +297,7 @@ function selectPrettyLocation(prettySource) {
  * @returns Promise
  *          A promise that resolves to the Pretty print/original source object.
  */
-export async function prettyPrintSource(source, thunkArgs) {
+export async function doPrettyPrintSource(source, thunkArgs) {
   const { dispatch, getState } = thunkArgs;
   recordEvent("pretty_print");
 
@@ -303,6 +327,10 @@ export async function prettyPrintSource(source, thunkArgs) {
   // having bundle/generated source for frames (we may compute scope things for the bundle).
   await dispatch(mapFrames(sourceActor.thread));
 
+  // The original locations of any stored breakpoint positions need to be updated
+  // to point to the new pretty source.
+  await dispatch(updateBreakpointPositionsForNewPrettyPrintedSource(source));
+
   // Update breakpoints locations to the new pretty/original source
   await dispatch(updateBreakpointsForNewPrettyPrintedSource(source));
 
@@ -318,12 +346,12 @@ export async function prettyPrintSource(source, thunkArgs) {
 
 // Use memoization in order to allow calling this actions many times
 // while ensuring creating the pretty source only once.
-const memoizedPrettyPrintSource = memoizeableAction("setSymbols", {
+export const prettyPrintSource = memoizeableAction("prettyPrintSource", {
   getValue: (source, { getState }) => {
     // Lookup for an already existing pretty source
     const url = getPrettyOriginalSourceURL(source);
     const id = generatedToOriginalId(source.id, url);
-    const s = getSourceFromId(getState(), id);
+    const s = getSource(getState(), id);
     // Avoid returning it if doTogglePrettyPrint isn't completed.
     if (!s || !s._loaded) {
       return undefined;
@@ -331,27 +359,70 @@ const memoizedPrettyPrintSource = memoizeableAction("setSymbols", {
     return fulfilled(s);
   },
   createKey: source => source.id,
-  action: (source, thunkArgs) => prettyPrintSource(source, thunkArgs),
+  action: (source, thunkArgs) => doPrettyPrintSource(source, thunkArgs),
 });
 
 export function prettyPrintAndSelectSource(source) {
   return async ({ dispatch }) => {
-    const prettySource = await dispatch(memoizedPrettyPrintSource(source));
+    const prettySource = await dispatch(prettyPrintSource(source));
 
     // Select the pretty/original source based on the location we may
     // have had against the minified/generated source.
     // This uses source map to map locations.
     // Also note that selecting a location force many things:
     // * opening tabs
-    // * fetching symbols/inline scope
+    // * fetching inline scope
     // * fetching breakable lines
     //
-    // This isn't part of memoizedTogglePrettyPrint/doTogglePrettyPrint
+    // This isn't part of prettyPrintSource/doPrettyPrintSource
     // because if the source is already pretty printed, the memoization
     // would avoid trying to update to the mapped location based
     // on current location on the minified source.
     await dispatch(selectPrettyLocation(prettySource));
 
     return prettySource;
+  };
+}
+
+export function removePrettyPrintedSource(source) {
+  return async thunkArgs => {
+    const { getState, dispatch } = thunkArgs;
+    const { generatedSource } = source;
+
+    let location = getSelectedLocation(getState());
+    // If we were selecting a particular line in the pretty printed source
+    // try to select the matching line in the minimized source.
+    // Map the original to generated location before removing the source as it would clear the mappings.
+    if (location && location.line >= 1 && location.source == source) {
+      // Note that it requires to have called `prettyPrintSourceTextContent` and `sourceMapLoader.setSourceMapForGeneratedSources`
+      // to be functional and so to be called after `loadOriginalSourceText` completed.
+      location = await getGeneratedLocation(location, thunkArgs);
+    }
+
+    dispatch({
+      type: "REMOVE_PRETTY_PRINTED_SOURCE",
+      source,
+    });
+
+    // Prevent resetting the currently selected source to avoid blinking.
+    // The minimized source will be selected right after the reducers are cleaned up
+    await dispatch(
+      removeSources([source], [], { resetSelectedLocation: false })
+    );
+
+    const sourceActor = getFirstSourceActorForGeneratedSource(
+      getState(),
+      generatedSource.id
+    );
+    // In case we are paused, update frames to remove references to the pretty printed sources
+    await dispatch(mapFrames(sourceActor.thread));
+
+    // If the precise line/column correctly mapped to the minimized source, select that precise location.
+    // Otherwise fallback to selectSource in order to select the first line instead of the current line within the pretty version.
+    if (location.source == generatedSource) {
+      await dispatch(selectSpecificLocation(location));
+    }
+
+    await dispatch(selectSource(generatedSource));
   };
 }

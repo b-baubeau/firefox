@@ -24,15 +24,26 @@ class WaylandSurface;
 // locked.
 class WaylandSurfaceLock final {
  public:
-  explicit WaylandSurfaceLock(RefPtr<WaylandSurface> aWaylandSurface);
+  explicit WaylandSurfaceLock(RefPtr<WaylandSurface> aWaylandSurface,
+                              bool aForceCommit = false);
   ~WaylandSurfaceLock();
 
-  WaylandSurface* GetWaylandSurface();
+  WaylandSurface* GetWaylandSurface() const;
+  void RequestForceCommit() {
+#ifdef MOZ_WAYLAND
+    mForceCommit = true;
+#endif
+  }
+
+#ifdef MOZ_WAYLAND
+  void Commit();
+#endif
 
  private:
 #ifdef MOZ_WAYLAND
   RefPtr<WaylandSurface> mWaylandSurface;
   wl_surface* mSurface = nullptr;
+  bool mForceCommit = false;
 #endif
 };
 

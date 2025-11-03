@@ -11,6 +11,11 @@ users or automated tests.  This is more restrictive than most definitions of
 "build" in a Mozilla context: it does not include tasks that run build-like
 actions for static analysis or to produce instrumented artifacts.
 
+build-extensions
+----------------
+
+Builds Firefox extensions with `mach build`.
+
 build-fat-aar
 -------------
 
@@ -22,10 +27,9 @@ per-ABI feature splits to produce arch-specific APKs.
 
 If you want to run this task locally, you need to specify these environment variable:
   - MOZ_ANDROID_FAT_AAR_ARCHITECTURES: must be a comma-separated list of architecture.
-    Eg: "armeabi-v7a,arm64-v8a,x86,x86_64".
+    Eg: "armeabi-v7a,arm64-v8a,x86_64".
   - each of MOZ_ANDROID_FAT_AAR_ARM64_V8A, MOZ_ANDROID_FAT_AAR_ARMEABI_V7A,
-    MOZ_ANDROID_FAT_AAR_X86, MOZ_ANDROID_FAT_AAR_X86_64 must be a path relative to
-    MOZ_FETCHES_DIR.
+    and MOZ_ANDROID_FAT_AAR_X86_64 must be a path relative to MOZ_FETCHES_DIR.
 
 build-signing
 -------------
@@ -76,14 +80,13 @@ hazardous behaviors.
 l10n
 ----
 
-The l10n kind takes the last published nightly build, and generates localized builds
-from it. You can read more about how to trigger these on the `wiki
-<https://wiki.mozilla.org/ReleaseEngineering/TryServer#Desktop_l10n_jobs_.28on_Taskcluster.29>`_.
+The l10n kind repacks a build (from the same source) for a subset of locales,
+to exercise the localized repack logic in CI.
 
 shippable-l10n
 --------------
 
-The nightly l10n kind repacks a specific nightly build (from the same source code)
+The nightly l10n kind repacks a shippable build (from the same source code)
 in order to provide localized versions of the same source.
 
 shippable-l10n-signing
@@ -177,6 +180,17 @@ spidermonkey
 
 Spidermonkey tasks check out the full gecko source tree, then compile only the
 spidermonkey portion.  Each task runs specific tests after the build.
+
+mochitest
+---------
+
+See the :doc:`test kind documentation <kinds/test>` for more info.
+
+.. toctree::
+   :hidden:
+
+   kinds/test
+
 
 test
 ----
@@ -305,10 +319,6 @@ release-binary-transparency
 ---------------------------
 Binary transparency creates a publicly verifiable log of binary shas for downstream
 release auditing. https://wiki.mozilla.org/Security/Binary_Transparency
-
-release-flatpak-repackage
--------------------------
-Generate an installer using Flathub's Flatpak format.
 
 release-flatpak-push
 --------------------
@@ -563,6 +573,14 @@ These repackage tasks take signed Firefox Linux binaries and puts them in Debian
 repackage-deb-l10n
 ------------------
 These repackage tasks take the signed langpacks (.xpi) binaries and puts them in Debian packages.
+
+repackage-rpm
+----------------
+These repackage tasks take signed Firefox Linux binaries and puts them in RPM packages.
+
+repackage-flatpak
+-----------------
+These repackage tasks take signed Firefox Linux binaries and langpacks, and builds a flatpak.
 
 repackage-signing
 -----------------
@@ -859,6 +877,10 @@ beetmover-android-app
 ---------------------
 A beetmover task for android APKs and AABs.
 
+push-apks
+-----------
+Push Focus and Fenix APKs to the Samsung Galaxy Store.
+
 push-bundle
 -----------
 Push Focus and Fenix AABs to Google Play.
@@ -878,3 +900,15 @@ Generate instrumented apks used to generate Baseline Profile for Android apps.
 generate-baseline-profile-firebase
 ----------------------------------
 Run baseline profile generation for Android on Firebase TestLab.
+
+update-test
+-----------
+Run tests to see if the Firefox executable can be updated to the latest release.
+
+run-macrobenchmark-firebase
+---------------------------
+Run Macrobenchmark for Android on Firebase TestLab.
+
+instrumented-build-macrobenchmark-apk
+-------------------------------------
+Generate instrumented apks used to run Macrobenchmark for Android apps.

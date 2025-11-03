@@ -250,14 +250,6 @@ class JSJitFrameIter {
   // Returns the number of local and expression stack Values for the current
   // Baseline frame.
   inline uint32_t baselineFrameNumValueSlots() const;
-
-  // This function isn't used, but we keep it here (debug-only) because it is
-  // helpful when chasing issues with the jitcode map.
-#ifdef DEBUG
-  bool verifyReturnAddressUsingNativeToBytecodeMap();
-#else
-  bool verifyReturnAddressUsingNativeToBytecodeMap() { return true; }
-#endif
 };
 
 class JitcodeGlobalTable;
@@ -567,6 +559,8 @@ class SnapshotIterator {
 
  public:
   int64_t readInt64() { return allocationInt64(readAllocation()); }
+
+  intptr_t readIntPtr() { return allocationIntPtr(readAllocation()); }
 
   // Read either a BigInt or unpacked BigInt.
   JS::BigInt* readBigInt(JSContext* cx);

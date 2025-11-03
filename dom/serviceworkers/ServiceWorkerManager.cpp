@@ -8,32 +8,39 @@
 
 #include <algorithm>
 
-#include "nsCOMPtr.h"
-#include "nsICookieJarSettings.h"
-#include "nsIHttpChannel.h"
-#include "nsIHttpChannelInternal.h"
-#include "nsINamed.h"
-#include "nsINetworkInterceptController.h"
-#include "nsIMutableArray.h"
-#include "nsIPrincipal.h"
-#include "nsITimer.h"
-#include "nsIUploadChannel2.h"
-#include "nsServiceManagerUtils.h"
-#include "nsDebug.h"
-#include "nsIPermissionManager.h"
-#include "nsXULAppAPI.h"
-
+#include "ServiceWorker.h"
+#include "ServiceWorkerContainer.h"
+#include "ServiceWorkerEvents.h"
+#include "ServiceWorkerInfo.h"
+#include "ServiceWorkerJobQueue.h"
+#include "ServiceWorkerManagerChild.h"
+#include "ServiceWorkerPrivate.h"
+#include "ServiceWorkerQuotaUtils.h"
+#include "ServiceWorkerRegisterJob.h"
+#include "ServiceWorkerRegistrar.h"
+#include "ServiceWorkerRegistration.h"
+#include "ServiceWorkerScriptCache.h"
+#include "ServiceWorkerShutdownBlocker.h"
+#include "ServiceWorkerUnregisterJob.h"
+#include "ServiceWorkerUpdateJob.h"
+#include "ServiceWorkerUtils.h"
 #include "jsapi.h"
-
 #include "mozilla/AppShutdown.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/ClearOnShutdown.h"
+#include "mozilla/ContentBlockingAllowList.h"
+#include "mozilla/EnumSet.h"
 #include "mozilla/ErrorNames.h"
 #include "mozilla/LoadContext.h"
 #include "mozilla/MozPromise.h"
+#include "mozilla/PermissionManager.h"
 #include "mozilla/Result.h"
 #include "mozilla/ResultExtensions.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/ScopeExit.h"
+#include "mozilla/StaticPrefs_extensions.h"
+#include "mozilla/StaticPrefs_privacy.h"
+#include "mozilla/StoragePrincipalHelper.h"
+#include "mozilla/Unused.h"
 #include "mozilla/dom/BindingUtils.h"
 #include "mozilla/dom/ClientHandle.h"
 #include "mozilla/dom/ClientManager.h"
@@ -49,48 +56,39 @@
 #include "mozilla/dom/PromiseNativeHandler.h"
 #include "mozilla/dom/Request.h"
 #include "mozilla/dom/RootedDictionary.h"
-#include "mozilla/dom/TypedArray.h"
+#include "mozilla/dom/ScriptLoader.h"
 #include "mozilla/dom/SharedWorker.h"
+#include "mozilla/dom/TypedArray.h"
 #include "mozilla/dom/WorkerPrivate.h"
 #include "mozilla/dom/WorkerRunnable.h"
 #include "mozilla/dom/WorkerScope.h"
 #include "mozilla/extensions/WebExtensionPolicy.h"
+#include "mozilla/glean/DomServiceworkersMetrics.h"
 #include "mozilla/ipc/BackgroundChild.h"
 #include "mozilla/ipc/PBackgroundChild.h"
 #include "mozilla/ipc/PBackgroundSharedTypes.h"
-#include "mozilla/dom/ScriptLoader.h"
-#include "mozilla/PermissionManager.h"
-#include "mozilla/ScopeExit.h"
-#include "mozilla/StaticPrefs_extensions.h"
-#include "mozilla/StaticPrefs_privacy.h"
-#include "mozilla/StoragePrincipalHelper.h"
-#include "mozilla/Unused.h"
-#include "mozilla/EnumSet.h"
-
+#include "nsCOMPtr.h"
 #include "nsComponentManagerUtils.h"
 #include "nsContentUtils.h"
+#include "nsDebug.h"
+#include "nsICookieJarSettings.h"
 #include "nsIDUtils.h"
+#include "nsIHttpChannel.h"
+#include "nsIHttpChannelInternal.h"
+#include "nsIMutableArray.h"
+#include "nsINamed.h"
+#include "nsINetworkInterceptController.h"
+#include "nsIPermissionManager.h"
+#include "nsIPrincipal.h"
+#include "nsIPushService.h"
+#include "nsITimer.h"
+#include "nsIUploadChannel2.h"
 #include "nsNetUtil.h"
 #include "nsProxyRelease.h"
 #include "nsQueryObject.h"
+#include "nsServiceManagerUtils.h"
 #include "nsTArray.h"
-
-#include "ServiceWorker.h"
-#include "ServiceWorkerContainer.h"
-#include "ServiceWorkerInfo.h"
-#include "ServiceWorkerJobQueue.h"
-#include "ServiceWorkerManagerChild.h"
-#include "ServiceWorkerPrivate.h"
-#include "ServiceWorkerRegisterJob.h"
-#include "ServiceWorkerRegistrar.h"
-#include "ServiceWorkerRegistration.h"
-#include "ServiceWorkerScriptCache.h"
-#include "ServiceWorkerShutdownBlocker.h"
-#include "ServiceWorkerEvents.h"
-#include "ServiceWorkerUnregisterJob.h"
-#include "ServiceWorkerUpdateJob.h"
-#include "ServiceWorkerUtils.h"
-#include "ServiceWorkerQuotaUtils.h"
+#include "nsXULAppAPI.h"
 
 #ifdef PostMessage
 #  undef PostMessage
@@ -236,6 +234,10 @@ class TeardownRunnable final : public Runnable {
 };
 
 constexpr char kFinishShutdownTopic[] = "profile-before-change-qm";
+constexpr char kPrivateBrowsingExited[] = "last-pb-context-exited";
+
+constexpr auto kPrivateBrowsingOriginPattern =
+    u"{ \"privateBrowsingId\": 1 }"_ns;
 
 already_AddRefed<nsIAsyncShutdownClient> GetAsyncShutdownBarrier() {
   AssertIsOnMainThread();
@@ -461,6 +463,16 @@ void ServiceWorkerManager::Init(ServiceWorkerRegistrar* aRegistrar) {
     MOZ_ASSERT(mShutdownBlocker);
   }
 
+  // This observer notification will be removed by
+  // ServiceWorkerManager::MaybeFinishShutdown which currently is triggered by
+  // receiving a "profile-before-change-qm" observer notification.  That
+  // observer is added by our shutdown blocker which currently fires during the
+  // "profile-change-teardown" phase.
+  nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService();
+  if (obs) {
+    obs->AddObserver(this, kPrivateBrowsingExited, false);
+  }
+
   MOZ_DIAGNOSTIC_ASSERT(aRegistrar);
 
   PBackgroundChild* actorChild = BackgroundChild::GetOrCreateForCurrentThread();
@@ -485,6 +497,8 @@ void ServiceWorkerManager::Init(ServiceWorkerRegistrar* aRegistrar) {
   LoadRegistrations(data);
 
   mTelemetryLastChange = TimeStamp::Now();
+
+  mETPPermissionObserver = new ETPPermissionObserver();
 }
 
 void ServiceWorkerManager::RecordTelemetry(uint32_t aNumber, uint32_t aFetch) {
@@ -506,20 +520,22 @@ void ServiceWorkerManager::RecordTelemetry(uint32_t aNumber, uint32_t aFetch) {
         // after a few months running. 1 month is about 500K repeats @ 5s
         // sampling
         uint32_t num_repeats = std::min(repeats, 1000000U);  // 4MB max
-        nsTArray<uint32_t> values;
+        nsTArray<uint64_t> values;
 
-        uint32_t* array = values.AppendElements(num_repeats);
+        uint64_t* array = values.AppendElements(num_repeats);
         for (uint32_t i = 0; i < num_repeats; i++) {
           array[i] = aNumber;
         }
-        Telemetry::Accumulate(Telemetry::SERVICE_WORKER_RUNNING, "All"_ns,
-                              values);
+        glean::service_worker::running
+            .EnumGet(glean::service_worker::RunningLabel::eAll)
+            .AccumulateSamples(values);
 
         for (uint32_t i = 0; i < num_repeats; i++) {
           array[i] = aFetch;
         }
-        Telemetry::Accumulate(Telemetry::SERVICE_WORKER_RUNNING, "Fetch"_ns,
-                              values);
+        glean::service_worker::running
+            .EnumGet(glean::service_worker::RunningLabel::eFetch)
+            .AccumulateSamples(values);
       });
   NS_DispatchBackgroundTask(runnable.forget(), nsIEventTarget::DISPATCH_NORMAL);
 }
@@ -678,6 +694,7 @@ void ServiceWorkerManager::MaybeFinishShutdown() {
   nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService();
   if (obs) {
     obs->RemoveObserver(this, kFinishShutdownTopic);
+    obs->RemoveObserver(this, kPrivateBrowsingExited);
   }
 
   if (!mActor) {
@@ -690,6 +707,7 @@ void ServiceWorkerManager::MaybeFinishShutdown() {
   nsresult rv = NS_DispatchToMainThread(runnable);
   Unused << NS_WARN_IF(NS_FAILED(rv));
   mActor = nullptr;
+  mETPPermissionObserver = nullptr;
 
   // This also submits final telemetry
   ServiceWorkerPrivate::RunningShutdown();
@@ -823,7 +841,7 @@ ServiceWorkerManager::RegisterForTest(nsIPrincipal* aPrincipal,
 RefPtr<ServiceWorkerRegistrationPromise> ServiceWorkerManager::Register(
     const ClientInfo& aClientInfo, const nsACString& aScopeURL,
     const nsACString& aScriptURL, ServiceWorkerUpdateViaCache aUpdateViaCache) {
-  AUTO_PROFILER_MARKER_TEXT("SWM Register", DOM, {}, ""_ns);
+  AUTO_PROFILER_MARKER_UNTYPED("SWM Register", DOM, {});
 
   nsCOMPtr<nsIURI> scopeURI;
   nsresult rv = NS_NewURI(getter_AddRefs(scopeURI), aScopeURL);
@@ -1074,6 +1092,29 @@ ServiceWorkerManager::SendPushEvent(const nsACString& aOriginAttributes,
   return SendPushEvent(aOriginAttributes, aScope, u""_ns, Nothing());
 }
 
+nsresult ServiceWorkerManager::SendCookieChangeEvent(
+    const OriginAttributes& aOriginAttributes, const nsACString& aScope,
+    const net::CookieStruct& aCookie, bool aCookieDeleted) {
+  nsCOMPtr<nsIPrincipal> principal;
+  MOZ_TRY_VAR(principal, ScopeToPrincipal(aScope, aOriginAttributes));
+
+  RefPtr<ServiceWorkerRegistrationInfo> registration =
+      GetRegistration(principal, aScope);
+  if (NS_WARN_IF(!registration)) {
+    return NS_ERROR_FAILURE;
+  }
+
+  MOZ_DIAGNOSTIC_ASSERT(registration->Scope().Equals(aScope));
+
+  ServiceWorkerInfo* serviceWorker = registration->GetActive();
+  if (NS_WARN_IF(!serviceWorker)) {
+    return NS_ERROR_FAILURE;
+  }
+
+  return serviceWorker->WorkerPrivate()->SendCookieChangeEvent(
+      aCookie, aCookieDeleted, registration);
+}
+
 nsresult ServiceWorkerManager::SendPushEvent(
     const nsACString& aOriginAttributes, const nsACString& aScope,
     const nsAString& aMessageId, const Maybe<nsTArray<uint8_t>>& aData) {
@@ -1107,7 +1148,8 @@ nsresult ServiceWorkerManager::SendPushEvent(
 
 NS_IMETHODIMP
 ServiceWorkerManager::SendPushSubscriptionChangeEvent(
-    const nsACString& aOriginAttributes, const nsACString& aScope) {
+    const nsACString& aOriginAttributes, const nsACString& aScope,
+    nsIPushSubscription* aOldSubscription) {
   OriginAttributes attrs;
   if (!attrs.PopulateFromSuffix(aOriginAttributes)) {
     return NS_ERROR_INVALID_ARG;
@@ -1117,14 +1159,14 @@ ServiceWorkerManager::SendPushSubscriptionChangeEvent(
   if (!info) {
     return NS_ERROR_FAILURE;
   }
-  return info->WorkerPrivate()->SendPushSubscriptionChangeEvent();
+  return info->WorkerPrivate()->SendPushSubscriptionChangeEvent(
+      aOldSubscription);
 }
 
-nsresult ServiceWorkerManager::SendNotificationEvent(
-    const nsAString& aEventName, const nsACString& aOriginSuffix,
-    const nsAString& aScope, const nsAString& aID, const nsAString& aTitle,
-    const nsAString& aDir, const nsAString& aLang, const nsAString& aBody,
-    const nsAString& aTag, const nsAString& aIcon, const nsAString& aData) {
+NS_IMETHODIMP
+ServiceWorkerManager::SendNotificationClickEvent(
+    const nsACString& aOriginSuffix, const nsAString& aScope,
+    const IPCNotification& aNotification, const nsAString& aAction) {
   OriginAttributes attrs;
   if (!attrs.PopulateFromSuffix(aOriginSuffix)) {
     return NS_ERROR_INVALID_ARG;
@@ -1137,30 +1179,28 @@ nsresult ServiceWorkerManager::SendNotificationEvent(
   }
 
   ServiceWorkerPrivate* workerPrivate = info->WorkerPrivate();
-  return workerPrivate->SendNotificationEvent(
-      aEventName, aID, aTitle, aDir, aLang, aBody, aTag, aIcon, aData, aScope);
-}
 
-NS_IMETHODIMP
-ServiceWorkerManager::SendNotificationClickEvent(
-    const nsACString& aOriginSuffix, const nsAString& aScope,
-    const nsAString& aID, const nsAString& aTitle, const nsAString& aDir,
-    const nsAString& aLang, const nsAString& aBody, const nsAString& aTag,
-    const nsAString& aIcon, const nsAString& aData) {
-  return SendNotificationEvent(nsLiteralString(NOTIFICATION_CLICK_EVENT_NAME),
-                               aOriginSuffix, aScope, aID, aTitle, aDir, aLang,
-                               aBody, aTag, aIcon, aData);
+  return workerPrivate->SendNotificationClickEvent(aNotification, aAction);
 }
 
 NS_IMETHODIMP
 ServiceWorkerManager::SendNotificationCloseEvent(
     const nsACString& aOriginSuffix, const nsAString& aScope,
-    const nsAString& aID, const nsAString& aTitle, const nsAString& aDir,
-    const nsAString& aLang, const nsAString& aBody, const nsAString& aTag,
-    const nsAString& aIcon, const nsAString& aData) {
-  return SendNotificationEvent(nsLiteralString(NOTIFICATION_CLOSE_EVENT_NAME),
-                               aOriginSuffix, aScope, aID, aTitle, aDir, aLang,
-                               aBody, aTag, aIcon, aData);
+    const IPCNotification& aNotification) {
+  OriginAttributes attrs;
+  if (!attrs.PopulateFromSuffix(aOriginSuffix)) {
+    return NS_ERROR_INVALID_ARG;
+  }
+
+  ServiceWorkerInfo* info =
+      GetActiveWorkerInfoForScope(attrs, NS_ConvertUTF16toUTF8(aScope));
+  if (!info) {
+    return NS_ERROR_FAILURE;
+  }
+
+  ServiceWorkerPrivate* workerPrivate = info->WorkerPrivate();
+
+  return workerPrivate->SendNotificationCloseEvent(aNotification);
 }
 
 RefPtr<ServiceWorkerRegistrationPromise> ServiceWorkerManager::WhenReady(
@@ -1652,6 +1692,14 @@ void ServiceWorkerManager::StoreRegistration(
   MOZ_ASSERT(aRegistration);
 
   if (mShuttingDown) {
+    return;
+  }
+
+  // Do not store private browsing registrations to disk; our in-memory state
+  // suffices.
+  if (aPrincipal->GetIsInPrivateBrowsing()) {
+    // If we are seeing a PBM principal, PBM support must be enabled.
+    MOZ_ASSERT(StaticPrefs::dom_serviceWorkers_privateBrowsing_enabled());
     return;
   }
 
@@ -2345,7 +2393,7 @@ bool ServiceWorkerManager::IsAvailable(nsIPrincipal* aPrincipal, nsIURI* aURI,
     auto storageAccess = StorageAllowedForChannel(aChannel);
     nsCOMPtr<nsILoadInfo> loadInfo = aChannel->LoadInfo();
 
-    if (storageAccess != StorageAccess::eAllow) {
+    if (storageAccess <= StorageAccess::eDeny) {
       if (!StaticPrefs::privacy_partition_serviceWorkers()) {
         return false;
       }
@@ -3220,6 +3268,11 @@ ServiceWorkerManager::Observe(nsISupports* aSubject, const char* aTopic,
     return NS_OK;
   }
 
+  if (strcmp(aTopic, kPrivateBrowsingExited) == 0) {
+    RemoveRegistrationsByOriginAttributes(kPrivateBrowsingOriginPattern);
+    return NS_OK;
+  }
+
   MOZ_CRASH("Received message we aren't supposed to be registered for!");
   return NS_OK;
 }
@@ -3470,5 +3523,98 @@ void ServiceWorkerManager::ReportServiceWorkerShutdownProgress(
   MOZ_ASSERT(mShutdownBlocker);
   mShutdownBlocker->ReportShutdownProgress(aShutdownStateId, aProgress);
 }
+
+nsRefPtrHashtable<nsCStringHashKey, ServiceWorkerRegistrationInfo>
+ServiceWorkerManager::GetRegistrations(nsIPrincipal* aPrincipal) {
+  MOZ_ASSERT(aPrincipal);
+
+  nsAutoCString scopeKey;
+  nsresult rv = PrincipalToScopeKey(aPrincipal, scopeKey);
+  if (NS_WARN_IF(NS_FAILED(rv))) {
+    return nsRefPtrHashtable<nsCStringHashKey, ServiceWorkerRegistrationInfo>();
+  }
+
+  RegistrationDataPerPrincipal* data;
+  if (!mRegistrationInfos.Get(scopeKey, &data)) {
+    return nsRefPtrHashtable<nsCStringHashKey, ServiceWorkerRegistrationInfo>();
+  }
+
+  return data->mInfos.Clone();
+}
+
+// ETPPermissionObserver implementation
+ETPPermissionObserver::ETPPermissionObserver() { RegisterObserverEvents(); }
+ETPPermissionObserver::~ETPPermissionObserver() { UnregisterObserverEvents(); }
+
+NS_IMETHODIMP ETPPermissionObserver::Observe(nsISupports* aSubject,
+                                             const char* aTopic,
+                                             const char16_t* aSomeData) {
+  nsCOMPtr<nsIPermission> perm = nullptr;
+  perm = do_QueryInterface(aSubject);
+  if (!perm) {
+    return NS_OK;
+  }
+
+  nsCOMPtr<nsIPrincipal> principal = nullptr;
+  perm->GetPrincipal(getter_AddRefs(principal));
+  if (!principal) {
+    return NS_OK;
+  }
+
+  bool isContentPrincipal = false;
+  principal->GetIsContentPrincipal(&isContentPrincipal);
+  if (!isContentPrincipal) {
+    return NS_OK;
+  }
+
+  nsAutoCString type;
+  perm->GetType(type);
+  if (!type.EqualsLiteral("trackingprotection") &&
+      !type.EqualsLiteral("trackingprotection-pb")) {
+    return NS_OK;
+  }
+
+  RefPtr<dom::ServiceWorkerManager> swm =
+      dom::ServiceWorkerManager::GetInstance();
+  auto registrations = swm->GetRegistrations(principal);
+
+  for (const auto& registrationInfo : registrations.Values()) {
+    RefPtr<dom::ServiceWorkerInfo> swInfo =
+        registrationInfo->NewestIncludingEvaluating();
+    if (!swInfo) {
+      continue;
+    }
+
+    bool isOnContentBlockingAllowList = ContentBlockingAllowList::Check(
+        principal, principal->GetIsInPrivateBrowsing());
+
+    swInfo->WorkerPrivate()->UpdateIsOnContentBlockingAllowList(
+        isOnContentBlockingAllowList);
+  }
+
+  return NS_OK;
+}
+
+void ETPPermissionObserver::RegisterObserverEvents() {
+  nsCOMPtr<nsIObserverService> observerService =
+      mozilla::services::GetObserverService();
+
+  MOZ_ASSERT(observerService);
+
+  if (observerService) {
+    observerService->AddObserver(this, "perm-changed", false);
+  }
+}
+
+void ETPPermissionObserver::UnregisterObserverEvents() {
+  nsCOMPtr<nsIObserverService> observerService =
+      mozilla::services::GetObserverService();
+
+  if (observerService) {
+    observerService->RemoveObserver(this, "perm-changed");
+  }
+}
+
+NS_IMPL_ISUPPORTS(ETPPermissionObserver, nsIObserver, nsISupports)
 
 }  // namespace mozilla::dom

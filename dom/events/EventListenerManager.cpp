@@ -7,6 +7,9 @@
 // Microsoft's API Name hackery sucks
 #undef CreateEvent
 
+#include "mozilla/EventListenerManager.h"
+
+#include "EventListenerService.h"
 #include "js/ColumnNumber.h"      // JS::ColumnNumberOneOrigin
 #include "js/EnvironmentChain.h"  // JS::EnvironmentChain
 #include "js/loader/LoadedScript.h"
@@ -17,100 +20,54 @@
 #include "mozilla/CycleCollectedJSRuntime.h"
 #include "mozilla/DOMEventTargetHelper.h"
 #include "mozilla/EventDispatcher.h"
-#include "mozilla/EventListenerManager.h"
 #include "mozilla/HalSensor.h"
-#include "mozilla/InternalMutationEvent.h"
 #include "mozilla/JSEventHandler.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/MemoryReporting.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
+#include "mozilla/ScopeExit.h"
+#include "mozilla/StaticPrefs_dom.h"
+#include "mozilla/TimeStamp.h"
 #include "mozilla/dom/AbortSignal.h"
 #include "mozilla/dom/BindingUtils.h"
-#include "mozilla/dom/EventCallbackDebuggerNotification.h"
+#include "mozilla/dom/ChromeUtils.h"
+#include "mozilla/dom/Document.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/Event.h"
+#include "mozilla/dom/EventCallbackDebuggerNotification.h"
 #include "mozilla/dom/EventTargetBinding.h"
+#include "mozilla/dom/PolicyContainer.h"
 #include "mozilla/dom/PopupBlocker.h"
 #include "mozilla/dom/RequestBinding.h"
 #include "mozilla/dom/ScriptLoader.h"
 #include "mozilla/dom/ScriptSettings.h"
 #include "mozilla/dom/TouchEvent.h"
 #include "mozilla/dom/UserActivation.h"
-#include "mozilla/ScopeExit.h"
-#include "mozilla/TimeStamp.h"
-#include "mozilla/dom/ChromeUtils.h"
-
-#include "EventListenerService.h"
 #include "nsCOMPtr.h"
 #include "nsContentUtils.h"
 #include "nsDOMCID.h"
+#include "nsDisplayList.h"
 #include "nsError.h"
 #include "nsGenericHTMLElement.h"
 #include "nsGkAtoms.h"
 #include "nsIContent.h"
 #include "nsIContentSecurityPolicy.h"
-#include "mozilla/dom/Document.h"
+#include "nsIFrame.h"
 #include "nsIScriptGlobalObject.h"
 #include "nsISupports.h"
 #include "nsJSUtils.h"
 #include "nsNameSpaceManager.h"
 #include "nsPIDOMWindow.h"
+#include "nsPIWindowRoot.h"
 #include "nsPrintfCString.h"
 #include "nsSandboxFlags.h"
 #include "xpcpublic.h"
-#include "nsIFrame.h"
-#include "nsDisplayList.h"
-#include "nsPIWindowRoot.h"
 
 namespace mozilla {
 
 using namespace dom;
 using namespace hal;
-
-static uint32_t MutationBitForEventType(EventMessage aEventType) {
-  switch (aEventType) {
-    case eLegacySubtreeModified:
-      return NS_EVENT_BITS_MUTATION_SUBTREEMODIFIED;
-    case eLegacyNodeInserted:
-      return NS_EVENT_BITS_MUTATION_NODEINSERTED;
-    case eLegacyNodeRemoved:
-      return NS_EVENT_BITS_MUTATION_NODEREMOVED;
-    case eLegacyNodeRemovedFromDocument:
-      return NS_EVENT_BITS_MUTATION_NODEREMOVEDFROMDOCUMENT;
-    case eLegacyNodeInsertedIntoDocument:
-      return NS_EVENT_BITS_MUTATION_NODEINSERTEDINTODOCUMENT;
-    case eLegacyAttrModified:
-      return NS_EVENT_BITS_MUTATION_ATTRMODIFIED;
-    case eLegacyCharacterDataModified:
-      return NS_EVENT_BITS_MUTATION_CHARACTERDATAMODIFIED;
-    default:
-      break;
-  }
-  return 0;
-}
-
-static DeprecatedOperations DeprecatedMutationOperation(EventMessage aMessage) {
-  switch (aMessage) {
-    case eLegacySubtreeModified:
-      return DeprecatedOperations::eDOMSubtreeModified;
-    case eLegacyNodeInserted:
-      return DeprecatedOperations::eDOMNodeInserted;
-    case eLegacyNodeRemoved:
-      return DeprecatedOperations::eDOMNodeRemoved;
-    case eLegacyNodeRemovedFromDocument:
-      return DeprecatedOperations::eDOMNodeRemovedFromDocument;
-    case eLegacyNodeInsertedIntoDocument:
-      return DeprecatedOperations::eDOMNodeInsertedIntoDocument;
-    case eLegacyAttrModified:
-      return DeprecatedOperations::eDOMAttrModified;
-    case eLegacyCharacterDataModified:
-      return DeprecatedOperations::eDOMCharacterDataModified;
-    default:
-      MOZ_MAKE_COMPILER_ASSUME_IS_UNREACHABLE(
-          "aMessage restricted by switch in AddEventListenerInternal");
-  }
-}
 
 class ListenerMapEntryComparator {
  public:
@@ -139,13 +96,12 @@ uint32_t EventListenerManager::sMainThreadCreatedCount = 0;
 
 EventListenerManagerBase::EventListenerManagerBase()
     : mMayHaveDOMActivateEventListener(false),
-      mMayHavePaintEventListener(false),
-      mMayHaveMutationListeners(false),
       mMayHaveCapturingListeners(false),
       mMayHaveSystemGroupListeners(false),
       mMayHaveTouchEventListener(false),
       mMayHaveMouseEnterLeaveEventListener(false),
       mMayHavePointerEnterLeaveEventListener(false),
+      mMayHavePointerRawUpdateEventListener(false),
       mMayHaveSelectionChangeEventListener(false),
       mMayHaveFormSelectEventListener(false),
       mMayHaveTransitionEventListener(false),
@@ -267,6 +223,29 @@ EventListenerManager::GetTargetAsInnerWindow() const {
   return window.forget();
 }
 
+static mozilla::LazyLogModule sSlowChromeLog("SlowChromeEvent");
+
+static void LogForChromeEvent(nsPIDOMWindowInner* aWindow, const char* aMsg) {
+  if (!MOZ_LOG_TEST(sSlowChromeLog, LogLevel::Info)) {
+    return;
+  }
+  if (!nsContentUtils::IsChromeDoc(aWindow->GetExtantDoc())) {
+    return;
+  }
+
+  if (JSContext* cx = nsContentUtils::GetCurrentJSContext()) {
+    JS::AutoFilename filename;
+    uint32_t lineNum = 0;
+    JS::ColumnNumberOneOrigin columnNum;
+    JS::DescribeScriptedCaller(&filename, cx, &lineNum, &columnNum);
+    MOZ_LOG(sSlowChromeLog, LogLevel::Info,
+            ("%s %s:%u:%u", aMsg, filename.get(), lineNum,
+             columnNum.oneOriginValue()));
+  } else {
+    MOZ_LOG(sSlowChromeLog, LogLevel::Info, ("%s", aMsg));
+  }
+}
+
 void EventListenerManager::AddEventListenerInternal(
     EventListenerHolder aListenerHolder, EventMessage aEventMessage,
     nsAtom* aTypeAtom, const EventListenerFlags& aFlags, bool aHandler,
@@ -359,65 +338,32 @@ void EventListenerManager::AddEventListenerInternal(
     }
 
     switch (resolvedEventMessage) {
-      case eAfterPaint:
-        mMayHavePaintEventListener = true;
-        if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
-          window->SetHasPaintEventListeners();
-        }
-        break;
       case eLegacyDOMActivate:
         mMayHaveDOMActivateEventListener = true;
         if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
           window->SetHasDOMActivateEventListeners();
         }
         break;
-      case eLegacySubtreeModified:
-      case eLegacyNodeInserted:
-      case eLegacyNodeRemoved:
-      case eLegacyNodeRemovedFromDocument:
-      case eLegacyNodeInsertedIntoDocument:
-      case eLegacyAttrModified:
-      case eLegacyCharacterDataModified: {
-        MOZ_ASSERT(!aFlags.mInSystemGroup,
-                   "Legacy mutation events shouldn't be handled by ourselves");
-        MOZ_ASSERT(listener->mListenerType != Listener::eNativeListener,
-                   "Legacy mutation events shouldn't be handled in C++ code");
-        DebugOnly<nsINode*> targetNode =
-            nsINode::FromEventTargetOrNull(mTarget);
-        // Legacy mutation events shouldn't be handled in chrome documents.
-        MOZ_ASSERT_IF(targetNode,
-                      !nsContentUtils::IsChromeDoc(targetNode->OwnerDoc()));
-        // Legacy mutation events shouldn't listen to mutations in native
-        // anonymous subtrees.
-        MOZ_ASSERT_IF(targetNode, !targetNode->IsInNativeAnonymousSubtree());
-        // For mutation listeners, we need to update the global bit on the DOM
-        // window. Otherwise we won't actually fire the mutation event.
-        mMayHaveMutationListeners = true;
-        // Go from our target to the nearest enclosing DOM window.
-        if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
-          if (Document* doc = window->GetExtantDoc()) {
-            doc->WarnOnceAbout(
-                DeprecatedMutationOperation(resolvedEventMessage));
-          }
-          // If resolvedEventMessage is eLegacySubtreeModified, we need to
-          // listen all mutations. nsContentUtils::HasMutationListeners relies
-          // on this.
-          window->SetMutationListeners(
-              (resolvedEventMessage == eLegacySubtreeModified)
-                  ? NS_EVENT_BITS_MUTATION_ALL
-                  : MutationBitForEventType(resolvedEventMessage));
-        }
-        break;
-      }
       case ePointerEnter:
       case ePointerLeave:
         mMayHavePointerEnterLeaveEventListener = true;
         if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
-          NS_WARNING_ASSERTION(
-              !nsContentUtils::IsChromeDoc(window->GetExtantDoc()),
+          LogForChromeEvent(
+              window,
               "Please do not use pointerenter/leave events in chrome. "
               "They are slower than pointerover/out!");
           window->SetHasPointerEnterLeaveEventListeners();
+        }
+        break;
+      case ePointerRawUpdate:
+        if (!StaticPrefs::dom_event_pointer_rawupdate_enabled()) {
+          break;
+        }
+        mMayHavePointerRawUpdateEventListener = true;
+        if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
+          LogForChromeEvent(
+              window, "Please do not use pointerrawupdate event in chrome.");
+          window->MaybeSetHasPointerRawUpdateEventListeners();
         }
         break;
       case eGamepadButtonDown:
@@ -456,8 +402,8 @@ void EventListenerManager::AddEventListenerInternal(
       case eMouseLeave:
         mMayHaveMouseEnterLeaveEventListener = true;
         if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
-          NS_WARNING_ASSERTION(
-              !nsContentUtils::IsChromeDoc(window->GetExtantDoc()),
+          LogForChromeEvent(
+              window,
               "Please do not use mouseenter/leave events in chrome. "
               "They are slower than mouseover/out!");
           window->SetHasMouseEnterLeaveEventListeners();
@@ -478,20 +424,6 @@ void EventListenerManager::AddEventListenerInternal(
         mMayHaveFormSelectEventListener = true;
         if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
           window->SetHasFormSelectEventListeners();
-        }
-        break;
-      case eScrollPortOverflow:
-        if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
-          if (Document* doc = window->GetExtantDoc()) {
-            doc->SetUseCounter(eUseCounter_custom_onoverflow);
-          }
-        }
-        break;
-      case eScrollPortUnderflow:
-        if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
-          if (Document* doc = window->GetExtantDoc()) {
-            doc->SetUseCounter(eUseCounter_custom_onunderflow);
-          }
         }
         break;
       case eLegacyMouseLineOrPageScroll:
@@ -532,17 +464,38 @@ void EventListenerManager::AddEventListenerInternal(
       case eFormRadioStateChange:
         nsContentUtils::SetMayHaveFormRadioStateChangeListeners();
         break;
+      case eAfterScriptExecute:
+        if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
+          if (Document* doc = window->GetExtantDoc()) {
+            doc->SetUseCounter(eUseCounter_AfterScriptExecuteEvent);
+            if (StaticPrefs::dom_events_script_execute_enabled()) {
+              doc->WarnOnceAbout(
+                  DeprecatedOperations::eAfterScriptExecuteEvent);
+            } else {
+              doc->WarnOnceAbout(
+                  Document::eAfterScriptExecuteEventNotSupported);
+            }
+          }
+        }
+        break;
+      case eBeforeScriptExecute:
+        if (nsPIDOMWindowInner* window = GetInnerWindowForTarget()) {
+          if (Document* doc = window->GetExtantDoc()) {
+            doc->SetUseCounter(eUseCounter_BeforeScriptExecuteEvent);
+            if (StaticPrefs::dom_events_script_execute_enabled()) {
+              doc->WarnOnceAbout(
+                  DeprecatedOperations::eBeforeScriptExecuteEvent);
+            } else {
+              doc->WarnOnceAbout(
+                  Document::eBeforeScriptExecuteEventNotSupported);
+            }
+          }
+        }
+        break;
       default:
         // XXX Use NS_ASSERTION here to print resolvedEventMessage since
         //     MOZ_ASSERT can take only string literal, not pointer to
         //     characters.
-        NS_ASSERTION(
-            resolvedEventMessage < eLegacyMutationEventFirst ||
-                resolvedEventMessage > eLegacyMutationEventLast,
-            nsPrintfCString("You added new mutation event, but it's not "
-                            "handled above, resolvedEventMessage=%s",
-                            ToChar(resolvedEventMessage))
-                .get());
         NS_ASSERTION(aTypeAtom != nsGkAtoms::onpointerenter,
                      nsPrintfCString("resolvedEventMessage=%s",
                                      ToChar(resolvedEventMessage))
@@ -617,14 +570,6 @@ void EventListenerManager::AddEventListenerInternal(
                                      ToChar(resolvedEventMessage))
                          .get());
         NS_ASSERTION(aTypeAtom != nsGkAtoms::onselect,
-                     nsPrintfCString("resolvedEventMessage=%s",
-                                     ToChar(resolvedEventMessage))
-                         .get());
-        NS_ASSERTION(aTypeAtom != nsGkAtoms::onoverflow,
-                     nsPrintfCString("resolvedEventMessage=%s",
-                                     ToChar(resolvedEventMessage))
-                         .get());
-        NS_ASSERTION(aTypeAtom != nsGkAtoms::onunderflow,
                      nsPrintfCString("resolvedEventMessage=%s",
                                      ToChar(resolvedEventMessage))
                          .get());
@@ -863,6 +808,15 @@ void EventListenerManager::RemoveEventListenerInternal(
       DisableDevice(aUserType);
     }
   }
+
+  // XXX Should we clear mMayHavePointerRawUpdateEventListener if the last
+  // pointerrawupdate event listener is removed?  If so, nsPIDOMWindowInner
+  // needs to count how may event listener managers had some pointerrawupdate
+  // event listener.  If we've notified the window of having a pointerrawupdate
+  // event listener, some behavior is changed because pointerrawupdate event
+  // dispatcher needs to handle some things before dispatching an event to the
+  // DOM.  However, it is expected that web apps using `pointerrawupdate` don't
+  // remove the event listeners.
 }
 
 static bool IsDefaultPassiveWhenOnRoot(EventMessage aMessage) {
@@ -1026,7 +980,8 @@ nsresult EventListenerManager::SetEventHandler(nsAtom* aName,
     }
 
     // Perform CSP check
-    nsCOMPtr<nsIContentSecurityPolicy> csp = doc->GetCsp();
+    nsCOMPtr<nsIContentSecurityPolicy> csp =
+        PolicyContainer::GetCSP(doc->GetPolicyContainer());
     uint32_t lineNum = 0;
     JS::ColumnNumberOneOrigin columnNum;
 
@@ -1530,11 +1485,7 @@ void EventListenerManager::HandleEventInternal(nsPresContext* aPresContext,
         PopupBlocker::GetEventPopupControlState(aEvent, *aDOMEvent));
   }
 
-  EventMessage eventMessage = aEvent->mMessage;
-  RefPtr<nsAtom> typeAtom =
-      eventMessage == eUnidentifiedEvent
-          ? aEvent->mSpecifiedEventType.get()
-          : nsContentUtils::GetEventTypeFromMessage(eventMessage);
+  RefPtr<nsAtom> typeAtom = nsContentUtils::GetEventType(aEvent);
   if (!typeAtom) {
     // Some messages don't have a corresponding type atom, e.g.
     // eMouseEnterIntoWidget. These events can't have a listener, so we
@@ -1542,6 +1493,7 @@ void EventListenerManager::HandleEventInternal(nsPresContext* aPresContext,
     return;
   }
 
+  EventMessage eventMessage = aEvent->mMessage;
   bool hasAnyListenerForEventType = false;
 
   // First, notify any "all events" listeners.
@@ -1624,15 +1576,7 @@ bool EventListenerManager::HandleEventWithListenerArray(
 
   for (Listener& listenerRef : aListeners->EndLimitedRange()) {
     Listener* listener = &listenerRef;
-    if (listener->mListenerType == Listener::eNoListener) {
-      // The listener is a placeholder value of a removed "once" listener.
-      continue;
-    }
-    if (!listener->mEnabled) {
-      // The listener has been disabled, for example by devtools.
-      continue;
-    }
-    if (!listener->MatchesEventGroup(aEvent)) {
+    if (!ListenerCanHandle(listener, aEvent)) {
       continue;
     }
     hasAnyListenerMatchingGroup = true;
@@ -1787,37 +1731,6 @@ void EventListenerManager::RemoveListenerForAllEvents(
                               true);
 }
 
-bool EventListenerManager::HasMutationListeners() {
-  if (mMayHaveMutationListeners) {
-    for (const auto& entry : mListenerMap.mEntries) {
-      EventMessage message = GetEventMessage(entry.mTypeAtom);
-      if (message >= eLegacyMutationEventFirst &&
-          message <= eLegacyMutationEventLast) {
-        return true;
-      }
-    }
-  }
-
-  return false;
-}
-
-uint32_t EventListenerManager::MutationListenerBits() {
-  uint32_t bits = 0;
-  if (mMayHaveMutationListeners) {
-    for (const auto& entry : mListenerMap.mEntries) {
-      EventMessage message = GetEventMessage(entry.mTypeAtom);
-      if (message >= eLegacyMutationEventFirst &&
-          message <= eLegacyMutationEventLast) {
-        if (message == eLegacySubtreeModified) {
-          return NS_EVENT_BITS_MUTATION_ALL;
-        }
-        bits |= MutationBitForEventType(message);
-      }
-    }
-  }
-  return bits;
-}
-
 bool EventListenerManager::HasListenersFor(const nsAString& aEventName) const {
   RefPtr<nsAtom> atom = NS_Atomize(u"on"_ns + aEventName);
   return HasListenersFor(atom);
@@ -1825,6 +1738,61 @@ bool EventListenerManager::HasListenersFor(const nsAString& aEventName) const {
 
 bool EventListenerManager::HasListenersFor(nsAtom* aEventNameWithOn) const {
   return HasListenersForInternal(aEventNameWithOn, false);
+}
+
+bool EventListenerManager::HasNonPassiveListenersFor(
+    const WidgetEvent* aEvent) const {
+  if (RefPtr<nsAtom> typeAtom = nsContentUtils::GetEventType(aEvent)) {
+    if (const auto& listeners = mListenerMap.GetListenersForType(typeAtom)) {
+      for (const Listener& listener : listeners->NonObservingRange()) {
+        if (!listener.mFlags.mPassive && ListenerCanHandle(&listener, aEvent)) {
+          return true;
+        }
+      }
+    }
+
+    // After dispatching wheel, legacy mouse scroll events are dispatched
+    // and listeners on those can also default prevent the behavior.
+    if (aEvent->mMessage == eWheel) {
+      if (const auto& listeners =
+              mListenerMap.GetListenersForType(nsGkAtoms::onDOMMouseScroll)) {
+        for (const Listener& listener : listeners->NonObservingRange()) {
+          if (!listener.mFlags.mPassive &&
+              ListenerCanHandle(&listener, aEvent)) {
+            return true;
+          }
+        }
+      }
+      if (const auto& listeners = mListenerMap.GetListenersForType(
+              nsGkAtoms::onMozMousePixelScroll)) {
+        for (const Listener& listener : listeners->NonObservingRange()) {
+          if (!listener.mFlags.mPassive &&
+              ListenerCanHandle(&listener, aEvent)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+bool EventListenerManager::ListenerCanHandle(const Listener* aListener,
+                                             const WidgetEvent* aEvent) const {
+  if (aListener->mListenerType == Listener::eNoListener) {
+    // The listener is a placeholder value of a removed "once" listener.
+    return false;
+  }
+  if (!aListener->mEnabled) {
+    // The listener has been disabled, for example by devtools.
+    return false;
+  }
+  if (!aListener->MatchesEventGroup(aEvent)) {
+    return false;
+  }
+
+  return true;
 }
 
 bool EventListenerManager::HasNonSystemGroupListenersFor(

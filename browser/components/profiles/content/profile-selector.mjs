@@ -20,6 +20,7 @@ const { SelectableProfileService } = ChromeUtils.importESModule(
 export class ProfileSelector extends MozLitElement {
   static properties = {
     profiles: { type: Array },
+    showSelector: { type: Boolean },
   };
 
   static queries = {
@@ -93,9 +94,11 @@ export class ProfileSelector extends MozLitElement {
     await this.selectableProfileService.init();
     await this.selectableProfileService.maybeSetupDataStore();
     this.profiles = await this.selectableProfileService.getAllProfiles();
+    this.showSelector =
+      this.selectableProfileService.groupToolkitProfile.showProfileSelector;
 
     if (!this.profiles.length) {
-      this.selectableProfileService.showProfileSelectorWindow(false);
+      await this.selectableProfileService.setShowProfileSelectorWindow(false);
     }
 
     this.initialized = true;
@@ -110,8 +113,11 @@ export class ProfileSelector extends MozLitElement {
   }
 
   handleCheckboxToggle() {
-    this.selectableProfileService.showProfileSelectorWindow(
-      this.checkbox.checked
+    this.showSelector = this.checkbox.checked;
+    let state = this.showSelector ? "enabled" : "disabled";
+    Glean.profilesSelectorWindow.showAtStartup.record({ value: state });
+    this.selectableProfileService.setShowProfileSelectorWindow(
+      this.showSelector
     );
   }
 
@@ -129,13 +135,15 @@ export class ProfileSelector extends MozLitElement {
   async handleEvent(event) {
     switch (event.type) {
       case "LaunchProfile": {
+        Glean.profilesSelectorWindow.launch.record();
         let { profile, url } = event.detail;
         await this.launchProfile(profile, url);
         break;
       }
       case "CreateProfile": {
-        await this.selectableProfileService.createNewProfile();
-        this.profiles = await this.selectableProfileService.getAllProfiles();
+        let profile =
+          await this.selectableProfileService.createNewProfile(false);
+        await this.launchProfile(profile, "about:newprofile");
         break;
       }
       case "DeleteProfile": {
@@ -159,7 +167,12 @@ export class ProfileSelector extends MozLitElement {
         rel="stylesheet"
         href="chrome://global/skin/in-content/common.css"
       />
-      <img class="logo" src="chrome://branding/content/about-logo.svg" />
+      <img
+        class="logo"
+        data-l10n-id="profile-window-logo"
+        data-l10n-attrs="alt"
+        src="chrome://branding/content/about-logo.svg"
+      />
       <h1 data-l10n-id="profile-window-heading"></h1>
       <p class="profiles-body-text" data-l10n-id="profile-window-body"></p>
       <div class="profile-list">
@@ -171,9 +184,14 @@ export class ProfileSelector extends MozLitElement {
       <moz-checkbox
         @click=${this.handleCheckboxToggle}
         data-l10n-id="profile-window-checkbox-label-2"
-        ?checked=${this.selectableProfileService.groupToolkitProfile
-          .showProfileSelector}
-      ></moz-checkbox>`;
+        ?checked=${this.showSelector}
+      >
+        <span
+          slot="description"
+          data-l10n-id="profile-window-checkbox-subcopy"
+          ?hidden=${this.showSelector}
+        ></span>
+      </moz-checkbox>`;
   }
 }
 

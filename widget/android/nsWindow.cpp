@@ -41,6 +41,7 @@
 #include "mozilla/EventForwards.h"
 #include "nsAppShell.h"
 #include "nsContentUtils.h"
+#include "nsDragService.h"
 #include "nsFocusManager.h"
 #include "nsGkAtoms.h"
 #include "nsGfxCIID.h"
@@ -68,6 +69,7 @@
 #include "mozilla/Preferences.h"
 #include "mozilla/StaticPrefs_android.h"
 #include "mozilla/StaticPrefs_ui.h"
+#include "mozilla/StaticPrefs_widget.h"
 #include "mozilla/TouchEvents.h"
 #include "mozilla/WeakPtr.h"
 #include "mozilla/WheelHandlingHelper.h"  // for WheelDeltaAdjustmentStrategy
@@ -132,10 +134,6 @@ static mozilla::LazyLogModule sGVSupportLog("GeckoViewSupport");
 MOZ_RUNINIT static nsTArray<nsWindow*> gTopLevelWindows;
 
 static bool sFailedToCreateGLContext = false;
-
-// Multitouch swipe thresholds in inches
-static const double SWIPE_MAX_PINCH_DELTA_INCHES = 0.4;
-static const double SWIPE_MIN_DISTANCE_INCHES = 0.6;
 
 static const double kTouchResampleVsyncAdjustMs = 5.0;
 
@@ -726,6 +724,18 @@ class NPZCSupport final
     return std::make_pair(angle, radius);
   }
 
+  static void SetTiltXY(float aOrientation, float aTilt,
+                        SingleTouchData& aSingleTouchData) {
+    float r = sinf(aTilt);
+    float z = cosf(aTilt);
+
+    float x = atan2f(sinf(-aOrientation) * r, z);
+    float y = atan2f(cosf(-aOrientation) * r, z);
+
+    aSingleTouchData.mTiltX = int32_t(floorf(x * 180.0 / M_PI));
+    aSingleTouchData.mTiltY = int32_t(floorf(y * 180.0 / M_PI));
+  }
+
   void HandleMotionEvent(
       const java::PanZoomController::NativeProvider::LocalRef& aInstance,
       jni::Object::Param aEventData, float aScreenX, float aScreenY,
@@ -775,6 +785,14 @@ class NPZCSupport final
     input.mTouches.SetCapacity(endIndex - startIndex);
     input.mScreenOffset =
         ExternalIntPoint(int32_t(floorf(aScreenX)), int32_t(floorf(aScreenY)));
+    switch (eventData->ToolType()) {
+      case java::sdk::MotionEvent::TOOL_TYPE_STYLUS:
+        input.mInputSource = MouseEvent_Binding::MOZ_SOURCE_PEN;
+        break;
+      default:
+        input.mInputSource = MouseEvent_Binding::MOZ_SOURCE_TOUCH;
+        break;
+    }
 
     size_t historySize = eventData->HistorySize();
     nsTArray<int64_t> historicalTime(
@@ -806,6 +824,7 @@ class NPZCSupport final
     nsTArray<float> y(eventData->Y()->GetElements());
     nsTArray<float> orientation(eventData->Orientation()->GetElements());
     nsTArray<float> pressure(eventData->Pressure()->GetElements());
+    nsTArray<float> tilt(eventData->Tilt()->GetElements());
     nsTArray<float> toolMajor(eventData->ToolMajor()->GetElements());
     nsTArray<float> toolMinor(eventData->ToolMinor()->GetElements());
 
@@ -813,6 +832,7 @@ class NPZCSupport final
     MOZ_ASSERT(y.Length() == pointerCount);
     MOZ_ASSERT(orientation.Length() == pointerCount);
     MOZ_ASSERT(pressure.Length() == pointerCount);
+    MOZ_ASSERT(tilt.Length() == pointerCount);
     MOZ_ASSERT(toolMajor.Length() == pointerCount);
     MOZ_ASSERT(toolMinor.Length() == pointerCount);
 
@@ -823,6 +843,7 @@ class NPZCSupport final
       ScreenIntPoint point(int32_t(floorf(x[i])), int32_t(floorf(y[i])));
       SingleTouchData singleTouchData(pointerId[i], point, radius, orien,
                                       pressure[i]);
+      SetTiltXY(orientation[i], tilt[i], singleTouchData);
 
       for (size_t historyIndex = 0; historyIndex < historySize;
            historyIndex++) {
@@ -1357,6 +1378,21 @@ class LayerViewSupport final
     gkWindow->UpdateDynamicToolbarMaxHeight(ScreenIntCoord(aHeight));
   }
 
+  void OnPipModeChanged(bool aPipMode) {
+    MOZ_ASSERT(NS_IsMainThread());
+    auto win(mWindow.Access());
+    if (!win) {
+      return;  // Already shut down.
+    }
+
+    nsWindow* gkWindow = win->GetNsWindow();
+    if (!gkWindow) {
+      return;
+    }
+
+    gkWindow->PipModeChanged(aPipMode);
+  }
+
   void OnKeyboardHeightChanged(int32_t aHeight) {
     MOZ_ASSERT(NS_IsMainThread());
     auto win(mWindow.Access());
@@ -1767,6 +1803,9 @@ void GeckoViewSupport::Open(
     jni::String::Param aChromeURI, bool aPrivateMode) {
   MOZ_ASSERT(NS_IsMainThread());
 
+  PROFILER_MARKER_TEXT("Applink Startup", OTHER, {},
+                       "GeckoViewSupport::Open"_ns);
+
   AUTO_PROFILER_LABEL("mozilla::widget::GeckoViewSupport::Open", OTHER);
 
   // We'll need gfxPlatform to be initialized to create a compositor later.
@@ -1790,7 +1829,7 @@ void GeckoViewSupport::Open(
   // Prepare an nsIGeckoViewView to pass as argument to the window.
   RefPtr<AndroidView> androidView = new AndroidView();
   androidView->mEventDispatcher->Attach(
-      java::EventDispatcher::Ref::From(aDispatcher), nullptr);
+      java::EventDispatcher::Ref::From(aDispatcher));
   androidView->mInitData = java::GeckoBundle::Ref::From(aInitData);
 
   nsAutoCString chromeFlags("chrome,dialog=0,remote,resizable,scrollbars");
@@ -1857,6 +1896,8 @@ void GeckoViewSupport::Transfer(const GeckoSession::Window::LocalRef& inst,
                                 jni::Object::Param aDispatcher,
                                 jni::Object::Param aSessionAccessibility,
                                 jni::Object::Param aInitData) {
+  AssertIsOnMainThread();
+
   mWindow->mNPZCSupport.Detach();
 
   auto compositor = GeckoSession::Compositor::LocalRef(
@@ -1889,7 +1930,7 @@ void GeckoViewSupport::Transfer(const GeckoSession::Window::LocalRef& inst,
 
   MOZ_ASSERT(mWindow->mAndroidView);
   mWindow->mAndroidView->mEventDispatcher->Attach(
-      java::EventDispatcher::Ref::From(aDispatcher), mDOMWindow);
+      java::EventDispatcher::Ref::From(aDispatcher));
 
   RefPtr<jni::DetachPromise> promise = mWindow->mSessionAccessibility.Detach();
   if (aSessionAccessibility) {
@@ -1921,7 +1962,7 @@ void GeckoViewSupport::Transfer(const GeckoSession::Window::LocalRef& inst,
     mWindow->mAndroidView->mInitData = java::GeckoBundle::Ref::From(aInitData);
     OnReady(aQueue);
     mWindow->mAndroidView->mEventDispatcher->Dispatch(
-        u"GeckoView:UpdateInitData");
+        u"GeckoView:UpdateInitData"_ns, JS::NullHandleValue);
   }
 
   DispatchToUiThread("GeckoViewSupport::Transfer",
@@ -1957,6 +1998,11 @@ void GeckoViewSupport::AttachAccessibility(
       jni::NativeWeakPtrHolder<a11y::SessionAccessibility>::Attach(
           sessionAccessibility, mWindow->mGeckoViewSupport,
           sessionAccessibility);
+
+  DispatchToUiThread(
+      "GeckoViewSupport::AttachAccessibility",
+      [sa = java::SessionAccessibility::NativeProvider::GlobalRef(
+           sessionAccessibility)] { sa->SetAttached(true); });
 }
 
 auto GeckoViewSupport::OnLoadRequest(mozilla::jni::String::Param aUri,
@@ -2323,7 +2369,7 @@ RefPtr<MozPromise<bool, bool, false>> nsWindow::OnLoadRequest(
   nsAutoCString spec, triggeringSpec;
   if (aUri) {
     aUri->GetDisplaySpec(spec);
-    if (aIsTopLevel && mozilla::net::SchemeIsData(aUri) &&
+    if (aIsTopLevel && aUri->SchemeIs("data") &&
         spec.Length() > MAX_TOPLEVEL_DATA_URI_LEN) {
       return MozPromise<bool, bool, false>::CreateAndResolve(false, __func__);
     }
@@ -2591,13 +2637,17 @@ nsEventStatus nsWindow::DispatchEvent(WidgetGUIEvent* aEvent) {
 }
 
 nsresult nsWindow::MakeFullScreen(bool aFullScreen) {
+  AssertIsOnMainThread();
+
   if (!mAndroidView) {
     return NS_ERROR_NOT_AVAILABLE;
   }
 
   mIsFullScreen = aFullScreen;
-  mAndroidView->mEventDispatcher->Dispatch(
-      aFullScreen ? u"GeckoView:FullScreenEnter" : u"GeckoView:FullScreenExit");
+  mAndroidView->mEventDispatcher->Dispatch(aFullScreen
+                                               ? u"GeckoView:FullScreenEnter"_ns
+                                               : u"GeckoView:FullScreenExit"_ns,
+                                           JS::NullHandleValue);
 
   nsIWidgetListener* listener = GetWidgetListener();
   if (listener) {
@@ -2910,13 +2960,16 @@ void nsWindow::DispatchHitTest(const WidgetTouchEvent& aEvent) {
     WidgetMouseEvent hittest(true, eMouseHitTest, this,
                              WidgetMouseEvent::eReal);
     hittest.mRefPoint = aEvent.mTouches[0]->mRefPoint;
-    hittest.mInputSource = MouseEvent_Binding::MOZ_SOURCE_TOUCH;
     nsEventStatus status;
     DispatchEvent(&hittest, status);
   }
 }
 
 void nsWindow::PassExternalResponse(java::WebResponse::Param aResponse) {
+  if (Destroyed()) {
+    return;
+  }
+
   auto acc(mGeckoViewSupport.Access());
   if (!acc) {
     return;
@@ -3025,13 +3078,23 @@ InputContext nsWindow::GetInputContext() {
   return acc->GetInputContext();
 }
 
-nsresult nsWindow::SynthesizeNativeTouchPoint(uint32_t aPointerId,
-                                              TouchPointerState aPointerState,
-                                              LayoutDeviceIntPoint aPoint,
-                                              double aPointerPressure,
-                                              uint32_t aPointerOrientation,
-                                              nsIObserver* aObserver) {
-  mozilla::widget::AutoObserverNotifier notifier(aObserver, "touchpoint");
+void nsWindow::PostHandleKeyEvent(mozilla::WidgetKeyboardEvent* aEvent) {
+  nsWindow* top = FindTopLevel();
+  MOZ_ASSERT(top);
+
+  auto acc(top->mEditableSupport.Access());
+  if (!acc) {
+    return;
+  }
+
+  return acc->PostHandleKeyEvent(aEvent);
+}
+
+nsresult nsWindow::SynthesizeNativeTouchPoint(
+    uint32_t aPointerId, TouchPointerState aPointerState,
+    LayoutDeviceIntPoint aPoint, double aPointerPressure,
+    uint32_t aPointerOrientation, nsISynthesizedEventCallback* aCallback) {
+  mozilla::widget::AutoSynthesizedEventCallbackNotifier notifier(aCallback);
 
   int eventType;
   switch (aPointerState) {
@@ -3074,8 +3137,8 @@ nsresult nsWindow::SynthesizeNativeTouchPoint(uint32_t aPointerId,
 nsresult nsWindow::SynthesizeNativeMouseEvent(
     LayoutDeviceIntPoint aPoint, NativeMouseMessage aNativeMessage,
     MouseButton aButton, nsIWidget::Modifiers aModifierFlags,
-    nsIObserver* aObserver) {
-  mozilla::widget::AutoObserverNotifier notifier(aObserver, "mouseevent");
+    nsISynthesizedEventCallback* aCallback) {
+  mozilla::widget::AutoSynthesizedEventCallbackNotifier notifier(aCallback);
 
   MOZ_ASSERT(mNPZCSupport.IsAttached());
   auto npzcSup(mNPZCSupport.Access());
@@ -3138,11 +3201,11 @@ nsresult nsWindow::SynthesizeNativeMouseEvent(
   return NS_OK;
 }
 
-nsresult nsWindow::SynthesizeNativeMouseMove(LayoutDeviceIntPoint aPoint,
-                                             nsIObserver* aObserver) {
+nsresult nsWindow::SynthesizeNativeMouseMove(
+    LayoutDeviceIntPoint aPoint, nsISynthesizedEventCallback* aCallback) {
   return SynthesizeNativeMouseEvent(
       aPoint, NativeMouseMessage::Move, MouseButton::eNotPressed,
-      nsIWidget::Modifiers::NO_MODIFIERS, aObserver);
+      nsIWidget::Modifiers::NO_MODIFIERS, aCallback);
 }
 
 void nsWindow::SetCompositorWidgetDelegate(CompositorWidgetDelegate* delegate) {
@@ -3218,15 +3281,29 @@ void nsWindow::RecvToolbarAnimatorMessageFromCompositor(int32_t aMessage) {
   }
 }
 
-void nsWindow::UpdateRootFrameMetrics(const ScreenPoint& aScrollOffset,
-                                      const CSSToScreenScale& aZoom) {
+static int32_t ConvertScrollUpdateSource(
+    CompositorScrollUpdate::Source aSource) {
+  switch (aSource) {
+    case CompositorScrollUpdate::Source::UserInteraction:
+      return java::GeckoSession::ScrollPositionUpdate::SOURCE_USER_INTERACTION;
+    case CompositorScrollUpdate::Source::Other:
+      return java::GeckoSession::ScrollPositionUpdate::SOURCE_OTHER;
+  }
+  MOZ_ASSERT_UNREACHABLE("Unknown CompositorScrollUpdate::Source");
+  return java::GeckoSession::ScrollPositionUpdate::SOURCE_USER_INTERACTION;
+}
+
+void nsWindow::NotifyCompositorScrollUpdate(
+    const CompositorScrollUpdate& aUpdate) {
   MOZ_ASSERT(AndroidBridge::IsJavaUiThread());
   if (::mozilla::jni::NativeWeakPtr<LayerViewSupport>::Accessor lvs{
           mLayerViewSupport.Access()}) {
     const auto& compositor = lvs->GetJavaCompositor();
     mContentDocumentDisplayed = true;
-    compositor->UpdateRootFrameMetrics(aScrollOffset.x, aScrollOffset.y,
-                                       aZoom.scale);
+    compositor->NotifyCompositorScrollUpdate(
+        aUpdate.mMetrics.mVisualScrollOffset.x,
+        aUpdate.mMetrics.mVisualScrollOffset.y, aUpdate.mMetrics.mZoom.scale,
+        ConvertScrollUpdateSource(aUpdate.mSource));
   }
 }
 
@@ -3262,6 +3339,16 @@ void nsWindow::UpdateDynamicToolbarOffset(ScreenIntCoord aOffset) {
 
   if (mAttachedWidgetListener) {
     mAttachedWidgetListener->DynamicToolbarOffsetChanged(aOffset);
+  }
+}
+
+void nsWindow::PipModeChanged(bool aPipMode) {
+  if (mWidgetListener) {
+    mWidgetListener->AndroidPipModeChanged(aPipMode);
+  }
+
+  if (mAttachedWidgetListener) {
+    mAttachedWidgetListener->AndroidPipModeChanged(aPipMode);
   }
 }
 

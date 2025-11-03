@@ -8,13 +8,14 @@
 
 #include <CoreVideo/CVPixelBufferIOSurface.h>
 #include <IOSurface/IOSurfaceRef.h>
+
 #include <limits>
 
 #include "AOMDecoder.h"
 #include "AppleDecoderModule.h"
-#include "AppleUtils.h"
 #include "CallbackThreadRegistry.h"
 #include "H264.h"
+#include "H265.h"
 #include "MP4Decoder.h"
 #include "MacIOSurfaceImage.h"
 #include "MediaData.h"
@@ -54,18 +55,12 @@ AppleVTDecoder::AppleVTDecoder(const VideoInfo& aConfig,
                             : gfx::TransferFunction::BT709),
       mColorRange(aConfig.mColorRange),
       mColorDepth(aConfig.mColorDepth),
-      mStreamType(MP4Decoder::IsH264(aConfig.mMimeType)  ? StreamType::H264
-                  : VPXDecoder::IsVP9(aConfig.mMimeType) ? StreamType::VP9
-                  : AOMDecoder::IsAV1(aConfig.mMimeType) ? StreamType::AV1
-                                                         : StreamType::Unknown),
+      mStreamType(AppleVTDecoder::GetStreamType(aConfig.mMimeType)),
       mTaskQueue(TaskQueue::Create(
           GetMediaThreadPool(MediaThreadType::PLATFORM_DECODER),
           "AppleVTDecoder")),
-      mMaxRefFrames(
-          mStreamType != StreamType::H264 ||
-                  aOptions.contains(CreateDecoderParams::Option::LowLatency)
-              ? 0
-              : H264::ComputeMaxRefFrames(aConfig.mExtraData)),
+      mMaxRefFrames(GetMaxRefFrames(
+          aOptions.contains(CreateDecoderParams::Option::LowLatency))),
       mImageContainer(aImageContainer),
       mKnowsCompositor(aKnowsCompositor)
 #ifdef MOZ_WIDGET_UIKIT
@@ -89,14 +84,15 @@ AppleVTDecoder::AppleVTDecoder(const VideoInfo& aConfig,
       mIsHardwareAccelerated(false) {
   MOZ_COUNT_CTOR(AppleVTDecoder);
   MOZ_ASSERT(mStreamType != StreamType::Unknown);
-  // TODO: Verify aConfig.mime_type.
-  LOG("Creating AppleVTDecoder for %dx%d %s video", mDisplayWidth,
-      mDisplayHeight, EnumValueToString(mStreamType));
+  LOG("Creating AppleVTDecoder for %dx%d %s video, mMaxRefFrames=%u",
+      mDisplayWidth, mDisplayHeight, EnumValueToString(mStreamType),
+      mMaxRefFrames);
 }
 
 AppleVTDecoder::~AppleVTDecoder() { MOZ_COUNT_DTOR(AppleVTDecoder); }
 
 RefPtr<MediaDataDecoder::InitPromise> AppleVTDecoder::Init() {
+  AUTO_PROFILER_LABEL("AppleVTDecoder::Init", MEDIA_PLAYBACK);
   MediaResult rv = InitializeSession();
 
   if (NS_SUCCEEDED(rv)) {
@@ -157,6 +153,7 @@ static CMSampleTimingInfo TimingInfoFromSample(MediaRawData* aSample) {
 }
 
 void AppleVTDecoder::ProcessDecode(MediaRawData* aSample) {
+  AUTO_PROFILER_LABEL("AppleVTDecoder::ProcessDecode", MEDIA_PLAYBACK);
   AssertOnTaskQueue();
   PROCESS_DECODE_LOG(aSample);
 
@@ -182,6 +179,9 @@ void AppleVTDecoder::ProcessDecode(MediaRawData* aSample) {
       case StreamType::AV1:
         flag |= MediaInfoFlag::VIDEO_AV1;
         break;
+      case StreamType::HEVC:
+        flag |= MediaInfoFlag::VIDEO_HEVC;
+        break;
       default:
         break;
     }
@@ -189,8 +189,8 @@ void AppleVTDecoder::ProcessDecode(MediaRawData* aSample) {
                                "AppleVTDecoder"_ns, aId, flag);
   });
 
-  AutoCFRelease<CMBlockBufferRef> block = nullptr;
-  AutoCFRelease<CMSampleBufferRef> sample = nullptr;
+  AutoCFTypeRef<CMBlockBufferRef> block;
+  AutoCFTypeRef<CMSampleBufferRef> sample;
   VTDecodeInfoFlags infoFlags;
   OSStatus rv;
 
@@ -204,7 +204,7 @@ void AppleVTDecoder::ProcessDecode(MediaRawData* aSample) {
       kCFAllocatorNull,  // Block allocator.
       NULL,              // Block source.
       0,                 // Data offset.
-      aSample->Size(), false, block.receive());
+      aSample->Size(), false, block.Receive());
   if (rv != noErr) {
     NS_ERROR("Couldn't create CMBlockBuffer");
     MonitorAutoLock mon(mMonitor);
@@ -217,7 +217,7 @@ void AppleVTDecoder::ProcessDecode(MediaRawData* aSample) {
 
   CMSampleTimingInfo timestamp = TimingInfoFromSample(aSample);
   rv = CMSampleBufferCreate(kCFAllocatorDefault, block, true, 0, 0, mFormat, 1,
-                            1, &timestamp, 0, NULL, sample.receive());
+                            1, &timestamp, 0, NULL, sample.Receive());
   if (rv != noErr) {
     NS_ERROR("Couldn't create CMSampleBuffer");
     MonitorAutoLock mon(mMonitor);
@@ -254,20 +254,20 @@ void AppleVTDecoder::ProcessDecode(MediaRawData* aSample) {
 }
 
 void AppleVTDecoder::ProcessShutdown() {
+  AUTO_PROFILER_LABEL("AppleVTDecoder::ProcessShutdown", MEDIA_PLAYBACK);
   if (mSession) {
-    LOG("%s: cleaning up session %p", __func__, mSession);
+    LOG("%s: cleaning up session", __func__);
     VTDecompressionSessionInvalidate(mSession);
-    CFRelease(mSession);
-    mSession = nullptr;
+    mSession.Reset();
   }
   if (mFormat) {
-    LOG("%s: releasing format %p", __func__, mFormat);
-    CFRelease(mFormat);
-    mFormat = nullptr;
+    LOG("%s: releasing format", __func__);
+    mFormat.Reset();
   }
 }
 
 RefPtr<MediaDataDecoder::FlushPromise> AppleVTDecoder::ProcessFlush() {
+  AUTO_PROFILER_LABEL("AppleVTDecoder::ProcessFlush", MEDIA_PLAYBACK);
   AssertOnTaskQueue();
   nsresult rv = WaitForAsynchronousFrames();
   if (NS_FAILED(rv)) {
@@ -286,6 +286,7 @@ RefPtr<MediaDataDecoder::FlushPromise> AppleVTDecoder::ProcessFlush() {
 }
 
 RefPtr<MediaDataDecoder::DecodePromise> AppleVTDecoder::ProcessDrain() {
+  AUTO_PROFILER_LABEL("AppleVTDecoder::ProcessDrain", MEDIA_PLAYBACK);
   AssertOnTaskQueue();
   nsresult rv = WaitForAsynchronousFrames();
   if (NS_FAILED(rv)) {
@@ -597,37 +598,39 @@ nsresult AppleVTDecoder::WaitForAsynchronousFrames() {
 MediaResult AppleVTDecoder::InitializeSession() {
   OSStatus rv;
 
-  AutoCFRelease<CFDictionaryRef> extensions = CreateDecoderExtensions();
+  AutoCFTypeRef<CFDictionaryRef> extensions(CreateDecoderExtensions());
   CMVideoCodecType streamType;
   if (mStreamType == StreamType::H264) {
     streamType = kCMVideoCodecType_H264;
   } else if (mStreamType == StreamType::VP9) {
     streamType = CMVideoCodecType(AppleDecoderModule::kCMVideoCodecType_VP9);
+  } else if (mStreamType == StreamType::HEVC) {
+    streamType = kCMVideoCodecType_HEVC;
   } else {
     streamType = kCMVideoCodecType_AV1;
   }
 
   rv = CMVideoFormatDescriptionCreate(
       kCFAllocatorDefault, streamType, AssertedCast<int32_t>(mPictureWidth),
-      AssertedCast<int32_t>(mPictureHeight), extensions, &mFormat);
+      AssertedCast<int32_t>(mPictureHeight), extensions, mFormat.Receive());
   if (rv != noErr) {
     return MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
                        RESULT_DETAIL("Couldn't create format description!"));
   }
 
   // Contruct video decoder selection spec.
-  AutoCFRelease<CFDictionaryRef> spec = CreateDecoderSpecification();
+  AutoCFTypeRef<CFDictionaryRef> spec(CreateDecoderSpecification());
 
   // Contruct output configuration.
-  AutoCFRelease<CFDictionaryRef> outputConfiguration =
-      CreateOutputConfiguration();
+  AutoCFTypeRef<CFDictionaryRef> outputConfiguration(
+      CreateOutputConfiguration());
 
   VTDecompressionOutputCallbackRecord cb = {PlatformCallback, this};
   rv =
       VTDecompressionSessionCreate(kCFAllocatorDefault, mFormat,
                                    spec,  // Video decoder selection.
                                    outputConfiguration,  // Output video format.
-                                   &cb, &mSession);
+                                   &cb, mSession.Receive());
 
   if (rv != noErr) {
     LOG("AppleVTDecoder: VTDecompressionSessionCreate failed: %d", rv);
@@ -646,7 +649,8 @@ MediaResult AppleVTDecoder::InitializeSession() {
         mIsHardwareAccelerated ? "using" : "not using");
   } else {
     LOG("AppleVTDecoder: maybe hardware accelerated decoding "
-        "(VTSessionCopyProperty query failed)");
+        "(VTSessionCopyProperty query failed %d)",
+        static_cast<int>(rv));
   }
   if (isUsingHW) {
     CFRelease(isUsingHW);
@@ -656,22 +660,28 @@ MediaResult AppleVTDecoder::InitializeSession() {
 }
 
 CFDictionaryRef AppleVTDecoder::CreateDecoderExtensions() {
-  AutoCFRelease<CFDataRef> data =
+  AutoCFTypeRef<CFDataRef> data(
       CFDataCreate(kCFAllocatorDefault, mExtraData->Elements(),
-                   AssertedCast<CFIndex>(mExtraData->Length()));
+                   AssertedCast<CFIndex>(mExtraData->Length())));
 
   const void* atomsKey[1];
-  atomsKey[0] = mStreamType == StreamType::H264  ? CFSTR("avcC")
-                : mStreamType == StreamType::VP9 ? CFSTR("vpcC")
-                                                 : CFSTR("av1C");
-  ;
+  if (mStreamType == StreamType::H264) {
+    atomsKey[0] = CFSTR("avcC");
+  } else if (mStreamType == StreamType::VP9) {
+    atomsKey[0] = CFSTR("vpcC");
+  } else if (mStreamType == StreamType::HEVC) {
+    atomsKey[0] = CFSTR("hvcC");
+  } else {
+    atomsKey[0] = CFSTR("av1C");
+  }
+
   const void* atomsValue[] = {data};
   static_assert(std::size(atomsKey) == std::size(atomsValue),
                 "Non matching keys/values array size");
 
-  AutoCFRelease<CFDictionaryRef> atoms = CFDictionaryCreate(
+  AutoCFTypeRef<CFDictionaryRef> atoms(CFDictionaryCreate(
       kCFAllocatorDefault, atomsKey, atomsValue, std::size(atomsKey),
-      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
 
   const void* extensionKeys[] = {
       kCVImageBufferChromaLocationBottomFieldKey,
@@ -711,8 +721,8 @@ CFDictionaryRef AppleVTDecoder::CreateOutputConfiguration() {
   if (mUseSoftwareImages) {
     // Output format type:
     SInt32 PixelFormatTypeValue = kCVPixelFormatType_420YpCbCr8Planar;
-    AutoCFRelease<CFNumberRef> PixelFormatTypeNumber = CFNumberCreate(
-        kCFAllocatorDefault, kCFNumberSInt32Type, &PixelFormatTypeValue);
+    AutoCFTypeRef<CFNumberRef> PixelFormatTypeNumber(CFNumberCreate(
+        kCFAllocatorDefault, kCFNumberSInt32Type, &PixelFormatTypeValue));
     const void* outputKeys[] = {kCVPixelBufferPixelFormatTypeKey};
     const void* outputValues[] = {PixelFormatTypeNumber};
     static_assert(std::size(outputKeys) == std::size(outputValues),
@@ -732,8 +742,8 @@ CFDictionaryRef AppleVTDecoder::CreateOutputConfiguration() {
                      : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
           : (is10Bit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
                      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-  AutoCFRelease<CFNumberRef> PixelFormatTypeNumber = CFNumberCreate(
-      kCFAllocatorDefault, kCFNumberSInt32Type, &PixelFormatTypeValue);
+  AutoCFTypeRef<CFNumberRef> PixelFormatTypeNumber(CFNumberCreate(
+      kCFAllocatorDefault, kCFNumberSInt32Type, &PixelFormatTypeValue));
   // Construct IOSurface Properties
   const void* IOSurfaceKeys[] = {kIOSurfaceIsGlobal};
   const void* IOSurfaceValues[] = {kCFBooleanTrue};
@@ -741,10 +751,10 @@ CFDictionaryRef AppleVTDecoder::CreateOutputConfiguration() {
                 "Non matching keys/values array size");
 
   // Contruct output configuration.
-  AutoCFRelease<CFDictionaryRef> IOSurfaceProperties = CFDictionaryCreate(
+  AutoCFTypeRef<CFDictionaryRef> IOSurfaceProperties(CFDictionaryCreate(
       kCFAllocatorDefault, IOSurfaceKeys, IOSurfaceValues,
       std::size(IOSurfaceKeys), &kCFTypeDictionaryKeyCallBacks,
-      &kCFTypeDictionaryValueCallBacks);
+      &kCFTypeDictionaryValueCallBacks));
 
   const void* outputKeys[] = {kCVPixelBufferIOSurfacePropertiesKey,
                               kCVPixelBufferPixelFormatTypeKey,
@@ -757,6 +767,33 @@ CFDictionaryRef AppleVTDecoder::CreateOutputConfiguration() {
   return CFDictionaryCreate(
       kCFAllocatorDefault, outputKeys, outputValues, std::size(outputKeys),
       &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+}
+
+AppleVTDecoder::StreamType AppleVTDecoder::GetStreamType(
+    const nsCString& aMimeType) const {
+  if (MP4Decoder::IsH264(aMimeType)) {
+    return StreamType::H264;
+  }
+  if (MP4Decoder::IsHEVC(aMimeType)) {
+    return StreamType::HEVC;
+  }
+  if (VPXDecoder::IsVP9(aMimeType)) {
+    return StreamType::VP9;
+  }
+  if (AOMDecoder::IsAV1(aMimeType)) {
+    return StreamType::AV1;
+  }
+  return StreamType::Unknown;
+}
+
+uint32_t AppleVTDecoder::GetMaxRefFrames(bool aIsLowLatency) const {
+  if (mStreamType == StreamType::H264 && !aIsLowLatency) {
+    return H264::ComputeMaxRefFrames(mExtraData);
+  }
+  if (mStreamType == StreamType::HEVC && !aIsLowLatency) {
+    return H265::ComputeMaxRefFrames(mExtraData);
+  }
+  return 0;
 }
 
 }  // namespace mozilla

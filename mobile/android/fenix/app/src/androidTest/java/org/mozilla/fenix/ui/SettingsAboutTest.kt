@@ -13,6 +13,7 @@ import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
 import org.mozilla.fenix.helpers.RetryTestRule
 import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.clickRateButtonGooglePlay
 import org.mozilla.fenix.ui.robots.homeScreen
 
@@ -24,6 +25,9 @@ import org.mozilla.fenix.ui.robots.homeScreen
 class SettingsAboutTest : TestSetup() {
     @get:Rule
     val activityIntentTestRule = HomeActivityIntentTestRule.withDefaultSettingsOverrides()
+
+    @get:Rule
+    val memoryLeaksRule = DetectMemoryLeaksRule()
 
     @Rule
     @JvmField
@@ -44,7 +48,7 @@ class SettingsAboutTest : TestSetup() {
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/246966
     @Test
-    fun verifyRateOnGooglePlayButton() {
+    fun verifyRateOnGooglePlayButtonTest() {
         homeScreen {
         }.openThreeDotMenu {
         }.openSettings {
@@ -56,19 +60,8 @@ class SettingsAboutTest : TestSetup() {
         }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/246961
     @Test
-    fun verifyAboutFirefoxMenuItems() {
-        homeScreen {
-        }.openThreeDotMenu {
-        }.openSettings {
-        }.openAboutFirefoxPreview {
-            verifyAboutFirefoxPreviewInfo()
-        }
-    }
-
-    @Test
-    fun verifyLibrariesListInReleaseBuilds() {
+    fun verifyLibrariesListInReleaseBuildsTest() {
         runWithCondition(!BuildConfig.DEBUG) {
             homeScreen {
             }.openThreeDotMenu {
@@ -77,6 +70,102 @@ class SettingsAboutTest : TestSetup() {
                 verifyLibrariesUsedLink()
                 verifyTheLibrariesListNotEmpty()
             }
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3132639
+    @Test
+    fun verifyAboutFirefoxMenuAppDetailsItemTest() {
+        homeScreen {
+        }.openThreeDotMenu {
+        }.openSettings {
+        }.openAboutFirefoxPreview {
+            verifyAboutToolbar()
+            verifyAboutFirefoxPreviewInfo()
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3132640
+    @Test
+    fun verifyAboutFirefoxMenuWhatsNewInFirefoxItemTest() {
+        homeScreen {
+        }.openThreeDotMenu {
+        }.openSettings {
+        }.openAboutFirefoxPreview {
+            verifyAboutToolbar()
+            verifyWhatIsNewInFirefoxLink()
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3132641
+    @Test
+    fun verifyAboutFirefoxMenuSupportItemTest() {
+        homeScreen {
+        }.openThreeDotMenu {
+        }.openSettings {
+        }.openAboutFirefoxPreview {
+            verifyAboutToolbar()
+            verifySupportLink()
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3132642
+    @Test
+    fun verifyAboutFirefoxMenuCrashesItemTest() {
+        homeScreen {
+        }.openThreeDotMenu {
+        }.openSettings {
+        }.openAboutFirefoxPreview {
+            verifyAboutToolbar()
+            verifyCrashesLink()
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3132643
+    @Test
+    fun verifyAboutFirefoxMenuPrivacyNoticeItemTest() {
+        homeScreen {
+        }.openThreeDotMenu {
+        }.openSettings {
+        }.openAboutFirefoxPreview {
+            verifyAboutToolbar()
+            verifyPrivacyNoticeLink()
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3132644
+    @Test
+    fun verifyAboutFirefoxMenuKnowYourRightsItemTest() {
+        homeScreen {
+        }.openThreeDotMenu {
+        }.openSettings {
+        }.openAboutFirefoxPreview {
+            verifyAboutToolbar()
+            verifyKnowYourRightsLink()
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3132645
+    @Test
+    fun verifyAboutFirefoxMenuLicensingInformationItemTest() {
+        homeScreen {
+        }.openThreeDotMenu {
+        }.openSettings {
+        }.openAboutFirefoxPreview {
+            verifyAboutToolbar()
+            verifyLicensingInformationLink()
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3132646
+    @Test
+    fun verifyAboutFirefoxMenuLibrariesThatWeUseItemTest() {
+        homeScreen {
+        }.openThreeDotMenu {
+        }.openSettings {
+        }.openAboutFirefoxPreview {
+            verifyAboutToolbar()
+            verifyLibrariesUsedLink()
         }
     }
 }

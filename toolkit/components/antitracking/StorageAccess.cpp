@@ -161,8 +161,8 @@ static StorageAccess InternalStorageAllowedCheck(
   bool disabled = true;
   if (aWindow) {
     nsIURI* documentURI = aURI ? aURI : aWindow->GetDocumentURI();
-    disabled = !documentURI ||
-               !ShouldAllowAccessFor(aWindow, documentURI, &aRejectedReason);
+    disabled = !documentURI || !ShouldAllowAccessFor(aWindow, documentURI, true,
+                                                     &aRejectedReason);
 
     // If the window is a third-party tracker, we should set the rejected reason
     // to partitioned tracker.
@@ -316,7 +316,10 @@ StorageAccess StorageAllowedForWindow(nsPIDOMWindowInner* aWindow,
 
 StorageAccess StorageAllowedForDocument(const Document* aDoc) {
   StorageAccess cookieAllowed = CookieAllowedForDocument(aDoc);
-  if (StaticPrefs::
+  // If this isn't a top-level window, check if we should apply the policy to
+  // always partition non-cookie storage.
+  if (!aDoc->IsTopLevelContentDocument() &&
+      StaticPrefs::
           privacy_partition_always_partition_third_party_non_cookie_storage() &&
       cookieAllowed > StorageAccess::eDeny) {
     return StorageAccess::ePartitionForeignOrDeny;
@@ -481,7 +484,7 @@ int32_t CookiesBehavior(nsIPrincipal* aPrincipal,
 }
 
 bool ShouldAllowAccessFor(nsPIDOMWindowInner* aWindow, nsIURI* aURI,
-                          uint32_t* aRejectedReason) {
+                          bool aCookies, uint32_t* aRejectedReason) {
   MOZ_ASSERT(aWindow);
   MOZ_ASSERT(aURI);
 
@@ -622,10 +625,13 @@ bool ShouldAllowAccessFor(nsPIDOMWindowInner* aWindow, nsIURI* aURI,
     return false;
   }
 
+  // "Storage access granted" only affects cookie access for third party
+  // documents. So if we are looking if we should allow access for cookies,
+  // then test if that permission is enabled on this document.
   // Document::UsingStorageAccess first checks if storage access granted is
   // cached in the inner window, if no, it then checks the storage permission
   // flag in the channel's loadinfo
-  bool allowed = document->UsingStorageAccess();
+  bool allowed = aCookies && document->UsingStorageAccess();
 
   if (!allowed) {
     *aRejectedReason = blockedReason;
@@ -854,8 +860,10 @@ bool ShouldAllowAccessFor(nsIChannel* aChannel, nsIURI* aURI,
     }
   }
 
-  bool allowed =
-      loadInfo->GetStoragePermission() != nsILoadInfo::NoStoragePermission;
+  nsILoadInfo::StoragePermissionState storageAccess =
+      loadInfo->GetStoragePermission();
+  bool allowed = storageAccess == nsILoadInfo::HasStoragePermission ||
+                 storageAccess == nsILoadInfo::StoragePermissionAllowListed;
   if (!allowed) {
     *aRejectedReason = blockedReason;
   }
@@ -879,60 +887,4 @@ bool ShouldAllowAccessFor(nsIPrincipal* aPrincipal,
   return behavior != nsICookieService::BEHAVIOR_REJECT;
 }
 
-/* static */
-bool ApproximateAllowAccessForWithoutChannel(
-    nsPIDOMWindowInner* aFirstPartyWindow, nsIURI* aURI) {
-  MOZ_ASSERT(aFirstPartyWindow);
-  MOZ_ASSERT(aURI);
-
-  LOG_SPEC(
-      ("Computing a best guess as to whether window %p has access to URI %s",
-       aFirstPartyWindow, _spec),
-      aURI);
-
-  Document* parentDocument =
-      nsGlobalWindowInner::Cast(aFirstPartyWindow)->GetExtantDoc();
-  if (NS_WARN_IF(!parentDocument)) {
-    LOG(("Failed to get the first party window's document"));
-    return false;
-  }
-
-  if (!CookiesBehaviorRejectsThirdPartyContexts(parentDocument)) {
-    LOG(("Disabled by the pref (%d), bail out early",
-         CookiesBehavior(parentDocument)));
-    return true;
-  }
-
-  if (ContentBlockingAllowList::Check(aFirstPartyWindow)) {
-    return true;
-  }
-
-  if (!AntiTrackingUtils::IsThirdPartyWindow(aFirstPartyWindow, aURI)) {
-    LOG(("Our window isn't a third-party window"));
-    return true;
-  }
-
-  uint32_t cookiePermission = detail::CheckCookiePermissionForPrincipal(
-      parentDocument->CookieJarSettings(), parentDocument->NodePrincipal());
-  if (cookiePermission != nsICookiePermission::ACCESS_DEFAULT) {
-    LOG(
-        ("CheckCookiePermissionForPrincipal() returned a non-default access "
-         "code (%d), returning %s",
-         int(cookiePermission),
-         cookiePermission != nsICookiePermission::ACCESS_DENY ? "success"
-                                                              : "failure"));
-    return cookiePermission != nsICookiePermission::ACCESS_DENY;
-  }
-
-  nsIPrincipal* parentPrincipal = parentDocument->NodePrincipal();
-
-  nsCOMPtr<nsIPrincipal> principal = BasePrincipal::CreateContentPrincipal(
-      aURI, parentPrincipal->OriginAttributesRef());
-
-  nsAutoCString type;
-  AntiTrackingUtils::CreateStoragePermissionKey(principal, type);
-
-  return AntiTrackingUtils::CheckStoragePermission(
-      parentPrincipal, type, parentDocument->IsInPrivateBrowsing(), nullptr, 0);
-}
 }  // namespace mozilla

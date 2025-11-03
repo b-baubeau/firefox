@@ -6,6 +6,10 @@ support-files = [
   "sendMoreInfoTestEndpoint.html",
 ]
 
+["browser_addon_data_sent.js"]
+support-files = [ "send_more_info.js" ]
+skip-if = ["os == 'win' && os_version == '11.26100' && processor == 'x86_64' && opt"] # Bug 1955805
+
 ["browser_antitracking_data_sent.js"]
 support-files = [ "send_more_info.js" ]
 
@@ -13,7 +17,11 @@ support-files = [ "send_more_info.js" ]
 
 ["browser_error_messages.js"]
 
+["browser_experiment_data_sent.js"]
+support-files = [ "send_more_info.js" ]
+
 ["browser_keyboard_navigation.js"]
+skip-if = ["os == 'linux' && os_version == '24.04' && processor == 'x86_64' && tsan"] # Bug 1867132
 
 ["browser_parent_menuitems.js"]
 
@@ -24,8 +32,6 @@ support-files = [ "send_more_info.js" ]
 ["browser_report_send.js"]
 support-files = [ "send.js" ]
 
-["browser_report_site_issue_fallback.js"]
-
 ["browser_send_more_info.js"]
 support-files = [
   "send_more_info.js",
@@ -35,3 +41,9 @@ support-files = [
 ["browser_tab_key_order.js"]
 
 ["browser_tab_switch_handling.js"]
+
+["browser_webcompat.com_fallback.js"]
+support-files = [
+  "send_more_info.js",
+  "../../../../../toolkit/components/gfx/content/videotest.mp4",
+]

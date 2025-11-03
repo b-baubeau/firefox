@@ -16,8 +16,15 @@ const TEST_URL = URL_ROOT + "incremental-js-value-script.sjs";
 add_task(async function () {
   info(" ### Test reloading a Tab");
 
+  // Load "?setup" to reinitialize the sjs state if necessary.
+  const tab = await addTab(TEST_URL + "?setup");
+
+  // Now navigate to actual test URL.
+  const onLoaded = BrowserTestUtils.browserLoaded(gBrowser.selectedBrowser);
+  BrowserTestUtils.startLoadingURIString(gBrowser.selectedBrowser, TEST_URL);
+  await onLoaded;
+
   // Create a TargetCommand for a given test tab
-  const tab = await addTab(TEST_URL);
   const commands = await CommandsFactory.forTab(tab);
   const targetCommand = commands.targetCommand;
 
@@ -79,33 +86,40 @@ add_task(async function () {
   await targetCommand.startListening();
 
   // Observe the new document being reported while reloading
-  let reloadedTargets = [];
+  const reloadedTargets = [];
   await commands.resourceCommand.watchResources(
     [commands.resourceCommand.TYPES.DOCUMENT_EVENT],
     {
       onAvailable(resources) {
         for (const resource of resources) {
           if (resource.name == "dom-complete") {
-            reloadedTargets.push(resource.targetFront.isFallbackExtensionDocument);
+            reloadedTargets.push(
+              resource.targetFront.isFallbackExtensionDocument
+            );
           }
         }
       },
-      ignoreExistingResources: true
+      ignoreExistingResources: true,
     }
   );
+
+  const targets = await targetCommand.getAllTargets(targetCommand.ALL_TYPES);
+  for (const targetFront of targets) {
+    is(
+      targetFront.addonId,
+      extension.id,
+      `Target ${targetFront.actorID} has the right addonId attribute`
+    );
+  }
 
   await targetCommand.reloadTopLevelTarget();
 
   info("Wait for next dom-loading DOCUMENT_EVENT");
-  await waitFor(()=>reloadedTargets.length == 1);
+  await waitFor(() => reloadedTargets.length == 1);
 
   // We only get a new background document
   // (the fallback stays alive)
-  Assert.deepEqual(
-    reloadedTargets,
-    [false],
-    "All the targets got reloaded"
-  );
+  Assert.deepEqual(reloadedTargets, [false], "All the targets got reloaded");
 
   await commands.destroy();
 

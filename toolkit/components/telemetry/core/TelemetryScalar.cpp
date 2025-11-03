@@ -90,16 +90,14 @@ struct ScalarMarker {
   using MS = mozilla::MarkerSchema;
   static MS MarkerTypeDisplay() {
     MS schema{MS::Location::MarkerChart, MS::Location::MarkerTable};
-    schema.AddKeyLabelFormatSearchable("id", "Scalar Name",
-                                       MS::Format::UniqueString,
-                                       MS::Searchable::Searchable);
-    schema.AddKeyLabelFormatSearchable("key", "Key", MS::Format::String,
-                                       MS::Searchable::Searchable);
-    schema.AddKeyLabelFormatSearchable("scalarType", "Type",
-                                       MS::Format::UniqueString,
-                                       MS::Searchable::Searchable);
-    schema.AddKeyLabelFormatSearchable("val", "Value", MS::Format::String,
-                                       MS::Searchable::Searchable);
+    schema.AddKeyLabelFormat("id", "Scalar Name", MS::Format::UniqueString,
+                             MS::PayloadFlags::Searchable);
+    schema.AddKeyLabelFormat("key", "Key", MS::Format::String,
+                             MS::PayloadFlags::Searchable);
+    schema.AddKeyLabelFormat("scalarType", "Type", MS::Format::UniqueString,
+                             MS::PayloadFlags::Searchable);
+    schema.AddKeyLabelFormat("val", "Value", MS::Format::String,
+                             MS::PayloadFlags::Searchable);
     schema.SetTooltipLabel(
         "{marker.data.id}[{marker.data.key}] {marker.data.val}");
     schema.SetTableLabel(
@@ -932,10 +930,10 @@ typedef nsTHashMap<ProcessIDHashKey, KeyedScalarTupleArray>
 namespace {
 
 // Set to true once this global state has been initialized.
-bool gInitDone = false;
+bool gTelemetryScalarInitDone = false;
 
-bool gCanRecordBase;
-bool gCanRecordExtended;
+bool gTelemetryScalarCanRecordBase;
+bool gTelemetryScalarCanRecordExtended;
 
 // The Name -> ID cache map.
 MOZ_RUNINIT ScalarMapType gScalarNameIDMap(kScalarCount);
@@ -960,11 +958,11 @@ MOZ_RUNINIT ProcessesKeyedScalarsMapType gDynamicBuiltinKeyedScalarStorageMap;
 namespace {
 
 bool internal_CanRecordBase(const StaticMutexAutoLock& lock) {
-  return gCanRecordBase;
+  return gTelemetryScalarCanRecordBase;
 }
 
 bool internal_CanRecordExtended(const StaticMutexAutoLock& lock) {
-  return gCanRecordExtended;
+  return gTelemetryScalarCanRecordExtended;
 }
 
 /**
@@ -1078,7 +1076,7 @@ ScalarResult internal_CanRecordScalar(const StaticMutexAutoLock& lock,
  */
 nsresult internal_GetEnumByScalarName(const StaticMutexAutoLock& lock,
                                       const nsACString& aName, ScalarKey* aId) {
-  if (!gInitDone) {
+  if (!gTelemetryScalarInitDone) {
     return NS_ERROR_FAILURE;
   }
 
@@ -1382,12 +1380,10 @@ nsresult internal_ScalarSnapshotter(const StaticMutexAutoLock& aLock,
     // Iterate each available child storage.
     for (const auto& childEntry : *scalarStorage) {
       ScalarBase* scalar = childEntry.GetWeak();
-
+      const ScalarKey key{childEntry.GetKey(),
+                          aIsBuiltinDynamic || isDynamicProcess};
       // Get the informations for this scalar.
-      const BaseScalarInfo& info = internal_GetScalarInfo(
-          aLock, ScalarKey{childEntry.GetKey(),
-                           aIsBuiltinDynamic ? true : isDynamicProcess});
-
+      const BaseScalarInfo& info = internal_GetScalarInfo(aLock, key);
       // Serialize the scalar if it's in the desired dataset.
       if (IsInDataset(info.dataset, aDataset)) {
         // Get the scalar value.
@@ -1440,11 +1436,10 @@ nsresult internal_KeyedScalarSnapshotter(
 
     for (const auto& childEntry : *scalarStorage) {
       KeyedScalar* scalar = childEntry.GetWeak();
-
+      const ScalarKey key{childEntry.GetKey(),
+                          aIsBuiltinDynamic || isDynamicProcess};
       // Get the informations for this scalar.
-      const BaseScalarInfo& info = internal_GetScalarInfo(
-          aLock, ScalarKey{childEntry.GetKey(),
-                           aIsBuiltinDynamic ? true : isDynamicProcess});
+      const BaseScalarInfo& info = internal_GetScalarInfo(aLock, key);
 
       // Serialize the scalar if it's in the desired dataset.
       if (IsInDataset(info.dataset, aDataset)) {
@@ -1775,12 +1770,12 @@ static StaticMutex gTelemetryScalarsMutex MOZ_UNANNOTATED;
 void TelemetryScalar::InitializeGlobalState(bool aCanRecordBase,
                                             bool aCanRecordExtended) {
   StaticMutexAutoLock locker(gTelemetryScalarsMutex);
-  MOZ_ASSERT(!gInitDone,
+  MOZ_ASSERT(!gTelemetryScalarInitDone,
              "TelemetryScalar::InitializeGlobalState "
              "may only be called once");
 
-  gCanRecordBase = aCanRecordBase;
-  gCanRecordExtended = aCanRecordExtended;
+  gTelemetryScalarCanRecordBase = aCanRecordBase;
+  gTelemetryScalarCanRecordExtended = aCanRecordExtended;
 
   // Populate the static scalar name->id cache. Note that the scalar names are
   // statically allocated and come from the automatically generated
@@ -1805,13 +1800,13 @@ void TelemetryScalar::InitializeGlobalState(bool aCanRecordBase,
   });
   internal_RegisterScalars(locker, initialDynamicScalars);
 
-  gInitDone = true;
+  gTelemetryScalarInitDone = true;
 }
 
 void TelemetryScalar::DeInitializeGlobalState() {
   StaticMutexAutoLock locker(gTelemetryScalarsMutex);
-  gCanRecordBase = false;
-  gCanRecordExtended = false;
+  gTelemetryScalarCanRecordBase = false;
+  gTelemetryScalarCanRecordExtended = false;
   gScalarNameIDMap.Clear();
   gScalarStorageMap.Clear();
   gKeyedScalarStorageMap.Clear();
@@ -1819,17 +1814,17 @@ void TelemetryScalar::DeInitializeGlobalState() {
   gDynamicBuiltinKeyedScalarStorageMap.Clear();
   gDynamicScalarInfo = nullptr;
   gDynamicStoreNames = nullptr;
-  gInitDone = false;
+  gTelemetryScalarInitDone = false;
 }
 
 void TelemetryScalar::SetCanRecordBase(bool b) {
   StaticMutexAutoLock locker(gTelemetryScalarsMutex);
-  gCanRecordBase = b;
+  gTelemetryScalarCanRecordBase = b;
 }
 
 void TelemetryScalar::SetCanRecordExtended(bool b) {
   StaticMutexAutoLock locker(gTelemetryScalarsMutex);
-  gCanRecordExtended = b;
+  gTelemetryScalarCanRecordExtended = b;
 }
 
 /**
@@ -2595,8 +2590,7 @@ void TelemetryScalar::RecordDiscardedData(
 
 #define REPORT_DISCARDED(id, member)                                         \
   if (aDiscardedData.member) {                                               \
-    ScalarKey uniqueId =                                                     \
-        ScalarKey{static_cast<uint32_t>(ScalarID::id), false};               \
+    ScalarKey uniqueId{static_cast<uint32_t>(ScalarID::id), false};          \
     rv = internal_GetScalarByEnum(locker, uniqueId, aProcessType, &scalar);  \
     MOZ_ASSERT(NS_SUCCEEDED(rv));                                            \
     internal_profilerMarker(locker, ScalarActionType::eAdd,                  \

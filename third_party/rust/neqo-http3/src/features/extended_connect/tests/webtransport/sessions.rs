@@ -4,16 +4,14 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::mem;
-
-use neqo_common::{event::Provider, Encoder};
+use neqo_common::{event::Provider as _, header::HeadersExt as _, Encoder};
 use neqo_transport::StreamType;
 use test_fixture::now;
 
 use crate::{
     features::extended_connect::{
         tests::webtransport::{
-            default_http3_client, default_http3_server, wt_default_parameters, WtTest,
+            assert_wt, default_http3_client, default_http3_server, wt_default_parameters, WtTest,
         },
         SessionCloseReason,
     },
@@ -26,7 +24,7 @@ use crate::{
 #[test]
 fn wt_session() {
     let mut wt = WtTest::new();
-    mem::drop(wt.create_wt_session());
+    drop(wt.create_wt_session());
 }
 
 #[test]
@@ -51,7 +49,7 @@ fn wt_session_close_client() {
     wt.cancel_session_client(wt_session.stream_id());
     wt.check_session_closed_event_server(
         &wt_session,
-        &SessionCloseReason::Error(Error::HttpNoError.code()),
+        &SessionCloseReason::Error(Error::HttpNone.code()),
     );
 }
 
@@ -63,7 +61,7 @@ fn wt_session_close_server() {
     wt.cancel_session_server(&wt_session);
     wt.check_session_closed_event_client(
         wt_session.stream_id(),
-        &SessionCloseReason::Error(Error::HttpNoError.code()),
+        &SessionCloseReason::Error(Error::HttpNone.code()),
         None,
     );
 }
@@ -91,12 +89,12 @@ fn wt_session_close_server_stop_sending() {
     let wt_session = wt.create_wt_session();
 
     wt_session
-        .stream_stop_sending(Error::HttpNoError.code())
+        .stream_stop_sending(Error::HttpNone.code())
         .unwrap();
     wt.exchange_packets();
     wt.check_session_closed_event_client(
         wt_session.stream_id(),
-        &SessionCloseReason::Error(Error::HttpNoError.code()),
+        &SessionCloseReason::Error(Error::HttpNone.code()),
         None,
     );
 }
@@ -107,12 +105,12 @@ fn wt_session_close_server_reset() {
     let wt_session = wt.create_wt_session();
 
     wt_session
-        .stream_reset_send(Error::HttpNoError.code())
+        .stream_reset_send(Error::HttpNone.code())
         .unwrap();
     wt.exchange_packets();
     wt.check_session_closed_event_client(
         wt_session.stream_id(),
-        &SessionCloseReason::Error(Error::HttpNoError.code()),
+        &SessionCloseReason::Error(Error::HttpNone.code()),
         None,
     );
 }
@@ -134,14 +132,7 @@ fn wt_session_response_with_1xx() {
             headers,
         }) = event
         {
-            assert!(
-                headers
-                    .iter()
-                    .any(|h| h.name() == ":method" && h.value() == "CONNECT")
-                    && headers
-                        .iter()
-                        .any(|h| h.name() == ":protocol" && h.value() == "webtransport")
-            );
+            assert_wt(&headers);
             wt_server_session = Some(session);
         }
     }
@@ -161,14 +152,14 @@ fn wt_session_response_with_1xx() {
     let wt_session_negotiated_event = |e| {
         matches!(
             e,
-            Http3ClientEvent::WebTransport(WebTransportEvent::Session{
+            Http3ClientEvent::WebTransport(WebTransportEvent::NewSession{
                 stream_id,
                 status,
                 headers,
             }) if (
                 stream_id == wt_session_id &&
                 status == 200 &&
-                headers.contains(&Header::new(":status", "200"))
+                headers.contains_header(":status", "200")
             )
         )
     };
@@ -209,14 +200,7 @@ fn wt_session_respone_200_with_fin() {
             headers,
         }) = event
         {
-            assert!(
-                headers
-                    .iter()
-                    .any(|h| h.name() == ":method" && h.value() == "CONNECT")
-                    && headers
-                        .iter()
-                        .any(|h| h.name() == ":protocol" && h.value() == "webtransport")
-            );
+            assert_wt(&headers);
             wt_server_session = Some(session);
         }
     }
@@ -382,9 +366,7 @@ fn receive_request(server: &Http3Server) -> Option<Http3OrWebTransportStream> {
 }
 
 #[test]
-// Ignoring this test as it is panicking at wt.create_wt_stream_client
-// Issue # 1386 is created to track this
-#[ignore]
+#[ignore = "Is panicking at wt.create_wt_stream_client; see issue #1386"]
 fn wt_close_session_cannot_be_sent_at_once() {
     const BUF: &[u8] = &[0; 443];
     const ERROR_NUM: u32 = 23;

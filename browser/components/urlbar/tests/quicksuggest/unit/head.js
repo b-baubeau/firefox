@@ -6,7 +6,7 @@
 
 ChromeUtils.defineESModuleGetters(this, {
   QuickSuggest: "resource:///modules/QuickSuggest.sys.mjs",
-  SearchUtils: "resource://gre/modules/SearchUtils.sys.mjs",
+  SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
   TelemetryTestUtils: "resource://testing-common/TelemetryTestUtils.sys.mjs",
   UrlbarProviderAutofill: "resource:///modules/UrlbarProviderAutofill.sys.mjs",
   UrlbarProviderQuickSuggest:
@@ -19,7 +19,7 @@ add_setup(async function setUpQuickSuggestXpcshellTest() {
   // jumping through a bunch of hoops. Suggest's use of TelemetryEnvironment is
   // tested in browser tests, and there's no other necessary reason to wait for
   // TelemetryEnvironment initialization in xpcshell tests, so just skip it.
-  UrlbarPrefs._testSkipTelemetryEnvironmentInit = true;
+  QuickSuggest._testSkipTelemetryEnvironmentInit = true;
 });
 
 /**
@@ -40,11 +40,11 @@ add_setup(async function setUpQuickSuggestXpcshellTest() {
  *     default-branch values. These should be the default prefs for the given
  *     `migrationVersion` and will be set as defaults before migration occurs.
  *
- * @param {string} options.scenario
- *   The scenario to set at the time migration occurs.
  * @param {object} options.expectedPrefs
  *   The expected prefs after migration: `{ defaultBranch, userBranch }`
  *   Pref names should be relative to `browser.urlbar`.
+ * @param {boolean} options.shouldEnable
+ *   Whether Suggest should be enabled when migration occurs.
  * @param {object} [options.initialUserBranch]
  *   Prefs to set on the user branch before migration ocurs. Use these to
  *   simulate user actions like disabling prefs or opting in or out of the
@@ -52,8 +52,8 @@ add_setup(async function setUpQuickSuggestXpcshellTest() {
  */
 async function doMigrateTest({
   testOverrides,
-  scenario,
   expectedPrefs,
+  shouldEnable = true,
   initialUserBranch = {},
 }) {
   info(
@@ -61,7 +61,7 @@ async function doMigrateTest({
       JSON.stringify({
         testOverrides,
         initialUserBranch,
-        scenario,
+        shouldEnable,
         expectedPrefs,
       })
   );
@@ -106,9 +106,7 @@ async function doMigrateTest({
   let userBranch = Services.prefs.getBranch("browser.urlbar.");
 
   // Set initial prefs. `initialDefaultBranch` are firefox.js values, i.e.,
-  // defaults immediately after startup and before any scenario update and
-  // migration happens.
-  UrlbarPrefs._updatingFirefoxSuggestScenario = true;
+  // defaults immediately after startup, before Suggest init and migration.
   UrlbarPrefs.clear("quicksuggest.migrationVersion");
   let initialDefaultBranch = {
     "suggest.quicksuggest.nonsponsored": false,
@@ -128,19 +126,18 @@ async function doMigrateTest({
       }
     }
   }
-  UrlbarPrefs._updatingFirefoxSuggestScenario = false;
 
-  // Update the scenario and check prefs twice. The first time the migration
+  // Reinitialize Suggest and check prefs twice. The first time the migration
   // should happen, and the second time the migration should not happen and
   // all the prefs should stay the same.
   for (let i = 0; i < 2; i++) {
-    info(`Calling updateFirefoxSuggestScenario, i=${i}`);
+    info(`Reinitializing Suggest, i=${i}`);
 
-    // Do the scenario update and set `isStartup` to simulate startup.
-    await UrlbarPrefs.updateFirefoxSuggestScenario({
+    // Reinitialize Suggest.
+    await QuickSuggest._test_reinit({
       ...testOverrides,
-      scenario,
-      isStartup: true,
+      region: shouldEnable ? "US" : "XX",
+      locale: shouldEnable ? "en-US" : "xx-XX",
     });
 
     // Check expected pref values. Store expected effective values as we go so
@@ -164,7 +161,7 @@ async function doMigrateTest({
       }
 
       info(
-        `Checking expected prefs on ${branchType} branch after updating scenario`
+        `Checking expected prefs on ${branchType} branch after Suggest init`
       );
       for (let [name, value] of entries) {
         expectedEffectivePrefs[name] = value;
@@ -205,7 +202,7 @@ async function doMigrateTest({
 
     let currentVersion =
       testOverrides?.migrationVersion === undefined
-        ? UrlbarPrefs.FIREFOX_SUGGEST_MIGRATION_VERSION
+        ? QuickSuggest.MIGRATION_VERSION
         : testOverrides.migrationVersion;
     Assert.equal(
       UrlbarPrefs.get("quicksuggest.migrationVersion"),
@@ -215,7 +212,6 @@ async function doMigrateTest({
   }
 
   // Clean up.
-  UrlbarPrefs._updatingFirefoxSuggestScenario = true;
   UrlbarPrefs.clear("quicksuggest.migrationVersion");
   let userBranchNames = [
     ...Object.keys(initialUserBranch),
@@ -224,19 +220,250 @@ async function doMigrateTest({
   for (let name of userBranchNames) {
     userBranch.clearUserPref(name);
   }
-  UrlbarPrefs._updatingFirefoxSuggestScenario = false;
+}
+
+/**
+ * Does a test that dismisses a single result by triggering a command on it.
+ *
+ * @param {object} options
+ *   Options object.
+ * @param {SuggestFeature} options.feature
+ *   The feature that provides the dismissed result.
+ * @param {UrlbarResult} options.result
+ *   The result to trigger the command on.
+ * @param {string} options.command
+ *   The name of the command to trigger. It should dismiss one result.
+ * @param {Array} options.queriesForDismissals
+ *   Array of objects: `{ query, expectedResults }`
+ *   For each object, the test will perform a search with `query` as the search
+ *   string. After dismissing the result, the query shouldn't match any results.
+ *   After clearing dismissals, the query should match the results in
+ *   `expectedResults`. If `expectedResults` is omitted, `[result]` will be
+ *   used.
+ * @param {Array} options.queriesForOthers
+ *   Array of objects: `{ query, expectedResults }`
+ *   For each object, the test will perform a search with `query` as the search
+ *   string. The query should always match `expectedResults`.
+ * @param {string[]} [options.providers]
+ *   The providers to query.
+ */
+async function doDismissOneTest({
+  feature,
+  result,
+  command,
+  queriesForDismissals,
+  queriesForOthers,
+  providers = [UrlbarProviderQuickSuggest.name],
+}) {
+  await QuickSuggest.clearDismissedSuggestions();
+  await QuickSuggestTestUtils.forceSync();
+  Assert.ok(
+    !(await QuickSuggest.canClearDismissedSuggestions()),
+    "Sanity check: canClearDismissedSuggestions should return false initially"
+  );
+
+  let changedPromise = TestUtils.topicObserved(
+    "quicksuggest-dismissals-changed"
+  );
+
+  triggerCommand({
+    result,
+    command,
+    feature,
+    expectedCountsByCall: {
+      removeResult: 1,
+    },
+  });
+
+  info("Awaiting dismissals-changed promise");
+  await changedPromise;
+
+  Assert.ok(
+    await QuickSuggest.canClearDismissedSuggestions(),
+    "canClearDismissedSuggestions should return true after triggering command"
+  );
+  Assert.ok(
+    await QuickSuggest.isResultDismissed(result),
+    "The result should be dismissed"
+  );
+
+  for (let { query } of queriesForDismissals) {
+    info("Doing search for dismissed suggestions: " + JSON.stringify(query));
+    await check_results({
+      context: createContext(query, {
+        providers,
+        isPrivate: false,
+      }),
+      matches: [],
+    });
+  }
+
+  for (let { query, expectedResults } of queriesForOthers) {
+    info(
+      "Doing search for non-dismissed suggestions: " + JSON.stringify(query)
+    );
+    await check_results({
+      context: createContext(query, {
+        providers,
+        isPrivate: false,
+      }),
+      matches: expectedResults,
+    });
+  }
+
+  let clearedPromise = TestUtils.topicObserved(
+    "quicksuggest-dismissals-cleared"
+  );
+
+  info("Clearing dismissals");
+  await QuickSuggest.clearDismissedSuggestions();
+
+  // It's not necessary to await this -- awaiting `clearDismissedSuggestions()`
+  // is sufficient -- but we do it to make sure the notification is sent.
+  info("Awaiting dismissals-cleared promise");
+  await clearedPromise;
+
+  Assert.ok(
+    !(await QuickSuggest.canClearDismissedSuggestions()),
+    "canClearDismissedSuggestions should return false after clearing dismissals"
+  );
+
+  for (let { query, expectedResults = [result] } of queriesForDismissals) {
+    info("Doing search after clearing dismissals: " + JSON.stringify(query));
+    await check_results({
+      context: createContext(query, {
+        providers,
+        isPrivate: false,
+      }),
+      matches: expectedResults,
+    });
+  }
+}
+
+/**
+ * Does a test that dismisses a suggestion type (i.e., all suggestions of a
+ * certain type) by triggering a command on a result.
+ *
+ * @param {object} options
+ *   Options object.
+ * @param {SuggestFeature} options.feature
+ *   The feature that provides the suggestion type.
+ * @param {UrlbarResult} options.result
+ *   The result to trigger the command on.
+ * @param {string} options.command
+ *   The name of the command to trigger. It should dismiss all results of a
+ *   suggestion type.
+ * @param {string} options.pref
+ *   The name of the user-controlled pref (relative to `browser.urlbar.`) that
+ *   controls the suggestion type. Should be included in
+ *   `feature.primaryUserControlledPreferences`.
+ * @param {Array} options.queries
+ *   Array of objects: `{ query, expectedResults }`
+ *   For each object, the test will perform a search with `query` as the search
+ *   string. After dismissing the suggestion type, the query shouldn't match any
+ *   results. After clearing dismissals, the query should match the results in
+ *   `expectedResults`. If `expectedResults` is omitted, `[result]` will be
+ *   used.
+ * @param {string[]} [options.providers]
+ *   The providers to query.
+ */
+async function doDismissAllTest({
+  feature,
+  result,
+  command,
+  pref,
+  queries,
+  providers = [UrlbarProviderQuickSuggest.name],
+}) {
+  await QuickSuggest.clearDismissedSuggestions();
+  await QuickSuggestTestUtils.forceSync();
+  Assert.ok(
+    !(await QuickSuggest.canClearDismissedSuggestions()),
+    "Sanity check: canClearDismissedSuggestions should return false initially"
+  );
+
+  let changedPromise = TestUtils.topicObserved(
+    "quicksuggest-dismissals-changed"
+  );
+
+  triggerCommand({
+    result,
+    command,
+    feature,
+    expectedCountsByCall: {
+      removeResult: 1,
+    },
+  });
+
+  info("Awaiting dismissals-changed promise");
+  await changedPromise;
+
+  Assert.ok(
+    await QuickSuggest.canClearDismissedSuggestions(),
+    "canClearDismissedSuggestions should return true after triggering command"
+  );
+  Assert.ok(
+    !UrlbarPrefs.get(pref),
+    "Pref should be false after triggering command: " + pref
+  );
+
+  for (let { query } of queries) {
+    info("Doing search after triggering command: " + JSON.stringify(query));
+    await check_results({
+      context: createContext(query, {
+        providers,
+        isPrivate: false,
+      }),
+      matches: [],
+    });
+  }
+
+  let clearedPromise = TestUtils.topicObserved(
+    "quicksuggest-dismissals-cleared"
+  );
+
+  info("Clearing dismissals");
+  await QuickSuggest.clearDismissedSuggestions();
+
+  // It's not necessary to await this -- awaiting `clearDismissedSuggestions()`
+  // is sufficient -- but we do it to make sure the notification is sent.
+  info("Awaiting dismissals-cleared promise");
+  await clearedPromise;
+
+  Assert.ok(
+    !(await QuickSuggest.canClearDismissedSuggestions()),
+    "canClearDismissedSuggestions should return false after clearing dismissals"
+  );
+  Assert.ok(
+    UrlbarPrefs.get(pref),
+    "Pref should be true after clearing it: " + pref
+  );
+
+  // Clearing the pref will trigger a sync, so wait for it.
+  await QuickSuggestTestUtils.forceSync();
+
+  for (let { query, expectedResults = [result] } of queries) {
+    info("Doing search after clearing dismissals: " + JSON.stringify(query));
+    await check_results({
+      context: createContext(query, {
+        providers,
+        isPrivate: false,
+      }),
+      matches: expectedResults,
+    });
+  }
 }
 
 /**
  * Does some "show less frequently" tests where the cap is set in remote
  * settings and Nimbus. See `doOneShowLessFrequentlyTest()`. This function
- * assumes the matching behavior implemented by the given `BaseFeature` is based
- * on matching prefixes of the given keyword starting at the first word. It
- * also assumes the `BaseFeature` provides suggestions in remote settings.
+ * assumes the matching behavior implemented by the given `SuggestFeature` is
+ * based on matching prefixes of the given keyword starting at the first word.
+ * It also assumes the `SuggestFeature` provides suggestions in remote settings.
  *
  * @param {object} options
  *   Options object.
- * @param {BaseFeature} options.feature
+ * @param {SuggestFeature} options.feature
  *   The feature that provides the suggestion matched by the searches.
  * @param {*} options.expectedResult
  *   The expected result that should be matched, for searches that are expected
@@ -352,7 +579,7 @@ async function doShowLessFrequentlyTests({
  *
  * @param {object} options
  *   Options object.
- * @param {BaseFeature} options.feature
+ * @param {SuggestFeature} options.feature
  *   The feature that provides the suggestion matched by the searches.
  * @param {*} options.expectedResult
  *   The expected result that should be matched, for searches that are expected
@@ -392,11 +619,11 @@ async function doOneShowLessFrequentlyTest({
   nimbus = {},
 }) {
   // Disable Merino so we trigger only remote settings suggestions. The
-  // `BaseFeature` is expected to add remote settings suggestions using keywords
-  // start starting with the first word in each full keyword, but the mock
-  // Merino server will always return whatever suggestion it's told to return
-  // regardless of the search string. That means Merino will return a suggestion
-  // for a keyword that's smaller than the first full word.
+  // `SuggestFeature` is expected to add remote settings suggestions using
+  // keywords start starting with the first word in each full keyword, but the
+  // mock Merino server will always return whatever suggestion it's told to
+  // return regardless of the search string. That means Merino will return a
+  // suggestion for a keyword that's smaller than the first full word.
   UrlbarPrefs.set("quicksuggest.dataCollection.enabled", false);
 
   // Set Nimbus variables and RS config.
@@ -529,4 +756,81 @@ async function doRustProvidersTests({ searchString, tests }) {
     }
     await QuickSuggestTestUtils.forceSync();
   }
+}
+
+/**
+ * Simulates performing a command for a feature by calling its `onEngagement()`.
+ *
+ * @param {object} options
+ *   Options object.
+ * @param {SuggestFeature} options.feature
+ *   The feature whose command will be triggered.
+ * @param {string} options.command
+ *   The name of the command to trigger.
+ * @param {UrlbarResult} options.result
+ *   The result that the command will act on.
+ * @param {string} options.searchString
+ *   The search string to pass to `onEngagement()`.
+ * @param {object} options.expectedCountsByCall
+ *   If non-null, this should map controller and view method names to the number
+ *   of times they should be called in response to the command.
+ * @returns {Map}
+ *   A map from names of methods on the controller and view to the number of
+ *   times they were called.
+ */
+function triggerCommand({
+  feature,
+  command,
+  result,
+  searchString = "",
+  expectedCountsByCall = null,
+}) {
+  info(`Calling ${feature.name}.onEngagement() to trigger command: ${command}`);
+
+  let countsByCall = new Map();
+  let addCall = name => {
+    if (!countsByCall.has(name)) {
+      countsByCall.set(name, 0);
+    }
+    countsByCall.set(name, countsByCall.get(name) + 1);
+  };
+
+  feature.onEngagement(
+    // query context
+    {},
+    // controller
+    {
+      removeResult() {
+        addCall("removeResult");
+      },
+      input: {
+        startQuery() {
+          addCall("startQuery");
+        },
+      },
+      view: {
+        acknowledgeFeedback() {
+          addCall("acknowledgeFeedback");
+        },
+        invalidateResultMenuCommands() {
+          addCall("invalidateResultMenuCommands");
+        },
+      },
+    },
+    // details
+    { result, selType: command },
+    searchString
+  );
+
+  if (expectedCountsByCall) {
+    for (let [name, expectedCount] of Object.entries(expectedCountsByCall)) {
+      Assert.equal(
+        countsByCall.get(name) ?? 0,
+        expectedCount,
+        "Function should have been called the expected number of times: " + name
+      );
+    }
+  }
+
+  return countsByCall;
 }

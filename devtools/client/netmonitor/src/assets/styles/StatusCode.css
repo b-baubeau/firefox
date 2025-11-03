@@ -20,6 +20,7 @@
   :root[forced-colors-active] &[data-code] {
     border: 1px solid currentColor;
     background: transparent;
+    color: CanvasText;
   }
 }
 
@@ -31,8 +32,11 @@
   background-color: var(--status-code-color-2xx);
 }
 
+/* 3xx are redirect http status, "cached" status code requests are read from
+   local cache (in a sense redirected to local cache) */
+.status-code[data-status-code="cached"],
 .status-code[data-code^="3"] {
-  background-color: var(--status-code-color-3xx);
+  background-color: var(--status-code-color-redirect-or-cache);
 }
 
 .status-code[data-code^="4"] {
@@ -52,7 +56,7 @@
   background-color: var(--status-code-color-5xx);
 }
 
-.status-code:not([data-code^="3"], .status-code-blocked) {
+.status-code:not([data-status-code="cached"], [data-code^="3"], .status-code-blocked) {
   color: var(--theme-body-background);
 }
 
@@ -67,7 +71,6 @@
   -moz-context-properties: fill;
   fill: currentColor;
 }
-
 
 /* Status codes for the headers side panel */
 

@@ -4,9 +4,7 @@
 
 package org.mozilla.fenix.ext
 
-import android.graphics.Insets
 import android.graphics.Rect
-import android.os.Build
 import android.util.DisplayMetrics
 import android.view.View
 import android.view.WindowInsets
@@ -25,15 +23,12 @@ import mozilla.components.support.ktx.android.util.dpToPx
 import mozilla.components.support.test.robolectric.testContext
 import mozilla.components.support.utils.ext.bottom
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.mozilla.fenix.R
-import org.mozilla.fenix.helpers.FenixRobolectricTestRunner
-import org.robolectric.annotation.Config
+import org.robolectric.RobolectricTestRunner
 
-@RunWith(FenixRobolectricTestRunner::class)
+@RunWith(RobolectricTestRunner::class)
 class ViewTest {
 
     @MockK private lateinit var view: View
@@ -88,12 +83,6 @@ class ViewTest {
         verify { parent.touchDelegate = null }
     }
 
-    @Config(sdk = [Build.VERSION_CODES.LOLLIPOP, Build.VERSION_CODES.LOLLIPOP_MR1])
-    @Test
-    fun `getWindowInsets returns null below API 23`() {
-        assertEquals(null, view.getWindowInsets())
-    }
-
     @Test
     fun `getWindowInsets returns null when the system insets don't exist`() {
         every { view.rootWindowInsets } returns null
@@ -108,15 +97,6 @@ class ViewTest {
         assertEquals(WindowInsetsCompat.toWindowInsetsCompat(rootInsets), view.getWindowInsets())
     }
 
-    @Config(sdk = [Build.VERSION_CODES.LOLLIPOP, Build.VERSION_CODES.LOLLIPOP_MR1])
-    @Test
-    fun `getKeyboardHeight accounts for status bar below API 23`() {
-        every { view.getWindowVisibleDisplayFrame() } returns Rect(0, 50, 1000, 500)
-        every { view.rootView.height } returns 1000
-
-        assertEquals(500, view.getKeyboardHeight())
-    }
-
     @Test
     fun `getKeyboardHeight accounts for status bar and navigation bar`() {
         val windowInsetsCompat: WindowInsetsCompat = mockk()
@@ -127,27 +107,6 @@ class ViewTest {
         every { windowInsetsCompat.bottom() } returns 50
 
         assertEquals(450, view.getKeyboardHeight())
-    }
-
-    @Config(sdk = [Build.VERSION_CODES.LOLLIPOP, Build.VERSION_CODES.LOLLIPOP_MR1])
-    @Test
-    fun `isKeyboardVisible returns false when the keyboard height is less than or equal to the minimum threshold`() {
-        val threshold = testContext.resources.getDimensionPixelSize(R.dimen.minimum_keyboard_height)
-
-        every { view.getKeyboardHeight() } returns threshold - 1
-        assertEquals(false, view.isKeyboardVisible())
-
-        every { view.getKeyboardHeight() } returns threshold
-        assertEquals(false, view.isKeyboardVisible())
-    }
-
-    @Config(sdk = [Build.VERSION_CODES.LOLLIPOP, Build.VERSION_CODES.LOLLIPOP_MR1])
-    @Test
-    fun `isKeyboardVisible returns true when the keyboard height is greater than the minimum threshold`() {
-        val threshold = testContext.resources.getDimensionPixelSize(R.dimen.minimum_keyboard_height)
-        every { view.getKeyboardHeight() } returns threshold + 1
-
-        assertEquals(true, view.isKeyboardVisible())
     }
 
     @Test
@@ -200,42 +159,5 @@ class ViewTest {
         every { view.rootWindowInsets } returns null
 
         assertEquals(keyboardHeight, view.getKeyboardHeight())
-    }
-
-    @Config(sdk = [Build.VERSION_CODES.R, Build.VERSION_CODES.TIRAMISU])
-    @Test
-    fun `GIVEN Android 11 and up WHEN system gesture insets are requested THEN query and return the correct values`() {
-        val rootInsets: WindowInsets = mockk(relaxed = true)
-        val gestureInsets = Insets.of(10, 20, 30, 40)
-        every { rootInsets.getInsets(WindowInsetsCompat.Type.systemGestures()) } returns gestureInsets
-        every { view.rootWindowInsets } returns rootInsets
-
-        val result = view.systemGesturesInsets
-
-        assertEquals(gestureInsets, result)
-    }
-
-    @Suppress("DEPRECATION")
-    @Config(sdk = [Build.VERSION_CODES.Q])
-    @Test
-    fun `GIVEN Android 10 WHEN system gesture insets are requested THEN query and return the correct values`() {
-        val rootInsets: WindowInsets = mockk(relaxed = true)
-        val gestureInsets = Insets.of(11, 22, 33, 44)
-        every { rootInsets.systemGestureInsets } returns gestureInsets
-        every { view.rootWindowInsets } returns rootInsets
-
-        val result = view.systemGesturesInsets
-
-        assertEquals(gestureInsets, result)
-    }
-
-    @Config(sdk = [Build.VERSION_CODES.LOLLIPOP, Build.VERSION_CODES.P])
-    @Test
-    fun `GIVEN Android 9 and lower WHEN system gesture insets are requested THEN return null`() {
-        val result = view.systemGesturesInsets
-
-        assertNull(result)
-        // There's also an implicit assertion that there is no interaction with rootViewInsets
-        // which would otherwise throw an exception leading to a test failure.
     }
 }

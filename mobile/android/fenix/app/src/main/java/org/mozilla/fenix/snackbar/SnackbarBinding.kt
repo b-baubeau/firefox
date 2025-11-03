@@ -5,7 +5,9 @@
 package org.mozilla.fenix.snackbar
 
 import android.content.Context
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.navigation.NavController
+import com.google.android.material.snackbar.BaseTransientBottomBar.LENGTH_INDEFINITE
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.DelicateCoroutinesApi
@@ -18,18 +20,26 @@ import kotlinx.coroutines.launch
 import mozilla.components.browser.state.selector.findCustomTabOrSelectedTab
 import mozilla.components.browser.state.store.BrowserStore
 import mozilla.components.feature.accounts.push.SendTabUseCases
+import mozilla.components.feature.downloads.AbstractFetchDownloadService
+import mozilla.components.feature.tabs.TabsUseCases
 import mozilla.components.lib.state.helpers.AbstractBinding
 import mozilla.components.ui.widgets.SnackbarDelegate
+import org.mozilla.fenix.GleanMetrics.SentFromFirefox
 import org.mozilla.fenix.R
+import org.mozilla.fenix.bookmarks.friendlyRootTitle
 import org.mozilla.fenix.browser.BrowserFragmentDirections
 import org.mozilla.fenix.components.AppStore
+import org.mozilla.fenix.components.appstate.AppAction
 import org.mozilla.fenix.components.appstate.AppAction.ShareAction
 import org.mozilla.fenix.components.appstate.AppAction.SnackbarAction
 import org.mozilla.fenix.components.appstate.AppState
 import org.mozilla.fenix.components.appstate.snackbar.SnackbarState
+import org.mozilla.fenix.downloads.getCannotOpenFileErrorMessage
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.ext.navigateWithBreadcrumb
-import org.mozilla.fenix.library.bookmarks.friendlyRootTitle
+import org.mozilla.fenix.ext.settings
+import org.mozilla.fenix.ext.tabClosedUndoMessage
+import org.mozilla.fenix.utils.getSnackbarTimeout
 
 /**
  * A binding for observing the [SnackbarState] in the [AppStore] and displaying the snackbar.
@@ -39,6 +49,7 @@ import org.mozilla.fenix.library.bookmarks.friendlyRootTitle
  * @param appStore The [AppStore] used to observe the [SnackbarState].
  * @param snackbarDelegate The [SnackbarDelegate] used to display a snackbar.
  * @param navController [NavController] used for navigation.
+ * @param tabsUseCases [TabsUseCases] used to manage tabs.
  * @param sendTabUseCases [SendTabUseCases] used to send tabs to other devices.
  * @param customTabSessionId Optional custom tab session ID if navigating from a custom tab or null
  * if the selected session should be used.
@@ -52,6 +63,7 @@ class SnackbarBinding(
     private val appStore: AppStore,
     private val snackbarDelegate: FenixSnackbarDelegate,
     private val navController: NavController,
+    private val tabsUseCases: TabsUseCases,
     private val sendTabUseCases: SendTabUseCases?,
     private val customTabSessionId: String?,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -70,6 +82,15 @@ class SnackbarBinding(
                         showBookmarkAddedSnackbarFor(state)
                     }
 
+                    is SnackbarState.ReportSent -> {
+                        snackbarDelegate.show(
+                            text = R.string.crash_reporting_snack_bar_message,
+                            duration = Snackbar.LENGTH_SHORT,
+                        )
+
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
                     is SnackbarState.BookmarkDeleted -> {
                         snackbarDelegate.show(
                             text = context.getString(R.string.bookmark_deletion_snackbar_message, state.title),
@@ -82,14 +103,6 @@ class SnackbarBinding(
                     is SnackbarState.ShortcutAdded -> {
                         snackbarDelegate.show(
                             text = R.string.snackbar_added_to_shortcuts,
-                            duration = Snackbar.LENGTH_LONG,
-                        )
-                        appStore.dispatch(SnackbarAction.SnackbarShown)
-                    }
-
-                    is SnackbarState.ShortcutRemoved -> {
-                        snackbarDelegate.show(
-                            text = R.string.snackbar_top_site_removed,
                             duration = Snackbar.LENGTH_LONG,
                         )
                         appStore.dispatch(SnackbarAction.SnackbarShown)
@@ -140,10 +153,35 @@ class SnackbarBinding(
                         appStore.dispatch(SnackbarAction.SnackbarShown)
                     }
 
+                    is SnackbarState.ShareToWhatsApp -> {
+                        snackbarDelegate.show(
+                            text = R.string.link_shared_snackbar_message,
+                            duration = Snackbar.LENGTH_LONG,
+                            action = R.string.link_shared_snackbar_action,
+                        ) {
+                            SentFromFirefox.snackbarClicked.record()
+                            // Navigating twice ensures the correct behavior when opening the link
+                            // sharing settings screen. The first navigation scrolls to the link
+                            // sharing section in the settings screen. The second navigation opens
+                            // the dedicated link sharing settings screen.
+                            navController.navigate(
+                                BrowserFragmentDirections.actionBrowserFragmentToSettingsFragment(
+                                    preferenceToScrollTo = context.getString(R.string.pref_key_link_sharing),
+                                ),
+                            )
+                            navController.navigate(
+                                BrowserFragmentDirections.actionGlobalLinkSharingFragment(),
+                            )
+                        }
+
+                        context.settings().linkSharingSettingsSnackbarShown = true
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
                     is SnackbarState.SharedTabsSuccessfully -> {
                         snackbarDelegate.show(
                             text = when (state.tabs.size) {
-                                1 -> R.string.sync_sent_tab_snackbar
+                                1 -> R.string.sync_sent_tab_snackbar_2
                                 else -> R.string.sync_sent_tabs_snackbar
                             },
                             duration = Snackbar.LENGTH_SHORT,
@@ -202,7 +240,101 @@ class SnackbarBinding(
                         appStore.dispatch(SnackbarAction.SnackbarShown)
                     }
 
-                    SnackbarState.None -> Unit
+                    SnackbarState.WebCompatReportSent -> {
+                        snackbarDelegate.show(
+                            text = context.getString(R.string.webcompat_reporter_success_snackbar_text_2),
+                            duration = context.getSnackbarTimeout().value.toInt(),
+                            listener = { snackbarDelegate.dismiss() },
+                        )
+
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
+                    is SnackbarState.CurrentTabClosed -> {
+                        snackbarDelegate.show(
+                            text = context.tabClosedUndoMessage(state.isPrivate),
+                            action = context.getString(R.string.snackbar_deleted_undo),
+                        ) {
+                            tabsUseCases.undo()
+                        }
+
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
+                    is SnackbarState.DownloadInProgress -> {
+                        snackbarDelegate.show(
+                            text = context.getString(R.string.download_in_progress_snackbar),
+                            duration = context.getSnackbarTimeout(hasAction = true).value.toInt(),
+                            action = context.getString(R.string.download_in_progress_snackbar_action_details),
+                        ) {
+                            navController.navigate(
+                                BrowserFragmentDirections.actionGlobalDownloadsFragment(),
+                            )
+                        }
+
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
+                    is SnackbarState.DownloadFailed -> {
+                        snackbarDelegate.show(
+                            text = context.getString(R.string.download_item_status_failed),
+                            subText = state.fileName,
+                            subTextOverflow = TextOverflow.MiddleEllipsis,
+                            duration = LENGTH_INDEFINITE,
+                            action = context.getString(R.string.download_failed_snackbar_action_details),
+                            withDismissAction = true,
+                        ) {
+                            navController.navigate(
+                                BrowserFragmentDirections.actionGlobalDownloadsFragment(),
+                            )
+                        }
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
+                    is SnackbarState.DownloadCompleted -> {
+                        snackbarDelegate.show(
+                            text = context.getString(R.string.download_completed_snackbar),
+                            subText = state.downloadState.fileName,
+                            subTextOverflow = TextOverflow.MiddleEllipsis,
+                            duration = context.getSnackbarTimeout(hasAction = true).value.toInt(),
+                            action = context.getString(R.string.download_completed_snackbar_action_open),
+                        ) {
+                            val fileWasOpened = AbstractFetchDownloadService.openFile(
+                                applicationContext = context.applicationContext,
+                                packageName = context.applicationContext.packageName,
+                                downloadFileName = state.downloadState.fileName,
+                                downloadFilePath = state.downloadState.filePath,
+                                downloadContentType = state.downloadState.contentType,
+                            )
+
+                            if (!fileWasOpened) {
+                                appStore.dispatch(
+                                    AppAction.DownloadAction.CannotOpenFile(state.downloadState),
+                                )
+                            }
+                        }
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
+                    is SnackbarState.CannotOpenFileError -> {
+                        snackbarDelegate.show(
+                            text = getCannotOpenFileErrorMessage(
+                                context,
+                                state.downloadState.filePath,
+                            ),
+                            duration = context.getSnackbarTimeout(hasAction = false).value.toInt(),
+                        )
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
+                    is SnackbarState.URLCopiedToClipboard -> {
+                        snackbarDelegate.show(
+                            text = context.getString(R.string.browser_toolbar_url_copied_to_clipboard_snackbar),
+                        )
+                        appStore.dispatch(SnackbarAction.SnackbarShown)
+                    }
+
+                    is SnackbarState.None -> Unit
                 }
             }
     }

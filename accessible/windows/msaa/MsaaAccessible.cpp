@@ -14,7 +14,6 @@
 #include "mozilla/a11y/AccessibleWrap.h"
 #include "mozilla/a11y/Compatibility.h"
 #include "mozilla/a11y/DocAccessibleParent.h"
-#include "mozilla/StaticPrefs_accessibility.h"
 #include "MsaaAccessible.h"
 #include "MsaaDocAccessible.h"
 #include "MsaaRootAccessible.h"
@@ -24,7 +23,6 @@
 #include "nsWinUtils.h"
 #include "Relation.h"
 #include "sdnAccessible.h"
-#include "sdnTextAccessible.h"
 #include "HyperTextAccessible-inl.h"
 #include "ServiceProvider.h"
 #include "ARIAMap.h"
@@ -134,16 +132,6 @@ int32_t MsaaAccessible::GetChildIDFor(Accessible* aAccessible) {
   doc->AddID(*id, aAccessible);
 
   return *id;
-}
-
-/* static */
-void MsaaAccessible::AssignChildIDTo(NotNull<sdnAccessible*> aSdnAcc) {
-  aSdnAcc->SetUniqueID(sIDGen.GetID());
-}
-
-/* static */
-void MsaaAccessible::ReleaseChildID(NotNull<sdnAccessible*> aSdnAcc) {
-  sIDGen.ReleaseID(aSdnAcc);
 }
 
 HWND MsaaAccessible::GetHWNDFor(Accessible* aAccessible) {
@@ -529,7 +517,7 @@ MsaaAccessible::QueryInterface(REFIID iid, void** ppv) {
     if (SUCCEEDED(hr)) {
       return hr;
     }
-    if (StaticPrefs::accessibility_uia_enable()) {
+    if (Compatibility::IsUiaEnabled()) {
       hr = uiaRawElmProvider::QueryInterface(iid, ppv);
       if (SUCCEEDED(hr)) {
         return hr;
@@ -544,9 +532,8 @@ MsaaAccessible::QueryInterface(REFIID iid, void** ppv) {
   // For interfaces below this point, we have to query the Accessible to
   // determine if they are available.
   if (!mAcc) {
-    // mscom::Interceptor (and maybe other callers) expects either S_OK or
-    // E_NOINTERFACE, so don't return CO_E_OBJNOTCONNECTED like we normally
-    // would for a dead object.
+    // Some callers expect either S_OK or E_NOINTERFACE, so don't return
+    // CO_E_OBJNOTCONNECTED like we normally would for a dead object.
     return E_NOINTERFACE;
   }
   AccessibleWrap* localAcc = LocalAcc();
@@ -562,10 +549,6 @@ MsaaAccessible::QueryInterface(REFIID iid, void** ppv) {
     }
 
     *ppv = static_cast<ISimpleDOMNode*>(new sdnAccessible(WrapNotNull(this)));
-  } else if (iid == IID_ISimpleDOMText && localAcc && localAcc->IsTextLeaf()) {
-    *ppv = static_cast<ISimpleDOMText*>(new sdnTextAccessible(this));
-    static_cast<IUnknown*>(*ppv)->AddRef();
-    return S_OK;
   }
 
   if (!*ppv && localAcc) {
@@ -618,12 +601,12 @@ MsaaAccessible::get_accChildCount(long __RPC_FAR* pcountChildren) {
 
   if ((Compatibility::A11ySuppressionReasons() &
        SuppressionReasons::Clipboard) &&
-      mAcc->IsRoot()) {
+      mAcc->IsDoc()) {
     // Bug 1798098: Windows Suggested Actions (introduced in Windows 11 22H2)
-    // might walk the entire a11y tree using UIA whenever anything is copied
-    // to the clipboard. This causes an unacceptable hang, particularly when
-    // the cache is disabled. We prevent this tree walk by returning a 0 child
-    // count for the root window, from which Windows might walk.
+    // might walk the entire a11y tree using UIA whenever anything is copied to
+    // the clipboard. This causes an unacceptable hang. We prevent this tree
+    // walk by returning a 0 child count for documents, from which Windows might
+    // walk.
     return S_OK;
   }
 
@@ -881,15 +864,18 @@ MsaaAccessible::get_accKeyboardShortcut(
                                                pszKeyboardShortcut);
   }
 
-  KeyBinding keyBinding = mAcc->AccessKey();
-  if (keyBinding.IsEmpty()) {
-    if (LocalAccessible* localAcc = mAcc->AsLocal()) {
-      keyBinding = localAcc->KeyboardShortcut();
-    }
-  }
-
   nsAutoString shortcut;
-  keyBinding.ToString(shortcut);
+
+  if (!mAcc->GetStringARIAAttr(nsGkAtoms::aria_keyshortcuts, shortcut)) {
+    KeyBinding keyBinding = mAcc->AccessKey();
+    if (keyBinding.IsEmpty()) {
+      if (LocalAccessible* localAcc = mAcc->AsLocal()) {
+        keyBinding = localAcc->KeyboardShortcut();
+      }
+    }
+
+    keyBinding.ToString(shortcut);
+  }
 
   *pszKeyboardShortcut = ::SysAllocStringLen(shortcut.get(), shortcut.Length());
   return *pszKeyboardShortcut ? S_OK : E_OUTOFMEMORY;

@@ -154,10 +154,8 @@ class LIRGeneratorShared {
   inline LAllocation useAnyOrInt32Constant(MDefinition* mir);
 
   // Like useRegisterOrInt32Constant, but uses a constant only if
-  // |int32val * Scalar::byteSize(type) + offsetAdjustment| doesn't overflow
-  // int32.
-  LAllocation useRegisterOrIndexConstant(MDefinition* mir, Scalar::Type type,
-                                         int32_t offsetAdjustment = 0);
+  // |int32val * Scalar::byteSize(type)| doesn't overflow int32.
+  LAllocation useRegisterOrIndexConstant(MDefinition* mir, Scalar::Type type);
 
   inline LUse useRegisterForTypedLoad(MDefinition* mir, MIRType type);
 
@@ -276,6 +274,14 @@ class LIRGeneratorShared {
   inline LInt64Allocation useInt64RegisterAtStart(MDefinition* mir);
   inline LInt64Allocation useInt64RegisterOrConstantAtStart(MDefinition* mir);
   inline LInt64Allocation useInt64OrConstantAtStart(MDefinition* mir);
+
+#ifdef JS_NUNBOX32
+  // Returns a non-int64 allocation for an Int64-typed instruction.
+  inline LUse useLowWord(MDefinition* mir, LUse policy);
+  inline LUse useLowWordRegister(MDefinition* mir);
+  inline LUse useLowWordRegisterAtStart(MDefinition* mir);
+  inline LUse useLowWordFixed(MDefinition* mir, Register reg);
+#endif
 
   // Rather than defining a new virtual register, sets |ins| to have the same
   // virtual register as |as|.

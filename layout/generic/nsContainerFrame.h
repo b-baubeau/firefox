@@ -9,12 +9,12 @@
 #ifndef nsContainerFrame_h___
 #define nsContainerFrame_h___
 
-#include "mozilla/Attributes.h"
 #include "LayoutConstants.h"
-#include "nsISelectionDisplay.h"
-#include "nsSplittableFrame.h"
+#include "mozilla/Attributes.h"
 #include "nsFrameList.h"
+#include "nsISelectionDisplay.h"
 #include "nsLineBox.h"
+#include "nsSplittableFrame.h"
 #include "nsTHashSet.h"
 
 class nsOverflowContinuationTracker;
@@ -70,7 +70,8 @@ class nsContainerFrame : public nsSplittableFrame {
                             const char* aPrefix = "") const override;
   void ListChildLists(FILE* aOut, const char* aPrefix, ListFlags aFlags,
                       ChildListIDs aSkippedListIDs) const;
-  virtual void ExtraContainerFrameInfo(nsACString& aTo) const;
+  virtual void ExtraContainerFrameInfo(nsACString& aTo,
+                                       bool aListOnlyDeterministic) const;
 #endif
 
   // nsContainerFrame methods
@@ -851,7 +852,7 @@ class nsContainerFrame : public nsSplittableFrame {
 
   // Helper used by Progress and Meter frames. Returns true if the bar should
   // be rendered vertically, based on writing-mode and -moz-orient properties.
-  bool ResolvedOrientationIsVertical();
+  bool ResolvedOrientationIsVertical() const;
 
   /**
    * Calculate the used values for 'width' and 'height' for a replaced element.
@@ -907,6 +908,13 @@ class nsContainerFrame : public nsSplittableFrame {
   void DisplaySelectionOverlay(
       nsDisplayListBuilder* aBuilder, nsDisplayList* aList,
       uint16_t aContentType = nsISelectionDisplay::DISPLAY_FRAMES);
+
+  /**
+   * Helper for ruby frames that want to accumulate the max ascent/descent of
+   * their children.
+   */
+  mozilla::RubyMetrics RubyMetricsIncludingChildren(
+      float aRubyMetricsFactor) const;
 
   // ==========================================================================
 

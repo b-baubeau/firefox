@@ -259,6 +259,10 @@ class TextEditor final : public EditorBase,
     }
   }
 
+  /**
+   * Return the `Text` node in the anonymous <div>.  Note that the anonymous
+   * <div> can have only one `Text` for the storage of the value of this editor.
+   */
   dom::Text* GetTextNode() {
     MOZ_DIAGNOSTIC_ASSERT(GetRoot());
     MOZ_DIAGNOSTIC_ASSERT(GetRoot()->GetFirstChild());
@@ -460,9 +464,8 @@ class TextEditor final : public EditorBase,
   void HandleNewLinesInStringForSingleLineEditor(nsString& aString) const;
 
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<EditActionResult, nsresult>
-  HandleInsertText(EditSubAction aEditSubAction,
-                   const nsAString& aInsertionString,
-                   SelectionHandling aSelectionHandling) final;
+  HandleInsertText(const nsAString& aInsertionString,
+                   InsertTextFor aPurpose) final;
 
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult InsertDroppedDataTransferAsAction(
       AutoEditActionDataSetter& aEditActionData, DataTransfer& aDataTransfer,
@@ -608,7 +611,7 @@ class TextEditor final : public EditorBase,
 
   int32_t mMaxTextLength = -1;
 
-  friend class AutoRangeArray;  // FindBetterInsertionPoint
+  friend class AutoClonedSelectionRangeArray;  // FindBetterInsertionPoint
   friend class DeleteNodeTransaction;
   friend class EditorBase;
   friend class InsertNodeTransaction;

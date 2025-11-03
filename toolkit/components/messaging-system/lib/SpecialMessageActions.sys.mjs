@@ -10,20 +10,25 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
   // eslint-disable-next-line mozilla/no-browser-refs-in-toolkit
-  CustomizableUI: "resource:///modules/CustomizableUI.sys.mjs",
+  CustomizableUI:
+    "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
+  ExperimentAPI: "resource://nimbus/ExperimentAPI.sys.mjs",
   FxAccounts: "resource://gre/modules/FxAccounts.sys.mjs",
+  GenAI: "resource:///modules/GenAI.sys.mjs",
   MigrationUtils: "resource:///modules/MigrationUtils.sys.mjs",
   PlacesTransactions: "resource://gre/modules/PlacesTransactions.sys.mjs",
   // eslint-disable-next-line mozilla/no-browser-refs-in-toolkit
-  PlacesUIUtils: "resource:///modules/PlacesUIUtils.sys.mjs",
+  PlacesUIUtils: "moz-src:///browser/components/places/PlacesUIUtils.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
   // eslint-disable-next-line mozilla/no-browser-refs-in-toolkit
   SelectableProfileService:
     "resource:///modules/profiles/SelectableProfileService.sys.mjs",
   // eslint-disable-next-line mozilla/no-browser-refs-in-toolkit
   Spotlight: "resource:///modules/asrouter/Spotlight.sys.mjs",
+  // eslint-disable-next-line mozilla/no-browser-refs-in-toolkit
+  TaskbarTabs: "resource:///modules/taskbartabs/TaskbarTabs.sys.mjs",
   UIState: "resource://services-sync/UIState.sys.mjs",
-  UITour: "resource:///modules/UITour.sys.mjs",
+  UITour: "moz-src:///browser/components/uitour/UITour.sys.mjs",
 });
 
 export const SpecialMessageActions = {
@@ -163,7 +168,6 @@ export const SpecialMessageActions = {
           [
             "browser.newtabpage.activity-stream.section.highlights.rows",
             "browser.newtabpage.activity-stream.section.highlights.includeVisited",
-            "browser.newtabpage.activity-stream.section.highlights.includePocket",
             "browser.newtabpage.activity-stream.section.highlights.includeDownloads",
             "browser.newtabpage.activity-stream.section.highlights.includeBookmarks",
           ],
@@ -194,41 +198,62 @@ export const SpecialMessageActions = {
    * @param {Object} pref - A pref to be updated.
    * @param {string} pref.name - The name of the pref to be updated
    * @param {string} [pref.value] - The value of the pref to be updated. If not included, the pref will be reset.
+   * @param {boolean} onImpression - Whether the setPref action was triggered on
+   * message impression and not by direct user interaction.
    */
-  setPref(pref) {
+  setPref(pref, onImpression = false) {
     // Array of prefs that are allowed to be edited by SET_PREF
     const allowedPrefs = [
       "browser.aboutwelcome.didSeeFinalScreen",
+      "browser.crashReports.unsubmittedCheck.autoSubmit2",
       "browser.dataFeatureRecommendations.enabled",
+      "browser.ipProtection.enabled",
       "browser.migrate.content-modal.about-welcome-behavior",
       "browser.migrate.content-modal.import-all.enabled",
       "browser.migrate.preferences-entrypoint.enabled",
       "browser.shell.checkDefaultBrowser",
-      "browser.shopping.experience2023.active",
-      "browser.shopping.experience2023.optedIn",
-      "browser.shopping.experience2023.survey.optedInTime",
-      "browser.shopping.experience2023.survey.hasSeen",
-      "browser.shopping.experience2023.survey.pdpVisits",
+      "browser.shell.setDefaultGuidanceNotifications",
       "browser.startup.homepage",
+      "browser.startup.page",
       "browser.startup.windowsLaunchOnLogin.disableLaunchOnLoginPrompt",
       "browser.privateWindowSeparation.enabled",
       "browser.firefox-view.feature-tour",
       "browser.pdfjs.feature-tour",
       "browser.newtab.feature-tour",
-      "browser.newtabpage.activity-stream.newtabWallpapers.wallpaper-light",
-      "browser.newtabpage.activity-stream.newtabWallpapers.wallpaper-dark",
       "cookiebanners.service.mode",
       "cookiebanners.service.mode.privateBrowsing",
       "cookiebanners.service.detectOnly",
+      "datareporting.healthreport.uploadEnabled",
+      "datareporting.policy.currentPolicyVersion",
+      "datareporting.policy.dataSubmissionPolicyAcceptedVersion",
+      "datareporting.policy.dataSubmissionPolicyNotifiedTime",
+      "datareporting.policy.minimumPolicyVersion",
       "messaging-system.askForFeedback",
       "browser.toolbars.bookmarks.visibility",
       "sidebar.verticalTabs",
       "sidebar.revamp",
       "sidebar.visibility",
+      "termsofuse.acceptedVersion",
+      "termsofuse.acceptedDate",
+      "termsofuse.currentVersion",
+      "termsofuse.minimumVersion",
+      "privacy.trackingprotection.allow_list.baseline.enabled",
+      "privacy.trackingprotection.allow_list.convenience.enabled",
     ];
 
+    // Array of prefs that are allowed to be edited when SET_PREF is called on
+    // message impression, rather than by an explicit user action. Currently,
+    // only prefs created on the fly are allowed. This is to ensure that adding
+    // the abililty to set any in-tree prefs with this feature undergoes code
+    // review.
+    const allowedSetOnImpressionPrefs = [];
+
+    const allowedPrefsList = onImpression
+      ? allowedSetOnImpressionPrefs
+      : allowedPrefs;
+
     if (
-      !allowedPrefs.includes(pref.name) &&
+      !allowedPrefsList.includes(pref.name) &&
       !pref.name.startsWith("messaging-system-action.")
     ) {
       pref.name = `messaging-system-action.${pref.name}`;
@@ -236,6 +261,12 @@ export const SpecialMessageActions = {
     // If pref has no value, reset it, otherwise set it to desired value
     switch (typeof pref.value) {
       case "object":
+        if (pref.value.timestamp) {
+          Services.prefs.setStringPref(pref.name, Date.now().toString());
+        } else {
+          Services.prefs.clearUserPref(pref.name);
+        }
+        break;
       case "undefined":
         Services.prefs.clearUserPref(pref.name);
         break;
@@ -280,7 +311,6 @@ export const SpecialMessageActions = {
         triggeringPrincipal: Services.scriptSecurityManager.createNullPrincipal(
           {}
         ),
-        csp: null,
         resolveOnContentBrowserCreated: resolve,
         forceForeground: true,
       });
@@ -469,6 +499,62 @@ export const SpecialMessageActions = {
     await lazy.SelectableProfileService.createNewProfile();
   },
 
+  async submitOnboardingOptOutPing() {
+    // `onboarding-opt-out` pings can always be sent.
+    GleanPings.onboardingOptOut.setEnabled(true);
+
+    // The `onboarding-opt-out` ping does not include any info sections, and
+    // therefore needs to capture experiments and rollouts independently.  This
+    // data layout agrees with the `nimbus-targeting-context` ping for ease of
+    // analysis.
+    let ctx = lazy.ExperimentAPI.manager.createTargetingContext();
+
+    Glean.onboardingOptOut.activeExperiments.set(await ctx.activeExperiments);
+    Glean.onboardingOptOut.activeRollouts.set(await ctx.activeRollouts);
+    Glean.onboardingOptOut.enrollmentsMap.set(
+      Object.entries(await ctx.enrollmentsMap).map(
+        ([experimentSlug, branchSlug]) => ({
+          experimentSlug,
+          branchSlug,
+        })
+      )
+    );
+
+    GleanPings.onboardingOptOut.submit("set_upload_enabled");
+  },
+
+  async handleMultiAction(actions, browser, orderedExecution) {
+    if (orderedExecution) {
+      let hasFailed = false;
+      for (const action of actions) {
+        try {
+          // If action requires previous actions to succeed, check to see if a previous action has failed
+          if (action.requiresPrevious && hasFailed) {
+            continue; // Skip this action if previous actions did not succeed
+          }
+          let result = await this.handleAction(action, browser);
+          if (result === false) {
+            hasFailed = true;
+          }
+        } catch (err) {
+          console.error("Error in MULTI_ACTION event:", err);
+          throw err;
+        }
+      }
+      return;
+    }
+    // If order doesn't matter, allow actions to run concurrently
+    await Promise.all(
+      actions.map(async action => {
+        try {
+          await this.handleAction(action, browser);
+        } catch (err) {
+          throw new Error(`Error in MULTI_ACTION event: ${err.message}`);
+        }
+      })
+    );
+  },
+
   /**
    * Processes "Special Message Actions", which are definitions of behaviors such as opening tabs
    * installing add-ons, or focusing the awesome bar that are allowed to can be triggered from
@@ -503,7 +589,6 @@ export const SpecialMessageActions = {
             private: false,
             triggeringPrincipal:
               Services.scriptSecurityManager.createNullPrincipal({}),
-            csp: null,
           }
         );
         break;
@@ -603,7 +688,6 @@ export const SpecialMessageActions = {
           private: false,
           triggeringPrincipal:
             Services.scriptSecurityManager.createNullPrincipal({}),
-          csp: null,
         });
         break;
       case "FXA_SIGNIN_FLOW":
@@ -650,17 +734,13 @@ export const SpecialMessageActions = {
         await this.blockMessageById(action.data.id);
         break;
       case "SET_PREF":
-        this.setPref(action.data.pref);
+        this.setPref(action.data.pref, action.data.onImpression);
         break;
       case "MULTI_ACTION":
-        await Promise.all(
-          action.data.actions.map(async action => {
-            try {
-              await this.handleAction(action, browser);
-            } catch (err) {
-              throw new Error(`Error in MULTI_ACTION event: ${err.message}`);
-            }
-          })
+        await this.handleMultiAction(
+          action.data.actions,
+          browser,
+          action.data.orderedExecution
         );
         break;
       default:
@@ -690,8 +770,41 @@ export const SpecialMessageActions = {
       case "SET_BOOKMARKS_TOOLBAR_VISIBILITY":
         this.setBookmarksToolbarVisibility(window, action.data?.visibility);
         break;
+      case "SET_TERMS_OF_USE_INTERACTED":
+        Services.obs.notifyObservers(null, "termsofuse:interacted");
+        break;
       case "CREATE_NEW_SELECTABLE_PROFILE":
         this.createAndOpenProfile();
+        break;
+      case "SUBMIT_ONBOARDING_OPT_OUT_PING":
+        this.submitOnboardingOptOutPing();
+        break;
+      case "SET_SEARCH_MODE":
+        window.gURLBar.searchMode = action.data;
+        window.gURLBar.focus();
+        break;
+      case "SUMMARIZE_PAGE":
+        const entry = action.data ?? "message";
+        await lazy.GenAI.summarizeCurrentPage(window, entry);
+        break;
+      case "OPEN_PANEL":
+        let { anchor_id, widget_id, panel_id, fallback_to_app_menu } =
+          action.data;
+        let anchor;
+        if (anchor_id) {
+          anchor = window.document.getElementById(anchor_id);
+        } else if (widget_id) {
+          let widget = lazy.CustomizableUI.getWidget(widget_id);
+          anchor = widget?.forWindow(window)?.anchor;
+        }
+        if (!anchor && fallback_to_app_menu) {
+          anchor = window.document.getElementById("PanelUI-menu-button");
+        }
+        await window.PanelUI.showSubView(panel_id, anchor);
+        break;
+      case "CREATE_TASKBAR_TAB":
+        let currentTab = window.gBrowser.selectedTab;
+        await lazy.TaskbarTabs.moveTabIntoTaskbarTab(currentTab);
         break;
     }
     return undefined;

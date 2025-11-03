@@ -31,8 +31,10 @@ appmenuitem-downloads =
   .label = Downloads
 appmenuitem-passwords =
     .label = Passwords
-appmenuitem-addons-and-themes =
-    .label = Add-ons and themes
+appmenuitem-extensions-and-themes =
+    .label = Extensions and themes
+appmenuitem-extensions =
+    .label = Extensions
 appmenuitem-print =
   .label = Print…
 appmenuitem-find-in-page =
@@ -127,19 +129,13 @@ appmenuitem-save-page =
 appmenuitem-fxa-sync-off-title = Sync is off
 appmenuitem-fxa-sync-off-description = Protect and access your bookmarks, passwords, and more anywhere.
 
-## What's New panel in App menu.
-
-whatsnew-panel-header = What’s New
-
-# Checkbox displayed at the bottom of the What's New panel, allowing users to
-# enable/disable What's New notifications.
-whatsnew-panel-footer-checkbox =
-  .label = Notify about new features
-  .accesskey = f
-
 ## The Firefox Profiler – The popup is the UI to turn on the profiler, and record
 ## performance profiles. To enable it go to profiler.firefox.com and click
 ## "Enable Profiler Menu Button".
+
+profiler-button-dropmarker =
+    .label = Open the profiler panel
+    .tooltiptext = Open the profiler panel
 
 profiler-popup-button-idle =
   .label = Profiler
@@ -220,6 +216,10 @@ profiler-popup-presets-media-description2 = Preset for investigating audio and v
 profiler-popup-presets-media-label =
   .label = Media
 
+profiler-popup-presets-ml-description = Preset for investigating machine learning bugs in { -brand-shorter-name }.
+profiler-popup-presets-ml-label =
+  .label = Machine Learning
+
 profiler-popup-presets-networking-description = Preset for investigating networking bugs in { -brand-shorter-name }.
 profiler-popup-presets-networking-label =
   .label = Networking
@@ -266,8 +266,6 @@ appmenu-get-help =
 appmenu-help-more-troubleshooting-info =
     .label = More troubleshooting information
     .accesskey = t
-appmenu-help-report-site-issue =
-    .label = Report site issue…
 appmenu-help-share-ideas =
     .label = Share ideas and feedback…
     .accesskey = S
@@ -322,7 +320,8 @@ appmenu-other-protection-header = Try other protection tools from { -vendor-shor
 
 ## Profiles panel
 
-appmenu-profiles = Profiles
+appmenu-profiles-2 =
+    .label = Profiles
 appmenu-other-profiles = Other profiles
 appmenu-manage-profiles =
     .label = Manage profiles

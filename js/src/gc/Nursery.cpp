@@ -9,6 +9,7 @@
 
 #include "mozilla/DebugOnly.h"
 #include "mozilla/IntegerPrintfMacros.h"
+#include "mozilla/Maybe.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/Sprintf.h"
 #include "mozilla/TimeStamp.h"
@@ -19,6 +20,7 @@
 
 #include "builtin/MapObject.h"
 #include "debugger/DebugAPI.h"
+#include "gc/Allocator.h"
 #include "gc/GCInternals.h"
 #include "gc/GCLock.h"
 #include "gc/GCParallelTask.h"
@@ -35,6 +37,7 @@
 #include "vm/Realm.h"
 #include "vm/Time.h"
 
+#include "gc/BufferAllocator-inl.h"
 #include "gc/Heap-inl.h"
 #include "gc/Marking-inl.h"
 #include "gc/StableCellHasher-inl.h"
@@ -86,6 +89,26 @@ struct NurseryChunk : public ChunkBase {
 static_assert(sizeof(NurseryChunk) == ChunkSize,
               "Nursery chunk size must match Chunk size.");
 static_assert(offsetof(NurseryChunk, data) == NurseryChunkHeaderSize);
+
+class NurserySweepTask : public GCParallelTask {
+  SlimLinkedList<BufferAllocator> allocatorsToSweep;
+
+ public:
+  explicit NurserySweepTask(gc::GCRuntime* gc)
+      : GCParallelTask(gc, gcstats::PhaseKind::NONE) {}
+
+  bool isEmpty(AutoLockHelperThreadState& lock) const {
+    return allocatorsToSweep.isEmpty();
+  }
+
+  void queueAllocatorToSweep(BufferAllocator& allocator) {
+    MOZ_ASSERT(isIdle());
+    allocatorsToSweep.pushBack(&allocator);
+  }
+
+ private:
+  void run(AutoLockHelperThreadState& lock) override;
+};
 
 class NurseryDecommitTask : public GCParallelTask {
  public:
@@ -172,6 +195,17 @@ inline js::NurseryChunk* js::NurseryChunk::fromChunk(ArenaChunk* chunk,
   return new (chunk) NurseryChunk(chunk->runtime, kind, index);
 }
 
+void js::NurserySweepTask::run(AutoLockHelperThreadState& lock) {
+  SlimLinkedList<BufferAllocator> allocators;
+  std::swap(allocators, allocatorsToSweep);
+  AutoUnlockHelperThreadState unlock(lock);
+
+  while (!allocators.isEmpty()) {
+    BufferAllocator* allocator = allocators.popFirst();
+    allocator->sweepForMinorCollection();
+  }
+}
+
 js::NurseryDecommitTask::NurseryDecommitTask(gc::GCRuntime* gc)
     : GCParallelTask(gc, gcstats::PhaseKind::NONE) {
   // This can occur outside GCs so doesn't have a stats phase.
@@ -211,7 +245,7 @@ void js::NurseryDecommitTask::run(AutoLockHelperThreadState& lock) {
     AutoUnlockHelperThreadState unlock(lock);
     nurseryChunk->~NurseryChunk();
     ArenaChunk* tenuredChunk =
-        ArenaChunk::emplace(nurseryChunk, gc, /* allMemoryCommitted = */ false);
+        ArenaChunk::init(nurseryChunk, gc, /* allMemoryCommitted = */ false);
     AutoLockGC lock(gc);
     gc->recycleChunk(tenuredChunk, lock);
   }
@@ -328,6 +362,11 @@ bool js::Nursery::init(AutoLockGCBgAlloc& lock) {
       "\twith AND. Prefixes of the keywords above are accepted.\n",
       &pretenuringReportFilter_);
 
+  sweepTask = MakeUnique<NurserySweepTask>(gc);
+  if (!sweepTask) {
+    return false;
+  }
+
   decommitTask = MakeUnique<NurseryDecommitTask>(gc);
   if (!decommitTask) {
     return false;
@@ -434,8 +473,11 @@ void js::Nursery::disable() {
     return;
   }
 
-  // Free all chunks.
+  // Wait for any background tasks.
+  sweepTask->join();
   decommitTask->join();
+
+  // Free all chunks.
   freeChunksFrom(toSpace, 0);
   freeChunksFrom(fromSpace, 0);
   decommitTask->runFromMainThread();
@@ -491,35 +533,44 @@ void js::Nursery::updateAllZoneAllocFlags() {
 
 void js::Nursery::getAllocFlagsForZone(JS::Zone* zone, bool* allocObjectsOut,
                                        bool* allocStringsOut,
-                                       bool* allocBigIntsOut) {
+                                       bool* allocBigIntsOut,
+                                       bool* allocGetterSettersOut) {
   *allocObjectsOut = isEnabled();
   *allocStringsOut =
       isEnabled() && canAllocateStrings() && !zone->nurseryStringsDisabled;
   *allocBigIntsOut =
       isEnabled() && canAllocateBigInts() && !zone->nurseryBigIntsDisabled;
+  *allocGetterSettersOut = isEnabled();
 }
 
 void js::Nursery::setAllocFlagsForZone(JS::Zone* zone) {
   bool allocObjects;
   bool allocStrings;
   bool allocBigInts;
+  bool allocGetterSetters;
 
-  getAllocFlagsForZone(zone, &allocObjects, &allocStrings, &allocBigInts);
-  zone->setNurseryAllocFlags(allocObjects, allocStrings, allocBigInts);
+  getAllocFlagsForZone(zone, &allocObjects, &allocStrings, &allocBigInts,
+                       &allocGetterSetters);
+  zone->setNurseryAllocFlags(allocObjects, allocStrings, allocBigInts,
+                             allocGetterSetters);
 }
 
 void js::Nursery::updateAllocFlagsForZone(JS::Zone* zone) {
   bool allocObjects;
   bool allocStrings;
   bool allocBigInts;
+  bool allocGetterSetters;
 
-  getAllocFlagsForZone(zone, &allocObjects, &allocStrings, &allocBigInts);
+  getAllocFlagsForZone(zone, &allocObjects, &allocStrings, &allocBigInts,
+                       &allocGetterSetters);
 
   if (allocObjects != zone->allocNurseryObjects() ||
       allocStrings != zone->allocNurseryStrings() ||
-      allocBigInts != zone->allocNurseryBigInts()) {
+      allocBigInts != zone->allocNurseryBigInts() ||
+      allocGetterSetters != zone->allocNurseryGetterSetters()) {
     CancelOffThreadIonCompile(zone);
-    zone->setNurseryAllocFlags(allocObjects, allocStrings, allocBigInts);
+    zone->setNurseryAllocFlags(allocObjects, allocStrings, allocBigInts,
+                               allocGetterSetters);
     discardCodeAndSetJitFlagsForZone(zone);
   }
 }
@@ -719,8 +770,8 @@ bool Nursery::moveToNextChunk() {
   return true;
 }
 
-std::tuple<void*, bool> js::Nursery::allocateBuffer(Zone* zone, size_t nbytes,
-                                                    arena_id_t arenaId) {
+std::tuple<void*, bool> js::Nursery::allocNurseryOrMallocBuffer(
+    Zone* zone, size_t nbytes, arena_id_t arenaId) {
   MOZ_ASSERT(nbytes > 0);
   MOZ_ASSERT(nbytes <= SIZE_MAX - gc::CellAlignBytes);
   nbytes = RoundUp(nbytes, gc::CellAlignBytes);
@@ -736,6 +787,13 @@ std::tuple<void*, bool> js::Nursery::allocateBuffer(Zone* zone, size_t nbytes,
   return {buffer, bool(buffer)};
 }
 
+void* js::Nursery::allocateInternalBuffer(Zone* zone, size_t nbytes) {
+  MOZ_ASSERT(nbytes > 0);
+  MOZ_ASSERT(nbytes <= MaxNurseryBufferSize);
+  MOZ_ASSERT(nbytes % CellAlignBytes == 0);
+  return allocate(nbytes);
+}
+
 void* js::Nursery::tryAllocateNurseryBuffer(JS::Zone* zone, size_t nbytes,
                                             arena_id_t arenaId) {
   MOZ_ASSERT(nbytes > 0);
@@ -749,8 +807,9 @@ void* js::Nursery::tryAllocateNurseryBuffer(JS::Zone* zone, size_t nbytes,
   return nullptr;
 }
 
-void* js::Nursery::allocateBuffer(Zone* zone, Cell* owner, size_t nbytes,
-                                  arena_id_t arenaId) {
+void* js::Nursery::allocNurseryOrMallocBuffer(Zone* zone, Cell* owner,
+                                              size_t nbytes,
+                                              arena_id_t arenaId) {
   MOZ_ASSERT(owner);
   MOZ_ASSERT(nbytes > 0);
 
@@ -758,11 +817,38 @@ void* js::Nursery::allocateBuffer(Zone* zone, Cell* owner, size_t nbytes,
     return zone->pod_arena_malloc<uint8_t>(arenaId, nbytes);
   }
 
-  auto [buffer, isMalloced] = allocateBuffer(zone, nbytes, arenaId);
+  auto [buffer, isMalloced] = allocNurseryOrMallocBuffer(zone, nbytes, arenaId);
   if (isMalloced && !registerMallocedBuffer(buffer, nbytes)) {
     js_free(buffer);
     return nullptr;
   }
+  return buffer;
+}
+
+void* js::Nursery::allocateBuffer(Zone* zone, Cell* owner, size_t nbytes) {
+  MOZ_ASSERT(owner);
+  MOZ_ASSERT(zone == owner->zone());
+  MOZ_ASSERT(nbytes > 0);
+  MOZ_ASSERT(nbytes <= SIZE_MAX - gc::CellAlignBytes);
+  nbytes = RoundUp(nbytes, gc::CellAlignBytes);
+
+  if (!IsInsideNursery(owner)) {
+    return AllocBuffer(zone, nbytes, false);
+  }
+
+  if (nbytes <= MaxNurseryBufferSize) {
+    void* buffer = allocateInternalBuffer(zone, nbytes);
+    if (buffer) {
+      return buffer;
+    }
+  }
+
+  void* buffer = AllocBuffer(zone, nbytes, true);
+  if (!buffer) {
+    return nullptr;
+  }
+
+  registerBuffer(buffer, nbytes);
   return buffer;
 }
 
@@ -800,9 +886,11 @@ void* js::Nursery::allocateZeroedBuffer(Cell* owner, size_t nbytes,
   return buffer;
 }
 
-void* js::Nursery::reallocateBuffer(Zone* zone, Cell* cell, void* oldBuffer,
-                                    size_t oldBytes, size_t newBytes,
-                                    arena_id_t arena) {
+void* js::Nursery::reallocNurseryOrMallocBuffer(Zone* zone, Cell* cell,
+                                                void* oldBuffer,
+                                                size_t oldBytes,
+                                                size_t newBytes,
+                                                arena_id_t arena) {
   if (!IsInsideNursery(cell)) {
     MOZ_ASSERT(!isInside(oldBuffer));
     return zone->pod_realloc<uint8_t>((uint8_t*)oldBuffer, oldBytes, newBytes);
@@ -828,18 +916,65 @@ void* js::Nursery::reallocateBuffer(Zone* zone, Cell* cell, void* oldBuffer,
     return oldBuffer;
   }
 
-  auto newBuffer = allocateBuffer(zone, cell, newBytes, js::MallocArena);
+  auto newBuffer =
+      allocNurseryOrMallocBuffer(zone, cell, newBytes, js::MallocArena);
   if (newBuffer) {
     PodCopy((uint8_t*)newBuffer, (uint8_t*)oldBuffer, oldBytes);
   }
   return newBuffer;
 }
 
-void js::Nursery::freeBuffer(void* buffer, size_t nbytes) {
-  if (!isInside(buffer)) {
-    removeMallocedBuffer(buffer, nbytes);
-    js_free(buffer);
+void* js::Nursery::reallocateBuffer(Zone* zone, Cell* cell, void* oldBuffer,
+                                    size_t oldBytes, size_t newBytes) {
+  if (!IsInsideNursery(cell)) {
+    MOZ_ASSERT(IsBufferAlloc(oldBuffer));
+    MOZ_ASSERT(!IsNurseryOwned(zone, oldBuffer));
+    return ReallocBuffer(zone, oldBuffer, newBytes, false);
   }
+
+  if (IsBufferAlloc(oldBuffer)) {
+    MOZ_ASSERT(IsNurseryOwned(zone, oldBuffer));
+    MOZ_ASSERT(toSpace.mallocedBufferBytes >= oldBytes);
+
+    void* newBuffer = ReallocBuffer(zone, oldBuffer, newBytes, true);
+    if (!newBuffer) {
+      return nullptr;
+    }
+
+    toSpace.mallocedBufferBytes -= oldBytes;
+    toSpace.mallocedBufferBytes += newBytes;
+    return newBuffer;
+  }
+
+  // The nursery cannot make use of the returned slots data.
+  if (newBytes < oldBytes) {
+    return oldBuffer;
+  }
+
+  auto newBuffer = allocateBuffer(zone, cell, newBytes);
+  if (newBuffer) {
+    PodCopy((uint8_t*)newBuffer, (uint8_t*)oldBuffer, oldBytes);
+  }
+  return newBuffer;
+}
+
+void Nursery::freeBuffer(JS::Zone* zone, gc::Cell* cell, void* buffer,
+                         size_t bytes) {
+  MOZ_ASSERT(IsBufferAlloc(buffer) || isInside(buffer));
+  MOZ_ASSERT_IF(!IsInsideNursery(cell), IsBufferAlloc(buffer));
+  MOZ_ASSERT_IF(!IsInsideNursery(cell), !IsNurseryOwned(zone, buffer));
+
+  if (!IsBufferAlloc(buffer)) {
+    // The nursery cannot make use of the returned space.
+    return;
+  }
+
+  if (IsInsideNursery(cell)) {
+    MOZ_ASSERT(toSpace.mallocedBufferBytes >= bytes);
+    toSpace.mallocedBufferBytes -= bytes;
+  }
+
+  FreeBuffer(zone, buffer);
 }
 
 #ifdef DEBUG
@@ -950,6 +1085,10 @@ void js::Nursery::renderProfileJSON(JSONPrinter& json) const {
     return;
   }
 
+  // The profiler data uses the term 'tenured' for compatibility with the
+  // existing data format, although 'promoted' would be more accurate given
+  // support for semispace nursery.
+
   json.beginObject();
 
   json.property("status", "complete");
@@ -958,11 +1097,11 @@ void js::Nursery::renderProfileJSON(JSONPrinter& json) const {
   json.property("bytes_tenured", previousGC.tenuredBytes);
   json.property("cells_tenured", previousGC.tenuredCells);
   json.property("strings_tenured",
-                stats().getStat(gcstats::STAT_STRINGS_TENURED));
+                stats().getStat(gcstats::STAT_STRINGS_PROMOTED));
   json.property("strings_deduplicated",
                 stats().getStat(gcstats::STAT_STRINGS_DEDUPLICATED));
   json.property("bigints_tenured",
-                stats().getStat(gcstats::STAT_BIGINTS_TENURED));
+                stats().getStat(gcstats::STAT_BIGINTS_PROMOTED));
   json.property("bytes_used", previousGC.nurseryUsedBytes);
   json.property("cur_capacity", previousGC.nurseryCapacity);
   const size_t newCapacity = capacity();
@@ -974,6 +1113,14 @@ void js::Nursery::renderProfileJSON(JSONPrinter& json) const {
   }
   if (!timeInChunkAlloc_.IsZero()) {
     json.property("chunk_alloc_us", timeInChunkAlloc_, json.MICROSECONDS);
+  }
+
+  // This calculation includes the whole collection time, not just the time
+  // spent promoting.
+  double totalTime = profileDurations_[ProfileKey::Total].ToSeconds();
+  if (totalTime > 0.0) {
+    double tenuredAllocRate = double(previousGC.tenuredBytes) / totalTime;
+    json.property("tenured_allocation_rate", size_t(tenuredAllocRate));
   }
 
   // These counters only contain consistent data if the profiler is enabled,
@@ -1088,8 +1235,12 @@ void js::Nursery::printProfileHeader() {
 void js::Nursery::printProfileDurations(const ProfileDurations& times,
                                         Sprinter& sprinter) {
   for (auto time : times) {
-    int64_t micros = int64_t(time.ToMicroseconds());
-    sprinter.printf(" %6" PRIi64, micros);
+    double micros = time.ToMicroseconds();
+    if (micros < 0.001 || micros >= 1.0) {
+      sprinter.printf(" %6ld", std::lround(micros));
+    } else {
+      sprinter.printf(" %6.3f", micros);
+    }
   }
 
   sprinter.put("\n");
@@ -1240,6 +1391,11 @@ void js::Nursery::collect(JS::GCOptions options, JS::GCReason reason) {
   JSRuntime* rt = runtime();
   MOZ_ASSERT(!rt->mainContextFromOwnThread()->suppressGC);
 
+  {
+    AutoGCSession commitSession(gc, JS::HeapState::Idle);
+    rt->commitPendingWrapperPreservations();
+  }
+
   if (minorGCRequested()) {
     MOZ_ASSERT(position() == chunk(currentChunk()).end());
     toSpace.position_ = prevPosition_;
@@ -1282,6 +1438,18 @@ void js::Nursery::collect(JS::GCOptions options, JS::GCReason reason) {
   previousGC.tenuredBytes = 0;
   previousGC.tenuredCells = 0;
   tenuredEverything = true;
+
+  // Wait for any previous buffer sweeping to finish. This happens even if the
+  // nursery is empty because we track whether this has happened by checking the
+  // minor GC number, which is incremented regardless. See the call to
+  // joinSweepTask in GCRuntime::endSweepingSweepGroup.
+  joinSweepTask();
+
+  if (stats().bufferAllocStatsEnabled() && runtime()->isMainRuntime()) {
+    stats().maybePrintProfileHeaders();
+    BufferAllocator::printStats(gc, gc->stats().creationTime(), false,
+                                gc->stats().profileFile());
+  }
 
   // If it isn't empty, it will call doCollection, and possibly after that
   // isEmpty() will become true, so use another variable to keep track of the
@@ -1503,6 +1671,12 @@ js::Nursery::CollectionResult js::Nursery::doCollection(AutoGCSession& session,
   AutoDisableProxyCheck disableStrictProxyChecking;
   mozilla::DebugOnly<AutoEnterOOMUnsafeRegion> oomUnsafeRegion;
 
+#ifdef JS_GC_ZEAL
+  if (gc->hasZealMode(ZealMode::CheckHeapBeforeMinorGC)) {
+    gc->checkHeapBeforeMinorGC(session);
+  }
+#endif
+
   // Swap nursery spaces.
   swapSpaces();
   MOZ_ASSERT(toSpace.isEmpty());
@@ -1512,6 +1686,14 @@ js::Nursery::CollectionResult js::Nursery::doCollection(AutoGCSession& session,
   }
 
   clearMapAndSetNurseryIterators();
+
+  MOZ_ASSERT(sweepTask->isIdle());
+  {
+    BufferAllocator::MaybeLock lock;
+    for (ZonesIter zone(runtime(), WithAtoms); !zone.done(); zone.next()) {
+      zone->bufferAllocator.startMinorCollection(lock);
+    }
+  }
 
   // Move objects pointed to by roots from the nursery to the major heap.
   tenuredEverything = shouldTenureEverything(reason);
@@ -1565,7 +1747,7 @@ js::Nursery::CollectionResult js::Nursery::doCollection(AutoGCSession& session,
   gc->callObjectsTenuredCallback();
   endProfile(ProfileKey::ObjectsTenuredCallback);
 
-  // Sweep.
+  // Sweep malloced buffers.
   startProfile(ProfileKey::FreeMallocedBuffers);
   gc->queueBuffersForFreeAfterMinorGC(fromSpace.mallocedBuffers,
                                       stringBuffersToReleaseAfterMinorGC_);
@@ -1588,15 +1770,20 @@ js::Nursery::CollectionResult js::Nursery::doCollection(AutoGCSession& session,
   runtime()->caches().stringToAtomCache.purge();
   endProfile(ProfileKey::PurgeStringToAtomCache);
 
+#ifdef JS_GC_ZEAL
   // Make sure hashtables have been updated after the collection.
   startProfile(ProfileKey::CheckHashTables);
-#ifdef JS_GC_ZEAL
   if (gc->hasZealMode(ZealMode::CheckHashTablesOnMinorGC)) {
     runtime()->caches().checkEvalCacheAfterMinorGC();
     gc->checkHashTablesAfterMovingGC();
   }
-#endif
   endProfile(ProfileKey::CheckHashTables);
+
+  // Check for missing post barriers.
+  if (gc->hasZealMode(ZealMode::VerifierPost)) {
+    gc->verifyPostBarriers(session);
+  }
+#endif
 
   if (semispaceEnabled_) {
     // On the next collection, tenure everything before |tenureThreshold_|.
@@ -1646,8 +1833,6 @@ void js::Nursery::traceRoots(AutoGCSession& session, TenuringTracer& mover) {
     startProfile(ProfileKey::TraceWholeCells);
     sb.traceWholeCells(mover);
     endProfile(ProfileKey::TraceWholeCells);
-
-    cellsToSweep = sb.releaseCellSweepSet();
 
     startProfile(ProfileKey::TraceValues);
     sb.traceValues(mover);
@@ -1700,8 +1885,8 @@ size_t js::Nursery::doPretenuring(JSRuntime* rt, JS::GCReason reason,
   size_t zonesWhereStringsDisabled = 0;
   size_t zonesWhereBigIntsDisabled = 0;
 
-  uint32_t numStringsTenured = 0;
-  uint32_t numBigIntsTenured = 0;
+  uint32_t numStringsPromoted = 0;
+  uint32_t numBigIntsPromoted = 0;
   for (ZonesIter zone(gc, SkipAtoms); !zone.done(); zone.next()) {
     bool disableNurseryStrings =
         zone->allocNurseryStrings() &&
@@ -1724,10 +1909,13 @@ size_t js::Nursery::doPretenuring(JSRuntime* rt, JS::GCReason reason,
       }
       updateAllocFlagsForZone(zone);
     }
+
+    numStringsPromoted += zone->nurseryPromotedCount(JS::TraceKind::String);
+    numBigIntsPromoted += zone->nurseryPromotedCount(JS::TraceKind::BigInt);
   }
 
-  stats().setStat(gcstats::STAT_STRINGS_TENURED, numStringsTenured);
-  stats().setStat(gcstats::STAT_BIGINTS_TENURED, numBigIntsTenured);
+  stats().setStat(gcstats::STAT_STRINGS_PROMOTED, numStringsPromoted);
+  stats().setStat(gcstats::STAT_BIGINTS_PROMOTED, numBigIntsPromoted);
 
   if (reportPretenuring() && zonesWhereStringsDisabled) {
     fprintf(stderr,
@@ -1756,6 +1944,14 @@ bool js::Nursery::registerMallocedBuffer(void* buffer, size_t nbytes) {
   return true;
 }
 
+void js::Nursery::registerBuffer(void* buffer, size_t nbytes) {
+  MOZ_ASSERT(buffer);
+  MOZ_ASSERT(nbytes > 0);
+  MOZ_ASSERT(!isInside(buffer));
+
+  addMallocedBufferBytes(nbytes);
+}
+
 /*
  * Several things may need to happen when a nursery allocated cell with an
  * external buffer is promoted:
@@ -1764,15 +1960,18 @@ bool js::Nursery::registerMallocedBuffer(void* buffer, size_t nbytes) {
  *    freed after nursery collection if it is malloced
  *  - memory accounting for the buffer needs to be updated
  */
-Nursery::WasBufferMoved js::Nursery::maybeMoveRawBufferOnPromotion(
-    void** bufferp, gc::Cell* owner, size_t nbytes, MemoryUse use,
-    arena_id_t arena) {
+Nursery::WasBufferMoved
+js::Nursery::maybeMoveRawNurseryOrMallocBufferOnPromotion(
+    void** bufferp, gc::Cell* owner, size_t bytesUsed, size_t bytesCapacity,
+    MemoryUse use, arena_id_t arena) {
+  MOZ_ASSERT(bytesUsed <= bytesCapacity);
+
   void* buffer = *bufferp;
   if (!isInside(buffer)) {
     // This is a malloced buffer. Remove it from the nursery's previous list of
     // buffers so we don't free it.
     removeMallocedBufferDuringMinorGC(buffer);
-    trackMallocedBufferOnPromotion(buffer, owner, nbytes, use);
+    trackMallocedBufferOnPromotion(buffer, owner, bytesCapacity, use);
     return BufferNotMoved;
   }
 
@@ -1780,14 +1979,14 @@ Nursery::WasBufferMoved js::Nursery::maybeMoveRawBufferOnPromotion(
 
   AutoEnterOOMUnsafeRegion oomUnsafe;
   Zone* zone = owner->zone();
-  void* movedBuffer = zone->pod_arena_malloc<uint8_t>(arena, nbytes);
+  void* movedBuffer = zone->pod_arena_malloc<uint8_t>(arena, bytesCapacity);
   if (!movedBuffer) {
-    oomUnsafe.crash("Nursery::updateBufferOnPromotion");
+    oomUnsafe.crash("Nursery::maybeMoveRawNurseryOrMallocBufferOnPromotion");
   }
 
-  memcpy(movedBuffer, buffer, nbytes);
+  memcpy(movedBuffer, buffer, bytesUsed);
 
-  trackMallocedBufferOnPromotion(movedBuffer, owner, nbytes, use);
+  trackMallocedBufferOnPromotion(movedBuffer, owner, bytesCapacity, use);
 
   *bufferp = movedBuffer;
   return BufferMoved;
@@ -1826,6 +2025,58 @@ void js::Nursery::trackTrailerOnPromotion(void* buffer, gc::Cell* owner,
   AutoEnterOOMUnsafeRegion oomUnsafe;
   if (!registerTrailer(blockAndListID, nbytes)) {
     oomUnsafe.crash("Nursery::trackTrailerOnPromotion");
+  }
+}
+
+Nursery::WasBufferMoved js::Nursery::maybeMoveRawBufferOnPromotion(
+    void** bufferp, gc::Cell* owner, size_t nbytes) {
+  bool nurseryOwned = IsInsideNursery(owner);
+
+  void* buffer = *bufferp;
+  if (IsBufferAlloc(buffer)) {
+    // This is an external buffer allocation owned by a nursery GC thing.
+    Zone* zone = owner->zone();
+    MOZ_ASSERT(IsNurseryOwned(zone, buffer));
+    bool ownerWasTenured = !nurseryOwned;
+    zone->bufferAllocator.markNurseryOwnedAlloc(buffer, ownerWasTenured);
+    if (nurseryOwned) {
+      registerBuffer(buffer, nbytes);
+    }
+    return BufferNotMoved;
+  }
+
+  // Copy the nursery-allocated buffer into a new allocation.
+
+  // todo: only necessary for copying inline elements data where we didn't
+  // calculate this on allocation.
+  size_t dstBytes = GetGoodAllocSize(nbytes);
+
+  AutoEnterOOMUnsafeRegion oomUnsafe;
+  void* movedBuffer = AllocBufferInGC(owner->zone(), dstBytes, nurseryOwned);
+  if (!movedBuffer) {
+    oomUnsafe.crash("Nursery::maybeMoveRawBufferOnPromotion");
+  }
+
+  memcpy(movedBuffer, buffer, nbytes);
+
+  if (nurseryOwned) {
+    registerBuffer(movedBuffer, nbytes);
+  }
+
+  *bufferp = movedBuffer;
+  return BufferMoved;
+}
+
+void js::Nursery::sweepBuffers() {
+  for (ZonesIter zone(runtime(), WithAtoms); !zone.done(); zone.next()) {
+    if (zone->bufferAllocator.startMinorSweeping()) {
+      sweepTask->queueAllocatorToSweep(zone->bufferAllocator);
+    }
+  }
+
+  AutoLockHelperThreadState lock;
+  if (!sweepTask->isEmpty(lock)) {
+    sweepTask->startOrRunIfIdle(lock);
   }
 }
 
@@ -1892,6 +2143,11 @@ size_t Nursery::sizeOfMallocedBuffers(
     total += mallocSizeOf(r.front());
   }
   total += toSpace.mallocedBuffers.shallowSizeOfExcludingThis(mallocSizeOf);
+
+  for (AllZonesIter zone(runtime()); !zone.done(); zone.next()) {
+    total += zone->bufferAllocator.getSizeOfNurseryBuffers();
+  }
+
   return total;
 }
 
@@ -1964,6 +2220,9 @@ void js::Nursery::sweep() {
   // CellAllocPolicy.
   AutoSetThreadIsSweeping setThreadSweeping(runtime()->gcContext());
 
+  // Start sweeping buffers off-thread as soon as possible.
+  sweepBuffers();
+
   MinorSweepingTracer trc(runtime());
 
   // Sweep unique IDs first before we sweep any tables that may be keyed based
@@ -1993,21 +2252,8 @@ void js::Nursery::sweep() {
   }
 
   sweepMapAndSetObjects();
-  cellsToSweep.sweep();
-  CellSweepSet empty;
-  std::swap(cellsToSweep, empty);
 
   runtime()->caches().sweepAfterMinorGC(&trc);
-}
-
-void gc::CellSweepSet::sweep() {
-  if (head_) {
-    ArenaCellSet::sweepDependentStrings(head_);
-    head_ = nullptr;
-  }
-  if (storage_) {
-    storage_->freeAll();
-  }
 }
 
 void js::Nursery::clear() {
@@ -2101,14 +2347,14 @@ bool js::Nursery::allocateNextChunk(AutoLockGCBgAlloc& lock) {
     return false;
   }
 
-  ArenaChunk* toSpaceChunk = gc->takeOrAllocChunk(StallAndRetry::No, lock);
+  ArenaChunk* toSpaceChunk = gc->getOrAllocChunk(StallAndRetry::No, lock);
   if (!toSpaceChunk) {
     return false;
   }
 
   ArenaChunk* fromSpaceChunk = nullptr;
   if (semispaceEnabled_ &&
-      !(fromSpaceChunk = gc->takeOrAllocChunk(StallAndRetry::No, lock))) {
+      !(fromSpaceChunk = gc->getOrAllocChunk(StallAndRetry::No, lock))) {
     gc->recycleChunk(toSpaceChunk, lock);
     return false;
   }
@@ -2245,9 +2491,10 @@ size_t js::Nursery::targetSize(JS::GCOptions options, JS::GCReason reason) {
   // Debug builds are so much slower and more unpredictable that doing this
   // would cause very different nursery behaviour to an equivalent release
   // build.
-  static const double MaxTimeGoalMs = 4.0;
-  if (!gc->isInPageLoad() && !js::SupportDifferentialTesting()) {
-    double timeGrowth = MaxTimeGoalMs / collectorTime.ToMilliseconds();
+  double maxTimeGoalMS = tunables().nurseryMaxTimeGoalMS().ToMilliseconds();
+  if (!gc->isInPageLoad() && maxTimeGoalMS != 0.0 &&
+      !js::SupportDifferentialTesting()) {
+    double timeGrowth = maxTimeGoalMS / collectorTime.ToMilliseconds();
     growthFactor = std::min(growthFactor, timeGrowth);
   }
 #endif
@@ -2528,4 +2775,9 @@ void js::Nursery::sweepMapAndSetObjects() {
   }
 }
 
+void js::Nursery::joinSweepTask() { sweepTask->join(); }
 void js::Nursery::joinDecommitTask() { decommitTask->join(); }
+
+#ifdef DEBUG
+bool js::Nursery::sweepTaskIsIdle() { return sweepTask->isIdle(); }
+#endif

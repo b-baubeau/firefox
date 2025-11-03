@@ -134,7 +134,6 @@ def check_unit_in_name(
 
     time_unit = getattr(metric, "time_unit", None)
     memory_unit = getattr(metric, "memory_unit", None)
-    unit = getattr(metric, "unit", None)
 
     if time_unit is not None:
         if (
@@ -173,14 +172,6 @@ def check_unit_in_name(
                 f"Suffix '{unit_in_name}' doesn't match memory_unit "
                 f"{memory_unit.name}'. "
                 "Confirm the unit is correct and only include memory_unit."
-            )
-
-    elif unit is not None:
-        if unit_in_name == unit:
-            yield (
-                f"Suffix '{unit_in_name}' is redundant with unit param "
-                f"'{unit}'. "
-                "Only include unit."
             )
 
 
@@ -385,6 +376,35 @@ def check_unknown_ping(
                 yield nit
 
 
+def check_name_too_similar(
+    check_name: str,
+    check_type: CheckType,
+    all_pings: Dict[str, pings.Ping],
+    all_metrics: Dict[str, metrics.Metric],
+    parser_config: Dict[str, Any],
+) -> NitGenerator:
+    """
+    Check that all metrics identifiers are suitably distinct.
+    Require that at least n-1 of the similarly-named metrics must be no_lint'd to dismiss the lint.
+
+    Current similarity test: the fully-qualified identifier differs solely in punctuation.
+    e.g. formautofill.credit_cards and formautofill.creditcards
+    """
+    seen_metrics: Dict[str, metrics.Metric] = dict()
+
+    for _, metric in all_metrics.items():
+        if check_name in metric.no_lint:
+            continue
+
+        no_punc = metric.identifier().replace("_", "").replace(".", "")
+        if no_punc in seen_metrics:
+            msg = f"Metric `{metric.identifier()}`'s name is too similar to existing metric `{seen_metrics[no_punc].identifier()}`"
+            nit = GlinterNit(check_name, metric.identifier(), msg, check_type)
+            yield nit
+
+        seen_metrics[no_punc] = metric
+
+
 # The checks that operate on an entire category of metrics:
 #    {NAME: (function, is_error)}
 CATEGORY_CHECKS: Dict[
@@ -437,6 +457,7 @@ ALL_OBJECT_CHECKS: Dict[
     ],
 ] = {
     "UNKNOWN_PING_REFERENCED": (check_unknown_ping, CheckType.error),
+    "NAME_TOO_SIMILAR": (check_name_too_similar, CheckType.error),
 }
 
 
@@ -551,6 +572,20 @@ def lint_metrics(
 
     nits.extend(_lint_all_objects(objs, parser_config))
 
+    # The information for whether there's duplicate categories found within the
+    # same YAML document is on the objs value, which is not presently linted
+    # (we pull out its metrics, pings, and tags and lint those).
+    # So we perform that custom work here.
+    if getattr(objs, "duplicate", None):
+        nits.append(
+            GlinterNit(
+                "REDEFINED_CATEGORY",
+                getattr(objs, "duplicate", ""),
+                f"Category redefined {objs.duplicate}",  # type: ignore[attr-defined]
+                CheckType.error,
+            )
+        )
+
     for category_name, category in sorted(list(objs.items())):
         if category_name == "pings":
             nits.extend(_lint_pings(category, parser_config, valid_tag_names))
@@ -559,6 +594,20 @@ def lint_metrics(
         if category_name == "tags":
             # currently we have no linting for tags
             continue
+
+        # The information for whether there's duplicate metrics found within the
+        # same YAML document is on the category value, which is not presently linted
+        # (we lint only its metrics).
+        # So we perform that custom work here.
+        if getattr(objs[category_name], "duplicate", None):
+            nits.append(
+                GlinterNit(
+                    "REDEFINED_METRIC",
+                    category_name,
+                    f"Metric redefined {getattr(objs[category_name], 'duplicate', '')}",
+                    CheckType.error,
+                )
+            )
 
         # Make sure the category has only Metrics, not Pings or Tags
         category_metrics = dict(

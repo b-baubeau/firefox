@@ -21,20 +21,9 @@ ChromeUtils.defineESModuleGetters(lazy, {
 /**
  * Class used to create the provider.
  */
-class ProviderAboutPages extends UrlbarProvider {
+export class UrlbarProviderAboutPages extends UrlbarProvider {
   /**
-   * Unique name for the provider, used by the context to filter on providers.
-   *
-   * @returns {string}
-   */
-  get name() {
-    return "AboutPages";
-  }
-
-  /**
-   * The type of the provider, must be one of UrlbarUtils.PROVIDER_TYPE.
-   *
-   * @returns {UrlbarUtils.PROVIDER_TYPE}
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.PROFILE;
@@ -46,9 +35,8 @@ class ProviderAboutPages extends UrlbarProvider {
    * with this provider, to save on resources.
    *
    * @param {UrlbarQueryContext} queryContext The query context object
-   * @returns {boolean} Whether this provider should be invoked for the search.
    */
-  isActive(queryContext) {
+  async isActive(queryContext) {
     return queryContext.trimmedLowerCaseSearchString.startsWith("about:");
   }
 
@@ -78,5 +66,3 @@ class ProviderAboutPages extends UrlbarProvider {
     }
   }
 }
-
-export var UrlbarProviderAboutPages = new ProviderAboutPages();

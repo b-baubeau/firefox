@@ -12,7 +12,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -24,9 +23,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.CircularProgressIndicator
-import androidx.compose.material.Surface
-import androidx.compose.material.Text
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -46,10 +45,11 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.core.graphics.createBitmap
 import mozilla.components.compose.base.annotation.FlexibleWindowLightDarkPreview
+import mozilla.components.compose.base.modifier.debouncedClickable
 import org.mozilla.fenix.R
 import org.mozilla.fenix.compose.ClickableSubstringLink
-import org.mozilla.fenix.compose.ext.debouncedClickable
 import org.mozilla.fenix.theme.FirefoxTheme
 import org.mozilla.fenix.wallpapers.Wallpaper
 
@@ -80,9 +80,9 @@ fun WallpaperSettings(
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .background(color = FirefoxTheme.colors.layer1)
-            .padding(horizontal = FirefoxTheme.space.baseContentHorizontalPadding),
+            .padding(horizontal = FirefoxTheme.layout.space.dynamic400),
     ) {
-        Spacer(modifier = Modifier.height(FirefoxTheme.space.baseContentVerticalPadding))
+        Spacer(modifier = Modifier.height(FirefoxTheme.layout.space.dynamic400))
 
         wallpaperGroups.forEach { (collection, wallpapers) ->
             if (wallpapers.isNotEmpty()) {
@@ -91,7 +91,7 @@ fun WallpaperSettings(
                     onLearnMoreClick = onLearnMoreClick,
                 )
 
-                Spacer(modifier = Modifier.height(FirefoxTheme.space.small))
+                Spacer(modifier = Modifier.height(FirefoxTheme.layout.space.dynamic400))
 
                 WallpaperThumbnails(
                     wallpapers = wallpapers,
@@ -101,7 +101,7 @@ fun WallpaperSettings(
                     onSelectWallpaper = onSelectWallpaper,
                 )
 
-                Spacer(modifier = Modifier.height(FirefoxTheme.space.large))
+                Spacer(modifier = Modifier.height(FirefoxTheme.layout.space.dynamic400))
             }
         }
     }
@@ -118,7 +118,7 @@ private fun WallpaperGroupHeading(
     // and descriptions so they could be localized.
     // In the future, we may want to either use the dynamic wallpaper properties with localized fallbacks
     // or invest in a method of localizing the remote strings themselves.
-    if (collection.name == Wallpaper.classicFirefoxCollectionName) {
+    if (collection.name == Wallpaper.CLASSIC_FIREFOX_COLLECTION) {
         Text(
             text = stringResource(R.string.wallpaper_classic_title, stringResource(R.string.firefox)),
             color = FirefoxTheme.colors.textSecondary,
@@ -184,7 +184,6 @@ private fun WallpaperGroupHeading(
  * @param loadWallpaperResource Callback to handle loading a wallpaper bitmap. Only optional in the default case.
  * @param onSelectWallpaper Action to take when a new wallpaper is selected.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WallpaperThumbnails(
     wallpapers: List<Wallpaper>,
@@ -194,8 +193,8 @@ fun WallpaperThumbnails(
     onSelectWallpaper: (Wallpaper) -> Unit,
 ) {
     FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(FirefoxTheme.space.xSmall),
-        verticalArrangement = Arrangement.spacedBy(FirefoxTheme.space.xSmall),
+        horizontalArrangement = Arrangement.spacedBy(FirefoxTheme.layout.space.dynamic150),
+        verticalArrangement = Arrangement.spacedBy(FirefoxTheme.layout.space.dynamic150),
     ) {
         wallpapers.forEach { wallpaper ->
             WallpaperThumbnailItem(
@@ -238,9 +237,9 @@ private fun WallpaperThumbnailItem(
         bitmap = loadWallpaperResource(wallpaper)
     }
     val border = if (isSelected) {
-        BorderStroke(width = FirefoxTheme.size.border.thick, color = FirefoxTheme.colors.borderAccent)
-    } else if (wallpaper.name == Wallpaper.defaultName) {
-        BorderStroke(width = FirefoxTheme.size.border.thick, color = FirefoxTheme.colors.borderPrimary)
+        BorderStroke(width = FirefoxTheme.layout.border.thick, color = FirefoxTheme.colors.borderAccent)
+    } else if (wallpaper.name == Wallpaper.DEFAULT) {
+        BorderStroke(width = FirefoxTheme.layout.border.thick, color = FirefoxTheme.colors.borderPrimary)
     } else {
         null
     }
@@ -264,13 +263,13 @@ private fun WallpaperThumbnailItem(
 
         Surface(
             modifier = Modifier
-                .width(width = FirefoxTheme.size.xxLarge)
+                .width(width = FirefoxTheme.layout.size.static1200)
                 .aspectRatio(aspectRatio)
                 .debouncedClickable { onSelect(wallpaper) }
                 .then(contentDescriptionModifier),
-            shape = RoundedCornerShape(size = FirefoxTheme.size.corner.large),
+            shape = RoundedCornerShape(size = FirefoxTheme.layout.corner.large),
             border = border,
-            elevation = FirefoxTheme.size.elevation.medium,
+            shadowElevation = FirefoxTheme.layout.elevation.medium,
         ) {
             if (bitmap == null) {
                 Spacer(
@@ -296,7 +295,7 @@ private fun WallpaperThumbnailItem(
                     contentAlignment = Alignment.Center,
                 ) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(FirefoxTheme.size.circularIndicatorDiameter),
+                        modifier = Modifier.size(FirefoxTheme.layout.size.circularIndicatorDiameter),
                         color = FirefoxTheme.colors.borderAccent,
                     )
                 }
@@ -340,7 +339,7 @@ private fun WallpaperThumbnailsPreview() {
                 if (wallpaper == Wallpaper.Default) {
                     null
                 } else {
-                    Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+                    createBitmap(100, 100, Bitmap.Config.ARGB_8888)
                 }
             },
             wallpaperGroups = mapOf(

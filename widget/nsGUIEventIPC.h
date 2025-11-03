@@ -157,32 +157,39 @@ struct ParamTraits<mozilla::WidgetWheelEvent> {
     WriteParam(aWriter, aParam.mCanTriggerSwipe);
     WriteParam(aWriter, aParam.mAllowToOverrideSystemScrollSpeed);
     WriteParam(aWriter, aParam.mDeltaValuesHorizontalizedForDefaultHandler);
+    WriteParam(aWriter, aParam.mCallbackId);
+
+    // Mark the event as stopped to notify callback.
+    const_cast<mozilla::WidgetWheelEvent&>(aParam).mCallbackId.reset();
   }
 
   static bool Read(MessageReader* aReader, paramType* aResult) {
     uint8_t scrollType = 0;
-    bool rv = ReadParam(aReader,
-                        static_cast<mozilla::WidgetMouseEventBase*>(aResult)) &&
-              ReadParam(aReader, &aResult->mDeltaX) &&
-              ReadParam(aReader, &aResult->mDeltaY) &&
-              ReadParam(aReader, &aResult->mDeltaZ) &&
-              ReadParam(aReader, &aResult->mDeltaMode) &&
-              ReadParam(aReader, &aResult->mWheelTicksX) &&
-              ReadParam(aReader, &aResult->mWheelTicksY) &&
-              ReadParam(aReader, &aResult->mCustomizedByUserPrefs) &&
-              ReadParam(aReader, &aResult->mMayHaveMomentum) &&
-              ReadParam(aReader, &aResult->mIsMomentum) &&
-              ReadParam(aReader, &aResult->mIsNoLineOrPageDelta) &&
-              ReadParam(aReader, &aResult->mLineOrPageDeltaX) &&
-              ReadParam(aReader, &aResult->mLineOrPageDeltaY) &&
-              ReadParam(aReader, &scrollType) &&
-              ReadParam(aReader, &aResult->mOverflowDeltaX) &&
-              ReadParam(aReader, &aResult->mOverflowDeltaY) &&
-              ReadParam(aReader, &aResult->mViewPortIsOverscrolled) &&
-              ReadParam(aReader, &aResult->mCanTriggerSwipe) &&
-              ReadParam(aReader, &aResult->mAllowToOverrideSystemScrollSpeed) &&
-              ReadParam(aReader,
-                        &aResult->mDeltaValuesHorizontalizedForDefaultHandler);
+    bool rv =
+        ReadParam(aReader,
+                  static_cast<mozilla::WidgetMouseEventBase*>(aResult)) &&
+        ReadParam(aReader, &aResult->mDeltaX) &&
+        ReadParam(aReader, &aResult->mDeltaY) &&
+        ReadParam(aReader, &aResult->mDeltaZ) &&
+        ReadParam(aReader, &aResult->mDeltaMode) &&
+        ReadParam(aReader, &aResult->mWheelTicksX) &&
+        ReadParam(aReader, &aResult->mWheelTicksY) &&
+        ReadParam(aReader, &aResult->mCustomizedByUserPrefs) &&
+        ReadParam(aReader, &aResult->mMayHaveMomentum) &&
+        ReadParam(aReader, &aResult->mIsMomentum) &&
+        ReadParam(aReader, &aResult->mIsNoLineOrPageDelta) &&
+        ReadParam(aReader, &aResult->mLineOrPageDeltaX) &&
+        ReadParam(aReader, &aResult->mLineOrPageDeltaY) &&
+        ReadParam(aReader, &scrollType) &&
+        ReadParam(aReader, &aResult->mOverflowDeltaX) &&
+        ReadParam(aReader, &aResult->mOverflowDeltaY) &&
+        ReadParam(aReader, &aResult->mViewPortIsOverscrolled) &&
+        ReadParam(aReader, &aResult->mCanTriggerSwipe) &&
+        ReadParam(aReader, &aResult->mAllowToOverrideSystemScrollSpeed) &&
+        ReadParam(aReader,
+                  &aResult->mDeltaValuesHorizontalizedForDefaultHandler) &&
+        ReadParam(aReader, &aResult->mCallbackId);
+
     aResult->mScrollType =
         static_cast<mozilla::WidgetWheelEvent::ScrollType>(scrollType);
     return rv;
@@ -244,6 +251,10 @@ struct ParamTraits<mozilla::WidgetMouseEvent> {
                               aParam.mExitFrom.value()));
     }
     WriteParam(aWriter, aParam.mClickCount);
+    WriteParam(aWriter, aParam.mCallbackId);
+
+    // Mark the event as stopped to notify callback.
+    const_cast<mozilla::WidgetMouseEvent&>(aParam).mCallbackId.reset();
   }
 
   static bool Read(MessageReader* aReader, paramType* aResult) {
@@ -267,7 +278,8 @@ struct ParamTraits<mozilla::WidgetMouseEvent> {
       rv = rv && ReadParam(aReader, &exitFrom);
       aResult->mExitFrom = Some(static_cast<paramType::ExitFrom>(exitFrom));
     }
-    rv = rv && ReadParam(aReader, &aResult->mClickCount);
+    rv = rv && ReadParam(aReader, &aResult->mClickCount) &&
+         ReadParam(aReader, &aResult->mCallbackId);
     return rv;
   }
 };
@@ -997,23 +1009,6 @@ struct ParamTraits<mozilla::ContentCache> {
   }
 };
 
-template <>
-struct ParamTraits<mozilla::widget::CandidateWindowPosition> {
-  using paramType = mozilla::widget::CandidateWindowPosition;
-
-  static void Write(MessageWriter* aWriter, const paramType& aParam) {
-    WriteParam(aWriter, aParam.mPoint);
-    WriteParam(aWriter, aParam.mRect);
-    WriteParam(aWriter, aParam.mExcludeRect);
-  }
-
-  static bool Read(MessageReader* aReader, paramType* aResult) {
-    return ReadParam(aReader, &aResult->mPoint) &&
-           ReadParam(aReader, &aResult->mRect) &&
-           ReadParam(aReader, &aResult->mExcludeRect);
-  }
-};
-
 // InputData.h
 
 template <>
@@ -1116,6 +1111,7 @@ struct ParamTraits<mozilla::MultiTouchInput> {
     WriteParam(aWriter, aParam.mScreenOffset);
     WriteParam(aWriter, aParam.mButton);
     WriteParam(aWriter, aParam.mButtons);
+    WriteParam(aWriter, aParam.mInputSource);
   }
 
   static bool Read(MessageReader* aReader, paramType* aResult) {
@@ -1125,7 +1121,8 @@ struct ParamTraits<mozilla::MultiTouchInput> {
            ReadParam(aReader, &aResult->mHandledByAPZ) &&
            ReadParam(aReader, &aResult->mScreenOffset) &&
            ReadParam(aReader, &aResult->mButton) &&
-           ReadParam(aReader, &aResult->mButtons);
+           ReadParam(aReader, &aResult->mButtons) &&
+           ReadParam(aReader, &aResult->mInputSource);
   }
 };
 

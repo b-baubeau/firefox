@@ -14,6 +14,7 @@ include protocol PBackgroundSessionStorageManager;
 include protocol PBackgroundSessionStorageService;
 include protocol PBackgroundStorage;
 include protocol PBackgroundTest;
+include protocol PBoundStorageKey;
 include protocol PBroadcastChannel;
 include protocol PCache;
 include protocol PCacheStorage;
@@ -43,10 +44,9 @@ include protocol PServiceWorker;
 include protocol PServiceWorkerContainer;
 include protocol PServiceWorkerManager;
 include protocol PServiceWorkerRegistration;
-include protocol PWebAuthnTransaction;
 include protocol PUDPSocket;
 include protocol PVsync;
-include protocol PRemoteDecoderManager;
+include protocol PRemoteMediaManager;
 include protocol PWebTransport;
 include protocol PFetch;
 include protocol PNotification;
@@ -74,7 +74,7 @@ using mozilla::dom::cache::Namespace
 
 using class mozilla::dom::SSCacheCopy from "mozilla/dom/PBackgroundSessionStorageCache.h";
 
-using mozilla::RemoteDecodeIn from "mozilla/RemoteDecoderManagerChild.h";
+using mozilla::RemoteMediaIn from "mozilla/RemoteMediaManagerChild.h";
 
 using mozilla::camera::CamerasAccessStatus from "mozilla/media/CamerasTypes.h";
 
@@ -119,7 +119,6 @@ sync protocol PBackground
   manages PServiceWorkerContainer;
   manages PServiceWorkerManager;
   manages PServiceWorkerRegistration;
-  manages PWebAuthnTransaction;
   manages PUDPSocket;
   manages PVsync;
   manages PFetch;
@@ -198,9 +197,8 @@ parent:
     nsIPrincipal aPrincipal,
     nsIPrincipal aEffectiveStoragePrincipal,
     bool aIsSecureContext,
-    nsString aId,
     nsString aScope,
-    IPCNotificationOptions aOptions
+    IPCNotification aNotification
   ) returns (bool rv);
 
   async PVsync();
@@ -246,8 +244,6 @@ parent:
 
   async PHttpBackgroundChannel(uint64_t channelId);
 
-  async PWebAuthnTransaction();
-
   async PSharedWorker(RemoteWorkerData data,
                       uint64_t windowID,
                       MessagePortIdentifier portIdentifier);
@@ -259,6 +255,11 @@ parent:
                      bool aIsFromNsIFile);
 
   async PClientManager();
+
+  async CreateBoundStorageKeyParent(
+    Endpoint<PBoundStorageKeyParent> aEndPoint,
+    Namespace aNamespace,
+    PrincipalInfo aPrincipalInfo);
 
   async CreateMIDIManager(Endpoint<PMIDIManagerParent> aEndpoint);
   async CreateMIDIPort(Endpoint<PMIDIPortParent> aEndpoint,
@@ -292,10 +293,10 @@ parent:
   async PIdleScheduler();
 
   async EnsureRDDProcessAndCreateBridge()
-      returns (nsresult rv, Endpoint<PRemoteDecoderManagerChild> aEndpoint);
+      returns (nsresult rv, Endpoint<PRemoteMediaManagerChild> aEndpoint);
 
-  async EnsureUtilityProcessAndCreateBridge(RemoteDecodeIn aLocation)
-      returns (nsresult rv, Endpoint<PRemoteDecoderManagerChild> aEndpoint);
+  async EnsureUtilityProcessAndCreateBridge(RemoteMediaIn aLocation)
+      returns (nsresult rv, Endpoint<PRemoteMediaManagerChild> aEndpoint);
 
   async PLockManager(nsIPrincipal aPrincipalInfo, nsID? aClientId);
 

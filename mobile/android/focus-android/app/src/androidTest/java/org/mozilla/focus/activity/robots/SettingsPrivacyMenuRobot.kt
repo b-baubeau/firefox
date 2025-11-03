@@ -31,7 +31,7 @@ import org.mozilla.focus.helpers.TestHelper.mDevice
 import org.mozilla.focus.helpers.TestHelper.packageName
 import org.mozilla.focus.helpers.TestHelper.waitingTime
 import org.mozilla.focus.helpers.TestHelper.waitingTimeShort
-import org.mozilla.focus.telemetry.GleanMetricsService
+import androidx.preference.R as preferenceR
 
 class SettingsPrivacyMenuRobot {
 
@@ -62,14 +62,12 @@ class SettingsPrivacyMenuRobot {
         assertSafeBrowsingSwitchState()
         httpsOnlyModeSwitch().check(matches(isDisplayed()))
         assertHttpsOnlyModeSwitchState()
-        sendDataSwitch().check(matches(isDisplayed()))
+        sendDailyUsagePingSwitch().check(matches(isDisplayed()))
         if (packageName != "org.mozilla.focus.debug") {
             assertSendDataSwitchState(true)
         } else {
             assertSendDataSwitchState()
         }
-        studiesOption().check(matches(isDisplayed()))
-        studiesDefaultOption().check(matches(isDisplayed()))
     }
 
     fun verifyCookiesAndSiteDataSection() {
@@ -97,7 +95,7 @@ class SettingsPrivacyMenuRobot {
                     matches(
                         hasCousin(
                             allOf(
-                                withId(R.id.switchWidget),
+                                withId(preferenceR.id.switchWidget),
                                 isChecked(),
                             ),
                         ),
@@ -109,7 +107,7 @@ class SettingsPrivacyMenuRobot {
                     matches(
                         hasCousin(
                             allOf(
-                                withId(R.id.switchWidget),
+                                withId(preferenceR.id.switchWidget),
                                 isNotChecked(),
                             ),
                         ),
@@ -125,7 +123,7 @@ class SettingsPrivacyMenuRobot {
                     matches(
                         hasCousin(
                             allOf(
-                                withId(R.id.switchWidget),
+                                withId(preferenceR.id.switchWidget),
                                 isChecked(),
                             ),
                         ),
@@ -137,7 +135,7 @@ class SettingsPrivacyMenuRobot {
                     matches(
                         hasCousin(
                             allOf(
-                                withId(R.id.switchWidget),
+                                withId(preferenceR.id.switchWidget),
                                 isNotChecked(),
                             ),
                         ),
@@ -153,7 +151,7 @@ class SettingsPrivacyMenuRobot {
                     matches(
                         hasCousin(
                             allOf(
-                                withId(R.id.switchWidget),
+                                withId(preferenceR.id.switchWidget),
                                 isChecked(),
                             ),
                         ),
@@ -165,7 +163,7 @@ class SettingsPrivacyMenuRobot {
                     matches(
                         hasCousin(
                             allOf(
-                                withId(R.id.switchWidget),
+                                withId(preferenceR.id.switchWidget),
                                 isNotChecked(),
                             ),
                         ),
@@ -181,7 +179,7 @@ class SettingsPrivacyMenuRobot {
                     matches(
                         hasCousin(
                             allOf(
-                                withId(R.id.switchWidget),
+                                withId(preferenceR.id.switchWidget),
                                 isChecked(),
                             ),
                         ),
@@ -193,7 +191,7 @@ class SettingsPrivacyMenuRobot {
                     matches(
                         hasCousin(
                             allOf(
-                                withId(R.id.switchWidget),
+                                withId(preferenceR.id.switchWidget),
                                 isNotChecked(),
                             ),
                         ),
@@ -286,7 +284,7 @@ private fun assertAdTrackersBlockSwitchState(enabled: Boolean = true) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
@@ -298,7 +296,7 @@ private fun assertAdTrackersBlockSwitchState(enabled: Boolean = true) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
@@ -320,7 +318,7 @@ private fun assertAnalyticTrackersBlockSwitchState(enabled: Boolean = true) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
@@ -332,7 +330,7 @@ private fun assertAnalyticTrackersBlockSwitchState(enabled: Boolean = true) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
@@ -354,7 +352,7 @@ private fun assertSocialTrackersBlockSwitchState(enabled: Boolean = true) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
@@ -366,7 +364,7 @@ private fun assertSocialTrackersBlockSwitchState(enabled: Boolean = true) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
@@ -388,7 +386,7 @@ private fun assertOtherContentTrackersBlockSwitchState(enabled: Boolean = false)
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
@@ -400,7 +398,7 @@ private fun assertOtherContentTrackersBlockSwitchState(enabled: Boolean = false)
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
@@ -422,7 +420,7 @@ private fun assertBlockWebFontsSwitchState(enabled: Boolean = false) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
@@ -434,7 +432,7 @@ private fun assertBlockWebFontsSwitchState(enabled: Boolean = false) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
@@ -456,7 +454,7 @@ private fun assertBlockJavaScriptSwitchState(enabled: Boolean = false) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
@@ -468,7 +466,7 @@ private fun assertBlockJavaScriptSwitchState(enabled: Boolean = false) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
@@ -518,7 +516,7 @@ private fun assertUseFingerprintSwitchState(enabled: Boolean = false) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
@@ -530,7 +528,7 @@ private fun assertUseFingerprintSwitchState(enabled: Boolean = false) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
@@ -552,7 +550,7 @@ private fun assertStealthModeSwitchState(enabled: Boolean = false) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
@@ -564,7 +562,7 @@ private fun assertStealthModeSwitchState(enabled: Boolean = false) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
@@ -592,7 +590,7 @@ private fun assertSafeBrowsingSwitchState(enabled: Boolean = true) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
@@ -604,7 +602,7 @@ private fun assertSafeBrowsingSwitchState(enabled: Boolean = true) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
@@ -626,7 +624,7 @@ private fun assertHttpsOnlyModeSwitchState(enabled: Boolean = true) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
@@ -638,7 +636,7 @@ private fun assertHttpsOnlyModeSwitchState(enabled: Boolean = true) {
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
@@ -647,55 +645,38 @@ private fun assertHttpsOnlyModeSwitchState(enabled: Boolean = true) {
     }
 }
 
-private fun sendDataSwitch(): ViewInteraction {
-    val sendDataSwitchSummary = getStringResource(R.string.preference_mozilla_telemetry_summary2)
+private fun sendDailyUsagePingSwitch(): ViewInteraction {
+    val sendDataSwitchSummary = getStringResource(R.string.preference_daily_usage_ping_description)
     privacySettingsList.scrollTextIntoView(sendDataSwitchSummary)
     return onView(withText(sendDataSwitchSummary))
 }
 
 private fun assertSendDataSwitchState(enabled: Boolean = false) {
     if (enabled) {
-        sendDataSwitch()
+        sendDailyUsagePingSwitch()
             .check(
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isChecked(),
                         ),
                     ),
                 ),
             )
     } else {
-        sendDataSwitch()
+        sendDailyUsagePingSwitch()
             .check(
                 matches(
                     hasCousin(
                         allOf(
-                            withId(R.id.switchWidget),
+                            withId(preferenceR.id.switchWidget),
                             isNotChecked(),
                         ),
                     ),
                 ),
             )
     }
-}
-
-private fun studiesOption(): ViewInteraction {
-    val studies = getStringResource(R.string.preference_studies)
-    privacySettingsList.scrollTextIntoView(studies)
-    return onView(withText(R.string.preference_studies))
-}
-
-private fun studiesDefaultOption(): ViewInteraction {
-    privacySettingsList.scrollToEnd(3)
-
-    val defaultStringId = if (GleanMetricsService.isTelemetryEnabled(getTargetContext)) {
-        R.string.preference_state_on
-    } else {
-        R.string.preference_state_off
-    }
-    return onView(withText(defaultStringId))
 }
 
 private fun exceptionsList(): ViewInteraction {

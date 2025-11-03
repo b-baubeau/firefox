@@ -6,7 +6,7 @@ use inherent::inherent;
 
 use uuid::Uuid;
 
-use super::{CommonMetricData, MetricId};
+use super::{BaseMetricId, CommonMetricData};
 
 use crate::ipc::need_ipc;
 
@@ -15,18 +15,25 @@ use crate::ipc::need_ipc;
 /// Stores UUID values.
 pub enum UuidMetric {
     Parent {
-        id: MetricId,
+        /// The metric's ID. Used for testing and profiler markers. UUID
+        /// metrics canot be labeled, so we only store a BaseMetricId. If this
+        /// changes, this should be changed to a MetricId to distinguish
+        /// between metrics and sub-metrics.
+        id: BaseMetricId,
         inner: glean::private::UuidMetric,
     },
     Child(UuidMetricIpc),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UuidMetricIpc;
+
+define_metric_metadata_getter!(UuidMetric, UUID_MAP);
+define_metric_namer!(UuidMetric, PARENT_ONLY);
 
 impl UuidMetric {
     /// Create a new UUID metric.
-    pub fn new(id: MetricId, meta: CommonMetricData) -> Self {
+    pub fn new(id: BaseMetricId, meta: CommonMetricData) -> Self {
         if need_ipc() {
             UuidMetric::Child(UuidMetricIpc)
         } else {
@@ -62,7 +69,10 @@ impl glean::traits::Uuid for UuidMetric {
                 gecko_profiler::lazy_add_marker!(
                     "Uuid::set",
                     super::profiler_utils::TelemetryProfilerCategory,
-                    super::profiler_utils::StringLikeMetricMarker::new(*id, &value)
+                    super::profiler_utils::StringLikeMetricMarker::<UuidMetric>::new(
+                        (*id).into(),
+                        &value
+                    )
                 );
                 inner.set(value)
             }
@@ -91,7 +101,10 @@ impl glean::traits::Uuid for UuidMetric {
                 gecko_profiler::lazy_add_marker!(
                     "Uuid::generateAndSet",
                     super::profiler_utils::TelemetryProfilerCategory,
-                    super::profiler_utils::StringLikeMetricMarker::new(*id, &uuid)
+                    super::profiler_utils::StringLikeMetricMarker::<UuidMetric>::new(
+                        (*id).into(),
+                        &uuid
+                    )
                 );
                 Uuid::parse_str(&uuid).unwrap()
             }
@@ -103,28 +116,6 @@ impl glean::traits::Uuid for UuidMetric {
                 // TODO: Record an error.
                 Uuid::nil()
             }
-        }
-    }
-
-    /// **Test-only API.**
-    ///
-    /// Get the stored UUID value.
-    /// This doesn't clear the stored value.
-    ///
-    /// ## Arguments
-    ///
-    /// * `storage_name` - the storage name to look into.
-    ///
-    /// ## Return value
-    ///
-    /// Returns the stored value or `None` if nothing stored.
-    pub fn test_get_value<'a, S: Into<Option<&'a str>>>(&self, storage_name: S) -> Option<Uuid> {
-        let storage_name = storage_name.into().map(|s| s.to_string());
-        match self {
-            UuidMetric::Parent { inner, .. } => inner
-                .test_get_value(storage_name)
-                .and_then(|s| Uuid::parse_str(&s).ok()),
-            UuidMetric::Child(_c) => panic!("Cannot get test value for in non-main process!"),
         }
     }
 
@@ -151,6 +142,30 @@ impl glean::traits::Uuid for UuidMetric {
     }
 }
 
+#[inherent]
+impl glean::TestGetValue<Uuid> for UuidMetric {
+    /// **Test-only API.**
+    ///
+    /// Get the stored UUID value.
+    /// This doesn't clear the stored value.
+    ///
+    /// ## Arguments
+    ///
+    /// * `storage_name` - the storage name to look into.
+    ///
+    /// ## Return value
+    ///
+    /// Returns the stored value or `None` if nothing stored.
+    pub fn test_get_value(&self, ping_name: Option<String>) -> Option<Uuid> {
+        match self {
+            UuidMetric::Parent { inner, .. } => inner
+                .test_get_value(ping_name)
+                .and_then(|s| Uuid::parse_str(&s).ok()),
+            UuidMetric::Child(_c) => panic!("Cannot get test value for in non-main process!"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -164,7 +179,7 @@ mod test {
         let expected = Uuid::new_v4();
         metric.set(expected.clone());
 
-        assert_eq!(expected, metric.test_get_value("test-ping").unwrap());
+        assert_eq!(expected, metric.test_get_value(Some("test-ping".to_string())).unwrap());
     }
 
     #[test]
@@ -190,7 +205,7 @@ mod test {
 
         assert_eq!(
             expected,
-            parent_metric.test_get_value("test-ping").unwrap(),
+            parent_metric.test_get_value(Some("test-ping".to_string())).unwrap(),
             "UUID metrics should only work in the parent process"
         );
     }

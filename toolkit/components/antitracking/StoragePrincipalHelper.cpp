@@ -6,9 +6,11 @@
 
 #include "StoragePrincipalHelper.h"
 
+#include "mozilla/ExpandedPrincipal.h"
 #include "mozilla/ipc/PBackgroundSharedTypes.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/WorkerPrivate.h"
+#include "mozilla/extensions/WebExtensionPolicy.h"
 #include "mozilla/net/CookieJarSettings.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/StaticPrefs_privacy.h"
@@ -539,31 +541,19 @@ bool StoragePrincipalHelper::GetRegularPrincipalOriginAttributes(
 // static
 bool StoragePrincipalHelper::GetOriginAttributesForNetworkState(
     nsIChannel* aChannel, OriginAttributes& aAttributes) {
-  return StoragePrincipalHelper::GetOriginAttributes(
-      aChannel, aAttributes,
-      StaticPrefs::privacy_partition_network_state() ? ePartitionedPrincipal
-                                                     : eRegularPrincipal);
+  return StoragePrincipalHelper::GetOriginAttributes(aChannel, aAttributes,
+                                                     ePartitionedPrincipal);
 }
 
 // static
 void StoragePrincipalHelper::GetOriginAttributesForNetworkState(
     dom::Document* aDocument, OriginAttributes& aAttributes) {
-  aAttributes = aDocument->NodePrincipal()->OriginAttributesRef();
-
-  if (!StaticPrefs::privacy_partition_network_state()) {
-    return;
-  }
-
   aAttributes = aDocument->PartitionedPrincipal()->OriginAttributesRef();
 }
 
 // static
 void StoragePrincipalHelper::UpdateOriginAttributesForNetworkState(
     nsIURI* aFirstPartyURI, OriginAttributes& aAttributes) {
-  if (!StaticPrefs::privacy_partition_network_state()) {
-    return;
-  }
-
   aAttributes.SetPartitionKey(aFirstPartyURI, false);
 }
 
@@ -699,6 +689,42 @@ void StoragePrincipalHelper::UpdatePartitionKeyWithForeignAncestorBit(
       aKey.ReplaceLiteral(index, cutLength, u")");
     }
   }
+}
+
+// static
+nsString StoragePrincipalHelper::PartitionKeyForExpandedPrincipal(
+    nsIPrincipal* aExpandedPrincipal) {
+  MOZ_ASSERT(nsContentUtils::IsExpandedPrincipal(aExpandedPrincipal));
+
+  OriginAttributes attrs;
+
+  for (const auto& principal : BasePrincipal::Cast(aExpandedPrincipal)
+                                   ->As<ExpandedPrincipal>()
+                                   ->AllowList()) {
+    MOZ_ASSERT(principal);
+
+    nsCOMPtr<nsIURI> uri;
+    nsresult rv = BasePrincipal::Cast(principal)->GetURI(getter_AddRefs(uri));
+    if (NS_WARN_IF(NS_FAILED(rv)) || !uri) {
+      continue;
+    }
+
+    nsAutoCString scheme;
+    rv = uri->GetScheme(scheme);
+    if (NS_WARN_IF(NS_FAILED(rv))) {
+      continue;
+    }
+
+    if (!scheme.Equals("moz-extension")) {
+      continue;
+    }
+
+    attrs.SetFirstPartyDomain(true, uri, true);
+    MOZ_ASSERT(attrs.mPartitionKey.IsEmpty());
+    break;
+  }
+
+  return attrs.mPartitionKey;
 }
 
 }  // namespace mozilla

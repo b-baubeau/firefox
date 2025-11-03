@@ -55,7 +55,8 @@
 #include "builtin/MapObject.h"
 #include "builtin/Promise.h"
 #include "builtin/TestingUtility.h"  // js::ParseCompileOptions, js::ParseDebugMetadata
-#include "ds/IdValuePair.h"          // js::IdValuePair
+#include "builtin/WeakMapObject.h"
+#include "ds/IdValuePair.h"               // js::IdValuePair
 #include "frontend/CompilationStencil.h"  // frontend::CompilationStencil
 #include "frontend/FrontendContext.h"     // AutoReportFrontendContext
 #include "gc/GC.h"
@@ -65,6 +66,7 @@
 #include "jit/BaselineJIT.h"
 #include "jit/CacheIRSpewer.h"
 #include "jit/Disassemble.h"
+#include "jit/FlushICache.h"
 #include "jit/InlinableNatives.h"
 #include "jit/Invalidation.h"
 #include "jit/Ion.h"
@@ -136,6 +138,7 @@
 #include "wasm/AsmJS.h"
 #include "wasm/WasmBaselineCompile.h"
 #include "wasm/WasmBuiltinModule.h"
+#include "wasm/WasmDump.h"
 #include "wasm/WasmFeatures.h"
 #include "wasm/WasmGcObject.h"
 #include "wasm/WasmInstance.h"
@@ -146,6 +149,7 @@
 #include "wasm/WasmValue.h"
 
 #include "debugger/DebugAPI-inl.h"
+#include "jit/JitHints-inl.h"
 #include "vm/Compartment-inl.h"
 #include "vm/EnvironmentObject-inl.h"
 #include "vm/JSContext-inl.h"
@@ -160,6 +164,7 @@ using namespace js;
 using mozilla::AssertedCast;
 using mozilla::AsWritableChars;
 using mozilla::Maybe;
+using mozilla::Some;
 using mozilla::Span;
 
 using JS::AutoStableStringChars;
@@ -205,12 +210,6 @@ static bool GetRealmConfiguration(JSContext* cx, unsigned argc, Value* vp) {
   }
   if (args.length() == 1 && !args[0].isString()) {
     ReportUsageErrorASCII(cx, callee, "Argument must be a string");
-    return false;
-  }
-
-  bool importAttributes = cx->options().importAttributes();
-  if (!JS_SetProperty(cx, info, "importAttributes",
-                      importAttributes ? TrueHandleValue : FalseHandleValue)) {
     return false;
   }
 
@@ -324,7 +323,7 @@ static bool GetBuildConfiguration(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-#if defined(_M_IX86) || defined(__i386__)
+#if defined(JS_CODEGEN_X86)
   value = BooleanValue(true);
 #else
   value = BooleanValue(false);
@@ -333,7 +332,7 @@ static bool GetBuildConfiguration(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-#if defined(_M_X64) || defined(__x86_64__)
+#if defined(JS_CODEGEN_X64)
   value = BooleanValue(true);
 #else
   value = BooleanValue(false);
@@ -405,30 +404,12 @@ static bool GetBuildConfiguration(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-#ifdef JS_CODEGEN_MIPS32
-  value = BooleanValue(true);
-#else
-  value = BooleanValue(false);
-#endif
-  if (!JS_SetProperty(cx, info, "mips32", value)) {
-    return false;
-  }
-
 #ifdef JS_CODEGEN_MIPS64
   value = BooleanValue(true);
 #else
   value = BooleanValue(false);
 #endif
   if (!JS_SetProperty(cx, info, "mips64", value)) {
-    return false;
-  }
-
-#ifdef JS_SIMULATOR_MIPS32
-  value = BooleanValue(true);
-#else
-  value = BooleanValue(false);
-#endif
-  if (!JS_SetProperty(cx, info, "mips32-simulator", value)) {
     return false;
   }
 
@@ -623,6 +604,17 @@ static bool GetBuildConfiguration(JSContext* cx, unsigned argc, Value* vp) {
   value = BooleanValue(false);
 #endif
   if (!JS_SetProperty(cx, info, "fuzzing-defined", value)) {
+    return false;
+  }
+
+#if (defined(__GNUC__) && defined(__SSE__) && defined(__x86_64__)) || \
+    defined(__arm__) || defined(__aarch64__)
+  // See js.cpp "disable-main-thread-denormals" command line option.
+  value = BooleanValue(true);
+#else
+  value = BooleanValue(false);
+#endif
+  if (!JS_SetProperty(cx, info, "can-disable-main-thread-denormals", value)) {
     return false;
   }
 
@@ -999,15 +991,9 @@ static bool WasmMaxMemoryPages(JSContext* cx, unsigned argc, Value* vp) {
     return true;
   }
   if (StringEqualsLiteral(ls, "i64")) {
-#ifdef ENABLE_WASM_MEMORY64
-    if (wasm::Memory64Available(cx)) {
-      args.rval().setInt32(
-          int32_t(wasm::MaxMemoryPages(wasm::AddressType::I64).value()));
-      return true;
-    }
-#endif
-    JS_ReportErrorASCII(cx, "memory64 not enabled");
-    return false;
+    args.rval().setInt32(
+        int32_t(wasm::MaxMemoryPages(wasm::AddressType::I64).value()));
+    return true;
   }
   JS_ReportErrorASCII(cx, "bad address type");
   return false;
@@ -1086,6 +1072,21 @@ static bool WasmCompileMode(JSContext* cx, unsigned argc, Value* vp) {
     return true;
   }
   return false;
+}
+
+static bool WasmLazyTieringEnabled(JSContext* cx, unsigned argc, Value* vp) {
+  // Note: ensure this function stays in sync with `PlatformCanTier()`.
+  CallArgs args = CallArgsFromVp(argc, vp);
+  bool baseline = wasm::BaselineAvailable(cx);
+  bool ion = wasm::IonAvailable(cx);
+
+  bool enabled =
+      baseline && ion && JS::Prefs::wasm_lazy_tiering() &&
+      (JS::Prefs::wasm_lazy_tiering_synchronous() ||
+       (CanUseExtraThreads() && jit::CanFlushExecutionContextForAllThreads()));
+
+  args.rval().setBoolean(enabled);
+  return true;
 }
 
 static bool WasmBaselineDisabledByFeatures(JSContext* cx, unsigned argc,
@@ -1624,7 +1625,7 @@ static bool WasmLosslessInvoke(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   RootedFunction func(cx, &args[0].toObject().as<JSFunction>());
-  if (!func || !wasm::IsWasmExportedFunction(func)) {
+  if (!func || !func->isWasm()) {
     JS_ReportErrorASCII(cx, "argument is not an exported wasm function");
     return false;
   }
@@ -1633,8 +1634,8 @@ static bool WasmLosslessInvoke(JSContext* cx, unsigned argc, Value* vp) {
   AutoRealm ar(cx, func);
 
   // Get the instance and funcIndex for calling the function
-  wasm::Instance& instance = wasm::ExportedFunctionToInstance(func);
-  uint32_t funcIndex = wasm::ExportedFunctionToFuncIndex(func);
+  wasm::Instance& instance = func->wasmInstance();
+  uint32_t funcIndex = func->wasmFuncIndex();
 
   // Set up a modified call frame following the standard JS
   // [callee, this, arguments...] convention.
@@ -1784,15 +1785,13 @@ static bool DisassembleNative(JSContext* cx, unsigned argc, Value* vp) {
     sprinter.printf("; backend=wasm\n");
 
     js::wasm::Instance& inst = fun->wasmInstance();
-    const js::wasm::Code& code = inst.code();
-    const uint32_t funcIndex = code.getFuncIndex(&*fun);
+    const uint32_t funcIndex = fun->wasmFuncIndex();
     const js::wasm::CodeBlock& codeBlock = inst.code().funcCodeBlock(funcIndex);
-    const js::wasm::CodeSegment& segment = *codeBlock.segment;
     const js::wasm::FuncExport& func = codeBlock.lookupFuncExport(funcIndex);
     const js::wasm::CodeRange& codeRange = codeBlock.codeRange(func);
 
-    jit_begin = segment.base() + codeRange.begin();
-    jit_end = segment.base() + codeRange.end();
+    jit_begin = codeBlock.base() + codeRange.begin();
+    jit_end = codeBlock.base() + codeRange.end();
   } else if (fun->hasJitScript() && fun->nonLazyScript()->hasIonScript()) {
     sprinter.printf("; backend=ion\n");
     jit_begin = fun->nonLazyScript()->ionScript()->method()->raw();
@@ -1816,6 +1815,13 @@ static bool DisassembleNative(JSContext* cx, unsigned argc, Value* vp) {
   // handle constant pools correctly (bug 1875363).
   if (fuzzingSafe) {
     JS_ReportErrorASCII(cx, "disnative is not fuzzing-safe on ARM32");
+    return false;
+  }
+#elif defined(JS_CODEGEN_RISCV64)
+  // The riscv64 disassembler is currently not fuzzing-safe because it doesn't
+  // handle constant pools correctly (bug 1987559).
+  if (fuzzingSafe) {
+    JS_ReportErrorASCII(cx, "disnative is not fuzzing-safe on riscv64");
     return false;
   }
 #endif
@@ -1895,6 +1901,13 @@ static bool DisassembleBaselineICs(JSContext* cx, unsigned argc, Value* vp) {
   // handle constant pools correctly (bug 1875363).
   if (fuzzingSafe) {
     JS_ReportErrorASCII(cx, "disblic is not fuzzing-safe on ARM32");
+    return false;
+  }
+#elif defined(JS_CODEGEN_RISCV64)
+  // The riscv64 disassembler is currently not fuzzing-safe because it doesn't
+  // handle constant pools correctly (bug 1987559).
+  if (fuzzingSafe) {
+    JS_ReportErrorASCII(cx, "disblic is not fuzzing-safe on riscv64");
     return false;
   }
 #endif
@@ -1979,8 +1992,8 @@ static bool DisassembleIt(JSContext* cx, bool asString, MutableHandleValue rval,
 static bool WasmDisassembleFunction(JSContext* cx, const HandleFunction& func,
                                     HandleValue tierSelection, bool asString,
                                     MutableHandleValue rval) {
-  wasm::Instance& instance = wasm::ExportedFunctionToInstance(func);
-  uint32_t funcIndex = wasm::ExportedFunctionToFuncIndex(func);
+  wasm::Instance& instance = func->wasmInstance();
+  uint32_t funcIndex = func->wasmFuncIndex();
   wasm::Tier tier;
 
   if (!ComputeTier(cx, instance.code(), tierSelection, &tier)) {
@@ -2091,7 +2104,7 @@ static bool WasmDisassemble(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   RootedFunction func(cx, args[0].toObject().maybeUnwrapIf<JSFunction>());
-  if (func && wasm::IsWasmExportedFunction(func)) {
+  if (func && func->isWasm()) {
     return WasmDisassembleFunction(cx, func, tierSelection, asString,
                                    args.rval());
   }
@@ -2110,6 +2123,41 @@ static bool WasmDisassemble(JSContext* cx, unsigned argc, Value* vp) {
   return false;
 }
 
+static bool WasmModuleToText(JSContext* cx, unsigned argc, Value* vp) {
+  if (!wasm::HasSupport(cx)) {
+    JS_ReportErrorASCII(cx, "wasm support unavailable");
+    return false;
+  }
+
+  CallArgs args = CallArgsFromVp(argc, vp);
+
+  if (!args.get(0).isObject()) {
+    JS_ReportErrorASCII(cx, "argument is not an object");
+    return false;
+  }
+
+  if (!args[0].toObject().is<WasmModuleObject>()) {
+    JS_ReportErrorASCII(cx, "argument is not a wasm module");
+    return false;
+  }
+
+  const wasm::Module& mod = args[0].toObject().as<WasmModuleObject>().module();
+  JSSprinter out(cx);
+  if (!out.init()) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+  wasm::DumpModule(mod, out);
+
+  JSString* str = out.release(cx);
+  if (!str) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+  args.rval().set(StringValue(str));
+  return true;
+}
+
 static bool WasmFunctionTier(JSContext* cx, unsigned argc, Value* vp) {
   if (!wasm::HasSupport(cx)) {
     JS_ReportErrorASCII(cx, "wasm support unavailable");
@@ -2126,9 +2174,9 @@ static bool WasmFunctionTier(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   RootedFunction func(cx, args[0].toObject().maybeUnwrapIf<JSFunction>());
-  if (func && wasm::IsWasmExportedFunction(func)) {
-    uint32_t funcIndex = wasm::ExportedFunctionToFuncIndex(func);
-    wasm::Instance& instance = wasm::ExportedFunctionToInstance(func);
+  if (func && func->isWasm()) {
+    uint32_t funcIndex = func->wasmFuncIndex();
+    wasm::Instance& instance = func->wasmInstance();
     if (funcIndex < instance.code().funcImports().length()) {
       JS_ReportErrorASCII(cx, "argument is an imported function");
       return false;
@@ -2144,34 +2192,6 @@ static bool WasmFunctionTier(JSContext* cx, unsigned argc, Value* vp) {
   }
   JS_ReportErrorASCII(cx, "argument is not an exported wasm function");
   return false;
-}
-
-static bool ToIonDumpContents(JSContext* cx, HandleValue value,
-                              wasm::IonDumpContents* contents) {
-  RootedString option(cx, JS::ToString(cx, value));
-
-  if (!option) {
-    return false;
-  }
-
-  bool isEqual = false;
-  if (!JS_StringEqualsLiteral(cx, option, "mir", &isEqual) || isEqual) {
-    *contents = wasm::IonDumpContents::UnoptimizedMIR;
-    return isEqual;
-  } else if (!JS_StringEqualsLiteral(cx, option, "unopt-mir", &isEqual) ||
-             isEqual) {
-    *contents = wasm::IonDumpContents::UnoptimizedMIR;
-    return isEqual;
-  } else if (!JS_StringEqualsLiteral(cx, option, "opt-mir", &isEqual) ||
-             isEqual) {
-    *contents = wasm::IonDumpContents::OptimizedMIR;
-    return isEqual;
-  } else if (!JS_StringEqualsLiteral(cx, option, "lir", &isEqual) || isEqual) {
-    *contents = wasm::IonDumpContents::LIR;
-    return isEqual;
-  } else {
-    return false;
-  }
 }
 
 static bool WasmDumpIon(JSContext* cx, unsigned argc, Value* vp) {
@@ -2195,16 +2215,10 @@ static bool WasmDumpIon(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  wasm::IonDumpContents contents = wasm::IonDumpContents::Default;
-  if (args.length() > 2 && !ToIonDumpContents(cx, args.get(2), &contents)) {
-    JS_ReportErrorASCII(cx, "argument is not a valid dump contents");
-    return false;
-  }
-
   SharedMem<uint8_t*> dataPointer;
   size_t byteLength;
-  if (!IsBufferSource(args.get(0).toObjectOrNull(), &dataPointer,
-                      &byteLength)) {
+  if (!IsBufferSource(cx, args.get(0).toObjectOrNull(), /*allowShared*/ false,
+                      /*allowResizable*/ false, &dataPointer, &byteLength)) {
     JS_ReportErrorASCII(cx, "argument is not a buffer source");
     return false;
   }
@@ -2225,8 +2239,7 @@ static bool WasmDumpIon(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  if (!wasm::DumpIonFunctionInModule(*bytecode, targetFuncIndex, contents, out,
-                                     &error)) {
+  if (!wasm::DumpIonFunctionInModule(*bytecode, targetFuncIndex, out, &error)) {
     if (error) {
       JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
                                JSMSG_WASM_COMPILE_ERROR, error.get());
@@ -2359,7 +2372,7 @@ static bool WasmBuiltinI8VecMul(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
 
   Rooted<WasmModuleObject*> module(cx);
-  if (!wasm::CompileBuiltinModule(cx, wasm::BuiltinModuleId::SelfTest,
+  if (!wasm::CompileBuiltinModule(cx, wasm::BuiltinModuleId::SelfTest, nullptr,
                                   &module)) {
     return false;
   }
@@ -2654,18 +2667,27 @@ static bool GCPreserveCode(JSContext* cx, unsigned argc, Value* vp) {
 #ifdef JS_GC_ZEAL
 
 static bool ParseGCZealMode(JSContext* cx, const CallArgs& args,
-                            uint8_t* zeal) {
-  uint32_t value;
-  if (!ToUint32(cx, args.get(0), &value)) {
+                            js::gc::GCRuntime::ZealSettings* zeal) {
+  JSString* modestr = ToString(cx, args.get(0));
+  if (!modestr) {
     return false;
   }
 
-  if (value > uint32_t(gc::ZealMode::Limit)) {
-    JS_ReportErrorASCII(cx, "gczeal argument out of range");
+  UniqueChars mode = EncodeLatin1(cx, modestr);
+  if (!mode) {
+    return false;
+  }
+  bool invalid;
+  if (!cx->runtime()->gc.parseZeal(mode.get(), strlen(mode.get()), zeal,
+                                   &invalid)) {
+    js::ReportOutOfMemory(cx);
+    return false;
+  }
+  if (invalid) {
+    JS_ReportErrorASCII(cx, "invalid gczeal argument");
     return false;
   }
 
-  *zeal = static_cast<uint8_t>(value);
   return true;
 }
 
@@ -2685,19 +2707,24 @@ static bool GCZeal(JSContext* cx, unsigned argc, Value* vp) {
     return true;
   }
 
-  uint8_t zeal;
+  js::gc::GCRuntime::ZealSettings zeal;
   if (!ParseGCZealMode(cx, args, &zeal)) {
     return false;
   }
 
-  uint32_t frequency = JS::ShellDefaultGCZealFrequency;
+  Maybe<uint32_t> forceFrequency;
   if (args.length() >= 2) {
+    uint32_t frequency;
     if (!ToUint32(cx, args.get(1), &frequency)) {
       return false;
     }
+    forceFrequency.emplace(frequency);
   }
 
-  JS::SetGCZeal(cx, zeal, frequency);
+  for (auto [mode, frequency] : zeal) {
+    JS::SetGCZeal(cx, mode, forceFrequency.valueOr(frequency));
+  }
+
   args.rval().setUndefined();
   return true;
 }
@@ -2711,12 +2738,15 @@ static bool UnsetGCZeal(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  uint8_t zeal;
+  js::gc::GCRuntime::ZealSettings zeal;
   if (!ParseGCZealMode(cx, args, &zeal)) {
     return false;
   }
 
-  JS::UnsetGCZeal(cx, zeal);
+  for (auto [mode, _frequency] : zeal) {
+    JS::UnsetGCZeal(cx, mode);
+  }
+
   args.rval().setUndefined();
   return true;
 }
@@ -2787,13 +2817,15 @@ static bool VerifyPreBarriers(JSContext* cx, unsigned argc, Value* vp) {
 }
 
 static bool VerifyPostBarriers(JSContext* cx, unsigned argc, Value* vp) {
-  // This is a no-op since the post barrier verifier was removed.
   CallArgs args = CallArgsFromVp(argc, vp);
+
   if (args.length()) {
     RootedObject callee(cx, &args.callee());
     ReportUsageErrorASCII(cx, callee, "Too many arguments");
     return false;
   }
+
+  gc::VerifyBarriers(cx->runtime(), gc::PostBarrierVerifier);
   args.rval().setUndefined();
   return true;
 }
@@ -2944,7 +2976,9 @@ static bool SetMallocMaxDirtyPageModifier(JSContext* cx, unsigned argc,
     return false;
   }
 
+#ifdef MOZ_MEMORY
   moz_set_max_dirty_page_modifier(value);
+#endif
 
   args.rval().setUndefined();
   return true;
@@ -3139,34 +3173,88 @@ static bool FullCompartmentChecks(JSContext* cx, unsigned argc, Value* vp) {
   return true;
 }
 
+static bool IsAtomMarked(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+
+  RootedObject callee(cx, &args.callee());
+  if (args.length() != 2) {
+    ReportUsageErrorASCII(cx, callee, "Expected two arguments");
+    return false;
+  }
+
+  if (!args[0].isObject()) {
+    ReportUsageErrorASCII(cx, callee,
+                          "Expected an object as the first argument");
+    return false;
+  }
+  Zone* zone = UncheckedUnwrap(&args[0].toObject())->zone();
+
+  Maybe<bool> result;
+  gc::GCRuntime* gc = &cx->runtime()->gc;
+  if (args[1].isSymbol()) {
+    result = Some(gc->atomMarking.atomIsMarked(zone, args[1].toSymbol()));
+  } else if (args[1].isString()) {
+    JSString* str = args[1].toString();
+    if (str->isAtom()) {
+      result = Some(gc->atomMarking.atomIsMarked(zone, &str->asAtom()));
+    }
+  }
+
+  if (result.isNothing()) {
+    ReportUsageErrorASCII(cx, callee,
+                          "Expected an atom as the second argument");
+    return false;
+  }
+
+  args.rval().setBoolean(result.value());
+  return true;
+}
+
+static WeakMapObject* MaybeWeakMapObject(const Value& value) {
+  if (!value.isObject()) {
+    return nullptr;
+  }
+
+  JSObject* obj = UncheckedUnwrap(&value.toObject());
+  if (!obj->is<WeakMapObject>()) {
+    return nullptr;
+  }
+
+  return &obj->as<WeakMapObject>();
+}
+
+static bool NondeterministicGetWeakMapSize(JSContext* cx, unsigned argc,
+                                           Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+
+  WeakMapObject* weakmap = MaybeWeakMapObject(args.get(0));
+  if (args.length() != 1 || !weakmap) {
+    RootedObject callee(cx, &args.callee());
+    ReportUsageErrorASCII(cx, callee, "Expected a single WeakMap argument ");
+    return false;
+  }
+
+  args.rval().setNumber(weakmap->nondeterministicGetSize());
+  return true;
+}
+
 static bool NondeterministicGetWeakMapKeys(JSContext* cx, unsigned argc,
                                            Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
 
-  if (args.length() != 1) {
+  Rooted<WeakMapObject*> weakmap(cx, MaybeWeakMapObject(args.get(0)));
+  if (args.length() != 1 || !weakmap) {
     RootedObject callee(cx, &args.callee());
-    ReportUsageErrorASCII(cx, callee, "Wrong number of arguments");
+    ReportUsageErrorASCII(cx, callee, "Expected a single WeakMap argument ");
     return false;
   }
-  if (!args[0].isObject()) {
-    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
-                              JSMSG_NOT_EXPECTED_TYPE,
-                              "nondeterministicGetWeakMapKeys", "WeakMap",
-                              InformalValueTypeName(args[0]));
-    return false;
-  }
+
   RootedObject arr(cx);
-  RootedObject mapObj(cx, &args[0].toObject());
-  if (!JS_NondeterministicGetWeakMapKeys(cx, mapObj, &arr)) {
+  if (!JS_NondeterministicGetWeakMapKeys(cx, weakmap, &arr)) {
     return false;
   }
-  if (!arr) {
-    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
-                              JSMSG_NOT_EXPECTED_TYPE,
-                              "nondeterministicGetWeakMapKeys", "WeakMap",
-                              args[0].toObject().getClass()->name);
-    return false;
-  }
+
+  MOZ_ASSERT(arr);
   args.rval().setObject(*arr);
   return true;
 }
@@ -3636,6 +3724,92 @@ static bool CheckObjectWithManyReservedSlots(JSContext* cx, unsigned argc,
   return true;
 }
 
+static bool AddObjectFuse(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+
+  if (args.length() != 1 || !args[0].isObject() ||
+      !args[0].toObject().is<NativeObject>()) {
+    JS_ReportErrorASCII(cx, "Expected native object argument");
+    return false;
+  }
+
+  Rooted<NativeObject*> obj(cx, &args[0].toObject().as<NativeObject>());
+  if (!NativeObject::setHasObjectFuse(cx, obj)) {
+    return false;
+  }
+
+  // The ObjectFuse is normally created lazily the first time it's needed for an
+  // IC stub, but here we create it eagerly to simplify tests.
+  if (!cx->zone()->objectFuses.getOrCreate(cx, obj)) {
+    return false;
+  }
+
+  args.rval().setUndefined();
+  return true;
+}
+
+static bool GetObjectFuseState(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+
+  if (args.length() != 1 || !args[0].isObject() ||
+      !args[0].toObject().hasObjectFuse()) {
+    JS_ReportErrorASCII(cx, "Expected object with fuse");
+    return false;
+  }
+
+  Rooted<NativeObject*> obj(cx, &args[0].toObject().as<NativeObject>());
+  ObjectFuse* objFuse = cx->zone()->objectFuses.getOrCreate(cx, obj);
+  if (!objFuse) {
+    return false;
+  }
+
+  Rooted<PlainObject*> result(cx, NewPlainObject(cx));
+  if (!result) {
+    return false;
+  }
+
+  Rooted<Value> val(cx, NumberValue(objFuse->generationMaybeInvalid()));
+  if (!JS_DefineProperty(cx, result, "generation", val, JSPROP_ENUMERATE)) {
+    return false;
+  }
+
+  Rooted<PlainObject*> props(cx, NewPlainObjectWithProto(cx, nullptr));
+  if (!props) {
+    return false;
+  }
+
+  // Add all properties to a Vector so that we can iterate over them in property
+  // definition order.
+  Rooted<PropertyInfoWithKeyVector> propsVec(cx, PropertyInfoWithKeyVector(cx));
+  for (ShapePropertyIter<CanGC> iter(cx, obj->shape()); !iter.done(); iter++) {
+    if (iter->hasSlot() && !propsVec.append(*iter)) {
+      return false;
+    }
+  }
+
+  // For each property, define a property on |props| with the value a string
+  // describing the property's current state (eg "Constant").
+  for (size_t i = propsVec.length(); i > 0; i--) {
+    PropertyInfoWithKey prop = propsVec[i - 1];
+    Rooted<PropertyKey> key(cx, prop.key());
+    JSString* s =
+        NewStringCopyZ<CanGC>(cx, objFuse->getPropertyStateString(prop));
+    if (!s) {
+      return false;
+    };
+    val.setString(s);
+    if (!JS_DefinePropertyById(cx, props, key, val, JSPROP_ENUMERATE)) {
+      return false;
+    }
+  }
+  if (!JS_DefineProperty(cx, result, "properties", props, JSPROP_ENUMERATE)) {
+    return false;
+  }
+
+  args.rval().setObject(*result);
+  return true;
+}
+
 static bool GetWatchtowerLog(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
 
@@ -3916,6 +4090,7 @@ static bool NewDependentString(JSContext* cx, unsigned argc, Value* vp) {
   mozilla::Maybe<uint64_t> indexEnd;
   gc::Heap heap = gc::Heap::Default;
   mozilla::Maybe<gc::Heap> requiredHeap;
+  bool suppressContraction = false;
 
   if (!ToIndex(cx, args.get(1), &indexStart)) {
     return false;
@@ -3946,6 +4121,10 @@ static bool NewDependentString(JSContext* cx, unsigned argc, Value* vp) {
                                          : gc::Heap::Default);
       heap = *requiredHeap;
     }
+    if (!JS_GetProperty(cx, optObj, "suppress-contraction", &v)) {
+      return false;
+    }
+    suppressContraction = ToBoolean(v);
   }
 
   if (indexEnd.isNothing()) {
@@ -3961,8 +4140,11 @@ static bool NewDependentString(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
   Rooted<JSString*> result(
-      cx, js::NewDependentString(cx, src, indexStart, *indexEnd - indexStart,
-                                 heap));
+      cx, js::NewDependentStringForTesting(
+              cx, src, indexStart, *indexEnd - indexStart,
+              suppressContraction ? JS::ContractBaseChain::AllowLong
+                                  : JS::ContractBaseChain::Contract,
+              heap));
   if (!result) {
     return false;
   }
@@ -6692,6 +6874,40 @@ static bool ObjectAddress(JSContext* cx, unsigned argc, Value* vp) {
   return ReturnStringCopy(cx, args, buffer);
 }
 
+static bool ScriptAddressForFunction(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+
+  if (js::SupportDifferentialTesting()) {
+    RootedObject callee(cx, &args.callee());
+    ReportUsageErrorASCII(cx, callee,
+                          "Function unavailable in differential testing mode.");
+    return false;
+  }
+
+  if (args.length() != 1) {
+    RootedObject callee(cx, &args.callee());
+    ReportUsageErrorASCII(cx, callee, "Wrong number of arguments");
+    return false;
+  }
+  if (!args[0].isObject() || !args[0].toObject().is<JSFunction>()) {
+    RootedObject callee(cx, &args.callee());
+    ReportUsageErrorASCII(cx, callee, "Expected function");
+    return false;
+  }
+
+  RootedFunction function(cx, &args[0].toObject().as<JSFunction>());
+  if (!function->hasBytecode()) {
+    RootedObject callee(cx, &args.callee());
+    ReportUsageErrorASCII(cx, callee, "Expected non-lazy scripted function");
+    return false;
+  }
+
+  void* ptr = function->nonLazyScript();
+  args.rval().setPrivate(ptr);
+
+  return true;
+}
+
 static bool SharedAddress(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
 
@@ -8395,62 +8611,6 @@ static bool GetTimeZone(JSContext* cx, unsigned argc, Value* vp) {
   return true;
 }
 
-/*
- * Validate time zone input. Accepts the following formats:
- *  - "America/Chicago" (raw time zone)
- *  - ":America/Chicago"
- *  - "/this-part-is-ignored/zoneinfo/America/Chicago"
- *  - ":/this-part-is-ignored/zoneinfo/America/Chicago"
- *  - "/etc/localtime"
- *  - ":/etc/localtime"
- * Once the raw time zone is parsed out of the string, it is checked
- * against the time zones from GetAvailableTimeZones(). Throws an
- * Error if the time zone is invalid.
- */
-#if defined(JS_HAS_INTL_API) && !defined(__wasi__)
-static bool ValidateTimeZone(JSContext* cx, const char* timeZone) {
-  static constexpr char zoneInfo[] = "/zoneinfo/";
-  static constexpr size_t zoneInfoLength = sizeof(zoneInfo) - 1;
-
-  size_t i = 0;
-  if (timeZone[i] == ':') {
-    ++i;
-  }
-  const char* zoneInfoPtr = strstr(timeZone, zoneInfo);
-  const char* timeZonePart = timeZone[i] == '/' && zoneInfoPtr
-                                 ? zoneInfoPtr + zoneInfoLength
-                                 : timeZone + i;
-
-  if (!*timeZonePart) {
-    JS_ReportErrorASCII(cx, "Invalid time zone format");
-    return false;
-  }
-
-  if (!strcmp(timeZonePart, "/etc/localtime")) {
-    return true;
-  }
-
-  auto timeZones = mozilla::intl::TimeZone::GetAvailableTimeZones();
-  if (timeZones.isErr()) {
-    intl::ReportInternalError(cx, timeZones.unwrapErr());
-    return false;
-  }
-  for (auto timeZoneName : timeZones.unwrap()) {
-    if (timeZoneName.isErr()) {
-      intl::ReportInternalError(cx);
-      return false;
-    }
-
-    if (!strcmp(timeZonePart, timeZoneName.unwrap().data())) {
-      return true;
-    }
-  }
-
-  JS_ReportErrorASCII(cx, "Unsupported time zone name: %s", timeZonePart);
-  return false;
-}
-#endif
-
 static bool SetTimeZone(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
   RootedObject callee(cx, &args.callee());
@@ -8484,30 +8644,18 @@ static bool SetTimeZone(JSContext* cx, unsigned argc, Value* vp) {
   };
 
   if (args[0].isString() && !args[0].toString()->empty()) {
-    Rooted<JSLinearString*> str(cx, args[0].toString()->ensureLinear(cx));
+    Rooted<JSString*> str(cx, args[0].toString());
     if (!str) {
       return false;
     }
 
-    if (!StringIsAscii(str)) {
-      ReportUsageErrorASCII(cx, callee,
-                            "First argument contains non-ASCII characters");
-      return false;
-    }
-
-    UniqueChars timeZone = JS_EncodeStringToASCII(cx, str);
+    UniqueChars timeZone =
+        StringToTimeZone(cx, callee, str, AllowTimeZoneLink::Yes);
     if (!timeZone) {
       return false;
     }
 
-    const char* timeZoneStr = timeZone.get();
-#  ifdef JS_HAS_INTL_API
-    if (!ValidateTimeZone(cx, timeZoneStr)) {
-      return false;
-    }
-#  endif
-
-    if (!setTimeZone(timeZoneStr)) {
+    if (!setTimeZone(timeZone.get())) {
       JS_ReportErrorASCII(cx, "Failed to set 'TZ' environment variable");
       return false;
     }
@@ -8527,6 +8675,73 @@ static bool SetTimeZone(JSContext* cx, unsigned argc, Value* vp) {
   JS::ResetTimeZone();
 
 #endif /* __wasi__ */
+  args.rval().setUndefined();
+  return true;
+}
+
+static bool GetRealmTimeZone(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedObject callee(cx, &args.callee());
+
+  if (args.length() != 0) {
+    ReportUsageErrorASCII(cx, callee, "Wrong number of arguments");
+    return false;
+  }
+
+#ifdef JS_HAS_INTL_API
+  TimeZoneIdentifierVector timeZoneId;
+  if (!DateTimeInfo::timeZoneId(cx->realm()->getDateTimeInfo(), timeZoneId)) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+
+  auto* str = NewStringCopy<CanGC>(
+      cx, static_cast<mozilla::Span<const char>>(timeZoneId));
+  if (!str) {
+    return false;
+  }
+
+  args.rval().setString(str);
+#else
+  // Realm time zones require Intl support.
+  args.rval().setString(cx->emptyString());
+#endif
+
+  return true;
+}
+
+static bool SetRealmTimeZone(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedObject callee(cx, &args.callee());
+
+  if (args.length() != 1) {
+    ReportUsageErrorASCII(cx, callee, "Wrong number of arguments");
+    return false;
+  }
+
+  if (!args[0].isString() && !args[0].isUndefined()) {
+    ReportUsageErrorASCII(cx, callee,
+                          "First argument should be a string or undefined");
+    return false;
+  }
+
+  if (args[0].isString() && !args[0].toString()->empty()) {
+    Rooted<JSString*> str(cx, args[0].toString());
+    if (!str) {
+      return false;
+    }
+
+    auto timeZone = StringToTimeZone(cx, callee, str, AllowTimeZoneLink::No);
+    if (!timeZone) {
+      return false;
+    }
+
+    cx->realm()->setTimeZone(timeZone.get());
+  } else {
+    // Reset to use the system default time zone.
+    cx->realm()->setTimeZone(nullptr);
+  }
+
   args.rval().setUndefined();
   return true;
 }
@@ -8765,14 +8980,9 @@ static bool GetFuseState(JSContext* cx, unsigned argc, Value* vp) {
   }
 
   RootedObject fuseObj(cx);
-  RootedString intactStr(cx, NewStringCopyZ<CanGC>(cx, "intact"));
-  if (!intactStr) {
-    return false;
-  }
-
   RootedValue intactValue(cx);
 
-#define FUSE(Name, LowerName)                                                \
+#define REALM_FUSE(Name, LowerName)                                          \
   fuseObj = JS_NewPlainObject(cx);                                           \
   if (!fuseObj) {                                                            \
     return false;                                                            \
@@ -8786,25 +8996,26 @@ static bool GetFuseState(JSContext* cx, unsigned argc, Value* vp) {
     return false;                                                            \
   }
 
-  FOR_EACH_REALM_FUSE(FUSE)
-#undef FUSE
+  FOR_EACH_REALM_FUSE(REALM_FUSE)
+#undef REALM_FUSE
 
-  // Register hasSeenUndefinedFuse
-  fuseObj = JS_NewPlainObject(cx);
-  if (!fuseObj) {
-    return false;
-  }
-  intactValue.setBoolean(
-      cx->runtime()->hasSeenObjectEmulateUndefinedFuse.ref().intact());
-  if (!JS_DefineProperty(cx, fuseObj, "intact", intactValue,
-                         JSPROP_ENUMERATE)) {
-    return false;
+#define RUNTIME_FUSE(Name)                                                   \
+  fuseObj = JS_NewPlainObject(cx);                                           \
+  if (!fuseObj) {                                                            \
+    return false;                                                            \
+  }                                                                          \
+  intactValue.setBoolean(cx->runtime()->Name.ref().intact());                \
+  if (!JS_DefineProperty(cx, fuseObj, "intact", intactValue,                 \
+                         JSPROP_ENUMERATE)) {                                \
+    return false;                                                            \
+  }                                                                          \
+  if (!JS_DefineProperty(cx, returnObj, #Name, fuseObj, JSPROP_ENUMERATE)) { \
+    return false;                                                            \
   }
 
-  if (!JS_DefineProperty(cx, returnObj, "hasSeenObjectEmulateUndefinedFuse",
-                         fuseObj, JSPROP_ENUMERATE)) {
-    return false;
-  }
+  RUNTIME_FUSE(hasSeenObjectEmulateUndefinedFuse)
+  RUNTIME_FUSE(hasSeenArrayExceedsInt32LengthFuse)
+#undef RUNTIME_FUSE
 
   args.rval().setObject(*returnObj);
   return true;
@@ -8882,7 +9093,7 @@ static bool GetPrefValue(JSContext* cx, unsigned argc, Value* vp) {
 
   // Search for a matching pref and return its value.
 #define CHECK_PREF(NAME, CPP_NAME, TYPE, SETTER, IS_STARTUP_PREF) \
-  if (StringEqualsAscii(name, NAME)) {                            \
+  if (StringEqualsLiteral(name, NAME)) {                          \
     setReturnValue(JS::Prefs::CPP_NAME());                        \
     return true;                                                  \
   }
@@ -9224,6 +9435,10 @@ static bool BaselineCompile(JSContext* cx, unsigned argc, Value* vp) {
     }
 
     AutoRealm ar(cx, script);
+    if (script->isBaselineCompilingOffThread()) {
+      CancelOffThreadBaselineCompile(script);
+    }
+
     if (script->hasBaselineScript()) {
       if (forceDebug && !script->baselineScript()->hasDebugInstrumentation()) {
         // There isn't an easy way to do this for a script that might be on
@@ -9250,7 +9465,12 @@ static bool BaselineCompile(JSContext* cx, unsigned argc, Value* vp) {
       return false;
     }
 
-    jit::MethodStatus status = jit::BaselineCompile(cx, script, forceDebug);
+    jit::BaselineOptions options = {
+        jit::BaselineOption::ForceMainThreadCompilation};
+    if (forceDebug) {
+      options.setFlag(jit::BaselineOption::ForceDebugInstrumentation);
+    }
+    jit::MethodStatus status = jit::BaselineCompile(cx, script, options);
     switch (status) {
       case jit::Method_Error:
         return false;
@@ -9269,6 +9489,58 @@ static bool BaselineCompile(JSContext* cx, unsigned argc, Value* vp) {
     return ReturnStringCopy(cx, args, returnedStr);
   }
 
+  return true;
+}
+
+static bool SetBaselineHint(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedObject callee(cx, &args.callee());
+
+  if (args.length() != 1) {
+    ReportUsageErrorASCII(cx, callee, "Wrong number of arguments");
+    return false;
+  }
+
+  RootedScript script(cx, TestingFunctionArgumentToScript(cx, args[0]));
+  if (!script) {
+    return false;
+  }
+
+  if (!cx->runtime()->jitRuntime()->hasJitHintsMap()) {
+    args.rval().setUndefined();
+    return true;
+  }
+
+  jit::JitHintsMap* jitHints = cx->runtime()->jitRuntime()->getJitHintsMap();
+  jitHints->setEagerBaselineHint(script);
+
+  args.rval().setUndefined();
+  return true;
+}
+
+static bool HasBaselineHint(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  RootedObject callee(cx, &args.callee());
+
+  if (args.length() != 1) {
+    ReportUsageErrorASCII(cx, callee, "Wrong number of arguments");
+    return false;
+  }
+
+  RootedScript script(cx, TestingFunctionArgumentToScript(cx, args[0]));
+  if (!script) {
+    return false;
+  }
+
+  if (!cx->runtime()->jitRuntime()->hasJitHintsMap()) {
+    args.rval().setBoolean(false);
+    return true;
+  }
+
+  jit::JitHintsMap* jitHints = cx->runtime()->jitRuntime()->getJitHintsMap();
+  bool hasHint = jitHints->mightHaveEagerBaselineHint(script);
+
+  args.rval().setBoolean(hasHint);
   return true;
 }
 
@@ -9332,19 +9604,19 @@ static bool GetICUOptions(JSContext* cx, unsigned argc, Value* vp) {
     return false;
   }
 
-  intl::FormatBuffer<char16_t, intl::INITIAL_CHAR_BUFFER_SIZE> buf(cx);
-
-  if (auto ok = DateTimeInfo::timeZoneId(DateTimeInfo::ForceUTC::No, buf);
-      ok.isErr()) {
-    intl::ReportInternalError(cx, ok.unwrapErr());
+  TimeZoneIdentifierVector timeZoneId;
+  if (!DateTimeInfo::timeZoneId(nullptr, timeZoneId)) {
+    ReportOutOfMemory(cx);
     return false;
   }
 
-  str = buf.toString(cx);
+  str = NewStringCopy<CanGC>(
+      cx, static_cast<mozilla::Span<const char>>(timeZoneId));
   if (!str || !JS_DefineProperty(cx, info, "timezone", str, JSPROP_ENUMERATE)) {
     return false;
   }
 
+  intl::FormatBuffer<char16_t, intl::INITIAL_CHAR_BUFFER_SIZE> buf(cx);
   if (auto ok = mozilla::intl::TimeZone::GetHostTimeZone(buf); ok.isErr()) {
     intl::ReportInternalError(cx, ok.unwrapErr());
     return false;
@@ -9589,6 +9861,42 @@ static bool HadOutOfMemory(JSContext* cx, unsigned argc, Value* vp) {
   return true;
 }
 
+static bool WaitForDone(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  if (args.length() != 1) {
+    JS_ReportErrorASCII(cx, "The function takes exactly one argument.");
+    return false;
+  }
+
+  if (!args[0].isObject()) {
+    JS_ReportErrorASCII(cx, "The first argument should be an object.");
+    return false;
+  }
+
+  RootedObject obj(cx, &args[0].toObject());
+  RootedValue val(cx);
+  if (!JS_GetProperty(cx, obj, "done", &val)) {
+    return false;
+  }
+
+  args.rval().setUndefined();
+
+  while (!val.isBoolean() || !val.toBoolean()) {
+    js::RunJobs(cx);
+    if (!JS_GetProperty(cx, obj, "done", &val)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool TestingFunc_SupportDifferentialTesting(JSContext* cx, unsigned argc,
+                                                   Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  args.rval().setBoolean(SupportDifferentialTesting());
+  return true;
+}
+
 // clang-format off
 static const JSFunctionSpecWithHelp TestingFunctions[] = {
     JS_FN_HELP("gc", ::GC, 0, 0,
@@ -9733,6 +10041,14 @@ static const JSFunctionSpecWithHelp TestingFunctions[] = {
 "  Checks the reserved slots set by newObjectWithManyReservedSlots still hold the expected\n"
 "  values."),
 
+    JS_FN_HELP("addObjectFuse", AddObjectFuse, 1, 0,
+"addObjectFuse(object)",
+"  Mark 'object' as having an ObjectFuse."),
+
+    JS_FN_HELP("getObjectFuseState", GetObjectFuseState, 1, 0,
+"getObjectFuseState(object)",
+"  Returns a new object that contains information about the ObjectFuse of 'object'."),
+
     JS_FN_HELP("getWatchtowerLog", GetWatchtowerLog, 0, 0,
 "getWatchtowerLog()",
 "  Returns the Watchtower log recording object changes for objects for which\n"
@@ -9765,7 +10081,9 @@ static const JSFunctionSpecWithHelp TestingFunctions[] = {
 "     tenured.\n"
 "  \n"
 "   - maybeExternal: create an external string, unless the data fits within an\n"
-"     inline string. Inline strings may be nursery-allocated."),
+"     inline string. Inline strings may be nursery-allocated.\n"
+"  \n"
+"   - capacity: create an extensible string with the given capacity"),
 
     JS_FN_HELP("newDependentString", NewDependentString, 2, 0,
 "newDependentString(str, indexStart[, indexEnd] [, options])",
@@ -9774,7 +10092,9 @@ static const JSFunctionSpecWithHelp TestingFunctions[] = {
 "  control the heap the string object is allocated into:\n"
 "  \n"
 "   - tenured: if true, allocate in the tenured heap or throw. If false,\n"
-"     allocate in the nursery or throw."),
+"     allocate in the nursery or throw.\n"
+"   - suppress-contraction: prevent the optimization of using a base's base rather\n"
+"     than creating a chain of dependent string bases."),
 
     JS_FN_HELP("ensureLinearString", EnsureLinearString, 1, 0,
 "ensureLinearString(str)",
@@ -9901,8 +10221,8 @@ gc::ZealModeHelpText),
 
     JS_FN_HELP("unsetgczeal", UnsetGCZeal, 2, 0,
 "unsetgczeal(mode)",
-"  Turn off a single zeal mode set with gczeal() and don't finish any ongoing\n"
-"  collection that may be happening."),
+"  Turn off the mode or modes given that were set with gczeal() or JS_GC_ZEAL\n"
+"  and don't finish any ongoing collection that may be happening."),
 
     JS_FN_HELP("schedulegc", ScheduleGC, 1, 0,
 "schedulegc([num])",
@@ -9919,7 +10239,7 @@ gc::ZealModeHelpText),
 
     JS_FN_HELP("verifypostbarriers", VerifyPostBarriers, 0, 0,
 "verifypostbarriers()",
-"  Does nothing (the post-write barrier verifier has been remove)."),
+"  Enable or disable the post-write barrier verifier."),
 
     JS_FN_HELP("currentgc", CurrentGC, 0, 0,
 "currentgc()",
@@ -9974,6 +10294,10 @@ gc::ZealModeHelpText),
 "abortgc()",
 "  Abort the current incremental GC."),
 
+    JS_FN_HELP("isAtomMarked", IsAtomMarked, 2, 0,
+"isAtomMarked(obj, atom)",
+"  Return whether |atom| is marked relative to the zone containing |obj|."),
+
     JS_FN_HELP("setMallocMaxDirtyPageModifier", SetMallocMaxDirtyPageModifier, 1, 0,
 "setMallocMaxDirtyPageModifier(value)",
 "  Change the maximum size of jemalloc's page cache. The value should be between\n"
@@ -9982,6 +10306,10 @@ gc::ZealModeHelpText),
     JS_FN_HELP("fullcompartmentchecks", FullCompartmentChecks, 1, 0,
 "fullcompartmentchecks(true|false)",
 "  If true, check for compartment mismatches before every GC."),
+
+    JS_FN_HELP("nondeterministicGetWeakMapSize", NondeterministicGetWeakMapSize, 1, 0,
+"nondeterministicGetWeakMapSize(weakmap)",
+"  Returns the number of entries in the given WeakMap."),
 
     JS_FN_HELP("nondeterministicGetWeakMapKeys", NondeterministicGetWeakMapKeys, 1, 0,
 "nondeterministicGetWeakMapKeys(weakmap)",
@@ -10150,6 +10478,11 @@ JS_FOR_WASM_FEATURES(WASM_FEATURE)
 "  'baseline+ion', or 'none'.  A compiler is available if it is present in the\n"
 "  executable and not disabled by switches or runtime conditions.  At most one\n"
 "  baseline and one optimizing compiler can be available."),
+
+    JS_FN_HELP("wasmLazyTieringEnabled", WasmLazyTieringEnabled, 0, 0,
+"wasmLazyTieringEnabled()",
+"  Returns a boolean indicating whether compilation will be performed\n"
+"  using lazy tiering."),
 
     JS_FN_HELP("wasmBaselineDisabledByFeatures", WasmBaselineDisabledByFeatures, 0, 0,
 "wasmBaselineDisabledByFeatures()",
@@ -10381,6 +10714,10 @@ JS_FOR_WASM_FEATURES(WASM_FEATURE)
 "  Return the current address of the object. For debugging only--this\n"
 "  address may change during a moving GC."),
 
+    JS_FN_HELP("scriptAddressForFunction", ScriptAddressForFunction, 1, 0,
+"scriptAddressForFunction(fun)",
+"  Return the current address of a function's script."),
+
     JS_FN_HELP("sharedAddress", SharedAddress, 1, 0,
 "sharedAddress(obj)",
 "  Return the address of the shared storage of a SharedArrayBuffer."),
@@ -10569,6 +10906,13 @@ JS_FOR_WASM_FEATURES(WASM_FEATURE)
 "    baselineCompile();  for (var i=0; i<1; i++) {} ...\n"
 "  The interpreter will enter the new jitcode at the loop header unless\n"
 "  baselineCompile returned a string or threw an error.\n"),
+    JS_FN_HELP("setBaselineHint", SetBaselineHint, 1, 0,
+"setBaselineHint(fun)",
+"  Sets a baseline JIT hint for the given function, marking it for eager\n"
+"  baseline compilation on subsequent executions.\n"),
+    JS_FN_HELP("hasBaselineHint", HasBaselineHint, 1, 0,
+"hasBaselineHint(fun)",
+"  Returns true if the given function has a baseline JIT hint set.\n"),
 
     JS_FN_HELP("encodeAsUtf8InBuffer", EncodeAsUtf8InBuffer, 2, 0,
 "encodeAsUtf8InBuffer(str, uint8Array)",
@@ -10663,6 +11007,10 @@ JS_FN_HELP("isSmallFunction", IsSmallFunction, 1, 0,
 "  Return the runtime's internal hadOutOfMemory flag that is set when\n"
 "  out of memory is hit with an exception being propagated. "),
 
+JS_FN_HELP("supportDifferentialTesting", TestingFunc_SupportDifferentialTesting, 0, 0,
+"supportDifferentialTesting()",
+"  Return the value of JS::SupportDifferentialTesting."),
+
   JS_FS_HELP_END
 };
 // clang-format on
@@ -10678,6 +11026,16 @@ JS_FN_HELP("setTimeZone", SetTimeZone, 1, 0,
 "  Set the 'TZ' environment variable to the given time zone and applies the new time zone.\n"
 "  The time zone given is validated according to the current environment.\n"
 "  An empty string or undefined resets the time zone to its default value."),
+
+JS_FN_HELP("getRealmTimeZone", GetRealmTimeZone, 0, 0,
+"getRealmTimeZone()",
+"  Get the time zone for the current realm.\n"),
+
+JS_FN_HELP("setRealmTimeZone", SetRealmTimeZone, 1, 0,
+"setRealmTimeZone(tzname)",
+"  Set the time zone for the current realm.\n"
+"  The time zone must be a valid IANA time zone identifier.\n"
+"  An empty string or undefined resets the realm time zone to the system default time zone."),
 
 JS_FN_HELP("setDefaultLocale", SetDefaultLocale, 1, 0,
 "setDefaultLocale(locale)",
@@ -10697,6 +11055,10 @@ JS_FN_HELP("waitForDelazificationOf", WaitForDelazificationOf, 1, 0,
 "waitForDelazificationOf(fun)",
 "  Block main thread execution until the function is made available in the\n"
 "  shared stencils. If this function isn't sharing stencils, return immediately."),
+
+JS_FN_HELP("waitForDone", WaitForDone, 1, 0,
+"waitForDone(obj)",
+"  Loop calling `RunJobs` until the `done` value of `obj` is true"),
 
 JS_FN_HELP("getInnerMostEnvironmentObject", GetInnerMostEnvironmentObject, 0, 0,
 "getInnerMostEnvironmentObject()",
@@ -10772,6 +11134,10 @@ JS_FN_HELP("getFuseState", GetFuseState, 0, 0,
 "      ImportInterpExit - wasm-to-C++ stubs\n"
 "      ImportJitExit    - wasm-to-jitted-JS stubs\n"
 "      all              - all kinds, including obscure ones\n"),
+
+    JS_FN_HELP("wasmModuleToText", WasmModuleToText, 1, 0,
+"wasmModuleToText(wasmModule[, options])\n",
+"  Converts a compiled wasm module to the wasm text format.\n"),
 
     JS_FN_HELP("wasmDumpIon", WasmDumpIon, 2, 0,
 "wasmDumpIon(bytecode, funcIndex, [, contents])\n",

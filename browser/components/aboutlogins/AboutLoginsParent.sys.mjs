@@ -131,7 +131,10 @@ export class AboutLoginsParent extends JSWindowActorParent {
         break;
       }
       case "AboutLogins:PrimaryPasswordRequest": {
-        await this.#primaryPasswordRequest(message.data);
+        await this.#primaryPasswordRequest(
+          message.data.messageId,
+          message.data.reason
+        );
         break;
       }
       case "AboutLogins:Subscribe": {
@@ -245,16 +248,14 @@ export class AboutLoginsParent extends JSWindowActorParent {
     this.#ownerGlobal.openPreferences("privacy-logins");
   }
 
-  async #primaryPasswordRequest(messageId) {
+  async #primaryPasswordRequest(messageId, reason) {
     if (!messageId) {
       throw new Error("AboutLogins:PrimaryPasswordRequest: no messageId.");
     }
     let messageText = { value: "NOT SUPPORTED" };
     let captionText = { value: "" };
 
-    const isOSAuthEnabled = lazy.LoginHelper.getOSAuthEnabled(
-      lazy.LoginHelper.OS_AUTH_FOR_PASSWORDS_PREF
-    );
+    const isOSAuthEnabled = lazy.LoginHelper.getOSAuthEnabled();
 
     // This feature is only supported on Windows and macOS
     // but we still call in to OSKeyStore on Linux to get
@@ -277,7 +278,8 @@ export class AboutLoginsParent extends JSWindowActorParent {
       isOSAuthEnabled,
       AboutLogins._authExpirationTime,
       messageText.value,
-      captionText.value
+      captionText.value,
+      reason
     );
     this.sendAsyncMessage("AboutLogins:PrimaryPasswordResponse", {
       result: isAuthorized,
@@ -368,9 +370,7 @@ export class AboutLoginsParent extends JSWindowActorParent {
     let messageText = { value: "NOT SUPPORTED" };
     let captionText = { value: "" };
 
-    const isOSAuthEnabled = lazy.LoginHelper.getOSAuthEnabled(
-      lazy.LoginHelper.OS_AUTH_FOR_PASSWORDS_PREF
-    );
+    const isOSAuthEnabled = lazy.LoginHelper.getOSAuthEnabled();
 
     // This feature is only supported on Windows and macOS
     // but we still call in to OSKeyStore on Linux to get
@@ -394,12 +394,14 @@ export class AboutLoginsParent extends JSWindowActorParent {
       ]);
     }
 
+    let reason = "export_logins";
     let { isAuthorized, telemetryEvent } = await lazy.LoginHelper.requestReauth(
       this.browsingContext.embedderElement,
       true,
       null, // Prompt regardless of a recent prompt
       messageText.value,
-      captionText.value
+      captionText.value,
+      reason
     );
 
     let { name, extra = {}, value = null } = telemetryEvent;
@@ -410,6 +412,13 @@ export class AboutLoginsParent extends JSWindowActorParent {
 
     if (!isAuthorized) {
       return;
+    }
+
+    if (!this.browsingContext.canOpenModalPicker) {
+      // Prompting for os auth removed the focus from about:logins.
+      // Waiting for about:logins window to re-gain the focus, because only
+      // active browsing contexts are allowed to open the file picker.
+      await this.sendQuery("AboutLogins:WaitForFocus");
     }
 
     let fp = Cc["@mozilla.org/filepicker;1"].createInstance(Ci.nsIFilePicker);

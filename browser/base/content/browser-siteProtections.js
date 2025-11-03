@@ -7,7 +7,8 @@
 ChromeUtils.defineESModuleGetters(this, {
   ContentBlockingAllowList:
     "resource://gre/modules/ContentBlockingAllowList.sys.mjs",
-  ReportBrokenSite: "resource:///modules/ReportBrokenSite.sys.mjs",
+  ReportBrokenSite:
+    "moz-src:///browser/components/reportbrokensite/ReportBrokenSite.sys.mjs",
   SpecialMessageActions:
     "resource://messaging-system/lib/SpecialMessageActions.sys.mjs",
 });
@@ -216,6 +217,15 @@ class ProtectionCategory {
     };
   }
 
+  /*
+   * Return the number items blocked by this blocker.
+   * @returns {Integer} count - The number of items blocked.
+   */
+  async getBlockerCount() {
+    let { items } = await this._generateSubViewListItems();
+    return items?.childElementCount ?? 0;
+  }
+
   /**
    * Create a DOM item representing a tracker.
    * @param {string} origin - Origin of the tracker.
@@ -320,6 +330,17 @@ class ProtectionCategory {
 
 let Fingerprinting =
   new (class FingerprintingProtection extends ProtectionCategory {
+    iconSrc = "chrome://browser/skin/fingerprint.svg";
+    l10nKeys = {
+      content: "fingerprinters",
+      general: "fingerprinter",
+      title: {
+        blocking: "protections-blocking-fingerprinters",
+        "not-blocking": "protections-not-blocking-fingerprinters",
+      },
+    };
+    #isInitialized = false;
+
     constructor() {
       super(
         "fingerprinters",
@@ -346,15 +367,24 @@ let Fingerprinting =
     init() {
       this.updateEnabled();
 
-      Services.prefs.addObserver(this.prefEnabled, this);
-      Services.prefs.addObserver(this.prefFPPEnabled, this);
-      Services.prefs.addObserver(this.prefFPPEnabledInPrivateWindows, this);
+      if (!this.#isInitialized) {
+        Services.prefs.addObserver(this.prefEnabled, this);
+        Services.prefs.addObserver(this.prefFPPEnabled, this);
+        Services.prefs.addObserver(this.prefFPPEnabledInPrivateWindows, this);
+        this.#isInitialized = true;
+      }
     }
 
     uninit() {
-      Services.prefs.removeObserver(this.prefEnabled, this);
-      Services.prefs.removeObserver(this.prefFPPEnabled, this);
-      Services.prefs.removeObserver(this.prefFPPEnabledInPrivateWindows, this);
+      if (this.#isInitialized) {
+        Services.prefs.removeObserver(this.prefEnabled, this);
+        Services.prefs.removeObserver(this.prefFPPEnabled, this);
+        Services.prefs.removeObserver(
+          this.prefFPPEnabledInPrivateWindows,
+          this
+        );
+        this.#isInitialized = false;
+      }
     }
 
     updateEnabled() {
@@ -393,7 +423,6 @@ let Fingerprinting =
 
       return (state & blockFlag) != 0;
     }
-
     // TODO (Bug 1864914): Consider showing suspicious fingerprinting as allowed
     // when the fingerprinting protection is disabled.
   })();
@@ -409,8 +438,30 @@ let Cryptomining = new ProtectionCategory(
   }
 );
 
+Cryptomining.l10nId = "trustpanel-cryptomining";
+Cryptomining.iconSrc = "chrome://browser/skin/controlcenter/cryptominers.svg";
+Cryptomining.l10nKeys = {
+  content: "cryptominers",
+  general: "cryptominer",
+  title: {
+    blocking: "protections-blocking-cryptominers",
+    "not-blocking": "protections-not-blocking-cryptominers",
+  },
+};
+
 let TrackingProtection =
   new (class TrackingProtection extends ProtectionCategory {
+    iconSrc = "chrome://browser/skin/canvas.svg";
+    l10nKeys = {
+      content: "tracking-content",
+      general: "tracking-content",
+      title: {
+        blocking: "protections-blocking-tracking-content",
+        "not-blocking": "protections-not-blocking-tracking-content",
+      },
+    };
+    #isInitialized = false;
+
     constructor() {
       super(
         "trackers",
@@ -466,26 +517,35 @@ let TrackingProtection =
     init() {
       this.updateEnabled();
 
-      Services.prefs.addObserver(this.prefEnabled, this);
-      Services.prefs.addObserver(this.prefEnabledInPrivateWindows, this);
-      Services.prefs.addObserver(this.prefEmailTrackingProtectionEnabled, this);
-      Services.prefs.addObserver(
-        this.prefEmailTrackingProtectionEnabledInPrivateWindows,
-        this
-      );
+      if (!this.#isInitialized) {
+        Services.prefs.addObserver(this.prefEnabled, this);
+        Services.prefs.addObserver(this.prefEnabledInPrivateWindows, this);
+        Services.prefs.addObserver(
+          this.prefEmailTrackingProtectionEnabled,
+          this
+        );
+        Services.prefs.addObserver(
+          this.prefEmailTrackingProtectionEnabledInPrivateWindows,
+          this
+        );
+        this.#isInitialized = true;
+      }
     }
 
     uninit() {
-      Services.prefs.removeObserver(this.prefEnabled, this);
-      Services.prefs.removeObserver(this.prefEnabledInPrivateWindows, this);
-      Services.prefs.removeObserver(
-        this.prefEmailTrackingProtectionEnabled,
-        this
-      );
-      Services.prefs.removeObserver(
-        this.prefEmailTrackingProtectionEnabledInPrivateWindows,
-        this
-      );
+      if (this.#isInitialized) {
+        Services.prefs.removeObserver(this.prefEnabled, this);
+        Services.prefs.removeObserver(this.prefEnabledInPrivateWindows, this);
+        Services.prefs.removeObserver(
+          this.prefEmailTrackingProtectionEnabled,
+          this
+        );
+        Services.prefs.removeObserver(
+          this.prefEmailTrackingProtectionEnabledInPrivateWindows,
+          this
+        );
+        this.#isInitialized = false;
+      }
     }
 
     observe() {
@@ -647,6 +707,16 @@ let TrackingProtection =
 
 let ThirdPartyCookies =
   new (class ThirdPartyCookies extends ProtectionCategory {
+    iconSrc = "chrome://browser/skin/controlcenter/3rdpartycookies.svg";
+    l10nKeys = {
+      content: "cross-site-tracking-cookies",
+      general: "tracking-cookies",
+      title: {
+        blocking: "protections-blocking-cookies-third-party",
+        "not-blocking": "protections-not-blocking-cookies-third-party",
+      },
+    };
+
     constructor() {
       super(
         "cookies",
@@ -770,6 +840,34 @@ let ThirdPartyCookies =
 
     get enabled() {
       return this.prefEnabledValues.includes(this.behaviorPref);
+    }
+
+    _generateSubViewListItems() {
+      let fragment = document.createDocumentFragment();
+      let contentBlockingLog = gBrowser.selectedBrowser.getContentBlockingLog();
+      contentBlockingLog = JSON.parse(contentBlockingLog);
+      let categories = this._processContentBlockingLog(contentBlockingLog);
+
+      let categoryNames = ["trackers"];
+      switch (this.behaviorPref) {
+        case Ci.nsICookieService.BEHAVIOR_REJECT:
+          categoryNames.push("firstParty");
+        // eslint-disable-next-line no-fallthrough
+        case Ci.nsICookieService.BEHAVIOR_REJECT_FOREIGN:
+          categoryNames.push("thirdParty");
+      }
+
+      for (let category of categoryNames) {
+        let itemsToShow = categories[category];
+
+        if (!itemsToShow.length) {
+          continue;
+        }
+        for (let info of itemsToShow) {
+          fragment.appendChild(this._createListItem(info));
+        }
+      }
+      return { items: fragment };
     }
 
     updateSubView() {
@@ -1062,6 +1160,16 @@ let ThirdPartyCookies =
 
 let SocialTracking =
   new (class SocialTrackingProtection extends ProtectionCategory {
+    iconSrc = "chrome://browser/skin/thumb-down.svg";
+    l10nKeys = {
+      content: "social-media-trackers",
+      general: "social-tracking",
+      title: {
+        blocking: "protections-blocking-social-media-trackers",
+        "not-blocking": "protections-not-blocking-social-media-trackers",
+      },
+    };
+
     constructor() {
       super(
         "socialblock",
@@ -1377,22 +1485,52 @@ var gProtectionsHandler = {
 
   /**
    * Contains an array of smartblock compatible sites and information on the corresponding shim
-   * site is the compatible site
+   * sites is a list of compatible sites
    * shimId is the id of the shim blocking content from the origin
-   * toggleDisplayName is the name shown for the toggle used for blocking/unblocking the origin
+   * displayName is the name shown for the toggle used for blocking/unblocking the origin
    */
   smartblockEmbedInfo: [
     {
-      sites: ["https://www.instagram.com", "https://platform.instagram.com"],
+      matchPatterns: ["https://itisatracker.org/*"],
+      shimId: "EmbedTestShim",
+      displayName: "Test",
+    },
+    {
+      matchPatterns: [
+        "https://www.instagram.com/*",
+        "https://platform.instagram.com/*",
+      ],
       shimId: "InstagramEmbed",
       displayName: "Instagram",
     },
     {
-      sites: ["https://www.tiktok.com"],
+      matchPatterns: ["https://www.tiktok.com/*"],
       shimId: "TiktokEmbed",
       displayName: "Tiktok",
     },
+    {
+      matchPatterns: ["https://platform.twitter.com/*"],
+      shimId: "TwitterEmbed",
+      displayName: "X",
+    },
+    {
+      matchPatterns: ["https://*.disqus.com/*"],
+      shimId: "DisqusEmbed",
+      displayName: "Disqus",
+    },
   ],
+
+  /**
+   * Keeps track of if a smartblock toggle has been clicked since the panel was opened. Resets
+   * everytime the panel is closed. Used for telemetry purposes.
+   */
+  _hasClickedSmartBlockEmbedToggle: false,
+
+  /**
+   * Keeps track of what was responsible for opening the protections panel popup. Used for
+   * telemetry purposes.
+   */
+  _protectionsPopupOpeningReason: null,
 
   _protectionsPopup: null,
   _initializePopup() {
@@ -1607,16 +1745,16 @@ var gProtectionsHandler = {
   init() {
     XPCOMUtils.defineLazyPreferenceGetter(
       this,
-      "_fontVisibilityTrackingProtection",
-      "layout.css.font-visibility.trackingprotection",
+      "_protectionsPopupToastTimeout",
+      "browser.protections_panel.toast.timeout",
       3000
     );
 
     XPCOMUtils.defineLazyPreferenceGetter(
       this,
-      "_protectionsPopupToastTimeout",
-      "browser.protections_panel.toast.timeout",
-      3000
+      "_protectionsPopupButtonDelay",
+      "security.notification_enable_delay",
+      500
     );
 
     XPCOMUtils.defineLazyPreferenceGetter(
@@ -1677,6 +1815,11 @@ var gProtectionsHandler = {
     Services.obs.addObserver(this, "browser:purge-session-history");
     // Add an observer to listen to requests to open the protections panel
     Services.obs.addObserver(this, "smartblock:open-protections-panel");
+
+    // bind the reset toggle sec delay function to this so we can use it
+    // as an event listener without this becoming the event target inside
+    // the function
+    this._resetToggleSecDelay = this._resetToggleSecDelay.bind(this);
   },
 
   uninit() {
@@ -1771,21 +1914,17 @@ var gProtectionsHandler = {
     if (PrivateBrowsingUtils.isWindowPrivate(window)) {
       return;
     }
-    Services.telemetry
-      .getHistogramById("TRACKING_PROTECTION_SHIELD")
-      .add(value);
+    Glean.contentblocking.trackingProtectionShield.accumulateSingleSample(
+      value
+    );
   },
 
   cryptominersHistogramAdd(value) {
-    Services.telemetry
-      .getHistogramById("CRYPTOMINERS_BLOCKED_COUNT")
-      .add(value);
+    Glean.contentblocking.cryptominersBlockedCount[value].add(1);
   },
 
   fingerprintersHistogramAdd(value) {
-    Services.telemetry
-      .getHistogramById("FINGERPRINTERS_BLOCKED_COUNT")
-      .add(value);
+    Glean.contentblocking.fingerprintersBlockedCount[value].add(1);
   },
 
   handleProtectionsButtonEvent(event) {
@@ -1799,7 +1938,7 @@ var gProtectionsHandler = {
       return; // Left click, space or enter only
     }
 
-    this.showProtectionsPopup({ event });
+    this.showProtectionsPopup({ event, openingReason: "shieldButtonClicked" });
   },
 
   onPopupShown(event) {
@@ -1813,8 +1952,29 @@ var gProtectionsHandler = {
       // remain collapsed.
       this._insertProtectionsPanelInfoMessage(event);
 
+      // Record telemetry for open, don't record if the panel open is only a toast
       if (!event.target.hasAttribute("toast")) {
-        Glean.securityUiProtectionspopup.openProtectionsPopup.record();
+        Glean.securityUiProtectionspopup.openProtectionsPopup.record({
+          openingReason: this._protectionsPopupOpeningReason,
+          smartblockEmbedTogglesShown:
+            !this._protectionsPopupSmartblockContainer.hidden,
+        });
+      }
+
+      // Add the "open" attribute to the tracking protection icon container
+      // for styling.
+      // Only set the attribute once the panel is opened to avoid icon being
+      // incorrectly highlighted if opening is cancelled. See Bug 1926460.
+      this._trackingProtectionIconContainer.setAttribute("open", "true");
+
+      // Disable the toggles for a short time after opening via SmartBlock placeholder button
+      // to prevent clickjacking.
+      if (this._protectionsPopupOpeningReason == "embedPlaceholderButton") {
+        this._disablePopupToggles();
+        this._protectionsPopupToggleDelayTimer = setTimeout(() => {
+          this._enablePopupToggles();
+          delete this._protectionsPopupToggleDelayTimer;
+        }, this._protectionsPopupButtonDelay);
       }
 
       ReportBrokenSite.updateParentMenu(event);
@@ -1825,6 +1985,23 @@ var gProtectionsHandler = {
     if (event.target == this._protectionsPopup) {
       window.removeEventListener("focus", this, true);
       this._protectionsPopupTPSwitch.removeEventListener("toggle", this);
+
+      // Record close telemetry, don't record for toasts
+      if (!event.target.hasAttribute("toast")) {
+        Glean.securityUiProtectionspopup.closeProtectionsPopup.record({
+          openingReason: this._protectionsPopupOpeningReason,
+          smartblockToggleClicked: this._hasClickedSmartBlockEmbedToggle,
+        });
+      }
+
+      if (this._protectionsPopupToggleDelayTimer) {
+        clearTimeout(this._protectionsPopupToggleDelayTimer);
+        this._enablePopupToggles();
+        delete this._protectionsPopupToggleDelayTimer;
+      }
+
+      this._hasClickedSmartBlockEmbedToggle = false;
+      this._protectionsPopupOpeningReason = null;
     }
   },
 
@@ -2162,7 +2339,10 @@ var gProtectionsHandler = {
         PanelMultiView.hidePopup(this._protectionsPopup);
 
         // Open the full protections panel.
-        this.showProtectionsPopup({ event });
+        this.showProtectionsPopup({
+          event,
+          openingReason: "toastButtonClicked",
+        });
         break;
     }
   },
@@ -2219,17 +2399,16 @@ var gProtectionsHandler = {
           break;
         }
 
-        if (this._protectionsPopup?.state == "open") {
-          // don't open the panel if it is already open
-          // This is not sufficent since the panel is technically "closed" by the button click
-          // outside the panel, see Bug 1926460
-          break;
-        }
-
         if (gBrowser.selectedBrowser.browserId !== subject.browserId) {
           break;
         }
-        this.showProtectionsPopup();
+
+        // Ensure panel is fully hidden before trying to open
+        this._hidePopup();
+
+        this.showProtectionsPopup({
+          openingReason: "embedPlaceholderButton",
+        });
         break;
     }
   },
@@ -2425,9 +2604,10 @@ var gProtectionsHandler = {
         continue;
       }
 
-      let shimInfo = this.smartblockEmbedInfo.find(element =>
-        element.sites.includes(origin)
-      );
+      let shimInfo = this.smartblockEmbedInfo.find(element => {
+        let matchPatternSet = new MatchPatternSet(element.matchPatterns);
+        return matchPatternSet.matches(origin);
+      });
       if (!shimInfo) {
         // origin not relevant to smartblock
         continue;
@@ -2467,11 +2647,19 @@ var gProtectionsHandler = {
       // add functionality to toggle
       toggle.addEventListener("toggle", event => {
         let newToggleState = event.target.pressed;
+
         if (newToggleState) {
           this._sendUnblockMessageToSmartblock(shimId);
         } else {
           this._sendReblockMessageToSmartblock(shimId);
         }
+
+        Glean.securityUiProtectionspopup.clickSmartblockembedsToggle.record({
+          isBlock: !newToggleState,
+          openingReason: this._protectionsPopupOpeningReason,
+        });
+
+        this._hasClickedSmartBlockEmbedToggle = true;
       });
 
       this._protectionsPopupSmartblockToggleContainer.insertAdjacentElement(
@@ -2663,11 +2851,17 @@ var gProtectionsHandler = {
    *                   A boolean to indicate if we need to open the protections
    *                   popup as a toast. A toast only has a header section and
    *                   will be hidden after a certain amount of time.
+   *                 openingReason:
+   *                   A string indicating why the panel was opened. Used for
+   *                   telemetry purposes.
    */
   showProtectionsPopup(options = {}) {
-    const { event, toast } = options;
+    const { event, toast, openingReason } = options;
 
     this._initializePopup();
+
+    // Set opening reason variable for telemetry
+    this._protectionsPopupOpeningReason = openingReason;
 
     // Ensure we've updated category state based on the last blocking event:
     if (this.hasOwnProperty("_lastEvent")) {
@@ -2700,10 +2894,6 @@ var gProtectionsHandler = {
         { once: true }
       );
     }
-
-    // Add the "open" attribute to the tracking protection icon container
-    // for styling.
-    this._trackingProtectionIconContainer.setAttribute("open", "true");
 
     // Check the panel state of other panels. Hide them if needed.
     let openPanels = Array.from(document.querySelectorAll("panel[openpanel]"));
@@ -2950,5 +3140,30 @@ var gProtectionsHandler = {
     }
 
     return messageEl;
+  },
+
+  _resetToggleSecDelay() {
+    // Note: `this` is bound to gProtectionsHandler in init.
+    clearTimeout(this._protectionsPopupToggleDelayTimer);
+    this._protectionsPopupToggleDelayTimer = setTimeout(() => {
+      this._enablePopupToggles();
+      delete this._protectionsPopupToggleDelayTimer;
+    }, this._protectionsPopupButtonDelay);
+  },
+
+  _disablePopupToggles() {
+    // Disables all toggles in the protections panel
+    this._protectionsPopup.querySelectorAll("moz-toggle").forEach(toggle => {
+      toggle.setAttribute("disabled", true);
+      toggle.addEventListener("pointerdown", this._resetToggleSecDelay);
+    });
+  },
+
+  _enablePopupToggles() {
+    // Enables all toggles in the protections panel
+    this._protectionsPopup.querySelectorAll("moz-toggle").forEach(toggle => {
+      toggle.removeAttribute("disabled");
+      toggle.removeEventListener("pointerdown", this._resetToggleSecDelay);
+    });
   },
 };

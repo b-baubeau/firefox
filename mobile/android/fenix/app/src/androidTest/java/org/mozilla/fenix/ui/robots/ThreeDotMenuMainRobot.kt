@@ -46,6 +46,7 @@ import org.mozilla.fenix.helpers.TestHelper.packageName
 import org.mozilla.fenix.helpers.click
 import org.mozilla.fenix.helpers.ext.waitNotNull
 import org.mozilla.fenix.nimbus.FxNimbus
+import mozilla.components.browser.menu.R as menuR
 
 /**
  * Implementation of Robot Pattern for the three dot (main) menu.
@@ -112,7 +113,7 @@ class ThreeDotMenuMainRobot {
 
     fun expandMenu() {
         Log.i(TAG, "expandMenu: Trying to perform swipe up action on the three dot menu")
-        onView(withId(R.id.mozac_browser_menu_menuView)).perform(swipeUp())
+        onView(withId(menuR.id.mozac_browser_menu_menuView)).perform(swipeUp())
         Log.i(TAG, "expandMenu: Performed swipe up action on the three dot menu")
     }
 
@@ -132,7 +133,7 @@ class ThreeDotMenuMainRobot {
         assertUIObjectExists(addToShortcutsButton(), exists = shouldExist)
     fun verifyRemoveFromShortcutsButton() {
         Log.i(TAG, "verifyRemoveFromShortcutsButton: Trying to perform scroll action to the \"Settings\" button")
-        onView(withId(R.id.mozac_browser_menu_recyclerView))
+        onView(withId(menuR.id.mozac_browser_menu_recyclerView))
             .perform(
                 RecyclerViewActions.scrollTo<RecyclerView.ViewHolder>(
                     hasDescendant(withText(R.string.browser_menu_settings)),
@@ -206,7 +207,6 @@ class ThreeDotMenuMainRobot {
             passwordsButton(),
             extensionsButton(),
             syncAndSaveDataButton(),
-            whatsNewButton(),
             helpButton(),
             customizeHomeButton(),
             settingsButton(),
@@ -320,7 +320,7 @@ class ThreeDotMenuMainRobot {
             Log.i(TAG, "openSyncSignIn: Trying to perform swipe down action on the three dot menu")
             threeDotMenuRecyclerView().perform(swipeDown())
             Log.i(TAG, "openSyncSignIn: Performed swipe down action on the three dot menu")
-            mDevice.waitNotNull(Until.findObject(By.text("Sync and save data")), waitingTime)
+            mDevice.waitNotNull(Until.findObject(By.text("Sign in")), waitingTime)
             Log.i(TAG, "openSyncSignIn: Trying to click the \"Sync and save data\" button")
             syncAndSaveDataButton().click()
             Log.i(TAG, "openSyncSignIn: Clicked the \"Sync and save data\" button")
@@ -329,21 +329,7 @@ class ThreeDotMenuMainRobot {
             return SyncSignInRobot.Transition()
         }
 
-        fun openBookmarks(interact: BookmarksRobot.() -> Unit): BookmarksRobot.Transition {
-            Log.i(TAG, "openBookmarks: Trying to perform swipe down action on the three dot menu")
-            threeDotMenuRecyclerView().perform(swipeDown())
-            Log.i(TAG, "openBookmarks: Performed swipe down action on the three dot menu")
-            mDevice.waitNotNull(Until.findObject(By.text("Bookmarks")), waitingTime)
-            Log.i(TAG, "openBookmarks: Trying to click the \"Bookmarks\" button")
-            bookmarksButton().click()
-            Log.i(TAG, "openBookmarks: Clicked the \"Bookmarks\" button")
-            assertUIObjectExists(itemWithResId("$packageName:id/bookmark_list"))
-
-            BookmarksRobot().interact()
-            return BookmarksRobot.Transition()
-        }
-
-        fun openBookmarksMenu(composeTestRule: ComposeTestRule, interact: BookmarksRobotCompose.() -> Unit): BookmarksRobotCompose.Transition {
+        fun openBookmarksMenu(composeTestRule: ComposeTestRule, interact: BookmarksRobot.() -> Unit): BookmarksRobot.Transition {
             Log.i(TAG, "openBookmarksMenu: Trying to perform swipe down action on the three dot menu")
             threeDotMenuRecyclerView().perform(swipeDown())
             Log.i(TAG, "openBookmarksMenu: Performed swipe down action on the three dot menu")
@@ -352,8 +338,8 @@ class ThreeDotMenuMainRobot {
             bookmarksButton().click()
             Log.i(TAG, "openBookmarksMenu: Clicked the \"Bookmarks\" button")
 
-            BookmarksRobotCompose(composeTestRule).interact()
-            return BookmarksRobotCompose.Transition(composeTestRule)
+            BookmarksRobot(composeTestRule).interact()
+            return BookmarksRobot.Transition(composeTestRule)
         }
 
         fun clickNewTabButton(interact: SearchRobot.() -> Unit): SearchRobot.Transition {
@@ -388,24 +374,14 @@ class ThreeDotMenuMainRobot {
             return BrowserRobot.Transition()
         }
 
-        fun editBookmarkPage(interact: BookmarksRobot.() -> Unit): BookmarksRobot.Transition {
+        fun editBookmarkPage(composeTestRule: ComposeTestRule, interact: BookmarksRobot.() -> Unit): BookmarksRobot.Transition {
             mDevice.waitNotNull(Until.findObject(By.text("Bookmarks")), waitingTime)
             Log.i(TAG, "editBookmarkPage: Trying to click the \"Edit\" button")
             editBookmarkButton().click()
             Log.i(TAG, "editBookmarkPage: Clicked the \"Edit\" button")
 
-            BookmarksRobot().interact()
-            return BookmarksRobot.Transition()
-        }
-
-        fun editBookmarkPage(composeTestRule: ComposeTestRule, interact: BookmarksRobotCompose.() -> Unit): BookmarksRobotCompose.Transition {
-            mDevice.waitNotNull(Until.findObject(By.text("Bookmarks")), waitingTime)
-            Log.i(TAG, "editBookmarkPage: Trying to click the \"Edit\" button")
-            editBookmarkButton().click()
-            Log.i(TAG, "editBookmarkPage: Clicked the \"Edit\" button")
-
-            BookmarksRobotCompose(composeTestRule).interact()
-            return BookmarksRobotCompose.Transition(composeTestRule)
+            BookmarksRobot(composeTestRule).interact()
+            return BookmarksRobot.Transition(composeTestRule)
         }
 
         fun openHelp(interact: BrowserRobot.() -> Unit): BrowserRobot.Transition {
@@ -519,16 +495,16 @@ class ThreeDotMenuMainRobot {
             return HomeScreenRobot.Transition()
         }
 
-        fun openReportSiteIssue(interact: BrowserRobot.() -> Unit): BrowserRobot.Transition {
-            Log.i(TAG, "openReportSiteIssue: Trying to perform swipe up action on the three dot menu")
+        fun openReportBrokenSite(interact: BrowserRobot.() -> Unit): BrowserRobot.Transition {
+            Log.i(TAG, "openReportBrokenSite: Trying to perform swipe up action on the three dot menu")
             threeDotMenuRecyclerView().perform(swipeUp())
-            Log.i(TAG, "openReportSiteIssue: Performed swipe up action on the three dot menu")
-            Log.i(TAG, "openReportSiteIssue: Trying to perform swipe up action on the three dot menu")
+            Log.i(TAG, "openReportBrokenSite: Performed swipe up action on the three dot menu")
+            Log.i(TAG, "openReportBrokenSite: Trying to perform swipe up action on the three dot menu")
             threeDotMenuRecyclerView().perform(swipeUp())
-            Log.i(TAG, "openReportSiteIssue: Performed swipe up action on the three dot menu")
-            Log.i(TAG, "openReportSiteIssue: Trying to click the \"Report Site Issue\" button")
+            Log.i(TAG, "openReportBrokenSite: Performed swipe up action on the three dot menu")
+            Log.i(TAG, "openReportBrokenSite: Trying to click the \"Report broke site\" button")
             reportSiteIssueButton().click()
-            Log.i(TAG, "openReportSiteIssue: Clicked the \"Report Site Issue\" button")
+            Log.i(TAG, "openReportBrokenSite: Clicked the \"Report broke site\" button")
 
             BrowserRobot().interact()
             return BrowserRobot.Transition()
@@ -548,16 +524,6 @@ class ThreeDotMenuMainRobot {
 
             FindInPageRobot().interact()
             return FindInPageRobot.Transition()
-        }
-
-        fun openWhatsNew(interact: BrowserRobot.() -> Unit): BrowserRobot.Transition {
-            mDevice.waitNotNull(Until.findObject(By.text("What’s new")), waitingTime)
-            Log.i(TAG, "openWhatsNew: Trying to click the \"What’s new\" button")
-            whatsNewButton().click()
-            Log.i(TAG, "openWhatsNew: Clicked the \"What’s new\" button")
-
-            BrowserRobot().interact()
-            return BrowserRobot.Transition()
         }
 
         fun openReaderViewAppearance(interact: ReaderViewRobot.() -> Unit): ReaderViewRobot.Transition {
@@ -729,10 +695,19 @@ class ThreeDotMenuMainRobot {
             BrowserRobot().interact()
             return BrowserRobot.Transition()
         }
+
+        fun clickTranslateButton(composeTestRule: ComposeTestRule, interact: TranslationsRobot.() -> Unit): TranslationsRobot.Transition {
+            Log.i(TAG, "clickTranslateButton: Trying to click the \"Translate page\" button")
+            translateButton().click()
+            Log.i(TAG, "clickTranslateButton: Clicked the \"Translate page\" button")
+
+            TranslationsRobot(composeTestRule).interact()
+            return TranslationsRobot.Transition(composeTestRule)
+        }
     }
 }
 private fun threeDotMenuRecyclerView() =
-    onView(withId(R.id.mozac_browser_menu_recyclerView))
+    onView(withId(menuR.id.mozac_browser_menu_recyclerView))
 
 private fun editBookmarkButton() = onView(withText("Edit"))
 
@@ -763,7 +738,7 @@ private fun openInAppButton() =
 
 private fun clickAddonsManagerButton() {
     Log.i(TAG, "clickAddonsManagerButton: Trying to perform swipe down action on the three dot menu")
-    onView(withId(R.id.mozac_browser_menu_menuView)).perform(swipeDown())
+    onView(withId(menuR.id.mozac_browser_menu_menuView)).perform(swipeDown())
     Log.i(TAG, "clickAddonsManagerButton: Performed swipe down action on the three dot menu")
     Log.i(TAG, "clickAddonsManagerButton: Trying to click the \"Add-ons\" button")
     extensionsButton().click()
@@ -791,8 +766,6 @@ private fun desktopSiteToggle(state: Boolean) =
         getStringResource(R.string.browser_menu_desktop_site),
         state,
     )
-private fun whatsNewButton() =
-    itemContainingText(getStringResource(R.string.browser_menu_whats_new))
 private fun helpButton() =
     itemContainingText(getStringResource(R.string.browser_menu_help))
 private fun customizeHomeButton() =
@@ -800,7 +773,7 @@ private fun customizeHomeButton() =
 private fun settingsButton(localizedText: String = getStringResource(R.string.browser_menu_settings)) =
     itemContainingText(localizedText)
 private fun syncAndSaveDataButton() =
-    itemContainingText(getStringResource(R.string.sync_menu_sync_and_save_data))
+    itemContainingText(getStringResource(R.string.sync_menu_sign_in))
 private fun normalBrowsingNewTabButton() =
     itemContainingText(getStringResource(R.string.library_new_tab))
 private fun addBookmarkButton() =

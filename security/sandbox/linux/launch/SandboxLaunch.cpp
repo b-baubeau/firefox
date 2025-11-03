@@ -188,7 +188,7 @@ static bool ContentNeedsSysVIPC() {
   }
 #endif
 
-  if (!StaticPrefs::security_sandbox_content_headless_AtStartup()) {
+  if (GetEffectiveContentSandboxLevel() < 5) {
     // Bug 1438391: VirtualGL uses SysV shm for images and configuration.
     if (PR_GetEnv("VGL_ISACTIVE") != nullptr) {
       return true;
@@ -306,7 +306,8 @@ bool SandboxLaunch::Configure(GeckoProcessType aType, SandboxingKind aKind,
   // At this point, we know we'll be using sandboxing; generic
   // sandboxing support goes here.
   PreloadSandboxLib(&aOptions->env_map);
-  if (!AttachSandboxReporter(aExtraOpts)) {
+  if (aType != GeckoProcessType_ForkServer &&
+      !AttachSandboxReporter(aExtraOpts)) {
     return false;
   }
 
@@ -323,7 +324,9 @@ bool SandboxLaunch::Configure(GeckoProcessType aType, SandboxingKind aKind,
       flags |= CLONE_NEWIPC;
     }
 
-    if (StaticPrefs::security_sandbox_content_headless_AtStartup()) {
+    // The intent of level 5 is to block display server access, so
+    // tell the content process not to attempt to connect.
+    if (GetEffectiveContentSandboxLevel() >= 5) {
       aOptions->env_map["MOZ_HEADLESS"] = "1";
     }
   }
@@ -333,6 +336,8 @@ bool SandboxLaunch::Configure(GeckoProcessType aType, SandboxingKind aKind,
     return true;
   }
 
+  // Warning: don't combine multiple case labels, even if the code is
+  // currently the same, to avoid mistakes when changes are made.
   switch (aType) {
     case GeckoProcessType_Socket:
       if (level >= 1) {
@@ -341,6 +346,12 @@ bool SandboxLaunch::Configure(GeckoProcessType aType, SandboxingKind aKind,
       }
       break;
     case GeckoProcessType_GMPlugin:
+      if (level >= 1) {
+        canChroot = true;
+        flags |= CLONE_NEWIPC;
+        flags |= CLONE_NEWNET;
+      }
+      break;
     case GeckoProcessType_RDD:
       if (level >= 1) {
         canChroot = true;
@@ -363,9 +374,8 @@ bool SandboxLaunch::Configure(GeckoProcessType aType, SandboxingKind aKind,
         // function definition above for details.  (The display
         // local-ness is cached because it won't change.)
         static const bool canCloneNet =
-            StaticPrefs::security_sandbox_content_headless_AtStartup() ||
-            (IsGraphicsOkWithoutNetwork() &&
-             !PR_GetEnv("RENDERDOC_CAPTUREOPTS"));
+            level >= 5 || (IsGraphicsOkWithoutNetwork() &&
+                           !PR_GetEnv("RENDERDOC_CAPTUREOPTS"));
 
         if (canCloneNet) {
           flags |= CLONE_NEWNET;
@@ -437,7 +447,7 @@ static void RestoreSignals(const sigset_t* aOldSigs) {
 }
 
 static bool IsSignalIgnored(int aSig) {
-  struct sigaction sa {};
+  struct sigaction sa{};
 
   if (sigaction(aSig, nullptr, &sa) != 0) {
     if (errno != EINVAL) {
@@ -468,7 +478,7 @@ namespace {
  */
 
 #  if !defined(CHECK_EQ)
-#    define CHECK_EQ(a, b) MOZ_ASSERT((a) == (b))
+#    define CHECK_EQ(a, b) MOZ_RELEASE_ASSERT((a) == (b))
 #  endif
 
 // for sys_gettid()
@@ -541,11 +551,15 @@ static pid_t ForkWithFlags(int aFlags) {
   if (setjmp(ctx) == 0) {
     // In the parent and just called setjmp:
     ret = DoClone(aFlags | SIGCHLD, &ctx);
+    // ret is >0 on success (a valid tid) or -1 on error
+    MOZ_DIAGNOSTIC_ASSERT(ret != 0);
   }
+  // The child longjmps to here, with ret = 0.
   RestoreSignals(&oldSigs);
-  // In the child and have longjmp'ed:
 #if defined(LIBC_GLIBC)
-  MaybeUpdateGlibcTidCache();
+  if (ret == 0) {
+    MaybeUpdateGlibcTidCache();
+  }
 #endif
   return ret;
 }

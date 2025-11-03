@@ -6,27 +6,26 @@
 
 #include "mozilla/dom/SVGSVGElement.h"
 
+#include "DOMSVGAngle.h"
+#include "DOMSVGLength.h"
+#include "DOMSVGNumber.h"
+#include "DOMSVGPoint.h"
+#include "ISVGSVGFrame.h"
 #include "mozilla/ContentEvents.h"
-#include "mozilla/dom/BindContext.h"
-#include "mozilla/dom/DOMMatrix.h"
-#include "mozilla/dom/SVGSVGElementBinding.h"
-#include "mozilla/dom/SVGMatrix.h"
-#include "mozilla/dom/SVGRect.h"
-#include "mozilla/dom/SVGViewElement.h"
 #include "mozilla/EventDispatcher.h"
 #include "mozilla/ISVGDisplayableFrame.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/SMILAnimationController.h"
 #include "mozilla/SMILTimeContainer.h"
 #include "mozilla/SVGUtils.h"
-
-#include "DOMSVGAngle.h"
-#include "DOMSVGLength.h"
-#include "DOMSVGNumber.h"
-#include "DOMSVGPoint.h"
+#include "mozilla/dom/BindContext.h"
+#include "mozilla/dom/DOMMatrix.h"
+#include "mozilla/dom/SVGMatrix.h"
+#include "mozilla/dom/SVGRect.h"
+#include "mozilla/dom/SVGSVGElementBinding.h"
+#include "mozilla/dom/SVGViewElement.h"
 #include "nsFrameSelection.h"
 #include "nsIFrame.h"
-#include "ISVGSVGFrame.h"
 
 NS_IMPL_NS_NEW_SVG_ELEMENT_CHECK_PARSER(SVG)
 
@@ -387,6 +386,31 @@ bool SVGSVGElement::IsEventAttributeNameInternal(nsAtom* aName) {
 
 LengthPercentage SVGSVGElement::GetIntrinsicWidthOrHeight(int aAttr) {
   MOZ_ASSERT(aAttr == ATTR_WIDTH || aAttr == ATTR_HEIGHT);
+
+  int otherAttr = (aAttr == ATTR_HEIGHT) ? ATTR_WIDTH : ATTR_HEIGHT;
+
+  if (!mLengthAttributes[aAttr].IsExplicitlySet() &&
+      mLengthAttributes[otherAttr].IsExplicitlySet()) {
+    const auto& viewBox = GetViewBoxInternal();
+    if (viewBox.HasRect()) {
+      auto aspectRatio = AspectRatio::FromSize(viewBox.GetAnimValue().width,
+                                               viewBox.GetAnimValue().height);
+      if (aAttr == ATTR_HEIGHT && aspectRatio) {
+        aspectRatio = aspectRatio.Inverted();
+      }
+      if (aspectRatio) {
+        if (mLengthAttributes[otherAttr].IsPercentage()) {
+          float rawSize = aspectRatio.ApplyToFloat(
+              mLengthAttributes[otherAttr].GetAnimValInSpecifiedUnits());
+          return LengthPercentage::FromPercentage(rawSize);
+        }
+
+        float rawSize = aspectRatio.ApplyToFloat(
+            mLengthAttributes[otherAttr].GetAnimValueWithZoom(this));
+        return LengthPercentage::FromPixels(rawSize);
+      }
+    }
+  }
 
   if (mLengthAttributes[aAttr].IsPercentage()) {
     float rawSize = mLengthAttributes[aAttr].GetAnimValInSpecifiedUnits();

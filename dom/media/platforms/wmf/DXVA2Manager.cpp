@@ -7,16 +7,17 @@
 #ifdef MOZ_AV1
 #  include "AOMDecoder.h"
 #endif
-#include "DXVA2Manager.h"
 #include <d3d11.h>
+
+#include "DXVA2Manager.h"
 #include "DriverCrashGuard.h"
 #include "GfxDriverInfo.h"
 #include "ImageContainer.h"
 #include "MFTDecoder.h"
 #include "MediaTelemetryConstants.h"
 #include "PerformanceRecorder.h"
-#include "VideoUtils.h"
 #include "VPXDecoder.h"
+#include "VideoUtils.h"
 #include "WMFUtils.h"
 #include "gfxCrashReporterUtils.h"
 #include "gfxWindowsPlatform.h"
@@ -26,11 +27,12 @@
 #include "mozilla/ClearOnShutdown.h"
 #include "mozilla/StaticMutex.h"
 #include "mozilla/StaticPrefs_media.h"
-#include "mozilla/Telemetry.h"
 #include "mozilla/gfx/DeviceManagerDx.h"
+#include "mozilla/glean/DomMediaPlatformsWmfMetrics.h"
+#include "mozilla/layers/CompositeProcessD3D11FencesHolderMap.h"
 #include "mozilla/layers/D3D11ShareHandleImage.h"
 #include "mozilla/layers/D3D11ZeroCopyTextureImage.h"
-#include "mozilla/layers/HelpersD3D11.h"
+#include "mozilla/layers/FenceD3D11.h"
 #include "mozilla/layers/ImageBridgeChild.h"
 #include "mozilla/layers/TextureD3D11.h"
 #include "mozilla/layers/TextureForwarder.h"
@@ -352,9 +354,6 @@ class D3D11DXVA2Manager : public DXVA2Manager {
                                const gfx::IntRect& aRegion,
                                layers::Image** aOutImage) override;
 
-  HRESULT CopyToBGRATexture(ID3D11Texture2D* aInTexture, uint32_t aArrayIndex,
-                            ID3D11Texture2D** aOutTexture) override;
-
   HRESULT ConfigureForSize(IMFMediaType* aInputType,
                            gfx::YUVColorSpace aColorSpace,
                            gfx::ColorRange aColorRange,
@@ -428,6 +427,7 @@ class D3D11DXVA2Manager : public DXVA2Manager {
   std::list<ThreadSafeWeakPtr<layers::IMFSampleWrapper>> mIMFSampleWrappers;
   RefPtr<layers::ZeroCopyUsageInfo> mZeroCopyUsageInfo;
   uint32_t mVendorID = 0;
+  RefPtr<layers::FenceD3D11> mWriteFence;
 };
 
 bool D3D11DXVA2Manager::SupportsConfig(const VideoInfo& aInfo,
@@ -642,8 +642,8 @@ D3D11DXVA2Manager::Init(layers::KnowsCompositor* aKnowsCompositor,
   }
   mTextureClientAllocator->SetMaxPoolSize(5);
 
-  Telemetry::Accumulate(Telemetry::MEDIA_DECODER_BACKEND_USED,
-                        uint32_t(media::MediaDecoderBackend::WMFDXVA2D3D11));
+  glean::media::decoder_backend_used.AccumulateSingleSample(
+      uint32_t(media::MediaDecoderBackend::WMFDXVA2D3D11));
 
   reporter.SetSuccessful();
 
@@ -668,6 +668,13 @@ D3D11DXVA2Manager::InitInternal(layers::KnowsCompositor* aKnowsCompositor,
       aFailureReason.AssignLiteral("Failed to create D3D11 device for decoder");
       return E_FAIL;
     }
+  }
+
+  auto* fencesHolderMap = layers::CompositeProcessD3D11FencesHolderMap::Get();
+  const bool useFence =
+      fencesHolderMap && layers::FenceD3D11::IsSupported(mDevice);
+  if (useFence) {
+    mWriteFence = layers::FenceD3D11::Create(mDevice);
   }
 
   RefPtr<ID3D10Multithread> mt;
@@ -855,7 +862,8 @@ HRESULT D3D11DXVA2Manager::WrapTextureWithImage(IMFSample* aVideoSample,
   RefPtr<D3D11TextureIMFSampleImage> image = new D3D11TextureIMFSampleImage(
       aVideoSample, texture, arrayIndex, gfx::IntSize(mWidth, mHeight), aRegion,
       ToColorSpace2(mYUVColorSpace), mColorRange, mColorDepth);
-  image->AllocateTextureClient(mKnowsCompositor, mZeroCopyUsageInfo);
+  image->AllocateTextureClient(mKnowsCompositor, mZeroCopyUsageInfo,
+                               mWriteFence);
 
   RefPtr<IMFSampleWrapper> wrapper = image->GetIMFSampleWrapper();
   ThreadSafeWeakPtr<IMFSampleWrapper> weak(wrapper);
@@ -873,7 +881,8 @@ HRESULT D3D11DXVA2Manager::WrapTextureWithImage(
   RefPtr<D3D11TextureAVFrameImage> image = new D3D11TextureAVFrameImage(
       aTextureWrapper, gfx::IntSize(mWidth, mHeight), aRegion,
       ToColorSpace2(mYUVColorSpace), mColorRange, mColorDepth);
-  image->AllocateTextureClient(mKnowsCompositor, mZeroCopyUsageInfo);
+  image->AllocateTextureClient(mKnowsCompositor, mZeroCopyUsageInfo,
+                               mWriteFence);
   image.forget(aOutImage);
   return S_OK;
 }
@@ -902,123 +911,6 @@ void D3D11DXVA2Manager::ReleaseAllIMFSamples() {
 
 void D3D11DXVA2Manager::BeforeShutdownVideoMFTDecoder() {
   ReleaseAllIMFSamples();
-}
-
-HRESULT
-D3D11DXVA2Manager::CopyToBGRATexture(ID3D11Texture2D* aInTexture,
-                                     uint32_t aArrayIndex,
-                                     ID3D11Texture2D** aOutTexture) {
-  NS_ENSURE_TRUE(aInTexture, E_POINTER);
-  NS_ENSURE_TRUE(aOutTexture, E_POINTER);
-
-  HRESULT hr;
-  RefPtr<ID3D11Texture2D> texture, inTexture;
-
-  inTexture = aInTexture;
-
-  CD3D11_TEXTURE2D_DESC desc;
-  aInTexture->GetDesc(&desc);
-
-  if (!mInputType || desc.Width != mWidth || desc.Height != mHeight) {
-    RefPtr<IMFMediaType> inputType;
-    hr = wmf::MFCreateMediaType(getter_AddRefs(inputType));
-    NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-
-    hr = inputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-
-    const GUID subType = [&]() {
-      switch (desc.Format) {
-        case DXGI_FORMAT_NV12:
-          return MFVideoFormat_NV12;
-        case DXGI_FORMAT_P010:
-          return MFVideoFormat_P010;
-        case DXGI_FORMAT_P016:
-          return MFVideoFormat_P016;
-        default:
-          MOZ_ASSERT_UNREACHABLE("Unexpected texture type");
-          return MFVideoFormat_NV12;
-      }
-    }();
-
-    hr = inputType->SetGUID(MF_MT_SUBTYPE, subType);
-    NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-
-    hr = inputType->SetUINT32(MF_MT_INTERLACE_MODE,
-                              MFVideoInterlace_Progressive);
-    NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-
-    hr = inputType->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
-    NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-
-    hr = ConfigureForSize(inputType, mYUVColorSpace, mColorRange, mColorDepth,
-                          desc.Width, desc.Height);
-    NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-  }
-
-  RefPtr<IDXGIKeyedMutex> mutex;
-  inTexture->QueryInterface((IDXGIKeyedMutex**)getter_AddRefs(mutex));
-  // The rest of this function will not work if inTexture implements
-  // IDXGIKeyedMutex! In that case case we would have to copy to a
-  // non-mutex using texture.
-
-  if (mutex) {
-    RefPtr<ID3D11Texture2D> newTexture;
-
-    desc.MiscFlags = 0;
-    hr = mDevice->CreateTexture2D(&desc, nullptr, getter_AddRefs(newTexture));
-    NS_ENSURE_TRUE(SUCCEEDED(hr) && newTexture, E_FAIL);
-
-    hr = mutex->AcquireSync(0, 2000);
-    NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-
-    mContext->CopyResource(newTexture, inTexture);
-
-    mutex->ReleaseSync(0);
-    inTexture = newTexture;
-  }
-
-  desc = CD3D11_TEXTURE2D_DESC(
-      DXGI_FORMAT_B8G8R8A8_UNORM, desc.Width, desc.Height, 1, 1,
-      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
-  desc.MiscFlags =
-      D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
-
-  hr = mDevice->CreateTexture2D(&desc, nullptr, getter_AddRefs(texture));
-  NS_ENSURE_TRUE(SUCCEEDED(hr) && texture, E_FAIL);
-
-  RefPtr<IMFSample> inputSample;
-  wmf::MFCreateSample(getter_AddRefs(inputSample));
-
-  // If these aren't set the decoder fails.
-  inputSample->SetSampleTime(10);
-  inputSample->SetSampleDuration(10000);
-
-  RefPtr<IMFMediaBuffer> inputBuffer;
-  hr = wmf::MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), inTexture,
-                                      aArrayIndex, FALSE,
-                                      getter_AddRefs(inputBuffer));
-  NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-
-  inputSample->AddBuffer(inputBuffer);
-
-  hr = E_FAIL;
-  mozilla::mscom::EnsureMTA(
-      [&]() -> void { hr = mTransform->Input(inputSample); });
-  NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-
-  RefPtr<IMFSample> outputSample;
-  hr = CreateOutputSample(outputSample, texture);
-  NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-
-  hr = E_FAIL;
-  mozilla::mscom::EnsureMTA(
-      [&]() -> void { hr = mTransform->Output(&outputSample); });
-  NS_ENSURE_TRUE(SUCCEEDED(hr), hr);
-
-  texture.forget(aOutTexture);
-
-  return S_OK;
 }
 
 HRESULT
@@ -1189,12 +1081,12 @@ bool D3D11DXVA2Manager::CanCreateDecoder(
 /* static */
 DXVA2Manager* DXVA2Manager::CreateD3D11DXVA(
     layers::KnowsCompositor* aKnowsCompositor, nsACString& aFailureReason,
-    ID3D11Device* aDevice) {
+    ID3D11Device* aDevice, DXVA2Usage aUsage) {
   // DXVA processing takes up a lot of GPU resources, so limit the number of
   // videos we use DXVA with at any one time.
   uint32_t dxvaLimit = StaticPrefs::media_wmf_dxva_max_videos();
 
-  if (sDXVAVideosCount == dxvaLimit) {
+  if (sDXVAVideosCount == dxvaLimit && aUsage == DXVA2Usage::Playback) {
     aFailureReason.AssignLiteral("Too many DXVA videos playing");
     return nullptr;
   }
@@ -1328,8 +1220,16 @@ HRESULT D3D11DXVA2Manager::CopyTextureToImage(
     perfRecorder.Record();
   }
 
-  if (!mutex && mDevice != DeviceManagerDx::Get()->GetCompositorDevice() &&
-      mSyncObject) {
+  auto* textureData = client->GetInternalData()->AsD3D11TextureData();
+  auto* fencesHolderMap = CompositeProcessD3D11FencesHolderMap::Get();
+  MOZ_ASSERT(textureData);
+  const bool useFence =
+      textureData && textureData->mFencesHolderId.isSome() && fencesHolderMap;
+  if (useFence) {
+    textureData->IncrementAndSignalWriteFence();
+  } else if (!mutex &&
+             mDevice != DeviceManagerDx::Get()->GetCompositorDevice() &&
+             mSyncObject) {
     static StaticMutex sMutex MOZ_UNANNOTATED;
     // Ensure that we only ever attempt to synchronise via the sync object
     // serially as when using the same D3D11 device for multiple video decoders
@@ -1340,43 +1240,6 @@ HRESULT D3D11DXVA2Manager::CopyTextureToImage(
     client->SyncWithObject(mSyncObject);
     if (!mSyncObject->Synchronize(true)) {
       return DXGI_ERROR_DEVICE_RESET;
-    }
-  } else if (mDevice == DeviceManagerDx::Get()->GetCompositorDevice() &&
-             mVendorID != 0x8086) {
-    MOZ_ASSERT(XRE_IsGPUProcess());
-    MOZ_ASSERT(mVendorID);
-
-    // Normally when D3D11Texture2D is copied by
-    // ID3D11DeviceContext::CopySubresourceRegion() with compositor device,
-    // WebRender does not need to wait copy complete, since WebRender also uses
-    // compositor device. But with some non-Intel GPUs, the copy complete need
-    // to be wait explicitly even with compositor device such as when using
-    // video overlays.
-
-    RefPtr<ID3D11DeviceContext> context;
-    mDevice->GetImmediateContext(getter_AddRefs(context));
-
-    RefPtr<ID3D11Query> query;
-    CD3D11_QUERY_DESC desc(D3D11_QUERY_EVENT);
-    HRESULT hr = mDevice->CreateQuery(&desc, getter_AddRefs(query));
-    if (SUCCEEDED(hr) && query) {
-      context->End(query);
-
-      auto* data = client->GetInternalData()->AsD3D11TextureData();
-      MOZ_ASSERT(data);
-      if (data) {
-        // If GPU is not NVIDIA GPU, ID3D11Query is used only for video overlay.
-        // See Bug 1910990 Intel GPU does not use ID3D11Query for waiting video
-        // frame copy.
-        const bool onlyForOverlay = mVendorID != 0x10DE;
-        // Wait query happens only just before blitting for video overlay.
-        data->RegisterQuery(query, onlyForOverlay);
-      } else {
-        gfxCriticalNoteOnce << "D3D11TextureData does not exist";
-      }
-    } else {
-      gfxCriticalNoteOnce << "Could not create D3D11_QUERY_EVENT: "
-                          << gfx::hexa(hr);
     }
   }
 

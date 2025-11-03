@@ -27,6 +27,10 @@ document.addEventListener(
         case "repair-text-encoding":
           BrowserCommands.forceEncodingDetection();
           break;
+        case "enterFullScreenItem":
+        case "exitFullScreenItem":
+          BrowserCommands.fullScreen();
+          break;
         case "documentDirection-swap":
           gBrowser.selectedBrowser.sendMessageToActor(
             "SwitchDocumentDirection",
@@ -62,7 +66,7 @@ document.addEventListener(
           FirefoxViewHandler.openTab();
           break;
         case "hiddenUndoCloseWindow":
-          undoCloseWindow(0);
+          SessionWindowUI.undoCloseWindow(0);
           break;
 
         // == menu_HelpPopup ==
@@ -85,9 +89,6 @@ document.addEventListener(
         case "troubleShooting":
           openTroubleshootingPage();
           break;
-        case "help_reportSiteIssue":
-          ReportSiteIssue();
-          break;
         case "menu_HelpPopup_reportPhishingtoolmenu":
           openUILink(gSafeBrowsing.getReportURL("Phish"), event, {
             triggeringPrincipal:
@@ -95,7 +96,7 @@ document.addEventListener(
           });
           break;
         case "menu_HelpPopup_reportPhishingErrortoolmenu":
-          ReportFalseDeceptiveSite();
+          gSafeBrowsing.reportFalseDeceptiveSite();
           break;
         case "helpSwitchDevice":
           openSwitchingDevicesPage();

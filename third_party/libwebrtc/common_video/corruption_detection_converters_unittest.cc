@@ -13,8 +13,9 @@
 #include <optional>
 #include <vector>
 
-#include "common_video/corruption_detection_message.h"
+#include "api/transport/rtp/corruption_detection_message.h"
 #include "common_video/frame_instrumentation_data.h"
+#include "rtc_base/checks.h"
 #include "test/gmock.h"
 #include "test/gtest.h"
 
@@ -153,7 +154,7 @@ TEST(FrameInstrumentationSyncDataToCorruptionDetectionMessageTest,
   EXPECT_TRUE(message->interpret_sequence_index_as_most_significant_bits());
 }
 
-#if GTEST_HAS_DEATH_TEST
+#if GTEST_HAS_DEATH_TEST && RTC_DCHECK_IS_ON
 TEST(FrameInstrumentationSyncDataToCorruptionDetectionMessageTest,
      FailsWhenSetToNotCommunicateUpperBits) {
   FrameInstrumentationSyncData data = {.sequence_index = 1,

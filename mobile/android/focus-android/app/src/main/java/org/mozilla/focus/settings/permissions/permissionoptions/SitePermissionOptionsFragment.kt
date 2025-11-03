@@ -1,6 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 package org.mozilla.focus.settings.permissions.permissionoptions
 
 import android.content.Intent
@@ -16,7 +17,6 @@ import org.mozilla.focus.ext.requireComponents
 import org.mozilla.focus.settings.BaseComposeFragment
 import org.mozilla.focus.settings.permissions.SitePermissionOption
 import org.mozilla.focus.state.AppAction
-import org.mozilla.focus.state.Screen
 
 class SitePermissionOptionsFragment : BaseComposeFragment() {
 
@@ -65,16 +65,8 @@ class SitePermissionOptionsFragment : BaseComposeFragment() {
         lifecycle.addObserver(hardwarePermissionCheckFeature)
     }
 
-    override val titleText: String
-        get() = sitePermissionOptionsScreenStore.state.sitePermissionLabel
-
-    override fun onNavigateUp(): () -> Unit {
-        return {
-            requireComponents.appStore.dispatch(
-                AppAction.OpenSettings(Screen.Settings.Page.SitePermissions),
-            )
-        }
-    }
+    override val titleRes: Int?
+        get() = sitePermission.labelRes
 
     @Composable
     override fun Content() {
@@ -87,11 +79,7 @@ class SitePermissionOptionsFragment : BaseComposeFragment() {
         val isAndroidPermissionGranted = sitePermissionOptionsScreenStore.observeAsComposableState { state ->
             state.isAndroidPermissionGranted
         }.value
-        if (
-            sitePermissionOptionSelected != null &&
-            sitePermissionOptionsList != null &&
-            isAndroidPermissionGranted != null
-        ) {
+        if (sitePermissionOptionSelected != null) {
             CreateOptionsPermissionList(
                 sitePermissionOptionSelected,
                 sitePermissionOptionsList,

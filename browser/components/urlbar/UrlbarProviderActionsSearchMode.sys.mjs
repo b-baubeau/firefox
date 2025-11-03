@@ -27,16 +27,15 @@ ChromeUtils.defineESModuleGetters(lazy, {
 /**
  * A provider that lets the user view all available actions while in searchMode.
  */
-class ProviderActionsSearchMode extends UrlbarProvider {
-  get name() {
-    return "UrlbarProviderActionsSearchMode";
-  }
-
+export class UrlbarProviderActionsSearchMode extends UrlbarProvider {
+  /**
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
+   */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.PROFILE;
   }
 
-  isActive(queryContext) {
+  async isActive(queryContext) {
     return queryContext.searchMode?.source == UrlbarUtils.RESULT_SOURCE.ACTIONS;
   }
 
@@ -105,5 +104,3 @@ class ProviderActionsSearchMode extends UrlbarProvider {
     };
   }
 }
-
-export var UrlbarProviderActionsSearchMode = new ProviderActionsSearchMode();

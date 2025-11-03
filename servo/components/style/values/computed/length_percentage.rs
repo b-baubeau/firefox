@@ -24,12 +24,18 @@
 //! The assertions in the constructor methods ensure that the tag getter matches
 //! our expectations.
 
-use super::{Context, Length, Percentage, ToComputedValue};
+use super::{position::AnchorSide, Context, Length, Percentage, ToComputedValue};
 #[cfg(feature = "gecko")]
-use crate::gecko_bindings::structs::GeckoFontMetrics;
-use crate::values::animated::{Animate, Context as AnimatedContext, Procedure, ToAnimatedValue, ToAnimatedZero};
+use crate::gecko_bindings::structs::{AnchorPosOffsetResolutionParams, GeckoFontMetrics};
+use crate::logical_geometry::{PhysicalAxis, PhysicalSide};
+use crate::values::animated::{
+    Animate, Context as AnimatedContext, Procedure, ToAnimatedValue, ToAnimatedZero,
+};
 use crate::values::distance::{ComputeSquaredDistance, SquaredDistance};
 use crate::values::generics::calc::{CalcUnits, PositivePercentageBasis};
+#[cfg(feature = "gecko")]
+use crate::values::generics::length::AnchorResolutionResult;
+use crate::values::generics::position::{AnchorSideKeyword, GenericAnchorSide};
 use crate::values::generics::{calc, NonNegative};
 use crate::values::resolved::{Context as ResolvedContext, ToResolvedValue};
 use crate::values::specified::length::{FontBaseSize, LineHeightBase};
@@ -38,7 +44,6 @@ use crate::{Zero, ZeroNoPercent};
 use app_units::Au;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::fmt::{self, Write};
 use style_traits::values::specified::AllowedNumericType;
 use style_traits::{CssWriter, ToCss};
@@ -202,9 +207,12 @@ impl ToResolvedValue for LengthPercentage {
 
 /// An unpacked `<length-percentage>` that borrows the `calc()` variant.
 #[derive(Clone, Debug, PartialEq, ToCss)]
-enum Unpacked<'a> {
+pub enum Unpacked<'a> {
+    /// A `calc()` value
     Calc(&'a CalcLengthPercentage),
+    /// A length value
     Length(Length),
+    /// A percentage value
     Percentage(Percentage),
 }
 
@@ -237,13 +245,11 @@ impl LengthPercentage {
         Self::new_percent(Percentage::zero())
     }
 
-    fn to_calc_node(&self) -> Cow<CalcNode> {
+    fn to_calc_node(&self) -> CalcNode {
         match self.unpack() {
-            Unpacked::Length(l) => Cow::Owned(CalcNode::Leaf(CalcLengthPercentageLeaf::Length(l))),
-            Unpacked::Percentage(p) => {
-                Cow::Owned(CalcNode::Leaf(CalcLengthPercentageLeaf::Percentage(p)))
-            },
-            Unpacked::Calc(p) => Cow::Borrowed(&p.node),
+            Unpacked::Length(l) => CalcNode::Leaf(CalcLengthPercentageLeaf::Length(l)),
+            Unpacked::Percentage(p) => CalcNode::Leaf(CalcLengthPercentageLeaf::Percentage(p)),
+            Unpacked::Calc(p) => p.node.clone(),
         }
     }
 
@@ -254,7 +260,9 @@ impl LengthPercentage {
             Unpacked::Calc(lp) => Self::new_calc_unchecked(Box::new(CalcLengthPercentage {
                 clamping_mode: lp.clamping_mode,
                 node: lp.node.map_leaves(|leaf| match *leaf {
-                    CalcLengthPercentageLeaf::Length(ref l) => CalcLengthPercentageLeaf::Length(map_fn(*l)),
+                    CalcLengthPercentageLeaf::Length(ref l) => {
+                        CalcLengthPercentageLeaf::Length(map_fn(*l))
+                    },
                     ref l => l.clone(),
                 }),
             })),
@@ -292,7 +300,7 @@ impl LengthPercentage {
     pub fn hundred_percent_minus(v: Self, clamping_mode: AllowedNumericType) -> Self {
         // TODO: This could in theory take ownership of the calc node in `v` if
         // possible instead of cloning.
-        let mut node = v.to_calc_node().into_owned();
+        let mut node = v.to_calc_node();
         node.negate();
 
         let new_node = CalcNode::Sum(
@@ -314,7 +322,7 @@ impl LengthPercentage {
         ))];
 
         for lp in list.iter() {
-            let mut node = lp.to_calc_node().into_owned();
+            let mut node = lp.to_calc_node();
             node.negate();
             new_list.push(node)
         }
@@ -397,8 +405,10 @@ impl LengthPercentage {
         }
     }
 
+    /// Unpack the tagged pointer representation of a length-percentage into an enum
+    /// representation with separate tag and value.
     #[inline]
-    fn unpack<'a>(&'a self) -> Unpacked<'a> {
+    pub fn unpack<'a>(&'a self) -> Unpacked<'a> {
         unsafe {
             match self.tag() {
                 Tag::Calc => Unpacked::Calc(&*self.calc_ptr()),
@@ -509,7 +519,11 @@ impl LengthPercentage {
     /// Returns the used value.
     #[inline]
     pub fn to_used_value(&self, containing_length: Au) -> Au {
-        Au::from(self.to_pixel_length(containing_length))
+        let length = self.to_pixel_length(containing_length);
+        if let Unpacked::Percentage(_) = self.unpack() {
+            return Au::from_f32_px_trunc(length.px());
+        }
+        Au::from(length)
     }
 
     /// Returns the used value as CSSPixelLength.
@@ -522,7 +536,11 @@ impl LengthPercentage {
     #[inline]
     pub fn maybe_to_used_value(&self, container_len: Option<Au>) -> Option<Au> {
         self.maybe_percentage_relative_to(container_len.map(Length::from))
-            .map(Au::from)
+            .map(if let Unpacked::Percentage(_) = self.unpack() {
+                |length: Length| Au::from_f32_px_trunc(length.px())
+            } else {
+                Au::from
+            })
     }
 
     /// If there are special rules for computing percentages in a value (e.g.
@@ -895,6 +913,84 @@ pub struct CalcLengthPercentage {
     node: CalcNode,
 }
 
+/// Type for anchor side in `calc()` and other math fucntions.
+pub type CalcAnchorSide = GenericAnchorSide<Box<CalcNode>>;
+
+impl CalcAnchorSide {
+    /// Break down given anchor side into its equivalent keyword and percentage.
+    pub fn keyword_and_percentage(&self) -> (AnchorSideKeyword, f32) {
+        let p = match self {
+            Self::Percentage(p) => p,
+            Self::Keyword(k) => {
+                return if matches!(k, AnchorSideKeyword::Center) {
+                    (AnchorSideKeyword::Start, 0.5)
+                } else {
+                    (*k, 1.0)
+                }
+            },
+        };
+
+        if let CalcNode::Leaf(l) = &**p {
+            if let CalcLengthPercentageLeaf::Percentage(v) = l {
+                return (AnchorSideKeyword::Start, v.0);
+            }
+        }
+        debug_assert!(false, "Parsed non-percentage?");
+        (AnchorSideKeyword::Start, 1.0)
+    }
+}
+
+/// Result of resolving `CalcLengthPercentage`
+pub struct CalcLengthPercentageResolution {
+    /// The resolved length.
+    pub result: Length,
+    /// Did the resolution of this calc node require resolving percentages?
+    pub percentage_used: bool,
+}
+
+/// What anchor positioning functions are allowed to resolve in calc percentage
+/// values.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub enum AllowAnchorPosResolutionInCalcPercentage {
+    /// Both `anchor()` and `anchor-size()` are valid and should be resolved.
+    Both(PhysicalSide),
+    /// Only `anchor-size()` is valid and should be resolved.
+    AnchorSizeOnly(PhysicalAxis),
+}
+
+impl AllowAnchorPosResolutionInCalcPercentage {
+    #[cfg(feature = "gecko")]
+    /// Get the `anchor-size()` resolution axis.
+    pub fn to_axis(&self) -> PhysicalAxis {
+        match self {
+            Self::AnchorSizeOnly(axis) => *axis,
+            Self::Both(side) => {
+                if matches!(side, PhysicalSide::Top | PhysicalSide::Bottom) {
+                    PhysicalAxis::Vertical
+                } else {
+                    PhysicalAxis::Horizontal
+                }
+            },
+        }
+    }
+}
+
+impl From<&CalcAnchorSide> for AnchorSide {
+    fn from(value: &CalcAnchorSide) -> Self {
+        match value {
+            CalcAnchorSide::Keyword(k) => Self::Keyword(*k),
+            CalcAnchorSide::Percentage(p) => {
+                if let CalcNode::Leaf(CalcLengthPercentageLeaf::Percentage(p)) = **p {
+                    Self::Percentage(p)
+                } else {
+                    unreachable!("Should have parsed simplified percentage.");
+                }
+            },
+        }
+    }
+}
+
 impl CalcLengthPercentage {
     /// Resolves the percentage.
     #[inline]
@@ -908,22 +1004,6 @@ impl CalcLengthPercentage {
                 } else {
                     leaf.clone()
                 })
-            }, |node| {
-                match node {
-                    CalcNode::Anchor(f) => {
-                        if let Some(fallback) = f.fallback.as_ref() {
-                            return Ok((**fallback).clone());
-                        }
-                        Ok(CalcNode::Leaf(CalcLengthPercentageLeaf::Length(Length::zero())))
-                    },
-                    CalcNode::AnchorSize(f) => {
-                        if let Some(fallback) = f.fallback.as_ref() {
-                            return Ok((**fallback).clone());
-                        }
-                        Ok(CalcNode::Leaf(CalcLengthPercentageLeaf::Length(Length::zero())))
-                    }
-                    _ => Err(()),
-                }
             })
             .unwrap()
         {
@@ -931,6 +1011,125 @@ impl CalcLengthPercentage {
         } else {
             unreachable!("resolve_map should turn percentages to lengths, and parsing should ensure that we don't end up with a number");
         }
+    }
+
+    /// Return a clone of this node with all anchor functions computed and replaced with
+    /// corresponding values, returning error if the resolution is invalid.
+    #[inline]
+    #[cfg(feature = "gecko")]
+    pub fn resolve_anchor(
+        &self,
+        allowed: AllowAnchorPosResolutionInCalcPercentage,
+        params: &AnchorPosOffsetResolutionParams,
+    ) -> Result<(CalcNode, AllowedNumericType), ()> {
+        use crate::values::{
+            computed::{length::resolve_anchor_size, AnchorFunction},
+            generics::{length::GenericAnchorSizeFunction, position::GenericAnchorFunction},
+        };
+
+        fn resolve_anchor_function<'a>(
+            f: &'a GenericAnchorFunction<Box<CalcNode>, Box<CalcNode>>,
+            side: PhysicalSide,
+            params: &AnchorPosOffsetResolutionParams,
+        ) -> AnchorResolutionResult<'a, Box<CalcNode>> {
+            let anchor_side: &CalcAnchorSide = &f.side;
+            let resolved = if f.valid_for(side, params.mBaseParams.mPosition) {
+                AnchorFunction::resolve(&f.target_element, &anchor_side.into(), side, params).ok()
+            } else {
+                None
+            };
+
+            resolved.map_or_else(
+                || {
+                    let Some(fb) = f.fallback.as_ref() else {
+                        return AnchorResolutionResult::Invalid;
+                    };
+                    let mut node = fb.clone();
+                    let result = node.map_node(|node| {
+                        resolve_anchor_functions(
+                            node,
+                            AllowAnchorPosResolutionInCalcPercentage::Both(side),
+                            params,
+                        )
+                    });
+                    if result.is_err() {
+                        return AnchorResolutionResult::Invalid;
+                    }
+                    AnchorResolutionResult::Resolved(node)
+                },
+                |v| {
+                    AnchorResolutionResult::Resolved(Box::new(CalcNode::Leaf(
+                        CalcLengthPercentageLeaf::Length(v),
+                    )))
+                },
+            )
+        }
+
+        fn resolve_anchor_size_function<'a>(
+            f: &'a GenericAnchorSizeFunction<Box<CalcNode>>,
+            allowed: AllowAnchorPosResolutionInCalcPercentage,
+            params: &AnchorPosOffsetResolutionParams,
+        ) -> AnchorResolutionResult<'a, Box<CalcNode>> {
+            let axis = allowed.to_axis();
+            let resolved = if f.valid_for(params.mBaseParams.mPosition) {
+                resolve_anchor_size(&f.target_element, axis, f.size, &params.mBaseParams).ok()
+            } else {
+                None
+            };
+
+            resolved.map_or_else(
+                || {
+                    let Some(fb) = f.fallback.as_ref() else {
+                        return AnchorResolutionResult::Invalid;
+                    };
+                    let mut node = fb.clone();
+                    let result =
+                        node.map_node(|node| resolve_anchor_functions(node, allowed, params));
+                    if result.is_err() {
+                        return AnchorResolutionResult::Invalid;
+                    }
+                    AnchorResolutionResult::Resolved(node)
+                },
+                |v| {
+                    AnchorResolutionResult::Resolved(Box::new(CalcNode::Leaf(
+                        CalcLengthPercentageLeaf::Length(v),
+                    )))
+                },
+            )
+        }
+
+        fn resolve_anchor_functions(
+            node: &CalcNode,
+            allowed: AllowAnchorPosResolutionInCalcPercentage,
+            params: &AnchorPosOffsetResolutionParams,
+        ) -> Result<Option<CalcNode>, ()> {
+            let resolution = match node {
+                CalcNode::Anchor(f) => {
+                    let prop_side = match allowed {
+                        AllowAnchorPosResolutionInCalcPercentage::Both(side) => side,
+                        AllowAnchorPosResolutionInCalcPercentage::AnchorSizeOnly(_) => {
+                            unreachable!("anchor() found where disallowed")
+                        },
+                    };
+                    resolve_anchor_function(f, prop_side, params)
+                },
+                CalcNode::AnchorSize(f) => resolve_anchor_size_function(f, allowed, params),
+                _ => return Ok(None),
+            };
+
+            match resolution {
+                AnchorResolutionResult::Invalid => Err(()),
+                AnchorResolutionResult::Fallback(fb) => {
+                    // TODO(dshin, bug 1923759): At least for now, fallbacks should not contain any anchor function.
+                    Ok(Some(*fb.clone()))
+                },
+                AnchorResolutionResult::Resolved(v) => Ok(Some(*v.clone())),
+            }
+        }
+
+        let mut node = self.node.clone();
+        node.map_node(|node| resolve_anchor_functions(node, allowed, params))?;
+        Ok((node, self.clamping_mode))
     }
 }
 
@@ -1092,8 +1291,8 @@ impl Animate for LengthPercentage {
                 }
 
                 let (l, r) = procedure.weights();
-                let one = product_with(self.to_calc_node().into_owned(), l as f32);
-                let other = product_with(other.to_calc_node().into_owned(), r as f32);
+                let one = product_with(self.to_calc_node(), l as f32);
+                let other = product_with(other.to_calc_node(), r as f32);
 
                 Self::new_calc(
                     CalcNode::Sum(vec![one, other].into()),

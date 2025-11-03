@@ -110,7 +110,10 @@ class FuncType {
  public:
   FuncType() = default;
   FuncType(ValTypeVector&& args, ValTypeVector&& results)
-      : args_(std::move(args)), results_(std::move(results)) {}
+      : args_(std::move(args)), results_(std::move(results)) {
+    MOZ_ASSERT(args_.length() <= MaxParams);
+    MOZ_ASSERT(results_.length() <= MaxResults);
+  }
 
   FuncType(FuncType&&) = default;
   FuncType& operator=(FuncType&&) = default;
@@ -320,7 +323,9 @@ class StructType {
   StructType() : size_(0), isDefaultable_(false) {}
 
   explicit StructType(FieldTypeVector&& fields)
-      : fields_(std::move(fields)), size_(0) {}
+      : fields_(std::move(fields)), size_(0) {
+    MOZ_ASSERT(fields_.length() <= MaxStructFields);
+  }
 
   StructType(StructType&&) = default;
   StructType& operator=(StructType&&) = default;
@@ -990,6 +995,8 @@ class RecGroup : public AtomicRefCounted<RecGroup> {
       switch (typeDef.kind()) {
         case TypeDefKind::Func: {
           const FuncType& funcType = typeDef.funcType();
+          MOZ_RELEASE_ASSERT(funcType.args().length() <= MaxParams);
+          MOZ_RELEASE_ASSERT(funcType.results().length() <= MaxResults);
           for (auto type : funcType.args()) {
             visitValType(type);
           }
@@ -1000,6 +1007,7 @@ class RecGroup : public AtomicRefCounted<RecGroup> {
         }
         case TypeDefKind::Struct: {
           const StructType& structType = typeDef.structType();
+          MOZ_RELEASE_ASSERT(structType.fields_.length() <= MaxStructFields);
           for (const auto& field : structType.fields_) {
             visitStorageType(field.type);
           }
@@ -1278,32 +1286,6 @@ using SharedTypeContext = RefPtr<const TypeContext>;
 using MutableTypeContext = RefPtr<TypeContext>;
 
 //=========================================================================
-// TypeHandle
-
-// An unambiguous strong reference to a type definition in a specific type
-// context.
-class TypeHandle {
- private:
-  SharedTypeContext context_;
-  uint32_t index_;
-
- public:
-  TypeHandle(SharedTypeContext context, uint32_t index)
-      : context_(context), index_(index) {
-    MOZ_ASSERT(index_ < context_->length());
-  }
-  TypeHandle(SharedTypeContext context, const TypeDef& def)
-      : context_(context), index_(context->indexOf(def)) {}
-
-  TypeHandle(const TypeHandle&) = default;
-  TypeHandle& operator=(const TypeHandle&) = default;
-
-  const SharedTypeContext& context() const { return context_; }
-  uint32_t index() const { return index_; }
-  const TypeDef& def() const { return context_->type(index_); }
-};
-
-//=========================================================================
 // misc
 
 /* static */
@@ -1443,35 +1425,35 @@ inline bool RefType::isSubTypeOf(RefType subType, RefType superType) {
     return true;
   }
 
-  // eqref is a subtype of anyref
+  // eq is a subtype of any
   if (subType.isEq() && superType.isAny()) {
     return true;
   }
 
-  // i31ref is a subtype of eqref
+  // i31 is a subtype of eq and any
   if (subType.isI31() && (superType.isAny() || superType.isEq())) {
     return true;
   }
 
-  // structref/arrayref are subtypes of eqref and anyref
+  // Abstract struct/array are subtypes of eq and any
   if ((subType.isStruct() || subType.isArray()) &&
       (superType.isAny() || superType.isEq())) {
     return true;
   }
 
-  // Structs are subtypes of structref, eqref and anyref
+  // Concrete struct types are subtypes of struct, eq, and any
   if (subType.isTypeRef() && subType.typeDef()->isStructType() &&
       (superType.isAny() || superType.isEq() || superType.isStruct())) {
     return true;
   }
 
-  // Arrays are subtypes of arrayref, eqref and anyref
+  // Concrete array types are subtypes of array, eq, and any
   if (subType.isTypeRef() && subType.typeDef()->isArrayType() &&
       (superType.isAny() || superType.isEq() || superType.isArray())) {
     return true;
   }
 
-  // Funcs are subtypes of funcref
+  // Concrete func types are subtypes of func
   if (subType.isTypeRef() && subType.typeDef()->isFuncType() &&
       superType.isFunc()) {
     return true;
@@ -1482,23 +1464,23 @@ inline bool RefType::isSubTypeOf(RefType subType, RefType superType) {
     return TypeDef::isSubTypeOf(subType.typeDef(), superType.typeDef());
   }
 
-  // No func is the bottom type of the func hierarchy
+  // nofunc is the bottom type of the func hierarchy
   if (subType.isNoFunc() && superType.hierarchy() == RefTypeHierarchy::Func) {
     return true;
   }
 
-  // No extern is the bottom type of the extern hierarchy
+  // noextern is the bottom type of the extern hierarchy
   if (subType.isNoExtern() &&
       superType.hierarchy() == RefTypeHierarchy::Extern) {
     return true;
   }
 
-  // None is the bottom type of the any hierarchy
+  // none is the bottom type of the any hierarchy
   if (subType.isNone() && superType.hierarchy() == RefTypeHierarchy::Any) {
     return true;
   }
 
-  // No exn is the bottom type of the exn hierarchy
+  // noexn is the bottom type of the exn hierarchy
   if (subType.isNoExn() && superType.hierarchy() == RefTypeHierarchy::Exn) {
     return true;
   }

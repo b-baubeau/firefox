@@ -50,10 +50,6 @@ inline NSString* ToNSString(id aValue) {
 
 @implementation mozTextAccessible
 
-- (NSString*)moxTitle {
-  return @"";
-}
-
 - (id)moxValue {
   // Apple's SpeechSynthesisServer expects AXValue to return an AXStaticText
   // object's AXSelectedText attribute. See bug 674612 for details.
@@ -111,20 +107,6 @@ inline NSString* ToNSString(id aValue) {
   }
 
   return [super moxRole];
-}
-
-- (NSString*)moxSubrole {
-  MOZ_ASSERT(mGeckoAccessible);
-
-  if (mRole == roles::PASSWORD_TEXT) {
-    return NSAccessibilitySecureTextFieldSubrole;
-  }
-
-  if (mRole == roles::ENTRY && mGeckoAccessible->IsSearchbox()) {
-    return @"AXSearchField";
-  }
-
-  return nil;
 }
 
 - (NSNumber*)moxNumberOfCharacters {
@@ -360,8 +342,16 @@ inline NSString* ToNSString(id aValue) {
 }
 
 - (NSString*)moxValue {
-  NSString* val = [super moxTitle];
-  return [val length] ? val : nil;
+  MOZ_ASSERT(mGeckoAccessible);
+
+  nsAutoString name;
+  mGeckoAccessible->Name(name);
+
+  if (nsCoreUtils::IsWhitespaceString(name)) {
+    return nil;
+  }
+
+  return nsCocoaUtils::ToNSString(name);
 }
 
 - (NSString*)moxTitle {

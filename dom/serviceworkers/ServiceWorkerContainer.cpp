@@ -6,23 +6,11 @@
 
 #include "ServiceWorkerContainer.h"
 
-#include "nsContentSecurityManager.h"
-#include "nsContentUtils.h"
-#include "nsIServiceWorkerManager.h"
-#include "nsIScriptError.h"
-#include "nsThreadUtils.h"
-#include "nsNetUtil.h"
-#include "nsPIDOMWindow.h"
-#include "mozilla/Components.h"
-
-#include "nsCycleCollectionParticipant.h"
-#include "nsGlobalWindowInner.h"
-#include "nsServiceManagerUtils.h"
 #include "mozilla/BasePrincipal.h"
+#include "mozilla/Components.h"
 #include "mozilla/SchedulerGroup.h"
 #include "mozilla/StaticPrefs_extensions.h"
 #include "mozilla/StaticPrefs_privacy.h"
-#include "mozilla/StorageAccess.h"
 #include "mozilla/StoragePrincipalHelper.h"
 #include "mozilla/dom/ClientIPCTypes.h"
 #include "mozilla/dom/DOMMozPromiseRequestHolder.h"
@@ -35,13 +23,23 @@
 #include "mozilla/dom/ServiceWorkerContainerBinding.h"
 #include "mozilla/dom/ServiceWorkerContainerChild.h"
 #include "mozilla/dom/ServiceWorkerManager.h"
+#include "mozilla/dom/ServiceWorkerRegistration.h"
+#include "mozilla/dom/ServiceWorkerUtils.h"
+#include "mozilla/dom/TrustedTypeUtils.h"
+#include "mozilla/dom/TrustedTypesConstants.h"
 #include "mozilla/dom/ipc/StructuredCloneData.h"
 #include "mozilla/ipc/BackgroundChild.h"
 #include "mozilla/ipc/PBackgroundChild.h"
-
-#include "ServiceWorker.h"
-#include "ServiceWorkerRegistration.h"
-#include "ServiceWorkerUtils.h"
+#include "nsContentSecurityManager.h"
+#include "nsContentUtils.h"
+#include "nsCycleCollectionParticipant.h"
+#include "nsGlobalWindowInner.h"
+#include "nsIScriptError.h"
+#include "nsIServiceWorkerManager.h"
+#include "nsNetUtil.h"
+#include "nsPIDOMWindow.h"
+#include "nsServiceManagerUtils.h"
+#include "nsThreadUtils.h"
 
 // This is defined to something else on Windows
 #ifdef DispatchMessage
@@ -166,14 +164,15 @@ JSObject* ServiceWorkerContainer::WrapObject(
 }
 
 already_AddRefed<Promise> ServiceWorkerContainer::Register(
-    const nsAString& aScriptURL, const RegistrationOptions& aOptions,
-    const CallerType aCallerType, ErrorResult& aRv) {
-  AUTO_PROFILER_MARKER_TEXT("SWC Register", DOM, {}, ""_ns);
+    const TrustedScriptURLOrUSVString& aScriptURL,
+    const RegistrationOptions& aOptions, nsIPrincipal* aSubjectPrincipal,
+    ErrorResult& aRv) {
+  AUTO_PROFILER_MARKER_UNTYPED("SWC Register", DOM, {});
 
   // Note, we can't use GetGlobalIfValid() from the start here.  If we
   // hit a storage failure we want to log a message with the final
   // scope string we put together below.
-  nsIGlobalObject* global = GetParentObject();
+  nsCOMPtr<nsIGlobalObject> global = GetParentObject();
   if (!global) {
     aRv.Throw(NS_ERROR_DOM_INVALID_STATE_ERR);
     return nullptr;
@@ -191,9 +190,19 @@ already_AddRefed<Promise> ServiceWorkerContainer::Register(
     return nullptr;
   }
 
+  constexpr nsLiteralString sink = u"ServiceWorkerContainer register"_ns;
+  Maybe<nsAutoString> compliantStringHolder;
+  const nsAString* compliantString =
+      TrustedTypeUtils::GetTrustedTypesCompliantString(
+          aScriptURL, sink, kTrustedTypesOnlySinkGroup, *global,
+          aSubjectPrincipal, compliantStringHolder, aRv);
+  if (aRv.Failed()) {
+    return nullptr;
+  }
+
   // Don't use NS_ConvertUTF16toUTF8 because that doesn't let us handle OOM.
   nsAutoCString scriptURL;
-  if (!AppendUTF16toUTF8(aScriptURL, scriptURL, fallible)) {
+  if (!AppendUTF16toUTF8(*compliantString, scriptURL, fallible)) {
     aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
     return nullptr;
   }
@@ -314,7 +323,7 @@ already_AddRefed<Promise> ServiceWorkerContainer::Register(
       [self,
        outer](const IPCServiceWorkerRegistrationDescriptorOrCopyableErrorResult&
                   aResult) {
-        AUTO_PROFILER_MARKER_TEXT("SWC Register (inner)", DOM, {}, ""_ns);
+        AUTO_PROFILER_MARKER_UNTYPED("SWC Register (inner)", DOM, {});
 
         if (aResult.type() ==
             IPCServiceWorkerRegistrationDescriptorOrCopyableErrorResult::
@@ -624,11 +633,7 @@ nsIGlobalObject* ServiceWorkerContainer::GetGlobalIfValid(
   // from a global with storage disabled.  If these globals can access
   // the registration it increases the chance they can bypass the storage
   // block via postMessage(), etc.
-  auto storageAllowed = global->GetStorageAccess();
-  if (NS_WARN_IF(storageAllowed != StorageAccess::eAllow &&
-                 (!StaticPrefs::privacy_partition_serviceWorkers() ||
-                  !StoragePartitioningEnabled(
-                      storageAllowed, global->GetCookieJarSettings())))) {
+  if (NS_WARN_IF(!ServiceWorkersStorageAllowedForGlobal(global))) {
     if (aStorageFailureCB) {
       aStorageFailureCB(global);
     }

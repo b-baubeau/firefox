@@ -6,6 +6,7 @@ package org.mozilla.fenix.ui.robots
 
 import android.net.Uri
 import android.util.Log
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -70,22 +71,22 @@ class LibrarySubMenusMultipleSelectionToolbarRobot {
         Log.i(Constants.TAG, "verifyMultiSelectionCheckmark: Verified that the multi-selection checkmark for item with url: $url is displayed")
     }
 
-    fun verifyMultiSelectionCounter() {
-        Log.i(TAG, "verifyMultiSelectionCounter: Trying to verify that the multi-selection toolbar containing: \"1 selected\" is displayed")
-        onView(withText("1 selected")).check(matches(isDisplayed()))
-        Log.i(TAG, "verifyMultiSelectionCounter: Verified that the multi-selection toolbar containing: \"1 selected\" is displayed")
+    fun verifyMultiSelectionCounter(counterNumber: Int) {
+        Log.i(TAG, "verifyMultiSelectionCounter: Trying to verify that the multi-selection toolbar containing: \"$counterNumber selected\" is displayed")
+        onView(withText("$counterNumber selected")).check(matches(isDisplayed()))
+        Log.i(TAG, "verifyMultiSelectionCounter: Verified that the multi-selection toolbar containing: \"$counterNumber selected\" is displayed")
+    }
+
+    fun verifyMultiSelectionCounter(counterNumber: Int, composeTestRule: ComposeTestRule) {
+        Log.i(TAG, "verifyMultiSelectionCounter: Trying to verify that the multi-selection toolbar containing: \"$counterNumber selected\" is displayed")
+        composeTestRule.onNodeWithText("$counterNumber selected").assertIsDisplayed()
+        Log.i(TAG, "verifyMultiSelectionCounter: Verified that the multi-selection toolbar containing: \"$counterNumber selected\" is displayed")
     }
 
     fun verifyShareHistoryButton() {
         Log.i(TAG, "verifyShareHistoryButton: Trying to verify that the multi-selection share history button is displayed")
         shareHistoryButton().check(matches(isDisplayed()))
         Log.i(TAG, "verifyShareHistoryButton: Verified that the multi-selection share history button is displayed")
-    }
-
-    fun verifyShareBookmarksButton() {
-        Log.i(TAG, "verifyShareBookmarksButton: Trying to verify that the multi-selection share bookmarks button is displayed")
-        shareBookmarksButton().check(matches(isDisplayed()))
-        Log.i(TAG, "verifyShareBookmarksButton: Verified that the multi-selection share bookmarks button is displayed")
     }
 
     fun verifyShareOverlay() {
@@ -131,19 +132,6 @@ class LibrarySubMenusMultipleSelectionToolbarRobot {
         )
     }
 
-    fun clickShareBookmarksButton() {
-        Log.i(TAG, "clickShareBookmarksButton: Trying to click the multi-selection share bookmarks button")
-        shareBookmarksButton().click()
-        Log.i(TAG, "clickShareBookmarksButton: Clicked the multi-selection share bookmarks button")
-
-        mDevice.waitNotNull(
-            Until.findObject(
-                By.text("ALL ACTIONS"),
-            ),
-            waitingTime,
-        )
-    }
-
     fun clickMultiSelectionDelete() {
         Log.i(TAG, "clickMultiSelectionDelete: Trying to click the multi-selection delete button")
         deleteButton().click()
@@ -172,21 +160,12 @@ class LibrarySubMenusMultipleSelectionToolbarRobot {
             return HistoryRobot.Transition()
         }
 
-        fun closeToolbarReturnToBookmarks(interact: BookmarksRobot.() -> Unit): BookmarksRobot.Transition {
-            Log.i(TAG, "closeToolbarReturnToBookmarks: Trying to click the navigate up toolbar button")
-            closeToolbarButton().click()
-            Log.i(TAG, "closeToolbarReturnToBookmarks: Clicked the navigate up toolbar button")
-
-            BookmarksRobot().interact()
-            return BookmarksRobot.Transition()
-        }
-
         fun clickOpenNewTab(composeTestRule: HomeActivityComposeTestRule, interact: TabDrawerRobot.() -> Unit): TabDrawerRobot.Transition {
             Log.i(TAG, "clickOpenNewTab: Trying to click the multi-select \"Open in a new tab\" context menu button")
             openInNewTabButton().click()
             Log.i(TAG, "clickOpenNewTab: Clicked the multi-select \"Open in a new tab\" context menu button")
             Log.i(TAG, "clickOpenNewTab: Trying to verify that the tabs tray exists")
-            composeTestRule.onNodeWithTag(TabsTrayTestTag.tabsTray).assertExists()
+            composeTestRule.onNodeWithTag(TabsTrayTestTag.TABS_TRAY).assertExists()
             Log.i(TAG, "clickOpenNewTab: Verified that the tabs tray exists")
 
             TabDrawerRobot(composeTestRule).interact()
@@ -198,7 +177,7 @@ class LibrarySubMenusMultipleSelectionToolbarRobot {
             redesignedBookmarksOpenInNewTabButton(composeTestRule).performClick()
             Log.i(TAG, "clickOpenInNewTabButton: Clicked the multi-select \"Open in a new tab\" context menu button")
             Log.i(TAG, "clickOpenInNewTabButton: Trying to verify that the tabs tray exists")
-            composeTestRule.onNodeWithTag(TabsTrayTestTag.tabsTray).assertExists()
+            composeTestRule.onNodeWithTag(TabsTrayTestTag.TABS_TRAY).assertExists()
             Log.i(TAG, "clickOpenInNewTabButton: Verified that the tabs tray exists")
 
             TabDrawerRobot(composeTestRule).interact()
@@ -224,8 +203,6 @@ fun multipleSelectionToolbar(interact: LibrarySubMenusMultipleSelectionToolbarRo
 private fun closeToolbarButton() = onView(withContentDescription("Navigate up"))
 
 private fun shareHistoryButton() = onView(withId(R.id.share_history_multi_select))
-
-private fun shareBookmarksButton() = onView(withId(R.id.share_bookmark_multi_select))
 
 private fun openInNewTabButton() = onView(withText("Open in new tab"))
 

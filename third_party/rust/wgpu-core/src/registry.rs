@@ -1,9 +1,9 @@
-use std::{mem::size_of, sync::Arc};
+use alloc::sync::Arc;
 
 use crate::{
     id::Id,
     identity::IdentityManager,
-    lock::{rank, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    lock::{rank, RwLock, RwLockReadGuard},
     storage::{Element, Storage, StorageItem},
 };
 
@@ -55,6 +55,7 @@ pub(crate) struct FutureId<'a, T: StorageItem> {
 }
 
 impl<T: StorageItem> FutureId<'_, T> {
+    #[cfg(feature = "trace")]
     pub fn id(&self) -> Id<T::Marker> {
         self.id
     }
@@ -70,7 +71,7 @@ impl<T: StorageItem> FutureId<'_, T> {
 }
 
 impl<T: StorageItem> Registry<T> {
-    pub(crate) fn prepare(&self, id_in: Option<Id<T::Marker>>) -> FutureId<T> {
+    pub(crate) fn prepare(&self, id_in: Option<Id<T::Marker>>) -> FutureId<'_, T> {
         FutureId {
             id: match id_in {
                 Some(id_in) => {
@@ -86,10 +87,6 @@ impl<T: StorageItem> Registry<T> {
     #[track_caller]
     pub(crate) fn read<'a>(&'a self) -> RwLockReadGuard<'a, Storage<T>> {
         self.storage.read()
-    }
-    #[track_caller]
-    pub(crate) fn write<'a>(&'a self) -> RwLockWriteGuard<'a, Storage<T>> {
-        self.storage.write()
     }
     pub(crate) fn remove(&self, id: Id<T::Marker>) -> T {
         let value = self.storage.write().remove(id);
@@ -126,11 +123,10 @@ impl<T: StorageItem + Clone> Registry<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use crate::{id::Marker, resource::ResourceType, storage::StorageItem};
-
     use super::Registry;
+    use crate::{id::Marker, resource::ResourceType, storage::StorageItem};
+    use alloc::sync::Arc;
+
     struct TestData;
     struct TestDataId;
     impl Marker for TestDataId {}

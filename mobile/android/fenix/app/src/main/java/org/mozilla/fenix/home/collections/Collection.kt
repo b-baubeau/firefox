@@ -10,9 +10,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.Card
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,8 +28,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
-import mozilla.components.compose.base.annotation.LightDarkPreview
 import mozilla.components.feature.tab.collections.TabCollection
 import org.mozilla.fenix.R
 import org.mozilla.fenix.R.drawable
@@ -85,8 +86,8 @@ fun Collection(
             )
             .height(48.dp),
         shape = if (isExpanded) expandedCollectionShape else collapsedCollectionShape,
-        backgroundColor = FirefoxTheme.colors.layer2,
-        elevation = 5.dp,
+        colors = CardDefaults.cardColors(containerColor = FirefoxTheme.colors.layer2),
+        elevation = CardDefaults.cardElevation(defaultElevation = 5.dp),
     ) {
         Row(
             modifier = Modifier
@@ -150,7 +151,7 @@ fun Collection(
 }
 
 @Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun CollectionExpandedPreview() {
     FirefoxTheme {
         var expanded by remember { mutableStateOf(true) }
@@ -168,7 +169,7 @@ private fun CollectionExpandedPreview() {
 }
 
 @Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun CollectionPreview() {
     FirefoxTheme {
         var expanded by remember { mutableStateOf(false) }

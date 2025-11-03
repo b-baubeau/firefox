@@ -7,12 +7,13 @@
 #include "CookieCommons.h"
 #include "CookieLogging.h"
 #include "CookiePersistentStorage.h"
+#include "CookieService.h"
+#include "CookieValidation.h"
 
 #include "mozilla/FileUtils.h"
 #include "mozilla/StaticPrefs_network.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NetwerkMetrics.h"
 #include "mozilla/ScopeExit.h"
-#include "mozilla/Telemetry.h"
 #include "mozIStorageAsyncStatement.h"
 #include "mozIStorageError.h"
 #include "mozIStorageFunction.h"
@@ -20,7 +21,6 @@
 #include "mozStorageHelper.h"
 #include "nsAppDirectoryServiceDefs.h"
 #include "nsICookieNotification.h"
-#include "nsICookieService.h"
 #include "nsIEffectiveTLDService.h"
 #include "nsILineInputStream.h"
 #include "nsIURIMutator.h"
@@ -28,11 +28,7 @@
 #include "nsVariant.h"
 #include "prprf.h"
 
-// XXX_hack. See bug 178993.
-// This is a hack to hide HttpOnly cookies from older browsers
-#define HTTP_ONLY_PREFIX "#HttpOnly_"
-
-constexpr auto COOKIES_SCHEMA_VERSION = 14;
+constexpr auto COOKIES_SCHEMA_VERSION = 16;
 
 // parameter indexes; see |Read|
 constexpr auto IDX_NAME = 0;
@@ -46,9 +42,8 @@ constexpr auto IDX_SECURE = 7;
 constexpr auto IDX_HTTPONLY = 8;
 constexpr auto IDX_ORIGIN_ATTRIBUTES = 9;
 constexpr auto IDX_SAME_SITE = 10;
-constexpr auto IDX_RAW_SAME_SITE = 11;
-constexpr auto IDX_SCHEME_MAP = 12;
-constexpr auto IDX_PARTITIONED_ATTRIBUTE_SET = 13;
+constexpr auto IDX_SCHEME_MAP = 11;
+constexpr auto IDX_PARTITIONED_ATTRIBUTE_SET = 12;
 
 #define COOKIES_FILE "cookies.sqlite"
 
@@ -103,9 +98,6 @@ void BindCookieParameters(mozIStorageBindingParamsArray* aParamsArray,
   MOZ_ASSERT(NS_SUCCEEDED(rv));
 
   rv = params->BindInt32ByName("sameSite"_ns, aCookie->SameSite());
-  MOZ_ASSERT(NS_SUCCEEDED(rv));
-
-  rv = params->BindInt32ByName("rawSameSite"_ns, aCookie->RawSameSite());
   MOZ_ASSERT(NS_SUCCEEDED(rv));
 
   rv = params->BindInt32ByName("schemeMap"_ns, aCookie->SchemeMap());
@@ -453,6 +445,46 @@ class CloseCookieDBListener final : public mozIStorageCompletionCallback {
 };
 
 NS_IMPL_ISUPPORTS(CloseCookieDBListener, mozIStorageCompletionCallback)
+
+static nsLiteralCString ValidationErrorToLabel(
+    nsICookieValidation::ValidationError aError) {
+  switch (aError) {
+    case nsICookieValidation::eOK:
+      return "eOK"_ns;
+    case nsICookieValidation::eRejectedEmptyNameAndValue:
+      return "eRejectedEmptyNameAndValue"_ns;
+    case nsICookieValidation::eRejectedNameValueOversize:
+      return "eRejectedNameValueOversize"_ns;
+    case nsICookieValidation::eRejectedInvalidCharName:
+      return "eRejectedInvalidCharName"_ns;
+    case nsICookieValidation::eRejectedInvalidCharValue:
+      return "eRejectedInvalidCharValue"_ns;
+    case nsICookieValidation::eRejectedInvalidPath:
+      return "eRejectedInvalidPath"_ns;
+    case nsICookieValidation::eRejectedInvalidDomain:
+      return "eRejectedInvalidDomain"_ns;
+    case nsICookieValidation::eRejectedInvalidPrefix:
+      return "eRejectedInvalidPrefix"_ns;
+    case nsICookieValidation::eRejectedNoneRequiresSecure:
+      return "eRejectedNoneRequiresSecure"_ns;
+    case nsICookieValidation::eRejectedPartitionedRequiresSecure:
+      return "eRejectedPartitionedRequiresSecure"_ns;
+    case nsICookieValidation::eRejectedHttpOnlyButFromScript:
+      return "eRejectedHttpOnlyButFromScript"_ns;
+    case nsICookieValidation::eRejectedSecureButNonHttps:
+      return "eRejectedSecureButNonHttps"_ns;
+    case nsICookieValidation::eRejectedForNonSameSiteness:
+      return "eRejectedForNonSameSiteness"_ns;
+    case nsICookieValidation::eRejectedAttributePathOversize:
+      return "eRejectedAttributePathOversize"_ns;
+    case nsICookieValidation::eRejectedAttributeDomainOversize:
+      return "eRejectedAttributeDomainOversize"_ns;
+    case nsICookieValidation::eRejectedAttributeExpiryOversize:
+      return "eRejectedAttributeExpiryOversize"_ns;
+    default:
+      return "eOK"_ns;
+  }
+}
 
 }  // namespace
 
@@ -913,8 +945,7 @@ CookiePersistentStorage::OpenDBResult CookiePersistentStorage::TryInitDB(
 
   // This block provides scope for the Telemetry AutoTimer
   {
-    Telemetry::AutoTimer<Telemetry::MOZ_SQLITE_COOKIES_OPEN_READAHEAD_MS>
-        telemetry;
+    auto timer = glean::network_cookies::sqlite_open_readahead.Measure();
     ReadAheadFile(mCookieFile);
 
     // open a connection to the cookie database, and only cache our connection
@@ -1507,6 +1538,46 @@ CookiePersistentStorage::OpenDBResult CookiePersistentStorage::TryInitDB(
                              "34560000 WHERE expiry > unixepoch() + 34560000"));
         NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
 
+        [[fallthrough]];
+      }
+
+      case 14: {
+        nsCOMPtr<mozIStorageStatement> update;
+        rv = mSyncConn->CreateStatement(
+            nsLiteralCString("UPDATE moz_cookies SET sameSite = "
+                             ":unsetValue WHERE sameSite = :laxValue AND "
+                             "rawSameSite = :noneValue"),
+            getter_AddRefs(update));
+        NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+
+        mozStorageStatementScoper scoper(update);
+
+        rv =
+            update->BindInt32ByName("unsetValue"_ns, nsICookie::SAMESITE_UNSET);
+        MOZ_ASSERT(NS_SUCCEEDED(rv));
+
+        rv = update->BindInt32ByName("laxValue"_ns, nsICookie::SAMESITE_LAX);
+        MOZ_ASSERT(NS_SUCCEEDED(rv));
+
+        rv = update->BindInt32ByName("noneValue"_ns, nsICookie::SAMESITE_NONE);
+        MOZ_ASSERT(NS_SUCCEEDED(rv));
+
+        bool hasResult;
+        rv = update->ExecuteStep(&hasResult);
+        NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+
+        rv = mSyncConn->ExecuteSimpleSQL(nsLiteralCString(
+            "ALTER TABLE moz_cookies DROP COLUMN rawSameSite;"));
+        NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+
+        [[fallthrough]];
+      }
+
+      case 15: {
+        rv = mSyncConn->ExecuteSimpleSQL(
+            nsLiteralCString("UPDATE moz_cookies SET expiry = expiry * 1000;"));
+        NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
+
         // No more upgrades. Update the schema version.
         rv = mSyncConn->SetSchemaVersion(COOKIES_SCHEMA_VERSION);
         NS_ENSURE_SUCCESS(rv, RESULT_RETRY);
@@ -1554,7 +1625,6 @@ CookiePersistentStorage::OpenDBResult CookiePersistentStorage::TryInitDB(
                              "isSecure, "
                              "isHttpOnly, "
                              "sameSite, "
-                             "rawSameSite, "
                              "schemeMap, "
                              "isPartitionedAttributeSet "
                              "FROM moz_cookies"),
@@ -1776,7 +1846,6 @@ CookiePersistentStorage::OpenDBResult CookiePersistentStorage::Read() {
                                                   "isHttpOnly, "
                                                   "originAttributes, "
                                                   "sameSite, "
-                                                  "rawSameSite, "
                                                   "schemeMap, "
                                                   "isPartitionedAttributeSet "
                                                   "FROM moz_cookies"),
@@ -1857,7 +1926,6 @@ UniquePtr<CookieStruct> CookiePersistentStorage::GetCookieFromRow(
   bool isSecure = 0 != aRow->AsInt32(IDX_SECURE);
   bool isHttpOnly = 0 != aRow->AsInt32(IDX_HTTPONLY);
   int32_t sameSite = aRow->AsInt32(IDX_SAME_SITE);
-  int32_t rawSameSite = aRow->AsInt32(IDX_RAW_SAME_SITE);
   int32_t schemeMap = aRow->AsInt32(IDX_SCHEME_MAP);
   bool isPartitionedAttributeSet =
       0 != aRow->AsInt32(IDX_PARTITIONED_ATTRIBUTE_SET);
@@ -1865,7 +1933,7 @@ UniquePtr<CookieStruct> CookiePersistentStorage::GetCookieFromRow(
   // Create a new constCookie and assign the data.
   return MakeUnique<CookieStruct>(
       name, value, host, path, expiry, lastAccessed, creationTime, isHttpOnly,
-      false, isSecure, isPartitionedAttributeSet, sameSite, rawSameSite,
+      false, isSecure, isPartitionedAttributeSet, sameSite,
       static_cast<nsICookie::schemeType>(schemeMap));
 }
 
@@ -2016,7 +2084,7 @@ void CookiePersistentStorage::InitDBConn() {
   }
 
   // We will have migrated CHIPS cookies if the pref is set, and .unset it
-  // to prevent dupliacted work. This has to happen in the main thread though,
+  // to prevent duplicated work. This has to happen in the main thread though,
   // so we waited to this point.
   if (StaticPrefs::network_cookie_CHIPS_enabled()) {
     Preferences::SetUint(
@@ -2029,6 +2097,13 @@ void CookiePersistentStorage::InitDBConn() {
     os->NotifyObservers(nullptr, "cookie-db-read", nullptr);
     mReadArray.Clear();
   }
+
+  // Let's count the valid/invalid cookies when in idle.
+  nsCOMPtr<nsIRunnable> idleRunnable = NS_NewRunnableFunction(
+      "CookiePersistentStorage::RecordValidationTelemetry",
+      [self = RefPtr{this}]() { self->RecordValidationTelemetry(); });
+  Unused << NS_DispatchToMainThreadQueue(do_AddRef(idleRunnable),
+                                         EventQueuePriority::Idle);
 }
 
 nsresult CookiePersistentStorage::InitDBConnInternal() {
@@ -2071,7 +2146,6 @@ nsresult CookiePersistentStorage::InitDBConnInternal() {
                        "isSecure, "
                        "isHttpOnly, "
                        "sameSite, "
-                       "rawSameSite, "
                        "schemeMap, "
                        "isPartitionedAttributeSet "
                        ") VALUES ("
@@ -2086,7 +2160,6 @@ nsresult CookiePersistentStorage::InitDBConnInternal() {
                        ":isSecure, "
                        ":isHttpOnly, "
                        ":sameSite, "
-                       ":rawSameSite, "
                        ":schemeMap, "
                        ":isPartitionedAttributeSet "
                        ")"),
@@ -2131,7 +2204,6 @@ nsresult CookiePersistentStorage::CreateTableWorker(const char* aName) {
       "isHttpOnly INTEGER, "
       "inBrowserElement INTEGER DEFAULT 0, "
       "sameSite INTEGER DEFAULT 0, "
-      "rawSameSite INTEGER DEFAULT 0, "
       "schemeMap INTEGER DEFAULT 0, "
       "isPartitionedAttributeSet INTEGER DEFAULT 0, "
       "CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes)"
@@ -2304,6 +2376,102 @@ void CookiePersistentStorage::CollectCookieJarSizeData() {
       sumPartitioned);
   mozilla::glean::networking::cookie_count_unpartitioned.AccumulateSingleSample(
       sumUnpartitioned);
+}
+
+void CookiePersistentStorage::RecordValidationTelemetry() {
+  MOZ_ASSERT(NS_IsMainThread());
+
+  RefPtr<CookieService> cs = CookieService::GetSingleton();
+  if (!cs) {
+    // We are shutting down, or something bad is happening.
+    return;
+  }
+
+  struct CookieToAddOrRemove {
+    nsCString mBaseDomain;
+    OriginAttributes mOriginAttributes;
+    RefPtr<Cookie> mCookie;
+  };
+
+  nsTArray<CookieToAddOrRemove> listToAdd;
+  nsTArray<CookieToAddOrRemove> listToRemove;
+
+  for (const auto& entry : mHostTable) {
+    const CookieEntry::ArrayType& cookies = entry.GetCookies();
+    for (CookieEntry::IndexType i = 0; i < cookies.Length(); ++i) {
+      Cookie* cookie = cookies[i];
+
+      RefPtr<CookieValidation> validation =
+          CookieValidation::Validate(cookie->ToIPC());
+      mozilla::glean::networking::cookie_db_validation
+          .Get(ValidationErrorToLabel(validation->Result()))
+          .Add(1);
+
+      // We are unable to recover from all the possible errors. Let's fix the
+      // most common ones.
+      switch (validation->Result()) {
+        case nsICookieValidation::eRejectedNoneRequiresSecure: {
+          RefPtr<Cookie> newCookie =
+              Cookie::Create(cookie->ToIPC(), entry.mOriginAttributes);
+          MOZ_ASSERT(newCookie);
+
+          newCookie->SetSameSite(nsICookie::SAMESITE_UNSET);
+          newCookie->SetCreationTime(cookie->CreationTime());
+
+          listToAdd.AppendElement(CookieToAddOrRemove{
+              entry.mBaseDomain, entry.mOriginAttributes, newCookie});
+          break;
+        }
+
+        case nsICookieValidation::eRejectedAttributeExpiryOversize: {
+          RefPtr<Cookie> newCookie =
+              Cookie::Create(cookie->ToIPC(), entry.mOriginAttributes);
+          MOZ_ASSERT(newCookie);
+
+          int64_t currentTimeInMSec = PR_Now() / PR_USEC_PER_MSEC;
+
+          newCookie->SetExpiry(CookieCommons::MaybeCapExpiry(currentTimeInMSec,
+                                                             cookie->Expiry()));
+          newCookie->SetCreationTime(cookie->CreationTime());
+
+          listToAdd.AppendElement(CookieToAddOrRemove{
+              entry.mBaseDomain, entry.mOriginAttributes, newCookie});
+          break;
+        }
+
+        case nsICookieValidation::eRejectedEmptyNameAndValue:
+          [[fallthrough]];
+        case nsICookieValidation::eRejectedInvalidCharName:
+          [[fallthrough]];
+        case nsICookieValidation::eRejectedInvalidCharValue:
+          listToRemove.AppendElement(CookieToAddOrRemove{
+              entry.mBaseDomain, entry.mOriginAttributes, cookie});
+          break;
+
+        default:
+          // Nothing to do here.
+          break;
+      }
+    }
+  }
+
+  for (CookieToAddOrRemove& data : listToAdd) {
+    AddCookie(nullptr, data.mBaseDomain, data.mOriginAttributes, data.mCookie,
+              data.mCookie->CreationTime(), nullptr, VoidCString(), true,
+              !data.mOriginAttributes.mPartitionKey.IsEmpty(), nullptr,
+              nullptr);
+  }
+
+  for (CookieToAddOrRemove& data : listToRemove) {
+    RemoveCookie(data.mBaseDomain, data.mOriginAttributes, data.mCookie->Host(),
+                 data.mCookie->Name(), data.mCookie->Path(),
+                 /* is http: */ true, nullptr);
+  }
+
+  nsCOMPtr<nsIObserverService> os = services::GetObserverService();
+  if (os) {
+    os->NotifyObservers(nullptr, "cookies-validated", nullptr);
+  }
 }
 
 }  // namespace net

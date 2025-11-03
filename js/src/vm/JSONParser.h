@@ -336,7 +336,6 @@ class MOZ_STACK_CLASS JSONReviveHandler : public JSONFullParseHandler<CharT> {
 
  public:
   using SourceT = mozilla::Span<const CharT>;
-  using ParseRecordEntry = ParseRecordObject::EntryMap;
 
   using JSONStringBuilder = typename Base::JSONStringBuilder;
   using StackEntry = typename Base::StackEntry;
@@ -348,8 +347,7 @@ class MOZ_STACK_CLASS JSONReviveHandler : public JSONFullParseHandler<CharT> {
 
   JSONReviveHandler(JSONReviveHandler&& other) noexcept
       : Base(std::move(other)),
-        parseRecordStack(std::move(other.parseRecordStack)),
-        parseRecord(std::move(other.parseRecord)) {}
+        parseRecordStack(std::move(other.parseRecordStack)) {}
 
   JSONReviveHandler(const JSONReviveHandler& other) = delete;
   void operator=(const JSONReviveHandler& other) = delete;
@@ -408,17 +406,14 @@ class MOZ_STACK_CLASS JSONReviveHandler : public JSONFullParseHandler<CharT> {
 
   void trace(JSTracer* trc);
 
+  inline ParseRecordObject* getParseRecordObject() {
+    return parseRecordStack.back();
+  };
+
  private:
-  inline bool finishMemberParseRecord(Handle<JS::PropertyKey> key,
-                                      Handle<ParseRecordEntry*> parseEntry);
-  inline bool finishCompoundParseRecord(const Value& value,
-                                        Handle<ParseRecordEntry*> parseEntry);
   inline bool finishPrimitiveParseRecord(const Value& value, SourceT source);
 
-  GCVector<ParseRecordEntry*, 10> parseRecordStack;
-
- public:
-  ParseRecordObject* parseRecord = nullptr;
+  GCVector<ParseRecordObject*, 10> parseRecordStack;
 };
 
 template <typename CharT>

@@ -59,6 +59,7 @@ let setupPerformanceAPISpoofAndDisableTest = async function (
       ],
       ["browser.tabs.remote.useCrossOriginOpenerPolicy", crossOriginIsolated],
       ["browser.tabs.remote.useCrossOriginEmbedderPolicy", crossOriginIsolated],
+      ["security.allow_eval_with_system_principal", true],
     ],
   });
 
@@ -908,7 +909,7 @@ async function RFPPBMFPP_NormalMode_NoProtectionsTest(
       ["privacy.fingerprintingProtection", true],
       [
         "privacy.fingerprintingProtection.overrides",
-        "-NavigatorHWConcurrency,-CanvasRandomization",
+        "-NavigatorHWConcurrency,-NavigatorHWConcurrencyTiered,-CanvasRandomization",
       ],
     ].concat(extraPrefs || []),
   });

@@ -112,12 +112,13 @@ tasks:
                   name: public/build/wrench-macos-headless.tar.bz2
                   path: /builds/worker/artifacts/wrench-macos-headless.tar.bz2
         dependencies:
+            # Using libLLVM and headers for gallium, which require an older version
             macosx64-clang-14: toolchain-macosx64-clang-14-raw
         fetches:
             toolchain:
                 - linux64-rust-macos
-                - linux64-clang-14
-                - macosx64-sdk
+                - linux64-clang
+                - macosx64-sdk-13.3
                 - wrench-deps
             macosx64-clang-14:
                 - artifact: clang.tar.zst
@@ -218,13 +219,14 @@ tasks:
 
     windows:
         description: Runs WebRender CI tests on a Windows worker
-        worker-type: win11-64-2009-source
+        worker-type: win11-64-24h2-source
         worker:
             max-run-time: 5400
             env:
                 NODE_OPTIONS: '--max_old_space_size=4096'
         fetches:
             toolchain:
+                - win64-clang
                 - win64-rust
                 - vs
                 - wrench-deps
@@ -233,7 +235,7 @@ tasks:
             use-caches: false
             command: '$GECKO_PATH/taskcluster/scripts/misc/wrench-windows-tests.sh'
         treeherder:
-            platform: windows11-64-2009-qr/release
+            platform: windows11-64-24h2/release
             symbol: WR(wrench)
         when:
             files-changed:
@@ -247,7 +249,7 @@ tasks:
             build_platform: android
         worker-type: b-linux-gcp
         worker:
-            max-run-time: 5400
+            max-run-time: 1800
             docker-image: {in-tree: webrender}
             artifacts:
                 - type: file
@@ -277,14 +279,13 @@ tasks:
                 - android-gradle-dependencies
                 - android-ndk-linux
                 - android-sdk-linux
-                - android-system-image-x86_64-linux
-                - android-avd-x86_64-linux
+                - android34-avd-x86_64-linux
                 - linux64-cargo-apk
                 - linux64-jdk
                 - linux64-rust-android
                 - wrench-deps
         treeherder:
-            platform: android-em-7-0-x86/debug
+            platform: android-em-14-x86_64/debug
             symbol: WR(B)
         when:
             files-changed:
@@ -298,7 +299,7 @@ tasks:
             build_platform: android
         worker-type: b-linux-gcp
         worker:
-            max-run-time: 5400
+            max-run-time: 1800
             docker-image: {in-tree: webrender}
             artifacts:
                 - type: file
@@ -328,14 +329,13 @@ tasks:
                 - android-gradle-dependencies
                 - android-ndk-linux
                 - android-sdk-linux
-                - android-system-image-x86_64-linux
-                - android-avd-x86_64-linux
+                - android34-avd-x86_64-linux
                 - linux64-cargo-apk
                 - linux64-jdk
                 - linux64-rust-android
                 - wrench-deps
         treeherder:
-            platform: android-em-7-0-x86/opt
+            platform: android-em-14-x86_64/opt
             symbol: WR(B)
         when:
             files-changed:
@@ -349,8 +349,8 @@ tasks:
             build_platform: android
         worker-type: t-linux-kvm
         worker:
-            max-run-time: 5400
-            docker-image: {in-tree: ubuntu1804-test}
+            max-run-time: 1800
+            docker-image: {in-tree: ubuntu2404-test}
             kvm: true
             artifacts:
                 - type: directory
@@ -369,8 +369,8 @@ tasks:
                   extract: false
             toolchain:
                 - android-sdk-linux
-                - android-system-image-x86_64-linux
-                - android-avd-x86_64-linux
+                - android34-system-image-x86_64-linux
+                - android34-avd-x86_64-linux
                 - linux64-jdk
         run:
             using: run-task
@@ -381,7 +381,7 @@ tasks:
                 export MOZHARNESS_PATH=$GECKO_PATH/testing/mozharness &&
                 $GECKO_PATH/taskcluster/scripts/tester/test-linux.sh
         treeherder:
-            platform: android-em-7-0-x86/debug
+            platform: android-em-14-x86_64/debug
             symbol: WR(wrench)
         when:
             files-changed:
@@ -395,8 +395,8 @@ tasks:
             build_platform: android
         worker-type: t-linux-kvm
         worker:
-            max-run-time: 5400
-            docker-image: {in-tree: ubuntu1804-test}
+            max-run-time: 1800
+            docker-image: {in-tree: ubuntu2404-test}
             kvm: true
             artifacts:
                 - type: directory
@@ -415,8 +415,8 @@ tasks:
                   extract: false
             toolchain:
                 - android-sdk-linux
-                - android-system-image-x86_64-linux
-                - android-avd-x86_64-linux
+                - android34-system-image-x86_64-linux
+                - android34-avd-x86_64-linux
                 - linux64-jdk
         run:
             using: run-task
@@ -427,7 +427,7 @@ tasks:
                 export MOZHARNESS_PATH=$GECKO_PATH/testing/mozharness &&
                 $GECKO_PATH/taskcluster/scripts/tester/test-linux.sh
         treeherder:
-            platform: android-em-7-0-x86/opt
+            platform: android-em-14-x86_64/opt
             symbol: WR(wrench)
         when:
             files-changed:
@@ -631,7 +631,7 @@ tasks:
         description: Run debug wrench reftests on Android Samsung Galaxy A55
         attributes:
             build_platform: android
-        worker-type: t-bitbar-gw-perf-a55
+        worker-type: t-lambda-perf-a55
         worker:
             max-run-time: 5400
             artifacts:
@@ -679,7 +679,7 @@ tasks:
         description: Run opt wrench reftests on Android Samsung Galaxy A55
         attributes:
             build_platform: android
-        worker-type: t-bitbar-gw-perf-a55
+        worker-type: t-lambda-perf-a55
         worker:
             max-run-time: 5400
             artifacts:

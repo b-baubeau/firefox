@@ -5,51 +5,11 @@
 use inherent::inherent;
 use std::sync::Arc;
 
-use glean::traits::Boolean;
+use glean::{traits::Boolean, MetricIdentifier};
 
-use super::{CommonMetricData, MetricId};
+use super::{BaseMetricId, ChildMetricMeta, CommonMetricData, MetricId, MetricNamer};
 
 use crate::ipc::{need_ipc, with_ipc_payload};
-
-#[cfg(feature = "with_gecko")]
-use super::profiler_utils::{lookup_canonical_metric_name, LookupError, TelemetryProfilerCategory};
-
-#[cfg(feature = "with_gecko")]
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
-struct BooleanMetricMarker {
-    id: MetricId,
-    val: bool,
-}
-
-#[cfg(feature = "with_gecko")]
-impl gecko_profiler::ProfilerMarker for BooleanMetricMarker {
-    fn marker_type_name() -> &'static str {
-        "BooleanMetric"
-    }
-
-    fn marker_type_display() -> gecko_profiler::MarkerSchema {
-        use gecko_profiler::schema::*;
-        let mut schema = MarkerSchema::new(&[Location::MarkerChart, Location::MarkerTable]);
-        schema.set_tooltip_label("{marker.data.id} {marker.data.val}");
-        schema.set_table_label("{marker.name} - {marker.data.id}: {marker.data.val}");
-        schema.add_key_label_format_searchable(
-            "id",
-            "Metric",
-            Format::UniqueString,
-            Searchable::Searchable,
-        );
-        schema.add_key_label_format("val", "Value", Format::String);
-        schema
-    }
-
-    fn stream_json_marker_data(&self, json_writer: &mut gecko_profiler::JSONWriter) {
-        json_writer.unique_string_property(
-            "id",
-            lookup_canonical_metric_name(&self.id).unwrap_or_else(LookupError::as_str),
-        );
-        json_writer.bool_property("val", self.val);
-    }
-}
 
 /// A boolean metric.
 ///
@@ -57,31 +17,32 @@ impl gecko_profiler::ProfilerMarker for BooleanMetricMarker {
 #[derive(Clone)]
 pub enum BooleanMetric {
     Parent {
+        /// The metric's ID. Used for testing and profiler markers. Boolean
+        /// metrics can be labeled, so we may have either a metric ID or
+        /// sub-metric ID.
         id: MetricId,
         inner: Arc<glean::private::BooleanMetric>,
     },
-    Child(BooleanMetricIpc),
-    UnorderedChild(MetricId),
+    Child(ChildMetricMeta),
+    UnorderedChild(ChildMetricMeta),
 }
-#[derive(Clone, Debug)]
-pub struct BooleanMetricIpc;
 
 impl BooleanMetric {
     /// Create a new boolean metric.
-    pub fn new(id: MetricId, meta: CommonMetricData) -> Self {
+    pub fn new(id: BaseMetricId, meta: CommonMetricData) -> Self {
         if need_ipc() {
-            BooleanMetric::Child(BooleanMetricIpc)
+            BooleanMetric::Child(ChildMetricMeta::from_common_metric_data(id, meta))
         } else {
             BooleanMetric::Parent {
-                id,
+                id: id.into(),
                 inner: Arc::new(glean::private::BooleanMetric::new(meta)),
             }
         }
     }
 
-    pub fn with_unordered_ipc(id: MetricId, meta: CommonMetricData) -> Self {
+    pub fn with_unordered_ipc(id: BaseMetricId, meta: CommonMetricData) -> Self {
         if need_ipc() {
-            BooleanMetric::UnorderedChild(id)
+            BooleanMetric::UnorderedChild(ChildMetricMeta::from_common_metric_data(id, meta))
         } else {
             Self::new(id, meta)
         }
@@ -91,7 +52,7 @@ impl BooleanMetric {
     pub(crate) fn metric_id(&self) -> MetricId {
         match self {
             BooleanMetric::Parent { id, .. } => *id,
-            BooleanMetric::UnorderedChild(id) => *id,
+            BooleanMetric::UnorderedChild(meta) => (meta.id).into(),
             _ => panic!("Can't get a metric_id from a non-ipc-supporting child boolean metric."),
         }
     }
@@ -99,7 +60,16 @@ impl BooleanMetric {
     #[cfg(test)]
     pub(crate) fn child_metric(&self) -> Self {
         match self {
-            BooleanMetric::Parent { id: _, inner: _ } => BooleanMetric::Child(BooleanMetricIpc),
+            BooleanMetric::Parent { id, inner } => {
+                // SAFETY: We can unwrap here, as this code is only run in the
+                // context of a test. If this code is used elsewhere, the
+                // `unwrap` should be replaced with proper error handling of
+                // the `None` case.
+                BooleanMetric::Child(ChildMetricMeta::from_metric_identifier(
+                    id.base_metric_id().unwrap(),
+                    inner.as_ref(),
+                ))
+            }
             _ => panic!("Can't get a child metric from a child metric"),
         }
     }
@@ -119,12 +89,11 @@ impl Boolean for BooleanMetric {
                 #[cfg(feature = "with_gecko")]
                 gecko_profiler::add_marker(
                     "Boolean::set",
-                    TelemetryProfilerCategory,
+                    super::profiler_utils::TelemetryProfilerCategory,
                     Default::default(),
-                    BooleanMetricMarker {
-                        id: *id,
-                        val: value,
-                    },
+                    super::profiler_utils::BooleanMetricMarker::<BooleanMetric>::new(
+                        *id, None, value,
+                    ),
                 );
                 inner.set(value);
             }
@@ -135,46 +104,25 @@ impl Boolean for BooleanMetric {
                 assert!(!crate::ipc::is_in_automation(), "Attempted to set boolean metric in non-main process, which is forbidden. This panics in automation.");
                 // TODO: Record an error.
             }
-            BooleanMetric::UnorderedChild(id) => {
+            BooleanMetric::UnorderedChild(meta) => {
                 #[cfg(feature = "with_gecko")]
                 gecko_profiler::add_marker(
                     "Boolean::set",
-                    TelemetryProfilerCategory,
+                    super::profiler_utils::TelemetryProfilerCategory,
                     Default::default(),
-                    BooleanMetricMarker {
-                        id: *id,
-                        val: value,
-                    },
+                    super::profiler_utils::BooleanMetricMarker::<BooleanMetric>::new(
+                        meta.id.into(),
+                        None,
+                        value,
+                    ),
                 );
                 with_ipc_payload(move |payload| {
-                    if let Some(v) = payload.booleans.get_mut(&id) {
+                    if let Some(v) = payload.booleans.get_mut(&meta.id) {
                         *v = value;
                     } else {
-                        payload.booleans.insert(*id, value);
+                        payload.booleans.insert(meta.id, value);
                     }
                 });
-            }
-        }
-    }
-
-    /// **Test-only API.**
-    ///
-    /// Get the currently stored value as a boolean.
-    /// This doesn't clear the stored value.
-    ///
-    /// ## Arguments
-    ///
-    /// * `ping_name` - the storage name to look into.
-    ///
-    /// ## Return value
-    ///
-    /// Returns the stored value or `None` if nothing stored.
-    pub fn test_get_value<'a, S: Into<Option<&'a str>>>(&self, ping_name: S) -> Option<bool> {
-        let ping_name = ping_name.into().map(|s| s.to_string());
-        match self {
-            BooleanMetric::Parent { id: _, inner } => inner.test_get_value(ping_name),
-            _ => {
-                panic!("Cannot get test value for boolean metric in non-main process!",)
             }
         }
     }
@@ -202,6 +150,40 @@ impl Boolean for BooleanMetric {
     }
 }
 
+#[inherent]
+impl glean::TestGetValue<bool> for BooleanMetric {
+    /// **Test-only API.**
+    ///
+    /// Get the currently stored value as a boolean.
+    /// This doesn't clear the stored value.
+    ///
+    /// ## Arguments
+    ///
+    /// * `ping_name` - the storage name to look into.
+    ///
+    /// ## Return value
+    ///
+    /// Returns the stored value or `None` if nothing stored.
+    pub fn test_get_value(&self, ping_name: Option<String>) -> Option<bool> {
+        match self {
+            BooleanMetric::Parent { id: _, inner } => inner.test_get_value(ping_name),
+            _ => {
+                panic!("Cannot get test value for boolean metric in non-main process!",)
+            }
+        }
+    }
+}
+
+impl MetricNamer for BooleanMetric {
+    fn get_metadata(&self) -> crate::private::MetricMetadata {
+        crate::private::MetricMetadata::from_triple(match self {
+            BooleanMetric::Parent { inner, .. } => inner.get_identifiers(),
+            BooleanMetric::Child(meta) => meta.get_identifiers(),
+            BooleanMetric::UnorderedChild(meta) => meta.get_identifiers(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod test {
     use crate::{common_test::*, ipc, metrics};
@@ -213,7 +195,7 @@ mod test {
         let metric = &metrics::test_only_ipc::a_bool;
         metric.set(true);
 
-        assert!(metric.test_get_value("test-ping").unwrap());
+        assert!(metric.test_get_value(Some("test-ping".to_string())).unwrap());
     }
 
     #[test]
@@ -241,7 +223,7 @@ mod test {
         assert!(ipc::replay_from_buf(&ipc::take_buf().unwrap()).is_ok());
 
         assert!(
-            false == parent_metric.test_get_value("test-ping").unwrap(),
+            false == parent_metric.test_get_value(Some("test-ping".to_string())).unwrap(),
             "Boolean metrics should only work in the parent process"
         );
     }
@@ -267,7 +249,7 @@ mod test {
         assert!(ipc::replay_from_buf(&ipc::take_buf().unwrap()).is_ok());
 
         assert!(
-            !parent_metric.test_get_value("test-ping").unwrap(),
+            !parent_metric.test_get_value(Some("test-ping".to_string())).unwrap(),
             "Boolean metrics can unsafely work in child processes"
         );
     }

@@ -11,7 +11,7 @@
 #include "nsThreadUtils.h"
 #include "mozilla/Components.h"
 #include "mozilla/EndianUtils.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/UrlClassifierMetrics.h"
 #include "mozilla/IntegerPrintfMacros.h"
 #include "mozilla/LazyIdleThread.h"
 #include "mozilla/Logging.h"
@@ -93,7 +93,14 @@ nsresult Classifier::GetPrivateStoreDirectory(
   NS_ENSURE_SUCCESS(rv, rv);
 
   // Append the provider name to the root store directory.
-  rv = providerDirectory->AppendNative(aProvider);
+  if (aProvider.EqualsLiteral("google5")) {
+    // We reuse the google4 directory for google5 provider because both V4 and
+    // V5 share the same file format. Reusing the directory avoids the need to
+    // migrate the data between the two providers.
+    rv = providerDirectory->AppendNative("google4"_ns);
+  } else {
+    rv = providerDirectory->AppendNative(aProvider);
+  }
   NS_ENSURE_SUCCESS(rv, rv);
 
   // Ensure existence of the provider directory.
@@ -839,8 +846,8 @@ nsresult Classifier::ApplyUpdatesBackground(
   // Assume all TableUpdate objects should have the same provider.
   urlUtil->GetTelemetryProvider(aUpdates[0]->TableName(), provider);
 
-  Telemetry::AutoTimer<Telemetry::URLCLASSIFIER_CL_KEYED_UPDATE_TIME>
-      keyedTimer(provider);
+  auto keyedTimer =
+      glean::urlclassifier::cl_keyed_update_time.Get(provider).Measure();
 
   PRIntervalTime clockStart = 0;
   if (LOG_ENABLED()) {
@@ -1651,10 +1658,12 @@ nsresult Classifier::LoadHashStore(nsIFile* aDirectory, nsACString& aResult,
     HashStore store(table, GetProvider(table), mRootStoreDirectory);
 
     nsresult rv = store.Open();
-    if (NS_FAILED(rv) || !GetLookupCache(table)) {
+    RefPtr<LookupCache> cache = GetLookupCache(table);
+
+    if (NS_FAILED(rv) || !cache || !cache->MaybeVerifyCRC32()) {
       // TableRequest is called right before applying an update.
       // If we cannot retrieve metadata for a given table or we fail to
-      // load the prefixes for a table, reset the table to esnure we
+      // load the prefixes for a table, reset the table to ensure we
       // apply a full update to the table.
       LOG(("Failed to get metadata for v2 table %s", table.get()));
       aFailedTableNames.AppendElement(table);
@@ -1710,15 +1719,17 @@ nsresult Classifier::LoadMetadata(nsIFile* aDirectory, nsACString& aResult,
     RefPtr<LookupCache> c = GetLookupCache(table);
     RefPtr<LookupCacheV4> lookupCacheV4 = LookupCache::Cast<LookupCacheV4>(c);
 
-    if (!lookupCacheV4) {
+    if (!lookupCacheV4 || !lookupCacheV4->MaybeVerifyCRC32()) {
       aFailedTableNames.AppendElement(table);
       continue;
     }
 
     nsCString state, sha256;
     rv = lookupCacheV4->LoadMetadata(state, sha256);
-    Telemetry::Accumulate(Telemetry::URLCLASSIFIER_VLPS_METADATA_CORRUPT,
-                          rv == NS_ERROR_FILE_CORRUPTED);
+    glean::urlclassifier::vlps_metadata_corrupt
+        .EnumGet(static_cast<glean::urlclassifier::VlpsMetadataCorruptLabel>(
+            rv == NS_ERROR_FILE_CORRUPTED))
+        .Add();
     if (NS_FAILED(rv)) {
       LOG(("Failed to get metadata for v4 table %s", table.get()));
       aFailedTableNames.AppendElement(table);

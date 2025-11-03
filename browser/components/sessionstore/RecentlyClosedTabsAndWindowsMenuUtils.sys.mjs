@@ -7,9 +7,10 @@ import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  PlacesUIUtils: "resource:///modules/PlacesUIUtils.sys.mjs",
+  PlacesUIUtils: "moz-src:///browser/components/places/PlacesUIUtils.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   SessionStore: "resource:///modules/sessionstore/SessionStore.sys.mjs",
+  SessionWindowUI: "resource:///modules/sessionstore/SessionWindowUI.sys.mjs",
 });
 
 ChromeUtils.defineLazyGetter(lazy, "l10n", () => {
@@ -29,15 +30,11 @@ XPCOMUtils.defineLazyPreferenceGetter(
 );
 
 /**
- * @param {Window} win
  * @returns {Map<string, TabGroupStateData>}
  *   Map of closed tab groups keyed by tab group ID
  */
-function getClosedTabGroupsById(win) {
-  const closedTabGroups = lazy.SessionStore.getClosedTabGroups({
-    sourceWindow: win,
-    closedTabsFromClosedWindows: false,
-  });
+function getClosedTabGroupsById() {
+  const closedTabGroups = lazy.SessionStore.getClosedTabGroups();
   const closedTabGroupsById = new Map();
   closedTabGroups.forEach(tabGroup =>
     closedTabGroupsById.set(tabGroup.id, tabGroup)
@@ -63,29 +60,46 @@ export var RecentlyClosedTabsAndWindowsMenuUtils = {
     if (
       lazy.SessionStore.getClosedTabCount({
         sourceWindow: aWindow,
-        closedTabsFromClosedWindows: false,
       })
     ) {
       isEmpty = false;
+
       const browserWindows = lazy.closedTabsFromAllWindowsEnabled
         ? lazy.SessionStore.getWindows(aWindow)
         : [aWindow];
-
+      const closedTabSets = [];
       for (const win of browserWindows) {
-        const closedTabs = lazy.SessionStore.getClosedTabDataForWindow(win);
-        const closedTabGroupsById = getClosedTabGroupsById(win);
+        closedTabSets.push(lazy.SessionStore.getClosedTabDataForWindow(win));
+      }
 
-        let currentGroupId = null;
+      if (
+        !isPrivate &&
+        lazy.closedTabsFromClosedWindowsEnabled &&
+        lazy.SessionStore.getClosedTabCountFromClosedWindows()
+      ) {
+        closedTabSets.push(
+          lazy.SessionStore.getClosedTabDataFromClosedWindows()
+        );
+      }
 
-        closedTabs.forEach((tab, index) => {
-          let { groupId } = tab.state;
+      const closedTabGroupsById = getClosedTabGroupsById();
+
+      let currentGroupId = null;
+
+      closedTabSets.forEach(tabSet => {
+        tabSet.forEach((tab, index) => {
+          let groupId = tab.closedInTabGroupId;
           if (groupId && closedTabGroupsById.has(groupId)) {
             if (groupId != currentGroupId) {
-              // This is the first tab in a new group. Push all the tabs into the menu
+              // This is the first tab in a new group. Push all the tabs into the menu.
+              // Note that the calls to the createTabGroup methods below use the
+              // tab itself as a closed data source, since it will always contain
+              // one of either sourceClosedId or sourceWindowId.
               if (aTagName == "menuitem") {
                 createTabGroupSubmenu(
                   closedTabGroupsById.get(groupId),
                   index,
+                  tab,
                   doc,
                   fragment
                 );
@@ -93,6 +107,7 @@ export var RecentlyClosedTabsAndWindowsMenuUtils = {
                 createTabGroupSubpanel(
                   closedTabGroupsById.get(groupId),
                   index,
+                  tab,
                   doc,
                   fragment
                 );
@@ -107,28 +122,7 @@ export var RecentlyClosedTabsAndWindowsMenuUtils = {
             currentGroupId = null;
           }
         });
-      }
-    }
-
-    // TODO Bug 1932941: Session support for closed tab groups in closed windows
-    if (
-      !isPrivate &&
-      lazy.closedTabsFromClosedWindowsEnabled &&
-      lazy.SessionStore.getClosedTabCountFromClosedWindows()
-    ) {
-      isEmpty = false;
-      const closedTabs = lazy.SessionStore.getClosedTabDataFromClosedWindows();
-      for (let i = 0; i < closedTabs.length; i++) {
-        createEntry(
-          aTagName,
-          false,
-          i,
-          closedTabs[i],
-          doc,
-          closedTabs[i].title,
-          fragment
-        );
-      }
+      });
     }
 
     if (!isEmpty) {
@@ -193,20 +187,60 @@ export var RecentlyClosedTabsAndWindowsMenuUtils = {
     const browserWindows = lazy.closedTabsFromAllWindowsEnabled
       ? lazy.SessionStore.getWindows(currentWindow)
       : [currentWindow];
-    for (const sourceWindow of browserWindows) {
-      let count = lazy.SessionStore.getClosedTabCountForWindow(sourceWindow);
-      while (--count >= 0) {
-        lazy.SessionStore.undoCloseTab(sourceWindow, 0, currentWindow);
+    const closedTabGroupsById = getClosedTabGroupsById();
+
+    const undoAllInTabData = function (tabData, tabMethod, tabGroupMethod) {
+      while (tabData.length) {
+        let currentTabGroupId = tabData[0].state.groupId;
+
+        if (currentTabGroupId && closedTabGroupsById.has(currentTabGroupId)) {
+          let currentTabGroup = closedTabGroupsById.get(currentTabGroupId);
+          let splicedTabs = tabData.splice(0, currentTabGroup.tabs.length);
+          tabGroupMethod(splicedTabs);
+        } else {
+          let splicedTabs = tabData.splice(0, 1);
+          tabMethod(splicedTabs[0]);
+        }
       }
+    };
+
+    for (const sourceWindow of browserWindows) {
+      let tabData = lazy.SessionStore.getClosedTabDataForWindow(sourceWindow);
+
+      undoAllInTabData(
+        tabData,
+        _tabs => {
+          lazy.SessionStore.undoCloseTab(sourceWindow, 0, currentWindow);
+        },
+        tabs => {
+          lazy.SessionStore.undoCloseTabGroup(
+            sourceWindow,
+            tabs[0].state.groupId,
+            currentWindow
+          );
+        }
+      );
     }
     if (lazy.closedTabsFromClosedWindowsEnabled) {
-      for (let tabData of lazy.SessionStore.getClosedTabDataFromClosedWindows()) {
-        lazy.SessionStore.undoClosedTabFromClosedWindow(
-          { sourceClosedId: tabData.sourceClosedId },
-          tabData.closedId,
-          currentWindow
-        );
-      }
+      let tabData = lazy.SessionStore.getClosedTabDataFromClosedWindows();
+
+      undoAllInTabData(
+        tabData,
+        tab => {
+          lazy.SessionStore.undoCloseTabFromClosedWindow(
+            { sourceClosedId: tab.sourceClosedId },
+            tab.closedId,
+            currentWindow
+          );
+        },
+        tabs => {
+          lazy.SessionStore.undoCloseTabGroup(
+            { sourceClosedId: tabs[0].sourceClosedId },
+            tabs[0].state.groupId,
+            currentWindow
+          );
+        }
+      );
     }
   },
 
@@ -241,7 +275,8 @@ export var RecentlyClosedTabsAndWindowsMenuUtils = {
         aEvent.originalTarget.getAttribute("value")
       );
     } else {
-      aEvent.view.undoCloseTab(
+      lazy.SessionWindowUI.undoCloseTab(
+        aEvent.view,
         aEvent.originalTarget.getAttribute("value"),
         aEvent.originalTarget.getAttribute("source-window-id")
       );
@@ -278,11 +313,23 @@ function setTabGroupColorProperties(element, tabGroup) {
  * created submenu of the tab group's tab contents when selected.
  *
  * @param {TabGroupStateData} aTabGroup
+ *        Session store state for the closed tab group.
  * @param {number} aIndex
+ *        The index of the first tab in the tab group, relative to the tab strip.
+ * @param {{sourceClosedId: number}|{sourceWindowId: string}} aSource
+ *        An object that can be resolved to a closed data source.
  * @param {Document} aDocument
+ *        A document object that can be used to create the entry.
  * @param {DocumentFragment} aFragment
+ *        The DOM fragment that the created entry will be in.
  */
-function createTabGroupSubmenu(aTabGroup, aIndex, aDocument, aFragment) {
+function createTabGroupSubmenu(
+  aTabGroup,
+  aIndex,
+  aSource,
+  aDocument,
+  aFragment
+) {
   let element = aDocument.createXULElement("menu");
   if (aTabGroup.name) {
     element.setAttribute("label", aTabGroup.name);
@@ -290,7 +337,7 @@ function createTabGroupSubmenu(aTabGroup, aIndex, aDocument, aFragment) {
     aDocument.l10n.setAttributes(element, "tab-context-unnamed-group");
   }
 
-  element.classList.add("menu-iconic", "tab-group-icon-closed");
+  element.classList.add("menu-iconic", "tab-group-icon");
   setTabGroupColorProperties(element, aTabGroup);
 
   let menuPopup = aDocument.createXULElement("menupopup");
@@ -316,7 +363,7 @@ function createTabGroupSubmenu(aTabGroup, aIndex, aDocument, aFragment) {
     "tab-context-reopen-tab-group"
   );
   reopenTabGroupItem.addEventListener("command", () => {
-    lazy.SessionStore.undoCloseTabGroup(aDocument.ownerGlobal, aTabGroup.id);
+    lazy.SessionStore.undoCloseTabGroup(aSource, aTabGroup.id);
   });
   menuPopup.appendChild(reopenTabGroupItem);
 
@@ -329,11 +376,23 @@ function createTabGroupSubmenu(aTabGroup, aIndex, aDocument, aFragment) {
  * created subpanel of the tab group's tab contents when selected.
  *
  * @param {TabGroupStateData} aTabGroup
+ *        Session store state for the closed tab group.
  * @param {number} aIndex
+ *        The index of the first tab in the tab group, relative to the tab strip.
+ * @param {{sourceClosedId: number}|{sourceWindowId: string}} aSource
+ *        An object that can be resolved to a closed data source.
  * @param {Document} aDocument
+ *        A document object that can be used to create the entry.
  * @param {DocumentFragment} aFragment
+ *        The DOM fragment that the created entry will be in.
  */
-function createTabGroupSubpanel(aTabGroup, aIndex, aDocument, aFragment) {
+function createTabGroupSubpanel(
+  aTabGroup,
+  aIndex,
+  aSource,
+  aDocument,
+  aFragment
+) {
   let element = aDocument.createXULElement("toolbarbutton");
   if (aTabGroup.name) {
     element.setAttribute("label", aTabGroup.name);
@@ -345,7 +404,7 @@ function createTabGroupSubpanel(aTabGroup, aIndex, aDocument, aFragment) {
     "subviewbutton",
     "subviewbutton-iconic",
     "subviewbutton-nav",
-    "tab-group-icon-closed"
+    "tab-group-icon"
   );
   element.setAttribute("closemenu", "none");
   setTabGroupColorProperties(element, aTabGroup);
@@ -391,7 +450,7 @@ function createTabGroupSubpanel(aTabGroup, aIndex, aDocument, aFragment) {
     "panel-subview-footer-button"
   );
   reopenTabGroupItem.addEventListener("command", () => {
-    lazy.SessionStore.undoCloseTabGroup(aDocument.ownerGlobal, aTabGroup.id);
+    lazy.SessionStore.undoCloseTabGroup(aSource, aTabGroup.id);
   });
 
   panelview.appendChild(reopenTabGroupItem);
@@ -435,12 +494,12 @@ function createEntry(
   element.setAttribute("label", aMenuLabel);
   if (aClosedTab.image) {
     const iconURL = lazy.PlacesUIUtils.getImageURL(aClosedTab.image);
-    element.setAttribute("image", iconURL);
+    element.setAttribute("image", ChromeUtils.encodeURIForSrcset(iconURL));
   }
 
   if (aIsWindowsFragment) {
-    element.addEventListener("command", event =>
-      event.target.ownerGlobal.undoCloseWindow(aIndex)
+    element.addEventListener("command", () =>
+      lazy.SessionWindowUI.undoCloseWindow(aIndex)
     );
   } else if (typeof aClosedTab.sourceClosedId == "number") {
     // sourceClosedId is used to look up the closed window to remove it when the tab is restored
@@ -463,7 +522,11 @@ function createEntry(
     element.setAttribute("value", aIndex);
     element.setAttribute("source-window-id", sourceWindowId);
     element.addEventListener("command", event =>
-      event.target.ownerGlobal.undoCloseTab(aIndex, sourceWindowId)
+      lazy.SessionWindowUI.undoCloseTab(
+        event.target.ownerGlobal,
+        aIndex,
+        sourceWindowId
+      )
     );
   }
 

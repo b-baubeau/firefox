@@ -38,7 +38,7 @@ if (AppConstants.platform == "linux") {
 let win, canvas;
 let paints = [];
 let afterPaintListener = () => {
-  let startTime = Cu.now();
+  let startTime = ChromeUtils.now();
   let width, height;
   canvas.width = width = win.innerWidth;
   canvas.height = height = win.innerHeight;
@@ -105,7 +105,7 @@ StartupRecorder.prototype = {
       name
     );
     this.data.code[name] = {
-      modules: Cu.loadedJSModules.concat(Cu.loadedESModules),
+      modules: Cu.loadedESModules,
       services: Object.keys(Cc).filter(c => {
         try {
           return Cm.isServiceInstantiatedByContractID(c, Ci.nsISupports);

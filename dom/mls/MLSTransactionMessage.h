@@ -7,11 +7,11 @@
 #ifndef mozilla_dom_MLSTransactionMessage_h
 #define mozilla_dom_MLSTransactionMessage_h
 
-#include "nsTArray.h"
-#include "ipc/IPCMessageUtilsSpecializations.h"
-#include "mozilla/security/mls/mls_gk_ffi_generated.h"
 #include "ipc/EnumSerializer.h"
 #include "ipc/IPCMessageUtils.h"
+#include "ipc/IPCMessageUtilsSpecializations.h"
+#include "mozilla/security/mls/mls_gk_ffi_generated.h"
+#include "nsTArray.h"
 
 using namespace mozilla::security::mls;
 
@@ -40,7 +40,7 @@ DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::security::mls::GkMlsCommitOutput,
 DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::security::mls::GkClientIdentifiers,
                                   identity, credential);
 
-DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::security::mls::GkGroupMembers,
+DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::security::mls::GkGroupDetails,
                                   group_id, group_epoch, group_members);
 
 DEFINE_IPC_SERIALIZER_WITH_FIELDS(mozilla::security::mls::GkExporterOutput,

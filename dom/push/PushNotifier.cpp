@@ -6,21 +6,21 @@
 
 #include "PushNotifier.h"
 
-#include "nsContentUtils.h"
-#include "nsCOMPtr.h"
-#include "nsICategoryManager.h"
-#include "nsIXULRuntime.h"
-#include "nsNetUtil.h"
-#include "nsXPCOM.h"
-#include "mozilla/dom/ServiceWorkerManager.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/Services.h"
 #include "mozilla/Unused.h"
-
 #include "mozilla/dom/BodyUtil.h"
 #include "mozilla/dom/ContentChild.h"
 #include "mozilla/dom/ContentParent.h"
+#include "mozilla/dom/ServiceWorkerManager.h"
+#include "nsCOMPtr.h"
+#include "nsContentUtils.h"
+#include "nsICategoryManager.h"
+#include "nsIPushService.h"
+#include "nsIXULRuntime.h"
+#include "nsNetUtil.h"
+#include "nsXPCOM.h"
 
 namespace mozilla::dom {
 
@@ -66,9 +66,11 @@ PushNotifier::NotifyPush(const nsACString& aScope, nsIPrincipal* aPrincipal,
 
 NS_IMETHODIMP
 PushNotifier::NotifySubscriptionChange(const nsACString& aScope,
-                                       nsIPrincipal* aPrincipal) {
+                                       nsIPrincipal* aPrincipal,
+                                       nsIPushSubscription* aOldSubscription) {
   NS_ENSURE_ARG(aPrincipal);
-  PushSubscriptionChangeDispatcher dispatcher(aScope, aPrincipal);
+  PushSubscriptionChangeDispatcher dispatcher(aScope, aPrincipal,
+                                              aOldSubscription);
   return Dispatch(dispatcher);
 }
 
@@ -311,8 +313,9 @@ bool PushMessageDispatcher::SendToChild(ContentParent* aContentActor) {
 }
 
 PushSubscriptionChangeDispatcher::PushSubscriptionChangeDispatcher(
-    const nsACString& aScope, nsIPrincipal* aPrincipal)
-    : PushDispatcher(aScope, aPrincipal) {}
+    const nsACString& aScope, nsIPrincipal* aPrincipal,
+    nsIPushSubscription* aOldSubscription)
+    : PushDispatcher(aScope, aPrincipal), mOldSubscription(aOldSubscription) {}
 
 PushSubscriptionChangeDispatcher::~PushSubscriptionChangeDispatcher() = default;
 
@@ -334,18 +337,18 @@ nsresult PushSubscriptionChangeDispatcher::NotifyWorkers() {
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return rv;
   }
-  return swm->SendPushSubscriptionChangeEvent(originSuffix, mScope);
+  return swm->SendPushSubscriptionChangeEvent(originSuffix, mScope,
+                                              mOldSubscription);
 }
 
 bool PushSubscriptionChangeDispatcher::SendToParent(
     ContentChild* aParentActor) {
-  return aParentActor->SendNotifyPushSubscriptionChangeObservers(mScope,
-                                                                 mPrincipal);
+  return true;
 }
 
 bool PushSubscriptionChangeDispatcher::SendToChild(
     ContentParent* aContentActor) {
-  return aContentActor->SendPushSubscriptionChange(mScope, mPrincipal);
+  return true;
 }
 
 PushSubscriptionModifiedDispatcher::PushSubscriptionModifiedDispatcher(

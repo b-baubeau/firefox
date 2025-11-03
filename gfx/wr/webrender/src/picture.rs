@@ -94,7 +94,7 @@
 //! blend the overlay tile (this is not always optimal right now, but will be
 //! improved as a follow up).
 
-use api::{FilterPrimitiveKind, MixBlendMode, PremultipliedColorF, SVGFE_GRAPH_MAX};
+use api::{BorderRadius, ClipMode, FilterPrimitiveKind, MixBlendMode, PremultipliedColorF, SVGFE_GRAPH_MAX};
 use api::{PropertyBinding, PropertyBindingId, FilterPrimitive, FilterOpGraphPictureBufferId, RasterSpace};
 use api::{DebugFlags, ImageKey, ColorF, ColorU, PrimitiveFlags, SnapshotInfo};
 use api::{ImageRendering, ColorDepth, YuvRangedColorSpace, YuvFormat, AlphaType};
@@ -102,10 +102,10 @@ use api::units::*;
 use crate::prim_store::image::AdjustedImageSource;
 use crate::{command_buffer::PrimitiveCommand, render_task_graph::RenderTaskGraphBuilder, renderer::GpuBufferBuilderF};
 use crate::box_shadow::BLUR_SAMPLE_SCALE;
-use crate::clip::{ClipStore, ClipChainInstance, ClipLeafId, ClipNodeId, ClipTreeBuilder};
-use crate::profiler::{self, TransactionProfile};
+use crate::clip::{ClipChainInstance, ClipItemKind, ClipLeafId, ClipNodeId, ClipSpaceConversion, ClipStore, ClipTreeBuilder};
+use crate::profiler::{self, add_text_marker, TransactionProfile};
 use crate::spatial_tree::{SpatialTree, CoordinateSpaceMapping, SpatialNodeIndex, VisibleFace};
-use crate::composite::{CompositorKind, CompositeState, NativeSurfaceId, NativeTileId, CompositeTileSurface, tile_kind};
+use crate::composite::{tile_kind, CompositeState, CompositeTileSurface, CompositorClipIndex, CompositorKind, NativeSurfaceId, NativeTileId};
 use crate::composite::{ExternalSurfaceDescriptor, ExternalSurfaceDependency, CompositeTileDescriptor, CompositeTile};
 use crate::composite::{CompositorTransformIndex, CompositorSurfaceKind};
 use crate::debug_colors;
@@ -117,7 +117,7 @@ use crate::internal_types::{FastHashMap, FastHashSet, PlaneSplitter, FilterGraph
 use crate::internal_types::{PlaneSplitterIndex, PlaneSplitAnchor, TextureSource};
 use crate::frame_builder::{FrameBuildingContext, FrameBuildingState, PictureState, PictureContext};
 use crate::gpu_cache::{GpuCache, GpuCacheAddress, GpuCacheHandle};
-use crate::gpu_types::{UvRectKind, ZBufferId};
+use crate::gpu_types::{UvRectKind, ZBufferId, BlurEdgeMode};
 use peek_poke::{PeekPoke, poke_into_vec, peek_from_slice, ensure_red_zone};
 use plane_split::{Clipper, Polygon};
 use crate::prim_store::{PrimitiveTemplateKind, PictureIndex, PrimitiveInstance, PrimitiveInstanceKind};
@@ -147,6 +147,7 @@ use crate::tile_cache::{SliceDebugInfo, TileDebugInfo, DirtyTileDebugInfo};
 use crate::visibility::{PrimitiveVisibilityFlags, FrameVisibilityContext};
 use crate::visibility::{VisibilityState, FrameVisibilityState};
 use crate::scene_building::SliceFlags;
+use core::time::Duration;
 
 // Maximum blur radius for blur filter (different than box-shadow blur).
 // Taken from FilterNodeSoftware.cpp in Gecko.
@@ -596,6 +597,7 @@ impl PrimitiveDependencyInfo {
 #[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Ord, Eq)]
 #[cfg_attr(feature = "capture", derive(Serialize))]
 #[cfg_attr(feature = "replay", derive(Deserialize))]
+#[derive(Hash)]
 pub struct TileId(pub usize);
 
 /// Uniquely identifies a tile within a picture cache slice
@@ -1263,15 +1265,11 @@ impl Tile {
         // driver bug to workaround. For native composite mode, we can only use dirty rects if
         // the compositor supports partial surface updates.
         let (supports_dirty_rects, supports_simple_prims) = match state.composite_state.compositor_kind {
-            CompositorKind::Draw { .. } => {
+            CompositorKind::Draw { .. } | CompositorKind::Layer { .. } => {
                 (frame_context.config.gpu_supports_render_target_partial_update, true)
             }
             CompositorKind::Native { capabilities, .. } => {
                 (capabilities.max_update_rects > 0, false)
-            }
-            CompositorKind::Layer { .. } => {
-                // TODO(gwc): Support partial updates here
-                (false, true)
             }
         };
 
@@ -1477,34 +1475,46 @@ impl TileDescriptor {
     }
 }
 
-/// Represents the dirty region of a tile cache picture.
+/// Represents the dirty region of a tile cache picture, relative to a
+/// "visibility" spatial node. At the moment the visibility node is
+/// world space, but the plan is to switch to raster space.
+///
+/// The plan is to move away from these world space representation and
+/// compute dirty regions in raster space instead.
 #[derive(Clone)]
 pub struct DirtyRegion {
     /// The overall dirty rect, a combination of dirty_rects
-    pub combined: WorldRect,
+    pub combined: VisRect,
 
-    /// Spatial node of the picture cache this region represents
-    spatial_node_index: SpatialNodeIndex,
+    /// The corrdinate space used to do clipping, visibility, and
+    /// dirty rect calculations.
+    pub visibility_spatial_node: SpatialNodeIndex,
+    /// Spatial node of the picture this region represents.
+    local_spatial_node: SpatialNodeIndex,
 }
 
 impl DirtyRegion {
     /// Construct a new dirty region tracker.
     pub fn new(
-        spatial_node_index: SpatialNodeIndex,
+        visibility_spatial_node: SpatialNodeIndex,
+        local_spatial_node: SpatialNodeIndex,
     ) -> Self {
         DirtyRegion {
-            combined: WorldRect::zero(),
-            spatial_node_index,
+            combined: VisRect::zero(),
+            visibility_spatial_node,
+            local_spatial_node,
         }
     }
 
     /// Reset the dirty regions back to empty
     pub fn reset(
         &mut self,
-        spatial_node_index: SpatialNodeIndex,
+        visibility_spatial_node: SpatialNodeIndex,
+        local_spatial_node: SpatialNodeIndex,
     ) {
-        self.combined = WorldRect::zero();
-        self.spatial_node_index = spatial_node_index;
+        self.combined = VisRect::zero();
+        self.visibility_spatial_node = visibility_spatial_node;
+        self.local_spatial_node = local_spatial_node;
     }
 
     /// Add a dirty region to the tracker. Returns the visibility mask that corresponds to
@@ -1514,19 +1524,19 @@ impl DirtyRegion {
         rect_in_pic_space: PictureRect,
         spatial_tree: &SpatialTree,
     ) {
-        let map_pic_to_world = SpaceMapper::new_with_target(
-            spatial_tree.root_reference_frame_index(),
-            self.spatial_node_index,
-            WorldRect::max_rect(),
+        let map_pic_to_raster = SpaceMapper::new_with_target(
+            self.visibility_spatial_node,
+            self.local_spatial_node,
+            VisRect::max_rect(),
             spatial_tree,
         );
 
-        let world_rect = map_pic_to_world
+        let raster_rect = map_pic_to_raster
             .map(&rect_in_pic_space)
             .expect("bug");
 
         // Include this in the overall dirty rect
-        self.combined = self.combined.union(&world_rect);
+        self.combined = self.combined.union(&raster_rect);
     }
 }
 
@@ -1634,6 +1644,8 @@ pub struct TileCacheParams {
     pub slice_flags: SliceFlags,
     // The anchoring spatial node / scroll root
     pub spatial_node_index: SpatialNodeIndex,
+    // The space in which visibility/invalidation/clipping computations are done.
+    pub visibility_node_index: SpatialNodeIndex,
     // Optional background color of this tilecache. If present, can be used as an optimization
     // to enable opaque blending and/or subpixel AA in more places.
     pub background_color: Option<ColorF>,
@@ -1781,6 +1793,8 @@ pub struct TileCacheInstance {
     pub sub_slices: Vec<SubSlice>,
     /// The positioning node for this tile cache.
     pub spatial_node_index: SpatialNodeIndex,
+    /// The coordinate space to do visibility/clipping/invalidation in.
+    pub visibility_node_index: SpatialNodeIndex,
     /// List of opacity bindings, with some extra information
     /// about whether they changed since last frame.
     opacity_bindings: FastHashMap<PropertyBindingId, OpacityBindingInfo>,
@@ -1807,6 +1821,8 @@ pub struct TileCacheInstance {
     pub local_rect: PictureRect,
     /// The local clip rect, from the shared clips of this picture.
     pub local_clip_rect: PictureRect,
+    /// Registered clip in CompositeState for this picture cache
+    pub compositor_clip: Option<CompositorClipIndex>,
     /// The screen rect, transformed to local picture space.
     pub screen_rect_in_pic_space: PictureRect,
     /// The surface index that this tile cache will be drawn into.
@@ -1929,19 +1945,21 @@ impl TileCacheInstance {
             slice: params.slice,
             slice_flags: params.slice_flags,
             spatial_node_index: params.spatial_node_index,
+            visibility_node_index: params.visibility_node_index,
             sub_slices,
             opacity_bindings: FastHashMap::default(),
             old_opacity_bindings: FastHashMap::default(),
             spatial_node_comparer: SpatialNodeComparer::new(),
             color_bindings: FastHashMap::default(),
             old_color_bindings: FastHashMap::default(),
-            dirty_region: DirtyRegion::new(params.spatial_node_index),
+            dirty_region: DirtyRegion::new(params.visibility_node_index, params.spatial_node_index),
             tile_size: PictureSize::zero(),
             tile_rect: TileRect::zero(),
             tile_bounds_p0: TileOffset::zero(),
             tile_bounds_p1: TileOffset::zero(),
             local_rect: PictureRect::zero(),
             local_clip_rect: PictureRect::zero(),
+            compositor_clip: None,
             screen_rect_in_pic_space: PictureRect::zero(),
             surface_index: SurfaceIndex(0),
             background_color: params.background_color,
@@ -2144,6 +2162,14 @@ impl TileCacheInstance {
             .unmap(&frame_context.global_screen_world_rect)
             .expect("unable to unmap screen rect");
 
+        let pic_to_vis_mapper = SpaceMapper::new_with_target(
+            // TODO: use the raster node instead of the root node.
+            frame_context.root_spatial_node_index,
+            self.spatial_node_index,
+            surface.culling_rect,
+            frame_context.spatial_tree,
+        );
+
         // If there is a valid set of shared clips, build a clip chain instance for this,
         // which will provide a local clip rect. This is useful for establishing things
         // like whether the backdrop rect supplied by Gecko can be considered opaque.
@@ -2156,6 +2182,7 @@ impl TileCacheInstance {
             frame_state.clip_store.set_active_clips(
                 self.spatial_node_index,
                 map_local_to_picture.ref_spatial_node_index,
+                surface.visibility_spatial_node_index,
                 shared_clip_leaf_id,
                 frame_context.spatial_tree,
                 &mut frame_state.data_stores.clip,
@@ -2165,12 +2192,12 @@ impl TileCacheInstance {
             let clip_chain_instance = frame_state.clip_store.build_clip_chain_instance(
                 pic_rect.cast_unit(),
                 &map_local_to_picture,
-                &pic_to_world_mapper,
+                &pic_to_vis_mapper,
                 frame_context.spatial_tree,
                 frame_state.gpu_cache,
                 frame_state.resource_cache,
                 frame_context.global_device_pixel_scale,
-                &frame_context.global_screen_world_rect,
+                &surface.culling_rect,
                 &mut frame_state.data_stores.clip,
                 frame_state.rg_builder,
                 true,
@@ -2179,9 +2206,72 @@ impl TileCacheInstance {
             // Ensure that if the entire picture cache is clipped out, the local
             // clip rect is zero. This makes sure we don't register any occluders
             // that are actually off-screen.
-            self.local_clip_rect = clip_chain_instance.map_or(PictureRect::zero(), |clip_chain_instance| {
-                clip_chain_instance.pic_coverage_rect
-            });
+            self.local_clip_rect = PictureRect::zero();
+            self.compositor_clip = None;
+
+            if let Some(clip_chain) = clip_chain_instance {
+                self.local_clip_rect = clip_chain.pic_coverage_rect;
+                self.compositor_clip = None;
+
+                if clip_chain.needs_mask {
+                    for i in 0 .. clip_chain.clips_range.count {
+                        let clip_instance = frame_state
+                            .clip_store
+                            .get_instance_from_range(&clip_chain.clips_range, i);
+                        let clip_node = &frame_state.data_stores.clip[clip_instance.handle];
+
+                        match clip_node.item.kind {
+                            ClipItemKind::RoundedRectangle { rect, radius, mode } => {
+                                assert_eq!(mode, ClipMode::Clip);
+
+                                // Map the clip in to device space. We know from the shared
+                                // clip creation logic it's in root coord system, so only a
+                                // 2d axis-aligned transform can apply. For example, in the
+                                // case of a pinch-zoom effect.
+                                let map = ClipSpaceConversion::new(
+                                    frame_context.root_spatial_node_index,
+                                    clip_node.item.spatial_node_index,
+                                    frame_context.root_spatial_node_index,
+                                    frame_context.spatial_tree,
+                                );
+
+                                let (rect, radius) = match map {
+                                    ClipSpaceConversion::Local => {
+                                        (rect.cast_unit(), radius)
+                                    }
+                                    ClipSpaceConversion::ScaleOffset(scale_offset) => {
+                                        (
+                                            scale_offset.map_rect(&rect),
+                                            BorderRadius {
+                                                top_left: scale_offset.map_size(&radius.top_left),
+                                                top_right: scale_offset.map_size(&radius.top_right),
+                                                bottom_left: scale_offset.map_size(&radius.bottom_left),
+                                                bottom_right: scale_offset.map_size(&radius.bottom_right),
+                                            },
+                                        )
+                                    }
+                                    ClipSpaceConversion::Transform(..) => {
+                                        unreachable!();
+                                    }
+                                };
+
+                                self.compositor_clip = Some(frame_state.composite_state.register_clip(
+                                    rect,
+                                    radius,
+                                ));
+
+                                break;
+                            }
+                            _ => {
+                                // The logic to check for shared clips excludes other mask
+                                // clip types (box-shadow, image-mask) and ensures that the
+                                // clip is in the root coord system (so rect clips can't
+                                // produce a mask).
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Advance the current frame ID counter for this picture cache (must be done
@@ -2528,6 +2618,7 @@ impl TileCacheInstance {
         surface_kind: CompositorSurfaceKind,
         pic_coverage_rect: PictureRect,
         frame_context: &FrameVisibilityContext,
+        force: bool,
     ) -> Result<CompositorSurfaceKind, SurfacePromotionFailure> {
         use crate::picture::SurfacePromotionFailure::*;
 
@@ -2554,7 +2645,14 @@ impl TileCacheInstance {
                     // need to span the entire visible region of the TileCacheInstance,
                     // which would set self.backdrop.kind, but that also qualifies.
                     if !self.backdrop.opaque_rect.contains_box(&pic_coverage_rect) {
-                        return Err(UnderlayAlphaBackdrop);
+                        let result = Err(UnderlayAlphaBackdrop);
+                        // If we aren't forcing, give up and return Err.
+                        if !force {
+                            return result;
+                        }
+
+                        // Log this but don't return an error.
+                        self.report_promotion_failure(result, pic_coverage_rect, true);
                     }
 
                     // Only one masked underlay allowed.
@@ -2566,7 +2664,14 @@ impl TileCacheInstance {
                 // Underlays can't appear on top of overlays, because they can't punch
                 // through the existing overlay.
                 if self.overlay_region.intersects(&pic_coverage_rect) {
-                    return Err(UnderlayIntersectsOverlay);
+                    let result = Err(UnderlayIntersectsOverlay);
+                    // If we aren't forcing, give up and return Err.
+                    if !force {
+                        return result;
+                    }
+
+                    // Log this but don't return an error.
+                    self.report_promotion_failure(result, pic_coverage_rect, true);
                 }
 
                 // Underlay cutouts are difficult to align with compositor surfaces when
@@ -2594,7 +2699,11 @@ impl TileCacheInstance {
             &frame_context.spatial_tree);
         let transform = mapper.get_transform();
         if !transform.is_2d_scale_translation() {
-            return Err(ComplexTransform);
+            let result = Err(ComplexTransform);
+            // Unfortunately, ComplexTransform absolutely prevents proper
+				    // functioning of surface promotion. Treating this as a warning
+            // instead of an error will cause a crash in get_relative_scale_offset.
+            return result;
         }
 
         if self.slice_flags.contains(SliceFlags::IS_ATOMIC) {
@@ -3010,18 +3119,18 @@ impl TileCacheInstance {
         self.current_surface_traversal_depth -= 1;
     }
 
-    fn maybe_report_promotion_failure(&self,
-                                  result: Result<CompositorSurfaceKind, SurfacePromotionFailure>,
-                                  rect: PictureRect,
-                                  reported: &mut bool) {
-        if !self.debug_flags.contains(DebugFlags::SURFACE_PROMOTION_LOGGING) || result.is_ok() || *reported {
+    fn report_promotion_failure(&self,
+                                result: Result<CompositorSurfaceKind, SurfacePromotionFailure>,
+                                rect: PictureRect,
+                                ignored: bool) {
+        if !self.debug_flags.contains(DebugFlags::SURFACE_PROMOTION_LOGGING) || result.is_ok() {
             return;
         }
 
         // Report this as a warning.
         // TODO: Find a way to expose this to web authors.
-        warn!("Surface promotion of prim at {:?} failed with: {}.", rect, result.unwrap_err());
-        *reported = true;
+        let outcome = if ignored { "failure ignored" } else { "failed" };
+        warn!("Surface promotion of prim at {:?} {outcome} with: {}.", rect, result.unwrap_err());
     }
 
     /// Update the dependencies for each tile for a given primitive instance.
@@ -3181,8 +3290,6 @@ impl TileCacheInstance {
         // rect eventually means it doesn't affect that tile).
         // TODO(gw): Get picture clips earlier (during the initial picture traversal
         //           pass) so that we can calculate these correctly.
-        let mut promotion_result: Result<CompositorSurfaceKind, SurfacePromotionFailure> = Ok(CompositorSurfaceKind::Blit);
-        let mut promotion_failure_reported = false;
         match prim_instance.kind {
             PrimitiveInstanceKind::Picture { pic_index,.. } => {
                 // Pictures can depend on animated opacity bindings.
@@ -3245,6 +3352,7 @@ impl TileCacheInstance {
                     is_opaque = image_properties.descriptor.is_opaque();
                 }
 
+                let mut promotion_result: Result<CompositorSurfaceKind, SurfacePromotionFailure> = Ok(CompositorSurfaceKind::Blit);
                 if image_key.common.flags.contains(PrimitiveFlags::PREFER_COMPOSITOR_SURFACE) {
                     // Only consider promoting Images if all of our YuvImages have been
                     // processed (whether they were promoted or not).
@@ -3257,7 +3365,8 @@ impl TileCacheInstance {
                                                           sub_slice_index,
                                                           CompositorSurfaceKind::Overlay,
                                                           pic_coverage_rect,
-                                                          frame_context);
+                                                          frame_context,
+                                                          false);
                     }
 
                     // Native OS compositors (DC and CA, at least) support premultiplied alpha
@@ -3301,6 +3410,7 @@ impl TileCacheInstance {
                     assert!(kind == CompositorSurfaceKind::Blit, "Image prims should either be overlays or blits.");
                 } else {
                     // In Err case, we handle as a blit, and proceed.
+                    self.report_promotion_failure(promotion_result, pic_coverage_rect, false);
                     *compositor_surface_kind = CompositorSurfaceKind::Blit;
                 }
 
@@ -3316,6 +3426,7 @@ impl TileCacheInstance {
             PrimitiveInstanceKind::YuvImage { data_handle, ref mut compositor_surface_kind, .. } => {
                 let prim_data = &data_stores.yuv_image[data_handle];
 
+                let mut promotion_result: Result<CompositorSurfaceKind, SurfacePromotionFailure> = Ok(CompositorSurfaceKind::Blit);
                 if prim_data.common.flags.contains(PrimitiveFlags::PREFER_COMPOSITOR_SURFACE) {
                     // Note if this is one of the YuvImages we were considering for
                     // surface promotion. We only care for primitives that were added
@@ -3325,6 +3436,10 @@ impl TileCacheInstance {
                     if is_root_tile_cache {
                         self.yuv_images_remaining -= 1;
                     }
+
+                    // Should we force the promotion of this surface? We'll force it if promotion
+                    // is necessary for correct color display.
+                    let force = prim_data.kind.color_depth.bit_depth() > 8;
 
                     let clip_on_top = prim_clip_chain.needs_mask;
                     let prefer_underlay = clip_on_top || !cfg!(target_os = "macos");
@@ -3337,7 +3452,6 @@ impl TileCacheInstance {
                     for kind in promotion_attempts {
                         // Since this might be an attempt after an earlier error, clear the flag
                         // so that we are allowed to report another error.
-                        promotion_failure_reported = false;
                         promotion_result = self.can_promote_to_surface(
                                                     prim_clip_chain,
                                                     prim_spatial_node_index,
@@ -3345,7 +3459,8 @@ impl TileCacheInstance {
                                                     sub_slice_index,
                                                     kind,
                                                     pic_coverage_rect,
-                                                    frame_context);
+                                                    frame_context,
+                                                    force);
                         if promotion_result.is_ok() {
                             break;
                         }
@@ -3361,9 +3476,7 @@ impl TileCacheInstance {
                                 break;
                             }
                         }
-
-                        self.maybe_report_promotion_failure(promotion_result, pic_coverage_rect, &mut promotion_failure_reported);
-                    }
+                   }
 
                     // TODO(gw): When we support RGBA images for external surfaces, we also
                     //           need to check if opaque (YUV images are implicitly opaque).
@@ -3419,6 +3532,7 @@ impl TileCacheInstance {
                     profile.inc(profiler::COMPOSITOR_SURFACE_UNDERLAYS);
                 } else {
                     // In Err case, we handle as a blit, and proceed.
+                    self.report_promotion_failure(promotion_result, pic_coverage_rect, false);
                     *compositor_surface_kind = CompositorSurfaceKind::Blit;
                     if prim_data.common.flags.contains(PrimitiveFlags::PREFER_COMPOSITOR_SURFACE) {
                         profile.inc(profiler::COMPOSITOR_SURFACE_BLITS);
@@ -3536,8 +3650,6 @@ impl TileCacheInstance {
                 // These don't contribute dependencies
             }
         };
-
-        self.maybe_report_promotion_failure(promotion_result, pic_coverage_rect, &mut promotion_failure_reported);
 
         // Calculate the screen rect in local space. When we calculate backdrops, we
         // care only that they cover the visible rect (based off the local clip), and
@@ -3773,7 +3885,10 @@ impl TileCacheInstance {
     ) {
         assert!(self.current_surface_traversal_depth == 0);
 
-        self.dirty_region.reset(self.spatial_node_index);
+        // TODO: Switch from the root node ot raster space.
+        let visibility_node = frame_context.spatial_tree.root_reference_frame_index();
+
+        self.dirty_region.reset(visibility_node, self.spatial_node_index);
         self.subpixel_mode = self.calculate_subpixel_mode();
 
         self.transform_index = composite_state.register_transform(
@@ -3920,6 +4035,7 @@ impl TileCacheInstance {
                 composite_state.register_occluder(
                     underlay.z_id,
                     world_surface_rect,
+                    self.compositor_clip,
                 );
             }
         }
@@ -3934,6 +4050,7 @@ impl TileCacheInstance {
                         composite_state.register_occluder(
                             compositor_surface.descriptor.z_id,
                             world_surface_rect,
+                            self.compositor_clip,
                         );
                     }
                 }
@@ -3961,6 +4078,7 @@ impl TileCacheInstance {
                 composite_state.register_occluder(
                     z_id_backdrop,
                     world_backdrop_rect,
+                    self.compositor_clip,
                 );
             }
         }
@@ -4008,11 +4126,11 @@ pub struct SurfaceInfo {
     /// The local space coverage of child primitives after they are
     /// are clipped to their owning clip-chain.
     pub clipped_local_rect: PictureRect,
-    /// If true, we know this surface is completely opaque
-    pub is_opaque: bool,
     /// The (conservative) valid part of this surface rect. Used
     /// to reduce the size of render target allocation.
     pub clipping_rect: PictureRect,
+    /// The rectangle to use for culling and clipping.
+    pub culling_rect: VisRect,
     /// Helper structs for mapping local rects in different
     /// coordinate systems into the picture coordinates.
     pub map_local_to_picture: SpaceMapper<LayoutPixel, PicturePixel>,
@@ -4020,12 +4138,17 @@ pub struct SurfaceInfo {
     pub surface_spatial_node_index: SpatialNodeIndex,
     /// The rasterization root for this surface.
     pub raster_spatial_node_index: SpatialNodeIndex,
+    /// The spatial node for culling and clipping (anything using VisPixel).
+    /// TODO: Replace with the raster spatial node.
+    pub visibility_spatial_node_index: SpatialNodeIndex,
     /// The device pixel ratio specific to this surface.
     pub device_pixel_scale: DevicePixelScale,
     /// The scale factors of the surface to world transform.
     pub world_scale_factors: (f32, f32),
     /// Local scale factors surface to raster transform
     pub local_scale: (f32, f32),
+    /// If true, we know this surface is completely opaque.
+    pub is_opaque: bool,
     /// If true, allow snapping on this and child surfaces
     pub allow_snapping: bool,
     /// If true, the scissor rect must be set when drawing this surface
@@ -4060,6 +4183,9 @@ impl SurfaceInfo {
             pic_bounds,
         );
 
+        // TODO: replace the root with raster space.
+        let visibility_spatial_node_index = spatial_tree.root_reference_frame_index();
+
         SurfaceInfo {
             unclipped_local_rect: PictureRect::zero(),
             clipped_local_rect: PictureRect::zero(),
@@ -4068,11 +4194,15 @@ impl SurfaceInfo {
             map_local_to_picture,
             raster_spatial_node_index,
             surface_spatial_node_index,
+            visibility_spatial_node_index,
             device_pixel_scale,
             world_scale_factors,
             local_scale,
             allow_snapping,
             force_scissor_rect,
+            // TODO: At the moment all culling is done in world space but
+            // but the plan is to move it to raster space.
+            culling_rect: world_rect.cast_unit(),
         }
     }
 
@@ -4100,6 +4230,47 @@ impl SurfaceInfo {
         } else {
             // Return the original blur radius to avoid any rounding errors
             (x_blur_radius, y_blur_radius)
+        }
+    }
+
+    pub fn update_culling_rect(
+        &mut self,
+        parent_culling_rect: VisRect,
+        composite_mode: &PictureCompositeMode,
+        frame_context: &FrameVisibilityContext,
+    ) {
+        // Set the default culling rect to be the parent, in case we fail
+        // any mappings below due to weird perspective or invalid transforms.
+        self.culling_rect = parent_culling_rect;
+
+        if let PictureCompositeMode::Filter(Filter::Blur { width, height, should_inflate, .. }) = composite_mode {
+            if *should_inflate {
+                // Space mapping vis <-> picture space
+                let map_surface_to_vis = SpaceMapper::new_with_target(
+                    // TODO: switch from root to raster space.
+                    frame_context.root_spatial_node_index,
+                    self.surface_spatial_node_index,
+                    parent_culling_rect,
+                    frame_context.spatial_tree,
+                );
+
+                // Unmap the parent culling rect to surface space. Note that this may be
+                // quite conservative in the case of a complex transform, especially perspective.
+                if let Some(local_parent_culling_rect) = map_surface_to_vis.unmap(&parent_culling_rect) {
+                    let (width_factor, height_factor) = self.clamp_blur_radius(*width, *height);
+
+                    // Inflate by the local-space amount this surface extends.
+                    let expanded_rect: PictureBox2D = local_parent_culling_rect.inflate(
+                        width_factor.ceil() * BLUR_SAMPLE_SCALE,
+                        height_factor.ceil() * BLUR_SAMPLE_SCALE,
+                    );
+
+                    // Map back to the expected vis-space culling rect
+                    if let Some(rect) = map_surface_to_vis.map(&expanded_rect) {
+                        self.culling_rect = rect;
+                    }
+                }
+            }
         }
     }
 
@@ -4183,6 +4354,8 @@ struct SurfaceAllocInfo {
     // Only used for SVGFEGraph currently, this is the source pixels needed to
     // render the pixels in clipped.
     source: DeviceRect,
+    // Only used for SVGFEGraph, this is the same as clipped before rounding.
+    clipped_notsnapped: DeviceRect,
     clipped_local: PictureRect,
     uv_rect_kind: UvRectKind,
 }
@@ -4205,15 +4378,15 @@ bitflags! {
     #[derive(Debug, Copy, PartialEq, Eq, Clone, PartialOrd, Ord, Hash)]
     pub struct BlitReason: u32 {
         /// Mix-blend-mode on a child that requires isolation.
-        const ISOLATE = 1;
+        const BLEND_MODE = 1 << 0;
         /// Clip node that _might_ require a surface.
-        const CLIP = 2;
+        const CLIP = 1 << 1;
         /// Preserve-3D requires a surface for plane-splitting.
-        const PRESERVE3D = 4;
-        /// A backdrop that is reused which requires a surface.
-        const BACKDROP = 8;
+        const PRESERVE3D = 1 << 2;
+        /// A forced isolation request from gecko.
+        const FORCED_ISOLATION = 1 << 3;
         /// We may need to render the picture into an image and cache it.
-        const SNAPSHOT = 16;
+        const SNAPSHOT = 1 << 4;
     }
 }
 
@@ -4256,7 +4429,7 @@ impl PictureCompositeMode {
         };
 
         match self {
-            PictureCompositeMode::Filter(Filter::Blur { width, height, should_inflate }) => {
+            PictureCompositeMode::Filter(Filter::Blur { width, height, should_inflate, .. }) => {
                 if *should_inflate {
                     let (width_factor, height_factor) = surface.clamp_blur_radius(*width, *height);
 
@@ -4352,7 +4525,7 @@ impl PictureCompositeMode {
         };
 
         match self {
-            PictureCompositeMode::Filter(Filter::Blur { width, height, should_inflate }) => {
+            PictureCompositeMode::Filter(Filter::Blur { width, height, should_inflate, .. }) => {
                 if *should_inflate {
                     let (width_factor, height_factor) = surface.clamp_blur_radius(*width, *height);
 
@@ -4552,13 +4725,14 @@ impl PictureCompositeMode {
                 FilterGraphOp::SVGFEBlendScreen => {}
                 FilterGraphOp::SVGFEBlendSoftLight => {}
                 FilterGraphOp::SVGFEColorMatrix { values } => {
-                    if values[3] != 0.0 ||
-                        values[7] != 0.0 ||
-                        values[11] != 0.0 ||
-                        values[19] != 0.0 {
-                        // Manipulating alpha can easily create new
+                    if values[19] > 0.0 {
+                        // Manipulating alpha offset can easily create new
                         // pixels outside of input subregions
                         used_subregion = full_subregion;
+                        add_text_marker(
+                            "SVGFEColorMatrix",
+                            "SVGFEColorMatrix with non-zero alpha offset, using full subregion",
+                            Duration::from_millis(1));
                     }
                 }
                 FilterGraphOp::SVGFEComponentTransfer => unreachable!(),
@@ -4568,6 +4742,10 @@ impl PictureCompositeMode {
                     // creating new pixels outside of input subregions
                     if *creates_pixels {
                         used_subregion = full_subregion;
+                        add_text_marker(
+                            "SVGFEComponentTransfer",
+                            "SVGFEComponentTransfer with non-zero minimum alpha, using full subregion",
+                            Duration::from_millis(1));
                     }
                 }
                 FilterGraphOp::SVGFECompositeArithmetic { k1, k2, k3, k4 } => {
@@ -4591,6 +4769,10 @@ impl PictureCompositeMode {
                     // can fill pixels outside input subregions
                     if *k4 > 0.0 {
                         used_subregion = full_subregion;
+                        add_text_marker(
+                            "SVGFECompositeArithmetic",
+                            "SVGFECompositeArithmetic with non-zero offset, using full subregion",
+                            Duration::from_millis(1));
                     }
                 }
                 FilterGraphOp::SVGFECompositeATop => {}
@@ -5199,7 +5381,8 @@ impl PicturePrimitive {
             Some(ref raster_config) => raster_config.surface_index,
             None => parent_surface_index.expect("bug: no parent"),
         };
-        let surface_spatial_node_index = frame_state.surfaces[surface_index.0].surface_spatial_node_index;
+        let surface = &frame_state.surfaces[surface_index.0];
+        let surface_spatial_node_index = surface.surface_spatial_node_index;
 
         let map_pic_to_world = SpaceMapper::new_with_target(
             frame_context.root_spatial_node_index,
@@ -5208,6 +5391,17 @@ impl PicturePrimitive {
             frame_context.spatial_tree,
         );
 
+        let map_pic_to_vis = SpaceMapper::new_with_target(
+            // TODO: switch from root to raster space.
+            frame_context.root_spatial_node_index,
+            surface_spatial_node_index,
+            surface.culling_rect,
+            frame_context.spatial_tree,
+        );
+
+        // TODO: When moving VisRect to raster space, compute the picture
+        // bounds by projecting the parent surface's culling rect into the
+        // current surface's raster space.
         let pic_bounds = map_pic_to_world
             .unmap(&map_pic_to_world.bounds)
             .unwrap_or_else(PictureRect::max_rect);
@@ -5580,6 +5774,7 @@ impl PicturePrimitive {
                                                 Some(clear_color),
                                                 cmd_buffer_index,
                                                 false,
+                                                None,
                                             )
                                         ),
                                     );
@@ -5631,6 +5826,7 @@ impl PicturePrimitive {
                                                 Some(clear_color),
                                                 cmd_buffer_index,
                                                 false,
+                                                None,
                                             )
                                         ),
                                     );
@@ -5696,6 +5892,8 @@ impl PicturePrimitive {
                             device_clip_rect,
                             z_id: tile.z_id,
                             transform_index: tile_cache.transform_index,
+                            clip_index: tile_cache.compositor_clip,
+                            tile_id: Some(tile.id),
                         };
 
                         sub_slice.composite_tiles.push(composite_tile);
@@ -5874,7 +6072,7 @@ impl PicturePrimitive {
                     PictureCompositeMode::TileCache { .. } => {
                         unreachable!("handled above");
                     }
-                    PictureCompositeMode::Filter(Filter::Blur { width, height, .. }) => {
+                    PictureCompositeMode::Filter(Filter::Blur { width, height, edge_mode, .. }) => {
                         let surface = &frame_state.surfaces[raster_config.surface_index.0];
                         let (width, height) = surface.clamp_blur_radius(width, height);
 
@@ -5895,7 +6093,18 @@ impl PicturePrimitive {
                             blur_std_deviation,
                         );
 
+                        // If we have extended the size of the picture for blurring downscaling
+                        // accuracy, ensure we clear it so that any stray pixels don't affect the
+                        // downscaling passes. If not, the picture / resolve consumes the full
+                        // task size anyway, so we will clamp as usual to the task rect.
+                        let clear_color = if adjusted_size == original_size {
+                            None
+                        } else {
+                            Some(ColorF::TRANSPARENT)
+                        };
+
                         let cmd_buffer_index = frame_state.cmd_buffers.create_cmd_buffer();
+                        let adjusted_size = adjusted_size.to_i32();
 
                         // Since we (may have) adjusted the render task size for downscaling accuracy
                         // above, recalculate the uv rect for tasks that may sample from this blur output
@@ -5916,9 +6125,10 @@ impl PicturePrimitive {
                                     device_pixel_scale,
                                     None,
                                     None,
-                                    None,
+                                    clear_color,
                                     cmd_buffer_index,
                                     can_use_shared_surface,
+                                    Some(original_size.round().to_i32()),
                                 )
                             ).with_uv_rect_kind(uv_rect_kind)
                         );
@@ -5937,6 +6147,7 @@ impl PicturePrimitive {
                                     RenderTargetKind::Color,
                                     None,
                                     original_size.to_i32(),
+                                    edge_mode,
                                 )
                             }
                         );
@@ -5970,6 +6181,7 @@ impl PicturePrimitive {
                                     None,
                                     cmd_buffer_index,
                                     can_use_shared_surface,
+                                    None,
                                 ),
                             ).with_uv_rect_kind(surface_rects.uv_rect_kind)
                         );
@@ -5995,6 +6207,7 @@ impl PicturePrimitive {
                                 RenderTargetKind::Color,
                                 Some(&mut blur_tasks),
                                 device_rect.size().to_i32(),
+                                BlurEdgeMode::Duplicate,
                             );
                         }
 
@@ -6119,6 +6332,7 @@ impl PicturePrimitive {
                                             None,
                                             cmd_buffer_index,
                                             can_use_shared_surface,
+                                            None,
                                         )
                                     ).with_uv_rect_kind(surface_rects.uv_rect_kind)
                                 )
@@ -6157,6 +6371,7 @@ impl PicturePrimitive {
                                             None,
                                             cmd_buffer_index,
                                             can_use_shared_surface,
+                                            None,
                                         )
                                     ).with_uv_rect_kind(surface_rects.uv_rect_kind)
                                 )
@@ -6195,6 +6410,7 @@ impl PicturePrimitive {
                                             None,
                                             cmd_buffer_index,
                                             can_use_shared_surface,
+                                            None,
                                         )
                                     ).with_uv_rect_kind(surface_rects.uv_rect_kind)
                                 )
@@ -6234,6 +6450,7 @@ impl PicturePrimitive {
                                             None,
                                             cmd_buffer_index,
                                             can_use_shared_surface,
+                                            None,
                                         )
                                     ).with_uv_rect_kind(surface_rects.uv_rect_kind)
                                 )
@@ -6278,6 +6495,7 @@ impl PicturePrimitive {
                                             None,
                                             cmd_buffer_index,
                                             can_use_shared_surface,
+                                            None,
                                         )
                                     ).with_uv_rect_kind(surface_rects.uv_rect_kind)
                                 )
@@ -6309,6 +6527,7 @@ impl PicturePrimitive {
                                     None,
                                     cmd_buffer_index,
                                     can_use_shared_surface,
+                                    None,
                                 )
                             ).with_uv_rect_kind(surface_rects.uv_rect_kind)
                         );
@@ -6374,9 +6593,18 @@ impl PicturePrimitive {
                                     None,
                                     cmd_buffer_index,
                                     can_use_shared_surface,
+                                    None,
                                 )
                             )
                         );
+
+                        // Determine the local space to device pixel scaling in the most robust
+                        // way, this accounts for local to device transform and
+                        // device_pixel_scale (if the task is shrunk in get_surface_rects).
+                        let subregion_to_device_scale_x = surface_rects.clipped_notsnapped.width() / surface_rects.clipped_local.width();
+                        let subregion_to_device_scale_y = surface_rects.clipped_notsnapped.height() / surface_rects.clipped_local.height();
+                        let subregion_to_device_offset_x = surface_rects.clipped_notsnapped.min.x - (surface_rects.clipped_local.min.x * subregion_to_device_scale_x).floor();
+                        let subregion_to_device_offset_y = surface_rects.clipped_notsnapped.min.y - (surface_rects.clipped_local.min.y * subregion_to_device_scale_y).floor();
 
                         // Produce the target pixels, this is the result of the
                         // composite op
@@ -6396,8 +6624,10 @@ impl PicturePrimitive {
                                     source_subregion.cast_unit(),
                                     target_subregion.cast_unit(),
                                     prim_subregion.cast_unit(),
-                                    surface_rects.clipped.cast_unit(),
-                                    surface_rects.clipped_local.cast_unit(),
+                                    subregion_to_device_scale_x,
+                                    subregion_to_device_scale_y,
+                                    subregion_to_device_offset_x,
+                                    subregion_to_device_offset_y,
                                 )
                             }
                         );
@@ -6430,7 +6660,7 @@ impl PicturePrimitive {
 
         let state = PictureState {
             map_local_to_pic,
-            map_pic_to_world,
+            map_pic_to_vis,
         };
 
         let mut dirty_region_count = 0;
@@ -6440,6 +6670,7 @@ impl PicturePrimitive {
         if let Some(RasterConfig { composite_mode: PictureCompositeMode::TileCache { slice_id }, .. }) = self.raster_config {
             let dirty_region = tile_caches[&slice_id].dirty_region.clone();
             frame_state.push_dirty_region(dirty_region);
+
             dirty_region_count += 1;
         }
 
@@ -6505,6 +6736,8 @@ impl PicturePrimitive {
         let context = PictureContext {
             pic_index,
             raster_spatial_node_index: frame_state.surfaces[surface_index.0].raster_spatial_node_index,
+            // TODO: switch the visibility spatial node from the root to raster space.
+            visibility_spatial_node_index: frame_context.root_spatial_node_index,
             surface_spatial_node_index,
             surface_index,
             dirty_region_count,
@@ -6582,13 +6815,19 @@ impl PicturePrimitive {
         splitter: &mut PlaneSplitter,
         spatial_tree: &SpatialTree,
         prim_spatial_node_index: SpatialNodeIndex,
+        // TODO: this is called "visibility" while transitioning from world to raster
+        // space.
+        visibility_spatial_node_index: SpatialNodeIndex,
         original_local_rect: LayoutRect,
         combined_local_clip_rect: &LayoutRect,
-        world_rect: WorldRect,
+        dirty_rect: VisRect,
         plane_split_anchor: PlaneSplitAnchor,
     ) -> bool {
-        let transform = spatial_tree
-            .get_world_transform(prim_spatial_node_index);
+        let transform = spatial_tree.get_relative_transform(
+            prim_spatial_node_index,
+            visibility_spatial_node_index
+        );
+
         let matrix = transform.clone().into_transform().cast().to_untyped();
 
         // Apply the local clip rect here, before splitting. This is
@@ -6603,7 +6842,7 @@ impl PicturePrimitive {
             Some(rect) => rect.cast(),
             None => return false,
         };
-        let world_rect = world_rect.cast();
+        let dirty_rect = dirty_rect.cast();
 
         match transform {
             CoordinateSpaceMapping::Local => {
@@ -6632,7 +6871,7 @@ impl PicturePrimitive {
                         plane_split_anchor,
                     ),
                     &matrix,
-                    Some(world_rect.to_rect().to_untyped()),
+                    Some(dirty_rect.to_rect().to_untyped()),
                 );
                 if let Ok(results) = results {
                     for poly in results {
@@ -8050,7 +8289,11 @@ fn get_surface_rects(
         }
     };
 
+    // We need to put the clipped, unclipped and source rects in the chosen
+    // raster spatial node if possible, so that it will be rendered at the
+    // proper pixel scale with antialiasing, otherwise it would be blurry.
     let (mut clipped, mut unclipped, mut source) = if surface.raster_spatial_node_index != surface.surface_spatial_node_index {
+        // Transform surface into the chosen raster spatial node
         assert_eq!(surface.device_pixel_scale.0, 1.0);
 
         let local_to_world = SpaceMapper::new_with_target(
@@ -8060,31 +8303,43 @@ fn get_surface_rects(
             spatial_tree,
         );
 
-        let clipped = (local_to_world.map(&clipped_local.cast_unit()).unwrap() * surface.device_pixel_scale).round_out();
+        let clipped = local_to_world.map(&clipped_local.cast_unit()).unwrap() * surface.device_pixel_scale;
         let unclipped = local_to_world.map(&unclipped_local).unwrap() * surface.device_pixel_scale;
-        let source = (local_to_world.map(&source_local.cast_unit()).unwrap() * surface.device_pixel_scale).round_out();
+        let source = local_to_world.map(&source_local.cast_unit()).unwrap() * surface.device_pixel_scale;
 
         (clipped, unclipped, source)
     } else {
-        let clipped = (clipped_local.cast_unit() * surface.device_pixel_scale).round_out();
+        // Surface is already in the chosen raster spatial node
+        let clipped = clipped_local.cast_unit() * surface.device_pixel_scale;
         let unclipped = unclipped_local.cast_unit() * surface.device_pixel_scale;
-        let source = (source_local.cast_unit() * surface.device_pixel_scale).round_out();
+        let source = source_local.cast_unit() * surface.device_pixel_scale;
 
         (clipped, unclipped, source)
     };
+    let mut clipped_snapped = clipped.round_out();
+    let mut source_snapped = source.round_out();
 
-    // Limit rendering extremely large pictures to something the hardware can
-    // handle, considering both clipped (target subregion) and source subregion.
+    // We need to make sure the surface size does not exceed max_surface_size,
+    // if it would exceed it we actually want to keep the surface in its local
+    // space and stop worrying about it being a little blurry.
+    //
+    // Since both clipped and source are subject to the same limit, we can just
+    // pick the largest axis from all rects involved.
+    //
+    // Importantly, surfaces that are exactly at max_surface_size are relatively
+    // common for some reason, so we don't want to use a conservative limit.
     //
     // If you change this, test with:
     // ./mach crashtest layout/svg/crashtests/387290-1.svg
     let max_dimension =
-        clipped.width().max(
-            clipped.height().max(
-                source.width().max(
-                    source.height()
+        clipped_snapped.width().max(
+            clipped_snapped.height().max(
+                source_snapped.width().max(
+                    source_snapped.height()
                 ))).ceil();
     if max_dimension > max_surface_size {
+        // We have to recalculate max_dimension for the local space we'll be
+        // using as we're no longer rasterizing in the parent space
         let max_dimension =
             clipped_local.width().max(
                 clipped_local.height().max(
@@ -8095,17 +8350,42 @@ fn get_surface_rects(
         surface.device_pixel_scale = Scale::new(max_surface_size / max_dimension);
         surface.local_scale = (1.0, 1.0);
 
-        clipped = (clipped_local.cast_unit() * surface.device_pixel_scale).round();
+        let add_markers = profiler::thread_is_being_profiled();
+        if add_markers {
+            let new_clipped = (clipped_local.cast_unit() * surface.device_pixel_scale).round();
+            let new_source = (source_local.cast_unit() * surface.device_pixel_scale).round();
+            profiler::add_text_marker("SurfaceSizeLimited",
+                format!("Surface for {:?} reduced from raster {:?} (source {:?}) to local {:?} (source {:?})",
+                    composite_mode.kind(),
+                    clipped.size(), source.size(),
+                    new_clipped, new_source).as_str(),
+                Duration::from_secs_f32(new_clipped.width() * new_clipped.height() / 1000000000.0));
+        }
+
+        clipped = clipped_local.cast_unit() * surface.device_pixel_scale;
         unclipped = unclipped_local.cast_unit() * surface.device_pixel_scale;
-        source = (source_local.cast_unit() * surface.device_pixel_scale).round();
+        source = source_local.cast_unit() * surface.device_pixel_scale;
+        clipped_snapped = clipped.round();
+        source_snapped = source.round();
     }
 
-    let task_size = clipped.size().to_i32();
-    debug_assert!(task_size.width <= max_surface_size as i32);
-    debug_assert!(task_size.height <= max_surface_size as i32);
+    let task_size = clipped_snapped.size().to_i32();
+    // We must avoid hitting the assert here at all costs because panics here
+    // will repeatedly crash the GPU Process, making the whole app unusable,
+    // so make sure task_size <= max_surface_size, it's possible that we lose a
+    // pixel here if the max_dimension threshold was not optimal.
+    // See https://bugzilla.mozilla.org/show_bug.cgi?id=1948939 for more info.
+    let task_size = task_size.min(DeviceIntSize::new(max_surface_size as i32, max_surface_size as i32));
+    debug_assert!(
+        task_size.width <= max_surface_size as i32 &&
+        task_size.height <= max_surface_size as i32,
+        "task_size {:?} for {:?} must be within max_surface_size {}",
+        task_size,
+        composite_mode.kind(),
+        max_surface_size);
 
     let uv_rect_kind = calculate_uv_rect_kind(
-        clipped,
+        clipped_snapped,
         unclipped,
     );
 
@@ -8125,9 +8405,10 @@ fn get_surface_rects(
     Some(SurfaceAllocInfo {
         task_size,
         needs_scissor_rect,
-        clipped,
+        clipped: clipped_snapped,
         unclipped,
-        source,
+        source: source_snapped,
+        clipped_notsnapped: clipped,
         clipped_local,
         uv_rect_kind,
     })
@@ -8189,9 +8470,11 @@ fn test_large_surface_scale_1() {
             clipped_local_rect: PictureRect::max_rect(),
             is_opaque: true,
             clipping_rect: PictureRect::max_rect(),
+            culling_rect: VisRect::max_rect(),
             map_local_to_picture: map_local_to_picture.clone(),
             raster_spatial_node_index: root_reference_frame_index,
             surface_spatial_node_index: root_reference_frame_index,
+            visibility_spatial_node_index: root_reference_frame_index,
             device_pixel_scale: DevicePixelScale::new(1.0),
             world_scale_factors: (1.0, 1.0),
             local_scale: (1.0, 1.0),
@@ -8206,9 +8489,11 @@ fn test_large_surface_scale_1() {
             clipped_local_rect: PictureRect::max_rect(),
             is_opaque: true,
             clipping_rect: PictureRect::max_rect(),
+            culling_rect: VisRect::max_rect(),
             map_local_to_picture,
             raster_spatial_node_index: root_reference_frame_index,
             surface_spatial_node_index: root_reference_frame_index,
+            visibility_spatial_node_index: root_reference_frame_index,
             device_pixel_scale: DevicePixelScale::new(43.82798767089844),
             world_scale_factors: (1.0, 1.0),
             local_scale: (1.0, 1.0),
@@ -8219,7 +8504,7 @@ fn test_large_surface_scale_1() {
 
     get_surface_rects(
         SurfaceIndex(1),
-        &PictureCompositeMode::Blit(BlitReason::ISOLATE),
+        &PictureCompositeMode::Blit(BlitReason::BLEND_MODE),
         SurfaceIndex(0),
         &mut surfaces,
         &spatial_tree,
@@ -8261,11 +8546,13 @@ fn test_drop_filter_dirty_region_outside_prim() {
             map_local_to_picture: map_local_to_picture.clone(),
             raster_spatial_node_index: root_reference_frame_index,
             surface_spatial_node_index: root_reference_frame_index,
+            visibility_spatial_node_index: root_reference_frame_index,
             device_pixel_scale: DevicePixelScale::new(1.0),
             world_scale_factors: (1.0, 1.0),
             local_scale: (1.0, 1.0),
             allow_snapping: true,
             force_scissor_rect: false,
+            culling_rect: VisRect::max_rect(),
         },
         SurfaceInfo {
             unclipped_local_rect: PictureRect::new(
@@ -8281,11 +8568,13 @@ fn test_drop_filter_dirty_region_outside_prim() {
             map_local_to_picture,
             raster_spatial_node_index: root_reference_frame_index,
             surface_spatial_node_index: root_reference_frame_index,
+            visibility_spatial_node_index: root_reference_frame_index,
             device_pixel_scale: DevicePixelScale::new(1.0),
             world_scale_factors: (1.0, 1.0),
             local_scale: (1.0, 1.0),
             allow_snapping: true,
             force_scissor_rect: false,
+            culling_rect: VisRect::max_rect(),
         },
     ];
 

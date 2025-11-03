@@ -5,12 +5,11 @@
 Transform the partner attribution task into an actual task description.
 """
 
-
-import json
 import logging
 from collections import defaultdict
 
 from taskgraph.transforms.base import TransformSequence
+from taskgraph.util import json
 from taskgraph.util.taskcluster import get_artifact_prefix
 
 from gecko_taskgraph.util.partners import (
@@ -54,35 +53,31 @@ def add_command_arguments(config, tasks):
                     continue
 
                 for locale in partner_config["locales"]:
-                    for (
-                        attributed_build_config
-                    ) in _get_all_attributed_builds_configuration(
+                    attributed_build_config = _get_attributed_build_configuration(
                         task, partner_config, platform, locale
-                    ):
-                        upstream_label = attributed_build_config["upstream_label"]
-                        if upstream_label not in config.kind_dependencies_tasks:
-                            raise Exception(
-                                f"Can't find upstream task for {platform} {locale}"
-                            )
-                        upstream = config.kind_dependencies_tasks[upstream_label]
-
-                        # set the dependencies to just what we need rather than all of l10n
-                        dependencies.update({upstream.label: upstream.label})
-
-                        fetches[upstream_label].add(
-                            attributed_build_config["fetch_config"]
+                    )
+                    upstream_label = attributed_build_config["upstream_label"]
+                    if upstream_label not in config.kind_dependencies_tasks:
+                        raise Exception(
+                            f"Can't find upstream task for {platform} {locale}"
                         )
+                    upstream = config.kind_dependencies_tasks[upstream_label]
 
-                        attributions.append(
-                            {
-                                "input": attributed_build_config["input_path"],
-                                "output": attributed_build_config["output_path"],
-                                "attribution": attribution_code,
-                            }
-                        )
-                        release_artifacts.append(
-                            attributed_build_config["release_artifact"]
-                        )
+                    # set the dependencies to just what we need rather than all of l10n
+                    dependencies.update({upstream.label: upstream.label})
+
+                    fetches[upstream_label].add(attributed_build_config["fetch_config"])
+
+                    attributions.append(
+                        {
+                            "input": attributed_build_config["input_path"],
+                            "output": attributed_build_config["output_path"],
+                            "attribution": attribution_code,
+                        }
+                    )
+                    release_artifacts.append(
+                        attributed_build_config["release_artifact"]
+                    )
 
         if attributions:
             worker = task.get("worker", {})
@@ -94,9 +89,7 @@ def add_command_arguments(config, tasks):
                 task["fetches"][upstream_label] = [
                     {
                         "artifact": upstream_artifact,
-                        "dest": "{platform}/{locale}".format(
-                            platform=platform, locale=locale
-                        ),
+                        "dest": f"{platform}/{locale}",
                         "extract": False,
                         "verify-hash": True,
                     }
@@ -109,21 +102,10 @@ def add_command_arguments(config, tasks):
             yield task
 
 
-def _get_all_attributed_builds_configuration(task, partner_config, platform, locale):
-    all_attributed_builds_configuration = []
-    for artifact_file_name in _get_artifact_file_names(platform):
-        all_attributed_builds_configuration.append(
-            _get_attributed_build_configuration(
-                task, partner_config, platform, locale, artifact_file_name
-            )
-        )
-    return all_attributed_builds_configuration
-
-
-def _get_attributed_build_configuration(
-    task, partner_config, platform, locale, artifact_file_name
-):
+def _get_attributed_build_configuration(task, partner_config, platform, locale):
     stage_platform = platform.replace("-shippable", "")
+    artifact_file_name = _get_artifact_file_name(platform)
+
     output_artifact = _get_output_path(
         get_artifact_prefix(task), partner_config, platform, locale, artifact_file_name
     )
@@ -134,20 +116,14 @@ def _get_attributed_build_configuration(
             locale,
         ),
         "input_path": _get_input_path(stage_platform, locale, artifact_file_name),
-        "output_path": "/builds/worker/artifacts/{}".format(output_artifact),
+        "output_path": f"/builds/worker/artifacts/{output_artifact}",
         "release_artifact": output_artifact,
         "upstream_label": _get_upstream_task_label(platform, locale),
     }
 
 
 def _get_input_path(stage_platform, locale, artifact_file_name):
-    return (
-        "/builds/worker/fetches/{stage_platform}/{locale}/{artifact_file_name}".format(
-            stage_platform=stage_platform,
-            locale=locale,
-            artifact_file_name=artifact_file_name,
-        )
-    )
+    return f"/builds/worker/fetches/{stage_platform}/{locale}/{artifact_file_name}"
 
 
 def _get_output_path(
@@ -163,51 +139,34 @@ def _get_output_path(
     )
 
 
-def _get_artifact_file_names(platform):
-    if platform.startswith("win"):
-        file_names = ["target.installer.exe"]
-        if platform.startswith("win32"):
-            file_names.append("target.stub-installer.exe")
-        return tuple(file_names)
+def _get_artifact_file_name(platform):
+    if platform.startswith("win32"):
+        return "target.stub-installer.exe"
     elif platform.startswith("macos"):
-        return ("target.dmg",)
+        return "target.dmg"
     else:
-        raise NotImplementedError(
-            'Case for platform "{}" is not implemented'.format(platform)
-        )
+        raise NotImplementedError(f'Case for platform "{platform}" is not implemented')
 
 
 def _get_upstream_task_label(platform, locale):
     if platform.startswith("win"):
         if locale == "en-US":
-            upstream_label = "repackage-signing-{platform}/opt".format(
-                platform=platform
-            )
+            upstream_label = f"repackage-signing-{platform}/opt"
         else:
-            upstream_label = "repackage-signing-l10n-{locale}-{platform}/opt".format(
-                locale=locale, platform=platform
-            )
+            upstream_label = f"repackage-signing-l10n-{locale}-{platform}/opt"
     elif platform.startswith("macos"):
         if locale == "en-US":
-            upstream_label = "repackage-{platform}/opt".format(platform=platform)
+            upstream_label = f"repackage-{platform}/opt"
         else:
-            upstream_label = "repackage-l10n-{locale}-{platform}/opt".format(
-                locale=locale, platform=platform
-            )
+            upstream_label = f"repackage-l10n-{locale}-{platform}/opt"
     else:
-        raise NotImplementedError(
-            'Case for platform "{}" is not implemented'.format(platform)
-        )
+        raise NotImplementedError(f'Case for platform "{platform}" is not implemented')
 
     return upstream_label
 
 
 def _get_upstream_artifact_path(artifact_file_name, locale):
-    return (
-        artifact_file_name
-        if locale == "en-US"
-        else "{}/{}".format(locale, artifact_file_name)
-    )
+    return artifact_file_name if locale == "en-US" else f"{locale}/{artifact_file_name}"
 
 
 def _build_attribution_config(task, task_platforms, attributions):
@@ -223,5 +182,5 @@ def _build_attribution_config(task, task_platforms, attributions):
         )
     else:
         raise NotImplementedError(
-            "Case for platforms {} is not implemented".format(task_platforms)
+            f"Case for platforms {task_platforms} is not implemented"
         )

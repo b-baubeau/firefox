@@ -7,7 +7,7 @@ import re
 
 def read_conf(conf_filename):
     # Can't read/write from a single StringIO, so make a new one for reading.
-    stream = open(conf_filename, "r")
+    stream = open(conf_filename)
 
     def parse_counters(stream):
         for line_num, full_line in enumerate(stream):
@@ -103,6 +103,7 @@ use.counter:
     expires: never
     send_in_pings:
       - use-counters
+      - metrics
 
   dedicated_workers_destroyed:
     type: counter
@@ -659,15 +660,15 @@ def metric_map(f, *inputs):
 #include "mozilla/dom/UseCounterMetrics.h"
 
 #include "mozilla/dom/WorkerPrivate.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/DomUseCounterMetrics.h"
 
 namespace mozilla::dom {
 
 const char* IncrementUseCounter(UseCounter aUseCounter, bool aIsPage) {
   static constexpr struct {
     const char* name;
-    glean::impl::CounterMetric doc_metric;
-    glean::impl::CounterMetric page_metric;
+    glean::impl::CounterMetric<> doc_metric;
+    glean::impl::CounterMetric<> page_metric;
   } kEntries[] = {
 """
     )
@@ -738,9 +739,9 @@ const char* IncrementUseCounter(UseCounter aUseCounter, bool aIsPage) {
 const char* IncrementWorkerUseCounter(UseCounterWorker aUseCounter, WorkerKind aKind) {
   static constexpr struct {
     const char* name;
-    glean::impl::CounterMetric dedicated_metric;
-    glean::impl::CounterMetric shared_metric;
-    glean::impl::CounterMetric service_metric;
+    glean::impl::CounterMetric<> dedicated_metric;
+    glean::impl::CounterMetric<> shared_metric;
+    glean::impl::CounterMetric<> service_metric;
   } kEntries[] = {
 """
     )

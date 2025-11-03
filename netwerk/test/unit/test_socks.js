@@ -43,7 +43,19 @@ function runScriptSubprocess(script, args) {
 
   var file = do_get_file(script);
   var proc = new Process(bin);
-  var procArgs = [file.path].concat(args);
+  var procArgs = [];
+
+  if (AppConstants.platform != "macosx") {
+    var grebind = ds.get("GreBinD", Ci.nsIFile);
+    if (!grebind.exists()) {
+      do_throw("Could not find binary dir");
+    }
+
+    procArgs.push("-g", grebind.path);
+  }
+
+  procArgs.push(file.path);
+  procArgs = procArgs.concat(args);
 
   proc.run(false, procArgs, procArgs.length);
 
@@ -280,7 +292,7 @@ SocksClient.prototype = {
       return;
     }
 
-    Assert.ok(nmethods >= 1);
+    Assert.greaterOrEqual(nmethods, 1);
     var methods = this.inbuf.slice(2, 2 + nmethods);
     Assert.ok(0 in methods);
 
@@ -407,7 +419,7 @@ SocksTestServer.prototype = {
     var test = this.pickTest(port_id);
 
     print("server: test finished", test.port);
-    Assert.ok(test != null);
+    Assert.notEqual(test, null);
     Assert.equal(test.expectedType || test.type, client.type);
     Assert.equal(test.port, port_id);
 

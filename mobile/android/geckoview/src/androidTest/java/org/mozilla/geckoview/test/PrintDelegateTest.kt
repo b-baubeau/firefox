@@ -7,12 +7,13 @@ package org.mozilla.geckoview.test
 import android.accessibilityservice.AccessibilityService
 import android.app.UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Color.rgb
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SCROLLED
+import androidx.core.graphics.get
+import androidx.core.graphics.scale
 import androidx.test.ext.junit.rules.ActivityScenarioRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.LargeTest
@@ -21,6 +22,7 @@ import org.hamcrest.CoreMatchers.containsString
 import org.junit.After
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
@@ -115,8 +117,8 @@ class PrintDelegateTest : BaseSessionTest() {
                 // Delaying the screenshot to give time for preview to load
                 Handler(Looper.getMainLooper()).postDelayed({
                     val bitmap = uiAutomation.takeScreenshot()
-                    val scaled = Bitmap.createScaledBitmap(bitmap, scaledWidth, scaledHeight, false)
-                    pixelResult.complete(scaled.getPixel(scaledWidth / 2, scaledHeight / 2))
+                    val scaled = bitmap.scale(scaledWidth, scaledHeight, filter = false)
+                    pixelResult.complete(scaled[scaledWidth / 2, scaledHeight / 2])
                 }, 1500)
             }
         }
@@ -131,6 +133,23 @@ class PrintDelegateTest : BaseSessionTest() {
             mainSession.loadTestPath(PRINT_CONTENT_CHANGE)
             mainSession.waitForPageStop()
             // Setting to the default delegate (test rules changed it)
+            mainSession.printDelegate = activity.view.printDelegate
+            mainSession.printPageContent()
+            val orange = rgb(255, 113, 57)
+            val centerPixel = printCenterPixelColor()
+            assertTrue(
+                "Android print opened and rendered.",
+                sessionRule.waitForResult(centerPixel) == orange,
+            )
+        }
+    }
+
+    @NullDelegate(Autofill.Delegate::class)
+    @Test
+    fun printFtFontRendered() {
+        activityRule.scenario.onActivity { activity ->
+            mainSession.loadTestPath(FT_FONT_HTML_PATH)
+            mainSession.waitForPageStop()
             mainSession.printDelegate = activity.view.printDelegate
             mainSession.printPageContent()
             val orange = rgb(255, 113, 57)
@@ -189,6 +208,7 @@ class PrintDelegateTest : BaseSessionTest() {
         }
     }
 
+    @Ignore("https://bugzilla.mozilla.org/show_bug.cgi?id=1988041")
     @NullDelegate(Autofill.Delegate::class)
     @Test
     fun basicWindowDotPrintTest() {
@@ -239,6 +259,7 @@ class PrintDelegateTest : BaseSessionTest() {
         }
     }
 
+    @Ignore("https://bugzilla.mozilla.org/show_bug.cgi?id=1988041")
     @NullDelegate(Autofill.Delegate::class)
     @Test
     fun staticContextWindowDotPrintTest() {
@@ -280,6 +301,7 @@ class PrintDelegateTest : BaseSessionTest() {
         }
     }
 
+    @Ignore("https://bugzilla.mozilla.org/show_bug.cgi?id=1988041")
     @NullDelegate(Autofill.Delegate::class)
     @Test
     fun contentIframeWindowDotPrintTest() {

@@ -21,20 +21,9 @@ ChromeUtils.defineESModuleGetters(lazy, {
 /**
  * Class used to create the provider.
  */
-class ProviderBookmarkKeywords extends UrlbarProvider {
+export class UrlbarProviderBookmarkKeywords extends UrlbarProvider {
   /**
-   * Returns the name of this provider.
-   *
-   * @returns {string} the name of this provider.
-   */
-  get name() {
-    return "BookmarkKeywords";
-  }
-
-  /**
-   * Returns the type of this provider.
-   *
-   * @returns {integer} one of the types from UrlbarUtils.PROVIDER_TYPE.*
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.HEURISTIC;
@@ -46,14 +35,13 @@ class ProviderBookmarkKeywords extends UrlbarProvider {
    * with this provider, to save on resources.
    *
    * @param {UrlbarQueryContext} queryContext The query context object
-   * @returns {boolean} Whether this provider should be invoked for the search.
    */
-  isActive(queryContext) {
+  async isActive(queryContext) {
     return (
       (!queryContext.restrictSource ||
         queryContext.restrictSource == UrlbarUtils.RESULT_SOURCE.BOOKMARKS) &&
       !queryContext.searchMode &&
-      queryContext.tokens.length
+      !!queryContext.tokens.length
     );
   }
 
@@ -113,5 +101,3 @@ class ProviderBookmarkKeywords extends UrlbarProvider {
     addCallback(this, result);
   }
 }
-
-export var UrlbarProviderBookmarkKeywords = new ProviderBookmarkKeywords();

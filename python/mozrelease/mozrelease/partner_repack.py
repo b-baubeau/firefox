@@ -1,7 +1,6 @@
 #!/usr/bin/env python
 # Documentation: https://firefox-source-docs.mozilla.org/taskcluster/partner-repacks.html
 
-import json
 import logging
 import os
 import re
@@ -16,6 +15,7 @@ from pathlib import Path
 from shutil import copy, copytree, move, rmtree, which
 from subprocess import Popen
 
+from mozfile import json
 from redo import retry
 
 logging.basicConfig(
@@ -272,7 +272,7 @@ def getUpstreamArtifacts(upstream_tasks, repack_stub_installer):
             else:
                 artifact_ids[name] = taskId
     log.debug(
-        "Found artifacts: %s" % json.dumps(artifact_ids, indent=4, sort_keys=True)
+        "Found artifacts: %s" % json.dumps(artifact_ids, indent=2, sort_keys=True)
     )
     return artifact_ids
 
@@ -300,7 +300,7 @@ def retrieveFile(url, file_path: Path):
             StrictFancyURLopener().retrieve,
             kwargs=dict(url=url, filename=str(file_path)),
         )
-    except IOError:
+    except OSError:
         log.error("Error downloading %s" % url, exc_info=True)
         success = False
         try:
@@ -326,7 +326,7 @@ def getBouncerProduct(partner, partner_distro):
     )
 
 
-class RepackBase(object):
+class RepackBase:
     def __init__(
         self,
         build: str,

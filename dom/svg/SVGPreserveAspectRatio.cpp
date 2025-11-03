@@ -6,10 +6,10 @@
 
 #include "SVGPreserveAspectRatio.h"
 
+#include "SVGAnimatedPreserveAspectRatio.h"
 #include "mozilla/dom/SVGPreserveAspectRatioBinding.h"
 #include "nsContentUtils.h"
 #include "nsWhitespaceTokenizer.h"
-#include "SVGAnimatedPreserveAspectRatio.h"
 
 using namespace mozilla::dom;
 using namespace mozilla::dom::SVGPreserveAspectRatio_Binding;
@@ -55,18 +55,14 @@ nsresult SVGPreserveAspectRatio::FromString(const nsAString& aString,
   }
   const nsAString& token = tokenizer.nextToken();
 
-  nsresult rv;
   SVGPreserveAspectRatio val;
 
-  rv = val.SetAlign(GetAlignForString(token));
-
-  if (NS_FAILED(rv)) {
+  if (!val.SetAlign(GetAlignForString(token))) {
     return NS_ERROR_DOM_SYNTAX_ERR;
   }
 
   if (tokenizer.hasMoreTokens()) {
-    rv = val.SetMeetOrSlice(GetMeetOrSliceForString(tokenizer.nextToken()));
-    if (NS_FAILED(rv)) {
+    if (!val.SetMeetOrSlice(GetMeetOrSliceForString(tokenizer.nextToken()))) {
       return NS_ERROR_DOM_SYNTAX_ERR;
     }
   } else {
@@ -116,12 +112,12 @@ uint16_t DOMSVGPreserveAspectRatio::Align() {
   return mVal->GetAnimValue().GetAlign();
 }
 
-void DOMSVGPreserveAspectRatio::SetAlign(uint16_t aAlign, ErrorResult& rv) {
+void DOMSVGPreserveAspectRatio::SetAlign(uint16_t aAlign, ErrorResult& aRv) {
   if (!mIsBaseValue) {
-    rv.Throw(NS_ERROR_DOM_NO_MODIFICATION_ALLOWED_ERR);
+    aRv.ThrowNoModificationAllowedError("Animated values cannot be set");
     return;
   }
-  rv = mVal->SetBaseAlign(aAlign, mSVGElement);
+  aRv = mVal->SetBaseAlign(aAlign, mSVGElement);
 }
 
 uint16_t DOMSVGPreserveAspectRatio::MeetOrSlice() {
@@ -134,12 +130,12 @@ uint16_t DOMSVGPreserveAspectRatio::MeetOrSlice() {
 }
 
 void DOMSVGPreserveAspectRatio::SetMeetOrSlice(uint16_t aMeetOrSlice,
-                                               ErrorResult& rv) {
+                                               ErrorResult& aRv) {
   if (!mIsBaseValue) {
-    rv.Throw(NS_ERROR_DOM_NO_MODIFICATION_ALLOWED_ERR);
+    aRv.ThrowNoModificationAllowedError("Animated values cannot be set");
     return;
   }
-  rv = mVal->SetBaseMeetOrSlice(aMeetOrSlice, mSVGElement);
+  aRv = mVal->SetBaseMeetOrSlice(aMeetOrSlice, mSVGElement);
 }
 
 }  // namespace mozilla

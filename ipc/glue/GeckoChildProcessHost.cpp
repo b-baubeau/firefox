@@ -15,7 +15,6 @@
 #include "chrome/common/process_watcher.h"
 #ifdef XP_DARWIN
 #  include <mach/mach_traps.h>
-#  include "SharedMemory.h"
 #  include "base/rand_util.h"
 #  include "chrome/common/mach_ipc_mac.h"
 #  include "mozilla/StaticPrefs_media.h"
@@ -39,8 +38,6 @@
 #  include "nsAppDirectoryServiceDefs.h"
 #endif
 
-#include <sys/stat.h>
-
 #include "ProtocolUtils.h"
 #include "mozilla/LinkedList.h"
 #include "mozilla/Logging.h"
@@ -52,8 +49,8 @@
 #include "mozilla/SharedThreadPool.h"
 #include "mozilla/StaticMutex.h"
 #include "mozilla/TaskQueue.h"
-#include "mozilla/glean/GleanMetrics.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/DomMetrics.h"
+#include "mozilla/glean/IpcMetrics.h"
 #include "mozilla/UniquePtrExtensions.h"
 #include "mozilla/ipc/IOThread.h"
 #include "mozilla/ipc/EnvironmentMap.h"
@@ -443,14 +440,7 @@ GeckoChildProcessHost::~GeckoChildProcessHost() {
 #endif
 
     if (mChildProcessHandle != 0) {
-      ProcessWatcher::EnsureProcessTerminated(
-          mChildProcessHandle
-#ifdef NS_FREE_PERMANENT_DATA
-          // If we're doing leak logging, shutdown can be slow.
-          ,
-          false  // don't "force"
-#endif
-      );
+      ProcessWatcher::EnsureProcessTerminated(mChildProcessHandle);
       mChildProcessHandle = 0;
     }
   }
@@ -499,6 +489,19 @@ void GeckoChildProcessHost::Destroy() {
 
   using Value = ProcessHandlePromise::ResolveOrRejectValue;
   mDestroying = true;
+
+  // Synchronously invoke `delete this` if we're already shutting the IO thread
+  // down to ensure we're cleaned up before the thread dies. This is safe as we
+  // can never resolve `mHandlePromise` after the IO thread goes away.
+  MessageLoop* loop = MessageLoop::current();
+  if (loop && MessageLoop::TYPE_IO == loop->type() &&
+      !loop->IsAcceptingTasks()) {
+    delete this;
+    return;
+  }
+
+  // If we're not in shutdown, do this async, as we may still be waiting for the
+  // child process PID from the launcher thread.
   whenReady->Then(XRE_GetAsyncIOEventTarget(), __func__,
                   [this](const Value&) { delete this; });
 }
@@ -612,10 +615,6 @@ void GeckoChildProcessHost::SetEnv(const char* aKey, const char* aValue) {
 
 bool GeckoChildProcessHost::PrepareLaunch(
     geckoargs::ChildProcessArgs& aExtraOpts) {
-  if (CrashReporter::GetEnabled()) {
-    CrashReporter::OOPInit();
-  }
-
 #if defined(XP_LINUX) && defined(MOZ_SANDBOX)
   if (!SandboxLaunch::Configure(mProcessType, mSandbox, aExtraOpts,
                                 mLaunchOptions.get())) {
@@ -807,10 +806,10 @@ bool GeckoChildProcessHost::AsyncLaunch(
                     << XRE_GeckoProcessTypeToString(mProcessType)
                     << " subprocess @" << aError.FunctionName()
                     << " (Error:" << aError.ErrorCode() << ")";
-                Telemetry::Accumulate(
-                    Telemetry::SUBPROCESS_LAUNCH_FAILURE,
-                    nsDependentCString(
-                        XRE_GeckoProcessTypeToString(mProcessType)));
+                glean::subprocess::launch_failure
+                    .Get(nsDependentCString(
+                        XRE_GeckoProcessTypeToString(mProcessType)))
+                    .Add(1);
                 nsCString telemetryKey = nsPrintfCString(
 #if defined(XP_WIN)
                     "%s,0x%lx,%s",
@@ -894,26 +893,21 @@ bool GeckoChildProcessHost::LaunchAndWaitForProcessHandle(
   return WaitForProcessHandle();
 }
 
-void GeckoChildProcessHost::InitializeChannel(
-    IPC::Channel::ChannelHandle&& aServerHandle) {
-  // Create the IPC channel which will be used for communication with this
-  // process.
-  mozilla::UniquePtr<IPC::Channel> channel = MakeUnique<IPC::Channel>(
-      std::move(aServerHandle), IPC::Channel::MODE_SERVER,
-      base::kInvalidProcessId);
-#if defined(XP_WIN)
-  channel->StartAcceptingHandles(IPC::Channel::MODE_SERVER);
-#elif defined(XP_DARWIN)
-  channel->StartAcceptingMachPorts(IPC::Channel::MODE_SERVER);
-#endif
-
+bool GeckoChildProcessHost::InitializeChannel(
+    IPC::Channel::ChannelHandle* aClientHandle) {
   mNodeController = NodeController::GetSingleton();
-  std::tie(mInitialPort, mNodeChannel) =
-      mNodeController->InviteChildProcess(std::move(channel), this);
+  if (!mNodeController->InviteChildProcess(this, aClientHandle, &mInitialPort,
+                                           getter_AddRefs(mNodeChannel))) {
+    return false;
+  }
+
+  MOZ_ASSERT(mInitialPort.IsValid());
+  MOZ_ASSERT(mNodeChannel);
 
   MonitorAutoLock lock(mMonitor);
   mProcessState = CHANNEL_INITIALIZED;
   lock.Notify();
+  return true;
 }
 
 void GeckoChildProcessHost::SetAlreadyDead() {
@@ -1121,17 +1115,26 @@ Result<Ok, LaunchError> BaseProcessLauncher::DoSetup() {
   geckoargs::sParentPid.Put(static_cast<uint64_t>(base::GetCurrentProcId()),
                             mChildArgs);
 
-  if (!CrashReporter::IsDummy() && CrashReporter::GetEnabled()) {
+  if (!CrashReporter::IsDummy() && CrashReporter::GetEnabled() &&
+      mProcessType != GeckoProcessType_ForkServer) {
 #if defined(MOZ_WIDGET_COCOA) || defined(XP_WIN)
     geckoargs::sCrashReporter.Put(CrashReporter::GetChildNotificationPipe(),
                                   mChildArgs);
-#elif defined(XP_UNIX)
+#elif defined(XP_UNIX) && !defined(XP_IOS)
     UniqueFileHandle childCrashFd = CrashReporter::GetChildNotificationPipe();
     if (!childCrashFd) {
       return Err(LaunchError("DuplicateFileHandle failed"));
     }
     geckoargs::sCrashReporter.Put(std::move(childCrashFd), mChildArgs);
-#endif
+#endif  // XP_UNIX && !XP_IOS
+
+    UniqueFileHandle crashHelperClientFd =
+        CrashReporter::RegisterChildIPCChannel();
+    if (crashHelperClientFd) {
+      geckoargs::sCrashHelper.Put(std::move(crashHelperClientFd), mChildArgs);
+    } else {
+      NS_WARNING("Could not create an IPC channel to the crash helper");
+    }
   }
 
   return Ok();
@@ -1310,6 +1313,15 @@ Result<Ok, LaunchError> PosixProcessLauncher::DoSetup() {
   mChildArgs.mArgs.push_back(mChildIDString);
 
   mChildArgs.mArgs.push_back(ChildProcessType());
+
+#  ifdef MOZ_ENABLE_FORKSERVER
+  // Any unexpected fds given to the fork server could be leaked into
+  // child processes if they aren't closed properly; this assertion is
+  // a reminder to deal with that.
+  MOZ_ASSERT(mProcessType != GeckoProcessType_ForkServer ||
+                 mChildArgs.mFiles.size() == 2,
+             "wrong number of FDs for the fork server");
+#  endif
 
 #  if !defined(MOZ_WIDGET_ANDROID)
   // Add any files which need to be transferred to fds_to_remap.
@@ -1526,11 +1538,6 @@ Result<Ok, LaunchError> WindowsProcessLauncher::DoSetup() {
   FilePath exePath;
   BinPathType pathType = GetPathToBinary(exePath, mProcessType);
 
-#  if defined(MOZ_SANDBOX) || defined(_ARM64_)
-  const bool isGMP = mProcessType == GeckoProcessType_GMPlugin;
-  const bool isWidevine = isGMP && Contains(mChildArgs, "gmp-widevinecdm");
-#  endif  // defined(MOZ_SANDBOX) || defined(_ARM64_)
-
   mCmdLine.emplace(exePath.ToWStringHack());
 
   if (pathType == BinPathType::Self) {
@@ -1574,14 +1581,17 @@ Result<Ok, LaunchError> WindowsProcessLauncher::DoSetup() {
       break;
     case GeckoProcessType_GMPlugin:
       if (!PR_GetEnv("MOZ_DISABLE_GMP_SANDBOX")) {
-        // The Widevine CDM on Windows can only load at USER_RESTRICTED,
-        // not at USER_LOCKDOWN. So look in the command line arguments
-        // to see if we're loading the path to the Widevine CDM, and if
-        // so use sandbox level USER_RESTRICTED instead of USER_LOCKDOWN.
-        auto level =
-            isWidevine ? SandboxBroker::Restricted : SandboxBroker::LockDown;
-        if (NS_WARN_IF(
-                !mResults.mSandboxBroker->SetSecurityLevelForGMPlugin(level))) {
+        auto gmpSandboxKind = GMPSandboxKind::Default;
+        if (Contains(mChildArgs, "gmp-widevinecdm")) {
+          gmpSandboxKind = GMPSandboxKind::Widevine;
+        } else if (Contains(mChildArgs, "gmp-clearkey")) {
+          gmpSandboxKind = GMPSandboxKind::Clearkey;
+        } else if (Contains(mChildArgs, "gmp-fake")) {
+          gmpSandboxKind = GMPSandboxKind::Fake;
+        }
+
+        if (NS_WARN_IF(!mResults.mSandboxBroker->SetSecurityLevelForGMPlugin(
+                gmpSandboxKind))) {
           return Err(LaunchError("SetSecurityLevelForGMPlugin"));
         }
         mUseSandbox = true;
@@ -1728,8 +1738,8 @@ RefPtr<ProcessLaunchPromise> BaseProcessLauncher::FinishLaunch() {
 
   MOZ_DIAGNOSTIC_ASSERT(mResults.mHandle);
 
-  Telemetry::AccumulateTimeDelta(Telemetry::CHILD_PROCESS_LAUNCH_MS,
-                                 mStartTimeStamp);
+  glean::process::child_launch.AccumulateRawDuration(TimeStamp::Now() -
+                                                     mStartTimeStamp);
 
   return ProcessLaunchPromise::CreateAndResolve(std::move(mResults), __func__);
 }
@@ -1875,14 +1885,27 @@ RefPtr<ProcessLaunchPromise> BaseProcessLauncher::Launch(
   // The ForkServer doesn't use IPC::Channel for communication, so we can skip
   // initializing it.
   if (mProcessType != GeckoProcessType_ForkServer) {
-    IPC::Channel::ChannelHandle serverHandle;
     IPC::Channel::ChannelHandle clientHandle;
-    if (!IPC::Channel::CreateRawPipe(&serverHandle, &clientHandle)) {
-      return ProcessLaunchPromise::CreateAndReject(LaunchError("CreateRawPipe"),
+    if (!aHost->InitializeChannel(&clientHandle)) {
+      return ProcessLaunchPromise::CreateAndReject(
+          LaunchError("InitializeChannel"), __func__);
+    }
+
+    if (auto* handle = std::get_if<UniqueFileHandle>(&clientHandle)) {
+      geckoargs::sIPCHandle.Put(std::move(*handle), mChildArgs);
+    }
+#ifdef XP_DARWIN
+    // NOTE: We don't support passing UniqueMachReceiveRight instances on the
+    // command line, so clientHandle must be a send right.
+    else if (auto* port = std::get_if<UniqueMachSendRight>(&clientHandle)) {
+      geckoargs::sIPCPort.Put(std::move(*port), mChildArgs);
+    }
+#endif
+    else {
+      MOZ_ASSERT_UNREACHABLE();
+      return ProcessLaunchPromise::CreateAndReject(LaunchError("BadPipeType"),
                                                    __func__);
     }
-    aHost->InitializeChannel(std::move(serverHandle));
-    geckoargs::sIPCHandle.Put(std::move(clientHandle), mChildArgs);
   }
 
   return InvokeAsync(mLaunchThread, this, __func__,

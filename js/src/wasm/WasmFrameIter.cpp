@@ -22,6 +22,7 @@
 #include "jit/shared/IonAssemblerBuffer.h"  // jit::BufferOffset
 #include "js/ColumnNumber.h"  // JS::WasmFunctionIndex, LimitedColumnNumberOneOrigin, JS::TaggedColumnNumberOneOrigin, JS::TaggedColumnNumberOneOrigin
 #include "vm/JitActivation.h"  // js::jit::JitActivation
+#include "vm/JSAtomState.h"
 #include "vm/JSContext.h"
 #include "wasm/WasmBuiltinModuleGenerated.h"
 #include "wasm/WasmDebugFrame.h"
@@ -53,7 +54,7 @@ static const Instance* ExtractCalleeInstanceFromFrameWithInstances(
       FrameWithInstances::calleeInstanceOffset());
 }
 
-static uint32_t FuncIndexForLineOrBytecode(const CodeMetadata& codeMeta,
+static uint32_t FuncIndexForLineOrBytecode(const Code& code,
                                            uint32_t lineOrBytecode,
                                            const CodeRange& codeRange) {
   // If this is asm.js, then this is a line number and we also will not be
@@ -61,11 +62,12 @@ static uint32_t FuncIndexForLineOrBytecode(const CodeMetadata& codeMeta,
   //
   // Or else if there is no bytecode offset in the call site, then this must be
   // something internal we've generated and no inlining should be involved.
-  if (codeMeta.isAsmJS() || lineOrBytecode == CallSite::NO_LINE_OR_BYTECODE) {
+  if (code.codeMeta().isAsmJS() ||
+      lineOrBytecode == CallSite::NO_LINE_OR_BYTECODE) {
     // Fall back to the physical function index of the code range.
     return codeRange.funcIndex();
   }
-  return codeMeta.findFuncIndex(lineOrBytecode);
+  return code.codeTailMeta().findFuncIndex(lineOrBytecode);
 }
 
 /*****************************************************************************/
@@ -90,15 +92,10 @@ WasmFrameIter::WasmFrameIter(JitActivation* activation, wasm::Frame* fp)
     MOZ_ASSERT(code_ == LookupCode(unwoundPC));
 
     const CodeRange* codeRange = code_->lookupFuncRange(unwoundPC);
-    lineOrBytecode_ = trapData.trapSiteDesc.bytecodeOffset.offset();
-    funcIndex_ = FuncIndexForLineOrBytecode(code_->codeMeta(), lineOrBytecode_,
-                                            *codeRange);
-    if (trapData.trapSiteDesc.inlinedCallerOffsets) {
-      inlinedCallerOffsets_ =
-          trapData.trapSiteDesc.inlinedCallerOffsets->span();
-    } else {
-      inlinedCallerOffsets_ = BytecodeOffsetSpan();
-    }
+    lineOrBytecode_ = trapData.trapSite.bytecodeOffset.offset();
+    funcIndex_ =
+        FuncIndexForLineOrBytecode(*code_, lineOrBytecode_, *codeRange);
+    inlinedCallerOffsets_ = trapData.trapSite.inlinedCallerOffsetsSpan();
     failedUnwindSignatureMismatch_ = trapData.failedUnwindSignatureMismatch;
 
     // The debugEnabled() relies on valid value of resumePCinCurrentFrame_
@@ -151,9 +148,9 @@ WasmFrameIter::WasmFrameIter(FrameWithInstances* fp, void* returnAddress)
 
   MOZ_ASSERT(code_ == &instance_->code());
   lineOrBytecode_ = site.lineOrBytecode();
-  funcIndex_ = FuncIndexForLineOrBytecode(code_->codeMeta(),
-                                          site.lineOrBytecode(), *codeRange);
-  inlinedCallerOffsets_ = site.inlinedCallerOffsets();
+  funcIndex_ =
+      FuncIndexForLineOrBytecode(*code_, site.lineOrBytecode(), *codeRange);
+  inlinedCallerOffsets_ = site.inlinedCallerOffsetsSpan();
 
   MOZ_ASSERT(!done());
 }
@@ -205,7 +202,7 @@ void WasmFrameIter::popFrame() {
   // If we're visiting inlined frames, see if this frame was inlined.
   if (enableInlinedFrames_ && inlinedCallerOffsets_.size() > 0) {
     // We do not support inlining and debugging
-    MOZ_ASSERT(!code_->codeMeta().debugEnabled);
+    MOZ_ASSERT(!code_->debugEnabled());
 
     // The inlined callee offsets are ordered so that our immediate caller is
     // the last offset.
@@ -218,7 +215,7 @@ void WasmFrameIter::popFrame() {
     lineOrBytecode_ = last->offset();
     inlinedCallerOffsets_ = BytecodeOffsetSpan(first, last);
     MOZ_ASSERT(lineOrBytecode_ != CallSite::NO_LINE_OR_BYTECODE);
-    funcIndex_ = code_->codeMeta().findFuncIndex(lineOrBytecode_);
+    funcIndex_ = code_->codeTailMeta().findFuncIndex(lineOrBytecode_);
     // An inlined frame will never do a stack switch, nor fail a signature
     // mismatch.
     currentFrameStackSwitched_ = false;
@@ -349,9 +346,9 @@ void WasmFrameIter::popFrame() {
   MOZ_ASSERT(code_ == &instance_->code());
 
   lineOrBytecode_ = site.lineOrBytecode();
-  funcIndex_ = FuncIndexForLineOrBytecode(code_->codeMeta(),
-                                          site.lineOrBytecode(), *codeRange);
-  inlinedCallerOffsets_ = site.inlinedCallerOffsets();
+  funcIndex_ =
+      FuncIndexForLineOrBytecode(*code_, site.lineOrBytecode(), *codeRange);
+  inlinedCallerOffsets_ = site.inlinedCallerOffsetsSpan();
   failedUnwindSignatureMismatch_ = false;
 
   MOZ_ASSERT(!done());
@@ -360,7 +357,7 @@ void WasmFrameIter::popFrame() {
 bool WasmFrameIter::hasSourceInfo() const {
   // Source information is not available unless you're visiting inline frames,
   // or you're debugging and therefore no inlining is happening.
-  return enableInlinedFrames_ || code_->codeMeta().debugEnabled;
+  return enableInlinedFrames_ || code_->debugEnabled();
 }
 
 const char* WasmFrameIter::filename() const {
@@ -438,7 +435,7 @@ bool WasmFrameIter::debugEnabled() const {
   // Metadata::debugEnabled is only set if debugging is actually enabled (both
   // requested, and available via baseline compilation), and Tier::Debug code
   // will be available.
-  if (!code_->codeMeta().debugEnabled) {
+  if (!code_->debugEnabled()) {
     return false;
   }
 
@@ -507,19 +504,19 @@ static const unsigned PushedRetAddr = 8;
 static const unsigned PushedFP = 16;
 static const unsigned SetFP = 20;
 static const unsigned PoppedFP = 4;
-static const unsigned PoppedFPJitEntry = 0;
+static const unsigned PoppedFPJitEntry = 8;
 #elif defined(JS_CODEGEN_LOONG64)
 static const unsigned PushedRetAddr = 8;
 static const unsigned PushedFP = 16;
 static const unsigned SetFP = 20;
 static const unsigned PoppedFP = 4;
-static const unsigned PoppedFPJitEntry = 0;
+static const unsigned PoppedFPJitEntry = 8;
 #elif defined(JS_CODEGEN_RISCV64)
 static const unsigned PushedRetAddr = 8;
 static const unsigned PushedFP = 16;
 static const unsigned SetFP = 20;
 static const unsigned PoppedFP = 4;
-static const unsigned PoppedFPJitEntry = 0;
+static const unsigned PoppedFPJitEntry = 8;
 #elif defined(JS_CODEGEN_NONE) || defined(JS_CODEGEN_WASM32)
 // Synthetic values to satisfy asserts and avoid compiler warnings.
 static const unsigned PushedRetAddr = 0;
@@ -682,12 +679,12 @@ static void GenerateCallableEpilogue(MacroAssembler& masm, unsigned framePushed,
 
 #elif defined(JS_CODEGEN_LOONG64)
 
+  masm.loadPtr(Address(StackPointer, Frame::returnAddressOffset()), ra);
   masm.loadPtr(Address(StackPointer, Frame::callerFPOffset()), FramePointer);
   poppedFP = masm.currentOffset();
-  masm.loadPtr(Address(StackPointer, Frame::returnAddressOffset()), ra);
 
-  *ret = masm.currentOffset();
   masm.addToStackPtr(Imm32(sizeof(Frame)));
+  *ret = masm.currentOffset();
   masm.as_jirl(zero, ra, BOffImm16(0));
 
 #elif defined(JS_CODEGEN_RISCV64)
@@ -1105,8 +1102,7 @@ void wasm::GenerateJitEntryEpilogue(MacroAssembler& masm,
   masm.pop(FramePointer);
   poppedFP = masm.currentOffset();
 
-  offsets->ret = masm.currentOffset();
-  masm.ret();
+  offsets->ret = masm.ret().getOffset();
 #endif
   MOZ_ASSERT_IF(!masm.oom(), PoppedFPJitEntry == offsets->ret - poppedFP);
 }
@@ -1117,6 +1113,7 @@ void wasm::GenerateJitEntryEpilogue(MacroAssembler& masm,
 ProfilingFrameIterator::ProfilingFrameIterator()
     : code_(nullptr),
       codeRange_(nullptr),
+      category_(Category::Other),
       callerFP_(nullptr),
       callerPC_(nullptr),
       stackAddress_(nullptr),
@@ -1128,6 +1125,7 @@ ProfilingFrameIterator::ProfilingFrameIterator()
 ProfilingFrameIterator::ProfilingFrameIterator(const JitActivation& activation)
     : code_(nullptr),
       codeRange_(nullptr),
+      category_(Category::Other),
       callerFP_(nullptr),
       callerPC_(nullptr),
       stackAddress_(nullptr),
@@ -1139,6 +1137,7 @@ ProfilingFrameIterator::ProfilingFrameIterator(const JitActivation& activation)
 ProfilingFrameIterator::ProfilingFrameIterator(const Frame* fp)
     : code_(nullptr),
       codeRange_(nullptr),
+      category_(Category::Other),
       callerFP_(nullptr),
       callerPC_(nullptr),
       stackAddress_(nullptr),
@@ -1180,7 +1179,16 @@ void ProfilingFrameIterator::initFromExitFP(const Frame* fp) {
   MOZ_ASSERT(fp);
   stackAddress_ = (void*)fp;
   endStackAddress_ = stackAddress_;
-  code_ = LookupCode(fp->returnAddress(), &codeRange_);
+  const CodeBlock* codeBlock =
+      LookupCodeBlock(fp->returnAddress(), &codeRange_);
+
+  if (!codeBlock) {
+    category_ = Category::Other;
+    code_ = nullptr;
+  } else {
+    code_ = codeBlock->code;
+    category_ = categoryFromCodeBlock(codeBlock->kind);
+  }
 
   if (!code_) {
     // This is a direct call from the JIT, the caller FP is pointing to the JIT
@@ -1328,7 +1336,7 @@ bool js::wasm::StartUnwinding(const RegisterState& registers,
   const CodeBlock* codeBlock = LookupCodeBlock(pc, &codeRange);
   if (codeBlock) {
     code = codeBlock->code;
-    codeBase = codeBlock->segment->base();
+    codeBase = codeBlock->base();
     MOZ_ASSERT(codeRange);
   } else if (!LookupBuiltinThunk(pc, &codeRange, &codeBase)) {
     return false;
@@ -1485,16 +1493,6 @@ bool js::wasm::StartUnwinding(const RegisterState& registers,
         fixedPC = Frame::fromUntaggedWasmExitFP(sp)->returnAddress();
         fixedFP = fp;
         AssertMatchesCallSite(fixedPC, fixedFP);
-#elif defined(JS_CODEGEN_LOONG64)
-      } else if (offsetInCode >= codeRange->ret() - PoppedFP &&
-                 offsetInCode <= codeRange->ret()) {
-        // The fixedFP field of the Frame has been loaded into fp.
-        // The ra might also be loaded, but the Frame structure is still on
-        // stack, so we can acess the ra from there.
-        MOZ_ASSERT(*sp == fp);
-        fixedPC = Frame::fromUntaggedWasmExitFP(sp)->returnAddress();
-        fixedFP = fp;
-        AssertMatchesCallSite(fixedPC, fixedFP);
 #elif defined(JS_CODEGEN_RISCV64)
       } else if (offsetInCode >= codeRange->ret() - PoppedFP &&
                  offsetInCode <= codeRange->ret()) {
@@ -1505,7 +1503,7 @@ bool js::wasm::StartUnwinding(const RegisterState& registers,
         fixedPC = Frame::fromUntaggedWasmExitFP(sp)->returnAddress();
         fixedFP = fp;
         AssertMatchesCallSite(fixedPC, fixedFP);
-#elif defined(JS_CODEGEN_ARM64)
+#elif defined(JS_CODEGEN_ARM64) || defined(JS_CODEGEN_LOONG64)
         // The stack pointer does not move until all values have
         // been restored so several cases can be coalesced here.
       } else if (offsetInCode >= codeRange->ret() - PoppedFP &&
@@ -1632,6 +1630,7 @@ ProfilingFrameIterator::ProfilingFrameIterator(const JitActivation& activation,
                                                const RegisterState& state)
     : code_(nullptr),
       codeRange_(nullptr),
+      category_(Category::Other),
       callerFP_(nullptr),
       callerPC_(nullptr),
       stackAddress_(nullptr),
@@ -1667,6 +1666,12 @@ ProfilingFrameIterator::ProfilingFrameIterator(const JitActivation& activation,
   codeRange_ = unwindState.codeRange;
   stackAddress_ = state.sp;
   endStackAddress_ = state.sp;
+
+  // Initialize the category if it's not already done.
+  if (const CodeBlock* codeBlock = LookupCodeBlock(callerPC_)) {
+    category_ = categoryFromCodeBlock(codeBlock->kind);
+  }
+
   MOZ_ASSERT(!done());
 }
 
@@ -1675,6 +1680,11 @@ void ProfilingFrameIterator::operator++() {
   MOZ_ASSERT(!unwoundJitCallerFP_);
 
   if (!exitReason_.isNone()) {
+    if (const CodeBlock* codeBlock = LookupCodeBlock(callerPC_)) {
+      category_ = categoryFromCodeBlock(codeBlock->kind);
+    } else {
+      category_ = Category::Other;
+    }
     exitReason_ = ExitReason::None();
     MOZ_ASSERT(codeRange_);
     MOZ_ASSERT(!done());
@@ -1682,12 +1692,14 @@ void ProfilingFrameIterator::operator++() {
   }
 
   if (codeRange_->isInterpEntry()) {
+    category_ = Category::Other;
     codeRange_ = nullptr;
     MOZ_ASSERT(done());
     return;
   }
 
   if (codeRange_->isJitEntry()) {
+    category_ = Category::Other;
     MOZ_ASSERT(callerFP_);
     unwoundJitCallerFP_ = callerFP_;
     callerPC_ = nullptr;
@@ -1699,9 +1711,11 @@ void ProfilingFrameIterator::operator++() {
 
   MOZ_RELEASE_ASSERT(callerPC_);
 
-  code_ = LookupCode(callerPC_, &codeRange_);
+  const CodeBlock* codeBlock = LookupCodeBlock(callerPC_, &codeRange_);
+  code_ = codeBlock ? codeBlock->code : nullptr;
 
   if (!code_) {
+    category_ = Category::Other;
     // The parent frame is an inlined wasm call, callerFP_ points to the fake
     // exit frame.
     MOZ_ASSERT(!codeRange_);
@@ -1714,6 +1728,7 @@ void ProfilingFrameIterator::operator++() {
   MOZ_ASSERT(codeRange_);
 
   if (codeRange_->isInterpEntry()) {
+    category_ = Category::Other;
     callerPC_ = nullptr;
     callerFP_ = nullptr;
     MOZ_ASSERT(!done());
@@ -1721,6 +1736,7 @@ void ProfilingFrameIterator::operator++() {
   }
 
   if (codeRange_->isJitEntry()) {
+    category_ = Category::Other;
     MOZ_ASSERT(!done());
     return;
   }
@@ -1728,6 +1744,8 @@ void ProfilingFrameIterator::operator++() {
   MOZ_ASSERT(code_ == &GetNearestEffectiveInstance(
                            Frame::fromUntaggedWasmExitFP(callerFP_))
                            ->code());
+
+  category_ = categoryFromCodeBlock(codeBlock->kind);
 
   switch (codeRange_->kind()) {
     case CodeRange::Function:
@@ -1921,9 +1939,9 @@ static const char* ThunkedNativeToDescription(SymbolicAddress func) {
       return "call to native table.size function";
     case SymbolicAddress::RefFunc:
       return "call to native ref.func function";
-    case SymbolicAddress::PostBarrier:
-    case SymbolicAddress::PostBarrierPrecise:
-    case SymbolicAddress::PostBarrierPreciseWithOffset:
+    case SymbolicAddress::PostBarrierEdge:
+    case SymbolicAddress::PostBarrierEdgePrecise:
+    case SymbolicAddress::PostBarrierWholeCell:
       return "call to native GC postbarrier (in wasm)";
     case SymbolicAddress::ExceptionNew:
       return "call to native exception new (in wasm)";
@@ -2041,14 +2059,6 @@ const char* ProfilingFrameIterator::label() const {
 }
 
 ProfilingFrameIterator::Category ProfilingFrameIterator::category() const {
-  if (!exitReason_.isFixed() || !exitReason_.isNone() ||
-      !codeRange_->isFunction()) {
-    return Category::Other;
-  }
-
-  Tier tier;
-  if (!code_->lookupFunctionTier(codeRange_, &tier)) {
-    return Category::Other;
-  }
-  return tier == Tier::Optimized ? Category::Ion : Category::Baseline;
+  MOZ_ASSERT(!done());
+  return category_;
 }

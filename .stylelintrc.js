@@ -8,6 +8,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const rollouts = require("./stylelint-rollouts.config");
 
 function readFile(filePath) {
   return fs
@@ -52,6 +53,7 @@ module.exports = {
         ignoreFunctions: [
           "light-dark" /* Used for color-scheme dependent colors */,
           "add" /* Used in mathml.css */,
+          "-moz-symbolic-icon" /* Used for GTK icons */,
         ],
       },
     ],
@@ -268,9 +270,11 @@ module.exports = {
       },
     ],
     "stylelint-plugin-mozilla/no-base-design-tokens": true,
+    "stylelint-plugin-mozilla/use-border-radius-tokens": true,
   },
 
   overrides: [
+    ...rollouts,
     {
       files: "*.scss",
       customSyntax: "postcss-scss",
@@ -280,7 +284,7 @@ module.exports = {
       files: [
         "browser/components/aboutwelcome/**",
         "browser/components/asrouter/**",
-        "browser/components/newtab/**",
+        "browser/extensions/newtab/**",
       ],
       customSyntax: "postcss-scss",
       extends: "stylelint-config-standard-scss",
@@ -347,6 +351,61 @@ module.exports = {
         "selector-no-vendor-prefix": null,
         "value-keyword-case": null,
         "value-no-vendor-prefix": null,
+      },
+    },
+    {
+      files: ["browser/extensions/newtab/**"],
+      rules: {
+        "declaration-property-value-disallowed-list": [
+          {
+            "font-size": [
+              "/^[0-9.]+(px|em|rem|%)$/",
+              "/^[0-9.]+$/",
+              "/^(small|medium|large|x-large|xx-large)$/",
+            ],
+            "border-radius": [
+              "/^[0-9.]+(px|em|rem|%)$/",
+              "/^(small|medium|large|x-large|xx-large)$/",
+            ],
+            // Validate to only allow variables and global values
+            "font-weight": [
+              "/^(?!var\\(|inherit$|initial$|unset$|revert$|revert-layer$).+$/",
+            ],
+            [/^(margin|padding|inset|gap|row-gap|column-gap|grid-row-gap|grid-column-gap|top|right|bottom|left)($|-)/]:
+              ["/[0-9.]+(px|em|rem)|\\$/"],
+          },
+          {
+            message:
+              "Avoid literal values. Use variables (e.g. var(--font-size-small)) or inherit/unset/etc.",
+          },
+        ],
+      },
+    },
+    {
+      name: "design-token-rules-off",
+      files: [
+        // CSS files under browser/components/extensions are not using design tokens
+        "browser/components/extensions/**",
+        // Webcompat interventions are not expected to use design tokens
+        // They are intended to override existing styles for specific extension
+        "browser/extensions/webcompat/injections/css/**",
+        // Most of devtools does not use design tokens, so turn the appropriate rules off for devtools.
+        // Stylelint does not support negating the file glob within an overrides section,
+        // so these rules get re-enabled for some devtools files in the section below
+        "devtools/**",
+      ],
+      rules: {
+        "stylelint-plugin-mozilla/use-border-radius-tokens": false,
+      },
+    },
+    {
+      name: "design-token-rules-on",
+      files: [
+        // Enable design token related rules only on the parts of devtools that can use them
+        "devtools/client/aboutdebugging/src/**",
+      ],
+      rules: {
+        "stylelint-plugin-mozilla/use-border-radius-tokens": true,
       },
     },
   ],

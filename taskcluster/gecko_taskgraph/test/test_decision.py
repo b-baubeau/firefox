@@ -3,7 +3,6 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 
-import json
 import os
 import shutil
 import tempfile
@@ -11,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 from mozunit import MockedOpen, main
+from taskgraph.util import json
 from taskgraph.util.yaml import load_yaml
 
 from gecko_taskgraph import decision
@@ -71,6 +71,7 @@ def test_write_artifact_yml():
         decision.ARTIFACTS_DIR = "artifacts"
 
 
+@patch("gecko_taskgraph.decision.get_hg_revision_info")
 @patch("gecko_taskgraph.decision.get_hg_revision_branch")
 @patch("gecko_taskgraph.decision.get_hg_commit_message")
 @patch("gecko_taskgraph.decision._determine_more_accurate_base_rev")
@@ -89,8 +90,8 @@ def test_write_artifact_yml():
                 "hg_branch": "default",
                 "moz_build_date": "20170825200511",
                 "try_mode": None,
-                "try_options": None,
                 "try_task_config": {},
+                "head_git_rev": "bcde",
             },
             id="simple_options",
         ),
@@ -108,29 +109,9 @@ def test_write_artifact_yml():
             "try: -b do -t all --artifact",
             None,
             {
-                "try_mode": "try_option_syntax",
-                "try_options": {
-                    "build_types": "do",
-                    "include_nightly": False,
-                    "interactive": False,
-                    "jobs": None,
-                    "no_retry": False,
-                    "notifications": None,
-                    "platforms": "all",
-                    "raptor": "none",
-                    "raptor_trigger_tests": 1,
-                    "tag": None,
-                    "talos": "all",
-                    "talos_trigger_tests": 1,
-                    "taskcluster_worker": False,
-                    "trigger_tests": 1,
-                    "unittests": "all",
-                },
-                "try_task_config": {
-                    "gecko-profile": False,
-                    "use-artifact-builds": True,
-                    "env": {},
-                },
+                "try_mode": None,
+                "try_task_config": {},
+                "head_git_rev": "bcde",
             },
             id="try_options",
         ),
@@ -142,8 +123,8 @@ def test_write_artifact_yml():
             {"tasks": ["a", "b"]},
             {
                 "try_mode": "try_task_config",
-                "try_options": None,
                 "try_task_config": {"tasks": ["a", "b"]},
+                "head_git_rev": "bcde",
             },
             id="try_task_config",
         ),
@@ -154,12 +135,14 @@ def test_get_decision_parameters(
     mock_determine_more_accurate_base_rev,
     mock_get_hg_commit_message,
     mock_get_hg_revision_branch,
+    mock_get_hg_revision_info,
     options,
     extra_options,
     commit_msg,
     ttc,
     expected,
 ):
+    mock_get_hg_revision_info.return_value = "bcde"
     mock_get_hg_revision_branch.return_value = "default"
     mock_get_hg_commit_message.return_value = commit_msg or "commit message"
     mock_determine_more_accurate_base_rev.return_value = "baserev"

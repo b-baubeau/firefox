@@ -19,13 +19,11 @@ task-defaults:
     aab-artifact-template:
         type: file
         name: 'public/build/target.aab'
-        path: '/builds/worker/checkouts/gecko/mobile/android/{source_project_name}/app/build/outputs/bundle/{variant_name}/app-{gradle_build}-{gradle_build_type}.aab'
+        path: '/builds/worker/workspace/obj-build/gradle/build/mobile/android/{source_project_name}/app/outputs/bundle/{variant_name}/app-{gradle_build}-{gradle_build_type}.aab'
     attributes:
         build_platform: android
     run:
         gradle-package-command: bundle
-        gradle-extra-options:
-            - -Paab
 
 tasks:
     focus-debug:
@@ -125,8 +123,7 @@ tasks:
             baseline-profile: generate-baseline-profile-firebase-fenix
         fetches:
             baseline-profile:
-                - artifact: baseline-prof.txt
-                  extract: false
+                - artifact: baselineProfile.tar.zst
                   dest: baselineProfiles
         description: 'Fenix release AAB build from source code'
         include-shippable-secrets: true
@@ -169,8 +166,7 @@ tasks:
             baseline-profile: generate-baseline-profile-firebase-fenix
         fetches:
             baseline-profile:
-                - artifact: baseline-prof.txt
-                  extract: false
+                - artifact: baselineProfile.tar.zst
                   dest: baselineProfiles
         description: 'Fenix nightly AAB build from source code'
         include-shippable-secrets: true
@@ -217,8 +213,7 @@ tasks:
             baseline-profile: generate-baseline-profile-firebase-fenix
         fetches:
             baseline-profile:
-                - artifact: baseline-prof.txt
-                  extract: false
+                - artifact: baselineProfile.tar.zst
                   dest: baselineProfiles
         description: 'Fenix beta AAB build from source code'
         include-shippable-secrets: true

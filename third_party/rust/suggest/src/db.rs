@@ -7,29 +7,28 @@ use std::{cell::OnceCell, path::Path, sync::Arc};
 
 use interrupt_support::{SqlInterruptHandle, SqlInterruptScope};
 use parking_lot::{Mutex, MutexGuard};
-use remote_settings::RemoteSettingsResponse;
 use rusqlite::{
     named_params,
     types::{FromSql, ToSql},
-    Connection, OpenFlags, OptionalExtension,
+    Connection,
 };
-use sql_support::{open_database::open_database_with_flags, repeat_sql_vars, ConnExt};
+use sql_support::{open_database, repeat_sql_vars, ConnExt};
 
 use crate::{
     config::{SuggestGlobalConfig, SuggestProviderConfig},
     error::RusqliteResultExt,
     fakespot,
     geoname::GeonameCache,
-    pocket::{split_keyword, KeywordConfidence},
-    provider::SuggestionProvider,
+    provider::{AmpMatchingStrategy, SuggestionProvider},
+    query::{full_keywords_to_fts_content, FtsQuery},
     rs::{
-        DownloadedAmoSuggestion, DownloadedAmpSuggestion, DownloadedAmpWikipediaSuggestion,
-        DownloadedExposureSuggestion, DownloadedFakespotSuggestion, DownloadedMdnSuggestion,
-        DownloadedPocketSuggestion, DownloadedWikipediaSuggestion, Record, SuggestRecordId,
+        DownloadedAmoSuggestion, DownloadedAmpSuggestion, DownloadedDynamicRecord,
+        DownloadedDynamicSuggestion, DownloadedFakespotSuggestion, DownloadedMdnSuggestion,
+        DownloadedWikipediaSuggestion, Record, SuggestRecordId, SuggestRecordType,
     },
     schema::{clear_database, SuggestConnectionInitializer},
-    suggestion::{cook_raw_suggestion_url, AmpSuggestionType, Suggestion},
-    util::full_keyword,
+    suggestion::{cook_raw_suggestion_url, FtsMatchInfo, Suggestion},
+    util::{full_keyword, i18n_transform, split_keyword},
     weather::WeatherCache,
     Result, SuggestionQuery,
 };
@@ -50,24 +49,6 @@ pub const DEFAULT_SUGGESTION_SCORE: f64 = 0.2;
 pub(crate) enum ConnectionType {
     ReadOnly,
     ReadWrite,
-}
-
-impl From<ConnectionType> for OpenFlags {
-    fn from(type_: ConnectionType) -> Self {
-        match type_ {
-            ConnectionType::ReadOnly => {
-                OpenFlags::SQLITE_OPEN_URI
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                    | OpenFlags::SQLITE_OPEN_READ_ONLY
-            }
-            ConnectionType::ReadWrite => {
-                OpenFlags::SQLITE_OPEN_URI
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                    | OpenFlags::SQLITE_OPEN_CREATE
-                    | OpenFlags::SQLITE_OPEN_READ_WRITE
-            }
-        }
-    }
 }
 
 #[derive(Default, Clone)]
@@ -97,9 +78,12 @@ impl SuggestDb {
         extensions_to_load: &[Sqlite3Extension],
         type_: ConnectionType,
     ) -> Result<Self> {
-        let conn = open_database_with_flags(
+        let conn = open_database::open_database_with_flags(
             path,
-            type_.into(),
+            match type_ {
+                ConnectionType::ReadWrite => open_database::read_write_flags(),
+                ConnectionType::ReadOnly => open_database::read_only_flags(),
+            },
             &SuggestConnectionInitializer::new(extensions_to_load),
         )?;
         Ok(Self::with_connection(conn))
@@ -216,52 +200,6 @@ impl<'a> SuggestDao<'a> {
     //
     //  These methods implement CRUD operations
 
-    pub fn read_cached_rs_data(&self, collection: &str) -> Option<RemoteSettingsResponse> {
-        match self.try_read_cached_rs_data(collection) {
-            Ok(result) => result,
-            Err(e) => {
-                // Return None on failure . If the cached data is corrupted, maybe because the
-                // RemoteSettingsResponse schema changed, then we want to just continue on.  This also matches
-                // the proposed API from #6328, so it should be easier to adapt this code once
-                // that's merged.
-                error_support::report_error!("suggest-rs-cache-read", "{e}");
-                None
-            }
-        }
-    }
-
-    pub fn write_cached_rs_data(&mut self, collection: &str, data: &RemoteSettingsResponse) {
-        if let Err(e) = self.try_write_cached_rs_data(collection, data) {
-            // Return None on failure for the same reason as in [Self::read_cached_rs_data]
-            error_support::report_error!("suggest-rs-cache-write", "{e}");
-        }
-    }
-
-    fn try_read_cached_rs_data(&self, collection: &str) -> Result<Option<RemoteSettingsResponse>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT data FROM rs_cache WHERE collection = ?")?;
-        let data = stmt
-            .query_row((collection,), |row| row.get::<_, Vec<u8>>(0))
-            .optional()?;
-        match data {
-            Some(data) => Ok(Some(rmp_serde::decode::from_slice(data.as_slice())?)),
-            None => Ok(None),
-        }
-    }
-
-    fn try_write_cached_rs_data(
-        &mut self,
-        collection: &str,
-        data: &RemoteSettingsResponse,
-    ) -> Result<()> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("INSERT OR REPLACE INTO rs_cache(collection, data) VALUES(?, ?)")?;
-        stmt.execute((collection, rmp_serde::encode::to_vec(data)?))?;
-        Ok(())
-    }
-
     pub fn get_ingested_records(&self) -> Result<Vec<IngestedRecord>> {
         let mut stmt = self
             .conn
@@ -312,46 +250,74 @@ impl<'a> SuggestDao<'a> {
     pub fn suggestions_table_empty(&self) -> Result<bool> {
         Ok(self
             .conn
-            .query_one::<bool>("SELECT NOT EXISTS (SELECT 1 FROM suggestions)")?)
+            .conn_ext_query_one::<bool>("SELECT NOT EXISTS (SELECT 1 FROM suggestions)")?)
     }
 
     /// Fetches Suggestions of type Amp provider that match the given query
-    pub fn fetch_amp_suggestions(
+    pub fn fetch_amp_suggestions(&self, query: &SuggestionQuery) -> Result<Vec<Suggestion>> {
+        let strategy = query
+            .provider_constraints
+            .as_ref()
+            .and_then(|c| c.amp_alternative_matching.as_ref());
+        match strategy {
+            None => self.fetch_amp_suggestions_using_keywords(query, true),
+            Some(AmpMatchingStrategy::NoKeywordExpansion) => {
+                self.fetch_amp_suggestions_using_keywords(query, false)
+            }
+            Some(AmpMatchingStrategy::FtsAgainstFullKeywords) => {
+                self.fetch_amp_suggestions_using_fts(query, "full_keywords")
+            }
+            Some(AmpMatchingStrategy::FtsAgainstTitle) => {
+                self.fetch_amp_suggestions_using_fts(query, "title")
+            }
+        }
+    }
+
+    pub fn fetch_amp_suggestions_using_keywords(
         &self,
         query: &SuggestionQuery,
-        suggestion_type: AmpSuggestionType,
+        allow_keyword_expansion: bool,
     ) -> Result<Vec<Suggestion>> {
         let keyword_lowercased = &query.keyword.to_lowercase();
-        let provider = match suggestion_type {
-            AmpSuggestionType::Mobile => SuggestionProvider::AmpMobile,
-            AmpSuggestionType::Desktop => SuggestionProvider::Amp,
+        let where_extra = if allow_keyword_expansion {
+            ""
+        } else {
+            "AND INSTR(CONCAT(fk.full_keyword, ' '), k.keyword) != 0"
         };
         let suggestions = self.conn.query_rows_and_then_cached(
-            r#"
-            SELECT
-              s.id,
-              k.rank,
-              s.title,
-              s.url,
-              s.provider,
-              s.score,
-              fk.full_keyword
-            FROM
-              suggestions s
-            JOIN
-              keywords k
-              ON k.suggestion_id = s.id
-            LEFT JOIN
-              full_keywords fk
-              ON k.full_keyword_id = fk.id
-            WHERE
-              s.provider = :provider
-              AND k.keyword = :keyword
-            AND NOT EXISTS (SELECT 1 FROM dismissed_suggestions WHERE url=s.url)
-            "#,
+            &format!(
+                r#"
+                SELECT
+                  s.id,
+                  k.rank,
+                  s.title,
+                  s.url,
+                  s.provider,
+                  s.score,
+                  fk.full_keyword
+                FROM
+                  suggestions s
+                JOIN
+                  keywords k
+                  ON k.suggestion_id = s.id
+                LEFT JOIN
+                  full_keywords fk
+                  ON k.full_keyword_id = fk.id
+                WHERE
+                  s.provider = :provider
+                  AND k.keyword = :keyword
+                  {where_extra}
+                  AND NOT EXISTS (
+                    -- For AMP suggestions dismissed with the deprecated URL-based dismissal API,
+                    -- `dismissed_suggestions.url` will be the suggestion URL. With the new
+                    -- `Suggestion`-based API, it will be the full keyword.
+                    SELECT 1 FROM dismissed_suggestions WHERE url IN (fk.full_keyword, s.url)
+                  )
+                "#
+            ),
             named_params! {
                 ":keyword": keyword_lowercased,
-                ":provider": provider
+                ":provider": SuggestionProvider::Amp,
             },
             |row| -> Result<Suggestion> {
                 let suggestion_id: i64 = row.get("id")?;
@@ -360,24 +326,6 @@ impl<'a> SuggestDao<'a> {
                 let score: f64 = row.get("score")?;
                 let full_keyword_from_db: Option<String> = row.get("full_keyword")?;
 
-                let keywords: Vec<String> = self.conn.query_rows_and_then_cached(
-                    r#"
-                    SELECT
-                        keyword
-                    FROM
-                        keywords
-                    WHERE
-                        suggestion_id = :suggestion_id
-                        AND rank >= :rank
-                    ORDER BY
-                        rank ASC
-                    "#,
-                    named_params! {
-                        ":suggestion_id": suggestion_id,
-                        ":rank": row.get::<_, i64>("rank")?,
-                    },
-                    |row| row.get(0),
-                )?;
                 self.conn.query_row_and_then(
                     r#"
                     SELECT
@@ -403,27 +351,192 @@ impl<'a> SuggestDao<'a> {
                         let raw_click_url = row.get::<_, String>("click_url")?;
                         let cooked_click_url = cook_raw_suggestion_url(&raw_click_url);
 
+                        let categories = self.fetch_categories_for_suggestion(suggestion_id)?;
+
                         Ok(Suggestion::Amp {
                             block_id: row.get("block_id")?,
                             advertiser: row.get("advertiser")?,
                             iab_category: row.get("iab_category")?,
+                            categories,
                             title,
                             url: cooked_url,
                             raw_url,
-                            full_keyword: full_keyword_from_db
-                                .unwrap_or_else(|| full_keyword(keyword_lowercased, &keywords)),
+                            full_keyword: full_keyword_from_db.unwrap_or_default(),
                             icon: row.get("icon")?,
                             icon_mimetype: row.get("icon_mimetype")?,
                             impression_url: row.get("impression_url")?,
                             click_url: cooked_click_url,
                             raw_click_url,
                             score,
+                            fts_match_info: None,
                         })
                     },
                 )
             },
         )?;
         Ok(suggestions)
+    }
+
+    pub fn fetch_amp_suggestions_using_fts(
+        &self,
+        query: &SuggestionQuery,
+        fts_column: &str,
+    ) -> Result<Vec<Suggestion>> {
+        let fts_query = query.fts_query();
+        let match_arg = &fts_query.match_arg;
+        let suggestions = self.conn.query_rows_and_then_cached(
+            &format!(
+                r#"
+                SELECT
+                  s.id,
+                  s.title,
+                  s.url,
+                  s.provider,
+                  s.score
+                FROM
+                  suggestions s
+                JOIN
+                  amp_fts fts
+                  ON fts.rowid = s.id
+                WHERE
+                  s.provider = :provider
+                  AND amp_fts match '{fts_column}: {match_arg}'
+                AND NOT EXISTS (SELECT 1 FROM dismissed_suggestions WHERE url=s.url)
+                ORDER BY rank
+                LIMIT 1
+                "#
+            ),
+            named_params! {
+                ":provider": SuggestionProvider::Amp,
+            },
+            |row| -> Result<Suggestion> {
+                let suggestion_id: i64 = row.get("id")?;
+                let title: String = row.get("title")?;
+                let raw_url: String = row.get("url")?;
+                let score: f64 = row.get("score")?;
+
+                self.conn.query_row_and_then(
+                    r#"
+                    SELECT
+                      amp.advertiser,
+                      amp.block_id,
+                      amp.iab_category,
+                      amp.impression_url,
+                      amp.click_url,
+                      i.data AS icon,
+                      i.mimetype AS icon_mimetype
+                    FROM
+                      amp_custom_details amp
+                    LEFT JOIN
+                      icons i ON amp.icon_id = i.id
+                    WHERE
+                      amp.suggestion_id = :suggestion_id
+                    "#,
+                    named_params! {
+                        ":suggestion_id": suggestion_id
+                    },
+                    |row| {
+                        let cooked_url = cook_raw_suggestion_url(&raw_url);
+                        let raw_click_url = row.get::<_, String>("click_url")?;
+                        let cooked_click_url = cook_raw_suggestion_url(&raw_click_url);
+                        let match_info = self.fetch_amp_fts_match_info(
+                            &fts_query,
+                            suggestion_id,
+                            fts_column,
+                            &title,
+                        )?;
+
+                        let categories = self.fetch_categories_for_suggestion(suggestion_id)?;
+
+                        Ok(Suggestion::Amp {
+                            block_id: row.get("block_id")?,
+                            advertiser: row.get("advertiser")?,
+                            iab_category: row.get("iab_category")?,
+                            categories,
+                            title,
+                            url: cooked_url,
+                            raw_url,
+                            full_keyword: query.keyword.clone(),
+                            icon: row.get("icon")?,
+                            icon_mimetype: row.get("icon_mimetype")?,
+                            impression_url: row.get("impression_url")?,
+                            click_url: cooked_click_url,
+                            raw_click_url,
+                            score,
+                            fts_match_info: Some(match_info),
+                        })
+                    },
+                )
+            },
+        )?;
+        Ok(suggestions)
+    }
+
+    fn fetch_amp_fts_match_info(
+        &self,
+        fts_query: &FtsQuery<'_>,
+        suggestion_id: i64,
+        fts_column: &str,
+        title: &str,
+    ) -> Result<FtsMatchInfo> {
+        let fts_content = match fts_column {
+            "title" => title.to_lowercase(),
+            "full_keywords" => {
+                let full_keyword_list: Vec<String> = self.conn.query_rows_and_then(
+                    "
+                    SELECT fk.full_keyword
+                    FROM full_keywords fk
+                    JOIN keywords k on fk.id == k.full_keyword_id
+                    WHERE k.suggestion_id = ?
+                    ",
+                    (suggestion_id,),
+                    |row| row.get(0),
+                )?;
+                full_keywords_to_fts_content(full_keyword_list.iter().map(String::as_str))
+            }
+            // fts_column comes from the code above and we know there's only 2 possibilities
+            _ => unreachable!(),
+        };
+
+        let prefix = if fts_query.is_prefix_query {
+            // If the query was a prefix match query then test if the query without the prefix
+            // match would have also matched.  If not, then this counts as a prefix match.
+            let sql = "SELECT 1 FROM amp_fts WHERE rowid = ? AND amp_fts MATCH ?";
+            let params = (&suggestion_id, &fts_query.match_arg_without_prefix_match);
+            !self.conn.exists(sql, params)?
+        } else {
+            // If not, then it definitely wasn't a prefix match
+            false
+        };
+
+        Ok(FtsMatchInfo {
+            prefix,
+            stemming: fts_query.match_required_stemming(&fts_content),
+        })
+    }
+
+    fn fetch_categories_for_suggestion(&self, suggestion_id: i64) -> Result<Vec<i32>> {
+        let mut category_stmt = self.conn.prepare(
+            r#"
+            SELECT category FROM serp_categories WHERE suggestion_id = :suggestion_id
+            "#,
+        )?;
+
+        let categories: Option<Vec<i32>> = category_stmt
+            .query_map(
+                named_params! {
+                    ":suggestion_id": suggestion_id
+                },
+                |row| {
+                    let category: Option<i32> = row.get(0)?;
+                    Ok(category)
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect();
+
+        Ok(categories.unwrap_or_default())
     }
 
     /// Fetches Suggestions of type Wikipedia provider that match the given query
@@ -601,79 +714,6 @@ impl<'a> SuggestDao<'a> {
         Ok(suggestions)
     }
 
-    /// Fetches Suggestions of type pocket provider that match the given query
-    pub fn fetch_pocket_suggestions(&self, query: &SuggestionQuery) -> Result<Vec<Suggestion>> {
-        let keyword_lowercased = &query.keyword.to_lowercase();
-        let (keyword_prefix, keyword_suffix) = split_keyword(keyword_lowercased);
-        let suggestions = self
-            .conn
-            .query_rows_and_then_cached(
-                r#"
-            SELECT
-              s.id,
-              MAX(k.rank) AS rank,
-              s.title,
-              s.url,
-              s.provider,
-              s.score,
-              k.confidence,
-              k.keyword_suffix
-            FROM
-              suggestions s
-            JOIN
-              prefix_keywords k
-              ON k.suggestion_id = s.id
-            WHERE
-              k.keyword_prefix = :keyword_prefix
-              AND (k.keyword_suffix BETWEEN :keyword_suffix AND :keyword_suffix || x'FFFF')
-              AND s.provider = :provider
-              AND NOT EXISTS (SELECT 1 FROM dismissed_suggestions WHERE url=s.url)
-            GROUP BY
-              s.id,
-              k.confidence
-            ORDER BY
-              s.score DESC,
-              rank DESC
-            "#,
-                named_params! {
-                    ":keyword_prefix": keyword_prefix,
-                    ":keyword_suffix": keyword_suffix,
-                    ":provider": SuggestionProvider::Pocket,
-                },
-                |row| -> Result<Option<Suggestion>> {
-                    let title = row.get("title")?;
-                    let raw_url = row.get::<_, String>("url")?;
-                    let score = row.get::<_, f64>("score")?;
-                    let confidence = row.get("confidence")?;
-                    let full_suffix = row.get::<_, String>("keyword_suffix")?;
-                    let suffixes_match = match confidence {
-                        KeywordConfidence::Low => full_suffix.starts_with(keyword_suffix),
-                        KeywordConfidence::High => full_suffix == keyword_suffix,
-                    };
-                    if suffixes_match {
-                        Ok(Some(Suggestion::Pocket {
-                            title,
-                            url: raw_url,
-                            score,
-                            is_top_pick: matches!(confidence, KeywordConfidence::High),
-                        }))
-                    } else {
-                        Ok(None)
-                    }
-                },
-            )?
-            .into_iter()
-            .flatten()
-            .take(
-                query
-                    .limit
-                    .and_then(|limit| usize::try_from(limit).ok())
-                    .unwrap_or(usize::MAX),
-            )
-            .collect();
-        Ok(suggestions)
-    }
-
     /// Fetches suggestions for MDN
     pub fn fetch_mdn_suggestions(&self, query: &SuggestionQuery) -> Result<Vec<Suggestion>> {
         let suggestions = self
@@ -722,11 +762,12 @@ impl<'a> SuggestDao<'a> {
         Ok(suggestions)
     }
 
-    /// Fetches fakespot suggestions
+    /// Fetches Fakespot suggestions
     pub fn fetch_fakespot_suggestions(&self, query: &SuggestionQuery) -> Result<Vec<Suggestion>> {
-        self.conn.query_rows_and_then_cached(
-            r#"
+        let fts_query = query.fts_query();
+        let sql = r#"
             SELECT
+                s.id,
                 s.title,
                 s.url,
                 s.score,
@@ -753,93 +794,144 @@ impl<'a> SuggestDao<'a> {
                 fakespot_fts MATCH ?
             ORDER BY
                 s.score DESC
-            "#,
-            (&query.fts_query(),),
-            |row| {
-                let score = fakespot::FakespotScore::new(
-                    &query.keyword,
-                    row.get(9)?,
-                    row.get(10)?,
-                    row.get(2)?,
-                )
-                .as_suggest_score();
-                Ok(Suggestion::Fakespot {
-                    title: row.get(0)?,
-                    url: row.get(1)?,
-                    score,
-                    fakespot_grade: row.get(3)?,
-                    product_id: row.get(4)?,
-                    rating: row.get(5)?,
-                    total_reviews: row.get(6)?,
-                    icon: row.get(7)?,
-                    icon_mimetype: row.get(8)?,
-                })
-            },
-        )
+            "#
+        .to_string();
+
+        // Store the list of results plus the suggestion id for calculating the FTS match info
+        let mut results =
+            self.conn
+                .query_rows_and_then_cached(&sql, (&fts_query.match_arg,), |row| {
+                    let id: usize = row.get(0)?;
+                    let score = fakespot::FakespotScore::new(
+                        &query.keyword,
+                        row.get(10)?,
+                        row.get(11)?,
+                        row.get(3)?,
+                    )
+                    .as_suggest_score();
+                    Result::Ok((
+                        Suggestion::Fakespot {
+                            title: row.get(1)?,
+                            url: row.get(2)?,
+                            score,
+                            fakespot_grade: row.get(4)?,
+                            product_id: row.get(5)?,
+                            rating: row.get(6)?,
+                            total_reviews: row.get(7)?,
+                            icon: row.get(8)?,
+                            icon_mimetype: row.get(9)?,
+                            match_info: None,
+                        },
+                        id,
+                    ))
+                })?;
+        // Sort the results, then add the FTS match info to the first one
+        // For performance reasons, this is only calculated for the result with the highest score.
+        // We assume that only one that will be shown to the user and therefore the only one we'll
+        // collect metrics for.
+        results.sort();
+        if let Some((suggestion, id)) = results.first_mut() {
+            match suggestion {
+                Suggestion::Fakespot {
+                    match_info, title, ..
+                } => {
+                    *match_info = Some(self.fetch_fakespot_fts_match_info(&fts_query, *id, title)?);
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|(suggestion, _)| suggestion)
+            .collect())
     }
 
-    /// Fetches exposure suggestions
-    pub fn fetch_exposure_suggestions(&self, query: &SuggestionQuery) -> Result<Vec<Suggestion>> {
-        // A single exposure suggestion can be spread across multiple remote
-        // settings records, for example if it has very many keywords. On ingest
-        // we will insert one row in `exposure_custom_details` and one row in
-        // `suggestions` per record, but that's only an implementation detail.
-        // Logically, and for consumers, there's only ever at most one exposure
-        // suggestion with a given exposure suggestion type.
-        //
-        // Why do insertions this way? It's how other suggestions work, and it
-        // lets us perform relational operations on suggestions, records, and
-        // keywords. For example, when a record is deleted we can look up its ID
-        // in `suggestions`, join the keywords table on the suggestion ID, and
-        // delete the keywords that were added by that record.
+    fn fetch_fakespot_fts_match_info(
+        &self,
+        fts_query: &FtsQuery<'_>,
+        suggestion_id: usize,
+        title: &str,
+    ) -> Result<FtsMatchInfo> {
+        let prefix = if fts_query.is_prefix_query {
+            // If the query was a prefix match query then test if the query without the prefix
+            // match would have also matched.  If not, then this counts as a prefix match.
+            let sql = "SELECT 1 FROM fakespot_fts WHERE rowid = ? AND fakespot_fts MATCH ?";
+            let params = (&suggestion_id, &fts_query.match_arg_without_prefix_match);
+            !self.conn.exists(sql, params)?
+        } else {
+            // If not, then it definitely wasn't a prefix match
+            false
+        };
 
+        Ok(FtsMatchInfo {
+            prefix,
+            stemming: fts_query.match_required_stemming(title),
+        })
+    }
+
+    /// Fetches dynamic suggestions
+    pub fn fetch_dynamic_suggestions(&self, query: &SuggestionQuery) -> Result<Vec<Suggestion>> {
         let Some(suggestion_types) = query
             .provider_constraints
             .as_ref()
-            .and_then(|c| c.exposure_suggestion_types.as_ref())
+            .and_then(|c| c.dynamic_suggestion_types.as_ref())
         else {
             return Ok(vec![]);
         };
 
         let keyword = query.keyword.to_lowercase();
         let params = rusqlite::params_from_iter(
-            std::iter::once(&SuggestionProvider::Exposure as &dyn ToSql)
+            std::iter::once(&SuggestionProvider::Dynamic as &dyn ToSql)
                 .chain(std::iter::once(&keyword as &dyn ToSql))
                 .chain(suggestion_types.iter().map(|t| t as &dyn ToSql)),
         );
         self.conn.query_rows_and_then_cached(
             &format!(
                 r#"
-                    SELECT DISTINCT
-                      d.type
-                    FROM
-                      suggestions s
-                    JOIN
-                      exposure_custom_details d
-                      ON d.suggestion_id = s.id
-                    JOIN
-                      keywords k
-                      ON k.suggestion_id = s.id
-                    WHERE
-                      s.provider = ?
-                      AND k.keyword = ?
-                      AND d.type IN ({})
-                    ORDER BY
-                      d.type
-                    "#,
+                SELECT
+                  s.url,
+                  s.score,
+                  d.suggestion_type,
+                  d.json_data
+                FROM
+                  suggestions s
+                JOIN
+                  dynamic_custom_details d
+                  ON d.suggestion_id = s.id
+                JOIN
+                  keywords k
+                  ON k.suggestion_id = s.id
+                WHERE
+                  s.provider = ?
+                  AND k.keyword = ?
+                  AND d.suggestion_type IN ({})
+                  AND NOT EXISTS (
+                    SELECT 1 FROM dismissed_dynamic_suggestions 
+                    WHERE dismissal_key = s.url AND suggestion_type = d.suggestion_type
+                  )
+                ORDER BY
+                  s.score ASC, d.suggestion_type ASC, s.id ASC
+                "#,
                 repeat_sql_vars(suggestion_types.len())
             ),
             params,
             |row| -> Result<Suggestion> {
-                Ok(Suggestion::Exposure {
-                    suggestion_type: row.get("type")?,
-                    score: 1.0,
+                let dismissal_key: String = row.get("url")?;
+                let json_data: Option<String> = row.get("json_data")?;
+                Ok(Suggestion::Dynamic {
+                    suggestion_type: row.get("suggestion_type")?,
+                    data: match json_data {
+                        None => None,
+                        Some(j) => serde_json::from_str(&j)?,
+                    },
+                    score: row.get("score")?,
+                    dismissal_key: (!dismissal_key.is_empty()).then_some(dismissal_key),
                 })
             },
         )
     }
 
-    pub fn is_exposure_suggestion_ingested(&self, record_id: &SuggestRecordId) -> Result<bool> {
+    pub fn are_suggestions_ingested_for_record(&self, record_id: &SuggestRecordId) -> Result<bool> {
         Ok(self.conn.exists(
             r#"
             SELECT
@@ -848,6 +940,21 @@ impl<'a> SuggestDao<'a> {
               suggestions
             WHERE
               record_id = :record_id
+            "#,
+            named_params! {
+                ":record_id": record_id.as_str(),
+            },
+        )?)
+    }
+
+    pub fn is_amp_fts_data_ingested(&self, record_id: &SuggestRecordId) -> Result<bool> {
+        Ok(self.conn.exists(
+            r#"
+            SELECT 1
+            FROM suggestions s
+            JOIN amp_fts fts
+              ON fts.rowid = s.id
+            WHERE s.record_id = :record_id
             "#,
             named_params! {
                 ":record_id": record_id.as_str(),
@@ -889,139 +996,85 @@ impl<'a> SuggestDao<'a> {
         Ok(())
     }
 
-    /// Inserts all suggestions from a downloaded AMP-Wikipedia attachment into
-    /// the database.
-    pub fn insert_amp_wikipedia_suggestions(
+    /// Inserts suggestions from an AMP attachment into the database.
+    pub fn insert_amp_suggestions(
         &mut self,
         record_id: &SuggestRecordId,
-        suggestions: &[DownloadedAmpWikipediaSuggestion],
+        suggestions: &[DownloadedAmpSuggestion],
+        enable_fts: bool,
     ) -> Result<()> {
         // Prepare statements outside of the loop.  This results in a large performance
         // improvement on a fresh ingest, since there are so many rows.
         let mut suggestion_insert = SuggestionInsertStatement::new(self.conn)?;
         let mut amp_insert = AmpInsertStatement::new(self.conn)?;
-        let mut wiki_insert = WikipediaInsertStatement::new(self.conn)?;
         let mut keyword_insert = KeywordInsertStatement::new(self.conn)?;
-        for suggestion in suggestions {
-            self.scope.err_if_interrupted()?;
-            let common_details = suggestion.common_details();
-            let provider = suggestion.provider();
-
-            let suggestion_id = suggestion_insert.execute(
-                record_id,
-                &common_details.title,
-                &common_details.url,
-                common_details.score.unwrap_or(DEFAULT_SUGGESTION_SCORE),
-                provider,
-            )?;
-            match suggestion {
-                DownloadedAmpWikipediaSuggestion::Amp(amp) => {
-                    amp_insert.execute(suggestion_id, amp)?;
-                }
-                DownloadedAmpWikipediaSuggestion::Wikipedia(wikipedia) => {
-                    wiki_insert.execute(suggestion_id, wikipedia)?;
-                }
-            }
-            let mut full_keyword_inserter = FullKeywordInserter::new(self.conn, suggestion_id);
-            for keyword in common_details.keywords() {
-                let full_keyword_id = match (suggestion, keyword.full_keyword) {
-                    // Try to associate full keyword data.  Only do this for AMP, we decided to
-                    // skip it for Wikipedia in https://bugzilla.mozilla.org/show_bug.cgi?id=1876217
-                    (DownloadedAmpWikipediaSuggestion::Amp(_), Some(full_keyword)) => {
-                        Some(full_keyword_inserter.maybe_insert(full_keyword)?)
-                    }
-                    _ => None,
-                };
-
-                keyword_insert.execute(
-                    suggestion_id,
-                    keyword.keyword,
-                    full_keyword_id,
-                    keyword.rank,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Inserts all suggestions from a downloaded AMP-Mobile attachment into
-    /// the database.
-    pub fn insert_amp_mobile_suggestions(
-        &mut self,
-        record_id: &SuggestRecordId,
-        suggestions: &[DownloadedAmpSuggestion],
-    ) -> Result<()> {
-        let mut suggestion_insert = SuggestionInsertStatement::new(self.conn)?;
-        let mut amp_insert = AmpInsertStatement::new(self.conn)?;
-        let mut keyword_insert = KeywordInsertStatement::new(self.conn)?;
-        for suggestion in suggestions {
-            self.scope.err_if_interrupted()?;
-            let common_details = &suggestion.common_details;
-            let suggestion_id = suggestion_insert.execute(
-                record_id,
-                &common_details.title,
-                &common_details.url,
-                common_details.score.unwrap_or(DEFAULT_SUGGESTION_SCORE),
-                SuggestionProvider::AmpMobile,
-            )?;
-            amp_insert.execute(suggestion_id, suggestion)?;
-
-            let mut full_keyword_inserter = FullKeywordInserter::new(self.conn, suggestion_id);
-            for keyword in common_details.keywords() {
-                let full_keyword_id = keyword
-                    .full_keyword
-                    .map(|full_keyword| full_keyword_inserter.maybe_insert(full_keyword))
-                    .transpose()?;
-                keyword_insert.execute(
-                    suggestion_id,
-                    keyword.keyword,
-                    full_keyword_id,
-                    keyword.rank,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Inserts all suggestions from a downloaded Pocket attachment into
-    /// the database.
-    pub fn insert_pocket_suggestions(
-        &mut self,
-        record_id: &SuggestRecordId,
-        suggestions: &[DownloadedPocketSuggestion],
-    ) -> Result<()> {
-        let mut suggestion_insert = SuggestionInsertStatement::new(self.conn)?;
-        let mut prefix_keyword_insert = PrefixKeywordInsertStatement::new(self.conn)?;
+        let mut fts_insert = AmpFtsInsertStatement::new(self.conn)?;
+        let mut category_insert = CategoryInsertStatement::new(self.conn)?;
         for suggestion in suggestions {
             self.scope.err_if_interrupted()?;
             let suggestion_id = suggestion_insert.execute(
                 record_id,
                 &suggestion.title,
                 &suggestion.url,
-                suggestion.score,
-                SuggestionProvider::Pocket,
+                suggestion.score.unwrap_or(DEFAULT_SUGGESTION_SCORE),
+                SuggestionProvider::Amp,
             )?;
-            for ((rank, keyword), confidence) in suggestion
-                .high_confidence_keywords
-                .iter()
-                .enumerate()
-                .zip(std::iter::repeat(KeywordConfidence::High))
-                .chain(
-                    suggestion
-                        .low_confidence_keywords
-                        .iter()
-                        .enumerate()
-                        .zip(std::iter::repeat(KeywordConfidence::Low)),
-                )
-            {
-                let (keyword_prefix, keyword_suffix) = split_keyword(keyword);
-                prefix_keyword_insert.execute(
+            amp_insert.execute(suggestion_id, suggestion)?;
+            if enable_fts {
+                fts_insert.execute(
                     suggestion_id,
-                    Some(confidence as u8),
-                    keyword_prefix,
-                    keyword_suffix,
-                    rank,
+                    &suggestion.full_keywords_fts_column(),
+                    &suggestion.title,
                 )?;
+            }
+            let mut full_keyword_inserter = FullKeywordInserter::new(self.conn, suggestion_id);
+            for keyword in suggestion.keywords() {
+                let full_keyword_id = if let Some(full_keyword) = keyword.full_keyword {
+                    Some(full_keyword_inserter.maybe_insert(full_keyword)?)
+                } else {
+                    None
+                };
+                keyword_insert.execute(
+                    suggestion_id,
+                    keyword.keyword,
+                    full_keyword_id,
+                    keyword.rank,
+                )?;
+            }
+
+            if let Some(categories) = &suggestion.serp_categories {
+                for category in categories {
+                    category_insert.execute(suggestion_id, *category)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts suggestions from a Wikipedia attachment into the database.
+    pub fn insert_wikipedia_suggestions(
+        &mut self,
+        record_id: &SuggestRecordId,
+        suggestions: &[DownloadedWikipediaSuggestion],
+    ) -> Result<()> {
+        // Prepare statements outside of the loop.  This results in a large performance
+        // improvement on a fresh ingest, since there are so many rows.
+        let mut suggestion_insert = SuggestionInsertStatement::new(self.conn)?;
+        let mut wiki_insert = WikipediaInsertStatement::new(self.conn)?;
+        let mut keyword_insert = KeywordInsertStatement::new(self.conn)?;
+        for suggestion in suggestions {
+            self.scope.err_if_interrupted()?;
+            let suggestion_id = suggestion_insert.execute(
+                record_id,
+                &suggestion.title,
+                &suggestion.url,
+                suggestion.score.unwrap_or(DEFAULT_SUGGESTION_SCORE),
+                SuggestionProvider::Wikipedia,
+            )?;
+            wiki_insert.execute(suggestion_id, suggestion)?;
+            for keyword in suggestion.keywords() {
+                // Don't update `full_keywords`, see bug 1876217.
+                keyword_insert.execute(suggestion_id, keyword.keyword, None, keyword.rank)?;
             }
         }
         Ok(())
@@ -1082,31 +1135,38 @@ impl<'a> SuggestDao<'a> {
         Ok(())
     }
 
-    /// Inserts exposure suggestion records data into the database.
-    pub fn insert_exposure_suggestions(
+    /// Inserts dynamic suggestion records data into the database.
+    pub fn insert_dynamic_suggestions(
         &mut self,
         record_id: &SuggestRecordId,
-        suggestion_type: &str,
-        suggestions: &[DownloadedExposureSuggestion],
+        record: &DownloadedDynamicRecord,
+        suggestions: &[DownloadedDynamicSuggestion],
     ) -> Result<()> {
-        // `suggestion.keywords()` can yield duplicates for exposure
+        // `suggestion.keywords()` can yield duplicates for dynamic
         // suggestions, so ignore failures on insert in the uniqueness
         // constraint on `(suggestion_id, keyword)`.
-        let mut keyword_insert = KeywordInsertStatement::new_with_or_ignore(self.conn)?;
+        let mut keyword_insert = KeywordInsertStatement::with_details(
+            self.conn,
+            "keywords",
+            Some(InsertConflictResolution::Ignore),
+        )?;
         let mut suggestion_insert = SuggestionInsertStatement::new(self.conn)?;
-        let mut exposure_insert = ExposureInsertStatement::new(self.conn)?;
+        let mut dynamic_insert = DynamicInsertStatement::new(self.conn)?;
         for suggestion in suggestions {
             self.scope.err_if_interrupted()?;
             let suggestion_id = suggestion_insert.execute(
                 record_id,
-                "", // title, not used by exposure suggestions
-                "", // url, not used by exposure suggestions
-                DEFAULT_SUGGESTION_SCORE,
-                SuggestionProvider::Exposure,
+                // title - Not used by dynamic suggestions.
+                "",
+                // url - Dynamic suggestions store their dismissal key here
+                // instead.
+                suggestion.dismissal_key.as_deref().unwrap_or(""),
+                record.score.unwrap_or(DEFAULT_SUGGESTION_SCORE),
+                SuggestionProvider::Dynamic,
             )?;
-            exposure_insert.execute(suggestion_id, suggestion_type)?;
+            dynamic_insert.execute(suggestion_id, &record.suggestion_type, suggestion)?;
 
-            // Exposure suggestions don't use `rank` but `(suggestion_id, rank)`
+            // Dynamic suggestions don't use `rank` but `(suggestion_id, rank)`
             // must be unique since there's an index on that tuple.
             for (rank, keyword) in suggestion.keywords().enumerate() {
                 keyword_insert.execute(suggestion_id, &keyword, None, rank)?;
@@ -1137,20 +1197,67 @@ impl<'a> SuggestDao<'a> {
         Ok(())
     }
 
-    pub fn insert_dismissal(&self, url: &str) -> Result<()> {
+    pub fn insert_dismissal(&self, key: &str) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO dismissed_suggestions(url)
              VALUES(:url)",
             named_params! {
-                ":url": url,
+                ":url": key,
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_dynamic_dismissal(&self, suggestion_type: &str, key: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO dismissed_dynamic_suggestions(suggestion_type, dismissal_key)
+             VALUES(:suggestion_type, :dismissal_key)",
+            named_params! {
+                ":suggestion_type": suggestion_type,
+                ":dismissal_key": key,
             },
         )?;
         Ok(())
     }
 
     pub fn clear_dismissals(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM dismissed_suggestions", ())?;
+        self.conn.execute_batch(
+            "DELETE FROM dismissed_suggestions;
+             DELETE FROM dismissed_dynamic_suggestions;",
+        )?;
         Ok(())
+    }
+
+    pub fn has_dismissal(&self, key: &str) -> Result<bool> {
+        Ok(self.conn.exists(
+            "SELECT 1 FROM dismissed_suggestions WHERE url = :url",
+            named_params! {
+                ":url": key,
+            },
+        )?)
+    }
+
+    pub fn has_dynamic_dismissal(&self, suggestion_type: &str, key: &str) -> Result<bool> {
+        Ok(self.conn.exists(
+            "SELECT 1
+             FROM dismissed_dynamic_suggestions
+             WHERE suggestion_type = :suggestion_type AND dismissal_key = :dismissal_key",
+            named_params! {
+                ":suggestion_type": suggestion_type,
+                ":dismissal_key": key,
+            },
+        )?)
+    }
+
+    pub fn any_dismissals(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT
+             EXISTS(SELECT 1 FROM dismissed_suggestions)
+               OR
+             EXISTS(SELECT 1 FROM dismissed_dynamic_suggestions)",
+            (),
+            |row| row.get(0),
+        )?)
     }
 
     /// Deletes all suggestions associated with a Remote Settings record from
@@ -1165,6 +1272,11 @@ impl<'a> SuggestDao<'a> {
         self.scope.err_if_interrupted()?;
         self.conn.execute_cached(
             "DELETE FROM keywords WHERE suggestion_id IN (SELECT id from suggestions WHERE record_id = :record_id)",
+            named_params! { ":record_id": record_id.as_str() },
+        )?;
+        self.scope.err_if_interrupted()?;
+        self.conn.execute_cached(
+            "DELETE FROM keywords_i18n WHERE suggestion_id IN (SELECT id from suggestions WHERE record_id = :record_id)",
             named_params! { ":record_id": record_id.as_str() },
         )?;
         self.scope.err_if_interrupted()?;
@@ -1207,11 +1319,6 @@ impl<'a> SuggestDao<'a> {
         )?;
         self.scope.err_if_interrupted()?;
         self.conn.execute_cached(
-            "DELETE FROM yelp_location_signs WHERE record_id = :record_id",
-            named_params! { ":record_id": record_id.as_str() },
-        )?;
-        self.scope.err_if_interrupted()?;
-        self.conn.execute_cached(
             "DELETE FROM yelp_custom_details WHERE record_id = :record_id",
             named_params! { ":record_id": record_id.as_str() },
         )?;
@@ -1222,7 +1329,17 @@ impl<'a> SuggestDao<'a> {
         )?;
         self.scope.err_if_interrupted()?;
         self.conn.execute_cached(
+            "DELETE FROM geonames_alternates WHERE record_id = :record_id",
+            named_params! { ":record_id": record_id.as_str() },
+        )?;
+        self.scope.err_if_interrupted()?;
+        self.conn.execute_cached(
             "DELETE FROM geonames_metrics WHERE record_id = :record_id",
+            named_params! { ":record_id": record_id.as_str() },
+        )?;
+        self.scope.err_if_interrupted()?;
+        self.conn.execute_cached(
+            "DELETE FROM serp_categories WHERE suggestion_id IN (SELECT id from suggestions WHERE record_id = :record_id)",
             named_params! { ":record_id": record_id.as_str() },
         )?;
 
@@ -1302,6 +1419,32 @@ impl<'a> SuggestDao<'a> {
         self.get_meta::<String>(&provider_config_meta_key(provider))?
             .map_or_else(|| Ok(None), |json| Ok(serde_json::from_str(&json)?))
     }
+
+    /// Gets keywords metrics for a record type.
+    pub fn get_keywords_metrics(&self, record_type: SuggestRecordType) -> Result<KeywordsMetrics> {
+        let data = self.conn.try_query_row(
+            r#"
+            SELECT
+                max(max_len) AS len,
+                max(max_word_count) AS word_count
+            FROM
+                keywords_metrics
+            WHERE
+                record_type = :record_type
+            "#,
+            named_params! {
+                ":record_type": record_type,
+            },
+            |row| -> Result<(usize, usize)> { Ok((row.get("len")?, row.get("word_count")?)) },
+            true, // cache
+        )?;
+        Ok(data
+            .map(|(max_len, max_word_count)| KeywordsMetrics {
+                max_len,
+                max_word_count,
+            })
+            .unwrap_or_default())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -1380,7 +1523,7 @@ impl<'a> FullKeywordInserter<'a> {
 //
 // This pattern is applicable for whenever we execute the same query repeatedly in a loop.
 // The impact scales with the number of loop iterations, which is why we currently don't do this
-// for providers like Mdn, Pocket, and Weather, which have relatively small number of records
+// for providers like Mdn and Weather, which have relatively small number of records
 // compared to Amp/Wikipedia.
 
 pub(crate) struct SuggestionInsertStatement<'conn>(rusqlite::Statement<'conn>);
@@ -1579,24 +1722,37 @@ impl<'conn> FakespotInsertStatement<'conn> {
     }
 }
 
-struct ExposureInsertStatement<'conn>(rusqlite::Statement<'conn>);
+struct DynamicInsertStatement<'conn>(rusqlite::Statement<'conn>);
 
-impl<'conn> ExposureInsertStatement<'conn> {
+impl<'conn> DynamicInsertStatement<'conn> {
     fn new(conn: &'conn Connection) -> Result<Self> {
         Ok(Self(conn.prepare(
-            "INSERT INTO exposure_custom_details(
+            "INSERT INTO dynamic_custom_details(
                  suggestion_id,
-                 type
+                 suggestion_type,
+                 json_data
              )
-             VALUES(?, ?)
+             VALUES(?, ?, ?)
              ",
         )?))
     }
 
-    fn execute(&mut self, suggestion_id: i64, suggestion_type: &str) -> Result<()> {
+    fn execute(
+        &mut self,
+        suggestion_id: i64,
+        suggestion_type: &str,
+        suggestion: &DownloadedDynamicSuggestion,
+    ) -> Result<()> {
         self.0
-            .execute((suggestion_id, suggestion_type))
-            .with_context("exposure insert")?;
+            .execute((
+                suggestion_id,
+                suggestion_type,
+                match &suggestion.data {
+                    None => None,
+                    Some(d) => Some(serde_json::to_string(&d)?),
+                },
+            ))
+            .with_context("dynamic insert")?;
         Ok(())
     }
 }
@@ -1605,29 +1761,27 @@ pub(crate) struct KeywordInsertStatement<'conn>(rusqlite::Statement<'conn>);
 
 impl<'conn> KeywordInsertStatement<'conn> {
     pub(crate) fn new(conn: &'conn Connection) -> Result<Self> {
-        Ok(Self(conn.prepare(
-            "INSERT INTO keywords(
-                 suggestion_id,
-                 keyword,
-                 full_keyword_id,
-                 rank
-             )
-             VALUES(?, ?, ?, ?)
-             ",
-        )?))
+        Self::with_details(conn, "keywords", None)
     }
 
-    pub(crate) fn new_with_or_ignore(conn: &'conn Connection) -> Result<Self> {
-        Ok(Self(conn.prepare(
-            "INSERT OR IGNORE INTO keywords(
-                 suggestion_id,
-                 keyword,
-                 full_keyword_id,
-                 rank
-             )
-             VALUES(?, ?, ?, ?)
-             ",
-        )?))
+    pub(crate) fn with_details(
+        conn: &'conn Connection,
+        table: &str,
+        conflict_resolution: Option<InsertConflictResolution>,
+    ) -> Result<Self> {
+        Ok(Self(conn.prepare(&format!(
+            r#"
+            INSERT {} INTO {}(
+                suggestion_id,
+                keyword,
+                full_keyword_id,
+                rank
+            )
+            VALUES(?, ?, ?, ?)
+            "#,
+            conflict_resolution.as_ref().map(|r| r.as_str()).unwrap_or_default(),
+            table,
+        ))?))
     }
 
     pub(crate) fn execute(
@@ -1641,6 +1795,51 @@ impl<'conn> KeywordInsertStatement<'conn> {
             .execute((suggestion_id, keyword, full_keyword_id, rank))
             .with_context("keyword insert")?;
         Ok(())
+    }
+}
+
+pub(crate) struct CategoryInsertStatement<'conn>(rusqlite::Statement<'conn>);
+
+impl<'conn> CategoryInsertStatement<'conn> {
+    pub(crate) fn new(conn: &'conn Connection) -> Result<Self> {
+        Self::with_details(conn, "serp_categories", None)
+    }
+
+    pub(crate) fn with_details(
+        conn: &'conn Connection,
+        table: &str,
+        conflict_resolution: Option<InsertConflictResolution>,
+    ) -> Result<Self> {
+        Ok(Self(conn.prepare(&format!(
+            r#"
+            INSERT OR REPLACE {} INTO {}(
+                suggestion_id,
+                category
+            )
+            VALUES(?, ?)
+            "#,
+            conflict_resolution.as_ref().map(|r| r.as_str()).unwrap_or_default(),
+            table,
+        ))?))
+    }
+
+    pub(crate) fn execute(&mut self, suggestion_id: i64, category: i32) -> Result<()> {
+        self.0
+            .execute((suggestion_id, category))
+            .with_context("category insert")?;
+        Ok(())
+    }
+}
+
+pub(crate) enum InsertConflictResolution {
+    Ignore,
+}
+
+impl InsertConflictResolution {
+    fn as_str(&self) -> &str {
+        match self {
+            InsertConflictResolution::Ignore => "OR IGNORE",
+        }
     }
 }
 
@@ -1682,36 +1881,424 @@ impl<'conn> PrefixKeywordInsertStatement<'conn> {
     }
 }
 
-pub(crate) struct KeywordMetricsInsertStatement<'conn>(rusqlite::Statement<'conn>);
+/// Metrics for a set of keywords. Use `KeywordsMetricsUpdater` to write metrics
+/// to the store and `SuggestDao::get_keywords_metrics` to read them.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct KeywordsMetrics {
+    /// The max byte count (not chars) of all keywords in the set.
+    pub(crate) max_len: usize,
+    /// The max word count of all keywords in the set.
+    pub(crate) max_word_count: usize,
+}
 
-impl<'conn> KeywordMetricsInsertStatement<'conn> {
+/// This can be used to keep a running tally of metrics as you process keywords
+/// and then to write the metrics to the store. Make a `KeywordsMetricsUpdater`,
+/// call `update` on it as you process each keyword, and then call `finish` to
+/// write the metrics to the store.
+pub(crate) struct KeywordsMetricsUpdater {
+    metrics: KeywordsMetrics,
+}
+
+impl KeywordsMetricsUpdater {
+    pub(crate) fn new() -> Self {
+        Self {
+            metrics: KeywordsMetrics::default(),
+        }
+    }
+
+    /// Updates the metrics with those of the given keyword.
+    ///
+    /// The keyword's metrics are calculated as the max of its metrics as-is and
+    /// its metrics when it's transformed using `i18n_transform`. For example,
+    /// `"Qu\u{00e9}bec"` ("Québec" with single two-byte 'é' char) has 7 bytes,
+    /// so its `len` is 7, but the `len` of `i18n_transform("Qu\u{00e9}bec")` is
+    /// 6, since the 'é' is transformed to an ASCII 'e'. The keyword's `max_len`
+    /// will therefore be the max of 7 and 6, which is 7.
+    pub(crate) fn update(&mut self, keyword: &str) {
+        let transformed_kw = i18n_transform(keyword);
+        self.metrics.max_len = std::cmp::max(
+            self.metrics.max_len,
+            std::cmp::max(transformed_kw.len(), keyword.len()),
+        );
+
+        // Getting the word count is costly, so we get only the transformed word
+        // count under the assumption that it will always be at least as large
+        // as the the original word count. That's currently true because the
+        // only relevant transform that `i18n_transform` performs is to replace
+        // hyphens with spaces.
+        self.metrics.max_word_count = std::cmp::max(
+            self.metrics.max_word_count,
+            transformed_kw.split_whitespace().count(),
+        );
+    }
+
+    /// Inserts keywords metrics into the database. This assumes you have a
+    /// cache object inside the `cache` cell that caches the metrics. It will be
+    /// cleared since it will be invalidated by the metrics update.
+    pub(crate) fn finish<T>(
+        &self,
+        conn: &Connection,
+        record_id: &SuggestRecordId,
+        record_type: SuggestRecordType,
+        cache: &mut OnceCell<T>,
+    ) -> Result<()> {
+        let mut insert_stmt = conn.prepare(
+            r#"
+            INSERT OR REPLACE INTO keywords_metrics(
+                record_id,
+                record_type,
+                max_len,
+                max_word_count
+            )
+            VALUES(?, ?, ?, ?)
+            "#,
+        )?;
+        insert_stmt
+            .execute((
+                record_id.as_str(),
+                record_type,
+                self.metrics.max_len,
+                self.metrics.max_word_count,
+            ))
+            .with_context("keywords metrics insert")?;
+
+        // We just made some insertions that might invalidate the data in the
+        // cache. Clear it so it's repopulated the next time it's accessed.
+        cache.take();
+
+        Ok(())
+    }
+}
+
+pub(crate) struct AmpFtsInsertStatement<'conn>(rusqlite::Statement<'conn>);
+
+impl<'conn> AmpFtsInsertStatement<'conn> {
     pub(crate) fn new(conn: &'conn Connection) -> Result<Self> {
         Ok(Self(conn.prepare(
-            "INSERT INTO keywords_metrics(
-                 record_id,
-                 provider,
-                 max_length,
-                 max_word_count
-             )
-             VALUES(?, ?, ?, ?)
+            "INSERT INTO amp_fts(rowid, full_keywords, title)
+             VALUES(?, ?, ?)
              ",
         )?))
     }
 
     pub(crate) fn execute(
         &mut self,
-        record_id: &SuggestRecordId,
-        provider: SuggestionProvider,
-        max_len: usize,
-        max_word_count: usize,
+        suggestion_id: i64,
+        full_keywords: &str,
+        title: &str,
     ) -> Result<()> {
         self.0
-            .execute((record_id.as_str(), provider, max_len, max_word_count))
-            .with_context("keyword metrics insert")?;
+            .execute((suggestion_id, full_keywords, title))
+            .with_context("amp fts insert")?;
         Ok(())
     }
 }
 
 fn provider_config_meta_key(provider: SuggestionProvider) -> String {
     format!("{}{}", PROVIDER_CONFIG_META_KEY_PREFIX, provider as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{store::tests::TestStore, testing::*, SuggestIngestionConstraints};
+
+    #[test]
+    fn keywords_metrics_updater() -> anyhow::Result<()> {
+        // (test keyword, expected `KeywordsMetrics`)
+        //
+        // Tests are cumulative!
+        let tests = [
+            (
+                "abc",
+                KeywordsMetrics {
+                    max_len: 3,
+                    max_word_count: 1,
+                },
+            ),
+            (
+                "a b",
+                KeywordsMetrics {
+                    max_len: 3,
+                    max_word_count: 2,
+                },
+            ),
+            (
+                "a b c",
+                KeywordsMetrics {
+                    max_len: 5,
+                    max_word_count: 3,
+                },
+            ),
+            // "Québec" with single 'é' char:
+            // With `i18n_transform`: len = 6
+            // Without `i18n_transform`: len = 7
+            // => Length for this string should be max(6, 7) = 7, which is a new
+            //    overall max
+            (
+                "Qu\u{00e9}bec",
+                KeywordsMetrics {
+                    max_len: 7,
+                    max_word_count: 3,
+                },
+            ),
+            // "Québec" with ASCII 'e' followed by combining acute accent:
+            // With `i18n_transform`, len = 6
+            // Without `i18n_transform`, len = 8
+            // => Length for this string should be max(6, 8) = 8, which is a new
+            //    overall max
+            (
+                "Que\u{0301}bec",
+                KeywordsMetrics {
+                    max_len: 8,
+                    max_word_count: 3,
+                },
+            ),
+            // Each '-' should be replaced with a space, so the word count for
+            // this string should be 4, which is a new overall max
+            (
+                "Carmel-by-the-Sea",
+                KeywordsMetrics {
+                    max_len: 17,
+                    max_word_count: 4,
+                },
+            ),
+        ];
+
+        // Make an updater and call it with each test in turn.
+        let mut updater = KeywordsMetricsUpdater::new();
+        for (test_kw, expected_metrics) in &tests {
+            updater.update(test_kw);
+            assert_eq!(&updater.metrics, expected_metrics);
+        }
+
+        // Make a store and finish the updater so it updates the metrics table.
+        let store = TestStore::new(MockRemoteSettingsClient::default());
+        store.write(|dao| {
+            // Make a dummy cache cell. It doesn't matter what it contains, we
+            // just want to make sure it's empty after finishing the updater.
+            let mut dummy_cache = OnceCell::new();
+            dummy_cache.set("test").expect("dummy cache set");
+            assert_ne!(dummy_cache.get(), None);
+
+            let record_type = SuggestRecordType::Wikipedia;
+            updater.finish(
+                dao.conn,
+                &SuggestRecordId::new("test-record-1".to_string()),
+                record_type,
+                &mut dummy_cache,
+            )?;
+
+            assert_eq!(dummy_cache.get(), None);
+
+            // Read back the metrics and make sure they match the ones in the
+            // final test.
+            let read_metrics_1 = dao.get_keywords_metrics(record_type)?;
+            assert_eq!(read_metrics_1, tests.last().unwrap().1);
+
+            // Update the metrics one more time and finish them again.
+            updater.update("a very long keyword with many words");
+            let new_expected = KeywordsMetrics {
+                max_len: 35,
+                max_word_count: 7,
+            };
+            assert_eq!(updater.metrics, new_expected);
+
+            updater.finish(
+                dao.conn,
+                &SuggestRecordId::new("test-record-2".to_string()),
+                record_type,
+                &mut dummy_cache,
+            )?;
+
+            // Read back the new metrics and make sure they match.
+            let read_metrics_2 = dao.get_keywords_metrics(record_type)?;
+            assert_eq!(read_metrics_2, new_expected);
+
+            Ok(())
+        })?;
+
+        Ok(())
+    }
+
+    // Keywords in `keywords_i18n` should be dropped when their records are
+    // deleted.
+    #[test]
+    fn keywords_i18n_delete_record() -> anyhow::Result<()> {
+        // Add some records whose keywords are stored in `keywords_i18n`. We'll
+        // use weather records.
+        let kws_1 = ["aaa", "bbb", "ccc"];
+        let kws_2 = ["yyy", "zzz"];
+        let mut store = TestStore::new(
+            MockRemoteSettingsClient::default()
+                .with_record(SuggestionProvider::Weather.record(
+                    "weather-1",
+                    json!({
+                        "score": 0.24,
+                        "keywords": kws_1,
+                    }),
+                ))
+                .with_record(SuggestionProvider::Weather.record(
+                    "weather-2",
+                    json!({
+                        "score": 0.24,
+                        "keywords": kws_2,
+                    }),
+                )),
+        );
+        store.ingest(SuggestIngestionConstraints {
+            providers: Some(vec![SuggestionProvider::Weather]),
+            ..SuggestIngestionConstraints::all_providers()
+        });
+
+        // Make sure all keywords are present.
+        assert_eq!(
+            store.count_rows("keywords_i18n") as usize,
+            kws_1.len() + kws_2.len()
+        );
+
+        for q in kws_1.iter().chain(kws_2.iter()) {
+            assert_eq!(
+                store.fetch_suggestions(SuggestionQuery::weather(q)),
+                vec![Suggestion::Weather {
+                    score: 0.24,
+                    city: None,
+                }],
+                "query: {:?}",
+                q
+            );
+        }
+
+        // Delete the first record.
+        store
+            .client_mut()
+            .delete_record(SuggestionProvider::Weather.empty_record("weather-1"));
+        store.ingest(SuggestIngestionConstraints {
+            providers: Some(vec![SuggestionProvider::Weather]),
+            ..SuggestIngestionConstraints::all_providers()
+        });
+
+        // Its keywords should be dropped and the keywords from the second
+        // record should still be present.
+        assert_eq!(store.count_rows("keywords_i18n") as usize, kws_2.len());
+
+        for q in kws_1 {
+            assert_eq!(
+                store.fetch_suggestions(SuggestionQuery::weather(q)),
+                vec![],
+                "query: {:?}",
+                q
+            );
+        }
+        for q in kws_2 {
+            assert_eq!(
+                store.fetch_suggestions(SuggestionQuery::weather(q)),
+                vec![Suggestion::Weather {
+                    score: 0.24,
+                    city: None,
+                }],
+                "query: {:?}",
+                q
+            );
+        }
+
+        Ok(())
+    }
+
+    // Keywords in `keywords_i18n` should be dropped when their records are
+    // updated and the keywords are no longer present, and new keywords should
+    // be added.
+    #[test]
+    fn keywords_i18n_update_record() -> anyhow::Result<()> {
+        // Add some records whose keywords are stored in `keywords_i18n`. We'll
+        // use weather records.
+        let kws_1 = ["aaa", "bbb", "ccc"];
+        let kws_2 = ["yyy", "zzz"];
+        let mut store = TestStore::new(
+            MockRemoteSettingsClient::default()
+                .with_record(SuggestionProvider::Weather.record(
+                    "weather-1",
+                    json!({
+                        "score": 0.24,
+                        "keywords": kws_1,
+                    }),
+                ))
+                .with_record(SuggestionProvider::Weather.record(
+                    "weather-2",
+                    json!({
+                        "score": 0.24,
+                        "keywords": kws_2,
+                    }),
+                )),
+        );
+        store.ingest(SuggestIngestionConstraints {
+            providers: Some(vec![SuggestionProvider::Weather]),
+            ..SuggestIngestionConstraints::all_providers()
+        });
+
+        // Make sure all keywords are present.
+        assert_eq!(
+            store.count_rows("keywords_i18n") as usize,
+            kws_1.len() + kws_2.len()
+        );
+
+        for q in kws_1.iter().chain(kws_2.iter()) {
+            assert_eq!(
+                store.fetch_suggestions(SuggestionQuery::weather(q)),
+                vec![Suggestion::Weather {
+                    score: 0.24,
+                    city: None,
+                }],
+                "query: {:?}",
+                q
+            );
+        }
+
+        // Update the first record.
+        let kws_1_new = [
+            "bbb", // keyword from the old record
+            "mmm", // new keyword
+        ];
+        store
+            .client_mut()
+            .update_record(SuggestionProvider::Weather.record(
+                "weather-1",
+                json!({
+                    "score": 0.24,
+                    "keywords": kws_1_new,
+                }),
+            ));
+        store.ingest(SuggestIngestionConstraints {
+            providers: Some(vec![SuggestionProvider::Weather]),
+            ..SuggestIngestionConstraints::all_providers()
+        });
+
+        // Check all keywords.
+        assert_eq!(
+            store.count_rows("keywords_i18n") as usize,
+            kws_1_new.len() + kws_2.len()
+        );
+
+        for q in ["aaa", "ccc"] {
+            assert_eq!(
+                store.fetch_suggestions(SuggestionQuery::weather(q)),
+                vec![],
+                "query: {:?}",
+                q
+            );
+        }
+        for q in kws_1_new.iter().chain(kws_2.iter()) {
+            assert_eq!(
+                store.fetch_suggestions(SuggestionQuery::weather(q)),
+                vec![Suggestion::Weather {
+                    score: 0.24,
+                    city: None,
+                }],
+                "query: {:?}",
+                q
+            );
+        }
+
+        Ok(())
+    }
 }

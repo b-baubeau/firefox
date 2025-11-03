@@ -43,6 +43,7 @@ import org.junit.runner.RunWith
 import org.mockito.Mockito.never
 import org.mockito.Mockito.spy
 import org.mockito.Mockito.verify
+import org.mockito.Mockito.`when`
 import org.mozilla.fenix.components.AppStore
 import org.mozilla.fenix.components.appstate.AppAction
 import org.mozilla.fenix.components.appstate.AppAction.BookmarkAction
@@ -56,10 +57,11 @@ import org.mozilla.fenix.components.menu.store.BrowserMenuState
 import org.mozilla.fenix.components.menu.store.MenuAction
 import org.mozilla.fenix.components.menu.store.MenuState
 import org.mozilla.fenix.components.menu.store.MenuStore
-import org.mozilla.fenix.helpers.FenixRobolectricTestRunner
+import org.mozilla.fenix.utils.LastSavedFolderCache
 import org.mozilla.fenix.utils.Settings
+import org.robolectric.RobolectricTestRunner
 
-@RunWith(FenixRobolectricTestRunner::class)
+@RunWith(RobolectricTestRunner::class)
 class MenuDialogMiddlewareTest {
 
     @get:Rule
@@ -82,6 +84,7 @@ class MenuDialogMiddlewareTest {
     private lateinit var tabsUseCases: TabsUseCases
     private lateinit var migratePrivateTabUseCase: TabsUseCases.MigratePrivateTabUseCase
     private lateinit var settings: Settings
+    private lateinit var lastSavedFolderCache: LastSavedFolderCache
 
     companion object {
         const val TOP_SITES_MAX_COUNT = 16
@@ -97,6 +100,7 @@ class MenuDialogMiddlewareTest {
         requestDesktopSiteUseCase = mock()
         tabsUseCases = mock()
         migratePrivateTabUseCase = mock()
+        lastSavedFolderCache = mock()
 
         settings = Settings(testContext)
 
@@ -108,13 +112,8 @@ class MenuDialogMiddlewareTest {
     }
 
     @Test
-    fun `GIVEN no selected tab WHEN init action is dispatched THEN browser state is not updated`() = runTestOnMain {
+    fun `GIVEN no selected tab WHEN init action is dispatched THEN browser state is not updated`() {
         val store = createStore()
-
-        assertNull(store.state.browserMenuState)
-
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
 
         assertNull(store.state.browserMenuState)
     }
@@ -143,18 +142,12 @@ class MenuDialogMiddlewareTest {
             ),
         )
 
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
-        // Wait for UpdateBookmarkState and middleware
-        store.waitUntilIdle()
-
         assertEquals(guid, store.state.browserMenuState!!.bookmarkState.guid)
         assertTrue(store.state.browserMenuState!!.bookmarkState.isBookmarked)
     }
 
     @Test
-    fun `GIVEN selected tab is not bookmarked WHEN init action is dispatched THEN initial bookmark state is not updated`() = runTestOnMain {
+    fun `GIVEN selected tab is not bookmarked WHEN init action is dispatched THEN initial bookmark state is not updated`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         val browserMenuState = BrowserMenuState(
@@ -171,12 +164,6 @@ class MenuDialogMiddlewareTest {
 
         assertNull(store.state.browserMenuState!!.bookmarkState.guid)
         assertFalse(store.state.browserMenuState!!.bookmarkState.isBookmarked)
-
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
-        assertNull(store.state.browserMenuState!!.bookmarkState.guid)
-        assertFalse(store.state.browserMenuState!!.bookmarkState.isBookmarked)
     }
 
     @Test
@@ -186,18 +173,25 @@ class MenuDialogMiddlewareTest {
 
         val store = createStore()
 
-        assertEquals(0, store.state.extensionMenuState.recommendedAddons.size)
-
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
-        // Wait for UpdateExtensionState and middleware
-        store.waitUntilIdle()
-
         assertTrue(store.state.extensionMenuState.availableAddons.isEmpty())
         assertEquals(1, store.state.extensionMenuState.recommendedAddons.size)
         assertEquals(addon, store.state.extensionMenuState.recommendedAddons.first())
         assertTrue(store.state.extensionMenuState.showExtensionsOnboarding)
+    }
+
+    @Test
+    fun `GIVEN recommended addons are available WHEN init action is dispatched THEN initial extension state is updated and shows maximum three recommended addons`() = runTestOnMain {
+        val addon = Addon(id = "ext1")
+        val addonTwo = Addon(id = "ext2")
+        val addonThree = Addon(id = "ext3")
+        val addonFour = Addon(id = "ext4")
+        val addonFive = Addon(id = "ext5")
+        whenever(addonManager.getAddons()).thenReturn(listOf(addon, addonTwo, addonThree, addonFour, addonFive))
+
+        val store = createStore()
+
+        assertTrue(store.state.extensionMenuState.availableAddons.isEmpty())
+        assertEquals(3, store.state.extensionMenuState.recommendedAddons.size)
     }
 
     @Test
@@ -217,14 +211,6 @@ class MenuDialogMiddlewareTest {
             whenever(addonManager.getAddons()).thenReturn(listOf(addon, addonTwo, addonThree))
 
             val store = createStore()
-
-            assertEquals(0, store.state.extensionMenuState.recommendedAddons.size)
-
-            // Wait for InitAction and middleware
-            store.waitUntilIdle()
-
-            // Wait for UpdateExtensionState and middleware
-            store.waitUntilIdle()
 
             assertEquals(1, store.state.extensionMenuState.availableAddons.size)
             assertTrue(store.state.extensionMenuState.recommendedAddons.isEmpty())
@@ -249,14 +235,6 @@ class MenuDialogMiddlewareTest {
 
             val store = createStore()
 
-            assertEquals(0, store.state.extensionMenuState.recommendedAddons.size)
-
-            // Wait for InitAction and middleware
-            store.waitUntilIdle()
-
-            // Wait for UpdateExtensionState and middleware
-            store.waitUntilIdle()
-
             assertTrue(store.state.extensionMenuState.availableAddons.isEmpty())
             assertTrue(store.state.extensionMenuState.recommendedAddons.isEmpty())
             assertFalse(store.state.extensionMenuState.showExtensionsOnboarding)
@@ -264,7 +242,7 @@ class MenuDialogMiddlewareTest {
         }
 
     @Test
-    fun `WHEN add bookmark action is dispatched for a selected tab THEN bookmark is added`() = runTestOnMain {
+    fun `GIVEN last save folder cache is empty WHEN add bookmark action is dispatched for a selected tab THEN bookmark is added with Mobile root as the parent`() = runTestOnMain {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         var dismissWasCalled = false
@@ -285,10 +263,12 @@ class MenuDialogMiddlewareTest {
             onDismiss = { dismissWasCalled = true },
         )
 
+        `when`(lastSavedFolderCache.getGuid()).thenReturn(null)
+
         store.dispatch(MenuAction.AddBookmark)
-        store.waitUntilIdle()
 
         verify(addBookmarkUseCase).invoke(url = url, title = title, parentGuid = BookmarkRoot.Mobile.id)
+
         captureMiddleware.assertLastAction(BookmarkAction.BookmarkAdded::class) { action: BookmarkAction.BookmarkAdded ->
             assertNotNull(action.guidToEdit)
         }
@@ -296,25 +276,11 @@ class MenuDialogMiddlewareTest {
     }
 
     @Test
-    fun `GIVEN the last added bookmark belongs to a folder WHEN bookmark is added THEN bookmark is added to folder and parent title is dispatched`() = runTestOnMain {
+    fun `GIVEN last save folder cache has a value WHEN add bookmark action is dispatched for a selected tab THEN bookmark is added with the caches value as its parent`() = runTestOnMain {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
-        val parentTitle = "title"
+        var dismissWasCalled = false
 
-        // Add parent
-        val parentGuid = bookmarksStorage.addItem(
-            parentGuid = "root",
-            url = "url",
-            title = parentTitle,
-            position = 0U,
-        )
-        // Add pre-existing child
-        bookmarksStorage.addItem(
-            parentGuid = parentGuid,
-            url = "url",
-            title = parentTitle,
-            position = 1U,
-        )
         val browserMenuState = BrowserMenuState(
             selectedTab = createTab(
                 url = url,
@@ -328,21 +294,23 @@ class MenuDialogMiddlewareTest {
             menuState = MenuState(
                 browserMenuState = browserMenuState,
             ),
-            onDismiss = { },
+            onDismiss = { dismissWasCalled = true },
         )
 
-        store.dispatch(MenuAction.AddBookmark)
-        store.waitUntilIdle()
+        `when`(lastSavedFolderCache.getGuid()).thenReturn("cached-value")
 
-        verify(addBookmarkUseCase).invoke(url = url, title = title, parentGuid = parentGuid)
+        store.dispatch(MenuAction.AddBookmark)
+
+        verify(addBookmarkUseCase).invoke(url = url, title = title, parentGuid = "cached-value")
+
         captureMiddleware.assertLastAction(BookmarkAction.BookmarkAdded::class) { action: BookmarkAction.BookmarkAdded ->
             assertNotNull(action.guidToEdit)
-            assertEquals(parentTitle, action.parentNode?.title)
         }
+        assertTrue(dismissWasCalled)
     }
 
     @Test
-    fun `GIVEN the last added bookmark does not belongs to a folder WHEN bookmark is added THEN bookmark is added to mobile root`() = runTestOnMain {
+    fun `GIVEN the last added bookmark does not belong to a folder WHEN bookmark is added THEN bookmark is added to mobile root`() = runTestOnMain {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
 
@@ -368,7 +336,6 @@ class MenuDialogMiddlewareTest {
         )
 
         store.dispatch(MenuAction.AddBookmark)
-        store.waitUntilIdle()
 
         verify(addBookmarkUseCase).invoke(url = url, title = title, parentGuid = BookmarkRoot.Mobile.id)
     }
@@ -401,12 +368,6 @@ class MenuDialogMiddlewareTest {
             ),
             onDismiss = { dismissWasCalled = true },
         )
-
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
-        // Wait for UpdateBookmarkState and middleware
-        store.waitUntilIdle()
 
         assertEquals(guid, store.state.browserMenuState!!.bookmarkState.guid)
         assertTrue(store.state.browserMenuState!!.bookmarkState.isBookmarked)
@@ -447,17 +408,11 @@ class MenuDialogMiddlewareTest {
             ),
         )
 
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
-        // Wait for UpdatePinnedState and middleware
-        store.waitUntilIdle()
-
         assertTrue(store.state.browserMenuState!!.isPinned)
     }
 
     @Test
-    fun `GIVEN selected tab is not pinned WHEN init action is dispatched THEN initial pinned state is not updated`() = runTestOnMain {
+    fun `GIVEN selected tab is not pinned WHEN init action is dispatched THEN initial pinned state is not updated`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
 
@@ -474,15 +429,10 @@ class MenuDialogMiddlewareTest {
         )
 
         assertFalse(store.state.browserMenuState!!.isPinned)
-
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
-        assertFalse(store.state.browserMenuState!!.isPinned)
     }
 
     @Test
-    fun `WHEN add to shortcuts action is dispatched for a selected tab THEN the site is pinned`() = runTestOnMain {
+    fun `WHEN add to shortcuts action is dispatched for a selected tab THEN the site is pinned`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         var dismissedWasCalled = false
@@ -503,7 +453,6 @@ class MenuDialogMiddlewareTest {
         )
 
         store.dispatch(MenuAction.AddShortcut)
-        store.waitUntilIdle()
 
         verify(addPinnedSiteUseCase).invoke(url = url, title = title)
         verify(appStore).dispatch(
@@ -549,12 +498,6 @@ class MenuDialogMiddlewareTest {
             onDismiss = { dismissedWasCalled = true },
         )
 
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
-        // Wait for UpdatePinnedState and middleware
-        store.waitUntilIdle()
-
         assertTrue(store.state.browserMenuState!!.isPinned)
 
         store.dispatch(MenuAction.AddShortcut)
@@ -594,18 +537,11 @@ class MenuDialogMiddlewareTest {
             onDismiss = { dismissedWasCalled = true },
         )
 
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
         assertFalse(store.state.browserMenuState!!.isPinned)
 
         store.dispatch(MenuAction.RemoveShortcut)
-        store.waitUntilIdle()
 
         verify(removePinnedSiteUseCase, never()).invoke(topSite = topSite)
-        verify(appStore, never()).dispatch(
-            AppAction.ShortcutAction.ShortcutRemoved,
-        )
         assertFalse(dismissedWasCalled)
     }
 
@@ -638,21 +574,11 @@ class MenuDialogMiddlewareTest {
             onDismiss = { dismissedWasCalled = true },
         )
 
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
-        // Wait for UpdatePinnedState and middleware
-        store.waitUntilIdle()
-
         assertTrue(store.state.browserMenuState!!.isPinned)
 
         store.dispatch(MenuAction.RemoveShortcut)
-        store.waitUntilIdle()
 
         verify(removePinnedSiteUseCase).invoke(topSite = topSite)
-        verify(appStore).dispatch(
-            AppAction.ShortcutAction.ShortcutRemoved,
-        )
         assertTrue(dismissedWasCalled)
     }
 
@@ -696,16 +622,9 @@ class MenuDialogMiddlewareTest {
             onDismiss = { dismissedWasCalled = true },
         )
 
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
-        // Wait for UpdatePinnedState and middleware
-        store.waitUntilIdle()
-
         assertFalse(store.state.browserMenuState!!.isPinned)
 
         store.dispatch(MenuAction.AddShortcut)
-        store.waitUntilIdle()
 
         verify(addPinnedSiteUseCase, never()).invoke(url = url, title = title)
         verify(appStore, never()).dispatch(
@@ -715,7 +634,7 @@ class MenuDialogMiddlewareTest {
     }
 
     @Test
-    fun `GIVEN selected tab has external app WHEN open in app action is dispatched THEN the site is opened in app`() = runTestOnMain {
+    fun `GIVEN selected tab has external app WHEN open in app action is dispatched THEN the site is opened in app`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         var dismissWasCalled = false
@@ -747,14 +666,13 @@ class MenuDialogMiddlewareTest {
         whenever(appLinksUseCases.openAppLink).thenReturn(openAppLinkRedirect)
 
         store.dispatch(MenuAction.OpenInApp)
-        store.waitUntilIdle()
 
         verify(openAppLinkRedirect).invoke(appIntent = intent)
         assertTrue(dismissWasCalled)
     }
 
     @Test
-    fun `GIVEN selected tab does not have external app WHEN open in app action is dispatched THEN the site is not opened in app`() = runTestOnMain {
+    fun `GIVEN selected tab does not have external app WHEN open in app action is dispatched THEN the site is not opened in app`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         var dismissWasCalled = false
@@ -783,19 +701,17 @@ class MenuDialogMiddlewareTest {
         val openAppLinkRedirect: AppLinksUseCases.OpenAppLinkRedirect = mock()
 
         store.dispatch(MenuAction.OpenInApp)
-        store.waitUntilIdle()
 
         verify(openAppLinkRedirect, never()).invoke(appIntent = intent)
         assertFalse(dismissWasCalled)
     }
 
     @Test
-    fun `WHEN install addon action is dispatched THEN addon is installed`() = runTestOnMain {
+    fun `WHEN install addon action is dispatched THEN addon is installed`() {
         val addon = Addon(id = "ext1", downloadUrl = "downloadUrl")
         val store = createStore()
 
         store.dispatch(MenuAction.InstallAddon(addon))
-        store.waitUntilIdle()
 
         verify(addonManager).installAddon(
             url = eq(addon.downloadUrl),
@@ -808,7 +724,7 @@ class MenuDialogMiddlewareTest {
     }
 
     @Test
-    fun `GIVEN selected tab is readerable and reader view is off WHEN toggle reader view action is dispatched THEN reader view state is updated`() = runTestOnMain {
+    fun `GIVEN selected tab is readerable and reader view is off WHEN toggle reader view action is dispatched THEN reader view state is updated`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         var dismissWasCalled = false
@@ -833,18 +749,14 @@ class MenuDialogMiddlewareTest {
             onDismiss = { dismissWasCalled = true },
         )
 
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
         store.dispatch(MenuAction.ToggleReaderView)
-        store.waitUntilIdle()
 
         verify(appStore).dispatch(ReaderViewAction.ReaderViewStarted)
         assertTrue(dismissWasCalled)
     }
 
     @Test
-    fun `GIVEN selected tab is readerable and reader view is on WHEN toggle reader view action is dispatched THEN reader view state is updated`() = runTestOnMain {
+    fun `GIVEN selected tab is readerable and reader view is on WHEN toggle reader view action is dispatched THEN reader view state is updated`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         var dismissWasCalled = false
@@ -869,18 +781,14 @@ class MenuDialogMiddlewareTest {
             onDismiss = { dismissWasCalled = true },
         )
 
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
         store.dispatch(MenuAction.ToggleReaderView)
-        store.waitUntilIdle()
 
         verify(appStore).dispatch(ReaderViewAction.ReaderViewDismissed)
         assertTrue(dismissWasCalled)
     }
 
     @Test
-    fun `GIVEN selected tab is not readerable WHEN toggle reader view action is dispatched THEN reader view state is not updated`() = runTestOnMain {
+    fun `GIVEN selected tab is not readerable WHEN toggle reader view action is dispatched THEN reader view state is not updated`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         var dismissWasCalled = false
@@ -904,18 +812,14 @@ class MenuDialogMiddlewareTest {
             onDismiss = { dismissWasCalled = true },
         )
 
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
         store.dispatch(MenuAction.ToggleReaderView)
-        store.waitUntilIdle()
 
         verify(appStore, never()).dispatch(ReaderViewAction.ReaderViewStarted)
         assertFalse(dismissWasCalled)
     }
 
     @Test
-    fun `WHEN customize reader view action is dispatched THEN reader view action is dispatched`() = runTestOnMain {
+    fun `WHEN customize reader view action is dispatched THEN reader view action is dispatched`() {
         var dismissWasCalled = false
 
         val appStore = spy(AppStore())
@@ -925,18 +829,14 @@ class MenuDialogMiddlewareTest {
             onDismiss = { dismissWasCalled = true },
         )
 
-        // Wait for InitAction and middleware
-        store.waitUntilIdle()
-
         store.dispatch(MenuAction.CustomizeReaderView)
-        store.waitUntilIdle()
 
         verify(appStore).dispatch(ReaderViewAction.ReaderViewControlsShown)
         assertTrue(dismissWasCalled)
     }
 
     @Test
-    fun `WHEN open in Firefox action is dispatched for a custom tab THEN the tab is opened in the browser`() = runTestOnMain {
+    fun `WHEN open in Firefox action is dispatched for a custom tab THEN the tab is opened in the browser`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         var dismissedWasCalled = false
@@ -957,7 +857,6 @@ class MenuDialogMiddlewareTest {
         )
 
         store.dispatch(MenuAction.OpenInFirefox)
-        store.waitUntilIdle()
 
         verify(appStore).dispatch(
             AppAction.OpenInFirefoxStarted,
@@ -966,7 +865,7 @@ class MenuDialogMiddlewareTest {
     }
 
     @Test
-    fun `WHEN find in page action is dispatched THEN find in page app action is dispatched`() = runTestOnMain {
+    fun `WHEN find in page action is dispatched THEN find in page app action is dispatched`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         var dismissWasCalled = false
@@ -988,17 +887,14 @@ class MenuDialogMiddlewareTest {
             ),
         )
 
-        store.waitUntilIdle()
-
         store.dispatch(MenuAction.FindInPage)
-        store.waitUntilIdle()
 
         verify(appStore).dispatch(FindInPageAction.FindInPageStarted)
         assertTrue(dismissWasCalled)
     }
 
     @Test
-    fun `WHEN custom menu item action is dispatched THEN pending intent is sent with url`() = runTestOnMain {
+    fun `WHEN custom menu item action is dispatched THEN pending intent is sent with url`() {
         val url = "https://www.mozilla.org"
         val mockIntent: PendingIntent = mock()
         var dismissWasCalled = false
@@ -1014,7 +910,6 @@ class MenuDialogMiddlewareTest {
                 },
             ),
         )
-        store.waitUntilIdle()
 
         assertNull(sentIntent)
         assertNull(sentUrl)
@@ -1025,7 +920,6 @@ class MenuDialogMiddlewareTest {
                 url = url,
             ),
         )
-        store.waitUntilIdle()
 
         assertEquals(sentIntent, mockIntent)
         assertEquals(sentUrl, url)
@@ -1033,7 +927,7 @@ class MenuDialogMiddlewareTest {
     }
 
     @Test
-    fun `GIVEN menu is accessed from the browser WHEN request desktop mode action is dispatched THEN request desktop site use case is invoked`() = runTestOnMain {
+    fun `GIVEN menu is accessed from the browser WHEN request desktop mode action is dispatched THEN request desktop site use case is invoked`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         val selectedTab = createTab(
@@ -1053,7 +947,6 @@ class MenuDialogMiddlewareTest {
         )
 
         store.dispatch(MenuAction.RequestDesktopSite)
-        store.waitUntilIdle()
 
         verify(requestDesktopSiteUseCase).invoke(
             enable = eq(true),
@@ -1063,7 +956,7 @@ class MenuDialogMiddlewareTest {
     }
 
     @Test
-    fun `GIVEN menu is accessed from the browser and desktop mode is enabled WHEN request mobile mode action is dispatched THEN request desktop site use case is invoked`() = runTestOnMain {
+    fun `GIVEN menu is accessed from the browser and desktop mode is enabled WHEN request mobile mode action is dispatched THEN request desktop site use case is invoked`() {
         val url = "https://www.mozilla.org"
         val title = "Mozilla"
         val isDesktopMode = true
@@ -1085,7 +978,6 @@ class MenuDialogMiddlewareTest {
         )
 
         store.dispatch(MenuAction.RequestMobileSite)
-        store.waitUntilIdle()
 
         verify(requestDesktopSiteUseCase).invoke(
             enable = eq(false),
@@ -1095,8 +987,8 @@ class MenuDialogMiddlewareTest {
     }
 
     @Test
-    fun `WHEN CFR is dismissed THEN dismiss CFR action is dispatched`() = runTestOnMain {
-        var dismissWasCalled = false
+    fun `WHEN CFR is shown THEN on CFR shown action is dispatched`() {
+        var shownWasCalled = false
 
         val appStore = spy(AppStore())
         val store = createStore(
@@ -1104,48 +996,43 @@ class MenuDialogMiddlewareTest {
             menuState = MenuState(
                 browserMenuState = null,
             ),
-            onDismiss = { dismissWasCalled = true },
+            onDismiss = { shownWasCalled = true },
         )
 
-        store.dispatch(MenuAction.DismissCFR)
-        store.waitUntilIdle()
+        store.dispatch(MenuAction.OnCFRShown)
 
         assertFalse(settings.shouldShowMenuCFR)
-        assertFalse(dismissWasCalled)
+        assertFalse(shownWasCalled)
     }
 
     @Test
-    fun `WHEN open in regular tab action is dispatched THEN private tab should be open in regular tab`() =
-        runTestOnMain {
-            val url = "https://www.mozilla.org"
-            val title = "Mozilla"
-            var dismissWasCalled = false
+    fun `WHEN open in regular tab action is dispatched THEN private tab should be open in regular tab`() {
+        val url = "https://www.mozilla.org"
+        val title = "Mozilla"
+        var dismissWasCalled = false
 
-            val browserMenuState = BrowserMenuState(
-                selectedTab = createTab(
-                    id = "id",
-                    url = url,
-                    title = title,
+        val browserMenuState = BrowserMenuState(
+            selectedTab = createTab(
+                id = "id",
+                url = url,
+                title = title,
+            ),
+        )
+        val store = spy(
+            createStore(
+                menuState = MenuState(
+                    browserMenuState = browserMenuState,
                 ),
-            )
-            val store = spy(
-                createStore(
-                    menuState = MenuState(
-                        browserMenuState = browserMenuState,
-                    ),
-                    onDismiss = { dismissWasCalled = true },
-                ),
-            )
+                onDismiss = { dismissWasCalled = true },
+            ),
+        )
 
-            store.waitUntilIdle()
+        store.dispatch(MenuAction.OpenInRegularTab)
 
-            store.dispatch(MenuAction.OpenInRegularTab)
-            store.waitUntilIdle()
+        verify(migratePrivateTabUseCase).invoke(tabId = "id", alternativeUrl = url)
 
-            verify(migratePrivateTabUseCase).invoke(tabId = "id", alternativeUrl = url)
-
-            assertTrue(dismissWasCalled)
-        }
+        assertTrue(dismissWasCalled)
+    }
 
     private fun createStore(
         appStore: AppStore = AppStore(),
@@ -1173,6 +1060,7 @@ class MenuDialogMiddlewareTest {
                 onDismiss = onDismiss,
                 onSendPendingIntentWithUrl = onSendPendingIntentWithUrl,
                 scope = scope,
+                lastSavedFolderCache = lastSavedFolderCache,
             ),
         ),
     )

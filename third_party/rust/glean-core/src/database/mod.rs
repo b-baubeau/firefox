@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::ErrorKind;
 
+use malloc_size_of::MallocSizeOf;
 use rkv::{StoreError, StoreOptions};
 
 /// Unwrap a `Result`s `Ok` value or do the specified action.
@@ -141,6 +142,31 @@ pub struct Database {
     /// Times an Rkv write-commit took.
     /// Re-applied as samples in a timing distribution later.
     pub(crate) write_timings: RefCell<Vec<i64>>,
+}
+
+impl MallocSizeOf for Database {
+    fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+        // TODO(bug 1960592): Fill in gaps.
+
+        let mut n = 0;
+
+        n += self.rkv.size_of(ops);
+        n += self.user_store.size_of(ops);
+        n += self.ping_store.size_of(ops);
+        n += self.application_store.size_of(ops);
+
+        n += self
+            .ping_lifetime_data
+            .as_ref()
+            .map(|data| {
+                // TODO(bug 1960592): servo's malloc_size_of implements it for BTreeMap.
+                let lock = data.read().unwrap();
+                (*lock).size_of(ops)
+            })
+            .unwrap_or(0);
+
+        n
+    }
 }
 
 impl std::fmt::Debug for Database {
@@ -826,7 +852,6 @@ impl Database {
         data: &BTreeMap<String, Metric>,
     ) -> Result<()> {
         if self.ping_lifetime_threshold == 0 && self.ping_lifetime_max_time.is_zero() {
-            log::trace!("Auto-flush disabled.");
             return Ok(());
         }
 

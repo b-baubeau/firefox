@@ -60,6 +60,7 @@
 #include "mozilla/PresShell.h"
 #include "mozilla/Services.h"
 #include "mozilla/SpinEventLoopUntil.h"
+#include "mozilla/StaticPrefs_browser.h"
 #include "mozilla/dom/BarProps.h"
 #include "mozilla/dom/DOMRect.h"
 #include "mozilla/dom/Element.h"
@@ -204,9 +205,8 @@ nsresult AppWindow::Initialize(nsIAppWindow* aParent, nsIAppWindow* aOpener,
      to be closed. This would mimic the behaviour of OSes that support
      top-level child windows in OSes that do not. Later.
   */
-  nsCOMPtr<nsIBaseWindow> parentAsWin(do_QueryInterface(aParent));
-  if (parentAsWin) {
-    parentAsWin->GetMainWidget(getter_AddRefs(parentWidget));
+  if (nsCOMPtr<nsIBaseWindow> parent = do_QueryInterface(aParent)) {
+    parentWidget = parent->GetMainWidget();
     mParentWindow = do_GetWeakReference(aParent);
   }
 
@@ -225,7 +225,7 @@ nsresult AppWindow::Initialize(nsIAppWindow* aParent, nsIAppWindow* aOpener,
   // to pass in the opener window here. The opener is set later, if needed, by
   // nsWindowWatcher.
   RefPtr<BrowsingContext> browsingContext =
-      BrowsingContext::CreateIndependent(BrowsingContext::Type::Chrome);
+      BrowsingContext::CreateIndependent(BrowsingContext::Type::Chrome, false);
 
   // Create web shell
   mDocShell = nsDocShell::Create(browsingContext);
@@ -386,7 +386,7 @@ static LayoutDeviceIntSize GetOuterToInnerSizeDifference(nsIWidget* aWindow) {
   if (!aWindow) {
     return LayoutDeviceIntSize();
   }
-  return aWindow->ClientToWindowSizeDifference();
+  return aWindow->NormalSizeModeClientToWindowSizeDifference();
 }
 
 static CSSIntSize GetOuterToInnerSizeDifferenceInCSSPixels(
@@ -397,17 +397,25 @@ static CSSIntSize GetOuterToInnerSizeDifferenceInCSSPixels(
 
 NS_IMETHODIMP
 AppWindow::GetOuterToInnerHeightDifferenceInCSSPixels(uint32_t* aResult) {
-  *aResult = GetOuterToInnerSizeDifferenceInCSSPixels(
-                 mWindow, UnscaledDevicePixelsPerCSSPixel())
-                 .height;
+  if (mWindow && mWindow->PersistClientBounds()) {
+    *aResult = 0;
+  } else {
+    *aResult = GetOuterToInnerSizeDifferenceInCSSPixels(
+                   mWindow, UnscaledDevicePixelsPerCSSPixel())
+                   .height;
+  }
   return NS_OK;
 }
 
 NS_IMETHODIMP
 AppWindow::GetOuterToInnerWidthDifferenceInCSSPixels(uint32_t* aResult) {
-  *aResult = GetOuterToInnerSizeDifferenceInCSSPixels(
-                 mWindow, UnscaledDevicePixelsPerCSSPixel())
-                 .width;
+  if (mWindow && mWindow->PersistClientBounds()) {
+    *aResult = 0;
+  } else {
+    *aResult = GetOuterToInnerSizeDifferenceInCSSPixels(
+                   mWindow, UnscaledDevicePixelsPerCSSPixel())
+                   .width;
+  }
   return NS_OK;
 }
 
@@ -537,6 +545,18 @@ NS_IMETHODIMP AppWindow::Destroy() {
   // interactions with destroyed windows on X11 either.
 #ifndef MOZ_WIDGET_GTK
   if (mWindow) mWindow->Show(false);
+#endif
+
+  // Raise and focus our parent explicitly on Windows, if visible. Apparently
+  // Windows gets the z-order and focus wrong otherwise for nested modal
+  // windows, see bug 1977581.
+#ifdef XP_WIN
+  if (nsCOMPtr<nsIBaseWindow> parent = do_QueryReferent(mParentWindow)) {
+    if (nsCOMPtr<nsIWidget> parentWidget = parent->GetMainWidget();
+        parentWidget && parentWidget->IsVisible()) {
+      parentWidget->SetFocus(nsIWidget::Raise::Yes, dom::CallerType::System);
+    }
+  }
 #endif
 
   RemoveTooltipSupport();
@@ -828,19 +848,14 @@ NS_IMETHODIMP AppWindow::SetParentWidget(nsIWidget* aParentWidget) {
 }
 
 NS_IMETHODIMP AppWindow::GetNativeHandle(nsAString& aNativeHandle) {
-  nsCOMPtr<nsIWidget> mainWidget;
-  NS_ENSURE_SUCCESS(GetMainWidget(getter_AddRefs(mainWidget)),
-                    NS_ERROR_FAILURE);
-
-  if (mainWidget) {
-    nativeWindow nativeWindowPtr = mainWidget->GetNativeData(NS_NATIVE_WINDOW);
+  if (mWindow) {
+    nativeWindow nativeWindowPtr = mWindow->GetNativeData(NS_NATIVE_WINDOW);
     /* the nativeWindow pointer is converted to and exposed as a string. This
        is a more reliable way not to lose information (as opposed to JS
        |Number| for instance) */
     aNativeHandle =
         NS_ConvertASCIItoUTF16(nsPrintfCString("0x%p", nativeWindowPtr));
   }
-
   return NS_OK;
 }
 
@@ -1531,6 +1546,9 @@ void AppWindow::SyncAttributesToWidget() {
 
   NS_ENSURE_TRUE_VOID(mWindow);
 
+  mWindow->SetMicaBackdrop(windowElement->GetBoolAttr(nsGkAtoms::windowsmica));
+  NS_ENSURE_TRUE_VOID(mWindow);
+
   // "windowtype", "windowclass", "windowname" attributes
   nsAutoString windowClassAttr, windowNameAttr;
   windowElement->GetAttr(nsGkAtoms::windowtype, attr);
@@ -1554,8 +1572,9 @@ void AppWindow::SyncAttributesToWidget() {
     NS_ENSURE_TRUE_VOID(mWindow);
   }
 
-  // "drawtitle" attribute
-  mWindow->SetDrawsTitle(windowElement->GetBoolAttr(nsGkAtoms::drawtitle));
+  // "hidetitlebarseparator" attribute
+  mWindow->SetHideTitlebarSeparator(
+      windowElement->GetBoolAttr(nsGkAtoms::hidetitlebarseparator));
   NS_ENSURE_TRUE_VOID(mWindow);
 
   // "toggletoolbar" attribute
@@ -1912,6 +1931,8 @@ void AppWindow::MaybeSavePersistentPositionAndSize(
     return;
   }
 
+  const bool isClient = mWindow->PersistClientBounds();
+
   // we use CSS pixels for size, but desktop pixels for position
   CSSToLayoutDeviceScale sizeScale = UnscaledDevicePixelsPerCSSPixel();
   DesktopToLayoutDeviceScale posScale = DevicePixelsPerDesktopPixel();
@@ -1947,8 +1968,8 @@ void AppWindow::MaybeSavePersistentPositionAndSize(
   }
 
   if (aAttributes.contains(PersistentAttribute::Size)) {
-    LayoutDeviceIntRect innerRect =
-        rect - GetOuterToInnerSizeDifference(mWindow);
+    const LayoutDeviceIntRect innerRect =
+        isClient ? rect : rect - GetOuterToInnerSizeDifference(mWindow);
     if (aPersistString.Find(u"width") >= 0) {
       sizeString.Truncate();
       sizeString.AppendInt(NSToIntRound(innerRect.Width() / sizeScale.scale));
@@ -2282,12 +2303,11 @@ NS_IMETHODIMP AppWindow::GetHasPrimaryContent(bool* aResult) {
 }
 
 void AppWindow::EnableParent(bool aEnable) {
-  nsCOMPtr<nsIBaseWindow> parentWindow;
-  nsCOMPtr<nsIWidget> parentWidget;
-
-  parentWindow = do_QueryReferent(mParentWindow);
-  if (parentWindow) parentWindow->GetMainWidget(getter_AddRefs(parentWidget));
-  if (parentWidget) parentWidget->Enable(aEnable);
+  if (nsCOMPtr<nsIBaseWindow> parentWindow = do_QueryReferent(mParentWindow)) {
+    if (nsCOMPtr<nsIWidget> parentWidget = parentWindow->GetMainWidget()) {
+      parentWidget->Enable(aEnable);
+    }
+  }
 }
 
 void AppWindow::SetContentScrollbarVisibility(bool aVisible) {
@@ -2382,6 +2402,12 @@ void AppWindow::LoadPersistentWindowState() {
     return;
   }
 
+  // Disable state restoration, allowing the kiosk desktop environment
+  // to manage state and position.
+  if (StaticPrefs::browser_restoreWindowState_disabled()) {
+    return;
+  }
+
   // Check if the window wants to persist anything.
   nsAutoString persist;
   docShellElement->GetAttr(nsGkAtoms::persist, persist);
@@ -2427,9 +2453,10 @@ void AppWindow::IntrinsicallySizeShell(const CSSIntSize& aWindowDiff,
       // TODO: Make this more generic perhaps?
       if (prefWidthAttr.EqualsLiteral("min-width")) {
         if (auto* f = element->GetPrimaryFrame(FlushType::Frames)) {
-          const auto& coord = f->StylePosition()->GetMinWidth();
-          if (coord.ConvertsToLength()) {
-            prefWidth = CSSPixel::FromAppUnitsRounded(coord.ToLength());
+          const auto coord = f->StylePosition()->GetMinWidth(
+              AnchorPosResolutionParams::From(f));
+          if (coord->ConvertsToLength()) {
+            prefWidth = CSSPixel::FromAppUnitsRounded(coord->ToLength());
           }
         }
       }
@@ -2523,7 +2550,7 @@ void AppWindow::SizeShell() {
 
   if (mChromeLoaded && mCenterAfterLoad && !positionSet &&
       mWindow->SizeMode() == nsSizeMode_Normal) {
-    Center(parentWindow, parentWindow ? false : true, false);
+    Center(parentWindow, !parentWindow, false);
   }
 }
 
@@ -2567,15 +2594,6 @@ void AppWindow::SizeShellToWithLimit(int32_t aDesiredWidth,
   // define the final size.
   SetSize(winWidth, winHeight, true);
   mDominantClientSize = true;
-}
-
-nsresult AppWindow::GetTabCount(uint32_t* aResult) {
-  if (mXULBrowserWindow) {
-    return mXULBrowserWindow->GetTabCount(aResult);
-  }
-
-  *aResult = 0;
-  return NS_OK;
 }
 
 nsresult AppWindow::GetInitialOpenWindowInfo(
@@ -2892,15 +2910,8 @@ static void LoadNativeMenus(Document* aDoc, nsIWidget* aParentWindow) {
 
   // Find the menubar tag (if there is more than one, we ignore all but
   // the first).
-  nsCOMPtr<nsINodeList> menubarElements = aDoc->GetElementsByTagNameNS(
-      u"http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"_ns,
-      u"menubar"_ns);
-
-  RefPtr<Element> menubar;
-  if (menubarElements) {
-    menubar = Element::FromNodeOrNull(menubarElements->Item(0));
-  }
-
+  RefPtr<Element> menubar =
+      aDoc->QuerySelector("menubar:not([nonnative])"_ns, IgnoreErrors());
   widget::NativeMenuSupport::CreateNativeMenuBar(aParentWindow, menubar);
 
   if (sWaitingForHiddenWindowToLoadNativeMenus) {

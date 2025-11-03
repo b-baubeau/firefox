@@ -9,6 +9,7 @@ task-defaults:
             - geckoview
     index:
         product: mobile
+    worker-type: b-linux-amd
     worker:
         docker-image: {in-tree: android-build}
         max-run-time: 7200
@@ -18,8 +19,8 @@ task-defaults:
             - name: public/build/maven
               path: /builds/worker/workspace/obj-build/gradle/maven/
               type: directory
-            - name: public/build/target.maven.tar.xz
-              path: /builds/worker/workspace/obj-build/gradle/target.maven.tar.xz
+            - name: public/build/target.maven.zip
+              path: /builds/worker/workspace/obj-build/gradle/target.maven.zip
               type: file
             - name: public/build/geckoview-androidTest.apk
               path: /builds/worker/workspace/obj-build/gradle/build/mobile/android/geckoview/outputs/apk/androidTest/debug/geckoview-debug-androidTest.apk
@@ -39,11 +40,14 @@ task-defaults:
             - name: public/build
               path: /builds/worker/artifacts/
               type: directory
+            - name: public/reports
+              path: /builds/worker/workspace/obj-build/gradle/build/reports
+              type: directory
     run:
         using: mozharness
         script: "mozharness/scripts/fx_desktop_build.py"
+        config: ["builds/releng_base_android_64_builds.py"]
         secrets: true
-        mozconfig-variant: null
         tooltool-downloads: internal
     fetches:
         toolchain:
@@ -68,15 +72,14 @@ android-arm/debug:
     treeherder:
         platform: android-5-0-armv7/debug
         symbol: B
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
             MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: arm-debug
+        mozconfig-variant: debug
     use-sccache: true
     fetches:
         toolchain:
@@ -94,16 +97,14 @@ android-x86/opt:
         platform: android-5-0-x86/opt
         symbol: B
     run-on-projects: ['integration']
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
-            MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: x86
     use-sccache: true
+    use-python: "3.11"
     fetches:
         toolchain:
             - linux64-clang
@@ -120,14 +121,12 @@ android-x86-lite/opt:
         platform: android-5-0-x86/opt
         symbol: Bl
     run-on-projects: ['integration']
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
             PERFHERDER_EXTRA_OPTIONS: lite
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: x86-lite
     use-sccache: true
     fetches:
@@ -151,16 +150,14 @@ android-x86-shippable/opt:
         platform: android-5-0-x86-shippable/opt
         symbol: Bpgo(B)
     run-on-projects: ['release']
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
             MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build, multi-l10n]
-        config:
-            - builds/releng_base_android_64_builds.py
-            - taskcluster_nightly.py
+        config: [taskcluster_nightly.py]
         custom-build-variant-cfg: x86
     fetches:
         toolchain:
@@ -182,7 +179,7 @@ android-x86-shippable-lite/opt:
         platform: android-5-0-x86-shippable/opt
         symbol: Bpgo(Bl)
     run-on-projects: ['release']
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
@@ -190,9 +187,7 @@ android-x86-shippable-lite/opt:
             PERFHERDER_EXTRA_OPTIONS: lite
     run:
         actions: [get-secrets, build, multi-l10n]
-        config:
-            - builds/releng_base_android_64_builds.py
-            - taskcluster_nightly.py
+        config: [taskcluster_nightly.py]
         custom-build-variant-cfg: x86-lite
     fetches:
         toolchain:
@@ -209,16 +204,15 @@ android-arm/opt:
         platform: android-5-0-armv7/opt
         symbol: B
     run-on-projects: ['integration']
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
             MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: arm
     use-sccache: true
+    use-python: "3.11"
     fetches:
         toolchain:
             - linux64-clang
@@ -235,14 +229,12 @@ android-arm-lite/opt:
         platform: android-5-0-armv7/opt
         symbol: Bl
     run-on-projects: ['integration']
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
             PERFHERDER_EXTRA_OPTIONS: lite
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: arm-lite
     use-sccache: true
     fetches:
@@ -253,7 +245,7 @@ android-arm-lite/opt:
 
 android-arm-shippable/opt:
     description: "Android Arm Shippable"
-    use-pgo: android-x86-shippable/opt
+    use-pgo: android-arm-shippable/opt
     attributes:
         enable-full-crashsymbols: true
         shippable: true
@@ -266,16 +258,14 @@ android-arm-shippable/opt:
         platform: android-5-0-armv7-shippable/opt
         symbol: Bpgo(B)
     run-on-projects: ['release']
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
             MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build, multi-l10n]
-        config:
-            - builds/releng_base_android_64_builds.py
-            - taskcluster_nightly.py
+        config: [taskcluster_nightly.py]
         custom-build-variant-cfg: arm
     fetches:
         toolchain:
@@ -284,7 +274,7 @@ android-arm-shippable/opt:
 
 android-arm-shippable-lite/opt:
     description: "Android Arm Shippable Lite"
-    use-pgo: android-x86-shippable/opt
+    use-pgo: android-arm-shippable/opt
     attributes:
         enable-full-crashsymbols: true
         shippable: true
@@ -297,7 +287,7 @@ android-arm-shippable-lite/opt:
         platform: android-5-0-armv7-shippable/opt
         symbol: Bpgo(Bl)
     run-on-projects: ['release']
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
@@ -305,9 +295,7 @@ android-arm-shippable-lite/opt:
             PERFHERDER_EXTRA_OPTIONS: lite
     run:
         actions: [get-secrets, build, multi-l10n]
-        config:
-            - builds/releng_base_android_64_builds.py
-            - taskcluster_nightly.py
+        config: [taskcluster_nightly.py]
         custom-build-variant-cfg: arm-lite
     fetches:
         toolchain:
@@ -324,16 +312,15 @@ android-aarch64/opt:
         platform: android-5-0-aarch64/opt
         symbol: B
     run-on-projects: ['integration']
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
             MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: aarch64
     use-sccache: true
+    use-python: "3.11"
     fetches:
         toolchain:
             - linux64-clang
@@ -350,14 +337,12 @@ android-aarch64-lite/opt:
         platform: android-5-0-aarch64/opt
         symbol: Bl
     run-on-projects: ['integration']
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
             PERFHERDER_EXTRA_OPTIONS: lite
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: aarch64-lite
     use-sccache: true
     fetches:
@@ -365,6 +350,33 @@ android-aarch64-lite/opt:
             - linux64-clang
             - linux64-sccache
             - android-gradle-dependencies-lite
+
+android-aarch64-non-unified/opt:
+    description: "Android AArch64 Opt Non-unified"
+    index:
+        job-name: android-aarch64-non-unified
+    treeherder:
+        platform: android-5-0-aarch64/opt
+        symbol: B-nu
+    run-on-projects: ['integration']
+    worker:
+        env:
+            MOZ_AUTOMATION_BUILD_SYMBOLS: '0'
+            PERFHERDER_EXTRA_OPTIONS: non-unified
+            TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
+    run:
+        actions: [get-secrets, build]
+        custom-build-variant-cfg: aarch64
+        extra-config:
+            extra_mozconfig_content:
+                - ac_add_options --disable-unified-build
+    use-sccache: true
+    use-python: "3.11"
+    fetches:
+        toolchain:
+            - linux64-clang
+            - linux64-sccache
+            - android-gradle-dependencies
 
 android-aarch64/debug:
     description: "Android AArch64 Debug"
@@ -375,15 +387,14 @@ android-aarch64/debug:
     treeherder:
         platform: android-5-0-aarch64/debug
         symbol: B
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
             MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: aarch64-debug
+        mozconfig-variant: debug
     use-sccache: true
     fetches:
         toolchain:
@@ -406,16 +417,14 @@ android-aarch64-shippable/opt:
         platform: android-5-0-aarch64-shippable/opt
         symbol: Bpgo(B)
     run-on-projects: ['release']
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
             MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build, multi-l10n]
-        config:
-            - builds/releng_base_android_64_builds.py
-            - taskcluster_nightly.py
+        config: [taskcluster_nightly.py]
         custom-build-variant-cfg: aarch64
     fetches:
         toolchain:
@@ -437,7 +446,7 @@ android-aarch64-shippable-lite/opt:
         platform: android-5-0-aarch64-shippable/opt
         symbol: Bpgo(Bl)
     run-on-projects: ['release']
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android/releng.manifest"
@@ -445,9 +454,7 @@ android-aarch64-shippable-lite/opt:
             PERFHERDER_EXTRA_OPTIONS: lite
     run:
         actions: [get-secrets, build, multi-l10n]
-        config:
-            - builds/releng_base_android_64_builds.py
-            - taskcluster_nightly.py
+        config: [taskcluster_nightly.py]
         custom-build-variant-cfg: aarch64-lite
     fetches:
         toolchain:
@@ -464,16 +471,15 @@ android-x86_64/opt:
         platform: android-5-0-x86_64/opt
         symbol: B
     run-on-projects: ['integration']
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
             MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: x86_64
     use-sccache: true
+    use-python: "3.11"
     fetches:
         toolchain:
             - linux64-clang
@@ -490,7 +496,6 @@ android-x86_64-lite/opt:
         platform: android-5-0-x86_64/opt
         symbol: Bl
     run-on-projects: ['integration']
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
@@ -498,7 +503,6 @@ android-x86_64-lite/opt:
             PERFHERDER_EXTRA_OPTIONS: lite
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: x86_64-lite
     use-sccache: true
     fetches:
@@ -514,15 +518,14 @@ android-x86_64-fuzzing/debug:
     treeherder:
         platform: android-5-0-x86_64/debug
         symbol: Bf
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
             PERFHERDER_EXTRA_OPTIONS: fuzzing
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: fuzzing-debug
+        mozconfig-variant: debug-fuzzing
     use-sccache: true
     fetches:
         toolchain:
@@ -531,6 +534,33 @@ android-x86_64-fuzzing/debug:
             - android-gradle-dependencies
     optimization:
         skip-unless-expanded: null
+
+android-x86_64-non-unified/opt:
+    description: "Android x86-64 Opt Non-unified"
+    index:
+        job-name: android-x86_64-non-unified
+    treeherder:
+        platform: android-5-0-x86_64/opt
+        symbol: B-nu
+    run-on-projects: ['integration']
+    worker:
+        env:
+            MOZ_AUTOMATION_BUILD_SYMBOLS: '0'
+            PERFHERDER_EXTRA_OPTIONS: non-unified
+            TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
+    run:
+        actions: [get-secrets, build]
+        custom-build-variant-cfg: x86_64
+        extra-config:
+            extra_mozconfig_content:
+                - ac_add_options --disable-unified-build
+    use-sccache: true
+    use-python: "3.11"
+    fetches:
+        toolchain:
+            - linux64-clang
+            - linux64-sccache
+            - android-gradle-dependencies
 
 android-x86_64-shippable/opt:
     description: "Android x86-64 Shippable"
@@ -547,16 +577,14 @@ android-x86_64-shippable/opt:
         platform: android-5-0-x86_64-shippable/opt
         symbol: Bpgo(B)
     run-on-projects: ['release']
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
             MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build, multi-l10n]
-        config:
-            - builds/releng_base_android_64_builds.py
-            - taskcluster_nightly.py
+        config: [taskcluster_nightly.py]
         custom-build-variant-cfg: x86_64
     fetches:
         toolchain:
@@ -578,7 +606,7 @@ android-x86_64-shippable-lite/opt:
         platform: android-5-0-x86_64-shippable/opt
         symbol: Bpgo(Bl)
     run-on-projects: ['release']
-    worker-type: b-linux-xlarge-gcp
+    worker-type: b-linux-xlarge-amd
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
@@ -586,9 +614,7 @@ android-x86_64-shippable-lite/opt:
             PERFHERDER_EXTRA_OPTIONS: lite
     run:
         actions: [get-secrets, build, multi-l10n]
-        config:
-            - builds/releng_base_android_64_builds.py
-            - taskcluster_nightly.py
+        config: [taskcluster_nightly.py]
         custom-build-variant-cfg: x86_64-lite
     fetches:
         toolchain:
@@ -604,15 +630,14 @@ android-x86_64/debug:
     treeherder:
         platform: android-5-0-x86_64/debug
         symbol: B
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
             MOZ_AUTOMATION_PACKAGE_TESTS: "1"
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: x86_64-debug
+        mozconfig-variant: debug
     use-sccache: true
     fetches:
         toolchain:
@@ -629,7 +654,6 @@ android-x86_64/debug-isolated-process:
     treeherder:
         platform: android-5-0-x86_64/debug
         symbol: Bip
-    worker-type: b-linux-gcp
     worker:
         env:
             TOOLTOOL_MANIFEST: "mobile/android/config/tooltool-manifests/android-x86/releng.manifest"
@@ -637,8 +661,8 @@ android-x86_64/debug-isolated-process:
             PERFHERDER_EXTRA_OPTIONS: isolated-process
     run:
         actions: [get-secrets, build]
-        config: ["builds/releng_base_android_64_builds.py"]
         custom-build-variant-cfg: x86_64-debug-isolated-process
+        mozconfig-variant: debug-isolated-process
     use-sccache: true
     fetches:
         toolchain:

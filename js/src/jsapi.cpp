@@ -1559,6 +1559,10 @@ JS_PUBLIC_API void JS_SetNativeStackQuota(
   SetNativeStackSize(cx, JS::StackForTrustedScript, trustedScriptStackSize);
   SetNativeStackSize(cx, JS::StackForUntrustedScript, untrustedScriptStackSize);
 
+  if (cx->runtime()->isMainRuntime()) {
+    js::gc::MapStack(systemCodeStackSize);
+  }
+
   cx->initJitStackLimit();
 }
 
@@ -1773,21 +1777,36 @@ JS::RealmCreationOptions& JS::RealmCreationOptions::setCoopAndCoepEnabled(
   return *this;
 }
 
-JS::RealmCreationOptions& JS::RealmCreationOptions::setLocaleCopyZ(
-    const char* locale) {
-  const size_t size = strlen(locale) + 1;
+template <class RefCountedString>
+static RefCountedString* CopyStringZ(const char* str) {
+  MOZ_ASSERT(str);
+
+  const size_t size = strlen(str) + 1;
 
   AutoEnterOOMUnsafeRegion oomUnsafe;
-  char* memoryPtr = js_pod_malloc<char>(sizeof(LocaleString) + size);
+  char* memoryPtr = js_pod_malloc<char>(sizeof(RefCountedString) + size);
   if (!memoryPtr) {
-    oomUnsafe.crash("RealmCreationOptions::setLocaleCopyZ");
+    oomUnsafe.crash("CopyStringZ");
   }
 
-  char* localePtr = memoryPtr + sizeof(LocaleString);
-  memcpy(localePtr, locale, size);
+  char* strPtr = memoryPtr + sizeof(RefCountedString);
+  memcpy(strPtr, str, size);
 
-  locale_ = new (memoryPtr) LocaleString(localePtr);
+  return new (memoryPtr) RefCountedString(strPtr);
+}
 
+JS::RealmCreationOptions& JS::RealmCreationOptions::setLocaleCopyZ(
+    const char* locale) {
+  locale_ = CopyStringZ<JS::LocaleString>(locale);
+  return *this;
+}
+
+JS::RealmBehaviors& JS::RealmBehaviors::setTimeZoneCopyZ(const char* timeZone) {
+  if (timeZone) {
+    timeZone_ = CopyStringZ<JS::TimeZoneString>(timeZone);
+  } else {
+    timeZone_ = nullptr;
+  }
   return *this;
 }
 
@@ -1797,6 +1816,14 @@ const JS::RealmBehaviors& JS::RealmBehaviorsRef(JS::Realm* realm) {
 
 const JS::RealmBehaviors& JS::RealmBehaviorsRef(JSContext* cx) {
   return cx->realm()->behaviors();
+}
+
+void JS::SetRealmLocaleOverride(Realm* realm, const char* locale) {
+  realm->setLocaleOverride(locale);
+}
+
+void JS::SetRealmTimezoneOverride(Realm* realm, const char* timezone) {
+  realm->setTimeZone(timezone);
 }
 
 void JS::SetRealmNonLive(Realm* realm) { realm->setNonLive(); }
@@ -2096,8 +2123,7 @@ JS_PUBLIC_API bool JSPropertySpec::getValue(JSContext* cx,
 
   switch (u.value.type) {
     case ValueWrapper::Type::String: {
-      Rooted<JSAtom*> atom(cx,
-                           Atomize(cx, u.value.string, strlen(u.value.string)));
+      JSAtom* atom = Atomize(cx, u.value.string, strlen(u.value.string));
       if (!atom) {
         return false;
       }
@@ -2169,7 +2195,16 @@ JS_PUBLIC_API void JS_SetAllNonReservedSlotsToUndefined(JS::HandleObject obj) {
   }
 
   NativeObject& nobj = obj->as<NativeObject>();
-  MOZ_RELEASE_ASSERT(!Watchtower::watchesPropertyModification(&nobj));
+
+  // XPConnect calls this for global objects and global lexical environments
+  // that won't be used anymore. These objects can have an associated ObjectFuse
+  // but we can ignore them here because the objects are effectively dead (after
+  // clearing all slots below it'd be hard to execute JS code without breaking
+  // JS semantics).
+  MOZ_RELEASE_ASSERT(nobj.is<GlobalObject>() ||
+                     nobj.is<GlobalLexicalEnvironmentObject>() ||
+                     !Watchtower::watchesPropertyValueChange(&nobj));
+
   const JSClass* clasp = obj->getClass();
   unsigned numReserved = JSCLASS_RESERVED_SLOTS(clasp);
   unsigned numSlots = nobj.slotSpan();
@@ -2184,7 +2219,6 @@ JS_PUBLIC_API void JS_SetReservedSlot(JSObject* obj, uint32_t index,
   // objects. See NativeObject::getReservedSlotRef comment.
   NativeObject& nobj = obj->as<NativeObject>();
   MOZ_ASSERT(index < JSCLASS_RESERVED_SLOTS(obj->getClass()));
-  MOZ_ASSERT(!Watchtower::watchesPropertyModification(&nobj));
   nobj.setSlot(index, value);
 }
 
@@ -2466,7 +2500,6 @@ void JS::TransitiveCompileOptions::copyPODTransitiveOptions(
 
   borrowBuffer = rhs.borrowBuffer;
   usePinnedBytecode = rhs.usePinnedBytecode;
-  deoptimizeModuleGlobalVars = rhs.deoptimizeModuleGlobalVars;
 
   prefableOptions_ = rhs.prefableOptions_;
 
@@ -3100,6 +3133,28 @@ JS_PUBLIC_API bool JS::SetPromiseUserInputEventHandlingState(
   return true;
 }
 
+/* static */
+void JS::Dispatchable::Run(JSContext* cx,
+                           js::UniquePtr<JS::Dispatchable>&& task,
+                           MaybeShuttingDown maybeShuttingDown) {
+  // Release the uniquePtr so that we don't have a double delete.
+  JS::Dispatchable* rawTaskPtr = task.release();
+  // Execute run. This will result in the task being deleted.
+  rawTaskPtr->run(cx, maybeShuttingDown);
+}
+
+/* static */
+void JS::Dispatchable::ReleaseFailedTask(
+    js::UniquePtr<JS::Dispatchable>&& task) {
+  // release the task from the uniquePtr so that it does not delete.
+  JS::Dispatchable* rawTaskPtr = task.release();
+  // We've attempted to transfer to the embedding, but this has failed.
+  // Transfer the task back to the runtime, as defined by the subclass of
+  // JS::Dispatchable. The Runtime will delete the task once we are sure
+  // we are once more executing on the main thread.
+  rawTaskPtr->transferToRuntime();
+}
+
 /**
  * Unforgeable version of Promise.all for internal use.
  *
@@ -3118,9 +3173,11 @@ JS_PUBLIC_API JSObject* JS::GetWaitForAllPromise(
   return js::GetWaitForAllPromise(cx, promises);
 }
 
-JS_PUBLIC_API void JS::InitDispatchToEventLoop(
-    JSContext* cx, JS::DispatchToEventLoopCallback callback, void* closure) {
-  cx->runtime()->offThreadPromiseState.ref().init(callback, closure);
+JS_PUBLIC_API void JS::InitDispatchsToEventLoop(
+    JSContext* cx, JS::DispatchToEventLoopCallback callback,
+    JS::DelayedDispatchToEventLoopCallback delayCallback, void* closure) {
+  cx->runtime()->offThreadPromiseState.ref().init(callback, delayCallback,
+                                                  closure);
 }
 
 JS_PUBLIC_API void JS::ShutdownAsyncTasks(JSContext* cx) {
@@ -3666,11 +3723,23 @@ JS_PUBLIC_API bool JS::PropertySpecNameEqualsId(JSPropertySpec::Name name,
 JS_PUBLIC_API bool JS_Stringify(JSContext* cx, MutableHandleValue vp,
                                 HandleObject replacer, HandleValue space,
                                 JSONWriteCallback callback, void* data) {
+  return JS_StringifyWithLengthHint(cx, vp, replacer, space, callback, data, 0);
+}
+
+JS_PUBLIC_API bool JS_StringifyWithLengthHint(JSContext* cx,
+                                              MutableHandleValue vp,
+                                              HandleObject replacer,
+                                              HandleValue space,
+                                              JSONWriteCallback callback,
+                                              void* data, size_t lengthHint) {
   AssertHeapIsIdle();
   CHECK_THREAD(cx);
   cx->check(replacer, space);
   StringBuilder sb(cx);
   if (!sb.ensureTwoByteChars()) {
+    return false;
+  }
+  if (lengthHint && !sb.reserve(lengthHint)) {
     return false;
   }
   if (!Stringify(cx, vp, replacer, space, sb, StringifyBehavior::Normal)) {
@@ -4255,8 +4324,9 @@ extern MOZ_NEVER_INLINE JS_PUBLIC_API void JS_AbortIfWrongThread(
   }
 }
 
-JS_PUBLIC_API void JS_SetParallelParsingEnabled(JSContext* cx, bool enabled) {
-  cx->runtime()->setParallelParsingEnabled(enabled);
+JS_PUBLIC_API void JS_SetOffthreadBaselineCompilationEnabled(JSContext* cx,
+                                                             bool enabled) {
+  cx->runtime()->setOffthreadBaselineCompilationEnabled(enabled);
 }
 
 JS_PUBLIC_API void JS_SetOffthreadIonCompilationEnabled(JSContext* cx,
@@ -4367,16 +4437,27 @@ JS_PUBLIC_API void JS_SetGlobalJitCompilerOption(JSContext* cx,
       }
       jit::JitOptions.frequentBailoutThreshold = value;
       break;
-    case JSJITCOMPILER_BASE_REG_FOR_LOCALS:
-      if (value == 0) {
-        jit::JitOptions.baseRegForLocals = jit::BaseRegForAddress::SP;
-      } else if (value == 1) {
-        jit::JitOptions.baseRegForLocals = jit::BaseRegForAddress::FP;
+    case JSJITCOMPILER_BASE_REG_FOR_LOCALS: {
+#ifdef JS_CODEGEN_ARM64
+      bool canUseBaseRegForLocals = !fuzzingSafe;
+#else
+      bool canUseBaseRegForLocals = true;
+#endif
+      if (canUseBaseRegForLocals) {
+        if (value == 0) {
+          jit::JitOptions.baseRegForLocals = jit::BaseRegForAddress::SP;
+        } else if (value == 1) {
+          jit::JitOptions.baseRegForLocals = jit::BaseRegForAddress::FP;
+        } else {
+          jit::DefaultJitOptions defaultValues;
+          jit::JitOptions.baseRegForLocals = defaultValues.baseRegForLocals;
+        }
       } else {
-        jit::DefaultJitOptions defaultValues;
-        jit::JitOptions.baseRegForLocals = defaultValues.baseRegForLocals;
+        JitSpew(js::jit::JitSpew_BaselineScripts,
+                "base-reg-for-locals is always SP.");
       }
       break;
+    }
     case JSJITCOMPILER_BASELINE_INTERPRETER_ENABLE:
       if (value == 1) {
         jit::JitOptions.baselineInterpreter = true;
@@ -4404,10 +4485,10 @@ JS_PUBLIC_API void JS_SetGlobalJitCompilerOption(JSContext* cx,
       break;
     case JSJITCOMPILER_OFFTHREAD_COMPILATION_ENABLE:
       if (value == 1) {
-        rt->setOffthreadIonCompilationEnabled(true);
+        rt->setOffthreadCompilationEnabled(true);
         JitSpew(js::jit::JitSpew_IonScripts, "Enable offthread compilation");
       } else if (value == 0) {
-        rt->setOffthreadIonCompilationEnabled(false);
+        rt->setOffthreadCompilationEnabled(false);
         JitSpew(js::jit::JitSpew_IonScripts, "Disable offthread compilation");
       }
       break;
@@ -4618,8 +4699,7 @@ JS_PUBLIC_API bool JS_IndexToId(JSContext* cx, uint32_t index,
 
 JS_PUBLIC_API bool JS_CharsToId(JSContext* cx, JS::TwoByteChars chars,
                                 MutableHandleId idp) {
-  Rooted<JSAtom*> atom(cx,
-                       AtomizeChars(cx, chars.begin().get(), chars.length()));
+  JSAtom* atom = AtomizeChars(cx, chars.begin().get(), chars.length());
   if (!atom) {
     return false;
   }
@@ -4678,7 +4758,7 @@ void AutoFilename::setUnowned(const char* filename) {
 
 void AutoFilename::setOwned(UniqueChars&& filename) {
   MOZ_ASSERT(!get());
-  filename_ = AsVariant(std::move(filename));
+  filename_ = mozilla::AsVariant(std::move(filename));
 }
 
 const char* AutoFilename::get() const {
@@ -4926,14 +5006,16 @@ JS::FirstSubsumedFrame::FirstSubsumedFrame(
 
 JS_PUBLIC_API bool JS::CaptureCurrentStack(
     JSContext* cx, JS::MutableHandleObject stackp,
-    JS::StackCapture&& capture /* = JS::StackCapture(JS::AllFrames()) */) {
+    JS::StackCapture&& capture /* = JS::StackCapture(JS::AllFrames()) */,
+    JS::HandleObject startAt /* = nullptr*/) {
   AssertHeapIsIdle();
   CHECK_THREAD(cx);
   MOZ_RELEASE_ASSERT(cx->realm());
 
   Realm* realm = cx->realm();
   Rooted<SavedFrame*> frame(cx);
-  if (!realm->savedStacks().saveCurrentStack(cx, &frame, std::move(capture))) {
+  if (!realm->savedStacks().saveCurrentStack(cx, &frame, std::move(capture),
+                                             startAt)) {
     return false;
   }
   stackp.set(frame.get());
@@ -5008,6 +5090,11 @@ JS_PUBLIC_API void js::SetStackFormat(JSContext* cx, js::StackFormat format) {
 
 JS_PUBLIC_API js::StackFormat js::GetStackFormat(JSContext* cx) {
   return cx->runtime()->stackFormat();
+}
+
+JS_PUBLIC_API void JS::SetMeasuringExecutionTimeEnabled(JSContext* cx,
+                                                        bool value) {
+  cx->setMeasuringExecutionTimeEnabled(value);
 }
 
 JS_PUBLIC_API JS::JSTimers JS::GetJSTimers(JSContext* cx) {

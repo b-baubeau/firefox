@@ -105,6 +105,7 @@ pub enum Mp4parseCodec {
     AMRNB,
     #[cfg(feature = "3gpp")]
     AMRWB,
+    XHEAAC, // xHE-AAC (Extended High Efficiency AAC)
 }
 
 #[repr(C)]
@@ -259,6 +260,7 @@ pub struct Mp4parseTrackVideoInfo {
     pub rotation: u16,
     pub sample_info_count: u32,
     pub sample_info: *const Mp4parseTrackVideoSampleInfo,
+    pub pixel_aspect_ratio: f32,
 }
 
 impl Default for Mp4parseTrackVideoInfo {
@@ -269,6 +271,7 @@ impl Default for Mp4parseTrackVideoInfo {
             rotation: 0,
             sample_info_count: 0,
             sample_info: std::ptr::null(),
+            pixel_aspect_ratio: 0.0,
         }
     }
 }
@@ -389,9 +392,9 @@ impl ContextParser for Mp4parseParser {
         }
     }
 
-    fn read<T: Read>(io: &mut T, _strictness: ParseStrictness) -> mp4parse::Result<Self::Context> {
-        let r = mp4parse::read_mp4(io);
-        log::debug!("mp4parse::read_mp4 -> {:?}", r);
+    fn read<T: Read>(io: &mut T, strictness: ParseStrictness) -> mp4parse::Result<Self::Context> {
+        let r = mp4parse::read_mp4(io, strictness);
+        log::debug!("mp4parse::read_mp4 -> {r:?}");
         r
     }
 }
@@ -421,9 +424,9 @@ impl ContextParser for Mp4parseAvifParser {
     fn read<T: Read>(io: &mut T, strictness: ParseStrictness) -> mp4parse::Result<Self::Context> {
         let r = mp4parse::read_avif(io, strictness);
         if r.is_err() {
-            log::debug!("{:?}", r);
+            log::debug!("{r:?}");
         }
-        log::trace!("mp4parse::read_avif -> {:?}", r);
+        log::trace!("mp4parse::read_avif -> {r:?}");
         r
     }
 }
@@ -439,9 +442,8 @@ pub struct Mp4parseIo {
 
 impl Read for Mp4parseIo {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.len() > isize::max_value() as usize {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+        if buf.len() > isize::MAX as usize {
+            return Err(std::io::Error::other(
                 "buf length overflow in Mp4parseIo Read impl",
             ));
         }
@@ -449,10 +451,7 @@ impl Read for Mp4parseIo {
         if rv >= 0 {
             Ok(rv as usize)
         } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "I/O error in Mp4parseIo Read impl",
-            ))
+            Err(std::io::Error::other("I/O error in Mp4parseIo Read impl"))
         }
     }
 }
@@ -583,7 +582,7 @@ pub unsafe extern "C" fn mp4parse_get_track_count(
     let context = (*parser).context();
 
     // Make sure the track count fits in a u32.
-    if context.tracks.len() > u32::max_value() as usize {
+    if context.tracks.len() > u32::MAX as usize {
         return Mp4parseStatus::Invalid;
     }
     *count = context.tracks.len() as u32;
@@ -739,6 +738,11 @@ fn get_track_audio_info(
             AudioCodecSpecific::ES_Descriptor(ref esds) if esds.audio_codec == CodecType::AAC => {
                 Mp4parseCodec::Aac
             }
+            AudioCodecSpecific::ES_Descriptor(ref esds)
+                if esds.audio_codec == CodecType::XHEAAC =>
+            {
+                Mp4parseCodec::XHEAAC
+            }
             AudioCodecSpecific::ES_Descriptor(ref esds) if esds.audio_codec == CodecType::MP3 => {
                 Mp4parseCodec::Mp3
             }
@@ -763,7 +767,7 @@ fn get_track_audio_info(
 
         match audio.codec_specific {
             AudioCodecSpecific::ES_Descriptor(ref esds) => {
-                if esds.codec_esds.len() > std::u32::MAX as usize {
+                if esds.codec_esds.len() > u32::MAX as usize {
                     return Err(Mp4parseStatus::Invalid);
                 }
                 sample_info.extra_data.length = esds.codec_esds.len();
@@ -802,7 +806,7 @@ fn get_track_audio_info(
                     Ok(_) => {
                         opus_header.insert(track_index, v)?;
                         if let Some(v) = opus_header.get(&track_index) {
-                            if v.len() > std::u32::MAX as usize {
+                            if v.len() > u32::MAX as usize {
                                 return Err(Mp4parseStatus::Invalid);
                             }
                             sample_info.codec_specific_config.length = v.len();
@@ -849,7 +853,7 @@ fn get_track_audio_info(
                 sample_info.protected_data.skip_byte_block =
                     tenc.skip_byte_block_count.unwrap_or(0);
                 if let Some(ref iv_vec) = tenc.constant_iv {
-                    if iv_vec.len() > std::u32::MAX as usize {
+                    if iv_vec.len() > u32::MAX as usize {
                         return Err(Mp4parseStatus::Invalid);
                     }
                     sample_info.protected_data.constant_iv.set_data(iv_vec);
@@ -864,7 +868,7 @@ fn get_track_audio_info(
         .insert(track_index, audio_sample_infos)?;
     match parser.audio_track_sample_descriptions.get(&track_index) {
         Some(sample_info) => {
-            if sample_info.len() > std::u32::MAX as usize {
+            if sample_info.len() > u32::MAX as usize {
                 // Should never happen due to upper limits on number of sample
                 // descriptions a track can have, but lets be safe.
                 return Err(Mp4parseStatus::Invalid);
@@ -975,6 +979,9 @@ fn mp4parse_get_track_video_info_safe(
         };
         sample_info.image_width = video.width;
         sample_info.image_height = video.height;
+        if let Some(ratio) = video.pixel_aspect_ratio {
+            info.pixel_aspect_ratio = ratio;
+        }
 
         match video.codec_specific {
             VideoCodecSpecific::AV1Config(ref config) => {
@@ -1017,7 +1024,7 @@ fn mp4parse_get_track_video_info_safe(
                 sample_info.protected_data.skip_byte_block =
                     tenc.skip_byte_block_count.unwrap_or(0);
                 if let Some(ref iv_vec) = tenc.constant_iv {
-                    if iv_vec.len() > std::u32::MAX as usize {
+                    if iv_vec.len() > u32::MAX as usize {
                         return Err(Mp4parseStatus::Invalid);
                     }
                     sample_info.protected_data.constant_iv.set_data(iv_vec);
@@ -1032,7 +1039,7 @@ fn mp4parse_get_track_video_info_safe(
         .insert(track_index, video_sample_infos)?;
     match parser.video_track_sample_descriptions.get(&track_index) {
         Some(sample_info) => {
-            if sample_info.len() > std::u32::MAX as usize {
+            if sample_info.len() > u32::MAX as usize {
                 // Should never happen due to upper limits on number of sample
                 // descriptions a track can have, but lets be safe.
                 return Err(Mp4parseStatus::Invalid);
@@ -1185,7 +1192,7 @@ fn mp4parse_avif_get_info_safe(context: &AvifContext) -> mp4parse::Result<Mp4par
         };
 
         let (loop_mode, loop_count) = match color_track.tkhd.as_ref().map(|tkhd| tkhd.duration) {
-            Some(movie_duration) if movie_duration == std::u64::MAX => {
+            Some(movie_duration) if movie_duration == u64::MAX => {
                 (Mp4parseAvifLoopMode::LoopInfinitely, 0)
             }
             Some(movie_duration) => match color_track.looped {
@@ -1416,7 +1423,6 @@ fn get_indice_table(
 /// info raw pointers passed to it. Callers should ensure the parser
 /// pointer points to a valid `Mp4parseParser` and that the info pointer points
 /// to a valid `Mp4parseFragmentInfo`.
-
 #[no_mangle]
 pub unsafe extern "C" fn mp4parse_get_fragment_info(
     parser: *mut Mp4parseParser,
@@ -1618,13 +1624,7 @@ fn arg_validation() {
             mp4parse_get_track_info(std::ptr::null_mut(), 0, &mut dummy_info)
         );
 
-        let mut dummy_video = Mp4parseTrackVideoInfo {
-            display_width: 0,
-            display_height: 0,
-            rotation: 0,
-            sample_info_count: 0,
-            sample_info: std::ptr::null(),
-        };
+        let mut dummy_video = Default::default();
         assert_eq!(
             Mp4parseStatus::BadArg,
             mp4parse_get_track_video_info(std::ptr::null_mut(), 0, &mut dummy_video)
@@ -1686,13 +1686,7 @@ fn arg_validation_with_parser() {
             mp4parse_get_track_info(parser, 0, &mut dummy_info)
         );
 
-        let mut dummy_video = Mp4parseTrackVideoInfo {
-            display_width: 0,
-            display_height: 0,
-            rotation: 0,
-            sample_info_count: 0,
-            sample_info: std::ptr::null(),
-        };
+        let mut dummy_video = Default::default();
         assert_eq!(
             Mp4parseStatus::BadArg,
             mp4parse_get_track_video_info(parser, 0, &mut dummy_video)

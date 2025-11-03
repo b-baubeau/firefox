@@ -81,6 +81,15 @@ struct CacheableName {
     return mozilla::Span<const char>(bytes_);
   }
 
+  [[nodiscard]] bool clone(CacheableName* name) const {
+    UTF8Bytes bytesCopy;
+    if (!bytesCopy.appendAll(bytes_)) {
+      return false;
+    }
+    *name = CacheableName(std::move(bytesCopy));
+    return true;
+  }
+
   static CacheableName fromUTF8Chars(UniqueChars&& utf8Chars);
   [[nodiscard]] static bool fromUTF8Chars(const char* utf8Chars,
                                           CacheableName* name);
@@ -250,6 +259,19 @@ struct CallRefMetricsRange {
   WASM_CHECK_CACHEABLE_POD(begin, length);
 };
 
+struct AllocSitesRange {
+  explicit AllocSitesRange() {}
+  explicit AllocSitesRange(uint32_t begin, uint32_t length)
+      : begin(begin), length(length) {}
+
+  uint32_t begin = 0;
+  uint32_t length = 0;
+
+  void offsetBy(uint32_t offset) { begin += offset; }
+
+  WASM_CHECK_CACHEABLE_POD(begin, length);
+};
+
 // A compact plain data summary of CallRefMetrics for use by our function
 // compilers. See CallRefMetrics in WasmInstanceData.h for more information.
 //
@@ -352,6 +374,10 @@ WASM_DECLARE_CACHEABLE_POD(CallRefMetricsRange);
 
 using CallRefMetricsRangeVector =
     Vector<CallRefMetricsRange, 0, SystemAllocPolicy>;
+
+WASM_DECLARE_CACHEABLE_POD(AllocSitesRange);
+
+using AllocSitesRangeVector = Vector<AllocSitesRange, 0, SystemAllocPolicy>;
 
 enum class BranchHint : uint8_t { Unlikely = 0, Likely = 1, Invalid = 2 };
 
@@ -671,7 +697,7 @@ struct DataSegment : AtomicRefCounted<DataSegment> {
 
   const InitExpr& offset() const { return *offsetIfActive; }
 
-  [[nodiscard]] bool init(const ShareableBytes& bytecode,
+  [[nodiscard]] bool init(const BytecodeSource& bytecode,
                           const DataSegmentRange& src) {
     memoryIndex = src.memoryIndex;
     if (src.offsetIfActive) {
@@ -681,7 +707,9 @@ struct DataSegment : AtomicRefCounted<DataSegment> {
       }
     }
     MOZ_ASSERT(bytes.length() == 0);
-    return bytes.append(bytecode.begin() + src.bytecodeOffset, src.length);
+    BytecodeSpan span =
+        bytecode.getSpan(BytecodeRange(src.bytecodeOffset, src.length));
+    return bytes.append(span.data(), span.size());
   }
 
   size_t sizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf) const;
@@ -697,13 +725,10 @@ using DataSegmentVector = Vector<SharedDataSegment, 0, SystemAllocPolicy>;
 // compilation and stored in wasm::Module.
 
 struct CustomSectionRange {
-  uint32_t nameOffset;
-  uint32_t nameLength;
-  uint32_t payloadOffset;
-  uint32_t payloadLength;
+  BytecodeRange name;
+  BytecodeRange payload;
 
-  WASM_CHECK_CACHEABLE_POD(nameOffset, nameLength, payloadOffset,
-                           payloadLength);
+  WASM_CHECK_CACHEABLE_POD(name, payload);
 };
 
 WASM_DECLARE_CACHEABLE_POD(CustomSectionRange);
@@ -738,6 +763,14 @@ struct Name {
 WASM_DECLARE_CACHEABLE_POD(Name);
 
 using NameVector = Vector<Name, 0, SystemAllocPolicy>;
+
+struct NameSection {
+  Name moduleName;
+  NameVector funcNames;
+  uint32_t customSectionIndex;
+
+  size_t sizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf) const;
+};
 
 // The kind of limits to decode or convert from JS.
 
@@ -780,9 +813,12 @@ WASM_DECLARE_CACHEABLE_POD(Limits);
 // MemoryDesc describes a memory.
 
 struct MemoryDesc {
+  // The limits of this memory
   Limits limits;
+  // The index of the import if this memory is imported
+  mozilla::Maybe<uint32_t> importIndex;
 
-  WASM_CHECK_CACHEABLE_POD(limits);
+  WASM_CHECK_CACHEABLE_POD(limits, importIndex);
 
   bool isShared() const { return limits.shared == Shareable::True; }
 
@@ -807,27 +843,24 @@ struct MemoryDesc {
     return limits.maximum.map([](uint64_t x) { return Pages(x); });
   }
 
-  // The initial length of this memory in bytes. Only valid for memory32.
-  uint64_t initialLength32() const {
-    MOZ_ASSERT(addressType() == AddressType::I32);
-    // See static_assert after MemoryDesc for why this is safe.
+  // The initial length of this memory in bytes.
+  uint64_t initialLength() const {
+    // See static_assert after MemoryDesc for why this is safe for memory32.
+    MOZ_ASSERT_IF(addressType() == AddressType::I64,
+                  limits.initial <= UINT64_MAX / PageSize);
     return limits.initial * PageSize;
   }
 
-  uint64_t initialLength64() const {
-    MOZ_ASSERT(addressType() == AddressType::I64);
-    return limits.initial * PageSize;
-  }
-
-  MemoryDesc() {}
-  explicit MemoryDesc(Limits limits) : limits(limits) {}
+  MemoryDesc() = default;
+  explicit MemoryDesc(Limits limits)
+      : limits(limits), importIndex(mozilla::Nothing()) {}
 };
 
 WASM_DECLARE_CACHEABLE_POD(MemoryDesc);
 
 using MemoryDescVector = Vector<MemoryDesc, 1, SystemAllocPolicy>;
 
-// We don't need to worry about overflow with a Memory32 field when
+// We never need to worry about overflow with a Memory32 field when
 // using a uint64_t.
 static_assert(MaxMemory32PagesValidation <= UINT64_MAX / PageSize);
 

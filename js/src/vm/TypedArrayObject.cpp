@@ -7,15 +7,18 @@
 #include "vm/TypedArrayObject-inl.h"
 #include "vm/TypedArrayObject.h"
 
+#include "mozilla/Casting.h"
 #include "mozilla/CheckedInt.h"
 #include "mozilla/FloatingPoint.h"
 #include "mozilla/IntegerTypeTraits.h"
 #include "mozilla/Likely.h"
 #include "mozilla/PodOperations.h"
 #include "mozilla/ScopeExit.h"
+#include "mozilla/SIMD.h"
 #include "mozilla/TextUtils.h"
 
 #include <algorithm>
+#include <charconv>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -47,13 +50,13 @@
 #include "util/Text.h"
 #include "util/WindowsWrapper.h"
 #include "vm/ArrayBufferObject.h"
+#include "vm/EqualityOperations.h"
 #include "vm/Float16.h"
 #include "vm/FunctionFlags.h"  // js::FunctionFlags
 #include "vm/GlobalObject.h"
 #include "vm/Interpreter.h"
 #include "vm/JSContext.h"
 #include "vm/JSObject.h"
-#include "vm/PIC.h"
 #include "vm/SelfHosting.h"
 #include "vm/SharedMem.h"
 #include "vm/Uint8Clamped.h"
@@ -133,40 +136,55 @@ bool TypedArrayObject::ensureHasBuffer(JSContext* cx,
   }
 
   MOZ_ASSERT(typedArray->is<FixedLengthTypedArrayObject>(),
-             "Resizable TypedArrays always use an ArrayBuffer");
+             "Resizable and immutable TypedArrays always use an ArrayBuffer");
 
-  Rooted<FixedLengthTypedArrayObject*> tarray(
-      cx, &typedArray->as<FixedLengthTypedArrayObject>());
+  auto tarray = HandleObject(typedArray).as<FixedLengthTypedArrayObject>();
 
   size_t byteLength = tarray->byteLength();
 
   AutoRealm ar(cx, tarray);
-  Rooted<ArrayBufferObject*> buffer(
-      cx, ArrayBufferObject::createZeroed(cx, tarray->byteLength()));
-  if (!buffer) {
-    return false;
+
+  ArrayBufferObject* buffer;
+  if (tarray->hasMallocedElements(cx)) {
+    // Allocate a new array buffer and transfer our malloced buffer to it
+    // without copying.
+    buffer =
+        ArrayBufferObject::createFromTypedArrayMallocedElements(cx, tarray);
+    if (!buffer) {
+      return false;
+    }
+  } else {
+    buffer = ArrayBufferObject::createZeroed(cx, byteLength);
+    if (!buffer) {
+      return false;
+    }
+
+    // tarray is not shared, because if it were it would have a buffer.
+    memcpy(buffer->dataPointer(), tarray->dataPointerUnshared(), byteLength);
+
+    // If the object is in the nursery, the buffer will be freed by the next
+    // nursery GC. Free the data slot pointer if the object has no inline data.
+    //
+    // Note: we checked hasMallocedElements above, but allocating the array
+    // buffer object might have triggered a GC and this can malloc typed array
+    // elements if the typed array was in the nursery.
+    if (tarray->isTenured() && tarray->hasMallocedElements(cx)) {
+      size_t nbytes = RoundUp(byteLength, sizeof(Value));
+      js_free(tarray->elements());
+      RemoveCellMemory(tarray, nbytes, MemoryUse::TypedArrayElements);
+    }
+
+    tarray->setFixedSlot(TypedArrayObject::DATA_SLOT,
+                         PrivateValue(buffer->dataPointer()));
   }
+
+  MOZ_ASSERT(tarray->elements() == buffer->dataPointer());
 
   buffer->pinLength(tarray->isLengthPinned());
 
   // Attaching the first view to an array buffer is infallible.
   MOZ_ALWAYS_TRUE(buffer->addView(cx, tarray));
 
-  // tarray is not shared, because if it were it would have a buffer.
-  memcpy(buffer->dataPointer(), tarray->dataPointerUnshared(), byteLength);
-
-  // If the object is in the nursery, the buffer will be freed by the next
-  // nursery GC. Free the data slot pointer if the object has no inline data.
-  size_t nbytes = RoundUp(byteLength, sizeof(Value));
-  Nursery& nursery = cx->nursery();
-  if (tarray->isTenured() && !tarray->hasInlineElements() &&
-      !nursery.isInside(tarray->elements())) {
-    js_free(tarray->elements());
-    RemoveCellMemory(tarray, nbytes, MemoryUse::TypedArrayElements);
-  }
-
-  tarray->setFixedSlot(TypedArrayObject::DATA_SLOT,
-                       PrivateValue(buffer->dataPointer()));
   tarray->setFixedSlot(TypedArrayObject::BUFFER_SLOT, ObjectValue(*buffer));
 
   return true;
@@ -272,9 +290,10 @@ size_t FixedLengthTypedArrayObject::objectMoved(JSObject* obj, JSObject* old) {
   // Non-inline allocations are rounded up.
   nbytes = RoundUp(nbytes, sizeof(Value));
 
-  Nursery::WasBufferMoved result = nursery.maybeMoveBufferOnPromotion(
-      &buf, newObj, nbytes, MemoryUse::TypedArrayElements,
-      ArrayBufferContentsArena);
+  Nursery::WasBufferMoved result =
+      nursery.maybeMoveNurseryOrMallocBufferOnPromotion(
+          &buf, newObj, nbytes, nbytes, MemoryUse::TypedArrayElements,
+          ArrayBufferContentsArena);
   if (result == Nursery::BufferMoved) {
     newObj->setReservedSlot(DATA_SLOT, PrivateValue(buf));
 
@@ -299,6 +318,10 @@ void FixedLengthTypedArrayObject::setInlineElements() {
   char* dataSlot = reinterpret_cast<char*>(this) + dataOffset();
   *reinterpret_cast<void**>(dataSlot) =
       this->fixedData(FixedLengthTypedArrayObject::FIXED_DATA_START);
+}
+
+bool FixedLengthTypedArrayObject::hasMallocedElements(JSContext* cx) const {
+  return !hasInlineElements() && !cx->nursery().isInside(elements());
 }
 
 /* Helper clamped uint8_t type */
@@ -347,12 +370,11 @@ static TypedArrayType* NewTypedArrayObject(JSContext* cx, const JSClass* clasp,
                                            gc::AllocKind allocKind,
                                            gc::Heap heap) {
   MOZ_ASSERT(proto);
-
-  MOZ_ASSERT(CanChangeToBackgroundAllocKind(allocKind, clasp));
-  allocKind = ForegroundToBackgroundAllocKind(allocKind);
+  allocKind = gc::GetFinalizedAllocKindForClass(allocKind, clasp);
 
   static_assert(std::is_same_v<TypedArrayType, FixedLengthTypedArrayObject> ||
-                std::is_same_v<TypedArrayType, ResizableTypedArrayObject>);
+                std::is_same_v<TypedArrayType, ResizableTypedArrayObject> ||
+                std::is_same_v<TypedArrayType, ImmutableTypedArrayObject>);
 
   // Fixed length typed arrays can store data inline so we only use fixed slots
   // to cover the reserved slots, ignoring the AllocKind.
@@ -380,11 +402,15 @@ template <typename NativeType>
 class ResizableTypedArrayObjectTemplate;
 
 template <typename NativeType>
+class ImmutableTypedArrayObjectTemplate;
+
+template <typename NativeType>
 class TypedArrayObjectTemplate {
   friend class js::TypedArrayObject;
 
   using FixedLengthTypedArray = FixedLengthTypedArrayObjectTemplate<NativeType>;
   using ResizableTypedArray = ResizableTypedArrayObjectTemplate<NativeType>;
+  using ImmutableTypedArray = ImmutableTypedArrayObjectTemplate<NativeType>;
   using AutoLength = ArrayBufferViewObject::AutoLength;
 
   static constexpr auto ByteLengthLimit = TypedArrayObject::ByteLengthLimit;
@@ -460,7 +486,7 @@ class TypedArrayObjectTemplate {
         nullptr);
   }
 
-  // ES2023 draft rev cf86f1cdc28e809170733d74ea64fd0f3dd79f78
+  // ES2026 draft rev 6d71ca0e2dbf1c0cfb87b5eb7a83cf7c76591561
   // 23.2.5.1 TypedArray ( ...args )
   static bool class_constructor(JSContext* cx, unsigned argc, Value* vp) {
     AutoJSConstructorProfilerEntry pseudoFrame(cx, "[TypedArray]");
@@ -531,20 +557,21 @@ class TypedArrayObjectTemplate {
     return fromBufferWrapped(cx, dataObj, byteOffset, length, proto);
   }
 
-  // ES2023 draft rev cf86f1cdc28e809170733d74ea64fd0f3dd79f78
+  // ES2026 draft rev 6d71ca0e2dbf1c0cfb87b5eb7a83cf7c76591561
   // 23.2.5.1.3 InitializeTypedArrayFromArrayBuffer ( O, buffer, byteOffset,
-  // length ) Steps 2 and 4.
+  // length ) Steps 2-3 and 5.
   static bool byteOffsetAndLength(JSContext* cx, HandleValue byteOffsetValue,
                                   HandleValue lengthValue, uint64_t* byteOffset,
                                   uint64_t* length) {
-    // Step 2.
+    // Steps 2-3.
     *byteOffset = 0;
     if (!byteOffsetValue.isUndefined()) {
+      // Step 2.
       if (!ToIndex(cx, byteOffsetValue, byteOffset)) {
         return false;
       }
 
-      // Step 7.
+      // Step 3.
       if (*byteOffset % BYTES_PER_ELEMENT != 0) {
         JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
                                   JSMSG_TYPED_ARRAY_CONSTRUCT_OFFSET_BOUNDS,
@@ -554,7 +581,7 @@ class TypedArrayObjectTemplate {
       }
     }
 
-    // Step 4.
+    // Step 5.
     *length = UINT64_MAX;
     if (!lengthValue.isUndefined()) {
       if (!ToIndex(cx, lengthValue, length)) {
@@ -565,9 +592,9 @@ class TypedArrayObjectTemplate {
     return true;
   }
 
-  // ES2023 draft rev cf86f1cdc28e809170733d74ea64fd0f3dd79f78
+  // ES2026 draft rev 6d71ca0e2dbf1c0cfb87b5eb7a83cf7c76591561
   // 23.2.5.1.3 InitializeTypedArrayFromArrayBuffer ( O, buffer, byteOffset,
-  // length ) Steps 5-8.
+  // length ) Steps 6-9.
   static bool computeAndCheckLength(
       JSContext* cx, Handle<ArrayBufferObjectMaybeShared*> bufferMaybeUnwrapped,
       uint64_t byteOffset, uint64_t lengthIndex, size_t* length,
@@ -577,19 +604,22 @@ class TypedArrayObjectTemplate {
     MOZ_ASSERT_IF(lengthIndex != UINT64_MAX,
                   lengthIndex < uint64_t(DOUBLE_INTEGRAL_PRECISION_LIMIT));
 
-    // Step 5.
+    // Step 6.
     if (bufferMaybeUnwrapped->isDetached()) {
       JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
                                 JSMSG_TYPED_ARRAY_DETACHED);
       return false;
     }
 
-    // Step 6.
+    // Step 7.
     size_t bufferByteLength = bufferMaybeUnwrapped->byteLength();
     MOZ_ASSERT(bufferByteLength <= ByteLengthLimit);
 
+    // Steps 8-9.
     size_t len;
     if (lengthIndex == UINT64_MAX) {
+      // Steps 8.a and 9.a.iii.
+      //
       // Check if |byteOffset| valid.
       if (byteOffset > bufferByteLength) {
         JS_ReportErrorNumberASCII(
@@ -599,6 +629,8 @@ class TypedArrayObjectTemplate {
         return false;
       }
 
+      // Steps 8.b-c.
+      //
       // Resizable buffers without an explicit length are auto-length.
       if (bufferMaybeUnwrapped->isResizable()) {
         *length = 0;
@@ -606,7 +638,7 @@ class TypedArrayObjectTemplate {
         return true;
       }
 
-      // Steps 7.a and 7.c.
+      // Step 9.a.i.
       if (bufferByteLength % BYTES_PER_ELEMENT != 0) {
         // The given byte array doesn't map exactly to
         // |BYTES_PER_ELEMENT * N|
@@ -617,14 +649,14 @@ class TypedArrayObjectTemplate {
         return false;
       }
 
-      // Step 7.b.
+      // Step 9.a.ii.
       size_t newByteLength = bufferByteLength - size_t(byteOffset);
       len = newByteLength / BYTES_PER_ELEMENT;
     } else {
-      // Step 8.a.
+      // Step 9.b.i.
       uint64_t newByteLength = lengthIndex * BYTES_PER_ELEMENT;
 
-      // Step 8.b.
+      // Step 9.b.ii.
       if (byteOffset + newByteLength > bufferByteLength) {
         // |byteOffset + newByteLength| is too big for the arraybuffer
         JS_ReportErrorNumberASCII(
@@ -637,19 +669,20 @@ class TypedArrayObjectTemplate {
       len = size_t(lengthIndex);
     }
 
+    // Steps 9.c-d.
     MOZ_ASSERT(len <= ByteLengthLimit / BYTES_PER_ELEMENT);
     *length = len;
     *autoLength = AutoLength::No;
     return true;
   }
 
-  // ES2023 draft rev cf86f1cdc28e809170733d74ea64fd0f3dd79f78
+  // ES2026 draft rev 6d71ca0e2dbf1c0cfb87b5eb7a83cf7c76591561
   // 23.2.5.1.3 InitializeTypedArrayFromArrayBuffer ( O, buffer, byteOffset,
-  // length ) Steps 5-13.
+  // length ) Steps 6-12.
   static TypedArrayObject* fromBufferSameCompartment(
       JSContext* cx, Handle<ArrayBufferObjectMaybeShared*> buffer,
       uint64_t byteOffset, uint64_t lengthIndex, HandleObject proto) {
-    // Steps 5-8.
+    // Steps 6-9.
     size_t length = 0;
     auto autoLength = AutoLength::No;
     if (!computeAndCheckLength(cx, buffer, byteOffset, lengthIndex, &length,
@@ -657,14 +690,17 @@ class TypedArrayObjectTemplate {
       return nullptr;
     }
 
-    if (!buffer->isResizable()) {
-      // Steps 9-13.
-      return FixedLengthTypedArray::makeInstance(cx, buffer, byteOffset, length,
-                                                 proto);
+    // Steps 10-12.
+    if (buffer->isResizable()) {
+      return ResizableTypedArray::makeInstance(cx, buffer, byteOffset, length,
+                                               autoLength, proto);
     }
-
-    return ResizableTypedArray::makeInstance(cx, buffer, byteOffset, length,
-                                             autoLength, proto);
+    if (buffer->isImmutable()) {
+      return ImmutableTypedArray::makeInstance(cx, buffer, byteOffset, length,
+                                               proto);
+    }
+    return FixedLengthTypedArray::makeInstance(cx, buffer, byteOffset, length,
+                                               proto);
   }
 
   // Create a TypedArray object in another compartment.
@@ -725,12 +761,15 @@ class TypedArrayObjectTemplate {
         return nullptr;
       }
 
-      if (!unwrappedBuffer->isResizable()) {
-        typedArray = FixedLengthTypedArray::makeInstance(
-            cx, unwrappedBuffer, byteOffset, length, wrappedProto);
-      } else {
+      if (unwrappedBuffer->isResizable()) {
         typedArray = ResizableTypedArray::makeInstance(
             cx, unwrappedBuffer, byteOffset, length, autoLength, wrappedProto);
+      } else if (unwrappedBuffer->isImmutable()) {
+        typedArray = ImmutableTypedArray::makeInstance(
+            cx, unwrappedBuffer, byteOffset, length, wrappedProto);
+      } else {
+        typedArray = FixedLengthTypedArray::makeInstance(
+            cx, unwrappedBuffer, byteOffset, length, wrappedProto);
       }
       if (!typedArray) {
         return nullptr;
@@ -762,6 +801,21 @@ class TypedArrayObjectTemplate {
                                        nullptr);
     }
     return fromBufferWrapped(cx, bufobj, byteOffset, lengthIndex, nullptr);
+  }
+
+  static TypedArrayObject* fromBuffer(
+      JSContext* cx, Handle<ArrayBufferObjectMaybeShared*> buffer,
+      size_t byteOffset) {
+    MOZ_ASSERT(byteOffset % BYTES_PER_ELEMENT == 0);
+    return fromBufferSameCompartment(cx, buffer, byteOffset, UINT64_MAX,
+                                     nullptr);
+  }
+
+  static TypedArrayObject* fromBuffer(
+      JSContext* cx, Handle<ArrayBufferObjectMaybeShared*> buffer,
+      size_t byteOffset, size_t length) {
+    MOZ_ASSERT(byteOffset % BYTES_PER_ELEMENT == 0);
+    return fromBufferSameCompartment(cx, buffer, byteOffset, length, nullptr);
   }
 
   static bool maybeCreateArrayBuffer(JSContext* cx, uint64_t count,
@@ -919,6 +973,31 @@ class FixedLengthTypedArrayObjectTemplate
     MOZ_ASSERT(tarray->getReservedSlot(DATA_SLOT).isUndefined());
 
     return tarray;
+  }
+
+  static FixedLengthTypedArrayObject* fromDetachedBuffer(
+      JSContext* cx, Handle<ArrayBufferObject*> buffer,
+      gc::Heap heap = gc::Heap::Default) {
+    MOZ_ASSERT(buffer->isDetached());
+
+    gc::AllocKind allocKind = gc::GetGCObjectKind(instanceClass());
+
+    AutoSetNewObjectMetadata metadata(cx);
+    auto* obj = newBuiltinClassInstance(cx, allocKind, heap);
+    if (!obj) {
+      return nullptr;
+    }
+
+    // Normal construction doesn't allow creating a new TypedArray with an
+    // already detached ArrayBuffer. Initialize all slots as if a TypedArrray
+    // had been created with a non-detached buffer and the buffer was detached
+    // later.
+    obj->initFixedSlot(BUFFER_SLOT, ObjectValue(*buffer));
+    obj->initFixedSlot(LENGTH_SLOT, PrivateValue(size_t(0)));
+    obj->initFixedSlot(BYTEOFFSET_SLOT, PrivateValue(size_t(0)));
+    obj->initFixedSlot(DATA_SLOT, UndefinedValue());
+
+    return obj;
   }
 
   static void initTypedArraySlots(FixedLengthTypedArrayObject* tarray,
@@ -1097,6 +1176,91 @@ class ResizableTypedArrayObjectTemplate
 };
 
 template <typename NativeType>
+class ImmutableTypedArrayObjectTemplate
+    : public ImmutableTypedArrayObject,
+      public TypedArrayObjectTemplate<NativeType> {
+  friend class js::TypedArrayObject;
+
+  using TypedArrayTemplate = TypedArrayObjectTemplate<NativeType>;
+
+ public:
+  using TypedArrayTemplate::ArrayTypeID;
+  using TypedArrayTemplate::BYTES_PER_ELEMENT;
+  using TypedArrayTemplate::protoKey;
+
+  static inline const JSClass* instanceClass() {
+    static_assert(ArrayTypeID() <
+                  std::size(TypedArrayObject::immutableClasses));
+    return &TypedArrayObject::immutableClasses[ArrayTypeID()];
+  }
+
+  static ImmutableTypedArrayObject* newBuiltinClassInstance(
+      JSContext* cx, gc::AllocKind allocKind, gc::Heap heap) {
+    RootedObject proto(cx, GlobalObject::getOrCreatePrototype(cx, protoKey()));
+    if (!proto) {
+      return nullptr;
+    }
+    return NewTypedArrayObject<ImmutableTypedArrayObject>(
+        cx, instanceClass(), proto, allocKind, heap);
+  }
+
+  static ImmutableTypedArrayObject* makeProtoInstance(JSContext* cx,
+                                                      HandleObject proto,
+                                                      gc::AllocKind allocKind) {
+    MOZ_ASSERT(proto);
+    return NewTypedArrayObject<ImmutableTypedArrayObject>(
+        cx, instanceClass(), proto, allocKind, gc::Heap::Default);
+  }
+
+  static ImmutableTypedArrayObject* makeInstance(
+      JSContext* cx, Handle<ArrayBufferObjectMaybeShared*> buffer,
+      size_t byteOffset, size_t len, HandleObject proto) {
+    MOZ_ASSERT(buffer);
+    MOZ_ASSERT(buffer->isImmutable());
+    MOZ_ASSERT(!buffer->isDetached());
+    MOZ_ASSERT(len <= ByteLengthLimit / BYTES_PER_ELEMENT);
+
+    gc::AllocKind allocKind = gc::GetGCObjectKind(instanceClass());
+
+    AutoSetNewObjectMetadata metadata(cx);
+    ImmutableTypedArrayObject* obj;
+    if (proto) {
+      obj = makeProtoInstance(cx, proto, allocKind);
+    } else {
+      obj = newBuiltinClassInstance(cx, allocKind, gc::Heap::Default);
+    }
+    if (!obj || !obj->init(cx, buffer, byteOffset, len, BYTES_PER_ELEMENT)) {
+      return nullptr;
+    }
+
+    return obj;
+  }
+
+  static ImmutableTypedArrayObject* makeTemplateObject(JSContext* cx) {
+    gc::AllocKind allocKind = gc::GetGCObjectKind(instanceClass());
+
+    AutoSetNewObjectMetadata metadata(cx);
+
+    auto* tarray = newBuiltinClassInstance(cx, allocKind, gc::Heap::Tenured);
+    if (!tarray) {
+      return nullptr;
+    }
+
+    tarray->initFixedSlot(TypedArrayObject::BUFFER_SLOT, JS::FalseValue());
+    tarray->initFixedSlot(TypedArrayObject::LENGTH_SLOT,
+                          PrivateValue(size_t(0)));
+    tarray->initFixedSlot(TypedArrayObject::BYTEOFFSET_SLOT,
+                          PrivateValue(size_t(0)));
+
+    // Template objects don't need memory for their elements, since there
+    // won't be any elements to store.
+    MOZ_ASSERT(tarray->getReservedSlot(DATA_SLOT).isUndefined());
+
+    return tarray;
+  }
+};
+
+template <typename NativeType>
 bool TypedArrayObjectTemplate<NativeType>::convertValue(JSContext* cx,
                                                         HandleValue v,
                                                         NativeType* result) {
@@ -1105,9 +1269,11 @@ bool TypedArrayObjectTemplate<NativeType>::convertValue(JSContext* cx,
     return false;
   }
 
-  if (js::SupportDifferentialTesting()) {
-    // See the comment in ElementSpecific::doubleToNative.
-    d = JS::CanonicalizeNaN(d);
+  if constexpr (!std::numeric_limits<NativeType>::is_integer) {
+    if (js::SupportDifferentialTesting()) {
+      // See the comment in ElementSpecific::doubleToNative.
+      d = JS::CanonicalizeNaN(d);
+    }
   }
 
   // Assign based on characteristics of the destination type
@@ -1140,6 +1306,8 @@ template <typename NativeType>
 /* static */ bool TypedArrayObjectTemplate<NativeType>::setElement(
     JSContext* cx, Handle<TypedArrayObject*> obj, uint64_t index, HandleValue v,
     ObjectOpResult& result) {
+  MOZ_ASSERT(!obj->is<ImmutableTypedArrayObject>());
+
   // Steps 1-2.
   NativeType nativeValue;
   if (!convertValue(cx, v, &nativeValue)) {
@@ -1320,23 +1488,6 @@ template <typename T>
   return obj;
 }
 
-static MOZ_ALWAYS_INLINE bool IsOptimizableInit(JSContext* cx,
-                                                HandleObject iterable,
-                                                bool* optimized) {
-  MOZ_ASSERT(!*optimized);
-
-  if (!IsPackedArray(iterable)) {
-    return true;
-  }
-
-  ForOfPIC::Chain* stubChain = ForOfPIC::getOrCreate(cx);
-  if (!stubChain) {
-    return false;
-  }
-
-  return stubChain->tryOptimizeArray(cx, iterable.as<ArrayObject>(), optimized);
-}
-
 // ES2023 draft rev cf86f1cdc28e809170733d74ea64fd0f3dd79f78
 // 23.2.5.1 TypedArray ( ...args )
 // 23.2.5.1.4 InitializeTypedArrayFromList ( O, values )
@@ -1352,13 +1503,8 @@ template <typename T>
 
   // Step 6.b.iv.
 
-  bool optimized = false;
-  if (!IsOptimizableInit(cx, other, &optimized)) {
-    return nullptr;
-  }
-
   // Fast path when iterable is a packed array using the default iterator.
-  if (optimized) {
+  if (IsArrayWithDefaultIterator<MustBePacked::Yes>(other, cx)) {
     // Steps 6.b.iv.2-3. (We don't need to call IterableToList for the fast
     // path).
     Handle<ArrayObject*> array = other.as<ArrayObject>();
@@ -1483,67 +1629,128 @@ static bool TypedArrayConstructor(JSContext* cx, unsigned argc, Value* vp) {
 }
 
 template <typename T>
-static bool GetTemplateObjectForNative(JSContext* cx,
-                                       const JS::HandleValueArray args,
-                                       MutableHandleObject res) {
-  if (args.length() == 0) {
+static bool GetTemplateObjectForLength(JSContext* cx, int32_t length,
+                                       MutableHandle<TypedArrayObject*> res) {
+  size_t len = size_t(std::max(length, 0));
+
+  size_t nbytes;
+  if (!js::CalculateAllocSize<T>(len, &nbytes) ||
+      nbytes > TypedArrayObject::ByteLengthLimit) {
     return true;
   }
 
-  HandleValue arg = args[0];
-  if (arg.isInt32()) {
-    uint32_t len = 0;
-    if (arg.toInt32() >= 0) {
-      len = arg.toInt32();
-    }
+  res.set(FixedLengthTypedArrayObjectTemplate<T>::makeTemplateObject(cx, len));
+  return !!res;
+}
 
-    size_t nbytes;
-    if (!js::CalculateAllocSize<T>(len, &nbytes) ||
-        nbytes > TypedArrayObject::ByteLengthLimit) {
-      return true;
-    }
-
-    res.set(
-        FixedLengthTypedArrayObjectTemplate<T>::makeTemplateObject(cx, len));
-    return !!res;
+template <typename T>
+static TypedArrayObject* GetTemplateObjectForBuffer(
+    JSContext* cx, Handle<ArrayBufferObjectMaybeShared*> buffer) {
+  if (buffer->isResizable()) {
+    return ResizableTypedArrayObjectTemplate<T>::makeTemplateObject(cx);
   }
 
-  if (!arg.isObject()) {
-    return true;
-  }
-  auto* obj = &arg.toObject();
-
-  // We don't support wrappers, because of the complicated interaction between
-  // wrapped ArrayBuffers and TypedArrays, see |fromBufferWrapped()|.
-  if (IsWrapper(obj)) {
-    return true;
+  if (buffer->isImmutable()) {
+    return ImmutableTypedArrayObjectTemplate<T>::makeTemplateObject(cx);
   }
 
   // We don't use the template's length in the object case, so we can create
   // the template typed array with an initial length of zero.
   uint32_t len = 0;
 
-  if (!obj->is<ArrayBufferObjectMaybeShared>() ||
-      !obj->as<ArrayBufferObjectMaybeShared>().isResizable()) {
-    res.set(
-        FixedLengthTypedArrayObjectTemplate<T>::makeTemplateObject(cx, len));
-  } else {
-    res.set(ResizableTypedArrayObjectTemplate<T>::makeTemplateObject(cx));
-  }
-  return !!res;
+  return FixedLengthTypedArrayObjectTemplate<T>::makeTemplateObject(cx, len);
 }
 
-/* static */ bool TypedArrayObject::GetTemplateObjectForNative(
-    JSContext* cx, Native native, const JS::HandleValueArray args,
-    MutableHandleObject res) {
-  MOZ_ASSERT(!res);
-#define CHECK_TYPED_ARRAY_CONSTRUCTOR(_, T, N)                     \
-  if (native == &TypedArrayObjectTemplate<T>::class_constructor) { \
-    return ::GetTemplateObjectForNative<T>(cx, args, res);         \
+template <typename T>
+static TypedArrayObject* GetTemplateObjectForBufferView(
+    JSContext* cx, Handle<TypedArrayObject*> bufferView) {
+  if (bufferView->is<ResizableTypedArrayObject>()) {
+    return ResizableTypedArrayObjectTemplate<T>::makeTemplateObject(cx);
   }
-  JS_FOR_EACH_TYPED_ARRAY(CHECK_TYPED_ARRAY_CONSTRUCTOR)
-#undef CHECK_TYPED_ARRAY_CONSTRUCTOR
-  return true;
+
+  if (bufferView->is<ImmutableTypedArrayObject>()) {
+    return ImmutableTypedArrayObjectTemplate<T>::makeTemplateObject(cx);
+  }
+
+  // We don't use the template's length in the object case, so we can create
+  // the template typed array with an initial length of zero.
+  uint32_t len = 0;
+
+  return FixedLengthTypedArrayObjectTemplate<T>::makeTemplateObject(cx, len);
+}
+
+template <typename T>
+static TypedArrayObject* GetTemplateObjectForArrayLike(
+    JSContext* cx, Handle<JSObject*> arrayLike) {
+  MOZ_ASSERT(!arrayLike->is<ArrayBufferObjectMaybeShared>(),
+             "Use GetTemplateObjectForBuffer for array buffer objects");
+  MOZ_ASSERT(!IsWrapper(arrayLike), "Wrappers not supported");
+
+  // We don't use the template's length in the object case, so we can create
+  // the template typed array with an initial length of zero.
+  uint32_t len = 0;
+
+  return FixedLengthTypedArrayObjectTemplate<T>::makeTemplateObject(cx, len);
+}
+
+/* static */ bool TypedArrayObject::GetTemplateObjectForLength(
+    JSContext* cx, Scalar::Type type, int32_t length,
+    MutableHandle<TypedArrayObject*> res) {
+  MOZ_ASSERT(!res);
+
+  switch (type) {
+#define CREATE_TYPED_ARRAY_TEMPLATE(_, T, N) \
+  case Scalar::N:                            \
+    return ::GetTemplateObjectForLength<T>(cx, length, res);
+    JS_FOR_EACH_TYPED_ARRAY(CREATE_TYPED_ARRAY_TEMPLATE)
+#undef CREATE_TYPED_ARRAY_TEMPLATE
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+}
+
+/* static */ TypedArrayObject* TypedArrayObject::GetTemplateObjectForBuffer(
+    JSContext* cx, Scalar::Type type,
+    Handle<ArrayBufferObjectMaybeShared*> buffer) {
+  switch (type) {
+#define CREATE_TYPED_ARRAY_TEMPLATE(_, T, N) \
+  case Scalar::N:                            \
+    return ::GetTemplateObjectForBuffer<T>(cx, buffer);
+    JS_FOR_EACH_TYPED_ARRAY(CREATE_TYPED_ARRAY_TEMPLATE)
+#undef CREATE_TYPED_ARRAY_TEMPLATE
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+}
+
+/* static */ TypedArrayObject* TypedArrayObject::GetTemplateObjectForBufferView(
+    JSContext* cx, Handle<TypedArrayObject*> bufferView) {
+  switch (bufferView->type()) {
+#define CREATE_TYPED_ARRAY_TEMPLATE(_, T, N) \
+  case Scalar::N:                            \
+    return ::GetTemplateObjectForBufferView<T>(cx, bufferView);
+    JS_FOR_EACH_TYPED_ARRAY(CREATE_TYPED_ARRAY_TEMPLATE)
+#undef CREATE_TYPED_ARRAY_TEMPLATE
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+}
+
+/* static */ TypedArrayObject* TypedArrayObject::GetTemplateObjectForArrayLike(
+    JSContext* cx, Scalar::Type type, Handle<JSObject*> arrayLike) {
+  // We don't support wrappers, because of the complicated interaction between
+  // wrapped ArrayBuffers and TypedArrays, see |fromBufferWrapped()|.
+  MOZ_ASSERT(!IsWrapper(arrayLike));
+
+  switch (type) {
+#define CREATE_TYPED_ARRAY_TEMPLATE(_, T, N) \
+  case Scalar::N:                            \
+    return ::GetTemplateObjectForArrayLike<T>(cx, arrayLike);
+    JS_FOR_EACH_TYPED_ARRAY(CREATE_TYPED_ARRAY_TEMPLATE)
+#undef CREATE_TYPED_ARRAY_TEMPLATE
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
 }
 
 static bool LengthGetterImpl(JSContext* cx, const CallArgs& args) {
@@ -1641,19 +1848,20 @@ static bool TypedArray_toStringTagGetter(JSContext* cx, unsigned argc,
 };
 
 template <typename T>
-static inline bool SetFromTypedArray(Handle<TypedArrayObject*> target,
+static inline bool SetFromTypedArray(TypedArrayObject* target,
                                      size_t targetLength,
-                                     Handle<TypedArrayObject*> source,
-                                     size_t sourceLength, size_t offset) {
+                                     TypedArrayObject* source,
+                                     size_t sourceLength, size_t offset,
+                                     size_t sourceOffset = 0) {
   // WARNING: |source| may be an unwrapped typed array from a different
   // compartment. Proceed with caution!
 
   if (target->isSharedMemory() || source->isSharedMemory()) {
     return ElementSpecific<T, SharedOps>::setFromTypedArray(
-        target, targetLength, source, sourceLength, offset);
+        target, targetLength, source, sourceLength, offset, sourceOffset);
   }
   return ElementSpecific<T, UnsharedOps>::setFromTypedArray(
-      target, targetLength, source, sourceLength, offset);
+      target, targetLength, source, sourceLength, offset, sourceOffset);
 }
 
 template <typename T>
@@ -1793,13 +2001,19 @@ static bool SetTypedArrayFromArrayLike(JSContext* cx,
 // 23.2.3.24 %TypedArray%.prototype.set ( source [ , offset ] )
 // 23.2.3.24.1 SetTypedArrayFromTypedArray ( target, targetOffset, source )
 // 23.2.3.24.2 SetTypedArrayFromArrayLike ( target, targetOffset, source )
-/* static */
-bool TypedArrayObject::set_impl(JSContext* cx, const CallArgs& args) {
+static bool TypedArray_set(JSContext* cx, const CallArgs& args) {
   MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
 
   // Steps 1-3 (Validation performed as part of CallNonGenericMethod).
   Rooted<TypedArrayObject*> target(
       cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  // Additional step from Immutable ArrayBuffer proposal.
+  if (target->is<ImmutableTypedArrayObject>()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_ARRAYBUFFER_IMMUTABLE);
+    return false;
+  }
 
   // Steps 4-5.
   double targetOffset = 0;
@@ -1862,17 +2076,97 @@ bool TypedArrayObject::set_impl(JSContext* cx, const CallArgs& args) {
   return true;
 }
 
-/* static */
-bool TypedArrayObject::set(JSContext* cx, unsigned argc, Value* vp) {
+static bool TypedArray_set(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
-  return CallNonGenericMethod<IsTypedArrayObject, TypedArrayObject::set_impl>(
-      cx, args);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_set>(cx, args);
+}
+
+static bool TypedArraySet(TypedArrayObject* target, TypedArrayObject* source,
+                          intptr_t offset) {
+  MOZ_ASSERT(offset >= 0);
+
+  size_t targetLength = target->length().valueOr(0);
+  size_t sourceLength = source->length().valueOr(0);
+
+  switch (target->type()) {
+#define SET_FROM_TYPED_ARRAY(_, T, N)                                       \
+  case Scalar::N:                                                           \
+    return SetFromTypedArray<T>(target, targetLength, source, sourceLength, \
+                                size_t(offset));
+    JS_FOR_EACH_TYPED_ARRAY(SET_FROM_TYPED_ARRAY)
+#undef SET_FROM_TYPED_ARRAY
+    default:
+      break;
+  }
+  MOZ_CRASH("Unsupported TypedArray type");
+}
+
+bool js::TypedArraySet(JSContext* cx, TypedArrayObject* target,
+                       TypedArrayObject* source, intptr_t offset) {
+  if (!::TypedArraySet(target, source, offset)) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+  return true;
+}
+
+void js::TypedArraySetInfallible(TypedArrayObject* target,
+                                 TypedArrayObject* source, intptr_t offset) {
+  AutoUnsafeCallWithABI unsafe;
+
+  MOZ_ALWAYS_TRUE(::TypedArraySet(target, source, offset));
+}
+
+static bool TypedArraySetFromSubarray(TypedArrayObject* target,
+                                      TypedArrayObject* source, intptr_t offset,
+                                      intptr_t sourceOffset,
+                                      intptr_t sourceLength) {
+  MOZ_ASSERT(offset >= 0);
+  MOZ_ASSERT(sourceOffset >= 0);
+  MOZ_ASSERT(sourceLength >= 0);
+
+  size_t targetLength = target->length().valueOr(0);
+
+  switch (target->type()) {
+#define SET_FROM_TYPED_ARRAY(_, T, N)                                 \
+  case Scalar::N:                                                     \
+    return SetFromTypedArray<T>(target, targetLength, source,         \
+                                size_t(sourceLength), size_t(offset), \
+                                size_t(sourceOffset));
+    JS_FOR_EACH_TYPED_ARRAY(SET_FROM_TYPED_ARRAY)
+#undef SET_FROM_TYPED_ARRAY
+    default:
+      break;
+  }
+  MOZ_CRASH("Unsupported TypedArray type");
+}
+
+bool js::TypedArraySetFromSubarray(JSContext* cx, TypedArrayObject* target,
+                                   TypedArrayObject* source, intptr_t offset,
+                                   intptr_t sourceOffset,
+                                   intptr_t sourceLength) {
+  if (!::TypedArraySetFromSubarray(target, source, offset, sourceOffset,
+                                   sourceLength)) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+  return true;
+}
+
+void js::TypedArraySetFromSubarrayInfallible(TypedArrayObject* target,
+                                             TypedArrayObject* source,
+                                             intptr_t offset,
+                                             intptr_t sourceOffset,
+                                             intptr_t sourceLength) {
+  AutoUnsafeCallWithABI unsafe;
+
+  MOZ_ALWAYS_TRUE(::TypedArraySetFromSubarray(target, source, offset,
+                                              sourceOffset, sourceLength));
 }
 
 // ES2020 draft rev dc1e21c454bd316810be1c0e7af0131a2d7f38e9
 // 22.2.3.5 %TypedArray%.prototype.copyWithin ( target, start [ , end ] )
-/* static */
-bool TypedArrayObject::copyWithin_impl(JSContext* cx, const CallArgs& args) {
+static bool TypedArray_copyWithin(JSContext* cx, const CallArgs& args) {
   MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
 
   // Steps 1-2.
@@ -1885,58 +2179,43 @@ bool TypedArrayObject::copyWithin_impl(JSContext* cx, const CallArgs& args) {
     return false;
   }
 
+  // Additional step from Immutable ArrayBuffer proposal.
+  if (tarray->is<ImmutableTypedArrayObject>()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_ARRAYBUFFER_IMMUTABLE);
+    return false;
+  }
+
   // Step 3.
   size_t len = *arrayLength;
 
-  // Step 4.
-  double relativeTarget;
-  if (!ToInteger(cx, args.get(0), &relativeTarget)) {
-    return false;
-  }
-
-  // Step 5.
-  uint64_t to;
-  if (relativeTarget < 0) {
-    to = std::max(len + relativeTarget, 0.0);
-  } else {
-    to = std::min(relativeTarget, double(len));
-  }
-
-  // Step 6.
-  double relativeStart;
-  if (!ToInteger(cx, args.get(1), &relativeStart)) {
-    return false;
-  }
-
-  // Step 7.
-  uint64_t from;
-  if (relativeStart < 0) {
-    from = std::max(len + relativeStart, 0.0);
-  } else {
-    from = std::min(relativeStart, double(len));
-  }
-
-  // Step 8.
-  double relativeEnd;
-  if (!args.hasDefined(2)) {
-    relativeEnd = len;
-  } else {
-    if (!ToInteger(cx, args[2], &relativeEnd)) {
+  // Steps 4-5.
+  size_t to = 0;
+  if (args.hasDefined(0)) {
+    if (!ToIntegerIndex(cx, args[0], len, &to)) {
       return false;
     }
   }
 
-  // Step 9.
-  uint64_t final_;
-  if (relativeEnd < 0) {
-    final_ = std::max(len + relativeEnd, 0.0);
-  } else {
-    final_ = std::min(relativeEnd, double(len));
+  // Steps 6-7.
+  size_t from = 0;
+  if (args.hasDefined(1)) {
+    if (!ToIntegerIndex(cx, args[1], len, &from)) {
+      return false;
+    }
+  }
+
+  // Steps 8-9.
+  size_t final_ = len;
+  if (args.hasDefined(2)) {
+    if (!ToIntegerIndex(cx, args[2], len, &final_)) {
+      return false;
+    }
   }
 
   // Step 10.
   MOZ_ASSERT(to <= len);
-  uint64_t count;
+  size_t count;
   if (from <= final_) {
     count = std::min(final_ - from, len - to);
   } else {
@@ -2005,26 +2284,2036 @@ bool TypedArrayObject::copyWithin_impl(JSContext* cx, const CallArgs& args) {
   }
 #endif
 
-  SharedMem<uint8_t*> data = tarray->dataPointerEither().cast<uint8_t*>();
   if (tarray->isSharedMemory()) {
-    jit::AtomicOperations::memmoveSafeWhenRacy(data + byteDest, data + byteSrc,
-                                               byteSize);
+    auto data = SharedOps::extract(tarray).cast<uint8_t*>();
+    SharedOps::memmove(data + byteDest, data + byteSrc, byteSize);
   } else {
-    memmove(data.unwrapUnshared() + byteDest, data.unwrapUnshared() + byteSrc,
-            byteSize);
+    auto data = UnsharedOps::extract(tarray).cast<uint8_t*>();
+    UnsharedOps::memmove(data + byteDest, data + byteSrc, byteSize);
   }
 
   args.rval().setObject(*tarray);
   return true;
 }
 
-/* static */
-bool TypedArrayObject::copyWithin(JSContext* cx, unsigned argc, Value* vp) {
+static bool TypedArray_copyWithin(JSContext* cx, unsigned argc, Value* vp) {
   AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype",
                                         "copyWithin");
   CallArgs args = CallArgsFromVp(argc, vp);
-  return CallNonGenericMethod<IsTypedArrayObject,
-                              TypedArrayObject::copyWithin_impl>(cx, args);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_copyWithin>(cx,
+                                                                         args);
+}
+
+template <typename ExternalType, typename NativeType>
+static bool TypedArrayJoinKernel(JSContext* cx,
+                                 Handle<TypedArrayObject*> tarray, size_t len,
+                                 Handle<JSLinearString*> sep,
+                                 JSStringBuilder& sb) {
+  // Steps 7-8.
+  for (size_t k = 0; k < len; k++) {
+    if (!CheckForInterrupt(cx)) {
+      return false;
+    }
+
+    // Step 8.a.
+    if (k > 0 && sep->length() > 0 && !sb.append(sep)) {
+      return false;
+    }
+
+    // Step 8.b-c.
+    auto element = TypedArrayObjectTemplate<NativeType>::getIndex(tarray, k);
+    if constexpr (std::numeric_limits<NativeType>::is_integer) {
+      // Plus one to include the largest number and plus one for the sign.
+      constexpr size_t MaximumLength =
+          std::numeric_limits<NativeType>::digits10 + 1 +
+          std::numeric_limits<NativeType>::is_signed;
+
+      char str[MaximumLength] = {};
+      auto result = std::to_chars(str, std::end(str),
+                                  static_cast<ExternalType>(element), 10);
+      MOZ_ASSERT(result.ec == std::errc());
+
+      size_t strlen = result.ptr - str;
+      if (!sb.append(str, strlen)) {
+        return false;
+      }
+    } else {
+      ToCStringBuf cbuf;
+      size_t strlen;
+      char* str = NumberToCString(&cbuf, static_cast<double>(element), &strlen);
+      if (!sb.append(str, strlen)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.join ( separator )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_join(JSContext* cx, const CallArgs& args) {
+  MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
+
+  // Steps 1-3.
+  Rooted<TypedArrayObject*> tarray(
+      cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  auto arrayLength = tarray->length();
+  if (!arrayLength) {
+    ReportOutOfBounds(cx, tarray);
+    return false;
+  }
+  size_t len = *arrayLength;
+
+  // Steps 4-5.
+  Rooted<JSLinearString*> sep(cx);
+  if (args.hasDefined(0)) {
+    JSString* s = ToString<CanGC>(cx, args[0]);
+    if (!s) {
+      return false;
+    }
+
+    sep = s->ensureLinear(cx);
+    if (!sep) {
+      return false;
+    }
+  } else {
+    sep = cx->names().comma_;
+  }
+
+  // Steps 6-9 (When the length is zero, directly return the empty string).
+  if (len == 0) {
+    args.rval().setString(cx->emptyString());
+    return true;
+  }
+
+  // Step 6.
+  JSStringBuilder sb(cx);
+  if (sep->hasTwoByteChars() && !sb.ensureTwoByteChars()) {
+    return false;
+  }
+
+  // Reacquire the length because side-effects may have detached or resized the
+  // array buffer.
+  size_t actualLength = std::min(len, tarray->length().valueOr(0));
+
+  // The string representation of each element has at least one character.
+  auto res = mozilla::CheckedInt<uint32_t>(actualLength);
+
+  // The separator will be added |length - 1| times, reserve space for that so
+  // that we don't have to unnecessarily grow the buffer.
+  size_t seplen = sep->length();
+  if (seplen > 0) {
+    if (len > UINT32_MAX) {
+      ReportAllocationOverflow(cx);
+      return false;
+    }
+    res += mozilla::CheckedInt<uint32_t>(seplen) * (uint32_t(len) - 1);
+  }
+  if (!res.isValid()) {
+    ReportAllocationOverflow(cx);
+    return false;
+  }
+  if (!sb.reserve(res.value())) {
+    return false;
+  }
+
+  switch (tarray->type()) {
+#define TYPED_ARRAY_JOIN(ExternalType, NativeType, Name) \
+  case Scalar::Name:                                     \
+    if (!TypedArrayJoinKernel<ExternalType, NativeType>( \
+            cx, tarray, actualLength, sep, sb)) {        \
+      return false;                                      \
+    }                                                    \
+    break;
+    JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_JOIN)
+#undef TYPED_ARRAY_JOIN
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+
+  for (size_t k = actualLength; k < len; k++) {
+    if (!CheckForInterrupt(cx)) {
+      return false;
+    }
+
+    // Step 8.a.
+    if (k > 0 && !sb.append(sep)) {
+      return false;
+    }
+
+    // Steps 8.b-c. (Not applicable)
+  }
+
+  // Step 9.
+  JSString* str = sb.finishString();
+  if (!str) {
+    return false;
+  }
+
+  args.rval().setString(str);
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.join ( separator )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_join(JSContext* cx, unsigned argc, Value* vp) {
+  AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype", "join");
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_join>(cx, args);
+}
+
+template <typename Ops, typename NativeType>
+static int64_t TypedArrayIndexOfNaive(TypedArrayObject* tarray, size_t k,
+                                      size_t len, NativeType searchElement) {
+  MOZ_RELEASE_ASSERT(k < len);
+  MOZ_RELEASE_ASSERT(len <= tarray->length().valueOr(0));
+
+  SharedMem<NativeType*> data =
+      Ops::extract(tarray).template cast<NativeType*>();
+  for (size_t i = k; i < len; i++) {
+    NativeType element = Ops::load(data + i);
+    if (element == searchElement) {
+      return int64_t(i);
+    }
+  }
+  return -1;
+}
+
+template <typename NativeType>
+static int64_t TypedArrayIndexOfSIMD(TypedArrayObject* tarray, size_t k,
+                                     size_t len, NativeType searchElement) {
+  MOZ_RELEASE_ASSERT(k < len);
+  MOZ_RELEASE_ASSERT(len <= tarray->length().valueOr(0));
+
+  if constexpr (sizeof(NativeType) == 1) {
+    auto* data = UnsharedOps::extract(tarray).cast<char*>().unwrapUnshared();
+    auto* ptr = mozilla::SIMD::memchr8(
+        data + k, mozilla::BitwiseCast<char>(searchElement), len - k);
+    if (!ptr) {
+      return -1;
+    }
+    return int64_t(ptr - data);
+  } else if constexpr (sizeof(NativeType) == 2) {
+    auto* data =
+        UnsharedOps::extract(tarray).cast<char16_t*>().unwrapUnshared();
+    auto* ptr = mozilla::SIMD::memchr16(
+        data + k, mozilla::BitwiseCast<char16_t>(searchElement), len - k);
+    if (!ptr) {
+      return -1;
+    }
+    return int64_t(ptr - data);
+  } else if constexpr (sizeof(NativeType) == 4) {
+    auto* data =
+        UnsharedOps::extract(tarray).cast<uint32_t*>().unwrapUnshared();
+    auto* ptr = mozilla::SIMD::memchr32(
+        data + k, mozilla::BitwiseCast<uint32_t>(searchElement), len - k);
+    if (!ptr) {
+      return -1;
+    }
+    return int64_t(ptr - data);
+  } else {
+    static_assert(sizeof(NativeType) == 8);
+
+    auto* data =
+        UnsharedOps::extract(tarray).cast<uint64_t*>().unwrapUnshared();
+    auto* ptr = mozilla::SIMD::memchr64(
+        data + k, mozilla::BitwiseCast<uint64_t>(searchElement), len - k);
+    if (!ptr) {
+      return -1;
+    }
+    return int64_t(ptr - data);
+  }
+}
+
+template <typename ExternalType, typename NativeType>
+static typename std::enable_if_t<!std::numeric_limits<NativeType>::is_integer,
+                                 int64_t>
+TypedArrayIndexOf(TypedArrayObject* tarray, size_t k, size_t len,
+                  const Value& searchElement) {
+  if (!searchElement.isNumber()) {
+    return -1;
+  }
+
+  double d = searchElement.toNumber();
+  NativeType e = NativeType(d);
+
+  // Return early if the search element is not representable using |NativeType|
+  // or if it's NaN.
+  if (double(e) != d) {
+    return -1;
+  }
+  MOZ_ASSERT(!std::isnan(d));
+
+  if (tarray->isSharedMemory()) {
+    return TypedArrayIndexOfNaive<SharedOps>(tarray, k, len, e);
+  }
+  if (e == NativeType(0)) {
+    // Can't use bitwise comparison when searching for ±0.
+    return TypedArrayIndexOfNaive<UnsharedOps>(tarray, k, len, e);
+  }
+  return TypedArrayIndexOfSIMD(tarray, k, len, e);
+}
+
+template <typename ExternalType, typename NativeType>
+static typename std::enable_if_t<std::numeric_limits<NativeType>::is_integer &&
+                                     sizeof(NativeType) < 8,
+                                 int64_t>
+TypedArrayIndexOf(TypedArrayObject* tarray, size_t k, size_t len,
+                  const Value& searchElement) {
+  if (!searchElement.isNumber()) {
+    return -1;
+  }
+
+  int64_t d;
+  if (searchElement.isInt32()) {
+    d = searchElement.toInt32();
+  } else {
+    if (!mozilla::NumberEqualsInt64(searchElement.toDouble(), &d)) {
+      return -1;
+    }
+  }
+
+  // Ensure search element is representable using |ExternalType|, which implies
+  // it can be represented using |NativeType|.
+  mozilla::CheckedInt<ExternalType> checked{d};
+  if (!checked.isValid()) {
+    return -1;
+  }
+  NativeType e = static_cast<NativeType>(checked.value());
+
+  if (tarray->isSharedMemory()) {
+    return TypedArrayIndexOfNaive<SharedOps>(tarray, k, len, e);
+  }
+  return TypedArrayIndexOfSIMD(tarray, k, len, e);
+}
+
+template <typename ExternalType, typename NativeType>
+static typename std::enable_if_t<std::is_same_v<NativeType, int64_t>, int64_t>
+TypedArrayIndexOf(TypedArrayObject* tarray, size_t k, size_t len,
+                  const Value& searchElement) {
+  if (!searchElement.isBigInt()) {
+    return -1;
+  }
+
+  int64_t e;
+  if (!BigInt::isInt64(searchElement.toBigInt(), &e)) {
+    return -1;
+  }
+
+  if (tarray->isSharedMemory()) {
+    return TypedArrayIndexOfNaive<SharedOps>(tarray, k, len, e);
+  }
+  return TypedArrayIndexOfSIMD(tarray, k, len, e);
+}
+
+template <typename ExternalType, typename NativeType>
+static typename std::enable_if_t<std::is_same_v<NativeType, uint64_t>, int64_t>
+TypedArrayIndexOf(TypedArrayObject* tarray, size_t k, size_t len,
+                  const Value& searchElement) {
+  if (!searchElement.isBigInt()) {
+    return -1;
+  }
+
+  uint64_t e;
+  if (!BigInt::isUint64(searchElement.toBigInt(), &e)) {
+    return -1;
+  }
+
+  if (tarray->isSharedMemory()) {
+    return TypedArrayIndexOfNaive<SharedOps>(tarray, k, len, e);
+  }
+  return TypedArrayIndexOfSIMD(tarray, k, len, e);
+}
+
+/**
+ * %TypedArray%.prototype.indexOf ( searchElement [ , fromIndex ] )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_indexOf(JSContext* cx, const CallArgs& args) {
+  MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
+
+  // Steps 1-3.
+  Rooted<TypedArrayObject*> tarray(
+      cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  auto arrayLength = tarray->length();
+  if (!arrayLength) {
+    ReportOutOfBounds(cx, tarray);
+    return false;
+  }
+  size_t len = *arrayLength;
+
+  // Step 4.
+  if (len == 0) {
+    args.rval().setInt32(-1);
+    return true;
+  }
+
+  // Steps 5-10.
+  size_t k = 0;
+  if (args.hasDefined(1)) {
+    // Steps 5-6.
+    if (!ToIntegerIndex(cx, args[1], len, &k)) {
+      return false;
+    }
+
+    // Reacquire the length because side-effects may have detached or resized
+    // the array buffer.
+    len = std::min(len, tarray->length().valueOr(0));
+
+    // Return early if |k| exceeds the current length.
+    if (k >= len) {
+      args.rval().setInt32(-1);
+      return true;
+    }
+  }
+  MOZ_ASSERT(k < len);
+
+  // Steps 11-12.
+  int64_t result;
+  switch (tarray->type()) {
+#define TYPED_ARRAY_INDEXOF(ExternalType, NativeType, Name)              \
+  case Scalar::Name:                                                     \
+    result = TypedArrayIndexOf<ExternalType, NativeType>(tarray, k, len, \
+                                                         args.get(0));   \
+    break;
+    JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_INDEXOF)
+#undef TYPED_ARRAY_INDEXOF
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+  MOZ_ASSERT_IF(result >= 0, uint64_t(result) < len);
+  MOZ_ASSERT_IF(result < 0, result == -1);
+
+  args.rval().setNumber(result);
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.indexOf ( searchElement [ , fromIndex ] )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_indexOf(JSContext* cx, unsigned argc, Value* vp) {
+  AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype",
+                                        "indexOf");
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_indexOf>(cx, args);
+}
+
+template <typename Ops, typename NativeType>
+static int64_t TypedArrayLastIndexOf(TypedArrayObject* tarray, size_t k,
+                                     size_t len, NativeType searchElement) {
+  MOZ_RELEASE_ASSERT(k < len);
+  MOZ_RELEASE_ASSERT(len <= tarray->length().valueOr(0));
+
+  SharedMem<NativeType*> data =
+      Ops::extract(tarray).template cast<NativeType*>();
+  for (size_t i = k + 1; i > 0;) {
+    NativeType element = Ops::load(data + --i);
+    if (element == searchElement) {
+      return int64_t(i);
+    }
+  }
+  return -1;
+}
+
+template <typename ExternalType, typename NativeType>
+static typename std::enable_if_t<!std::numeric_limits<NativeType>::is_integer,
+                                 int64_t>
+TypedArrayLastIndexOf(TypedArrayObject* tarray, size_t k, size_t len,
+                      const Value& searchElement) {
+  if (!searchElement.isNumber()) {
+    return -1;
+  }
+
+  double d = searchElement.toNumber();
+  NativeType e = NativeType(d);
+
+  // Return early if the search element is not representable using |NativeType|
+  // or if it's NaN.
+  if (double(e) != d) {
+    return -1;
+  }
+  MOZ_ASSERT(!std::isnan(d));
+
+  if (tarray->isSharedMemory()) {
+    return TypedArrayLastIndexOf<SharedOps>(tarray, k, len, e);
+  }
+  return TypedArrayLastIndexOf<UnsharedOps>(tarray, k, len, e);
+}
+
+template <typename ExternalType, typename NativeType>
+static typename std::enable_if_t<std::numeric_limits<NativeType>::is_integer &&
+                                     sizeof(NativeType) < 8,
+                                 int64_t>
+TypedArrayLastIndexOf(TypedArrayObject* tarray, size_t k, size_t len,
+                      const Value& searchElement) {
+  if (!searchElement.isNumber()) {
+    return -1;
+  }
+
+  int64_t d;
+  if (searchElement.isInt32()) {
+    d = searchElement.toInt32();
+  } else {
+    if (!mozilla::NumberEqualsInt64(searchElement.toDouble(), &d)) {
+      return -1;
+    }
+  }
+
+  // Ensure search element is representable using |ExternalType|, which implies
+  // it can be represented using |NativeType|.
+  mozilla::CheckedInt<ExternalType> checked{d};
+  if (!checked.isValid()) {
+    return -1;
+  }
+  NativeType e = static_cast<NativeType>(checked.value());
+
+  if (tarray->isSharedMemory()) {
+    return TypedArrayLastIndexOf<SharedOps>(tarray, k, len, e);
+  }
+  return TypedArrayLastIndexOf<UnsharedOps>(tarray, k, len, e);
+}
+
+template <typename ExternalType, typename NativeType>
+static typename std::enable_if_t<std::is_same_v<NativeType, int64_t>, int64_t>
+TypedArrayLastIndexOf(TypedArrayObject* tarray, size_t k, size_t len,
+                      const Value& searchElement) {
+  if (!searchElement.isBigInt()) {
+    return -1;
+  }
+
+  int64_t e;
+  if (!BigInt::isInt64(searchElement.toBigInt(), &e)) {
+    return -1;
+  }
+
+  if (tarray->isSharedMemory()) {
+    return TypedArrayLastIndexOf<SharedOps>(tarray, k, len, e);
+  }
+  return TypedArrayLastIndexOf<UnsharedOps>(tarray, k, len, e);
+}
+
+template <typename ExternalType, typename NativeType>
+static typename std::enable_if_t<std::is_same_v<NativeType, uint64_t>, int64_t>
+TypedArrayLastIndexOf(TypedArrayObject* tarray, size_t k, size_t len,
+                      const Value& searchElement) {
+  if (!searchElement.isBigInt()) {
+    return -1;
+  }
+
+  uint64_t e;
+  if (!BigInt::isUint64(searchElement.toBigInt(), &e)) {
+    return -1;
+  }
+
+  if (tarray->isSharedMemory()) {
+    return TypedArrayLastIndexOf<SharedOps>(tarray, k, len, e);
+  }
+  return TypedArrayLastIndexOf<UnsharedOps>(tarray, k, len, e);
+}
+
+/**
+ * %TypedArray%.prototype.lastIndexOf ( searchElement [ , fromIndex ] )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_lastIndexOf(JSContext* cx, const CallArgs& args) {
+  MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
+
+  // Steps 1-3.
+  Rooted<TypedArrayObject*> tarray(
+      cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  auto arrayLength = tarray->length();
+  if (!arrayLength) {
+    ReportOutOfBounds(cx, tarray);
+    return false;
+  }
+  size_t len = *arrayLength;
+
+  // Step 4.
+  if (len == 0) {
+    args.rval().setInt32(-1);
+    return true;
+  }
+
+  // Steps 5-8.
+  size_t k = len - 1;
+  if (args.length() > 1) {
+    // Step 5.
+    double fromIndex;
+    if (!ToInteger(cx, args[1], &fromIndex)) {
+      return false;
+    }
+
+    // Steps 6-8.
+    if (fromIndex >= 0) {
+      k = size_t(std::min(fromIndex, double(len - 1)));
+    } else {
+      double d = double(len) + fromIndex;
+      if (d < 0) {
+        args.rval().setInt32(-1);
+        return true;
+      }
+      k = size_t(d);
+    }
+    MOZ_ASSERT(k < len);
+
+    // Reacquire the length because side-effects may have detached or resized
+    // the array buffer.
+    size_t currentLength = tarray->length().valueOr(0);
+
+    // Restrict the search index and length if the new length is smaller.
+    if (currentLength < len) {
+      // Return early if the new length is zero.
+      if (currentLength == 0) {
+        args.rval().setInt32(-1);
+        return true;
+      }
+
+      // Otherwise just restrict |k| and |len| to the current length.
+      k = std::min(k, currentLength - 1);
+      len = currentLength;
+    }
+  }
+  MOZ_ASSERT(k < len);
+
+  // Steps 9-10.
+  int64_t result;
+  switch (tarray->type()) {
+#define TYPED_ARRAY_LASTINDEXOF(ExternalType, NativeType, Name)              \
+  case Scalar::Name:                                                         \
+    result = TypedArrayLastIndexOf<ExternalType, NativeType>(tarray, k, len, \
+                                                             args.get(0));   \
+    break;
+    JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_LASTINDEXOF)
+#undef TYPED_ARRAY_LASTINDEXOF
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+  MOZ_ASSERT_IF(result >= 0, uint64_t(result) < len);
+  MOZ_ASSERT_IF(result < 0, result == -1);
+
+  args.rval().setNumber(result);
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.lastIndexOf ( searchElement [ , fromIndex ] )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_lastIndexOf(JSContext* cx, unsigned argc, Value* vp) {
+  AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype",
+                                        "lastIndexOf");
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_lastIndexOf>(cx,
+                                                                          args);
+}
+
+template <typename T>
+static inline bool IsNaN(T num) {
+  if constexpr (std::is_same_v<T, float16>) {
+    return num != num;
+  } else {
+    // Static analysis complains when using self-comparison for built-in types,
+    // so we have to use `std::isnan`.
+    return std::isnan(num);
+  }
+}
+
+template <typename Ops, typename NativeType>
+static int64_t TypedArrayIncludesNaN(TypedArrayObject* tarray, size_t k,
+                                     size_t len) {
+  MOZ_RELEASE_ASSERT(k < len);
+  MOZ_RELEASE_ASSERT(len <= tarray->length().valueOr(0));
+
+  SharedMem<NativeType*> data =
+      Ops::extract(tarray).template cast<NativeType*>();
+  for (size_t i = k; i < len; i++) {
+    NativeType element = Ops::load(data + i);
+    if (IsNaN(element)) {
+      return int64_t(i);
+    }
+  }
+  return -1;
+}
+
+template <typename ExternalType, typename NativeType>
+static typename std::enable_if_t<!std::numeric_limits<NativeType>::is_integer,
+                                 int64_t>
+TypedArrayIncludes(TypedArrayObject* tarray, size_t k, size_t len,
+                   const Value& searchElement) {
+  if (searchElement.isDouble() && std::isnan(searchElement.toDouble())) {
+    if (tarray->isSharedMemory()) {
+      return TypedArrayIncludesNaN<SharedOps, NativeType>(tarray, k, len);
+    }
+    return TypedArrayIncludesNaN<UnsharedOps, NativeType>(tarray, k, len);
+  }
+
+  // Delegate to TypedArrayIndexOf if not NaN.
+  return TypedArrayIndexOf<ExternalType, NativeType>(tarray, k, len,
+                                                     searchElement);
+}
+
+template <typename ExternalType, typename NativeType>
+static typename std::enable_if_t<std::numeric_limits<NativeType>::is_integer,
+                                 int64_t>
+TypedArrayIncludes(TypedArrayObject* tarray, size_t k, size_t len,
+                   const Value& searchElement) {
+  // Delegate to TypedArrayIndexOf for integer types.
+  return TypedArrayIndexOf<ExternalType, NativeType>(tarray, k, len,
+                                                     searchElement);
+}
+
+/**
+ * %TypedArray%.prototype.includes ( searchElement [ , fromIndex ] )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_includes(JSContext* cx, const CallArgs& args) {
+  MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
+
+  // Steps 1-3.
+  Rooted<TypedArrayObject*> tarray(
+      cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  auto arrayLength = tarray->length();
+  if (!arrayLength) {
+    ReportOutOfBounds(cx, tarray);
+    return false;
+  }
+  size_t len = *arrayLength;
+
+  // Step 4.
+  if (len == 0) {
+    args.rval().setBoolean(false);
+    return true;
+  }
+
+  // Steps 5-10.
+  size_t k = 0;
+  if (args.hasDefined(1)) {
+    if (!ToIntegerIndex(cx, args[1], len, &k)) {
+      return false;
+    }
+
+    // Reacquire the length because side-effects may have detached or resized
+    // the array buffer.
+    size_t currentLength = tarray->length().valueOr(0);
+
+    // Contrary to `indexOf`, `includes` doesn't perform `HasProperty`, so we
+    // have to handle the case when the current length is smaller than the
+    // original length.
+    if (currentLength < len) {
+      // Accessing an element beyond the typed array length returns `undefined`,
+      // so return `true` iff the search element is `undefined`.
+      if (k < len && args[0].isUndefined()) {
+        args.rval().setBoolean(true);
+        return true;
+      }
+
+      // Otherwise just restrict |len| to the current length.
+      len = currentLength;
+    }
+
+    // Return early if |k| exceeds the current length.
+    if (k >= len) {
+      args.rval().setBoolean(false);
+      return true;
+    }
+  }
+  MOZ_ASSERT(k < len);
+
+  // Steps 11-12.
+  int64_t result;
+  switch (tarray->type()) {
+#define TYPED_ARRAY_INCLUDES(ExternalType, NativeType, Name)              \
+  case Scalar::Name:                                                      \
+    result = TypedArrayIncludes<ExternalType, NativeType>(tarray, k, len, \
+                                                          args.get(0));   \
+    break;
+    JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_INCLUDES)
+#undef TYPED_ARRAY_INCLUDES
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+  MOZ_ASSERT_IF(result >= 0, uint64_t(result) < len);
+  MOZ_ASSERT_IF(result < 0, result == -1);
+
+  args.rval().setBoolean(result >= 0);
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.includes ( searchElement [ , fromIndex ] )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_includes(JSContext* cx, unsigned argc, Value* vp) {
+  AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype",
+                                        "includes");
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_includes>(cx,
+                                                                       args);
+}
+
+template <typename Ops, typename NativeType>
+static void TypedArrayFillLoop(TypedArrayObject* tarray, NativeType value,
+                               size_t startIndex, size_t endIndex) {
+  MOZ_RELEASE_ASSERT(startIndex <= endIndex);
+  MOZ_RELEASE_ASSERT(endIndex <= tarray->length().valueOr(0));
+
+  SharedMem<NativeType*> data =
+      Ops::extract(tarray).template cast<NativeType*>();
+  for (size_t i = startIndex; i < endIndex; i++) {
+    Ops::store(data + i, value);
+  }
+}
+
+template <typename NativeType>
+static void TypedArrayFillStdMemset(TypedArrayObject* tarray, uint8_t value,
+                                    size_t startIndex, size_t endIndex) {
+  MOZ_RELEASE_ASSERT(startIndex <= endIndex);
+  MOZ_RELEASE_ASSERT(endIndex <= tarray->length().valueOr(0));
+
+  SharedMem<uint8_t*> data = UnsharedOps::extract(tarray).cast<uint8_t*>();
+  std::memset(data.unwrapUnshared() + startIndex * sizeof(NativeType), value,
+              (endIndex - startIndex) * sizeof(NativeType));
+}
+
+template <typename NativeType>
+static void TypedArrayFillAtomicMemset(TypedArrayObject* tarray, uint8_t value,
+                                       size_t startIndex, size_t endIndex) {
+  MOZ_RELEASE_ASSERT(startIndex <= endIndex);
+  MOZ_RELEASE_ASSERT(endIndex <= tarray->length().valueOr(0));
+
+  SharedMem<uint8_t*> data = SharedOps::extract(tarray).cast<uint8_t*>();
+  jit::AtomicOperations::memsetSafeWhenRacy(
+      data + startIndex * sizeof(NativeType), value,
+      (endIndex - startIndex) * sizeof(NativeType));
+}
+
+template <typename NativeType>
+static NativeType ConvertToNativeType(const Value& value) {
+  if constexpr (!std::numeric_limits<NativeType>::is_integer) {
+    double d = value.toNumber();
+
+    if (js::SupportDifferentialTesting()) {
+      // See the comment in ElementSpecific::doubleToNative.
+      d = JS::CanonicalizeNaN(d);
+    }
+
+    return ConvertNumber<NativeType>(d);
+  } else if constexpr (std::is_same_v<NativeType, int64_t>) {
+    return BigInt::toInt64(value.toBigInt());
+  } else if constexpr (std::is_same_v<NativeType, uint64_t>) {
+    return BigInt::toUint64(value.toBigInt());
+  } else {
+    return ConvertNumber<NativeType>(value.toNumber());
+  }
+}
+
+template <typename NativeType>
+static void TypedArrayFill(TypedArrayObject* tarray, NativeType val,
+                           size_t startIndex, size_t endIndex) {
+  using UnsignedT =
+      typename mozilla::UnsignedStdintTypeForSize<sizeof(NativeType)>::Type;
+  UnsignedT bits = mozilla::BitwiseCast<UnsignedT>(val);
+
+  // Duplicate the LSB to check if we can call memset.
+  UnsignedT pattern;
+  std::memset(&pattern, uint8_t(bits), sizeof(UnsignedT));
+
+  if (tarray->isSharedMemory()) {
+    // To prevent teared writes, only use memset on shared memory when copying
+    // single bytes.
+    if (bits == pattern && sizeof(NativeType) == 1) {
+      TypedArrayFillAtomicMemset<NativeType>(tarray, uint8_t(bits), startIndex,
+                                             endIndex);
+    } else {
+      TypedArrayFillLoop<SharedOps>(tarray, val, startIndex, endIndex);
+    }
+  } else {
+    if (bits == pattern) {
+      TypedArrayFillStdMemset<NativeType>(tarray, uint8_t(bits), startIndex,
+                                          endIndex);
+    } else {
+      TypedArrayFillLoop<UnsharedOps>(tarray, val, startIndex, endIndex);
+    }
+  }
+}
+
+template <typename NativeType>
+static void TypedArrayFill(TypedArrayObject* tarray, const Value& value,
+                           size_t startIndex, size_t endIndex) {
+  NativeType val = ConvertToNativeType<NativeType>(value);
+  TypedArrayFill(tarray, val, startIndex, endIndex);
+}
+
+/**
+ * %TypedArray%.prototype.fill ( value [ , start [ , end ] ] )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_fill(JSContext* cx, const CallArgs& args) {
+  MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
+
+  // Steps 1-2.
+  Rooted<TypedArrayObject*> tarray(
+      cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  auto arrayLength = tarray->length();
+  if (!arrayLength) {
+    ReportOutOfBounds(cx, tarray);
+    return false;
+  }
+
+  // Additional step from Immutable ArrayBuffer proposal.
+  if (tarray->is<ImmutableTypedArrayObject>()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_ARRAYBUFFER_IMMUTABLE);
+    return false;
+  }
+
+  // Step 3
+  size_t len = *arrayLength;
+
+  // Steps 4-5.
+  Rooted<Value> value(cx);
+  if (!tarray->convertValue(cx, args.get(0), &value)) {
+    return false;
+  }
+
+  // Steps 6-9
+  size_t startIndex = 0;
+  if (args.hasDefined(1)) {
+    if (!ToIntegerIndex(cx, args[1], len, &startIndex)) {
+      return false;
+    }
+  }
+
+  // Steps 10-13.
+  size_t endIndex = len;
+  if (args.hasDefined(2)) {
+    if (!ToIntegerIndex(cx, args[2], len, &endIndex)) {
+      return false;
+    }
+  }
+
+  // Steps 14-16.
+  //
+  // Reacquire the length because side-effects may have detached or resized
+  // the array buffer.
+  arrayLength = tarray->length();
+  if (!arrayLength) {
+    ReportOutOfBounds(cx, tarray);
+    return false;
+  }
+  len = *arrayLength;
+
+  // Step 17.
+  endIndex = std::min(endIndex, len);
+
+  // Steps 18-19.
+  if (startIndex < endIndex) {
+    switch (tarray->type()) {
+#define TYPED_ARRAY_FILL(_, NativeType, Name)                              \
+  case Scalar::Name:                                                       \
+    TypedArrayFill<NativeType>(tarray, value.get(), startIndex, endIndex); \
+    break;
+      JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_FILL)
+#undef TYPED_ARRAY_FILL
+      default:
+        MOZ_CRASH("Unsupported TypedArray type");
+    }
+  }
+
+  // Step 20.
+  args.rval().setObject(*tarray);
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.fill ( value [ , start [ , end ] ] )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_fill(JSContext* cx, unsigned argc, Value* vp) {
+  AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype", "fill");
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_fill>(cx, args);
+}
+
+// Test if `ConvertNumber<To, From>` can be instantiated.
+//
+// For example `ConvertNumber<int64_t, double>` can't be instantiated. This is
+// checked through static assertions in `ConvertNumber`.
+//
+// As a further optimization also avoid generating unreachable code, like for
+// example `ConvertNumber<double, float>`.
+template <typename To, typename From>
+static constexpr bool IsValidForConvertNumber() {
+  if constexpr (!std::numeric_limits<From>::is_integer) {
+    return !std::numeric_limits<To>::is_integer && sizeof(From) >= sizeof(To);
+  } else if constexpr (sizeof(From) == sizeof(int64_t)) {
+    return std::numeric_limits<To>::is_integer && sizeof(From) == sizeof(To);
+  } else {
+    return std::numeric_limits<To>::is_integer && sizeof(From) >= sizeof(To);
+  }
+}
+
+template <typename T>
+static void TypedArrayFillFromJit(TypedArrayObject* obj, T fillValue,
+                                  intptr_t start, intptr_t end) {
+  if constexpr (!std::numeric_limits<T>::is_integer) {
+    MOZ_ASSERT(Scalar::isFloatingType(obj->type()));
+  } else if constexpr (std::is_same_v<T, int64_t>) {
+    MOZ_ASSERT(Scalar::isBigIntType(obj->type()));
+  } else {
+    static_assert(std::is_same_v<T, int32_t>);
+    MOZ_ASSERT(!Scalar::isFloatingType(obj->type()));
+    MOZ_ASSERT(!Scalar::isBigIntType(obj->type()));
+  }
+  MOZ_ASSERT(!obj->hasDetachedBuffer());
+  MOZ_ASSERT(!obj->is<ImmutableTypedArrayObject>());
+  MOZ_ASSERT(!obj->is<ResizableTypedArrayObject>());
+
+  size_t length = obj->length().valueOr(0);
+  size_t startIndex = ToIntegerIndex(start, length);
+  size_t endIndex = ToIntegerIndex(end, length);
+
+  // Return early if the fill range is empty.
+  if (startIndex >= endIndex) {
+    return;
+  }
+
+  switch (obj->type()) {
+#define TYPED_ARRAY_FILL(_, NativeType, Name)                               \
+  case Scalar::Name:                                                        \
+    if constexpr (IsValidForConvertNumber<NativeType, T>()) {               \
+      TypedArrayFill<NativeType>(obj, ConvertNumber<NativeType>(fillValue), \
+                                 startIndex, endIndex);                     \
+      return;                                                               \
+    }                                                                       \
+    break;
+    JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_FILL)
+#undef TYPED_ARRAY_FILL
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+  MOZ_CRASH("Unexpected invalid number conversion");
+}
+
+void js::TypedArrayFillInt32(TypedArrayObject* obj, int32_t fillValue,
+                             intptr_t start, intptr_t end) {
+  AutoUnsafeCallWithABI unsafe;
+  TypedArrayFillFromJit(obj, fillValue, start, end);
+}
+
+void js::TypedArrayFillDouble(TypedArrayObject* obj, double fillValue,
+                              intptr_t start, intptr_t end) {
+  AutoUnsafeCallWithABI unsafe;
+  TypedArrayFillFromJit(obj, fillValue, start, end);
+}
+
+void js::TypedArrayFillFloat32(TypedArrayObject* obj, float fillValue,
+                               intptr_t start, intptr_t end) {
+  AutoUnsafeCallWithABI unsafe;
+  TypedArrayFillFromJit(obj, fillValue, start, end);
+}
+
+void js::TypedArrayFillInt64(TypedArrayObject* obj, int64_t fillValue,
+                             intptr_t start, intptr_t end) {
+  AutoUnsafeCallWithABI unsafe;
+  TypedArrayFillFromJit(obj, fillValue, start, end);
+}
+
+void js::TypedArrayFillBigInt(TypedArrayObject* obj, BigInt* fillValue,
+                              intptr_t start, intptr_t end) {
+  AutoUnsafeCallWithABI unsafe;
+  TypedArrayFillFromJit(obj, BigInt::toInt64(fillValue), start, end);
+}
+
+template <typename Ops, typename NativeType>
+static void TypedArrayReverse(TypedArrayObject* tarray, size_t len) {
+  MOZ_RELEASE_ASSERT(len > 0);
+  MOZ_RELEASE_ASSERT(len <= tarray->length().valueOr(0));
+
+  SharedMem<NativeType*> lower =
+      Ops::extract(tarray).template cast<NativeType*>();
+  SharedMem<NativeType*> upper = lower + (len - 1);
+  for (; lower < upper; lower++, upper--) {
+    NativeType lowerValue = Ops::load(lower);
+    NativeType upperValue = Ops::load(upper);
+
+    Ops::store(lower, upperValue);
+    Ops::store(upper, lowerValue);
+  }
+}
+
+template <typename NativeType>
+static void TypedArrayReverse(TypedArrayObject* tarray, size_t len) {
+  if (tarray->isSharedMemory()) {
+    TypedArrayReverse<SharedOps, NativeType>(tarray, len);
+  } else {
+    TypedArrayReverse<UnsharedOps, NativeType>(tarray, len);
+  }
+}
+
+/**
+ * %TypedArray%.prototype.reverse ( )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_reverse(JSContext* cx, const CallArgs& args) {
+  MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
+
+  // Steps 1-2.
+  Rooted<TypedArrayObject*> tarray(
+      cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  auto arrayLength = tarray->length();
+  if (!arrayLength) {
+    ReportOutOfBounds(cx, tarray);
+    return false;
+  }
+
+  // Additional step from Immutable ArrayBuffer proposal.
+  if (tarray->is<ImmutableTypedArrayObject>()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_ARRAYBUFFER_IMMUTABLE);
+    return false;
+  }
+
+  // Step 3.
+  size_t len = *arrayLength;
+
+  // Steps 4-6.
+  if (len > 1) {
+    switch (tarray->type()) {
+#define TYPED_ARRAY_REVERSE(_, NativeType, Name) \
+  case Scalar::Name:                             \
+    TypedArrayReverse<NativeType>(tarray, len);  \
+    break;
+      JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_REVERSE)
+#undef TYPED_ARRAY_REVERSE
+      default:
+        MOZ_CRASH("Unsupported TypedArray type");
+    }
+  }
+
+  // Step 7.
+  args.rval().setObject(*tarray);
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.reverse ( )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_reverse(JSContext* cx, unsigned argc, Value* vp) {
+  AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype",
+                                        "reverse");
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_reverse>(cx, args);
+}
+
+/**
+ * TypedArrayCreateSameType ( exemplar, argumentList )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static TypedArrayObject* TypedArrayCreateSameType(
+    JSContext* cx, Handle<TypedArrayObject*> exemplar, size_t length) {
+  switch (exemplar->type()) {
+#define TYPED_ARRAY_CREATE(_, NativeType, Name) \
+  case Scalar::Name:                            \
+    return TypedArrayObjectTemplate<NativeType>::fromLength(cx, length);
+    JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_CREATE)
+#undef TYPED_ARRAY_CREATE
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+}
+
+/**
+ * TypedArrayCreateSameType ( exemplar, argumentList )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static TypedArrayObject* TypedArrayCreateSameType(
+    JSContext* cx, Handle<TypedArrayObject*> exemplar,
+    Handle<ArrayBufferObjectMaybeShared*> buffer, size_t byteOffset) {
+  switch (exemplar->type()) {
+#define TYPED_ARRAY_CREATE(_, NativeType, Name)                         \
+  case Scalar::Name:                                                    \
+    return TypedArrayObjectTemplate<NativeType>::fromBuffer(cx, buffer, \
+                                                            byteOffset);
+    JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_CREATE)
+#undef TYPED_ARRAY_CREATE
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+}
+
+/**
+ * TypedArrayCreateSameType ( exemplar, argumentList )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static TypedArrayObject* TypedArrayCreateSameType(
+    JSContext* cx, Handle<TypedArrayObject*> exemplar,
+    Handle<ArrayBufferObjectMaybeShared*> buffer, size_t byteOffset,
+    size_t length) {
+  switch (exemplar->type()) {
+#define TYPED_ARRAY_CREATE(_, NativeType, Name)              \
+  case Scalar::Name:                                         \
+    return TypedArrayObjectTemplate<NativeType>::fromBuffer( \
+        cx, buffer, byteOffset, length);
+    JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_CREATE)
+#undef TYPED_ARRAY_CREATE
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+}
+
+template <typename NativeType>
+static void TypedArrayCopyElements(TypedArrayObject* source,
+                                   TypedArrayObject* target, size_t length) {
+  MOZ_ASSERT(source->type() == target->type());
+  MOZ_ASSERT(!target->isSharedMemory());
+  MOZ_ASSERT(length > 0);
+  MOZ_RELEASE_ASSERT(length <= source->length().valueOr(0));
+  MOZ_RELEASE_ASSERT(length <= target->length().valueOr(0));
+
+  auto dest = UnsharedOps::extract(target).cast<NativeType*>();
+  if (source->isSharedMemory()) {
+    auto src = SharedOps::extract(source).cast<NativeType*>();
+    SharedOps::podCopy(dest, src, length);
+  } else {
+    auto src = UnsharedOps::extract(source).cast<NativeType*>();
+    UnsharedOps::podCopy(dest, src, length);
+  }
+}
+
+static void TypedArrayCopyElements(TypedArrayObject* source,
+                                   TypedArrayObject* target, size_t length) {
+  switch (source->type()) {
+#define TYPED_ARRAY_COPY_ELEMENTS(_, NativeType, Name) \
+  case Scalar::Name:                                   \
+    return TypedArrayCopyElements<NativeType>(source, target, length);
+    JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_COPY_ELEMENTS)
+#undef TYPED_ARRAY_COPY_ELEMENTS
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+}
+
+/**
+ * %TypedArray%.prototype.toReversed ( )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_toReversed(JSContext* cx, const CallArgs& args) {
+  MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
+
+  // Steps 1-3.
+  Rooted<TypedArrayObject*> tarray(
+      cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  auto arrayLength = tarray->length();
+  if (!arrayLength) {
+    ReportOutOfBounds(cx, tarray);
+    return false;
+  }
+  size_t length = *arrayLength;
+
+  // Step 4.
+  TypedArrayObject* result = TypedArrayCreateSameType(cx, tarray, length);
+  if (!result) {
+    return false;
+  }
+
+  // Steps 5-6.
+  if (length > 0) {
+    TypedArrayCopyElements(tarray, result, length);
+
+    switch (result->type()) {
+#define TYPED_ARRAY_TOREVERSED(_, NativeType, Name)             \
+  case Scalar::Name:                                            \
+    TypedArrayReverse<UnsharedOps, NativeType>(result, length); \
+    break;
+      JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_TOREVERSED)
+#undef TYPED_ARRAY_TOREVERSED
+      default:
+        MOZ_CRASH("Unsupported TypedArray type");
+    }
+  }
+
+  // Step 7.
+  args.rval().setObject(*result);
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.toReversed ( )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_toReversed(JSContext* cx, unsigned argc, Value* vp) {
+  AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype",
+                                        "toReversed");
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_toReversed>(cx,
+                                                                         args);
+}
+
+template <typename Ops, typename NativeType>
+static void TypedArraySetElement(TypedArrayObject* tarray, size_t index,
+                                 const Value& value) {
+  MOZ_RELEASE_ASSERT(index < tarray->length().valueOr(0));
+
+  NativeType val = ConvertToNativeType<NativeType>(value);
+
+  SharedMem<NativeType*> data =
+      Ops::extract(tarray).template cast<NativeType*>();
+  Ops::store(data + index, val);
+}
+
+/**
+ * %TypedArray%.prototype.with ( index, value )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_with(JSContext* cx, const CallArgs& args) {
+  MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
+
+  // Steps 1-3.
+  Rooted<TypedArrayObject*> tarray(
+      cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  auto arrayLength = tarray->length();
+  if (!arrayLength) {
+    ReportOutOfBounds(cx, tarray);
+    return false;
+  }
+  size_t len = *arrayLength;
+
+  // Step 4.
+  double relativeIndex;
+  if (!ToInteger(cx, args.get(0), &relativeIndex)) {
+    return false;
+  }
+
+  // Steps 5-6.
+  double actualIndex;
+  if (relativeIndex >= 0) {
+    actualIndex = relativeIndex;
+  } else {
+    actualIndex = double(len) + relativeIndex;
+  }
+
+  // Steps 7-8.
+  Rooted<Value> value(cx);
+  if (!tarray->convertValue(cx, args.get(1), &value)) {
+    return false;
+  }
+
+  // Reacquire the length because side-effects may have detached or resized
+  // the array buffer.
+  size_t currentLength = tarray->length().valueOr(0);
+
+  // Step 9. (Inlined IsValidIntegerIndex)
+  if (actualIndex < 0 || actualIndex >= double(currentLength)) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_BAD_INDEX);
+    return false;
+  }
+  MOZ_ASSERT(currentLength > 0);
+
+  // Step 10.
+  Rooted<TypedArrayObject*> result(cx,
+                                   TypedArrayCreateSameType(cx, tarray, len));
+  if (!result) {
+    return false;
+  }
+
+  // Steps 11-12.
+  if (len > 0) {
+    // Start with copying all elements from |tarray|.
+    TypedArrayCopyElements(tarray, result, std::min(len, currentLength));
+
+    // Set the replacement value.
+    if (actualIndex < double(len)) {
+      switch (result->type()) {
+#define TYPED_ARRAY_SET_ELEMENT(_, NativeType, Name)                           \
+  case Scalar::Name:                                                           \
+    TypedArraySetElement<UnsharedOps, NativeType>(result, size_t(actualIndex), \
+                                                  value);                      \
+    break;
+        JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_SET_ELEMENT)
+#undef TYPED_ARRAY_SET_ELEMENT
+        default:
+          MOZ_CRASH("Unsupported TypedArray type");
+      }
+    }
+
+    // Fill the remaining elements with `undefined`.
+    if (currentLength < len) {
+      if (!result->convertValue(cx, UndefinedHandleValue, &value)) {
+        return false;
+      }
+
+      switch (result->type()) {
+#define TYPED_ARRAY_FILL(_, NativeType, Name)                            \
+  case Scalar::Name:                                                     \
+    TypedArrayFill<NativeType>(result, value.get(), currentLength, len); \
+    break;
+        JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_FILL)
+#undef TYPED_ARRAY_FILL
+        default:
+          MOZ_CRASH("Unsupported TypedArray type");
+      }
+    }
+  }
+
+  // Step 13.
+  args.rval().setObject(*result);
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.with ( index, value )
+ *
+ * ES2025 draft rev c4042979a7cdd96b663ffcc43aeee90af8d7a576
+ */
+static bool TypedArray_with(JSContext* cx, unsigned argc, Value* vp) {
+  AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype", "with");
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_with>(cx, args);
+}
+
+/**
+ * TypedArrayCreateFromConstructor ( constructor, argumentList )
+ */
+template <typename... Args>
+static TypedArrayObject* TypedArrayCreateFromConstructor(
+    JSContext* cx, Handle<JSObject*> constructor, Args... args) {
+  // Step 1.
+  Rooted<JSObject*> resultObj(cx);
+  {
+    auto toNumberOrObjectValue = [](auto v) {
+      if constexpr (std::is_arithmetic_v<decltype(v)>) {
+        return NumberValue(v);
+      } else {
+        return ObjectValue(*v);
+      }
+    };
+
+    FixedConstructArgs<sizeof...(args)> cargs(cx);
+
+    size_t i = 0;
+    ((cargs[i].set(toNumberOrObjectValue(args)), i++), ...);
+
+    Rooted<Value> ctorVal(cx, ObjectValue(*constructor));
+    if (!Construct(cx, ctorVal, cargs, ctorVal, &resultObj)) {
+      return nullptr;
+    }
+  }
+
+  // Step 2.
+  auto* unwrapped = resultObj->maybeUnwrapIf<TypedArrayObject>();
+  if (!unwrapped) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_NON_TYPED_ARRAY_RETURNED);
+    return nullptr;
+  }
+
+  auto resultLength = unwrapped->length();
+  if (!resultLength) {
+    ReportOutOfBounds(cx, unwrapped);
+    return nullptr;
+  }
+
+  // Step 3. (Assertion not applicable in our implementation.)
+
+  // Step 4.
+  if constexpr (sizeof...(args) == 1) {
+    // Use nested if-statements because GCC miscompiles `decltype((args, ...))`.
+    auto length = (args, ...);
+    if constexpr (std::is_arithmetic_v<decltype(length)>) {
+      // Additional step from <https://tc39.es/proposal-immutable-arraybuffer>.
+      if (unwrapped->is<ImmutableTypedArrayObject>()) {
+        JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                                  JSMSG_ARRAYBUFFER_IMMUTABLE);
+        return nullptr;
+      }
+
+      // Steps 4.a-b. (Performed above)
+
+      // Step 4.c.
+      if (*resultLength < length) {
+        ToCStringBuf lengthBuf;
+        ToCStringBuf resultLengthBuf;
+        JS_ReportErrorNumberASCII(
+            cx, GetErrorMessage, nullptr, JSMSG_SHORT_TYPED_ARRAY_RETURNED,
+            NumberToCString(&lengthBuf, length),
+            NumberToCString(&resultLengthBuf, *resultLength));
+        return nullptr;
+      }
+    }
+  }
+
+  // Step 5.
+  return unwrapped;
+}
+
+static bool HasBuiltinTypedArraySpecies(TypedArrayObject* obj, JSContext* cx) {
+  // Ensure `%TypedArray%.prototype.constructor` and `%TypedArray%[@@species]`
+  // haven't been mutated. Ensure concrete `TypedArray.prototype.constructor`
+  // and the prototype of `TypedArray.prototype` haven't been mutated.
+  if (!cx->realm()->realmFuses.optimizeTypedArraySpeciesFuse.intact()) {
+    return false;
+  }
+
+  auto protoKey = StandardProtoKeyOrNull(obj);
+
+  // Ensure |obj|'s prototype is the actual concrete TypedArray.prototype.
+  auto* proto = cx->global()->maybeGetPrototype(protoKey);
+  if (!proto || obj->staticPrototype() != proto) {
+    return false;
+  }
+
+  // Fail if |obj| has an own `constructor` property.
+  if (obj->containsPure(cx->names().constructor)) {
+    return false;
+  }
+
+  return true;
+}
+
+static bool IsTypedArraySpecies(JSContext* cx, JSFunction* species) {
+  return IsSelfHostedFunctionWithName(species,
+                                      cx->names().dollar_TypedArraySpecies_);
+}
+
+/**
+ * TypedArraySpeciesCreate ( exemplar, argumentList )
+ *
+ * ES2026 draft rev 60c4df0b65e1c2e6b6581a5bc08a9311223be1da
+ */
+template <typename... Args>
+static TypedArrayObject* TypedArraySpeciesCreateImpl(
+    JSContext* cx, Handle<TypedArrayObject*> exemplar, Args... args) {
+  if (HasBuiltinTypedArraySpecies(exemplar, cx)) {
+    return TypedArrayCreateSameType(cx, exemplar, args...);
+  }
+
+  // Step 1.
+  auto ctorKey = StandardProtoKeyOrNull(exemplar);
+  Rooted<JSObject*> defaultCtor(
+      cx, GlobalObject::getOrCreateConstructor(cx, ctorKey));
+  if (!defaultCtor) {
+    return nullptr;
+  }
+
+  // Steps 1-2.
+  Rooted<JSObject*> constructor(
+      cx, SpeciesConstructor(cx, exemplar, defaultCtor, IsTypedArraySpecies));
+  if (!constructor) {
+    return nullptr;
+  }
+
+  if (constructor == defaultCtor) {
+    return TypedArrayCreateSameType(cx, exemplar, args...);
+  }
+
+  // Step 3.
+  auto* unwrappedResult =
+      TypedArrayCreateFromConstructor(cx, constructor, args...);
+  if (!unwrappedResult) {
+    return nullptr;
+  }
+
+  // Step 4.
+  if (Scalar::isBigIntType(exemplar->type()) !=
+      Scalar::isBigIntType(unwrappedResult->type())) {
+    JS_ReportErrorNumberASCII(
+        cx, GetErrorMessage, nullptr, JSMSG_TYPED_ARRAY_NOT_COMPATIBLE,
+        exemplar->getClass()->name, unwrappedResult->getClass()->name);
+    return nullptr;
+  }
+
+  // Step 5.
+  return unwrappedResult;
+}
+
+/**
+ * TypedArraySpeciesCreate ( exemplar, argumentList )
+ *
+ * ES2026 draft rev 60c4df0b65e1c2e6b6581a5bc08a9311223be1da
+ */
+static TypedArrayObject* TypedArraySpeciesCreate(
+    JSContext* cx, Handle<TypedArrayObject*> exemplar, size_t length) {
+  return TypedArraySpeciesCreateImpl(cx, exemplar, length);
+}
+
+/**
+ * TypedArraySpeciesCreate ( exemplar, argumentList )
+ *
+ * ES2026 draft rev 60c4df0b65e1c2e6b6581a5bc08a9311223be1da
+ */
+static TypedArrayObject* TypedArraySpeciesCreate(
+    JSContext* cx, Handle<TypedArrayObject*> exemplar,
+    Handle<ArrayBufferObjectMaybeShared*> buffer, size_t byteOffset) {
+  return TypedArraySpeciesCreateImpl(cx, exemplar, buffer, byteOffset);
+}
+
+/**
+ * TypedArraySpeciesCreate ( exemplar, argumentList )
+ *
+ * ES2026 draft rev 60c4df0b65e1c2e6b6581a5bc08a9311223be1da
+ */
+static TypedArrayObject* TypedArraySpeciesCreate(
+    JSContext* cx, Handle<TypedArrayObject*> exemplar,
+    Handle<ArrayBufferObjectMaybeShared*> buffer, size_t byteOffset,
+    size_t length) {
+  return TypedArraySpeciesCreateImpl(cx, exemplar, buffer, byteOffset, length);
+}
+
+static void TypedArrayBitwiseSlice(TypedArrayObject* source, size_t startIndex,
+                                   size_t count, TypedArrayObject* target) {
+  MOZ_ASSERT(CanUseBitwiseCopy(target->type(), source->type()));
+  MOZ_ASSERT(!source->hasDetachedBuffer());
+  MOZ_ASSERT(!target->hasDetachedBuffer());
+  MOZ_ASSERT(!target->is<ImmutableTypedArrayObject>());
+  MOZ_ASSERT(count > 0);
+  MOZ_ASSERT(startIndex + count <= source->length().valueOr(0));
+  MOZ_ASSERT(count <= target->length().valueOr(0));
+
+  size_t elementSize = TypedArrayElemSize(source->type());
+  MOZ_ASSERT(elementSize == TypedArrayElemSize(target->type()));
+
+  SharedMem<uint8_t*> sourceData =
+      source->dataPointerEither().cast<uint8_t*>() + startIndex * elementSize;
+
+  SharedMem<uint8_t*> targetData = target->dataPointerEither().cast<uint8_t*>();
+
+  size_t byteLength = count * elementSize;
+
+  // The same-type case requires exact copying preserving the bit-level encoding
+  // of the source data, so use memcpy if possible. If source and target are the
+  // same buffer, we can't use memcpy (or memmove), because the specification
+  // requires sequential copying of the values. This case is only possible if a
+  // @@species constructor created a specifically crafted typed array. It won't
+  // happen in normal code and hence doesn't need to be optimized.
+  if (!TypedArrayObject::sameBuffer(source, target)) {
+    if (source->isSharedMemory() || target->isSharedMemory()) {
+      jit::AtomicOperations::memcpySafeWhenRacy(targetData, sourceData,
+                                                byteLength);
+    } else {
+      std::memcpy(targetData.unwrapUnshared(), sourceData.unwrapUnshared(),
+                  byteLength);
+    }
+  } else {
+    for (; byteLength > 0; byteLength--) {
+      jit::AtomicOperations::storeSafeWhenRacy(
+          targetData++, jit::AtomicOperations::loadSafeWhenRacy(sourceData++));
+    }
+  }
+}
+
+template <typename NativeType>
+static double TypedArraySliceCopySlowGet(TypedArrayObject* tarray,
+                                         size_t index) {
+  return static_cast<double>(
+      TypedArrayObjectTemplate<NativeType>::getIndex(tarray, index));
+}
+
+template <typename NativeType>
+static void TypedArraySliceCopySlowSet(TypedArrayObject* tarray, size_t index,
+                                       double value) {
+  if constexpr (!std::numeric_limits<NativeType>::is_integer) {
+    if (js::SupportDifferentialTesting()) {
+      // See the comment in ElementSpecific::doubleToNative.
+      value = JS::CanonicalizeNaN(value);
+    }
+  }
+  TypedArrayObjectTemplate<NativeType>::setIndex(
+      *tarray, index, ConvertNumber<NativeType>(value));
+}
+
+template <>
+void TypedArraySliceCopySlowSet<int64_t>(TypedArrayObject* tarray, size_t index,
+                                         double value) {
+  // Specialization because ConvertNumber doesn't allow double to int64_t.
+  MOZ_CRASH("unexpected set with int64_t");
+}
+
+template <>
+void TypedArraySliceCopySlowSet<uint64_t>(TypedArrayObject* tarray,
+                                          size_t index, double value) {
+  // Specialization because ConvertNumber doesn't allow double to uint64_t.
+  MOZ_CRASH("unexpected set with uint64_t");
+}
+
+static void TypedArraySliceCopySlow(TypedArrayObject* source, size_t startIndex,
+                                    size_t count, TypedArrayObject* target) {
+  MOZ_ASSERT(!CanUseBitwiseCopy(target->type(), source->type()));
+  MOZ_ASSERT(!source->hasDetachedBuffer());
+  MOZ_ASSERT(!target->hasDetachedBuffer());
+  MOZ_ASSERT(!target->is<ImmutableTypedArrayObject>());
+  MOZ_ASSERT(count > 0);
+  MOZ_ASSERT(startIndex + count <= source->length().valueOr(0));
+  MOZ_ASSERT(count <= target->length().valueOr(0));
+
+  static_assert(
+      CanUseBitwiseCopy(Scalar::BigInt64, Scalar::BigUint64) &&
+          CanUseBitwiseCopy(Scalar::BigUint64, Scalar::BigInt64),
+      "BigInt contents, even if sign is different, can be copied bitwise");
+
+  MOZ_ASSERT(!Scalar::isBigIntType(target->type()) &&
+             !Scalar::isBigIntType(source->type()));
+
+  // Step 14.h.i.
+  size_t n = 0;
+
+  // Step 14.h.ii.
+  size_t k = startIndex;
+
+  // Step 14.h.iii.
+  while (n < count) {
+    // Step 14.h.iii.1. (Not applicable)
+
+    // Step 14.h.iii.2.
+    double value;
+    switch (source->type()) {
+#define GET_ELEMENT(_, T, N)                          \
+  case Scalar::N:                                     \
+    value = TypedArraySliceCopySlowGet<T>(source, k); \
+    break;
+      JS_FOR_EACH_TYPED_ARRAY(GET_ELEMENT)
+#undef GET_ELEMENT
+      case Scalar::MaxTypedArrayViewType:
+      case Scalar::Int64:
+      case Scalar::Simd128:
+        break;
+    }
+
+    // Step 14.h.iii.3.
+    switch (target->type()) {
+#define SET_ELEMENT(_, T, N)                         \
+  case Scalar::N:                                    \
+    TypedArraySliceCopySlowSet<T>(target, n, value); \
+    break;
+      JS_FOR_EACH_TYPED_ARRAY(SET_ELEMENT)
+#undef SET_ELEMENT
+      case Scalar::MaxTypedArrayViewType:
+      case Scalar::Int64:
+      case Scalar::Simd128:
+        break;
+    }
+
+    // Step 14.h.iii.4.
+    k += 1;
+
+    // Step 14.h.iii.5.
+    n += 1;
+  }
+}
+
+/**
+ * %TypedArray%.prototype.slice ( start, end )
+ *
+ * ES2026 draft rev 60c4df0b65e1c2e6b6581a5bc08a9311223be1da
+ */
+static bool TypedArray_slice(JSContext* cx, const CallArgs& args) {
+  MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
+
+  // Steps 1-3.
+  Rooted<TypedArrayObject*> tarray(
+      cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  auto arrayLength = tarray->length();
+  if (!arrayLength) {
+    ReportOutOfBounds(cx, tarray);
+    return false;
+  }
+  size_t len = *arrayLength;
+
+  // Steps 4-7.
+  size_t startIndex = 0;
+  if (args.hasDefined(0)) {
+    if (!ToIntegerIndex(cx, args[0], len, &startIndex)) {
+      return false;
+    }
+  }
+
+  // Steps 8-11.
+  size_t endIndex = len;
+  if (args.hasDefined(1)) {
+    if (!ToIntegerIndex(cx, args[1], len, &endIndex)) {
+      return false;
+    }
+  }
+
+  // Step 12.
+  size_t count = endIndex >= startIndex ? endIndex - startIndex : 0;
+
+  // Step 13.
+  Rooted<TypedArrayObject*> unwrappedResult(
+      cx, TypedArraySpeciesCreate(cx, tarray, count));
+  if (!unwrappedResult) {
+    return false;
+  }
+
+  // Additional step from <https://tc39.es/proposal-immutable-arraybuffer>.
+  MOZ_ASSERT(!unwrappedResult->is<ImmutableTypedArrayObject>());
+
+  // Step 14.
+  if (count > 0) {
+    // Steps 14.a-b.
+    auto arrayLength = tarray->length();
+    if (!arrayLength) {
+      ReportOutOfBounds(cx, tarray);
+      return false;
+    }
+
+    // Step 14.c.
+    endIndex = std::min(endIndex, *arrayLength);
+
+    // Step 14.d.
+    count = endIndex >= startIndex ? endIndex - startIndex : 0;
+
+    // Copy if updated |count| is still non-zero.
+    if (count > 0) {
+      // Step 14.e.
+      auto srcType = tarray->type();
+
+      // Step 14.f.
+      auto targetType = unwrappedResult->type();
+
+      // Steps 14.g-h.
+      //
+      // The specification requires us to perform bitwise copying when |result|
+      // and |tarray| have the same type. Additionally, as an optimization, we
+      // can also perform bitwise copying when both types have compatible
+      // bit-level representations.
+      if (MOZ_LIKELY(CanUseBitwiseCopy(targetType, srcType))) {
+        TypedArrayBitwiseSlice(tarray, startIndex, count, unwrappedResult);
+      } else {
+        TypedArraySliceCopySlow(tarray, startIndex, count, unwrappedResult);
+      }
+    }
+  }
+
+  // Step 15.
+  if (MOZ_LIKELY(cx->compartment() == unwrappedResult->compartment())) {
+    args.rval().setObject(*unwrappedResult);
+  } else {
+    Rooted<JSObject*> wrappedResult(cx, unwrappedResult);
+    if (!cx->compartment()->wrap(cx, &wrappedResult)) {
+      return false;
+    }
+    args.rval().setObject(*wrappedResult);
+  }
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.slice ( start, end )
+ *
+ * ES2026 draft rev 60c4df0b65e1c2e6b6581a5bc08a9311223be1da
+ */
+static bool TypedArray_slice(JSContext* cx, unsigned argc, Value* vp) {
+  AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype", "slice");
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_slice>(cx, args);
+}
+
+/**
+ * %TypedArray%.prototype.subarray ( start, end )
+ *
+ * ES2026 draft rev 60c4df0b65e1c2e6b6581a5bc08a9311223be1da
+ */
+static bool TypedArray_subarray(JSContext* cx, const CallArgs& args) {
+  MOZ_ASSERT(IsTypedArrayObject(args.thisv()));
+
+  // Steps 1-3.
+  Rooted<TypedArrayObject*> tarray(
+      cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  // Step 4.
+  if (!TypedArrayObject::ensureHasBuffer(cx, tarray)) {
+    return false;
+  }
+  Rooted<ArrayBufferObjectMaybeShared*> buffer(cx, tarray->bufferEither());
+
+  // Steps 5-7.
+  size_t srcLength = tarray->length().valueOr(0);
+
+  // Step 13.
+  //
+  // Reordered because otherwise it'd be observable that we reset
+  // the byteOffset to zero when the underlying array buffer gets detached.
+  size_t srcByteOffset = tarray->byteOffsetMaybeOutOfBounds();
+
+  // Steps 8-11.
+  size_t startIndex = 0;
+  if (args.hasDefined(0)) {
+    if (!ToIntegerIndex(cx, args[0], srcLength, &startIndex)) {
+      return false;
+    }
+  }
+
+  // Step 12.
+  size_t elementSize = TypedArrayElemSize(tarray->type());
+
+  // Step 14.
+  size_t beginByteOffset = srcByteOffset + (startIndex * elementSize);
+
+  // Steps 15-16.
+  TypedArrayObject* unwrappedResult;
+  if (!args.hasDefined(1) && tarray->is<ResizableTypedArrayObject>() &&
+      tarray->as<ResizableTypedArrayObject>().isAutoLength()) {
+    // Step 15.a.
+    unwrappedResult =
+        TypedArraySpeciesCreate(cx, tarray, buffer, beginByteOffset);
+  } else {
+    // Steps 16.a-d.
+    size_t endIndex = srcLength;
+    if (args.hasDefined(1)) {
+      if (!ToIntegerIndex(cx, args[1], srcLength, &endIndex)) {
+        return false;
+      }
+    }
+
+    // Step 16.e.
+    size_t newLength = endIndex >= startIndex ? endIndex - startIndex : 0;
+
+    // Step 16.f.
+    unwrappedResult =
+        TypedArraySpeciesCreate(cx, tarray, buffer, beginByteOffset, newLength);
+  }
+  if (!unwrappedResult) {
+    return false;
+  }
+
+  // Step 17.
+  if (MOZ_LIKELY(cx->compartment() == unwrappedResult->compartment())) {
+    args.rval().setObject(*unwrappedResult);
+  } else {
+    Rooted<JSObject*> wrappedResult(cx, unwrappedResult);
+    if (!cx->compartment()->wrap(cx, &wrappedResult)) {
+      return false;
+    }
+    args.rval().setObject(*wrappedResult);
+  }
+  return true;
+}
+
+/**
+ * %TypedArray%.prototype.subarray ( start, end )
+ *
+ * ES2026 draft rev 60c4df0b65e1c2e6b6581a5bc08a9311223be1da
+ */
+static bool TypedArray_subarray(JSContext* cx, unsigned argc, Value* vp) {
+  AutoJSMethodProfilerEntry pseudoFrame(cx, "[TypedArray].prototype",
+                                        "subarray");
+  CallArgs args = CallArgsFromVp(argc, vp);
+  return CallNonGenericMethod<IsTypedArrayObject, TypedArray_subarray>(cx,
+                                                                       args);
+}
+
+TypedArrayObject* js::TypedArraySubarray(JSContext* cx,
+                                         Handle<TypedArrayObject*> obj,
+                                         intptr_t start, intptr_t end) {
+  MOZ_ASSERT(!obj->hasDetachedBuffer());
+  MOZ_ASSERT(!obj->is<ResizableTypedArrayObject>());
+
+  size_t srcLength = obj->length().valueOr(0);
+
+  size_t startIndex = ToIntegerIndex(start, srcLength);
+  size_t endIndex = ToIntegerIndex(end, srcLength);
+
+  size_t newLength = endIndex >= startIndex ? endIndex - startIndex : 0;
+
+  return TypedArraySubarrayWithLength(cx, obj, startIndex, newLength);
+}
+
+TypedArrayObject* js::TypedArraySubarrayWithLength(
+    JSContext* cx, Handle<TypedArrayObject*> obj, intptr_t start,
+    intptr_t length) {
+  MOZ_ASSERT(!obj->hasDetachedBuffer());
+  MOZ_ASSERT(!obj->is<ResizableTypedArrayObject>());
+  MOZ_ASSERT(HasBuiltinTypedArraySpecies(obj, cx));
+  MOZ_ASSERT(start >= 0);
+  MOZ_ASSERT(length >= 0);
+  MOZ_ASSERT(size_t(start + length) <= obj->length().valueOr(0));
+
+  if (!TypedArrayObject::ensureHasBuffer(cx, obj)) {
+    return nullptr;
+  }
+  Rooted<ArrayBufferObjectMaybeShared*> buffer(cx, obj->bufferEither());
+
+  size_t srcByteOffset = obj->byteOffset().valueOr(0);
+  size_t elementSize = TypedArrayElemSize(obj->type());
+  size_t beginByteOffset = srcByteOffset + (start * elementSize);
+
+  auto* result =
+      TypedArrayCreateSameType(cx, obj, buffer, beginByteOffset, length);
+
+  // Other exceptions aren't allowed, because TypedArraySubarray is a
+  // recoverable operation.
+  MOZ_ASSERT_IF(!result, cx->isThrowingOutOfMemory());
+
+  return result;
+}
+
+static auto* TypedArrayFromDetachedBuffer(JSContext* cx,
+                                          Handle<TypedArrayObject*> obj) {
+  MOZ_ASSERT(obj->hasDetachedBuffer());
+
+  Rooted<ArrayBufferObject*> buffer(cx, obj->bufferUnshared());
+
+  switch (obj->type()) {
+#define TYPED_ARRAY_CREATE(_, NativeType, Name) \
+  case Scalar::Name:                            \
+    return FixedLengthTypedArrayObjectTemplate< \
+        NativeType>::fromDetachedBuffer(cx, buffer);
+    JS_FOR_EACH_TYPED_ARRAY(TYPED_ARRAY_CREATE)
+#undef TYPED_ARRAY_CREATE
+    default:
+      MOZ_CRASH("Unsupported TypedArray type");
+  }
+}
+
+TypedArrayObject* js::TypedArraySubarrayRecover(JSContext* cx,
+                                                Handle<TypedArrayObject*> obj,
+                                                intptr_t start,
+                                                intptr_t length) {
+  MOZ_ASSERT(!obj->is<ResizableTypedArrayObject>());
+  MOZ_ASSERT(HasBuiltinTypedArraySpecies(obj, cx));
+  MOZ_ASSERT(start >= 0);
+  MOZ_ASSERT(length >= 0);
+
+  // Special case: The buffer was detached after calling `subarray`. This case
+  // can only happen when recovering a TypedArraySubarray allocation.
+  if (obj->hasDetachedBuffer()) {
+    return TypedArrayFromDetachedBuffer(cx, obj);
+  }
+  return TypedArraySubarrayWithLength(cx, obj, start, length);
 }
 
 // Byte vector with large enough inline storage to allow constructing small
@@ -2541,12 +4830,12 @@ static bool GetAlphabetOption(JSContext* cx, Handle<JSObject*> options,
     return false;
   }
 
-  if (StringEqualsAscii(linear, "base64")) {
+  if (StringEqualsLiteral(linear, "base64")) {
     *result = Alphabet::Base64;
     return true;
   }
 
-  if (StringEqualsAscii(linear, "base64url")) {
+  if (StringEqualsLiteral(linear, "base64url")) {
     *result = Alphabet::Base64Url;
     return true;
   }
@@ -2585,17 +4874,17 @@ static bool GetLastChunkHandlingOption(JSContext* cx, Handle<JSObject*> options,
     return false;
   }
 
-  if (StringEqualsAscii(linear, "loose")) {
+  if (StringEqualsLiteral(linear, "loose")) {
     *result = LastChunkHandling::Loose;
     return true;
   }
 
-  if (StringEqualsAscii(linear, "strict")) {
+  if (StringEqualsLiteral(linear, "strict")) {
     *result = LastChunkHandling::Strict;
     return true;
   }
 
-  if (StringEqualsAscii(linear, "stop-before-partial")) {
+  if (StringEqualsLiteral(linear, "stop-before-partial")) {
     *result = LastChunkHandling::StopBeforePartial;
     return true;
   }
@@ -2741,6 +5030,13 @@ static bool uint8array_setFromBase64(JSContext* cx, const CallArgs& args) {
   Rooted<TypedArrayObject*> tarray(
       cx, &args.thisv().toObject().as<TypedArrayObject>());
 
+  // Additional step from Immutable ArrayBuffer proposal.
+  if (tarray->is<ImmutableTypedArrayObject>()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_ARRAYBUFFER_IMMUTABLE);
+    return false;
+  }
+
   // Step 3.
   if (!args.get(0).isString()) {
     return ReportValueError(cx, JSMSG_UNEXPECTED_TYPE, JSDVG_SEARCH_STACK,
@@ -2834,6 +5130,13 @@ static bool uint8array_setFromBase64(JSContext* cx, unsigned argc, Value* vp) {
 static bool uint8array_setFromHex(JSContext* cx, const CallArgs& args) {
   Rooted<TypedArrayObject*> tarray(
       cx, &args.thisv().toObject().as<TypedArrayObject>());
+
+  // Additional step from Immutable ArrayBuffer proposal.
+  if (tarray->is<ImmutableTypedArrayObject>()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_ARRAYBUFFER_IMMUTABLE);
+    return false;
+  }
 
   // Step 3.
   if (!args.get(0).isString()) {
@@ -3115,38 +5418,38 @@ static bool uint8array_toHex(JSContext* cx, unsigned argc, Value* vp) {
 }
 
 /* static */ const JSFunctionSpec TypedArrayObject::protoFunctions[] = {
-    JS_SELF_HOSTED_FN("subarray", "TypedArraySubarray", 2, 0),
-    JS_FN("set", TypedArrayObject::set, 1, 0),
-    JS_FN("copyWithin", TypedArrayObject::copyWithin, 2, 0),
+    JS_INLINABLE_FN("subarray", TypedArray_subarray, 2, 0, TypedArraySubarray),
+    JS_INLINABLE_FN("set", TypedArray_set, 1, 0, TypedArraySet),
+    JS_FN("copyWithin", TypedArray_copyWithin, 2, 0),
     JS_SELF_HOSTED_FN("every", "TypedArrayEvery", 1, 0),
-    JS_SELF_HOSTED_FN("fill", "TypedArrayFill", 3, 0),
+    JS_INLINABLE_FN("fill", TypedArray_fill, 1, 0, TypedArrayFill),
     JS_SELF_HOSTED_FN("filter", "TypedArrayFilter", 1, 0),
     JS_SELF_HOSTED_FN("find", "TypedArrayFind", 1, 0),
     JS_SELF_HOSTED_FN("findIndex", "TypedArrayFindIndex", 1, 0),
     JS_SELF_HOSTED_FN("findLast", "TypedArrayFindLast", 1, 0),
     JS_SELF_HOSTED_FN("findLastIndex", "TypedArrayFindLastIndex", 1, 0),
     JS_SELF_HOSTED_FN("forEach", "TypedArrayForEach", 1, 0),
-    JS_SELF_HOSTED_FN("indexOf", "TypedArrayIndexOf", 2, 0),
-    JS_SELF_HOSTED_FN("join", "TypedArrayJoin", 1, 0),
-    JS_SELF_HOSTED_FN("lastIndexOf", "TypedArrayLastIndexOf", 1, 0),
+    JS_FN("indexOf", TypedArray_indexOf, 1, 0),
+    JS_FN("join", TypedArray_join, 1, 0),
+    JS_FN("lastIndexOf", TypedArray_lastIndexOf, 1, 0),
     JS_SELF_HOSTED_FN("map", "TypedArrayMap", 1, 0),
     JS_SELF_HOSTED_FN("reduce", "TypedArrayReduce", 1, 0),
     JS_SELF_HOSTED_FN("reduceRight", "TypedArrayReduceRight", 1, 0),
-    JS_SELF_HOSTED_FN("reverse", "TypedArrayReverse", 0, 0),
-    JS_SELF_HOSTED_FN("slice", "TypedArraySlice", 2, 0),
+    JS_FN("reverse", TypedArray_reverse, 0, 0),
+    JS_FN("slice", TypedArray_slice, 2, 0),
     JS_SELF_HOSTED_FN("some", "TypedArraySome", 1, 0),
     JS_TRAMPOLINE_FN("sort", TypedArrayObject::sort, 1, 0, TypedArraySort),
     JS_SELF_HOSTED_FN("entries", "TypedArrayEntries", 0, 0),
     JS_SELF_HOSTED_FN("keys", "TypedArrayKeys", 0, 0),
     JS_SELF_HOSTED_FN("values", "$TypedArrayValues", 0, 0),
     JS_SELF_HOSTED_SYM_FN(iterator, "$TypedArrayValues", 0, 0),
-    JS_SELF_HOSTED_FN("includes", "TypedArrayIncludes", 2, 0),
+    JS_FN("includes", TypedArray_includes, 1, 0),
     JS_SELF_HOSTED_FN("toString", "ArrayToString", 0, 0),
     JS_SELF_HOSTED_FN("toLocaleString", "TypedArrayToLocaleString", 2, 0),
     JS_SELF_HOSTED_FN("at", "TypedArrayAt", 1, 0),
-    JS_SELF_HOSTED_FN("toReversed", "TypedArrayToReversed", 0, 0),
+    JS_FN("toReversed", TypedArray_toReversed, 0, 0),
     JS_SELF_HOSTED_FN("toSorted", "TypedArrayToSorted", 1, 0),
-    JS_SELF_HOSTED_FN("with", "TypedArrayWith", 2, 0),
+    JS_FN("with", TypedArray_with, 2, 0),
     JS_FS_END,
 };
 
@@ -3174,7 +5477,7 @@ static const ClassSpec TypedArrayObjectSharedTypedArrayPrototypeClassSpec = {
     TypedArrayObject::staticProperties,
     TypedArrayObject::protoFunctions,
     TypedArrayObject::protoAccessors,
-    nullptr,
+    GenericFinishInit<WhichHasRealmFuseProperty::ProtoAndCtor>,
     ClassSpec::DontDefineConstructor,
 };
 
@@ -3433,6 +5736,19 @@ static const JSClassOps ResizableTypedArrayClassOps = {
     ArrayBufferViewObject::trace,  // trace
 };
 
+static const JSClassOps ImmutableTypedArrayClassOps = {
+    nullptr,                       // addProperty
+    nullptr,                       // delProperty
+    nullptr,                       // enumerate
+    nullptr,                       // newEnumerate
+    nullptr,                       // resolve
+    nullptr,                       // mayResolve
+    nullptr,                       // finalize
+    nullptr,                       // call
+    nullptr,                       // construct
+    ArrayBufferViewObject::trace,  // trace
+};
+
 static const ClassExtension TypedArrayClassExtension = {
     FixedLengthTypedArrayObject::objectMoved,  // objectMovedOp
 };
@@ -3490,7 +5806,7 @@ static const ClassSpec
       static_prototype_properties[Scalar::Type::Name],              \
       TypedArrayMethods(Scalar::Type::Name),                        \
       static_prototype_properties[Scalar::Type::Name],              \
-      nullptr,                                                      \
+      GenericFinishInit<WhichHasRealmFuseProperty::Proto>,          \
       JSProto_TypedArray,                                           \
   },
 
@@ -3498,9 +5814,10 @@ static const ClassSpec
 #undef IMPL_TYPED_ARRAY_CLASS_SPEC
 };
 
-// Class definitions for fixed length and resizable typed arrays. Stored into a
-// 2-dimensional array to ensure the classes are in contiguous memory.
-const JSClass TypedArrayObject::anyClasses[2][Scalar::MaxTypedArrayViewType] = {
+// Class definitions for fixed length, resizable, and immutable typed arrays.
+// Stored into a 2-dimensional array to ensure the classes are in contiguous
+// memory.
+const JSClass TypedArrayObject::anyClasses[3][Scalar::MaxTypedArrayViewType] = {
     // Class definitions for fixed length typed arrays.
     {
 #define IMPL_TYPED_ARRAY_CLASS(ExternalType, NativeType, Name)             \
@@ -3513,6 +5830,23 @@ const JSClass TypedArrayObject::anyClasses[2][Scalar::MaxTypedArrayViewType] = {
       &TypedArrayClassOps,                                                 \
       &TypedArrayObjectClassSpecs[Scalar::Type::Name],                     \
       &TypedArrayClassExtension,                                           \
+  },
+
+        JS_FOR_EACH_TYPED_ARRAY(IMPL_TYPED_ARRAY_CLASS)
+#undef IMPL_TYPED_ARRAY_CLASS
+    },
+
+    // Class definitions for immutable typed arrays.
+    {
+#define IMPL_TYPED_ARRAY_CLASS(ExternalType, NativeType, Name)                \
+  {                                                                           \
+      #Name "Array",                                                          \
+      JSCLASS_HAS_RESERVED_SLOTS(ImmutableTypedArrayObject::RESERVED_SLOTS) | \
+          JSCLASS_HAS_CACHED_PROTO(JSProto_##Name##Array) |                   \
+          JSCLASS_DELAY_METADATA_BUILDER,                                     \
+      &ImmutableTypedArrayClassOps,                                           \
+      &TypedArrayObjectClassSpecs[Scalar::Type::Name],                        \
+      JS_NULL_CLASS_EXT,                                                      \
   },
 
         JS_FOR_EACH_TYPED_ARRAY(IMPL_TYPED_ARRAY_CLASS)
@@ -3603,31 +5937,83 @@ JSNative js::TypedArrayConstructorNative(Scalar::Type type) {
   MOZ_CRASH("unexpected typed array type");
 }
 
-bool js::IsBufferSource(JSObject* object, SharedMem<uint8_t*>* dataPointer,
+Scalar::Type js::TypedArrayConstructorType(const JSFunction* fun) {
+  if (!fun->isNativeFun()) {
+    return Scalar::MaxTypedArrayViewType;
+  }
+
+#define CHECK_TYPED_ARRAY_CONSTRUCTOR(_, T, N)                           \
+  if (fun->native() == TypedArrayObjectTemplate<T>::class_constructor) { \
+    return Scalar::N;                                                    \
+  }
+  JS_FOR_EACH_TYPED_ARRAY(CHECK_TYPED_ARRAY_CONSTRUCTOR)
+#undef CHECK_TYPED_ARRAY_CONSTRUCTOR
+
+  return Scalar::MaxTypedArrayViewType;
+}
+
+bool js::IsBufferSource(JSContext* cx, JSObject* object, bool allowShared,
+                        bool allowResizable, SharedMem<uint8_t*>* dataPointer,
                         size_t* byteLength) {
   if (object->is<TypedArrayObject>()) {
-    TypedArrayObject& view = object->as<TypedArrayObject>();
-    *dataPointer = view.dataPointerEither().cast<uint8_t*>();
-    *byteLength = view.byteLength().valueOr(0);
+    Rooted<TypedArrayObject*> view(cx, &object->as<TypedArrayObject>());
+    if (!allowShared && view->isSharedMemory()) {
+      return false;
+    }
+    if (!allowResizable && JS::IsResizableArrayBufferView(object)) {
+      return false;
+    }
+    // Ensure the pointer we pass out won't move as long as you properly root
+    // it. This is only needed for non-shared memory.
+    if (!view->isSharedMemory() &&
+        !ArrayBufferViewObject::ensureNonInline(cx, view)) {
+      return false;
+    }
+    *dataPointer = view->dataPointerEither().cast<uint8_t*>();
+    *byteLength = view->byteLength().valueOr(0);
     return true;
   }
 
   if (object->is<DataViewObject>()) {
-    DataViewObject& view = object->as<DataViewObject>();
-    *dataPointer = view.dataPointerEither().cast<uint8_t*>();
-    *byteLength = view.byteLength().valueOr(0);
+    Rooted<DataViewObject*> view(cx, &object->as<DataViewObject>());
+    if (!allowShared && view->isSharedMemory()) {
+      return false;
+    }
+    if (!allowResizable && JS::IsResizableArrayBufferView(object)) {
+      return false;
+    }
+    // Ensure the pointer we pass out won't move as long as you properly root
+    // it. This is only needed for non-shared memory.
+    if (!view->isSharedMemory() &&
+        !ArrayBufferViewObject::ensureNonInline(cx, view)) {
+      return false;
+    }
+    *dataPointer = view->dataPointerEither().cast<uint8_t*>();
+    *byteLength = view->byteLength().valueOr(0);
     return true;
   }
 
   if (object->is<ArrayBufferObject>()) {
-    ArrayBufferObject& buffer = object->as<ArrayBufferObject>();
-    *dataPointer = buffer.dataPointerShared();
-    *byteLength = buffer.byteLength();
+    Rooted<ArrayBufferObject*> buffer(cx, &object->as<ArrayBufferObject>());
+    if (!allowResizable && buffer->isResizable()) {
+      return false;
+    }
+    // Ensure the pointer we pass out won't move as long as you properly root
+    // it.
+    if (!ArrayBufferObject::ensureNonInline(cx, buffer)) {
+      return false;
+    }
+    *dataPointer = buffer->dataPointerEither();
+    *byteLength = buffer->byteLength();
     return true;
   }
 
-  if (object->is<SharedArrayBufferObject>()) {
+  if (allowShared && object->is<SharedArrayBufferObject>()) {
     SharedArrayBufferObject& buffer = object->as<SharedArrayBufferObject>();
+    if (!allowResizable && buffer.isResizable()) {
+      return false;
+    }
+    // This will always be locked and out of line.
     *dataPointer = buffer.dataPointerShared();
     *byteLength = buffer.byteLength();
     return true;
@@ -3810,8 +6196,11 @@ bool js::DefineTypedArrayElement(JSContext* cx, Handle<TypedArrayObject*> obj,
     return result.fail(JSMSG_DEFINE_BAD_INDEX);
   }
 
+  // TypedArray elements are modifiable unless the backing buffer is immutable.
+  bool modifiable = !obj->is<ImmutableTypedArrayObject>();
+
   // Step ii.
-  if (desc.hasConfigurable() && !desc.configurable()) {
+  if (desc.hasConfigurable() && desc.configurable() != modifiable) {
     return result.fail(JSMSG_CANT_REDEFINE_PROP);
   }
 
@@ -3826,13 +6215,29 @@ bool js::DefineTypedArrayElement(JSContext* cx, Handle<TypedArrayObject*> obj,
   }
 
   // Step v.
-  if (desc.hasWritable() && !desc.writable()) {
+  if (desc.hasWritable() && desc.writable() != modifiable) {
     return result.fail(JSMSG_CANT_REDEFINE_PROP);
   }
 
   // Step vi.
   if (desc.hasValue()) {
-    return SetTypedArrayElement(cx, obj, index, desc.value(), result);
+    if (modifiable) {
+      return SetTypedArrayElement(cx, obj, index, desc.value(), result);
+    }
+
+    Rooted<Value> currentValue(cx);
+    if (!obj->getElement<CanGC>(cx, index, &currentValue)) {
+      return false;
+    }
+
+    bool sameValue;
+    if (!SameValue(cx, desc.value(), currentValue, &sameValue)) {
+      return false;
+    }
+
+    if (!sameValue) {
+      return result.fail(JSMSG_CANT_REDEFINE_PROP);
+    }
   }
 
   // Step vii.
@@ -4254,6 +6659,13 @@ static MOZ_ALWAYS_INLINE bool TypedArraySortPrologue(JSContext* cx,
     return false;
   }
 
+  // Additional step from Immutable ArrayBuffer proposal.
+  if (tarrayUnwrapped->is<ImmutableTypedArrayObject>()) {
+    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                              JSMSG_ARRAYBUFFER_IMMUTABLE);
+    return false;
+  }
+
   // Step 4.
   size_t len = *arrayLength;
 
@@ -4415,7 +6827,7 @@ bool TypedArrayObject::sort(JSContext* cx, unsigned argc, Value* vp) {
         return true;
 
       case ArraySortResult::CallJS:
-      case ArraySortResult::CallJSSameRealmNoRectifier:
+      case ArraySortResult::CallJSSameRealmNoUnderflow:
         MOZ_ASSERT(data.get().comparatorThisValue().isUndefined());
         MOZ_ASSERT(&args[0].toObject() == data.get().comparator());
         callArgs[0].set(data.get().comparatorArg(0));
@@ -4483,7 +6895,9 @@ ArraySortResult js::TypedArraySortFromJit(
     if (clasp != FixedLengthTypedArrayObjectTemplate<                         \
                      NativeType>::instanceClass() &&                          \
         clasp !=                                                              \
-            ResizableTypedArrayObjectTemplate<NativeType>::instanceClass()) { \
+            ResizableTypedArrayObjectTemplate<NativeType>::instanceClass() && \
+        clasp !=                                                              \
+            ImmutableTypedArrayObjectTemplate<NativeType>::instanceClass()) { \
       return nullptr;                                                         \
     }                                                                         \
     return obj;                                                               \
@@ -4585,6 +6999,8 @@ namespace JS {
 
 const JSClass* const TypedArray_base::fixedLengthClasses =
     TypedArrayObject::fixedLengthClasses;
+const JSClass* const TypedArray_base::immutableClasses =
+    TypedArrayObject::immutableClasses;
 const JSClass* const TypedArray_base::resizableClasses =
     TypedArrayObject::resizableClasses;
 
@@ -4620,6 +7036,15 @@ bool JS::ArrayBufferOrView::isResizable() const {
     return obj->as<ArrayBufferObjectMaybeShared>().isResizable();
   } else {
     return obj->as<ArrayBufferViewObject>().hasResizableBuffer();
+  }
+}
+
+bool JS::ArrayBufferOrView::isImmutable() const {
+  MOZ_ASSERT(obj);
+  if (obj->is<ArrayBufferObjectMaybeShared>()) {
+    return obj->as<ArrayBufferObjectMaybeShared>().isImmutable();
+  } else {
+    return obj->as<ArrayBufferViewObject>().hasImmutableBuffer();
   }
 }
 

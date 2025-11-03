@@ -4,18 +4,26 @@
 
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 
+/**
+ * @import {ProvidersManager} from "resource:///modules/UrlbarProvidersManager.sys.mjs"
+ */
+
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  BrowserSearchTelemetry: "resource:///modules/BrowserSearchTelemetry.sys.mjs",
+  ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
+  Interactions: "moz-src:///browser/components/places/Interactions.sys.mjs",
   UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
+  UrlbarProviderSemanticHistorySearch:
+    "resource:///modules/UrlbarProviderSemanticHistorySearch.sys.mjs",
   UrlbarProvidersManager: "resource:///modules/UrlbarProvidersManager.sys.mjs",
   UrlbarTokenizer: "resource:///modules/UrlbarTokenizer.sys.mjs",
   UrlbarUtils: "resource:///modules/UrlbarUtils.sys.mjs",
 });
 
-const TELEMETRY_1ST_RESULT = "PLACES_AUTOCOMPLETE_1ST_RESULT_TIME_MS";
-const TELEMETRY_6_FIRST_RESULTS = "PLACES_AUTOCOMPLETE_6_FIRST_RESULTS_TIME_MS";
+ChromeUtils.defineLazyGetter(lazy, "logger", () =>
+  lazy.UrlbarUtils.getLogger({ prefix: "Controller" })
+);
 
 const NOTIFICATIONS = {
   QUERY_STARTED: "onQueryStarted",
@@ -75,6 +83,9 @@ export class UrlbarController {
     this.input = options.input;
     this.browserWindow = options.input.window;
 
+    /**
+     * @type {ProvidersManager}
+     */
     this.manager = options.manager || lazy.UrlbarProvidersManager;
 
     this._listeners = new Set();
@@ -83,10 +94,6 @@ export class UrlbarController {
     this.engagementEvent = new TelemetryEvent(
       this,
       options.eventTelemetryCategory
-    );
-
-    ChromeUtils.defineLazyGetter(this, "logger", () =>
-      lazy.UrlbarUtils.getLogger({ prefix: "Controller" })
     );
   }
 
@@ -108,7 +115,7 @@ export class UrlbarController {
    * Takes a query context and starts the query based on the user input.
    *
    * @param {UrlbarQueryContext} queryContext The query details.
-   * @returns {UrlbarQueryContext}
+   * @returns {Promise<UrlbarQueryContext>}
    *   The updated query context.
    */
   async startQuery(queryContext) {
@@ -124,8 +131,10 @@ export class UrlbarController {
     let contextWrapper = (this._lastQueryContextWrapper = { queryContext });
 
     queryContext.lastResultCount = 0;
-    TelemetryStopwatch.start(TELEMETRY_1ST_RESULT, queryContext);
-    TelemetryStopwatch.start(TELEMETRY_6_FIRST_RESULTS, queryContext);
+    queryContext.firstTimerId =
+      Glean.urlbar.autocompleteFirstResultTime.start();
+    queryContext.sixthTimerId =
+      Glean.urlbar.autocompleteSixthResultTime.start();
 
     // For proper functionality we must ensure this notification is fired
     // synchronously, as soon as startQuery is invoked, but after any
@@ -161,8 +170,12 @@ export class UrlbarController {
     this._lastQueryContextWrapper.done = true;
 
     let { queryContext } = this._lastQueryContextWrapper;
-    TelemetryStopwatch.cancel(TELEMETRY_1ST_RESULT, queryContext);
-    TelemetryStopwatch.cancel(TELEMETRY_6_FIRST_RESULTS, queryContext);
+
+    Glean.urlbar.autocompleteFirstResultTime.cancel(queryContext.firstTimerId);
+    queryContext.firstTimerId = 0;
+    Glean.urlbar.autocompleteSixthResultTime.cancel(queryContext.sixthTimerId);
+    queryContext.sixthTimerId = 0;
+
     this.manager.cancelQuery(queryContext);
     this.notify(NOTIFICATIONS.QUERY_CANCELLED, queryContext);
     this.notify(NOTIFICATIONS.QUERY_FINISHED, queryContext);
@@ -175,10 +188,16 @@ export class UrlbarController {
    */
   receiveResults(queryContext) {
     if (queryContext.lastResultCount < 1 && queryContext.results.length >= 1) {
-      TelemetryStopwatch.finish(TELEMETRY_1ST_RESULT, queryContext);
+      Glean.urlbar.autocompleteFirstResultTime.stopAndAccumulate(
+        queryContext.firstTimerId
+      );
+      queryContext.firstTimerId = 0;
     }
     if (queryContext.lastResultCount < 6 && queryContext.results.length >= 6) {
-      TelemetryStopwatch.finish(TELEMETRY_6_FIRST_RESULTS, queryContext);
+      Glean.urlbar.autocompleteSixthResultTime.stopAndAccumulate(
+        queryContext.sixthTimerId
+      );
+      queryContext.sixthTimerId = 0;
     }
 
     if (queryContext.firstResultChanged) {
@@ -203,12 +222,12 @@ export class UrlbarController {
   }
 
   /**
-   * Adds a listener for query actions and results.
+   * Adds a listener for Urlbar result notifications.
    *
    * @param {object} listener The listener to add.
    * @throws {TypeError} Throws if the listener is not an object.
    */
-  addQueryListener(listener) {
+  addListener(listener) {
     if (!listener || typeof listener != "object") {
       throw new TypeError("Expected listener to be an object");
     }
@@ -216,11 +235,11 @@ export class UrlbarController {
   }
 
   /**
-   * Removes a query listener.
+   * Removes a listener for Urlbar result notifications.
    *
-   * @param {object} listener The listener to add.
+   * @param {object} listener The listener to remove.
    */
-  removeQueryListener(listener) {
+  removeListener(listener) {
     this._listeners.delete(listener);
   }
 
@@ -303,7 +322,7 @@ export class UrlbarController {
       }
 
       let { queryContext } = this._lastQueryContextWrapper;
-      let handled = this.view.oneOffSearchButtons.handleKeyDown(
+      let handled = this.view.oneOffSearchButtons?.handleKeyDown(
         event,
         this.view.visibleRowCount,
         this.view.allowEmptySelection,
@@ -341,7 +360,7 @@ export class UrlbarController {
         }
       // Fall through, we want the SPACE key to activate this element.
       case KeyEvent.DOM_VK_RETURN:
-        this.logger.debug(`Enter pressed${executeAction ? "" : " delayed"}`);
+        lazy.logger.debug(`Enter pressed${executeAction ? "" : " delayed"}`);
         if (executeAction) {
           this.input.handleCommand(event);
         }
@@ -356,7 +375,9 @@ export class UrlbarController {
         // Change the tab behavior when urlbar view is open.
         if (
           lazy.UrlbarPrefs.get("scotchBonnet.enableOverride") &&
-          this.view.isOpen
+          this.view.isOpen &&
+          !event.ctrlKey &&
+          !event.altKey
         ) {
           if (
             (event.shiftKey &&
@@ -399,6 +420,8 @@ export class UrlbarController {
         let allowTabbingThroughResults =
           this.input.focusedViaMousedown ||
           this.input.searchMode?.isPreview ||
+          this.input.searchMode?.source ==
+            lazy.UrlbarUtils.RESULT_SOURCE.ACTIONS ||
           this.view.selectedElement ||
           (this.input.value &&
             this.input.getAttribute("pageproxystate") != "valid");
@@ -480,7 +503,9 @@ export class UrlbarController {
           !event.shiftKey
         ) {
           this.input.searchMode = null;
-          this.input.view.oneOffSearchButtons.selectedButton = null;
+          if (this.input.view.oneOffSearchButtons) {
+            this.input.view.oneOffSearchButtons.selectedButton = null;
+          }
           this.input.startQuery({
             allowAutofill: false,
             event,
@@ -590,62 +615,6 @@ export class UrlbarController {
   }
 
   /**
-   * Records details of the selected result in telemetry. We only record the
-   * selection behavior, type and index.
-   *
-   * @param {Event} event
-   *   The event which triggered the result to be selected.
-   * @param {UrlbarResult} result
-   *   The selected result.
-   */
-  recordSelectedResult(event, result) {
-    let resultIndex = result ? result.rowIndex : -1;
-    let selectedResult = -1;
-    if (resultIndex >= 0) {
-      // Except for the history popup, the urlbar always has a selection.  The
-      // first result at index 0 is the "heuristic" result that indicates what
-      // will happen when you press the Enter key.  Treat it as no selection.
-      selectedResult = resultIndex > 0 || !result.heuristic ? resultIndex : -1;
-    }
-    lazy.BrowserSearchTelemetry.recordSearchSuggestionSelectionMethod(
-      event,
-      "urlbar",
-      selectedResult,
-      this._userSelectionBehavior
-    );
-
-    if (!result) {
-      return;
-    }
-
-    // Do not modify existing telemetry types.  To add a new type:
-    //
-    // * Set telemetryType appropriately. Since telemetryType is used as the
-    //   probe name, it must be alphanumeric with optional underscores.
-    // * Add a new keyed scalar probe into the urlbar.picked category for the
-    //   newly added telemetryType.
-    // * Add a new matching Glean metric in browser/components/urlbar/metrics.yaml.
-    // * Add a test named browser_UsageTelemetry_urlbar_newType.js to
-    //   browser/modules/test/browser.
-    //
-    // The "topsite" type overrides the other ones, because it starts from a
-    // unique user interaction, that we want to count apart. We do this here
-    // rather than in telemetryTypeFromResult because other consumers, like
-    // events telemetry, are reporting this information separately.
-    let telemetryType =
-      result.providerName == "UrlbarProviderTopSites"
-        ? "topsite"
-        : lazy.UrlbarUtils.telemetryTypeFromResult(result, true);
-    Glean.urlbarPicked[telemetryType]?.[resultIndex].add(1);
-    if (this.input.searchMode && !this.input.searchMode.isPreview) {
-      let name = this.input.searchMode.entry.replace(/_([a-z])/g, (m, p) =>
-        p.toUpperCase()
-      );
-      Glean.urlbarPickedSearchmode[name]?.[resultIndex].add(1);
-    }
-  }
-
-  /**
    * Triggers a "dismiss" engagement for the selected result if one is selected
    * and it's not the heuristic. Providers that can respond to dismissals of
    * their results should implement `onEngagement()`, handle the
@@ -750,11 +719,9 @@ export class UrlbarController {
   }
 
   #focusOnUnifiedSearchButton() {
-    this.input.toggleAttribute("unifiedsearchbutton-available", true);
+    this.input.setUnifiedSearchButtonAvailability(true);
 
-    const switcher = this.input.document.getElementById(
-      "urlbar-searchmode-switcher"
-    );
+    const switcher = this.input.querySelector(".searchmode-switcher");
     // Set tabindex to be focusable.
     switcher.setAttribute("tabindex", "-1");
     // Remove blur listener to avoid closing urlbar view panel.
@@ -800,7 +767,9 @@ class TelemetryEvent {
   constructor(controller, category) {
     this._controller = controller;
     this._category = category;
-    this.#beginObservingPingPrefs();
+    lazy.UrlbarPrefs.addObserver(this);
+    this.#readPingPrefs();
+    this._lastSearchDetailsForDisableSuggestTracking = null;
   }
 
   /**
@@ -862,6 +831,7 @@ class TelemetryEvent {
       "input",
       "keydown",
       "mousedown",
+      "paste",
       "tabswitch",
       "focus",
     ];
@@ -871,7 +841,7 @@ class TelemetryEvent {
     }
 
     this._startEventInfo = {
-      timeStamp: event.timeStamp || Cu.now(),
+      timeStamp: event.timeStamp || ChromeUtils.now(),
       interactionType: this._getStartInteractionType(event, searchString),
       searchString,
     };
@@ -892,7 +862,7 @@ class TelemetryEvent {
    *        A DOM event.
    *        Note: event can be null, that usually happens for paste&go or drop&go.
    *        If there's no _startEventInfo this is a no-op.
-   * @param {object} details An object describing action details.
+   * @param {object} [details] An object describing action details.
    * @param {string} [details.searchString] The user's search string. Note that
    *        this string is not sent with telemetry data. It is only used
    *        locally to discern other data, such as the number of characters and
@@ -903,7 +873,7 @@ class TelemetryEvent {
    *        "switchtab", "remotetab", "extension", "oneoff", "dismiss".
    * @param {UrlbarResult} [details.result] The engaged result. This should be
    *        set to the result related to the picked element.
-   * @param {DOMElement} [details.element] The picked view element.
+   * @param {HTMLElement} [details.element] The picked view element.
    */
   record(event, details) {
     // Prevent re-entering `record()`. This can happen because
@@ -956,34 +926,11 @@ class TelemetryEvent {
       throw new Error("Invalid event details: " + details);
     }
 
-    let action;
-    let skipLegacyTelemetry = false;
-    if (!event) {
-      action =
-        startEventInfo.interactionType == "dropped" ? "drop_go" : "paste_go";
-    } else if (event.type == "blur") {
-      action = "blur";
-    } else if (event.type == "tabswitch") {
-      action = "tab_switch";
-    } else if (
-      details.element?.dataset.command &&
-      // The "help" selType is recognized by legacy telemetry, and `action`
-      // should be set to either "click" or "enter" depending on whether the
-      // event is a mouse event, so ignore "help" here.
-      details.element.dataset.command != "help"
-    ) {
-      action = details.element.dataset.command;
-      skipLegacyTelemetry = true;
-    } else if (details.selType == "dismiss") {
-      action = "dismiss";
-      skipLegacyTelemetry = true;
-    } else if (MouseEvent.isInstance(event)) {
-      action = event.target.classList.contains("urlbar-go-button")
-        ? "go_button"
-        : "click";
-    } else {
-      action = "enter";
-    }
+    let action = this.#getActionFromEvent(
+      event,
+      details,
+      startEventInfo.interactionType
+    );
 
     let method =
       action == "blur" || action == "tab_switch" ? "abandonment" : "engagement";
@@ -994,9 +941,15 @@ class TelemetryEvent {
       // enter search mode are picked. We should find a generalized way to
       // determine this instead of listing all the cases like this.
       details.isSessionOngoing = !!(
-        ["dismiss", "inaccurate_location", "show_less_frequently"].includes(
-          details.selType
-        ) || details.result?.payload.providesSearchMode
+        [
+          "dismiss",
+          "inaccurate_location",
+          "not_interested",
+          "not_now",
+          "opt_in",
+          "show_less_frequently",
+        ].includes(details.selType) ||
+        details.result?.payload.providesSearchMode
       );
     }
 
@@ -1012,48 +965,32 @@ class TelemetryEvent {
 
     let { queryContext } = this._controller._lastQueryContextWrapper || {};
 
-    this._recordSearchEngagementTelemetry(
-      queryContext,
-      method,
-      startEventInfo,
-      {
-        action,
-        numChars,
-        numWords,
-        searchWords,
-        provider: details.provider,
-        searchSource: details.searchSource,
-        searchMode: details.searchMode,
-        selectedElement: details.element,
-        selIndex: details.selIndex,
-        selType: details.selType,
-      }
-    );
+    this._recordSearchEngagementTelemetry(method, startEventInfo, {
+      action,
+      numChars,
+      numWords,
+      searchWords,
+      provider: details.provider,
+      searchSource: details.searchSource,
+      searchMode: details.searchMode,
+      selectedElement: details.element,
+      selIndex: details.selIndex,
+      selType: details.selType,
+    });
 
     if (!details.isSessionOngoing) {
       this.#recordExposures(queryContext);
     }
 
-    if (!skipLegacyTelemetry) {
-      if (method == "engagement") {
-        Glean.urlbar.engagementCount.add(1);
-      } else {
-        Glean.urlbar.abandonmentCount.add(1);
-      }
+    const visibleResults = this._controller.view?.visibleResults ?? [];
 
-      let firstVisibleResult = this._controller.view?.visibleResults?.[0];
-      if (
-        method === "engagement" &&
-        firstVisibleResult?.autofill &&
-        firstVisibleResult?.type == lazy.UrlbarUtils.RESULT_TYPE.URL
-      ) {
-        // Record autofill impressions upon engagement.
-        const type = lazy.UrlbarUtils.telemetryTypeFromResult(
-          firstVisibleResult,
-          true
-        );
-        Glean.urlbarImpression[type]?.add(1);
-      }
+    // Start tracking for a disable event if there was a Suggest result
+    // during an engagement or abandonment event.
+    if (
+      (method == "engagement" || method == "abandonment") &&
+      visibleResults.some(r => r.providerName == "UrlbarProviderQuickSuggest")
+    ) {
+      this.startTrackingDisableSuggest(event, details);
     }
 
     try {
@@ -1071,7 +1008,6 @@ class TelemetryEvent {
   }
 
   _recordSearchEngagementTelemetry(
-    queryContext,
     method,
     startEventInfo,
     {
@@ -1079,12 +1015,12 @@ class TelemetryEvent {
       numWords,
       numChars,
       provider,
-      reason,
       searchWords,
       searchSource,
       searchMode,
       selIndex,
       selType,
+      viewTime = 0,
     }
   ) {
     const browserWindow = this._controller.browserWindow;
@@ -1095,7 +1031,9 @@ class TelemetryEvent {
       browserWindow.isBlankPageURL(browserWindow.gBrowser.currentURI.spec)
     ) {
       sap = "urlbar_newtab";
-    } else if (browserWindow.gBrowser.currentURI.schemeIs("moz-extension")) {
+    } else if (
+      lazy.ExtensionUtils.isExtensionUrl(browserWindow.gBrowser.currentURI)
+    ) {
       sap = "urlbar_addonpage";
     }
 
@@ -1122,6 +1060,7 @@ class TelemetryEvent {
       .map((r, i) => lazy.UrlbarUtils.searchEngagementTelemetryAction(r, i))
       .filter(v => v)
       .join(",");
+    let available_semantic_sources = this.#getAvailableSemanticSources().join();
     const search_engine_default_id = Services.search.defaultEngine.telemetryId;
 
     let eventInfo;
@@ -1161,6 +1100,7 @@ class TelemetryEvent {
         groups,
         results,
         actions,
+        available_semantic_sources,
       };
     } else if (method === "abandonment") {
       eventInfo = {
@@ -1175,29 +1115,90 @@ class TelemetryEvent {
         groups,
         results,
         actions,
+        available_semantic_sources,
       };
-    } else if (method === "impression") {
+    } else if (method == "disable") {
+      const previousEvent =
+        action == "blur" || action == "tab_switch"
+          ? "abandonment"
+          : "engagement";
+      let selected_result = "none";
+      if (previousEvent == "engagement") {
+        selected_result = lazy.UrlbarUtils.searchEngagementTelemetryType(
+          currentResults[selIndex],
+          selType
+        );
+      }
       eventInfo = {
-        reason,
         sap,
         interaction,
         search_mode,
+        search_engine_default_id,
         n_chars: numChars,
         n_words: numWords,
         n_results: numResults,
-        search_engine_default_id,
-        groups,
+        selected_result,
         results,
-        actions,
+        feature: "suggest",
+      };
+    } else if (method === "bounce") {
+      let selected_result = lazy.UrlbarUtils.searchEngagementTelemetryType(
+        currentResults[selIndex],
+        selType
+      );
+      eventInfo = {
+        sap,
+        interaction,
+        search_mode,
+        search_engine_default_id,
+        n_chars: numChars,
+        n_words: numWords,
+        n_results: numResults,
+        selected_result,
+        selected_position: selIndex + 1,
+        provider,
+        engagement_type:
+          selType === "help" || selType === "dismiss" ? selType : action,
+        results,
+        view_time: viewTime,
+        threshold: lazy.UrlbarPrefs.get(
+          "events.bounce.maxSecondsFromLastSearch"
+        ),
       };
     } else {
       console.error(`Unknown telemetry event method: ${method}`);
       return;
     }
 
-    this._controller.logger.info(`${method} event:`, eventInfo);
+    lazy.logger.info(`${method} event:`, eventInfo);
 
     Glean.urlbar[method].record(eventInfo);
+  }
+
+  /**
+   * Retrieves available semantic search sources.
+   * Ensure it is the provider initializing the semantic manager, since it
+   * provides the right configuration for the singleton.
+   *
+   * @returns {Array<string>} Array of found sources, will contain just "none"
+   *   if no sources were found.
+   */
+  #getAvailableSemanticSources() {
+    let sources = [];
+    try {
+      if (
+        lazy.UrlbarProviderSemanticHistorySearch.semanticManager
+          .canUseSemanticSearch
+      ) {
+        sources.push("history");
+      }
+    } catch (e) {
+      lazy.logger.error("Error getting the semantic manager:", e);
+    }
+    if (!sources.length) {
+      sources.push("none");
+    }
+    return sources;
   }
 
   #recordExposures(queryContext) {
@@ -1227,7 +1228,7 @@ class TelemetryEvent {
       // Record the `keyword_exposure` event if there's a keyword.
       if (keyword) {
         let data = { keyword, terminal, result: resultType };
-        this._controller.logger.debug("Recording keyword_exposure event", data);
+        lazy.logger.debug("Recording keyword_exposure event", data);
         Glean.urlbar.keywordExposure.record(data);
         keywordExposureRecorded = true;
       }
@@ -1239,7 +1240,7 @@ class TelemetryEvent {
       results: tuples.map(t => t[0]).join(","),
       terminal: tuples.map(t => t[1]).join(","),
     };
-    this._controller.logger.debug("Recording exposure event", exposure);
+    lazy.logger.debug("Recording exposure event", exposure);
     Glean.urlbar.exposure.record(exposure);
 
     // Submit the `urlbar-keyword-exposure` ping if any keyword exposure events
@@ -1395,6 +1396,33 @@ class TelemetryEvent {
     return source ?? "unknown";
   }
 
+  #getActionFromEvent(event, details, defaultInteractionType) {
+    if (!event) {
+      return defaultInteractionType === "dropped" ? "drop_go" : "paste_go";
+    }
+    if (event.type === "blur") {
+      return "blur";
+    }
+    if (event.type === "tabswitch") {
+      return "tab_switch";
+    }
+    if (
+      details.element?.dataset.command &&
+      details.element.dataset.command !== "help"
+    ) {
+      return details.element.dataset.command;
+    }
+    if (details.selType === "dismiss") {
+      return "dismiss";
+    }
+    if (MouseEvent.isInstance(event)) {
+      return event.target.classList.contains("urlbar-go-button")
+        ? "go_button"
+        : "click";
+    }
+    return "enter";
+  }
+
   _parseSearchString(searchString) {
     let numChars = searchString.length.toString();
     let searchWords = searchString
@@ -1448,6 +1476,8 @@ class TelemetryEvent {
       return lazy.UrlbarUtils.isPasteEvent(event) ? "pasted" : "typed";
     } else if (event.type == "drop") {
       return "dropped";
+    } else if (event.type == "paste") {
+      return "pasted";
     } else if (searchString) {
       return "typed";
     }
@@ -1478,10 +1508,11 @@ class TelemetryEvent {
     if (!element) {
       return "none";
     }
-    if (element.dataset.command == "help") {
-      return result?.type == lazy.UrlbarUtils.RESULT_TYPE.TIP
-        ? "tiphelp"
-        : "help";
+    if (
+      element.dataset.command == "help" ||
+      element.dataset.l10nName == "learn-more-link"
+    ) {
+      return "help";
     }
     if (element.dataset.command == "dismiss") {
       return "block";
@@ -1506,17 +1537,25 @@ class TelemetryEvent {
     "suggest.topsites": Glean.urlbar.prefSuggestTopsites,
   };
 
-  #beginObservingPingPrefs() {
+  #readPingPrefs() {
     for (const p of Object.keys(this.#PING_PREFS)) {
       this.onPrefChanged(p);
     }
-    lazy.UrlbarPrefs.addObserver(this);
   }
 
   onPrefChanged(pref) {
     const metric = this.#PING_PREFS[pref];
+    const prefValue = lazy.UrlbarPrefs.get(pref);
     if (metric) {
-      metric.set(lazy.UrlbarPrefs.get(pref));
+      metric.set(prefValue);
+    }
+    switch (pref) {
+      case "suggest.quicksuggest.nonsponsored":
+      case "suggest.quicksuggest.sponsored":
+      case "quicksuggest.enabled":
+        if (!prefValue) {
+          this.handleDisableSuggest();
+        }
     }
   }
 
@@ -1562,4 +1601,220 @@ class TelemetryEvent {
   #exposures = [];
   #tentativeExposures = [];
   #exposureResults = new WeakSet();
+
+  /**
+   * Start tracking a potential disable suggest event after user has seen a
+   * suggest result.
+   *
+   * @param {event} event A DOM event.
+   * @param {object} details An object describing interaction details.
+   */
+  startTrackingDisableSuggest(event, details) {
+    this._lastSearchDetailsForDisableSuggestTracking = {
+      // The time when a user interacts a suggest result, either through
+      // an engagement or an abandonment.
+      interactionTime: this.getCurrentTime(),
+      event,
+      details,
+    };
+  }
+
+  handleDisableSuggest() {
+    let state = this._lastSearchDetailsForDisableSuggestTracking;
+    if (
+      !state ||
+      this.getCurrentTime() - state.interactionTime >
+        lazy.UrlbarPrefs.get("events.disableSuggest.maxSecondsFromLastSearch") *
+          1000
+    ) {
+      this._lastSearchDetailsForDisableSuggestTracking = null;
+      return;
+    }
+
+    let event = state.event;
+    let details = state.details;
+
+    let startEventInfo = {
+      interactionType: this._getStartInteractionType(
+        event,
+        details.searchString
+      ),
+      searchString: details.searchString,
+    };
+
+    if (
+      !event &&
+      startEventInfo.interactionType != "pasted" &&
+      startEventInfo.interactionType != "dropped"
+    ) {
+      // If no event is passed, we must be executing either paste&go or drop&go.
+      throw new Error("Event must be defined, unless input was pasted/dropped");
+    }
+    if (!details) {
+      throw new Error("Invalid event details: " + details);
+    }
+
+    let action = this.#getActionFromEvent(
+      event,
+      details,
+      startEventInfo.interactionType
+    );
+    let method = "disable";
+
+    let { numChars, numWords, searchWords } = this._parseSearchString(
+      details.searchString
+    );
+
+    details.provider = details.result?.providerName;
+    details.selIndex = details.result?.rowIndex ?? -1;
+
+    this._recordSearchEngagementTelemetry(method, startEventInfo, {
+      action,
+      numChars,
+      numWords,
+      searchWords,
+      provider: details.provider,
+      searchSource: details.searchSource,
+      searchMode: details.searchMode,
+      selectedElement: details.element,
+      selIndex: details.selIndex,
+      selType: details.selType,
+    });
+
+    this._lastSearchDetailsForDisableSuggestTracking = null;
+  }
+
+  getCurrentTime() {
+    return ChromeUtils.now();
+  }
+
+  /**
+   * Start tracking a potential bounce event after the user has engaged
+   * with a URL bar result.
+   *
+   * @param {Browser} browser The browser object.
+   * @param {event} event A DOM event.
+   * @param {object} details An object describing interaction details.
+   */
+  async startTrackingBounceEvent(browser, event, details) {
+    let state = this._controller.input.getBrowserState(browser);
+    let startEventInfo = this._startEventInfo;
+
+    // If we are already tracking a bounce, then another engagement
+    // could possibly lead to a bounce.
+    if (state.bounceEventTracking) {
+      await this.handleBounceEventTrigger(browser);
+    }
+
+    state.bounceEventTracking = {
+      startTime: Date.now(),
+      pickEvent: event,
+      resultDetails: details,
+      startEventInfo,
+    };
+  }
+
+  /**
+   * Handle a bounce event trigger.
+   * These include closing the tab/window and navigating away via
+   * browser chrome (this includes clicking on history or bookmark entries,
+   * and engaging with the URL bar).
+   *
+   * @param {Browser} browser The browser object.
+   */
+  async handleBounceEventTrigger(browser) {
+    let state = this._controller.input.getBrowserState(browser);
+    if (state.bounceEventTracking) {
+      const interactions =
+        (await lazy.Interactions.getRecentInteractionsForBrowser(browser)) ??
+        [];
+
+      // handleBounceEventTrigger() can run concurrently, so we bail out
+      // if a prior async invocation has already cleared bounceEventTracking.
+      if (!state.bounceEventTracking) {
+        return;
+      }
+
+      let totalViewTime = 0;
+      for (let interaction of interactions) {
+        if (interaction.created_at >= state.bounceEventTracking.startTime) {
+          totalViewTime += interaction.totalViewTime || 0;
+        }
+      }
+
+      // If the total view time when the user navigates away after a
+      // URL bar interaction is less than the threshold of
+      // events.bounce.maxSecondsFromLastSearch, we record a bounce event.
+      // If totalViewTime is 0, that means the page didn't load yet, so
+      // we wouldn't record a bounce event.
+      if (
+        totalViewTime != 0 &&
+        totalViewTime <
+          lazy.UrlbarPrefs.get("events.bounce.maxSecondsFromLastSearch") * 1000
+      ) {
+        this.recordBounceEvent(browser, totalViewTime);
+      }
+
+      state.bounceEventTracking = null;
+    }
+  }
+
+  /**
+   * Record a bounce event
+   *
+   * @param {Browser} browser The browser object.
+   * @param {number} viewTime
+   *  The time spent on a tab after a URL bar engagement before
+   *  navigating away via browser chrome or closing the tab.
+   */
+  recordBounceEvent(browser, viewTime) {
+    let state = this._controller.input.getBrowserState(browser);
+    let event = state.bounceEventTracking.pickEvent;
+    let details = state.bounceEventTracking.resultDetails;
+
+    let startEventInfo = state.bounceEventTracking.startEventInfo;
+
+    if (!startEventInfo) {
+      return;
+    }
+
+    if (
+      !event &&
+      startEventInfo.interactionType != "pasted" &&
+      startEventInfo.interactionType != "dropped"
+    ) {
+      // If no event is passed, we must be executing either paste&go or drop&go.
+      throw new Error("Event must be defined, unless input was pasted/dropped");
+    }
+    if (!details) {
+      throw new Error("Invalid event details: " + details);
+    }
+
+    let action = this.#getActionFromEvent(
+      event,
+      details,
+      startEventInfo.interactionType
+    );
+    let method = "bounce";
+
+    let { numChars, numWords, searchWords } = this._parseSearchString(
+      details.searchString
+    );
+
+    details.provider = details.result?.providerName;
+    details.selIndex = details.result?.rowIndex ?? -1;
+
+    this._recordSearchEngagementTelemetry(method, startEventInfo, {
+      action,
+      numChars,
+      numWords,
+      searchWords,
+      provider: details.provider,
+      searchSource: details.searchSource,
+      searchMode: details.searchMode,
+      selIndex: details.selIndex,
+      selType: details.selType,
+      viewTime: viewTime / 1000,
+    });
+  }
 }

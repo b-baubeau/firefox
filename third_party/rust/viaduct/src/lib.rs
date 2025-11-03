@@ -13,6 +13,8 @@ mod backend;
 pub mod error;
 pub mod settings;
 pub use error::*;
+// reexport logging helpers.
+pub use error_support::{debug, error, info, trace, warn};
 
 pub use backend::{note_backend, set_backend, Backend};
 pub use headers::{consts as header_names, Header, HeaderName, Headers, InvalidHeaderName};
@@ -366,4 +368,8 @@ pub mod status_codes {
         (504, GATEWAY_TIMEOUT),
         (505, HTTP_VERSION_NOT_SUPPORTED),
     ];
+}
+
+pub fn parse_url(url: &str) -> Result<Url, Error> {
+    Ok(Url::parse(url)?)
 }

@@ -2,9 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-const { NavigationManager } = ChromeUtils.importESModule(
-  "chrome://remote/content/shared/NavigationManager.sys.mjs"
-);
 const { TabManager } = ChromeUtils.importESModule(
   "chrome://remote/content/shared/TabManager.sys.mjs"
 );
@@ -26,9 +23,8 @@ add_task(async function test_simpleNavigation() {
   navigationManager.on("navigation-started", onEvent);
   navigationManager.on("navigation-stopped", onEvent);
 
-  const tab = addTab(gBrowser, FIRST_URL);
+  const tab = await addTabAndWaitForNavigated(gBrowser, FIRST_URL);
   const browser = tab.linkedBrowser;
-  await BrowserTestUtils.browserLoaded(browser);
 
   const navigableId = TabManager.getIdForBrowser(browser);
 
@@ -41,6 +37,7 @@ add_task(async function test_simpleNavigation() {
   is(events.length, 0, "No event recorded");
 
   await loadURL(browser, SECOND_URL);
+  await BrowserTestUtils.waitForCondition(() => events.length === 2);
 
   const firstNavigation = navigationManager.getNavigationForBrowsingContext(
     browser.browsingContext
@@ -56,6 +53,7 @@ add_task(async function test_simpleNavigation() {
   );
 
   await loadURL(browser, THIRD_URL);
+  await BrowserTestUtils.waitForCondition(() => events.length === 4);
 
   const secondNavigation = navigationManager.getNavigationForBrowsingContext(
     browser.browsingContext
@@ -109,6 +107,7 @@ add_task(async function test_loadTwoTabsSimultaneously() {
 
   info("Wait for the tabs to load");
   await Promise.all([onLoad1, onLoad2]);
+  await BrowserTestUtils.waitForCondition(() => events.length === 4);
 
   is(events.length, 4, "Recorded 4 navigation events");
 
@@ -132,6 +131,7 @@ add_task(async function test_loadTwoTabsSimultaneously() {
     BrowserTestUtils.reloadTab(tab1),
     BrowserTestUtils.reloadTab(tab2),
   ]);
+  await BrowserTestUtils.waitForCondition(() => events.length === 8);
 
   is(events.length, 8, "Recorded 8 navigation events");
 
@@ -170,6 +170,7 @@ add_task(async function test_loadPageWithIframes() {
   const tab = addTab(gBrowser, testUrl);
   const browser = tab.linkedBrowser;
   await BrowserTestUtils.browserLoaded(browser, false, testUrl);
+  await BrowserTestUtils.waitForCondition(() => events.length === 8);
 
   is(events.length, 8, "Recorded 8 navigation events");
   const contexts = browser.browsingContext.getAllBrowsingContextsInSubtree();
@@ -188,6 +189,7 @@ add_task(async function test_loadPageWithIframes() {
   assertUniqueNavigationIds(...navigations);
 
   await BrowserTestUtils.reloadTab(tab);
+  await BrowserTestUtils.waitForCondition(() => events.length === 16);
 
   is(events.length, 16, "Recorded 8 additional navigation events");
   const newContexts = browser.browsingContext.getAllBrowsingContextsInSubtree();
@@ -210,9 +212,8 @@ add_task(async function test_loadPageWithIframes() {
 });
 
 add_task(async function test_loadPageWithCoop() {
-  const tab = addTab(gBrowser, FIRST_COOP_URL);
+  const tab = await addTabAndWaitForNavigated(gBrowser, FIRST_COOP_URL);
   const browser = tab.linkedBrowser;
-  await BrowserTestUtils.browserLoaded(browser, false, FIRST_COOP_URL);
 
   const events = [];
   const onEvent = (name, data) => events.push({ name, data });
@@ -225,6 +226,7 @@ add_task(async function test_loadPageWithCoop() {
 
   const navigableId = TabManager.getIdForBrowser(browser);
   await loadURL(browser, SECOND_COOP_URL);
+  await BrowserTestUtils.waitForCondition(() => events.length === 2);
 
   const coopNavigation = navigationManager.getNavigationForBrowsingContext(
     browser.browsingContext
@@ -255,9 +257,8 @@ add_task(async function test_sameDocumentNavigation() {
   navigationManager.on("same-document-changed", onEvent);
 
   const url = "https://example.com/document-builder.sjs?html=test";
-  const tab = addTab(gBrowser, url);
+  const tab = await addTabAndWaitForNavigated(gBrowser, url);
   const browser = tab.linkedBrowser;
-  await BrowserTestUtils.browserLoaded(browser);
 
   navigationManager.startMonitoring();
   const navigableId = TabManager.getIdForBrowser(browser);
@@ -286,6 +287,7 @@ add_task(async function test_sameDocumentNavigation() {
   // complete.
   info("Perform a regular navigation");
   await loadURL(browser, url);
+  await BrowserTestUtils.waitForCondition(() => events.length === 3);
 
   const regularNavigation = navigationManager.getNavigationForBrowsingContext(
     browser.browsingContext
@@ -350,9 +352,8 @@ add_task(async function test_startNavigationAndCloseTab() {
   navigationManager.on("navigation-started", onEvent);
   navigationManager.on("navigation-stopped", onEvent);
 
-  const tab = addTab(gBrowser, FIRST_URL);
+  const tab = await addTabAndWaitForNavigated(gBrowser, FIRST_URL);
   const browser = tab.linkedBrowser;
-  await BrowserTestUtils.browserLoaded(browser);
 
   navigationManager.startMonitoring();
   loadURL(browser, SECOND_URL);

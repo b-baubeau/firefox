@@ -4,15 +4,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-/** @type {Lazy} */
-const lazy = {};
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   ExtensionCommon: "resource://gre/modules/ExtensionCommon.sys.mjs",
   ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
   storageSyncService:
     "resource://gre/modules/ExtensionStorageComponents.sys.mjs",
-  QuotaError: "resource://gre/modules/RustWebextstorage.sys.mjs",
+  QuotaError:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustWebextstorage.sys.mjs",
 });
 
 // The backing implementation of the browser.storage.sync web extension API.
@@ -56,6 +56,10 @@ export class ExtensionStorageSync {
         }
         case "get": {
           let result = await rustStore.get(extId, ...sargs);
+          return JSON.parse(result);
+        }
+        case "getKeys": {
+          let result = await rustStore.getKeys(extId);
           return JSON.parse(result);
         }
         case "getBytesInUse": {
@@ -102,6 +106,10 @@ export class ExtensionStorageSync {
 
   async get(extension, spec) {
     return await this.callRustStoreFn("get", extension, spec);
+  }
+
+  async getKeys(extension) {
+    return await this.callRustStoreFn("getKeys", extension);
   }
 
   async getBytesInUse(extension, keys) {

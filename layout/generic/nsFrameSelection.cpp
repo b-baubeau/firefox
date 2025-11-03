@@ -10,87 +10,94 @@
 
 #include "nsFrameSelection.h"
 
+#include <algorithm>
+
 #include "ErrorList.h"
-#include "mozilla/intl/BidiEmbeddingLevel.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/AutoRestore.h"
 #include "mozilla/BasePrincipal.h"
 #include "mozilla/HTMLEditor.h"
 #include "mozilla/IntegerRange.h"
 #include "mozilla/Logging.h"
+#include "mozilla/MouseEvents.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
+#include "mozilla/PseudoStyleType.h"
 #include "mozilla/ScrollContainerFrame.h"
 #include "mozilla/ScrollTypes.h"
 #include "mozilla/StaticAnalysisFunctions.h"
 #include "mozilla/StaticPrefs_bidi.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_layout.h"
-#include "mozilla/Unused.h"
-
-#include "nsCOMPtr.h"
-#include "nsDebug.h"
-#include "nsFrameTraversal.h"
-#include "nsString.h"
-#include "nsISelectionListener.h"
-#include "nsDeviceContext.h"
-#include "nsIContent.h"
-#include "nsRange.h"
-#include "nsITableCellLayout.h"
-#include "nsTArray.h"
-#include "nsTableWrapperFrame.h"
-#include "nsTableCellFrame.h"
-#include "nsCCUncollectableMarker.h"
-#include "nsTextFragment.h"
-#include <algorithm>
-#include "nsContentUtils.h"
-#include "nsCSSFrameConstructor.h"
-
-#include "nsGkAtoms.h"
-#include "nsLayoutUtils.h"
-#include "nsBidiPresUtils.h"
-#include "nsTextFrame.h"
-
-#include "nsThreadUtils.h"
-#include "mozilla/Preferences.h"
-
-#include "mozilla/PresShell.h"
-#include "nsPresContext.h"
-#include "nsCaret.h"
-
-#include "mozilla/MouseEvents.h"
 #include "mozilla/TextEvents.h"
+#include "mozilla/Unused.h"
+#include "mozilla/intl/BidiEmbeddingLevel.h"
+#include "nsBidiPresUtils.h"
+#include "nsCCUncollectableMarker.h"
+#include "nsCOMPtr.h"
+#include "nsCSSFrameConstructor.h"
+#include "nsCaret.h"
+#include "nsContentUtils.h"
+#include "nsDebug.h"
+#include "nsDeviceContext.h"
+#include "nsFrameTraversal.h"
+#include "nsGkAtoms.h"
+#include "nsIContent.h"
+#include "nsISelectionListener.h"
+#include "nsITableCellLayout.h"
+#include "nsLayoutUtils.h"
+#include "nsPresContext.h"
+#include "nsRange.h"
+#include "nsString.h"
+#include "nsTArray.h"
+#include "nsTableCellFrame.h"
+#include "nsTableWrapperFrame.h"
+#include "nsTextFrame.h"
+#include "nsThreadUtils.h"
 
 // notifications
-#include "mozilla/dom/Document.h"
-
-#include "nsISelectionController.h"  //for the enums
-#include "nsCopySupport.h"
-#include "nsIClipboard.h"
-#include "nsIFrameInlines.h"
-
-#include "nsError.h"
+#include "SelectionMovementUtils.h"
+#include "mozilla/AsyncEventDispatcher.h"
 #include "mozilla/AutoCopyListener.h"
+#include "mozilla/ErrorResult.h"
 #include "mozilla/dom/AncestorIterator.h"
+#include "mozilla/dom/Document.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/Highlight.h"
 #include "mozilla/dom/Selection.h"
+#include "mozilla/dom/SelectionBinding.h"
 #include "mozilla/dom/ShadowRoot.h"
 #include "mozilla/dom/StaticRange.h"
 #include "mozilla/dom/Text.h"
-#include "mozilla/ErrorResult.h"
-#include "mozilla/dom/SelectionBinding.h"
-#include "mozilla/AsyncEventDispatcher.h"
-#include "mozilla/Telemetry.h"
-
+#include "nsCopySupport.h"
+#include "nsError.h"
 #include "nsFocusManager.h"
+#include "nsIClipboard.h"
+#include "nsIFrameInlines.h"
+#include "nsISelectionController.h"  //for the enums
 #include "nsPIDOMWindow.h"
-
-#include "SelectionMovementUtils.h"
 
 using namespace mozilla;
 using namespace mozilla::dom;
 
 static LazyLogModule sFrameSelectionLog("FrameSelection");
+
+std::ostream& operator<<(std::ostream& aStream,
+                         const nsFrameSelection& aFrameSelection) {
+  return aStream << "{ mPresShell=" << aFrameSelection.mPresShell
+                 << ", mLimiters={ mIndependentSelectionRootElement="
+                 << aFrameSelection.mLimiters.mIndependentSelectionRootElement
+                 << ", mAncestorLimiter="
+                 << aFrameSelection.mLimiters.mAncestorLimiter
+                 << "}, IsBatching()=" << std::boolalpha
+                 << aFrameSelection.IsBatching()
+                 << ", IsInTableSelectionMode()=" << std::boolalpha
+                 << aFrameSelection.IsInTableSelectionMode()
+                 << ", GetDragState()=" << std::boolalpha
+                 << aFrameSelection.GetDragState()
+                 << ", HighlightSelectionCount()="
+                 << aFrameSelection.HighlightSelectionCount() << " }";
+}
 
 namespace mozilla {
 extern LazyLogModule sSelectionAPILog;
@@ -212,20 +219,46 @@ If its parent it the limiter then the point is also valid.  In the case of
 NO limiter all points are valid since you are in a topmost iframe. (browser
 or composer)
 */
-bool nsFrameSelection::IsValidSelectionPoint(nsINode* aNode) const {
-  if (!aNode) {
+bool nsFrameSelection::NodeIsInLimiters(const nsINode* aContainerNode) const {
+  return NodeIsInLimiters(aContainerNode, GetIndependentSelectionRootElement(),
+                          GetAncestorLimiter());
+}
+
+// static
+bool nsFrameSelection::NodeIsInLimiters(
+    const nsINode* aContainerNode,
+    const Element* aIndependentSelectionLimiterElement,
+    const Element* aSelectionAncestorLimiter) {
+  if (!aContainerNode) {
     return false;
   }
 
-  nsIContent* limiter = GetLimiter();
-  if (limiter && limiter != aNode && limiter != aNode->GetParent()) {
-    // if newfocus == the limiter. that's ok. but if not there and not parent
-    // bad
-    return false;  // not in the right content. tLimiter said so
+  // If there is a selection limiter, it must be the anonymous <div> of a text
+  // control.  The <div> should have only one Text and/or a <br>.  Therefore,
+  // when it's non-nullptr, selection range containers must be the container or
+  // the Text in it.
+  if (aIndependentSelectionLimiterElement) {
+    MOZ_ASSERT(aIndependentSelectionLimiterElement->GetPseudoElementType() ==
+               PseudoStyleType::mozTextControlEditingRoot);
+    MOZ_ASSERT(
+        aIndependentSelectionLimiterElement->IsHTMLElement(nsGkAtoms::div));
+    if (aIndependentSelectionLimiterElement == aContainerNode) {
+      return true;
+    }
+    if (aIndependentSelectionLimiterElement == aContainerNode->GetParent()) {
+      NS_WARNING_ASSERTION(aContainerNode->IsText(),
+                           ToString(*aContainerNode).c_str());
+      MOZ_ASSERT(aContainerNode->IsText());
+      return true;
+    }
+    return false;
   }
 
-  limiter = GetAncestorLimiter();
-  return !limiter || aNode->IsInclusiveDescendantOf(limiter);
+  // XXX We might need to return `false` if aContainerNode is in a native
+  // anonymous subtree, but doing it will make it impossible to select the
+  // anonymous subtree text in <details>.
+  return !aSelectionAncestorLimiter ||
+         aContainerNode->IsInclusiveDescendantOf(aSelectionAncestorLimiter);
 }
 
 namespace mozilla {
@@ -356,15 +389,22 @@ struct MOZ_RAII AutoPrepareFocusRange {
 
 template Result<RefPtr<nsRange>, nsresult>
 nsFrameSelection::CreateRangeExtendedToSomewhere(
-    nsDirection aDirection, const nsSelectionAmount aAmount,
+    PresShell& aPresShell,
+    const mozilla::LimitersAndCaretData& aLimitersAndCaretData,
+    const AbstractRange& aRange, nsDirection aRangeDirection,
+    nsDirection aExtendDirection, nsSelectionAmount aAmount,
     CaretMovementStyle aMovementStyle);
 template Result<RefPtr<StaticRange>, nsresult>
 nsFrameSelection::CreateRangeExtendedToSomewhere(
-    nsDirection aDirection, const nsSelectionAmount aAmount,
+    PresShell& aPresShell,
+    const mozilla::LimitersAndCaretData& aLimitersAndCaretData,
+    const AbstractRange& aRange, nsDirection aRangeDirection,
+    nsDirection aExtendDirection, nsSelectionAmount aAmount,
     CaretMovementStyle aMovementStyle);
 
-nsFrameSelection::nsFrameSelection(PresShell* aPresShell, nsIContent* aLimiter,
-                                   const bool aAccessibleCaretEnabled) {
+nsFrameSelection::nsFrameSelection(
+    PresShell* aPresShell, const bool aAccessibleCaretEnabled,
+    Element* aEditorRootAnonymousDiv /* = nullptr */) {
   for (size_t i = 0; i < std::size(mDomSelections); i++) {
     mDomSelections[i] = new Selection(kPresentSelectionTypes[i], this);
   }
@@ -376,7 +416,13 @@ nsFrameSelection::nsFrameSelection(PresShell* aPresShell, nsIContent* aLimiter,
 
   mPresShell = aPresShell;
   mDragState = false;
-  mLimiters.mLimiter = aLimiter;
+
+  MOZ_ASSERT_IF(aEditorRootAnonymousDiv,
+                aEditorRootAnonymousDiv->GetPseudoElementType() ==
+                    PseudoStyleType::mozTextControlEditingRoot);
+  MOZ_ASSERT_IF(aEditorRootAnonymousDiv,
+                aEditorRootAnonymousDiv->IsHTMLElement(nsGkAtoms::div));
+  mLimiters.mIndependentSelectionRootElement = aEditorRootAnonymousDiv;
 
   // This should only ever be initialized on the main thread, so we are OK here.
   MOZ_ASSERT(NS_IsMainThread());
@@ -408,7 +454,7 @@ NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(nsFrameSelection)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mTableSelection.mAppendStartSelectedCell)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mTableSelection.mUnselectCellOnMouseUp)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mMaintainedRange.mRange)
-  NS_IMPL_CYCLE_COLLECTION_UNLINK(mLimiters.mLimiter)
+  NS_IMPL_CYCLE_COLLECTION_UNLINK(mLimiters.mIndependentSelectionRootElement)
   NS_IMPL_CYCLE_COLLECTION_UNLINK(mLimiters.mAncestorLimiter)
 NS_IMPL_CYCLE_COLLECTION_UNLINK_END
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(nsFrameSelection)
@@ -433,12 +479,13 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(nsFrameSelection)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mTableSelection.mAppendStartSelectedCell)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mTableSelection.mUnselectCellOnMouseUp)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mMaintainedRange.mRange)
-  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mLimiters.mLimiter)
+  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mLimiters.mIndependentSelectionRootElement)
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mLimiters.mAncestorLimiter)
 NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
 
+// static
 bool nsFrameSelection::Caret::IsVisualMovement(
-    ExtendSelection aExtendSelection, CaretMovementStyle aMovementStyle) const {
+    ExtendSelection aExtendSelection, CaretMovementStyle aMovementStyle) {
   int32_t movementFlag = StaticPrefs::bidi_edit_caret_movement_style();
   return aMovementStyle == eVisual ||
          (aMovementStyle == eUsePrefStyle &&
@@ -535,11 +582,10 @@ nsresult nsFrameSelection::ConstrainFrameAndPointToAnchorSubtree(
 
   NS_ENSURE_STATE(mPresShell);
   RefPtr<PresShell> presShell = mPresShell;
-  nsIContent* anchorRoot =
-      anchorContent
-          ->GetSelectionRootContent(
-              presShell,
-              StaticPrefs::dom_shadowdom_selection_across_boundary_enabled() /* aAllowCrossShadowBoundary */);
+  nsIContent* anchorRoot = anchorContent->GetSelectionRootContent(
+      presShell, nsINode::IgnoreOwnIndependentSelection::Yes,
+      static_cast<nsINode::AllowCrossShadowBoundary>(
+          StaticPrefs::dom_shadowdom_selection_across_boundary_enabled()));
   NS_ENSURE_TRUE(anchorRoot, NS_ERROR_UNEXPECTED);
 
   //
@@ -549,10 +595,10 @@ nsresult nsFrameSelection::ConstrainFrameAndPointToAnchorSubtree(
   nsCOMPtr<nsIContent> content = aFrame->GetContent();
 
   if (content) {
-    nsIContent* contentRoot =
-        content->GetSelectionRootContent(
-            presShell, StaticPrefs::
-                           dom_shadowdom_selection_across_boundary_enabled() /* aAllowCrossShadowBoundary */);
+    nsIContent* contentRoot = content->GetSelectionRootContent(
+        presShell, nsINode::IgnoreOwnIndependentSelection::Yes,
+        static_cast<nsINode::AllowCrossShadowBoundary>(
+            StaticPrefs::dom_shadowdom_selection_across_boundary_enabled()));
     NS_ENSURE_TRUE(contentRoot, NS_ERROR_UNEXPECTED);
 
     if (anchorRoot == contentRoot) {
@@ -577,8 +623,10 @@ nsresult nsFrameSelection::ConstrainFrameAndPointToAnchorSubtree(
         nsCOMPtr<nsIContent> cursorContent = cursorFrame->GetContent();
         NS_ENSURE_TRUE(cursorContent, NS_ERROR_FAILURE);
         nsIContent* cursorContentRoot = cursorContent->GetSelectionRootContent(
-            presShell, StaticPrefs::
-                           dom_shadowdom_selection_across_boundary_enabled() /* aAllowCrossShadowBoundary */);
+            presShell, nsINode::IgnoreOwnIndependentSelection::Yes,
+            static_cast<nsINode::AllowCrossShadowBoundary>(
+                StaticPrefs::
+                    dom_shadowdom_selection_across_boundary_enabled()));
         NS_ENSURE_TRUE(cursorContentRoot, NS_ERROR_UNEXPECTED);
         if (cursorContentRoot == anchorRoot) {
           *aRetFrame = cursorFrame;
@@ -758,7 +806,7 @@ nsresult nsFrameSelection::MoveCaret(nsDirection aDirection,
   }
 
   bool visualMovement =
-      mCaret.IsVisualMovement(aExtendSelection, aMovementStyle);
+      Caret::IsVisualMovement(aExtendSelection, aMovementStyle);
   const PrimaryFrameData frameForFocus =
       sel->GetPrimaryFrameForCaretAtFocusNode(visualMovement);
   if (!frameForFocus.mFrame) {
@@ -922,28 +970,28 @@ nsresult nsFrameSelection::MoveCaret(nsDirection aDirection,
 
   return rv;
 }
+
+// static
 Result<PeekOffsetOptions, nsresult>
 nsFrameSelection::CreatePeekOffsetOptionsForCaretMove(
-    dom::Selection* aSelection, ExtendSelection aExtendSelection,
-    CaretMovementStyle aMovementStyle) const {
+    const Element* aSelectionLimiter, ForceEditableRegion aForceEditableRegion,
+    ExtendSelection aExtendSelection, CaretMovementStyle aMovementStyle) {
   PeekOffsetOptions options;
-  // set data using mLimiters.mLimiter to stop on scroll views.  If we have a
+  // set data using aSelectionLimiter to stop on scroll views.  If we have a
   // limiter then we stop peeking when we hit scrollable views.  If no limiter
   // then just let it go ahead
-  if (mLimiters.mLimiter) {
+  if (aSelectionLimiter) {
     options += PeekOffsetOption::StopAtScroller;
   }
   const bool visualMovement =
-      mCaret.IsVisualMovement(aExtendSelection, aMovementStyle);
+      Caret::IsVisualMovement(aExtendSelection, aMovementStyle);
   if (visualMovement) {
     options += PeekOffsetOption::Visual;
   }
   if (aExtendSelection == ExtendSelection::Yes) {
     options += PeekOffsetOption::Extend;
   }
-
-  MOZ_ASSERT(aSelection);
-  if (aSelection->IsEditorSelection()) {
+  if (static_cast<bool>(aForceEditableRegion)) {
     options += PeekOffsetOption::ForceEditableRegion;
   }
   return options;
@@ -963,7 +1011,7 @@ Result<Element*, nsresult> nsFrameSelection::GetAncestorLimiterForCaretMove(
 
   MOZ_ASSERT(mPresShell->GetDocument() == content->GetComposedDoc());
 
-  Element* ancestorLimiter = Element::FromNodeOrNull(GetAncestorLimiter());
+  Element* ancestorLimiter = GetAncestorLimiter();
   if (aSelection->IsEditorSelection()) {
     // If the editor has not receive `focus` event, it may have not set ancestor
     // limiter.  Then, we need to compute it here for the caret move.
@@ -1009,7 +1057,8 @@ Result<Element*, nsresult> nsFrameSelection::GetAncestorLimiterForCaretMove(
 nsPrevNextBidiLevels nsFrameSelection::GetPrevNextBidiLevels(
     nsIContent* aNode, uint32_t aContentOffset, bool aJumpLines) const {
   return SelectionMovementUtils::GetPrevNextBidiLevels(
-      aNode, aContentOffset, mCaret.mHint, aJumpLines);
+      aNode, aContentOffset, mCaret.mHint, aJumpLines,
+      GetAncestorLimiterOrIndependentSelectionRootElement());
 }
 
 nsresult nsFrameSelection::MaintainSelection(nsSelectionAmount aAmount) {
@@ -1036,8 +1085,9 @@ void nsFrameSelection::BidiLevelFromMove(PresShell* aPresShell,
     case eSelectEndLine:
     case eSelectNoAmount: {
       nsPrevNextBidiLevels levels =
-          SelectionMovementUtils::GetPrevNextBidiLevels(aNode, aContentOffset,
-                                                        aHint, false);
+          SelectionMovementUtils::GetPrevNextBidiLevels(
+              aNode, aContentOffset, aHint, false,
+              GetAncestorLimiterOrIndependentSelectionRootElement());
 
       SetCaretBidiLevelAndMaybeSchedulePaint(
           aHint == CaretAssociationHint::Before ? levels.mLevelBefore
@@ -1123,10 +1173,10 @@ void nsFrameSelection::MaintainedRange::AdjustContentOffsets(
     nsIFrame::ContentOffsets& aOffsets, StopAtScroller aStopAtScroller) const {
   // Adjust offsets according to maintained amount
   if (mRange && mAmount != eSelectNoAmount) {
-    nsINode* rangenode = mRange->GetStartContainer();
-    int32_t rangeOffset = mRange->StartOffset();
     const Maybe<int32_t> relativePosition = nsContentUtils::ComparePoints(
-        rangenode, rangeOffset, aOffsets.content, aOffsets.offset);
+        mRange->StartRef(),
+        RawRangeBoundary(aOffsets.content, aOffsets.offset,
+                         RangeBoundaryIsMutationObserved::No));
     if (NS_WARN_IF(!relativePosition)) {
       // Potentially handle this properly when Selection across Shadow DOM
       // boundary is implemented
@@ -1206,7 +1256,7 @@ nsresult nsFrameSelection::HandleClick(nsIContent* aNewFocus,
 
   if (aFocusMode != FocusMode::kExtendSelection) {
     mMaintainedRange.mRange = nullptr;
-    if (!IsValidSelectionPoint(aNewFocus)) {
+    if (!NodeIsInLimiters(aNewFocus)) {
       mLimiters.mAncestorLimiter = nullptr;
     }
   }
@@ -1266,8 +1316,9 @@ void nsFrameSelection::HandleDrag(nsIFrame* aFrame, const nsPoint& aPoint) {
   }
 
   mMaintainedRange.AdjustContentOffsets(
-      offsets, mLimiters.mLimiter ? MaintainedRange::StopAtScroller::Yes
-                                  : MaintainedRange::StopAtScroller::No);
+      offsets, mLimiters.mIndependentSelectionRootElement
+                   ? MaintainedRange::StopAtScroller::Yes
+                   : MaintainedRange::StopAtScroller::No);
 
   // TODO: no click has happened, rename `HandleClick`.
   HandleClick(MOZ_KnownLive(offsets.content) /* bug 1636889 */, offsets.offset,
@@ -1337,7 +1388,7 @@ nsresult nsFrameSelection::TakeFocus(nsIContent& aNewFocus,
                                      const FocusMode aFocusMode) {
   NS_ENSURE_STATE(mPresShell);
 
-  if (!IsValidSelectionPoint(&aNewFocus)) {
+  if (!NodeIsInLimiters(&aNewFocus)) {
     return NS_ERROR_FAILURE;
   }
 
@@ -1346,7 +1397,10 @@ nsresult nsFrameSelection::TakeFocus(nsIContent& aNewFocus,
            __FUNCTION__, &aNewFocus, aContentOffset, aContentEndOffset,
            static_cast<int>(aHint), static_cast<int>(aFocusMode)));
 
-  mPresShell->FrameSelectionWillTakeFocus(*this);
+  mPresShell->FrameSelectionWillTakeFocus(
+      *this, aNewFocus.CanStartSelectionAsWebCompatHack()
+                 ? PresShell::CanMoveLastSelectionForToString::Yes
+                 : PresShell::CanMoveLastSelectionForToString::No);
 
   // Clear all table selection data
   mTableSelection.mMode = TableSelectionMode::None;
@@ -1441,10 +1495,10 @@ nsresult nsFrameSelection::TakeFocus(nsIContent& aNewFocus,
         // Start selecting in the cell we were in before
         ParentAndOffset parentAndOffset{
             *mTableSelection.mClosestInclusiveTableCellAncestor};
-        if (parentAndOffset.mParent) {
-          const nsresult result = HandleTableSelection(
-              parentAndOffset.mParent, parentAndOffset.mOffset,
-              TableSelectionMode::Cell, &event);
+        if (const nsCOMPtr<nsINode> previousParent = parentAndOffset.mParent) {
+          const nsresult result =
+              HandleTableSelection(previousParent, parentAndOffset.mOffset,
+                                   TableSelectionMode::Cell, &event);
           if (NS_WARN_IF(NS_FAILED(result))) {
             return result;
           }
@@ -1456,13 +1510,13 @@ nsresult nsFrameSelection::TakeFocus(nsIContent& aNewFocus,
         // XXXX We need to REALLY get the current key shift state
         //  (we'd need to add event listener -- let's not bother for now)
         event.mModifiers &= ~MODIFIER_SHIFT;  // aExtendSelection;
-        if (parentAndOffset.mParent) {
+        if (const nsCOMPtr<nsINode> newParent = parentAndOffset.mParent) {
           mTableSelection.mClosestInclusiveTableCellAncestor =
               inclusiveTableCellAncestor;
           // Continue selection into next cell
-          const nsresult result = HandleTableSelection(
-              parentAndOffset.mParent, parentAndOffset.mOffset,
-              TableSelectionMode::Cell, &event);
+          const nsresult result =
+              HandleTableSelection(newParent, parentAndOffset.mOffset,
+                                   TableSelectionMode::Cell, &event);
           if (NS_WARN_IF(NS_FAILED(result))) {
             return result;
           }
@@ -1577,6 +1631,18 @@ void nsFrameSelection::AddHighlightSelection(
   }
 }
 
+void nsFrameSelection::RepaintHighlightSelection(nsAtom* aHighlightName) {
+  if (auto iter =
+          std::find_if(mHighlightSelections.begin(), mHighlightSelections.end(),
+                       [&aHighlightName](auto const& aElm) {
+                         return aElm.first() == aHighlightName;
+                       });
+      iter != mHighlightSelections.end()) {
+    RefPtr selection = iter->second();
+    selection->Repaint(mPresShell->GetPresContext());
+  }
+}
+
 void nsFrameSelection::RemoveHighlightSelection(nsAtom* aHighlightName) {
   if (auto iter =
           std::find_if(mHighlightSelections.begin(), mHighlightSelections.end(),
@@ -1688,8 +1754,9 @@ nsIFrame* nsFrameSelection::GetFrameToPageSelect() const {
   }
 
   nsIFrame* rootFrameToSelect;
-  if (mLimiters.mLimiter) {
-    rootFrameToSelect = mLimiters.mLimiter->GetPrimaryFrame();
+  if (mLimiters.mIndependentSelectionRootElement) {
+    rootFrameToSelect =
+        mLimiters.mIndependentSelectionRootElement->GetPrimaryFrame();
     if (NS_WARN_IF(!rootFrameToSelect)) {
       return nullptr;
     }
@@ -1770,7 +1837,7 @@ nsresult nsFrameSelection::PageMove(bool aForward, bool aExtend,
   // If the scrolled frame is outside of current selection limiter,
   // we need to scroll the frame but keep moving selection in the limiter.
   nsIFrame* frameToClick = scrolledFrame;
-  if (!IsValidSelectionPoint(scrolledFrame->GetContent())) {
+  if (!NodeIsInLimiters(scrolledFrame->GetContent())) {
     frameToClick = GetFrameToPageSelect();
     if (NS_WARN_IF(!frameToClick)) {
       return NS_OK;
@@ -1990,50 +2057,53 @@ nsresult nsFrameSelection::IntraLineMove(bool aForward, bool aExtend) {
                    eLogical);
 }
 
+// static
 template <typename RangeType>
 Result<RefPtr<RangeType>, nsresult>
 nsFrameSelection::CreateRangeExtendedToSomewhere(
-    nsDirection aDirection, const nsSelectionAmount aAmount,
+    PresShell& aPresShell,
+    const mozilla::LimitersAndCaretData& aLimitersAndCaretData,
+    const AbstractRange& aRange, nsDirection aRangeDirection,
+    nsDirection aExtendDirection, nsSelectionAmount aAmount,
     CaretMovementStyle aMovementStyle) {
-  MOZ_ASSERT(aDirection == eDirNext || aDirection == eDirPrevious);
+  MOZ_ASSERT(aRangeDirection == eDirNext || aRangeDirection == eDirPrevious);
+  MOZ_ASSERT(aExtendDirection == eDirNext || aExtendDirection == eDirPrevious);
   MOZ_ASSERT(aAmount == eSelectCharacter || aAmount == eSelectCluster ||
              aAmount == eSelectWord || aAmount == eSelectBeginLine ||
              aAmount == eSelectEndLine);
   MOZ_ASSERT(aMovementStyle == eLogical || aMovementStyle == eVisual ||
              aMovementStyle == eUsePrefStyle);
 
-  if (!mPresShell) {
-    return Err(NS_ERROR_UNEXPECTED);
-  }
-  OwningNonNull<PresShell> presShell(*mPresShell);
-  presShell->FlushPendingNotifications(FlushType::Layout);
-  if (!mPresShell) {
+  aPresShell.FlushPendingNotifications(FlushType::Layout);
+  if (aPresShell.IsDestroying()) {
     return Err(NS_ERROR_FAILURE);
   }
-  Selection& selection = NormalSelection();
-  if (selection.RangeCount() != 1) {
+  if (!aRange.IsPositioned()) {
     return Err(NS_ERROR_FAILURE);
   }
-  RefPtr<const nsRange> firstRange = selection.GetRangeAt(0);
-  if (!firstRange || !firstRange->IsPositioned()) {
-    return Err(NS_ERROR_FAILURE);
-  }
+  const ForceEditableRegion forceEditableRegion = [&]() {
+    if (aRange.GetStartContainer()->IsEditable()) {
+      return ForceEditableRegion::Yes;
+    }
+    const auto* const element = Element::FromNode(aRange.GetStartContainer());
+    return element && element->State().HasState(ElementState::READWRITE)
+               ? ForceEditableRegion::Yes
+               : ForceEditableRegion::No;
+  }();
   Result<PeekOffsetOptions, nsresult> options =
-      CreatePeekOffsetOptionsForCaretMove(&selection, ExtendSelection::Yes,
-                                          aMovementStyle);
-  if (options.isErr()) {
+      CreatePeekOffsetOptionsForCaretMove(
+          aLimitersAndCaretData.mIndependentSelectionRootElement,
+          forceEditableRegion, ExtendSelection::Yes, aMovementStyle);
+  if (MOZ_UNLIKELY(options.isErr())) {
     return options.propagateErr();
-  }
-  Result<const Element*, nsresult> ancestorLimiter =
-      GetAncestorLimiterForCaretMove(&selection);
-  if (ancestorLimiter.isErr()) {
-    return ancestorLimiter.propagateErr();
   }
   Result<RawRangeBoundary, nsresult> result =
       SelectionMovementUtils::MoveRangeBoundaryToSomewhere(
-          selection.FocusRef().AsRaw(), aDirection, GetHint(),
-          GetCaretBidiLevel(), aAmount, options.unwrap(),
-          ancestorLimiter.unwrap());
+          aRangeDirection == eDirNext ? aRange.StartRef().AsRaw()
+                                      : aRange.EndRef().AsRaw(),
+          aExtendDirection, aLimitersAndCaretData.mCaretAssociationHint,
+          aLimitersAndCaretData.mCaretBidiLevel, aAmount, options.unwrap(),
+          aLimitersAndCaretData.mAncestorLimiter);
   if (result.isErr()) {
     return result.propagateErr();
   }
@@ -2042,12 +2112,10 @@ nsFrameSelection::CreateRangeExtendedToSomewhere(
   if (!rangeBoundary.IsSetAndValid()) {
     return range;
   }
-  if (aDirection == eDirPrevious) {
-    range =
-        RangeType::Create(rangeBoundary, firstRange->EndRef(), IgnoreErrors());
+  if (aExtendDirection == eDirPrevious) {
+    range = RangeType::Create(rangeBoundary, aRange.EndRef(), IgnoreErrors());
   } else {
-    range = RangeType::Create(firstRange->StartRef(), rangeBoundary,
-                              IgnoreErrors());
+    range = RangeType::Create(aRange.StartRef(), rangeBoundary, IgnoreErrors());
   }
   return range;
 }
@@ -2300,7 +2368,8 @@ nsresult nsFrameSelection::TableSelection::HandleDragSelecting(
       }
 
       // Reselect block of cells to new end location
-      return SelectBlockOfCells(mStartSelectedCell, aChildContent,
+      const nsCOMPtr<nsIContent> startSelectedCell = mStartSelectedCell;
+      return SelectBlockOfCells(startSelectedCell, aChildContent,
                                 aNormalSelection);
     }
   }
@@ -2418,7 +2487,9 @@ nsresult nsFrameSelection::TableSelection::HandleMouseUpOrDown(
       // Shift key is down: append a block selection
       mDragSelectingCells = false;
 
-      return SelectBlockOfCells(mAppendStartSelectedCell, aChildContent,
+      const OwningNonNull<nsIContent> appendStartSelectedCell =
+          *mAppendStartSelectedCell;
+      return SelectBlockOfCells(appendStartSelectedCell, aChildContent,
                                 aNormalSelection);
     }
 
@@ -2828,8 +2899,10 @@ nsresult nsFrameSelection::TableSelection::SelectRowOrColumn(
       mStartSelectedCell = firstAndLastCell.inspect().mFirst;
     }
 
-    rv = SelectBlockOfCells(mStartSelectedCell,
-                            firstAndLastCell.inspect().mLast, aNormalSelection);
+    const nsCOMPtr<nsIContent> startSelectedCell = mStartSelectedCell;
+    rv = SelectBlockOfCells(startSelectedCell,
+                            MOZ_KnownLive(firstAndLastCell.inspect().mLast),
+                            aNormalSelection);
 
     // This gets set to the cell at end of row/col,
     //   but we need it to be the cell under cursor
@@ -3004,13 +3077,13 @@ nsresult CreateAndAddRange(nsINode* aContainer, int32_t aOffset,
 
 // End of Table Selection
 
-void nsFrameSelection::SetAncestorLimiter(nsIContent* aLimiter) {
+void nsFrameSelection::SetAncestorLimiter(Element* aLimiter) {
   if (mLimiters.mAncestorLimiter != aLimiter) {
     mLimiters.mAncestorLimiter = aLimiter;
     const Selection& sel = NormalSelection();
     LogSelectionAPI(&sel, __FUNCTION__, "aLimiter", aLimiter);
 
-    if (!IsValidSelectionPoint(sel.GetFocusNode())) {
+    if (!NodeIsInLimiters(sel.GetFocusNode())) {
       ClearNormalSelection();
       if (mLimiters.mAncestorLimiter) {
         SetChangeReasons(nsISelectionListener::NO_REASON);
@@ -3046,7 +3119,14 @@ void nsFrameSelection::DisconnectFromPresShell() {
     MOZ_ASSERT(mDomSelections[i]);
     mDomSelections[i]->Clear(nullptr);
   }
-  mPresShell = nullptr;
+
+  if (auto* presshell = mPresShell) {
+    if (const nsFrameSelection* sel = presshell->GetLastSelectionForToString();
+        sel == this) {
+      presshell->UpdateLastSelectionForToString(nullptr);
+    }
+    mPresShell = nullptr;
+  }
 }
 
 #ifdef XP_MACOSX

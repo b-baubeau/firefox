@@ -3,7 +3,7 @@
  */
 /* globals end_test */
 
-/* eslint no-unused-vars: ["error", {vars: "local", args: "none"}] */
+/* eslint no-unused-vars: ["error", {vars: "local", caughtErrors: "none", args: "none"}] */
 
 const { TelemetryTestUtils } = ChromeUtils.importESModule(
   "resource://testing-common/TelemetryTestUtils.sys.mjs"
@@ -1548,29 +1548,16 @@ function waitAppMenuNotificationShown(
         if (!addon) {
           ok(false, `Addon with id "${addonId}" not found`);
         }
-
-        let checkbox = document.getElementById("addon-incognito-checkbox");
-        if (ExtensionsUI.POSTINSTALL_PRIVATEBROWSING_CHECKBOX) {
-          let hidden = !(
-            addon.permissions &
-            AddonManager.PERM_CAN_CHANGE_PRIVATEBROWSING_ACCESS
-          );
-          is(checkbox.hidden, hidden, "checkbox visibility is correct");
-        } else {
-          is(
-            checkbox.hidden,
-            true,
-            "incognito checkbox expected to be hidden in the post install dialog"
-          );
-        }
       }
+
+      let popupnotificationID = PanelUI._getPopupId(notification);
+      let popupnotification = document.getElementById(popupnotificationID);
+
       if (accept) {
-        let popupnotificationID = PanelUI._getPopupId(notification);
-        let popupnotification = document.getElementById(popupnotificationID);
         popupnotification.button.click();
       }
 
-      resolve();
+      resolve(popupnotification);
     }
     // If it's already open just run the test.
     let notification = AppMenuNotifications.activeNotification;

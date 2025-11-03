@@ -15,7 +15,6 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::mem;
 use std::collections::HashMap;
-use time::precise_time_ns;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 // local imports
 use crate::display_item as di;
@@ -384,6 +383,7 @@ impl<'de> Deserialize<'de> for DisplayListWithCache {
                 Debug::PopStackingContext => Real::PopStackingContext,
                 Debug::PopReferenceFrame => Real::PopReferenceFrame,
                 Debug::PopAllShadows => Real::PopAllShadows,
+                Debug::DebugMarker(val) => Real::DebugMarker(val),
             };
             poke_into_vec(&item, &mut items_data);
             // the aux data is serialized after the item, hence the temporary
@@ -709,6 +709,7 @@ impl BuiltDisplayList {
                 Real::PopAllShadows => Debug::PopAllShadows,
                 Real::ReuseItems(_) |
                 Real::RetainedItems(_) => unreachable!("Unexpected item"),
+                Real::DebugMarker(val) => Debug::DebugMarker(val),
             };
             debug_items.push(serial_di);
         }
@@ -1921,6 +1922,10 @@ impl DisplayListBuilder {
         }
     }
 
+    pub fn push_debug(&mut self, val: u32) {
+        self.push_item(&di::DisplayItem::DebugMarker(val));
+    }
+
     fn generate_clip_index(&mut self) -> di::ClipId {
         self.next_clip_index += 1;
         di::ClipId(self.next_clip_index - 1, self.pipeline_id)
@@ -2196,7 +2201,7 @@ impl DisplayListBuilder {
     pub fn begin(&mut self) {
         assert_eq!(self.state, BuildState::Idle);
         self.state = BuildState::Build;
-        self.builder_start_time = precise_time_ns();
+        self.builder_start_time = zeitstempel::now();
         self.reset();
     }
 
@@ -2230,7 +2235,7 @@ impl DisplayListBuilder {
             &mut self.payload,
             DisplayListPayload::new(next_capacity),
         );
-        let end_time = precise_time_ns();
+        let end_time = zeitstempel::now();
 
         self.state = BuildState::Idle;
 

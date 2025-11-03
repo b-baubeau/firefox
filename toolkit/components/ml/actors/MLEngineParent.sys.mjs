@@ -1,15 +1,16 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
 /**
  * @typedef {object} Lazy
  * @typedef {import("../content/Utils.sys.mjs").ProgressAndStatusCallbackParams} ProgressAndStatusCallbackParams
  * @property {typeof console} console
  * @property {typeof import("../content/Utils.sys.mjs").getRuntimeWasmFilename} getRuntimeWasmFilename
- * @property {typeof import("../content/EngineProcess.sys.mjs").EngineProcess} EngineProcess
  * @property {typeof import("../../../../services/settings/remote-settings.sys.mjs").RemoteSettings} RemoteSettings
  * @property {typeof import("../../translations/actors/TranslationsParent.sys.mjs").TranslationsParent} TranslationsParent
+ * @typedef {import("../../translations").WasmRecord} WasmRecord
  */
 
 /** @type {Lazy} */
@@ -18,31 +19,93 @@ const lazy = {};
 ChromeUtils.defineLazyGetter(lazy, "console", () => {
   return console.createInstance({
     maxLogLevelPref: "browser.ml.logLevel",
-    prefix: "ML:EngineParent",
+    prefix: "GeckoMLEngineParent",
   });
 });
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  EngineProcess: "chrome://global/content/ml/EngineProcess.sys.mjs",
   RemoteSettings: "resource://services-settings/remote-settings.sys.mjs",
+  Utils: "resource://services-settings/Utils.sys.mjs",
   TranslationsParent: "resource://gre/actors/TranslationsParent.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
   ModelHub: "chrome://global/content/ml/ModelHub.sys.mjs",
-  getInferenceProcessInfo: "chrome://global/content/ml/Utils.sys.mjs",
   Progress: "chrome://global/content/ml/Utils.sys.mjs",
+  isAddonEngineId: "chrome://global/content/ml/Utils.sys.mjs",
+  OPFS: "chrome://global/content/ml/OPFS.sys.mjs",
+  BACKENDS: "chrome://global/content/ml/EngineProcess.sys.mjs",
 });
 
+XPCOMUtils.defineLazyServiceGetter(
+  lazy,
+  "mlUtils",
+  "@mozilla.org/ml-utils;1",
+  "nsIMLUtils"
+);
+
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "CHECK_FOR_MEMORY",
+  "browser.ml.checkForMemory"
+);
+
+XPCOMUtils.defineLazyPreferenceGetter(
+  lazy,
+  "MINIMUM_PHYSICAL_MEMORY",
+  "browser.ml.minimumPhysicalMemory"
+);
+
+const ONE_GiB = 1024 * 1024 * 1024;
 const RS_RUNTIME_COLLECTION = "ml-onnx-runtime";
 const RS_INFERENCE_OPTIONS_COLLECTION = "ml-inference-options";
 const RS_ALLOW_DENY_COLLECTION = "ml-model-allow-deny-list";
 const TERMINATE_TIMEOUT = 5000;
+const RS_FALLBACK_BASE_URL =
+  "https://firefox-settings-attachments.cdn.mozilla.net";
+
+const RUNTIME_ROOT_IN_OPFS = "mlRuntimeFiles";
+
+/**
+ * Custom error class for handling insufficient memory errors.
+ *
+ * @augments Error
+ */
+export class NotEnoughMemoryError extends Error {
+  /**
+   * Creates an instance of NotEnoughMemoryError.
+   *
+   * @param {object} options - The error options.
+   * @param {string} [options.message="Not enough physical memory available"] - The error message.
+   * @param {number} options.requiredMemory - The amount of memory required in bytes.
+   * @param {number} options.availableMemory - The amount of available memory in bytes.
+   */
+  constructor({
+    message = "Not enough physical memory available",
+    requiredMemory,
+    availableMemory,
+  }) {
+    super(message);
+    this.name = "NotEnoughMemoryError";
+    this.requiredMemory = requiredMemory;
+    this.availableMemory = availableMemory;
+    Error.captureStackTrace(this, this.constructor);
+  }
+
+  /**
+   * Returns a formatted string with details about the memory issue.
+   *
+   * @returns {string} A string describing the required and available memory in GiB.
+   */
+  getDetails() {
+    return `Required Memory: ${(this.requiredMemory / ONE_GiB).toFixed(2)} GiB, Available Memory: ${(this.availableMemory / ONE_GiB).toFixed(2)} GiB`;
+  }
+}
 
 /**
  * The ML engine is in its own content process. This actor handles the
  * marshalling of the data such as the engine payload.
  */
-export class MLEngineParent extends JSWindowActorParent {
+export class MLEngineParent extends JSProcessActorParent {
   /**
    * The RemoteSettingsClient that downloads the wasm binaries.
    *
@@ -50,8 +113,8 @@ export class MLEngineParent extends JSWindowActorParent {
    */
   static #remoteClients = {};
 
-  /** @type {Promise<WasmRecord> | null} */
-  static #wasmRecord = null;
+  /** @type {Record<string, Promise<WasmRecord> | null>} */
+  static #wasmRecord = {};
 
   /**
    * Locks to prevent race conditions when creating engines.
@@ -61,24 +124,33 @@ export class MLEngineParent extends JSWindowActorParent {
   static engineLocks = new Map();
 
   /**
+   * AbortSignal to potentially cancel the engine creation.
+   *
+   * @type {Map<string, ?AbortSignal>}
+   */
+  static engineCreationAbortSignal = new Map();
+
+  /**
    * The following constant controls the major and minor version for onnx wasm downloaded from
    * Remote Settings.
    *
-   * In our case, we want to use two distinct ort versions:
-   * - Transformers 2.x needs onnxruntime-web <= 1.19
-   * - Transformers 3.x needs onnxruntime-web > 1.19
+   * When a breaking change is introduced, increment this value and add a corresponding version
    *
-   * We are using "1.x" for the first one, and "2.x" for the second one.
-   * So when updating the versions in remote setting, make sure you use 2.0+ for 1.20+
+   * onnx:
+   * - 1 => Transformers 2.x
+   * - 2 => Transformers < 3.1
+   * - 3 => Transformers < 3.4
+   * - 4 => Transformers >= 3.4.0
+   * - 5 => Transformers >= 3.5.1
    *
-   * When a breaking change is introduced, Nightly will have these
-   * numbers incremented by one, but Beta and Release will still be on the previous
-   * version. Remote Settings will ship both versions of the records, and the latest
-   * asset released in that version will be used. For instance, with a major version
-   * of "1", assets can be downloaded for "1.0", "1.2", "1.3beta", but assets marked
-   * as "2.0", "2.1", etc will not be downloaded.
+   * wllama:
+   * - 3 => wllama 2.2.x
+   * - 4 => wllama 2.3.x
    */
-  static WASM_MAJOR_VERSION = 3;
+  static WASM_MAJOR_VERSION = {
+    [lazy.BACKENDS.onnx]: 5,
+    [lazy.BACKENDS.wllama]: 4,
+  };
 
   /**
    * This wasm file supports CPU, WebGPU and WebNN.
@@ -86,7 +158,15 @@ export class MLEngineParent extends JSWindowActorParent {
    * Since SIMD is supported by all major JavaScript engines, non-SIMD build is no longer provided.
    * We also serve the threaded build since we can simply set numThreads to 1 to disable multi-threading.
    */
-  static WASM_FILENAME = "ort-wasm-simd-threaded.jsep.wasm";
+  static WASM_FILENAME = {
+    [lazy.BACKENDS.onnx]: "ort-wasm-simd-threaded.jsep.wasm",
+    [lazy.BACKENDS.wllama]: "wllama.wasm",
+  };
+
+  /**
+   * This default backend to use when none is specified.
+   */
+  static DEFAULT_BACKEND = lazy.BACKENDS.onnx;
 
   /**
    * The modelhub used to retrieve files.
@@ -111,6 +191,18 @@ export class MLEngineParent extends JSWindowActorParent {
   notificationsCallback = null;
 
   /**
+   * Set by EngineProcess when creating the MLEngineParent.
+   * Keeps the "inference" process alive until it is cleared.
+   *
+   * NOTE: Invalidating this keepAlive does not guarantee that the process will
+   * exit, and this actor may be re-used if it does not (e.g. because the
+   * inference process was kept alive by TranslationsEngine).
+   *
+   * @type {nsIContentParentKeepAlive | null}
+   */
+  processKeepAlive = null;
+
+  /**
    * Remote settings isn't available in tests, so provide mocked responses.
    *
    * @param {RemoteSettingsClient} remoteClients
@@ -118,7 +210,7 @@ export class MLEngineParent extends JSWindowActorParent {
   static mockRemoteSettings(remoteClients) {
     lazy.console.log("Mocking remote settings in MLEngineParent.");
     MLEngineParent.#remoteClients = remoteClients;
-    MLEngineParent.#wasmRecord = null;
+    MLEngineParent.#wasmRecord = {};
   }
 
   /**
@@ -127,7 +219,7 @@ export class MLEngineParent extends JSWindowActorParent {
   static removeMocks() {
     lazy.console.log("Removing mocked remote client in MLEngineParent.");
     MLEngineParent.#remoteClients = {};
-    MLEngineParent.#wasmRecord = null;
+    MLEngineParent.#wasmRecord = {};
   }
 
   /**
@@ -135,11 +227,27 @@ export class MLEngineParent extends JSWindowActorParent {
    *
    * If there's an existing engine with the same pipelineOptions, it will be reused.
    *
-   * @param {PipelineOptions} pipelineOptions
-   * @param {?function(ProgressAndStatusCallbackParams):void} notificationsCallback A function to call to indicate progress status.
+   * @param {object} params Parameters object.
+   * @param {PipelineOptions} params.pipelineOptions
+   * @param {?function(ProgressAndStatusCallbackParams):void} params.notificationsCallback A function to call to indicate progress status.
+   * @param {?AbortSignal} params.abortSignal - AbortSignal to cancel the download.
    * @returns {Promise<MLEngine>}
    */
-  async getEngine(pipelineOptions, notificationsCallback = null) {
+  async getEngine({
+    pipelineOptions,
+    notificationsCallback,
+    abortSignal,
+  } = {}) {
+    if (
+      lazy.CHECK_FOR_MEMORY &&
+      lazy.mlUtils.totalPhysicalMemory < lazy.MINIMUM_PHYSICAL_MEMORY * ONE_GiB
+    ) {
+      throw new NotEnoughMemoryError({
+        availableMemory: lazy.mlUtils.totalPhysicalMemory,
+        requiredMemory: lazy.MINIMUM_PHYSICAL_MEMORY * ONE_GiB,
+      });
+    }
+
     const engineId = pipelineOptions.engineId;
 
     // Allow notifications callback changes even when reusing engine.
@@ -154,14 +262,25 @@ export class MLEngineParent extends JSWindowActorParent {
       resolveLock = resolve;
     });
     MLEngineParent.engineLocks.set(engineId, lockPromise);
+    MLEngineParent.engineCreationAbortSignal.set(engineId, abortSignal);
     try {
       const currentEngine = MLEngine.getInstance(engineId);
-
       if (currentEngine) {
-        if (currentEngine.pipelineOptions.equals(pipelineOptions)) {
-          lazy.console.debug("Returning existing engine", engineId);
+        if (
+          currentEngine.pipelineOptions.equals(pipelineOptions) &&
+          currentEngine.engineStatus !== "closed" &&
+          currentEngine.engineStatus !== "crashed"
+        ) {
+          lazy.console.debug(`Reusing existing engine for ${engineId}`);
           return currentEngine;
         }
+        lazy.console.debug(`Replacing existing engine for ${engineId}`);
+        try {
+          Services.obs.removeObserver(currentEngine, "ipc:content-shutdown");
+        } catch (e) {
+          lazy.console.error("Failed to remove observer", e);
+        }
+
         await MLEngine.removeInstance(
           engineId,
           /* shutdown */ false,
@@ -169,17 +288,29 @@ export class MLEngineParent extends JSWindowActorParent {
         );
       }
 
-      lazy.console.debug("Creating a new engine");
-      const engine = await MLEngine.initialize({
+      var engine;
+      const start = ChromeUtils.now();
+
+      engine = await MLEngine.initialize({
         mlEngineParent: this,
         pipelineOptions,
         notificationsCallback,
       });
 
+      // engine will observe ipc:content-shutdown to get notified if the inference process crashes
+      Services.obs.addObserver(engine, "ipc:content-shutdown");
+
+      const creationTime = ChromeUtils.now() - start;
+
+      Glean.firefoxAiRuntime.engineCreationSuccess[
+        engine.getGleanLabel()
+      ].accumulateSingleSample(creationTime);
+
       // TODO - What happens if the engine is already killed here?
       return engine;
     } finally {
       MLEngineParent.engineLocks.delete(engineId);
+      MLEngineParent.engineCreationAbortSignal.delete(engineId);
       resolveLock();
     }
   }
@@ -207,43 +338,51 @@ export class MLEngineParent extends JSWindowActorParent {
   // eslint-disable-next-line consistent-return
   async receiveMessage(message) {
     switch (message.name) {
-      case "MLEngine:Ready":
-        if (lazy.EngineProcess.resolveMLEngineParent) {
-          lazy.EngineProcess.resolveMLEngineParent(this);
-        } else {
-          lazy.console.error(
-            "Expected #resolveMLEngineParent to exist when then ML Engine is ready."
-          );
-        }
-        break;
       case "MLEngine:GetWasmArrayBuffer":
-        return MLEngineParent.getWasmArrayBuffer();
+        return MLEngineParent.getWasmArrayBuffer(message.data);
 
       case "MLEngine:GetModelFile":
         return this.getModelFile(message.data);
 
-      case "MLEngine:GetInferenceProcessInfo":
-        return lazy.getInferenceProcessInfo();
+      case "MLEngine:NotifyModelDownloadComplete":
+        return this.notifyModelDownloadComplete(message.data);
+
+      case "MLEngine:GetWorkerConfig":
+        return MLEngineParent.getWorkerConfig();
+
+      case "MLEngine:ChooseBestBackend":
+        return MLEngineParent.chooseBestBackend(message.data);
 
       case "MLEngine:DestroyEngineProcess":
-        lazy.EngineProcess.destroyMLEngine().catch(error =>
-          console.error(error)
-        );
+        if (this.processKeepAlive) {
+          ChromeUtils.addProfilerMarker(
+            "EngineProcess",
+            {},
+            `Dropping MLEngine "inference" process keep-alive`
+          );
+          this.processKeepAlive.invalidateKeepAlive();
+          this.processKeepAlive = null;
+        }
         break;
       case "MLEngine:GetInferenceOptions":
         this.checkTaskName(message.json.taskName);
         return MLEngineParent.getInferenceOptions(
           message.json.featureId,
-          message.json.taskName
+          message.json.taskName,
+          message.json.modelId
         );
       case "MLEngine:Removed":
         if (!message.json.replacement) {
-          // when receiving this message from the child, we know it's not a replacement.
-          await MLEngine.removeInstance(
-            message.json.engineId,
-            message.json.shutdown,
-            /* replacement */ false
-          );
+          try {
+            // when receiving this message from the child, we know it's not a replacement.
+            await MLEngine.removeInstance(
+              message.json.engineId,
+              message.json.shutdown,
+              /* replacement */ false
+            );
+          } catch (e) {
+            lazy.console.error("Failed to remove instance", e);
+          }
         }
         break;
     }
@@ -255,39 +394,26 @@ export class MLEngineParent extends JSWindowActorParent {
    * @returns {Promise<void>}
    */
   async deletePreviousModelRevisions() {
-    if (!this.modelHub) {
+    if (this.modelHub === null) {
       lazy.console.debug(
         "Ignored attempt to delete previous models when the engine is not fully initialized."
       );
+      return;
     }
-
-    const deletePromises = [];
-
-    for (const [
-      key,
-      { taskName, model, revision },
-    ] of this.#modelFilesInUse.entries()) {
-      lazy.console.debug("Deleting previous version for ", {
-        taskName,
-        model,
-        revision,
-      });
-      deletePromises.push(
-        this.modelHub
-          .deleteNonMatchingModelRevisions({
-            taskName,
-            model,
-            targetRevision: revision,
-          })
-          .then(() => this.#modelFilesInUse.delete(key))
-      );
-    }
-
-    await Promise.all(deletePromises);
+    await Promise.all(
+      [...this.#modelFilesInUse].map(async ([key, entry]) => {
+        await this.modelHub.deleteNonMatchingModelRevisions({
+          modelWithHostname: entry.modelWithHostname,
+          taskName: entry.taskName,
+          targetRevision: entry.revision,
+        });
+        this.#modelFilesInUse.delete(key);
+      })
+    );
   }
 
   /**
-   * Retrieves a model file as an ArrayBuffer from the specified URL.
+   * Retrieves a model file from the specified URL.
    * This function normalizes the URL, extracts the organization, model name, and file path,
    * then fetches the model file using the ModelHub API. The `modelHub` instance is created
    * only once and reused for subsequent calls to optimize performance.
@@ -301,11 +427,21 @@ export class MLEngineParent extends JSWindowActorParent {
    * the model hub root or an absolute URL.
    * @param {string} config.urlTemplate - The URL of the model file to fetch. Can be a path relative to
    * the model hub root or an absolute URL.
-   * @returns {Promise<[ArrayBuffer, object]>} The file content and headers
+   * @param {string} config.featureId - The engine id.
+   * @param {string} config.sessionId - Shared across the same model download session.
+   * @returns {Promise<[string, object]>} The file local path and headers
    */
-  async getModelFile({ engineId, taskName, url, rootUrl, urlTemplate }) {
+  async getModelFile({
+    engineId,
+    taskName,
+    url,
+    rootUrl,
+    urlTemplate,
+    featureId,
+    sessionId,
+  }) {
     // Create the model hub instance if needed
-    if (!this.modelHub) {
+    if (this.modelHub === null) {
       lazy.console.debug("Creating model hub instance");
       this.modelHub = new lazy.ModelHub({
         rootUrl,
@@ -326,13 +462,18 @@ export class MLEngineParent extends JSWindowActorParent {
     // if this errors out, it will be caught in the worker
     const parsedUrl = this.modelHub.parseUrl(url, { rootUrl, urlTemplate });
 
-    const [data, headers] = await this.modelHub.getModelFileAsArrayBuffer({
+    const [data, headers] = await this.modelHub.getModelDataAsFile({
       engineId,
       taskName,
-      ...parsedUrl,
+      model: parsedUrl.model,
+      revision: parsedUrl.revision,
+      file: parsedUrl.file,
       modelHubRootUrl: rootUrl,
       modelHubUrlTemplate: urlTemplate,
       progressCallback: this.notificationsCallback?.bind(this),
+      abortSignal: MLEngineParent.engineCreationAbortSignal.get(engineId),
+      featureId,
+      sessionId,
     });
 
     // Keep the latest revision for each task, model
@@ -343,24 +484,68 @@ export class MLEngineParent extends JSWindowActorParent {
 
     lazy.console.debug(
       `Model ${parsedUrl.model} was fetched from ${url}, size ${Math.round(
-        data.byteLength / (1024 * 1024)
+        headers.fileSize / (1024 * 1024)
       )}MiB`
     );
 
     return [data, headers];
   }
 
+  /**
+   * Notify that a model download is complete.
+   *
+   * @param {object} config
+   * @param {string} config.engineId - The engine id.
+   * @param {string} config.model - The model name (organization/name).
+   * @param {string} config.revision - The model revision.
+   * @param {string} config.featureId - The engine id.
+   * @param {string} config.sessionId - Shared across the same model download session.
+   * @returns {Promise<void>}
+   */
+  async notifyModelDownloadComplete({
+    engineId,
+    model,
+    revision,
+    featureId,
+    sessionId,
+  }) {
+    if (this.modelHub === null) {
+      lazy.console.debug(
+        "Model hub instance not created, skipping notifyModelDownloadComplete"
+      );
+      return;
+    }
+    await this.modelHub.notifyModelDownloadComplete({
+      engineId,
+      sessionId,
+      featureId,
+      model,
+      revision,
+    });
+  }
+
   /** Gets the wasm file from remote settings.
    *
    * @param {RemoteSettingsClient} client
+   * @param {string} backend - The ML engine for which the WASM buffer is requested.
    */
-  static async #getWasmArrayRecord(client) {
+  static async #getWasmArrayRecord(client, backend) {
     /** @type {WasmRecord[]} */
     const wasmRecords =
       await lazy.TranslationsParent.getMaxSupportedVersionRecords(client, {
-        filters: { name: MLEngineParent.WASM_FILENAME },
-        minSupportedMajorVersion: MLEngineParent.WASM_MAJOR_VERSION,
-        maxSupportedMajorVersion: MLEngineParent.WASM_MAJOR_VERSION,
+        filters: {
+          name: MLEngineParent.WASM_FILENAME[
+            backend || MLEngineParent.DEFAULT_BACKEND
+          ],
+        },
+        minSupportedMajorVersion:
+          MLEngineParent.WASM_MAJOR_VERSION[
+            backend || MLEngineParent.DEFAULT_BACKEND
+          ],
+        maxSupportedMajorVersion:
+          MLEngineParent.WASM_MAJOR_VERSION[
+            backend || MLEngineParent.DEFAULT_BACKEND
+          ],
       });
 
     if (wasmRecords.length === 0) {
@@ -384,6 +569,41 @@ export class MLEngineParent extends JSWindowActorParent {
   }
 
   /**
+   * Gets the configuration of the worker
+   *
+   * @returns {Promise<object>}
+   */
+  static getWorkerConfig() {
+    return {
+      url: "chrome://global/content/ml/MLEngine.worker.mjs",
+      options: { type: "module" },
+    };
+  }
+
+  /**
+   * Selects the most appropriate backend for the current environment.
+   *
+   * @static
+   * @param {string} backend - Requested backend or an auto-select sentinel.
+   * @returns {string} Resolved backend identifier.
+   */
+  static chooseBestBackend(backend) {
+    let bestBackend = backend;
+    if (backend === lazy.BACKENDS.bestLlama) {
+      bestBackend = lazy.BACKENDS.wllama;
+      if (lazy.mlUtils?.canUseLlamaCpp()) {
+        bestBackend = lazy.BACKENDS.llamaCpp;
+      }
+
+      lazy.console.debug(
+        `The best available llama backend detected for this machine is ${bestBackend}`
+      );
+    }
+
+    return bestBackend;
+  }
+
+  /**
    * Gets the allow/deny list from remote settings
    *
    */
@@ -400,37 +620,48 @@ export class MLEngineParent extends JSWindowActorParent {
    *
    * @param {string} featureId - id of the feature
    * @param {string} taskName - name of the inference task
+   * @param {string|null} modelId - name of the model id
    * @returns {Promise<ModelRevisionRecord>}
    */
-  static async getInferenceOptions(featureId, taskName) {
+
+  static async getInferenceOptions(featureId, taskName, modelId) {
     const client = MLEngineParent.#getRemoteClient(
       RS_INFERENCE_OPTIONS_COLLECTION
     );
 
-    let records = featureId ? await client.get({ filters: { featureId } }) : [];
-
-    // if the featureId is not in our settings, we fallback to the task name
-    if (records.length === 0) {
-      records = await client.get({
-        filters: {
-          taskName,
-        },
-      });
+    const filters = featureId ? { featureId } : { taskName };
+    if (modelId) {
+      filters.modelId = modelId;
     }
 
-    // if we get more than one entry we error out
+    let records = await client.get({ filters });
+
+    // If no records found and we searched by featureId, retry with taskName
+    if (records.length === 0 && featureId) {
+      lazy.console.debug(`No record for feature id "${featureId}"`);
+      const fallbackFilters = { taskName };
+      if (modelId) {
+        fallbackFilters.modelId = modelId;
+      }
+      records = await client.get({ filters: fallbackFilters });
+      lazy.console.debug(`fallbackFilters: "${fallbackFilters}"`);
+    }
+
+    // Handle case where multiple records exist
     if (records.length > 1) {
       throw new Error(
-        `Found more than one inference options record for ${featureId} and ${taskName}`
+        `Found more than one inference options record for "${featureId}" and "${taskName}", and no matching modelId in pipelineOptions`
       );
     }
 
-    // if the task name is not in our settings, we just set the onnx runtime filename.
+    // If still no records, return default runtime options
     if (records.length === 0) {
       return {
-        runtimeFilename: MLEngineParent.WASM_FILENAME,
+        runtimeFilename:
+          MLEngineParent.WASM_FILENAME[MLEngineParent.DEFAULT_BACKEND],
       };
     }
+
     const options = records[0];
     return {
       modelRevision: options.modelRevision,
@@ -441,38 +672,101 @@ export class MLEngineParent extends JSWindowActorParent {
       processorId: options.processorId,
       dtype: options.dtype,
       numThreads: options.numThreads,
-      runtimeFilename: MLEngineParent.WASM_FILENAME,
+      runtimeFilename:
+        MLEngineParent.WASM_FILENAME[
+          options.backend || MLEngineParent.DEFAULT_BACKEND
+        ],
     };
+  }
+
+  /**
+   * Downloads and verifies a Remote Settings attachment.
+   *
+   * This method fetches a file from a remote base URL (either resolved from `lazy.Utils.baseAttachmentsURL()` or a fallback CDN),
+   * verifies its hash and size, and returns its binary data as an `ArrayBuffer`.
+   *
+   * @param {object} options - The input options.
+   * @param {WasmRecord} options.wasmRecord - wasm records
+   * @param {localRoot} options.localRoot - The root where to save the attachment.
+   *
+   * @returns {Promise<ArrayBuffer>} A promise that resolves to the downloaded file's binary content as an ArrayBuffer.
+   *
+   * @throws {Error} If the content hash of the downloaded file does not match the expected hash.
+   */
+  static async downloadRSAttachment({ wasmRecord, localRoot }) {
+    const { attachment, version } = wasmRecord;
+    const { location, filename, hash, size } = attachment;
+    let baseURL = RS_FALLBACK_BASE_URL;
+    try {
+      baseURL = await lazy.Utils.baseAttachmentsURL();
+    } catch (error) {
+      console.error(
+        `Error fetching remote settings base url from CDN. Falling back to ${RS_FALLBACK_BASE_URL}`,
+        error
+      );
+    }
+
+    // Validate inputs
+    let checkError = lazy.ModelHub.checkInput(localRoot, version, filename);
+    if (checkError) {
+      throw checkError;
+    }
+
+    const fileObject = await lazy.OPFS.download({
+      savePath: `${RUNTIME_ROOT_IN_OPFS}/${localRoot}/${version}/${filename}`,
+      deletePreviousVersions: true,
+      skipIfExists: true,
+      source: baseURL + location,
+      sha256Hash: hash,
+      fileSize: size,
+    });
+
+    return fileObject.arrayBuffer();
   }
 
   /**
    * Download the wasm for the ML inference engine.
    *
+   * @param {string} backend - The ML engine for which the WASM buffer is requested.
    * @returns {Promise<ArrayBuffer>}
    */
-  static async getWasmArrayBuffer() {
+  static async getWasmArrayBuffer(backend) {
     const client = MLEngineParent.#getRemoteClient(RS_RUNTIME_COLLECTION);
+    backend = backend || MLEngineParent.DEFAULT_BACKEND;
 
-    if (!MLEngineParent.#wasmRecord) {
+    if (!MLEngineParent.#wasmRecord[backend]) {
       // Place the records into a promise to prevent any races.
-      MLEngineParent.#wasmRecord = MLEngineParent.#getWasmArrayRecord(client);
+      MLEngineParent.#wasmRecord[backend] = MLEngineParent.#getWasmArrayRecord(
+        client,
+        backend
+      );
     }
 
     let wasmRecord;
     try {
-      wasmRecord = await MLEngineParent.#wasmRecord;
+      wasmRecord = await MLEngineParent.#wasmRecord[backend];
       if (!wasmRecord) {
         return Promise.reject(
           "Error: Unable to get the ML engine from Remote Settings."
         );
       }
     } catch (error) {
-      MLEngineParent.#wasmRecord = null;
+      MLEngineParent.#wasmRecord[backend] = null;
       throw error;
     }
 
     /** @type {{buffer: ArrayBuffer}} */
-    const { buffer } = await client.attachments.download(wasmRecord);
+    let buffer;
+
+    if (wasmRecord.attachment) {
+      buffer = await MLEngineParent.downloadRSAttachment({
+        wasmRecord,
+        localRoot: backend,
+      });
+    } else {
+      // fallback for mocked unit tests.
+      buffer = (await client.attachments.download(wasmRecord)).buffer;
+    }
 
     return buffer;
   }
@@ -530,6 +824,7 @@ export class MLEngineParent extends JSWindowActorParent {
    * This mostly exists for testing the shutdown paths of the code.
    */
   forceShutdown() {
+    lazy.console.debug("MLEngine:ForceShutdown called");
     return this.sendQuery("MLEngine:ForceShutdown");
   }
 }
@@ -646,10 +941,10 @@ class ResponseOrChunkResolvers {
  * the engine.
  *
  * @typedef {object} Request
- * @property {?string} id - The identifier for tracking this request. If not provided, an id will be auto-generated. Each inference callback will reference this id.
+ * @property {?string} [id] - The identifier for tracking this request. If not provided, an id will be auto-generated. Each inference callback will reference this id.
  * @property {any[]} args - The arguments to pass to the pipeline. The required arguments depend on your model. See [Hugging Face Transformers documentation](https://huggingface.co/docs/transformers.js/en/api/models) for more details.
  * @property {?object} options - The generation options to pass to the model. Refer to the [GenerationConfigType documentation](https://huggingface.co/docs/transformers.js/en/api/utils/generation#module_utils/generation..GenerationConfigType) for available options.
- * @property {?Uint8Array} data - For the imagetoText model, this is the array containing the image data.
+ * @property {?Uint8Array} [data] - For the imagetoText model, this is the array containing the image data.
  *
  * @template Response
  */
@@ -695,6 +990,18 @@ class MLEngine {
   notificationsCallback = null;
 
   /**
+   * Returns the label used in telemetry for that engine id
+   *
+   * @returns {string}
+   */
+  getGleanLabel() {
+    if (lazy.isAddonEngineId(this.engineId)) {
+      return "webextension";
+    }
+    return this.engineId;
+  }
+
+  /**
    * Removes an instance of the MLEngine with the given engineId.
    *
    * @param {string} engineId - The ID of the engine instance to be removed.
@@ -705,7 +1012,9 @@ class MLEngine {
   static async removeInstance(engineId, shutdown, replacement) {
     for (const [id, engine] of MLEngine.#instances.entries()) {
       if (engine.engineId == engineId) {
+        lazy.console.debug(`Removing engine ${engineId}`);
         await engine.terminate(shutdown, replacement);
+        lazy.console.debug(`Removed engine ${engineId}`);
         MLEngine.#instances.delete(id);
       }
     }
@@ -740,6 +1049,40 @@ class MLEngine {
   }
 
   /**
+   * Observes shutdown events from the child process.
+   *
+   * When the inference process is shutdown, we want to set the port to null and throw an error.
+   */
+  observe(aSubject, aTopic) {
+    aSubject.QueryInterface(Ci.nsIPropertyBag2);
+
+    if (!aSubject.get("abnormal")) {
+      // ignoring normal events
+      return;
+    }
+
+    const childID = aSubject.get("childID");
+
+    if (
+      aTopic === "ipc:content-shutdown" &&
+      childID === this.mlEngineParent.childID
+    ) {
+      const pid = aSubject.get("osPid");
+      lazy.console.error(
+        `Got abnormal shutdown of the inference process (pid=${pid})`
+      );
+      this.#port = null;
+      const err = new Error(
+        `The inference process was shutdown (pid=${pid}), childId=${childID}`
+      );
+      err.pid = pid;
+      err.childID = childID;
+      this.setEngineStatus("crashed");
+      throw err;
+    }
+  }
+
+  /**
    * Initialize the MLEngine.
    *
    * @param {object} config - The configuration object for the instance.
@@ -752,18 +1095,46 @@ class MLEngine {
     pipelineOptions,
     notificationsCallback,
   }) {
+    lazy.console.debug("Initializing ML engine", pipelineOptions);
+
     const mlEngine = new MLEngine({
       mlEngineParent,
       pipelineOptions,
       notificationsCallback,
     });
 
-    await mlEngine.setupPortCommunication();
+    // Helper to ensure we never leave resources dangling if something fails.
+    const hardTeardown = err => {
+      try {
+        mlEngine.setEngineStatus?.("error");
+      } catch {}
+      try {
+        mlEngine.#port?.close?.();
+      } catch {}
+      // If you also keep a child port reference inside the instance, close it here too.
+      // try { mlEngine.#childPort?.close?.(); } catch {}
+      mlEngine.#port = null;
+      return err;
+    };
+    try {
+      await mlEngine.setupPortCommunication();
 
-    // Delete previous model revisions.
-    await mlEngine.mlEngineParent.deletePreviousModelRevisions();
-
-    return mlEngine;
+      try {
+        // Only attempt this after comms are up.
+        await mlEngine.mlEngineParent.deletePreviousModelRevisions();
+      } catch (err) {
+        // Treat model cleanup failure as fatal for a clean init.
+        throw hardTeardown(
+          new Error(
+            `Failed to delete previous model revisions: ${err?.message || err}`
+          )
+        );
+      }
+      return mlEngine;
+    } catch (err) {
+      // setupPortCommunication already tries to clean up, but make this idempotent.
+      throw hardTeardown(err);
+    }
   }
 
   /**
@@ -811,7 +1182,7 @@ class MLEngine {
   /**
    * Sets the engine status and emits a statusChanged event.
    *
-   * @param {"uninitialized" | "ready" | "error" | "closed"} status - The new status of the engine.
+   * @param {"uninitialized" | "ready" | "error" | "closed" | "crashed"} status - The new status of the engine.
    */
   setEngineStatus(status) {
     this.engineStatus = status;
@@ -823,23 +1194,66 @@ class MLEngine {
    * And ensure the engine is fully initialized with all required files for the current model version downloaded.
    */
   async setupPortCommunication() {
+    if (this.#port !== null) {
+      throw new Error("Port already exists");
+    }
+    lazy.console.debug("Creating ML engine port");
     const { port1: childPort, port2: parentPort } = new MessageChannel();
     const transferables = [childPort];
     this.#port = parentPort;
     const newPortResolvers = Promise.withResolvers();
+
+    // Wire messages before attempting to send the port
     this.#port.onmessage = message =>
       this.handlePortMessage(message, newPortResolvers);
-    this.mlEngineParent.sendAsyncMessage(
-      "MLEngine:NewPort",
-      {
-        port: childPort,
-        pipelineOptions: this.pipelineOptions.getOptions(),
-      },
-      transferables
-    );
-    await newPortResolvers.promise;
 
-    this.setEngineStatus("ready");
+    // Helper to clean up on failure
+    const cleanupOnError = err => {
+      try {
+        this.#port?.removeEventListener?.("message", this.#port.onmessage);
+      } catch {}
+      try {
+        this.#port?.close?.();
+      } catch {}
+      try {
+        childPort.close();
+      } catch {}
+      this.#port = null;
+
+      // Make sure the awaiting code is released
+      try {
+        newPortResolvers.reject(err);
+      } catch {}
+    };
+
+    try {
+      this.mlEngineParent.sendAsyncMessage(
+        "MLEngine:NewPort",
+        {
+          port: childPort,
+          pipelineOptions: this.pipelineOptions.getOptions(),
+        },
+        transferables
+      );
+    } catch (error) {
+      this.setEngineStatus("error");
+      cleanupOnError(error);
+      try {
+        await newPortResolvers.promise;
+      } catch {
+        // Avoid unhandledrejection noise in some runtimes
+      }
+      throw error;
+    }
+    try {
+      await newPortResolvers.promise;
+      this.setEngineStatus("ready");
+    } catch (error) {
+      // If the resolver rejected for any other reason, still tidy up
+      this.setEngineStatus("error");
+      cleanupOnError(error);
+      throw error;
+    }
   }
 
   /**
@@ -861,7 +1275,7 @@ class MLEngine {
         break;
       }
       case "EnginePort:ModelRequest": {
-        if (this.#port) {
+        if (this.#port !== null) {
           this.getModel().then(
             model => {
               this.#port.postMessage({
@@ -895,7 +1309,19 @@ class MLEngine {
         const { response, error, requestId } = data;
         const request = this.#requests.get(requestId);
         if (request) {
+          if (error) {
+            Glean.firefoxAiRuntime.runInferenceFailure.record({
+              engineId: this.engineId,
+              modelId: this.pipelineOptions.modelId,
+              featureId: this.pipelineOptions.featureId,
+            });
+          }
           if (response) {
+            const totalTime =
+              response.metrics.tokenizingTime + response.metrics.inferenceTime;
+            Glean.firefoxAiRuntime.runInferenceSuccess[
+              this.getGleanLabel()
+            ].accumulateSingleSample(totalTime);
             request.resolve(response);
           } else {
             request.reject(error);
@@ -906,6 +1332,7 @@ class MLEngine {
             data
           );
         }
+
         this.#requests.delete(requestId);
         break;
       }
@@ -949,7 +1376,7 @@ class MLEngine {
    * Discards the current port and closes the connection.
    */
   discardPort() {
-    if (this.#port) {
+    if (this.#port !== null) {
       this.#port.postMessage({ type: "EnginePort:Discard" });
       this.#port.close();
       this.#port = null;
@@ -959,19 +1386,20 @@ class MLEngine {
   /**
    * Terminates the engine.
    *
-   * @param {boolean} shutdown - Flag indicating whether to shutdown the engine.
-   * @param {boolean} replacement - Flag indicating whether the engine is being replaced.
+   * @param {boolean} [shutdown] - Flag indicating whether to shutdown the engine.
+   * @param {boolean} [replacement] - Flag indicating whether the engine is being replaced.
    * @returns {Promise<void>} A promise that resolves once the engine is terminated.
    */
   async terminate(shutdown, replacement) {
-    if (this.#port) {
+    if (this.#port !== null) {
+      lazy.console.debug(`Terminating engine ${this.engineId}`);
       this.#port.postMessage({
         type: "EnginePort:Terminate",
         shutdown,
         replacement,
       });
+      await this.#waitForStatus("closed");
     }
-    await this.#waitForStatus("closed");
   }
 
   /**
@@ -1020,10 +1448,14 @@ class MLEngine {
     const resolvers = Promise.withResolvers();
     const requestId = this.#nextRequestId++;
     this.#requests.set(requestId, resolvers);
-
     let transferables = [];
     if (request.data instanceof ArrayBuffer) {
       transferables.push(request.data);
+    }
+
+    // If the port is null maybe the inference process has shut down
+    if (this.#port === null) {
+      throw new Error("Port does not exist");
     }
 
     this.#port.postMessage(
@@ -1045,6 +1477,8 @@ class MLEngine {
    * @returns {AsyncGenerator<Response, Response, unknown>} An async generator yielding chunks of generated responses.
    */
   runWithGenerator = async function* (request) {
+    lazy.console.debug(`runWithGenerator called for request ${request}`);
+
     // Create a promise to track when the engine has fully completed all runs
     const responseChunkResolvers = new ResponseOrChunkResolvers();
 
@@ -1065,6 +1499,11 @@ class MLEngine {
     const transferables = [];
     if (request.data instanceof ArrayBuffer) {
       transferables.push(request.data);
+    }
+
+    // If the port is null maybe the inference process has shut down
+    if (this.#port === null) {
+      throw new Error("The port is null");
     }
 
     // Send the request to the engine via postMessage with optional transferables
@@ -1091,8 +1530,27 @@ class MLEngine {
 
       // If there was no timeout we can yield the chunk and move to the next
       if (!chunk.timeout) {
-        yield { text: chunk.metadata.text };
+        lazy.console.debug(
+          `Chunk received ${JSON.stringify(chunk.metadata, (_, v) =>
+            typeof v === "bigint" ? v.toString() : v
+          )}`
+        );
+        yield {
+          text: chunk.metadata.text,
+          tokens: chunk.metadata.tokens,
+          isPrompt: chunk.metadata.isPrompt,
+        };
         chunkPromise = responseChunkResolvers.getAndAdvanceChunkPromise();
+      } else if (this.#port === null) {
+        // in case of a timeout check if the inference process is still alive
+        lazy.console.error("The port was closed.");
+        if (this.engineStatus === "crashed") {
+          throw new Error(
+            "The inference process has crashed, the port is null. This was for the following request: " +
+              JSON.stringify(request)
+          );
+        }
+        break;
       }
 
       // Warn if the engine completed before receiving all chunks

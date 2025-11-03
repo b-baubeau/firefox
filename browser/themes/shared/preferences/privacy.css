@@ -41,6 +41,14 @@
   list-style-image: url(chrome://browser/skin/notification-icons/camera.svg);
 }
 
+.localhost-icon {
+  list-style-image: url(chrome://browser/skin/notification-icons/local-host.svg);
+}
+
+.local-network-icon {
+  list-style-image: url(chrome://browser/skin/notification-icons/local-network.svg);
+}
+
 .microphone-icon {
   list-style-image: url(chrome://browser/skin/notification-icons/microphone.svg);
 }
@@ -269,6 +277,11 @@
   margin-inline-end: 6px;
 }
 
+.content-blocking-exceptions {
+  border-top: 1px solid var(--border-color);
+  padding-top: 18px;
+}
+
 #blockCookiesMenu {
   width: 450px;
 }
@@ -277,10 +290,6 @@
 #trackingProtectionMenu,
 #fingerprintingProtectionMenu {
   margin: 0;
-}
-
-#changeBlockListLink {
-  margin-inline-start: 56px;
 }
 
 #telemetry-container {
@@ -322,21 +331,18 @@
 
 /* Address bar */
 
-.firefoxSuggestOptionBox {
+#firefoxSuggestDataCollectionPrivacyToggle {
   /* With this value we're trying to keep the apparent vertical space between
      option boxes the same as the apparent vertical space between the labels of
-     the checkboxes above the Firefox Suggest subsection. */
+     the checkboxes above this toggle. */
   margin-block-start: 18px;
 }
 
-#firefoxSuggestInfoBox {
-  margin-block-start: 16px;
-}
-
 #openSearchEnginePreferences {
-  margin-block-start: .5em;
+  margin-block-start: 0.5em;
 }
 
+#firefoxSuggestDataCollectionSearchToggle,
 #dismissedSuggestions,
 #openSearchEnginePreferences.extraMargin {
   margin-block-start: 2em;

@@ -2016,12 +2016,6 @@ FullParseHandler::ModuleNodeResult Parser<FullParseHandler, Unit>::moduleBody(
       ->value()
       ->setClosedOver();
 
-  if (options().deoptimizeModuleGlobalVars) {
-    for (BindingIter bi = modulepc.varScope().bindings(pc_); bi; bi++) {
-      bi.setClosedOver();
-    }
-  }
-
   if (!CheckParseTree(this->fc_, alloc_, stmtList)) {
     return errorResult();
   }
@@ -2571,8 +2565,8 @@ bool GeneralParser<ParseHandler, Unit>::matchOrInsertSemicolon(
 
 #ifdef ENABLE_EXPLICIT_RESOURCE_MANAGEMENT
     if (options().explicitResourceManagement() &&
-        !this->pc_->isUsingSyntaxAllowed() &&
-        anyChars.currentToken().type == TokenKind::Using) {
+        anyChars.currentToken().type == TokenKind::Using &&
+        !this->pc_->isUsingSyntaxAllowed()) {
       error(JSMSG_USING_OUTSIDE_BLOCK_OR_MODULE);
       return false;
     }
@@ -3884,7 +3878,10 @@ bool Parser<FullParseHandler, Unit>::asmJS(ListNodeType list) {
     return true;
   }
 
-  pc_->functionBox()->useAsm = true;
+  // Mark this function as being in a "use asm" directive.
+  if (!pc_->functionBox()->setUseAsm()) {
+    return false;
+  }
 
   // Attempt to validate and compile this asm.js module. On success, the
   // tokenStream has been advanced to the closing }. On failure, the
@@ -5003,23 +5000,17 @@ GeneralParser<ParseHandler, Unit>::moduleExportName() {
 
 template <class ParseHandler, typename Unit>
 bool GeneralParser<ParseHandler, Unit>::withClause(ListNodeType attributesSet) {
-  MOZ_ASSERT(anyChars.isCurrentTokenType(TokenKind::Assert) ||
-             anyChars.isCurrentTokenType(TokenKind::With));
-
-  if (!options().importAttributes()) {
-    error(JSMSG_IMPORT_ASSERTIONS_NOT_SUPPORTED);
-    return false;
-  }
+  MOZ_ASSERT(anyChars.isCurrentTokenType(TokenKind::With));
 
   if (!abortIfSyntaxParser()) {
     return false;
   }
 
-  if (!mustMatchToken(TokenKind::LeftCurly, JSMSG_CURLY_AFTER_ASSERT)) {
+  if (!mustMatchToken(TokenKind::LeftCurly, JSMSG_CURLY_AFTER_WITH)) {
     return false;
   }
 
-  // Handle the form |... assert {}|
+  // Handle the form |... with {}|
   TokenKind token;
   if (!tokenStream.getToken(&token)) {
     return false;
@@ -5039,7 +5030,7 @@ bool GeneralParser<ParseHandler, Unit>::withClause(ListNodeType attributesSet) {
     } else if (token == TokenKind::String) {
       keyName = anyChars.currentToken().atom();
     } else {
-      error(JSMSG_ASSERT_KEY_EXPECTED);
+      error(JSMSG_ATTRIBUTE_KEY_EXPECTED);
       return false;
     }
 
@@ -5050,7 +5041,7 @@ bool GeneralParser<ParseHandler, Unit>::withClause(ListNodeType attributesSet) {
         ReportOutOfMemory(this->fc_);
         return false;
       }
-      error(JSMSG_DUPLICATE_ASSERT_KEY, str.get());
+      error(JSMSG_DUPLICATE_ATTRIBUTE_KEY, str.get());
       return false;
     }
     if (!usedAssertionKeys.add(p, keyName)) {
@@ -5061,10 +5052,10 @@ bool GeneralParser<ParseHandler, Unit>::withClause(ListNodeType attributesSet) {
     NameNodeType keyNode;
     MOZ_TRY_VAR_OR_RETURN(keyNode, newName(keyName), false);
 
-    if (!mustMatchToken(TokenKind::Colon, JSMSG_COLON_AFTER_ASSERT_KEY)) {
+    if (!mustMatchToken(TokenKind::Colon, JSMSG_COLON_AFTER_ATTRIBUTE_KEY)) {
       return false;
     }
-    if (!mustMatchToken(TokenKind::String, JSMSG_ASSERT_STRING_LITERAL)) {
+    if (!mustMatchToken(TokenKind::String, JSMSG_WITH_CLAUSE_STRING_LITERAL)) {
       return false;
     }
 
@@ -5342,24 +5333,8 @@ GeneralParser<ParseHandler, Unit>::importDeclaration() {
   NameNodeType moduleSpec;
   MOZ_TRY_VAR(moduleSpec, stringLiteral());
 
-  // The `assert` keyword has a [no LineTerminator here] production before it in
-  // the grammar -- `with` does not. We need to handle this distinction.
-  if (!tokenStream.peekTokenSameLine(&tt, TokenStream::SlashIsRegExp)) {
+  if (!tokenStream.peekToken(&tt, TokenStream::SlashIsRegExp)) {
     return errorResult();
-  }
-
-  // `with` may have an EOL prior, so peek the next token and replace
-  // EOL if the next token is `with`.
-  if (tt == TokenKind::Eol) {
-    // Doing a regular peek won't produce Eol, but the actual next token.
-    TokenKind peekedToken;
-    if (!tokenStream.peekToken(&peekedToken, TokenStream::SlashIsRegExp)) {
-      return errorResult();
-    }
-
-    if (peekedToken == TokenKind::With) {
-      tt = TokenKind::With;
-    }
   }
 
   ListNodeType importAttributeList;
@@ -5714,25 +5689,8 @@ GeneralParser<ParseHandler, Unit>::exportFrom(uint32_t begin, Node specList) {
   MOZ_TRY_VAR(moduleSpec, stringLiteral());
 
   TokenKind tt;
-
-  // The `assert` keyword has a [no LineTerminator here] production before it in
-  // the grammar -- `with` does not. We need to handle this distinction.
-  if (!tokenStream.peekTokenSameLine(&tt, TokenStream::SlashIsRegExp)) {
+  if (!tokenStream.peekToken(&tt, TokenStream::SlashIsRegExp)) {
     return errorResult();
-  }
-
-  // `with` may have an EOL prior, so peek the next token and replace
-  // EOL if the next token is `with`.
-  if (tt == TokenKind::Eol) {
-    // Doing a regular peek won't produce Eol, but the actual next token.
-    TokenKind peekedToken;
-    if (!tokenStream.peekToken(&peekedToken, TokenStream::SlashIsRegExp)) {
-      return errorResult();
-    }
-
-    if (peekedToken == TokenKind::With) {
-      tt = TokenKind::With;
-    }
   }
 
   uint32_t moduleSpecPos = pos().begin;
@@ -6597,9 +6555,36 @@ bool GeneralParser<ParseHandler, Unit>::forHeadStart(
       return false;
     }
 
-    if (nextTok == TokenKind::Of || !TokenKindIsPossibleIdentifier(nextTok)) {
+    if (!TokenKindIsPossibleIdentifier(nextTok)) {
       anyChars.ungetToken();  // we didnt find a valid case of using decl put
                               // back the token
+    } else if (nextTok == TokenKind::Of) {
+      // "for (using of" can be a prefix of the following:
+      //   * "for (using of = 0;;) { ... }"
+      //   * "for (using of [1, 2, 3]) { ... }"
+      //
+      // If the "of" token is followed by the assignment token, the loop is
+      // considered a C-style for-statement with a using declaration where
+      // "of" is an identifier.
+      // https://arai-a.github.io/ecma262-compare/?pr=3000&id=sec-for-statement&secAll=true
+      //
+      // If the "of" token is followed by anything else, this is a for-of
+      // statement with the "using" being an identifier", and the token after
+      // the "of" token being the first token of the iterated expression (thus
+      // SlashIsRegExp is used as the modifier).
+      // https://arai-a.github.io/ecma262-compare/?pr=3000&id=sec-for-in-and-for-of-statements&secAll=true
+      tokenStream.consumeKnownToken(nextTok);
+      TokenKind nextTokAssign;
+      if (!tokenStream.peekToken(&nextTokAssign, TokenStream::SlashIsRegExp)) {
+        return false;
+      }
+      if (nextTokAssign == TokenKind::Assign) {
+        parsingLexicalDeclaration = true;
+        anyChars.ungetToken();  // put back the assignment token
+      } else {
+        anyChars.ungetToken();  // put back the token after the "of" token
+        anyChars.ungetToken();  // put back the of token
+      }
     } else {
       parsingLexicalDeclaration = true;
     }
@@ -12163,15 +12148,6 @@ GeneralParser<ParseHandler, Unit>::propertyOrMethodName(
   if (tt == TokenKind::LeftParen) {
     anyChars.ungetToken();
 
-#ifdef ENABLE_RECORD_TUPLE
-    if (propertyNameContext == PropertyNameInRecord) {
-      // Record & Tuple proposal, section 7.1.1:
-      // RecordPropertyDefinition doesn't cover methods
-      error(JSMSG_BAD_PROP_ID);
-      return errorResult();
-    }
-#endif
-
 #ifdef ENABLE_DECORATORS
     if (hasAccessor) {
       error(JSMSG_BAD_PROP_ID);
@@ -12490,192 +12466,6 @@ GeneralParser<ParseHandler, Unit>::objectLiteral(YieldHandling yieldHandling,
   return literal;
 }
 
-#ifdef ENABLE_RECORD_TUPLE
-template <class ParseHandler, typename Unit>
-typename ParseHandler::ListNodeResult
-GeneralParser<ParseHandler, Unit>::recordLiteral(YieldHandling yieldHandling) {
-  MOZ_ASSERT(anyChars.isCurrentTokenType(TokenKind::HashCurly));
-
-  uint32_t openedPos = pos().begin;
-
-  ListNodeType literal;
-  MOZ_TRY_VAR(literal, handler_.newRecordLiteral(pos().begin));
-
-  TaggedParserAtomIndex propAtom;
-  for (;;) {
-    TokenKind tt;
-    if (!tokenStream.peekToken(&tt)) {
-      return errorResult();
-    }
-    if (tt == TokenKind::RightCurly) {
-      break;
-    }
-
-    if (tt == TokenKind::TripleDot) {
-      tokenStream.consumeKnownToken(TokenKind::TripleDot);
-      uint32_t begin = pos().begin;
-
-      TokenPos innerPos;
-      if (!tokenStream.peekTokenPos(&innerPos, TokenStream::SlashIsRegExp)) {
-        return errorResult();
-      }
-
-      Node inner;
-      MOZ_TRY_VAR(inner,
-                  assignExpr(InAllowed, yieldHandling, TripledotProhibited));
-
-      if (!handler_.addSpreadProperty(literal, begin, inner)) {
-        return errorResult();
-      }
-    } else {
-      TokenPos namePos = anyChars.nextToken().pos;
-
-      PropertyType propType;
-      Node propName;
-      MOZ_TRY_VAR(propName,
-                  propertyOrMethodName(yieldHandling, PropertyNameInRecord,
-                                       /* maybeDecl */ Nothing(), literal,
-                                       &propType, &propAtom));
-
-      if (propType == PropertyType::Normal) {
-        TokenPos exprPos;
-        if (!tokenStream.peekTokenPos(&exprPos, TokenStream::SlashIsRegExp)) {
-          return errorResult();
-        }
-
-        Node propExpr;
-        MOZ_TRY_VAR(propExpr,
-                    assignExpr(InAllowed, yieldHandling, TripledotProhibited));
-
-        if (propAtom == TaggedParserAtomIndex::WellKnown::proto_()) {
-          errorAt(namePos.begin, JSMSG_RECORD_NO_PROTO);
-          return errorResult();
-        }
-
-        BinaryNodeType propDef;
-        MOZ_TRY_VAR(propDef,
-                    handler_.newPropertyDefinition(propName, propExpr));
-
-        handler_.addPropertyDefinition(literal, propDef);
-      } else if (propType == PropertyType::Shorthand) {
-        /*
-         * Support |var o = #{x, y}| as initializer shorthand for
-         * |var o = #{x: x, y: y}|.
-         */
-        TaggedParserAtomIndex name = identifierReference(yieldHandling);
-        if (!name) {
-          return errorResult();
-        }
-
-        NameNodeType nameExpr;
-        MOZ_TRY_VAR(nameExpr, identifierReference(name));
-
-        if (!handler_.addShorthand(literal, handler_.asNameNode(propName),
-                                   nameExpr)) {
-          return errorResult();
-        }
-      } else {
-        error(JSMSG_BAD_PROP_ID);
-        return errorResult();
-      }
-    }
-
-    bool matched;
-    if (!tokenStream.matchToken(&matched, TokenKind::Comma,
-                                TokenStream::SlashIsInvalid)) {
-      return errorResult();
-    }
-    if (!matched) {
-      break;
-    }
-  }
-
-  if (!mustMatchToken(
-          TokenKind::RightCurly, [this, openedPos](TokenKind actual) {
-            this->reportMissingClosing(JSMSG_CURLY_AFTER_LIST,
-                                       JSMSG_CURLY_OPENED, openedPos);
-          })) {
-    return errorResult();
-  }
-
-  handler_.setEndPosition(literal, pos().end);
-  return literal;
-}
-
-template <class ParseHandler, typename Unit>
-typename ParseHandler::ListNodeResult
-GeneralParser<ParseHandler, Unit>::tupleLiteral(YieldHandling yieldHandling) {
-  MOZ_ASSERT(anyChars.isCurrentTokenType(TokenKind::HashBracket));
-
-  uint32_t begin = pos().begin;
-  ListNodeType literal;
-  MOZ_TRY_VAR(literal, handler_.newTupleLiteral(begin));
-
-  for (uint32_t index = 0;; index++) {
-    if (index >= NativeObject::MAX_DENSE_ELEMENTS_COUNT) {
-      error(JSMSG_ARRAY_INIT_TOO_BIG);
-      return errorResult();
-    }
-
-    TokenKind tt;
-    if (!tokenStream.peekToken(&tt, TokenStream::SlashIsRegExp)) {
-      return errorResult();
-    }
-    if (tt == TokenKind::RightBracket) {
-      break;
-    }
-
-    if (tt == TokenKind::TripleDot) {
-      tokenStream.consumeKnownToken(TokenKind::TripleDot,
-                                    TokenStream::SlashIsRegExp);
-      uint32_t begin = pos().begin;
-
-      TokenPos innerPos;
-      if (!tokenStream.peekTokenPos(&innerPos, TokenStream::SlashIsRegExp)) {
-        return errorResult();
-      }
-
-      Node inner;
-      MOZ_TRY_VAR(inner,
-                  assignExpr(InAllowed, yieldHandling, TripledotProhibited));
-
-      if (!handler_.addSpreadElement(literal, begin, inner)) {
-        return errorResult();
-      }
-    } else {
-      TokenPos elementPos;
-      if (!tokenStream.peekTokenPos(&elementPos, TokenStream::SlashIsRegExp)) {
-        return errorResult();
-      }
-
-      Node element;
-      MOZ_TRY_VAR(element,
-                  assignExpr(InAllowed, yieldHandling, TripledotProhibited));
-      handler_.addArrayElement(literal, element);
-    }
-
-    bool matched;
-    if (!tokenStream.matchToken(&matched, TokenKind::Comma,
-                                TokenStream::SlashIsRegExp)) {
-      return errorResult();
-    }
-    if (!matched) {
-      break;
-    }
-  }
-
-  if (!mustMatchToken(TokenKind::RightBracket, [this, begin](TokenKind actual) {
-        this->reportMissingClosing(JSMSG_BRACKET_AFTER_LIST,
-                                   JSMSG_BRACKET_OPENED, begin);
-      })) {
-    return errorResult();
-  }
-
-  handler_.setEndPosition(literal, pos().end);
-  return literal;
-}
-#endif
-
 template <class ParseHandler, typename Unit>
 typename ParseHandler::FunctionNodeResult
 GeneralParser<ParseHandler, Unit>::methodDefinition(
@@ -12823,30 +12613,25 @@ GeneralParser<ParseHandler, Unit>::importExpr(YieldHandling yieldHandling,
     }
 
     Node optionalArg;
-    if (options().importAttributes()) {
-      if (next == TokenKind::Comma) {
-        tokenStream.consumeKnownToken(TokenKind::Comma,
-                                      TokenStream::SlashIsRegExp);
+    if (next == TokenKind::Comma) {
+      tokenStream.consumeKnownToken(TokenKind::Comma,
+                                    TokenStream::SlashIsRegExp);
+
+      if (!tokenStream.peekToken(&next, TokenStream::SlashIsRegExp)) {
+        return errorResult();
+      }
+
+      if (next != TokenKind::RightParen) {
+        MOZ_TRY_VAR(optionalArg,
+                    assignExpr(InAllowed, yieldHandling, TripledotProhibited));
 
         if (!tokenStream.peekToken(&next, TokenStream::SlashIsRegExp)) {
           return errorResult();
         }
 
-        if (next != TokenKind::RightParen) {
-          MOZ_TRY_VAR(optionalArg, assignExpr(InAllowed, yieldHandling,
-                                              TripledotProhibited));
-
-          if (!tokenStream.peekToken(&next, TokenStream::SlashIsRegExp)) {
-            return errorResult();
-          }
-
-          if (next == TokenKind::Comma) {
-            tokenStream.consumeKnownToken(TokenKind::Comma,
-                                          TokenStream::SlashIsRegExp);
-          }
-        } else {
-          MOZ_TRY_VAR(optionalArg,
-                      handler_.newPosHolder(TokenPos(pos().end, pos().end)));
+        if (next == TokenKind::Comma) {
+          tokenStream.consumeKnownToken(TokenKind::Comma,
+                                        TokenStream::SlashIsRegExp);
         }
       } else {
         MOZ_TRY_VAR(optionalArg,
@@ -12895,14 +12680,6 @@ GeneralParser<ParseHandler, Unit>::primaryExpr(
 
     case TokenKind::LeftCurly:
       return objectLiteral(yieldHandling, possibleError);
-
-#ifdef ENABLE_RECORD_TUPLE
-    case TokenKind::HashCurly:
-      return recordLiteral(yieldHandling);
-
-    case TokenKind::HashBracket:
-      return tupleLiteral(yieldHandling);
-#endif
 
 #ifdef ENABLE_DECORATORS
     case TokenKind::At:

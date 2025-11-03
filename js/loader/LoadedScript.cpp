@@ -6,7 +6,9 @@
 
 #include "LoadedScript.h"
 
+#include "mozilla/AlreadyAddRefed.h"  // already_AddRefed
 #include "mozilla/HoldDropJSObjects.h"
+#include "mozilla/RefPtr.h"     // RefPtr, mozilla::MakeRefPtr
 #include "mozilla/UniquePtr.h"  // mozilla::UniquePtr
 
 #include "mozilla/dom/ScriptLoadContext.h"  // ScriptLoadContext
@@ -26,16 +28,7 @@ NS_INTERFACE_MAP_BEGIN_CYCLE_COLLECTION(LoadedScript)
   NS_INTERFACE_MAP_ENTRY(nsISupports)
 NS_INTERFACE_MAP_END
 
-NS_IMPL_CYCLE_COLLECTION_CLASS(LoadedScript)
-
-NS_IMPL_CYCLE_COLLECTION_UNLINK_BEGIN(LoadedScript)
-  NS_IMPL_CYCLE_COLLECTION_UNLINK(mFetchOptions)
-  NS_IMPL_CYCLE_COLLECTION_UNLINK(mBaseURL)
-NS_IMPL_CYCLE_COLLECTION_UNLINK_END
-
-NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN(LoadedScript)
-  NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mFetchOptions)
-NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
+NS_IMPL_CYCLE_COLLECTION(LoadedScript, mFetchOptions, mURI, mBaseURL)
 
 NS_IMPL_CYCLE_COLLECTING_ADDREF(LoadedScript)
 NS_IMPL_CYCLE_COLLECTING_RELEASE(LoadedScript)
@@ -43,15 +36,35 @@ NS_IMPL_CYCLE_COLLECTING_RELEASE(LoadedScript)
 LoadedScript::LoadedScript(ScriptKind aKind,
                            mozilla::dom::ReferrerPolicy aReferrerPolicy,
                            ScriptFetchOptions* aFetchOptions, nsIURI* aURI)
-    : mKind(aKind),
+    : mDataType(DataType::eUnknown),
+      mKind(aKind),
       mReferrerPolicy(aReferrerPolicy),
+      mBytecodeOffset(0),
       mFetchOptions(aFetchOptions),
       mURI(aURI),
-      mDataType(DataType::eUnknown),
-      mReceivedScriptTextLength(0),
-      mBytecodeOffset(0) {
+      mReceivedScriptTextLength(0) {
   MOZ_ASSERT(mFetchOptions);
   MOZ_ASSERT(mURI);
+}
+
+LoadedScript::LoadedScript(const LoadedScript& aOther)
+    : mDataType(DataType::eStencil),
+      mKind(aOther.mKind),
+      mReferrerPolicy(aOther.mReferrerPolicy),
+      mBytecodeOffset(0),
+      mFetchOptions(aOther.mFetchOptions),
+      mURI(aOther.mURI),
+      mBaseURL(aOther.mBaseURL),
+      mReceivedScriptTextLength(0),
+      mStencil(aOther.mStencil) {
+  MOZ_ASSERT(mFetchOptions);
+  MOZ_ASSERT(mURI);
+  // NOTE: This is only for the stencil case.
+  //       The script text and the bytecode are not reflected.
+  MOZ_DIAGNOSTIC_ASSERT(aOther.mDataType == DataType::eStencil);
+  MOZ_DIAGNOSTIC_ASSERT(mStencil);
+  MOZ_ASSERT(!mScriptData);
+  MOZ_ASSERT(mScriptBytecode.empty());
 }
 
 LoadedScript::~LoadedScript() {
@@ -118,8 +131,8 @@ void LoadedScript::AssociateWithScript(JSScript* aScript) {
   // increment our reference count by calling HostAddRefTopLevelScript(). This
   // is decremented by HostReleaseTopLevelScript() below when the JSScript dies.
 
-  MOZ_ASSERT(JS::GetScriptPrivate(aScript).isUndefined());
-  JS::SetScriptPrivate(aScript, JS::PrivateValue(this));
+  MOZ_ASSERT(GetScriptPrivate(aScript).isUndefined());
+  SetScriptPrivate(aScript, PrivateValue(this));
 }
 
 nsresult LoadedScript::GetScriptSource(JSContext* aCx,
@@ -134,8 +147,7 @@ nsresult LoadedScript::GetScriptSource(JSContext* aCx,
     scriptLoadContext->GetInlineScriptText(inlineData);
 
     size_t nbytes = inlineData.Length() * sizeof(char16_t);
-    JS::UniqueTwoByteChars chars(
-        static_cast<char16_t*>(JS_malloc(aCx, nbytes)));
+    UniqueTwoByteChars chars(static_cast<char16_t*>(JS_malloc(aCx, nbytes)));
     if (!chars) {
       return NS_ERROR_OUT_OF_MEMORY;
     }
@@ -153,7 +165,7 @@ nsresult LoadedScript::GetScriptSource(JSContext* aCx,
 
   size_t length = ScriptTextLength();
   if (IsUTF16Text()) {
-    JS::UniqueTwoByteChars chars;
+    UniqueTwoByteChars chars;
     chars.reset(ScriptText<char16_t>().extractOrCopyRawBuffer());
     if (!chars) {
       JS_ReportOutOfMemory(aCx);
@@ -170,7 +182,7 @@ nsresult LoadedScript::GetScriptSource(JSContext* aCx,
   }
 
   MOZ_ASSERT(IsUTF8Text());
-  mozilla::UniquePtr<Utf8Unit[], JS::FreePolicy> chars;
+  mozilla::UniquePtr<Utf8Unit[], FreePolicy> chars;
   chars.reset(ScriptText<Utf8Unit>().extractOrCopyRawBuffer());
   if (!chars) {
     JS_ReportOutOfMemory(aCx);
@@ -187,16 +199,16 @@ nsresult LoadedScript::GetScriptSource(JSContext* aCx,
 }
 
 inline void CheckModuleScriptPrivate(LoadedScript* script,
-                                     const JS::Value& aPrivate) {
+                                     const Value& aPrivate) {
 #ifdef DEBUG
   if (script->IsModuleScript()) {
     JSObject* module = script->AsModuleScript()->mModuleRecord.unbarrieredGet();
-    MOZ_ASSERT_IF(module, JS::GetModulePrivate(module) == aPrivate);
+    MOZ_ASSERT_IF(module, GetModulePrivate(module) == aPrivate);
   }
 #endif
 }
 
-void HostAddRefTopLevelScript(const JS::Value& aPrivate) {
+void HostAddRefTopLevelScript(const Value& aPrivate) {
   // Increment the reference count of a LoadedScript object that is now pointed
   // to by a JSScript. The reference count is decremented by
   // HostReleaseTopLevelScript() below.
@@ -206,7 +218,7 @@ void HostAddRefTopLevelScript(const JS::Value& aPrivate) {
   script->AddRef();
 }
 
-void HostReleaseTopLevelScript(const JS::Value& aPrivate) {
+void HostReleaseTopLevelScript(const Value& aPrivate) {
   // Decrement the reference count of a LoadedScript object that was pointed to
   // by a JSScript. The reference count was originally incremented by
   // HostAddRefTopLevelScript() above.
@@ -262,17 +274,38 @@ NS_IMPL_CYCLE_COLLECTION_TRACE_END
 
 ModuleScript::ModuleScript(mozilla::dom::ReferrerPolicy aReferrerPolicy,
                            ScriptFetchOptions* aFetchOptions, nsIURI* aURI)
-    : LoadedScript(ScriptKind::eModule, aReferrerPolicy, aFetchOptions, aURI),
-      mHadImportMap(false),
-      mDebuggerDataInitialized(false) {
+    : LoadedScript(ScriptKind::eModule, aReferrerPolicy, aFetchOptions, aURI) {
   MOZ_ASSERT(!ModuleRecord());
   MOZ_ASSERT(!HasParseError());
   MOZ_ASSERT(!HasErrorToRethrow());
 }
 
+ModuleScript::ModuleScript(const LoadedScript& aOther) : LoadedScript(aOther) {
+  MOZ_ASSERT(!ModuleRecord());
+  MOZ_ASSERT(!HasParseError());
+  MOZ_ASSERT(!HasErrorToRethrow());
+}
+
+/* static */
+already_AddRefed<ModuleScript> ModuleScript::FromCache(
+    const LoadedScript& aScript) {
+  MOZ_DIAGNOSTIC_ASSERT(aScript.IsModuleScript());
+  MOZ_DIAGNOSTIC_ASSERT(aScript.IsStencil());
+
+  return mozilla::MakeRefPtr<ModuleScript>(aScript).forget();
+}
+
+already_AddRefed<LoadedScript> ModuleScript::ToCache() {
+  MOZ_DIAGNOSTIC_ASSERT(IsStencil());
+  MOZ_DIAGNOSTIC_ASSERT(!HasParseError());
+  MOZ_DIAGNOSTIC_ASSERT(!HasErrorToRethrow());
+
+  return mozilla::MakeRefPtr<LoadedScript>(*this).forget();
+}
+
 void ModuleScript::Shutdown() {
   if (mModuleRecord) {
-    JS::ClearModuleEnvironment(mModuleRecord);
+    ClearModuleEnvironment(mModuleRecord);
   }
 
   UnlinkModuleRecord();
@@ -288,9 +321,9 @@ void ModuleScript::UnlinkModuleRecord() {
     // writing undefined into the module private, so it won't create any
     // black-gray edges.
     JSObject* module = mModuleRecord.unbarrieredGet();
-    if (JS::IsCyclicModule(module)) {
-      MOZ_ASSERT(JS::GetModulePrivate(module).toPrivate() == this);
-      JS::ClearModulePrivate(module);
+    if (IsCyclicModule(module)) {
+      MOZ_ASSERT(GetModulePrivate(module).toPrivate() == this);
+      ClearModulePrivate(module);
     }
     mModuleRecord = nullptr;
   }
@@ -301,26 +334,26 @@ ModuleScript::~ModuleScript() {
   UnlinkModuleRecord();
 }
 
-void ModuleScript::SetModuleRecord(JS::Handle<JSObject*> aModuleRecord) {
+void ModuleScript::SetModuleRecord(Handle<JSObject*> aModuleRecord) {
   MOZ_ASSERT(!mModuleRecord);
   MOZ_ASSERT_IF(IsModuleScript(), !AsModuleScript()->HasParseError());
   MOZ_ASSERT_IF(IsModuleScript(), !AsModuleScript()->HasErrorToRethrow());
 
   mModuleRecord = aModuleRecord;
 
-  if (JS::IsCyclicModule(mModuleRecord)) {
+  if (IsCyclicModule(mModuleRecord)) {
     // Make module's host defined field point to this object. The JS engine will
     // increment our reference count by calling HostAddRefTopLevelScript(). This
     // is decremented when the field is cleared in UnlinkModuleRecord() above or
     // when the module record dies.
-    MOZ_ASSERT(JS::GetModulePrivate(mModuleRecord).isUndefined());
-    JS::SetModulePrivate(mModuleRecord, JS::PrivateValue(this));
+    MOZ_ASSERT(GetModulePrivate(mModuleRecord).isUndefined());
+    SetModulePrivate(mModuleRecord, PrivateValue(this));
   }
 
   mozilla::HoldJSObjects(this);
 }
 
-void ModuleScript::SetParseError(const JS::Value& aError) {
+void ModuleScript::SetParseError(const Value& aError) {
   MOZ_ASSERT(!aError.isUndefined());
   MOZ_ASSERT(!HasParseError());
   MOZ_ASSERT(!HasErrorToRethrow());
@@ -330,7 +363,7 @@ void ModuleScript::SetParseError(const JS::Value& aError) {
   mozilla::HoldJSObjects(this);
 }
 
-void ModuleScript::SetErrorToRethrow(const JS::Value& aError) {
+void ModuleScript::SetErrorToRethrow(const Value& aError) {
   MOZ_ASSERT(!aError.isUndefined());
 
   // This is only called after SetModuleRecord() or SetParseError() so we don't
@@ -342,12 +375,5 @@ void ModuleScript::SetErrorToRethrow(const JS::Value& aError) {
 
 void ModuleScript::SetForPreload(bool aValue) { mForPreload = aValue; }
 void ModuleScript::SetHadImportMap(bool aValue) { mHadImportMap = aValue; }
-
-void ModuleScript::SetDebuggerDataInitialized() {
-  MOZ_ASSERT(ModuleRecord());
-  MOZ_ASSERT(!mDebuggerDataInitialized);
-
-  mDebuggerDataInitialized = true;
-}
 
 }  // namespace JS::loader

@@ -113,7 +113,7 @@ function TargetMixin(parentClass) {
     }
 
     get targetType() {
-      return this._targetType;
+      return this.targetForm.targetType;
     }
 
     get isTopLevel() {
@@ -125,10 +125,6 @@ function TargetMixin(parentClass) {
       }
 
       return this.targetForm.isTopLevelTarget;
-    }
-
-    setTargetType(type) {
-      this._targetType = type;
     }
 
     setIsTopLevel(isTopLevel) {
@@ -288,10 +284,12 @@ function TargetMixin(parentClass) {
         if (this._title) {
           return this._title;
         }
-        return URL.canParse(this._url)
-          ? new URL(this._url).pathname
-          : // If document URL can't be parsed, fallback to the raw URL.
-            this._url;
+        const parsedURL = URL.parse(this._url);
+        if (parsedURL) {
+          return parsedURL.pathname;
+        }
+        // If document URL can't be parsed, fallback to the raw URL.
+        return this._url;
       }
 
       if (this.isContentProcess) {

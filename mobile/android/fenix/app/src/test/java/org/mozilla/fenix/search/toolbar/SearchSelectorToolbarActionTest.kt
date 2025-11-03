@@ -4,13 +4,13 @@
 
 package org.mozilla.fenix.search.toolbar
 
-import android.graphics.Bitmap
 import android.graphics.Bitmap.Config.ARGB_8888
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import androidx.core.graphics.applyCanvas
+import androidx.core.graphics.createBitmap
 import com.google.android.material.card.MaterialCardView
 import io.mockk.MockKAnnotations
 import io.mockk.every
@@ -38,16 +38,15 @@ import org.mozilla.fenix.browser.browsingmode.BrowsingMode
 import org.mozilla.fenix.components.metrics.MetricsUtils
 import org.mozilla.fenix.ext.settings
 import org.mozilla.fenix.helpers.FenixGleanTestRule
-import org.mozilla.fenix.helpers.FenixRobolectricTestRunner
 import org.mozilla.fenix.search.SearchDialogFragmentStore
-import org.mozilla.fenix.search.SearchEngineSource
 import org.mozilla.fenix.search.SearchFragmentAction.SearchDefaultEngineSelected
 import org.mozilla.fenix.search.SearchFragmentAction.SearchHistoryEngineSelected
-import org.mozilla.fenix.search.SearchFragmentState
+import org.mozilla.fenix.search.fixtures.EMPTY_SEARCH_FRAGMENT_STATE
 import org.mozilla.fenix.utils.Settings
+import org.robolectric.RobolectricTestRunner
 import java.util.UUID
 
-@RunWith(FenixRobolectricTestRunner::class)
+@RunWith(RobolectricTestRunner::class)
 class SearchSelectorToolbarActionTest {
 
     private lateinit var store: SearchDialogFragmentStore
@@ -251,10 +250,10 @@ class SearchSelectorToolbarActionTest {
 
     @Test
     fun `GIVEN a search engine WHEN asking for a scaled icon THEN return a drawable with a fixed size`() {
-        val originalIcon = Bitmap.createBitmap(100, 100, ARGB_8888).applyCanvas {
+        val originalIcon = createBitmap(100, 100, ARGB_8888).applyCanvas {
             drawColor(Color.RED)
         }
-        val expectedScaledIcon = Bitmap.createBitmap(
+        val expectedScaledIcon = createBitmap(
             testContext.resources.getDimensionPixelSize(R.dimen.preference_icon_drawable_size),
             testContext.resources.getDimensionPixelSize(R.dimen.preference_icon_drawable_size),
             ARGB_8888,
@@ -272,29 +271,16 @@ class SearchSelectorToolbarActionTest {
     }
 }
 
-private val testSearchFragmentState = SearchFragmentState(
+private val testSearchFragmentState = EMPTY_SEARCH_FRAGMENT_STATE.copy(
     query = "https://example.com",
     url = "https://example.com",
     searchTerms = "search terms",
-    searchEngineSource = SearchEngineSource.None,
-    defaultEngine = null,
     showSearchTermHistory = true,
-    showSearchSuggestions = false,
-    showSearchShortcutsSetting = false,
-    showSearchSuggestionsHint = false,
-    showSearchShortcuts = false,
-    areShortcutsAvailable = false,
-    showClipboardSuggestions = false,
     showHistorySuggestionsForCurrentEngine = true,
-    showAllHistorySuggestions = false,
-    showBookmarksSuggestionsForCurrentEngine = false,
-    showAllBookmarkSuggestions = false,
-    showSyncedTabsSuggestionsForCurrentEngine = false,
-    showAllSyncedTabsSuggestions = false,
-    showSessionSuggestionsForCurrentEngine = false,
     showAllSessionSuggestions = true,
     showSponsoredSuggestions = true,
     showNonSponsoredSuggestions = true,
+    showQrButton = true,
     tabId = "tabId",
     pastedText = "",
     searchAccessPoint = MetricsUtils.Source.SHORTCUT,

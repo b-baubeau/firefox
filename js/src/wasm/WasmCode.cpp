@@ -64,6 +64,7 @@ size_t LinkData::SymbolicLinkArray::sizeOfExcludingThis(
 }
 
 static uint32_t RoundupExecutableCodePageSize(uint32_t codeLength) {
+  static_assert(MaxCodeBytesPerProcess <= INT32_MAX, "rounding won't overflow");
   // AllocateExecutableMemory() requires a multiple of ExecutableCodePageSize.
   return RoundUp(codeLength, ExecutableCodePageSize);
 }
@@ -75,12 +76,9 @@ UniqueCodeBytes wasm::AllocateCodeBytes(
     return nullptr;
   }
 
-  static_assert(MaxCodeBytesPerProcess <= INT32_MAX, "rounding won't overflow");
-  uint32_t roundedCodeLength = RoundupExecutableCodePageSize(codeLength);
-
-  void* p =
-      AllocateExecutableMemory(roundedCodeLength, ProtectionSetting::Writable,
-                               MemCheckKind::MakeUndefined);
+  MOZ_RELEASE_ASSERT(codeLength == RoundupExecutableCodePageSize(codeLength));
+  void* p = AllocateExecutableMemory(codeLength, ProtectionSetting::Writable,
+                                     MemCheckKind::MakeUndefined);
 
   // If the allocation failed and the embedding gives us a last-ditch attempt
   // to purge all memory (which, in gecko, does a purging GC/CC/GC), do that
@@ -88,8 +86,7 @@ UniqueCodeBytes wasm::AllocateCodeBytes(
   if (!p && allowLastDitchGC) {
     if (OnLargeAllocationFailure) {
       OnLargeAllocationFailure();
-      p = AllocateExecutableMemory(roundedCodeLength,
-                                   ProtectionSetting::Writable,
+      p = AllocateExecutableMemory(codeLength, ProtectionSetting::Writable,
                                    MemCheckKind::MakeUndefined);
     }
   }
@@ -102,13 +99,9 @@ UniqueCodeBytes wasm::AllocateCodeBytes(
   // ensure it's not nested (OnLargeAllocationFailure can trigger GC).
   writable.emplace();
 
-  // Zero the padding.
-  memset(((uint8_t*)p) + codeLength, 0, roundedCodeLength - codeLength);
-
   // We account for the bytes allocated in WasmModuleObject::create, where we
   // have the necessary JSContext.
-
-  return UniqueCodeBytes((uint8_t*)p, FreeCode(roundedCodeLength));
+  return UniqueCodeBytes((uint8_t*)p, FreeCode(codeLength));
 }
 
 void FreeCode::operator()(uint8_t* bytes) {
@@ -143,7 +136,7 @@ bool wasm::StaticallyLink(jit::AutoMarkJitCodeWritableForThread& writable,
     const CodeBlock& bestBlock = maybeCode->funcCodeBlock(far.targetFuncIndex);
     uint32_t stubRangeIndex = bestBlock.funcToCodeRange[far.targetFuncIndex];
     const CodeRange& stubRange = bestBlock.codeRanges[stubRangeIndex];
-    uint8_t* stubBase = bestBlock.segment->base();
+    uint8_t* stubBase = bestBlock.base();
     MacroAssembler::patchFarJump(base + far.jumpOffset,
                                  stubBase + stubRange.funcUncheckedCallEntry());
   }
@@ -193,94 +186,47 @@ void wasm::StaticallyUnlink(uint8_t* base, const LinkData& linkData) {
   }
 }
 
-static bool AppendToString(const char* str, UTF8Bytes* bytes) {
-  return bytes->append(str, strlen(str)) && bytes->append('\0');
-}
+CodeSource::CodeSource(jit::MacroAssembler& masm, const LinkData* linkData,
+                       const Code* code)
+    : masm_(&masm),
+      bytes_(nullptr),
+      length_(masm.bytesNeeded()),
+      linkData_(linkData),
+      code_(code) {}
 
-static void SendCodeRangesToProfiler(
-    const uint8_t* segmentBase, const CodeMetadata& codeMeta,
-    const CodeMetadataForAsmJS* codeMetaForAsmJS,
-    const CodeRangeVector& codeRanges) {
-  bool enabled = false;
-  enabled |= PerfEnabled();
-#ifdef MOZ_VTUNE
-  enabled |= vtune::IsProfilingActive();
-#endif
-  if (!enabled) {
-    return;
+CodeSource::CodeSource(const uint8_t* bytes, uint32_t length,
+                       const LinkData& linkData, const Code* code)
+    : masm_(nullptr),
+      bytes_(bytes),
+      length_(length),
+      linkData_(&linkData),
+      code_(code) {}
+
+bool CodeSource::copyAndLink(jit::AutoMarkJitCodeWritableForThread& writable,
+                             uint8_t* codeStart) const {
+  // Copy the machine code over
+  if (masm_) {
+    masm_->executableCopy(codeStart);
+  } else {
+    memcpy(codeStart, bytes_, length_);
   }
 
-  for (const CodeRange& codeRange : codeRanges) {
-    if (!codeRange.hasFuncIndex()) {
-      continue;
-    }
-
-    uintptr_t start = uintptr_t(segmentBase + codeRange.begin());
-    uintptr_t size = codeRange.end() - codeRange.begin();
-
-    UTF8Bytes name;
-    bool ok;
-    if (codeMetaForAsmJS) {
-      ok = codeMetaForAsmJS->getFuncNameForAsmJS(codeRange.funcIndex(), &name);
-    } else {
-      ok = codeMeta.getFuncNameForWasm(NameContext::Standalone,
-                                       codeRange.funcIndex(), &name);
-    }
-    if (!ok) {
-      return;
-    }
-
-    // Avoid "unused" warnings
-    (void)start;
-    (void)size;
-
-    if (PerfEnabled()) {
-      const char* file = codeMeta.scriptedCaller().filename.get();
-      if (codeRange.isFunction()) {
-        if (!name.append('\0')) {
-          return;
-        }
-        CollectPerfSpewerWasmFunctionMap(
-            start, size, file,
-            codeMeta.funcBytecodeOffset(codeRange.funcIndex()), name.begin());
-      } else if (codeRange.isInterpEntry()) {
-        if (!AppendToString(" slow entry", &name)) {
-          return;
-        }
-        CollectPerfSpewerWasmMap(start, size, file, name.begin());
-      } else if (codeRange.isJitEntry()) {
-        if (!AppendToString(" fast entry", &name)) {
-          return;
-        }
-        CollectPerfSpewerWasmMap(start, size, file, name.begin());
-      } else if (codeRange.isImportInterpExit()) {
-        if (!AppendToString(" slow exit", &name)) {
-          return;
-        }
-        CollectPerfSpewerWasmMap(start, size, file, name.begin());
-      } else if (codeRange.isImportJitExit()) {
-        if (!AppendToString(" fast exit", &name)) {
-          return;
-        }
-        CollectPerfSpewerWasmMap(start, size, file, name.begin());
-      } else {
-        MOZ_CRASH("unhandled perf hasFuncIndex type");
-      }
-    }
-#ifdef MOZ_VTUNE
-    if (!vtune::IsProfilingActive()) {
-      continue;
-    }
-    if (!codeRange.isFunction()) {
-      continue;
-    }
-    if (!name.append('\0')) {
-      return;
-    }
-    vtune::MarkWasm(vtune::GenerateUniqueMethodID(), name.begin(), (void*)start,
-                    size);
-#endif
+  // Use link data if we have it, or else fall back to basic linking using the
+  // MacroAssembler.
+  if (linkData_) {
+    return StaticallyLink(writable, codeStart, *linkData_, code_);
   }
+
+  // We must always have link data if we're coming from raw bytes.
+  MOZ_ASSERT(masm_);
+  // If we didn't provide link data, then we shouldn't have provided the code
+  // object.
+  MOZ_ASSERT(!code_);
+  PatchDebugSymbolicAccesses(codeStart, *masm_);
+  for (const CodeLabel& label : masm_->codeLabels()) {
+    Assembler::Bind(codeStart, label);
+  }
+  return true;
 }
 
 size_t CodeSegment::AllocationAlignment() {
@@ -313,130 +259,23 @@ void CodeSegment::claimSpace(size_t bytes, uint8_t** claimedBase) {
   lengthBytes_ += bytes;
 }
 
-bool CodeSegment::linkAndMakeExecutableSubRange(
-    jit::AutoMarkJitCodeWritableForThread& writable, const LinkData& linkData,
-    const Code* maybeCode, uint8_t* allocationStart, uint8_t* codeStart,
-    uint32_t allocationLength) {
-  MOZ_ASSERT(CodeSegment::IsAligned(uintptr_t(allocationStart)));
-  MOZ_ASSERT(codeStart >= allocationStart);
-  MOZ_ASSERT_IF(JitOptions.writeProtectCode,
-                uintptr_t(allocationStart) % gc::SystemPageSize() == 0 &&
-                    allocationLength % gc::SystemPageSize() == 0);
-
-  if (!StaticallyLink(writable, codeStart, linkData, maybeCode)) {
-    return false;
-  }
-
-  // Optimized compilation finishes on a background thread, so we must make sure
-  // to flush the icaches of all the executing threads.
-  // Reprotect the whole region to avoid having separate RW and RX mappings.
-  return ExecutableAllocator::makeExecutableAndFlushICache(allocationStart,
-                                                           allocationLength);
-}
-
-bool CodeSegment::linkAndMakeExecutableSubRange(
-    jit::AutoMarkJitCodeWritableForThread& writable, jit::MacroAssembler& masm,
-    uint8_t* allocationStart, uint8_t* codeStart, uint32_t allocationLength) {
-  MOZ_ASSERT(CodeSegment::IsAligned(uintptr_t(allocationStart)));
-  MOZ_ASSERT(codeStart >= allocationStart);
-  MOZ_ASSERT_IF(JitOptions.writeProtectCode,
-                uintptr_t(allocationStart) % gc::SystemPageSize() == 0 &&
-                    allocationLength % gc::SystemPageSize() == 0);
-
-  PatchDebugSymbolicAccesses(codeStart, masm);
-  for (const CodeLabel& label : masm.codeLabels()) {
-    Assembler::Bind(codeStart, label);
-  }
-
-  // Optimized compilation finishes on a background thread, so we must make sure
-  // to flush the icaches of all the executing threads.
-  // Reprotect the whole region to avoid having separate RW and RX mappings.
-  return ExecutableAllocator::makeExecutableAndFlushICache(allocationStart,
-                                                           allocationLength);
-}
-
-bool CodeSegment::linkAndMakeExecutable(
-    jit::AutoMarkJitCodeWritableForThread& writable, const LinkData& linkData,
-    const Code* maybeCode) {
-  MOZ_ASSERT(base() == bytes_.get());
-  return linkAndMakeExecutableSubRange(
-      writable, linkData, maybeCode,
-      /*allocationStart=*/base(), /*codeStart=*/base(),
-      /*allocationLength=*/RoundupExecutableCodePageSize(lengthBytes()));
-}
-
 /* static */
-SharedCodeSegment CodeSegment::createEmpty(size_t capacityBytes,
-                                           bool allowLastDitchGC) {
-  uint32_t codeLength = 0;
-  uint32_t codeCapacity = RoundupExecutableCodePageSize(capacityBytes);
-  Maybe<AutoMarkJitCodeWritableForThread> writable;
-  UniqueCodeBytes codeBytes =
-      AllocateCodeBytes(writable, codeCapacity, allowLastDitchGC);
-  if (!codeBytes) {
-    return nullptr;
+SharedCodeSegment CodeSegment::create(
+    mozilla::Maybe<jit::AutoMarkJitCodeWritableForThread>& writable,
+    size_t capacityBytes, bool allowLastDitchGC) {
+  MOZ_RELEASE_ASSERT(capacityBytes ==
+                     RoundupExecutableCodePageSize(capacityBytes));
+
+  UniqueCodeBytes codeBytes;
+  if (capacityBytes != 0) {
+    codeBytes = AllocateCodeBytes(writable, capacityBytes, allowLastDitchGC);
+    if (!codeBytes) {
+      return nullptr;
+    }
   }
 
-  return js_new<CodeSegment>(std::move(codeBytes), codeLength, codeCapacity);
-}
-
-/* static */
-SharedCodeSegment CodeSegment::createFromMasm(MacroAssembler& masm,
-                                              const LinkData& linkData,
-                                              const Code* maybeCode,
-                                              bool allowLastDitchGC) {
-  uint32_t codeLength = masm.bytesNeeded();
-  if (codeLength == 0) {
-    return js_new<CodeSegment>(nullptr, 0, 0);
-  }
-
-  uint32_t codeCapacity = RoundupExecutableCodePageSize(codeLength);
-  Maybe<AutoMarkJitCodeWritableForThread> writable;
-  UniqueCodeBytes codeBytes =
-      AllocateCodeBytes(writable, codeCapacity, allowLastDitchGC);
-  if (!codeBytes) {
-    return nullptr;
-  }
-
-  masm.executableCopy(codeBytes.get());
-
-  SharedCodeSegment segment =
-      js_new<CodeSegment>(std::move(codeBytes), codeLength, codeCapacity);
-  if (!segment ||
-      !segment->linkAndMakeExecutable(*writable, linkData, maybeCode)) {
-    return nullptr;
-  }
-
-  return segment;
-}
-
-/* static */
-SharedCodeSegment CodeSegment::createFromBytes(const uint8_t* unlinkedBytes,
-                                               size_t unlinkedBytesLength,
-                                               const LinkData& linkData,
-                                               bool allowLastDitchGC) {
-  uint32_t codeLength = unlinkedBytesLength;
-  if (codeLength == 0) {
-    return js_new<CodeSegment>(nullptr, 0, 0);
-  }
-
-  uint32_t codeCapacity = RoundupExecutableCodePageSize(codeLength);
-  Maybe<AutoMarkJitCodeWritableForThread> writable;
-  UniqueCodeBytes codeBytes =
-      AllocateCodeBytes(writable, codeLength, allowLastDitchGC);
-  if (!codeBytes) {
-    return nullptr;
-  }
-
-  memcpy(codeBytes.get(), unlinkedBytes, unlinkedBytesLength);
-
-  SharedCodeSegment segment =
-      js_new<CodeSegment>(std::move(codeBytes), codeLength, codeCapacity);
-  if (!segment ||
-      !segment->linkAndMakeExecutable(*writable, linkData, nullptr)) {
-    return nullptr;
-  }
-  return segment;
+  return js_new<CodeSegment>(std::move(codeBytes), /*lengthBytes=*/0,
+                             capacityBytes);
 }
 
 // When allocating a single stub to a page, we should not always place the stub
@@ -458,7 +297,6 @@ static uint32_t RandomPaddingForCodeLength(uint32_t codeLength) {
 
   // If we're not write-protecting code, then we do not need to add any padding
   if (!JitOptions.writeProtectCode) {
-    MOZ_ASSERT(CodeSegment::AllocationAlignment() != gc::SystemPageSize());
     return 0;
   }
 
@@ -489,41 +327,77 @@ static uint32_t RandomPaddingForCodeLength(uint32_t codeLength) {
 }
 
 /* static */
-SharedCodeSegment CodeSegment::claimSpaceFromPool(
-    uint32_t codeLength, SharedCodeSegmentVector* segmentPool,
-    bool allowLastDitchGC, uint8_t** allocationStartOut, uint8_t** codeStartOut,
-    uint32_t* allocationLengthOut) {
+SharedCodeSegment CodeSegment::allocate(const CodeSource& codeSource,
+                                        SharedCodeSegmentVector* segmentPool,
+                                        bool allowLastDitchGC,
+                                        uint8_t** codeStart,
+                                        uint32_t* allocationLength) {
+  mozilla::Maybe<AutoMarkJitCodeWritableForThread> writable;
+  uint32_t codeLength = codeSource.lengthBytes();
   uint32_t paddingLength = RandomPaddingForCodeLength(codeLength);
-  uint32_t allocationLength =
+  *allocationLength =
       CodeSegment::AlignAllocationBytes(paddingLength + codeLength);
 
-  // Find a CodeSegment that has enough space. We just check the last code
-  // segment in the pool for simplicity.
-  if (segmentPool->length() == 0 ||
-      !(*segmentPool)[segmentPool->length() - 1]->hasSpace(allocationLength)) {
-    SharedCodeSegment newSegment =
-        CodeSegment::createEmpty(allocationLength, allowLastDitchGC);
-    if (!newSegment) {
+  // If we have a pool of segments, try to find one that has enough space. We
+  // just check the last segment in the pool for simplicity.
+  SharedCodeSegment segment;
+  if (segmentPool && !segmentPool->empty() &&
+      segmentPool->back()->hasSpace(*allocationLength)) {
+    segment = segmentPool->back();
+  } else {
+    uint32_t newSegmentCapacity =
+        RoundupExecutableCodePageSize(*allocationLength);
+    segment =
+        CodeSegment::create(writable, newSegmentCapacity, allowLastDitchGC);
+    if (!segment) {
       return nullptr;
     }
-    if (!segmentPool->emplaceBack(std::move(newSegment))) {
+    if (segmentPool && !segmentPool->append(segment)) {
       return nullptr;
     }
   }
 
-  MOZ_ASSERT(segmentPool->length() > 0);
-  SharedCodeSegment segment = (*segmentPool)[segmentPool->length() - 1].get();
-
+  // Claim space in the segment we found or created
   uint8_t* allocationStart = nullptr;
-  segment->claimSpace(allocationLength, &allocationStart);
-  uint8_t* codeStart = allocationStart + paddingLength;
+  segment->claimSpace(*allocationLength, &allocationStart);
+  *codeStart = allocationStart + paddingLength;
 
+  // Check our constraints
   MOZ_ASSERT(CodeSegment::IsAligned(uintptr_t(segment->base())));
   MOZ_ASSERT(CodeSegment::IsAligned(allocationStart - segment->base()));
+  MOZ_ASSERT(CodeSegment::IsAligned(uintptr_t(allocationStart)));
+  MOZ_ASSERT(*codeStart >= allocationStart);
+  MOZ_ASSERT(codeLength <= *allocationLength);
+  MOZ_ASSERT_IF(JitOptions.writeProtectCode,
+                uintptr_t(allocationStart) % gc::SystemPageSize() == 0 &&
+                    *allocationLength % gc::SystemPageSize() == 0);
+  MOZ_ASSERT(uintptr_t(*codeStart) % jit::CodeAlignment == 0);
 
-  *allocationStartOut = allocationStart;
-  *codeStartOut = codeStart;
-  *allocationLengthOut = allocationLength;
+  if (!writable) {
+    writable.emplace();
+  }
+  if (!codeSource.copyAndLink(*writable, *codeStart)) {
+    return nullptr;
+  }
+
+  // Clear the padding between the end of the code and the end of the
+  // allocation.
+  uint8_t* allocationEnd = allocationStart + *allocationLength;
+  uint8_t* codeEnd = *codeStart + codeLength;
+  MOZ_ASSERT(codeEnd <= allocationEnd);
+  size_t paddingAfterCode = allocationEnd - codeEnd;
+  // The swept code pattern is guaranteed to crash if it is ever executed.
+  memset(codeEnd, JS_SWEPT_CODE_PATTERN, paddingAfterCode);
+
+  // Optimized compilation finishes on a background thread, so we must make sure
+  // to flush the icaches of all the executing threads.
+  // Reprotect the whole region to avoid having separate RW and RX mappings.
+  if (*allocationLength != 0 &&
+      !ExecutableAllocator::makeExecutableAndFlushICache(allocationStart,
+                                                         *allocationLength)) {
+    return nullptr;
+  }
+
   return segment;
 }
 
@@ -551,7 +425,7 @@ bool Code::createManyLazyEntryStubs(const WriteGuard& guard,
   WasmMacroAssembler masm(alloc);
 
   const FuncExportVector& funcExports = tierCodeBlock.funcExports;
-  uint8_t* segmentBase = tierCodeBlock.segment->base();
+  uint8_t* codeBase = tierCodeBlock.base();
 
   CodeRangeVector codeRanges;
   DebugOnly<uint32_t> numExpectedRanges = 0;
@@ -561,7 +435,7 @@ bool Code::createManyLazyEntryStubs(const WriteGuard& guard,
     // Exports that don't support a jit entry get only the interp entry.
     numExpectedRanges += (funcType.canHaveJitEntry() ? 2 : 1);
     void* calleePtr =
-        segmentBase + tierCodeBlock.codeRange(fe).funcUncheckedCallEntry();
+        codeBase + tierCodeBlock.codeRange(fe).funcUncheckedCallEntry();
     Maybe<ImmPtr> callee;
     callee.emplace(calleePtr, ImmPtr::NoCheckToken());
     if (!GenerateEntryStubs(masm, funcExportIndex, fe, funcType, callee,
@@ -574,6 +448,7 @@ bool Code::createManyLazyEntryStubs(const WriteGuard& guard,
 
   masm.finish();
 
+  MOZ_ASSERT(masm.inliningContext().empty());
   MOZ_ASSERT(masm.callSites().empty());
   MOZ_ASSERT(masm.callSiteTargets().empty());
   MOZ_ASSERT(masm.trapSites().empty());
@@ -592,42 +467,20 @@ bool Code::createManyLazyEntryStubs(const WriteGuard& guard,
 
   // Allocate space in a code segment we can use
   uint32_t codeLength = masm.bytesNeeded();
-  uint8_t* allocationStart;
   uint8_t* codeStart;
   uint32_t allocationLength;
-  stubCodeBlock->segment = CodeSegment::claimSpaceFromPool(
-      codeLength, &guard->lazyStubSegments,
-      /* allowLastDitchGC = */ true, &allocationStart, &codeStart,
-      &allocationLength);
+  CodeSource codeSource(masm, nullptr, nullptr);
+  stubCodeBlock->segment = CodeSegment::allocate(
+      codeSource, &guard->lazyStubSegments,
+      /* allowLastDitchGC = */ true, &codeStart, &allocationLength);
   if (!stubCodeBlock->segment) {
     return false;
-  }
-
-  // Copy, link, and make the code executable
-  {
-    AutoMarkJitCodeWritableForThread writable;
-
-    masm.executableCopy(codeStart);
-
-    // Clear the padding between the end of the code and the end of the
-    // allocation.
-    uint8_t* allocationEnd = allocationStart + allocationLength;
-    uint8_t* codeEnd = codeStart + codeLength;
-    MOZ_ASSERT(codeEnd <= allocationEnd);
-    size_t paddingAfterCode = allocationEnd - codeEnd;
-    memset(codeEnd, 0, paddingAfterCode);
-
-    if (!stubCodeBlock->segment->linkAndMakeExecutableSubRange(
-            writable, masm, allocationStart, codeStart, allocationLength)) {
-      return false;
-    }
   }
 
   stubCodeBlock->codeBase = codeStart;
   stubCodeBlock->codeLength = codeLength;
   stubCodeBlock->codeRanges = std::move(codeRanges);
 
-  uint32_t offsetInSegment = codeStart - stubCodeBlock->segment->base();
   *stubBlockIndex = guard->blocks.length();
 
   uint32_t codeRangeIndex = 0;
@@ -638,22 +491,10 @@ bool Code::createManyLazyEntryStubs(const WriteGuard& guard,
     LazyFuncExport lazyExport(fe.funcIndex(), *stubBlockIndex, codeRangeIndex,
                               tierCodeBlock.kind);
 
-    // Offset the code range for the interp entry to where it landed in the
-    // segment.
-    CodeRange& interpRange = stubCodeBlock->codeRanges[codeRangeIndex];
-    MOZ_ASSERT(interpRange.isInterpEntry());
-    MOZ_ASSERT(interpRange.funcIndex() == fe.funcIndex());
-    interpRange.offsetBy(offsetInSegment);
     codeRangeIndex += 1;
 
-    // Offset the code range for the jit entry (if any) to where it landed in
-    // the segment.
     if (funcType.canHaveJitEntry()) {
-      CodeRange& jitRange = stubCodeBlock->codeRanges[codeRangeIndex];
-      MOZ_ASSERT(jitRange.isJitEntry());
-      MOZ_ASSERT(jitRange.funcIndex() == fe.funcIndex());
       codeRangeIndex += 1;
-      jitRange.offsetBy(offsetInSegment);
     }
 
     size_t exportIndex;
@@ -677,6 +518,9 @@ bool Code::createManyLazyEntryStubs(const WriteGuard& guard,
     }
   }
 
+  stubCodeBlock->sendToProfiler(*codeMeta_, *codeTailMeta_, codeMetaForAsmJS_,
+                                FuncIonPerfSpewerSpan(),
+                                FuncBaselinePerfSpewerSpan());
   return addCodeBlock(guard, std::move(stubCodeBlock), nullptr);
 }
 
@@ -696,7 +540,6 @@ bool Code::createOneLazyEntryStub(const WriteGuard& guard,
   }
 
   const CodeBlock& block = *guard->blocks[stubBlockIndex];
-  const CodeSegment& segment = *block.segment;
   const CodeRangeVector& codeRanges = block.codeRanges;
 
   const FuncExport& fe = tierCodeBlock.funcExports[funcExportIndex];
@@ -710,7 +553,7 @@ bool Code::createOneLazyEntryStub(const WriteGuard& guard,
   const CodeRange& interpRange =
       codeRanges[codeRanges.length() - funcEntryRanges];
   MOZ_ASSERT(interpRange.isInterpEntry());
-  *interpEntry = segment.base() + interpRange.begin();
+  *interpEntry = block.base() + interpRange.begin();
 
   // The second created range is the jit entry
   if (funcType.canHaveJitEntry()) {
@@ -718,7 +561,7 @@ bool Code::createOneLazyEntryStub(const WriteGuard& guard,
         codeRanges[codeRanges.length() - funcEntryRanges + 1];
     MOZ_ASSERT(jitRange.isJitEntry());
     jumpTables_.setJitEntry(jitRange.funcIndex(),
-                            segment.base() + jitRange.begin());
+                            block.base() + jitRange.begin());
   }
   return true;
 }
@@ -732,7 +575,7 @@ bool Code::getOrCreateInterpEntry(uint32_t funcIndex,
 
   const FuncExport& fe = **funcExport;
   if (fe.hasEagerStubs()) {
-    *interpEntry = codeBlock.segment->base() + fe.eagerInterpEntryOffset();
+    *interpEntry = codeBlock.base() + fe.eagerInterpEntryOffset();
     return true;
   }
 
@@ -804,10 +647,9 @@ class Module::PartialTier2CompileTaskImpl : public PartialTier2CompileTask {
       UniqueCharsVector warnings;
       bool success = CompilePartialTier2(*code_, funcIndex_, &error, &warnings,
                                          &cancelled_);
-
-      ReportTier2ResultsOffThread(success, mozilla::Some(funcIndex_),
-                                  code_->codeMeta().scriptedCaller(), error,
-                                  warnings);
+      ReportTier2ResultsOffThread(
+          cancelled_, success, mozilla::Some(funcIndex_),
+          code_->codeMeta().scriptedCaller(), error, warnings);
     }
 
     // The task is finished, release it.
@@ -842,7 +684,8 @@ bool Code::requestTierUp(uint32_t funcIndex) const {
 }
 
 bool Code::finishTier2(UniqueCodeBlock tier2CodeBlock,
-                       UniqueLinkData tier2LinkData) const {
+                       UniqueLinkData tier2LinkData,
+                       const CompileAndLinkStats& tier2Stats) const {
   MOZ_RELEASE_ASSERT(mode_ == CompileMode::EagerTiering ||
                      mode_ == CompileMode::LazyTiering);
   MOZ_RELEASE_ASSERT(hasCompleteTier2_ == false &&
@@ -852,6 +695,9 @@ bool Code::finishTier2(UniqueCodeBlock tier2CodeBlock,
   CodeBlock* tier2CodePointer;
   {
     auto guard = data_.writeLock();
+
+    // Record the tier2 stats.
+    guard->tier2Stats.merge(tier2Stats);
 
     // Borrow the tier2 pointer before moving it into the block vector. This
     // ensures we maintain the invariant that completeTier2_ is never read if
@@ -905,12 +751,11 @@ bool Code::finishTier2(UniqueCodeBlock tier2CodeBlock,
     // Update jump vectors with pointers to tier-2 lazy entry stubs, if any.
     if (stub2Index) {
       const CodeBlock& block = *guard->blocks[*stub2Index];
-      const CodeSegment& segment = *block.segment;
       for (const CodeRange& cr : block.codeRanges) {
         if (!cr.isJitEntry()) {
           continue;
         }
-        jumpTables_.setJitEntry(cr.funcIndex(), segment.base() + cr.begin());
+        jumpTables_.setJitEntry(cr.funcIndex(), block.base() + cr.begin());
       }
     }
   }
@@ -918,7 +763,7 @@ bool Code::finishTier2(UniqueCodeBlock tier2CodeBlock,
   // And we update the jump vectors with pointers to tier-2 functions and eager
   // stubs.  Callers will continue to invoke tier-1 code until, suddenly, they
   // will invoke tier-2 code.  This is benign.
-  uint8_t* base = tier2CodePointer->segment->base();
+  uint8_t* base = tier2CodePointer->base();
   for (const CodeRange& cr : tier2CodePointer->codeRanges) {
     // These are racy writes that we just want to be visible, atomically,
     // eventually.  All hardware we care about will do this right.  But
@@ -953,37 +798,23 @@ SharedCodeSegment Code::createFuncCodeSegmentFromPool(
     uint8_t** codeStartOut, uint32_t* codeLengthOut) const {
   uint32_t codeLength = masm.bytesNeeded();
 
-  // Allocate space in a code segment we can use
-  uint8_t* allocationStart;
+  // Allocate the code segment
   uint8_t* codeStart;
   uint32_t allocationLength;
   SharedCodeSegment segment;
   {
     auto guard = data_.writeLock();
-    segment = CodeSegment::claimSpaceFromPool(
-        codeLength, &guard->lazyFuncSegments, allowLastDitchGC,
-        &allocationStart, &codeStart, &allocationLength);
+    CodeSource codeSource(masm, &linkData, this);
+    segment =
+        CodeSegment::allocate(codeSource, &guard->lazyFuncSegments,
+                              allowLastDitchGC, &codeStart, &allocationLength);
     if (!segment) {
       return nullptr;
     }
-  }
 
-  // Update allocation statistics
-  {
-    auto guard = codeMeta().stats.writeLock();
-    guard->partialCodeBytesMapped += allocationLength;
-    guard->partialCodeBytesUsed += codeLength;
-  }
-
-  // Copy and link the function code
-  Maybe<AutoMarkJitCodeWritableForThread> writable;
-  writable.emplace();
-
-  masm.executableCopy(codeStart);
-  if (!segment->linkAndMakeExecutableSubRange(*writable, linkData, this,
-                                              allocationStart, codeStart,
-                                              allocationLength)) {
-    return nullptr;
+    // This function is always used with tier-2
+    guard->tier2Stats.codeBytesMapped += allocationLength;
+    guard->tier2Stats.codeBytesUsed += codeLength;
   }
 
   *codeStartOut = codeStart;
@@ -1012,8 +843,7 @@ void* Code::lookupLazyInterpEntry(const WriteGuard& guard,
     return nullptr;
   }
   const CodeBlock& block = *guard->blocks[fe->lazyStubBlockIndex];
-  const CodeSegment& segment = *block.segment;
-  return segment.base() + block.codeRanges[fe->funcCodeRangeIndex].begin();
+  return block.base() + block.codeRanges[fe->funcCodeRangeIndex].begin();
 }
 
 CodeBlock::~CodeBlock() {
@@ -1027,9 +857,6 @@ bool CodeBlock::initialize(const Code& code, size_t codeBlockIndex) {
   this->code = &code;
   this->codeBlockIndex = codeBlockIndex;
   segment->setCode(code);
-
-  SendCodeRangesToProfiler(segment->base(), code.codeMeta(),
-                           code.codeMetaForAsmJS(), codeRanges);
 
   // In the case of tiering, RegisterCodeBlock() immediately makes this code
   // block live to access from other threads executing the containing
@@ -1047,24 +874,134 @@ bool CodeBlock::initialize(const Code& code, size_t codeBlockIndex) {
   return true;
 }
 
-void CodeBlock::offsetMetadataBy(uint32_t delta) {
-  if (delta == 0) {
+static JS::UniqueChars DescribeCodeRangeForProfiler(
+    const wasm::CodeMetadata& codeMeta,
+    const wasm::CodeTailMetadata& codeTailMeta,
+    const CodeMetadataForAsmJS* codeMetaForAsmJS, const CodeRange& codeRange,
+    CodeBlockKind codeBlockKind) {
+  uint32_t funcIndex = codeRange.funcIndex();
+  UTF8Bytes name;
+  bool ok;
+  if (codeMetaForAsmJS) {
+    ok = codeMetaForAsmJS->getFuncNameForAsmJS(funcIndex, &name);
+  } else {
+    ok = codeMeta.getFuncNameForWasm(NameContext::Standalone, funcIndex,
+                                     codeTailMeta.nameSectionPayload.get(),
+                                     &name);
+  }
+  if (!ok) {
+    return nullptr;
+  }
+  if (!name.append('\0')) {
+    return nullptr;
+  }
+
+  const char* category = "";
+  const char* filename = codeMeta.scriptedCaller().filename.get();
+  const char* suffix = "";
+  if (codeRange.isFunction()) {
+    category = "Wasm";
+    if (codeBlockKind == CodeBlockKind::BaselineTier) {
+      suffix = " [baseline]";
+    } else if (codeBlockKind == CodeBlockKind::OptimizedTier) {
+      suffix = " [optimized]";
+    }
+  } else if (codeRange.isInterpEntry()) {
+    category = "WasmTrampoline";
+    suffix = " slow entry";
+  } else if (codeRange.isJitEntry()) {
+    category = "WasmTrampoline";
+    suffix = " fast entry";
+  } else if (codeRange.isImportInterpExit()) {
+    category = "WasmTrampoline";
+    suffix = " slow exit";
+  } else if (codeRange.isImportJitExit()) {
+    category = "WasmTrampoline";
+    suffix = " fast exit";
+  }
+
+  return JS_smprintf("%s: %s: Function %s%s (WASM:%u)", category, filename,
+                     name.begin(), suffix, funcIndex);
+}
+
+void CodeBlock::sendToProfiler(
+    const CodeMetadata& codeMeta, const CodeTailMetadata& codeTailMeta,
+    const CodeMetadataForAsmJS* codeMetaForAsmJS,
+    FuncIonPerfSpewerSpan ionSpewers,
+    FuncBaselinePerfSpewerSpan baselineSpewers) const {
+  bool enabled = false;
+  enabled |= PerfEnabled();
+#ifdef MOZ_VTUNE
+  enabled |= vtune::IsProfilingActive();
+#endif
+  if (!enabled) {
     return;
   }
-  for (CodeRange& cr : codeRanges) {
-    cr.offsetBy(delta);
+
+  // We only ever have ion or baseline spewers, and they correspond with our
+  // code block kind.
+  MOZ_ASSERT(ionSpewers.empty() || baselineSpewers.empty());
+  MOZ_ASSERT_IF(kind == CodeBlockKind::BaselineTier, ionSpewers.empty());
+  MOZ_ASSERT_IF(kind == CodeBlockKind::OptimizedTier, baselineSpewers.empty());
+  bool hasSpewers = !ionSpewers.empty() || !baselineSpewers.empty();
+
+  // Save the collected Ion perf spewers with their IR/source information.
+  for (FuncIonPerfSpewer& funcIonSpewer : ionSpewers) {
+    const CodeRange& codeRange = this->codeRange(funcIonSpewer.funcIndex);
+    UniqueChars desc = DescribeCodeRangeForProfiler(
+        codeMeta, codeTailMeta, codeMetaForAsmJS, codeRange, kind);
+    if (!desc) {
+      return;
+    }
+    uintptr_t start = uintptr_t(base() + codeRange.begin());
+    uintptr_t size = codeRange.end() - codeRange.begin();
+    funcIonSpewer.spewer.saveWasmProfile(start, size, desc);
   }
-  callSites.offsetBy(delta);
-  trapSites.offsetBy(delta);
-  for (FuncExport& fe : funcExports) {
-    fe.offsetBy(delta);
+
+  // Save the collected baseline perf spewers with their IR/source information.
+  for (FuncBaselinePerfSpewer& funcBaselineSpewer : baselineSpewers) {
+    const CodeRange& codeRange = this->codeRange(funcBaselineSpewer.funcIndex);
+    UniqueChars desc = DescribeCodeRangeForProfiler(
+        codeMeta, codeTailMeta, codeMetaForAsmJS, codeRange, kind);
+    if (!desc) {
+      return;
+    }
+    uintptr_t start = uintptr_t(base() + codeRange.begin());
+    uintptr_t size = codeRange.end() - codeRange.begin();
+    funcBaselineSpewer.spewer.saveProfile(start, size, desc);
   }
-  stackMaps.offsetBy(delta);
-  for (TryNote& tn : tryNotes) {
-    tn.offsetBy(delta);
-  }
-  for (CodeRangeUnwindInfo& crui : codeRangeUnwindInfos) {
-    crui.offsetBy(delta);
+
+  // Save the rest of the code ranges.
+  for (const CodeRange& codeRange : codeRanges) {
+    if (!codeRange.hasFuncIndex()) {
+      continue;
+    }
+
+    // Skip functions when they have corresponding spewers, as they will have
+    // already handled the function.
+    if (codeRange.isFunction() && hasSpewers) {
+      continue;
+    }
+
+    UniqueChars desc = DescribeCodeRangeForProfiler(
+        codeMeta, codeTailMeta, codeMetaForAsmJS, codeRange, kind);
+    if (!desc) {
+      return;
+    }
+
+    uintptr_t start = uintptr_t(base() + codeRange.begin());
+    uintptr_t size = codeRange.end() - codeRange.begin();
+
+#ifdef MOZ_VTUNE
+    if (vtune::IsProfilingActive()) {
+      vtune::MarkWasm(vtune::GenerateUniqueMethodID(), desc.get(), (void*)start,
+                      size);
+    }
+#endif
+
+    if (PerfEnabled()) {
+      CollectPerfSpewerWasmMap(start, size, std::move(desc));
+    }
   }
 }
 
@@ -1073,6 +1010,7 @@ void CodeBlock::addSizeOfMisc(MallocSizeOf mallocSizeOf, size_t* code,
   segment->addSizeOfMisc(mallocSizeOf, code, data);
   *data += funcToCodeRange.sizeOfExcludingThis(mallocSizeOf) +
            codeRanges.sizeOfExcludingThis(mallocSizeOf) +
+           inliningContext.sizeOfExcludingThis(mallocSizeOf) +
            callSites.sizeOfExcludingThis(mallocSizeOf) +
            tryNotes.sizeOfExcludingThis(mallocSizeOf) +
            codeRangeUnwindInfos.sizeOfExcludingThis(mallocSizeOf) +
@@ -1083,21 +1021,23 @@ void CodeBlock::addSizeOfMisc(MallocSizeOf mallocSizeOf, size_t* code,
 }
 
 const CodeRange* CodeBlock::lookupRange(const void* pc) const {
-  CodeRange::OffsetInCode target((uint8_t*)pc - segment->base());
+  CodeRange::OffsetInCode target((uint8_t*)pc - base());
   return LookupInSorted(codeRanges, target);
 }
 
 bool CodeBlock::lookupCallSite(void* pc, CallSite* callSite) const {
-  uint32_t target = ((uint8_t*)pc) - segment->base();
-  return callSites.lookup(target, callSite);
+  uint32_t target = ((uint8_t*)pc) - base();
+  return callSites.lookup(target, inliningContext, callSite);
 }
 
 const StackMap* CodeBlock::lookupStackMap(uint8_t* pc) const {
-  return stackMaps.findMap(pc);
+  // We need to subtract the offset from the beginning of the codeblock.
+  uint32_t offsetInCodeBlock = pc - base();
+  return stackMaps.lookup(offsetInCodeBlock);
 }
 
 const wasm::TryNote* CodeBlock::lookupTryNote(const void* pc) const {
-  size_t target = (uint8_t*)pc - segment->base();
+  size_t target = (uint8_t*)pc - base();
 
   // We find the first hit (there may be multiple) to obtain the innermost
   // handler, which is why we cannot binary search here.
@@ -1110,11 +1050,10 @@ const wasm::TryNote* CodeBlock::lookupTryNote(const void* pc) const {
   return nullptr;
 }
 
-bool CodeBlock::lookupTrap(void* pc, Trap* kindOut,
-                           TrapSiteDesc* trapOut) const {
+bool CodeBlock::lookupTrap(void* pc, Trap* kindOut, TrapSite* trapOut) const {
   MOZ_ASSERT(containsCodePC(pc));
-  uint32_t target = ((uint8_t*)pc) - segment->base();
-  return trapSites.lookup(target, kindOut, trapOut);
+  uint32_t target = ((uint8_t*)pc) - base();
+  return trapSites.lookup(target, inliningContext, kindOut, trapOut);
 }
 
 struct UnwindInfoPCOffset {
@@ -1125,7 +1064,7 @@ struct UnwindInfoPCOffset {
 };
 
 const CodeRangeUnwindInfo* CodeBlock::lookupUnwindInfo(void* pc) const {
-  uint32_t target = ((uint8_t*)pc) - segment->base();
+  uint32_t target = ((uint8_t*)pc) - base();
   size_t match;
   const CodeRangeUnwindInfo* info = nullptr;
   if (BinarySearch(UnwindInfoPCOffset(codeRangeUnwindInfos), 0,
@@ -1199,7 +1138,7 @@ bool JumpTables::initialize(CompileMode mode, const CodeMetadata& codeMeta,
     return false;
   }
 
-  uint8_t* codeBase = sharedStubs.segment->base();
+  uint8_t* codeBase = sharedStubs.base();
   for (const CodeRange& cr : sharedStubs.codeRanges) {
     if (cr.isFunction()) {
       setTieringEntry(cr.funcIndex(), codeBase + cr.funcTierEntry());
@@ -1208,7 +1147,7 @@ bool JumpTables::initialize(CompileMode mode, const CodeMetadata& codeMeta,
     }
   }
 
-  codeBase = tier1.segment->base();
+  codeBase = tier1.base();
   for (const CodeRange& cr : tier1.codeRanges) {
     if (cr.isFunction()) {
       setTieringEntry(cr.funcIndex(), codeBase + cr.funcTierEntry());
@@ -1220,10 +1159,12 @@ bool JumpTables::initialize(CompileMode mode, const CodeMetadata& codeMeta,
 }
 
 Code::Code(CompileMode mode, const CodeMetadata& codeMeta,
+           const CodeTailMetadata& codeTailMeta,
            const CodeMetadataForAsmJS* codeMetaForAsmJS)
     : mode_(mode),
       data_(mutexid::WasmCodeProtected),
       codeMeta_(&codeMeta),
+      codeTailMeta_(&codeTailMeta),
       codeMetaForAsmJS_(codeMetaForAsmJS),
       completeTier1_(nullptr),
       completeTier2_(nullptr),
@@ -1234,18 +1175,52 @@ Code::Code(CompileMode mode, const CodeMetadata& codeMeta,
       requestTierUpStubOffset_(0),
       updateCallRefMetricsStubOffset_(0) {}
 
+Code::~Code() { printStats(); }
+
+void Code::printStats() const {
+#ifdef JS_JITSPEW
+  auto guard = data_.readLock();
+
+  JS_LOG(wasmPerf, Info, "CM=..%06lx  Code::~Code <<<<",
+         0xFFFFFF & (unsigned long)uintptr_t(codeMeta_.get()));
+
+  // Module information
+  JS_LOG(wasmPerf, Info, "    %7zu functions in module", codeMeta_->numFuncs());
+  JS_LOG(wasmPerf, Info, "    %7zu bytecode bytes in module",
+         codeMeta_->codeSectionSize());
+  uint32_t numCallRefs = codeTailMeta_->numCallRefMetrics == UINT32_MAX
+                             ? 0
+                             : codeTailMeta_->numCallRefMetrics;
+  JS_LOG(wasmPerf, Info, "    %7u call_refs in module", numCallRefs);
+
+  // Tier information
+  JS_LOG(wasmPerf, Info, "            ------ Tier 1 ------");
+  guard->tier1Stats.print();
+  if (mode() != CompileMode::Once) {
+    JS_LOG(wasmPerf, Info, "            ------ Tier 2 ------");
+    guard->tier2Stats.print();
+  }
+
+  JS_LOG(wasmPerf, Info, ">>>>");
+#endif
+}
+
 bool Code::initialize(FuncImportVector&& funcImports,
                       UniqueCodeBlock sharedStubs,
                       UniqueLinkData sharedStubsLinkData,
                       UniqueCodeBlock tier1CodeBlock,
-                      UniqueLinkData tier1LinkData) {
+                      UniqueLinkData tier1LinkData,
+                      const CompileAndLinkStats& tier1Stats) {
   funcImports_ = std::move(funcImports);
 
   auto guard = data_.writeLock();
 
+  MOZ_ASSERT(guard->tier1Stats.empty());
+  guard->tier1Stats = tier1Stats;
+
   sharedStubs_ = sharedStubs.get();
   completeTier1_ = tier1CodeBlock.get();
-  trapCode_ = sharedStubs_->segment->base() + sharedStubsLinkData->trapOffset;
+  trapCode_ = sharedStubs_->base() + sharedStubsLinkData->trapOffset;
   if (!jumpTables_.initialize(mode_, *codeMeta_, *sharedStubs_,
                               *completeTier1_) ||
       !addCodeBlock(guard, std::move(sharedStubs),
@@ -1269,14 +1244,6 @@ bool Code::initialize(FuncImportVector&& funcImports,
   }
 
   return true;
-}
-
-uint32_t Code::getFuncIndex(JSFunction* fun) const {
-  MOZ_ASSERT(fun->isWasm() || fun->isAsmJSNative());
-  if (!fun->isWasmWithJitEntry()) {
-    return fun->wasmFuncIndex();
-  }
-  return jumpTables_.funcIndexFromJitEntry(fun->wasmJitEntry());
 }
 
 Tiers Code::completeTiers() const {
@@ -1339,22 +1306,6 @@ void Code::clearLinkData() const {
   }
 }
 
-bool Code::lookupFunctionTier(const CodeRange* codeRange, Tier* tier) const {
-  // This logic only works if the codeRange is a function, and therefore only
-  // exists in metadata and not a lazy stub tier. Generalizing to access lazy
-  // stubs would require taking a lock, which is undesirable for the profiler.
-  MOZ_ASSERT(codeRange->isFunction());
-  for (Tier t : completeTiers()) {
-    const CodeBlock& code = completeTierCodeBlock(t);
-    if (codeRange >= code.codeRanges.begin() &&
-        codeRange < code.codeRanges.end()) {
-      *tier = t;
-      return true;
-    }
-  }
-  return false;
-}
-
 // When enabled, generate profiling labels for every name in funcNames_ that is
 // the name of some Function CodeRange. This involves malloc() so do it now
 // since, once we start sampling, we'll be in a signal-handing context where we
@@ -1392,7 +1343,7 @@ bool Code::appendProfilingLabels(
     Int32ToCStringBuf cbuf;
     size_t bytecodeStrLen;
     const char* bytecodeStr = Uint32ToCString(
-        &cbuf, codeMeta().funcBytecodeOffset(codeRange.funcIndex()),
+        &cbuf, codeTailMeta().funcBytecodeOffset(codeRange.funcIndex()),
         &bytecodeStrLen);
     MOZ_ASSERT(bytecodeStr);
 
@@ -1402,8 +1353,9 @@ bool Code::appendProfilingLabels(
       ok =
           codeMetaForAsmJS()->getFuncNameForAsmJS(codeRange.funcIndex(), &name);
     } else {
-      ok = codeMeta().getFuncNameForWasm(NameContext::Standalone,
-                                         codeRange.funcIndex(), &name);
+      ok = codeMeta().getFuncNameForWasm(
+          NameContext::Standalone, codeRange.funcIndex(),
+          codeTailMeta().nameSectionPayload.get(), &name);
     }
     if (!ok || !name.append(" (", 2)) {
       return false;
@@ -1525,8 +1477,9 @@ void CodeBlock::disassemble(JSContext* cx, int kindSelection,
           ok = code->codeMetaForAsmJS()->getFuncNameForAsmJS(range.funcIndex(),
                                                              &namebuf);
         } else {
-          ok = code->codeMeta().getFuncNameForWasm(NameContext::Standalone,
-                                                   range.funcIndex(), &namebuf);
+          ok = code->codeMeta().getFuncNameForWasm(
+              NameContext::Standalone, range.funcIndex(),
+              code->codeTailMeta().nameSectionPayload.get(), &namebuf);
         }
         if (ok && namebuf.append('\0')) {
           funcName = namebuf.begin();
@@ -1538,7 +1491,7 @@ void CodeBlock::disassemble(JSContext* cx, int kindSelection,
       }
       printString(buf);
 
-      uint8_t* theCode = segment->base() + range.begin();
+      uint8_t* theCode = base() + range.begin();
       jit::Disassemble(theCode, range.end() - range.begin(), printString);
     }
   }

@@ -16,6 +16,8 @@
     <color name="fx_mobile_layer_color_accent">@color/photonViolet40</color>
     <!-- Selected tab -->
     <color name="fx_mobile_layer_color_accent_nonopaque">@color/photonViolet50A32</color>
+    <!-- Selected chip -->
+    <color name="fx_mobile_action_color_chip_selected">@color/photonViolet50A32</color>
     <!-- Selected tab -->
     <color name="fx_mobile_layer_color_accent_opaque">#423262</color>
     <color name="fx_mobile_layer_color_scrim">@color/photonDarkGrey90A95</color>
@@ -37,8 +39,8 @@
     <!-- Action -->
     <!-- Primary button, Snackbar, Floating action button, Chip selected -->
     <color name="fx_mobile_action_color_primary">@color/photonViolet60</color>
-    <!-- Primary button in a disabled state-->
-    <color name="fx_mobile_action_color_primary_disabled" tools:ignore="UnusedResources">@color/photonViolet60A50</color>
+    <!-- Primary button in a disabled state -->
+    <color name="fx_mobile_action_color_primary_disabled">@color/photonViolet60A50</color>
     <!-- Secondary button -->
     <color name="fx_mobile_action_color_secondary">@color/photonDarkGrey05</color>
     <!-- Filter -->
@@ -66,9 +68,9 @@
     <!-- Switch thumb OFF -->
     <color name="fx_mobile_action_color_form_off" tools:ignore="UnusedResources">@color/photonLightGrey05</color>
     <!-- Scroll indicator active -->
-    <color name="fx_mobile_action_color_indicator_active">@color/photonLightGrey90</color>
+    <color name="fx_mobile_action_color_indicator_active" tools:ignore="UnusedResources">@color/photonLightGrey90</color>
     <!-- Scroll indicator inactive -->
-    <color name="fx_mobile_action_color_indicator_inactive">@color/photonDarkGrey05</color>
+    <color name="fx_mobile_action_color_indicator_inactive" tools:ignore="UnusedResources">@color/photonDarkGrey05</color>
 
     <!-- Text -->
     <!-- Primary text -->
@@ -85,6 +87,8 @@
     <color name="fx_mobile_text_color_accent">@color/photonViolet20</color>
     <!-- Small heading, Text link -->
     <color name="fx_mobile_text_color_accent_disabled" tools:ignore="UnusedResources">@color/photonViolet20A60</color>
+    <!-- Text Inverted -->
+    <color name="fx_mobile_text_color_inverted" tools:ignore="UnusedResources">@color/photonDarkGrey90</color>
     <!-- Text Inverted/On Color -->
     <color name="fx_mobile_text_color_oncolor_primary">@color/photonLightGrey05</color>
     <!-- Text Inverted/On Color -->
@@ -92,7 +96,7 @@
     <!-- Action Primary text -->
     <color name="fx_mobile_text_color_action_primary">@color/photonLightGrey05</color>
     <!-- Action Primary disabled text -->
-    <color name="fx_mobile_text_color_action_primary_disabled" tools:ignore="UnusedResources">@color/photonLightGrey05A40</color>
+    <color name="fx_mobile_text_color_action_primary_disabled">@color/photonLightGrey05A40</color>
     <!-- Action Secondary text -->
     <color name="fx_mobile_text_color_action_secondary">@color/photonLightGrey05</color>
     <!-- Action Tertiary text -->
@@ -178,10 +182,18 @@
     <color name="mozac_ui_tabcounter_default_tint" tools:ignore="UnusedResources">@color/fx_mobile_icon_color_primary</color>
     <color name="mozac_ui_tabcounter_default_text" tools:ignore="UnusedResources">@color/fx_mobile_text_color_primary</color>
 
-    <!-- Star icon fill colors -->
-    <color name="mozac_ic_star_filled">@color/photonLightGrey40</color>
-    <color name="mozac_ic_star_unfilled">@color/photonDarkGrey05</color>
-
     <!-- Private Mode mask icon circle fill colors -->
     <color name="mozac_ui_private_mode_circle_fill" tools:ignore="UnusedResources">@color/photonPurple60</color>
+
+    <!-- Account Sync Avatar fill colors -->
+    <color name="mozac_ui_avatar_warning_bg_fill_critical">@color/fx_mobile_icon_color_secondary</color>
+    <color name="mozac_ui_avatar_warning_fill_critical">@color/fx_mobile_icon_color_critical</color>
+
+    <!-- Extensions disabled icon fill colors -->
+    <color name="mozac_ui_extensions_warning_bg_fill_critical">@color/fx_mobile_icon_color_secondary</color>
+    <color name="mozac_ui_extensions_warning_fill_critical">@color/fx_mobile_icon_color_critical</color>
+
+    <!-- Lock slash critical fill colors for mozac_ic_lock_slash_critical_24 -->
+    <color name="mozac_ui_lock_slash_bg_fill_critical">@color/fx_mobile_icon_color_secondary</color>
+    <color name="mozac_ui_lock_slash_fill_critical">@color/fx_mobile_icon_color_critical</color>
 </resources>

@@ -26,6 +26,7 @@
 #include "mozilla/Result.h"
 #include "mozilla/dom/AbstractRange.h"
 #include "mozilla/dom/AncestorIterator.h"
+#include "mozilla/dom/CharacterDataBuffer.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/HTMLBRElement.h"
 #include "mozilla/dom/Selection.h"
@@ -58,6 +59,8 @@ class HTMLEditUtils final {
   using Element = dom::Element;
   using Selection = dom::Selection;
   using Text = dom::Text;
+  using WhitespaceOption = dom::CharacterDataBuffer::WhitespaceOption;
+  using WhitespaceOptions = dom::CharacterDataBuffer::WhitespaceOptions;
 
  public:
   static constexpr char16_t kNewLine = '\n';
@@ -75,6 +78,23 @@ class HTMLEditUtils final {
   static bool IsSimplyEditableNode(const nsINode& aNode) {
     return aNode.IsEditable();
   }
+
+  /**
+   * Return true if aNode is editable or not in a composed doc.  This is useful
+   * if the caller may modify document fragment before inserting it into a
+   * Document.
+   */
+  static bool NodeIsEditableOrNotInComposedDoc(const nsINode& aNode) {
+    return MOZ_UNLIKELY(!aNode.IsInComposedDoc()) || aNode.IsEditable();
+  }
+
+  /**
+   * Return true if aElement is an editing host which is either:
+   * - the root element
+   * - parent is not editable
+   * - the <body> element of the document
+   */
+  [[nodiscard]] static bool ElementIsEditableRoot(const Element& aElement);
 
   /**
    * Return true if inclusive flat tree ancestor has `inert` state.
@@ -306,10 +326,10 @@ class HTMLEditUtils final {
   static bool IsNodeThatCanOutdent(nsINode* aNode);
   static bool IsHeader(nsINode& aNode);
   static bool IsListItem(const nsINode* aNode);
-  static bool IsTable(nsINode* aNode);
+  static bool IsTable(const nsINode* aNode);
   static bool IsTableRow(nsINode* aNode);
   static bool IsAnyTableElement(const nsINode* aNode);
-  static bool IsAnyTableElementButNotTable(nsINode* aNode);
+  static bool IsAnyTableElementButNotTable(const nsINode* aNode);
   static bool IsTableCell(const nsINode* aNode);
   static bool IsTableCellOrCaption(nsINode& aNode);
   static bool IsAnyListElement(const nsINode* aNode);
@@ -317,7 +337,7 @@ class HTMLEditUtils final {
   static bool IsImage(nsINode* aNode);
   static bool IsLink(const nsINode* aNode);
   static bool IsNamedAnchor(const nsINode* aNode);
-  static bool IsMozDiv(nsINode* aNode);
+  static bool IsMozDiv(const nsINode* aNode);
   static bool IsMailCite(const Element& aElement);
   static bool IsFormWidget(const nsINode* aNode);
   static bool SupportsAlignAttr(nsINode& aNode);
@@ -484,7 +504,7 @@ class HTMLEditUtils final {
   [[nodiscard]] static bool TextHasOnlyOnePreformattedLinefeed(
       const Text& aText) {
     return aText.TextDataLength() == 1u &&
-           aText.TextFragment().CharAt(0u) == kNewLine &&
+           aText.DataBuffer().CharAt(0u) == kNewLine &&
            EditorUtils::IsNewLinePreformatted(aText);
   }
 
@@ -540,8 +560,7 @@ class HTMLEditUtils final {
   template <typename PT, typename CT>
   [[nodiscard]] static bool PointIsImmediatelyBeforeCurrentBlockBoundary(
       const EditorDOMPointBase<PT, CT>& aPoint,
-      IgnoreInvisibleLineBreak aIgnoreInvisibleLineBreak,
-      const Element& aEditingHost);
+      IgnoreInvisibleLineBreak aIgnoreInvisibleLineBreak);
 
   /**
    * Return true if aRange crosses the inclusive ancestor block element at
@@ -582,7 +601,7 @@ class HTMLEditUtils final {
    *                                creating the block boundary.
    */
   template <typename EditorDOMPointType>
-  static bool IsVisiblePreformattedNewLine(
+  [[nodiscard]] static bool IsVisiblePreformattedNewLine(
       const EditorDOMPointType& aPoint,
       Element** aFollowingBlockElement = nullptr) {
     if (aFollowingBlockElement) {
@@ -599,15 +618,18 @@ class HTMLEditUtils final {
               *aPoint.template ContainerAs<Text>())) {
         return true;
       }
-      const nsTextFragment& textFragment =
-          aPoint.template ContainerAs<Text>()->TextFragment();
-      for (uint32_t offset = aPoint.Offset() + 1;
-           offset < textFragment.GetLength(); ++offset) {
-        char16_t ch = textFragment.CharAt(AssertedCast<int32_t>(offset));
-        if (nsCRT::IsAsciiSpace(ch) && ch != HTMLEditUtils::kNewLine) {
-          continue;  // ASCII white-space which is collapsed into the linefeed.
-        }
-        return true;  // There is a visible character after it.
+      const dom::CharacterDataBuffer& characterDataBuffer =
+          aPoint.template ContainerAs<Text>()->DataBuffer();
+      const uint32_t nextVisibleCharOffset =
+          characterDataBuffer.FindNonWhitespaceChar(
+              EditorUtils::IsNewLinePreformatted(
+                  *aPoint.template ContainerAs<Text>())
+                  ? WhitespaceOptions{WhitespaceOption::FormFeedIsSignificant,
+                                      WhitespaceOption::NewLineIsSignificant}
+                  : WhitespaceOptions{WhitespaceOption::FormFeedIsSignificant},
+              aPoint.Offset() + 1);
+      if (nextVisibleCharOffset != dom::CharacterDataBuffer::kNotFound) {
+        return true;  // There is a visible character after the point.
       }
     }
     // If followed by a block boundary without visible content, it's invisible
@@ -636,8 +658,8 @@ class HTMLEditUtils final {
 
   /**
    * Return a point to insert a padding line break if aPoint is following a
-   * collapsible ASCII white-space or a block boundary and the line containing
-   * aPoint requires a following padding line break which there is not.
+   * block boundary and the line containing aPoint requires a following padding
+   * line break to make the line visible.
    */
   template <typename PT, typename CT>
   static EditorDOMPoint LineRequiresPaddingLineBreakToBeVisible(
@@ -1235,7 +1257,7 @@ class HTMLEditUtils final {
         return content;
       }
       if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrNonEditableNode) &&
-          aNode.IsEditable() && !content->IsEditable()) {
+          !HTMLEditUtils::IsSimplyEditableNode(*content)) {
         return content;
       }
       content = content->GetLastChild();
@@ -1283,7 +1305,7 @@ class HTMLEditUtils final {
         return content;
       }
       if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrNonEditableNode) &&
-          aNode.IsEditable() && !content->IsEditable()) {
+          !HTMLEditUtils::IsSimplyEditableNode(*content)) {
         return content;
       }
       content = content->GetFirstChild();
@@ -1294,21 +1316,15 @@ class HTMLEditUtils final {
   /**
    * GetNextLeafContentOrNextBlockElement() returns next leaf content or
    * next block element of aStartContent inside aAncestorLimiter.
-   * Note that the result may be a contet outside aCurrentBlock if
-   * aStartContent equals aCurrentBlock.
    *
    * @param aStartContent       The start content to scan next content.
-   * @param aCurrentBlock       Must be ancestor of aStartContent.  Dispite
-   *                            the name, inline content is allowed if
-   *                            aStartContent is in an inline editing host.
    * @param aLeafNodeTypes      See LeafNodeType.
-   * @param aAncestorLimiter    Optional, setting this guarantees the
-   *                            result is in aAncestorLimiter unless
-   *                            aStartContent is not a descendant of this.
+   * @param aAncestorLimiter    Optional, if you set this, it must be an
+   *                            inclusive ancestor of aStartContent.
    */
   static nsIContent* GetNextLeafContentOrNextBlockElement(
-      const nsIContent& aStartContent, const nsIContent& aCurrentBlock,
-      const LeafNodeTypes& aLeafNodeTypes, BlockInlineCheck aBlockInlineCheck,
+      const nsIContent& aStartContent, const LeafNodeTypes& aLeafNodeTypes,
+      BlockInlineCheck aBlockInlineCheck,
       const Element* aAncestorLimiter = nullptr) {
     MOZ_ASSERT_IF(
         aLeafNodeTypes.contains(LeafNodeType::OnlyEditableLeafNode),
@@ -1325,11 +1341,12 @@ class HTMLEditUtils final {
         return nullptr;
       }
       for (Element* parentElement : aStartContent.AncestorsOfType<Element>()) {
-        if (parentElement == &aCurrentBlock) {
+        if (parentElement == aAncestorLimiter ||
+            HTMLEditUtils::IsBlockElement(*parentElement, aBlockInlineCheck)) {
           return nullptr;
         }
-        if (parentElement == aAncestorLimiter) {
-          NS_WARNING("Reached editing host while climbing up the DOM tree");
+        if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrNonEditableNode) &&
+            !parentElement->IsEditable()) {
           return nullptr;
         }
         nextContent = parentElement->GetNextSibling();
@@ -1350,7 +1367,7 @@ class HTMLEditUtils final {
       return nextContent;
     }
     if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrNonEditableNode) &&
-        aStartContent.IsEditable() && !nextContent->IsEditable()) {
+        !nextContent->IsEditable()) {
       return nextContent;
     }
     if (HTMLEditUtils::IsContainerNode(*nextContent)) {
@@ -1371,8 +1388,7 @@ class HTMLEditUtils final {
   template <typename PT, typename CT>
   static nsIContent* GetNextLeafContentOrNextBlockElement(
       const EditorDOMPointBase<PT, CT>& aStartPoint,
-      const nsIContent& aCurrentBlock, const LeafNodeTypes& aLeafNodeTypes,
-      BlockInlineCheck aBlockInlineCheck,
+      const LeafNodeTypes& aLeafNodeTypes, BlockInlineCheck aBlockInlineCheck,
       const Element* aAncestorLimiter = nullptr) {
     MOZ_ASSERT(aStartPoint.IsSet());
     MOZ_ASSERT_IF(
@@ -1386,28 +1402,30 @@ class HTMLEditUtils final {
     }
     if (aStartPoint.IsInTextNode()) {
       return HTMLEditUtils::GetNextLeafContentOrNextBlockElement(
-          *aStartPoint.template ContainerAs<Text>(), aCurrentBlock,
-          aLeafNodeTypes, aBlockInlineCheck, aAncestorLimiter);
+          *aStartPoint.template ContainerAs<Text>(), aLeafNodeTypes,
+          aBlockInlineCheck, aAncestorLimiter);
     }
     if (!HTMLEditUtils::IsContainerNode(
             *aStartPoint.template ContainerAs<nsIContent>())) {
       return HTMLEditUtils::GetNextLeafContentOrNextBlockElement(
-          *aStartPoint.template ContainerAs<nsIContent>(), aCurrentBlock,
-          aLeafNodeTypes, aBlockInlineCheck, aAncestorLimiter);
+          *aStartPoint.template ContainerAs<nsIContent>(), aLeafNodeTypes,
+          aBlockInlineCheck, aAncestorLimiter);
     }
 
     nsCOMPtr<nsIContent> nextContent = aStartPoint.GetChild();
     if (!nextContent) {
-      if (aStartPoint.GetContainer() == &aCurrentBlock) {
+      if (aStartPoint.GetContainer() == aAncestorLimiter ||
+          HTMLEditUtils::IsBlockElement(
+              *aStartPoint.template ContainerAs<nsIContent>(),
+              aBlockInlineCheck)) {
         // We are at end of the block.
         return nullptr;
       }
 
       // We are at end of non-block container
       return HTMLEditUtils::GetNextLeafContentOrNextBlockElement(
-          *aStartPoint.template ContainerAs<nsIContent>(), aCurrentBlock,
-          aLeafNodeTypes, IgnoreInsideBlockBoundary(aBlockInlineCheck),
-          aAncestorLimiter);
+          *aStartPoint.template ContainerAs<nsIContent>(), aLeafNodeTypes,
+          IgnoreInsideBlockBoundary(aBlockInlineCheck), aAncestorLimiter);
     }
 
     // We have a next node.  If it's a block, return it.
@@ -1415,8 +1433,7 @@ class HTMLEditUtils final {
       return nextContent;
     }
     if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrNonEditableNode) &&
-        aStartPoint.GetContainer()->IsEditable() &&
-        !nextContent->IsEditable()) {
+        !HTMLEditUtils::IsSimplyEditableNode(*nextContent)) {
       return nextContent;
     }
     if (HTMLEditUtils::IsContainerNode(*nextContent)) {
@@ -1435,21 +1452,15 @@ class HTMLEditUtils final {
    * GetPreviousLeafContentOrPreviousBlockElement() returns previous leaf
    * content or previous block element of aStartContent inside
    * aAncestorLimiter.
-   * Note that the result may be a content outside aCurrentBlock if
-   * aStartContent equals aCurrentBlock.
    *
    * @param aStartContent       The start content to scan previous content.
-   * @param aCurrentBlock       Must be ancestor of aStartContent.  Despite
-   *                            the name, inline content is allowed if
-   *                            aStartContent is in an inline editing host.
    * @param aLeafNodeTypes      See LeafNodeType.
-   * @param aAncestorLimiter    Optional, setting this guarantees the
-   *                            result is in aAncestorLimiter unless
-   *                            aStartContent is not a descendant of this.
+   * @param aAncestorLimiter    Optional, if you set this, it must be an
+   *                            inclusive ancestor of aStartContent.
    */
   static nsIContent* GetPreviousLeafContentOrPreviousBlockElement(
-      const nsIContent& aStartContent, const nsIContent& aCurrentBlock,
-      const LeafNodeTypes& aLeafNodeTypes, BlockInlineCheck aBlockInlineCheck,
+      const nsIContent& aStartContent, const LeafNodeTypes& aLeafNodeTypes,
+      BlockInlineCheck aBlockInlineCheck,
       const Element* aAncestorLimiter = nullptr) {
     MOZ_ASSERT_IF(
         aLeafNodeTypes.contains(LeafNodeType::OnlyEditableLeafNode),
@@ -1468,11 +1479,12 @@ class HTMLEditUtils final {
         return nullptr;
       }
       for (Element* parentElement : aStartContent.AncestorsOfType<Element>()) {
-        if (parentElement == &aCurrentBlock) {
+        if (parentElement == aAncestorLimiter ||
+            HTMLEditUtils::IsBlockElement(*parentElement, aBlockInlineCheck)) {
           return nullptr;
         }
-        if (parentElement == aAncestorLimiter) {
-          NS_WARNING("Reached editing host while climbing up the DOM tree");
+        if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrNonEditableNode) &&
+            !parentElement->IsEditable()) {
           return nullptr;
         }
         previousContent = parentElement->GetPreviousSibling();
@@ -1493,7 +1505,7 @@ class HTMLEditUtils final {
       return previousContent;
     }
     if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrNonEditableNode) &&
-        aStartContent.IsEditable() && !previousContent->IsEditable()) {
+        !HTMLEditUtils::IsSimplyEditableNode(*previousContent)) {
       return previousContent;
     }
     if (HTMLEditUtils::IsContainerNode(*previousContent)) {
@@ -1514,8 +1526,7 @@ class HTMLEditUtils final {
   template <typename PT, typename CT>
   static nsIContent* GetPreviousLeafContentOrPreviousBlockElement(
       const EditorDOMPointBase<PT, CT>& aStartPoint,
-      const nsIContent& aCurrentBlock, const LeafNodeTypes& aLeafNodeTypes,
-      BlockInlineCheck aBlockInlineCheck,
+      const LeafNodeTypes& aLeafNodeTypes, BlockInlineCheck aBlockInlineCheck,
       const Element* aAncestorLimiter = nullptr) {
     MOZ_ASSERT(aStartPoint.IsSet());
     MOZ_ASSERT_IF(
@@ -1529,27 +1540,29 @@ class HTMLEditUtils final {
     }
     if (aStartPoint.IsInTextNode()) {
       return HTMLEditUtils::GetPreviousLeafContentOrPreviousBlockElement(
-          *aStartPoint.template ContainerAs<Text>(), aCurrentBlock,
-          aLeafNodeTypes, aBlockInlineCheck, aAncestorLimiter);
+          *aStartPoint.template ContainerAs<Text>(), aLeafNodeTypes,
+          aBlockInlineCheck, aAncestorLimiter);
     }
     if (!HTMLEditUtils::IsContainerNode(
             *aStartPoint.template ContainerAs<nsIContent>())) {
       return HTMLEditUtils::GetPreviousLeafContentOrPreviousBlockElement(
-          *aStartPoint.template ContainerAs<nsIContent>(), aCurrentBlock,
-          aLeafNodeTypes, aBlockInlineCheck, aAncestorLimiter);
+          *aStartPoint.template ContainerAs<nsIContent>(), aLeafNodeTypes,
+          aBlockInlineCheck, aAncestorLimiter);
     }
 
     if (aStartPoint.IsStartOfContainer()) {
-      if (aStartPoint.GetContainer() == &aCurrentBlock) {
+      if (aStartPoint.GetContainer() == aAncestorLimiter ||
+          HTMLEditUtils::IsBlockElement(
+              *aStartPoint.template ContainerAs<nsIContent>(),
+              aBlockInlineCheck)) {
         // We are at start of the block.
         return nullptr;
       }
 
       // We are at start of non-block container
       return HTMLEditUtils::GetPreviousLeafContentOrPreviousBlockElement(
-          *aStartPoint.template ContainerAs<nsIContent>(), aCurrentBlock,
-          aLeafNodeTypes, IgnoreInsideBlockBoundary(aBlockInlineCheck),
-          aAncestorLimiter);
+          *aStartPoint.template ContainerAs<nsIContent>(), aLeafNodeTypes,
+          IgnoreInsideBlockBoundary(aBlockInlineCheck), aAncestorLimiter);
     }
 
     nsCOMPtr<nsIContent> previousContent =
@@ -1563,8 +1576,7 @@ class HTMLEditUtils final {
       return previousContent;
     }
     if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrNonEditableNode) &&
-        aStartPoint.GetContainer()->IsEditable() &&
-        !previousContent->IsEditable()) {
+        !HTMLEditUtils::IsSimplyEditableNode(*previousContent)) {
       return previousContent;
     }
     if (HTMLEditUtils::IsContainerNode(*previousContent)) {
@@ -1579,6 +1591,96 @@ class HTMLEditUtils final {
     return previousContent;
   }
 
+  /**
+   * Return previous non-empty leaf content or child block or non-editable
+   * content (depending on aLeafNodeTypes).  This ignores invisible inline leaf
+   * element like `<b></b>` and empty `Text` nodes.  So, this may return
+   * invisible `Text` node, but it may be useful to consider whether we need to
+   * insert a padding <br> element.
+   */
+  [[nodiscard]] static nsIContent*
+  GetPreviousNonEmptyLeafContentOrPreviousBlockElement(
+      const nsIContent& aContent, const LeafNodeTypes& aLeafNodeTypes,
+      BlockInlineCheck aBlockInlineCheck,
+      const Element* aAncestorLimiter = nullptr) {
+    for (nsIContent* previousContent =
+             HTMLEditUtils::GetPreviousLeafContentOrPreviousBlockElement(
+                 aContent, aLeafNodeTypes, aBlockInlineCheck, aAncestorLimiter);
+         previousContent;
+         previousContent =
+             HTMLEditUtils::GetPreviousLeafContentOrPreviousBlockElement(
+                 *previousContent, aLeafNodeTypes, aBlockInlineCheck,
+                 aAncestorLimiter)) {
+      if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrChildBlock) &&
+          HTMLEditUtils::IsBlockElement(
+              *previousContent,
+              BlockInlineCheck::UseComputedDisplayOutsideStyle)) {
+        return previousContent;  // Reached block element
+      }
+      if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrNonEditableNode) &&
+          HTMLEditUtils::IsSimplyEditableNode(*previousContent)) {
+        return previousContent;  // Reached non-editable content
+      }
+      Text* const previousText = Text::FromNode(previousContent);
+      if (!previousText) {
+        if (!HTMLEditUtils::IsVisibleElementEvenIfLeafNode(*previousContent)) {
+          continue;  // Ignore invisible inline elements
+        }
+        return previousContent;  // Reached visible inline element
+      }
+      if (!previousText->TextDataLength()) {
+        continue;  // Ignore empty Text nodes.
+      }
+      return previousText;  // Reached non-empty text
+    }
+    return nullptr;
+  }
+
+  /**
+   * Return previous visible leaf content or child block or non-editable content
+   * (depending on aLeafNodeTypes).  This ignores invisible inline leaf element
+   * like `<b></b>` and empty `Text` nodes.  So, this may return invisible
+   * `Text` node, but it may be useful to consider whether we need to insert a
+   * padding <br> element.
+   */
+  template <typename PT, typename CT>
+  [[nodiscard]] static nsIContent*
+  GetPreviousNonEmptyLeafContentOrPreviousBlockElement(
+      const EditorDOMPointBase<PT, CT>& aPoint,
+      const LeafNodeTypes& aLeafNodeTypes, BlockInlineCheck aBlockInlineCheck,
+      const Element* aAncestorLimiter = nullptr) {
+    for (nsIContent* previousContent =
+             HTMLEditUtils::GetPreviousLeafContentOrPreviousBlockElement(
+                 aPoint, aLeafNodeTypes, aBlockInlineCheck, aAncestorLimiter);
+         previousContent;
+         previousContent =
+             HTMLEditUtils::GetPreviousLeafContentOrPreviousBlockElement(
+                 *previousContent, aLeafNodeTypes, aBlockInlineCheck,
+                 aAncestorLimiter)) {
+      if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrChildBlock) &&
+          HTMLEditUtils::IsBlockElement(
+              *previousContent,
+              BlockInlineCheck::UseComputedDisplayOutsideStyle)) {
+        return previousContent;  // Reached block element
+      }
+      if (aLeafNodeTypes.contains(LeafNodeType::LeafNodeOrNonEditableNode) &&
+          HTMLEditUtils::IsSimplyEditableNode(*previousContent)) {
+        return previousContent;  // Reached non-editable content
+      }
+      Text* const previousText = Text::FromNode(previousContent);
+      if (!previousText) {
+        if (!HTMLEditUtils::IsVisibleElementEvenIfLeafNode(*previousContent)) {
+          continue;  // Ignore invisible inline elements
+        }
+        return previousContent;  // Reached visible inline element
+      }
+      if (!previousText->TextDataLength()) {
+        continue;  // Ignore empty Text nodes.
+      }
+      return previousText;  // Reached non-empty text
+    }
+    return nullptr;
+  }
   /**
    * Returns a content node whose inline styles should be preserved after
    * deleting content in a range.  Typically, you should set aPoint to start
@@ -1620,11 +1722,25 @@ class HTMLEditUtils final {
    * aAncestorTypes.
    */
   enum class AncestorType {
+    // If there is an ancestor block, it's a limiter of the scan.
     ClosestBlockElement,
+    // If there is an ancestor container element, it's a limiter of the scan.
+    ClosestContainerElement,
+    // If there is no ancestor block in the range, the topmost inline element is
+    // a limiter of the scan.
     MostDistantInlineElementInBlock,
-    EditableElement,
-    IgnoreHRElement,  // Ignore ancestor <hr> element since invalid structure
+    // Ignore ancestor <hr> elements to check whether a block.
+    IgnoreHRElement,
+    // If there is an ancestor <button> element, it's also a limiter of the
+    // scan.
     ButtonElement,
+    // The root element of the scan start node or the ancestor limiter may be
+    // return if there is no proper element.
+    AllowRootOrAncestorLimiterElement,
+
+    // Limit to editable elements.  If it reaches an non-editable element,
+    // return its child element.
+    EditableElement,
   };
   using AncestorTypes = EnumSet<AncestorType>;
   constexpr static AncestorTypes
@@ -1636,6 +1752,8 @@ class HTMLEditUtils final {
       AncestorType::ClosestBlockElement};
   constexpr static AncestorTypes ClosestEditableBlockElement = {
       AncestorType::ClosestBlockElement, AncestorType::EditableElement};
+  constexpr static AncestorTypes ClosestBlockElementExceptHRElement = {
+      AncestorType::ClosestBlockElement, AncestorType::IgnoreHRElement};
   constexpr static AncestorTypes ClosestEditableBlockElementExceptHRElement = {
       AncestorType::ClosestBlockElement, AncestorType::IgnoreHRElement,
       AncestorType::EditableElement};
@@ -1687,11 +1805,10 @@ class HTMLEditUtils final {
       const nsIContent& aContent);
 
   /**
-   * GetClosestAncestorListItemElement() returns a list item element if
-   * aContent or its ancestor in editing host is one.  However, this won't
-   * cross table related element.
+   * Return a list item element if aContent or its ancestor in editing host is
+   * one.  However, this won't cross table related element.
    */
-  static Element* GetClosestAncestorListItemElement(
+  static Element* GetClosestInclusiveAncestorListItemElement(
       const nsIContent& aContent, const Element* aAncestorLimit = nullptr) {
     MOZ_ASSERT_IF(aAncestorLimit,
                   aContent.IsInclusiveDescendantOf(aAncestorLimit));
@@ -2038,8 +2155,8 @@ class HTMLEditUtils final {
       }
       if (auto* textNode = Text::FromNode(*content)) {
         if (EditorUtils::IsNewLinePreformatted(*textNode)) {
-          uint32_t offset = textNode->TextFragment().FindChar(kNewLine);
-          if (offset != nsTextFragment::kNotFound) {
+          uint32_t offset = textNode->DataBuffer().FindChar(kNewLine);
+          if (offset != dom::CharacterDataBuffer::kNotFound) {
             return Some(EditorLineBreakType(*textNode, offset));
           }
         }
@@ -2055,6 +2172,7 @@ class HTMLEditUtils final {
   /**
    * Return last <br> element or last text node ending with a preserved line
    * break of/before aBlockElement.
+   * Note that the result may be non-editable and/or non-removable.
    */
   template <typename EditorLineBreakType>
   static Maybe<EditorLineBreakType> GetUnnecessaryLineBreak(
@@ -2064,11 +2182,11 @@ class HTMLEditUtils final {
    * Return following <br> element from aPoint if and only if it's immediately
    * before a block boundary but it's not necessary to make the preceding
    * empty line of the block boundary visible anymore.
+   * Note that the result may be non-editable and/or non-removable linebreak.
    */
   template <typename EditorLineBreakType, typename EditorDOMPointType>
   [[nodiscard]] static Maybe<EditorLineBreakType>
-  GetFollowingUnnecessaryLineBreak(const EditorDOMPointType& aPoint,
-                                   const Element& aEditingHost);
+  GetFollowingUnnecessaryLineBreak(const EditorDOMPointType& aPoint);
 
   /**
    * IsInTableCellSelectionMode() returns true when Gecko's editor thinks that
@@ -2108,43 +2226,27 @@ class HTMLEditUtils final {
   static Maybe<uint32_t> GetPreviousNonCollapsibleCharOffset(
       const Text& aTextNode, uint32_t aOffset,
       const WalkTextOptions& aWalkTextOptions = {}) {
-    const bool isWhiteSpaceCollapsible =
-        !EditorUtils::IsWhiteSpacePreformatted(aTextNode);
-    const bool isNewLineCollapsible =
-        !EditorUtils::IsNewLinePreformatted(aTextNode);
-    const bool isNBSPCollapsible =
-        isWhiteSpaceCollapsible &&
-        aWalkTextOptions.contains(WalkTextOption::TreatNBSPsCollapsible);
-    const nsTextFragment& textFragment = aTextNode.TextFragment();
-    MOZ_ASSERT(aOffset <= textFragment.GetLength());
-    for (uint32_t i = aOffset; i; i--) {
-      // TODO: Perhaps, nsTextFragment should have scanner methods because
-      //       the text may be in per-one-byte storage or per-two-byte storage,
-      //       and `CharAt` needs to check it everytime.
-      switch (textFragment.CharAt(i - 1)) {
-        case HTMLEditUtils::kSpace:
-        case HTMLEditUtils::kCarriageReturn:
-        case HTMLEditUtils::kTab:
-          if (!isWhiteSpaceCollapsible) {
-            return Some(i - 1);
-          }
-          break;
-        case HTMLEditUtils::kNewLine:
-          if (!isNewLineCollapsible) {
-            return Some(i - 1);
-          }
-          break;
-        case HTMLEditUtils::kNBSP:
-          if (!isNBSPCollapsible) {
-            return Some(i - 1);
-          }
-          break;
-        default:
-          MOZ_ASSERT(!nsCRT::IsAsciiSpace(textFragment.CharAt(i - 1)));
-          return Some(i - 1);
-      }
+    if (MOZ_UNLIKELY(!aOffset)) {
+      return Nothing{};
     }
-    return Nothing();
+    MOZ_ASSERT(aOffset <= aTextNode.TextDataLength());
+    if (EditorUtils::IsWhiteSpacePreformatted(aTextNode)) {
+      return Some(aOffset - 1);
+    }
+    WhitespaceOptions whitespaceOptions{
+        WhitespaceOption::FormFeedIsSignificant};
+    if (EditorUtils::IsNewLinePreformatted(aTextNode)) {
+      whitespaceOptions += WhitespaceOption::NewLineIsSignificant;
+    }
+    if (aWalkTextOptions.contains(WalkTextOption::TreatNBSPsCollapsible)) {
+      whitespaceOptions += WhitespaceOption::TreatNBSPAsCollapsible;
+    }
+    const uint32_t prevVisibleCharOffset =
+        aTextNode.DataBuffer().RFindNonWhitespaceChar(whitespaceOptions,
+                                                      aOffset - 1);
+    return prevVisibleCharOffset != dom::CharacterDataBuffer::kNotFound
+               ? Some(prevVisibleCharOffset)
+               : Nothing();
   }
 
   /**
@@ -2169,51 +2271,40 @@ class HTMLEditUtils final {
    * GetInclusiveNextNonCollapsibleCharOffset() returns offset of inclusive next
    * character which is not collapsible white-space characters.
    */
+  template <typename PT, typename CT>
   static Maybe<uint32_t> GetInclusiveNextNonCollapsibleCharOffset(
-      const EditorDOMPointInText& aPoint,
+      const EditorDOMPointBase<PT, CT>& aPoint,
       const WalkTextOptions& aWalkTextOptions = {}) {
+    static_assert(std::is_same<PT, RefPtr<Text>>::value ||
+                  std::is_same<PT, Text*>::value);
     MOZ_ASSERT(aPoint.IsSetAndValid());
     return GetInclusiveNextNonCollapsibleCharOffset(
-        *aPoint.ContainerAs<Text>(), aPoint.Offset(), aWalkTextOptions);
+        *aPoint.template ContainerAs<Text>(), aPoint.Offset(),
+        aWalkTextOptions);
   }
   static Maybe<uint32_t> GetInclusiveNextNonCollapsibleCharOffset(
       const Text& aTextNode, uint32_t aOffset,
       const WalkTextOptions& aWalkTextOptions = {}) {
-    const bool isWhiteSpaceCollapsible =
-        !EditorUtils::IsWhiteSpacePreformatted(aTextNode);
-    const bool isNewLineCollapsible =
-        !EditorUtils::IsNewLinePreformatted(aTextNode);
-    const bool isNBSPCollapsible =
-        isWhiteSpaceCollapsible &&
-        aWalkTextOptions.contains(WalkTextOption::TreatNBSPsCollapsible);
-    const nsTextFragment& textFragment = aTextNode.TextFragment();
-    MOZ_ASSERT(aOffset <= textFragment.GetLength());
-    for (uint32_t i = aOffset; i < textFragment.GetLength(); i++) {
-      // TODO: Perhaps, nsTextFragment should have scanner methods because
-      //       the text may be in per-one-byte storage or per-two-byte storage,
-      //       and `CharAt` needs to check it everytime.
-      switch (textFragment.CharAt(i)) {
-        case HTMLEditUtils::kSpace:
-        case HTMLEditUtils::kCarriageReturn:
-        case HTMLEditUtils::kTab:
-          if (!isWhiteSpaceCollapsible) {
-            return Some(i);
-          }
-          break;
-        case HTMLEditUtils::kNewLine:
-          if (!isNewLineCollapsible) {
-            return Some(i);
-          }
-          break;
-        case HTMLEditUtils::kNBSP:
-          if (!isNBSPCollapsible) {
-            return Some(i);
-          }
-          break;
-        default:
-          MOZ_ASSERT(!nsCRT::IsAsciiSpace(textFragment.CharAt(i)));
-          return Some(i);
-      }
+    if (MOZ_UNLIKELY(aOffset >= aTextNode.TextDataLength())) {
+      return Nothing();
+    }
+    MOZ_ASSERT(aOffset <= aTextNode.TextDataLength());
+    if (EditorUtils::IsWhiteSpacePreformatted(aTextNode)) {
+      return Some(aOffset);
+    }
+    WhitespaceOptions whitespaceOptions{
+        WhitespaceOption::FormFeedIsSignificant};
+    if (EditorUtils::IsNewLinePreformatted(aTextNode)) {
+      whitespaceOptions += WhitespaceOption::NewLineIsSignificant;
+    }
+    if (aWalkTextOptions.contains(WalkTextOption::TreatNBSPsCollapsible)) {
+      whitespaceOptions += WhitespaceOption::TreatNBSPAsCollapsible;
+    }
+    const uint32_t inclusiveNextVisibleCharOffset =
+        aTextNode.DataBuffer().FindNonWhitespaceChar(whitespaceOptions,
+                                                     aOffset);
+    if (inclusiveNextVisibleCharOffset != dom::CharacterDataBuffer::kNotFound) {
+      return Some(inclusiveNextVisibleCharOffset);
     }
     return Nothing();
   }
@@ -2224,9 +2315,12 @@ class HTMLEditUtils final {
    * position.  I.e., the character at the position must be a collapsible
    * white-space.
    */
+  template <typename PT, typename CT>
   static uint32_t GetFirstWhiteSpaceOffsetCollapsedWith(
-      const EditorDOMPointInText& aPoint,
+      const EditorDOMPointBase<PT, CT>& aPoint,
       const WalkTextOptions& aWalkTextOptions = {}) {
+    static_assert(std::is_same<PT, RefPtr<Text>>::value ||
+                  std::is_same<PT, Text*>::value);
     MOZ_ASSERT(aPoint.IsSetAndValid());
     MOZ_ASSERT(!aPoint.IsEndOfContainer());
     MOZ_ASSERT_IF(
@@ -2236,7 +2330,8 @@ class HTMLEditUtils final {
         !aWalkTextOptions.contains(WalkTextOption::TreatNBSPsCollapsible),
         aPoint.IsCharCollapsibleASCIISpace());
     return GetFirstWhiteSpaceOffsetCollapsedWith(
-        *aPoint.ContainerAs<Text>(), aPoint.Offset(), aWalkTextOptions);
+        *aPoint.template ContainerAs<Text>(), aPoint.Offset(),
+        aWalkTextOptions);
   }
   static uint32_t GetFirstWhiteSpaceOffsetCollapsedWith(
       const Text& aTextNode, uint32_t aOffset,
@@ -2274,15 +2369,13 @@ class HTMLEditUtils final {
             *aPoint.template ContainerAs<Text>())) {
       return EditorDOMPointType();
     }
-    Text* textNode = aPoint.template ContainerAs<Text>();
-    const nsTextFragment& textFragment = textNode->TextFragment();
-    MOZ_ASSERT(aPoint.Offset() <= textFragment.GetLength());
-    for (uint32_t offset = aPoint.Offset(); offset; --offset) {
-      if (textFragment.CharAt(offset - 1) == HTMLEditUtils::kNewLine) {
-        return EditorDOMPointType(textNode, offset - 1);
-      }
-    }
-    return EditorDOMPointType();
+    const Text& textNode = *aPoint.template ContainerAs<Text>();
+    MOZ_ASSERT(aPoint.Offset() <= textNode.DataBuffer().GetLength());
+    const uint32_t previousLineBreakOffset =
+        textNode.DataBuffer().RFindChar('\n', aPoint.Offset() - 1u);
+    return previousLineBreakOffset != dom::CharacterDataBuffer::kNotFound
+               ? EditorDOMPointType(&textNode, previousLineBreakOffset)
+               : EditorDOMPointType();
   }
 
   /**
@@ -2299,16 +2392,49 @@ class HTMLEditUtils final {
             *aPoint.template ContainerAs<Text>())) {
       return EditorDOMPointType();
     }
-    Text* textNode = aPoint.template ContainerAs<Text>();
-    const nsTextFragment& textFragment = textNode->TextFragment();
-    for (uint32_t offset = aPoint.Offset(); offset < textFragment.GetLength();
-         ++offset) {
-      if (textFragment.CharAt(offset) == HTMLEditUtils::kNewLine) {
-        return EditorDOMPointType(textNode, offset);
-      }
-    }
-    return EditorDOMPointType();
+    const Text& textNode = *aPoint.template ContainerAs<Text>();
+    MOZ_ASSERT(aPoint.Offset() <= textNode.DataBuffer().GetLength());
+    const uint32_t inclusiveNextVisibleCharOffset =
+        textNode.DataBuffer().FindChar('\n', aPoint.Offset());
+    return inclusiveNextVisibleCharOffset != dom::CharacterDataBuffer::kNotFound
+               ? EditorDOMPointType(&textNode, inclusiveNextVisibleCharOffset)
+               : EditorDOMPointType();
   }
+
+  /**
+   * Get the first visible char offset in aText.  I.e., this returns invisible
+   * white-space length at start of aText.  If there is no visible char in
+   * aText, this returns the text data length.
+   * Note that WSRunScanner::GetFirstVisiblePoint() may return different `Text`
+   * node point, but this does not scan following `Text` nodes even if aText
+   * is completely invisible.
+   */
+  [[nodiscard]] static uint32_t GetFirstVisibleCharOffset(const Text& aText);
+
+  /**
+   * Get next offset of the last visible char in aText.  I.e., this returns
+   * the first offset of invisible trailing white-spaces.  If there is no
+   * invisible trailing white-spaces in aText, this returns 0.
+   * Note that WSRunScanner::GetAfterLastVisiblePoint() may return different
+   * `Text` node point, but this does not scan preceding `Text` nodes even if
+   * aText is completely invisible.
+   */
+  [[nodiscard]] static uint32_t GetOffsetAfterLastVisibleChar(
+      const Text& aText);
+
+  /**
+   * Get the number of invisible white-spaces in the white-space sequence.  Note
+   * that some invisible white-spaces may be after the first visible character.
+   * E.g., "SP SP NBSP SP SP NBSP".  If this Text follows a block boundary, the
+   * first SPs are the leading invisible white-spaces, and the first NBSP is the
+   * first visible character.  However, following 2 SPs are collapsed to one.
+   * Therefore, one of them is counted as an invisible white-space.
+   *
+   * Note that this assumes that all white-spaces starting from aOffset and
+   * ending by aOffset + aLength are collapsible white-spaces including NBSPs.
+   */
+  [[nodiscard]] static uint32_t GetInvisibleWhiteSpaceCount(
+      const Text& aText, uint32_t aOffset = 0u, uint32_t aLength = UINT32_MAX);
 
   /**
    * GetGoodCaretPointFor() returns a good point to collapse `Selection`
@@ -2362,7 +2488,6 @@ class HTMLEditUtils final {
    *
    * @param aContentToInsert    The content to insert.
    * @param aPointToInsert      A candidate point to insert the node.
-   * @param aEditingHost        The editing host containing aPointToInsert.
    * @return                    Better insertion point if next visible node
    *                            is a <br> element and previous visible node
    *                            is neither none, another <br> element nor
@@ -2371,8 +2496,7 @@ class HTMLEditUtils final {
   template <typename EditorDOMPointType, typename EditorDOMPointTypeInput>
   static EditorDOMPointType GetBetterInsertionPointFor(
       const nsIContent& aContentToInsert,
-      const EditorDOMPointTypeInput& aPointToInsert,
-      const Element& aEditingHost);
+      const EditorDOMPointTypeInput& aPointToInsert);
 
   /**
    * GetBetterCaretPositionToInsertText() returns better point to put caret
@@ -2380,7 +2504,7 @@ class HTMLEditUtils final {
    */
   template <typename EditorDOMPointType, typename EditorDOMPointTypeInput>
   static EditorDOMPointType GetBetterCaretPositionToInsertText(
-      const EditorDOMPointTypeInput& aPoint, const Element& aEditingHost);
+      const EditorDOMPointTypeInput& aPoint);
 
   /**
    * ComputePointToPutCaretInElementIfOutside() returns a good point in aElement
@@ -2496,21 +2620,103 @@ class HTMLEditUtils final {
       const Element& aElement, const nsAtom& aAttribute1,
       const nsAtom& aAttribute2, const nsAtom& aAttribute3);
 
+  enum class EditablePointOption {
+    // Do not ignore invisible collapsible white-spaces which are next to a
+    // block boundary.
+    RecognizeInvisibleWhiteSpaces,
+    // Stop at Comment node.
+    StopAtComment,
+    // Stop at List element.
+    StopAtListElement,
+    // Stop at ListItem element.
+    StopAtListItemElement,
+    // Stop at Table element.
+    StopAtTableElement,
+    // Stop at any table element.
+    StopAtAnyTableElement,
+  };
+  using EditablePointOptions = EnumSet<EditablePointOption>;
+
+  friend std::ostream& operator<<(std::ostream& aStream,
+                                  const EditablePointOption& aOption);
+  friend std::ostream& operator<<(std::ostream& aStream,
+                                  const EditablePointOptions& aOptions);
+
+ private:
+  class MOZ_STACK_CLASS AutoEditablePointChecker final {
+   public:
+    explicit AutoEditablePointChecker(const EditablePointOptions& aOptions)
+        : mIgnoreInvisibleText(!aOptions.contains(
+              EditablePointOption::RecognizeInvisibleWhiteSpaces)),
+          mIgnoreComment(
+              !aOptions.contains(EditablePointOption::StopAtComment)),
+          mStopAtListElement(
+              aOptions.contains(EditablePointOption::StopAtListElement)),
+          mStopAtListItemElement(
+              aOptions.contains(EditablePointOption::StopAtListItemElement)),
+          mStopAtTableElement(
+              aOptions.contains(EditablePointOption::StopAtTableElement)),
+          mStopAtAnyTableElement(
+              aOptions.contains(EditablePointOption::StopAtAnyTableElement)) {}
+
+    [[nodiscard]] bool IgnoreInvisibleWhiteSpaces() const {
+      return mIgnoreInvisibleText;
+    }
+
+    [[nodiscard]] bool NodeShouldBeIgnored(const nsIContent& aContent) const {
+      if (mIgnoreInvisibleText && aContent.IsText() &&
+          HTMLEditUtils::IsSimplyEditableNode(aContent) &&
+          !HTMLEditUtils::IsVisibleTextNode(*aContent.AsText())) {
+        return true;
+      }
+      if (mIgnoreComment && aContent.IsComment()) {
+        return true;
+      }
+      return false;
+    }
+
+    [[nodiscard]] bool ShouldStopScanningAt(const nsIContent& aContent) const {
+      if (HTMLEditUtils::IsAnyListElement(&aContent)) {
+        return mStopAtListElement;
+      }
+      if (HTMLEditUtils::IsListItem(&aContent)) {
+        return mStopAtListItemElement;
+      }
+      if (HTMLEditUtils::IsAnyTableElement(&aContent)) {
+        return mStopAtAnyTableElement ||
+               (mStopAtTableElement && HTMLEditUtils::IsTable(&aContent));
+      }
+      return false;
+    }
+
+   private:
+    const bool mIgnoreInvisibleText;
+    const bool mIgnoreComment;
+    const bool mStopAtListElement;
+    const bool mStopAtListItemElement;
+    const bool mStopAtTableElement;
+    const bool mStopAtAnyTableElement;
+  };
+
+ public:
   /**
-   * Returns EditorDOMPoint which points deepest editable start/end point of
-   * aNode.  If a node is a container node and first/last child is editable,
-   * returns the child's start or last point recursively.
+   * Return a point which points deepest editable start point of aContent.  This
+   * walks the DOM tree in aContent to search meaningful first descendant.  If
+   * EditablePointOption::IgnoreInvisibleText is specified, this returns first
+   * visible char offset if this reaches a visible `Text` first.  If there is an
+   * empty inline element such as <span>, this returns start of the inline
+   * element.  If this reaches non-editable element or non-container element
+   * like <img>, this returns the position.
    */
-  enum class InvisibleText { Recognize, Skip };
   template <typename EditorDOMPointType>
   [[nodiscard]] static EditorDOMPointType GetDeepestEditableStartPointOf(
-      const nsIContent& aContent,
-      InvisibleText aInvisibleText = InvisibleText::Recognize) {
+      const nsIContent& aContent, const EditablePointOptions& aOptions) {
     if (NS_WARN_IF(!EditorUtils::IsEditableContent(
             aContent, EditorBase::EditorType::HTML))) {
       return EditorDOMPointType();
     }
-    EditorDOMPointType result(&aContent, 0u);
+    const AutoEditablePointChecker checker(aOptions);
+    EditorRawDOMPoint result(&aContent, 0u);
     while (true) {
       nsIContent* firstChild = result.GetContainer()->GetFirstChild();
       if (!firstChild) {
@@ -2518,49 +2724,67 @@ class HTMLEditUtils final {
       }
       // If the caller wants to skip invisible white-spaces, we should skip
       // invisible text nodes.
-      if (aInvisibleText == InvisibleText::Skip && firstChild->IsText() &&
-          EditorUtils::IsEditableContent(*firstChild,
-                                         EditorBase::EditorType::HTML) &&
-          !HTMLEditUtils::IsVisibleTextNode(*firstChild->AsText())) {
+      nsIContent* meaningfulFirstChild = nullptr;
+      if (checker.NodeShouldBeIgnored(*firstChild)) {
+        // If we ignored a non-empty `Text`, it means that we're next to a block
+        // boundary.
         for (nsIContent* nextSibling = firstChild->GetNextSibling();
              nextSibling; nextSibling = nextSibling->GetNextSibling()) {
-          if (!nextSibling->IsText() ||
-              // We know its previous sibling is very start of a block.
-              // Therefore, we only need to scan the text here.
-              HTMLEditUtils::GetInclusiveNextNonCollapsibleCharOffset(
-                  *firstChild->AsText(), 0u)
-                  .isSome()) {
-            firstChild = nextSibling;
+          if (!checker.NodeShouldBeIgnored(*nextSibling) ||
+              checker.ShouldStopScanningAt(*nextSibling)) {
+            meaningfulFirstChild = nextSibling;
             break;
           }
         }
+        if (!meaningfulFirstChild) {
+          break;
+        }
+      } else {
+        meaningfulFirstChild = firstChild;
       }
-      if ((!firstChild->IsText() &&
-           !HTMLEditUtils::IsContainerNode(*firstChild)) ||
-          !EditorUtils::IsEditableContent(*firstChild,
+      if (meaningfulFirstChild->IsText()) {
+        if (checker.IgnoreInvisibleWhiteSpaces()) {
+          result.Set(meaningfulFirstChild,
+                     HTMLEditUtils::GetInclusiveNextNonCollapsibleCharOffset(
+                         *meaningfulFirstChild->AsText(), 0u)
+                         .valueOr(0u));
+        } else {
+          result.Set(meaningfulFirstChild, 0u);
+        }
+        break;
+      }
+      if (checker.ShouldStopScanningAt(*meaningfulFirstChild) ||
+          !HTMLEditUtils::IsContainerNode(*meaningfulFirstChild) ||
+          !EditorUtils::IsEditableContent(*meaningfulFirstChild,
                                           EditorBase::EditorType::HTML)) {
+        // FIXME: If the node is at middle of invisible white-spaces, we should
+        // ignore the node.
+        result.Set(meaningfulFirstChild);
         break;
       }
-      if (aInvisibleText == InvisibleText::Skip && firstChild->IsText()) {
-        result.Set(firstChild,
-                   HTMLEditUtils::GetInclusiveNextNonCollapsibleCharOffset(
-                       *firstChild->AsText(), 0u)
-                       .valueOr(0u));
-        break;
-      }
-      result.Set(firstChild, 0u);
+      result.Set(meaningfulFirstChild, 0u);
     }
-    return result;
+    return result.To<EditorDOMPointType>();
   }
+
+  /**
+   * Return a point which points deepest editable last point of aContent.  This
+   * walks the DOM tree in aContent to search meaningful last descendant.  If
+   * EditablePointOption::IgnoreInvisibleText is specified, this returns next
+   * offset of the last visible char if this reaches a visible `Text` first.  If
+   * there is an empty inline element such as <span>, this returns end of the
+   * inline element.  If this reaches non-editable element or non-container
+   * element like <img>, this returns the position after that.
+   */
   template <typename EditorDOMPointType>
   [[nodiscard]] static EditorDOMPointType GetDeepestEditableEndPointOf(
-      const nsIContent& aContent,
-      InvisibleText aInvisibleText = InvisibleText::Recognize) {
+      const nsIContent& aContent, const EditablePointOptions& aOptions) {
     if (NS_WARN_IF(!EditorUtils::IsEditableContent(
             aContent, EditorBase::EditorType::HTML))) {
       return EditorDOMPointType();
     }
-    auto result = EditorDOMPointType::AtEndOf(aContent);
+    const AutoEditablePointChecker checker(aOptions);
+    auto result = EditorRawDOMPoint::AtEndOf(aContent);
     while (true) {
       nsIContent* lastChild = result.GetContainer()->GetLastChild();
       if (!lastChild) {
@@ -2568,43 +2792,51 @@ class HTMLEditUtils final {
       }
       // If the caller wants to skip invisible white-spaces, we should skip
       // invisible text nodes.
-      if (aInvisibleText == InvisibleText::Skip && lastChild->IsText() &&
-          EditorUtils::IsEditableContent(*lastChild,
-                                         EditorBase::EditorType::HTML) &&
-          !HTMLEditUtils::IsVisibleTextNode(*lastChild->AsText())) {
+      nsIContent* meaningfulLastChild = nullptr;
+      // XXX Should we skip the lastChild if it's an invisible line break?
+      if (checker.NodeShouldBeIgnored(*lastChild)) {
         for (nsIContent* nextSibling = lastChild->GetPreviousSibling();
              nextSibling; nextSibling = nextSibling->GetPreviousSibling()) {
-          if (!nextSibling->IsText() ||
-              // We know its previous sibling is very start of a block.
-              // Therefore, we only need to scan the text here.
-              HTMLEditUtils::GetPreviousNonCollapsibleCharOffset(
-                  *lastChild->AsText(), lastChild->AsText()->TextDataLength())
-                  .isSome()) {
-            lastChild = nextSibling;
+          if (!checker.NodeShouldBeIgnored(*nextSibling) ||
+              checker.ShouldStopScanningAt(*nextSibling)) {
+            meaningfulLastChild = nextSibling;
             break;
           }
         }
-      }
-      if ((!lastChild->IsText() &&
-           !HTMLEditUtils::IsContainerNode(*lastChild)) ||
-          !EditorUtils::IsEditableContent(*lastChild,
-                                          EditorBase::EditorType::HTML)) {
-        break;
-      }
-      if (aInvisibleText == InvisibleText::Skip && lastChild->IsText()) {
-        Maybe<uint32_t> visibleCharOffset =
-            HTMLEditUtils::GetPreviousNonCollapsibleCharOffset(
-                *lastChild->AsText(), lastChild->AsText()->TextDataLength());
-        if (visibleCharOffset.isNothing()) {
-          result = EditorDOMPointType::AtEndOf(*lastChild);
+        if (!meaningfulLastChild) {
           break;
         }
-        result.Set(lastChild, visibleCharOffset.value() + 1u);
+      } else {
+        meaningfulLastChild = lastChild;
+      }
+      if (meaningfulLastChild->IsText()) {
+        if (checker.IgnoreInvisibleWhiteSpaces()) {
+          const Maybe<uint32_t> visibleCharOffset =
+              HTMLEditUtils::GetPreviousNonCollapsibleCharOffset(
+                  *meaningfulLastChild->AsText(),
+                  meaningfulLastChild->AsText()->TextDataLength());
+          if (visibleCharOffset.isNothing()) {
+            result = EditorRawDOMPoint::AtEndOf(*meaningfulLastChild);
+          } else {
+            result.Set(meaningfulLastChild, visibleCharOffset.value() + 1u);
+          }
+        } else {
+          result = EditorRawDOMPoint::AtEndOf(*meaningfulLastChild);
+        }
         break;
       }
-      result = EditorDOMPointType::AtEndOf(*lastChild);
+      if (checker.ShouldStopScanningAt(*meaningfulLastChild) ||
+          !HTMLEditUtils::IsContainerNode(*meaningfulLastChild) ||
+          !EditorUtils::IsEditableContent(*meaningfulLastChild,
+                                          EditorBase::EditorType::HTML)) {
+        // FIXME: If the node is at middle of invisible white-spaces, we should
+        // ignore the node.
+        result.SetAfter(meaningfulLastChild);
+        break;
+      }
+      result = EditorRawDOMPoint::AtEndOf(*lastChild);
     }
-    return result;
+    return result.To<EditorDOMPointType>();
   }
 
   /**
@@ -2679,6 +2911,11 @@ class HTMLEditUtils final {
   template <typename CharType>
   static bool IsSameCSSColorValue(const nsTSubstring<CharType>& aColorA,
                                   const nsTSubstring<CharType>& aColorB);
+
+  /**
+   * Return true if aColor is completely transparent.
+   */
+  [[nodiscard]] static bool IsTransparentCSSColor(const nsAString& aColor);
 
  private:
   static bool CanNodeContain(nsHTMLTag aParentTagId, nsHTMLTag aChildTagId);
@@ -2830,7 +3067,7 @@ class MOZ_STACK_CLASS SelectedTableCellScanner final {
     }
   }
 
-  explicit SelectedTableCellScanner(const AutoRangeArray& aRanges);
+  explicit SelectedTableCellScanner(const AutoClonedRangeArray& aRanges);
 
   bool IsInTableCellSelectionMode() const {
     return !mSelectedCellElements.IsEmpty();

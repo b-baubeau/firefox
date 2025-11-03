@@ -1,6 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 package org.mozilla.focus.cfr
 
 import android.content.Context
@@ -71,7 +72,9 @@ class CfrMiddleware(private val appContext: Context) : Middleware<BrowserState, 
             isCurrentTabSecure = action.securityInfo.secure
         }
         if (shouldShowCfrForTrackingProtection(action = action, browserState = context.state)) {
-            if (!tpExposureAlreadyRecorded) {
+            if (tpExposureAlreadyRecorded) {
+                // do not record exposure twice
+            } else {
                 FocusNimbus.features.onboarding.recordExposure()
                 tpExposureAlreadyRecorded = true
             }

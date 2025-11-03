@@ -21,6 +21,7 @@ const ERRORS = new Set([
   "InvalidElementStateError",
   "InvalidSelectorError",
   "InvalidSessionIDError",
+  "InvalidWebExtensionError",
   "JavaScriptError",
   "MoveTargetOutOfBoundsError",
   "NoSuchAlertError",
@@ -29,11 +30,14 @@ const ERRORS = new Set([
   "NoSuchHandleError",
   "NoSuchHistoryEntryError",
   "NoSuchInterceptError",
+  "NoSuchNetworkCollectorError",
+  "NoSuchNetworkDataError",
   "NoSuchNodeError",
   "NoSuchRequestError",
   "NoSuchScriptError",
   "NoSuchShadowRootError",
   "NoSuchUserContextError",
+  "NoSuchWebExtensionError",
   "NoSuchWindowError",
   "ScriptTimeoutError",
   "SessionNotCreatedError",
@@ -42,6 +46,7 @@ const ERRORS = new Set([
   "UnableToCaptureScreen",
   "UnableToSetCookieError",
   "UnableToSetFileInputError",
+  "UnavailableNetworkDataError",
   "UnexpectedAlertOpenError",
   "UnknownCommandError",
   "UnknownError",
@@ -202,7 +207,14 @@ class WebDriverError extends RemoteError {
 
     // Error's ctor does not preserve x' stack
     if (error.isError(obj)) {
-      this.stack = obj.stack;
+      this.lineNumber = obj.lineNumber;
+      this.columnNumber = obj.columnNumber;
+      if (!obj.stack) {
+        // Provides a stacktrace if it was missing on the original Error object
+        this.stack = `@${obj.fileName}:${obj.lineNumber}:${obj.columnNumber}\n`;
+      } else {
+        this.stack = obj.stack;
+      }
     }
 
     if (error.isWebDriverError(obj)) {
@@ -463,6 +475,22 @@ class InvalidSessionIDError extends WebDriverError {
 }
 
 /**
+ * Tried to install an invalid web extension.
+ *
+ * @param {(string|Error)=} obj
+ *     Optional string describing error situation or Error instance
+ *     to propagate.
+ * @param {object=} data
+ *     Additional error data helpful in diagnosing the error.
+ */
+class InvalidWebExtensionError extends WebDriverError {
+  constructor(obj, data = {}) {
+    super(obj, data);
+    this.status = "invalid web extension";
+  }
+}
+
+/**
  * An error occurred whilst executing JavaScript supplied by the user.
  *
  * @param {(string|Error)=} obj
@@ -643,6 +671,38 @@ class NoSuchInterceptError extends WebDriverError {
 }
 
 /**
+ * A network data collector with the given unique id could not be found.
+ *
+ * @param {(string|Error)=} obj
+ *     Optional string describing error situation or Error instance
+ *     to propagate.
+ * @param {object=} data
+ *     Additional error data helpful in diagnosing the error.
+ */
+class NoSuchNetworkCollectorError extends WebDriverError {
+  constructor(obj, data = {}) {
+    super(obj, data);
+    this.status = "no such network collector";
+  }
+}
+
+/**
+ * A network data for the provided request id and data type could not be found.
+ *
+ * @param {(string|Error)=} obj
+ *     Optional string describing error situation or Error instance
+ *     to propagate.
+ * @param {object=} data
+ *     Additional error data helpful in diagnosing the error.
+ */
+class NoSuchNetworkDataError extends WebDriverError {
+  constructor(obj, data = {}) {
+    super(obj, data);
+    this.status = "no such network data";
+  }
+}
+
+/**
  * A node as given by its unique shared id could not be found within the cache
  * of known nodes.
  *
@@ -688,6 +748,22 @@ class NoSuchUserContextError extends WebDriverError {
   constructor(obj, data = {}) {
     super(obj, data);
     this.status = "no such user context";
+  }
+}
+
+/**
+ * A command tried to reference an unknown web extension.
+ *
+ * @param {(string|Error)=} obj
+ *     Optional string describing error situation or Error instance
+ *     to propagate.
+ * @param {object=} data
+ *     Additional error data helpful in diagnosing the error.
+ */
+class NoSuchWebExtensionError extends WebDriverError {
+  constructor(obj, data = {}) {
+    super(obj, data);
+    this.status = "no such web extension";
   }
 }
 
@@ -822,6 +898,22 @@ class UnableToCaptureScreen extends WebDriverError {
 }
 
 /**
+ * A network data content is not available.
+ *
+ * @param {(string|Error)=} obj
+ *     Optional string describing error situation or Error instance
+ *     to propagate.
+ * @param {object=} data
+ *     Additional error data helpful in diagnosing the error.
+ */
+class UnavailableNetworkDataError extends WebDriverError {
+  constructor(obj, data = {}) {
+    super(obj, data);
+    this.status = "unavailable network data";
+  }
+}
+
+/**
  * A modal dialog was open, blocking this operation.
  *
  * @param {(string|Error)=} obj
@@ -899,6 +991,7 @@ const STATUSES = new Map([
   ["invalid element state", InvalidElementStateError],
   ["invalid selector", InvalidSelectorError],
   ["invalid session id", InvalidSessionIDError],
+  ["invalid web extension", InvalidWebExtensionError],
   ["javascript error", JavaScriptError],
   ["move target out of bounds", MoveTargetOutOfBoundsError],
   ["no such alert", NoSuchAlertError],
@@ -907,11 +1000,14 @@ const STATUSES = new Map([
   ["no such handle", NoSuchHandleError],
   ["no such history entry", NoSuchHistoryEntryError],
   ["no such intercept", NoSuchInterceptError],
+  ["no such network collector", NoSuchNetworkCollectorError],
+  ["no such network data", NoSuchNetworkDataError],
   ["no such node", NoSuchNodeError],
   ["no such request", NoSuchRequestError],
   ["no such script", NoSuchScriptError],
   ["no such shadow root", NoSuchShadowRootError],
   ["no such user context", NoSuchUserContextError],
+  ["no such web extension", NoSuchWebExtensionError],
   ["no such window", NoSuchWindowError],
   ["script timeout", ScriptTimeoutError],
   ["session not created", SessionNotCreatedError],
@@ -920,6 +1016,7 @@ const STATUSES = new Map([
   ["unable to capture screen", UnableToCaptureScreen],
   ["unable to set cookie", UnableToSetCookieError],
   ["unable to set file input", UnableToSetFileInputError],
+  ["unavailable network data", UnavailableNetworkDataError],
   ["unexpected alert open", UnexpectedAlertOpenError],
   ["unknown command", UnknownCommandError],
   ["unknown error", UnknownError],

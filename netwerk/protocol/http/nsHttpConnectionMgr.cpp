@@ -24,9 +24,9 @@
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/SpinEventLoopUntil.h"
 #include "mozilla/StaticPrefs_network.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "mozilla/Unused.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NetwerkMetrics.h"
 #include "mozilla/net/DNS.h"
 #include "mozilla/net/DashboardTypes.h"
 #include "nsCOMPtr.h"
@@ -76,8 +76,7 @@ struct UrlMarker {
     using MS = MarkerSchema;
     MS schema(MS::Location::MarkerChart, MS::Location::MarkerTable);
     schema.SetTableLabel("{marker.name} - {marker.data.url}");
-    schema.AddKeyFormatSearchable("url", MS::Format::Url,
-                                  MS::Searchable::Searchable);
+    schema.AddKeyFormat("url", MS::Format::Url, MS::PayloadFlags::Searchable);
     schema.AddKeyLabelFormat("duration", "Duration", MS::Format::Duration);
     return schema;
   }
@@ -774,28 +773,6 @@ HttpConnectionBase* nsHttpConnectionMgr::FindCoalescableConnectionByHashKey(
   return nullptr;
 }
 
-static void BuildOriginFrameHashKey(nsACString& newKey,
-                                    nsHttpConnectionInfo* ci,
-                                    const nsACString& host, int32_t port) {
-  newKey.Assign(host);
-  if (ci->GetAnonymous()) {
-    newKey.AppendLiteral("~A:");
-  } else {
-    newKey.AppendLiteral("~.:");
-  }
-  if (ci->GetFallbackConnection()) {
-    newKey.AppendLiteral("~F:");
-  } else {
-    newKey.AppendLiteral("~.:");
-  }
-  newKey.AppendInt(port);
-  newKey.AppendLiteral("/[");
-  nsAutoCString suffix;
-  ci->GetOriginAttributes().CreateSuffix(suffix);
-  newKey.Append(suffix);
-  newKey.AppendLiteral("]viaORIGIN.FRAME");
-}
-
 HttpConnectionBase* nsHttpConnectionMgr::FindCoalescableConnection(
     ConnectionEntry* ent, bool justKidding, bool aNoHttp2, bool aNoHttp3) {
   MOZ_ASSERT(!aNoHttp2 || !aNoHttp3);
@@ -809,13 +786,11 @@ HttpConnectionBase* nsHttpConnectionMgr::FindCoalescableConnection(
     return nullptr;
   }
   // First try and look it up by origin frame
-  nsCString newKey;
-  BuildOriginFrameHashKey(newKey, ci, ci->GetOrigin(), ci->OriginPort());
   HttpConnectionBase* conn = FindCoalescableConnectionByHashKey(
-      ent, newKey, justKidding, aNoHttp2, aNoHttp3);
+      ent, ent->OriginFrameHashKey(), justKidding, aNoHttp2, aNoHttp3);
   if (conn) {
     LOG(("FindCoalescableConnection(%s) match conn %p on frame key %s\n",
-         ci->HashKey().get(), conn, newKey.get()));
+         ci->HashKey().get(), conn, ent->OriginFrameHashKey().get()));
     return conn;
   }
 
@@ -1046,9 +1021,11 @@ bool nsHttpConnectionMgr::DispatchPendingQ(
     bool alreadyDnsAndConnectSocketOrWaitingForTLS =
         pendingTransInfo->IsAlreadyClaimedInitializingConn();
 
+    // The transaction could be closed after calling TryDispatchTransaction
     rv = TryDispatchTransaction(ent, alreadyDnsAndConnectSocketOrWaitingForTLS,
                                 pendingTransInfo);
-    if (NS_SUCCEEDED(rv) || (rv != NS_ERROR_NOT_AVAILABLE)) {
+    if (NS_SUCCEEDED(rv) || (rv != NS_ERROR_NOT_AVAILABLE) ||
+        pendingTransInfo->Transaction()->Closed()) {
       if (NS_SUCCEEDED(rv)) {
         LOG(("  dispatching pending transaction...\n"));
       } else {
@@ -1056,6 +1033,10 @@ bool nsHttpConnectionMgr::DispatchPendingQ(
             ("  removing pending transaction based on "
              "TryDispatchTransaction returning hard error %" PRIx32 "\n",
              static_cast<uint32_t>(rv)));
+        if (rv == NS_ERROR_HTTP2_FALLBACK_TO_HTTP1) {
+          pendingTransInfo->Transaction()->Close(
+              NS_ERROR_HTTP2_FALLBACK_TO_HTTP1);
+        }
       }
       if (pendingQ.RemoveElement(pendingTransInfo)) {
         // pendingTransInfo is now potentially destroyed
@@ -1100,7 +1081,7 @@ void nsHttpConnectionMgr::PreparePendingQForDispatching(
   }
 
   // Only have to get transactions from the queue whose window id is 0.
-  if (!gHttpHandler->ActiveTabPriority()) {
+  if (!StaticPrefs::network_http_active_tab_priority()) {
     ent->AppendPendingQForFocusedWindow(0, pendingQ, availableConnections);
     return;
   }
@@ -1429,39 +1410,10 @@ nsresult nsHttpConnectionMgr::TryDispatchTransaction(
       (!nsHttpHandler::IsHttp3Enabled() || (caps & NS_HTTP_DISALLOW_HTTP3)));
   if (conn) {
     LOG(("TryingDispatchTransaction: an active h2 connection exists"));
-    WebSocketSupport wsSupp = conn->GetWebSocketSupport();
-    if (trans->IsWebsocketUpgrade()) {
-      LOG(("TryingDispatchTransaction: this is a websocket upgrade"));
-      if (wsSupp == WebSocketSupport::NO_SUPPORT) {
-        LOG((
-            "TryingDispatchTransaction: no support for websockets over Http2"));
-        // This is a websocket transaction and we already have a h2 connection
-        // that do not support websockets, we should disable h2 for this
-        // transaction.
-        trans->DisableSpdy();
-        caps &= NS_HTTP_DISALLOW_SPDY;
-        trans->MakeSticky();
-      } else if (wsSupp == WebSocketSupport::SUPPORTED) {
-        RefPtr<nsHttpConnection> connTCP = do_QueryObject(conn);
-        LOG(("TryingDispatchTransaction: websockets over Http2"));
-
-        // No limit for number of websockets, dispatch transaction to the tunnel
-        RefPtr<nsHttpConnection> connToTunnel;
-        connTCP->CreateTunnelStream(trans, getter_AddRefs(connToTunnel), true);
-        ent->InsertIntoH2WebsocketConns(connToTunnel);
-        trans->SetConnection(nullptr);
-        connToTunnel->SetInSpdyTunnel();  // tells conn it is already in tunnel
-        trans->SetIsHttp2Websocket(true);
-        nsresult rv = DispatchTransaction(ent, trans, connToTunnel);
-        // need to undo NonSticky bypass for transaction reset to continue
-        // for correct websocket upgrade handling
-        trans->MakeSticky();
-        return rv;
-      } else {
-        // if we aren't sure that websockets are supported yet or we are
-        // already at the connection limit then we queue the transaction
-        LOG(("TryingDispatchTransaction: unsure if websockets over Http2"));
-        return NS_ERROR_NOT_AVAILABLE;
+    if (trans->IsWebsocketUpgrade() || trans->IsForWebTransport()) {
+      RefPtr<nsHttpConnection> connTCP = do_QueryObject(conn);
+      if (connTCP) {
+        return TryDispatchExtendedCONNECTransaction(ent, trans, connTCP);
       }
     } else {
       if ((caps & NS_HTTP_ALLOW_KEEPALIVE) ||
@@ -1540,6 +1492,12 @@ nsresult nsHttpConnectionMgr::TryDispatchTransaction(
     if (NS_SUCCEEDED(rv)) {
       LOG(("   dispatched step 2 (idle) trans=%p\n", trans));
       return NS_OK;
+    }
+
+    if (rv == NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED) {
+      LOG(("   Local network access failure in step 2 (idle) trans=%p ",
+           trans));
+      return NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED;
     }
   }
 
@@ -1637,6 +1595,72 @@ nsresult nsHttpConnectionMgr::TryDispatchTransactionOnIdleConn(
   return NS_ERROR_NOT_AVAILABLE;
 }
 
+nsresult nsHttpConnectionMgr::TryDispatchExtendedCONNECTransaction(
+    ConnectionEntry* aEnt, nsHttpTransaction* aTrans, nsHttpConnection* aConn) {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  MOZ_ASSERT(aTrans->IsWebsocketUpgrade() || aTrans->IsForWebTransport());
+  MOZ_ASSERT(aConn);
+
+  ExtendedCONNECTSupport extendedConnect = aConn->GetExtendedCONNECTSupport();
+  LOG(("TryingDispatchTransaction: extended CONNECT"));
+  if (extendedConnect == ExtendedCONNECTSupport::NO_SUPPORT) {
+    LOG(
+        ("TryingDispatchTransaction: no support for extended CONNECT over "
+         "HTTP/2"));
+    // This is a transaction wants to do extended CONNECT and we already
+    // have a h2 connection that do not support it, we should disable h2
+    // for this transaction.
+    aTrans->DisableSpdy();
+
+    // WebTransport doesn’t allow to fall back to HTTP/1.1.
+    if (aTrans->IsForWebTransport()) {
+      return NS_ERROR_CONNECTION_REFUSED;
+    }
+
+    // See the assertion in nsHttpConnectionMgr::OnMsgCompleteUpgrade.
+    // Transactions used for WebSockets are expected to have
+    // NS_HTTP_STICKY_CONNECTION, so we also need to call MakeRestartable to
+    // allow them to restart successfully.
+    aTrans->MakeSticky();
+    aTrans->MakeRestartable();
+
+    return NS_ERROR_HTTP2_FALLBACK_TO_HTTP1;
+  } else if (extendedConnect == ExtendedCONNECTSupport::SUPPORTED) {
+    LOG(("TryingDispatchTransaction: extended CONNECT supported"));
+
+    // No limit for number of websockets, dispatch transaction to the
+    // tunnel
+    RefPtr<nsHttpConnection> connToTunnel;
+    nsresult rv =
+        aConn->CreateTunnelStream(aTrans, getter_AddRefs(connToTunnel), true);
+    if (rv == NS_ERROR_WEBTRANSPORT_SESSION_LIMIT_EXCEEDED) {
+      LOG(
+          ("TryingDispatchTransaction: WebTransport session limit "
+           "exceeded"));
+      return rv;
+    }
+    aEnt->InsertIntoExtendedCONNECTConns(connToTunnel);
+    aTrans->SetConnection(nullptr);
+    connToTunnel->SetInSpdyTunnel();  // tells conn it is already in tunnel
+    if (aTrans->IsWebsocketUpgrade()) {
+      aTrans->SetIsHttp2Websocket(true);
+    }
+    rv = DispatchTransaction(aEnt, aTrans, connToTunnel);
+    // need to undo NonSticky bypass for transaction reset to continue
+    // for correct websocket upgrade handling
+    aTrans->MakeSticky();
+    aTrans->SetResettingForTunnelConn(false);
+    return rv;
+  }
+
+  // if we aren't sure that extended CONNECT is supported yet or we are
+  // already at the connection limit then we queue the transaction
+  LOG(
+      ("TryingDispatchTransaction: unsure if extended CONNECT "
+       "supported"));
+  return NS_ERROR_NOT_AVAILABLE;
+}
+
 nsresult nsHttpConnectionMgr::DispatchTransaction(ConnectionEntry* ent,
                                                   nsHttpTransaction* trans,
                                                   HttpConnectionBase* conn) {
@@ -1688,12 +1712,12 @@ nsresult nsHttpConnectionMgr::DispatchTransaction(ConnectionEntry* ent,
     if (NS_SUCCEEDED(rv) && !trans->GetPendingTime().IsNull()) {
       if (conn->UsingSpdy()) {
         httpVersionkey = "h2"_ns;
-        AccumulateTimeDelta(Telemetry::TRANSACTION_WAIT_TIME_SPDY,
-                            trans->GetPendingTime(), now);
+        glean::http::transaction_wait_time_spdy.AccumulateRawDuration(
+            now - trans->GetPendingTime());
       } else {
         httpVersionkey = "h3"_ns;
-        AccumulateTimeDelta(Telemetry::TRANSACTION_WAIT_TIME_HTTP3,
-                            trans->GetPendingTime(), now);
+        glean::http::transaction_wait_time_http3.AccumulateRawDuration(
+            now - trans->GetPendingTime());
       }
       recordPendingTimeForHTTPSRR(httpVersionkey);
       trans->SetPendingTime(false);
@@ -1707,8 +1731,8 @@ nsresult nsHttpConnectionMgr::DispatchTransaction(ConnectionEntry* ent,
   rv = DispatchAbstractTransaction(ent, trans, caps, conn, priority);
 
   if (NS_SUCCEEDED(rv) && !trans->GetPendingTime().IsNull()) {
-    AccumulateTimeDelta(Telemetry::TRANSACTION_WAIT_TIME_HTTP,
-                        trans->GetPendingTime(), now);
+    glean::http::transaction_wait_time_http.AccumulateRawDuration(
+        now - trans->GetPendingTime());
     recordPendingTimeForHTTPSRR(httpVersionkey);
     trans->SetPendingTime(false);
   }
@@ -1754,20 +1778,6 @@ nsresult nsHttpConnectionMgr::DispatchAbstractTransaction(
   return rv;
 }
 
-void nsHttpConnectionMgr::ReportProxyTelemetry(ConnectionEntry* ent) {
-  enum { PROXY_NONE = 1, PROXY_HTTP = 2, PROXY_SOCKS = 3, PROXY_HTTPS = 4 };
-
-  if (!ent->mConnInfo->UsingProxy()) {
-    Telemetry::Accumulate(Telemetry::HTTP_PROXY_TYPE, PROXY_NONE);
-  } else if (ent->mConnInfo->UsingHttpsProxy()) {
-    Telemetry::Accumulate(Telemetry::HTTP_PROXY_TYPE, PROXY_HTTPS);
-  } else if (ent->mConnInfo->UsingHttpProxy()) {
-    Telemetry::Accumulate(Telemetry::HTTP_PROXY_TYPE, PROXY_HTTP);
-  } else {
-    Telemetry::Accumulate(Telemetry::HTTP_PROXY_TYPE, PROXY_SOCKS);
-  }
-}
-
 nsresult nsHttpConnectionMgr::ProcessNewTransaction(nsHttpTransaction* trans) {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
 
@@ -1789,20 +1799,6 @@ nsresult nsHttpConnectionMgr::ProcessNewTransaction(nsHttpTransaction* trans) {
                   MarkerThreadId::MainThread(), UrlMarker, trans->GetUrl(),
                   TimeDuration::Zero(), trans->ChannelId());
 
-  RefPtr<Http2PushedStreamWrapper> pushedStreamWrapper =
-      trans->GetPushedStream();
-  if (pushedStreamWrapper) {
-    Http2PushedStream* pushedStream = pushedStreamWrapper->GetStream();
-    if (pushedStream) {
-      RefPtr<Http2Session> session = pushedStream->Session();
-      LOG(("  ProcessNewTransaction %p tied to h2 session push %p\n", trans,
-           session.get()));
-      return session->AddStream(trans, trans->Priority(), nullptr)
-                 ? NS_OK
-                 : NS_ERROR_UNEXPECTED;
-    }
-  }
-
   nsresult rv = NS_OK;
   nsHttpConnectionInfo* ci = trans->ConnectionInfo();
   MOZ_ASSERT(ci);
@@ -1815,11 +1811,9 @@ nsresult nsHttpConnectionMgr::ProcessNewTransaction(nsHttpTransaction* trans) {
       trans->Caps() & NS_HTTP_DISALLOW_HTTP3, &isWildcard);
   MOZ_ASSERT(ent);
 
-  if (gHttpHandler->EchConfigEnabled(ci->IsHttp3())) {
+  if (nsHttpHandler::EchConfigEnabled(ci->IsHttp3())) {
     ent->MaybeUpdateEchConfig(ci);
   }
-
-  ReportProxyTelemetry(ent);
 
   // Check if the transaction already has a sticky reference to a connection.
   // If so, then we can just use it directly by transferring its reference
@@ -1960,7 +1954,11 @@ void nsHttpConnectionMgr::DispatchSpdyPendingQ(
     PendingTransactionInfo* pendingTransInfo = pendingQ[index];
 
     // We can not dispatch NS_HTTP_ALLOW_KEEPALIVE transactions.
-    if (!(pendingTransInfo->Transaction()->Caps() & NS_HTTP_ALLOW_KEEPALIVE)) {
+    // For WebTransport case, we can't dispatch the transaction here. We need to
+    // put the transaction back, so TryDispatchTransaction can be called later.
+    // TODO: this is hacky and should be improved.
+    if (!(pendingTransInfo->Transaction()->Caps() & NS_HTTP_ALLOW_KEEPALIVE) ||
+        pendingTransInfo->Transaction()->IsResettingForTunnelConn()) {
       leftovers.AppendElement(pendingTransInfo);
       continue;
     }
@@ -2108,8 +2106,8 @@ void nsHttpConnectionMgr::AbortAndCloseAllConnections(int32_t, ARefBase*) {
     // Close all idle connections.
     ent->CloseIdleConnections();
 
-    // Close websocket "fake" connections
-    ent->CloseH2WebsocketConnections();
+    // Close tunneled connections
+    ent->CloseExtendedCONNECTConnections();
 
     ent->ClosePendingConnections();
 
@@ -2575,8 +2573,8 @@ void nsHttpConnectionMgr::OnMsgReclaimConnection(HttpConnectionBase* conn) {
 
     ent->InsertIntoIdleConnections(connTCP);
   } else {
-    if (ent->IsInH2WebsocketConns(conn)) {
-      ent->RemoveH2WebsocketConns(conn);
+    if (ent->IsInExtendedCONNECTConns(conn)) {
+      ent->RemoveExtendedCONNECTConns(conn);
     }
     LOG(("  connection cannot be reused; closing connection\n"));
     conn->SetCloseReason(ConnectionCloseReason::CANT_REUSED);
@@ -3344,7 +3342,7 @@ void nsHttpConnectionMgr::OnMsgUpdateCurrentBrowserId(int32_t aLoading,
   uint64_t previousId = mCurrentBrowserId;
   mCurrentBrowserId = id;
 
-  if (gHttpHandler->ActiveTabPriority()) {
+  if (StaticPrefs::network_http_active_tab_priority()) {
     NotifyConnectionOfBrowserIdChange(previousId);
   }
 
@@ -3455,6 +3453,9 @@ ConnectionEntry* nsHttpConnectionMgr::GetOrCreateConnectionEntry(
           ("GetOrCreateConnectionEntry is coalescing h2/3 an/onymous "
            "connections, ent=%p",
            invertedEnt));
+      if (aAvailableForDispatchNow) {
+        *aAvailableForDispatchNow = true;
+      }
       return invertedEnt;
     }
   }
@@ -3498,7 +3499,7 @@ void nsHttpConnectionMgr::DoSpeculativeConnection(
       aTrans->ConnectionInfo(), false, aTrans->Caps() & NS_HTTP_DISALLOW_SPDY,
       aTrans->Caps() & NS_HTTP_DISALLOW_HTTP3, &isWildcard);
   if (!aFetchHTTPSRR &&
-      gHttpHandler->EchConfigEnabled(aTrans->ConnectionInfo()->IsHttp3())) {
+      nsHttpHandler::EchConfigEnabled(aTrans->ConnectionInfo()->IsHttp3())) {
     // This happens when this is called from
     // SpeculativeTransaction::OnHTTPSRRAvailable. We have to update this
     // entry's echConfig so that the newly created connection can use the latest
@@ -3640,8 +3641,8 @@ void nsHttpConnectionMgr::RegisterOriginCoalescingKey(HttpConnectionBase* conn,
     return;
   }
 
-  nsCString newKey;
-  BuildOriginFrameHashKey(newKey, ci, host, port);
+  nsAutoCString newKey;
+  nsHttpConnectionInfo::BuildOriginFrameHashKey(newKey, ci, host, port);
   mCoalescingHash.GetOrInsertNew(newKey, 1)->AppendElement(
       do_GetWeakReference(static_cast<nsISupportsWeakReference*>(conn)));
 
@@ -3657,6 +3658,18 @@ bool nsHttpConnectionMgr::GetConnectionData(nsTArray<HttpRetParams>* aArg) {
       continue;
     }
     aArg->AppendElement(ent->GetConnectionData());
+  }
+
+  return true;
+}
+
+bool nsHttpConnectionMgr::GetHttp3ConnectionStatsData(
+    nsTArray<Http3ConnectionStatsParams>* aArg) {
+  for (const RefPtr<ConnectionEntry>& ent : mCT.Values()) {
+    if (ent->mConnInfo->GetPrivate()) {
+      continue;
+    }
+    aArg->AppendElement(ent->GetHttp3ConnectionStatsData());
   }
 
   return true;

@@ -5,9 +5,9 @@
 use inherent::inherent;
 
 use super::{
-    ErrorType, LabeledBooleanMetric, LabeledCounterMetric, LabeledCustomDistributionMetric,
-    LabeledMemoryDistributionMetric, LabeledMetricData, LabeledQuantityMetric, LabeledStringMetric,
-    LabeledTimingDistributionMetric, MetricId,
+    BaseMetricId, ErrorType, LabeledBooleanMetric, LabeledCounterMetric,
+    LabeledCustomDistributionMetric, LabeledMemoryDistributionMetric, LabeledMetricData,
+    LabeledQuantityMetric, LabeledStringMetric, LabeledTimingDistributionMetric, SubMetricId,
 };
 use crate::ipc::need_ipc;
 use crate::metrics::__glean_metric_maps::submetric_maps;
@@ -20,14 +20,14 @@ use std::sync::Arc;
 /// We wrap it in a private module that is inaccessible outside of this module.
 mod private {
     use super::{
-        need_ipc, submetric_maps, LabeledBooleanMetric, LabeledCounterMetric,
+        need_ipc, submetric_maps, BaseMetricId, LabeledBooleanMetric, LabeledCounterMetric,
         LabeledCustomDistributionMetric, LabeledMemoryDistributionMetric, LabeledQuantityMetric,
-        LabeledStringMetric, LabeledTimingDistributionMetric, MetricId,
+        LabeledStringMetric, LabeledTimingDistributionMetric, SubMetricId,
     };
     use crate::private::labeled_timing_distribution::LabeledTimingDistributionMetricKind;
     use crate::private::{
-        BooleanMetric, CounterMetric, CustomDistributionMetric, MemoryDistributionMetric,
-        TimingDistributionMetric,
+        BooleanMetric, ChildMetricMeta, CounterMetric, CustomDistributionMetric,
+        MemoryDistributionMetric, TimeUnit, TimingDistributionMetric,
     };
     use std::sync::{atomic::Ordering, Arc};
 
@@ -38,22 +38,24 @@ mod private {
     pub trait Sealed {
         type GleanMetric: glean::private::AllowLabeled + Clone;
         fn from_glean_metric(
-            id: MetricId,
+            id: BaseMetricId,
             metric: &glean::private::LabeledMetric<Self::GleanMetric>,
             label: &str,
             permit_unordered_ipc: bool,
-        ) -> (Arc<Self>, MetricId);
+        ) -> (Arc<Self>, SubMetricId);
     }
 
-    fn submetric_id_for(id: MetricId, label: &str) -> MetricId {
+    fn submetric_id_for(id: BaseMetricId, label: &str) -> SubMetricId {
         let label_owned = label.to_string();
-        let tuple = (id.0, label_owned);
+        let tuple = (id, label_owned);
         let mut map = submetric_maps::LABELED_METRICS_TO_IDS
             .write()
             .expect("write lock of submetric ids was poisoned");
 
         (*map.entry(tuple).or_insert_with(|| {
-            submetric_maps::NEXT_LABELED_SUBMETRIC_ID.fetch_add(1, Ordering::SeqCst)
+            submetric_maps::NEXT_LABELED_SUBMETRIC_ID
+                .fetch_add(1, Ordering::SeqCst)
+                .into()
         }))
         .into()
     }
@@ -64,11 +66,11 @@ mod private {
     impl Sealed for LabeledBooleanMetric {
         type GleanMetric = glean::private::BooleanMetric;
         fn from_glean_metric(
-            id: MetricId,
+            id: BaseMetricId,
             metric: &glean::private::LabeledMetric<Self::GleanMetric>,
             label: &str,
             permit_unordered_ipc: bool,
-        ) -> (Arc<Self>, MetricId) {
+        ) -> (Arc<Self>, SubMetricId) {
             let submetric_id = submetric_id_for(id, label);
             let mut map = submetric_maps::BOOLEAN_MAP
                 .write()
@@ -77,7 +79,7 @@ mod private {
                 let submetric = if need_ipc() {
                     if permit_unordered_ipc {
                         LabeledBooleanMetric::UnorderedChild {
-                            id,
+                            id: id.into(),
                             label: label.to_string(),
                         }
                     } else {
@@ -86,7 +88,7 @@ mod private {
                     }
                 } else {
                     LabeledBooleanMetric::Parent(BooleanMetric::Parent {
-                        id,
+                        id: submetric_id.into(),
                         inner: metric.get(label),
                     })
                 };
@@ -102,11 +104,11 @@ mod private {
     impl Sealed for LabeledStringMetric {
         type GleanMetric = glean::private::StringMetric;
         fn from_glean_metric(
-            id: MetricId,
+            id: BaseMetricId,
             metric: &glean::private::LabeledMetric<Self::GleanMetric>,
             label: &str,
             _permit_unordered_ipc: bool,
-        ) -> (Arc<Self>, MetricId) {
+        ) -> (Arc<Self>, SubMetricId) {
             let submetric_id = submetric_id_for(id, label);
             let mut map = submetric_maps::STRING_MAP
                 .write()
@@ -117,7 +119,7 @@ mod private {
                     LabeledStringMetric::Child(crate::private::string::StringMetricIpc)
                 } else {
                     LabeledStringMetric::Parent {
-                        id,
+                        id: submetric_id.into(),
                         inner: metric.get(label),
                     }
                 };
@@ -133,11 +135,11 @@ mod private {
     impl Sealed for LabeledCounterMetric {
         type GleanMetric = glean::private::CounterMetric;
         fn from_glean_metric(
-            id: MetricId,
+            id: BaseMetricId,
             metric: &glean::private::LabeledMetric<Self::GleanMetric>,
             label: &str,
             _permit_unordered_ipc: bool,
-        ) -> (Arc<Self>, MetricId) {
+        ) -> (Arc<Self>, SubMetricId) {
             let submetric_id = submetric_id_for(id, label);
             let mut map = submetric_maps::COUNTER_MAP
                 .write()
@@ -145,12 +147,12 @@ mod private {
             let submetric = map.entry(submetric_id).or_insert_with(|| {
                 let submetric = if need_ipc() {
                     LabeledCounterMetric::Child {
-                        id,
+                        id: id.into(),
                         label: label.to_string(),
                     }
                 } else {
                     LabeledCounterMetric::Parent(CounterMetric::Parent {
-                        id,
+                        id: submetric_id.into(),
                         inner: metric.get(label),
                     })
                 };
@@ -166,11 +168,11 @@ mod private {
     impl Sealed for LabeledCustomDistributionMetric {
         type GleanMetric = glean::private::CustomDistributionMetric;
         fn from_glean_metric(
-            id: MetricId,
+            id: BaseMetricId,
             metric: &glean::private::LabeledMetric<Self::GleanMetric>,
             label: &str,
             _permit_unordered_ipc: bool,
-        ) -> (Arc<Self>, MetricId) {
+        ) -> (Arc<Self>, SubMetricId) {
             let submetric_id = submetric_id_for(id, label);
             let mut map = submetric_maps::CUSTOM_DISTRIBUTION_MAP
                 .write()
@@ -178,12 +180,12 @@ mod private {
             let submetric = map.entry(submetric_id).or_insert_with(|| {
                 let submetric = if need_ipc() {
                     LabeledCustomDistributionMetric::Child {
-                        id,
+                        id: id.into(),
                         label: label.to_string(),
                     }
                 } else {
                     LabeledCustomDistributionMetric::Parent(CustomDistributionMetric::Parent {
-                        id,
+                        id: submetric_id.into(),
                         inner: metric.get(label),
                     })
                 };
@@ -199,11 +201,11 @@ mod private {
     impl Sealed for LabeledMemoryDistributionMetric {
         type GleanMetric = glean::private::MemoryDistributionMetric;
         fn from_glean_metric(
-            id: MetricId,
+            id: BaseMetricId,
             metric: &glean::private::LabeledMetric<Self::GleanMetric>,
             label: &str,
             _permit_unordered_ipc: bool,
-        ) -> (Arc<Self>, MetricId) {
+        ) -> (Arc<Self>, SubMetricId) {
             let submetric_id = submetric_id_for(id, label);
             let mut map = submetric_maps::MEMORY_DISTRIBUTION_MAP
                 .write()
@@ -211,12 +213,12 @@ mod private {
             let submetric = map.entry(submetric_id).or_insert_with(|| {
                 let submetric = if need_ipc() {
                     LabeledMemoryDistributionMetric::Child {
-                        id,
+                        id: id.into(),
                         label: label.to_string(),
                     }
                 } else {
                     LabeledMemoryDistributionMetric::Parent(MemoryDistributionMetric::Parent {
-                        id,
+                        id: submetric_id.into(),
                         inner: metric.get(label),
                     })
                 };
@@ -232,30 +234,39 @@ mod private {
     impl Sealed for LabeledTimingDistributionMetric {
         type GleanMetric = glean::private::TimingDistributionMetric;
         fn from_glean_metric(
-            id: MetricId,
+            id: BaseMetricId,
             metric: &glean::private::LabeledMetric<Self::GleanMetric>,
             label: &str,
             _permit_unordered_ipc: bool,
-        ) -> (Arc<Self>, MetricId) {
+        ) -> (Arc<Self>, SubMetricId) {
             let submetric_id = submetric_id_for(id, label);
             let mut map = submetric_maps::TIMING_DISTRIBUTION_MAP
                 .write()
                 .expect("write lock of TIMING_DISTRIBUTION_MAP was poisoned");
             let submetric = map.entry(submetric_id).or_insert_with(|| {
                 let submetric = if need_ipc() {
+                    use glean::MetricIdentifier;
+                    let m = metric.get(label);
+                    let (name, category, _) = m.get_identifiers();
                     LabeledTimingDistributionMetric {
-                        inner: Arc::new(TimingDistributionMetric::new_child(id)),
-                        id: id,
+                        inner: Arc::new(TimingDistributionMetric::new_child(
+                            ChildMetricMeta::from_name_category_pair(id, name, category),
+                            TimeUnit::Millisecond,
+                        )),
+                        parent_id: id,
+                        id: submetric_id,
                         label: label.to_string(),
                         kind: LabeledTimingDistributionMetricKind::Child,
                     }
                 } else {
                     LabeledTimingDistributionMetric {
                         inner: Arc::new(TimingDistributionMetric::Parent {
-                            id,
+                            id: submetric_id.into(),
+                            gifft_time_unit: TimeUnit::Millisecond,
                             inner: metric.get(label),
                         }),
-                        id,
+                        parent_id: id,
+                        id: submetric_id,
                         label: label.to_string(),
                         kind: LabeledTimingDistributionMetricKind::Parent,
                     }
@@ -272,11 +283,11 @@ mod private {
     impl Sealed for LabeledQuantityMetric {
         type GleanMetric = glean::private::QuantityMetric;
         fn from_glean_metric(
-            id: MetricId,
+            id: BaseMetricId,
             metric: &glean::private::LabeledMetric<Self::GleanMetric>,
             label: &str,
             _permit_unordered_ipc: bool,
-        ) -> (Arc<Self>, MetricId) {
+        ) -> (Arc<Self>, SubMetricId) {
             let submetric_id = submetric_id_for(id, label);
             let mut map = submetric_maps::QUANTITY_MAP
                 .write()
@@ -287,7 +298,7 @@ mod private {
                     LabeledQuantityMetric::Child(crate::private::quantity::QuantityMetricIpc)
                 } else {
                     LabeledQuantityMetric::Parent {
-                        id,
+                        id: submetric_id.into(),
                         inner: metric.get(label),
                     }
                 };
@@ -337,7 +348,7 @@ impl<T> AllowLabeled for T where T: private::Sealed {}
 /// ```
 pub struct LabeledMetric<T: AllowLabeled, E> {
     /// The metric ID of the underlying metric.
-    id: MetricId,
+    id: BaseMetricId,
 
     /// Wrapping the underlying core metric.
     ///
@@ -351,6 +362,16 @@ pub struct LabeledMetric<T: AllowLabeled, E> {
     permit_unordered_ipc: bool,
 }
 
+impl<T, E> malloc_size_of::MallocSizeOf for LabeledMetric<T, E>
+where
+    T: AllowLabeled,
+    T::GleanMetric: malloc_size_of::MallocSizeOf,
+{
+    fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+        self.core.size_of(ops)
+    }
+}
+
 impl<T, E> LabeledMetric<T, E>
 where
     T: AllowLabeled + Clone,
@@ -359,7 +380,7 @@ where
     ///
     /// See [`get`](#method.get) for information on how static or dynamic labels are handled.
     pub fn new(
-        id: MetricId,
+        id: BaseMetricId,
         meta: LabeledMetricData,
         labels: Option<Vec<Cow<'static, str>>>,
     ) -> LabeledMetric<T, E> {
@@ -373,7 +394,7 @@ where
     }
 
     pub fn with_unordered_ipc(
-        id: MetricId,
+        id: BaseMetricId,
         meta: LabeledMetricData,
         labels: Option<Vec<Cow<'static, str>>>,
     ) -> LabeledMetric<T, E> {
@@ -471,7 +492,7 @@ mod test {
             true,
             GLOBAL_METRIC
                 .get("a_value")
-                .test_get_value("test-ping")
+                .test_get_value(Some("test-ping".to_string()))
                 .unwrap()
         );
     }
@@ -497,8 +518,8 @@ mod test {
 
         metric.get("upload").set(true);
 
-        assert!(metric.get("upload").test_get_value("test-ping").unwrap());
-        assert_eq!(None, metric.get("download").test_get_value("test-ping"));
+        assert!(metric.get("upload").test_get_value(Some("test-ping".to_string())).unwrap());
+        assert_eq!(None, metric.get("download").test_get_value(Some("test-ping".to_string())));
     }
 
     #[test]
@@ -524,9 +545,9 @@ mod test {
 
         assert_eq!(
             "Glean",
-            metric.get("upload").test_get_value("test-ping").unwrap()
+            metric.get("upload").test_get_value(Some("test-ping".to_string())).unwrap()
         );
-        assert_eq!(None, metric.get("download").test_get_value("test-ping"));
+        assert_eq!(None, metric.get("download").test_get_value(Some("test-ping".to_string())));
     }
 
     #[test]
@@ -552,9 +573,9 @@ mod test {
 
         assert_eq!(
             10,
-            metric.get("upload").test_get_value("test-ping").unwrap()
+            metric.get("upload").test_get_value(Some("test-ping".to_string())).unwrap()
         );
-        assert_eq!(None, metric.get("download").test_get_value("test-ping"));
+        assert_eq!(None, metric.get("download").test_get_value(Some("test-ping".to_string())));
     }
 
     #[test]
@@ -576,7 +597,7 @@ mod test {
             None,
         );
 
-        metric.get(&"1".repeat(72)).set(true);
+        metric.get(&"1".repeat(112)).set(true);
 
         assert_eq!(
             1,
@@ -614,16 +635,16 @@ mod test {
 
         assert_eq!(
             true,
-            metric.get("label1").test_get_value("test-ping").unwrap()
+            metric.get("label1").test_get_value(Some("test-ping".to_string())).unwrap()
         );
         assert_eq!(
             false,
-            metric.get("label2").test_get_value("test-ping").unwrap()
+            metric.get("label2").test_get_value(Some("test-ping".to_string())).unwrap()
         );
         // The label not in the predefined set is recorded to the `other` bucket.
         assert_eq!(
             true,
-            metric.get("__other__").test_get_value("test-ping").unwrap()
+            metric.get("__other__").test_get_value(Some("test-ping".to_string())).unwrap()
         );
 
         assert_eq!(

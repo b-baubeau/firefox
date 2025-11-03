@@ -6,7 +6,7 @@ binutils-2.31.1:
     description: binutils 2.31.1 source code
     fetch:
         type: static-url
-        url: https://ftp.gnu.org/gnu/binutils/binutils-2.31.1.tar.xz
+        url: https://ftpmirror.gnu.org/gnu/binutils/binutils-2.31.1.tar.xz
         sha256: 5d20086ecf5752cc7d9134246e9588fa201740d540f7eb84d795b1f7a93bca86
         size: 20467996
         gpg-signature:
@@ -20,7 +20,7 @@ binutils-2.41:
     description: binutils 2.41 source code
     fetch:
         type: static-url
-        url: https://ftp.gnu.org/gnu/binutils/binutils-2.41.tar.xz
+        url: https://ftpmirror.gnu.org/gnu/binutils/binutils-2.41.tar.xz
         sha256: ae9a5789e23459e59606e6714723f2d3ffc31c03174191ef0d015bdf06007450
         size: 26765692
         gpg-signature:
@@ -34,7 +34,7 @@ gcc-8.5.0:
     description: GCC 8.5.0 source code
     fetch:
         type: static-url
-        url: https://ftp.gnu.org/gnu/gcc/gcc-8.5.0/gcc-8.5.0.tar.xz
+        url: https://ftpmirror.gnu.org/gnu/gcc/gcc-8.5.0/gcc-8.5.0.tar.xz
         sha256: d308841a511bb830a6100397b0042db24ce11f642dab6ea6ee44842e5325ed50
         size: 63841008
         gpg-signature:
@@ -48,9 +48,23 @@ gcc-9.5.0:
     description: GCC 9.5.0 source code
     fetch:
         type: static-url
-        url: https://ftp.gnu.org/gnu/gcc/gcc-9.5.0/gcc-9.5.0.tar.xz
+        url: https://ftpmirror.gnu.org/gnu/gcc/gcc-9.5.0/gcc-9.5.0.tar.xz
         sha256: 27769f64ef1d4cd5e2be8682c0c93f9887983e6cfd1a927ce5a0a2915a95cf8f
         size: 72462752
+        gpg-signature:
+            sig-url: "{url}.sig"
+            key-path: build/unix/build-gcc/7F74F97C103468EE5D750B583AB00996FC26A641.key
+        artifact-name: gcc-source.tar.zst
+        strip-components: 1
+        add-prefix: gcc-source/
+
+gcc-10.5.0:
+    description: GCC 10.5.0 source code
+    fetch:
+        type: static-url
+        url: https://ftpmirror.gnu.org/gnu/gcc/gcc-10.5.0/gcc-10.5.0.tar.xz
+        sha256: 25109543fdf46f397c347b5d8b7a2c7e5694a5a51cce4b9c6e1ea8a71ca307c1
+        size: 77846412
         gpg-signature:
             sig-url: "{url}.sig"
             key-path: build/unix/build-gcc/7F74F97C103468EE5D750B583AB00996FC26A641.key
@@ -62,9 +76,23 @@ gcc-11.4.0:
     description: GCC 11.4.0 source code
     fetch:
         type: static-url
-        url: https://ftp.gnu.org/gnu/gcc/gcc-11.4.0/gcc-11.4.0.tar.xz
+        url: https://ftpmirror.gnu.org/gnu/gcc/gcc-11.4.0/gcc-11.4.0.tar.xz
         sha256: 3f2db222b007e8a4a23cd5ba56726ef08e8b1f1eb2055ee72c1402cea73a8dd9
         size: 79837032
+        gpg-signature:
+            sig-url: "{url}.sig"
+            key-path: build/unix/build-gcc/D3A93CAD751C2AF4F8C7AD516C35B99309B5FA62.key
+        artifact-name: gcc-source.tar.zst
+        strip-components: 1
+        add-prefix: gcc-source/
+
+gcc-14.2.0:
+    description: GCC 14.2.0 source code
+    fetch:
+        type: static-url
+        url: https://ftpmirror.gnu.org/gnu/gcc/gcc-14.2.0/gcc-14.2.0.tar.xz
+        sha256: a7b39bc69cbf9e25826c5a60ab26477001f7c08d85cec04bc0e29cabed6f3cc9
+        size: 92306460
         gpg-signature:
             sig-url: "{url}.sig"
             key-path: build/unix/build-gcc/D3A93CAD751C2AF4F8C7AD516C35B99309B5FA62.key
@@ -76,7 +104,7 @@ gmp-6.1.0:
     description: GMP 6.1.0 source code
     fetch:
         type: static-url
-        url: https://ftp.gnu.org/gnu/gmp/gmp-6.1.0.tar.bz2
+        url: https://ftpmirror.gnu.org/gnu/gmp/gmp-6.1.0.tar.bz2
         sha256: 498449a994efeba527885c10405993427995d3f86b8768d8cdf8d9dd7c6b73e8
         size: 2383840
         gpg-signature:
@@ -109,7 +137,7 @@ mpc-1.0.3:
     description: mpc 1.0.3 source code
     fetch:
         type: static-url
-        url: https://ftp.gnu.org/gnu/mpc/mpc-1.0.3.tar.gz
+        url: https://ftpmirror.gnu.org/gnu/mpc/mpc-1.0.3.tar.gz
         sha256: 617decc6ea09889fb08ede330917a00b16809b8db88c29c31bfbb49cbf88ecc3
         size: 669925
         gpg-signature:
@@ -141,13 +169,13 @@ nasm-2.14.02:
         sha256: e24ade3e928f7253aa8c14aa44726d1edf3f98643f87c9d72ec1df44b26be8f5
         size: 827620
 
-nasm-2.15.05:
-    description: nasm 2.15.05 source code
+nasm-2.16.03:
+    description: nasm 2.16.03 source code
     fetch:
         type: static-url
-        url: https://www.nasm.us/pub/nasm/releasebuilds/2.15.05/nasm-2.15.05.tar.xz
-        sha256: 3caf6729c1073bf96629b57cee31eeb54f4f8129b01902c73428836550b30a3f
-        size: 995732
+        url: https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/nasm-2.16.03.tar.xz
+        sha256: 1412a1c760bbd05db026b6c0d1657affd6631cd0a63cddb6f73cc6d4aa616148
+        size: 1032388
 
 wix-3.14.0:
     description: wix 3.14.0 binary release
@@ -212,12 +240,19 @@ wine:
         strip-components: 1
         add-prefix: wine-source/
 
-cbindgen-0.26.0:
-    description: cbindgen source code
+cbindgen-0.27.0:
+    description: cbindgen 0.27 source code
     fetch:
         type: git
         repo: https://github.com/mozilla/cbindgen
-        revision: 703b53c06f9fe2dbc0193d67626558cfa84a0f62
+        revision: 58c6156b0d91e82abb03c26187b8d18fa4345ce0
+
+cbindgen:
+    description: cbindgen 0.28 source code
+    fetch:
+        type: git
+        repo: https://github.com/mozilla/cbindgen
+        revision: bd78bbe59b10eda6ef1255e4acda95c56c6d0279
 
 cctools-port:
     description: cctools-port source code
@@ -282,22 +317,22 @@ gn:
     fetch:
         type: git
         repo: https://gn.googlesource.com/gn
-        revision: 7e05276308f3d49f8514ef02afe4f94487b1efb2
+        revision: f98b6d7275c2e823e0983fa7f874facfe6980778
 
 grcov:
     description: grcov source code
     fetch:
         type: git
         repo: https://github.com/mozilla/grcov
-        revision: 322fc39acacd75aca0ff1c0a1ec2a3e91f04011c
+        revision: 00099a73329b139949072254e83e8598ab88cbc2
 
 sccache:
     description: sccache source code
     fetch:
         type: git
         repo: https://github.com/mozilla/sccache
-        # 0.8.1 release
-        revision: 634d8af1401d7703c4837b4974d3f80ed3c5aacc
+        # 0.9.1 release
+        revision: 77f67d73445a383ffd8af095fb7a8e41f258e80f
 
 fxc2:
     description: fxc2 source code
@@ -311,7 +346,7 @@ mingw-w64:
     fetch:
         type: git
         repo: https://git.code.sf.net/p/mingw-w64/mingw-w64
-        revision: c0313ec3381521db6c5e3aca746ff1e3e29208d7
+        revision: 849a151baf187f32eb57b34c00365cbc7d2353a7
 
 mingw-w64-trunk:
     description: mingw-w64 master branch source code
@@ -340,13 +375,6 @@ android-ndk-rs:
         repo: https://github.com/jamienicol/android-ndk-rs
         revision: 595f4e14a78371e3ab59b12f7bd8131f2ec5b4a1
 
-clang-8.0:
-    description: clang 8.0.0 source code
-    fetch:
-        type: git
-        repo: https://github.com/llvm/llvm-project
-        revision: d2298e74235598f15594fe2c99bbac870a507c59
-
 clang-14:
     description: clang 14.0.5 source code
     fetch:
@@ -354,12 +382,26 @@ clang-14:
         repo: https://github.com/llvm/llvm-project
         revision: 4bc1d0b51c8e488d78ab69c8b19cfbcd1f7db6a4
 
-clang-19:
-    description: clang 19.1.6 source code
+clang-17:
+    description: clang 17.0.6 source code
     fetch:
         type: git
         repo: https://github.com/llvm/llvm-project
-        revision: e21dc4bd5474d04b8e62d7331362edcc5648d7e5
+        revision: 6009708b4367171ccdbf4b5905cb6a803753fe18
+
+clang-19:
+    description: clang 19.1.7 source code
+    fetch:
+        type: git
+        repo: https://github.com/llvm/llvm-project
+        revision: cd708029e0b2869e80abe31ddb175f7c35361f90
+
+clang-20:
+    description: clang 20.1.8 source code
+    fetch:
+        type: git
+        repo: https://github.com/llvm/llvm-project
+        revision: 87f0227cb60147a26a1eeb4fb06e3b505e9c7261
 
 clang-trunk:
     description: clang main branch source code
@@ -379,7 +421,10 @@ rust-1.81.0:
         type: git
         include-dot-git: true
         repo: https://github.com/rust-lang/rust/
-        revision: eeb90cda1969383f56a2637cbd3037bdf598841c
+        # NOTE: This is 1.81.0 and then some, to accommodate compiling some 1.82.0 code without
+        # breaking patches we use for sanitizers. See
+        # <https://bugzilla.mozilla.org/show_bug.cgi?id=1915537> for follow-up.
+        revision: ab1527f1d6560168f9fd36fa8cd7ba677c1d36ad
 
 rust-nightly:
     description: Rust nightly source code
@@ -450,14 +495,14 @@ dump-syms:
     fetch:
         type: git
         repo: https://github.com/mozilla/dump_syms/
-        revision: ca31661882b190c97a6869c0add73b27000c92c5
+        revision: f5e0c9d493a725c11cdcab38fd02bce4d6888361
 
 rust-minidump:
-    description: rust-minidump 0.23.0 source code (for minidump-stackwalk)
+    description: rust-minidump 0.25.0 source code (for minidump-stackwalk)
     fetch:
         type: git
         repo: https://github.com/rust-minidump/rust-minidump/
-        revision: fdb2c98a659a54b0077e5bad7f7dfa28a55c5f1d
+        revision: 4bc0e1bb3a19f22d5b7c4057112197ac5f6ea2d9
 
 fix-stacks:
     description: fix-stacks source code
@@ -475,6 +520,17 @@ fix-stacks:
         size: 1511288
         artifact-name: 7z-src.tar.zst
         add-prefix: 7zz/
+
+cabextract:
+    description: cabextract 1.11 source code
+    fetch:
+        type: static-url
+        url: https://www.cabextract.org.uk/cabextract-1.11.tar.gz
+        sha256: b5546db1155e4c718ff3d4b278573604f30dd64c3c5bfd4657cd089b823a3ac6
+        size: 489656
+        artifact-name: cabextract-src.tar.zst
+        strip-components: 1
+        add-prefix: cabextract/
 
 winchecksec:
     description: winchecksec source code
@@ -498,9 +554,9 @@ jdk-8-linux64:
     description: Java 8 JDK
     fetch:
         type: static-url
-        url: https://github.com/adoptium/temurin8-binaries/releases/download/jdk8u432-b06/OpenJDK8U-jdk_x64_linux_hotspot_8u432b06.tar.gz
-        sha256: abaaa90deadf51bd28921453baf2992b3dff6171bb7142f5bdd14ef269f7b245
-        size: 103033330
+        url: https://github.com/adoptium/temurin8-binaries/releases/download/jdk8u462-b08/OpenJDK8U-jdk_x64_linux_hotspot_8u462b08.tar.gz
+        sha256: 5d64ae542b59a962b3caadadd346f4b1c3010879a28bb02d928326993de16e79
+        size: 103087414
         artifact-name: jdk-8.tar.zst
         strip-components: 1
         add-prefix: jdk-8/
@@ -511,6 +567,13 @@ makecab:
         type: git
         repo: https://github.com/luser/rust-makecab/
         revision: 236cd02baefa754fc7a61b161c71d2aa13a87c2a
+
+samply:
+    description: samply source code
+    fetch:
+        type: git
+        repo: https://github.com/mstange/samply
+        revision: da75c28f367454c621e690eeb4e44ec2ebb29a78
 
 nodejs-12-linux64:
     description: nodejs 12 for x64 linux
@@ -523,68 +586,68 @@ nodejs-12-linux64:
         strip-components: 1
         add-prefix: node/
 
-nodejs-18-linux64-arm64:
-    description: nodejs 18 for arm64 linux
+nodejs-22-linux64-arm64:
+    description: nodejs 22 for arm64 linux
     fetch:
         type: static-url
-        url: https://nodejs.org/dist/v18.19.0/node-v18.19.0-linux-arm64.tar.xz
-        sha256: cf94ab72e45b855257545fec1c017bdf30a9e23611561382eaf64576b999e72d
-        size: 23403368
+        url: https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-arm64.tar.xz
+        sha256: eab80cb88f8fda1e65f5e8d0420c9809bdb320b03fd34976ab7161b6e703b910
+        size: 29126496
         artifact-name: nodejs.tar.zst
         strip-components: 1
         add-prefix: node/
 
-nodejs-18-macosx64:
-    description: nodejs 18 for x64 macOS
+nodejs-22-macosx64:
+    description: nodejs 22 for x64 macOS
     fetch:
         type: static-url
-        url: https://nodejs.org/dist/v18.19.0/node-v18.19.0-darwin-x64.tar.xz
-        sha256: 4f60b40071c6a67482b99d22a5265839177b8706a2b13b493396f368f0b42b00
-        size: 22496376
+        url: https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-x64.tar.xz
+        sha256: 5c34638f2c0e3f3aaa7b3a94b58304765a169730da1896ebba8515ea4d987a9c
+        size: 26966604
         artifact-name: nodejs.tar.zst
         strip-components: 1
         add-prefix: node/
 
-nodejs-18-macosx64-arm64:
-    description: nodejs 18 for arm64 macOS
+nodejs-22-macosx64-arm64:
+    description: nodejs 22 for arm64 macOS
     fetch:
         type: static-url
-        url: https://nodejs.org/dist/v18.19.0/node-v18.19.0-darwin-arm64.tar.xz
-        sha256: 857885257c586fb13c93d33d326ca82056ba8b7445ce27cf34dd406add04158e
-        size: 20768464
+        url: https://nodejs.org/dist/v22.16.0/node-v22.16.0-darwin-arm64.tar.xz
+        sha256: aaf7fc3c936f1b359bc312b63638e41f258689ac2303966ad932cda18c54ea00
+        size: 24867980
         artifact-name: nodejs.tar.zst
         strip-components: 1
         add-prefix: node/
 
-nodejs-18-win32:
-    description: nodejs 18 for x86 Windows
+nodejs-22-win32:
+    description: nodejs 22 for x86 Windows
     fetch:
         type: static-url
-        url: https://nodejs.org/dist/v18.19.0/node-v18.19.0-win-x86.zip
-        sha256: 3171148f735954bdca8adccb2200379e61142e0f5a2bdb4ca6432afb0d9951df
-        size: 27504941
+        url: https://nodejs.org/dist/v22.16.0/node-v22.16.0-win-x86.zip
+        sha256: c23e16ffddd95ef45272549675a8f87480b3a0a900bebb94c277ff11ba99ec06
+        size: 32797334
         artifact-name: nodejs.tar.zst
         strip-components: 1
         add-prefix: node/
 
-nodejs-18-win64:
-    description: nodejs 18 for x64 Windows
+nodejs-22-win64:
+    description: nodejs 22 for x64 Windows
     fetch:
         type: static-url
-        url: https://nodejs.org/dist/v18.19.0/node-v18.19.0-win-x64.zip
-        sha256: 5311913d45e1fcc3643c58d1e3926eb85437b180f025fe5857413c9f02403645
-        size: 29332158
+        url: https://nodejs.org/dist/v22.16.0/node-v22.16.0-win-x64.zip
+        sha256: 21c2d9735c80b8f86dab19305aa6a9f6f59bbc808f68de3eef09d5832e3bfbbd
+        size: 35466975
         artifact-name: nodejs.tar.zst
         strip-components: 1
         add-prefix: node/
 
-nodejs-18-source:
-    description: nodejs 18 source
+nodejs-22-source:
+    description: nodejs 22 source
     fetch:
         type: static-url
-        url: https://nodejs.org/dist/v18.19.0/node-v18.19.0.tar.xz
-        sha256: f52b41af20596a9abd8ed75241837ec43945468221448bbf841361e2091819b6
-        size: 41248748
+        url: https://nodejs.org/dist/v22.16.0/node-v22.16.0.tar.gz
+        sha256: 108f250ff79cc103b464b3ef41fa60f4866e4e6c962117171adaac7325ebdab2
+        size: 100514588
         artifact-name: nodejs.tar.zst
         strip-components: 1
         add-prefix: node/
@@ -593,7 +656,7 @@ gnumake:
     description: GNU make source
     fetch:
         type: static-url
-        url: https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz
+        url: https://ftpmirror.gnu.org/gnu/make/make-4.4.1.tar.gz
         sha256: dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3
         size: 2348200
         artifact-name: make.tar.zst
@@ -630,14 +693,14 @@ cargo-vet:
     fetch:
         type: git
         repo: https://github.com/mozilla/cargo-vet
-        revision: c23b21659b9902d97bef2f54c8e14529031092c5
+        revision: c178261c96c9f820f67817e9c5458db655ddc21f
 
 symbol-scrapers:
-    description: Linux distribution symbol scraper source
+    description: System symbols scraper source
     fetch:
         type: git
         repo: https://github.com/mozilla/symbol-scrapers
-        revision: 692f4e1d9fc818d5f66abdc2ff593ae2dd364343
+        revision: 4a589bc872995b76fa18b5f8746715e5c86fa4bb
 
 xz-5.4.4:
     description: xz 5.4.4 source code
@@ -650,25 +713,25 @@ xz-5.4.4:
         strip-components: 1
         add-prefix: xz-source/
 
-cpython-3.8.10:
-    description: cpython 3.8.10 source code
+cpython-3.9.13:
+    description: cpython 3.9.13 source code
     fetch:
         type: static-url
-        url: https://www.python.org/ftp/python/3.8.10/Python-3.8.10.tgz
-        sha256: b37ac74d2cbad2590e7cd0dd2b3826c29afe89a734090a87bf8c03c45066cb65
-        size: 24720640
+        url: https://www.python.org/ftp/python/3.9.13/Python-3.9.13.tgz
+        sha256: 829b0d26072a44689a6b0810f5b4a3933ee2a0b8a4bfc99d7c5893ffd4f97c44
+        size: 26355887
         artifact-name: cpython-source.tar.zst
         strip-components: 1
         add-prefix: cpython-source/
 
-cpython-3.8.10.exe:
-    description: cpython 3.8.10 installer
+cpython-3.9.13.exe:
+    description: cpython 3.9.13 installer
     fetch:
         type: static-url
-        url: https://www.python.org/ftp/python/3.8.10/python-3.8.10-amd64.exe
-        sha256: 7628244cb53408b50639d2c1287c659f4e29d3dfdb9084b11aed5870c0c6a48a
-        size: 28296784
-        artifact-name: python-3.8.10-amd64.exe
+        url: https://www.python.org/ftp/python/3.9.13/python-3.9.13-amd64.exe
+        sha256: fb3d0466f3754752ca7fd839a09ffe53375ff2c981279fd4bc23a005458f7f5d
+        size: 29235432
+        artifact-name: python-3.9.13-amd64.exe
 
 cpython-3.11.7:
     description: cpython 3.11.7 source code
@@ -692,6 +755,8 @@ cpython-3.11.7.exe:
 
 windows-rs:
     description: Source of the windows rust crate
+    attributes:
+        local-fetch: true
     fetch:
         type: static-url
         url: https://crates.io/api/v1/crates/windows/0.58.0/download
@@ -738,8 +803,22 @@ chromium-depot-tools:
         include-dot-git: true
 
 uv:
-    description: uv 0.5.9 source code
+    description: uv 0.7.2 source code
     fetch:
         type: git
         repo: https://github.com/astral-sh/uv
-        revision: 0652800cb018eb086fbbf220a1f73af7e320be54
+        revision: 481d05d8dfb8627612dec72840a02c17b926b263
+
+dxc-src:
+    description: Source code for mozilla's DXC fork
+    fetch:
+        type: git
+        repo: https://github.com/FirefoxGraphics/DirectXShaderCompiler
+        revision: 81378be83a1690cac0e727941e1a963518d67c26
+
+jj:
+    description: jj 0.29.0 source code
+    fetch:
+        type: git
+        repo: https://github.com/jj-vcs/jj
+        revision: 94269d2e7228ff502b2116258e5ae6b3b07ec434

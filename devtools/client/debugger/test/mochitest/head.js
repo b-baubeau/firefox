@@ -38,10 +38,11 @@ Services.scriptloader.loadSubScript(
   this
 );
 
-// Clear preferences that may be set during the course of tests.
+// Cleanup preferences set by the tracer.
 registerCleanupFunction(() => {
-  info("finish() was called, cleaning up and clearing debugger preferences...");
-  Services.prefs.clearUserPref("devtools.debugger.map-scopes-enabled");
+  for (const pref of ["logging.console", "logging.PageMessages"]) {
+    Services.prefs.clearUserPref(pref);
+  }
 });
 
 /**
@@ -137,11 +138,8 @@ const INTEGRATION_TEST_PAGE_SOURCES = [
   "same-url.sjs",
   "same-url.sjs",
   "log-worker.js",
+  "same-url.sjs",
 ];
-// The iframe one is only available when fission is enabled, or EFT
-if (isFissionEnabled() || isEveryFrameTargetEnabled()) {
-  INTEGRATION_TEST_PAGE_SOURCES.push("same-url.sjs");
-}
 
 /**
  * Install a Web Extension which will run a content script against any test page
@@ -267,7 +265,7 @@ function getRange(start, end) {
 function assertCursorPosition(dbg, expectedLine, expectedColumn, message) {
   const cursorPosition = findElementWithSelector(dbg, ".cursor-position");
   if (!cursorPosition) {
-    ok(false, message + " (no cursor displayed)");
+    ok(false, message + " (no cursor displayed in footer)");
   }
   // Cursor position text has the following shape: (L, C)
   // where L is the line number, and C the column number
@@ -275,12 +273,17 @@ function assertCursorPosition(dbg, expectedLine, expectedColumn, message) {
   if (!match) {
     ok(
       false,
-      message + ` (wrong cursor content : '${cursorPosition.innerText}')`
+      message +
+        ` (wrong cursor content in footer : '${cursorPosition.innerText}')`
     );
   }
   const [_, line, column] = match;
-  is(parseInt(line, 10), expectedLine, message + " (line)");
-  is(parseInt(column, 10), expectedColumn, message + " (column)");
+  is(parseInt(line, 10), expectedLine, message + " (footer line)");
+  is(parseInt(column, 10), expectedColumn, message + " (footer column)");
+  const cursor = getCMEditor(dbg).getSelectionCursor();
+  is(cursor.from.line, expectedLine, message + " (actual cursor line)");
+  // CodeMirror column is 0-based while the location mentioned in test 1-based.
+  is(cursor.from.ch + 1, expectedColumn, message + " (actual cursor column)");
 }
 
 async function waitForCursorPosition(dbg, expectedLine) {
@@ -295,4 +298,11 @@ async function waitForCursorPosition(dbg, expectedLine) {
     const line = innerText.substring(1, innerText.indexOf(","));
     return parseInt(line, 10) == expectedLine;
   });
+}
+
+/**
+ * @see selectDebuggerContextMenuItem in debugger/test/mochitest/shared-head.js
+ */
+function selectContextMenuItem(dbg, selector) {
+  return selectDebuggerContextMenuItem(dbg, selector);
 }

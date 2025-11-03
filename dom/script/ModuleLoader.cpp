@@ -4,38 +4,38 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "ScriptLoader.h"
 #include "ModuleLoader.h"
 
-#include "jsapi.h"
+#include "GeckoProfiler.h"
+#include "ScriptLoader.h"
 #include "js/CompileOptions.h"  // JS::CompileOptions, JS::InstantiateOptions
 #include "js/ContextOptions.h"  // JS::ContextOptionsRef
-#include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
-#include "js/experimental/JSStencil.h"  // JS::Stencil, JS::CompileModuleScriptToStencil, JS::InstantiateModuleStencil
 #include "js/MemoryFunctions.h"
 #include "js/Modules.h"  // JS::FinishDynamicModuleImport, JS::{G,S}etModuleResolveHook, JS::Get{ModulePrivate,ModuleScript,RequestedModule{s,Specifier,SourcePos}}, JS::SetModule{DynamicImport,Metadata}Hook
 #include "js/PropertyAndElement.h"  // JS_DefineProperty
 #include "js/Realm.h"
 #include "js/SourceText.h"
+#include "js/experimental/JSStencil.h"  // JS::Stencil, JS::CompileModuleScriptToStencil, JS::InstantiateModuleStencil
+#include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #include "js/loader/LoadedScript.h"
-#include "js/loader/ScriptLoadRequest.h"
-#include "js/loader/ModuleLoaderBase.h"
 #include "js/loader/ModuleLoadRequest.h"
-#include "mozilla/dom/RequestBinding.h"
+#include "js/loader/ModuleLoaderBase.h"
+#include "js/loader/ScriptLoadRequest.h"
+#include "jsapi.h"
 #include "mozilla/Assertions.h"
-#include "nsError.h"
-#include "xpcpublic.h"
-#include "GeckoProfiler.h"
-#include "nsContentSecurityManager.h"
-#include "nsIContent.h"
-#include "nsJSUtils.h"
 #include "mozilla/CycleCollectedJSContext.h"
+#include "mozilla/LoadInfo.h"
+#include "mozilla/Maybe.h"
 #include "mozilla/dom/AutoEntryScript.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/Element.h"
+#include "mozilla/dom/RequestBinding.h"
+#include "nsContentSecurityManager.h"
+#include "nsError.h"
+#include "nsIContent.h"
 #include "nsIPrincipal.h"
-#include "mozilla/LoadInfo.h"
-#include "mozilla/Maybe.h"
+#include "nsJSUtils.h"
+#include "xpcpublic.h"
 
 using JS::SourceText;
 using namespace JS::loader;
@@ -93,6 +93,12 @@ bool ModuleLoader::CanStartLoad(ModuleLoadRequest* aRequest, nsresult* aRvOut) {
 }
 
 nsresult ModuleLoader::StartFetch(ModuleLoadRequest* aRequest) {
+  if (aRequest->IsStencil()) {
+    GetScriptLoader()->EmulateNetworkEvents(aRequest);
+    SetModuleFetchStarted(aRequest);
+    return aRequest->OnFetchComplete(NS_OK);
+  }
+
   // According to the spec, module scripts have different behaviour to classic
   // scripts and always use CORS. Only exception: Non linkable about: pages
   // which load local module scripts.
@@ -160,12 +166,22 @@ void ModuleLoader::OnModuleLoadComplete(ModuleLoadRequest* aRequest) {
     if (aRequest->GetScriptLoadContext()->mIsInline &&
         aRequest->GetScriptLoadContext()->GetParserCreated() ==
             NOT_FROM_PARSER) {
-      if (aRequest->mImports.Length() == 0) {
-        GetScriptLoader()->RunScriptWhenSafe(aRequest);
-      } else {
-        AsyncExecuteInlineModule(aRequest);
-        return;
-      }
+      // https://html.spec.whatwg.org/#prepare-the-script-element
+      // Step 32.2.
+      //    type: "module":
+      //    3.1. Queue an element task on the networking task source given
+      //         el to perform the following steps:
+      //        1. Mark as ready el given result.
+      //
+      // Step 33. If ... el's type is "module":
+      //    ...
+      //    3. Otherwise, if el is not parser-inserted:
+      //      3. Set el's steps to run when the result is ready to the
+      //         following:
+      //        ...
+      //        2.1. Execute the script element scripts[0].
+      AsyncExecuteInlineModule(aRequest);
+      return;
     } else if (aRequest->GetScriptLoadContext()->mIsInline &&
                aRequest->GetScriptLoadContext()->GetParserCreated() !=
                    NOT_FROM_PARSER &&
@@ -194,10 +210,6 @@ void ModuleLoader::OnModuleLoadComplete(ModuleLoadRequest* aRequest) {
 nsresult ModuleLoader::CompileFetchedModule(
     JSContext* aCx, JS::Handle<JSObject*> aGlobal, JS::CompileOptions& aOptions,
     ModuleLoadRequest* aRequest, JS::MutableHandle<JSObject*> aModuleOut) {
-  if (aRequest->IsTextSource()) {
-    ScriptLoader::CalculateBytecodeCacheFlag(aRequest);
-  }
-
   if (!nsJSUtils::IsScriptable(aGlobal)) {
     return NS_ERROR_FAILURE;
   }
@@ -218,6 +230,27 @@ nsresult ModuleLoader::CompileFetchedModule(
 nsresult ModuleLoader::CompileJavaScriptModule(
     JSContext* aCx, JS::CompileOptions& aOptions, ModuleLoadRequest* aRequest,
     JS::MutableHandle<JSObject*> aModuleOut) {
+  GetScriptLoader()->CalculateCacheFlag(aRequest);
+
+  if (aRequest->IsStencil()) {
+    JS::InstantiateOptions instantiateOptions(aOptions);
+    RefPtr<JS::Stencil> stencil = aRequest->GetStencil();
+    aModuleOut.set(
+        JS::InstantiateModuleStencil(aCx, instantiateOptions, stencil));
+    if (!aModuleOut) {
+      return NS_ERROR_FAILURE;
+    }
+
+    bool alreadyStarted;
+    if (!JS::StartCollectingDelazifications(aCx, aModuleOut, stencil,
+                                            alreadyStarted)) {
+      return NS_ERROR_FAILURE;
+    }
+    (void)alreadyStarted;
+
+    return NS_OK;
+  }
+
   if (aRequest->GetScriptLoadContext()->mWasCompiledOMT) {
     JS::InstantiationStorage storage;
     RefPtr<JS::Stencil> stencil =
@@ -233,8 +266,7 @@ nsresult ModuleLoader::CompileJavaScriptModule(
       return NS_ERROR_FAILURE;
     }
 
-    if (aRequest->IsTextSource() &&
-        aRequest->PassedConditionForBytecodeEncoding()) {
+    if (aRequest->PassedConditionForCache()) {
       bool alreadyStarted;
       if (!JS::StartCollectingDelazifications(aCx, aModuleOut, stencil,
                                               alreadyStarted)) {
@@ -242,6 +274,8 @@ nsresult ModuleLoader::CompileJavaScriptModule(
       }
       MOZ_ASSERT(!alreadyStarted);
     }
+
+    GetScriptLoader()->TryCacheRequest(aRequest, stencil);
 
     return NS_OK;
   }
@@ -281,8 +315,7 @@ nsresult ModuleLoader::CompileJavaScriptModule(
     return NS_ERROR_FAILURE;
   }
 
-  if (aRequest->IsTextSource() &&
-      aRequest->PassedConditionForBytecodeEncoding()) {
+  if (aRequest->PassedConditionForCache()) {
     bool alreadyStarted;
     if (!JS::StartCollectingDelazifications(aCx, aModuleOut, stencil,
                                             alreadyStarted)) {
@@ -290,6 +323,8 @@ nsresult ModuleLoader::CompileJavaScriptModule(
     }
     MOZ_ASSERT(!alreadyStarted);
   }
+
+  GetScriptLoader()->TryCacheRequest(aRequest, stencil);
 
   return NS_OK;
 }
@@ -318,106 +353,72 @@ nsresult ModuleLoader::CompileJsonModule(
   return NS_OK;
 }
 
-/* static */
 already_AddRefed<ModuleLoadRequest> ModuleLoader::CreateTopLevel(
-    nsIURI* aURI, ReferrerPolicy aReferrerPolicy,
+    nsIURI* aURI, nsIScriptElement* aElement, ReferrerPolicy aReferrerPolicy,
     ScriptFetchOptions* aFetchOptions, const SRIMetadata& aIntegrity,
-    nsIURI* aReferrer, ScriptLoader* aLoader, ScriptLoadContext* aContext) {
-  RefPtr<VisitedURLSet> visitedSet =
-      ModuleLoadRequest::NewVisitedSetForTopLevelImport(
-          aURI, JS::ModuleType::JavaScript);
+    nsIURI* aReferrer, ScriptLoadContext* aContext,
+    ScriptLoadRequestType aRequestType) {
+  RefPtr<ModuleLoadRequest> request =
+      new ModuleLoadRequest(aURI, JS::ModuleType::JavaScript, aReferrerPolicy,
+                            aFetchOptions, aIntegrity, aReferrer, aContext,
+                            ModuleLoadRequest::Kind::TopLevel, this, nullptr);
 
-  RefPtr<ModuleLoadRequest> request = new ModuleLoadRequest(
-      aURI, JS::ModuleType::JavaScript, aReferrerPolicy, aFetchOptions,
-      aIntegrity, aReferrer, aContext, true,
-      /* is top level */ false, /* is dynamic import */
-      aLoader->GetModuleLoader(), visitedSet, nullptr);
+  GetScriptLoader()->TryUseCache(request, aElement, aFetchOptions->mNonce,
+                                 aRequestType);
 
-  request->NoCacheEntryFound();
   return request.forget();
 }
 
-already_AddRefed<ModuleLoadRequest> ModuleLoader::CreateStaticImport(
-    nsIURI* aURI, JS::ModuleType aModuleType, ModuleLoadRequest* aParent) {
-  RefPtr<ScriptLoadContext> newContext = new ScriptLoadContext();
-  newContext->mIsInline = false;
-  // Propagated Parent values. TODO: allow child modules to use root module's
-  // script mode.
-  newContext->mScriptMode = aParent->GetScriptLoadContext()->mScriptMode;
-
-  RefPtr<ModuleLoadRequest> request = new ModuleLoadRequest(
-      aURI, aModuleType, aParent->ReferrerPolicy(), aParent->mFetchOptions,
-      SRIMetadata(), aParent->mURI, newContext, false, /* is top level */
-      false,                                           /* is dynamic import */
-      aParent->mLoader, aParent->mVisitedSet, aParent->GetRootModule());
-
-  request->NoCacheEntryFound();
-  return request.forget();
-}
-
-already_AddRefed<ModuleLoadRequest> ModuleLoader::CreateDynamicImport(
-    JSContext* aCx, nsIURI* aURI, JS::ModuleType aModuleType,
-    LoadedScript* aMaybeActiveScript, JS::Handle<JSString*> aSpecifier,
-    JS::Handle<JSObject*> aPromise) {
-  MOZ_ASSERT(aSpecifier);
-  MOZ_ASSERT(aPromise);
-
-  RefPtr<ScriptFetchOptions> options = nullptr;
-  nsIURI* baseURL = nullptr;
+already_AddRefed<ModuleLoadRequest> ModuleLoader::CreateRequest(
+    JSContext* aCx, nsIURI* aURI, JS::Handle<JSObject*> aModuleRequest,
+    JS::Handle<JS::Value> aHostDefined, JS::Handle<JS::Value> aPayload,
+    bool aIsDynamicImport, ScriptFetchOptions* aOptions,
+    ReferrerPolicy aReferrerPolicy, nsIURI* aBaseURL,
+    const SRIMetadata& aSriMetadata) {
   RefPtr<ScriptLoadContext> context = new ScriptLoadContext();
-  ReferrerPolicy referrerPolicy;
-
-  if (aMaybeActiveScript) {
-    // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
-    // Step 6.3. Set fetchOptions to the new descendant script fetch options for
-    // referencingScript's fetch options.
-    options = aMaybeActiveScript->GetFetchOptions();
-    referrerPolicy = aMaybeActiveScript->ReferrerPolicy();
-    baseURL = aMaybeActiveScript->BaseURL();
+  context->mIsInline = false;
+  ModuleLoadRequest::Kind kind;
+  ModuleLoadRequest* root = nullptr;
+  if (aIsDynamicImport) {
+    context->mScriptMode = ScriptLoadContext::ScriptMode::eAsync;
+    kind = ModuleLoadRequest::Kind::DynamicImport;
   } else {
-    // We don't have a referencing script so fall back on using
-    // options from the document. This can happen when the user
-    // triggers an inline event handler, as there is no active script
-    // there.
-    Document* document = GetScriptLoader()->GetDocument();
-
-    nsCOMPtr<nsIPrincipal> principal = GetGlobalObject()->PrincipalOrNull();
-    MOZ_ASSERT_IF(GetKind() == WebExtension,
-                  BasePrincipal::Cast(principal)->ContentScriptAddonPolicy());
-    MOZ_ASSERT_IF(GetKind() == Normal, principal == document->NodePrincipal());
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
-    // Step 4. Let fetchOptions be the default classic script fetch options.
-    //
-    // https://html.spec.whatwg.org/multipage/webappapis.html#default-classic-script-fetch-options
-    // The default classic script fetch options are a script fetch options whose
-    // cryptographic nonce is the empty string, integrity metadata is the empty
-    // string, parser metadata is "not-parser-inserted", credentials mode is
-    // "same-origin", referrer policy is the empty string, and fetch priority is
-    // "auto".
-    options = new ScriptFetchOptions(
-        mozilla::CORS_NONE, /* aNonce = */ u""_ns, RequestPriority::Auto,
-        ParserMetadata::NotParserInserted, principal);
-    referrerPolicy = document->GetReferrerPolicy();
-    baseURL = document->GetDocBaseURI();
+    MOZ_ASSERT(!aHostDefined.isUndefined());
+    root = static_cast<ModuleLoadRequest*>(aHostDefined.toPrivate());
+    MOZ_ASSERT(root);
+    LoadContextBase* loadContext = root->mLoadContext;
+    context->mScriptMode = loadContext->AsWindowContext()->mScriptMode;
+    kind = ModuleLoadRequest::Kind::StaticImport;
   }
 
-  context->mIsInline = false;
-  context->mScriptMode = ScriptLoadContext::ScriptMode::eAsync;
-
-  RefPtr<VisitedURLSet> visitedSet =
-      ModuleLoadRequest::NewVisitedSetForTopLevelImport(aURI, aModuleType);
-
+  JS::ModuleType moduleType = GetModuleRequestType(aCx, aModuleRequest);
   RefPtr<ModuleLoadRequest> request =
-      new ModuleLoadRequest(aURI, aModuleType, referrerPolicy, options,
-                            SRIMetadata(), baseURL, context, true,
-                            /* is top level */ true, /* is dynamic import */
-                            this, visitedSet, nullptr);
+      new ModuleLoadRequest(aURI, moduleType, aReferrerPolicy, aOptions,
+                            aSriMetadata, aBaseURL, context, kind, this, root);
 
-  request->SetDynamicImport(aMaybeActiveScript, aSpecifier, aPromise);
-  request->NoCacheEntryFound();
+  GetScriptLoader()->TryUseCache(request);
 
   return request.forget();
+}
+
+already_AddRefed<ScriptFetchOptions>
+ModuleLoader::CreateDefaultScriptFetchOptions() {
+  RefPtr<ScriptFetchOptions> options = ScriptFetchOptions::CreateDefault();
+  nsCOMPtr<nsIPrincipal> principal = GetGlobalObject()->PrincipalOrNull();
+  options->SetTriggeringPrincipal(principal);
+  return options.forget();
+}
+
+nsIURI* ModuleLoader::GetClientReferrerURI() {
+  Document* document = GetScriptLoader()->GetDocument();
+#ifdef DEBUG
+  nsCOMPtr<nsIPrincipal> principal = GetGlobalObject()->PrincipalOrNull();
+#endif  // DEBUG
+  MOZ_ASSERT_IF(GetKind() == WebExtension,
+                BasePrincipal::Cast(principal)->ContentScriptAddonPolicy());
+  MOZ_ASSERT_IF(GetKind() == Normal, principal == document->NodePrincipal());
+
+  return document->GetDocBaseURI();
 }
 
 ModuleLoader::~ModuleLoader() {

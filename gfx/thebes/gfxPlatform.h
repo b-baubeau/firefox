@@ -28,6 +28,7 @@
 #include "mozilla/layers/MemoryPressureObserver.h"
 #include "mozilla/layers/OverlayInfo.h"
 
+class FontVisibilityProvider;
 class gfxASurface;
 class gfxFont;
 class gfxFontGroup;
@@ -39,7 +40,6 @@ class gfxTextRun;
 class nsIURI;
 class nsAtom;
 class nsIObserver;
-class nsPresContext;
 class SRGBOverrideObserver;
 class gfxTextPerfMetrics;
 typedef struct FT_LibraryRec_* FT_Library;
@@ -102,23 +102,30 @@ enum eGfxLog {
 
 // Used during font matching to express a preference, if any, for whether
 // to use a font that will present a color or monochrome glyph.
-enum class eFontPresentation : uint8_t {
+enum class FontPresentation : uint8_t {
   // Character does not have the emoji property, so no special heuristics
   // apply during font selection.
   Any = 0,
+  // Character is potentially emoji, but its default presentation is text.
+  TextDefault,
   // Character is potentially emoji, but Text-style presentation has been
   // explicitly requested using VS15.
-  Text = 1,
+  TextExplicit,
   // Character has Emoji-style presentation by default (but an author-
-  // provided webfont will be used even if it is not color).
-  EmojiDefault = 2,
+  // provided webfont may be used even if it is not color).
+  EmojiDefault,
   // Character explicitly requires Emoji-style presentation due to VS16 or
   // skin-tone codepoint.
-  EmojiExplicit = 3
+  EmojiExplicit,
 };
 
-inline bool PrefersColor(eFontPresentation aPresentation) {
-  return aPresentation >= eFontPresentation::EmojiDefault;
+inline bool PrefersColor(FontPresentation aPresentation) {
+  return aPresentation >= FontPresentation::EmojiDefault;
+}
+
+inline bool IsExplicitPresentation(FontPresentation aPresentation) {
+  return aPresentation == FontPresentation::TextExplicit ||
+         aPresentation == FontPresentation::EmojiExplicit;
 }
 
 // when searching through pref langs, max number of pref langs
@@ -214,6 +221,8 @@ class gfxPlatform : public mozilla::layers::MemoryPressureListener {
   static int32_t MaxTextureSize();
   static int32_t MaxAllocSize();
   static void InitMoz2DLogging();
+
+  static void InitMemoryReportersForGPUProcess();
 
   static bool IsHeadless();
 
@@ -389,7 +398,7 @@ class gfxPlatform : public mozilla::layers::MemoryPressureListener {
    * Ownership of the returned gfxFontEntry is passed to the caller,
    * who must either AddRef() or delete.
    */
-  gfxFontEntry* LookupLocalFont(nsPresContext* aPresContext,
+  gfxFontEntry* LookupLocalFont(FontVisibilityProvider* aFontVisibilityProvider,
                                 const nsACString& aFontName,
                                 WeightRange aWeightForEntry,
                                 StretchRange aStretchForEntry,
@@ -486,7 +495,7 @@ class gfxPlatform : public mozilla::layers::MemoryPressureListener {
   // returns a list of commonly used fonts for a given character
   // these are *possible* matches, no cmap-checking is done at this level
   virtual void GetCommonFallbackFonts(uint32_t /*aCh*/, Script /*aRunScript*/,
-                                      eFontPresentation /*aPresentation*/,
+                                      FontPresentation /*aPresentation*/,
                                       nsTArray<const char*>& /*aFontList*/) {
     // platform-specific override, by default do nothing
   }
@@ -495,8 +504,6 @@ class gfxPlatform : public mozilla::layers::MemoryPressureListener {
   static bool InSafeMode();
 
   static bool OffMainThreadCompositingEnabled();
-
-  void UpdateCanUseHardwareVideoDecoding();
 
   inline static void EnsureCMSInitialized() {
     if (MOZ_UNLIKELY(!gCMSInitialized)) {
@@ -599,13 +606,28 @@ class gfxPlatform : public mozilla::layers::MemoryPressureListener {
    * an effect on layout, such as font rendering settings that influence
    * metrics, or installed fonts.
    *
-   * By default it also broadcast it to child processes, but some callers might
-   * not need it if they implement their own notification.
+   * Normally this is initiated in the parent process, and also broadcast to
+   * child processes, but some callers might not need this if they implement
+   * their own notification.
    */
-  enum class NeedsReframe : bool { No, Yes };
-  enum class BroadcastToChildren : bool { No, Yes };
-  static void ForceGlobalReflow(NeedsReframe,
-                                BroadcastToChildren = BroadcastToChildren::Yes);
+  enum class GlobalReflowFlags : uint8_t {
+    None = 0,
+    // Font data has been updated such that new fonts and/or character coverage
+    // may be available; existing font-lookup caches should be invalidated and
+    // font selection re-done.
+    FontsChanged = (1 << 0),
+    // Content should be fully reframed; this is used when font entry records
+    // may have been invalidated such that existing textruns in the frame tree
+    // are no longer safe to work with. Rather than reflow the existing frame
+    // tree we will discard and re-create it.
+    NeedsReframe = (1 << 1),
+    // (If this is the parent process), broadcast this reflow request to all
+    // child processes.
+    BroadcastToChildren = (1 << 2),
+    // For serialization.
+    ALL_BITS = FontsChanged | NeedsReframe | BroadcastToChildren,
+  };
+  static void ForceGlobalReflow(GlobalReflowFlags aFlags);
 
   static void FlushFontAndWordCaches();
 
@@ -706,6 +728,13 @@ class gfxPlatform : public mozilla::layers::MemoryPressureListener {
    */
   static bool PerfWarnings();
 
+  static void DisableAcceleratedCanvasForFallback(
+      mozilla::gfx::FeatureStatus aStatus, const char* aMessage,
+      const nsACString& aFailureId);
+
+  static void DisableAllCanvasForFallback(mozilla::gfx::FeatureStatus aStatus,
+                                          const char* aMessage,
+                                          const nsACString& aFailureId);
   static void DisableGPUProcess();
 
   void NotifyCompositorCreated(mozilla::layers::LayersBackend aBackend);
@@ -899,8 +928,6 @@ class gfxPlatform : public mozilla::layers::MemoryPressureListener {
    */
   static mozilla::gfx::BackendType BackendTypeForName(const nsCString& aName);
 
-  virtual bool CanUseHardwareVideoDecoding();
-
   int8_t mAllowDownloadableFonts;
 
   // Whether the platform supports rendering OpenType font variations
@@ -931,6 +958,10 @@ class gfxPlatform : public mozilla::layers::MemoryPressureListener {
 
   static void InitOpenGLConfig();
 
+  static void VideoDecodingFailedChangedCallback(const char* aPref, void*);
+
+  static void HWDRMFailedChangedCallback(const char* aPref, void*);
+
   static gfxPlatform* gPlatform;
 
   void InitializeCMS();
@@ -944,6 +975,8 @@ class gfxPlatform : public mozilla::layers::MemoryPressureListener {
   void InitCompositorAccelerationPrefs();
   void InitGPUProcessPrefs();
   virtual void InitPlatformGPUProcessPrefs() {}
+  virtual void InitPlatformHardwareVideoConfig() {}
+  virtual void InitPlatformHardwarDRMConfig() {}
 
   // Gather telemetry data about the Gfx Platform and send it
   static void ReportTelemetry();
@@ -1006,6 +1039,8 @@ class gfxPlatform : public mozilla::layers::MemoryPressureListener {
   // basis for error-case iterators.
   const gfxSkipChars kEmptySkipChars;
 };
+
+MOZ_MAKE_ENUM_CLASS_BITWISE_OPERATORS(gfxPlatform::GlobalReflowFlags)
 
 CMSMode GfxColorManagementMode();
 

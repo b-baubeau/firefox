@@ -22,20 +22,9 @@ ChromeUtils.defineESModuleGetters(lazy, {
 /**
  * Class used to create the provider.
  */
-class ProviderAliasEngines extends UrlbarProvider {
+export class UrlbarProviderAliasEngines extends UrlbarProvider {
   /**
-   * Returns the name of this provider.
-   *
-   * @returns {string} the name of this provider.
-   */
-  get name() {
-    return "AliasEngines";
-  }
-
-  /**
-   * Returns the type of this provider.
-   *
-   * @returns {integer} one of the types from UrlbarUtils.PROVIDER_TYPE.*
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.HEURISTIC;
@@ -47,14 +36,13 @@ class ProviderAliasEngines extends UrlbarProvider {
    * with this provider, to save on resources.
    *
    * @param {UrlbarQueryContext} queryContext The query context object
-   * @returns {boolean} Whether this provider should be invoked for the search.
    */
-  isActive(queryContext) {
+  async isActive(queryContext) {
     return (
       (!queryContext.restrictSource ||
         queryContext.restrictSource == UrlbarUtils.RESULT_SOURCE.SEARCH) &&
       !queryContext.searchMode &&
-      queryContext.tokens.length
+      !!queryContext.tokens.length
     );
   }
 
@@ -91,5 +79,3 @@ class ProviderAliasEngines extends UrlbarProvider {
     addCallback(this, result);
   }
 }
-
-export var UrlbarProviderAliasEngines = new ProviderAliasEngines();

@@ -10,38 +10,38 @@
 #include "mozilla/dom/DocumentInlines.h"
 #include "mozilla/dom/KeyframeAnimationOptionsBinding.h"
 // For UnrestrictedDoubleOrKeyframeAnimationOptions;
-#include "mozilla/dom/KeyframeEffectBinding.h"
-#include "mozilla/dom/MutationObservers.h"
-#include "mozilla/layers/AnimationInfo.h"
+#include "WindowRenderer.h"
+#include "js/PropertyAndElement.h"  // JS_DefineProperty
 #include "mozilla/AnimationUtils.h"
 #include "mozilla/AutoRestore.h"
 #include "mozilla/ComputedStyleInlines.h"
 #include "mozilla/EffectSet.h"
 #include "mozilla/FloatingPoint.h"  // For IsFinite
+#include "mozilla/KeyframeUtils.h"
 #include "mozilla/LayerAnimationInfo.h"
 #include "mozilla/LookAndFeel.h"  // For LookAndFeel::GetInt
-#include "mozilla/KeyframeUtils.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/PresShellInlines.h"
+#include "mozilla/SVGObserverUtils.h"
 #include "mozilla/ScrollContainerFrame.h"
 #include "mozilla/ServoBindings.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_gfx.h"
 #include "mozilla/StaticPrefs_layers.h"
-#include "mozilla/SVGObserverUtils.h"
+#include "mozilla/dom/KeyframeEffectBinding.h"
+#include "mozilla/dom/MutationObservers.h"
+#include "mozilla/layers/AnimationInfo.h"
 #include "nsCSSPropertyID.h"
-#include "nsComputedDOMStyle.h"  // nsComputedDOMStyle::GetComputedStyle
-#include "nsContentUtils.h"
 #include "nsCSSPropertyIDSet.h"
-#include "nsCSSProps.h"             // For nsCSSProps::PropHasFlags
-#include "nsCSSPseudoElements.h"    // For PseudoStyleType
+#include "nsCSSProps.h"           // For nsCSSProps::PropHasFlags
+#include "nsCSSPseudoElements.h"  // For PseudoStyleType
+#include "nsComputedDOMStyle.h"   // nsComputedDOMStyle::GetComputedStyle
+#include "nsContentUtils.h"
 #include "nsDOMMutationObserver.h"  // For nsAutoAnimationMutationBatch
 #include "nsIFrame.h"
 #include "nsIFrameInlines.h"
 #include "nsPresContextInlines.h"
 #include "nsRefreshDriver.h"
-#include "js/PropertyAndElement.h"  // JS_DefineProperty
-#include "WindowRenderer.h"
 
 namespace mozilla {
 
@@ -477,6 +477,10 @@ void KeyframeEffect::UpdateProperties(const ComputedStyle* aStyle,
   RequestRestyle(EffectCompositor::RestyleType::Layer);
 }
 
+void KeyframeEffect::UpdateBaseStyle(const ComputedStyle* aStyle) {
+  EnsureBaseStyles(aStyle, BuildProperties(aStyle), nullptr, nullptr);
+}
+
 void KeyframeEffect::EnsureBaseStyles(
     const ComputedStyle* aComputedValues,
     const nsTArray<AnimationProperty>& aProperties,
@@ -609,8 +613,9 @@ void KeyframeEffect::ComposeStyleRule(StyleAnimationValueMap& aAnimationValues,
 
 void KeyframeEffect::ComposeStyle(
     StyleAnimationValueMap& aComposeResult,
-    const InvertibleAnimatedPropertyIDSet& aPropertiesToSkip) {
-  ComputedTiming computedTiming = GetComputedTiming();
+    const InvertibleAnimatedPropertyIDSet& aPropertiesToSkip,
+    EndpointBehavior aEndpointBehavior) {
+  ComputedTiming computedTiming = GetComputedTiming(nullptr, aEndpointBehavior);
 
   // If the progress is null, we don't have fill data for the current
   // time so we shouldn't animate.
@@ -1455,9 +1460,6 @@ bool KeyframeEffect::CanThrottle() const {
                  "CanThrottle should be called on an effect "
                  "associated with a target element");
     }
-    MOZ_ASSERT(HasEffectiveAnimationOfProperty(property.mProperty, *effectSet),
-               "There should be an effective animation of the property while "
-               "it is marked as being run on the compositor");
 
     DisplayItemType displayItemType =
         LayerAnimationInfo::GetDisplayItemTypeForProperty(
@@ -1471,6 +1473,10 @@ bool KeyframeEffect::CanThrottle() const {
     if (!generation || effectSet->GetAnimationGeneration() != *generation) {
       return false;
     }
+
+    MOZ_ASSERT(HasEffectiveAnimationOfProperty(property.mProperty, *effectSet),
+               "There should be an effective animation of the property while "
+               "it is marked as being run on the compositor");
 
     // If this is a transform animation that affects the overflow region,
     // we should unthrottle the animation periodically.

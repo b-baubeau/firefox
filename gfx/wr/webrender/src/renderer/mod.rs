@@ -34,7 +34,7 @@
 //! up the scissor, are accepting already transformed coordinates, which we can get by
 //! calling `DrawTarget::to_framebuffer_rect`
 
-use api::{ColorF, ColorU, MixBlendMode};
+use api::{ClipMode, ColorF, ColorU, MixBlendMode};
 use api::{DocumentId, Epoch, ExternalImageHandler, RenderReasons};
 #[cfg(feature = "replay")]
 use api::ExternalImageId;
@@ -56,8 +56,9 @@ use crate::batch::ClipMaskInstanceList;
 use crate::capture::{CaptureConfig, ExternalCaptureImage, PlainExternalImage};
 use crate::composite::{CompositeState, CompositeTileSurface, CompositorInputLayer, CompositorSurfaceTransform, ResolvedExternalSurface};
 use crate::composite::{CompositorKind, Compositor, NativeTileId, CompositeFeatures, CompositeSurfaceFormat, ResolvedExternalSurfaceColorData};
-use crate::composite::{CompositorConfig, NativeSurfaceOperationDetails, NativeSurfaceId, NativeSurfaceOperation};
+use crate::composite::{CompositorConfig, NativeSurfaceOperationDetails, NativeSurfaceId, NativeSurfaceOperation, ClipRadius};
 use crate::composite::TileKind;
+use crate::segment::SegmentBuilder;
 use crate::{debug_colors, CompositorInputConfig, CompositorSurfaceUsage};
 use crate::device::{DepthFunction, Device, DrawTarget, ExternalTexture, GpuFrameId, UploadPBOPool};
 use crate::device::{ReadTarget, ShaderError, Texture, TextureFilter, TextureFlags, TextureSlot, Texel};
@@ -70,14 +71,14 @@ use glyph_rasterizer::GlyphFormat;
 use crate::gpu_cache::{GpuCacheUpdate, GpuCacheUpdateList};
 use crate::gpu_cache::{GpuCacheDebugChunk, GpuCacheDebugCmd};
 use crate::gpu_types::{ScalingInstance, SvgFilterInstance, SVGFEFilterInstance, CopyInstance, PrimitiveInstanceData};
-use crate::gpu_types::{BlurInstance, ClearInstance, CompositeInstance};
+use crate::gpu_types::{BlurInstance, ClearInstance, CompositeInstance, ZBufferId};
 use crate::internal_types::{TextureSource, TextureSourceExternal, TextureCacheCategory, FrameId, FrameVec};
 #[cfg(any(feature = "capture", feature = "replay"))]
 use crate::internal_types::DebugOutput;
 use crate::internal_types::{CacheTextureId, FastHashMap, FastHashSet, RenderedDocument, ResultMsg};
 use crate::internal_types::{TextureCacheAllocInfo, TextureCacheAllocationKind, TextureUpdateList};
 use crate::internal_types::{RenderTargetInfo, Swizzle, DeferredResolveIndex};
-use crate::picture::ResolvedSurfaceTexture;
+use crate::picture::{ResolvedSurfaceTexture, TileId};
 use crate::prim_store::DeferredResolve;
 use crate::profiler::{self, GpuProfileTag, TransactionProfile};
 use crate::profiler::{Profiler, add_event_marker, add_text_marker, thread_is_being_profiled};
@@ -92,6 +93,8 @@ use crate::telemetry::Telemetry;
 use crate::tile_cache::PictureCacheDebugInfo;
 use crate::util::drain_filter;
 use crate::rectangle_occlusion as occlusion;
+#[cfg(feature = "debugger")]
+use crate::debugger::Debugger;
 use upload::{upload_to_texture_cache, UploadTexturePool};
 use init::*;
 
@@ -114,7 +117,6 @@ use std::{
 };
 #[cfg(any(feature = "capture", feature = "replay"))]
 use std::collections::hash_map::Entry;
-use time::precise_time_ns;
 
 mod debug;
 mod gpu_buffer;
@@ -125,7 +127,7 @@ mod upload;
 pub(crate) mod init;
 
 pub use debug::DebugRenderer;
-pub use shade::{Shaders, SharedShaders};
+pub use shade::{PendingShadersToPrecache, Shaders, SharedShaders};
 pub use vertex::{desc, VertexArrayKind, MAX_VERTEX_TEXTURE_WIDTH};
 pub use gpu_buffer::{GpuBuffer, GpuBufferF, GpuBufferBuilderF, GpuBufferI, GpuBufferBuilderI, GpuBufferAddress, GpuBufferBuilder};
 
@@ -265,13 +267,47 @@ const GPU_TAG_COMPOSITE: GpuProfileTag = GpuProfileTag {
     color: debug_colors::TOMATO,
 };
 
-#[derive(Debug)]
+// Key used when adding compositing tiles to the occlusion tracker.
+// Since an entire tile may have a mask, but we may segment that in
+// to masked and non-masked regions, we need to track which of the
+// occlusion tracker outputs need a mask
+#[derive(Debug, Copy, Clone)]
+struct OcclusionItemKey {
+    tile_index: usize,
+    needs_mask: bool,
+}
+
 // Defines the content that we will draw to a given swapchain / layer, calculated
 // after occlusion culling.
 struct SwapChainLayer {
-    opaque_items: Vec<occlusion::Item<usize>>,
-    alpha_items: Vec<occlusion::Item<usize>>,
-    clear_tiles: Vec<occlusion::Item<usize>>,
+    occlusion: occlusion::FrontToBackBuilder<OcclusionItemKey>,
+    clear_tiles: Vec<occlusion::Item<OcclusionItemKey>>,
+}
+
+// Store rects state of tile used for compositing with layer compositor
+struct CompositeTileState {
+    pub local_rect: PictureRect,
+    pub local_valid_rect: PictureRect,
+    pub device_clip_rect: DeviceRect,
+    pub z_id: ZBufferId,
+    pub device_tile_box: DeviceRect,
+    pub visible_rects: Vec<DeviceRect>,
+}
+
+impl CompositeTileState {
+    pub fn same_state(&self, other: &CompositeTileState) -> bool {
+        self.local_rect == other.local_rect &&
+        self.local_valid_rect == other.local_valid_rect &&
+        self.device_clip_rect == other.device_clip_rect &&
+        self.z_id == other.z_id &&
+        self.device_tile_box == other.device_tile_box
+    }
+}
+
+/// The list of tiles and rects used for compositing to a frame with layer compositor
+struct LayerCompositorFrameState {
+    tile_states: FastHashMap<TileId, CompositeTileState>,
+    pub rects_without_id: Vec<DeviceRect>,
 }
 
 /// The clear color used for the texture cache when the debug display is enabled.
@@ -708,6 +744,8 @@ struct DebugOverlayState {
     /// The current size of the debug overlay surface. None implies that the
     /// debug surface isn't currently allocated.
     current_size: Option<DeviceIntSize>,
+
+    layer_index: usize,
 }
 
 impl DebugOverlayState {
@@ -715,6 +753,7 @@ impl DebugOverlayState {
         DebugOverlayState {
             is_enabled: false,
             current_size: None,
+            layer_index: 0,
         }
     }
 }
@@ -800,6 +839,8 @@ pub struct Renderer {
     resource_upload_time: f64,
     gpu_cache_upload_time: f64,
     profiler: Profiler,
+    #[cfg(feature = "debugger")]
+    debugger: Debugger,
 
     last_time: u64,
 
@@ -905,6 +946,9 @@ pub struct Renderer {
 
     /// Hold a next ResultMsg that will be handled by update().
     pending_result_msg: Option<ResultMsg>,
+
+    /// Hold previous frame compositing state with layer compositor.
+    layer_compositor_frame_state_in_prev_frame: Option<LayerCompositorFrameState>,
 }
 
 #[derive(Debug)]
@@ -1143,6 +1187,39 @@ impl Renderer {
 
                     self.device.end_frame();
                 }
+                ResultMsg::RenderDocumentOffscreen(document_id, mut offscreen_doc, resources) => {
+                    // Flush pending operations if needed (See comment in the match arm for
+                    // PublishPipelineInfo).
+
+                    // Borrow-ck dance.
+                    let prev_doc = self.active_documents.remove(&document_id);
+                    if let Some(mut prev_doc) = prev_doc {
+                        if prev_doc.frame.must_be_drawn() {
+                            prev_doc.render_reasons |= RenderReasons::TEXTURE_CACHE_FLUSH;
+                            self.render_impl(
+                                document_id,
+                                &mut prev_doc,
+                                None,
+                                0,
+                            ).ok();
+                        }
+
+                        self.active_documents.insert(document_id, prev_doc);
+                    }
+
+                    // Now update resources and render the offscreen frame.
+
+                    self.pending_texture_cache_updates |= !resources.texture_updates.updates.is_empty();
+                    self.pending_texture_updates.push(resources.texture_updates);
+                    self.pending_native_surface_updates.extend(resources.native_surface_updates);
+
+                    self.render_impl(
+                        document_id,
+                        &mut offscreen_doc,
+                        None,
+                        0,
+                    ).unwrap();
+                }
                 ResultMsg::AppendNotificationRequests(mut notifications) => {
                     // We need to know specifically if there are any pending
                     // TextureCacheUpdate updates in any of the entries in
@@ -1195,7 +1272,12 @@ impl Renderer {
     fn handle_debug_command(&mut self, command: DebugCommand) {
         match command {
             DebugCommand::SetPictureTileSize(_) |
-            DebugCommand::SetMaximumSurfaceSize(_) => {
+            DebugCommand::SetMaximumSurfaceSize(_) |
+            DebugCommand::GenerateFrame => {
+                panic!("Should be handled by render backend");
+            }
+            #[cfg(feature = "debugger")]
+            DebugCommand::Query(_) => {
                 panic!("Should be handled by render backend");
             }
             DebugCommand::SaveCapture(..) |
@@ -1213,6 +1295,17 @@ impl Renderer {
             }
             DebugCommand::SetFlags(flags) => {
                 self.set_debug_flags(flags);
+            }
+            DebugCommand::GetDebugFlags(tx) => {
+                tx.send(self.debug_flags).unwrap();
+            }
+            #[cfg(feature = "debugger")]
+            DebugCommand::AddDebugClient(client) => {
+                self.debugger.add_client(
+                    client,
+                    self.debug_flags,
+                    &self.profiler,
+                );
             }
         }
     }
@@ -1262,10 +1355,16 @@ impl Renderer {
                     .remove(&doc_id)
                     .unwrap();
 
+                let size = if !device_size.is_empty() {
+                    Some(device_size)
+                } else {
+                    None
+                };
+
                 let result = self.render_impl(
                     doc_id,
                     &mut doc,
-                    Some(device_size),
+                    size,
                     buffer_age,
                 );
 
@@ -1274,7 +1373,7 @@ impl Renderer {
                 result
             }
             None => {
-                self.last_time = precise_time_ns();
+                self.last_time = zeitstempel::now();
                 Ok(RenderResults::default())
             }
         };
@@ -1369,45 +1468,60 @@ impl Renderer {
     fn bind_debug_overlay(&mut self, device_size: DeviceIntSize) -> Option<DrawTarget> {
         // Debug overlay setup are only required in native compositing mode
         if self.debug_overlay_state.is_enabled {
-            if let CompositorKind::Native { .. } = self.current_compositor_kind {
-                let compositor = self.compositor_config.compositor().unwrap();
-                let surface_size = self.debug_overlay_state.current_size.unwrap();
+            match self.current_compositor_kind {
+                CompositorKind::Native { .. } => {
+                    let compositor = self.compositor_config.compositor().unwrap();
+                    let surface_size = self.debug_overlay_state.current_size.unwrap();
 
-                // Ensure old surface is invalidated before binding
-                compositor.invalidate_tile(
-                    &mut self.device,
-                    NativeTileId::DEBUG_OVERLAY,
-                    DeviceIntRect::from_size(surface_size),
-                );
-                // Bind the native surface
-                let surface_info = compositor.bind(
-                    &mut self.device,
-                    NativeTileId::DEBUG_OVERLAY,
-                    DeviceIntRect::from_size(surface_size),
-                    DeviceIntRect::from_size(surface_size),
-                );
+                    // Ensure old surface is invalidated before binding
+                    compositor.invalidate_tile(
+                        &mut self.device,
+                        NativeTileId::DEBUG_OVERLAY,
+                        DeviceIntRect::from_size(surface_size),
+                    );
+                    // Bind the native surface
+                    let surface_info = compositor.bind(
+                        &mut self.device,
+                        NativeTileId::DEBUG_OVERLAY,
+                        DeviceIntRect::from_size(surface_size),
+                        DeviceIntRect::from_size(surface_size),
+                    );
 
-                // Bind the native surface to current FBO target
-                let draw_target = DrawTarget::NativeSurface {
-                    offset: surface_info.origin,
-                    external_fbo_id: surface_info.fbo_id,
-                    dimensions: surface_size,
-                };
-                self.device.bind_draw_target(draw_target);
+                    // Bind the native surface to current FBO target
+                    let draw_target = DrawTarget::NativeSurface {
+                        offset: surface_info.origin,
+                        external_fbo_id: surface_info.fbo_id,
+                        dimensions: surface_size,
+                    };
+                    self.device.bind_draw_target(draw_target);
 
-                // When native compositing, clear the debug overlay each frame.
-                self.device.clear_target(
-                    Some([0.0, 0.0, 0.0, 0.0]),
-                    None, // debug renderer does not use depth
-                    None,
-                );
+                    // When native compositing, clear the debug overlay each frame.
+                    self.device.clear_target(
+                        Some([0.0, 0.0, 0.0, 0.0]),
+                        None, // debug renderer does not use depth
+                        None,
+                    );
 
-                Some(draw_target)
-            } else {
-                // If we're not using the native compositor, then the default
-                // frame buffer is already bound. Create a DrawTarget for it and
-                // return it.
-                Some(DrawTarget::new_default(device_size, self.device.surface_origin_is_top_left()))
+                    Some(draw_target)
+                }
+                CompositorKind::Layer { .. } => {
+                    let compositor = self.compositor_config.layer_compositor().unwrap();
+                    compositor.bind_layer(self.debug_overlay_state.layer_index, &[]);
+
+                    self.device.clear_target(
+                        Some([0.0, 0.0, 0.0, 0.0]),
+                        None, // debug renderer does not use depth
+                        None,
+                    );
+
+                    Some(DrawTarget::new_default(device_size, self.device.surface_origin_is_top_left()))
+                }
+                CompositorKind::Draw { .. } => {
+                    // If we're not using the native compositor, then the default
+                    // frame buffer is already bound. Create a DrawTarget for it and
+                    // return it.
+                    Some(DrawTarget::new_default(device_size, self.device.surface_origin_is_top_left()))
+                }
             }
         } else {
             None
@@ -1418,20 +1532,31 @@ impl Renderer {
     fn unbind_debug_overlay(&mut self) {
         // Debug overlay setup are only required in native compositing mode
         if self.debug_overlay_state.is_enabled {
-            if let CompositorKind::Native { .. } = self.current_compositor_kind {
-                let compositor = self.compositor_config.compositor().unwrap();
-                // Unbind the draw target and add it to the visual tree to be composited
-                compositor.unbind(&mut self.device);
+            match self.current_compositor_kind {
+                CompositorKind::Native { .. } => {
+                    let compositor = self.compositor_config.compositor().unwrap();
+                    // Unbind the draw target and add it to the visual tree to be composited
+                    compositor.unbind(&mut self.device);
 
-                compositor.add_surface(
-                    &mut self.device,
-                    NativeSurfaceId::DEBUG_OVERLAY,
-                    CompositorSurfaceTransform::identity(),
-                    DeviceIntRect::from_size(
+                    let clip_rect = DeviceIntRect::from_size(
                         self.debug_overlay_state.current_size.unwrap(),
-                    ),
-                    ImageRendering::Auto,
-                );
+                    );
+
+                    compositor.add_surface(
+                        &mut self.device,
+                        NativeSurfaceId::DEBUG_OVERLAY,
+                        CompositorSurfaceTransform::identity(),
+                        clip_rect,
+                        ImageRendering::Auto,
+                        clip_rect,
+                        ClipRadius::EMPTY,
+                    );
+                }
+                CompositorKind::Draw { .. } => {}
+                CompositorKind::Layer { .. } => {
+                    let compositor = self.compositor_config.layer_compositor().unwrap();
+                    compositor.present_layer(self.debug_overlay_state.layer_index, &[]);
+                }
             }
         }
     }
@@ -1444,7 +1569,7 @@ impl Renderer {
         &mut self,
         doc_id: DocumentId,
         active_doc: &mut RenderedDocument,
-        device_size: Option<DeviceIntSize>,
+        mut device_size: Option<DeviceIntSize>,
         buffer_age: usize,
     ) -> Result<RenderResults, Vec<RendererError>> {
         profile_scope!("render");
@@ -1512,6 +1637,12 @@ impl Renderer {
             frame_id
         };
 
+        if !active_doc.frame.present {
+            // Setting device_size to None is what ensures compositing/presenting
+            // the frame is skipped in the rest of this module.
+            device_size = None;
+        }
+
         if let Some(device_size) = device_size {
             // Inform the client that we are starting a composition transaction if native
             // compositing is enabled. This needs to be done early in the frame, so that
@@ -1540,11 +1671,6 @@ impl Renderer {
                 assert!(frame.gpu_cache_frame_id <= self.gpu_cache_frame_id,
                     "Received frame depends on a later GPU cache epoch ({:?}) than one we received last via `UpdateGpuCache` ({:?})",
                     frame.gpu_cache_frame_id, self.gpu_cache_frame_id);
-
-                {
-                    profile_scope!("gl.flush");
-                    self.device.gl().flush();  // early start on gpu cache updates
-                }
 
                 self.draw_frame(
                     frame,
@@ -1582,7 +1708,7 @@ impl Renderer {
         let t = self.profile.end_time(profiler::RENDERER_TIME);
         self.profile.end_time_if_started(profiler::TOTAL_FRAME_CPU_TIME);
 
-        let current_time = precise_time_ns();
+        let current_time = zeitstempel::now();
         if device_size.is_some() {
             let time = profiler::ns_to_ms(current_time - self.last_time);
             self.profile.set(profiler::FRAME_TIME, time);
@@ -1678,6 +1804,14 @@ impl Renderer {
         // Note: this clears the values in self.profile.
         self.profiler.set_counters(&mut self.profile);
 
+        // If debugger is enabled, collect any profiler updates before value is overwritten
+        // during update below.
+        #[cfg(feature = "debugger")]
+        self.debugger.update(
+            self.debug_flags,
+            &self.profiler,
+        );
+
         // Note: profile counters must be set before this or they will count for next frame.
         self.profiler.update();
 
@@ -1733,10 +1867,17 @@ impl Renderer {
             // Inform the client that we are finished this composition transaction if native
             // compositing is enabled. This must be called after any debug / profiling compositor
             // surfaces have been drawn and added to the visual tree.
-            if let CompositorKind::Native { .. } = self.current_compositor_kind {
-                profile_scope!("compositor.end_frame");
-                let compositor = self.compositor_config.compositor().unwrap();
-                compositor.end_frame(&mut self.device);
+            match self.current_compositor_kind {
+                CompositorKind::Layer { .. } => {
+                    let compositor = self.compositor_config.layer_compositor().unwrap();
+                    compositor.end_frame();
+                }
+                CompositorKind::Native { .. } => {
+                    profile_scope!("compositor.end_frame");
+                    let compositor = self.compositor_config.compositor().unwrap();
+                    compositor.end_frame(&mut self.device);
+                }
+                CompositorKind::Draw { .. } => {}
             }
         }
 
@@ -1827,7 +1968,7 @@ impl Renderer {
 
                 self.shaders
                     .borrow_mut()
-                    .ps_copy
+                    .ps_copy()
                     .bind(
                         &mut self.device,
                         &Transform3D::identity(),
@@ -1894,12 +2035,12 @@ impl Renderer {
 
             // Now that we've saved as many deletions for reuse as we can, actually delete whatever is left.
             if !pending_deletes.is_empty() {
-                let delete_texture_start = precise_time_ns();
+                let delete_texture_start = zeitstempel::now();
                 for (texture, _) in pending_deletes {
                     add_event_marker("TextureCacheFree");
                     self.device.delete_texture(texture);
                 }
-                delete_cache_texture_time += precise_time_ns() - delete_texture_start;
+                delete_cache_texture_time += zeitstempel::now() - delete_texture_start;
             }
 
             for allocation in update_list.allocations {
@@ -1911,7 +2052,7 @@ impl Renderer {
                 match allocation.kind {
                     TextureCacheAllocationKind::Alloc(ref info) |
                     TextureCacheAllocationKind::Reset(ref info) => {
-                        let create_cache_texture_start = precise_time_ns();
+                        let create_cache_texture_start = zeitstempel::now();
                         // Create a new native texture, as requested by the texture cache.
                         // If we managed to reuse a deleted texture, then prefer that instead.
                         //
@@ -1951,7 +2092,7 @@ impl Renderer {
                             }
                         }
 
-                        create_cache_texture_time += precise_time_ns() - create_cache_texture_start;
+                        create_cache_texture_time += zeitstempel::now() - create_cache_texture_start;
 
                         self.texture_resolver.texture_cache_map.insert(allocation.id, CacheTexture {
                             texture,
@@ -2208,7 +2349,8 @@ impl Renderer {
     ) {
         self.device.disable_depth_write();
 
-        {
+        let has_prim_instances = prim_instances.iter().any(|map| !map.is_empty());
+        if has_prim_instances || !prim_instances_with_scissor.is_empty() {
             let _timer = self.gpu_profiler.start_timer(GPU_TAG_INDIRECT_PRIM);
 
             self.set_blend(false, FramebufferKind::Other);
@@ -2293,7 +2435,7 @@ impl Renderer {
             self.set_blend_mode_multiply(FramebufferKind::Other);
 
             if !masks.mask_instances_fast.is_empty() {
-                self.shaders.borrow_mut().ps_mask_fast.bind(
+                self.shaders.borrow_mut().ps_mask_fast().bind(
                     &mut self.device,
                     projection,
                     None,
@@ -2310,7 +2452,7 @@ impl Renderer {
             }
 
             if !masks.mask_instances_fast_with_scissor.is_empty() {
-                self.shaders.borrow_mut().ps_mask_fast.bind(
+                self.shaders.borrow_mut().ps_mask_fast().bind(
                     &mut self.device,
                     projection,
                     None,
@@ -2335,7 +2477,7 @@ impl Renderer {
             }
 
             if !masks.image_mask_instances.is_empty() {
-                self.shaders.borrow_mut().ps_quad_textured.bind(
+                self.shaders.borrow_mut().ps_quad_textured().bind(
                     &mut self.device,
                     projection,
                     None,
@@ -2356,7 +2498,7 @@ impl Renderer {
             if !masks.image_mask_instances_with_scissor.is_empty() {
                 self.device.enable_scissor();
 
-                self.shaders.borrow_mut().ps_quad_textured.bind(
+                self.shaders.borrow_mut().ps_quad_textured().bind(
                     &mut self.device,
                     projection,
                     None,
@@ -2379,7 +2521,7 @@ impl Renderer {
             }
 
             if !masks.mask_instances_slow.is_empty() {
-                self.shaders.borrow_mut().ps_mask.bind(
+                self.shaders.borrow_mut().ps_mask().bind(
                     &mut self.device,
                     projection,
                     None,
@@ -2396,7 +2538,7 @@ impl Renderer {
             }
 
             if !masks.mask_instances_slow_with_scissor.is_empty() {
-                self.shaders.borrow_mut().ps_mask.bind(
+                self.shaders.borrow_mut().ps_mask().bind(
                     &mut self.device,
                     projection,
                     None,
@@ -2539,7 +2681,7 @@ impl Renderer {
 
         let _timer = self.gpu_profiler.start_timer(GPU_TAG_SVG_FILTER);
 
-        self.shaders.borrow_mut().cs_svg_filter.bind(
+        self.shaders.borrow_mut().cs_svg_filter().bind(
             &mut self.device,
             &projection,
             None,
@@ -2568,7 +2710,7 @@ impl Renderer {
 
         let _timer = self.gpu_profiler.start_timer(GPU_TAG_SVG_FILTER_NODES);
 
-        self.shaders.borrow_mut().cs_svg_filter_node.bind(
+        self.shaders.borrow_mut().cs_svg_filter_node().bind(
             &mut self.device,
             &projection,
             None,
@@ -2604,6 +2746,16 @@ impl Renderer {
                 _ => panic!("bug: not a picture"),
             };
             let dest_task_rect = dest_task.get_target_rect().to_f32();
+
+            // If the dest picture is going to a blur target, it may have been
+            // expanded in size so that the downsampling passes don't introduce
+            // sampling error. In this case, we need to ensure we use the
+            // content size rather than the render task size to work out
+            // the intersecting rect to use for the resolve copy.
+            let dest_task_rect = DeviceRect::from_origin_and_size(
+                dest_task_rect.min,
+                dest_info.content_size.to_f32(),
+            );
 
             // Get the rect that we ideally want, in space of the parent surface
             let wanted_rect = DeviceRect::from_origin_and_size(
@@ -2725,7 +2877,7 @@ impl Renderer {
                         ],
                         color: clear_color.unwrap_or([0.0; 4]),
                     };
-                    self.shaders.borrow_mut().ps_clear.bind(
+                    self.shaders.borrow_mut().ps_clear().bind(
                         &mut self.device,
                         &projection,
                         None,
@@ -3032,21 +3184,6 @@ impl Renderer {
                 ResolvedExternalSurfaceColorData::Yuv{
                         ref planes, color_space, format, channel_bit_depth, .. } => {
 
-                    // Bind an appropriate YUV shader for the texture format kind
-                    self.shaders
-                        .borrow_mut()
-                        .get_composite_shader(
-                            CompositeSurfaceFormat::Yuv,
-                            surface.image_buffer_kind,
-                            CompositeFeatures::empty(),
-                        ).bind(
-                            &mut self.device,
-                            &projection,
-                            None,
-                            &mut self.renderer_errors,
-                            &mut self.profile,
-                        );
-
                     let textures = BatchTextures::composite_yuv(
                         planes[0].texture,
                         planes[1].texture,
@@ -3074,17 +3211,16 @@ impl Renderer {
                         channel_bit_depth,
                         uv_rects,
                         (false, false),
+                        None,
                     );
 
-                    ( textures, instance )
-                },
-                ResolvedExternalSurfaceColorData::Rgb{ ref plane, .. } => {
+                    // Bind an appropriate YUV shader for the texture format kind
                     self.shaders
                         .borrow_mut()
                         .get_composite_shader(
-                            CompositeSurfaceFormat::Rgba,
+                            CompositeSurfaceFormat::Yuv,
                             surface.image_buffer_kind,
-                            CompositeFeatures::empty(),
+                            instance.get_yuv_features(),
                         ).bind(
                             &mut self.device,
                             &projection,
@@ -3093,6 +3229,9 @@ impl Renderer {
                             &mut self.profile,
                         );
 
+                    ( textures, instance )
+                },
+                ResolvedExternalSurfaceColorData::Rgb{ ref plane, .. } => {
                     let textures = BatchTextures::composite_rgb(plane.texture);
                     let uv_rect = self.texture_resolver.get_uv_rect(&textures.input.colors[0], plane.uv_rect);
                     let instance = CompositeInstance::new_rgb(
@@ -3102,7 +3241,23 @@ impl Renderer {
                         uv_rect,
                         plane.texture.uses_normalized_uvs(),
                         (false, false),
+                        None,
                     );
+                    let features = instance.get_rgb_features();
+
+                    self.shaders
+                        .borrow_mut()
+                        .get_composite_shader(
+                            CompositeSurfaceFormat::Rgba,
+                            surface.image_buffer_kind,
+                            features,
+                        ).bind(
+                            &mut self.device,
+                            &projection,
+                            None,
+                            &mut self.renderer_errors,
+                            &mut self.profile,
+                        );
 
                     ( textures, instance )
                 },
@@ -3125,7 +3280,7 @@ impl Renderer {
     }
 
     /// Draw a list of tiles to the framebuffer
-    fn draw_tile_list<'a, I: Iterator<Item = &'a occlusion::Item<usize>>>(
+    fn draw_tile_list<'a, I: Iterator<Item = &'a occlusion::Item<OcclusionItemKey>>>(
         &mut self,
         tiles_iter: I,
         composite_state: &CompositeState,
@@ -3157,12 +3312,20 @@ impl Renderer {
             );
 
         for item in tiles_iter {
-            let tile = &composite_state.tiles[item.key];
+            let tile = &composite_state.tiles[item.key.tile_index];
 
             let clip_rect = item.rectangle;
             let tile_rect = composite_state.get_device_rect(&tile.local_rect, tile.transform_index);
             let transform = composite_state.get_device_transform(tile.transform_index);
             let flip = (transform.scale.x < 0.0, transform.scale.y < 0.0);
+
+            let clip = if item.key.needs_mask {
+                tile.clip_index.map(|index| {
+                    composite_state.get_compositor_clip(index)
+                })
+            } else {
+                None
+            };
 
             // Work out the draw params based on the tile surface
             let (instance, textures, shader_params) = match tile.surface {
@@ -3174,6 +3337,7 @@ impl Renderer {
                         clip_rect,
                         color.premultiplied(),
                         flip,
+                        clip,
                     );
                     let features = instance.get_rgb_features();
                     (
@@ -3188,6 +3352,7 @@ impl Renderer {
                         clip_rect,
                         PremultipliedColorF::WHITE,
                         flip,
+                        clip,
                     );
                     let features = instance.get_rgb_features();
                     (
@@ -3223,21 +3388,25 @@ impl Renderer {
                                 self.texture_resolver.get_uv_rect(&textures.input.colors[2], planes[2].uv_rect),
                             ];
 
+                            let instance = CompositeInstance::new_yuv(
+                                tile_rect,
+                                clip_rect,
+                                color_space,
+                                format,
+                                channel_bit_depth,
+                                uv_rects,
+                                flip,
+                                clip,
+                            );
+                            let features = instance.get_yuv_features();
+
                             (
-                                CompositeInstance::new_yuv(
-                                    tile_rect,
-                                    clip_rect,
-                                    color_space,
-                                    format,
-                                    channel_bit_depth,
-                                    uv_rects,
-                                    flip,
-                                ),
+                                instance,
                                 textures,
                                 (
                                     CompositeSurfaceFormat::Yuv,
                                     surface.image_buffer_kind,
-                                    CompositeFeatures::empty(),
+                                    features,
                                     None
                                 ),
                             )
@@ -3251,6 +3420,7 @@ impl Renderer {
                                 uv_rect,
                                 plane.texture.uses_normalized_uvs(),
                                 flip,
+                                clip,
                             );
                             let features = instance.get_rgb_features();
                             (
@@ -3274,6 +3444,7 @@ impl Renderer {
                         clip_rect,
                         PremultipliedColorF::BLACK,
                         flip,
+                        clip,
                     );
                     let features = instance.get_rgb_features();
                     (
@@ -3345,7 +3516,6 @@ impl Renderer {
         projection: &default::Transform3D<f32>,
         results: &mut RenderResults,
         partial_present_mode: Option<PartialPresentMode>,
-        occlusion: &occlusion::FrontToBackBuilder<usize>,
         layer: &SwapChainLayer,
     ) {
         self.device.bind_draw_target(draw_target);
@@ -3372,7 +3542,7 @@ impl Renderer {
                 // on Mali-G77 we have observed artefacts when calling glClear (even with
                 // the empty scissor rect set) after calling eglSetDamageRegion with an
                 // empty damage region. So avoid clearing in that case. See bug 1709548.
-                if !dirty_rect.is_empty() && occlusion.test(&dirty_rect) {
+                if !dirty_rect.is_empty() && layer.occlusion.test(&dirty_rect) {
                     // We have a single dirty rect, so clear only that
                     self.device.clear_target(clear_color,
                                              None,
@@ -3388,11 +3558,12 @@ impl Renderer {
         }
 
         // Draw opaque tiles
-        if !layer.opaque_items.is_empty() {
+        let opaque_items = layer.occlusion.opaque_items();
+        if !opaque_items.is_empty() {
             let opaque_sampler = self.gpu_profiler.start_sampler(GPU_SAMPLER_TAG_OPAQUE);
             self.set_blend(false, FramebufferKind::Main);
             self.draw_tile_list(
-                layer.opaque_items.iter(),
+                opaque_items.iter(),
                 &composite_state,
                 &composite_state.external_surfaces,
                 projection,
@@ -3417,12 +3588,13 @@ impl Renderer {
         }
 
         // Draw alpha tiles
-        if !layer.alpha_items.is_empty() {
+        let alpha_items = layer.occlusion.alpha_items();
+        if !alpha_items.is_empty() {
             let transparent_sampler = self.gpu_profiler.start_sampler(GPU_SAMPLER_TAG_TRANSPARENT);
             self.set_blend(true, FramebufferKind::Main);
             self.set_blend_mode_premultiplied_alpha(FramebufferKind::Main);
             self.draw_tile_list(
-                layer.alpha_items.iter(),
+                alpha_items.iter().rev(),
                 &composite_state,
                 &composite_state.external_surfaces,
                 projection,
@@ -3439,6 +3611,7 @@ impl Renderer {
     fn composite_simple(
         &mut self,
         composite_state: &CompositeState,
+        frame_device_size: DeviceIntSize,
         fb_draw_target: DrawTarget,
         projection: &default::Transform3D<f32>,
         results: &mut RenderResults,
@@ -3448,12 +3621,6 @@ impl Renderer {
         let _gm = self.gpu_profiler.start_marker("framebuffer");
         let _timer = self.gpu_profiler.start_timer(GPU_TAG_COMPOSITE);
 
-        let mut input_layers: Vec<CompositorInputLayer> = Vec::new();
-        let mut swapchain_layers = Vec::new();
-        let cap = composite_state.tiles.len();
-        let mut occlusion = occlusion::FrontToBackBuilder::with_capacity(cap, cap);
-        let mut clear_tiles = Vec::new();
-
         // We are only interested in tiles backed with actual cached pixels so we don't
         // count clear tiles here.
         let num_tiles = composite_state.tiles
@@ -3461,21 +3628,72 @@ impl Renderer {
             .filter(|tile| tile.kind != TileKind::Clear).count();
         self.profile.set(profiler::PICTURE_TILES, num_tiles);
 
-        for (idx, tile) in composite_state.tiles.iter().enumerate() {
-            // Clear tiles overwrite whatever is under them, so they are treated as opaque.
-            let is_opaque = tile.kind != TileKind::Alpha;
+        let (window_is_opaque, enable_screenshot)  = match self.compositor_config.layer_compositor() {
+            Some(ref compositor) => {
+                let props = compositor.get_window_properties();
+                (props.is_opaque, props.enable_screenshot)
+            }
+            None => (true, true)
+        };
 
+        let mut input_layers: Vec<CompositorInputLayer> = Vec::new();
+        let mut swapchain_layers = Vec::new();
+        let cap = composite_state.tiles.len();
+        let mut segment_builder = SegmentBuilder::new();
+        let mut tile_index_to_layer_index = vec![None; composite_state.tiles.len()];
+        let mut full_render_occlusion = occlusion::FrontToBackBuilder::with_capacity(cap, cap);
+        let mut layer_compositor_frame_state = LayerCompositorFrameState{
+            tile_states: FastHashMap::default(),
+            rects_without_id: Vec::new(),
+        };
+
+        // Calculate layers with full device rect
+
+        // Add a debug overlay request if enabled
+        if self.debug_overlay_state.is_enabled {
+            self.debug_overlay_state.layer_index = input_layers.len();
+
+            input_layers.push(CompositorInputLayer {
+                usage: CompositorSurfaceUsage::DebugOverlay,
+                is_opaque: false,
+                offset: DeviceIntPoint::zero(),
+                clip_rect: device_size.into(),
+            });
+
+            swapchain_layers.push(SwapChainLayer {
+                clear_tiles: Vec::new(),
+                occlusion: occlusion::FrontToBackBuilder::with_capacity(cap, cap),
+            });
+        }
+
+        // NOTE: Tiles here are being iterated in front-to-back order by
+        //       z-id, due to the sort in composite_state.end_frame()
+        for (idx, tile) in composite_state.tiles.iter().enumerate() {
             let device_tile_box = composite_state.get_device_rect(
                 &tile.local_rect,
                 tile.transform_index
             );
 
-            // Determine a clip rect to apply to this tile, depending on what
-            // the partial present mode is.
-            let partial_clip_rect = match partial_present_mode {
-                Some(PartialPresentMode::Single { dirty_rect }) => dirty_rect,
-                None => device_tile_box,
-            };
+            if let Some(ref _compositor) = self.compositor_config.layer_compositor() {
+                match tile.tile_id {
+                    Some(tile_id) => {
+                        layer_compositor_frame_state.
+                            tile_states
+                            .insert(
+                            tile_id,
+                            CompositeTileState {
+                                local_rect: tile.local_rect,
+                                local_valid_rect: tile.local_valid_rect,
+                                device_clip_rect: tile.device_clip_rect,
+                                z_id: tile.z_id,
+                                device_tile_box: device_tile_box,
+                                visible_rects: Vec::new(),
+                            },
+                        );
+                    }
+                    None => {}
+                }
+            }
 
             // Simple compositor needs the valid rect in device space to match clip rect
             let device_valid_rect = composite_state
@@ -3483,36 +3701,11 @@ impl Renderer {
 
             let rect = device_tile_box
                 .intersection_unchecked(&tile.device_clip_rect)
-                .intersection_unchecked(&partial_clip_rect)
                 .intersection_unchecked(&device_valid_rect);
 
             if rect.is_empty() {
                 continue;
             }
-
-            // For normal tiles, add to occlusion tracker. For clear tiles, add directly
-            // to the swapchain tile list
-            match tile.kind {
-                TileKind::Opaque | TileKind::Alpha => {
-                    // Store (index of tile, index of layer) so we can segment them below 
-                    occlusion.add(&rect, is_opaque, idx); // (idx, input_layers.len() - 1));
-                }
-                TileKind::Clear => {
-                    // Clear tiles are specific to how we render the window buttons on
-                    // Windows 8. They clobber what's under them so they can be treated as opaque,
-                    // but require a different blend state so they will be rendered after the opaque
-                    // tiles and before transparent ones.
-                    clear_tiles.push(occlusion::Item { rectangle: rect, key: idx });
-                }
-            }
-        }
-
-        assert_eq!(swapchain_layers.len(), input_layers.len());
-
-        for item in occlusion.opaque_items().iter().chain(occlusion.alpha_items().iter().rev()) {
-            let tile = &composite_state.tiles[item.key];
-            // Clear tiles overwrite whatever is under them, so they are treated as opaque.
-            let is_opaque = tile.kind != TileKind::Alpha;
 
             // Determine if the tile is an external surface or content
             let usage = match tile.surface {
@@ -3522,11 +3715,14 @@ impl Renderer {
                     CompositorSurfaceUsage::Content
                 }
                 CompositeTileSurface::ExternalSurface { external_surface_index } => {
-                    match self.current_compositor_kind {
-                        CompositorKind::Native { .. } | CompositorKind::Draw { .. } => {
+                    match (self.current_compositor_kind, enable_screenshot) {
+                        (CompositorKind::Native { .. }, _) | (CompositorKind::Draw { .. }, _) => {
                             CompositorSurfaceUsage::Content
                         }
-                        CompositorKind::Layer { .. } => {
+                        (CompositorKind::Layer { .. }, true) => {
+                            CompositorSurfaceUsage::Content
+                        }
+                        (CompositorKind::Layer { .. }, false) => {
                             let surface = &composite_state.external_surfaces[external_surface_index.0];
 
                             // TODO(gwc): For now, we only select a hardware overlay swapchain if we
@@ -3554,6 +3750,18 @@ impl Renderer {
                 }
             };
 
+            if let Some(ref _compositor) = self.compositor_config.layer_compositor() {
+                if let CompositeTileSurface::ExternalSurface { .. } = tile.surface {
+                    assert!(tile.tile_id.is_none());
+                    // ExternalSurface is not promoted to external composite.
+                    if let CompositorSurfaceUsage::Content = usage {
+                        layer_compositor_frame_state.rects_without_id.push(rect);
+                    }
+                } else {
+                    assert!(tile.tile_id.is_some());
+                }
+            }
+
             // Determine whether we need a new layer, and if so, what kind
             let new_layer_kind = match input_layers.last() {
                 Some(curr_layer) => {
@@ -3573,6 +3781,13 @@ impl Renderer {
                                 }
                             }
                         }
+                        (CompositorSurfaceUsage::DebugOverlay, _) => {
+                            Some(usage)
+                        }
+                        // Should not encounter debug layers as new layer
+                        (_, CompositorSurfaceUsage::DebugOverlay) => {
+                            unreachable!();
+                        }
                     }
                 }
                 None => {
@@ -3582,9 +3797,13 @@ impl Renderer {
             };
 
             if let Some(new_layer_kind) = new_layer_kind {
-                let (rect, is_opaque) = match usage {
+                let (offset, clip_rect, is_opaque) = match usage {
                     CompositorSurfaceUsage::Content => {
-                        (device_size.into(), input_layers.is_empty())
+                        (
+                            DeviceIntPoint::zero(),
+                            device_size.into(),
+                            false,      // Assume not opaque, we'll calculate this later
+                        )
                     }
                     CompositorSurfaceUsage::External { .. } => {
                         let rect = composite_state.get_device_rect(
@@ -3592,86 +3811,377 @@ impl Renderer {
                             tile.transform_index
                         );
 
-                        (rect.to_i32(), is_opaque)
+                        let clip_rect = tile.device_clip_rect.to_i32();
+                        let is_opaque = tile.kind != TileKind::Alpha;
+
+                        (rect.min.to_i32(), clip_rect, is_opaque)
                     }
+                    CompositorSurfaceUsage::DebugOverlay => unreachable!(),
                 };
 
                 input_layers.push(CompositorInputLayer {
                     usage: new_layer_kind,
                     is_opaque,
-                    rect,
+                    offset,
+                    clip_rect,
                 });
 
                 swapchain_layers.push(SwapChainLayer {
-                    opaque_items: Vec::new(),
-                    alpha_items: Vec::new(),
                     clear_tiles: Vec::new(),
+                    occlusion: occlusion::FrontToBackBuilder::with_capacity(cap, cap),
                 })
             }
+            tile_index_to_layer_index[idx] = Some(input_layers.len() - 1);
 
-            let item = occlusion::Item {
-                rectangle: item.rectangle,
-                key: item.key,
-            };
+            // Caluclate actual visible tile's rects
 
-            let layer = swapchain_layers.last_mut().unwrap();
-            if is_opaque {
-                layer.opaque_items.push(item);
-            } else {
-                layer.alpha_items.push(item);
+            match tile.kind {
+                TileKind::Opaque | TileKind::Alpha => {
+                    let is_opaque = tile.kind != TileKind::Alpha;
+
+                    match tile.clip_index {
+                        Some(clip_index) => {
+                            let clip = composite_state.get_compositor_clip(clip_index);
+
+                            // TODO(gw): Make segment builder generic on unit to avoid casts below.
+                            segment_builder.initialize(
+                                rect.cast_unit(),
+                                None,
+                                rect.cast_unit(),
+                            );
+                            segment_builder.push_clip_rect(
+                                clip.rect.cast_unit(),
+                                Some(clip.radius),
+                                ClipMode::Clip,
+                            );
+                            segment_builder.build(|segment| {
+                                let key = OcclusionItemKey { tile_index: idx, needs_mask: segment.has_mask };
+
+                                full_render_occlusion.add(
+                                    &segment.rect.cast_unit(),
+                                    is_opaque && !segment.has_mask,
+                                    key,
+                                );
+                            });
+                        }
+                        None => {
+                            full_render_occlusion.add(&rect, is_opaque, OcclusionItemKey {
+                                tile_index: idx,
+                                needs_mask: false,
+                            });
+                        }
+                    }
+                }
+                TileKind::Clear => {}
             }
         }
 
-        // If no tiles were present, add an empty layer to force
-        // a composite that clears the screen, to match existing
-        // semantics.
-        if input_layers.is_empty() {
-            input_layers.push(CompositorInputLayer {
-                usage: CompositorSurfaceUsage::Content,
-                is_opaque: true,
-                rect: device_size.into(),
-            });
+        assert_eq!(swapchain_layers.len(), input_layers.len());
 
-            swapchain_layers.push(SwapChainLayer {
-                opaque_items: Vec::new(),
-                alpha_items: Vec::new(),
-                clear_tiles: Vec::new(),
-            })
+        if window_is_opaque {
+            match input_layers.last_mut() {
+                Some(_layer) => {
+                    // If the window is opaque, and the last(back) layer is
+                    //  a content layer then mark that as opaque.
+                    // TODO: This causes talos performance regressions.
+                    // if let CompositorSurfaceUsage::Content = layer.usage {
+                    //     layer.is_opaque = true;
+                    // }
+                }
+                None => {
+                    // If no tiles were present, and we expect an opaque window,
+                    // add an empty layer to force a composite that clears the screen,
+                    // to match existing semantics.
+                    input_layers.push(CompositorInputLayer {
+                        usage: CompositorSurfaceUsage::Content,
+                        is_opaque: true,
+                        offset: DeviceIntPoint::zero(),
+                        clip_rect: device_size.into(),
+                    });
+
+                    swapchain_layers.push(SwapChainLayer {
+                        clear_tiles: Vec::new(),
+                        occlusion: occlusion::FrontToBackBuilder::with_capacity(cap, cap),
+                    });
+                }
+            }
         }
+
+        let mut full_render = false;
 
         // Start compositing if using OS compositor
         if let Some(ref mut compositor) = self.compositor_config.layer_compositor() {
             let input = CompositorInputConfig {
+                enable_screenshot,
                 layers: &input_layers,
             };
-            compositor.begin_frame(&input);
+            full_render = compositor.begin_frame(&input);
         }
+
+        // Full render is requested when layer tree is updated.
+        let mut partial_present_mode = if full_render {
+            None
+        } else {
+            partial_present_mode
+        };
+
+        assert_eq!(swapchain_layers.len(), input_layers.len());
+
+        // Recalculate dirty rect for layer compositor
+        if let Some(ref _compositor) = self.compositor_config.layer_compositor() {
+            // Set visible rests of current frame to each tile's CompositeTileState.
+            for item in full_render_occlusion
+            .opaque_items()
+            .iter()
+            .chain(full_render_occlusion.alpha_items().iter()) {
+                let tile = &composite_state.tiles[item.key.tile_index];
+                match tile.tile_id {
+                    Some(tile_id) => {
+                        if let Some(tile_state) = layer_compositor_frame_state.tile_states.get_mut(&tile_id) {
+                            tile_state.visible_rects.push(item.rectangle);
+                        } else {
+                            unreachable!();
+                        }
+                    }
+                    None => {}
+                }
+            }
+
+            let can_use_partial_present =
+                !self.force_redraw && !full_render &&
+                self.layer_compositor_frame_state_in_prev_frame.is_some();
+
+            if can_use_partial_present {
+                let mut combined_dirty_rect = DeviceRect::zero();
+
+                for tile in composite_state.tiles.iter() {
+                    if tile.kind == TileKind::Clear {
+                        continue;
+                    }
+
+                    if tile.tile_id.is_none() {
+                        match tile.surface {
+                            CompositeTileSurface::ExternalSurface { .. } => {}
+                            CompositeTileSurface::Texture { .. }  |
+                            CompositeTileSurface::Color { .. } |
+                            CompositeTileSurface::Clear => {
+                                unreachable!();
+                            },
+                        }
+                        continue;
+                    }
+
+                    assert!(tile.tile_id.is_some());
+
+                    let tiles_exists_in_prev_frame =
+                        self.layer_compositor_frame_state_in_prev_frame
+                        .as_ref()
+                        .unwrap()
+                        .tile_states
+                        .contains_key(&tile.tile_id.unwrap());
+                    let tile_id = tile.tile_id.unwrap();
+                    let tile_state = layer_compositor_frame_state.tile_states.get(&tile_id).unwrap();
+
+                    if tiles_exists_in_prev_frame {
+                        let prev_tile_state = self.layer_compositor_frame_state_in_prev_frame
+                            .as_ref()
+                            .unwrap()
+                            .tile_states
+                            .get(&tile_id)
+                            .unwrap();
+
+                        if tile_state.same_state(prev_tile_state) {
+                            // Case that tile is same state in previous frame and current frame.
+                            // Intersection of tile's dirty rect and tile's visible rects are actual dirty rects.
+                            let dirty_rect = composite_state.get_device_rect(
+                                &tile.local_dirty_rect,
+                                tile.transform_index,
+                            );
+                            for rect in tile_state.visible_rects.iter()  {
+                                let visible_dirty_rect = rect.intersection(&dirty_rect);
+                                if visible_dirty_rect.is_some() {
+                                    combined_dirty_rect = combined_dirty_rect.union(&visible_dirty_rect.unwrap());
+                                }
+                            }
+                        } else {
+                            // If tile is rendered in previous frame, but its state is different,
+                            // both visible rects in previous frame and current frame are dirty rects.
+                            for rect in tile_state.visible_rects
+                                .iter()
+                                .chain(prev_tile_state.visible_rects.iter())  {
+                                combined_dirty_rect = combined_dirty_rect.union(&rect);
+                            }
+                        }
+                    } else {
+                        // If tile is not rendered in previous frame, its all visible rects are dirty rects.
+                        for rect in &tile_state.visible_rects {
+                            combined_dirty_rect = combined_dirty_rect.union(&rect);
+                        }
+                    }
+                }
+
+                // Case that tile is rendered in pervious frame, but not in current frame.
+                for (tile_id, tile_state) in self.layer_compositor_frame_state_in_prev_frame
+                    .as_ref()
+                    .unwrap()
+                    .tile_states
+                    .iter() {
+                    if !layer_compositor_frame_state.tile_states.contains_key(&tile_id) {
+                        for rect in tile_state.visible_rects.iter()  {
+                            combined_dirty_rect = combined_dirty_rect.union(&rect);
+                        }
+                    }
+                }
+
+                // Case that ExternalSurface is not promoted to external composite.
+                for rect in layer_compositor_frame_state
+                    .rects_without_id
+                    .iter()
+                    .chain(self.layer_compositor_frame_state_in_prev_frame.as_ref().unwrap().rects_without_id.iter())  {
+                    combined_dirty_rect = combined_dirty_rect.union(&rect);
+                }
+
+                partial_present_mode = Some(PartialPresentMode::Single {
+                    dirty_rect: combined_dirty_rect,
+                });
+            } else {
+                partial_present_mode = None;
+            }
+
+            self.layer_compositor_frame_state_in_prev_frame = Some(layer_compositor_frame_state);
+        }
+
+        // Check tiles handling with partial_present_mode
+
+        // NOTE: Tiles here are being iterated in front-to-back order by
+        //       z-id, due to the sort in composite_state.end_frame()
+        for (idx, tile) in composite_state.tiles.iter().enumerate() {
+            let device_tile_box = composite_state.get_device_rect(
+                &tile.local_rect,
+                tile.transform_index
+            );
+
+            // Determine a clip rect to apply to this tile, depending on what
+            // the partial present mode is.
+            let partial_clip_rect = match partial_present_mode {
+                Some(PartialPresentMode::Single { dirty_rect }) => dirty_rect,
+                None => device_tile_box,
+            };
+
+            // Simple compositor needs the valid rect in device space to match clip rect
+            let device_valid_rect = composite_state
+                .get_device_rect(&tile.local_valid_rect, tile.transform_index);
+
+            let rect = device_tile_box
+                .intersection_unchecked(&tile.device_clip_rect)
+                .intersection_unchecked(&partial_clip_rect)
+                .intersection_unchecked(&device_valid_rect);
+
+            if rect.is_empty() {
+                continue;
+            }
+
+            let layer_index = match tile_index_to_layer_index[idx] {
+                None => {
+                    // The rect of partial present should be subset of the rect of full render.
+                    error!("rect {:?} should have valid layer index", rect);
+                    continue;
+                }
+                Some(layer_index) => layer_index,
+            };
+
+            // For normal tiles, add to occlusion tracker. For clear tiles, add directly
+            // to the swapchain tile list
+            let layer = &mut swapchain_layers[layer_index];
+
+            // Clear tiles overwrite whatever is under them, so they are treated as opaque.
+            match tile.kind {
+                TileKind::Opaque | TileKind::Alpha => {
+                    let is_opaque = tile.kind != TileKind::Alpha;
+
+                    match tile.clip_index {
+                        Some(clip_index) => {
+                            let clip = composite_state.get_compositor_clip(clip_index);
+
+                                // TODO(gw): Make segment builder generic on unit to avoid casts below.
+                            segment_builder.initialize(
+                                rect.cast_unit(),
+                                None,
+                                rect.cast_unit(),
+                            );
+                            segment_builder.push_clip_rect(
+                                clip.rect.cast_unit(),
+                                Some(clip.radius),
+                                ClipMode::Clip,
+                            );
+                            segment_builder.build(|segment| {
+                                let key = OcclusionItemKey { tile_index: idx, needs_mask: segment.has_mask };
+
+                                layer.occlusion.add(
+                                    &segment.rect.cast_unit(),
+                                    is_opaque && !segment.has_mask,
+                                    key,
+                                );
+                            });
+                        }
+                        None => {
+                            layer.occlusion.add(&rect, is_opaque, OcclusionItemKey {
+                                tile_index: idx,
+                                needs_mask: false,
+                            });
+                        }
+                    }
+                }
+                TileKind::Clear => {
+                    // Clear tiles are specific to how we render the window buttons on
+                    // Windows 8. They clobber what's under them so they can be treated as opaque,
+                    // but require a different blend state so they will be rendered after the opaque
+                    // tiles and before transparent ones.
+                    layer.clear_tiles.push(occlusion::Item { rectangle: rect, key: OcclusionItemKey { tile_index: idx, needs_mask: false } });
+                }
+            }
+        }
+
+        assert_eq!(swapchain_layers.len(), input_layers.len());
+        let mut content_clear_color = Some(self.clear_color);
 
         for (layer_index, (layer, swapchain_layer)) in input_layers.iter().zip(swapchain_layers.iter()).enumerate() {
             self.device.reset_state();
 
-            // Skip compositing external images
+            // Skip compositing external images or debug layers here
             match layer.usage {
                 CompositorSurfaceUsage::Content => {}
-                CompositorSurfaceUsage::External { .. } => {
+                CompositorSurfaceUsage::External { .. } | CompositorSurfaceUsage::DebugOverlay => {
                     continue;
                 }
             }
 
-            let clear_color = if layer_index == 0 {
-                self.clear_color
-            } else {
-                ColorF::TRANSPARENT
-            };
+            // Only use supplied clear color for first content layer we encounter
+            let clear_color = content_clear_color.take().unwrap_or(ColorF::TRANSPARENT);
+
+            if let Some(ref mut _compositor) = self.compositor_config.layer_compositor() {
+                if let Some(PartialPresentMode::Single { dirty_rect }) = partial_present_mode {
+                    if dirty_rect.is_empty() {
+                        continue;
+                    }
+                }
+            }
 
             let draw_target = match self.compositor_config {
                 CompositorConfig::Layer { ref mut compositor } => {
-                    compositor.bind_layer(layer_index);
+                    match partial_present_mode {
+                        Some(PartialPresentMode::Single { dirty_rect }) => {
+                            compositor.bind_layer(layer_index, &[dirty_rect.to_i32()]);
+                        }
+                        None => {
+                            compositor.bind_layer(layer_index, &[]);
+                        }
+                    };
 
                     DrawTarget::NativeSurface {
-                        offset: -layer.rect.min,
+                        offset: -layer.offset,
                         external_fbo_id: 0,
-                        dimensions: fb_draw_target.dimensions(),
+                        dimensions: frame_device_size,
                     }
                 }
                 // Native can be hit when switching compositors (disable when using Layer)
@@ -3690,12 +4200,18 @@ impl Renderer {
                 projection,
                 results,
                 partial_present_mode,
-                &occlusion,
                 swapchain_layer,
             );
 
             if let Some(ref mut compositor) = self.compositor_config.layer_compositor() {
-                compositor.present_layer(layer_index);
+                match partial_present_mode {
+                    Some(PartialPresentMode::Single { dirty_rect }) => {
+                        compositor.present_layer(layer_index, &[dirty_rect.to_i32()]);
+                    }
+                    None => {
+                        compositor.present_layer(layer_index, &[]);
+                    }
+                };
             }
         }
 
@@ -3707,17 +4223,16 @@ impl Renderer {
                 let transform = match layer.usage {
                     CompositorSurfaceUsage::Content => CompositorSurfaceTransform::identity(),
                     CompositorSurfaceUsage::External { transform_index, .. } => composite_state.get_compositor_transform(transform_index),
+                    CompositorSurfaceUsage::DebugOverlay => CompositorSurfaceTransform::identity(),
                 };
 
                 compositor.add_surface(
                     layer_index,
                     transform,
-                    layer.rect,
+                    layer.clip_rect,
                     ImageRendering::Auto,
                 );
             }
-
-            compositor.end_frame();
         }
     }
 
@@ -3844,7 +4359,7 @@ impl Renderer {
         }
 
         if !clear_instances.is_empty() {
-            self.shaders.borrow_mut().ps_clear.bind(
+            self.shaders.borrow_mut().ps_clear().bind(
                 &mut self.device,
                 &projection,
                 None,
@@ -3976,7 +4491,7 @@ impl Renderer {
             self.set_blend_mode_premultiplied_alpha(FramebufferKind::Other);
 
             if !target.border_segments_solid.is_empty() {
-                self.shaders.borrow_mut().cs_border_solid.bind(
+                self.shaders.borrow_mut().cs_border_solid().bind(
                     &mut self.device,
                     &projection,
                     None,
@@ -3993,7 +4508,7 @@ impl Renderer {
             }
 
             if !target.border_segments_complex.is_empty() {
-                self.shaders.borrow_mut().cs_border_segment.bind(
+                self.shaders.borrow_mut().cs_border_segment().bind(
                     &mut self.device,
                     &projection,
                     None,
@@ -4019,7 +4534,7 @@ impl Renderer {
             self.set_blend(true, FramebufferKind::Other);
             self.set_blend_mode_premultiplied_alpha(FramebufferKind::Other);
 
-            self.shaders.borrow_mut().cs_line_decoration.bind(
+            self.shaders.borrow_mut().cs_line_decoration().bind(
                 &mut self.device,
                 &projection,
                 None,
@@ -4043,7 +4558,7 @@ impl Renderer {
 
             self.set_blend(false, FramebufferKind::Other);
 
-            self.shaders.borrow_mut().cs_fast_linear_gradient.bind(
+            self.shaders.borrow_mut().cs_fast_linear_gradient().bind(
                 &mut self.device,
                 &projection,
                 None,
@@ -4065,7 +4580,7 @@ impl Renderer {
 
             self.set_blend(false, FramebufferKind::Other);
 
-            self.shaders.borrow_mut().cs_linear_gradient.bind(
+            self.shaders.borrow_mut().cs_linear_gradient().bind(
                 &mut self.device,
                 &projection,
                 None,
@@ -4091,7 +4606,7 @@ impl Renderer {
 
             self.set_blend(false, FramebufferKind::Other);
 
-            self.shaders.borrow_mut().cs_radial_gradient.bind(
+            self.shaders.borrow_mut().cs_radial_gradient().bind(
                 &mut self.device,
                 &projection,
                 None,
@@ -4117,7 +4632,7 @@ impl Renderer {
 
             self.set_blend(false, FramebufferKind::Other);
 
-            self.shaders.borrow_mut().cs_conic_gradient.bind(
+            self.shaders.borrow_mut().cs_conic_gradient().bind(
                 &mut self.device,
                 &projection,
                 None,
@@ -4147,7 +4662,7 @@ impl Renderer {
             let _timer = self.gpu_profiler.start_timer(GPU_TAG_BLUR);
 
             self.set_blend(false, framebuffer_kind);
-            self.shaders.borrow_mut().cs_blur_rgba8
+            self.shaders.borrow_mut().cs_blur_rgba8()
                 .bind(&mut self.device, &projection, None, &mut self.renderer_errors, &mut self.profile);
 
             if !target.vertical_blurs.is_empty() {
@@ -4204,13 +4719,16 @@ impl Renderer {
         );
 
         // Draw the clip items into the tiled alpha mask.
-        {
+        let has_primary_clips = !target.clip_batcher.primary_clips.is_empty();
+        let has_secondary_clips = !target.clip_batcher.secondary_clips.is_empty();
+        let has_clip_masks = !target.clip_masks.is_empty();
+        if has_primary_clips | has_secondary_clips | has_clip_masks {
             let _timer = self.gpu_profiler.start_timer(GPU_TAG_CACHE_CLIP);
 
             // TODO(gw): Consider grouping multiple clip masks per shader
             //           invocation here to reduce memory bandwith further?
 
-            if !target.clip_batcher.primary_clips.is_empty() {
+            if has_primary_clips {
                 // Draw the primary clip mask - since this is the first mask
                 // for the task, we can disable blending, knowing that it will
                 // overwrite every pixel in the mask area.
@@ -4222,7 +4740,7 @@ impl Renderer {
                 );
             }
 
-            if !target.clip_batcher.secondary_clips.is_empty() {
+            if has_secondary_clips {
                 // switch to multiplicative blending for secondary masks, using
                 // multiplicative blending to accumulate clips into the mask.
                 self.set_blend(true, FramebufferKind::Other);
@@ -4234,12 +4752,14 @@ impl Renderer {
                 );
             }
 
-            self.handle_clips(
-                &draw_target,
-                &target.clip_masks,
-                &projection,
-                stats,
-            );
+            if has_clip_masks {
+                self.handle_clips(
+                    &draw_target,
+                    &target.clip_masks,
+                    &projection,
+                    stats,
+                );
+            }
         }
 
         if needs_depth {
@@ -4287,7 +4807,7 @@ impl Renderer {
         // draw rounded cornered rectangles
         if !list.slow_rectangles.is_empty() {
             let _gm2 = self.gpu_profiler.start_marker("slow clip rectangles");
-            self.shaders.borrow_mut().cs_clip_rectangle_slow.bind(
+            self.shaders.borrow_mut().cs_clip_rectangle_slow().bind(
                 &mut self.device,
                 projection,
                 None,
@@ -4303,7 +4823,7 @@ impl Renderer {
         }
         if !list.fast_rectangles.is_empty() {
             let _gm2 = self.gpu_profiler.start_marker("fast clip rectangles");
-            self.shaders.borrow_mut().cs_clip_rectangle_fast.bind(
+            self.shaders.borrow_mut().cs_clip_rectangle_fast().bind(
                 &mut self.device,
                 projection,
                 None,
@@ -4322,7 +4842,7 @@ impl Renderer {
         for (mask_texture_id, items) in list.box_shadows.iter() {
             let _gm2 = self.gpu_profiler.start_marker("box-shadows");
             let textures = BatchTextures::composite_rgb(*mask_texture_id);
-            self.shaders.borrow_mut().cs_clip_box_shadow
+            self.shaders.borrow_mut().cs_clip_box_shadow()
                 .bind(&mut self.device, projection, None, &mut self.renderer_errors, &mut self.profile);
             self.draw_instanced_batch(
                 items,
@@ -4362,7 +4882,7 @@ impl Renderer {
                 .external_image
                 .expect("BUG: Deferred resolves must be external images!");
             // Provide rendering information for NativeTexture external images.
-            let image = handler.lock(ext_image.id, ext_image.channel_index);
+            let image = handler.lock(ext_image.id, ext_image.channel_index, deferred_resolve.is_composited);
             let texture_target = match ext_image.image_type {
                 ExternalImageType::TextureHandle(target) => target,
                 ExternalImageType::Buffer => {
@@ -4448,6 +4968,12 @@ impl Renderer {
         draw_target_dimensions: DeviceIntSize,
         results: &mut RenderResults,
     ) -> Option<PartialPresentMode> {
+
+        if let Some(ref _compositor) = self.compositor_config.layer_compositor() {
+            // Calculate dirty rects of layer compositor in composite_simple()
+            return None;
+        }
+
         let mut partial_present_mode = None;
 
         let (max_partial_present_rects, draw_previous_partial_present_regions) = match self.current_compositor_kind {
@@ -4462,7 +4988,7 @@ impl Renderer {
                 (max_partial_present_rects, draw_previous_partial_present_regions)
             }
             CompositorKind::Layer { .. } => {
-                (0, false)
+                unreachable!();
             }
         };
 
@@ -4544,8 +5070,6 @@ impl Renderer {
                     self.buffer_damage_tracker.push_dirty_rect(&fb_rect.to_f32());
                 }
             }
-
-            self.force_redraw = false;
         }
 
         partial_present_mode
@@ -4899,10 +5423,6 @@ impl Renderer {
                 &mut self.device,
                 &pass.textures_to_invalidate,
             );
-            {
-                profile_scope!("gl.flush");
-                self.device.gl().flush();
-            }
         }
 
         self.composite_frame(
@@ -4985,6 +5505,7 @@ impl Renderer {
                 CompositorKind::Draw { .. } | CompositorKind::Layer { .. } => {
                     self.composite_simple(
                         &frame.composite_state,
+                        frame.device_rect.size(),
                         draw_target,
                         &projection,
                         results,
@@ -4993,10 +5514,12 @@ impl Renderer {
                     );
                 }
             }
+            // Reset force_redraw. It was used in composite_simple() with layer compositor.
+            self.force_redraw = false;
         } else {
             // Rendering a frame without presenting it will confuse the partial
             // present logic, so force a full present for the next frame.
-            self.force_redraw();
+            self.force_redraw = true;
         }
     }
 
@@ -5699,7 +6222,7 @@ struct DummyExternalImageHandler {
 
 #[cfg(feature = "replay")]
 impl ExternalImageHandler for DummyExternalImageHandler {
-    fn lock(&mut self, key: ExternalImageId, channel_index: u8) -> ExternalImage {
+    fn lock(&mut self, key: ExternalImageId, channel_index: u8, _is_composited: bool) -> ExternalImage {
         let (ref captured_data, ref uv) = self.data[&(key, channel_index)];
         ExternalImage {
             uv: *uv,
@@ -5834,7 +6357,7 @@ impl Renderer {
                 info!("\t{}", def.short_path);
                 let ExternalImageData { id, channel_index, image_type, .. } = def.external;
                 // The image rendering parameter is irrelevant because no filtering happens during capturing.
-                let ext_image = handler.lock(id, channel_index);
+                let ext_image = handler.lock(id, channel_index, false);
                 let (data, short_path) = match ext_image.source {
                     ExternalImageSource::RawData(data) => {
                         let arc_id = arc_map.len() + 1;
@@ -6112,6 +6635,8 @@ impl CompositeState {
                 surface.transform,
                 surface.clip_rect.to_i32(),
                 surface.image_rendering,
+                surface.rounded_clip_rect.to_i32(),
+                surface.rounded_clip_radii,
             );
         }
         compositor.start_compositing(device, clear_color, dirty_rects, &[]);

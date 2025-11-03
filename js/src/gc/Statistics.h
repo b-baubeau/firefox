@@ -61,14 +61,14 @@ enum Count {
 
 // Stats can be set with Statistics::setStat(). They're not reset automatically.
 enum Stat {
-  // Number of strings tenured.
-  STAT_STRINGS_TENURED,
+  // Number of strings promoted.
+  STAT_STRINGS_PROMOTED,
 
   // Number of strings deduplicated.
   STAT_STRINGS_DEDUPLICATED,
 
-  // Number of BigInts tenured.
-  STAT_BIGINTS_TENURED,
+  // Number of BigInts promoted.
+  STAT_BIGINTS_PROMOTED,
 
   STAT_LIMIT
 };
@@ -322,6 +322,8 @@ struct Statistics {
   // Return JSON for the previous nursery collection.
   UniqueChars renderNurseryJson() const;
 
+  bool bufferAllocStatsEnabled() const { return enableBufferAllocStats_; }
+
 #ifdef DEBUG
   // Print a logging message.
   void log(const char* fmt, ...);
@@ -448,6 +450,7 @@ struct Statistics {
 
   bool enableProfiling_ = false;
   bool profileWorkers_ = false;
+  bool enableBufferAllocStats_ = false;
   TimeDuration profileThreshold_;
   ProfileDurations totalTimes_;
   uint64_t sliceCount_;
@@ -475,8 +478,8 @@ struct Statistics {
   void sccDurations(TimeDuration* total, TimeDuration* maxPause) const;
   void printStats();
 
-  template <typename Fn>
-  void reportLongestPhaseInMajorGC(PhaseKind longest, Fn reportFn);
+  template <typename GleanFn>
+  void reportLongestPhaseInMajorGC(PhaseKind longest, GleanFn gleanReportFn);
 
   UniqueChars formatCompactSlicePhaseTimes(const PhaseTimes& phaseTimes) const;
 
@@ -503,6 +506,11 @@ struct Statistics {
   const char* formatTotalSlices();
 
   size_t getMallocHeapSize();
+
+  void getBufferedAllocatorStats(Zone* zone, size_t& mediumChunks,
+                                 size_t& mediumTenuredChunks,
+                                 size_t& largeNurseryAllocs,
+                                 size_t& largeTenuredAllocs);
 
   static void printProfileTimes(const ProfileDurations& times,
                                 Sprinter& sprinter);

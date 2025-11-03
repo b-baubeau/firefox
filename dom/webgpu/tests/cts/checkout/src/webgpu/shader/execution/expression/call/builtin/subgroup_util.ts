@@ -1,14 +1,15 @@
 import { assert, iterRange, unreachable } from '../../../../../../common/util/util.js';
 import { Float16Array } from '../../../../../../external/petamoriken/float16/float16.js';
-import { kTextureFormatInfo } from '../../../../../format_info.js';
-import { GPUTest, TextureTestMixin } from '../../../../../gpu_test.js';
+import { getBlockInfoForTextureFormat } from '../../../../../format_info.js';
+import { AllFeaturesMaxLimitsGPUTest, GPUTest } from '../../../../../gpu_test.js';
+import * as ttu from '../../../../../texture_test_utils.js';
 import { kBit } from '../../../../../util/constants.js';
 import { Type, VectorType, scalarTypeOf } from '../../../../../util/conversion.js';
 import { FPInterval } from '../../../../../util/floating_point.js';
 import { sparseScalarF16Range, sparseScalarF32Range, align } from '../../../../../util/math.js';
 import { PRNG } from '../../../../../util/prng.js';
 
-export class SubgroupTest extends TextureTestMixin(GPUTest) {}
+export class SubgroupTest extends AllFeaturesMaxLimitsGPUTest {}
 
 export const kNumCases = 1000;
 export const kStride = 128;
@@ -173,7 +174,7 @@ export async function runAccuracyTest(
   const val1 = range[prng.uniformInt(numVals)];
   const val2 = range[prng.uniformInt(numVals)];
 
-  const extraEnables = type === 'f16' ? `enable f16;\nenable subgroups_f16;` : ``;
+  const extraEnables = type === 'f16' ? `enable f16;` : ``;
   const wgsl = `
 enable subgroups;
 ${extraEnables}
@@ -267,7 +268,7 @@ fn main(
     ],
   });
 
-  const encoder = t.device.createCommandEncoder();
+  const encoder = t.device.createCommandEncoder({ label: 'runAccuracyTest' });
   const pass = encoder.beginComputePass();
   pass.setPipeline(pipeline);
   pass.setBindGroup(0, bg);
@@ -397,7 +398,7 @@ export async function runComputeTest(
     ],
   });
 
-  const encoder = t.device.createCommandEncoder();
+  const encoder = t.device.createCommandEncoder({ label: 'runComputeTest' });
   const pass = encoder.beginComputePass();
   pass.setPipeline(pipeline);
   pass.setBindGroup(0, bg);
@@ -448,7 +449,7 @@ export const kFramebufferSizes = [
  * @param height The height
  */
 export function getUintsPerFramebuffer(format: GPUTextureFormat, width: number, height: number) {
-  const { blockWidth, blockHeight, bytesPerBlock } = kTextureFormatInfo[format];
+  const { blockWidth, blockHeight, bytesPerBlock } = getBlockInfoForTextureFormat(format);
   assert(bytesPerBlock !== undefined);
 
   const blocksPerRow = width / blockWidth;
@@ -511,7 +512,7 @@ fn vsMain(@builtin(vertex_index) index : u32) -> @builtin(position) vec4f {
     },
   });
 
-  const { blockWidth, blockHeight, bytesPerBlock } = kTextureFormatInfo[format];
+  const { blockWidth, blockHeight, bytesPerBlock } = getBlockInfoForTextureFormat(format);
   assert(bytesPerBlock !== undefined);
 
   const blocksPerRow = width / blockWidth;
@@ -521,9 +522,19 @@ fn vsMain(@builtin(vertex_index) index : u32) -> @builtin(position) vec4f {
   const byteLength = bytesPerRow * blocksPerColumn;
   const uintLength = byteLength / 4;
 
+  const expandedInputData = new (
+    inputData instanceof Uint32Array
+      ? Uint32Array
+      : inputData instanceof Float32Array
+      ? Float32Array
+      : Float16Array
+  )(inputData.length * 4);
+  for (let i = 0; i < inputData.length; ++i) {
+    expandedInputData[i * 4] = inputData[i];
+  }
   const buffer = t.makeBufferWithContents(
-    inputData,
-    GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    expandedInputData,
+    GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
   );
 
   const bg = t.device.createBindGroup({
@@ -548,7 +559,7 @@ fn vsMain(@builtin(vertex_index) index : u32) -> @builtin(position) vec4f {
     format,
   });
 
-  const encoder = t.device.createCommandEncoder();
+  const encoder = t.device.createCommandEncoder({ label: 'runFragmentTest' });
   const pass = encoder.beginRenderPass({
     colorAttachments: [
       {
@@ -564,7 +575,7 @@ fn vsMain(@builtin(vertex_index) index : u32) -> @builtin(position) vec4f {
   pass.end();
   t.queue.submit([encoder.finish()]);
 
-  const copyBuffer = t.copyWholeTextureToNewBufferSimple(framebuffer, 0);
+  const copyBuffer = ttu.copyWholeTextureToNewBufferSimple(t, framebuffer, 0);
   const readback = await t.readGPUBufferRangeTyped(copyBuffer, {
     srcByteOffset: 0,
     type: Uint32Array,

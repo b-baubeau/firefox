@@ -208,9 +208,9 @@ void js::DestroyContext(JSContext* cx) {
 
   cx->checkNoGCRooters();
 
-  // Cancel all off thread Ion compiles. Completed Ion compiles may try to
+  // Cancel all off thread compiles. Completed compiles may try to
   // interrupt this context. See HelperThread::handleIonWorkload.
-  CancelOffThreadIonCompile(cx->runtime());
+  CancelOffThreadCompile(cx->runtime());
 
   cx->jobQueue = nullptr;
   cx->internalJobQueue = nullptr;
@@ -861,6 +861,8 @@ void InternalJobQueue::runJobs(JSContext* cx) {
         break;
       }
 
+      cx->runtime()->offThreadPromiseState.ref().internalDrain(cx);
+
       job = queue.front();
       queue.popFront();
 
@@ -966,7 +968,7 @@ JSContext::JSContext(JSRuntime* runtime, const JS::ContextOptions& options)
     : RootingContext(runtime ? &runtime->gc.nursery() : nullptr),
       runtime_(runtime),
       options_(this, options),
-      measuringExecutionTime_(this, false),
+      measuringExecutionTimeEnabled_(this, false),
       jitActivation(this, nullptr),
       isolate(this, nullptr),
       activation_(this, nullptr),
@@ -1030,7 +1032,6 @@ JSContext::JSContext(JSRuntime* runtime, const JS::ContextOptions& options)
       interruptCallbacks_(this),
       interruptCallbackDisabled(this, false),
       interruptBits_(0),
-      inlinedICScript_(this, nullptr),
       jitStackLimit(JS::NativeStackLimitMin),
       jitStackLimitNoInterrupt(this, JS::NativeStackLimitMin),
       jobQueue(this, nullptr),

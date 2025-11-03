@@ -4,24 +4,25 @@
 
 /* eslint no-shadow: error, mozilla/no-aArgs: error */
 
+/**
+ * @typedef {import("./OpenSearchLoader.sys.mjs").OpenSearchProperties} OpenSearchProperties
+ */
+
 import {
   EngineURL,
   SearchEngine,
-} from "resource://gre/modules/SearchEngine.sys.mjs";
+} from "moz-src:///toolkit/components/search/SearchEngine.sys.mjs";
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
-
-ChromeUtils.defineESModuleGetters(lazy, {
+const lazy = XPCOMUtils.declareLazy({
   loadAndParseOpenSearchEngine:
-    "resource://gre/modules/OpenSearchLoader.sys.mjs",
-  SearchUtils: "resource://gre/modules/SearchUtils.sys.mjs",
-});
-
-ChromeUtils.defineLazyGetter(lazy, "logConsole", () => {
-  return console.createInstance({
-    prefix: "OpenSearchEngine",
-    maxLogLevel: lazy.SearchUtils.loggingEnabled ? "Debug" : "Warn",
-  });
+    "moz-src:///toolkit/components/search/OpenSearchLoader.sys.mjs",
+  SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
+  logConsole: () =>
+    console.createInstance({
+      prefix: "OpenSearchEngine",
+      maxLogLevel: lazy.SearchUtils.loggingEnabled ? "Debug" : "Warn",
+    }),
 });
 
 // The default engine update interval, in days. This is only used if an engine
@@ -65,7 +66,10 @@ export class OpenSearchEngine extends SearchEngine {
 
     if (options.faviconURL) {
       this._setIcon(options.faviconURL, undefined, false).catch(e =>
-        lazy.logConsole.error("Error while setting search engine icon:", e)
+        lazy.logConsole.error(
+          `Error while setting icon for search engine ${options.engineData.name}:`,
+          e.message
+        )
       );
     }
 
@@ -110,7 +114,7 @@ export class OpenSearchEngine extends SearchEngine {
    */
   get hasUpdates() {
     // Whether or not the engine has an update URL
-    let selfURL = this._getURLOfType(
+    let selfURL = this.getURLOfType(
       lazy.SearchUtils.URL_TYPE.OPENSEARCH,
       "self"
     );
@@ -123,10 +127,10 @@ export class OpenSearchEngine extends SearchEngine {
    * @returns {?nsIURI}
    */
   get updateURI() {
-    let updateURL = this._getURLOfType(lazy.SearchUtils.URL_TYPE.OPENSEARCH);
+    let updateURL = this.getURLOfType(lazy.SearchUtils.URL_TYPE.OPENSEARCH);
     let updateURI =
       updateURL && updateURL._hasRelation("self")
-        ? updateURL.getSubmission("", this).uri
+        ? updateURL.getSubmission("", this.queryCharset).uri
         : lazy.SearchUtils.makeURI(this._updateURL);
     return updateURI;
   }
@@ -185,25 +189,21 @@ export class OpenSearchEngine extends SearchEngine {
    */
   #setEngineData(data) {
     let name = data.name.trim();
-    if (!this._engineToUpdate) {
-      if (Services.search.getEngineByName(name)) {
-        throw Components.Exception(
-          "Found a duplicate engine",
-          Ci.nsISearchService.ERROR_DUPLICATE_ENGINE
-        );
-      }
+    if (Services.search.getEngineByName(name)) {
+      throw Components.Exception(
+        "Found a duplicate engine",
+        Ci.nsISearchService.ERROR_DUPLICATE_ENGINE
+      );
     }
 
     this._name = name;
-    this._description = data.description ?? "";
     this._queryCharset = data.queryCharset ?? "UTF-8";
     if (data.searchForm) {
       try {
-        let searchFormUrl = new EngineURL(
-          lazy.SearchUtils.URL_TYPE.SEARCH_FORM,
-          "GET",
-          data.searchForm
-        );
+        let searchFormUrl = new EngineURL({
+          type: lazy.SearchUtils.URL_TYPE.SEARCH_FORM,
+          template: data.searchForm,
+        });
         this._urls.push(searchFormUrl);
       } catch (ex) {
         throw Components.Exception(
@@ -219,11 +219,10 @@ export class OpenSearchEngine extends SearchEngine {
       if (url.rels.includes("searchform")) {
         let searchFormURL;
         try {
-          searchFormURL = new EngineURL(
-            lazy.SearchUtils.URL_TYPE.SEARCH_FORM,
-            "GET",
-            url.template
-          );
+          searchFormURL = new EngineURL({
+            type: lazy.SearchUtils.URL_TYPE.SEARCH_FORM,
+            template: url.template,
+          });
         } catch (ex) {
           throw Components.Exception(
             `Failed to add ${url.template} as an Engine URL`,
@@ -236,7 +235,7 @@ export class OpenSearchEngine extends SearchEngine {
 
       let engineURL;
       try {
-        engineURL = new EngineURL(url.type, url.method, url.template);
+        engineURL = new EngineURL(url);
       } catch (ex) {
         throw Components.Exception(
           `Failed to add ${url.template} as an Engine URL`,
@@ -255,7 +254,10 @@ export class OpenSearchEngine extends SearchEngine {
 
     for (let image of data.images) {
       this._setIcon(image.url, image.size).catch(e =>
-        lazy.logConsole.log("Error while setting search engine icon:", e)
+        lazy.logConsole.error(
+          `Error while setting icon for search engine ${data.name}:`,
+          e.message
+        )
       );
     }
   }

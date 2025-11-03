@@ -228,14 +228,9 @@ enum class LimitsFlags {
 };
 
 enum class LimitsMask {
-#ifdef ENABLE_WASM_MEMORY64
   Table = uint8_t(LimitsFlags::HasMaximum) | uint8_t(LimitsFlags::IsI64),
   Memory = uint8_t(LimitsFlags::HasMaximum) | uint8_t(LimitsFlags::IsShared) |
            uint8_t(LimitsFlags::IsI64),
-#else
-  Table = uint8_t(LimitsFlags::HasMaximum),
-  Memory = uint8_t(LimitsFlags::HasMaximum) | uint8_t(LimitsFlags::IsShared),
-#endif
 };
 
 enum class DataSegmentKind {
@@ -833,8 +828,8 @@ enum class SimdOp {
   F64x2RelaxedMin = 0x10f,
   F64x2RelaxedMax = 0x110,
   I16x8RelaxedQ15MulrS = 0x111,
-  I16x8DotI8x16I7x16S = 0x112,
-  I32x4DotI8x16I7x16AddS = 0x113,
+  I16x8RelaxedDotI8x16I7x16S = 0x112,
+  I32x4RelaxedDotI8x16I7x16AddS = 0x113,
 
   // Reserved for Relaxed SIMD = 0x114-0x12f
 
@@ -970,8 +965,8 @@ enum class BuiltinModuleFuncId {
 // emitted internally when compiling intrinsic modules and are rejected by wasm
 // validation.
 // See wasm/WasmBuiltinModule.yaml for the list.
-#define VISIT_BUILTIN_FUNC(op, export, sa_name, abitype, entry, uses_memory, \
-                           inline_op, idx)                                   \
+#define VISIT_BUILTIN_FUNC(op, export, sa_name, abitype, needs_thunk, entry, \
+                           uses_memory, inline_op, idx)                      \
   op = idx + 1,  // NOLINT
   FOR_EACH_BUILTIN_MODULE_FUNC(VISIT_BUILTIN_FUNC)
 #undef VISIT_BUILTIN_FUNC
@@ -1076,7 +1071,18 @@ struct OpBytes {
     b0 = uint16_t(x);
     b1 = 0;
   }
+  OpBytes(uint16_t b0, uint16_t b1) : b0(b0), b1(b1) {}
   OpBytes() = default;
+
+  uint32_t toPacked() const {
+    // In practice all of our secondary bytecodes are actually 16-bit right now.
+    MOZ_RELEASE_ASSERT(b1 <= UINT16_MAX);
+    return b0 | (b1 << 16);
+  }
+
+  static OpBytes fromPacked(uint32_t packed) {
+    return OpBytes(packed & 0xFFFF, packed >> 16);
+  }
 
   // Whether this opcode should have a breakpoint site inserted directly before
   // the opcode in baseline when debugging. We use this as a heuristic to
@@ -1110,10 +1116,8 @@ struct OpBytes {
     }
   }
 
-#ifdef DEBUG
   // Defined in WasmOpIter.cpp
   const char* toString() const;
-#endif
 };
 
 static const char NameSectionName[] = "name";
@@ -1143,7 +1147,7 @@ static const unsigned MaxSubTypingDepth = 63;
 static const unsigned MaxTags = 1000000;
 static const unsigned MaxFuncs = 1000000;
 static const unsigned MaxTables = 100000;
-static const unsigned MaxMemories = 100000;
+static const unsigned MaxMemories = 100;
 static const unsigned MaxImports = 1000000;
 static const unsigned MaxExports = 1000000;
 static const unsigned MaxGlobals = 1000000;
@@ -1159,11 +1163,16 @@ static const unsigned MaxParams = 1000;
 static const unsigned MaxResults = 1000;
 static const unsigned MaxStructFields = 10000;
 static const uint64_t MaxMemory32PagesValidation = uint64_t(1) << 16;
-static const uint64_t MaxMemory64PagesValidation = uint64_t(1) << 48;
+static const uint64_t MaxMemory64PagesValidation = (uint64_t(1) << 37) - 1;
 static const unsigned MaxStringBytes = 100000;
 static const unsigned MaxModuleBytes = 1024 * 1024 * 1024;
 static const unsigned MaxFunctionBytes = 7654321;
 static const unsigned MaxArrayNewFixedElements = 10000;
+
+// By spec, see
+// https://github.com/WebAssembly/spec/issues/1895#issuecomment-2895078022
+static_assert((PageSize * MaxMemory64PagesValidation) <=
+              (uint64_t(1) << 53) - 1);
 
 // Maximum payload size, in bytes, of a gc-proposal Array.  Puts it fairly
 // close to 2^31 without exposing us to potential danger at the signed-i32
@@ -1177,7 +1186,7 @@ static_assert(uint64_t(MaxArrayPayloadBytes) <
 // These limits pertain to our WebAssembly implementation only.
 
 static const unsigned MaxTryTableCatches = 10000;
-static const unsigned MaxBrTableElems = 1000000;
+static const unsigned MaxBrTableElems = 65520;
 static const unsigned MaxCodeSectionBytes = MaxModuleBytes;
 static const unsigned MaxBranchHintValue = 2;
 

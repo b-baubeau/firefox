@@ -18,6 +18,12 @@ const SOCIAL_TRACKING_TABLE_PREF =
 const EMAIL_TRACKING_TABLE_NAME = "mochitest5-track-simple";
 const EMAIL_TRACKING_TABLE_PREF =
   "urlclassifier.features.emailtracking.blocklistTables";
+const CONSENTMANAGER_ANNOTATION_TABLE_NAME = "mochitest6-track-simple";
+const CONSENTMANAGER_ANNOTATION_TABLE_PREF =
+  "urlclassifier.features.consentmanager.annotate.blocklistTables";
+const ANTIFRAUD_ANNOTATION_TABLE_NAME = "mochitest7-track-simple";
+const ANTIFRAUD_ANNOTATION_TABLE_PREF =
+  "urlclassifier.features.antifraud.annotate.blocklistTables";
 
 let timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
 
@@ -36,6 +42,8 @@ export var UrlClassifierTestUtils = {
     let entitylistedURL = "itisatrap.org/?resource=itisatracker.org";
     let socialTrackingURL = "social-tracking.example.org/";
     let emailTrackingURL = "email-tracking.example.org/";
+    let consentmanagerAnnotationURL = "consent-manager.example.org/";
+    let antifraudAnnotationURL = "anti-fraud.example.org/";
 
     let annotationUpdate =
       "n:1000\ni:" +
@@ -65,6 +73,16 @@ export var UrlClassifierTestUtils = {
       annotationURL5.length +
       "\n" +
       annotationURL5 +
+      "\n" +
+      "a:6:32:" +
+      consentmanagerAnnotationURL.length +
+      "\n" +
+      consentmanagerAnnotationURL +
+      "\n" +
+      "a:7:32:" +
+      antifraudAnnotationURL.length +
+      "\n" +
+      antifraudAnnotationURL +
       "\n";
     let socialAnnotationUpdate =
       "n:1000\ni:" +
@@ -74,6 +92,24 @@ export var UrlClassifierTestUtils = {
       socialTrackingURL.length +
       "\n" +
       socialTrackingURL +
+      "\n";
+    let consentmanagerAnnotationUpdate =
+      "n:1000\ni:" +
+      CONSENTMANAGER_ANNOTATION_TABLE_NAME +
+      "\nad:1\n" +
+      "a:1:32:" +
+      consentmanagerAnnotationURL.length +
+      "\n" +
+      consentmanagerAnnotationURL +
+      "\n";
+    let antifraudAnnotationUpdate =
+      "n:1000\ni:" +
+      ANTIFRAUD_ANNOTATION_TABLE_NAME +
+      "\nad:1\n" +
+      "a:1:32:" +
+      antifraudAnnotationURL.length +
+      "\n" +
+      antifraudAnnotationURL +
       "\n";
     let annotationEntitylistUpdate =
       "n:1000\ni:" +
@@ -102,6 +138,16 @@ export var UrlClassifierTestUtils = {
       trackingURL3.length +
       "\n" +
       trackingURL3 +
+      "\n" +
+      "a:4:32:" +
+      consentmanagerAnnotationURL.length +
+      "\n" +
+      consentmanagerAnnotationURL +
+      "\n" +
+      "a:5:32:" +
+      antifraudAnnotationURL.length +
+      "\n" +
+      antifraudAnnotationURL +
       "\n";
     let socialTrackingUpdate =
       "n:1000\ni:" +
@@ -141,6 +187,16 @@ export var UrlClassifierTestUtils = {
         pref: SOCIAL_ANNOTATION_TABLE_PREF,
         name: SOCIAL_ANNOTATION_TABLE_NAME,
         update: socialAnnotationUpdate,
+      },
+      {
+        pref: CONSENTMANAGER_ANNOTATION_TABLE_PREF,
+        name: CONSENTMANAGER_ANNOTATION_TABLE_NAME,
+        update: consentmanagerAnnotationUpdate,
+      },
+      {
+        pref: ANTIFRAUD_ANNOTATION_TABLE_PREF,
+        name: ANTIFRAUD_ANNOTATION_TABLE_NAME,
+        update: antifraudAnnotationUpdate,
       },
       {
         pref: ANNOTATION_ENTITYLIST_TABLE_PREF,
@@ -194,6 +250,8 @@ export var UrlClassifierTestUtils = {
   cleanupTestTrackers() {
     Services.prefs.clearUserPref(ANNOTATION_TABLE_PREF);
     Services.prefs.clearUserPref(SOCIAL_ANNOTATION_TABLE_PREF);
+    Services.prefs.clearUserPref(CONSENTMANAGER_ANNOTATION_TABLE_PREF);
+    Services.prefs.clearUserPref(ANTIFRAUD_ANNOTATION_TABLE_PREF);
     Services.prefs.clearUserPref(ANNOTATION_ENTITYLIST_TABLE_PREF);
     Services.prefs.clearUserPref(TRACKING_TABLE_PREF);
     Services.prefs.clearUserPref(SOCIAL_TRACKING_TABLE_PREF);

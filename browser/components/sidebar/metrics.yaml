@@ -55,7 +55,7 @@ sidebar:
     type: string
     lifetime: application
     description: >
-      Setting for sidebar display (either "always" or "hide").
+      Setting for sidebar display (either "always", "expand-on-hover", or "hide").
     bugs:
       - https://bugzilla.mozilla.org/show_bug.cgi?id=1898250
     data_reviews:
@@ -583,3 +583,142 @@ sidebar.customize:
       - vsabino@mozilla.com
     send_in_pings:
       - events
+  expand_on_hover_enabled:
+    type: event
+    description: >
+      User clicked on the checkbox corresponding to expand on hover on sidebar customization settings.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1930201
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D233098
+    data_sensitivity:
+      - interaction
+    expires: never
+    notification_emails:
+      - vsabino@mozilla.com
+    send_in_pings:
+      - events
+    extra_keys:
+      checked:
+        type: boolean
+        description: Whether the box was checked.
+contextual_manager:
+  sidebar_toggle:
+    type: event
+    description: Client opens Contextual Manager.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1946830
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1947634
+    data_sensitivity:
+      - interaction
+    expires: never
+    notification_emails:
+      - issozi@mozilla.com
+      - tthorne@mozilla.com
+      - passwords-dev@mozilla.org
+    send_in_pings:
+      - events
+    extra_keys:
+      opened:
+        type: boolean
+        description: Whether the sidebar is opening.
+  passwords_enabled:
+    type: event
+    description: >
+      User clicked on the checkbox corresponding to the "Passwords" entry on sidebar customization settings.
+    bugs:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1956952
+    data_reviews:
+      - https://bugzilla.mozilla.org/show_bug.cgi?id=1947634
+    data_sensitivity:
+      - interaction
+    expires: never
+    notification_emails:
+      - issozi@mozilla.com
+      - tthorne@mozilla.com
+      - passwords-dev@mozilla.org
+    send_in_pings:
+      - events
+    extra_keys:
+      checked:
+        type: boolean
+        description: Whether the Passwords box was checked.
+pinned_tabs:
+  activations:
+    type: labeled_counter
+    description: >
+      Records how many times a pinned tab gets activated.
+    bugs:
+      - https://bugzil.la/1966761
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D253888
+    data_sensitivity:
+      - interaction
+    expires: never
+    notification_emails:
+      - vsabino@mozilla.com
+    send_in_pings:
+      - metrics
+    labels:
+      - sidebar
+      - horizontal_bar
+  count:
+    type: labeled_quantity
+    description: >
+      Records how many pinned tabs the user currently has across all windows.
+    bugs:
+      - https://bugzil.la/1966761
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D253888
+    data_sensitivity:
+      - interaction
+    expires: never
+    notification_emails:
+      - vsabino@mozilla.com
+    send_in_pings:
+      - metrics
+    labels:
+      - sidebar
+      - horizontal_bar
+  pin:
+    type: event
+    description: >
+      Recorded when a user pins a tab.
+    bugs:
+      - https://bugzil.la/1966761
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D253888
+    data_sensitivity:
+      - interaction
+    expires: never
+    notification_emails:
+      - vsabino@mozilla.com
+    send_in_pings:
+      - events
+    extra_keys:
+      layout:
+        type: string
+        description: Either "horizontal" or "vertical".
+      source:
+        type: string
+        description: Either "tab_menu", "drag", or "unknown".
+  close:
+    type: event
+    description: >
+      Recorded when a user closes a pinned tab.
+    bugs:
+      - https://bugzil.la/1966761
+    data_reviews:
+      - https://phabricator.services.mozilla.com/D253888
+    data_sensitivity:
+      - interaction
+    expires: never
+    notification_emails:
+      - vsabino@mozilla.com
+    send_in_pings:
+      - events
+    extra_keys:
+      layout:
+        type: string
+        description: Either "horizontal" or "vertical".

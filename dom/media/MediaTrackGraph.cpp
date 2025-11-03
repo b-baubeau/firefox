@@ -3,48 +3,47 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "MediaTrackGraphImpl.h"
-#include "mozilla/MathAlgorithms.h"
-#include "mozilla/Unused.h"
-
+#include "AudioCaptureTrack.h"
+#include "AudioDeviceInfo.h"
+#include "AudioNodeExternalInputTrack.h"
+#include "AudioNodeTrack.h"
 #include "AudioSegment.h"
 #include "CrossGraphPort.h"
+#include "ForwardedInputTrack.h"
+#include "ImageContainer.h"
+#include "MediaTrackGraphImpl.h"
 #include "VideoSegment.h"
+#include "mozilla/Attributes.h"
+#include "mozilla/Logging.h"
+#include "mozilla/MathAlgorithms.h"
+#include "mozilla/Unused.h"
 #include "nsContentUtils.h"
 #include "nsGlobalWindowInner.h"
 #include "nsPrintfCString.h"
 #include "nsServiceManagerUtils.h"
 #include "prerror.h"
-#include "mozilla/Logging.h"
-#include "mozilla/Attributes.h"
-#include "ForwardedInputTrack.h"
-#include "ImageContainer.h"
-#include "AudioCaptureTrack.h"
-#include "AudioDeviceInfo.h"
-#include "AudioNodeTrack.h"
-#include "AudioNodeExternalInputTrack.h"
 #if defined(MOZ_WEBRTC)
 #  include "MediaEngineWebRTCAudio.h"
 #endif  // MOZ_WEBRTC
+#include <algorithm>
+
+#include "GeckoProfiler.h"
+#include "GraphRunner.h"
 #include "MediaTrackListener.h"
+#include "Tracing.h"
+#include "UnderrunHandler.h"
+#include "VideoFrameContainer.h"
+#include "VideoUtils.h"
+#include "mozilla/AbstractThread.h"
+#include "mozilla/CycleCollectedJSRuntime.h"
+#include "mozilla/Preferences.h"
+#include "mozilla/StaticPrefs_dom.h"
+#include "mozilla/StaticPrefs_media.h"
 #include "mozilla/dom/BaseAudioContextBinding.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/WorkletThread.h"
 #include "mozilla/media/MediaUtils.h"
-#include <algorithm>
-#include "GeckoProfiler.h"
-#include "VideoFrameContainer.h"
-#include "mozilla/AbstractThread.h"
-#include "mozilla/StaticPrefs_dom.h"
-#include "mozilla/StaticPrefs_media.h"
 #include "transport/runnable_utils.h"
-#include "VideoUtils.h"
-#include "GraphRunner.h"
-#include "Tracing.h"
-#include "UnderrunHandler.h"
-#include "mozilla/CycleCollectedJSRuntime.h"
-#include "mozilla/Preferences.h"
-
 #include "webaudio/blink/DenormalDisabler.h"
 #include "webaudio/blink/HRTFDatabaseLoader.h"
 
@@ -1033,7 +1032,8 @@ void MediaTrackGraphImpl::DeviceChanged() {
 
   // Dispatch to the bg thread to do the (potentially expensive) query of the
   // maximum channel count, and then dispatch back to the main thread, then to
-  // the graph, with the new info.
+  // the graph, with the new info. The "special case" above is to be handled
+  // back on the main thread as well for the same reasons.
   RefPtr<MediaTrackGraphImpl> self = this;
   NS_DispatchBackgroundTask(NS_NewRunnableFunction(
       "MaxChannelCountUpdateOnBgThread", [self{std::move(self)}]() {
@@ -1055,6 +1055,13 @@ void MediaTrackGraphImpl::DeviceChanged() {
                 MediaTrackGraphImpl* mGraphImpl;
                 uint32_t mMaxChannelCount;
               };
+
+              if (self->mMainThreadTrackCount == 0 &&
+                  self->mMainThreadPortCount == 0) {
+                // See comments above.
+                return;
+              }
+
               self->AppendMessage(
                   MakeUnique<MessageToGraph>(self, maxChannelCount));
             }));
@@ -1620,9 +1627,10 @@ bool MediaTrackGraphImpl::UpdateMainThreadState() {
   return false;
 }
 
-auto MediaTrackGraphImpl::OneIteration(
-    GraphTime aStateTime, GraphTime aIterationEnd,
-    MixerCallbackReceiver* aMixerReceiver) -> IterationResult {
+auto MediaTrackGraphImpl::OneIteration(GraphTime aStateTime,
+                                       GraphTime aIterationEnd,
+                                       MixerCallbackReceiver* aMixerReceiver)
+    -> IterationResult {
   if (mGraphRunner) {
     return mGraphRunner->OneIteration(aStateTime, aIterationEnd,
                                       aMixerReceiver);
@@ -2374,6 +2382,8 @@ void MediaTrack::Destroy() {
   // necessary.
   mMainThreadDestroyed = true;
 }
+
+uint64_t MediaTrack::GetWindowId() const { return GraphImpl()->mWindowID; }
 
 TrackTime MediaTrack::GetEnd() const {
   return mSegment ? mSegment->GetDuration() : 0;
@@ -3560,11 +3570,10 @@ MediaTrackGraphImpl* MediaTrackGraphImpl::GetInstance(
   MOZ_ASSERT(aGraphDriverRequested != OFFLINE_THREAD_DRIVER,
              "Use CreateNonRealtimeInstance() for offline graphs");
 
-  GraphHashSet* graphs = Graphs();
-  GraphHashSet::AddPtr addPtr =
-      graphs->lookupForAdd({aWindowID, aSampleRate, aPrimaryOutputDeviceID});
-  if (addPtr) {  // graph already exists
-    return *addPtr;
+  MediaTrackGraphImpl* graph =
+      GetInstanceIfExists(aWindowID, aSampleRate, aPrimaryOutputDeviceID);
+  if (graph) {  // graph already exists
+    return graph;
   }
 
   GraphRunType runType = DIRECT_DRIVER;
@@ -3575,10 +3584,11 @@ MediaTrackGraphImpl* MediaTrackGraphImpl::GetInstance(
   // In a real time graph, the number of output channels is determined by
   // the underlying number of channel of the default audio output device.
   uint32_t channelCount = CubebUtils::MaxNumberOfChannels();
-  MediaTrackGraphImpl* graph = new MediaTrackGraphImpl(
-      aWindowID, aSampleRate, aPrimaryOutputDeviceID, aMainThread);
+  graph = new MediaTrackGraphImpl(aWindowID, aSampleRate,
+                                  aPrimaryOutputDeviceID, aMainThread);
   graph->Init(aGraphDriverRequested, runType, channelCount);
-  MOZ_ALWAYS_TRUE(graphs->add(addPtr, graph));
+  MOZ_ALWAYS_TRUE(Graphs()->putNew(
+      {aWindowID, aSampleRate, aPrimaryOutputDeviceID}, graph));
 
   LOG(LogLevel::Debug, ("Starting up MediaTrackGraph %p for window 0x%" PRIx64,
                         graph, aWindowID));
@@ -4338,7 +4348,19 @@ void MediaTrackGraphImpl::SetNewNativeInput() {
 NS_IMETHODIMP
 MediaTrackGraphImpl::OnDispatchedEvent() {
   MonitorAutoLock lock(mMonitor);
-  EnsureNextIteration();
+  GraphDriver* driver = CurrentDriver();
+  if (!driver) {
+    // The ipc::BackgroundChild started by `UniqueMessagePortId()` destruction
+    // can queue messages on the thread used for the graph after graph
+    // shutdown.  See bug 1955768.
+    //
+    // Other threads may have already taken a reference to this graph as the
+    // observer, so clearing the thread's observer (on the graph thread) would
+    // not be effective to prevent this callback from being invoked.
+    // https://searchfox.org/mozilla-central/rev/8b52ebe3cddf0e63bb42e8b51618bc3ab8dcb12d/xpcom/threads/ThreadEventQueue.cpp#113,135,139
+    return NS_OK;
+  }
+  driver->EnsureNextIteration();
   return NS_OK;
 }
 

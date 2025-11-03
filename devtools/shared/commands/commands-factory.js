@@ -72,15 +72,22 @@ exports.CommandsFactory = {
    * @param {Object} options
    * @param {DevToolsClient} options.client: An optional DevToolsClient. If none is passed,
    *        a new one will be created.
+   * @param {Boolean} enableWindowGlobalThreadActors: An optional boolean for on test.
    * @returns {Object} Commands
    */
-  async forMainProcess({ client } = {}) {
+  async forMainProcess({
+    client,
+    enableWindowGlobalThreadActors = false,
+  } = {}) {
     if (!client) {
       client = await createLocalClient();
     }
 
     const descriptor = await client.mainRoot.getMainProcess();
-    const commands = await createCommandsDictionary(descriptor);
+    const commands = await createCommandsDictionary(
+      descriptor,
+      enableWindowGlobalThreadActors
+    );
     return commands;
   },
 
@@ -162,9 +169,6 @@ exports.CommandsFactory = {
     // Because the debugger can't be running in the same compartment than its debuggee,
     // we have to load the server in a dedicated Loader, flagged with
     // `freshCompartment`, which will force it to be loaded in another compartment.
-    // We aren't using `invisibleToDebugger` in order to allow the Browser toolbox to
-    // debug the Browser console. This is fine as they will spawn distinct Loaders and
-    // so distinct `DevToolsServer` and actor modules.
     const customLoader = new DevToolsLoader({
       freshCompartment: true,
     });

@@ -12,6 +12,7 @@
 #include "nsTHashMap.h"
 #include "nsStringFwd.h"
 #include "mozilla/gfx/Matrix.h"
+#include "mozilla/WritingModes.h"
 
 class nsVariant;
 
@@ -67,15 +68,19 @@ struct DeleteEntry {
  * reside on the leaf itself, rather than requiring offsets.
  */
 struct TextOffsetAttribute {
-  // The offset in the text leaf where the attribute starts. If this is -1, the
-  // attribute begins before this leaf, crossing Accessibles.
+  // An offset used to indicate that this attribute extends outside of this
+  // leaf.
+  static const int32_t kOutsideLeaf = -1;
+  // The offset in the text leaf where the attribute starts. If this is
+  // kOutsideLeaf, the attribute begins before this leaf, crossing Accessibles.
   int32_t mStartOffset;
   // The offset in the text leaf where the attribute ends (exclusive). If this
-  // is -1, the attribute ends after this leaf, crossing Accessibles.
+  // is kOutsideLeaf, the attribute ends after this leaf, crossing Accessibles.
   int32_t mEndOffset;
   // The attribute:
-  // nsGkAtoms::mark: Semantic highlights such as text fragments.
-  // nsGkAtoms::spelling: spelling errors
+  // nsGkAtoms::grammar: Grammar error.
+  // nsGkAtoms::mark: Semantic highlight such as a text fragment.
+  // nsGkAtoms::spelling: Spelling error.
   RefPtr<nsAtom> mAttribute;
 
   bool operator==(const TextOffsetAttribute& aOther) const {
@@ -103,7 +108,7 @@ class AccAttributes {
               CSSCoord, FontSize, Color, DeleteEntry, UniquePtr<nsString>,
               RefPtr<AccAttributes>, uint64_t, UniquePtr<AccGroupInfo>,
               UniquePtr<gfx::Matrix4x4>, nsTArray<uint64_t>,
-              nsTArray<TextOffsetAttribute>>;
+              nsTArray<TextOffsetAttribute>, WritingMode>;
   static_assert(sizeof(AttrValueType) <= 16);
   using AtomVariantMap = nsTHashMap<RefPtr<nsAtom>, AttrValueType>;
 
@@ -172,6 +177,17 @@ class AccAttributes {
     if (auto value = mData.Lookup(aAttrName)) {
       if (value->is<RefPtr<T>>()) {
         RefPtr<const T> ref = value->as<RefPtr<T>>();
+        return ref;
+      }
+    }
+    return nullptr;
+  }
+
+  template <typename T>
+  const T* GetAttributeWeakPtr(nsAtom* aAttrName) const {
+    if (auto value = mData.Lookup(aAttrName)) {
+      if (value->is<RefPtr<T>>()) {
+        const T* ref = value->as<RefPtr<T>>();
         return ref;
       }
     }

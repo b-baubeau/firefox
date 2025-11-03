@@ -117,22 +117,26 @@ class Labeled<BooleanMetric, E> {
 };
 
 template <typename E>
-class Labeled<CounterMetric, E> {
+class Labeled<CounterMetric<CounterType::eBaseOrLabeled>, E> {
  public:
   constexpr explicit Labeled(uint32_t id) : mId(id) {}
 
-  CounterMetric Get(const nsACString& aLabel) const {
+  CounterMetric<CounterType::eBaseOrLabeled> Get(
+      const nsACString& aLabel) const {
     auto submetricId = fog_labeled_counter_get(mId, &aLabel);
     // If this labeled metric is mirrored, we need to map the submetric id back
     // to the label string and mirrored scalar so we can mirror its operations.
     auto mirrorId = ScalarIdForMetric(mId);
     if (mirrorId) {
       UpdateLabeledMirror(mirrorId.extract(), submetricId, aLabel);
+    } else if (auto mirrorHgramId = HistogramIdForMetric(mId)) {
+      UpdateLabeledDistributionMirror(mirrorHgramId.extract(), submetricId,
+                                      aLabel);
     }
-    return CounterMetric(submetricId);
+    return CounterMetric<CounterType::eBaseOrLabeled>(submetricId);
   }
 
-  CounterMetric EnumGet(E aLabel) const {
+  CounterMetric<CounterType::eBaseOrLabeled> EnumGet(E aLabel) const {
     auto submetricId =
         fog_labeled_counter_enum_get(mId, static_cast<uint16_t>(aLabel));
     auto mirrorId = ScalarIdForMetric(mId);
@@ -142,8 +146,13 @@ class Labeled<CounterMetric, E> {
       nsCString label;
       fog_labeled_enum_to_str(mId, static_cast<uint16_t>(aLabel), &label);
       UpdateLabeledMirror(mirrorId.extract(), submetricId, label);
+    } else if (auto mirrorHgramId = HistogramIdForMetric(mId)) {
+      nsCString label;
+      fog_labeled_enum_to_str(mId, static_cast<uint16_t>(aLabel), &label);
+      UpdateLabeledDistributionMirror(mirrorHgramId.extract(), submetricId,
+                                      label);
     }
-    return CounterMetric(submetricId);
+    return CounterMetric<CounterType::eBaseOrLabeled>(submetricId);
   }
 
  private:
@@ -333,22 +342,27 @@ class Labeled<BooleanMetric, DynamicLabel> {
 };
 
 template <>
-class Labeled<CounterMetric, DynamicLabel> {
+class Labeled<CounterMetric<CounterType::eBaseOrLabeled>, DynamicLabel> {
  public:
   constexpr explicit Labeled(uint32_t id) : mId(id) {}
 
-  CounterMetric Get(const nsACString& aLabel) const {
+  CounterMetric<CounterType::eBaseOrLabeled> Get(
+      const nsACString& aLabel) const {
     auto submetricId = fog_labeled_counter_get(mId, &aLabel);
     // If this labeled metric is mirrored, we need to map the submetric id back
     // to the label string and mirrored scalar so we can mirror its operations.
     auto mirrorId = ScalarIdForMetric(mId);
     if (mirrorId) {
       UpdateLabeledMirror(mirrorId.extract(), submetricId, aLabel);
+    } else if (auto mirrorHgramId = HistogramIdForMetric(mId)) {
+      UpdateLabeledDistributionMirror(mirrorHgramId.extract(), submetricId,
+                                      aLabel);
     }
-    return CounterMetric(submetricId);
+    return CounterMetric<CounterType::eBaseOrLabeled>(submetricId);
   }
 
-  CounterMetric EnumGet(DynamicLabel aLabel) const = delete;
+  CounterMetric<CounterType::eBaseOrLabeled> EnumGet(
+      DynamicLabel aLabel) const = delete;
 
  private:
   const uint32_t mId;
@@ -393,6 +407,17 @@ class Labeled<TimingDistributionMetric, DynamicLabel> {
   }
 
   TimingDistributionMetric EnumGet(DynamicLabel aLabel) const = delete;
+
+  TimingDistributionMetric MaybeTruncateAndGet(const nsACString& aLabel) const {
+    // bug 1959765 is for incorporating this behaviour into the SDK.
+    if (aLabel.Length() < 112) {
+      return Get(aLabel);
+    }
+    nsAutoCStringN<111> truncated;
+    truncated.Append(aLabel.BeginReading(), 108);
+    truncated += "...";
+    return Get(truncated);
+  }
 
  private:
   const uint32_t mId;

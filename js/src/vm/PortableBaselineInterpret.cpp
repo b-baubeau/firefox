@@ -50,6 +50,7 @@
 #include "vm/JitActivation.h"
 #include "vm/JSObject.h"
 #include "vm/JSScript.h"
+#include "vm/ObjectFuse.h"
 #include "vm/Opcodes.h"
 #include "vm/PlainObject.h"
 #include "vm/Shape.h"
@@ -593,6 +594,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
     DECLARE_CACHEOP_CASE(GuardNonDoubleType);
     DECLARE_CACHEOP_CASE(GuardShape);
     DECLARE_CACHEOP_CASE(GuardFuse);
+    DECLARE_CACHEOP_CASE(GuardObjectFuseProperty);
     DECLARE_CACHEOP_CASE(GuardProto);
     DECLARE_CACHEOP_CASE(GuardNullProto);
     DECLARE_CACHEOP_CASE(GuardClass);
@@ -702,7 +704,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
     DECLARE_CACHEOP_CASE(CompareInt32Result);
     DECLARE_CACHEOP_CASE(CompareNullUndefinedResult);
     DECLARE_CACHEOP_CASE(AssertPropertyLookup);
-    DECLARE_CACHEOP_CASE(GuardIsFixedLengthTypedArray);
+    DECLARE_CACHEOP_CASE(GuardIsNonResizableTypedArray);
     DECLARE_CACHEOP_CASE(GuardIndexIsNotDenseElement);
     DECLARE_CACHEOP_CASE(LoadFixedSlotTypedResult);
     DECLARE_CACHEOP_CASE(LoadDenseElementHoleResult);
@@ -721,8 +723,6 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
     DECLARE_CACHEOP_CASE(CallSubstringKernelResult);
     DECLARE_CACHEOP_CASE(StringReplaceStringResult);
     DECLARE_CACHEOP_CASE(StringSplitStringResult);
-    DECLARE_CACHEOP_CASE(RegExpPrototypeOptimizableResult);
-    DECLARE_CACHEOP_CASE(RegExpInstanceOptimizableResult);
     DECLARE_CACHEOP_CASE(GetFirstDollarIndexResult);
     DECLARE_CACHEOP_CASE(StringToAtom);
     DECLARE_CACHEOP_CASE(GuardTagNotEqual);
@@ -746,7 +746,6 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
     DECLARE_CACHEOP_CASE(ArrayBufferViewByteOffsetDoubleResult);
     DECLARE_CACHEOP_CASE(TypedArrayByteLengthInt32Result);
     DECLARE_CACHEOP_CASE(TypedArrayByteLengthDoubleResult);
-    DECLARE_CACHEOP_CASE(TypedArrayElementSizeResult);
     DECLARE_CACHEOP_CASE(NewStringIteratorResult);
     DECLARE_CACHEOP_CASE(NewRegExpStringIteratorResult);
     DECLARE_CACHEOP_CASE(ObjectCreateResult);
@@ -1162,6 +1161,30 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         DISPATCH_CACHEOP();
       }
 
+      CACHEOP_CASE(GuardObjectFuseProperty) {
+        auto args = cacheIRReader.argsForGuardObjectFuseProperty();
+#ifdef DEBUG
+        JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(args.objId.id()));
+        uintptr_t objFuseOwner =
+            stubInfo->getStubRawWord(cstub, args.objFuseOwnerOffset);
+        MOZ_ASSERT(uintptr_t(obj) == objFuseOwner);
+#endif
+        auto* objFuse = reinterpret_cast<ObjectFuse*>(
+            stubInfo->getStubRawWord(cstub, args.objFuseOffset));
+        uint32_t generation =
+            stubInfo->getStubRawInt32(cstub, args.expectedGenerationOffset);
+        uint32_t propIndex =
+            stubInfo->getStubRawInt32(cstub, args.propIndexOffset);
+        uint32_t propMask =
+            stubInfo->getStubRawInt32(cstub, args.propMaskOffset);
+        uint32_t propSlot =
+            ObjectFuse::propertySlotFromIndexAndMask(propIndex, propMask);
+        if (!objFuse->checkPropertyIsConstant(generation, propSlot)) {
+          FAIL_IC();
+        }
+        DISPATCH_CACHEOP();
+      }
+
       CACHEOP_CASE(GuardProto) {
         ObjOperandId objId = cacheIRReader.objOperandId();
         uint32_t protoOffset = cacheIRReader.stubOffset();
@@ -1190,54 +1213,24 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         JSObject* object = reinterpret_cast<JSObject*>(READ_REG(objId.id()));
         switch (kind) {
           case GuardClassKind::Array:
-            if (object->getClass() != &ArrayObject::class_) {
-              FAIL_IC();
-            }
-            break;
           case GuardClassKind::PlainObject:
-            if (object->getClass() != &PlainObject::class_) {
-              FAIL_IC();
-            }
-            break;
           case GuardClassKind::FixedLengthArrayBuffer:
-            if (object->getClass() != &FixedLengthArrayBufferObject::class_) {
-              FAIL_IC();
-            }
-            break;
+          case GuardClassKind::ImmutableArrayBuffer:
           case GuardClassKind::ResizableArrayBuffer:
-            if (object->getClass() != &ResizableArrayBufferObject::class_) {
-              FAIL_IC();
-            }
-            break;
           case GuardClassKind::FixedLengthSharedArrayBuffer:
-            if (object->getClass() !=
-                &FixedLengthSharedArrayBufferObject::class_) {
-              FAIL_IC();
-            }
-            break;
           case GuardClassKind::GrowableSharedArrayBuffer:
-            if (object->getClass() !=
-                &GrowableSharedArrayBufferObject::class_) {
-              FAIL_IC();
-            }
-            break;
           case GuardClassKind::FixedLengthDataView:
-            if (object->getClass() != &FixedLengthDataViewObject::class_) {
-              FAIL_IC();
-            }
-            break;
+          case GuardClassKind::ImmutableDataView:
           case GuardClassKind::ResizableDataView:
-            if (object->getClass() != &ResizableDataViewObject::class_) {
-              FAIL_IC();
-            }
-            break;
           case GuardClassKind::MappedArguments:
-            if (object->getClass() != &MappedArgumentsObject::class_) {
-              FAIL_IC();
-            }
-            break;
           case GuardClassKind::UnmappedArguments:
-            if (object->getClass() != &UnmappedArgumentsObject::class_) {
+          case GuardClassKind::Set:
+          case GuardClassKind::Map:
+          case GuardClassKind::BoundFunction:
+          case GuardClassKind::Date:
+          case GuardClassKind::WeakMap:
+          case GuardClassKind::WeakSet:
+            if (object->getClass() != jit::ClassFor(kind)) {
               FAIL_IC();
             }
             break;
@@ -1250,26 +1243,6 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
             break;
           case GuardClassKind::JSFunction:
             if (!object->is<JSFunction>()) {
-              FAIL_IC();
-            }
-            break;
-          case GuardClassKind::Set:
-            if (object->getClass() != &SetObject::class_) {
-              FAIL_IC();
-            }
-            break;
-          case GuardClassKind::Map:
-            if (object->getClass() != &MapObject::class_) {
-              FAIL_IC();
-            }
-            break;
-          case GuardClassKind::BoundFunction:
-            if (object->getClass() != &BoundFunctionObject::class_) {
-              FAIL_IC();
-            }
-            break;
-          case GuardClassKind::Date:
-            if (object->getClass() != &DateObject::class_) {
               FAIL_IC();
             }
             break;
@@ -1388,10 +1361,11 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         DISPATCH_CACHEOP();
       }
 
-      CACHEOP_CASE(GuardIsFixedLengthTypedArray) {
+      CACHEOP_CASE(GuardIsNonResizableTypedArray) {
         ObjOperandId objId = cacheIRReader.objOperandId();
         JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(objId.id()));
-        if (!IsFixedLengthTypedArrayClass(obj->getClass())) {
+        if (!IsFixedLengthTypedArrayClass(obj->getClass()) &&
+            !IsImmutableTypedArrayClass(obj->getClass())) {
           FAIL_IC();
         }
         DISPATCH_CACHEOP();
@@ -1443,12 +1417,10 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(GuardSpecificFunction) {
-        ObjOperandId funId = cacheIRReader.objOperandId();
-        uint32_t expectedOffset = cacheIRReader.stubOffset();
-        uint32_t nargsAndFlagsOffset = cacheIRReader.stubOffset();
-        (void)nargsAndFlagsOffset;  // Unused.
-        uintptr_t expected = stubInfo->getStubRawWord(cstub, expectedOffset);
-        if (expected != READ_REG(funId.id())) {
+        auto args = cacheIRReader.argsForGuardSpecificFunction();
+        uintptr_t expected =
+            stubInfo->getStubRawWord(cstub, args.expectedOffset);
+        if (expected != READ_REG(args.funId.id())) {
           FAIL_IC();
         }
         PREDICT_NEXT(LoadArgumentFixedSlot);
@@ -1456,13 +1428,10 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(GuardFunctionScript) {
-        ObjOperandId objId = cacheIRReader.objOperandId();
-        uint32_t expectedOffset = cacheIRReader.stubOffset();
-        uint32_t nargsAndFlagsOffset = cacheIRReader.stubOffset();
-        JSFunction* fun = reinterpret_cast<JSFunction*>(READ_REG(objId.id()));
+        auto args = cacheIRReader.argsForGuardFunctionScript();
+        auto* fun = reinterpret_cast<JSFunction*>(READ_REG(args.objId.id()));
         BaseScript* expected = reinterpret_cast<BaseScript*>(
-            stubInfo->getStubRawWord(cstub, expectedOffset));
-        (void)nargsAndFlagsOffset;
+            stubInfo->getStubRawWord(cstub, args.expectedOffset));
 
         if (!fun->hasBaseScript() || fun->baseScript() != expected) {
           FAIL_IC();
@@ -1591,8 +1560,9 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         uint32_t getterSetterOffset = cacheIRReader.stubOffset();
         JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(objId.id()));
         jsid id = jsid::fromRawBits(stubInfo->getStubRawWord(cstub, idOffset));
-        GetterSetter* getterSetter = reinterpret_cast<GetterSetter*>(
-            stubInfo->getStubRawWord(cstub, getterSetterOffset));
+        Value getterSetterVal = Value::fromRawBits(
+            stubInfo->getStubRawInt64(cstub, getterSetterOffset));
+        auto* getterSetter = getterSetterVal.toGCThing()->as<GetterSetter>();
         if (!ObjectHasGetterSetterPure(ctx.frameMgr.cxForLocalUseOnly(), obj,
                                        id, getterSetter)) {
           FAIL_IC();
@@ -1795,13 +1765,10 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(LoadProtoObject) {
-        ObjOperandId resultId = cacheIRReader.objOperandId();
-        BOUNDSCHECK(resultId);
-        uint32_t protoObjOffset = cacheIRReader.stubOffset();
-        ObjOperandId receiverObjId = cacheIRReader.objOperandId();
-        (void)receiverObjId;
-        intptr_t obj = stubInfo->getStubRawWord(cstub, protoObjOffset);
-        WRITE_REG(resultId.id(), obj, OBJECT);
+        auto args = cacheIRReader.argsForLoadProtoObject();
+        BOUNDSCHECK(args.resultId);
+        intptr_t obj = stubInfo->getStubRawWord(cstub, args.protoObjOffset);
+        WRITE_REG(args.resultId.id(), obj, OBJECT);
         PREDICT_NEXT(GuardShape);
         DISPATCH_CACHEOP();
       }
@@ -1920,19 +1887,17 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(MegamorphicSetElement) {
-        ObjOperandId objId = cacheIRReader.objOperandId();
-        ValOperandId idId = cacheIRReader.valOperandId();
-        ValOperandId rhsId = cacheIRReader.valOperandId();
-        bool strict = cacheIRReader.readBool();
-        JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(objId.id()));
-        Value id = READ_VALUE_REG(idId.id());
-        Value rhs = READ_VALUE_REG(rhsId.id());
+        auto args = cacheIRReader.argsForMegamorphicSetElement();
+        JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(args.objId.id()));
+        Value id = READ_VALUE_REG(args.idId.id());
+        Value rhs = READ_VALUE_REG(args.rhsId.id());
         {
           PUSH_IC_FRAME();
           ReservedRooted<JSObject*> obj0(&ctx.state.obj0, obj);
           ReservedRooted<Value> value0(&ctx.state.value0, id);
           ReservedRooted<Value> value1(&ctx.state.value1, rhs);
-          if (!SetElementMegamorphic<false>(cx, obj0, value0, value1, strict)) {
+          if (!SetElementMegamorphic<false>(cx, obj0, value0, value1,
+                                            args.strict)) {
             ctx.error = PBIResult::Error;
             return IC_ERROR_SENTINEL();
           }
@@ -1976,7 +1941,12 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         uint32_t offsetOffset = cacheIRReader.stubOffset();
         ValOperandId rhsId = cacheIRReader.valOperandId();
         uint32_t newShapeOffset = cacheIRReader.stubOffset();
+        bool preserveWrapper = cacheIRReader.readBool();
         JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(objId.id()));
+        if (preserveWrapper &&
+            !PreserveWrapper(ctx.frameMgr.cxForLocalUseOnly(), obj)) {
+          FAIL_IC();
+        }
         int32_t offset = stubInfo->getStubRawInt32(cstub, offsetOffset);
         Value rhs = READ_VALUE_REG(rhsId.id());
         Shape* newShape = reinterpret_cast<Shape*>(
@@ -1994,7 +1964,12 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         uint32_t offsetOffset = cacheIRReader.stubOffset();
         ValOperandId rhsId = cacheIRReader.valOperandId();
         uint32_t newShapeOffset = cacheIRReader.stubOffset();
+        bool preserveWrapper = cacheIRReader.readBool();
         JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(objId.id()));
+        if (preserveWrapper &&
+            !PreserveWrapper(ctx.frameMgr.cxForLocalUseOnly(), obj)) {
+          FAIL_IC();
+        }
         int32_t offset = stubInfo->getStubRawInt32(cstub, offsetOffset);
         Value rhs = READ_VALUE_REG(rhsId.id());
         Shape* newShape = reinterpret_cast<Shape*>(
@@ -2015,7 +1990,12 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         ValOperandId rhsId = cacheIRReader.valOperandId();
         uint32_t newShapeOffset = cacheIRReader.stubOffset();
         uint32_t numNewSlotsOffset = cacheIRReader.stubOffset();
+        bool preserveWrapper = cacheIRReader.readBool();
         JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(objId.id()));
+        if (preserveWrapper &&
+            !PreserveWrapper(ctx.frameMgr.cxForLocalUseOnly(), obj)) {
+          FAIL_IC();
+        }
         int32_t offset = stubInfo->getStubRawInt32(cstub, offsetOffset);
         Value rhs = READ_VALUE_REG(rhsId.id());
         Shape* newShape = reinterpret_cast<Shape*>(
@@ -2044,6 +2024,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         ObjOperandId objId = cacheIRReader.objOperandId();
         Int32OperandId indexId = cacheIRReader.int32OperandId();
         ValOperandId rhsId = cacheIRReader.valOperandId();
+        bool expectPackedElements = cacheIRReader.readBool();
         NativeObject* nobj =
             reinterpret_cast<NativeObject*>(READ_REG(objId.id()));
         ObjectElements* elems = nobj->getElementsHeader();
@@ -2051,8 +2032,11 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         if (index < 0 || uint32_t(index) >= nobj->getDenseInitializedLength()) {
           FAIL_IC();
         }
+        if (expectPackedElements && !elems->isPacked()) {
+          FAIL_IC();
+        }
         HeapSlot* slot = &elems->elements()[index];
-        if (slot->get().isMagic()) {
+        if (!expectPackedElements && slot->get().isMagic()) {
           FAIL_IC();
         }
         Value val = READ_VALUE_REG(rhsId.id());
@@ -2093,7 +2077,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
             ArrayObject* aobj = &nobj->as<ArrayObject>();
             uint32_t len = aobj->length();
             if (len <= index) {
-              aobj->setLength(len + 1);
+              aobj->setLength(ctx.frameMgr.cxForLocalUseOnly(), len + 1);
             }
           }
 
@@ -2120,7 +2104,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
           }
         }
         aobj->setDenseInitializedLength(initLength + 1);
-        aobj->setLength(initLength + 1);
+        aobj->setLengthToInitializedLength();
         aobj->initDenseElement(initLength, rhs);
         retValue = Int32Value(initLength + 1).asRawBits();
         PREDICT_RETURN();
@@ -2149,26 +2133,20 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(StoreTypedArrayElement) {
-        ObjOperandId objId = cacheIRReader.objOperandId();
-        Scalar::Type elementType = cacheIRReader.scalarType();
-        IntPtrOperandId indexId = cacheIRReader.intPtrOperandId();
-        uint32_t rhsId = cacheIRReader.rawOperandId();
-        bool handleOOB = cacheIRReader.readBool();
-        ArrayBufferViewKind kind = cacheIRReader.arrayBufferViewKind();
-        (void)kind;
-        JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(objId.id()));
-        uintptr_t index = uintptr_t(READ_REG(indexId.id()));
-        uint64_t rhs = READ_REG(rhsId);
+        auto args = cacheIRReader.argsForStoreTypedArrayElement();
+        JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(args.objId.id()));
+        uintptr_t index = uintptr_t(READ_REG(args.indexId.id()));
+        uint64_t rhs = READ_REG(args.rhsId);
         if (obj->as<TypedArrayObject>().length().isNothing()) {
           FAIL_IC();
         }
         if (index >= obj->as<TypedArrayObject>().length().value()) {
-          if (!handleOOB) {
+          if (!args.handleOOB) {
             FAIL_IC();
           }
         } else {
           Value v;
-          switch (elementType) {
+          switch (args.elementType) {
             case Scalar::Int8:
             case Scalar::Uint8:
             case Scalar::Int16:
@@ -2204,7 +2182,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
                                              &obj->as<TypedArrayObject>());
           FakeRooted<Value> value0(nullptr, v);
           ObjectOpResult result;
-          MOZ_ASSERT(elementType == obj0->type());
+          MOZ_ASSERT(args.elementType == obj0->type());
           MOZ_ALWAYS_TRUE(SetTypedArrayElement(ctx.frameMgr.cxForLocalUseOnly(),
                                                obj0, index, value0, result));
           MOZ_ALWAYS_TRUE(result.ok());
@@ -2213,12 +2191,9 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(LoadTypedArrayElementExistsResult) {
-        ObjOperandId objId = cacheIRReader.objOperandId();
-        IntPtrOperandId indexId = cacheIRReader.intPtrOperandId();
-        ArrayBufferViewKind kind = cacheIRReader.arrayBufferViewKind();
-        (void)kind;
-        JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(objId.id()));
-        uintptr_t index = uintptr_t(READ_REG(indexId.id()));
+        auto args = cacheIRReader.argsForLoadTypedArrayElementExistsResult();
+        JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(args.objId.id()));
+        uintptr_t index = uintptr_t(READ_REG(args.indexId.id()));
         if (obj->as<TypedArrayObject>().length().isNothing()) {
           FAIL_IC();
         }
@@ -2229,17 +2204,9 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(LoadTypedArrayElementResult) {
-        ObjOperandId objId = cacheIRReader.objOperandId();
-        IntPtrOperandId indexId = cacheIRReader.intPtrOperandId();
-        Scalar::Type elementType = cacheIRReader.scalarType();
-        bool handleOOB = cacheIRReader.readBool();
-        bool forceDoubleForUint32 = cacheIRReader.readBool();
-        ArrayBufferViewKind kind = cacheIRReader.arrayBufferViewKind();
-        (void)kind;
-        (void)elementType;
-        (void)handleOOB;
-        JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(objId.id()));
-        uintptr_t index = uintptr_t(READ_REG(indexId.id()));
+        auto args = cacheIRReader.argsForLoadTypedArrayElementResult();
+        JSObject* obj = reinterpret_cast<JSObject*>(READ_REG(args.objId.id()));
+        uintptr_t index = uintptr_t(READ_REG(args.indexId.id()));
         if (obj->as<TypedArrayObject>().length().isNothing()) {
           FAIL_IC();
         }
@@ -2250,7 +2217,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         if (!obj->as<TypedArrayObject>().getElementPure(index, &v)) {
           FAIL_IC();
         }
-        if (forceDoubleForUint32) {
+        if (args.forceDoubleForUint32) {
           if (v.isInt32()) {
             v.setNumber(v.toInt32());
           }
@@ -2468,7 +2435,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       CACHEOP_CASE_FALLTHROUGH(CallScriptedSetter) {
         bool isSetter = cacheop == CacheOp::CallScriptedSetter;
         ObjOperandId receiverId = cacheIRReader.objOperandId();
-        uint32_t getterSetterOffset = cacheIRReader.stubOffset();
+        ObjOperandId calleeId = cacheIRReader.objOperandId();
         ValOperandId rhsId =
             isSetter ? cacheIRReader.valOperandId() : ValOperandId();
         bool sameRealm = cacheIRReader.readBool();
@@ -2478,8 +2445,8 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         Value receiver = isSetter ? ObjectValue(*reinterpret_cast<JSObject*>(
                                         READ_REG(receiverId.id())))
                                   : READ_VALUE_REG(receiverId.id());
-        JSFunction* callee = reinterpret_cast<JSFunction*>(
-            stubInfo->getStubRawWord(cstub, getterSetterOffset));
+        JSFunction* callee =
+            reinterpret_cast<JSFunction*>(READ_REG(calleeId.id()));
         Value rhs = isSetter ? READ_VALUE_REG(rhsId.id()) : UndefinedValue();
 
         if (!sameRealm) {
@@ -2643,10 +2610,9 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(MetaScriptedThisShape) {
-        uint32_t thisShapeOffset = cacheIRReader.stubOffset();
         // This op is only metadata for the Warp Transpiler and should be
         // ignored.
-        (void)thisShapeOffset;
+        cacheIRReader.argsForMetaScriptedThisShape();
         PREDICT_NEXT(CallScriptedFunction);
         DISPATCH_CACHEOP();
       }
@@ -2688,6 +2654,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       CACHEOP_CASE(LoadDenseElementResult) {
         ObjOperandId objId = cacheIRReader.objOperandId();
         Int32OperandId indexId = cacheIRReader.int32OperandId();
+        bool expectPackedElements = cacheIRReader.readBool();
         NativeObject* nobj =
             reinterpret_cast<NativeObject*>(READ_REG(objId.id()));
         ObjectElements* elems = nobj->getElementsHeader();
@@ -2695,9 +2662,12 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         if (index < 0 || uint32_t(index) >= nobj->getDenseInitializedLength()) {
           FAIL_IC();
         }
+        if (expectPackedElements && !elems->isPacked()) {
+          FAIL_IC();
+        }
         HeapSlot* slot = &elems->elements()[index];
         Value val = slot->get();
-        if (val.isMagic()) {
+        if (!expectPackedElements && val.isMagic()) {
           FAIL_IC();
         }
         retValue = val.asRawBits();
@@ -3590,13 +3560,10 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(CompareObjectResult) {
-        JSOp op = cacheIRReader.jsop();
-        ObjOperandId lhsId = cacheIRReader.objOperandId();
-        ObjOperandId rhsId = cacheIRReader.objOperandId();
-        (void)op;
-        JSObject* lhs = reinterpret_cast<JSObject*>(READ_REG(lhsId.id()));
-        JSObject* rhs = reinterpret_cast<JSObject*>(READ_REG(rhsId.id()));
-        switch (op) {
+        auto args = cacheIRReader.argsForCompareObjectResult();
+        auto* lhs = reinterpret_cast<JSObject*>(READ_REG(args.lhsId.id()));
+        auto* rhs = reinterpret_cast<JSObject*>(READ_REG(args.rhsId.id()));
+        switch (args.op) {
           case JSOp::Eq:
           case JSOp::StrictEq:
             retValue = BooleanValue(lhs == rhs).asRawBits();
@@ -3613,13 +3580,10 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(CompareSymbolResult) {
-        JSOp op = cacheIRReader.jsop();
-        SymbolOperandId lhsId = cacheIRReader.symbolOperandId();
-        SymbolOperandId rhsId = cacheIRReader.symbolOperandId();
-        (void)op;
-        JS::Symbol* lhs = reinterpret_cast<JS::Symbol*>(READ_REG(lhsId.id()));
-        JS::Symbol* rhs = reinterpret_cast<JS::Symbol*>(READ_REG(rhsId.id()));
-        switch (op) {
+        auto args = cacheIRReader.argsForCompareSymbolResult();
+        auto* lhs = reinterpret_cast<JS::Symbol*>(READ_REG(args.lhsId.id()));
+        auto* rhs = reinterpret_cast<JS::Symbol*>(READ_REG(args.rhsId.id()));
+        switch (args.op) {
           case JSOp::Eq:
           case JSOp::StrictEq:
             retValue = BooleanValue(lhs == rhs).asRawBits();
@@ -3636,13 +3600,8 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(AssertPropertyLookup) {
-        ObjOperandId objId = cacheIRReader.objOperandId();
-        uint32_t idOffset = cacheIRReader.stubOffset();
-        uint32_t slotOffset = cacheIRReader.stubOffset();
         // Debug-only assertion; we can ignore.
-        (void)objId;
-        (void)idOffset;
-        (void)slotOffset;
+        cacheIRReader.argsForAssertPropertyLookup();
         DISPATCH_CACHEOP();
       }
 
@@ -3899,15 +3858,12 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(NumberMinMax) {
-        bool isMax = cacheIRReader.readBool();
-        NumberOperandId firstId = cacheIRReader.numberOperandId();
-        NumberOperandId secondId = cacheIRReader.numberOperandId();
-        NumberOperandId resultId = cacheIRReader.numberOperandId();
-        BOUNDSCHECK(resultId);
-        double first = READ_VALUE_REG(firstId.id()).toNumber();
-        double second = READ_VALUE_REG(secondId.id()).toNumber();
-        double result = DoubleMinMax(isMax, first, second);
-        WRITE_VALUE_REG(resultId.id(), DoubleValue(result));
+        auto args = cacheIRReader.argsForNumberMinMax();
+        BOUNDSCHECK(args.resultId);
+        double first = READ_VALUE_REG(args.firstId.id()).toNumber();
+        double second = READ_VALUE_REG(args.secondId.id()).toNumber();
+        double result = DoubleMinMax(args.isMax, first, second);
+        WRITE_VALUE_REG(args.resultId.id(), DoubleValue(result));
         DISPATCH_CACHEOP();
       }
 
@@ -4036,12 +3992,9 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(GuardNumberToIntPtrIndex) {
-        NumberOperandId inputId = cacheIRReader.numberOperandId();
-        bool supportOOB = cacheIRReader.readBool();
-        (void)supportOOB;
-        IntPtrOperandId resultId = cacheIRReader.intPtrOperandId();
-        BOUNDSCHECK(resultId);
-        double input = READ_VALUE_REG(inputId.id()).toNumber();
+        auto args = cacheIRReader.argsForGuardNumberToIntPtrIndex();
+        BOUNDSCHECK(args.resultId);
+        double input = READ_VALUE_REG(args.inputId.id()).toNumber();
         // For simplicity, support only uint32 range for now. This
         // covers 32-bit and 64-bit systems.
         if (input < 0.0 || input >= (uint64_t(1) << 32)) {
@@ -4053,7 +4006,7 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         if (static_cast<double>(result) != input) {
           FAIL_IC();
         }
-        WRITE_REG(resultId.id(), uint64_t(result), OBJECT);
+        WRITE_REG(args.resultId.id(), uint64_t(result), OBJECT);
         DISPATCH_CACHEOP();
       }
 
@@ -4100,8 +4053,8 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
           HeapSlot* slot = &elements->elements()[len - 1];
           retValue = slot->get().asRawBits();
           len--;
-          aobj->setLength(len);
           aobj->setDenseInitializedLength(len);
+          aobj->setLengthToInitializedLength();
         }
         PREDICT_RETURN();
         DISPATCH_CACHEOP();
@@ -4263,22 +4216,16 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
       }
 
       CACHEOP_CASE(NewPlainObjectResult) {
-        uint32_t numFixedSlots = cacheIRReader.uint32Immediate();
-        uint32_t numDynamicSlots = cacheIRReader.uint32Immediate();
-        gc::AllocKind allocKind = cacheIRReader.allocKind();
-        uint32_t shapeOffset = cacheIRReader.stubOffset();
-        uint32_t siteOffset = cacheIRReader.stubOffset();
-        (void)numFixedSlots;
-        (void)numDynamicSlots;
+        auto args = cacheIRReader.argsForNewPlainObjectResult();
         SharedShape* shape = reinterpret_cast<SharedShape*>(
-            stubInfo->getStubRawWord(cstub, shapeOffset));
+            stubInfo->getStubRawWord(cstub, args.shapeOffset));
         gc::AllocSite* site = reinterpret_cast<gc::AllocSite*>(
-            stubInfo->getStubRawWord(cstub, siteOffset));
+            stubInfo->getStubRawWord(cstub, args.siteOffset));
         {
           PUSH_IC_FRAME();
           Rooted<SharedShape*> rootedShape(cx, shape);
-          auto* result =
-              NewPlainObjectBaselineFallback(cx, rootedShape, allocKind, site);
+          auto* result = NewPlainObjectBaselineFallback(cx, rootedShape,
+                                                        args.allocKind, site);
           if (!result) {
             ctx.error = PBIResult::Error;
             return IC_ERROR_SENTINEL();
@@ -4297,9 +4244,9 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         gc::AllocSite* site = reinterpret_cast<gc::AllocSite*>(
             stubInfo->getStubRawWord(cstub, siteOffset));
         gc::AllocKind allocKind = GuessArrayGCKind(arrayLength);
-        MOZ_ASSERT(
-            CanChangeToBackgroundAllocKind(allocKind, &ArrayObject::class_));
-        allocKind = ForegroundToBackgroundAllocKind(allocKind);
+        MOZ_ASSERT(gc::GetObjectFinalizeKind(&ArrayObject::class_) ==
+                   gc::FinalizeKind::None);
+        MOZ_ASSERT(!IsFinalizedKind(allocKind));
         {
           PUSH_IC_FRAME();
           auto* result =
@@ -5007,15 +4954,6 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         DISPATCH_CACHEOP();
       }
 
-      CACHEOP_CASE(TypedArrayElementSizeResult) {
-        ObjOperandId objId = cacheIRReader.objOperandId();
-        TypedArrayObject* tao =
-            reinterpret_cast<TypedArrayObject*>(READ_REG(objId.id()));
-        retValue = Int32Value(int32_t(tao->bytesPerElement())).asRawBits();
-        PREDICT_RETURN();
-        DISPATCH_CACHEOP();
-      }
-
       CACHEOP_CASE(MegamorphicStoreSlot) {
         ObjOperandId objId = cacheIRReader.objOperandId();
         uint32_t nameOffset = cacheIRReader.stubOffset();
@@ -5411,29 +5349,6 @@ uint64_t ICInterpretOps(uint64_t arg0, uint64_t arg1, ICStub* stub,
         DISPATCH_CACHEOP();
       }
 
-      CACHEOP_CASE(RegExpPrototypeOptimizableResult) {
-        ObjOperandId protoId = cacheIRReader.objOperandId();
-        JSObject* proto = reinterpret_cast<JSObject*>(READ_REG(protoId.id()));
-        retValue = BooleanValue(RegExpPrototypeOptimizableRaw(
-                                    ctx.frameMgr.cxForLocalUseOnly(), proto))
-                       .asRawBits();
-        PREDICT_RETURN();
-        DISPATCH_CACHEOP();
-      }
-
-      CACHEOP_CASE(RegExpInstanceOptimizableResult) {
-        ObjOperandId regexpId = cacheIRReader.objOperandId();
-        ObjOperandId protoId = cacheIRReader.objOperandId();
-        JSObject* regexp = reinterpret_cast<JSObject*>(READ_REG(regexpId.id()));
-        JSObject* proto = reinterpret_cast<JSObject*>(READ_REG(protoId.id()));
-        retValue =
-            BooleanValue(RegExpInstanceOptimizableRaw(
-                             ctx.frameMgr.cxForLocalUseOnly(), regexp, proto))
-                .asRawBits();
-        PREDICT_RETURN();
-        DISPATCH_CACHEOP();
-      }
-
       CACHEOP_CASE(NewRegExpStringIteratorResult) {
         uint32_t templateObjectOffset = cacheIRReader.stubOffset();
         (void)templateObjectOffset;
@@ -5716,6 +5631,13 @@ DEFINE_IC(GetElemSuper, 3, {
   PUSH_FALLBACK_IC_FRAME();
   if (!DoGetElemSuperFallback(cx, ctx.frame, fallback, value1, value2, value0,
                               &ctx.state.res)) {
+    goto error;
+  }
+});
+
+DEFINE_IC(GetImport, 0, {
+  PUSH_FALLBACK_IC_FRAME();
+  if (!DoGetImportFallback(cx, ctx.frame, fallback, &ctx.state.res)) {
     goto error;
   }
 });
@@ -7039,6 +6961,18 @@ PBIResult PortableBaselineInterpret(
         IC_ZERO_ARG(2);
         INVOKE_IC_AND_PUSH(Compare, false);
         END_OP(Eq);
+      }
+
+      CASE(StrictConstantNe)
+      CASE(StrictConstantEq) {
+        JSOp op = JSOp(*pc);
+        uint16_t operand = GET_UINT16(pc);
+        {
+          bool result = js::ConstantStrictEqual(VIRTPOP().asValue(), operand);
+          VIRTPUSH(StackVal(
+              BooleanValue(op == JSOp::StrictConstantEq ? result : !result)));
+        }
+        END_OP(StrictConstantEq);
       }
 
       CASE(Instanceof) {
@@ -8720,19 +8654,10 @@ PBIResult PortableBaselineInterpret(
       }
 
       CASE(GetImport) {
-        {
-          ReservedRooted<JSObject*> obj0(&state.obj0,
-                                         frame->environmentChain());
-          ReservedRooted<Value> value0(&state.value0);
-          ReservedRooted<JSScript*> script0(&state.script0, frame->script());
-          {
-            PUSH_EXIT_FRAME();
-            if (!GetImportOperation(cx, obj0, script0, pc, &value0)) {
-              GOTO_ERROR();
-            }
-          }
-          VIRTPUSH(StackVal(value0));
-        }
+        IC_ZERO_ARG(0);
+        IC_ZERO_ARG(1);
+        IC_ZERO_ARG(2);
+        INVOKE_IC_AND_PUSH(GetImport, false);
         END_OP(GetImport);
       }
 

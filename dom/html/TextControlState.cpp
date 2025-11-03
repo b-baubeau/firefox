@@ -5,56 +5,55 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "TextControlState.h"
+
 #include "mozilla/Attributes.h"
+#include "mozilla/AutoRestore.h"
 #include "mozilla/CaretAssociationHint.h"
+#include "mozilla/ErrorResult.h"
+#include "mozilla/EventListenerManager.h"
 #include "mozilla/IMEContentObserver.h"
 #include "mozilla/IMEStateManager.h"
-#include "mozilla/TextComposition.h"
-#include "mozilla/TextInputListener.h"
-
-#include "nsCOMPtr.h"
-#include "nsView.h"
-#include "nsCaret.h"
-#include "nsFocusManager.h"
-#include "nsContentCreatorFunctions.h"
-#include "nsTextControlFrame.h"
-#include "nsIControllers.h"
-#include "nsIControllerContext.h"
-#include "nsAttrValue.h"
-#include "nsAttrValueInlines.h"
-#include "nsGenericHTMLElement.h"
-#include "nsIDOMEventListener.h"
-#include "nsIWidget.h"
-#include "nsIDocumentEncoder.h"
-#include "nsPIDOMWindow.h"
-#include "nsServiceManagerUtils.h"
-#include "mozilla/dom/Selection.h"
-#include "mozilla/EventListenerManager.h"
-#include "nsContentUtils.h"
-#include "mozilla/Preferences.h"
-#include "nsTextNode.h"
-#include "nsIController.h"
-#include "mozilla/AutoRestore.h"
 #include "mozilla/InputEventOptions.h"
+#include "mozilla/KeyEventHandler.h"
 #include "mozilla/Maybe.h"
 #include "mozilla/NativeKeyBindingsType.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/ScrollContainerFrame.h"
-#include "mozilla/TextEvents.h"
-#include "mozilla/dom/Event.h"
-#include "mozilla/dom/ScriptSettings.h"
-#include "mozilla/dom/HTMLInputElement.h"
-#include "mozilla/dom/HTMLTextAreaElement.h"
-#include "mozilla/dom/Text.h"
+#include "mozilla/ScrollTypes.h"
+#include "mozilla/ShortcutKeys.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPrefs_ui.h"
-#include "nsFrameSelection.h"
-#include "mozilla/ErrorResult.h"
-#include "mozilla/Telemetry.h"
-#include "mozilla/ShortcutKeys.h"
-#include "mozilla/KeyEventHandler.h"
+#include "mozilla/TextComposition.h"
+#include "mozilla/TextEvents.h"
+#include "mozilla/TextInputListener.h"
+#include "mozilla/dom/Event.h"
+#include "mozilla/dom/HTMLInputElement.h"
+#include "mozilla/dom/HTMLTextAreaElement.h"
 #include "mozilla/dom/KeyboardEvent.h"
-#include "mozilla/ScrollTypes.h"
+#include "mozilla/dom/ScriptSettings.h"
+#include "mozilla/dom/Selection.h"
+#include "mozilla/dom/Text.h"
+#include "nsAttrValue.h"
+#include "nsAttrValueInlines.h"
+#include "nsBaseCommandController.h"
+#include "nsCOMPtr.h"
+#include "nsCaret.h"
+#include "nsContentCreatorFunctions.h"
+#include "nsContentUtils.h"
+#include "nsFocusManager.h"
+#include "nsFrameSelection.h"
+#include "nsGenericHTMLElement.h"
+#include "nsIController.h"
+#include "nsIControllers.h"
+#include "nsIDOMEventListener.h"
+#include "nsIDocumentEncoder.h"
+#include "nsIWidget.h"
+#include "nsPIDOMWindow.h"
+#include "nsServiceManagerUtils.h"
+#include "nsTextControlFrame.h"
+#include "nsTextNode.h"
+#include "nsView.h"
 
 namespace mozilla {
 
@@ -339,10 +338,13 @@ class TextInputSelectionController final : public nsSupportsWeakReference,
   NS_DECL_CYCLE_COLLECTION_CLASS_AMBIGUOUS(TextInputSelectionController,
                                            nsISelectionController)
 
-  TextInputSelectionController(PresShell* aPresShell, nsIContent* aLimiter);
+  TextInputSelectionController(PresShell* aPresShell,
+                               Element& aEditorRootAnonymousDiv);
 
   void SetScrollContainerFrame(ScrollContainerFrame* aScrollContainerFrame);
-  nsFrameSelection* GetConstFrameSelection() { return mFrameSelection; }
+  nsFrameSelection* GetIndependentFrameSelection() const {
+    return mFrameSelection;
+  }
   // Will return null if !mFrameSelection.
   Selection* GetSelection(SelectionType aSelectionType);
 
@@ -354,9 +356,9 @@ class TextInputSelectionController final : public nsSupportsWeakReference,
   NS_IMETHOD GetSelectionFromScript(RawSelectionType aRawSelectionType,
                                     Selection** aSelection) override;
   Selection* GetSelection(RawSelectionType aRawSelectionType) override;
-  NS_IMETHOD ScrollSelectionIntoView(RawSelectionType aRawSelectionType,
-                                     SelectionRegion aRegion,
-                                     ControllerScrollFlags aFlags) override;
+  MOZ_CAN_RUN_SCRIPT NS_IMETHOD ScrollSelectionIntoView(
+      RawSelectionType aRawSelectionType, SelectionRegion aRegion,
+      ControllerScrollFlags aFlags) override;
   NS_IMETHOD RepaintSelection(RawSelectionType aRawSelectionType) override;
   nsresult RepaintSelection(nsPresContext* aPresContext,
                             SelectionType aSelectionType);
@@ -365,15 +367,16 @@ class TextInputSelectionController final : public nsSupportsWeakReference,
   NS_IMETHOD GetCaretEnabled(bool* _retval) override;
   NS_IMETHOD GetCaretVisible(bool* _retval) override;
   NS_IMETHOD SetCaretVisibilityDuringSelection(bool aVisibility) override;
-  NS_IMETHOD PhysicalMove(int16_t aDirection, int16_t aAmount,
-                          bool aExtend) override;
-  NS_IMETHOD CharacterMove(bool aForward, bool aExtend) override;
-  NS_IMETHOD WordMove(bool aForward, bool aExtend) override;
-  MOZ_CAN_RUN_SCRIPT_BOUNDARY NS_IMETHOD LineMove(bool aForward,
-                                                  bool aExtend) override;
-  NS_IMETHOD IntraLineMove(bool aForward, bool aExtend) override;
-  MOZ_CAN_RUN_SCRIPT
-  NS_IMETHOD PageMove(bool aForward, bool aExtend) override;
+  MOZ_CAN_RUN_SCRIPT NS_IMETHOD PhysicalMove(int16_t aDirection,
+                                             int16_t aAmount,
+                                             bool aExtend) override;
+  MOZ_CAN_RUN_SCRIPT NS_IMETHOD CharacterMove(bool aForward,
+                                              bool aExtend) override;
+  MOZ_CAN_RUN_SCRIPT NS_IMETHOD WordMove(bool aForward, bool aExtend) override;
+  MOZ_CAN_RUN_SCRIPT NS_IMETHOD LineMove(bool aForward, bool aExtend) override;
+  MOZ_CAN_RUN_SCRIPT NS_IMETHOD IntraLineMove(bool aForward,
+                                              bool aExtend) override;
+  MOZ_CAN_RUN_SCRIPT NS_IMETHOD PageMove(bool aForward, bool aExtend) override;
   NS_IMETHOD CompleteScroll(bool aForward) override;
   MOZ_CAN_RUN_SCRIPT NS_IMETHOD CompleteMove(bool aForward,
                                              bool aExtend) override;
@@ -401,12 +404,12 @@ NS_INTERFACE_MAP_END
 NS_IMPL_CYCLE_COLLECTION_WEAK(TextInputSelectionController, mFrameSelection)
 
 TextInputSelectionController::TextInputSelectionController(
-    PresShell* aPresShell, nsIContent* aLimiter) {
+    PresShell* aPresShell, Element& aEditorRootAnonymousDiv) {
   if (aPresShell) {
-    bool accessibleCaretEnabled =
-        PresShell::AccessibleCaretEnabled(aLimiter->OwnerDoc()->GetDocShell());
-    mFrameSelection =
-        new nsFrameSelection(aPresShell, aLimiter, accessibleCaretEnabled);
+    const bool accessibleCaretEnabled = PresShell::AccessibleCaretEnabled(
+        aEditorRootAnonymousDiv.OwnerDoc()->GetDocShell());
+    mFrameSelection = new nsFrameSelection(aPresShell, accessibleCaretEnabled,
+                                           &aEditorRootAnonymousDiv);
     mPresShellWeak = do_GetWeakReference(aPresShell);
   }
 }
@@ -689,13 +692,14 @@ TextInputSelectionController::CompleteMove(bool aForward, bool aExtend) {
   RefPtr<nsFrameSelection> frameSelection = mFrameSelection;
 
   // grab the parent / root DIV for this text widget
-  nsIContent* parentDIV = frameSelection->GetLimiter();
+  Element* const parentDIV =
+      frameSelection->GetIndependentSelectionRootElement();
   if (!parentDIV) {
     return NS_ERROR_UNEXPECTED;
   }
 
   // make the caret be either at the very beginning (0) or the very end
-  int32_t offset = 0;
+  uint32_t offset = 0;
   CaretAssociationHint hint = CaretAssociationHint::Before;
   if (aForward) {
     offset = parentDIV->GetChildCount();
@@ -703,7 +707,7 @@ TextInputSelectionController::CompleteMove(bool aForward, bool aExtend) {
     // Prevent the caret from being placed after the last
     // BR node in the content tree!
 
-    if (offset > 0) {
+    if (offset) {
       nsIContent* child = parentDIV->GetLastChild();
 
       if (child->IsHTMLElement(nsGkAtoms::br)) {
@@ -713,7 +717,7 @@ TextInputSelectionController::CompleteMove(bool aForward, bool aExtend) {
     }
   }
 
-  const RefPtr<nsIContent> pinnedParentDIV{parentDIV};
+  const OwningNonNull<Element> pinnedParentDIV(*parentDIV);
   const nsFrameSelection::FocusMode focusMode =
       aExtend ? nsFrameSelection::FocusMode::kExtendSelection
               : nsFrameSelection::FocusMode::kCollapseToNewPoint;
@@ -759,7 +763,13 @@ TextInputSelectionController::ScrollCharacter(bool aRight) {
 void TextInputSelectionController::SelectionWillTakeFocus() {
   if (mFrameSelection) {
     if (PresShell* shell = mFrameSelection->GetPresShell()) {
-      shell->FrameSelectionWillTakeFocus(*mFrameSelection);
+      // text input selection always considers to move the
+      // selection.
+      shell->FrameSelectionWillTakeFocus(
+          *mFrameSelection,
+          StaticPrefs::dom_selection_mimic_chrome_tostring_enabled()
+              ? PresShell::CanMoveLastSelectionForToString::Yes
+              : PresShell::CanMoveLastSelectionForToString::No);
     }
   }
 }
@@ -1525,8 +1535,8 @@ void TextControlState::Traverse(nsCycleCollectionTraversalCallback& cb) {
   NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mTextEditor)
 }
 
-nsFrameSelection* TextControlState::GetConstFrameSelection() {
-  return mSelCon ? mSelCon->GetConstFrameSelection() : nullptr;
+nsFrameSelection* TextControlState::GetIndependentFrameSelection() const {
+  return mSelCon ? mSelCon->GetIndependentFrameSelection() : nullptr;
 }
 
 TextEditor* TextControlState::GetTextEditor() {
@@ -1539,7 +1549,7 @@ TextEditor* TextControlState::GetTextEditor() {
   return mTextEditor;
 }
 
-TextEditor* TextControlState::GetTextEditorWithoutCreation() const {
+TextEditor* TextControlState::GetExtantTextEditor() const {
   return mTextEditor;
 }
 
@@ -1608,14 +1618,14 @@ nsresult TextControlState::BindToFrame(nsTextControlFrame* aFrame) {
 
   mBoundFrame = aFrame;
 
-  Element* rootNode = aFrame->GetRootNode();
-  MOZ_ASSERT(rootNode);
+  MOZ_ASSERT(aFrame->GetRootNode());
+  Element& editorRootAnonymousDiv = *aFrame->GetRootNode();
 
   PresShell* presShell = aFrame->PresContext()->GetPresShell();
   MOZ_ASSERT(presShell);
 
   // Create a SelectionController
-  mSelCon = new TextInputSelectionController(presShell, rootNode);
+  mSelCon = new TextInputSelectionController(presShell, editorRootAnonymousDiv);
   MOZ_ASSERT(!mTextListener, "Should not overwrite the object");
   mTextListener = new TextInputListener(mTextCtrlElement);
 
@@ -1645,9 +1655,11 @@ nsresult TextControlState::BindToFrame(nsTextControlFrame* aFrame) {
 
     // Set the correct direction on the newly created root node
     if (mTextEditor->IsRightToLeft()) {
-      rootNode->SetAttr(kNameSpaceID_None, nsGkAtoms::dir, u"rtl"_ns, false);
+      editorRootAnonymousDiv.SetAttr(kNameSpaceID_None, nsGkAtoms::dir,
+                                     u"rtl"_ns, false);
     } else if (mTextEditor->IsLeftToRight()) {
-      rootNode->SetAttr(kNameSpaceID_None, nsGkAtoms::dir, u"ltr"_ns, false);
+      editorRootAnonymousDiv.SetAttr(kNameSpaceID_None, nsGkAtoms::dir,
+                                     u"ltr"_ns, false);
     } else {
       // otherwise, inherit the content node's direction
     }
@@ -1688,7 +1700,7 @@ nsresult TextControlState::PrepareEditor(const nsAString* aValue) {
     return NS_OK;
   }
 
-  AutoHideSelectionChanges hideSelectionChanges(GetConstFrameSelection());
+  AutoHideSelectionChanges hideSelectionChanges(GetIndependentFrameSelection());
 
   if (mHandlingState) {
     // Don't attempt to initialize recursively!
@@ -1851,11 +1863,10 @@ nsresult TextControlState::PrepareEditor(const nsAString* aValue) {
         nsCOMPtr<nsIController> controller;
         rv = controllers->GetControllerAt(i, getter_AddRefs(controller));
         if (NS_SUCCEEDED(rv) && controller) {
-          nsCOMPtr<nsIControllerContext> editController =
+          nsCOMPtr<nsBaseCommandController> baseController =
               do_QueryInterface(controller);
-          if (editController) {
-            editController->SetCommandContext(
-                static_cast<nsIEditor*>(newTextEditor));
+          if (baseController) {
+            baseController->SetContext(newTextEditor);
             found = true;
           }
         }
@@ -2290,7 +2301,9 @@ void TextControlState::SetRangeText(const nsAString& aReplacement,
   Selection* selection =
       mSelCon ? mSelCon->GetSelection(SelectionType::eNormal) : nullptr;
   SelectionBatcher selectionBatcher(
-      selection, __FUNCTION__,
+      // `selection` will be grabbed by selectionBatcher itself.  Thus, we don't
+      // need to grab it by ourselves.
+      MOZ_KnownLive(selection), __FUNCTION__,
       nsISelectionListener::JS_REASON);  // no-op if nullptr
 
   MOZ_ASSERT(aStart <= aEnd);
@@ -2406,17 +2419,19 @@ void TextControlState::UnbindFromFrame(nsTextControlFrame* aFrame) {
   // Destroy our editor
   DestroyEditor();
 
-  // Clean up the controller
+  // Clean up the controllers if they exist.
   if (!SuppressEventHandlers(mBoundFrame->PresContext())) {
-    nsCOMPtr<nsIControllers> controllers;
-    if (auto* inputElement = HTMLInputElement::FromNode(mTextCtrlElement)) {
-      inputElement->GetControllers(getter_AddRefs(controllers));
-    } else {
-      auto* textAreaElement = HTMLTextAreaElement::FromNode(mTextCtrlElement);
-      if (textAreaElement) {
-        textAreaElement->GetControllers(getter_AddRefs(controllers));
+    const nsCOMPtr<nsIControllers> controllers = [&]() -> nsIControllers* {
+      if (const auto* const inputElement =
+              HTMLInputElement::FromNode(mTextCtrlElement)) {
+        return inputElement->GetExtantControllers();
       }
-    }
+      if (const auto* const textAreaElement =
+              HTMLTextAreaElement::FromNode(mTextCtrlElement)) {
+        return textAreaElement->GetExtantControllers();
+      }
+      return nullptr;
+    }();
 
     if (controllers) {
       uint32_t numControllers;
@@ -2427,10 +2442,10 @@ void TextControlState::UnbindFromFrame(nsTextControlFrame* aFrame) {
         nsCOMPtr<nsIController> controller;
         rv = controllers->GetControllerAt(i, getter_AddRefs(controller));
         if (NS_SUCCEEDED(rv) && controller) {
-          nsCOMPtr<nsIControllerContext> editController =
+          nsCOMPtr<nsBaseCommandController> editController =
               do_QueryInterface(controller);
           if (editController) {
-            editController->SetCommandContext(nullptr);
+            editController->SetContext(nullptr);
           }
         }
       }
@@ -2526,7 +2541,9 @@ void TextControlState::GetValue(nsAString& aValue, bool aIgnoreWrap,
     // XXXbz if we could just get the textContent of our anonymous content (eg
     // if plaintext editor didn't create <br> nodes all over), we wouldn't need
     // this.
-    { /* Scope for AutoNoJSAPI. */
+    // XXX If mTextEditor has not been initialized yet, ComputeTextValue()
+    // anyway returns empty string. Is this always expected here?
+    if (mEditorInitialized) {
       AutoNoJSAPI nojsapi;
 
       DebugOnly<nsresult> rv = mTextEditor->ComputeTextValue(flags, aValue);
@@ -2781,7 +2798,10 @@ bool TextControlState::SetValueWithTextEditor(
   // FYI: It's safe to use raw pointer for selection here because
   //      SelectionBatcher will grab it with RefPtr.
   Selection* selection = mSelCon->GetSelection(SelectionType::eNormal);
-  SelectionBatcher selectionBatcher(selection, __FUNCTION__);
+  SelectionBatcher selectionBatcher(
+      // `selection` will be grabbed by selectionBatcher itself.  Thus, we don't
+      // need to grab it by ourselves.
+      MOZ_KnownLive(selection), __FUNCTION__);
 
   // get the flags, remove readonly, disabled and max-length,
   // set the value, restore flags
@@ -3080,10 +3100,11 @@ void TextControlState::GetPreviewText(nsAString& aValue) {
   }
 
   MOZ_ASSERT(previewDiv->GetFirstChild(), "preview div has no child");
-  const nsTextFragment* text = previewDiv->GetFirstChild()->GetText();
+  const CharacterDataBuffer* characterDataBuffer =
+      previewDiv->GetFirstChild()->GetCharacterDataBuffer();
 
   aValue.Truncate();
-  text->AppendTo(aValue);
+  characterDataBuffer->AppendTo(aValue);
 }
 
 bool TextControlState::EditorHasComposition() {

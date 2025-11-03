@@ -8,6 +8,8 @@ import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
+  ClientEnvironmentBase:
+    "resource://gre/modules/components-utils/ClientEnvironment.sys.mjs",
   Database: "resource://services-settings/Database.sys.mjs",
   FilterExpressions:
     "resource://gre/modules/components-utils/FilterExpressions.sys.mjs",
@@ -73,27 +75,73 @@ XPCOMUtils.defineLazyPreferenceGetter(
 );
 
 /**
- * Default entry filtering function, in charge of excluding remote settings entries
- * where the JEXL expression evaluates into a falsy value.
- * @param {Object}            entry       The Remote Settings entry to be excluded or kept.
- * @param {ClientEnvironment} environment Information about version, language, platform etc.
- * @returns {?Object} the entry or null if excluded.
+ * cacheProxy returns an object Proxy that will memoize properties of the target.
+ * @param {object} target the object to wrap.
+ * @returns {Proxy}
  */
-export async function jexlFilterFunc(entry, environment) {
-  const { filter_expression } = entry;
-  if (!filter_expression) {
-    return entry;
-  }
-  let result;
-  try {
-    const context = {
+function cacheProxy(target) {
+  const cache = new Map();
+  return new Proxy(target, {
+    get(innerTarget, prop) {
+      if (!cache.has(prop)) {
+        cache.set(prop, innerTarget[prop]);
+      }
+      return cache.get(prop);
+    },
+  });
+}
+
+class JexlFilter {
+  constructor(environment, collectionName) {
+    this._environment = environment;
+    this._collectionName = collectionName;
+    this._cachedResultForExpression = new Map();
+    this._context = {
       env: environment,
     };
-    result = await lazy.FilterExpressions.eval(filter_expression, context);
-  } catch (e) {
-    console.error(e);
   }
-  return result ? entry : null;
+
+  /**
+   * Default entry filtering function, in charge of excluding remote settings entries
+   * where the JEXL expression evaluates into a falsy value.
+   * @param {Object} entry The Remote Settings entry to be excluded or kept.
+   * @returns {?Object} the entry or null if excluded.
+   */
+  async filterEntry(entry) {
+    const { filter_expression } = entry;
+    if (!filter_expression) {
+      return entry;
+    }
+    let result = this._cachedResultForExpression.get(filter_expression);
+    if (result === undefined) {
+      try {
+        result = Boolean(
+          await lazy.FilterExpressions.eval(filter_expression, this._context)
+        );
+      } catch (e) {
+        console.error(
+          e,
+          "Full expression: " + filter_expression,
+          this._collectionName
+        );
+      }
+      this._cachedResultForExpression.set(filter_expression, result);
+    }
+    return result ? entry : null;
+  }
+}
+
+/**
+ * Creates the default entry filter, in charge of excluding remote settings entries
+ * where the JEXL expression evaluates into a falsy value.
+ * @param {ClientEnvironment} environment Information about version, language, platform etc.
+ * @param {string}            collectionName
+ *    Which collection includes this entry. This is used for error reporting.
+ * @returns {RemoteSettingsEntryFilter} The entry filter.
+ */
+export async function jexlFilterCreator(environment, collectionName) {
+  const cachedEnvironment = cacheProxy(environment);
+  return new JexlFilter(cachedEnvironment, collectionName);
 }
 
 function remoteSettingsFunction() {
@@ -103,7 +151,7 @@ function remoteSettingsFunction() {
   // If not explicitly specified, use the default signer.
   const defaultOptions = {
     signerName: DEFAULT_SIGNER,
-    filterFunc: jexlFilterFunc,
+    filterCreator: jexlFilterCreator,
   };
 
   /**
@@ -637,6 +685,28 @@ function remoteSettingsFunction() {
       })
     );
 
+    // Turn the JEXL context object into a simple object that can be
+    // serialized into JSON.
+    // Here we only select the fields that are shared between clients
+    // implementations (application-services and Gecko).
+    const jexlContext = {
+      ...["channel", "version", "locale", "country", "formFactor"].reduce(
+        (acc, key) => {
+          acc[key] = lazy.ClientEnvironmentBase[key];
+          return acc;
+        },
+        {}
+      ),
+      os: ["name", "version"].reduce((acc, key) => {
+        acc[key] = lazy.ClientEnvironmentBase.os?.[key];
+        return acc;
+      }, {}),
+      appinfo: ["ID", "OS"].reduce((acc, key) => {
+        acc[key] = lazy.ClientEnvironmentBase.appinfo?.[key];
+        return acc;
+      }, {}),
+    };
+
     return {
       serverURL: lazy.Utils.SERVER_URL,
       pollingEndpoint: lazy.Utils.SERVER_URL + lazy.Utils.CHANGES_PATH,
@@ -653,6 +723,7 @@ function remoteSettingsFunction() {
         [TELEMETRY_SOURCE_SYNC]: await lazy.gSyncHistory.list(),
       },
       isSynchronizationBroken: await isSynchronizationBroken(),
+      jexlContext,
     };
   };
 
@@ -719,7 +790,7 @@ export var remoteSettingsBroadcastHandler = {
     );
 
     return RemoteSettings.pollChanges({
-      expectedTimestamp: version,
+      expectedTimestamp: version.replace('"', ""),
       trigger: isStartup ? "startup" : "broadcast",
     });
   },

@@ -5,23 +5,24 @@
 package org.mozilla.fenix.ui
 
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
-import com.google.android.material.bottomsheet.BottomSheetBehavior
-import mozilla.components.concept.engine.mediasession.MediaSession
 import org.junit.Rule
 import org.junit.Test
+import org.mozilla.fenix.customannotations.SkipLeaks
 import org.mozilla.fenix.customannotations.SmokeTest
+import org.mozilla.fenix.ext.settings
 import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
-import org.mozilla.fenix.helpers.MatcherHelper
+import org.mozilla.fenix.helpers.MockBrowserDataHelper
 import org.mozilla.fenix.helpers.RetryTestRule
 import org.mozilla.fenix.helpers.TestAssetHelper
+import org.mozilla.fenix.helpers.TestHelper.appContext
 import org.mozilla.fenix.helpers.TestHelper.clickSnackbarButton
 import org.mozilla.fenix.helpers.TestHelper.closeApp
 import org.mozilla.fenix.helpers.TestHelper.mDevice
 import org.mozilla.fenix.helpers.TestHelper.restartApp
 import org.mozilla.fenix.helpers.TestHelper.verifySnackBarText
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.browserScreen
-import org.mozilla.fenix.ui.robots.clickPageObject
 import org.mozilla.fenix.ui.robots.homeScreen
 import org.mozilla.fenix.ui.robots.navigationToolbar
 import org.mozilla.fenix.ui.robots.notificationShade
@@ -52,7 +53,10 @@ class TabbedBrowsingTest : TestSetup() {
             ),
         ) { it.activity }
 
-    @Rule(order = 1)
+    @get:Rule(order = 1)
+    val memoryLeaksRule = DetectMemoryLeaksRule()
+
+    @Rule(order = 2)
     @JvmField
     val retryTestRule = RetryTestRule(3)
 
@@ -67,7 +71,6 @@ class TabbedBrowsingTest : TestSetup() {
             verifyNormalTabsList()
         }.openThreeDotMenu {
             verifyCloseAllTabsButton()
-            verifyShareAllTabsButton()
             verifySelectTabsButton()
         }.closeAllTabs {
             verifyTabCounter("0")
@@ -109,24 +112,33 @@ class TabbedBrowsingTest : TestSetup() {
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/903604
     @Test
     fun swipeToCloseTabsTest() {
-        val genericURL = TestAssetHelper.getGenericAsset(mockWebServer, 1)
+        val webPages = TestAssetHelper.getGenericAssets(mockWebServer)
 
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(genericURL.url) {
-            waitForPageToLoad()
-        }.openTabDrawer(composeTestRule) {
-            verifyExistingOpenTabs("Test_Page_1")
-            swipeTabRight("Test_Page_1")
-            verifySnackBarText("Tab closed")
-        }
+        MockBrowserDataHelper.createTabItem(webPages[0].url.toString())
+        MockBrowserDataHelper.createTabItem(webPages[1].url.toString())
+
         homeScreen {
-            verifyTabCounter("0")
-        }.openNavigationToolbar {
-        }.enterURLAndEnterToBrowser(genericURL.url) {
-            waitForPageToLoad()
         }.openTabDrawer(composeTestRule) {
-            verifyExistingOpenTabs("Test_Page_1")
-            swipeTabLeft("Test_Page_1")
+            verifyExistingOpenTabs(webPages[0].title)
+            verifyExistingOpenTabs(webPages[1].title)
+            swipeTabRight(webPages[0].title)
+            verifySnackBarText("Tab closed")
+            clickSnackbarButton(composeTestRule, "UNDO")
+            verifyExistingOpenTabs(webPages[0].title)
+            verifyExistingOpenTabs(webPages[1].title)
+            swipeTabRight(webPages[0].title)
+            verifySnackBarText("Tab closed")
+            verifyNoExistingOpenTabs(webPages[0].title)
+            verifyExistingOpenTabs(webPages[1].title)
+            swipeTabLeft(webPages[1].title)
+            verifySnackBarText("Tab closed")
+            clickSnackbarButton(composeTestRule, "UNDO")
+        }
+        browserScreen {
+            verifyPageContent(webPages[1].content)
+        }.openTabDrawer(composeTestRule) {
+            verifyExistingOpenTabs(webPages[1].title)
+            swipeTabLeft(webPages[1].title)
             verifySnackBarText("Tab closed")
         }
         homeScreen {
@@ -153,29 +165,10 @@ class TabbedBrowsingTest : TestSetup() {
         }
     }
 
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/903606
-    @SmokeTest
-    @Test
-    fun tabMediaControlButtonTest() {
-        val audioTestPage = TestAssetHelper.getAudioPageAsset(mockWebServer)
-
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(audioTestPage.url) {
-            mDevice.waitForIdle()
-            clickPageObject(MatcherHelper.itemWithText("Play"))
-            assertPlaybackState(browserStore, MediaSession.PlaybackState.PLAYING)
-        }.openTabDrawer(composeTestRule) {
-            verifyTabMediaControlButtonState("Pause")
-            clickTabMediaControlButton("Pause")
-            verifyTabMediaControlButtonState("Play")
-        }.openTab(audioTestPage.title) {
-            assertPlaybackState(browserStore, MediaSession.PlaybackState.PAUSED)
-        }
-    }
-
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/903592
     @SmokeTest
     @Test
+    @SkipLeaks
     fun verifyCloseAllPrivateTabsNotificationTest() {
         val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
 
@@ -191,30 +184,6 @@ class TabbedBrowsingTest : TestSetup() {
             verifyPrivateTabsNotification()
         }.clickClosePrivateTabsNotification {
             verifyHomeScreen()
-        }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/903602
-    @Test
-    fun verifyTabTrayNotShowingStateHalfExpanded() {
-        homeScreen {
-        }.openTabDrawer(composeTestRule) {
-            verifyNoOpenTabsInNormalBrowsing()
-            // With no tabs opened the state should be STATE_COLLAPSED.
-            verifyTabsTrayBehaviorState(BottomSheetBehavior.STATE_COLLAPSED)
-            // Need to ensure the halfExpandedRatio is very small so that when in STATE_HALF_EXPANDED
-            // the tabTray will actually have a very small height (for a very short time) akin to being hidden.
-            verifyMinusculeHalfExpandedRatio()
-        }.clickTopBar {
-        }.waitForTabTrayBehaviorToIdle {
-            // Touching the topBar would normally advance the tabTray to the next state.
-            // We don't want that.
-            verifyTabsTrayBehaviorState(BottomSheetBehavior.STATE_COLLAPSED)
-        }.advanceToHalfExpandedState {
-        }.waitForTabTrayBehaviorToIdle {
-            // TabTray should not be displayed in STATE_HALF_EXPANDED.
-            // When advancing to this state it should immediately be hidden.
-            verifyTabTrayIsClosed()
         }
     }
 
@@ -265,7 +234,6 @@ class TabbedBrowsingTest : TestSetup() {
             verifyPrivateBrowsingButtonIsSelected(isSelected = false)
             verifySyncedTabsButtonIsSelected(isSelected = false)
             verifyThreeDotButton()
-            verifyNormalTabCounter()
             verifyNormalTabsList()
             verifyFab()
             verifyTabThumbnail()
@@ -293,7 +261,6 @@ class TabbedBrowsingTest : TestSetup() {
             verifyPrivateBrowsingButtonIsSelected(true)
             verifySyncedTabsButtonIsSelected(false)
             verifyThreeDotButton()
-            verifyNormalTabCounter()
             verifyPrivateTabsList()
             verifyExistingOpenTabs(website.title)
             verifyTabCloseButton()
@@ -311,7 +278,7 @@ class TabbedBrowsingTest : TestSetup() {
         navigationToolbar {
         }.enterURLAndEnterToBrowser(firstWebPage.url) {
             waitForPageToLoad()
-        }.goToHomescreen {
+        }.goToHomescreen(composeTestRule) {
         }.openNavigationToolbar {
         }.enterURLAndEnterToBrowser(secondWebPage.url) {
             waitForPageToLoad()
@@ -329,6 +296,12 @@ class TabbedBrowsingTest : TestSetup() {
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2343663
     @Test
+    @SkipLeaks(
+        reasons = [
+            "https://bugzilla.mozilla.org/show_bug.cgi?id=1962065",
+            "https://bugzilla.mozilla.org/show_bug.cgi?id=1962070",
+        ],
+    )
     fun tabsCounterShortcutMenuNewPrivateTabTest() {
         val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
 
@@ -345,6 +318,7 @@ class TabbedBrowsingTest : TestSetup() {
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2343662
     @Test
+    @SkipLeaks(reasons = ["https://bugzilla.mozilla.org/show_bug.cgi?id=1962065"])
     fun tabsCounterShortcutMenuNewTabTest() {
         val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
 
@@ -361,6 +335,7 @@ class TabbedBrowsingTest : TestSetup() {
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/927315
     @Test
+    @SkipLeaks(reasons = ["https://bugzilla.mozilla.org/show_bug.cgi?id=1962065"])
     fun privateTabsCounterShortcutMenuCloseTabTest() {
         val firstWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
         val secondWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 2)
@@ -369,7 +344,7 @@ class TabbedBrowsingTest : TestSetup() {
         navigationToolbar {
         }.enterURLAndEnterToBrowser(firstWebPage.url) {
             waitForPageToLoad()
-        }.goToHomescreen {
+        }.goToHomescreen(composeTestRule) {
         }.openNavigationToolbar {
         }.enterURLAndEnterToBrowser(secondWebPage.url) {
             waitForPageToLoad()
@@ -392,6 +367,7 @@ class TabbedBrowsingTest : TestSetup() {
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2344199
     @Test
+    @SkipLeaks(reasons = ["https://bugzilla.mozilla.org/show_bug.cgi?id=1962065"])
     fun privateTabsCounterShortcutMenuNewPrivateTabTest() {
         val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
 
@@ -411,6 +387,7 @@ class TabbedBrowsingTest : TestSetup() {
 
     // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/2344198
     @Test
+    @SkipLeaks(reasons = ["https://bugzilla.mozilla.org/show_bug.cgi?id=1962065"])
     fun privateTabsCounterShortcutMenuNewTabTest() {
         val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
 
@@ -465,8 +442,13 @@ class TabbedBrowsingTest : TestSetup() {
             verifyExistingOpenTabs("Test_Page_1")
             verifyExistingOpenTabs("Test_Page_2")
         }.openThreeDotMenu {
-            verifyShareAllTabsButton()
-        }.clickShareAllTabsButton {
+            verifySelectTabsButton()
+        }.clickSelectTabsButton {
+            selectTab("Test_Page_1", 1)
+            selectTab("Test_Page_2", 2)
+        }.openThreeDotMenu {
+            verifyShareTabsButton()
+        }.clickShareTabsButton {
             verifyShareTabsOverlay(firstWebsiteTitle, secondWebsiteTitle)
             verifySharingWithSelectedApp(
                 sharingApp,
@@ -483,7 +465,7 @@ class TabbedBrowsingTest : TestSetup() {
 
         navigationToolbar {
         }.enterURLAndEnterToBrowser(defaultWebPage.url) {
-        }.goToHomescreen {
+        }.goToHomescreen(composeTestRule) {
         }.togglePrivateBrowsingMode()
 
         closeApp(composeTestRule.activityRule)
@@ -519,6 +501,60 @@ class TabbedBrowsingTest : TestSetup() {
             verifyPrivateBrowsingHomeScreenItems()
         }.openTabDrawer(composeTestRule) {
             verifyNoOpenTabsInPrivateBrowsing()
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/3024942
+    @Test
+    fun verifyTabsTrayListView() {
+        appContext.settings().gridTabView = false
+
+        val webPages = TestAssetHelper.getGenericAssets(mockWebServer)
+
+        MockBrowserDataHelper.createTabItem(webPages[0].url.toString())
+        MockBrowserDataHelper.createTabItem(webPages[1].url.toString())
+        MockBrowserDataHelper.createTabItem(webPages[2].url.toString())
+        MockBrowserDataHelper.createTabItem(webPages[3].url.toString())
+
+        homeScreen {
+        }.openTabDrawer(composeTestRule) {
+            verifyNormalTabsList()
+        }.closeTabDrawer {}
+        homeScreen {
+        }.openTabDrawer(composeTestRule) {
+            verifyOpenTabsOrder(title = webPages[0].title, position = 1, isListViewEnabled = true)
+            verifyOpenTabsOrder(title = webPages[1].title, position = 2, isListViewEnabled = true)
+            verifyOpenTabsOrder(title = webPages[2].title, position = 3, isListViewEnabled = true)
+            verifyOpenTabsOrder(title = webPages[3].title, position = 4, isListViewEnabled = true)
+            swipeTabLeft(title = webPages[0].title, isListViewEnabled = true)
+            verifyOpenTabsOrder(title = webPages[1].title, position = 1, isListViewEnabled = true)
+        }
+    }
+
+    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1126911
+    @Test
+    fun verifyTabsTrayGridView() {
+        appContext.settings().gridTabView = true
+
+        val webPages = TestAssetHelper.getGenericAssets(mockWebServer)
+
+        MockBrowserDataHelper.createTabItem(webPages[0].url.toString())
+        MockBrowserDataHelper.createTabItem(webPages[1].url.toString())
+        MockBrowserDataHelper.createTabItem(webPages[2].url.toString())
+        MockBrowserDataHelper.createTabItem(webPages[3].url.toString())
+
+        homeScreen {
+        }.openTabDrawer(composeTestRule) {
+            verifyNormalTabsList()
+        }.closeTabDrawer {}
+        homeScreen {
+        }.openTabDrawer(composeTestRule) {
+            verifyOpenTabsOrder(title = webPages[0].title, position = 1)
+            verifyOpenTabsOrder(title = webPages[1].title, position = 2)
+            verifyOpenTabsOrder(title = webPages[2].title, position = 3)
+            verifyOpenTabsOrder(title = webPages[3].title, position = 4)
+            swipeTabLeft(title = webPages[0].title)
+            verifyOpenTabsOrder(title = webPages[1].title, position = 1)
         }
     }
 }

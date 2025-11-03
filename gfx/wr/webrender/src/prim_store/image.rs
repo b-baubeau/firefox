@@ -196,7 +196,7 @@ impl ImageData {
                 );
 
                 let mut task_id = frame_state.rg_builder.add().init(
-                    RenderTask::new_image(size, request)
+                    RenderTask::new_image(size, request, false)
                 );
 
                 if let Some(external_image) = external_image {
@@ -319,6 +319,7 @@ impl ImageData {
                 let visible_rect = compute_conservative_visible_rect(
                     &visibility.clip_chain,
                     frame_state.current_dirty_region().combined,
+                    frame_state.current_dirty_region().visibility_spatial_node,
                     prim_spatial_node_index,
                     frame_context.spatial_tree,
                 );
@@ -360,7 +361,7 @@ impl ImageData {
                         );
 
                         let task_id = frame_state.rg_builder.add().init(
-                            RenderTask::new_image(size, request)
+                            RenderTask::new_image(size, request, false)
                         );
 
                         image_instance.visible_tiles.push(VisibleImageTile {
@@ -655,6 +656,7 @@ impl YuvImageData {
     pub fn update(
         &mut self,
         common: &mut PrimTemplateCommonData,
+        is_composited: bool,
         frame_state: &mut FrameBuildingState,
     ) {
 
@@ -675,7 +677,11 @@ impl YuvImageData {
             );
 
             let task_id = frame_state.rg_builder.add().init(
-                RenderTask::new_image(size, request)
+                RenderTask::new_image(
+                    size,
+                    request,
+                    is_composited,
+                )
             );
 
             self.src_yuv[channel] = Some(task_id);

@@ -13,8 +13,9 @@ namespace js::jit {
 
 class CodeGeneratorWasm32 : public CodeGeneratorShared {
  protected:
-  CodeGeneratorWasm32(MIRGenerator* gen, LIRGraph* graph, MacroAssembler* masm)
-      : CodeGeneratorShared(gen, graph, masm) {
+  CodeGeneratorWasm32(MIRGenerator* gen, LIRGraph* graph, MacroAssembler* masm,
+                      const wasm::CodeMetadata* wasmCodeMeta)
+      : CodeGeneratorShared(gen, graph, masm, wasmCodeMeta) {
     MOZ_CRASH();
   }
 
@@ -48,8 +49,6 @@ class CodeGeneratorWasm32 : public CodeGeneratorShared {
   void emitBigIntPtrMod(LBigIntPtrMod*, Register, Register, Register) {
     MOZ_CRASH();
   }
-  ValueOperand ToValue(LInstruction*, size_t) { MOZ_CRASH(); }
-  ValueOperand ToTempValue(LInstruction*, size_t) { MOZ_CRASH(); }
   void generateInvalidateEpilogue() { MOZ_CRASH(); }
 };
 

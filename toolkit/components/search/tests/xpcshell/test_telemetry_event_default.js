@@ -10,9 +10,8 @@
 "use strict";
 
 ChromeUtils.defineESModuleGetters(this, {
-  AppProvidedSearchEngine:
-    "resource://gre/modules/AppProvidedSearchEngine.sys.mjs",
-  NimbusFeatures: "resource://nimbus/ExperimentAPI.sys.mjs",
+  AppProvidedConfigEngine:
+    "moz-src:///toolkit/components/search/ConfigSearchEngine.sys.mjs",
 });
 
 const BASE_CONFIG = [
@@ -213,7 +212,7 @@ async function checkTelemetry(
   }
 
   // additionalEventsExpected should be true whenever we expect something
-  // stored in AppProvidedSearchEngine.#prevEngineInfo to have changed.
+  // stored in AppProvidedConfigEngine.#prevEngineInfo to have changed.
   if (additionalEventsExpected) {
     delete snapshot[0].timestamp;
     Assert.deepEqual(
@@ -224,7 +223,7 @@ async function checkTelemetry(
           : "search.engine.default",
         name: "changed",
         extra: {
-          change_source: "engine-update",
+          change_reason: "engine-update",
           previous_engine_id: prevEngine?.id ?? "",
           new_engine_id: prevEngine?.id ?? "",
           new_display_name: prevEngine?.name ?? "",
@@ -246,7 +245,7 @@ async function checkTelemetry(
         : "search.engine.default",
       name: "changed",
       extra: {
-        change_source: source,
+        change_reason: source,
         previous_engine_id: prevEngine?.id ?? "",
         new_engine_id: newEngine?.id ?? "",
         new_display_name: newEngine?.name ?? "",
@@ -258,8 +257,6 @@ async function checkTelemetry(
   );
 }
 
-let getVariableStub;
-
 add_setup(async () => {
   Region._setHomeRegion("US", false);
   Services.locale.availableLocales = [
@@ -268,14 +265,6 @@ add_setup(async () => {
     "fr",
   ];
   Services.locale.requestedLocales = ["en"];
-
-  sinon.spy(NimbusFeatures.searchConfiguration, "onUpdate");
-  sinon.stub(NimbusFeatures.searchConfiguration, "ready").resolves();
-  getVariableStub = sinon.stub(
-    NimbusFeatures.searchConfiguration,
-    "getVariable"
-  );
-  getVariableStub.returns(null);
 
   Services.fog.initializeFOG();
   sinon.stub(
@@ -311,8 +300,7 @@ add_task(async function test_experiment_changes_default() {
 
   let reloadObserved =
     SearchTestUtils.promiseSearchNotification("engines-reloaded");
-  getVariableStub.callsFake(name => (name == "experiment" ? "test1" : null));
-  NimbusFeatures.searchConfiguration.onUpdate.firstCall.args[0]();
+  Services.prefs.setStringPref("browser.search.experiment", "test1");
   await reloadObserved;
 
   await checkTelemetry(
@@ -322,8 +310,11 @@ add_task(async function test_experiment_changes_default() {
     false
   );
 
-  // Reset the stub so that we are no longer in an experiment.
-  getVariableStub.returns(null);
+  // Clear the pref so that we are no longer in an experiment.
+  reloadObserved =
+    SearchTestUtils.promiseSearchNotification("engines-reloaded");
+  Services.prefs.clearUserPref("browser.search.experiment");
+  await reloadObserved;
 });
 
 add_task(async function test_locale_changes_default() {
@@ -336,7 +327,7 @@ add_task(async function test_locale_changes_default() {
 
   await checkTelemetry(
     "locale",
-    testDefaultForExperiment,
+    testNewDefaultEngine,
     testDefaultInLocaleFRNotRegionDEEngine,
     false
   );
@@ -392,11 +383,9 @@ add_task(async function test_user_changes_separate_private_pref() {
   );
 
   await checkTelemetry("user_private_split", testNewDefaultEngine, null, true);
-
-  getVariableStub.returns(null);
 });
 
-add_task(async function test_experiment_with_separate_default_notifies() {
+add_task(async function test_ui_enabled_with_separate_default_notifies() {
   Services.prefs.setBoolPref(
     SearchUtils.BROWSER_SEARCH_PREF + "separatePrivateDefault.ui.enabled",
     false
@@ -408,20 +397,43 @@ add_task(async function test_experiment_with_separate_default_notifies() {
 
   clearTelemetry();
 
-  getVariableStub.callsFake(name =>
-    name == "seperatePrivateDefaultUIEnabled" ? true : null
+  let defaultChanged = SearchTestUtils.promiseSearchNotification(
+    SearchUtils.MODIFIED_TYPE.DEFAULT_PRIVATE,
+    SearchUtils.TOPIC_ENGINE_MODIFIED
   );
-  NimbusFeatures.searchConfiguration.onUpdate.firstCall.args[0]();
 
-  await checkTelemetry("experiment", null, testNewDefaultEngine, true);
+  Services.prefs.setBoolPref(
+    SearchUtils.BROWSER_SEARCH_PREF + "separatePrivateDefault.ui.enabled",
+    true
+  );
+  await defaultChanged;
+
+  await checkTelemetry(
+    "user_private_pref_enabled",
+    null,
+    testNewDefaultEngine,
+    true
+  );
 
   clearTelemetry();
 
-  // Reset the stub so that we are no longer in an experiment.
-  getVariableStub.returns(null);
-  NimbusFeatures.searchConfiguration.onUpdate.firstCall.args[0]();
+  // Reset the pref so that we are no longer in an experiment.
+  defaultChanged = SearchTestUtils.promiseSearchNotification(
+    SearchUtils.MODIFIED_TYPE.DEFAULT_PRIVATE,
+    SearchUtils.TOPIC_ENGINE_MODIFIED
+  );
+  Services.prefs.setBoolPref(
+    SearchUtils.BROWSER_SEARCH_PREF + "separatePrivateDefault.ui.enabled",
+    false
+  );
+  await defaultChanged;
 
-  await checkTelemetry("experiment", testNewDefaultEngine, null, true);
+  await checkTelemetry(
+    "user_private_pref_enabled",
+    testNewDefaultEngine,
+    null,
+    true
+  );
 });
 
 add_task(async function test_default_engine_update() {
@@ -484,12 +496,12 @@ add_task(async function test_only_notify_on_relevant_engine_property_change() {
   // engine topics, `resetPrevEngineInfo` is a better way to track
   // notifications in this case.
   let notificationSpy = sinon.spy(
-    AppProvidedSearchEngine.prototype,
+    AppProvidedConfigEngine.prototype,
     "_resetPrevEngineInfo"
   );
 
   // Change an engine property that is not stored in
-  // AppProvidedSearchEngine.#prevEngineInfo.
+  // AppProvidedConfigEngine.#prevEngineInfo.
   let reloadObserved =
     SearchTestUtils.promiseSearchNotification("engines-reloaded");
   await SearchTestUtils.updateRemoteSettingsConfig(
@@ -515,12 +527,12 @@ add_task(
     // engine topics, `resetPrevEngineInfo` is a better way to track
     // notifications in this case.
     let notificationSpy = sinon.spy(
-      AppProvidedSearchEngine.prototype,
+      AppProvidedConfigEngine.prototype,
       "_resetPrevEngineInfo"
     );
 
     // Change an engine property that is not stored in
-    // AppProvidedSearchEngine.#prevEngineInfo.
+    // AppProvidedConfigEngine.#prevEngineInfo.
     let reloadObserved1 =
       SearchTestUtils.promiseSearchNotification("engines-reloaded");
     await SearchTestUtils.updateRemoteSettingsConfig(
@@ -535,7 +547,7 @@ add_task(
     );
 
     // Now change an engine property that is stored in
-    // AppProvidedSearchEngine.#prevEngineInfo.
+    // AppProvidedConfigEngine.#prevEngineInfo.
     let reloadObserved2 =
       SearchTestUtils.promiseSearchNotification("engines-reloaded");
     await SearchTestUtils.updateRemoteSettingsConfig(CONFIG_WITH_MODIFIED_NAME);

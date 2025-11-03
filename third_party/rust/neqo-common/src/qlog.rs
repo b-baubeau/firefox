@@ -20,29 +20,28 @@ use qlog::{
 
 use crate::Role;
 
-#[allow(clippy::module_name_repetitions)]
 #[derive(Debug, Clone, Default)]
-pub struct NeqoQlog {
-    inner: Rc<RefCell<Option<NeqoQlogShared>>>,
+pub struct Qlog {
+    inner: Rc<RefCell<Option<SharedStreamer>>>,
 }
 
-pub struct NeqoQlogShared {
+pub struct SharedStreamer {
     qlog_path: PathBuf,
     streamer: QlogStreamer,
 }
 
-impl NeqoQlog {
-    /// Create an enabled `NeqoQlog` configuration backed by a file.
+impl Qlog {
+    /// Create an enabled `Qlog` configuration backed by a file.
     ///
     /// # Errors
     ///
     /// Will return `qlog::Error` if it cannot write to the new file.
-    pub fn enabled_with_file(
+    pub fn enabled_with_file<D: Display>(
         mut qlog_path: PathBuf,
         role: Role,
         title: Option<String>,
         description: Option<String>,
-        file_prefix: impl Display,
+        file_prefix: D,
     ) -> Result<Self, qlog::Error> {
         qlog_path.push(format!("{file_prefix}.sqlog"));
 
@@ -59,7 +58,7 @@ impl NeqoQlog {
             title,
             description,
             None,
-            std::time::Instant::now(),
+            Instant::now(),
             new_trace(role),
             qlog::events::EventImportance::Base,
             Box::new(BufWriter::new(file)),
@@ -67,7 +66,7 @@ impl NeqoQlog {
         Self::enabled(streamer, qlog_path)
     }
 
-    /// Create an enabled `NeqoQlog` configuration.
+    /// Create an enabled `Qlog` configuration.
     ///
     /// # Errors
     ///
@@ -76,19 +75,14 @@ impl NeqoQlog {
         streamer.start_log()?;
 
         Ok(Self {
-            inner: Rc::new(RefCell::new(Some(NeqoQlogShared {
+            inner: Rc::new(RefCell::new(Some(SharedStreamer {
                 qlog_path,
                 streamer,
             }))),
         })
     }
 
-    #[must_use]
-    pub fn inner(&self) -> Rc<RefCell<Option<NeqoQlogShared>>> {
-        Rc::clone(&self.inner)
-    }
-
-    /// Create a disabled `NeqoQlog` configuration.
+    /// Create a disabled `Qlog` configuration.
     #[must_use]
     pub fn disabled() -> Self {
         Self::default()
@@ -122,10 +116,10 @@ impl NeqoQlog {
 
     /// If logging enabled, closure may generate an event to be logged.
     ///
-    /// This function is similar to [`NeqoQlog::add_event_data_with_instant`],
+    /// This function is similar to [`Qlog::add_event_data_with_instant`],
     /// but it does not take `now: Instant` as an input parameter. Instead, it
     /// internally calls [`std::time::Instant::now`]. Prefer calling
-    /// [`NeqoQlog::add_event_data_with_instant`] when `now` is available, as it
+    /// [`Qlog::add_event_data_with_instant`] when `now` is available, as it
     /// ensures consistency with the current time, which might differ from
     /// [`std::time::Instant::now`] (e.g., when using simulated time instead of
     /// real time).
@@ -149,33 +143,29 @@ impl NeqoQlog {
     {
         if let Some(inner) = self.inner.borrow_mut().as_mut() {
             if let Err(e) = f(&mut inner.streamer) {
-                crate::do_log!(
-                    ::log::Level::Error,
-                    "Qlog event generation failed with error {}; closing qlog.",
-                    e
-                );
+                log::error!("Qlog event generation failed with error {e}; closing qlog.");
                 *self.inner.borrow_mut() = None;
             }
         }
     }
 }
 
-impl fmt::Debug for NeqoQlogShared {
+impl fmt::Debug for SharedStreamer {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "NeqoQlog writing to {}", self.qlog_path.display())
+        write!(f, "Qlog writing to {}", self.qlog_path.display())
     }
 }
 
-impl Drop for NeqoQlogShared {
+impl Drop for SharedStreamer {
     fn drop(&mut self) {
         if let Err(e) = self.streamer.finish_log() {
-            crate::do_log!(::log::Level::Error, "Error dropping NeqoQlog: {}", e);
+            log::error!("Error dropping Qlog: {e}");
         }
     }
 }
 
 #[must_use]
-pub fn new_trace(role: Role) -> qlog::TraceSeq {
+pub fn new_trace(role: Role) -> TraceSeq {
     TraceSeq {
         vantage_point: VantagePoint {
             name: Some(format!("neqo-{role}")),
@@ -186,7 +176,7 @@ pub fn new_trace(role: Role) -> qlog::TraceSeq {
             flow: None,
         },
         title: Some(format!("neqo-{role} trace")),
-        description: Some("Example qlog trace description".to_string()),
+        description: Some(format!("neqo-{role} trace")),
         configuration: Some(Configuration {
             time_offset: Some(0.0),
             original_uris: None,
@@ -233,7 +223,7 @@ mod test {
         let (log, contents) = test_fixture::new_neqo_qlog();
         log.add_event_with_instant(|| Some(Event::with_time(0.0, EV_DATA)), Instant::now());
         assert_eq!(
-            Regex::new("\"time\":[0-9].[0-9]*,")
+            Regex::new("\"time\":[0-9]+.[0-9]+,")
                 .unwrap()
                 .replace(&contents.to_string(), "\"time\":0.0,"),
             format!("{EXPECTED_LOG_HEADER}{EXPECTED_LOG_EVENT}"),

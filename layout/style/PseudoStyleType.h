@@ -7,12 +7,13 @@
 #ifndef mozilla_PseudoStyleType_h
 #define mozilla_PseudoStyleType_h
 
-#include "mozilla/RefPtr.h"
-#include "nsAtom.h"
-
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+
+#include "PLDHashTable.h"
+#include "mozilla/RefPtr.h"
+#include "nsAtom.h"
 
 namespace mozilla {
 namespace dom {
@@ -124,11 +125,16 @@ class PseudoStyle final {
     return aType == Type::viewTransition ||
            IsNamedViewTransitionPseudoElement(aType);
   }
+
+  static bool IsElementBackedPseudo(Type aType) {
+    return aType == Type::detailsContent ||
+           IsNamedViewTransitionPseudoElement(aType);
+  }
 };
 
 /*
- * The psuedo style request is used to get the pseudo style of an element. This
- * include a pseudo style type and an identidier which is used for functional
+ * The pseudo style request is used to get the pseudo style of an element. This
+ * include a pseudo style type and an identifier which is used for functional
  * pseudo style.
  */
 struct PseudoStyleRequest {
@@ -150,6 +156,9 @@ struct PseudoStyleRequest {
   bool IsPseudoElementOrNotPseudo() const {
     return IsNotPseudo() || PseudoStyle::IsPseudoElement(mType);
   }
+  bool IsViewTransition() const {
+    return PseudoStyle::IsViewTransitionPseudoElement(mType);
+  }
 
   static PseudoStyleRequest NotPseudo() { return PseudoStyleRequest(); }
   static PseudoStyleRequest Before() {
@@ -164,6 +173,30 @@ struct PseudoStyleRequest {
 
   PseudoStyleType mType = PseudoStyleType::NotPseudo;
   RefPtr<nsAtom> mIdentifier;
+};
+
+class PseudoStyleRequestHashKey : public PLDHashEntryHdr {
+ public:
+  using KeyType = PseudoStyleRequest;
+  using KeyTypePointer = const PseudoStyleRequest*;
+
+  explicit PseudoStyleRequestHashKey(KeyTypePointer aKey) : mRequest(*aKey) {}
+  PseudoStyleRequestHashKey(PseudoStyleRequestHashKey&& aOther) = default;
+  ~PseudoStyleRequestHashKey() = default;
+
+  KeyType GetKey() const { return mRequest; }
+  bool KeyEquals(KeyTypePointer aKey) const { return *aKey == mRequest; }
+
+  static KeyTypePointer KeyToPointer(KeyType& aKey) { return &aKey; }
+  static PLDHashNumber HashKey(KeyTypePointer aKey) {
+    return mozilla::HashGeneric(
+        static_cast<uint8_t>(aKey->mType),
+        aKey->mIdentifier ? aKey->mIdentifier->hash() : 0);
+  }
+  enum { ALLOW_MEMMOVE = true };
+
+ private:
+  PseudoStyleRequest mRequest;
 };
 
 }  // namespace mozilla

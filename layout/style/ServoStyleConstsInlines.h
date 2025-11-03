@@ -9,16 +9,17 @@
 #ifndef mozilla_ServoStyleConstsInlines_h
 #define mozilla_ServoStyleConstsInlines_h
 
-#include "mozilla/ServoStyleConsts.h"
+#include <new>
+#include <type_traits>
+
+#include "MainThreadUtils.h"
 #include "mozilla/AspectRatio.h"
 #include "mozilla/EndianUtils.h"
+#include "mozilla/ServoStyleConsts.h"
 #include "mozilla/URLExtraData.h"
 #include "mozilla/dom/WorkerCommon.h"
 #include "nsGkAtoms.h"
-#include "MainThreadUtils.h"
 #include "nsNetUtil.h"
-#include <type_traits>
-#include <new>
 
 // TODO(emilio): there are quite a few other implementations scattered around
 // that should move here.
@@ -463,11 +464,11 @@ inline bool StyleComputedUrl::HasRef() const {
   return false;
 }
 
-inline bool StyleComputedImageUrl::IsImageResolved() const {
+inline bool StyleComputedUrl::IsImageResolved() const {
   return bool(LoadData().flags & StyleLoadDataFlags::TRIED_TO_RESOLVE_IMAGE);
 }
 
-inline imgRequestProxy* StyleComputedImageUrl::GetImage() const {
+inline imgRequestProxy* StyleComputedUrl::GetImage() const {
   MOZ_ASSERT(IsImageResolved());
   return LoadData().resolved_image;
 }
@@ -832,8 +833,24 @@ IMPL_LENGTHPERCENTAGE_FORWARDS(StyleInset)
 IMPL_LENGTHPERCENTAGE_FORWARDS(StyleMargin)
 
 template <>
-inline bool StyleInset::IsAnchorPositioningFunction() const {
-  return IsAnchorFunction() || IsAnchorSizeFunction();
+inline bool StyleInset::HasAnchorPositioningFunction() const {
+  return IsAnchorFunction() || IsAnchorSizeFunction() ||
+         IsAnchorContainingCalcFunction();
+}
+
+template <>
+inline bool StyleMargin::HasAnchorPositioningFunction() const {
+  return IsAnchorSizeFunction() || IsAnchorContainingCalcFunction();
+}
+
+template <>
+inline bool StyleSize::HasAnchorPositioningFunction() const {
+  return IsAnchorSizeFunction() || IsAnchorContainingCalcFunction();
+}
+
+template <>
+inline bool StyleMaxSize::HasAnchorPositioningFunction() const {
+  return IsAnchorSizeFunction() || IsAnchorContainingCalcFunction();
 }
 
 #undef IMPL_LENGTHPERCENTAGE_FORWARDS
@@ -1003,7 +1020,7 @@ inline bool RestyleHint::DefinitelyRecascadesAllSubtree() const {
 }
 
 template <>
-ImageResolution StyleImage::GetResolution(const ComputedStyle&) const;
+ImageResolution StyleImage::GetResolution(const ComputedStyle*) const;
 
 template <>
 inline const StyleImage& StyleImage::FinalImage() const {
@@ -1026,8 +1043,7 @@ inline bool StyleImage::IsImageRequestType() const {
 }
 
 template <>
-inline const StyleComputedImageUrl* StyleImage::GetImageRequestURLValue()
-    const {
+inline const StyleComputedUrl* StyleImage::GetImageRequestURLValue() const {
   const auto& finalImage = FinalImage();
   if (finalImage.IsUrl()) {
     return &finalImage.AsUrl();
@@ -1088,12 +1104,8 @@ inline bool StyleFontWeight::IsBold() const { return *this >= BOLD_THRESHOLD; }
 
 inline bool StyleFontStyle::IsItalic() const { return *this == ITALIC; }
 
-inline bool StyleFontStyle::IsOblique() const {
-  return !IsItalic() && !IsNormal();
-}
-
 inline float StyleFontStyle::ObliqueAngle() const {
-  MOZ_ASSERT(IsOblique());
+  MOZ_ASSERT(!IsItalic());
   return ToFloat();
 }
 
@@ -1260,6 +1272,53 @@ inline gfx::Point StyleCoordinatePair<LengthPercentage>::ToGfxPoint(
   MOZ_ASSERT(aBasis);
   return gfx::Point(x.ResolveToCSSPixels(aBasis->Width()),
                     y.ResolveToCSSPixels(aBasis->Height()));
+}
+
+inline StylePhysicalSide ToStylePhysicalSide(mozilla::Side aSide) {
+  // TODO(dshin): Should look into merging these two types...
+  static_assert(static_cast<uint8_t>(mozilla::Side::eSideLeft) ==
+                    static_cast<uint8_t>(StylePhysicalSide::Left),
+                "Left side doesn't match");
+  static_assert(static_cast<uint8_t>(mozilla::Side::eSideRight) ==
+                    static_cast<uint8_t>(StylePhysicalSide::Right),
+                "Left side doesn't match");
+  static_assert(static_cast<uint8_t>(mozilla::Side::eSideTop) ==
+                    static_cast<uint8_t>(StylePhysicalSide::Top),
+                "Left side doesn't match");
+  static_assert(static_cast<uint8_t>(mozilla::Side::eSideBottom) ==
+                    static_cast<uint8_t>(StylePhysicalSide::Bottom),
+                "Left side doesn't match");
+  return static_cast<StylePhysicalSide>(static_cast<uint8_t>(aSide));
+}
+
+inline StylePhysicalAxis ToStylePhysicalAxis(StylePhysicalSide aSide) {
+  return aSide == StylePhysicalSide::Top || aSide == StylePhysicalSide::Bottom
+             ? StylePhysicalAxis::Vertical
+             : StylePhysicalAxis::Horizontal;
+}
+
+inline StylePhysicalAxis ToStylePhysicalAxis(mozilla::Side aSide) {
+  return ToStylePhysicalAxis(ToStylePhysicalSide(aSide));
+}
+
+inline mozilla::Side ToSide(StylePhysicalSide aSide) {
+  return static_cast<mozilla::Side>(static_cast<uint8_t>(aSide));
+}
+
+#define DEFINE_LENGTH_PERCENTAGE_CTOR(ty_)                               \
+  template <>                                                            \
+  inline Style##ty_::StyleGeneric##ty_(const StyleLengthPercentage& aLP) \
+      : tag{Tag::LengthPercentage} {                                     \
+    ::new (&length_percentage._0)(StyleLengthPercentage)(aLP);           \
+  }
+
+DEFINE_LENGTH_PERCENTAGE_CTOR(Inset)
+DEFINE_LENGTH_PERCENTAGE_CTOR(Margin)
+DEFINE_LENGTH_PERCENTAGE_CTOR(Size)
+DEFINE_LENGTH_PERCENTAGE_CTOR(MaxSize)
+
+inline bool StylePositionArea::IsNone() const {
+  return first == StylePositionAreaKeyword::None;
 }
 
 }  // namespace mozilla

@@ -60,11 +60,8 @@
 #include "vm/Shape.h"
 #include "vm/StringObject.h"
 #include "wasm/AsmJS.h"
-#ifdef ENABLE_RECORD_TUPLE
-#  include "vm/RecordType.h"
-#  include "vm/TupleType.h"
-#endif
-
+#include "wasm/WasmCode.h"
+#include "wasm/WasmInstance.h"
 #include "vm/Interpreter-inl.h"
 #include "vm/JSScript-inl.h"
 
@@ -454,6 +451,75 @@ bool JSFunction::hasNonConfigurablePrototypeDataProperty() {
   return prop.isSome() && prop->isDataProperty() && !prop->configurable();
 }
 
+uint32_t JSFunction::wasmFuncIndex() const {
+  MOZ_ASSERT(isWasm() || isAsmJSNative());
+  if (!isNativeWithJitEntry()) {
+    uintptr_t tagged = uintptr_t(nativeJitInfoOrInterpretedScript());
+    MOZ_ASSERT(tagged & 1);
+    return tagged >> 1;
+  }
+  return wasmInstance().code().funcIndexFromJitEntry(wasmJitEntry());
+}
+
+void JSFunction::initWasm(uint32_t funcIndex, wasm::Instance* instance,
+                          const wasm::SuperTypeVector* superTypeVector,
+                          void* uncheckedCallEntry) {
+  MOZ_ASSERT(isWasm() || isAsmJSNative());
+  MOZ_ASSERT(!isWasmWithJitEntry());
+  MOZ_ASSERT(!nativeJitInfoOrInterpretedScript());
+
+  // Set the func index, see comment on the field for why we set the low bit.
+  uintptr_t tagged = (uintptr_t(funcIndex) << 1) | 1;
+  setNativeJitInfoOrInterpretedScript(reinterpret_cast<void*>(tagged));
+  // Set the instance
+  setExtendedSlot(FunctionExtended::WASM_INSTANCE_SLOT,
+                  JS::PrivateValue(instance));
+  // Set the super type vector
+  setExtendedSlot(FunctionExtended::WASM_STV_SLOT,
+                  JS::PrivateValue((void*)superTypeVector));
+  // Set the unchecked entry slot
+  setExtendedSlot(FunctionExtended::WASM_FUNC_UNCHECKED_ENTRY_SLOT,
+                  JS::PrivateValue(uncheckedCallEntry));
+}
+
+void JSFunction::initWasmWithJitEntry(
+    void** entry, wasm::Instance* instance,
+    const wasm::SuperTypeVector* superTypeVector, void* uncheckedCallEntry) {
+  MOZ_ASSERT(*entry);
+  MOZ_ASSERT(isWasm());
+  MOZ_ASSERT(!isWasmWithJitEntry());
+
+  // Mark that we have a JIT entry, and initialize it
+  setFlags(flags().setNativeJitEntry());
+  setNativeJitInfoOrInterpretedScript(entry);
+
+  // Set the instance
+  setExtendedSlot(FunctionExtended::WASM_INSTANCE_SLOT,
+                  JS::PrivateValue(instance));
+  // Set the super type vector
+  setExtendedSlot(FunctionExtended::WASM_STV_SLOT,
+                  JS::PrivateValue((void*)superTypeVector));
+  // Set the unchecked entry slot
+  setExtendedSlot(FunctionExtended::WASM_FUNC_UNCHECKED_ENTRY_SLOT,
+                  JS::PrivateValue(uncheckedCallEntry));
+
+  MOZ_ASSERT(isWasmWithJitEntry());
+}
+
+void* JSFunction::wasmUncheckedCallEntry() const {
+  MOZ_ASSERT(isWasm());
+  return getExtendedSlot(FunctionExtended::WASM_FUNC_UNCHECKED_ENTRY_SLOT)
+      .toPrivate();
+}
+
+void* JSFunction::wasmCheckedCallEntry() const {
+  uint8_t* codeRangeBase;
+  const wasm::CodeRange* codeRange;
+  wasmInstance().code().funcCodeRange(wasmFuncIndex(), &codeRange,
+                                      &codeRangeBase);
+  return codeRangeBase + codeRange->funcCheckedCallEntry();
+}
+
 static bool fun_mayResolve(const JSAtomState& names, jsid id, JSObject*) {
   if (!id.isAtom()) {
     return false;
@@ -750,19 +816,12 @@ static void fun_trace(JSTracer* trc, JSObject* obj) {
 }
 
 static JSObject* CreateFunctionConstructor(JSContext* cx, JSProtoKey key) {
-  Rooted<GlobalObject*> global(cx, cx->global());
-  RootedObject functionProto(cx, &global->getPrototype(JSProto_Function));
+  RootedObject functionProto(cx, &cx->global()->getPrototype(JSProto_Function));
 
-  RootedObject functionCtor(
-      cx, NewFunctionWithProto(
-              cx, Function, 1, FunctionFlags::NATIVE_CTOR, nullptr,
-              Handle<PropertyName*>(cx->names().Function), functionProto,
-              gc::AllocKind::FUNCTION, TenuredObject));
-  if (!functionCtor) {
-    return nullptr;
-  }
-
-  return functionCtor;
+  return NewFunctionWithProto(
+      cx, Function, 1, FunctionFlags::NATIVE_CTOR, nullptr,
+      Handle<PropertyName*>(cx->names().Function), functionProto,
+      gc::AllocKind::FUNCTION, TenuredObject);
 }
 
 static bool FunctionPrototype(JSContext* cx, unsigned argc, Value* vp) {
@@ -772,9 +831,7 @@ static bool FunctionPrototype(JSContext* cx, unsigned argc, Value* vp) {
 }
 
 static JSObject* CreateFunctionPrototype(JSContext* cx, JSProtoKey key) {
-  Rooted<GlobalObject*> self(cx, cx->global());
-
-  RootedObject objectProto(cx, &self->getPrototype(JSProto_Object));
+  RootedObject objectProto(cx, &cx->global()->getPrototype(JSProto_Object));
 
   return NewFunctionWithProto(
       cx, FunctionPrototype, 0, FunctionFlags::NATIVE_FUN, nullptr,
@@ -1639,7 +1696,7 @@ static bool NewFunctionEnvironmentIsWellFormed(JSContext* cx,
   // scope proxy. All other cases of polluting global scope behavior are
   // handled by EnvironmentObjects (viz. non-syntactic DynamicWithObject and
   // NonSyntacticVariablesObject).
-  RootedObject terminatingEnv(cx, SkipEnvironmentObjects(env));
+  JSObject* terminatingEnv = SkipEnvironmentObjects(env);
   return !terminatingEnv || terminatingEnv == cx->global() ||
          terminatingEnv->is<DebugEnvironmentProxy>();
 }
@@ -1816,7 +1873,9 @@ static bool CanReuseScriptForClone(JS::Realm* realm, HandleFunction fun,
 #endif
 
 static inline JSFunction* NewFunctionClone(JSContext* cx, HandleFunction fun,
-                                           HandleObject proto) {
+                                           HandleObject proto,
+                                           gc::Heap heap = gc::Heap::Default,
+                                           gc::AllocSite* site = nullptr) {
   MOZ_ASSERT(cx->realm() == fun->realm());
   MOZ_ASSERT(proto);
 
@@ -1839,8 +1898,7 @@ static inline JSFunction* NewFunctionClone(JSContext* cx, HandleFunction fun,
     }
   }
 
-  JSFunction* clone =
-      JSFunction::create(cx, allocKind, gc::Heap::Default, shape);
+  JSFunction* clone = JSFunction::create(cx, allocKind, heap, shape, site);
   if (!clone) {
     return nullptr;
   }
@@ -1864,14 +1922,15 @@ static inline JSFunction* NewFunctionClone(JSContext* cx, HandleFunction fun,
 
 JSFunction* js::CloneFunctionReuseScript(JSContext* cx, HandleFunction fun,
                                          HandleObject enclosingEnv,
-                                         HandleObject proto) {
+                                         HandleObject proto, gc::Heap heap,
+                                         gc::AllocSite* site) {
   MOZ_ASSERT(cx->realm() == fun->realm());
   MOZ_ASSERT(NewFunctionEnvironmentIsWellFormed(cx, enclosingEnv));
   MOZ_ASSERT(fun->isInterpreted());
   MOZ_ASSERT(fun->hasBaseScript());
   MOZ_ASSERT(CanReuseScriptForClone(cx->realm(), fun, enclosingEnv));
 
-  JSFunction* clone = NewFunctionClone(cx, fun, proto);
+  JSFunction* clone = NewFunctionClone(cx, fun, proto, heap, site);
   if (!clone) {
     return nullptr;
   }
@@ -2047,7 +2106,7 @@ JSFunction* js::DefineFunction(
 
 void js::ReportIncompatibleMethod(JSContext* cx, const CallArgs& args,
                                   const JSClass* clasp) {
-  RootedValue thisv(cx, args.thisv());
+  HandleValue thisv = args.thisv();
 
 #ifdef DEBUG
   switch (thisv.type()) {
@@ -2057,11 +2116,6 @@ void js::ReportIncompatibleMethod(JSContext* cx, const CallArgs& args,
                  !thisv.toObject().staticPrototype() ||
                  thisv.toObject().staticPrototype()->getClass() != clasp);
       break;
-#  ifdef ENABLE_RECORD_TUPLE
-    case ValueType::ExtendedPrimitive:
-      MOZ_CRASH("ExtendedPrimitive is not supported yet");
-      break;
-#  endif
     case ValueType::String:
       MOZ_ASSERT(clasp != &StringObject::class_);
       break;

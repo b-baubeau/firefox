@@ -10,54 +10,47 @@
  * Don't bother adding new stuff in this file.
  */
 
+#include "mozAutoDocUpdate.h"
 #include "mozilla/ArrayUtils.h"
-
-#include "nsContentSink.h"
+#include "mozilla/Logging.h"
+#include "mozilla/Preferences.h"
+#include "mozilla/dom/CustomElementRegistry.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/Element.h"
+#include "mozilla/dom/MutationObservers.h"
+#include "mozilla/dom/NodeInfo.h"
+#include "mozilla/dom/ScriptLoader.h"
 #include "nsCOMPtr.h"
+#include "nsCRT.h"
+#include "nsContentCreatorFunctions.h"
+#include "nsContentPolicyUtils.h"
+#include "nsContentSink.h"
+#include "nsContentUtils.h"
+#include "nsDocElementCreatedNotificationRunner.h"
+#include "nsError.h"
+#include "nsEscape.h"
+#include "nsGenericHTMLElement.h"
+#include "nsGkAtoms.h"
+#include "nsHTMLDocument.h"
 #include "nsHTMLTags.h"
-#include "nsReadableUtils.h"
-#include "nsUnicharUtils.h"
+#include "nsIChannel.h"
+#include "nsIContent.h"
+#include "nsIDocShell.h"
 #include "nsIHTMLContentSink.h"
 #include "nsIInterfaceRequestor.h"
 #include "nsIInterfaceRequestorUtils.h"
-#include "nsIURI.h"
-#include "mozilla/dom/NodeInfo.h"
-#include "mozilla/dom/ScriptLoader.h"
-#include "nsCRT.h"
-#include "prtime.h"
-#include "mozilla/Logging.h"
-#include "nsIContent.h"
-#include "mozilla/dom/CustomElementRegistry.h"
-#include "mozilla/dom/Element.h"
-#include "mozilla/dom/MutationObservers.h"
-#include "mozilla/Preferences.h"
-
-#include "nsGenericHTMLElement.h"
-
-#include "nsIScriptElement.h"
-
-#include "nsDocElementCreatedNotificationRunner.h"
-#include "nsGkAtoms.h"
-#include "nsContentUtils.h"
-#include "nsIChannel.h"
-#include "mozilla/dom/Document.h"
-#include "nsStubDocumentObserver.h"
-#include "nsHTMLDocument.h"
-#include "nsTArray.h"
-#include "nsTextFragment.h"
-#include "nsIScriptGlobalObject.h"
-#include "nsNameSpaceManager.h"
-
-#include "nsError.h"
-#include "nsContentPolicyUtils.h"
-#include "nsIDocShell.h"
 #include "nsIScriptContext.h"
-
-#include "nsEscape.h"
+#include "nsIScriptElement.h"
+#include "nsIScriptGlobalObject.h"
+#include "nsIURI.h"
+#include "nsNameSpaceManager.h"
 #include "nsNodeInfoManager.h"
-#include "nsContentCreatorFunctions.h"
-#include "mozAutoDocUpdate.h"
+#include "nsReadableUtils.h"
+#include "nsStubDocumentObserver.h"
+#include "nsTArray.h"
 #include "nsTextNode.h"
+#include "nsUnicharUtils.h"
+#include "prtime.h"
 
 using namespace mozilla;
 using namespace mozilla::dom;
@@ -740,27 +733,33 @@ nsresult HTMLContentSink::OpenBody() {
         mCurrentContext->mStack[parentIndex].mContent;
     int32_t numFlushed = mCurrentContext->mStack[parentIndex].mNumFlushed;
     int32_t childCount = parent->GetChildCount();
-    NS_ASSERTION(numFlushed < childCount, "Already notified on the body?");
+    if (numFlushed < childCount) {
+      int32_t insertionPoint =
+          mCurrentContext->mStack[parentIndex].mInsertionPoint;
 
-    int32_t insertionPoint =
-        mCurrentContext->mStack[parentIndex].mInsertionPoint;
+      // XXX: I have yet to see a case where numFlushed is non-zero and
+      // insertionPoint is not -1, but this code will try to handle
+      // those cases too.
 
-    // XXX: I have yet to see a case where numFlushed is non-zero and
-    // insertionPoint is not -1, but this code will try to handle
-    // those cases too.
-
-    uint32_t oldUpdates = mUpdatesInNotification;
-    mUpdatesInNotification = 0;
-    if (insertionPoint != -1) {
-      NotifyInsert(parent, mBody);
+      uint32_t oldUpdates = mUpdatesInNotification;
+      mUpdatesInNotification = 0;
+      if (insertionPoint != -1) {
+        NotifyInsert(parent, mBody);
+      } else {
+        NotifyAppend(parent, numFlushed);
+      }
+      mCurrentContext->mStack[parentIndex].mNumFlushed = childCount;
+      if (mUpdatesInNotification > 1) {
+        UpdateChildCounts();
+      }
+      mUpdatesInNotification = oldUpdates;
     } else {
-      NotifyAppend(parent, numFlushed);
+      MOZ_ASSERT(
+          false,
+          "This isn't supposed to happen but per bug 1782501 actually does "
+          "with the NoScript extension. Please debug if this assertion fails.");
+      mCurrentContext->mStack[parentIndex].mNumFlushed = childCount;
     }
-    mCurrentContext->mStack[parentIndex].mNumFlushed = childCount;
-    if (mUpdatesInNotification > 1) {
-      UpdateChildCounts();
-    }
-    mUpdatesInNotification = oldUpdates;
   }
 
   StartLayout(false);
@@ -840,7 +839,7 @@ void HTMLContentSink::NotifyInsert(nsIContent* aContent,
     MOZ_AUTO_DOC_UPDATE(aContent ? aContent->OwnerDoc() : mDocument.get(),
                         true);
     MutationObservers::NotifyContentInserted(NODE_FROM(aContent, mDocument),
-                                             aChildContent);
+                                             aChildContent, {});
     mLastNotificationTime = PR_Now();
   }
 

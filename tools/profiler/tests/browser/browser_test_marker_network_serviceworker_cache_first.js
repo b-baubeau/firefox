@@ -313,8 +313,8 @@ add_task(async function test_network_markers_service_worker_use() {
       const commonDataProperties = {
         type: "Network",
         URI: expectedFile,
-        httpVersion: "http/1.1",
         classOfService: "Unset",
+        requestStatus: "NS_OK",
         requestMethod: "GET",
         contentType: Expect.stringMatches(/^(text\/html|image\/svg\+xml)$/),
         startTime: Expect.number(),
@@ -337,8 +337,8 @@ add_task(async function test_network_markers_service_worker_use() {
         Assert.objectContainsOnly(parentRedirectMarker.data, {
           ...commonDataProperties,
           status: "STATUS_REDIRECT",
-          httpVersion: "http/1.1",
           classOfService: "UrgentStart",
+          requestStatus: "NS_OK",
           contentType: null,
           cache: "Unresolved",
           RedirectURI: expectedFile,
@@ -350,18 +350,21 @@ add_task(async function test_network_markers_service_worker_use() {
         Assert.objectContainsOnly(parentStopMarker.data, {
           ...commonDataProperties,
           status: "STATUS_STOP",
+          responseStatus: 200,
           classOfService: "UrgentStart",
+          httpVersion: "http/1.1",
         });
 
         Assert.objectContainsOnly(contentMarker.data, {
           ...commonDataProperties,
+          responseStatus: 200,
           status: "STATUS_STOP",
+          httpVersion: "http/1.1",
         });
       } else {
         Assert.objectContainsOnly(parentRedirectMarker.data, {
           ...commonDataProperties,
           status: "STATUS_REDIRECT",
-          httpVersion: "http/1.1",
           contentType: null,
           cache: "Unresolved",
           innerWindowID: Expect.number(),
@@ -380,6 +383,8 @@ add_task(async function test_network_markers_service_worker_use() {
             ...commonDataProperties,
             innerWindowID: Expect.number(),
             status: "STATUS_STOP",
+            responseStatus: 200,
+            httpVersion: "http/1.1",
           }
         );
 
@@ -387,6 +392,8 @@ add_task(async function test_network_markers_service_worker_use() {
           ...commonDataProperties,
           innerWindowID: Expect.number(),
           status: "STATUS_STOP",
+          responseStatus: 200,
+          httpVersion: "http/1.1",
         });
       }
     }

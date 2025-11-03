@@ -28,6 +28,7 @@ class PlatformCompositorWidgetDelegate : public CompositorWidgetDelegate {
  public:
   virtual void NotifyClientSizeChanged(
       const LayoutDeviceIntSize& aClientSize) = 0;
+  virtual void NotifyFullscreenChanged(bool aIsFullscreen) = 0;
   virtual GtkCompositorWidget* AsGtkCompositorWidget() { return nullptr; };
 
   virtual void CleanupResources() = 0;
@@ -56,14 +57,12 @@ class GtkCompositorWidget : public CompositorWidget,
   void EndRemoteDrawing() override;
 
   already_AddRefed<gfx::DrawTarget> StartRemoteDrawingInRegion(
-      const LayoutDeviceIntRegion& aInvalidRegion,
-      layers::BufferMode* aBufferMode) override;
+      const LayoutDeviceIntRegion& aInvalidRegion) override;
   void EndRemoteDrawingInRegion(
       gfx::DrawTarget* aDrawTarget,
       const LayoutDeviceIntRegion& aInvalidRegion) override;
 
   LayoutDeviceIntSize GetClientSize() override;
-  void RemoteLayoutSizeUpdated(const LayoutDeviceRect& aSize);
 
   nsIWidget* RealWidget() override;
   GtkCompositorWidget* AsGTK() override { return this; }
@@ -94,6 +93,8 @@ class GtkCompositorWidget : public CompositorWidget,
   // PlatformCompositorWidgetDelegate Overrides
 
   void NotifyClientSizeChanged(const LayoutDeviceIntSize& aClientSize) override;
+  void NotifyFullscreenChanged(bool aIsFullscreen) override;
+
   GtkCompositorWidget* AsGtkCompositorWidget() override { return this; }
 
   UniquePtr<WaylandSurfaceLock> LockSurface();

@@ -145,32 +145,14 @@ class EditorBase : public nsIEditor,
   nsPIDOMWindowInner* GetInnerWindow() const;
 
   /**
-   * MayHaveMutationEventListeners() returns true when the window may have
-   * mutation event listeners.
+   * MaybeNodeRemovalsObservedByDevTools() returns true when the mutations in
+   * the document is observed by DevTools.
    *
-   * @param aMutationEventType  One or multiple of NS_EVENT_BITS_MUTATION_*.
-   * @return                    true if the editor is an HTMLEditor instance,
-   *                            and at least one of NS_EVENT_BITS_MUTATION_* is
-   *                            set to the window or in debug build.
+   * @return                    true if the editor is an HTMLEditor instance
+   *                            and the mutations in the document is observed by
+   *                            DevTools.
    */
-  bool MayHaveMutationEventListeners(
-      uint32_t aMutationEventType = 0xFFFFFFFF) const {
-    if (IsTextEditor()) {
-      // DOM mutation event listeners cannot catch the changes of
-      // <input type="text"> nor <textarea>.
-      return false;
-    }
-#ifdef DEBUG
-    // On debug build, this should always return true for testing complicated
-    // path without mutation event listeners because when mutation event
-    // listeners do not touch the DOM, editor needs to run as there is no
-    // mutation event listeners.
-    return true;
-#else   // #ifdef DEBUG
-    nsPIDOMWindowInner* window = GetInnerWindow();
-    return window ? window->HasMutationListeners(aMutationEventType) : false;
-#endif  // #ifdef DEBUG #else
-  }
+  [[nodiscard]] bool MaybeNodeRemovalsObservedByDevTools() const;
 
   /**
    * MayHaveBeforeInputEventListenersForTelemetry() returns true when the
@@ -423,6 +405,14 @@ class EditorBase : public nsIEditor,
     }
     return IsCopyToClipboardAllowedInternal();
   }
+
+  /**
+   * Called before starting to handle eMouseDown or eMouseUp in PresShell.
+   *
+   * @return true if IME consumed aMouseEvent.
+   */
+  MOZ_CAN_RUN_SCRIPT bool WillHandleMouseButtonEvent(
+      WidgetMouseEvent& aMouseEvent);
 
   /**
    * HandleDropEvent() is called from EditorEventListener::Drop that is handler
@@ -1195,6 +1185,7 @@ class EditorBase : public nsIEditor,
      * ranges to selection ranges.
      */
     void AppendTargetRange(dom::StaticRange& aTargetRange);
+    void AppendTargetRange(RefPtr<dom::StaticRange>&& aTargetRange);
 
     /**
      * Make dispatching `beforeinput` forcibly non-cancelable.
@@ -1281,7 +1272,6 @@ class EditorBase : public nsIEditor,
         case EditSubAction::eCreatePaddingBRElementForEmptyEditor:
         case EditSubAction::eMaintainWhiteSpaceVisibility:
         case EditSubAction::eNone:
-        case EditSubAction::eReplaceHeadWithHTMLSource:
           MOZ_ASSERT(aDirection == eNone);
           mDirectionOfTopLevelEditSubAction = eNone;
           break;
@@ -1332,7 +1322,7 @@ class EditorBase : public nsIEditor,
       return mParentData ? mParentData->RangeUpdaterRef() : mRangeUpdater;
     }
 
-    void UpdateSelectionCache(Selection& aSelection);
+    MOZ_CAN_RUN_SCRIPT void UpdateSelectionCache(Selection& aSelection);
 
     bool IsDispatchingInputEvent() const {
       return mDispatchingInputEvent ||
@@ -1714,17 +1704,63 @@ class EditorBase : public nsIEditor,
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
   OnInputText(const nsAString& aStringToInsert);
 
+  enum class InsertTextFor {
+    NormalText,
+    CompositionStart,
+    CompositionUpdate,
+    CompositionEnd,
+    CompositionStartAndEnd,
+  };
+  friend inline std::ostream& operator<<(std::ostream& aStream,
+                                         const InsertTextFor& aPurpose) {
+    switch (aPurpose) {
+      case InsertTextFor::NormalText:
+        return aStream << "InsertTextFor::NormalText";
+      case InsertTextFor::CompositionStart:
+        return aStream << "InsertTextFor::CompositionStart";
+      case InsertTextFor::CompositionUpdate:
+        return aStream << "InsertTextFor::CompositionUpdate";
+      case InsertTextFor::CompositionEnd:
+        return aStream << "InsertTextFor::CompositionEnd";
+      case InsertTextFor::CompositionStartAndEnd:
+        return aStream << "InsertTextFor::CompositionStartAndEnd";
+    }
+    return aStream << "<illegal value>";
+  }
+  [[nodiscard]] static bool InsertingTextForComposition(
+      InsertTextFor aPurpose) {
+    return aPurpose != InsertTextFor::NormalText;
+  }
+  [[nodiscard]] static bool InsertingTextForExtantComposition(
+      InsertTextFor aPurpose) {
+    return aPurpose == InsertTextFor::CompositionUpdate ||
+           aPurpose == InsertTextFor::CompositionEnd;
+  }
+  [[nodiscard]] static bool InsertingTextForStartingComposition(
+      InsertTextFor aPurpose) {
+    return aPurpose == InsertTextFor::CompositionStart ||
+           aPurpose == InsertTextFor::CompositionStartAndEnd;
+  }
+  [[nodiscard]] static bool InsertingTextForCommittingComposition(
+      InsertTextFor aPurpose) {
+    return aPurpose == InsertTextFor::CompositionEnd ||
+           aPurpose == InsertTextFor::CompositionStartAndEnd;
+  }
+  [[nodiscard]] static bool NothingToDoIfInsertingEmptyText(
+      InsertTextFor aPurpose) {
+    return aPurpose == InsertTextFor::NormalText ||
+           aPurpose == InsertTextFor::CompositionStartAndEnd;
+  }
+
   /**
    * InsertTextAsSubAction() inserts aStringToInsert at selection.  This
    * should be used for handling it as an edit sub-action.
    *
    * @param aStringToInsert     The string to insert.
-   * @param aSelectionHandling  Specify whether selected content should be
-   *                            deleted or ignored.
+   * @param aPurpose            Specify the purpose to insert text.
    */
-  enum class SelectionHandling { Ignore, Delete };
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult InsertTextAsSubAction(
-      const nsAString& aStringToInsert, SelectionHandling aSelectionHandling);
+      const nsAString& aStringToInsert, InsertTextFor aPurpose);
 
   /**
    * Insert aStringToInsert to aPointToInsert or better insertion point around
@@ -1734,7 +1770,6 @@ class EditorBase : public nsIEditor,
    * If there is no text node, this creates new text node and put
    * aStringToInsert to it.
    *
-   * @param aDocument       The document of this editor.
    * @param aStringToInsert The string to insert.
    * @param aPointToInsert  The point to insert aStringToInsert.
    *                        Must be valid DOM point.
@@ -1743,15 +1778,21 @@ class EditorBase : public nsIEditor,
    *                        available.
    */
   enum class InsertTextTo {
+    SpecifiedPoint,
     ExistingTextNodeIfAvailable,
     ExistingTextNodeIfAvailableAndNotStart,
     AlwaysCreateNewTextNode
   };
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT virtual Result<InsertTextResult, nsresult>
-  InsertTextWithTransaction(Document& aDocument,
-                            const nsAString& aStringToInsert,
+  InsertTextWithTransaction(const nsAString& aStringToInsert,
                             const EditorDOMPoint& aPointToInsert,
                             InsertTextTo aInsertTextTo);
+
+  /**
+   * Compute insertion point from aPoint and aInsertTextTo.
+   */
+  [[nodiscard]] EditorDOMPoint ComputePointToInsertText(
+      const EditorDOMPoint& aPoint, InsertTextTo aInsertTextTo) const;
 
   /**
    * Insert aStringToInsert to aPointToInsert.
@@ -1822,6 +1863,14 @@ class EditorBase : public nsIEditor,
    */
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
   UpdateBRElementType(dom::HTMLBRElement& aBRElement, BRElementType aNewType);
+
+  /**
+   * Create and insert a line break to aPointToInsert.
+   */
+  [[nodiscard]] MOZ_CAN_RUN_SCRIPT Result<CreateElementResult, nsresult>
+  InsertBRElement(WithTransaction aWithTransaction,
+                  BRElementType aBRElementType,
+                  const EditorDOMPoint& aPointToInsert);
 
   /**
    * CloneAttributesWithTransaction() clones all attributes from
@@ -1921,8 +1970,7 @@ class EditorBase : public nsIEditor,
    *
    * @param aElement    The element for which to insert formatting.
    */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
-  MarkElementDirty(Element& aElement) const;
+  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult MarkElementDirty(Element& aElement);
 
   MOZ_CAN_RUN_SCRIPT nsresult
   DoTransactionInternal(nsITransaction* aTransaction);
@@ -2120,9 +2168,6 @@ class EditorBase : public nsIEditor,
 
   /**
    * This method handles "delete selection" commands.
-   * NOTE: Don't call this method recursively from the helper methods since
-   *       when nobody handled it without canceling and returing an error,
-   *       this falls it back to `DeleteSelectionWithTransaction()`.
    *
    * @param aDirectionAndAmount Direction of the deletion.
    * @param aStripWrappers      Must be nsIEditor::eNoStrip if this is a
@@ -2144,16 +2189,12 @@ class EditorBase : public nsIEditor,
   /**
    * HandleInsertText() handles inserting text at selection.
    *
-   * @param aEditSubAction      Must be EditSubAction::eInsertText or
-   *                            EditSubAction::eInsertTextComingFromIME.
    * @param aInsertionString    String to be inserted at selection.
-   * @param aSelectionHandling  Specify whether selected content should be
-   *                            deleted or ignored.
+   * @param aPurpose            Specify the purpose of inserting text.
    */
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT virtual Result<EditActionResult, nsresult>
-  HandleInsertText(EditSubAction aEditSubAction,
-                   const nsAString& aInsertionString,
-                   SelectionHandling aSelectionHandling) = 0;
+  HandleInsertText(const nsAString& aInsertionString,
+                   InsertTextFor aPurpose) = 0;
 
   /**
    * InsertWithQuotationsAsSubAction() inserts aQuotedText with appending ">"
@@ -2509,8 +2550,8 @@ class EditorBase : public nsIEditor,
    *                            has parent node.  So, it's always safe to
    *                            call SetAncestorLimit() with this node.
    */
-  virtual void InitializeSelectionAncestorLimit(
-      nsIContent& aAncestorLimit) const;
+  MOZ_CAN_RUN_SCRIPT virtual void InitializeSelectionAncestorLimit(
+      Element& aAncestorLimit) const;
 
   /**
    * Initializes selection and caret for the editor at getting focus.  If
@@ -2557,8 +2598,8 @@ class EditorBase : public nsIEditor,
       case nsIEditor::eToBeginningOfLine:
       case nsIEditor::eToEndOfLine:
         // If the amount is word or
-        // line,`AutoRangeArray::ExtendAnchorFocusRangeFor()` must have already
-        // been extended collapsed ranges before.
+        // line,`AutoClonedSelectionRangeArray::ExtendAnchorFocusRangeFor()`
+        // must have already been extended collapsed ranges before.
         return HowToHandleCollapsedRange::Ignore;
     }
     MOZ_ASSERT_UNREACHABLE("Invalid nsIEditor::EDirection value");
@@ -2590,22 +2631,6 @@ class EditorBase : public nsIEditor,
    */
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
   DeleteSelectionByDragAsAction(bool aDispatchInputEvent);
-
-  /**
-   * DeleteSelectionWithTransaction() removes selected content or content
-   * around caret with transactions and remove empty inclusive ancestor
-   * inline elements of collapsed selection after removing the contents.
-   *
-   * @param aDirectionAndAmount How much range should be removed.
-   * @param aStripWrappers      Whether the parent blocks should be removed
-   *                            when they become empty.
-   *                            Note that this must be `nsIEditor::eNoStrip`
-   *                            if this is a TextEditor because anyway it'll
-   *                            be ignored.
-   */
-  [[nodiscard]] MOZ_CAN_RUN_SCRIPT nsresult
-  DeleteSelectionWithTransaction(nsIEditor::EDirection aDirectionAndAmount,
-                                 nsIEditor::EStripWrappers aStripWrappers);
 
   /**
    * DeleteRangeWithTransaction() removes content in aRangeToDelete or content
@@ -2643,7 +2668,7 @@ class EditorBase : public nsIEditor,
   [[nodiscard]] MOZ_CAN_RUN_SCRIPT virtual Result<CaretPoint, nsresult>
   DeleteRangesWithTransaction(nsIEditor::EDirection aDirectionAndAmount,
                               nsIEditor::EStripWrappers aStripWrappers,
-                              const AutoRangeArray& aRangesToDelete);
+                              AutoClonedRangeArray& aRangesToDelete);
 
   /**
    * Create a transaction for delete the content in aRangesToDelete.
@@ -2658,7 +2683,7 @@ class EditorBase : public nsIEditor,
   already_AddRefed<DeleteMultipleRangesTransaction>
   CreateTransactionForDeleteSelection(
       HowToHandleCollapsedRange aHowToHandleCollapsedRange,
-      const AutoRangeArray& aRangesToDelete);
+      const AutoClonedRangeArray& aRangesToDelete);
 
   /**
    * Create a DeleteNodeTransaction or DeleteTextTransaction for removing a
@@ -2780,7 +2805,7 @@ class EditorBase : public nsIEditor,
    * Should use SwitchTextDirectionTo() or ToggleTextDirection() instead.
    * This is a helper class of them.
    */
-  nsresult SetTextDirectionTo(TextDirection aTextDirection);
+  MOZ_CAN_RUN_SCRIPT nsresult SetTextDirectionTo(TextDirection aTextDirection);
 
  protected:  // helper classes which may be used by friends
   /**
@@ -3002,16 +3027,18 @@ class EditorBase : public nsIEditor,
   // Whether we are an HTML editor class.
   bool mIsHTMLEditorClass;
 
-  friend class AlignStateAtSelection;  // AutoEditActionDataSetter,
-                                       // ToGenericNSResult
-  friend class AutoRangeArray;  // IsSEditActionDataAvailable, SelectionRef
+  friend class AlignStateAtSelection;          // AutoEditActionDataSetter,
+                                               // ToGenericNSResult
+  friend class AutoClonedRangeArray;           // IsSEditActionDataAvailable,
+                                               // RangeUpdaterRef
+  friend class AutoClonedSelectionRangeArray;  // RangeUpdaterRef, SelectionRef
   friend class AutoSelectionRestorer;   // RangeUpdaterRef, SavedSelectionRef
   friend class CaretPoint;              // AllowsTransactionsToChangeSelection,
                                         // CollapseSelectionTo
   friend class CompositionTransaction;  // CollapseSelectionTo,
                                         // DoDeleteText, DoInsertText,
                                         // DoReplaceText, HideCaret,
-                                        // RangeupdaterRef
+                                        // RangeUpdaterRef
   friend class DeleteNodeTransaction;   // RangeUpdaterRef
   friend class DeleteRangeTransaction;  // AllowsTransactionsToChangeSelection,
                                         // CollapseSelectionTo
@@ -3028,18 +3055,21 @@ class EditorBase : public nsIEditor,
                                                // ToGenericNSResult
   friend class ListItemElementSelectionState;  // AutoEditActionDataSetter,
                                                // ToGenericNSResult
-  friend class MoveNodeTransaction;            // ToGenericNSResult
-  friend class ParagraphStateAtSelection;      // AutoEditActionDataSetter,
-                                               // ToGenericNSResult
-  friend class PendingStyles;                  // GetEditAction,
-                                               // GetFirstSelectionStartPoint,
-                                               // SelectionRef
+  friend class MoveNodeTransaction;      // MarkElementDirty, ToGenericNSResult
+  friend class MoveSiblingsTransaction;  // MarkElementDirty, ToGenericNSResult
+  friend class ParagraphStateAtSelection;  // AutoEditActionDataSetter,
+                                           // ToGenericNSResult
+  friend class PendingStyles;              // GetEditAction,
+                                           // GetFirstSelectionStartPoint,
+                                           // SelectionRef
   friend class ReplaceTextTransaction;  // AllowsTransactionsToChangeSelection,
                                         // CollapseSelectionTo, DoReplaceText,
                                         // RangeUpdaterRef
   friend class SplitNodeTransaction;    // ToGenericNSResult
-  friend class WhiteSpaceVisibilityKeeper;  // AutoTransactionsConserveSelection
-  friend class nsIEditor;                   // mIsHTMLEditorClass
+  friend class
+      WhiteSpaceVisibilityKeeper;  // AutoTransactionsConserveSelection,
+                                   // ComputePointToInsertText
+  friend class nsIEditor;          // mIsHTMLEditorClass
 };
 
 }  // namespace mozilla

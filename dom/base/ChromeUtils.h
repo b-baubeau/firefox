@@ -16,6 +16,8 @@
 #include "nsIDOMProcessChild.h"
 #include "nsIDOMProcessParent.h"
 
+class nsIRFPTargetSetIDL;
+
 namespace mozilla {
 
 class ErrorResult;
@@ -37,6 +39,7 @@ class PrecompiledScript;
 class Promise;
 struct ProcessActorOptions;
 struct WindowActorOptions;
+class WindowProxyHolder;
 
 class ChromeUtils {
  private:
@@ -184,15 +187,6 @@ class ChromeUtils {
 
   static void ClearRecentJSDevError(GlobalObject& aGlobal);
 
-  static void ClearStyleSheetCacheByPrincipal(GlobalObject&,
-                                              nsIPrincipal* aForPrincipal);
-
-  static void ClearStyleSheetCacheBySite(
-      GlobalObject&, const nsACString& aSchemelessSite,
-      const dom::OriginAttributesPatternDictionary& aPattern);
-
-  static void ClearStyleSheetCache(GlobalObject& aGlobal);
-
   static void ClearMessagingLayerSecurityStateByPrincipal(
       GlobalObject&, nsIPrincipal* aPrincipal, ErrorResult& aRv);
 
@@ -203,14 +197,13 @@ class ChromeUtils {
   static void ClearMessagingLayerSecurityState(GlobalObject& aGlobal,
                                                ErrorResult& aRv);
 
-  static void ClearScriptCacheByPrincipal(GlobalObject&,
-                                          nsIPrincipal* aForPrincipal);
+  static void ClearResourceCache(GlobalObject& aGlobal,
+                                 const dom::ClearResourceCacheOptions& aOptions,
+                                 ErrorResult& aRv);
 
-  static void ClearScriptCacheBySite(
-      GlobalObject& aGlobal, const nsACString& aSchemelessSite,
-      const dom::OriginAttributesPatternDictionary& aPattern);
-
-  static void ClearScriptCache(GlobalObject& aGlobal);
+  static void ClearBfcacheByPrincipal(GlobalObject& aGlobal,
+                                      nsIPrincipal* aPrincipal,
+                                      ErrorResult& aRv);
 
   static void SetPerfStatsCollectionMask(GlobalObject& aGlobal, uint64_t aMask);
 
@@ -272,7 +265,8 @@ class ChromeUtils {
 
   static void ResetLastExternalProtocolIframeAllowed(GlobalObject& aGlobal);
 
-  static void EndWheelTransaction(GlobalObject& aGlobal);
+  static already_AddRefed<Promise> EndWheelTransaction(
+      GlobalObject& aGlobal, WindowProxyHolder& aWindow, ErrorResult& aRv);
 
   static void RegisterWindowActor(const GlobalObject& aGlobal,
                                   const nsACString& aName,
@@ -280,7 +274,7 @@ class ChromeUtils {
                                   ErrorResult& aRv);
 
   static void UnregisterWindowActor(const GlobalObject& aGlobal,
-                                    const nsACString& aName);
+                                    const nsACString& aName, ErrorResult& aRv);
 
   static void RegisterProcessActor(const GlobalObject& aGlobal,
                                    const nsACString& aName,
@@ -288,7 +282,11 @@ class ChromeUtils {
                                    ErrorResult& aRv);
 
   static void UnregisterProcessActor(const GlobalObject& aGlobal,
-                                     const nsACString& aName);
+                                     const nsACString& aName, ErrorResult& aRv);
+
+  static already_AddRefed<Promise> EnsureHeadlessContentProcess(
+      const GlobalObject& aGlobal, const nsACString& aRemoteType,
+      ErrorResult& aRv);
 
   static bool IsClassifierBlockingErrorCode(GlobalObject& aGlobal,
                                             uint32_t aError);
@@ -317,6 +315,8 @@ class ChromeUtils {
 
   static double DateNow(GlobalObject&);
 
+  static double Now(GlobalObject&);
+
   static void EnsureJSOracleStarted(GlobalObject&);
 
   static unsigned AliveUtilityProcesses(const GlobalObject&);
@@ -326,7 +326,20 @@ class ChromeUtils {
 
   static bool ShouldResistFingerprinting(
       GlobalObject& aGlobal, JSRFPTarget aTarget,
-      const Nullable<uint64_t>& aOverriddenFingerprintingSettings);
+      nsIRFPTargetSetIDL* aOverriddenFingerprintingSettings,
+      const Optional<bool>& aIsPBM);
+
+  static void CallFunctionAndLogException(GlobalObject& aGlobal,
+                                          JS::Handle<JS::Value> aTargetGlobal,
+                                          JS::Handle<JS::Value> aFunction,
+                                          JS::MutableHandle<JS::Value> aRetval,
+                                          ErrorResult& aRv);
+
+  static Nullable<bool> GetGlobalWindowCommandEnabled(GlobalObject&,
+                                                      const nsACString& aName);
+
+  static void EncodeURIForSrcset(GlobalObject&, const nsACString& aIn,
+                                 nsACString& aOut);
 
 #ifdef MOZ_WMF_CDM
   static already_AddRefed<Promise> GetWMFContentDecryptionModuleInformation(
@@ -336,9 +349,13 @@ class ChromeUtils {
   static already_AddRefed<Promise> GetGMPContentDecryptionModuleInformation(
       GlobalObject& aGlobal, ErrorResult& aRv);
 
- private:
-  // Number of DevTools session debugging the current process
-  static std::atomic<uint32_t> sDevToolsOpenedCount;
+  static void AndroidMoveTaskToBack(GlobalObject& aGlobal);
+
+  static already_AddRefed<nsIContentSecurityPolicy> CreateCSPFromHeader(
+      GlobalObject& aGlobal, const nsAString& aHeader, nsIURI* aSelfURI,
+      nsIPrincipal* aLoadingPrincipal, ErrorResult& aRv);
+
+  static bool IsJSIdentifier(GlobalObject& aGlobal, const nsAString& aStr);
 };
 
 }  // namespace dom

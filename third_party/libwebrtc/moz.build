@@ -18,6 +18,7 @@ DIRS += [
     "/third_party/libwebrtc/api/audio/audio_mixer_api_gn",
     "/third_party/libwebrtc/api/audio/audio_processing_gn",
     "/third_party/libwebrtc/api/audio/audio_processing_statistics_gn",
+    "/third_party/libwebrtc/api/audio/builtin_audio_processing_builder_gn",
     "/third_party/libwebrtc/api/audio/echo_control_gn",
     "/third_party/libwebrtc/api/audio_codecs/audio_codecs_api_gn",
     "/third_party/libwebrtc/api/audio_codecs/builtin_audio_decoder_factory_gn",
@@ -27,9 +28,6 @@ DIRS += [
     "/third_party/libwebrtc/api/audio_codecs/g722/audio_decoder_g722_gn",
     "/third_party/libwebrtc/api/audio_codecs/g722/audio_encoder_g722_config_gn",
     "/third_party/libwebrtc/api/audio_codecs/g722/audio_encoder_g722_gn",
-    "/third_party/libwebrtc/api/audio_codecs/ilbc/audio_decoder_ilbc_gn",
-    "/third_party/libwebrtc/api/audio_codecs/ilbc/audio_encoder_ilbc_config_gn",
-    "/third_party/libwebrtc/api/audio_codecs/ilbc/audio_encoder_ilbc_gn",
     "/third_party/libwebrtc/api/audio_codecs/L16/audio_decoder_L16_gn",
     "/third_party/libwebrtc/api/audio_codecs/L16/audio_encoder_L16_gn",
     "/third_party/libwebrtc/api/audio_codecs/opus/audio_decoder_multiopus_gn",
@@ -78,7 +76,6 @@ DIRS += [
     "/third_party/libwebrtc/api/rtp_transceiver_direction_gn",
     "/third_party/libwebrtc/api/scoped_refptr_gn",
     "/third_party/libwebrtc/api/sequence_checker_gn",
-    "/third_party/libwebrtc/api/simulated_network_api_gn",
     "/third_party/libwebrtc/api/task_queue/default_task_queue_factory_gn",
     "/third_party/libwebrtc/api/task_queue/pending_task_safety_flag_gn",
     "/third_party/libwebrtc/api/task_queue/task_queue_gn",
@@ -86,9 +83,11 @@ DIRS += [
     "/third_party/libwebrtc/api/transport/bandwidth_usage_gn",
     "/third_party/libwebrtc/api/transport/bitrate_settings_gn",
     "/third_party/libwebrtc/api/transport/datagram_transport_interface_gn",
+    "/third_party/libwebrtc/api/transport/ecn_marking_gn",
     "/third_party/libwebrtc/api/transport/field_trial_based_config_gn",
     "/third_party/libwebrtc/api/transport/goog_cc_gn",
     "/third_party/libwebrtc/api/transport/network_control_gn",
+    "/third_party/libwebrtc/api/transport/rtp/corruption_detection_message_gn",
     "/third_party/libwebrtc/api/transport/rtp/dependency_descriptor_gn",
     "/third_party/libwebrtc/api/transport/rtp/rtp_source_gn",
     "/third_party/libwebrtc/api/transport/stun_types_gn",
@@ -99,6 +98,7 @@ DIRS += [
     "/third_party/libwebrtc/api/units/time_delta_gn",
     "/third_party/libwebrtc/api/units/timestamp_gn",
     "/third_party/libwebrtc/api/video/builtin_video_bitrate_allocator_factory_gn",
+    "/third_party/libwebrtc/api/video/corruption_detection_filter_settings_gn",
     "/third_party/libwebrtc/api/video/encoded_frame_gn",
     "/third_party/libwebrtc/api/video/encoded_image_gn",
     "/third_party/libwebrtc/api/video/frame_buffer_gn",
@@ -144,7 +144,8 @@ DIRS += [
     "/third_party/libwebrtc/call/rtp_receiver_gn",
     "/third_party/libwebrtc/call/rtp_sender_gn",
     "/third_party/libwebrtc/call/version_gn",
-    "/third_party/libwebrtc/call/video_stream_api_gn",
+    "/third_party/libwebrtc/call/video_receive_stream_api_gn",
+    "/third_party/libwebrtc/call/video_send_stream_api_gn",
     "/third_party/libwebrtc/common_audio/common_audio_c_arm_asm_gn",
     "/third_party/libwebrtc/common_audio/common_audio_c_gn",
     "/third_party/libwebrtc/common_audio/common_audio_cc_gn",
@@ -157,7 +158,6 @@ DIRS += [
     "/third_party/libwebrtc/common_audio/third_party/spl_sqrt_floor/spl_sqrt_floor_gn",
     "/third_party/libwebrtc/common_video/common_video_gn",
     "/third_party/libwebrtc/common_video/corruption_detection_converters_gn",
-    "/third_party/libwebrtc/common_video/corruption_detection_message_gn",
     "/third_party/libwebrtc/common_video/corruption_score_calculator_gn",
     "/third_party/libwebrtc/common_video/frame_counts_gn",
     "/third_party/libwebrtc/common_video/frame_instrumentation_data_gn",
@@ -206,8 +206,6 @@ DIRS += [
     "/third_party/libwebrtc/modules/audio_coding/g711_gn",
     "/third_party/libwebrtc/modules/audio_coding/g722_c_gn",
     "/third_party/libwebrtc/modules/audio_coding/g722_gn",
-    "/third_party/libwebrtc/modules/audio_coding/ilbc_c_gn",
-    "/third_party/libwebrtc/modules/audio_coding/ilbc_gn",
     "/third_party/libwebrtc/modules/audio_coding/isac_bwinfo_gn",
     "/third_party/libwebrtc/modules/audio_coding/isac_vad_gn",
     "/third_party/libwebrtc/modules/audio_coding/legacy_encoded_audio_frame_gn",
@@ -220,7 +218,6 @@ DIRS += [
     "/third_party/libwebrtc/modules/audio_coding/webrtc_opus_gn",
     "/third_party/libwebrtc/modules/audio_coding/webrtc_opus_wrapper_gn",
     "/third_party/libwebrtc/modules/audio_device/audio_device_gn",
-    "/third_party/libwebrtc/modules/audio_device/audio_device_impl_gn",
     "/third_party/libwebrtc/modules/audio_mixer/audio_frame_manipulator_gn",
     "/third_party/libwebrtc/modules/audio_mixer/audio_mixer_impl_gn",
     "/third_party/libwebrtc/modules/audio_processing/aec3/adaptive_fir_filter_erl_gn",
@@ -274,6 +271,7 @@ DIRS += [
     "/third_party/libwebrtc/modules/audio_processing/gain_controller2_gn",
     "/third_party/libwebrtc/modules/audio_processing/high_pass_filter_gn",
     "/third_party/libwebrtc/modules/audio_processing/ns/ns_gn",
+    "/third_party/libwebrtc/modules/audio_processing/post_filter_gn",
     "/third_party/libwebrtc/modules/audio_processing/rms_level_gn",
     "/third_party/libwebrtc/modules/audio_processing/utility/cascaded_biquad_filter_gn",
     "/third_party/libwebrtc/modules/audio_processing/utility/legacy_delay_estimator_gn",
@@ -383,7 +381,7 @@ DIRS += [
     "/third_party/libwebrtc/net/dcsctp/tx/stream_scheduler_gn",
     "/third_party/libwebrtc/rtc_base/async_dns_resolver_gn",
     "/third_party/libwebrtc/rtc_base/async_packet_socket_gn",
-    "/third_party/libwebrtc/rtc_base/audio_format_to_string_gn",
+    "/third_party/libwebrtc/rtc_base/base64_gn",
     "/third_party/libwebrtc/rtc_base/bit_buffer_gn",
     "/third_party/libwebrtc/rtc_base/bitrate_tracker_gn",
     "/third_party/libwebrtc/rtc_base/bitstream_reader_gn",
@@ -396,7 +394,9 @@ DIRS += [
     "/third_party/libwebrtc/rtc_base/containers/flat_map_gn",
     "/third_party/libwebrtc/rtc_base/containers/flat_set_gn",
     "/third_party/libwebrtc/rtc_base/copy_on_write_buffer_gn",
+    "/third_party/libwebrtc/rtc_base/cpu_info_gn",
     "/third_party/libwebrtc/rtc_base/criticalsection_gn",
+    "/third_party/libwebrtc/rtc_base/denormal_disabler_gn",
     "/third_party/libwebrtc/rtc_base/divide_round_gn",
     "/third_party/libwebrtc/rtc_base/dscp_gn",
     "/third_party/libwebrtc/rtc_base/event_tracer_gn",
@@ -440,6 +440,7 @@ DIRS += [
     "/third_party/libwebrtc/rtc_base/rolling_accumulator_gn",
     "/third_party/libwebrtc/rtc_base/rtc_event_gn",
     "/third_party/libwebrtc/rtc_base/rtc_numerics_gn",
+    "/third_party/libwebrtc/rtc_base/rtp_to_ntp_estimator_gn",
     "/third_party/libwebrtc/rtc_base/safe_compare_gn",
     "/third_party/libwebrtc/rtc_base/safe_conversions_gn",
     "/third_party/libwebrtc/rtc_base/safe_minmax_gn",
@@ -450,7 +451,6 @@ DIRS += [
     "/third_party/libwebrtc/rtc_base/socket_gn",
     "/third_party/libwebrtc/rtc_base/socket_server_gn",
     "/third_party/libwebrtc/rtc_base/ssl_adapter_gn",
-    "/third_party/libwebrtc/rtc_base/ssl_gn",
     "/third_party/libwebrtc/rtc_base/stringutils_gn",
     "/third_party/libwebrtc/rtc_base/strong_alias_gn",
     "/third_party/libwebrtc/rtc_base/swap_queue_gn",
@@ -467,7 +467,6 @@ DIRS += [
     "/third_party/libwebrtc/rtc_base/system/unused_gn",
     "/third_party/libwebrtc/rtc_base/system/warn_current_thread_is_deadlocked_gn",
     "/third_party/libwebrtc/rtc_base/task_utils/repeating_task_gn",
-    "/third_party/libwebrtc/rtc_base/third_party/base64/base64_gn",
     "/third_party/libwebrtc/rtc_base/third_party/sigslot/sigslot_gn",
     "/third_party/libwebrtc/rtc_base/threading_gn",
     "/third_party/libwebrtc/rtc_base/timeutils_gn",
@@ -476,11 +475,9 @@ DIRS += [
     "/third_party/libwebrtc/rtc_base/units/unit_base_gn",
     "/third_party/libwebrtc/rtc_base/weak_ptr_gn",
     "/third_party/libwebrtc/rtc_base/zero_memory_gn",
-    "/third_party/libwebrtc/system_wrappers/denormal_disabler_gn",
     "/third_party/libwebrtc/system_wrappers/field_trial_gn",
     "/third_party/libwebrtc/system_wrappers/metrics_gn",
     "/third_party/libwebrtc/system_wrappers/system_wrappers_gn",
-    "/third_party/libwebrtc/test/network/simulated_network_gn",
     "/third_party/libwebrtc/test/rtp_test_utils_gn",
     "/third_party/libwebrtc/third_party/crc32c/crc32c_arm64_gn",
     "/third_party/libwebrtc/third_party/crc32c/crc32c_gn",
@@ -489,6 +486,7 @@ DIRS += [
     "/third_party/libwebrtc/third_party/dav1d/dav1d_gn",
     "/third_party/libwebrtc/third_party/libaom/libaom_gn",
     "/third_party/libwebrtc/third_party/libyuv/libyuv_gn",
+    "/third_party/libwebrtc/third_party/opus/opus_gn",
     "/third_party/libwebrtc/third_party/pffft/pffft_gn",
     "/third_party/libwebrtc/third_party/rnnoise/rnn_vad_gn",
     "/third_party/libwebrtc/video/adaptation/video_adaptation_gn",
@@ -615,10 +613,7 @@ if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "aarch64":
         "/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn",
         "/third_party/libwebrtc/modules/desktop_capture/primitives_gn",
         "/third_party/libwebrtc/modules/portal/portal_gn",
-        "/third_party/libwebrtc/third_party/drm/drm_gn",
-        "/third_party/libwebrtc/third_party/gbm/gbm_gn",
-        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn",
-        "/third_party/libwebrtc/third_party/pipewire/pipewire_gn"
+        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn"
     ]
 
 if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "arm":
@@ -630,10 +625,7 @@ if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "arm":
         "/third_party/libwebrtc/modules/desktop_capture/primitives_gn",
         "/third_party/libwebrtc/modules/portal/portal_gn",
         "/third_party/libwebrtc/rtc_base/system/asm_defines_gn",
-        "/third_party/libwebrtc/third_party/drm/drm_gn",
-        "/third_party/libwebrtc/third_party/gbm/gbm_gn",
-        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn",
-        "/third_party/libwebrtc/third_party/pipewire/pipewire_gn"
+        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn"
     ]
 
 if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "mips32":
@@ -642,10 +634,7 @@ if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "mips32":
         "/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn",
         "/third_party/libwebrtc/modules/desktop_capture/primitives_gn",
         "/third_party/libwebrtc/modules/portal/portal_gn",
-        "/third_party/libwebrtc/third_party/drm/drm_gn",
-        "/third_party/libwebrtc/third_party/gbm/gbm_gn",
-        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn",
-        "/third_party/libwebrtc/third_party/pipewire/pipewire_gn"
+        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn"
     ]
 
 if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "mips64":
@@ -654,10 +643,7 @@ if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "mips64":
         "/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn",
         "/third_party/libwebrtc/modules/desktop_capture/primitives_gn",
         "/third_party/libwebrtc/modules/portal/portal_gn",
-        "/third_party/libwebrtc/third_party/drm/drm_gn",
-        "/third_party/libwebrtc/third_party/gbm/gbm_gn",
-        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn",
-        "/third_party/libwebrtc/third_party/pipewire/pipewire_gn"
+        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn"
     ]
 
 if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "x86":
@@ -671,10 +657,7 @@ if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "x86":
         "/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn",
         "/third_party/libwebrtc/modules/desktop_capture/primitives_gn",
         "/third_party/libwebrtc/modules/portal/portal_gn",
-        "/third_party/libwebrtc/third_party/drm/drm_gn",
-        "/third_party/libwebrtc/third_party/gbm/gbm_gn",
-        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn",
-        "/third_party/libwebrtc/third_party/pipewire/pipewire_gn"
+        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn"
     ]
 
 if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "x86_64":
@@ -688,10 +671,7 @@ if CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "x86_64":
         "/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn",
         "/third_party/libwebrtc/modules/desktop_capture/primitives_gn",
         "/third_party/libwebrtc/modules/portal/portal_gn",
-        "/third_party/libwebrtc/third_party/drm/drm_gn",
-        "/third_party/libwebrtc/third_party/gbm/gbm_gn",
-        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn",
-        "/third_party/libwebrtc/third_party/pipewire/pipewire_gn"
+        "/third_party/libwebrtc/third_party/libepoxy/libepoxy_gn"
     ]
 
 if CONFIG["OS_TARGET"] == "OpenBSD" and CONFIG["TARGET_CPU"] == "aarch64":
@@ -736,6 +716,13 @@ if CONFIG["OS_TARGET"] == "WINNT" and CONFIG["TARGET_CPU"] == "x86_64":
         "/third_party/libwebrtc/modules/audio_processing/aec3/aec3_avx2_gn",
         "/third_party/libwebrtc/modules/audio_processing/agc2/rnn_vad/vector_math_avx2_gn",
         "/third_party/libwebrtc/modules/desktop_capture/desktop_capture_differ_sse2_gn"
+    ]
+
+if CONFIG["MOZ_X11"] == "1" and CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "loongarch64":
+
+    DIRS += [
+        "/third_party/libwebrtc/modules/desktop_capture/desktop_capture_gn",
+        "/third_party/libwebrtc/modules/desktop_capture/primitives_gn"
     ]
 
 if CONFIG["MOZ_X11"] == "1" and CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] == "ppc64":

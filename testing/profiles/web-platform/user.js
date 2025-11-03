@@ -19,6 +19,10 @@ user_pref("dom.testing.testutils.enabled", true);
 user_pref("extensions.autoDisableScopes", 10);
 // Don't open a dialog to show available add-on updates
 user_pref("extensions.update.notifyUser", false);
+// For cross-browser tests, don't fail on manifest warnings like unknown keys.
+user_pref("extensions.webextensions.warnings-as-errors", false);
+// Adjust behavior of browser.test API to be compatible across engines.
+user_pref("extensions.wpt.enabled", true);
 // Enable test mode to run multiple tests in parallel
 user_pref("focusmanager.testmode", true);
 // Enable fake media streams for getUserMedia
@@ -55,6 +59,9 @@ user_pref("media.block-autoplay-until-in-foreground", false);
 // Disable dark scrollbars as it can be semi-transparent that many reftests
 // don't expect.
 user_pref("widget.disable-dark-scrollbar", true);
+// The Ubuntu Yaru theme has semi-transparent scrollbar track, which some tests
+// assume doesn't exist.
+user_pref("widget.gtk.theme-scrollbar-colors.enabled", false);
 // Disable scrollbar animations. Otherwise reftests that use overlay scrollbars
 // (only Android right now), might get a snapshot at different times during the
 // animation.
@@ -83,7 +90,7 @@ user_pref("security.webauth.webauthn_enable_softtoken", true);
 // Disable hardware WebAuthn authenticators.
 user_pref("security.webauth.webauthn_enable_usbtoken", false);
 // Disable the WebAuthn direct attestation consent prompt.
-user_pref("security.webauth.webauthn_testing_allow_direct_attestation", true);
+user_pref("security.webauthn.always_allow_direct_attestation", true);
 // Enable WebAuthn conditional mediation.
 user_pref("security.webauthn.enable_conditional_mediation", true);
 // Disable captive portal service
@@ -94,3 +101,15 @@ user_pref("network.http.http2.websockets", true);
 user_pref("app.update.disabledForTesting", true);
 // Use dummy server for geolocation
 user_pref("geo.provider.network.url", "https://web-platform.test:8444/_mozilla/geolocation-API/dummy.py");
+// If we are on a platform where we can detect that we don't have OS
+// geolocation permission, and we can open it and wait for the user to give
+// permission, then don't do that.
+user_pref("geo.prompt.open_system_prefs", false);
+
+// prefs to force font, specifically from ubuntu 18.04
+user_pref("font.name.serif.x-western", "DejaVu Serif");
+user_pref("font.name.sans-serif.x-western", "DejaVu Sans");
+user_pref("font.name.monospace.x-western", "DejaVu Sans Mono");
+user_pref("font.name.serif.x-unicode", "DejaVu Serif");
+user_pref("font.name.sans-serif.x-unicode", "DejaVu Sans");
+user_pref("font.name.monospace.x-unicode", "DejaVu Sans Mono");

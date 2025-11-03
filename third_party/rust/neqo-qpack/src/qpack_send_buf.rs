@@ -8,26 +8,20 @@ use std::ops::Deref;
 
 use neqo_common::Encoder;
 
-use crate::{huffman::encode_huffman, prefix::Prefix};
+use crate::{huffman, prefix::Prefix};
 
 #[derive(Default, Debug, PartialEq, Eq)]
-pub struct QpackData {
+pub struct Data {
     buf: Vec<u8>,
 }
 
-impl QpackData {
-    pub fn len(&self) -> usize {
-        self.buf.len()
-    }
-
+impl Data {
     fn write_byte(&mut self, b: u8) {
         self.buf.push(b);
     }
 
     pub fn encode_varint(&mut self, i: u64) {
-        let mut enc = Encoder::default();
-        enc.encode_varint(i);
-        self.buf.append(&mut enc.into());
+        Encoder::new_borrowed_vec(&mut self.buf).encode_varint(i);
     }
 
     pub(crate) fn encode_prefixed_encoded_int(&mut self, prefix: Prefix, mut val: u64) -> usize {
@@ -38,7 +32,7 @@ impl QpackData {
         };
 
         if val < u64::from(first_byte_max) {
-            let v = u8::try_from(val).unwrap();
+            let v = u8::try_from(val).expect("first_byte_max is a u8 and val is smaller");
             self.write_byte((prefix.prefix() & !first_byte_max) | v);
             return 1;
         }
@@ -49,7 +43,7 @@ impl QpackData {
         let mut written = 1;
         let mut done = false;
         while !done {
-            let mut b = u8::try_from(val & 0x7f).unwrap();
+            let mut b = (val & 0x7f) as u8; // Safe because of the mask.
             val >>= 7;
             if val > 0 {
                 b |= 0x80;
@@ -74,11 +68,17 @@ impl QpackData {
         );
 
         if use_huffman {
-            let encoded = encode_huffman(value);
-            self.encode_prefixed_encoded_int(real_prefix, u64::try_from(encoded.len()).unwrap());
+            let encoded = huffman::encode(value);
+            self.encode_prefixed_encoded_int(
+                real_prefix,
+                u64::try_from(encoded.len()).expect("usize fits in u64"),
+            );
             self.write_bytes(&encoded);
         } else {
-            self.encode_prefixed_encoded_int(real_prefix, u64::try_from(value.len()).unwrap());
+            self.encode_prefixed_encoded_int(
+                real_prefix,
+                u64::try_from(value.len()).expect("usize fits in u64"),
+            );
             self.write_bytes(value);
         }
     }
@@ -90,13 +90,13 @@ impl QpackData {
     pub fn read(&mut self, r: usize) {
         assert!(
             r <= self.buf.len(),
-            "want to set more bytes read than remain in the buffer."
+            "want to set more bytes read than remain in the buffer"
         );
         self.buf = self.buf.split_off(r);
     }
 }
 
-impl Deref for QpackData {
+impl Deref for Data {
     type Target = [u8];
     fn deref(&self) -> &Self::Target {
         &self.buf
@@ -105,32 +105,32 @@ impl Deref for QpackData {
 
 #[cfg(test)]
 mod tests {
-    use super::{Prefix, QpackData};
+    use super::{Data, Prefix};
 
     #[test]
     fn encode_prefixed_encoded_int_1() {
-        let mut d = QpackData::default();
+        let mut d = Data::default();
         d.encode_prefixed_encoded_int(Prefix::new(0xC0, 2), 5);
         assert_eq!(d[..], [0xc5]);
     }
 
     #[test]
     fn encode_prefixed_encoded_int_2() {
-        let mut d = QpackData::default();
+        let mut d = Data::default();
         d.encode_prefixed_encoded_int(Prefix::new(0xC0, 2), 65);
         assert_eq!(d[..], [0xff, 0x02]);
     }
 
     #[test]
     fn encode_prefixed_encoded_int_3() {
-        let mut d = QpackData::default();
+        let mut d = Data::default();
         d.encode_prefixed_encoded_int(Prefix::new(0xC0, 2), 100_000);
         assert_eq!(d[..], [0xff, 0xe1, 0x8c, 0x06]);
     }
 
     #[test]
     fn max_int() {
-        let mut d = QpackData::default();
+        let mut d = Data::default();
         d.encode_prefixed_encoded_int(Prefix::new(0x80, 1), u64::MAX);
         assert_eq!(
             d[..],
@@ -147,14 +147,14 @@ mod tests {
 
     #[test]
     fn encode_literal() {
-        let mut d = QpackData::default();
+        let mut d = Data::default();
         d.encode_literal(false, Prefix::new(0xC0, 2), VALUE);
         assert_eq!(&&d[..], &LITERAL);
     }
 
     #[test]
     fn encode_literal_huffman() {
-        let mut d = QpackData::default();
+        let mut d = Data::default();
         d.encode_literal(true, Prefix::new(0xC0, 2), VALUE);
         assert_eq!(&&d[..], &LITERAL_HUFFMAN);
     }

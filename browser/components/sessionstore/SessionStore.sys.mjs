@@ -24,10 +24,12 @@ const NOTIFY_SINGLE_WINDOW_RESTORED = "sessionstore-single-window-restored";
 const NOTIFY_WINDOWS_RESTORED = "sessionstore-windows-restored";
 const NOTIFY_BROWSER_STATE_RESTORED = "sessionstore-browser-state-restored";
 const NOTIFY_LAST_SESSION_CLEARED = "sessionstore-last-session-cleared";
+const NOTIFY_LAST_SESSION_RE_ENABLED = "sessionstore-last-session-re-enable";
 const NOTIFY_RESTORING_ON_STARTUP = "sessionstore-restoring-on-startup";
 const NOTIFY_INITIATING_MANUAL_RESTORE =
   "sessionstore-initiating-manual-restore";
 const NOTIFY_CLOSED_OBJECTS_CHANGED = "sessionstore-closed-objects-changed";
+const NOTIFY_SAVED_TAB_GROUPS_CHANGED = "sessionstore-saved-tab-groups-changed";
 
 const NOTIFY_TAB_RESTORED = "sessionstore-debug-tab-restored"; // WARNING: debug-only
 const NOTIFY_DOMWINDOWCLOSED_HANDLED =
@@ -157,6 +159,7 @@ const kLastIndex = Number.MAX_SAFE_INTEGER - 1;
 
 import { PrivateBrowsingUtils } from "resource://gre/modules/PrivateBrowsingUtils.sys.mjs";
 
+import { TabMetrics } from "moz-src:///browser/components/tabbrowser/TabMetrics.sys.mjs";
 import { TelemetryTimestamps } from "resource://gre/modules/TelemetryTimestamps.sys.mjs";
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
@@ -174,6 +177,8 @@ ChromeUtils.defineESModuleGetters(lazy, {
   DevToolsShim: "chrome://devtools-startup/content/DevToolsShim.sys.mjs",
   E10SUtils: "resource://gre/modules/E10SUtils.sys.mjs",
   HomePage: "resource:///modules/HomePage.sys.mjs",
+  JsonSchema: "resource://gre/modules/JsonSchema.sys.mjs",
+  PrivacyFilter: "resource://gre/modules/sessionstore/PrivacyFilter.sys.mjs",
   sessionStoreLogger: "resource:///modules/sessionstore/SessionLogger.sys.mjs",
   RunState: "resource:///modules/sessionstore/RunState.sys.mjs",
   SessionCookies: "resource:///modules/sessionstore/SessionCookies.sys.mjs",
@@ -247,6 +252,10 @@ export var SessionStore = {
 
   get willAutoRestore() {
     return SessionStoreInternal.willAutoRestore;
+  },
+
+  get shouldRestoreLastSession() {
+    return SessionStoreInternal._shouldRestoreLastSession;
   },
 
   init: function ss_init() {
@@ -429,6 +438,14 @@ export var SessionStore = {
    */
   getClosedTabGroups: function ss_getClosedTabGroups(aOptions) {
     return SessionStoreInternal.getClosedTabGroups(aOptions);
+  },
+
+  /**
+   * Get the last closed tab ID associated with a specific window
+   * @param {Window} aWindow
+   */
+  getLastClosedTabGroupId(window) {
+    return SessionStoreInternal.getLastClosedTabGroupId(window);
   },
 
   /**
@@ -821,6 +838,23 @@ export var SessionStore = {
   },
 
   /**
+   * Add tabs to an existing saved tab group.
+   *
+   * @param {string} tabGroupId - The ID of the group to save to
+   * @param {MozTabbrowserTab[]} tabs - The list of tabs to add to the group
+   * @param {TabMetricsContext} [metricsContext]
+   *   Optional context to record for metrics purposes.
+   * @returns {SavedTabGroupStateData}
+   */
+  addTabsToSavedGroup(tabGroupId, tabs, metricsContext) {
+    return SessionStoreInternal.addTabsToSavedGroup(
+      tabGroupId,
+      tabs,
+      metricsContext
+    );
+  },
+
+  /**
    * Retrieve the tab group state of a saved tab group by ID.
    *
    * @param {string} tabGroupId
@@ -881,8 +915,66 @@ export var SessionStore = {
    * @returns {MozTabbrowserTabGroup}
    *   a reference to the restored tab group in a browser window.
    */
-  openSavedTabGroup(tabGroupId, targetWindow) {
+  openSavedTabGroup(
+    tabGroupId,
+    targetWindow,
+    { source = TabMetrics.METRIC_SOURCE.UNKNOWN } = {}
+  ) {
+    let isVerticalMode = targetWindow.gBrowser.tabContainer.verticalMode;
+    Glean.tabgroup.reopen.record({
+      id: tabGroupId,
+      source,
+      layout: isVerticalMode
+        ? TabMetrics.METRIC_TABS_LAYOUT.VERTICAL
+        : TabMetrics.METRIC_TABS_LAYOUT.HORIZONTAL,
+      type: TabMetrics.METRIC_REOPEN_TYPE.SAVED,
+    });
+    if (source == TabMetrics.METRIC_SOURCE.SUGGEST) {
+      Glean.tabgroup.groupInteractions.open_suggest.add(1);
+    } else if (source == TabMetrics.METRIC_SOURCE.TAB_OVERFLOW_MENU) {
+      Glean.tabgroup.groupInteractions.open_tabmenu.add(1);
+    } else if (source == TabMetrics.METRIC_SOURCE.RECENT_TABS) {
+      Glean.tabgroup.groupInteractions.open_recent.add(1);
+    }
+
     return SessionStoreInternal.openSavedTabGroup(tabGroupId, targetWindow);
+  },
+
+  /**
+   * Determine whether a list of tabs should be considered saveable.
+   * A list of tabs is considered saveable if any of the tabs in the list
+   * are worth saving.
+   *
+   * This is used to determine if a tab group should be saved, or if any active
+   * tabs in a selection are eligible to be added to an existing saved group.
+   *
+   * @param {MozTabbrowserTab[]} tabs - the list of tabs to check
+   * @returns {boolean} true if any of the tabs are saveable.
+   */
+  shouldSaveTabsToGroup(tabs) {
+    return SessionStoreInternal.shouldSaveTabsToGroup(tabs);
+  },
+
+  /**
+   * Convert tab state into a saved group tab state. Used to convert a
+   * closed tab group into a saved tab group.
+   *
+   * @param {TabState} tabState closed tab state
+   */
+  formatTabStateForSavedGroup(tab) {
+    return SessionStoreInternal._formatTabStateForSavedGroup(tab);
+  },
+
+  /**
+   * Validates that a state object matches the schema
+   * defined in browser/components/sessionstore/session.schema.json
+   *
+   * @param {Object} [state] State object to validate. If not provided,
+   *   will validate the current session state.
+   * @returns {Promise} A promise which resolves to a validation result object
+   */
+  validateState(state) {
+    return SessionStoreInternal.validateState(state);
   },
 };
 
@@ -989,6 +1081,15 @@ var SessionStoreInternal = {
   // whether the last window was closed and should be restored
   _restoreLastWindow: false,
 
+  // whether we should restore last session on the next launch
+  // of a regular Firefox window. This scenario is triggered
+  // when a user closes all regular Firefox windows but the session is not over
+  _shouldRestoreLastSession: false,
+
+  // whether we will potentially be restoring the session
+  // more than once without Firefox restarting in between
+  _restoreWithoutRestart: false,
+
   // number of tabs currently restoring
   _tabsRestoringCount: 0,
 
@@ -1051,7 +1152,7 @@ var SessionStoreInternal = {
 
   _log: null,
 
-  // When starting Firefox with a single private window, this is the place
+  // When starting Firefox with a single private window or web app window, this is the place
   // where we keep the session we actually wanted to restore in case the user
   // decides to later open a non-private window as well.
   _deferredInitialState: null,
@@ -1060,31 +1161,13 @@ var SessionStoreInternal = {
   _closedObjectsChanged: false,
 
   // A promise resolved once initialization is complete
-  _deferredInitialized: (function () {
-    let deferred = {};
-
-    deferred.promise = new Promise((resolve, reject) => {
-      deferred.resolve = resolve;
-      deferred.reject = reject;
-    });
-
-    return deferred;
-  })(),
+  _deferredInitialized: Promise.withResolvers(),
 
   // Whether session has been initialized
   _sessionInitialized: false,
 
   // A promise resolved once all windows are restored.
-  _deferredAllWindowsRestored: (function () {
-    let deferred = {};
-
-    deferred.promise = new Promise((resolve, reject) => {
-      deferred.resolve = resolve;
-      deferred.reject = reject;
-    });
-
-    return deferred;
-  })(),
+  _deferredAllWindowsRestored: Promise.withResolvers(),
 
   get promiseAllWindowsRestored() {
     return this._deferredAllWindowsRestored.promise;
@@ -1164,6 +1247,9 @@ var SessionStoreInternal = {
     }
 
     TelemetryTimestamps.add("sessionRestoreInitialized");
+    Glean.sessionRestore.startupTimeline.sessionRestoreInitialized.set(
+      Services.telemetry.msSinceProcessStart()
+    );
     OBSERVING.forEach(function (aTopic) {
       Services.obs.addObserver(this, aTopic, true);
     }, this);
@@ -1180,7 +1266,7 @@ var SessionStoreInternal = {
    * Initialize the session using the state provided by SessionStartup
    */
   initSession() {
-    TelemetryStopwatch.start("FX_SESSION_RESTORE_STARTUP_INIT_SESSION_MS");
+    let timerId = Glean.sessionRestore.startupInitSession.start();
     let state;
     let ss = lazy.SessionStartup;
     let willRestore = ss.willRestore();
@@ -1194,13 +1280,15 @@ var SessionStoreInternal = {
     if (state) {
       try {
         // If we're doing a DEFERRED session, then we want to pull pinned tabs
-        // out so they can be restored.
+        // out so they can be restored, and save any open groups so they are
+        // available to the user.
         if (ss.sessionType == ss.DEFER_SESSION) {
           let [iniState, remainingState] =
             this._prepDataForDeferredRestore(state);
-          // If we have a iniState with windows, that means that we have windows
-          // with pinned tabs to restore.
-          if (iniState.windows.length) {
+          // If we have an iniState with windows, that means that we have windows
+          // with pinned tabs to restore. If we have an iniState with saved
+          // groups, we need to preserve those in the new state.
+          if (iniState.windows.length || iniState.savedGroups) {
             state = iniState;
           } else {
             state = null;
@@ -1271,13 +1359,15 @@ var SessionStoreInternal = {
           // Update the session start time using the restored session state.
           this._updateSessionStartTime(state);
 
-          // Make sure that at least the first window doesn't have anything hidden.
-          delete state.windows[0].hidden;
-          // Since nothing is hidden in the first window, it cannot be a popup.
-          delete state.windows[0].isPopup;
-          // We don't want to minimize and then open a window at startup.
-          if (state.windows[0].sizemode == "minimized") {
-            state.windows[0].sizemode = "normal";
+          if (state.windows.length) {
+            // Make sure that at least the first window doesn't have anything hidden.
+            delete state.windows[0].hidden;
+            // Since nothing is hidden in the first window, it cannot be a popup.
+            delete state.windows[0].isPopup;
+            // We don't want to minimize and then open a window at startup.
+            if (state.windows[0].sizemode == "minimized") {
+              state.windows[0].sizemode = "normal";
+            }
           }
 
           // clear any lastSessionWindowID attributes since those don't matter
@@ -1307,7 +1397,7 @@ var SessionStoreInternal = {
       this._prefBranch.setBoolPref("sessionstore.resume_session_once", false);
     }
 
-    TelemetryStopwatch.finish("FX_SESSION_RESTORE_STARTUP_INIT_SESSION_MS");
+    Glean.sessionRestore.startupInitSession.stopAndAccumulate(timerId);
     return state;
   },
 
@@ -1562,9 +1652,7 @@ var SessionStoreInternal = {
           return null;
         }
 
-        TelemetryStopwatch.start(
-          "FX_SESSION_RESTORE_COLLECT_SESSION_HISTORY_MS"
-        );
+        let timerId = Glean.sessionRestore.collectSessionHistory.start();
 
         let fromIndex = collectFull ? -1 : this._fromIndex;
         this._fromIndex = kNoIndex;
@@ -1586,9 +1674,7 @@ var SessionStoreInternal = {
           });
         }
 
-        TelemetryStopwatch.finish(
-          "FX_SESSION_RESTORE_COLLECT_SESSION_HISTORY_MS"
-        );
+        Glean.sessionRestore.collectSessionHistory.stopAndAccumulate(timerId);
 
         return historychange;
       }
@@ -1829,8 +1915,10 @@ var SessionStoreInternal = {
         this.saveStateDelayed(win);
         break;
       case "TabGroupRemoveRequested":
-        this.onTabGroupRemoveRequested(win, target);
-        this._notifyOfClosedObjectsChange();
+        if (!aEvent.detail?.skipSessionStore) {
+          this.onTabGroupRemoveRequested(win, target);
+          this._notifyOfClosedObjectsChange();
+        }
         break;
       case "oop-browser-crashed":
       case "oop-browser-buildid-mismatch":
@@ -1895,7 +1983,11 @@ var SessionStoreInternal = {
       closedGroups: [],
       selected: 0,
       _closedTabs: [],
+      // NOTE: this naming refers to the number of tabs in a *multiselection*, not in a tab group.
+      // This naming was chosen before the introduction of tab groups proper.
+      // TODO: choose more distinct naming in bug1928424
       _lastClosedTabGroupCount: -1,
+      lastClosedTabGroupId: null,
       busy: false,
       chromeFlags: aWindow.docShell.treeOwner
         .QueryInterface(Ci.nsIInterfaceRequestor)
@@ -1910,6 +2002,10 @@ var SessionStoreInternal = {
     }
     if (!aWindow.toolbar.visible) {
       this._windows[aWindow.__SSi].isPopup = true;
+    }
+
+    if (aWindow.document.documentElement.hasAttribute("taskbartab")) {
+      this._windows[aWindow.__SSi].isTaskbarTab = true;
     }
 
     let tabbrowser = aWindow.gBrowser;
@@ -1941,6 +2037,10 @@ var SessionStoreInternal = {
    */
   initializeWindow(aWindow, aInitialState = null) {
     let isPrivateWindow = PrivateBrowsingUtils.isWindowPrivate(aWindow);
+    let isTaskbarTab = this._windows[aWindow.__SSi].isTaskbarTab;
+    // A regular window is not a private window, taskbar tab window, or popup window
+    let isRegularWindow =
+      !isPrivateWindow && !isTaskbarTab && aWindow.toolbar.visible;
 
     // perform additional initialization when the first window is loading
     if (lazy.RunState.isStopped) {
@@ -1952,9 +2052,9 @@ var SessionStoreInternal = {
         // to disk to NOW() to enforce a full interval before the next write.
         lazy.SessionSaver.updateLastSaveTime();
 
-        if (isPrivateWindow) {
+        if (isPrivateWindow || isTaskbarTab) {
           this._log.debug(
-            "initializeWindow, the window is private. Saving SessionStartup.state for possibly restoring later"
+            "initializeWindow, the window is private or a web app. Saving SessionStartup.state for possibly restoring later"
           );
           // We're starting with a single private window. Save the state we
           // actually wanted to restore so that we can do it later in case
@@ -1970,6 +2070,9 @@ var SessionStoreInternal = {
           this._deferredAllWindowsRestored.resolve();
         } else {
           TelemetryTimestamps.add("sessionRestoreRestoring");
+          Glean.sessionRestore.startupTimeline.sessionRestoreRestoring.set(
+            Services.telemetry.msSinceProcessStart()
+          );
           this._restoreCount = aInitialState.windows
             ? aInitialState.windows.length
             : 0;
@@ -1999,14 +2102,10 @@ var SessionStoreInternal = {
       // We want to restore windows after all windows have opened (since bug
       // 1034036), so bail out here.
       return;
-      // The user opened another, non-private window after starting up with
-      // a single private one. Let's restore the session we actually wanted to
-      // restore at startup.
-    } else if (
-      this._deferredInitialState &&
-      !isPrivateWindow &&
-      aWindow.toolbar.visible
-    ) {
+      // The user opened another window that is not a popup, private window, or web app,
+      // after starting up with a single private or web app window.
+      // Let's restore the session we actually wanted to restore at startup.
+    } else if (this._deferredInitialState && isRegularWindow) {
       // global data must be restored before restoreWindow is called so that
       // it happens before observers are notified
       this._globalState.setFromState(this._deferredInitialState);
@@ -2085,6 +2184,24 @@ var SessionStoreInternal = {
       }
       // we actually restored the session just now.
       this._prefBranch.setBoolPref("sessionstore.resume_session_once", false);
+    }
+    // This is a taskbar-tab specific scenario. If an user closes
+    // all regular Firefox windows except for taskbar tabs and has
+    // auto restore on startup enabled, _shouldRestoreLastSession
+    // will be set to true. We should then restore when a
+    // regular Firefox window is opened.
+    else if (
+      Services.prefs.getBoolPref("browser.taskbarTabs.enabled", false) &&
+      this._shouldRestoreLastSession &&
+      isRegularWindow
+    ) {
+      let lastSessionState = LastSession.getState();
+      this._globalState.setFromState(lastSessionState);
+      lazy.SessionCookies.restore(lastSessionState.cookies || []);
+      this.restoreWindows(aWindow, lastSessionState, {
+        firstWindow: true,
+      });
+      this._shouldRestoreLastSession = false;
     }
 
     if (this._restoreLastWindow && aWindow.toolbar.visible) {
@@ -2167,12 +2284,10 @@ var SessionStoreInternal = {
           if (initialState) {
             Services.obs.notifyObservers(null, NOTIFY_RESTORING_ON_STARTUP);
           }
-          TelemetryStopwatch.start(
-            "FX_SESSION_RESTORE_STARTUP_ONLOAD_INITIAL_WINDOW_MS"
-          );
+          let timerId = Glean.sessionRestore.startupOnloadInitialWindow.start();
           this.initializeWindow(aWindow, initialState);
-          TelemetryStopwatch.finish(
-            "FX_SESSION_RESTORE_STARTUP_ONLOAD_INITIAL_WINDOW_MS"
+          Glean.sessionRestore.startupOnloadInitialWindow.stopAndAccumulate(
+            timerId
           );
 
           // Let everyone know we're done.
@@ -2279,6 +2394,46 @@ var SessionStoreInternal = {
       // we explicitly allow saving an "empty" window state.
       let isLastWindow = this.isLastRestorableWindow();
 
+      let isLastRegularWindow =
+        Object.values(this._windows).filter(
+          wData => !wData.isPrivate && !wData.isTaskbarTab
+        ).length == 1;
+      this._log.debug(
+        `onClose, closing window isLastRegularWindow? ${isLastRegularWindow}`
+      );
+
+      let taskbarTabsRemains = Object.values(this._windows).some(
+        wData => wData.isTaskbarTab
+      );
+
+      // Closing the last regular Firefox window with
+      // at least one taskbar tab window still active.
+      // The session is considered over and we need to restore
+      // the next time a non-private, non-taskbar-tab window
+      // is opened.
+      if (
+        Services.prefs.getBoolPref("browser.taskbarTabs.enabled", false) &&
+        isLastRegularWindow &&
+        !winData.isTaskbarTab &&
+        !winData.isPrivate &&
+        taskbarTabsRemains
+      ) {
+        // If the setting is enabled, Firefox should auto-restore
+        // the next time a regular window is opened
+        if (this.willAutoRestore) {
+          this._shouldRestoreLastSession = true;
+          // Otherwise, we want "restore last session" button
+          // to be avaliable in the hamburger menu
+        } else {
+          Services.obs.notifyObservers(null, NOTIFY_LAST_SESSION_RE_ENABLED);
+        }
+
+        let savedState = this.getCurrentState(true);
+        lazy.PrivacyFilter.filterPrivateWindowsAndTabs(savedState);
+        LastSession.setState(savedState);
+        this._restoreWithoutRestart = true;
+      }
+
       // clear this window from the list, since it has definitely been closed.
       delete this._windows[aWindow.__SSi];
 
@@ -2298,7 +2453,7 @@ var SessionStoreInternal = {
       // 2) Flush the window.
       // 3) When the flush is complete, revisit our decision to store the window
       //    in _closedWindows, and add/remove as necessary.
-      if (!winData.isPrivate) {
+      if (!winData.isPrivate && !winData.isTaskbarTab) {
         this.maybeSaveClosedWindow(winData, isLastWindow);
       }
 
@@ -2319,7 +2474,7 @@ var SessionStoreInternal = {
 
         // Save non-private windows if they have at
         // least one saveable tab or are the last window.
-        if (!winData.isPrivate) {
+        if (!winData.isPrivate && !winData.isTaskbarTab) {
           this.maybeSaveClosedWindow(winData, isLastWindow);
 
           if (!isLastWindow && winData.closedId > -1) {
@@ -2435,6 +2590,10 @@ var SessionStoreInternal = {
         this._capClosedWindows();
         this._saveOpenTabGroupsOnClose(winData);
         this._closedObjectsChanged = true;
+        this._log.debug(
+          `Saved closed window:${winData.closedId} with ${winData.tabs.length} open tabs, ${winData._closedTabs.length} closed tabs`
+        );
+
         // The first time we close a window, ensure it can be restored from the
         // hidden window.
         if (
@@ -2460,7 +2619,7 @@ var SessionStoreInternal = {
           return;
         }
         this._log.warn(
-          `Discarding window with 0 saveable tabs and ${winData._closedTabs.length} closed tabs`
+          `Discarding window:${winData.closedId} with 0 saveable tabs and ${winData._closedTabs.length} closed tabs`
         );
       }
     }
@@ -2492,6 +2651,9 @@ var SessionStoreInternal = {
       )
     );
     for (let tabGroupState of closedWinData.groups) {
+      if (!tabGroupState.saveOnWindowClose) {
+        continue;
+      }
       newlySavedTabGroups.set(tabGroupState.id, tabGroupState);
     }
     for (let tIndex = 0; tIndex < closedWinData.tabs.length; tIndex++) {
@@ -2504,24 +2666,10 @@ var SessionStoreInternal = {
       }
 
       if (this._shouldSaveTabState(tabState)) {
-        // Ensure the index is in bounds.
-        let activeIndex = tabState.index;
-        activeIndex = Math.min(activeIndex, tabState.entries.length - 1);
-        activeIndex = Math.max(activeIndex, 0);
-        if (!(activeIndex in tabState.entries)) {
+        let tabData = this._formatTabStateForSavedGroup(tabState);
+        if (!tabData) {
           continue;
         }
-        let title =
-          tabState.entries[activeIndex].title ||
-          tabState.entries[activeIndex].url;
-        let tabData = {
-          state: tabState,
-          title,
-          image: tabState.image,
-          pos: tIndex,
-          closedAt: Date.now(),
-          closedId: this._nextClosedId++,
-        };
         newlySavedTabGroups.get(tabState.groupId).tabs.push(tabData);
       }
     }
@@ -2530,6 +2678,32 @@ var SessionStoreInternal = {
     for (let tabGroupToSave of newlySavedTabGroups.values()) {
       this._recordSavedTabGroupState(tabGroupToSave);
     }
+  },
+
+  /**
+   * Convert tab state into a saved group tab state. Used to convert a
+   * closed tab group into a saved tab group.
+   *
+   * @param {TabState} tabState closed tab state
+   */
+  _formatTabStateForSavedGroup(tabState) {
+    // Ensure the index is in bounds.
+    let activeIndex = tabState.index;
+    activeIndex = Math.min(activeIndex, tabState.entries.length - 1);
+    activeIndex = Math.max(activeIndex, 0);
+    if (!(activeIndex in tabState.entries)) {
+      return {};
+    }
+    let title =
+      tabState.entries[activeIndex].title || tabState.entries[activeIndex].url;
+    return {
+      state: tabState,
+      title,
+      image: tabState.image,
+      pos: tabState.pos,
+      closedAt: Date.now(),
+      closedId: this._nextClosedId++,
+    };
   },
 
   /**
@@ -2544,6 +2718,12 @@ var SessionStoreInternal = {
       this._collectWindowData(window);
       this._windows[window.__SSi].zIndex = ++index;
     }
+    this._log.debug(
+      `onQuitApplicationGranted, shutdown of ${index} windows will be sync? ${syncShutdown}`
+    );
+    this._log.debug(
+      `Last session save attempt: ${Date.now() - lazy.SessionSaver.lastSaveTime}ms ago`
+    );
 
     // Now add an AsyncShutdown blocker that'll spin the event loop
     // until the windows have all been flushed.
@@ -2560,73 +2740,97 @@ var SessionStoreInternal = {
     if (!syncShutdown) {
       // We've got some time to shut down, so let's do this properly that there
       // will be a complete session available upon next startup.
-      // To prevent a blocker from taking longer than the DELAY_CRASH_MS limit
-      // (which will cause a crash) of AsyncShutdown whilst flushing all windows,
-      // we resolve the Promise blocker once:
+      // We use our own timer and spin the event loop ourselves, as we do not
+      // want to crash on timeout and as we need to run in response to
+      // "quit-application-granted", which is not yet a real shutdown phase.
+      //
+      // We end spinning once:
       // 1. the flush duration exceeds 10 seconds before DELAY_CRASH_MS, or
-      // 2. 'oop-frameloader-crashed', or
-      // 3. 'ipc:content-shutdown' is observed.
-      lazy.AsyncShutdown.quitApplicationGranted.addBlocker(
-        "SessionStore: flushing all windows",
-        () => {
-          // Set up the list of promises that will signal a complete sessionstore
-          // shutdown: either all data is saved, or we crashed or the message IPC
-          // channel went away in the meantime.
-          let promises = [this.flushAllWindowsAsync(progress)];
+      // 2. 'oop-frameloader-crashed' (issued by BrowserParent::ActorDestroy
+      //    on abnormal frame shutdown) is observed, or
+      // 3. 'ipc:content-shutdown' (issued by ContentParent::ActorDestroy on
+      //    abnormal shutdown) is observed, or
+      // 4. flushAllWindowsAsync completes (hopefully the normal case).
 
-          const observeTopic = topic => {
-            let deferred = Promise.withResolvers();
-            const observer = subject => {
-              // Skip abort on ipc:content-shutdown if not abnormal/crashed
-              subject.QueryInterface(Ci.nsIPropertyBag2);
-              if (
-                !(topic == "ipc:content-shutdown" && !subject.get("abnormal"))
-              ) {
+      Glean.sessionRestore.shutdownType.async.add(1);
+
+      // Set up the list of promises that will signal a complete sessionstore
+      // shutdown: either all data is saved, or we crashed or the message IPC
+      // channel went away in the meantime.
+      let promises = [this.flushAllWindowsAsync(progress)];
+
+      const observeTopic = topic => {
+        let deferred = Promise.withResolvers();
+        const observer = subject => {
+          // Skip abort on ipc:content-shutdown if not abnormal/crashed
+          subject.QueryInterface(Ci.nsIPropertyBag2);
+          switch (topic) {
+            case "ipc:content-shutdown":
+              if (subject.get("abnormal")) {
+                this._log.debug(
+                  "Observed abnormal ipc:content-shutdown during shutdown"
+                );
+                Glean.sessionRestore.shutdownFlushAllOutcomes.abnormal_content_shutdown.add(
+                  1
+                );
                 deferred.resolve();
               }
-            };
-            const cleanup = () => {
-              try {
-                Services.obs.removeObserver(observer, topic);
-              } catch (ex) {
-                console.error(
-                  "SessionStore: exception whilst flushing all windows: ",
-                  ex
-                );
-              }
-            };
-            Services.obs.addObserver(observer, topic);
-            deferred.promise.then(cleanup, cleanup);
-            return deferred;
-          };
+              break;
+            case "oop-frameloader-crashed":
+              this._log.debug(`Observed topic: ${topic} during shutdown`);
+              Glean.sessionRestore.shutdownFlushAllOutcomes.oop_frameloader_crashed.add(
+                1
+              );
+              deferred.resolve();
+              break;
+          }
+        };
+        const cleanup = () => {
+          try {
+            Services.obs.removeObserver(observer, topic);
+          } catch (ex) {
+            this._log.error("Exception whilst flushing all windows", ex);
+          }
+        };
+        Services.obs.addObserver(observer, topic);
+        deferred.promise.then(cleanup, cleanup);
+        return deferred;
+      };
 
-          // Build a list of deferred executions that require cleanup once the
-          // Promise race is won.
-          // Ensure that the timer fires earlier than the AsyncShutdown crash timer.
-          let waitTimeMaxMs = Math.max(
-            0,
-            lazy.AsyncShutdown.DELAY_CRASH_MS - 10000
-          );
-          let defers = [
-            this.looseTimer(waitTimeMaxMs),
+      // Build a list of deferred executions that require cleanup once the
+      // Promise race is won.
+      // Ensure that the timer fires earlier than the AsyncShutdown crash timer.
+      let waitTimeMaxMs = Math.max(
+        0,
+        lazy.AsyncShutdown.DELAY_CRASH_MS - 10000
+      );
+      let defers = [
+        this.looseTimer(waitTimeMaxMs),
 
-            // FIXME: We should not be aborting *all* flushes when a single
-            // content process crashes here.
-            observeTopic("oop-frameloader-crashed"),
-            observeTopic("ipc:content-shutdown"),
-          ];
-          // Add these monitors to the list of Promises to start the race.
-          promises.push(...defers.map(deferred => deferred.promise));
+        // FIXME: We should not be aborting *all* flushes when a single
+        // content process crashes here.
+        observeTopic("oop-frameloader-crashed"),
+        observeTopic("ipc:content-shutdown"),
+      ];
+      // Add these monitors to the list of Promises to start the race.
+      promises.push(...defers.map(deferred => deferred.promise));
 
-          return Promise.race(promises).then(() => {
-            // When a Promise won the race, make sure we clean up the running
-            // monitors.
-            defers.forEach(deferred => deferred.reject());
-          });
-        },
-        () => progress
+      let isDone = false;
+      Promise.race(promises)
+        .then(() => {
+          // When a Promise won the race, make sure we clean up the running
+          // monitors.
+          defers.forEach(deferred => deferred.reject());
+        })
+        .finally(() => {
+          isDone = true;
+        });
+      Services.tm.spinEventLoopUntil(
+        "Wait until SessionStoreInternal.flushAllWindowsAsync finishes.",
+        () => isDone
       );
     } else {
+      Glean.sessionRestore.shutdownType.sync.add(1);
       // We have to shut down NOW, which means we only get to save whatever
       // we already had cached.
     }
@@ -2691,6 +2895,7 @@ var SessionStoreInternal = {
       this.activeWindowSSiCache = activeWindow.__SSi || "";
     }
     DirtyWindows.clear();
+    Glean.sessionRestore.shutdownFlushAllOutcomes.complete.add(1);
   },
 
   /**
@@ -2768,6 +2973,7 @@ var SessionStoreInternal = {
       // Reset the closed tab list.
       windowData._closedTabs = [];
       windowData._lastClosedTabGroupCount = -1;
+      windowData.lastClosedTabGroupId = null;
       this._closedObjectsChanged = true;
     }
 
@@ -3046,6 +3252,11 @@ var SessionStoreInternal = {
     win,
     tabGroup
   ) {
+    // don't update our internal state if we don't have to
+    if (this._max_tabs_undo == 0) {
+      return;
+    }
+
     if (this.getSavedTabGroup(tabGroup.id)) {
       // If a tab group is being removed from the tab strip but it's already
       // saved, then this is a "save and close" action; the saved tab group
@@ -3054,24 +3265,17 @@ var SessionStoreInternal = {
       return;
     }
 
-    // don't update our internal state if we don't have to
-    if (this._max_tabs_undo == 0) {
-      return;
-    }
-
     let closedGroups = this._windows[win.__SSi].closedGroups;
-
     let tabGroupState = lazy.TabGroupState.closed(tabGroup, win.__SSi);
     tabGroupState.tabs = this._collectClosedTabsForTabGroup(tabGroup.tabs, win);
 
     // TODO(jswinarton) it's unclear if updating lastClosedTabGroupCount is
     // necessary when restoring tab groups — it largely depends on how we
-    // decide to do the restore. If we add a _LAST_ACTION_CLOSED_TAB_GROUP
-    // item to the closed actions list, this may not be necessary.
+    // decide to do the restore.
     // To address in bug1915174
     this._windows[win.__SSi]._lastClosedTabGroupCount =
       tabGroupState.tabs.length;
-    closedGroups.push(tabGroupState);
+    closedGroups.unshift(tabGroupState);
     this._closedObjectsChanged = true;
   },
 
@@ -3088,14 +3292,23 @@ var SessionStoreInternal = {
    *
    * @param {MozTabbrowserTab[]} tabs
    * @param {Window} win
+   * @param {object} [options]
+   * @param {string} [options.updateTabGroupId]
+   *         Manually set a tab group id on the the tab state for each tab.
+   *         This is mainly used to add closing tabs to pre-existing
+   *         saved groups.
    * @returns {ClosedTabStateData[]}
    */
-  _collectClosedTabsForTabGroup(tabs, win) {
+  _collectClosedTabsForTabGroup(tabs, win, { updateTabGroupId } = {}) {
     let closedTabs = [];
     tabs.forEach(tab => {
       let tabState = lazy.TabState.collect(tab, TAB_CUSTOM_VALUES.get(tab));
+      if (updateTabGroupId) {
+        tabState.groupId = updateTabGroupId;
+      }
       this.maybeSaveClosedTab(win, tab, tabState, {
         closedTabsArray: closedTabs,
+        closedInTabGroup: true,
       });
     });
     return closedTabs;
@@ -3134,8 +3347,15 @@ var SessionStoreInternal = {
    *        The array of closed tabs to save to. This could be a
    *        window's _closedTabs array or the tab list of a
    *        closed tab group.
+   * @param {boolean} [options.closedInTabGroup=false]
+   *        If this tab was closed due to the closing of a tab group.
    */
-  maybeSaveClosedTab(aWindow, aTab, tabState, { closedTabsArray } = {}) {
+  maybeSaveClosedTab(
+    aWindow,
+    aTab,
+    tabState,
+    { closedTabsArray, closedInTabGroup = false } = {}
+  ) {
     // Don't save private tabs
     let isPrivateWindow = PrivateBrowsingUtils.isWindowPrivate(aWindow);
     if (!isPrivateWindow && tabState.isPrivate) {
@@ -3154,7 +3374,8 @@ var SessionStoreInternal = {
       image: aWindow.gBrowser.getIcon(aTab),
       pos: aTab._tPos,
       closedAt: Date.now(),
-      closedInGroup: aTab._closedInGroup,
+      closedInGroup: aTab._closedInMultiselection,
+      closedInTabGroupId: closedInTabGroup ? tabState.groupId : null,
       sourceWindowId: aWindow.__SSi,
     };
 
@@ -3189,7 +3410,6 @@ var SessionStoreInternal = {
    *        Tab reference
    */
   resetBrowserToLazyState(aTab) {
-    const gBrowser = aTab.ownerGlobal.gBrowser;
     let browser = aTab.linkedBrowser;
     // Browser is already lazy so don't do anything.
     if (!browser.isConnected) {
@@ -3203,7 +3423,6 @@ var SessionStoreInternal = {
     this._lastKnownFrameLoader.delete(browser.permanentKey);
     this._crashedBrowsers.delete(browser.permanentKey);
     aTab.removeAttribute("crashed");
-    gBrowser.tabContainer.updateTabIndicatorAttr(aTab);
 
     let { userTypedValue = null, userTypedClear = 0 } = browser;
     let hasStartedLoad = browser.didStartLoadSinceLastUserTyping();
@@ -3304,21 +3523,24 @@ var SessionStoreInternal = {
    * Insert a given |tabData| object into the list of |closedTabs|. We will
    * determine the right insertion point based on the .closedAt properties of
    * all tabs already in the list. The list will be truncated to contain a
-   * maximum of |this._max_tabs_undo| entries.
+   * maximum of |this._max_tabs_undo| entries if required.
    *
-   * @param winData (object)
-   *        The data of the window.
-   * @param tabData (object)
-   *        The tabData to be inserted.
-   * @param closedTabs (array)
-   *        The list of closed tabs for a window.
+   * @param {WindowStateData} winData
+   * @param {ClosedTabStateData[]} closedTabs
+   *   The list of closed tabs for a window or tab group.
+   * @param {ClosedTabStateData} tabData
+   *   The closed tab that should be inserted into `closedTabs`
+   * @param {boolean} [saveAction=true]
+   *   Whether or not to add an action to the closed actions stack on save.
    */
   saveClosedTabData(winData, closedTabs, tabData, saveAction = true) {
     // Find the index of the first tab in the list
     // of closed tabs that was closed before our tab.
-    let index = closedTabs.findIndex(tab => {
-      return tab.closedAt < tabData.closedAt;
-    });
+    let index = tabData.closedInTabGroupId
+      ? closedTabs.length
+      : closedTabs.findIndex(tab => {
+          return tab.closedAt < tabData.closedAt;
+        });
 
     // If we found no tab closed before our
     // tab then just append it to the list.
@@ -3345,12 +3567,19 @@ var SessionStoreInternal = {
       winData._lastClosedTabGroupCount = -1;
     }
 
+    winData.lastClosedTabGroupId = tabData.closedInTabGroupId || null;
+
     if (saveAction) {
       this._addClosedAction(this._LAST_ACTION_CLOSED_TAB, tabData.closedId);
     }
 
-    // Truncate the list of closed tabs, if needed.
-    if (closedTabs.length > this._max_tabs_undo) {
+    // Truncate the list of closed tabs, if needed. For closed tabs within tab
+    // groups, always keep all closed tabs because users expect tab groups to
+    // be intact.
+    if (
+      !tabData.closedInTabGroupId &&
+      closedTabs.length > this._max_tabs_undo
+    ) {
       closedTabs.splice(this._max_tabs_undo, closedTabs.length);
     }
   },
@@ -3768,7 +3997,7 @@ var SessionStoreInternal = {
     aTab,
     aDelta = 0,
     aRestoreImmediately = true,
-    { inBackground, index } = {}
+    { inBackground, tabIndex } = {}
   ) {
     if (!aTab || !aTab.ownerGlobal) {
       throw Components.Exception("Need a valid tab", Cr.NS_ERROR_INVALID_ARG);
@@ -3791,12 +4020,13 @@ var SessionStoreInternal = {
 
     let tabOptions = {
       userContextId,
-      index,
+      tabIndex,
       ...(aTab == aWindow.gBrowser.selectedTab
         ? { relatedToCurrent: true, ownerTab: aTab }
         : {}),
       skipLoad: true,
       preferredRemoteType: aTab.linkedBrowser.remoteType,
+      tabGroup: aTab.group,
     };
     let newTab = aWindow.gBrowser.addTrustedTab(null, tabOptions);
 
@@ -3908,6 +4138,7 @@ var SessionStoreInternal = {
   resetLastClosedTabCount(aWindow) {
     if ("__SSi" in aWindow) {
       this._windows[aWindow.__SSi]._lastClosedTabGroupCount = -1;
+      this._windows[aWindow.__SSi].lastClosedTabGroupId = null;
     } else {
       throw (Components.returnCode = Cr.NS_ERROR_INVALID_ARG);
     }
@@ -4018,7 +4249,10 @@ var SessionStoreInternal = {
       const closedTabData = [];
       for (let winData of this._closedWindows) {
         const sourceClosedId = winData.closedId;
-        const closedTabs = Cu.cloneInto(winData._closedTabs, {});
+        const closedTabs = Cu.cloneInto(
+          this._getStateForClosedTabsAndClosedGroupTabs(winData),
+          {}
+        );
         // Add a property pointing back to the closed window source
         for (let tabData of closedTabs) {
           tabData.sourceClosedId = sourceClosedId;
@@ -4054,7 +4288,30 @@ var SessionStoreInternal = {
         )
       );
     }
+
+    if (sourceOptions.closedTabsFromClosedWindows) {
+      for (let winData of this.getClosedWindowData()) {
+        if (!winData.closedGroups) {
+          continue;
+        }
+        // Add a property pointing back to the closed window source
+        for (let groupData of winData.closedGroups) {
+          for (let tabData of groupData.tabs) {
+            tabData.sourceClosedId = winData.closedId;
+          }
+        }
+        closedTabGroups.push(...winData.closedGroups);
+      }
+    }
     return closedTabGroups;
+  },
+
+  getLastClosedTabGroupId(aWindow) {
+    if ("__SSi" in aWindow) {
+      return this._windows[aWindow.__SSi].lastClosedTabGroupId;
+    }
+
+    throw new Error("Window is not tracked");
   },
 
   /**
@@ -4128,7 +4385,7 @@ var SessionStoreInternal = {
 
         if (
           groupIdx < closedGroups.length &&
-          (tabIdx >= closedTabs.length || group?.closedAt < tab?.closedAt)
+          (tabIdx >= closedTabs.length || group?.closedAt > tab?.closedAt)
         ) {
           group.tabs.forEach((groupTab, idx) => {
             groupTab._originalStateIndex = idx;
@@ -4157,7 +4414,7 @@ var SessionStoreInternal = {
 
   /**
    * For a given closed tab that was retrieved by `_getStateForClosedTabsAndClosedGroupTabs`,
-   * returns the specific closed tab list data source and the index wihin that data source
+   * returns the specific closed tab list data source and the index within that data source
    * where the closed tab can be found.
    *
    * This bridges the gap between callers that want a unified list of all closed tabs
@@ -4250,11 +4507,12 @@ var SessionStoreInternal = {
     let tabbrowser = aTargetWindow.gBrowser;
     let tab = (tabbrowser.selectedTab = tabbrowser.addTrustedTab(null, {
       // Append the tab if we're opening into a different window,
-      index: aSource == aTargetWindow ? pos : Infinity,
+      tabIndex: aSource == aTargetWindow ? pos : Infinity,
       pinned: state.pinned,
       userContextId: state.userContextId,
       skipLoad: true,
       preferredRemoteType,
+      tabGroup: tabbrowser.tabGroups.find(g => g.id == state.groupId),
     }));
 
     // restore tab content
@@ -4272,7 +4530,9 @@ var SessionStoreInternal = {
     aTargetWindow
   ) {
     const sourceWinData = this._resolveClosedDataSource(aSource);
-    const closedIndex = sourceWinData._closedTabs.findIndex(
+    const closedTabs =
+      this._getStateForClosedTabsAndClosedGroupTabs(sourceWinData);
+    const closedIndex = closedTabs.findIndex(
       tabData => tabData.closedId == aClosedId
     );
     if (closedIndex >= 0) {
@@ -4388,6 +4648,7 @@ var SessionStoreInternal = {
       this.removeClosedTabData({}, savedGroup.tabs, i);
     }
     this._savedGroups.splice(savedGroupIndex, 1);
+    this._notifyOfSavedTabGroupsChange();
 
     // Notify of changes to closed objects.
     this._closedObjectsChanged = true;
@@ -4433,19 +4694,24 @@ var SessionStoreInternal = {
       }
     }
 
-    // See if the aCloseId matches a closed tab in any window data
+    // See if the aClosedId matches a closed tab in any window data
     for (let winData of sourceWindowsData) {
-      let closedIndex = winData._closedTabs.findIndex(
+      let closedTabs = this._getStateForClosedTabsAndClosedGroupTabs(winData);
+      let closedTabState = closedTabs.find(
         tabData => tabData.closedId == aClosedId
       );
-      if (closedIndex >= 0) {
+
+      if (closedTabState) {
+        let { closedTabSet, closedTabIndex } =
+          this._getClosedTabStateFromUnifiedIndex(winData, closedTabState);
         // remove closed tab from the array
-        this.removeClosedTabData(winData, winData._closedTabs, closedIndex);
+        this.removeClosedTabData(winData, closedTabSet, closedTabIndex);
         // Notify of changes to closed objects.
         this._notifyOfClosedObjectsChange();
         return;
       }
     }
+
     throw Components.Exception(
       "Invalid closedId: not found in the closed tabs of any window",
       Cr.NS_ERROR_INVALID_ARG
@@ -4687,8 +4953,10 @@ var SessionStoreInternal = {
       }
       let windowState = this._windows[sourceWindow.__SSi];
       if (windowState) {
-        for (let j = 0, l = windowState._closedTabs.length; j < l; j++) {
-          if (windowState._closedTabs[j].closedId == aClosedId) {
+        let closedTabs =
+          this._getStateForClosedTabsAndClosedGroupTabs(windowState);
+        for (let j = 0, l = closedTabs.length; j < l; j++) {
+          if (closedTabs[j].closedId == aClosedId) {
             return this.undoCloseTab(sourceWindow, j, aTargetWindow);
           }
         }
@@ -4748,16 +5016,10 @@ var SessionStoreInternal = {
         !activePageData ||
         (activePageData && activePageData.url != "about:blank")
       ) {
-        win.gBrowser.setIcon(
-          tab,
-          tabData.image,
-          undefined,
-          tabData.iconLoadingPrincipal
-        );
+        win.gBrowser.setIcon(tab, tabData.image);
       }
       lazy.TabStateCache.update(browser.permanentKey, {
         image: null,
-        iconLoadingPrincipal: null,
       });
     }
   },
@@ -4845,6 +5107,19 @@ var SessionStoreInternal = {
     // Restore into windows or open new ones as needed.
     for (let i = 0; i < lastSessionState.windows.length; i++) {
       let winState = lastSessionState.windows[i];
+
+      // If we're restoring multiple times without
+      // Firefox restarting, we need to remove
+      // the window being restored from "previously closed windows"
+      if (this._restoreWithoutRestart) {
+        let restoreIndex = this._closedWindows.findIndex(win => {
+          return win.closedId == winState.closedId;
+        });
+        if (restoreIndex > -1) {
+          this._closedWindows.splice(restoreIndex, 1);
+        }
+      }
+
       let lastSessionWindowID = winState.__lastSessionWindowID;
       // delete lastSessionWindowID so we don't add that to the window again
       delete winState.__lastSessionWindowID;
@@ -4894,6 +5169,10 @@ var SessionStoreInternal = {
       this._restoreWindowsInReversedZOrder(openWindows.concat(openedWindows))
     );
 
+    if (this._restoreWithoutRestart) {
+      this.removeDuplicateClosedWindows(lastSessionState);
+    }
+
     // Merge closed windows from this session with ones from last session
     if (lastSessionState._closedWindows) {
       // reset window closedIds and any references to them from closed tabs
@@ -4915,6 +5194,15 @@ var SessionStoreInternal = {
 
     lazy.DevToolsShim.restoreDevToolsSession(lastSessionState);
 
+    // When the deferred session was created, open tab groups were converted to saved groups.
+    // Now that they have been restored, they need to be removed from the saved groups list.
+    let groupsToRemove = this._savedGroups.filter(
+      group => group.removeAfterRestore
+    );
+    for (let group of groupsToRemove) {
+      this.forgetSavedTabGroup(group.id);
+    }
+
     // Set data that persists between sessions
     this._recentCrashes =
       (lastSessionState.session && lastSessionState.session.recentCrashes) || 0;
@@ -4926,6 +5214,26 @@ var SessionStoreInternal = {
 
     // Notify of changes to closed objects.
     this._notifyOfClosedObjectsChange();
+  },
+
+  /**
+   * There might be duplicates in these two arrays if we
+   * restore multiple times without restarting in between.
+   * We will keep the contents of the more recent _closedWindows array
+   *
+   * @param lastSessionState
+   * An object containing information about the previous browsing session
+   */
+  removeDuplicateClosedWindows(lastSessionState) {
+    // A set of closedIDs for the most recent list of closed windows
+    let currentClosedIds = new Set(
+      this._closedWindows.map(window => window.closedId)
+    );
+
+    // Remove closed windows that are present in both current and last session
+    lastSessionState._closedWindows = lastSessionState._closedWindows.filter(
+      win => !currentClosedIds.has(win.closedId)
+    );
   },
 
   /**
@@ -4943,7 +5251,6 @@ var SessionStoreInternal = {
       );
     }
 
-    const gBrowser = aTab.ownerGlobal.gBrowser;
     let browser = aTab.linkedBrowser;
     if (!this._crashedBrowsers.has(browser.permanentKey)) {
       return;
@@ -4963,7 +5270,6 @@ var SessionStoreInternal = {
     // a flash of the about:tabcrashed page after selecting
     // the revived tab.
     aTab.removeAttribute("crashed");
-    gBrowser.tabContainer.updateTabIndicatorAttr(aTab);
 
     browser.loadURI(lazy.blankURI, {
       triggeringPrincipal: Services.scriptSecurityManager.createNullPrincipal({
@@ -5106,20 +5412,8 @@ var SessionStoreInternal = {
       delete winData.hidden;
     }
 
-    let sidebarBox = aWindow.document.getElementById("sidebar-box");
-    let command = sidebarBox.getAttribute("sidebarcommand");
-    winData.sidebar = {};
-    if (sidebarBox.style.width) {
-      winData.sidebar.width = sidebarBox.style.width;
-    }
-    if (command && sidebarBox.getAttribute("checked") == "true") {
-      winData.sidebar.command = command;
-    } else if (winData.sidebar?.command) {
-      delete winData.sidebar.command;
-    }
-
-    if (aWindow.SidebarController.revampComponentsLoaded) {
-      const sidebarUIState = aWindow.SidebarController.getUIState();
+    const sidebarUIState = aWindow.SidebarController.getUIState();
+    if (sidebarUIState) {
       winData.sidebar = structuredClone(sidebarUIState);
     }
 
@@ -5142,7 +5436,7 @@ var SessionStoreInternal = {
 
     var activeWindow = this._getTopWindow();
 
-    TelemetryStopwatch.start("FX_SESSION_RESTORE_COLLECT_ALL_WINDOWS_DATA_MS");
+    let timerId = Glean.sessionRestore.collectAllWindowsData.start();
     if (lazy.RunState.isRunning) {
       // update the data for all windows with activities since the last save operation.
       let index = 0;
@@ -5161,7 +5455,7 @@ var SessionStoreInternal = {
       }
       DirtyWindows.clear();
     }
-    TelemetryStopwatch.finish("FX_SESSION_RESTORE_COLLECT_ALL_WINDOWS_DATA_MS");
+    Glean.sessionRestore.collectAllWindowsData.stopAndAccumulate(timerId);
 
     // An array that at the end will hold all current window data.
     var total = [];
@@ -5173,7 +5467,7 @@ var SessionStoreInternal = {
 
     // collect the data for all windows
     for (ix in this._windows) {
-      if (this._windows[ix]._restoring) {
+      if (this._windows[ix]._restoring || this._windows[ix].isTaskbarTab) {
         // window data is still in _statesToRestore
         continue;
       }
@@ -5425,7 +5719,7 @@ var SessionStoreInternal = {
       this.onLoad(aWindow);
     }
 
-    TelemetryStopwatch.start("FX_SESSION_RESTORE_RESTORE_WINDOW_MS");
+    let timerId = Glean.sessionRestore.restoreWindow.start();
 
     // We're not returning from this before we end up calling restoreTabs
     // for this window, so make sure we send the SSWindowStateBusy event.
@@ -5501,6 +5795,14 @@ var SessionStoreInternal = {
       this._log.debug(
         `restoreWindow, createTabsForSessionRestore returned ${tabs.length} tabs`
       );
+      // If restoring this window resulted in reopening any saved tab groups,
+      // we no longer need to track those saved tab groups.
+      const openTabGroupIdsInWindow = new Set(
+        tabbrowser.tabGroups.map(group => group.id)
+      );
+      this._savedGroups = this._savedGroups.filter(
+        savedTabGroup => !openTabGroupIdsInWindow.has(savedTabGroup.id)
+      );
     }
 
     // Move the originally open tabs to the end.
@@ -5508,7 +5810,10 @@ var SessionStoreInternal = {
       let endPosition = tabbrowser.tabs.length - 1;
       for (let i = 0; i < initialTabs.length; i++) {
         tabbrowser.unpinTab(initialTabs[i]);
-        tabbrowser.moveTabTo(initialTabs[i], endPosition);
+        tabbrowser.moveTabTo(initialTabs[i], {
+          tabIndex: endPosition,
+          forceUngrouped: true,
+        });
       }
     }
 
@@ -5582,6 +5887,8 @@ var SessionStoreInternal = {
       this._resetClosedTabIds(group.tabs, aWindow.__SSi);
     });
     this._windows[aWindow.__SSi].closedGroups = newClosedTabGroupsData;
+    this._windows[aWindow.__SSi].lastClosedTabGroupId =
+      winData.lastClosedTabGroupId || null;
 
     if (!this._isWindowLoaded(aWindow)) {
       // from now on, the data will come from the actual window
@@ -5598,7 +5905,7 @@ var SessionStoreInternal = {
     // set smoothScroll back to the original value
     arrowScrollbox.smoothScroll = smoothScroll;
 
-    TelemetryStopwatch.finish("FX_SESSION_RESTORE_RESTORE_WINDOW_MS");
+    Glean.sessionRestore.restoreWindow.stopAndAccumulate(timerId);
 
     this._setWindowStateReady(aWindow);
 
@@ -5970,7 +6277,6 @@ var SessionStoreInternal = {
       // When that's done it will be removed from the cache and we always
       // collect it in TabState._collectBaseTabData().
       image: tabData.image || "",
-      iconLoadingPrincipal: tabData.iconLoadingPrincipal || null,
       searchMode: tabData.searchMode || null,
       userTypedValue: tabData.userTypedValue || "",
       userTypedClear: tabData.userTypedClear || 0,
@@ -6133,6 +6439,7 @@ var SessionStoreInternal = {
     // Set this tab's state to restoring
     TAB_STATE_FOR_BROWSER.set(browser, TAB_STATE_RESTORING);
     aTab.removeAttribute("pending");
+    aTab.removeAttribute("discarded");
   },
 
   /**
@@ -6169,9 +6476,13 @@ var SessionStoreInternal = {
    */
   restoreWindowFeatures: function ssi_restoreWindowFeatures(aWindow, aWinData) {
     var hidden = aWinData.hidden ? aWinData.hidden.split(",") : [];
-    WINDOW_HIDEABLE_FEATURES.forEach(function (aItem) {
-      aWindow[aItem].visible = !hidden.includes(aItem);
-    });
+    var isTaskbarTab =
+      aWindow.document.documentElement.hasAttribute("taskbartab");
+    if (!isTaskbarTab) {
+      WINDOW_HIDEABLE_FEATURES.forEach(function (aItem) {
+        aWindow[aItem].visible = !hidden.includes(aItem);
+      });
+    }
 
     if (aWinData.isPopup) {
       this._windows[aWindow.__SSi].isPopup = true;
@@ -6180,7 +6491,7 @@ var SessionStoreInternal = {
       }
     } else {
       delete this._windows[aWindow.__SSi].isPopup;
-      if (aWindow.gURLBar) {
+      if (aWindow.gURLBar && !isTaskbarTab) {
         aWindow.gURLBar.readOnly = false;
       }
     }
@@ -6209,7 +6520,7 @@ var SessionStoreInternal = {
     if (!aSidebar || isPopup) {
       return;
     }
-    aWindow.SidebarController.setUIState(aSidebar);
+    aWindow.SidebarController.initializeUIState(aSidebar);
   },
 
   /**
@@ -6448,6 +6759,16 @@ var SessionStoreInternal = {
   },
 
   /**
+   * Notifies observers that the list of saved tab groups has changed.
+   * Waits a tick to allow SessionStorage a chance to register the change.
+   */
+  _notifyOfSavedTabGroupsChange() {
+    lazy.setTimeout(() => {
+      Services.obs.notifyObservers(null, NOTIFY_SAVED_TAB_GROUPS_CHANGED);
+    }, 0);
+  },
+
+  /**
    * Update the session start time and send a telemetry measurement
    * for the number of days elapsed since the session was started.
    *
@@ -6619,7 +6940,7 @@ var SessionStoreInternal = {
     }
 
     this._log.debug(
-      `Opening window with features: ${features.join(
+      `Opening window:${winState.closedId} with features: ${features.join(
         ","
       )}, argString: ${argString}.`
     );
@@ -6838,6 +7159,23 @@ var SessionStoreInternal = {
   },
 
   /**
+   * @param {MozTabbrowserTab[]} tabs
+   * @returns {boolean}
+   */
+  shouldSaveTabsToGroup: function ssi_shouldSaveTabsToGroup(tabs) {
+    if (!tabs) {
+      return false;
+    }
+    for (let tab of tabs) {
+      let tabState = lazy.TabState.collect(tab);
+      if (this._shouldSaveTabState(tabState)) {
+        return true;
+      }
+    }
+    return false;
+  },
+
+  /**
    * Determine if the tab state we're passed is something we should keep to be
    * reopened at session restore. This is used when we are saving the current
    * session state to disk. This method is very similar to _shouldSaveTabState,
@@ -6864,8 +7202,11 @@ var SessionStoreInternal = {
    * SessionStartup.state) and split it into 2 parts. The first part
    * (defaultState) will be a state that should still be restored at startup,
    * while the second part (state) is a state that should be saved for later.
-   * defaultState will be comprised of windows with only pinned tabs, extracted
-   * from a clone of startupState. It will also contain window position information.
+   * defaultState is derived from a clone of startupState,
+   * and will be comprised of:
+   *   - windows with only pinned tabs,
+   *   - window position information, and
+   *   - saved groups, including groups that were open at last shutdown.
    *
    * defaultState will be restored at startup. state will be passed into
    * LastSession and will be kept in case the user explicitly wants
@@ -6882,8 +7223,23 @@ var SessionStoreInternal = {
     // SessionStartup.state.
     let state = Cu.cloneInto(startupState, {});
     let hasPinnedTabs = false;
-    let defaultState = { windows: [], selectedWindow: 1 };
+    let defaultState = {
+      windows: [],
+      selectedWindow: 1,
+      savedGroups: state.savedGroups || [],
+    };
     state.selectedWindow = state.selectedWindow || 1;
+
+    // Fixes bug1954488
+    // This solves a case where a user had open tab groups and then quit and
+    // restarted the browser at least twice. In this case the saved groups
+    // would still be marked as removeAfterRestore groups even though there was
+    // no longer an open group associated with them in the lastSessionState.
+    // To fix this we clear this property if we see it on saved groups,
+    // converting them into permanently saved groups.
+    for (let group of defaultState.savedGroups) {
+      delete group.removeAfterRestore;
+    }
 
     // Look at each window, remove pinned tabs, adjust selectedindex,
     // remove window if necessary.
@@ -6898,14 +7254,6 @@ var SessionStoreInternal = {
       if (PERSIST_SESSIONS) {
         newWindowState._closedTabs = Cu.cloneInto(window._closedTabs, {});
         newWindowState.closedGroups = Cu.cloneInto(window.closedGroups, {});
-
-        // Open groups do not have a tabs list, but closed ones do — we need to
-        // add one here.
-        window.groups?.forEach(group => {
-          group = Cu.cloneInto(group, {});
-          group.tabs = [];
-          newWindowState.closedGroups.push(group);
-        });
       }
 
       // We want to preserve the sidebar if previously open in the window
@@ -6913,6 +7261,7 @@ var SessionStoreInternal = {
         newWindowState.sidebar = window.sidebar;
       }
 
+      let groupsToSave = new Map();
       for (let tIndex = 0; tIndex < window.tabs.length; ) {
         if (window.tabs[tIndex].pinned) {
           // Adjust window.selected
@@ -6929,6 +7278,22 @@ var SessionStoreInternal = {
           );
           // We don't want to increment tIndex here.
           continue;
+        } else if (window.tabs[tIndex].groupId) {
+          // Convert any open groups into saved groups.
+          let groupStateToSave = window.groups.find(
+            groupState => groupState.id == window.tabs[tIndex].groupId
+          );
+          let groupToSave = groupsToSave.get(groupStateToSave.id);
+          if (!groupToSave) {
+            groupToSave =
+              lazy.TabGroupState.savedInClosedWindow(groupStateToSave);
+            // If the session is manually restored, these groups will be removed from the saved groups list
+            // to prevent duplication.
+            groupToSave.removeAfterRestore = true;
+            groupsToSave.set(groupStateToSave.id, groupToSave);
+          }
+          let tabToAdd = window.tabs[tIndex];
+          groupToSave.tabs.push(this._formatTabStateForSavedGroup(tabToAdd));
         } else if (!window.tabs[tIndex].hidden && PERSIST_SESSIONS) {
           // Add any previously open tabs that aren't pinned or hidden to the recently closed tabs list
           // which we want to persist between sessions; if the session is manually restored, they will
@@ -6959,19 +7324,29 @@ var SessionStoreInternal = {
 
             if (this._shouldSaveTabState(tabState)) {
               let closedTabsList = newWindowState._closedTabs;
-              let groupId = tabData.state.groupId;
-              if (groupId) {
-                closedTabsList = newWindowState.closedGroups.find(
-                  g => g.id === groupId
-                ).tabs;
-              }
-
               this.saveClosedTabData(window, closedTabsList, tabData, false);
             }
           }
         }
         tIndex++;
       }
+
+      // Any tab groups that were in the tab strip at the end of the last
+      // session should be saved. If any tab groups were present in both
+      // saved groups and open groups in the last session, set the saved
+      // group's `removeAfterRestore` so that if the last session is restored,
+      // the group will be opened to the tab strip and removed from the list
+      // of saved tab groups.
+      groupsToSave.forEach(groupState => {
+        const alreadySavedGroup = defaultState.savedGroups.find(
+          existingGroup => existingGroup.id == groupState.id
+        );
+        if (alreadySavedGroup) {
+          alreadySavedGroup.removeAfterRestore = true;
+        } else {
+          defaultState.savedGroups.push(groupState);
+        }
+      });
 
       hasPinnedTabs ||= !!newWindowState.tabs.length;
 
@@ -7259,6 +7634,7 @@ var SessionStoreInternal = {
     browser.browsingContext.clearRestoreState();
 
     aTab.removeAttribute("pending");
+    aTab.removeAttribute("discarded");
 
     if (previousState == TAB_STATE_RESTORING) {
       if (this._tabsRestoringCount) {
@@ -7343,6 +7719,8 @@ var SessionStoreInternal = {
     timer.initWithCallback(
       function () {
         if (beats <= 0) {
+          this._log.debug(`looseTimer of ${delay} timed out`);
+          Glean.sessionRestore.shutdownFlushAllOutcomes.timed_out.add(1);
           deferred.resolve();
         }
         --beats;
@@ -7746,6 +8124,10 @@ var SessionStoreInternal = {
    * @param {MozTabbrowserTabGroup} tabGroup
    */
   addSavedTabGroup(tabGroup) {
+    if (PrivateBrowsingUtils.isWindowPrivate(tabGroup.ownerGlobal)) {
+      throw new Error("Refusing to save tab group from private window");
+    }
+
     let tabGroupState = lazy.TabGroupState.savedInOpenWindow(
       tabGroup,
       tabGroup.ownerGlobal.__SSi
@@ -7758,14 +8140,61 @@ var SessionStoreInternal = {
   },
 
   /**
+   * @param {string} tabGroupId
+   * @param {MozTabbrowserTab[]} tabs
+   * @param {TabMetricsContext} [metricsContext]
+   * @returns {SavedTabGroupStateData}
+   */
+  addTabsToSavedGroup(tabGroupId, tabs, metricsContext) {
+    let tabGroupState = this.getSavedTabGroup(tabGroupId);
+    if (!tabGroupState) {
+      throw new Error(`No tab group found with id ${tabGroupId}`);
+    }
+
+    const win = tabs[0].ownerGlobal;
+    if (!tabs.every(tab => tab.ownerGlobal === win)) {
+      throw new Error(`All tabs must be part of the same window`);
+    }
+
+    if (PrivateBrowsingUtils.isWindowPrivate(win)) {
+      throw new Error(
+        "Refusing to add tabs from private window to a saved tab group"
+      );
+    }
+
+    let newTabState = this._collectClosedTabsForTabGroup(tabs, win, {
+      updateTabGroupId: tabGroupId,
+    });
+    tabGroupState.tabs.push(...newTabState);
+
+    let isVerticalMode = win.gBrowser.tabContainer.verticalMode;
+    Glean.tabgroup.addTab.record({
+      source:
+        metricsContext?.telemetrySource || TabMetrics.METRIC_SOURCE.UNKNOWN,
+      tabs: tabs.length,
+      layout: isVerticalMode
+        ? TabMetrics.METRIC_TABS_LAYOUT.VERTICAL
+        : TabMetrics.METRIC_TABS_LAYOUT.HORIZONTAL,
+      group_type: TabMetrics.METRIC_GROUP_TYPE.SAVED,
+    });
+
+    this._notifyOfSavedTabGroupsChange();
+    return tabGroupState;
+  },
+
+  /**
    * @param {SavedTabGroupStateData} savedTabGroupState
    * @returns {void}
    */
   _recordSavedTabGroupState(savedTabGroupState) {
-    if (this.getSavedTabGroup(savedTabGroupState.id)) {
+    if (
+      !savedTabGroupState.tabs.length ||
+      this.getSavedTabGroup(savedTabGroupState.id)
+    ) {
       return;
     }
     this._savedGroups.push(savedTabGroupState);
+    this._notifyOfSavedTabGroupsChange();
   },
 
   /**
@@ -7837,7 +8266,21 @@ var SessionStoreInternal = {
       targetWindow
     );
     this.forgetClosedTabGroup(source, tabGroupId);
+    sourceWinData.lastClosedTabGroupId = null;
 
+    Glean.tabgroup.groupInteractions.open_recent.add(1);
+
+    let isVerticalMode = targetWindow.gBrowser.tabContainer.verticalMode;
+    Glean.tabgroup.reopen.record({
+      id: tabGroupId,
+      source: TabMetrics.METRIC_SOURCE.RECENT_TABS,
+      type: TabMetrics.METRIC_REOPEN_TYPE.DELETED,
+      layout: isVerticalMode
+        ? TabMetrics.METRIC_TABS_LAYOUT.VERTICAL
+        : TabMetrics.METRIC_TABS_LAYOUT.HORIZONTAL,
+    });
+
+    group.select();
     return group;
   },
 
@@ -7893,6 +8336,7 @@ var SessionStoreInternal = {
     );
     this.forgetSavedTabGroup(tabGroupId);
 
+    group.select();
     return group;
   },
 
@@ -7950,6 +8394,41 @@ var SessionStoreInternal = {
     removeWhere(closedWinData.groups, tabGroup => tabGroup.id == tabGroupId);
     removeWhere(closedWinData.tabs, tab => tab.groupId == tabGroupId);
     this._closedObjectsChanged = true;
+  },
+
+  /**
+   * Validates that a state object matches the schema
+   * defined in browser/components/sessionstore/session.schema.json
+   *
+   * @param {Object} [state] State object to validate. If not provided,
+   *   will validate the current session state.
+   * @returns {Promise} A promise which resolves to a validation result object
+   */
+  async validateState(state) {
+    if (!state) {
+      state = this.getCurrentState();
+      // Don't include the last session state in getBrowserState().
+      delete state.lastSessionState;
+      // Don't include any deferred initial state.
+      delete state.deferredInitialState;
+    }
+    const schema = await fetch(
+      "resource:///modules/sessionstore/session.schema.json"
+    ).then(rsp => rsp.json());
+
+    let result;
+    try {
+      result = lazy.JsonSchema.validate(state, schema);
+      if (!result.valid) {
+        console.warn(
+          "Session state didn't validate against the schema",
+          result.errors
+        );
+      }
+    } catch (ex) {
+      console.error(`Error validating session state: ${ex.message}`, ex);
+    }
+    return result;
   },
 };
 

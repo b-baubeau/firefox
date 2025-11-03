@@ -4,11 +4,11 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "gtest/gtest.h"
-#include "mozilla/dom/L10nOverlays.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/L10nOverlaysBinding.h"
-#include "mozilla/dom/Element.h"
 #include "mozilla/NullPrincipal.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/Element.h"
+#include "mozilla/dom/L10nOverlays.h"
+#include "mozilla/dom/L10nOverlaysBinding.h"
 #include "nsNetUtil.h"
 
 using mozilla::NullPrincipal;
@@ -27,7 +27,7 @@ static already_AddRefed<Document> SetUpDocument() {
                                   uri, uri, principal,
                                   false,    // aLoadedAsData
                                   nullptr,  // aEventObject
-                                  DocumentFlavorHTML);
+                                  DocumentFlavor::HTML);
 
   if (NS_WARN_IF(NS_FAILED(rv))) {
     return nullptr;

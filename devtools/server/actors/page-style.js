@@ -153,6 +153,8 @@ class PageStyleActor extends Actor {
         // expected support of font-stretch at CSS Fonts Level 4.
         fontWeightLevel4:
           CSS.supports("font-weight: 1") && CSS.supports("font-stretch: 100%"),
+        // @backward-compat { version 144 } This trait can be removed when 144 reaches release
+        newInactiveCssDataShape: true,
       },
     };
   }
@@ -232,18 +234,15 @@ class PageStyleActor extends Actor {
   /**
    * Get the computed style for a node.
    *
-   * @param NodeActor node
-   * @param object options
-   *   `filter`: A string filter that affects the "matched" handling.
-   *     'user': Include properties from user style sheets.
-   *     'ua': Include properties from user and user-agent sheets.
-   *     Default value is 'ua'
-   *   `markMatched`: true if you want the 'matched' property to be added
-   *     when a computed property has been modified by a style included
-   *     by `filter`.
-   *   `onlyMatched`: true if unmatched properties shouldn't be included.
-   *   `filterProperties`: An array of properties names that you would like
-   *     returned.
+   * @param {NodeActor} node
+   * @param {Object} options
+   * @param {String} options.filter: A string filter that affects the "matched" handling.
+   * @param {Array<String>} options.filterProperties: An array of properties names that
+   *        you would like returned.
+   * @param {Boolean} options.markMatched: true if you want the 'matched' property to be
+   *        added when a computed property has been modified by a style included by `filter`.
+   * @param {Boolean} options.onlyMatched: true if unmatched properties shouldn't be included.
+   * @param {Boolean} options.clearCache: true if the cssLogic cache should be cleared.
    *
    * @returns a JSON blob with the following form:
    *   {
@@ -258,6 +257,9 @@ class PageStyleActor extends Actor {
   getComputed(node, options) {
     const ret = Object.create(null);
 
+    if (options.clearCache) {
+      this.cssLogic.reset();
+    }
     const filterProperties = Array.isArray(options.filterProperties)
       ? options.filterProperties
       : null;
@@ -377,6 +379,17 @@ class PageStyleActor extends Actor {
         format: font.format,
         localName: font.localName,
         metadata: font.metadata,
+        version: font.getNameString(InspectorFontFace.NAME_ID_VERSION),
+        description: font.getNameString(InspectorFontFace.NAME_ID_DESCRIPTION),
+        manufacturer: font.getNameString(
+          InspectorFontFace.NAME_ID_MANUFACTURER
+        ),
+        vendorUrl: font.getNameString(InspectorFontFace.NAME_ID_VENDOR_URL),
+        designer: font.getNameString(InspectorFontFace.NAME_ID_DESIGNER),
+        designerUrl: font.getNameString(InspectorFontFace.NAME_ID_DESIGNER_URL),
+        license: font.getNameString(InspectorFontFace.NAME_ID_LICENSE),
+        licenseUrl: font.getNameString(InspectorFontFace.NAME_ID_LICENSE_URL),
+        sampleText: font.getNameString(InspectorFontFace.NAME_ID_SAMPLE_TEXT),
       };
 
       // If this font comes from a @font-face rule
@@ -410,7 +423,8 @@ class PageStyleActor extends Actor {
         const opts = {
           previewText: options.previewText,
           previewFontSize: options.previewFontSize,
-          fontStyle: weight + " " + style,
+          fontStyle: style,
+          fontWeight: weight,
           fillStyle: options.previewFillStyle,
         };
         const { dataURL, size } = getFontPreviewData(
@@ -544,15 +558,24 @@ class PageStyleActor extends Actor {
   // node.
   getSelectorSource(selectorInfo, relativeTo) {
     let result = selectorInfo.selector.text;
-    if (selectorInfo.inlineStyle) {
+    const ruleDeclarationOrigin =
+      selectorInfo.selector.cssRule.domRule.declarationOrigin;
+    if (
+      ruleDeclarationOrigin === "style-attribute" ||
+      ruleDeclarationOrigin === "pres-hints"
+    ) {
       const source = selectorInfo.sourceElement;
       if (source === relativeTo) {
-        result = "this";
+        result = "element";
       } else {
         result = CssLogic.getShortName(source);
       }
-      result += ".style";
+
+      if (ruleDeclarationOrigin === "pres-hints") {
+        result += " attributes style";
+      }
     }
+
     return result;
   }
 
@@ -648,34 +671,36 @@ class PageStyleActor extends Actor {
     );
     const rules = [];
 
-    if (!bindingElement || !bindingElement.style) {
+    if (!bindingElement) {
       return rules;
     }
 
-    const elementStyle = this._styleRef(
-      bindingElement,
-      // for inline style, we can't have a related pseudo element
-      null
-    );
-    const showElementStyles = !inherited && !pseudo;
-    const showInheritedStyles =
-      inherited && this._hasInheritedProps(bindingElement.style);
+    if (bindingElement.style) {
+      const elementStyle = this._styleRef(
+        bindingElement,
+        // for inline style, we can't have a related pseudo element
+        null
+      );
+      const showElementStyles = !inherited && !pseudo;
+      const showInheritedStyles =
+        inherited && this._hasInheritedProps(bindingElement.style);
 
-    const rule = this._getRuleItem(elementStyle, node.rawNode, {
-      pseudoElement: null,
-      isSystem: false,
-      inherited: false,
-    });
+      const rule = this._getRuleItem(elementStyle, node.rawNode, {
+        pseudoElement: null,
+        isSystem: false,
+        inherited: false,
+      });
 
-    // First any inline styles
-    if (showElementStyles) {
-      rules.push(rule);
-    }
+      // First any inline styles
+      if (showElementStyles) {
+        rules.push(rule);
+      }
 
-    // Now any inherited styles
-    if (showInheritedStyles) {
-      rule.inherited = inherited;
-      rules.push(rule);
+      // Now any inherited styles
+      if (showInheritedStyles) {
+        rule.inherited = inherited;
+        rules.push(rule);
+      }
     }
 
     // Add normal rules.  Typically this is passing in the node passed into the
@@ -692,35 +717,54 @@ class PageStyleActor extends Actor {
       }
     );
 
-    // Now any pseudos.
-    if (showElementStyles && !options.skipPseudo) {
-      const relevantPseudoElements = [];
-      for (const readPseudo of PSEUDO_ELEMENTS) {
-        if (!this._pseudoIsRelevant(bindingElement, readPseudo)) {
-          continue;
-        }
+    // If we don't want to check pseudo elements rules, we can stop here.
+    if (options.skipPseudo) {
+      return rules;
+    }
 
-        // FIXME: Bug 1909173. Need to handle view transitions peudo-elements.
-        if (readPseudo === "::highlight") {
-          InspectorUtils.getRegisteredCssHighlights(
-            this.inspector.targetActor.window.document,
-            // only active
-            true
-          ).forEach(name => {
-            relevantPseudoElements.push(`::highlight(${name})`);
-          });
-        } else {
-          relevantPseudoElements.push(readPseudo);
-        }
+    // Now retrieve any pseudo element rules.
+    // We can have pseudo element that are children of other pseudo elements (e.g. with
+    // ::before::marker , ::marker is a child of ::before).
+    // In such case, we want to call _getElementRules with the actual pseudo element node,
+    // not its binding element.
+    const elementForPseudo = pseudo ? node.rawNode : bindingElement;
+
+    const relevantPseudoElements = [];
+    for (const readPseudo of PSEUDO_ELEMENTS) {
+      if (!this._pseudoIsRelevant(elementForPseudo, readPseudo, inherited)) {
+        continue;
       }
 
-      for (const readPseudo of relevantPseudoElements) {
-        const pseudoRules = this._getElementRules(
-          bindingElement,
-          readPseudo,
-          inherited,
-          options
-        );
+      // FIXME: Bug 1909173. Need to handle view transitions peudo-elements.
+      if (readPseudo === "::highlight") {
+        InspectorUtils.getRegisteredCssHighlights(
+          this.inspector.targetActor.window.document,
+          // only active
+          true
+        ).forEach(name => {
+          relevantPseudoElements.push(`::highlight(${name})`);
+        });
+      } else {
+        relevantPseudoElements.push(readPseudo);
+      }
+    }
+
+    for (const readPseudo of relevantPseudoElements) {
+      const pseudoRules = this._getElementRules(
+        elementForPseudo,
+        readPseudo,
+        inherited,
+        options
+      );
+      // inherited element backed pseudo element rules (e.g. `::details-content`) should
+      // not be at the same "level" as rules inherited from the binding element (e.g. `<details>`),
+      // so we need to put them before the "regular" rules.
+      if (
+        SharedCssLogic.ELEMENT_BACKED_PSEUDO_ELEMENTS.has(readPseudo) &&
+        inherited
+      ) {
+        rules.unshift(...pseudoRules);
+      } else {
         rules.push(...pseudoRules);
       }
     }
@@ -759,16 +803,6 @@ class PageStyleActor extends Actor {
     );
   }
 
-  _nodeIsButtonLike(node) {
-    if (node.nodeName == "BUTTON") {
-      return true;
-    }
-    return (
-      node.nodeName == "INPUT" &&
-      ["submit", "color", "button"].includes(node.type)
-    );
-  }
-
   _nodeIsListItem(node) {
     const display = CssLogic.getComputedStyle(node).getPropertyValue("display");
     // This is written this way to handle `inline list-item` and such.
@@ -776,7 +810,7 @@ class PageStyleActor extends Actor {
   }
 
   // eslint-disable-next-line complexity
-  _pseudoIsRelevant(node, pseudo) {
+  _pseudoIsRelevant(node, pseudo, inherited = false) {
     switch (pseudo) {
       case "::after":
       case "::before":
@@ -785,33 +819,63 @@ class PageStyleActor extends Actor {
       case "::selection":
       case "::highlight":
       case "::target-text":
-        return true;
+        return !inherited;
       case "::marker":
-        return this._nodeIsListItem(node);
+        return !inherited && this._nodeIsListItem(node);
       case "::backdrop":
-        return node.matches(":modal, :popover-open");
+        return !inherited && node.matches(":modal, :popover-open");
       case "::cue":
-        return node.nodeName == "VIDEO";
+        return !inherited && node.nodeName == "VIDEO";
       case "::file-selector-button":
-        return node.nodeName == "INPUT" && node.type == "file";
+        return !inherited && node.nodeName == "INPUT" && node.type == "file";
+      case "::details-content": {
+        const isDetailsNode = node.nodeName == "DETAILS";
+        if (!isDetailsNode) {
+          return false;
+        }
+
+        if (!inherited) {
+          return true;
+        }
+
+        // If we're getting rules on a parent element, we need to check if the selected
+        // element is inside the ::details-content of node
+        // We traverse the flattened parent tree until we find the <slot> that implements
+        // the pseudo element, as it's easier to handle edge cases like nested <details>,
+        // multiple <summary>, etc …
+        let traversedNode = this.selectedElement;
+        while (traversedNode) {
+          if (
+            // if we found the <slot> implementing the pseudo element
+            traversedNode.implementedPseudoElement === "::details-content" &&
+            // and its parent <details> element is the element we're evaluating
+            traversedNode.flattenedTreeParentNode === node
+          ) {
+            // then include the ::details-content rules from that element
+            return true;
+          }
+          // otherwise keep looking up the tree
+          traversedNode = traversedNode.flattenedTreeParentNode;
+        }
+
+        return false;
+      }
       case "::placeholder":
       case "::-moz-placeholder":
-        return this._nodeIsTextfieldLike(node);
-      case "::-moz-focus-inner":
-        return this._nodeIsButtonLike(node);
+        return !inherited && this._nodeIsTextfieldLike(node);
       case "::-moz-meter-bar":
-        return node.nodeName == "METER";
+        return !inherited && node.nodeName == "METER";
       case "::-moz-progress-bar":
-        return node.nodeName == "PROGRESS";
+        return !inherited && node.nodeName == "PROGRESS";
       case "::-moz-color-swatch":
-        return node.nodeName == "INPUT" && node.type == "color";
+        return !inherited && node.nodeName == "INPUT" && node.type == "color";
       case "::-moz-range-progress":
       case "::-moz-range-thumb":
       case "::-moz-range-track":
       case "::slider-fill":
       case "::slider-thumb":
       case "::slider-track":
-        return node.nodeName == "INPUT" && node.type == "range";
+        return !inherited && node.nodeName == "INPUT" && node.type == "range";
       case "::view-transition":
       case "::view-transition-group":
       case "::view-transition-image-pair":
@@ -837,6 +901,10 @@ class PageStyleActor extends Actor {
    * @returns Array
    */
   _getElementRules(node, pseudo, inherited, options) {
+    if (!Element.isInstance(node)) {
+      return [];
+    }
+
     // we don't need to retrieve inherited starting style rules
     const includeStartingStyleRules = !inherited;
     const domRules = InspectorUtils.getMatchingCSSRules(
@@ -858,10 +926,18 @@ class PageStyleActor extends Actor {
     // most-specific.
     for (let i = domRules.length - 1; i >= 0; i--) {
       const domRule = domRules[i];
+      const isSystem =
+        domRule.parentStyleSheet &&
+        SharedCssLogic.isAgentStylesheet(domRule.parentStyleSheet);
 
-      const isSystem = SharedCssLogic.isAgentStylesheet(
-        domRule.parentStyleSheet
-      );
+      // For now, when dealing with InspectorDeclaration, we only care about presentational
+      // hints style (e.g. <img height=100>).
+      if (
+        domRule.declarationOrigin &&
+        domRule.declarationOrigin !== "pres-hints"
+      ) {
+        continue;
+      }
 
       if (isSystem && options.filter != SharedCssLogic.FILTER.UA) {
         continue;
@@ -870,9 +946,16 @@ class PageStyleActor extends Actor {
       if (inherited) {
         // Don't include inherited rules if none of its properties
         // are inheritable.
-        const hasInherited = [...domRule.style].some(prop =>
-          InspectorUtils.isInheritedProperty(doc, prop)
-        );
+        let hasInherited = false;
+        // This can be on a hot path, so let's use a simple for rule instead of turning
+        // domRule.style into an Array to use some on it.
+        for (let j = 0, len = domRule.style.length; j < len; j++) {
+          if (InspectorUtils.isInheritedProperty(doc, domRule.style[j])) {
+            hasInherited = true;
+            break;
+          }
+        }
+
         if (!hasInherited) {
           continue;
         }

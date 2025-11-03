@@ -93,11 +93,7 @@ export var Heartbeat = class {
     }
 
     if (options.learnMoreUrl) {
-      try {
-        options.learnMoreUrl = new URL(options.learnMoreUrl);
-      } catch (e) {
-        options.learnMoreUrl = null;
-      }
+      options.learnMoreUrl = URL.parse(options.learnMoreUrl);
     }
 
     this.chromeWindow = chromeWindow;
@@ -288,6 +284,16 @@ export var Heartbeat = class {
         addClientId: true,
         addEnvironment: true,
       });
+
+      const gleanOmittedFields = ["version", "surveyVersion", "testing"];
+      for (const [k, v] of Object.entries(payload)) {
+        if (gleanOmittedFields.includes(k)) {
+          continue;
+        }
+        const metricName = k.endsWith("TS") ? k.slice(0, -2) : k;
+        Glean.heartbeat[metricName].set(v);
+      }
+      GleanPings.heartbeat.submit();
 
       // only for testing
       this.eventEmitter.emit("TelemetrySent", payload);

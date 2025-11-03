@@ -6,12 +6,12 @@
 #if !defined(DXVA2Manager_h_)
 #  define DXVA2Manager_h_
 
+#  include "D3D11TextureWrapper.h"
 #  include "MediaInfo.h"
 #  include "WMF.h"
+#  include "d3d11.h"
 #  include "mozilla/Mutex.h"
 #  include "mozilla/gfx/Rect.h"
-#  include "d3d11.h"
-#  include "D3D11TextureWrapper.h"
 
 namespace mozilla {
 
@@ -21,12 +21,15 @@ class ImageContainer;
 class KnowsCompositor;
 }  // namespace layers
 
+enum class DXVA2Usage { Playback, ColorConversionOnly };
+
 class DXVA2Manager {
  public:
   // Creates and initializes a DXVA2Manager. We can use DXVA2 via D3D11.
   static DXVA2Manager* CreateD3D11DXVA(
       layers::KnowsCompositor* aKnowsCompositor, nsACString& aFailureReason,
-      ID3D11Device* aDevice = nullptr);
+      ID3D11Device* aDevice = nullptr,
+      DXVA2Usage aUsage = DXVA2Usage::Playback);
 
   // Returns a pointer to the D3D device manager responsible for managing the
   // device we're using for hardware accelerated video decoding. For D3D11 this
@@ -54,14 +57,6 @@ class DXVA2Manager {
                                        layers::Image** aOutImage) {
     // Not implemented!
     MOZ_CRASH("WrapTextureWithImage not implemented on this manager.");
-    return E_FAIL;
-  }
-
-  virtual HRESULT CopyToBGRATexture(ID3D11Texture2D* aInTexture,
-                                    uint32_t aArrayIndex,
-                                    ID3D11Texture2D** aOutTexture) {
-    // Not implemented!
-    MOZ_CRASH("CopyToBGRATexture not implemented on this manager.");
     return E_FAIL;
   }
 

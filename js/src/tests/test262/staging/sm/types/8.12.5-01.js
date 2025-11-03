@@ -4,9 +4,9 @@
  */
 
 /*---
-includes: [sm/non262-shell.js, sm/non262.js]
+includes: [sm/non262.js, sm/non262-shell.js]
 flags:
-- noStrict
+  - noStrict
 description: |
   pending
 esid: pending
@@ -19,9 +19,6 @@ var summary =
 var actual = "Early failure";
 var expect = "No errors";
 
-
-printBugNumber(BUGNUMBER);
-printStatus(summary);
 
 var o = { get p() { return "a"; } };
 

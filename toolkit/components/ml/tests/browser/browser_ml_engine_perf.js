@@ -4,7 +4,7 @@ http://creativecommons.org/publicdomain/zero/1.0/ */
 
 const perfMetadata = {
   owner: "GenAI Team",
-  name: "ML Test Model",
+  name: "browser_ml_engine_perf.js",
   description: "Template test for latency for ml models",
   options: {
     default: {
@@ -13,12 +13,24 @@ const perfMetadata = {
         {
           name: "latency",
           unit: "ms",
-          shouldAlert: true,
+          shouldAlert: false,
         },
         {
           name: "memory",
-          unit: "MB",
-          shouldAlert: true,
+          unit: "MiB",
+          shouldAlert: false,
+        },
+        {
+          name: "tokenSpeed",
+          unit: "tokens/s",
+          shouldAlert: false,
+          lowerIsBetter: false,
+        },
+        {
+          name: "charactersSpeed",
+          unit: "chars/s",
+          shouldAlert: false,
+          lowerIsBetter: false,
         },
       ],
       verbose: true,
@@ -29,7 +41,7 @@ const perfMetadata = {
   },
 };
 
-requestLongerTimeout(120);
+requestLongerTimeout(10);
 
 /**
  * Tests remote ml model
@@ -40,6 +52,7 @@ add_task(async function test_ml_generic_pipeline() {
     modelId: "Xenova/all-MiniLM-L6-v2",
     modelHubUrlTemplate: "{model}/{revision}",
     modelRevision: "main",
+    timeoutMS: -1,
   };
 
   const args = ["The quick brown fox jumps over the lazy dog."];
@@ -47,5 +60,11 @@ add_task(async function test_ml_generic_pipeline() {
     args,
     options: { pooling: "mean", normalize: true },
   };
-  await perfTest("example", options, request, ITERATIONS, true);
+  await perfTest({
+    name: "example",
+    options,
+    request,
+    iterations: ITERATIONS,
+    addColdStart: true,
+  });
 });

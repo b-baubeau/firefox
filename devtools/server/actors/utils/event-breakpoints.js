@@ -57,6 +57,14 @@ function xhrEvent(groupID, eventType) {
   };
 }
 
+function closeWatcherEvent(groupID, eventType) {
+  return {
+    ...generalEvent(groupID, eventType),
+    message: `CloseWatcher '${eventType}' event`,
+    targetTypes: ["closewatcher"],
+  };
+}
+
 function webSocketEvent(groupID, eventType) {
   return {
     ...generalEvent(groupID, eventType),
@@ -133,6 +141,17 @@ const AVAILABLE_BREAKPOINTS = [
     ],
   },
   {
+    name: "CloseWatcher",
+    items: [
+      closeWatcherEvent("closewatcher", "cancel", () =>
+        Services.prefs.getBoolPref("dom.closewatcher.enabled")
+      ),
+      closeWatcherEvent("closewatcher", "close", () =>
+        Services.prefs.getBoolPref("dom.closewatcher.enabled")
+      ),
+    ],
+  },
+  {
     name: "Control",
     items: [
       generalEvent("control", "beforetoggle"),
@@ -141,11 +160,11 @@ const AVAILABLE_BREAKPOINTS = [
       generalEvent("control", "focus"),
       generalEvent("control", "focusin"),
       generalEvent("control", "focusout"),
-      // The condition should be removed when "dom.element.invokers.enabled" is removed
+      // The condition should be removed when "dom.element.commandfor.enabled" is removed
       generalEvent(
         "control",
-        "invoke",
-        global => global && "InvokeEvent" in global
+        "command",
+        global => global && "CommandEvent" in global
       ),
       generalEvent("control", "reset"),
       generalEvent("control", "resize"),
@@ -164,15 +183,6 @@ const AVAILABLE_BREAKPOINTS = [
       nodeEvent("dom-mutation", "DOMActivate"),
       nodeEvent("dom-mutation", "DOMFocusIn"),
       nodeEvent("dom-mutation", "DOMFocusOut"),
-
-      // Standard DOM mutation events.
-      nodeEvent("dom-mutation", "DOMAttrModified"),
-      nodeEvent("dom-mutation", "DOMCharacterDataModified"),
-      nodeEvent("dom-mutation", "DOMNodeInserted"),
-      nodeEvent("dom-mutation", "DOMNodeInsertedIntoDocument"),
-      nodeEvent("dom-mutation", "DOMNodeRemoved"),
-      nodeEvent("dom-mutation", "DOMNodeRemovedIntoDocument"),
-      nodeEvent("dom-mutation", "DOMSubtreeModified"),
 
       // DOM load events.
       nodeEvent("dom-mutation", "DOMContentLoaded"),
@@ -282,6 +292,7 @@ const AVAILABLE_BREAKPOINTS = [
       generalEvent("pointer", "pointerup"),
       generalEvent("pointer", "pointermove"),
       generalEvent("pointer", "pointercancel"),
+      generalEvent("pointer", "pointerrawupdate"),
       generalEvent("pointer", "gotpointercapture"),
       generalEvent("pointer", "lostpointercapture"),
     ],

@@ -16,14 +16,13 @@
 #include "mozilla/dom/nsCSPContext.h"
 #include "mozilla/dom/nsMixedContentBlocker.h"
 #include "mozilla/dom/ReferrerInfo.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "mozilla/ipc/BackgroundUtils.h"
 #include "mozilla/LoadInfo.h"
 #include "mozilla/Logging.h"
 #include "mozilla/net/EarlyHintRegistrar.h"
 #include "mozilla/net/NeckoChannelParams.h"
 #include "mozilla/StaticPrefs_network.h"
-#include "mozilla/Telemetry.h"
 #include "nsAttrValue.h"
 #include "nsCOMPtr.h"
 #include "nsContentPolicyUtils.h"
@@ -315,13 +314,16 @@ void EarlyHintPreloader::MaybeCreateAndInsertPreload(
   // processing we have not yet created a document where we would normally store
   // the CSP.
 
-  // First we will create a load info,
-  // nsILoadInfo::SEC_ONLY_FOR_EXPLICIT_CONTENTSEC_CHECK
-  nsCOMPtr<nsILoadInfo> secCheckLoadInfo = new LoadInfo(
+  // First we will create a load info.
+  Result<nsCOMPtr<nsILoadInfo>, nsresult> maybeLoadInfo = LoadInfo::Create(
       aPrincipal,  // loading principal
       aPrincipal,  // triggering principal
       nullptr /* aLoadingContext node */,
       nsILoadInfo::SEC_ONLY_FOR_EXPLICIT_CONTENTSEC_CHECK, contentPolicyType);
+  if (NS_WARN_IF(maybeLoadInfo.isErr())) {
+    return;
+  }
+  nsCOMPtr<nsILoadInfo> secCheckLoadInfo = maybeLoadInfo.unwrap();
 
   if (aCSPHeader.Length() != 0) {
     // If the CSP header is present then create a new CSP and apply the header
@@ -361,12 +363,21 @@ void EarlyHintPreloader::MaybeCreateAndInsertPreload(
     ipc::CSPInfo cspInfo;
     rv = CSPToCSPInfo(csp, &cspInfo);
     NS_ENSURE_SUCCESS_VOID(rv);
-    clientInfo.SetCspInfo(cspInfo);
+
+    ipc::PolicyContainerArgs policyContainerArgs;
+    policyContainerArgs.csp() = Some(cspInfo);
+
+    clientInfo.SetPolicyContainerArgs(policyContainerArgs);
 
     // This ClientInfo is then set on the new loadInfo.
     // It can now be used to test the resource against the policy
     secCheckLoadInfo->SetClientInfo(clientInfo);
   }
+
+  dom::RequestMode requestMode =
+      nsContentSecurityManager::SecurityModeToRequestMode(
+          nsContentSecurityManager::ComputeSecurityMode(securityFlags));
+  secCheckLoadInfo->SetRequestMode(Some(requestMode));
 
   int16_t shouldLoad = nsIContentPolicy::ACCEPT;
   nsresult rv = NS_CheckContentLoadPolicy(uri, secCheckLoadInfo, &shouldLoad,

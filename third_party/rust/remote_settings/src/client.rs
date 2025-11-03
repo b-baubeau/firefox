@@ -2,16 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use crate::config::RemoteSettingsConfig;
-use crate::error::{Error, Result};
-#[cfg(feature = "jexl")]
+use crate::config::{BaseUrl, RemoteSettingsConfig};
+use crate::error::{debug, trace, Error, Result};
 use crate::jexl_filter::JexlFilter;
+#[cfg(feature = "signatures")]
+use crate::signatures;
 use crate::storage::Storage;
-#[cfg(feature = "jexl")]
 use crate::RemoteSettingsContext;
-use crate::{
-    packaged_attachments, packaged_collections, RemoteSettingsServer, UniffiCustomTypeConverter,
-};
+use crate::{packaged_attachments, packaged_collections, RemoteSettingsServer};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,9 +20,42 @@ use std::{
 use url::Url;
 use viaduct::{Request, Response};
 
+#[cfg(feature = "signatures")]
+#[cfg(not(test))]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "signatures")]
+#[cfg(not(test))]
+fn epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap() // Time won't go backwards.
+        .as_secs()
+}
+
+#[cfg(feature = "signatures")]
+#[cfg(test)]
+thread_local! {
+    static MOCK_TIME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }
+}
+
+#[cfg(feature = "signatures")]
+#[cfg(test)]
+fn epoch_seconds() -> u64 {
+    MOCK_TIME.with(|mock_time| mock_time.get().unwrap_or(0))
+}
+
 const HEADER_BACKOFF: &str = "Backoff";
 const HEADER_ETAG: &str = "ETag";
 const HEADER_RETRY_AFTER: &str = "Retry-After";
+
+/// Hard-coded SHA256 of our root certificates. This is used by rc_crypto/pkixc to verify that the
+/// certificates chains used in content signatures verification were produced from our root certificate.
+/// See https://bugzilla.mozilla.org/show_bug.cgi?id=1940903 to align with desktop implementation.
+#[cfg(feature = "signatures")]
+const ROOT_CERT_SHA256_HASH_PROD: &str = "C8:A8:0E:9A:FA:EF:4E:21:9B:6F:B5:D7:A7:1D:0F:10:12:23:BA:C5:00:1A:C2:8F:9B:0D:43:DC:59:A1:06:DB";
+#[cfg(feature = "signatures")]
+const ROOT_CERT_SHA256_HASH_NONPROD: &str = "3C:01:44:6A:BE:90:36:CE:A9:A0:9A:CA:A3:A5:20:AC:62:8F:20:A7:AE:32:CE:86:1C:B2:EF:B7:0F:A0:C7:45";
 
 #[derive(Debug, Clone, Deserialize)]
 struct CollectionData {
@@ -39,21 +70,28 @@ struct CollectionData {
 pub struct RemoteSettingsClient<C = ViaductApiClient> {
     // This is immutable, so it can be outside the mutex
     collection_name: String,
-    #[cfg(feature = "jexl")]
-    jexl_filter: JexlFilter,
     inner: Mutex<RemoteSettingsClientInner<C>>,
 }
 
 struct RemoteSettingsClientInner<C> {
     storage: Storage,
     api_client: C,
+    jexl_filter: JexlFilter,
 }
 
-// Add your local packaged data you want to work with here
+// To initially download the dump (and attachments, if any), run:
+//   $ cargo remote-settings dump-get --bucket main --collection-name <collection name>
+//
+// Then add the entry here.
+//
+// For subsequent updates, run the command above again.
 impl<C: ApiClient> RemoteSettingsClient<C> {
     // One line per bucket + collection
     packaged_collections! {
+        ("main", "search-config-icons"),
+        ("main", "search-config-v2"),
         ("main", "search-telemetry-v2"),
+        ("main", "summarizer-models-config"),
         ("main", "regions"),
     }
 
@@ -72,6 +110,79 @@ impl<C: ApiClient> RemoteSettingsClient<C> {
             "world",
             "world-buffered",
         ],
+        ("main", "search-config-icons") => [
+            "001500a9-1a6c-3f5a-ba15-a5f5a075d256",
+            "06cf7432-efd7-f244-927b-5e423005e1ea",
+            "0a57b0cf-34f0-4d09-96e4-dbd6e3355410",
+            "0d7668a8-c3f4-cfee-cbc8-536511528937",
+            "0eec5640-6fde-d6fe-322a-c72c6d5bd5a2",
+            "101ce01d-2691-b729-7f16-9d389803384b",
+            "177aba42-9bed-4078-e36b-580e8794cd7f",
+            "25de0352-aabb-d31f-15f7-bf9299fb004c",
+            "2bbe48f4-d3b8-c9e0-86e3-a54c37ec3335",
+            "2e835b0e-9709-d1bb-9725-87f59f3445ca",
+            "2ecca3f8-c1ef-43cc-b053-886d1ae46c36",
+            "32d26d19-aeb0-5c01-32e8-f8970be9246f",
+            "39d0b17d-c020-4890-932f-83c0f6ed130b",
+            "41135a88-093d-4077-873b-9de1ae133427",
+            "41f0d805-3775-4988-8d8c-5ad8ccd86d1c",
+            "47da97b5-600f-c450-fd15-a52bb2169c11",
+            "48c72361-cd67-412e-bd7f-f81a43c10791",
+            "4e271681-3e0f-91ac-9750-03f665efc171",
+            "50f6171f-8e7a-b41b-862e-f97397038fb2",
+            "5203dd03-2c55-4b53-9c60-58258d587be1",
+            "5914932e-66ba-4126-8be5-d37beadd9532",
+            "5ded611d-44b2-dc46-fd67-fb116888d75d",
+            "5e03d6f4-6ee9-8bc8-cf22-7a5f2cf55c41",
+            "6644f26f-28ea-4222-929d-5d43a02dae05",
+            "6d10d702-7bd6-1452-90a5-3df665a38f66",
+            "6e36a151-e4f4-4117-9067-1ca82c47d01a",
+            "6f4da442-d31e-28f8-03af-797d16bbdd27",
+            "7072564d-a573-4750-bf33-f0a07631c9eb",
+            "70fdd651-6c50-b7bb-09ec-7e85da259173",
+            "71f41a0c-5b70-4116-b30f-e62089083522",
+            "74793ce1-a918-a5eb-d3c0-2aadaff3c88c",
+            "74f94dc2-caf6-4b90-b3d2-f3e2f7714d88",
+            "764e3b14-fe16-4feb-8384-124c516a5afa",
+            "7bbe6c5c-fdb8-2845-a4f4-e1382e708a0e",
+            "7bf4ca37-e2b8-4d31-a1c3-979bc0e85131",
+            "7c81cf98-7c11-4afd-8279-db89118a6dfb",
+            "7cb4d88a-d4df-45b2-87e4-f896eaf1bbdb",
+            "7edaf4fe-a8a0-432b-86d2-bf75ebe80851",
+            "7efbed51-813c-581d-d8d3-f8758434e451",
+            "84bb4962-e571-227a-9ef6-2ac5f2aac361",
+            "87ac4cde-f581-398b-1e32-eb4079183b36",
+            "8831ce10-b1e4-6eb4-4975-83c67457288e",
+            "890de5c4-0941-a116-473a-5d240e79497a",
+            "8abb10a7-212f-46b5-a7b4-244f414e3810",
+            "91a9672d-e945-8e1e-0996-aefdb0190716",
+            "94a84724-c30f-4767-ba42-01cc37fc31a4",
+            "95ed201d-4ab8-4cb8-831d-454f53cab0f8",
+            "96327a73-c433-5eb4-a16d-b090cadfb80b",
+            "9802e63d-05ec-48ba-93f9-746e0981ad98",
+            "9d96547d-7575-49ca-8908-1e046b8ea90e",
+            "a06db97d-1210-ea2e-5474-0e2f7d295bfd",
+            "a06dc3fd-4bdb-41f3-2ebc-4cbed06a9bd3",
+            "a2c7d4e9-f770-51e1-0963-3c2c8401631d",
+            "a83f24e4-602c-47bd-930c-ad0947ee1adf",
+            "b64f09fd-52d1-c48e-af23-4ce918e7bf3b",
+            "b882b24d-1776-4ef9-9016-0bdbd935eda3",
+            "b8ca5a94-8fff-27ad-6e00-96e244a32e21",
+            "b9424309-f601-4a69-98ca-ca68e65633e6",
+            "c411adc1-9661-4fb5-a4c1-8cfe74911943",
+            "cbf9e891-d079-2b28-5617-283450d463dd",
+            "d87f251c-3e12-a8bf-e2d0-afd43d36c5f9",
+            "db0e1627-ae89-4c25-8944-a9481d8512d9",
+            "e02f23df-8d48-2b1b-3b5c-6dd27302c61c",
+            "e718e983-09aa-e8f6-b25f-cd4b395d4785",
+            "e7547f62-187b-b641-d462-e54a3f813d9a",
+            "eb62e768-151b-45d1-9fe5-9e1d2a5991c5",
+            "f312610a-ebfb-a106-ea92-fd643c5d3636",
+            "fa0fc42c-d91d-fca7-34eb-806ff46062dc",
+            "fca3e3ee-56cd-f474-dc31-307fd24a891d",
+            "fe75ce3f-1545-400c-b28c-ad771054e69f",
+            "fed4f021-ff3e-942a-010e-afa43fda2136",
+        ]
     }
 }
 
@@ -79,16 +190,15 @@ impl<C: ApiClient> RemoteSettingsClient<C> {
     pub fn new_from_parts(
         collection_name: String,
         storage: Storage,
-        #[cfg(feature = "jexl")] jexl_filter: JexlFilter,
+        jexl_filter: JexlFilter,
         api_client: C,
     ) -> Self {
         Self {
             collection_name,
-            #[cfg(feature = "jexl")]
-            jexl_filter,
             inner: Mutex::new(RemoteSettingsClientInner {
                 storage,
                 api_client,
+                jexl_filter,
             }),
         }
     }
@@ -109,22 +219,20 @@ impl<C: ApiClient> RemoteSettingsClient<C> {
     }
 
     /// Filters records based on the presence and evaluation of `filter_expression`.
-    #[cfg(feature = "jexl")]
-    fn filter_records(&self, records: Vec<RemoteSettingsRecord>) -> Vec<RemoteSettingsRecord> {
+    fn filter_records(
+        &self,
+        records: Vec<RemoteSettingsRecord>,
+        inner: &RemoteSettingsClientInner<C>,
+    ) -> Vec<RemoteSettingsRecord> {
         records
             .into_iter()
             .filter(|record| match record.fields.get("filter_expression") {
                 Some(serde_json::Value::String(filter_expr)) => {
-                    self.jexl_filter.evaluate(filter_expr).unwrap_or(false)
+                    inner.jexl_filter.evaluate(filter_expr).unwrap_or(false)
                 }
                 _ => true, // Include records without a valid filter expression by default
             })
             .collect()
-    }
-
-    #[cfg(not(feature = "jexl"))]
-    fn filter_records(&self, records: Vec<RemoteSettingsRecord>) -> Vec<RemoteSettingsRecord> {
-        records
     }
 
     /// Get the current set of records.
@@ -151,10 +259,16 @@ impl<C: ApiClient> RemoteSettingsClient<C> {
                 .get_last_modified_timestamp(&collection_url)?
                 .unwrap_or(0);
             if packaged_data.timestamp > cached_timestamp {
-                inner
-                    .storage
-                    .set_records(&collection_url, &packaged_data.data)?;
-                return Ok(Some(self.filter_records(packaged_data.data)));
+                // Remove previously cached data (packaged data does not have tombstones like diff responses do).
+                inner.storage.empty()?;
+                // Insert new packaged data.
+                inner.storage.insert_collection_content(
+                    &collection_url,
+                    &packaged_data.data,
+                    packaged_data.timestamp,
+                    CollectionMetadata::default(),
+                )?;
+                return Ok(Some(self.filter_records(packaged_data.data, &inner)));
             }
         }
 
@@ -165,31 +279,171 @@ impl<C: ApiClient> RemoteSettingsClient<C> {
             //
             // Note: we should return these even if it's an empty list and `sync_if_empty=true`.
             // The "if empty" part refers to the cache being empty, not the list.
-            (Some(cached_records), _) => Some(self.filter_records(cached_records)),
+            (Some(cached_records), _) => Some(self.filter_records(cached_records, &inner)),
             // Case 3: sync_if_empty=true
             (None, true) => {
-                let records = inner.api_client.get_records(None)?;
-                inner.storage.set_records(&collection_url, &records)?;
-                Some(self.filter_records(records))
+                let changeset = inner.api_client.fetch_changeset(None)?;
+                inner.storage.insert_collection_content(
+                    &collection_url,
+                    &changeset.changes,
+                    changeset.timestamp,
+                    changeset.metadata,
+                )?;
+                Some(self.filter_records(changeset.changes, &inner))
             }
             // Case 4: Nothing to return
             (None, false) => None,
         })
     }
 
-    pub fn sync(&self) -> Result<()> {
+    pub fn get_last_modified_timestamp(&self) -> Result<Option<u64>> {
         let mut inner = self.inner.lock();
         let collection_url = inner.api_client.collection_url();
-        let mtime = inner.storage.get_last_modified_timestamp(&collection_url)?;
-        let records = inner.api_client.get_records(mtime)?;
-        inner.storage.merge_records(&collection_url, &records)
+        inner.storage.get_last_modified_timestamp(&collection_url)
+    }
+
+    /// Synchronizes the local collection with the remote server by performing the following steps:
+    /// 1. Fetches the last modified timestamp of the collection from local storage.
+    /// 2. Fetches the changeset from the remote server based on the last modified timestamp.
+    /// 3. Inserts the fetched changeset into local storage.
+    fn perform_sync_operation(&self) -> Result<()> {
+        let mut inner = self.inner.lock();
+        let collection_url = inner.api_client.collection_url();
+        let timestamp = inner.storage.get_last_modified_timestamp(&collection_url)?;
+        let changeset = inner.api_client.fetch_changeset(timestamp)?;
+        debug!(
+            "{0}: apply {1} change(s) locally.",
+            self.collection_name,
+            changeset.changes.len()
+        );
+        inner.storage.insert_collection_content(
+            &collection_url,
+            &changeset.changes,
+            changeset.timestamp,
+            changeset.metadata,
+        )
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        // First attempt
+        self.perform_sync_operation()?;
+        // Verify that inserted data has valid signature
+        if self.verify_signature().is_err() {
+            debug!(
+                "{0}: signature verification failed. Reset and retry.",
+                self.collection_name
+            );
+            // Retry with packaged dataset as base
+            self.reset_storage()?;
+            self.perform_sync_operation()?;
+            // Verify signature again
+            self.verify_signature().inspect_err(|_| {
+                // And reset with packaged data if it fails again.
+                self.reset_storage()
+                    .expect("Failed to reset storage after verification failure");
+            })?;
+        }
+        trace!("{0}: sync done.", self.collection_name);
+        Ok(())
+    }
+
+    fn reset_storage(&self) -> Result<()> {
+        trace!("{0}: reset local storage.", self.collection_name);
+        let mut inner = self.inner.lock();
+        let collection_url = inner.api_client.collection_url();
+        // Clear existing storage
+        inner.storage.empty()?;
+        // Load packaged data only for production
+        if inner.api_client.is_prod_server()? {
+            if let Some(packaged_data) = self.load_packaged_data() {
+                trace!("{0}: restore packaged dump.", self.collection_name);
+                inner.storage.insert_collection_content(
+                    &collection_url,
+                    &packaged_data.data,
+                    packaged_data.timestamp,
+                    CollectionMetadata::default(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&self) {
+        self.inner.lock().storage.close();
+    }
+
+    #[cfg(not(feature = "signatures"))]
+    fn verify_signature(&self) -> Result<()> {
+        debug!("{0}: signature verification skipped.", self.collection_name);
+        Ok(())
+    }
+
+    #[cfg(feature = "signatures")]
+    fn verify_signature(&self) -> Result<()> {
+        let mut inner = self.inner.lock();
+        let collection_url = inner.api_client.collection_url();
+        let timestamp = inner.storage.get_last_modified_timestamp(&collection_url)?;
+        let records = inner.storage.get_records(&collection_url)?;
+        let metadata = inner.storage.get_collection_metadata(&collection_url)?;
+        match (timestamp, &records, metadata) {
+            (Some(timestamp), Some(records), Some(metadata)) => {
+                let cert_chain_bytes = inner.api_client.fetch_cert(&metadata.signature.x5u)?;
+                // rc_crypto verifies that the provided certificates chain leads to our root certificate.
+                let expected_root_hash = if inner.api_client.is_prod_server()? {
+                    ROOT_CERT_SHA256_HASH_PROD
+                } else {
+                    ROOT_CERT_SHA256_HASH_NONPROD
+                };
+
+                // The signer name is hard-coded. This would have to be modified in the very (very)
+                // unlikely situation where we would add a new collection signer.
+                // And clients code would have to be modified to handle this new collection anyway.
+                // https://searchfox.org/mozilla-central/rev/df850fa290fe962c2c5ae8b63d0943ce768e3cc4/services/settings/remote-settings.sys.mjs#40-48
+                let expected_leaf_cname = format!(
+                    "{}.content-signature.mozilla.org",
+                    if metadata.bucket.contains("security-state") {
+                        "onecrl"
+                    } else {
+                        "remote-settings"
+                    }
+                );
+                signatures::verify_signature(
+                    timestamp,
+                    records,
+                    metadata.signature.signature.as_bytes(),
+                    &cert_chain_bytes,
+                    epoch_seconds(),
+                    expected_root_hash,
+                    &expected_leaf_cname,
+                )
+                .inspect_err(|err| {
+                    debug!(
+                        "{0}: bad signature ({1:?}) using certificate {2} and signer '{3}'",
+                        self.collection_name, err, &metadata.signature.x5u, expected_leaf_cname
+                    );
+                })?;
+                trace!("{0}: signature verification success.", self.collection_name);
+                Ok(())
+            }
+            _ => {
+                let missing_field = if timestamp.is_none() {
+                    "timestamp"
+                } else if records.is_none() {
+                    "records"
+                } else {
+                    "metadata"
+                };
+                Err(Error::IncompleteSignatureDataError(missing_field.into()))
+            }
+        }
     }
 
     /// Downloads an attachment from [attachment_location]. NOTE: there are no guarantees about a
     /// maximum size, so use care when fetching potentially large attachments.
-    pub fn get_attachment(&self, record: RemoteSettingsRecord) -> Result<Vec<u8>> {
+    pub fn get_attachment(&self, record: &RemoteSettingsRecord) -> Result<Vec<u8>> {
         let metadata = record
             .attachment
+            .as_ref()
             .ok_or_else(|| Error::RecordAttachmentMismatchError("No attachment metadata".into()))?;
 
         let mut inner = self.inner.lock();
@@ -205,7 +459,7 @@ impl<C: ApiClient> RemoteSettingsClient<C> {
 
         // Then try packaged data if we're in prod
         if inner.api_client.is_prod_server()? {
-            if let Some((data, manifest)) = self.load_packaged_attachment(&metadata.location) {
+            if let Some((data, manifest)) = self.load_packaged_attachment(&record.id) {
                 if let Ok(manifest_data) = serde_json::from_str::<serde_json::Value>(manifest) {
                     if metadata.hash == manifest_data["hash"].as_str().unwrap_or_default()
                         && metadata.size == manifest_data["size"].as_u64().unwrap_or_default()
@@ -221,7 +475,7 @@ impl<C: ApiClient> RemoteSettingsClient<C> {
         }
 
         // Try to download the attachment because neither the storage nor the local data had it
-        let attachment = inner.api_client.get_attachment(&metadata.location)?;
+        let attachment = inner.api_client.fetch_attachment(&metadata.location)?;
 
         // Verify downloaded data
         if attachment.len() as u64 != metadata.size {
@@ -246,28 +500,27 @@ impl<C: ApiClient> RemoteSettingsClient<C> {
 
 impl RemoteSettingsClient<ViaductApiClient> {
     pub fn new(
-        server_url: Url,
+        server_url: BaseUrl,
         bucket_name: String,
         collection_name: String,
-        #[cfg(feature = "jexl")] context: Option<RemoteSettingsContext>,
+        context: Option<RemoteSettingsContext>,
         storage: Storage,
-    ) -> Result<Self> {
-        let api_client = ViaductApiClient::new(server_url, &bucket_name, &collection_name)?;
-        #[cfg(feature = "jexl")]
+    ) -> Self {
+        let api_client = ViaductApiClient::new(server_url, &bucket_name, &collection_name);
         let jexl_filter = JexlFilter::new(context);
 
-        Ok(Self::new_from_parts(
-            collection_name,
-            storage,
-            #[cfg(feature = "jexl")]
-            jexl_filter,
-            api_client,
-        ))
+        Self::new_from_parts(collection_name, storage, jexl_filter, api_client)
     }
 
-    pub fn update_config(&self, server_url: Url, bucket_name: String) -> Result<()> {
+    pub fn update_config(
+        &self,
+        server_url: BaseUrl,
+        bucket_name: String,
+        context: Option<RemoteSettingsContext>,
+    ) -> Result<()> {
         let mut inner = self.inner.lock();
-        inner.api_client = ViaductApiClient::new(server_url, &bucket_name, &self.collection_name)?;
+        inner.api_client = ViaductApiClient::new(server_url, &bucket_name, &self.collection_name);
+        inner.jexl_filter = JexlFilter::new(context);
         inner.storage.empty()
     }
 }
@@ -284,10 +537,13 @@ pub trait ApiClient {
     fn collection_url(&self) -> String;
 
     /// Fetch records from the server
-    fn get_records(&mut self, timestamp: Option<u64>) -> Result<Vec<RemoteSettingsRecord>>;
+    fn fetch_changeset(&mut self, timestamp: Option<u64>) -> Result<ChangesetResponse>;
 
     /// Fetch an attachment from the server
-    fn get_attachment(&mut self, attachment_location: &str) -> Result<Vec<u8>>;
+    fn fetch_attachment(&mut self, attachment_location: &str) -> Result<Vec<u8>>;
+
+    /// Fetch a server certificate
+    fn fetch_cert(&mut self, x5u: &str) -> Result<Vec<u8>>;
 
     /// Check if this client is pointing to the production server
     fn is_prod_server(&self) -> Result<bool>;
@@ -300,21 +556,21 @@ pub struct ViaductApiClient {
 }
 
 impl ViaductApiClient {
-    fn new(base_url: Url, bucket_name: &str, collection_name: &str) -> Result<Self> {
-        Ok(Self {
-            endpoints: RemoteSettingsEndpoints::new(&base_url, bucket_name, collection_name)?,
+    fn new(base_url: BaseUrl, bucket_name: &str, collection_name: &str) -> Self {
+        Self {
+            endpoints: RemoteSettingsEndpoints::new(&base_url, bucket_name, collection_name),
             remote_state: RemoteState::default(),
-        })
+        }
     }
 
     fn make_request(&mut self, url: Url) -> Result<Response> {
-        log::trace!("make_request: {url}");
-        self.ensure_no_backoff()?;
+        trace!("make_request: {url}");
+        self.remote_state.ensure_no_backoff()?;
 
         let req = Request::get(url);
         let resp = req.send()?;
 
-        self.handle_backoff_hint(&resp)?;
+        self.remote_state.handle_backoff_hint(&resp)?;
 
         if resp.is_success() {
             Ok(resp)
@@ -325,46 +581,6 @@ impl ViaductApiClient {
             )))
         }
     }
-
-    fn ensure_no_backoff(&mut self) -> Result<()> {
-        if let BackoffState::Backoff {
-            observed_at,
-            duration,
-        } = self.remote_state.backoff
-        {
-            let elapsed_time = observed_at.elapsed();
-            if elapsed_time >= duration {
-                self.remote_state.backoff = BackoffState::Ok;
-            } else {
-                let remaining = duration - elapsed_time;
-                return Err(Error::BackoffError(remaining.as_secs()));
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_backoff_hint(&mut self, response: &Response) -> Result<()> {
-        let extract_backoff_header = |header| -> Result<u64> {
-            Ok(response
-                .headers
-                .get_as::<u64, _>(header)
-                .transpose()
-                .unwrap_or_default() // Ignore number parsing errors.
-                .unwrap_or(0))
-        };
-        // In practice these two headers are mutually exclusive.
-        let backoff = extract_backoff_header(HEADER_BACKOFF)?;
-        let retry_after = extract_backoff_header(HEADER_RETRY_AFTER)?;
-        let max_backoff = backoff.max(retry_after);
-
-        if max_backoff > 0 {
-            self.remote_state.backoff = BackoffState::Backoff {
-                observed_at: Instant::now(),
-                duration: Duration::from_secs(max_backoff),
-            };
-        }
-        Ok(())
-    }
 }
 
 impl ApiClient for ViaductApiClient {
@@ -372,7 +588,7 @@ impl ApiClient for ViaductApiClient {
         self.endpoints.collection_url.to_string()
     }
 
-    fn get_records(&mut self, timestamp: Option<u64>) -> Result<Vec<RemoteSettingsRecord>> {
+    fn fetch_changeset(&mut self, timestamp: Option<u64>) -> Result<ChangesetResponse> {
         let mut url = self.endpoints.changeset_url.clone();
         // 0 is used as an arbitrary value for `_expected` because the current implementation does
         // not leverage push timestamps or polling from the monitor/changes endpoint. More
@@ -382,13 +598,13 @@ impl ApiClient for ViaductApiClient {
         url.query_pairs_mut().append_pair("_expected", "0");
         if let Some(timestamp) = timestamp {
             url.query_pairs_mut()
-                .append_pair("_since", &timestamp.to_string());
+                .append_pair("_since", &format!("\"{}\"", timestamp));
         }
 
         let resp = self.make_request(url)?;
 
         if resp.is_success() {
-            Ok(resp.json::<ChangesetResponse>()?.changes)
+            Ok(resp.json::<ChangesetResponse>()?)
         } else {
             Err(Error::ResponseError(format!(
                 "status code: {}",
@@ -397,7 +613,7 @@ impl ApiClient for ViaductApiClient {
         }
     }
 
-    fn get_attachment(&mut self, attachment_location: &str) -> Result<Vec<u8>> {
+    fn fetch_attachment(&mut self, attachment_location: &str) -> Result<Vec<u8>> {
         let attachments_base_url = match &self.remote_state.attachments_base_url {
             Some(attachments_base_url) => attachments_base_url.to_owned(),
             None => {
@@ -424,6 +640,11 @@ impl ApiClient for ViaductApiClient {
             .as_str()
             .starts_with(RemoteSettingsServer::Prod.get_url()?.as_str()))
     }
+
+    fn fetch_cert(&mut self, x5u: &str) -> Result<Vec<u8>> {
+        let resp = self.make_request(Url::parse(x5u)?)?;
+        Ok(resp.body)
+    }
 }
 
 /// A simple HTTP client that can retrieve Remote Settings data using the properties by [ClientConfig].
@@ -448,10 +669,10 @@ impl Client {
 
         let bucket_name = config.bucket_name.unwrap_or_else(|| String::from("main"));
         let endpoints = RemoteSettingsEndpoints::new(
-            &server.get_url()?,
+            &server.get_base_url()?,
             &bucket_name,
             &config.collection_name,
-        )?;
+        );
 
         Ok(Self {
             endpoints,
@@ -553,14 +774,14 @@ impl Client {
 
     fn make_request(&self, url: Url) -> Result<Response> {
         let mut current_remote_state = self.remote_state.lock();
-        self.ensure_no_backoff(&mut current_remote_state.backoff)?;
+        current_remote_state.ensure_no_backoff()?;
         drop(current_remote_state);
 
         let req = Request::get(url);
         let resp = req.send()?;
 
         let mut current_remote_state = self.remote_state.lock();
-        self.handle_backoff_hint(&resp, &mut current_remote_state.backoff)?;
+        current_remote_state.handle_backoff_hint(&resp)?;
 
         if resp.is_success() {
             Ok(resp)
@@ -570,50 +791,6 @@ impl Client {
                 resp.status
             )))
         }
-    }
-
-    fn ensure_no_backoff(&self, current_state: &mut BackoffState) -> Result<()> {
-        if let BackoffState::Backoff {
-            observed_at,
-            duration,
-        } = *current_state
-        {
-            let elapsed_time = observed_at.elapsed();
-            if elapsed_time >= duration {
-                *current_state = BackoffState::Ok;
-            } else {
-                let remaining = duration - elapsed_time;
-                return Err(Error::BackoffError(remaining.as_secs()));
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_backoff_hint(
-        &self,
-        response: &Response,
-        current_state: &mut BackoffState,
-    ) -> Result<()> {
-        let extract_backoff_header = |header| -> Result<u64> {
-            Ok(response
-                .headers
-                .get_as::<u64, _>(header)
-                .transpose()
-                .unwrap_or_default() // Ignore number parsing errors.
-                .unwrap_or(0))
-        };
-        // In practice these two headers are mutually exclusive.
-        let backoff = extract_backoff_header(HEADER_BACKOFF)?;
-        let retry_after = extract_backoff_header(HEADER_RETRY_AFTER)?;
-        let max_backoff = backoff.max(retry_after);
-
-        if max_backoff > 0 {
-            *current_state = BackoffState::Backoff {
-                observed_at: Instant::now(),
-                duration: Duration::from_secs(max_backoff),
-            };
-        }
-        Ok(())
     }
 }
 
@@ -655,41 +832,31 @@ impl RemoteSettingsEndpoints {
     /// Construct a new RemoteSettingsEndpoints
     ///
     /// `base_url` should have the form `https://[domain]/v1` (no trailing slash).
-    fn new(base_url: &Url, bucket_name: &str, collection_name: &str) -> Result<Self> {
+    fn new(base_url: &BaseUrl, bucket_name: &str, collection_name: &str) -> Self {
         let mut root_url = base_url.clone();
         // Push the empty string to add the trailing slash.
-        Self::path_segments_mut(&mut root_url)?.push("");
+        root_url.path_segments_mut().push("");
 
         let mut collection_url = base_url.clone();
-        Self::path_segments_mut(&mut collection_url)?
+        collection_url
+            .path_segments_mut()
             .push("buckets")
             .push(bucket_name)
             .push("collections")
             .push(collection_name);
 
         let mut records_url = collection_url.clone();
-        Self::path_segments_mut(&mut records_url)?.push("records");
+        records_url.path_segments_mut().push("records");
 
         let mut changeset_url = collection_url.clone();
-        Self::path_segments_mut(&mut changeset_url)?.push("changeset");
+        changeset_url.path_segments_mut().push("changeset");
 
-        Ok(Self {
-            root_url,
-            collection_url,
-            records_url,
-            changeset_url,
-        })
-    }
-
-    /// Utility method for calling [Url::path_segments_mut]
-    ///
-    /// The issue we're working around is that path_segments_mut uses `()` as the error type, which
-    /// can't be converted into our `Error` type.
-    fn path_segments_mut(url: &mut Url) -> Result<url::PathSegmentsMut<'_>> {
-        url.path_segments_mut()
-            // path_segments_mut uses `()` as the error type, but the docs say that it only will
-            // error for cannot-be-a-base URLs.
-            .map_err(|_| Error::UrlParsingError(url::ParseError::RelativeUrlWithCannotBeABaseBase))
+        Self {
+            root_url: root_url.into_inner(),
+            collection_url: collection_url.into_inner(),
+            records_url: records_url.into_inner(),
+            changeset_url: changeset_url.into_inner(),
+        }
     }
 }
 
@@ -706,9 +873,24 @@ struct RecordsResponse {
     data: Vec<RemoteSettingsRecord>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct ChangesetResponse {
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ChangesetResponse {
     changes: Vec<RemoteSettingsRecord>,
+    timestamp: u64,
+    metadata: CollectionMetadata,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct CollectionMetadata {
+    pub bucket: String,
+    pub signature: CollectionSignature,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct CollectionSignature {
+    pub signature: String,
+    /// X.509 certificate chain Url (x5u)
+    pub x5u: String,
 }
 
 /// A parsed Remote Settings record. Records can contain arbitrary fields, so clients
@@ -717,6 +899,7 @@ struct ChangesetResponse {
 pub struct RemoteSettingsRecord {
     pub id: String,
     pub last_modified: u64,
+    /// Tombstone flag (see https://remote-settings.readthedocs.io/en/latest/client-specifications.html#local-state)
     #[serde(default)]
     pub deleted: bool,
     pub attachment: Option<Attachment>,
@@ -741,11 +924,9 @@ pub struct Attachment {
 // conflicted with the declaration in Nimbus. This shouldn't really impact Android, since the type
 // is converted into the platform JsonObject thanks to the UniFFI binding.
 pub type RsJsonObject = serde_json::Map<String, serde_json::Value>;
-uniffi::custom_type!(RsJsonObject, String);
-
-impl UniffiCustomTypeConverter for RsJsonObject {
-    type Builtin = String;
-    fn into_custom(val: Self::Builtin) -> uniffi::Result<Self> {
+uniffi::custom_type!(RsJsonObject, String, {
+    remote,
+    try_lift: |val| {
         let json: serde_json::Value = serde_json::from_str(&val)?;
 
         match json {
@@ -754,12 +935,9 @@ impl UniffiCustomTypeConverter for RsJsonObject {
                 "Unexpected JSON-non-object in the bagging area"
             )),
         }
-    }
-
-    fn from_custom(obj: Self) -> Self::Builtin {
-        serde_json::Value::Object(obj).to_string()
-    }
-}
+    },
+    lower: |obj| serde_json::Value::Object(obj).to_string(),
+});
 
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteState {
@@ -773,6 +951,48 @@ impl Default for RemoteState {
             attachments_base_url: None,
             backoff: BackoffState::Ok,
         }
+    }
+}
+
+impl RemoteState {
+    pub fn handle_backoff_hint(&mut self, response: &Response) -> Result<()> {
+        let extract_backoff_header = |header| -> Result<u64> {
+            Ok(response
+                .headers
+                .get_as::<u64, _>(header)
+                .transpose()
+                .unwrap_or_default() // Ignore number parsing errors.
+                .unwrap_or(0))
+        };
+        // In practice these two headers are mutually exclusive.
+        let backoff = extract_backoff_header(HEADER_BACKOFF)?;
+        let retry_after = extract_backoff_header(HEADER_RETRY_AFTER)?;
+        let max_backoff = backoff.max(retry_after);
+
+        if max_backoff > 0 {
+            self.backoff = BackoffState::Backoff {
+                observed_at: Instant::now(),
+                duration: Duration::from_secs(max_backoff),
+            };
+        }
+        Ok(())
+    }
+
+    pub fn ensure_no_backoff(&mut self) -> Result<()> {
+        if let BackoffState::Backoff {
+            observed_at,
+            duration,
+        } = self.backoff
+        {
+            let elapsed_time = observed_at.elapsed();
+            if elapsed_time >= duration {
+                self.backoff = BackoffState::Ok;
+            } else {
+                let remaining = duration - elapsed_time;
+                return Err(Error::BackoffError(remaining.as_secs()));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1058,7 +1278,7 @@ mod test {
 
     #[test]
     fn test_attachment_can_be_downloaded() {
-        viaduct_reqwest::use_reqwest_backend();
+        viaduct_dev::use_dev_backend();
         let server_info_m = mock("GET", "/v1/")
             .with_body(attachment_metadata(mockito::server_url()))
             .with_status(200)
@@ -1097,7 +1317,7 @@ mod test {
 
     #[test]
     fn test_attachment_errors_if_server_not_configured_for_attachments() {
-        viaduct_reqwest::use_reqwest_backend();
+        viaduct_dev::use_dev_backend();
         let server_info_m = mock("GET", "/v1/")
             .with_body(NO_ATTACHMENTS_METADATA)
             .with_status(200)
@@ -1133,7 +1353,7 @@ mod test {
 
     #[test]
     fn test_backoff() {
-        viaduct_reqwest::use_reqwest_backend();
+        viaduct_dev::use_dev_backend();
         let m = mock(
             "GET",
             "/v1/buckets/the-bucket/collections/the-collection/records",
@@ -1162,7 +1382,7 @@ mod test {
 
     #[test]
     fn test_500_retry_after() {
-        viaduct_reqwest::use_reqwest_backend();
+        viaduct_dev::use_dev_backend();
         let m = mock(
             "GET",
             "/v1/buckets/the-bucket/collections/the-collection/records",
@@ -1188,7 +1408,7 @@ mod test {
 
     #[test]
     fn test_options() {
-        viaduct_reqwest::use_reqwest_backend();
+        viaduct_dev::use_dev_backend();
         let m = mock(
             "GET",
             "/v1/buckets/the-bucket/collections/the-collection/records",
@@ -1259,15 +1479,9 @@ mod test {
                             },
                         ),
                         fields: {
-                            "title": String(
-                                "jpg-attachment",
-                            ),
-                            "content": String(
-                                "content",
-                            ),
-                            "schema": Number(
-                                1677694447771,
-                            ),
+                            "title": String("jpg-attachment"),
+                            "content": String("content"),
+                            "schema": Number(1677694447771),
                         },
                     },
                     RemoteSettingsRecord {
@@ -1284,15 +1498,9 @@ mod test {
                             },
                         ),
                         fields: {
-                            "title": String(
-                                "with-attachment",
-                            ),
-                            "content": String(
-                                "content",
-                            ),
-                            "schema": Number(
-                                1677694447771,
-                            ),
+                            "title": String("with-attachment"),
+                            "content": String("content"),
+                            "schema": Number(1677694447771),
                         },
                     },
                     RemoteSettingsRecord {
@@ -1301,15 +1509,9 @@ mod test {
                         deleted: false,
                         attachment: None,
                         fields: {
-                            "title": String(
-                                "no-attachment",
-                            ),
-                            "content": String(
-                                "content",
-                            ),
-                            "schema": Number(
-                                1677694447771,
-                            ),
+                            "title": String("no-attachment"),
+                            "content": String("content"),
+                            "schema": Number(1677694447771),
                         },
                     },
                     RemoteSettingsRecord {
@@ -1330,7 +1532,7 @@ mod test {
 
     #[test]
     fn test_backoff_recovery() {
-        viaduct_reqwest::use_reqwest_backend();
+        viaduct_dev::use_dev_backend();
         let m = mock(
             "GET",
             "/v1/buckets/the-bucket/collections/the-collection/records",
@@ -1373,7 +1575,7 @@ mod test {
 
     #[test]
     fn test_record_fields() {
-        viaduct_reqwest::use_reqwest_backend();
+        viaduct_dev::use_dev_backend();
         let m = mock(
             "GET",
             "/v1/buckets/the-bucket/collections/the-collection/records",
@@ -1410,15 +1612,9 @@ mod test {
                             },
                         ),
                         fields: {
-                            "title": String(
-                                "jpg-attachment",
-                            ),
-                            "content": String(
-                                "content",
-                            ),
-                            "schema": Number(
-                                1677694447771,
-                            ),
+                            "title": String("jpg-attachment"),
+                            "content": String("content"),
+                            "schema": Number(1677694447771),
                         },
                     },
                     RemoteSettingsRecord {
@@ -1435,15 +1631,9 @@ mod test {
                             },
                         ),
                         fields: {
-                            "title": String(
-                                "with-attachment",
-                            ),
-                            "content": String(
-                                "content",
-                            ),
-                            "schema": Number(
-                                1677694447771,
-                            ),
+                            "title": String("with-attachment"),
+                            "content": String("content"),
+                            "schema": Number(1677694447771),
                         },
                     },
                     RemoteSettingsRecord {
@@ -1452,15 +1642,9 @@ mod test {
                         deleted: false,
                         attachment: None,
                         fields: {
-                            "title": String(
-                                "no-attachment",
-                            ),
-                            "content": String(
-                                "content",
-                            ),
-                            "schema": Number(
-                                1677694447771,
-                            ),
+                            "title": String("no-attachment"),
+                            "content": String("content"),
+                            "schema": Number(1677694447771),
                         },
                     },
                     RemoteSettingsRecord {
@@ -1479,7 +1663,7 @@ mod test {
 
     #[test]
     fn test_missing_etag() {
-        viaduct_reqwest::use_reqwest_backend();
+        viaduct_dev::use_dev_backend();
         let m = mock(
             "GET",
             "/v1/buckets/the-bucket/collections/the-collection/records",
@@ -1510,7 +1694,7 @@ mod test {
 
     #[test]
     fn test_invalid_etag() {
-        viaduct_reqwest::use_reqwest_backend();
+        viaduct_dev::use_dev_backend();
         let m = mock(
             "GET",
             "/v1/buckets/the-bucket/collections/the-collection/records",
@@ -1647,17 +1831,13 @@ mod test {
 mod test_new_client {
     use super::*;
 
-    #[cfg(not(feature = "jexl"))]
-    use serde_json::json;
-
     #[test]
     fn test_endpoints() {
         let endpoints = RemoteSettingsEndpoints::new(
-            &Url::parse("http://rs.example.com/v1").unwrap(),
+            &BaseUrl::parse("http://rs.example.com/v1").unwrap(),
             "main",
             "test-collection",
-        )
-        .unwrap();
+        );
         assert_eq!(endpoints.root_url.to_string(), "http://rs.example.com/v1/");
         assert_eq!(
             endpoints.collection_url.to_string(),
@@ -1672,63 +1852,8 @@ mod test_new_client {
             "http://rs.example.com/v1/buckets/main/collections/test-collection/changeset",
         );
     }
-
-    #[test]
-    #[cfg(not(feature = "jexl"))]
-    fn test_get_records_none_cached() {
-        let mut api_client = MockApiClient::new();
-        api_client.expect_collection_url().returning(|| {
-            "http://rs.example.com/v1/buckets/main/collections/test-collection".into()
-        });
-        api_client.expect_is_prod_server().returning(|| Ok(false));
-
-        // Note, don't make any api_client.expect_*() calls, the RemoteSettingsClient should not
-        // attempt to make any requests for this scenario
-        let storage = Storage::new(":memory:".into()).expect("Error creating storage");
-
-        let rs_client =
-            RemoteSettingsClient::new_from_parts("test-collection".into(), storage, api_client);
-        assert_eq!(
-            rs_client.get_records(false).expect("Error getting records"),
-            None
-        );
-    }
-
-    #[test]
-    #[cfg(not(feature = "jexl"))]
-    fn test_get_records_none_cached_sync_with_empty() {
-        let mut api_client = MockApiClient::new();
-        let records = vec![RemoteSettingsRecord {
-            id: "record-0001".into(),
-            last_modified: 100,
-            deleted: false,
-            attachment: None,
-            fields: json!({"foo": "bar"}).as_object().unwrap().clone(),
-        }];
-        api_client.expect_collection_url().returning(|| {
-            "http://rs.example.com/v1/buckets/main/collections/test-collection".into()
-        });
-        api_client.expect_get_records().returning({
-            let records = records.clone();
-            move |timestamp| {
-                assert_eq!(timestamp, None);
-                Ok(records.clone())
-            }
-        });
-        api_client.expect_is_prod_server().returning(|| Ok(false));
-        let storage = Storage::new(":memory:".into()).expect("Error creating storage");
-
-        let rs_client =
-            RemoteSettingsClient::new_from_parts("test-collection".into(), storage, api_client);
-
-        assert_eq!(
-            rs_client.get_records(true).expect("Error getting records"),
-            Some(records)
-        );
-    }
 }
 
-#[cfg(feature = "jexl")]
 #[cfg(test)]
 mod jexl_tests {
     use super::*;
@@ -1748,14 +1873,19 @@ mod jexl_tests {
             .unwrap()
             .clone(),
         }];
+        let changeset = ChangesetResponse {
+            changes: records.clone(),
+            timestamp: 42,
+            metadata: CollectionMetadata::default(),
+        };
         api_client.expect_collection_url().returning(|| {
             "http://rs.example.com/v1/buckets/main/collections/test-collection".into()
         });
-        api_client.expect_get_records().returning({
-            let records = records.clone();
+        api_client.expect_fetch_changeset().returning({
+            let changeset = changeset.clone();
             move |timestamp| {
                 assert_eq!(timestamp, None);
-                Ok(records.clone())
+                Ok(changeset.clone())
             }
         });
         api_client.expect_is_prod_server().returning(|| Ok(false));
@@ -1765,10 +1895,12 @@ mod jexl_tests {
             ..Default::default()
         };
 
-        let mut storage = Storage::new(":memory:".into()).expect("Error creating storage");
-        let _ = storage.set_records(
+        let mut storage = Storage::new(":memory:".into());
+        let _ = storage.insert_collection_content(
             "http://rs.example.com/v1/buckets/main/collections/test-collection",
             &records,
+            42,
+            CollectionMetadata::default(),
         );
 
         let rs_client = RemoteSettingsClient::new_from_parts(
@@ -1799,14 +1931,19 @@ mod jexl_tests {
             .unwrap()
             .clone(),
         }];
+        let changeset = ChangesetResponse {
+            changes: records.clone(),
+            timestamp: 42,
+            metadata: CollectionMetadata::default(),
+        };
         api_client.expect_collection_url().returning(|| {
             "http://rs.example.com/v1/buckets/main/collections/test-collection".into()
         });
-        api_client.expect_get_records().returning({
-            let records = records.clone();
+        api_client.expect_fetch_changeset().returning({
+            let changeset = changeset.clone();
             move |timestamp| {
                 assert_eq!(timestamp, None);
-                Ok(records.clone())
+                Ok(changeset.clone())
             }
         });
         api_client.expect_is_prod_server().returning(|| Ok(false));
@@ -1816,10 +1953,12 @@ mod jexl_tests {
             ..Default::default()
         };
 
-        let mut storage = Storage::new(":memory:".into()).expect("Error creating storage");
-        let _ = storage.set_records(
+        let mut storage = Storage::new(":memory:".into());
+        let _ = storage.insert_collection_content(
             "http://rs.example.com/v1/buckets/main/collections/test-collection",
             &records,
+            42,
+            CollectionMetadata::default(),
         );
 
         let rs_client = RemoteSettingsClient::new_from_parts(
@@ -1834,400 +1973,393 @@ mod jexl_tests {
             Some(vec![])
         );
     }
-}
-
-#[cfg(not(feature = "jexl"))]
-#[cfg(test)]
-mod cached_data_tests {
-    use super::*;
 
     #[test]
-    fn test_no_cached_data_use_packaged_data() -> Result<()> {
-        let collection_name = "search-telemetry-v2";
-
-        let file_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("dumps")
-            .join("main")
-            .join(format!("{}.json", collection_name));
-
-        assert!(
-            file_path.exists(),
-            "Packaged data should exist for this test"
-        );
-
+    fn test_update_jexl_context() {
         let mut api_client = MockApiClient::new();
-        let storage = Storage::new(":memory:".into())?;
-
-        let collection_url = format!(
-            "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/{}",
-            collection_name
-        );
-
-        api_client
-            .expect_collection_url()
-            .returning(move || collection_url.clone());
-        api_client.expect_is_prod_server().returning(|| Ok(true));
-
-        let rs_client =
-            RemoteSettingsClient::new_from_parts(collection_name.to_string(), storage, api_client);
-
-        let records = rs_client.get_records(false)?;
-        assert!(records.is_some(), "Records should exist from packaged data");
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_packaged_data_newer_than_cached() -> Result<()> {
-        let api_client = MockApiClient::new();
-        let storage = Storage::new(":memory:".into())?;
-
-        let collection_url = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/search-telemetry-v2";
-
-        // First get the packaged data to know its timestamp
-        let rs_client =
-            RemoteSettingsClient::new_from_parts("search-telemetry-v2".into(), storage, api_client);
-        let packaged_data = rs_client
-            .load_packaged_data()
-            .expect("Packaged data should exist");
-
-        // Setup older cached data
-        let old_record = RemoteSettingsRecord {
-            id: "old".to_string(),
-            last_modified: packaged_data.timestamp - 1000, // Ensure it's older
+        let records = vec![RemoteSettingsRecord {
+            id: "record-0001".into(),
+            last_modified: 100,
             deleted: false,
             attachment: None,
-            fields: serde_json::Map::new(),
+            fields: serde_json::json!({
+                "filter_expression": "env.country == \"US\""
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        }];
+        let changeset = ChangesetResponse {
+            changes: records.clone(),
+            timestamp: 42,
+            metadata: CollectionMetadata::default(),
+        };
+        api_client.expect_collection_url().returning(|| {
+            "http://rs.example.com/v1/buckets/main/collections/test-collection".into()
+        });
+        api_client.expect_fetch_changeset().returning({
+            let changeset = changeset.clone();
+            move |timestamp| {
+                assert_eq!(timestamp, None);
+                Ok(changeset.clone())
+            }
+        });
+        api_client.expect_is_prod_server().returning(|| Ok(false));
+
+        let context = RemoteSettingsContext {
+            country: Some("US".to_string()),
+            ..Default::default()
         };
 
-        let mut api_client = MockApiClient::new();
-        let mut storage = Storage::new(":memory:".into())?;
-        storage.set_records(collection_url, &vec![old_record.clone()])?;
-
-        api_client
-            .expect_collection_url()
-            .returning(|| collection_url.to_string());
-        api_client.expect_is_prod_server().returning(|| Ok(true));
-
-        let rs_client =
-            RemoteSettingsClient::new_from_parts("search-telemetry-v2".into(), storage, api_client);
-
-        let records = rs_client.get_records(false)?;
-        assert!(records.is_some());
-        let records = records.unwrap();
-        assert!(!records.is_empty());
-
-        // Verify the new records replaced old ones
-        let mut inner = rs_client.inner.lock();
-        let cached = inner.storage.get_records(collection_url)?.unwrap();
-        assert!(cached[0].last_modified > old_record.last_modified);
-        assert_eq!(cached.len(), packaged_data.data.len());
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_no_cached_data_no_packaged_data_sync_if_empty_true() -> Result<()> {
-        let collection_name = "nonexistent-collection"; // A collection without packaged data
-
-        // Verify the packaged data file does not exist
-        let file_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("dumps")
-            .join("main")
-            .join(format!("{}.json", collection_name));
-
-        assert!(
-            !file_path.exists(),
-            "Packaged data should not exist for this test"
+        let mut storage = Storage::new(":memory:".into());
+        let _ = storage.insert_collection_content(
+            "http://rs.example.com/v1/buckets/main/collections/test-collection",
+            &records,
+            42,
+            CollectionMetadata::default(),
         );
 
-        let mut api_client = MockApiClient::new();
-        let storage = Storage::new(":memory:".into())?;
-
-        let collection_url = format!(
-            "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/{}",
-            collection_name
+        let rs_client = RemoteSettingsClient::new_from_parts(
+            "test-collection".into(),
+            storage,
+            JexlFilter::new(Some(context)),
+            api_client,
         );
 
-        api_client
-            .expect_collection_url()
-            .returning(move || collection_url.clone());
-        api_client.expect_is_prod_server().returning(|| Ok(true));
-
-        // Mock get_records to return some data
-        let expected_records = vec![RemoteSettingsRecord {
-            id: "remote".to_string(),
-            last_modified: 1000,
-            deleted: false,
-            attachment: None,
-            fields: serde_json::Map::new(),
-        }];
-        api_client
-            .expect_get_records()
-            .withf(|timestamp| timestamp.is_none())
-            .returning(move |_| Ok(expected_records.clone()));
-
-        let rs_client =
-            RemoteSettingsClient::new_from_parts(collection_name.to_string(), storage, api_client);
-
-        // Call get_records with sync_if_empty = true
-        let records = rs_client.get_records(true)?;
-        assert!(
-            records.is_some(),
-            "Records should be fetched from the remote server"
-        );
-        let records = records.unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].id, "remote");
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_no_cached_data_no_packaged_data_sync_if_empty_false() -> Result<()> {
-        let collection_name = "nonexistent-collection"; // A collection without packaged data
-
-        // Verify the packaged data file does not exist
-        let file_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("dumps")
-            .join("main")
-            .join(format!("{}.json", collection_name));
-
-        assert!(
-            !file_path.exists(),
-            "Packaged data should not exist for this test"
+        assert_eq!(
+            rs_client.get_records(false).expect("Error getting records"),
+            Some(records)
         );
 
-        let mut api_client = MockApiClient::new();
-        let storage = Storage::new(":memory:".into())?;
+        // We can't call `update_config` directly, since that only works with a real API client.
+        // Instead, just execute the code from that method that updates the JEXL filter.
+        rs_client.inner.lock().jexl_filter = JexlFilter::new(Some(RemoteSettingsContext {
+            country: Some("UK".to_string()),
+            ..Default::default()
+        }));
 
-        let collection_url = format!(
-            "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/{}",
-            collection_name
+        assert_eq!(
+            rs_client.get_records(false).expect("Error getting records"),
+            Some(vec![])
         );
-
-        api_client
-            .expect_collection_url()
-            .returning(move || collection_url.clone());
-        api_client.expect_is_prod_server().returning(|| Ok(true));
-
-        // Since sync_if_empty is false, get_records should not be called
-        // No need to set expectation for api_client.get_records
-
-        let rs_client =
-            RemoteSettingsClient::new_from_parts(collection_name.to_string(), storage, api_client);
-
-        // Call get_records with sync_if_empty = false
-        let records = rs_client.get_records(false)?;
-        assert!(
-            records.is_none(),
-            "Records should be None when no cache, no packaged data, and sync_if_empty is false"
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_cached_data_exists_and_not_empty() -> Result<()> {
-        let collection_name = "test-collection";
-        let mut api_client = MockApiClient::new();
-        let mut storage = Storage::new(":memory:".into())?;
-
-        let collection_url = format!(
-            "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/{}",
-            collection_name
-        );
-
-        // Set up cached records
-        let cached_records = vec![RemoteSettingsRecord {
-            id: "cached1".to_string(),
-            last_modified: 500,
-            deleted: false,
-            attachment: None,
-            fields: serde_json::Map::new(),
-        }];
-        storage.set_records(&collection_url, &cached_records)?;
-
-        api_client
-            .expect_collection_url()
-            .returning(move || collection_url.clone());
-        api_client.expect_is_prod_server().returning(|| Ok(true));
-
-        let rs_client =
-            RemoteSettingsClient::new_from_parts(collection_name.to_string(), storage, api_client);
-
-        // Call get_records with any sync_if_empty value
-        let records = rs_client.get_records(true)?;
-        assert!(
-            records.is_some(),
-            "Records should be returned from the cached data"
-        );
-        let records = records.unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].id, "cached1");
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_cached_data_empty_sync_if_empty_false() -> Result<()> {
-        let collection_name = "test-collection";
-        let mut api_client = MockApiClient::new();
-        let mut storage = Storage::new(":memory:".into())?;
-
-        let collection_url = format!(
-            "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/{}",
-            collection_name
-        );
-
-        // Set up empty cached records
-        let cached_records: Vec<RemoteSettingsRecord> = vec![];
-        storage.set_records(&collection_url, &cached_records)?;
-
-        api_client
-            .expect_collection_url()
-            .returning(move || collection_url.clone());
-        api_client.expect_is_prod_server().returning(|| Ok(true));
-
-        let rs_client =
-            RemoteSettingsClient::new_from_parts(collection_name.to_string(), storage, api_client);
-
-        // Call get_records with sync_if_empty = false
-        let records = rs_client.get_records(false)?;
-        assert!(records.is_some(), "Empty cached records should be returned");
-        let records = records.unwrap();
-        assert!(records.is_empty(), "Cached records should be empty");
-
-        Ok(())
     }
 }
 
-#[cfg(not(feature = "jexl"))]
+#[cfg(feature = "signatures")]
 #[cfg(test)]
-mod test_packaged_metadata {
+mod test_signatures {
+    use core::assert_eq;
+
+    use crate::RemoteSettingsContext;
+
     use super::*;
-    use std::path::PathBuf;
+    use nss::ensure_initialized;
 
-    #[test]
-    fn test_no_cached_data_use_packaged_attachment() -> Result<()> {
-        let collection_name = "regions";
-        let attachment_name = "world";
+    const VALID_CERTIFICATE: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIDBjCCAougAwIBAgIIFml6g0ldRGowCgYIKoZIzj0EAwMwgaMxCzAJBgNVBAYT
+AlVTMRwwGgYDVQQKExNNb3ppbGxhIENvcnBvcmF0aW9uMS8wLQYDVQQLEyZNb3pp
+bGxhIEFNTyBQcm9kdWN0aW9uIFNpZ25pbmcgU2VydmljZTFFMEMGA1UEAww8Q29u
+dGVudCBTaWduaW5nIEludGVybWVkaWF0ZS9lbWFpbEFkZHJlc3M9Zm94c2VjQG1v
+emlsbGEuY29tMB4XDTIxMDIwMzE1MDQwNVoXDTIxMDQyNDE1MDQwNVowgakxCzAJ
+BgNVBAYTAlVTMRMwEQYDVQQIEwpDYWxpZm9ybmlhMRYwFAYDVQQHEw1Nb3VudGFp
+biBWaWV3MRwwGgYDVQQKExNNb3ppbGxhIENvcnBvcmF0aW9uMRcwFQYDVQQLEw5D
+bG91ZCBTZXJ2aWNlczE2MDQGA1UEAxMtcmVtb3RlLXNldHRpbmdzLmNvbnRlbnQt
+c2lnbmF0dXJlLm1vemlsbGEub3JnMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE8pKb
+HX4IiD0SCy+NO7gwKqRRZ8IhGd8PTaIHIBgM6RDLRyDeswXgV+2kGUoHyzkbNKZt
+zlrS3AhqeUCtl1g6ECqSmZBbRTjCpn/UCpCnMLL0T0goxtAB8Rmi3CdM0cBUo4GD
+MIGAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDAzAfBgNVHSME
+GDAWgBQlZawrqt0eUz/t6OdN45oKfmzy6DA4BgNVHREEMTAvgi1yZW1vdGUtc2V0
+dGluZ3MuY29udGVudC1zaWduYXR1cmUubW96aWxsYS5vcmcwCgYIKoZIzj0EAwMD
+aQAwZgIxAPh43Bxl4MxPT6Ra1XvboN5O2OvIn2r8rHvZPWR/jJ9vcTwH9X3F0aLJ
+9FiresnsLAIxAOoAcREYB24gFBeWxbiiXaG7TR/yM1/MXw4qxbN965FFUaoB+5Bc
+fS8//SQGTlCqKQ==
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIF2jCCA8KgAwIBAgIEAQAAADANBgkqhkiG9w0BAQsFADCBqTELMAkGA1UEBhMC
+VVMxCzAJBgNVBAgTAkNBMRYwFAYDVQQHEw1Nb3VudGFpbiBWaWV3MRwwGgYDVQQK
+ExNBZGRvbnMgVGVzdCBTaWduaW5nMSQwIgYDVQQDExt0ZXN0LmFkZG9ucy5zaWdu
+aW5nLnJvb3QuY2ExMTAvBgkqhkiG9w0BCQEWInNlY29wcytzdGFnZXJvb3RhZGRv
+bnNAbW96aWxsYS5jb20wHhcNMjEwMTExMDAwMDAwWhcNMjQxMTE0MjA0ODU5WjCB
+ozELMAkGA1UEBhMCVVMxHDAaBgNVBAoTE01vemlsbGEgQ29ycG9yYXRpb24xLzAt
+BgNVBAsTJk1vemlsbGEgQU1PIFByb2R1Y3Rpb24gU2lnbmluZyBTZXJ2aWNlMUUw
+QwYDVQQDDDxDb250ZW50IFNpZ25pbmcgSW50ZXJtZWRpYXRlL2VtYWlsQWRkcmVz
+cz1mb3hzZWNAbW96aWxsYS5jb20wdjAQBgcqhkjOPQIBBgUrgQQAIgNiAARw1dyE
+xV5aNiHJPa/fVHO6kxJn3oZLVotJ0DzFZA9r1sQf8i0+v78Pg0/c3nTAyZWfkULz
+vOpKYK/GEGBtisxCkDJ+F3NuLPpSIg3fX25pH0LE15fvASBVcr8tKLVHeOmjggG6
+MIIBtjAMBgNVHRMEBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAWBgNVHSUBAf8EDDAK
+BggrBgEFBQcDAzAdBgNVHQ4EFgQUJWWsK6rdHlM/7ejnTeOaCn5s8ugwgdkGA1Ud
+IwSB0TCBzoAUhtg0HE5Y0RNcmV/YQpjtFA8Z8l2hga+kgawwgakxCzAJBgNVBAYT
+AlVTMQswCQYDVQQIEwJDQTEWMBQGA1UEBxMNTW91bnRhaW4gVmlldzEcMBoGA1UE
+ChMTQWRkb25zIFRlc3QgU2lnbmluZzEkMCIGA1UEAxMbdGVzdC5hZGRvbnMuc2ln
+bmluZy5yb290LmNhMTEwLwYJKoZIhvcNAQkBFiJzZWNvcHMrc3RhZ2Vyb290YWRk
+b25zQG1vemlsbGEuY29tggRgJZg7MDMGCWCGSAGG+EIBBAQmFiRodHRwOi8vYWRk
+b25zLmFsbGl6b20ub3JnL2NhL2NybC5wZW0wTgYDVR0eBEcwRaBDMCCCHi5jb250
+ZW50LXNpZ25hdHVyZS5tb3ppbGxhLm9yZzAfgh1jb250ZW50LXNpZ25hdHVyZS5t
+b3ppbGxhLm9yZzANBgkqhkiG9w0BAQsFAAOCAgEAtGTTzcPzpcdf07kIeRs9vPMx
+qiF8ylW5L/IQ2NzT3sFFAvPW1vW1wZC0xAHMsuVyo+BTGrv+4mlD0AUR9acRfiTZ
+9qyZ3sJbyhQwJAXLKU4YpnzuFOf58T/yOnOdwpH2ky/0FuHskMyfXaAz2Az4JXJH
+TCgggqfdZNvsZ5eOnQlKoC5NadMa8oTI5sd4SyR5ANUPAtYok931MvVSz3IMbwTr
+v4PPWXdl9SGXuOknSqdY6/bS1LGvC2KprsT+PBlvVtS6YgZOH0uCgTTLpnrco87O
+ErzC2PJBA1Ftn3Mbaou6xy7O+YX+reJ6soNUV+0JHOuKj0aTXv0c+lXEAh4Y8nea
+UGhW6+MRGYMOP2NuKv8s2+CtNH7asPq3KuTQpM5RerjdouHMIedX7wpNlNk0CYbg
+VMJLxZfAdwcingLWda/H3j7PxMoAm0N+eA24TGDQPC652ZakYk4MQL/45lm0A5f0
+xLGKEe6JMZcTBQyO7ANWcrpVjKMiwot6bY6S2xU17mf/h7J32JXZJ23OPOKpMS8d
+mljj4nkdoYDT35zFuS1z+5q6R5flLca35vRHzC3XA0H/XJvgOKUNLEW/IiJIqLNi
+ab3Ao0RubuX+CAdFML5HaJmkyuJvL3YtwIOwe93RGcGRZSKZsnMS+uY5QN8+qKQz
+LC4GzWQGSCGDyD+JCVw=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIHbDCCBVSgAwIBAgIEYCWYOzANBgkqhkiG9w0BAQwFADCBqTELMAkGA1UEBhMC
+VVMxCzAJBgNVBAgTAkNBMRYwFAYDVQQHEw1Nb3VudGFpbiBWaWV3MRwwGgYDVQQK
+ExNBZGRvbnMgVGVzdCBTaWduaW5nMSQwIgYDVQQDExt0ZXN0LmFkZG9ucy5zaWdu
+aW5nLnJvb3QuY2ExMTAvBgkqhkiG9w0BCQEWInNlY29wcytzdGFnZXJvb3RhZGRv
+bnNAbW96aWxsYS5jb20wHhcNMjEwMjExMjA0ODU5WhcNMjQxMTE0MjA0ODU5WjCB
+qTELMAkGA1UEBhMCVVMxCzAJBgNVBAgTAkNBMRYwFAYDVQQHEw1Nb3VudGFpbiBW
+aWV3MRwwGgYDVQQKExNBZGRvbnMgVGVzdCBTaWduaW5nMSQwIgYDVQQDExt0ZXN0
+LmFkZG9ucy5zaWduaW5nLnJvb3QuY2ExMTAvBgkqhkiG9w0BCQEWInNlY29wcytz
+dGFnZXJvb3RhZGRvbnNAbW96aWxsYS5jb20wggIiMA0GCSqGSIb3DQEBAQUAA4IC
+DwAwggIKAoICAQDKRVty/FRsO4Ech6EYleyaKgAueaLYfMSsAIyPC/N8n/P8QcH8
+rjoiMJrKHRlqiJmMBSmjUZVzZAP0XJku0orLKWPKq7cATt+xhGY/RJtOzenMMsr5
+eN02V3GzUd1jOShUpERjzXdaO3pnfZqhdqNYqP9ocqQpyno7bZ3FZQ2vei+bF52k
+51uPioTZo+1zduoR/rT01twGtZm3QpcwU4mO74ysyxxgqEy3kpojq8Nt6haDwzrj
+khV9M6DGPLHZD71QaUiz5lOhD9CS8x0uqXhBhwMUBBkHsUDSxbN4ZhjDDWpCmwaD
+OtbJMUJxDGPCr9qj49QESccb367OeXLrfZ2Ntu/US2Bw9EDfhyNsXr9dg9NHj5yf
+4sDUqBHG0W8zaUvJx5T2Ivwtno1YZLyJwQW5pWeWn8bEmpQKD2KS/3y2UjlDg+YM
+NdNASjFe0fh6I5NCFYmFWA73DpDGlUx0BtQQU/eZQJ+oLOTLzp8d3dvenTBVnKF+
+uwEmoNfZwc4TTWJOhLgwxA4uK+Paaqo4Ap2RGS2ZmVkPxmroB3gL5n3k3QEXvULh
+7v8Psk4+MuNWnxudrPkN38MGJo7ju7gDOO8h1jLD4tdfuAqbtQLduLXzT4DJPA4y
+JBTFIRMIpMqP9CovaS8VPtMFLTrYlFh9UnEGpCeLPanJr+VEj7ae5sc8YwIDAQAB
+o4IBmDCCAZQwDAYDVR0TBAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwFgYDVR0lAQH/
+BAwwCgYIKwYBBQUHAwMwLAYJYIZIAYb4QgENBB8WHU9wZW5TU0wgR2VuZXJhdGVk
+IENlcnRpZmljYXRlMDMGCWCGSAGG+EIBBAQmFiRodHRwOi8vYWRkb25zLm1vemls
+bGEub3JnL2NhL2NybC5wZW0wHQYDVR0OBBYEFIbYNBxOWNETXJlf2EKY7RQPGfJd
+MIHZBgNVHSMEgdEwgc6AFIbYNBxOWNETXJlf2EKY7RQPGfJdoYGvpIGsMIGpMQsw
+CQYDVQQGEwJVUzELMAkGA1UECBMCQ0ExFjAUBgNVBAcTDU1vdW50YWluIFZpZXcx
+HDAaBgNVBAoTE0FkZG9ucyBUZXN0IFNpZ25pbmcxJDAiBgNVBAMTG3Rlc3QuYWRk
+b25zLnNpZ25pbmcucm9vdC5jYTExMC8GCSqGSIb3DQEJARYic2Vjb3BzK3N0YWdl
+cm9vdGFkZG9uc0Btb3ppbGxhLmNvbYIEYCWYOzANBgkqhkiG9w0BAQwFAAOCAgEA
+nowyJv8UaIV7NA0B3wkWratq6FgA1s/PzetG/ZKZDIW5YtfUvvyy72HDAwgKbtap
+Eog6zGI4L86K0UGUAC32fBjE5lWYEgsxNM5VWlQjbgTG0dc3dYiufxfDFeMbAPmD
+DzpIgN3jHW2uRqa/MJ+egHhv7kGFL68uVLboqk/qHr+SOCc1LNeSMCuQqvHwwM0+
+AU1GxhzBWDkealTS34FpVxF4sT5sKLODdIS5HXJr2COHHfYkw2SW/Sfpt6fsOwaF
+2iiDaK4LPWHWhhIYa6yaynJ+6O6KPlpvKYCChaTOVdc+ikyeiSO6AakJykr5Gy7d
+PkkK7MDCxuY6psHj7iJQ59YK7ujQB8QYdzuXBuLLo5hc5gBcq3PJs0fLT2YFcQHA
+dj+olGaDn38T0WI8ycWaFhQfKwATeLWfiQepr8JfoNlC2vvSDzGUGfdAfZfsJJZ8
+5xZxahHoTFGS0mDRfXqzKH5uD578GgjOZp0fULmzkcjWsgzdpDhadGjExRZFKlAy
+iKv8cXTONrGY0fyBDKennuX0uAca3V0Qm6v2VRp+7wG/pywWwc5n+04qgxTQPxgO
+6pPB9UUsNbaLMDR5QPYAWrNhqJ7B07XqIYJZSwGP5xB9NqUZLF4z+AOMYgWtDpmg
+IKdcFKAt3fFrpyMhlfIKkLfmm0iDjmfmIXbDGBJw9SE=
+-----END CERTIFICATE-----";
+    const VALID_SIGNATURE: &str = r#"fJJcOpwdnkjEWFeHXfdOJN6GaGLuDTPGzQOxA2jn6ldIleIk6KqMhZcy2GZv2uYiGwl6DERWwpaoUfQFLyCAOcVjck1qlaaEFZGY1BQba9p99xEc9FNQ3YPPfvSSZqsw"#;
+    const VALID_CERT_EPOCH_SECONDS: u64 = 1615559719;
 
-        // Verify our packaged attachment exists with its manifest
-        let base_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("dumps")
-            .join("main")
-            .join("attachments")
-            .join(collection_name);
+    fn run_client_sync(
+        diff_records: &[RemoteSettingsRecord],
+        full_records: &[RemoteSettingsRecord],
+        certificate: &str,
+        signature: &str,
+        epoch_secs: u64,
+        bucket: &str,
+    ) -> Result<()> {
+        let collection_name = "pioneer-study-addons";
 
-        let file_path = base_path.join(attachment_name);
-        let manifest_path = base_path.join(format!("{}.meta.json", attachment_name));
+        MOCK_TIME.with(|cell| cell.set(Some(epoch_secs)));
 
-        assert!(
-            file_path.exists(),
-            "Packaged attachment should exist for this test"
-        );
-        assert!(
-            manifest_path.exists(),
-            "Manifest file should exist for this test"
-        );
-
-        let manifest_content = std::fs::read_to_string(manifest_path)?;
-        let manifest: serde_json::Value = serde_json::from_str(&manifest_content)?;
-
-        let mut api_client = MockApiClient::new();
-        let storage = Storage::new(":memory:".into())?;
-
-        let collection_url = format!(
-            "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/{}",
-            collection_name
-        );
-
-        api_client
-            .expect_collection_url()
-            .returning(move || collection_url.clone());
-        api_client.expect_is_prod_server().returning(|| Ok(true));
-
-        let rs_client =
-            RemoteSettingsClient::new_from_parts(collection_name.to_string(), storage, api_client);
-
-        // Create record with metadata from manifest
-        let attachment_metadata = Attachment {
-            filename: attachment_name.to_string(),
-            mimetype: "application/octet-stream".to_string(),
-            location: attachment_name.to_string(),
-            size: manifest["size"].as_u64().unwrap(),
-            hash: manifest["hash"].as_str().unwrap().to_string(),
-        };
-
-        let record = RemoteSettingsRecord {
-            id: "test-record".to_string(),
-            last_modified: 12345,
-            deleted: false,
-            attachment: Some(attachment_metadata),
-            fields: serde_json::json!({}).as_object().unwrap().clone(),
-        };
-
-        let attachment_data = rs_client.get_attachment(record)?;
-
-        // Verify we got the expected data
-        let expected_data = std::fs::read(file_path)?;
-        assert_eq!(attachment_data, expected_data);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_packaged_attachment_outdated_fetch_from_api() -> Result<()> {
-        let collection_name = "regions";
-        let attachment_name = "world";
-
-        let mut api_client = MockApiClient::new();
-        let storage = Storage::new(":memory:".into())?;
-
-        let collection_url = format!(
-            "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/{}",
-            collection_name
-        );
-
-        // Prepare mock data
-        let mock_api_data = vec![1, 2, 3, 4, 5];
-
-        // Create metadata that doesn't match our packaged data
-        let attachment_metadata = Attachment {
-            filename: attachment_name.to_string(),
-            mimetype: "application/octet-stream".to_string(),
-            location: attachment_name.to_string(),
-            size: mock_api_data.len() as u64,
-            hash: {
-                use sha2::{Digest, Sha256};
-                format!("{:x}", Sha256::digest(&mock_api_data))
+        let some_metadata = CollectionMetadata {
+            bucket: bucket.into(),
+            signature: CollectionSignature {
+                signature: signature.to_string(),
+                x5u: "http://mocked".into(),
             },
         };
-
-        api_client
-            .expect_collection_url()
-            .returning(move || collection_url.clone());
-        api_client.expect_is_prod_server().returning(|| Ok(true));
-        api_client
-            .expect_get_attachment()
-            .returning(move |_| Ok(mock_api_data.clone()));
-
-        let rs_client =
-            RemoteSettingsClient::new_from_parts(collection_name.to_string(), storage, api_client);
-
-        let record = RemoteSettingsRecord {
-            id: "test-record".to_string(),
-            last_modified: 12345,
-            deleted: false,
-            attachment: Some(attachment_metadata),
-            fields: serde_json::json!({}).as_object().unwrap().clone(),
+        // Changeset for when client fetches diff.
+        let diff_changeset = ChangesetResponse {
+            changes: diff_records.to_vec(),
+            timestamp: 1603992731957,
+            metadata: some_metadata.clone(),
+        };
+        // Changeset for when client retries from scratch.
+        let full_changeset = ChangesetResponse {
+            changes: full_records.to_vec(),
+            timestamp: 1603992731957,
+            metadata: some_metadata.clone(),
         };
 
-        let attachment_data = rs_client.get_attachment(record)?;
+        let mut api_client = MockApiClient::new();
+        api_client
+            .expect_collection_url()
+            .returning(move || format!("http://server/{}", collection_name));
+        api_client.expect_is_prod_server().returning(|| Ok(false));
+        api_client.expect_fetch_changeset().returning(move |since| {
+            Ok(if since.is_some() {
+                diff_changeset.clone()
+            } else {
+                full_changeset.clone()
+            })
+        });
 
-        // Verify we got the mock API data, not the packaged data
-        assert_eq!(attachment_data, vec![1, 2, 3, 4, 5]);
+        let certificate = certificate.to_string();
+        api_client
+            .expect_fetch_cert()
+            .returning(move |_| Ok(certificate.clone().into_bytes()));
+
+        let storage = Storage::new(":memory:".into());
+        let jexl_filter = JexlFilter::new(Some(RemoteSettingsContext::default()));
+        let rs_client = RemoteSettingsClient::new_from_parts(
+            collection_name.to_string(),
+            storage,
+            jexl_filter,
+            api_client,
+        );
+
+        rs_client.sync()
+    }
+
+    #[test]
+    fn test_valid_signature() -> Result<()> {
+        ensure_initialized();
+        run_client_sync(
+            &[],
+            &[],
+            VALID_CERTIFICATE,
+            VALID_SIGNATURE,
+            VALID_CERT_EPOCH_SECONDS,
+            "main",
+        )
+        .expect("Valid signature");
+        Ok(())
+    }
+
+    #[test]
+    fn test_valid_signature_after_retry() -> Result<()> {
+        ensure_initialized();
+        run_client_sync(
+            &vec![RemoteSettingsRecord {
+                id: "bad-record".to_string(),
+                last_modified: 9999,
+                deleted: true,
+                attachment: None,
+                fields: serde_json::Map::new(),
+            }],
+            &[],
+            VALID_CERTIFICATE,
+            VALID_SIGNATURE,
+            VALID_CERT_EPOCH_SECONDS,
+            "main",
+        )
+        .expect("Valid signature");
+        Ok(())
+    }
+
+    #[test]
+    fn test_invalid_signature_value() -> Result<()> {
+        ensure_initialized();
+        let err = run_client_sync(
+            &[],
+            &[],
+            VALID_CERTIFICATE,
+            "invalid signature",
+            VALID_CERT_EPOCH_SECONDS,
+            "main",
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::SignatureError(_)));
+        assert_eq!(format!("{}", err), "Signature could not be verified: Signature content error: Encoded text cannot have a 6-bit remainder.");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_invalid_certificate_value() -> Result<()> {
+        ensure_initialized();
+        let err = run_client_sync(
+            &[],
+            &[],
+            "some bad PEM content",
+            VALID_SIGNATURE,
+            VALID_CERT_EPOCH_SECONDS,
+            "main",
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::SignatureError(_)));
+        assert_eq!(
+            format!("{}", err),
+            "Signature could not be verified: PEM content format error: Missing PEM data"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_invalid_signature_expired_cert() -> Result<()> {
+        ensure_initialized();
+        let december_20_2024 = 1734651582;
+
+        let err = run_client_sync(
+            &[],
+            &[],
+            VALID_CERTIFICATE,
+            VALID_SIGNATURE,
+            december_20_2024,
+            "main",
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::SignatureError(_)));
+        assert_eq!(
+            format!("{}", err),
+            "Signature could not be verified: Certificate not yet valid or expired"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_invalid_signature_invalid_data() -> Result<()> {
+        ensure_initialized();
+        // The signature is valid for an empty list of records.
+        let records = vec![RemoteSettingsRecord {
+            id: "unexpected-data".to_string(),
+            last_modified: 42,
+            deleted: false,
+            attachment: None,
+            fields: serde_json::Map::new(),
+        }];
+        let err = run_client_sync(
+            &records,
+            &records,
+            VALID_CERTIFICATE,
+            VALID_SIGNATURE,
+            VALID_CERT_EPOCH_SECONDS,
+            "main",
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::SignatureError(_)));
+        assert_eq!(format!("{}", err), "Signature could not be verified: Content signature mismatch error: NSS error: NSS error: -8182 ");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_invalid_signature_invalid_signer_name() -> Result<()> {
+        ensure_initialized();
+        let err = run_client_sync(
+            &[],
+            &[],
+            VALID_CERTIFICATE,
+            VALID_SIGNATURE,
+            VALID_CERT_EPOCH_SECONDS,
+            "security-state",
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::SignatureError(_)));
+        assert_eq!(
+            format!("{}", err),
+            "Signature could not be verified: Certificate subject mismatch"
+        );
 
         Ok(())
     }

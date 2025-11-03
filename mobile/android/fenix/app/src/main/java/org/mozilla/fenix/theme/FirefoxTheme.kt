@@ -5,15 +5,19 @@
 package org.mozilla.fenix.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.platform.LocalContext
 import mozilla.components.compose.base.theme.AcornColors
-import mozilla.components.compose.base.theme.AcornSize
-import mozilla.components.compose.base.theme.AcornSpace
 import mozilla.components.compose.base.theme.AcornTheme
 import mozilla.components.compose.base.theme.AcornTypography
-import mozilla.components.compose.base.theme.AcornWindowSize
+import mozilla.components.compose.base.theme.acornDarkColorScheme
+import mozilla.components.compose.base.theme.acornLightColorScheme
+import mozilla.components.compose.base.theme.acornPrivateColorScheme
 import mozilla.components.compose.base.theme.darkColorPalette
+import mozilla.components.compose.base.theme.layout.AcornLayout
+import mozilla.components.compose.base.theme.layout.AcornWindowSize
 import mozilla.components.compose.base.theme.lightColorPalette
 import mozilla.components.compose.base.theme.privateColorPalette
 import mozilla.components.compose.base.utils.inComposePreview
@@ -30,14 +34,21 @@ fun FirefoxTheme(
     theme: Theme = Theme.getTheme(),
     content: @Composable () -> Unit,
 ) {
-    val colors = when (theme) {
+    val colors: AcornColors = when (theme) {
         Theme.Light -> lightColorPalette
         Theme.Dark -> darkColorPalette
         Theme.Private -> privateColorPalette
     }
 
+    val colorScheme: ColorScheme = when (theme) {
+        Theme.Light -> acornLightColorScheme()
+        Theme.Dark -> acornDarkColorScheme()
+        Theme.Private -> acornPrivateColorScheme()
+    }
+
     AcornTheme(
         colors = colors,
+        colorScheme = colorScheme,
         content = content,
     )
 }
@@ -60,6 +71,7 @@ enum class Theme {
          * @return the current [Theme] that is displayed.
          */
         @Composable
+        @ReadOnlyComposable
         fun getTheme(allowPrivateTheme: Boolean = true) =
             if (allowPrivateTheme &&
                 !inComposePreview &&
@@ -80,20 +92,19 @@ enum class Theme {
 object FirefoxTheme {
     val colors: AcornColors
         @Composable
+        @ReadOnlyComposable
         get() = AcornTheme.colors
 
     val typography: AcornTypography
         get() = AcornTheme.typography
 
-    val size: AcornSize
+    val layout: AcornLayout
         @Composable
-        get() = AcornTheme.size
-
-    val space: AcornSpace
-        @Composable
-        get() = AcornTheme.space
+        @ReadOnlyComposable
+        get() = AcornTheme.layout
 
     val windowSize: AcornWindowSize
         @Composable
+        @ReadOnlyComposable
         get() = AcornTheme.windowSize
 }

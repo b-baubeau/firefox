@@ -9,7 +9,7 @@ use std::{mem, str};
 use neqo_common::{qdebug, qerror};
 use neqo_transport::{Connection, StreamId};
 
-use crate::{huffman::decode_huffman, prefix::Prefix, Error, Res};
+use crate::{huffman, prefix::Prefix, Error, Res};
 
 pub trait ReadByte {
     /// # Errors
@@ -58,9 +58,9 @@ impl<'a> ReceiverConnWrapper<'a> {
     }
 }
 
-/// This is only used by header decoder therefore all errors are `DecompressionFailed`.
+/// This is only used by header decoder therefore all errors are `Error::Decompression`.
 /// A header block is read entirely before decoding it, therefore if there is not enough
-/// data in the buffer an error `DecompressionFailed` will be return.
+/// data in the buffer an error `Error::Decompression` will be return.
 pub(crate) struct ReceiverBufferWrapper<'a> {
     buf: &'a [u8],
     offset: usize,
@@ -69,7 +69,7 @@ pub(crate) struct ReceiverBufferWrapper<'a> {
 impl ReadByte for ReceiverBufferWrapper<'_> {
     fn read_byte(&mut self) -> Res<u8> {
         if self.offset == self.buf.len() {
-            Err(Error::DecompressionFailed)
+            Err(Error::Decompression)
         } else {
             let b = self.buf[self.offset];
             self.offset += 1;
@@ -85,7 +85,7 @@ impl<'a> ReceiverBufferWrapper<'a> {
 
     pub const fn peek(&self) -> Res<u8> {
         if self.offset == self.buf.len() {
-            Err(Error::DecompressionFailed)
+            Err(Error::Decompression)
         } else {
             Ok(self.buf[self.offset])
         }
@@ -99,7 +99,7 @@ impl<'a> ReceiverBufferWrapper<'a> {
     /// byte.
     /// `ReceiverBufferWrapper` is only used for decoding header blocks. The header blocks are read
     /// entirely before a decoding starts, therefore any incomplete varint because of reaching the
-    /// end of a buffer will be treated as the `DecompressionFailed` error.
+    /// end of a buffer will be treated as the `Error::Decompression` error.
     pub fn read_prefixed_int(&mut self, prefix_len: u8) -> Res<u64> {
         debug_assert!(prefix_len < 8);
 
@@ -118,7 +118,7 @@ impl<'a> ReceiverBufferWrapper<'a> {
     ///
     /// `ReceiverBufferWrapper` is only used for decoding header blocks. The header blocks are read
     /// entirely before a decoding starts, therefore any incomplete varint or literal because of
-    /// reaching the end of a buffer will be treated as the `DecompressionFailed` error.
+    /// reaching the end of a buffer will be treated as the `Error::Decompression` error.
     pub fn read_literal_from_buffer(&mut self, prefix_len: u8) -> Res<String> {
         debug_assert!(prefix_len < 7);
 
@@ -128,9 +128,9 @@ impl<'a> ReceiverBufferWrapper<'a> {
         let length: usize = int_reader
             .read(self)?
             .try_into()
-            .or(Err(Error::DecompressionFailed))?;
+            .or(Err(Error::Decompression))?;
         if use_huffman {
-            Ok(parse_utf8(&decode_huffman(self.slice(length)?)?)?.to_string())
+            Ok(parse_utf8(&huffman::decode(self.slice(length)?)?)?.to_string())
         } else {
             Ok(parse_utf8(self.slice(length)?)?.to_string())
         }
@@ -138,7 +138,7 @@ impl<'a> ReceiverBufferWrapper<'a> {
 
     fn slice(&mut self, len: usize) -> Res<&[u8]> {
         if self.offset + len > self.buf.len() {
-            Err(Error::DecompressionFailed)
+            Err(Error::Decompression)
         } else {
             let start = self.offset;
             self.offset += len;
@@ -149,6 +149,7 @@ impl<'a> ReceiverBufferWrapper<'a> {
 
 /// This is varint reader that can take into account a prefix.
 #[derive(Debug)]
+#[expect(clippy::module_name_repetitions, reason = "This is OK.")]
 pub struct IntReader {
     value: u64,
     cnt: u8,
@@ -156,7 +157,7 @@ pub struct IntReader {
 }
 
 impl IntReader {
-    /// `IntReader` is created by suppling the first byte anf prefix length.
+    /// `IntReader` is created by supplying the first byte and prefix length.
     /// A varint may take only one byte, In that case already the first by has set state to done.
     ///
     /// # Panics
@@ -164,7 +165,7 @@ impl IntReader {
     /// When `prefix_len` is 8 or larger.
     #[must_use]
     pub fn new(first_byte: u8, prefix_len: u8) -> Self {
-        debug_assert!(prefix_len < 8, "prefix cannot larger than 7.");
+        debug_assert!(prefix_len < 8, "prefix cannot larger than 7");
         let mask = if prefix_len == 0 {
             0xff
         } else {
@@ -243,6 +244,7 @@ enum LiteralReaderState {
 ///   4) reads the literal
 ///   5) performs huffman decoding if needed.
 #[derive(Debug, Default)]
+#[expect(clippy::module_name_repetitions, reason = "This is OK.")]
 pub struct LiteralReader {
     state: LiteralReaderState,
     literal: Vec<u8>,
@@ -251,7 +253,7 @@ pub struct LiteralReader {
 
 impl LiteralReader {
     /// Creates `LiteralReader` with the first byte. This constructor is always used
-    /// when a litreral has a prefix.
+    /// when a literal has a prefix.
     /// For literals without a prefix please use the default constructor.
     ///
     /// # Panics
@@ -308,14 +310,14 @@ impl LiteralReader {
                     if *offset == self.literal.len() {
                         self.state = LiteralReaderState::Done;
                         if self.use_huffman {
-                            break Ok(decode_huffman(&self.literal)?);
+                            break Ok(huffman::decode(&self.literal)?);
                         }
                         break Ok(mem::take(&mut self.literal));
                     }
                     break Err(Error::NeedMoreData);
                 }
                 LiteralReaderState::Done => {
-                    panic!("Should not call read() in this state.");
+                    panic!("Should not call read() in this state");
                 }
             }
         }
@@ -323,7 +325,7 @@ impl LiteralReader {
 }
 
 /// This is a helper function used only by `ReceiverBufferWrapper`, therefore it returns
-/// `DecompressionFailed` if any error happens.
+/// `Error::Decompression` if any error happens.
 ///
 /// # Errors
 ///
@@ -379,7 +381,7 @@ mod tests {
     use test_receiver::TestReceiver;
 
     use super::{
-        parse_utf8, str, test_receiver, Error, IntReader, LiteralReader, ReadByte,
+        parse_utf8, str, test_receiver, Error, IntReader, LiteralReader, ReadByte as _,
         ReceiverBufferWrapper, Res,
     };
 
@@ -583,7 +585,7 @@ mod tests {
         let (buf, prefix_len, _) = &TEST_CASES_NUMBERS[4];
         let mut buffer = ReceiverBufferWrapper::new(&buf[..1]);
         let mut reader = IntReader::new(buffer.read_byte().unwrap(), *prefix_len);
-        assert_eq!(reader.read(&mut buffer), Err(Error::DecompressionFailed));
+        assert_eq!(reader.read(&mut buffer), Err(Error::Decompression));
     }
 
     #[test]
@@ -592,7 +594,7 @@ mod tests {
         let mut buffer = ReceiverBufferWrapper::new(&buf[..6]);
         assert_eq!(
             buffer.read_literal_from_buffer(*prefix_len),
-            Err(Error::DecompressionFailed)
+            Err(Error::Decompression)
         );
     }
 }

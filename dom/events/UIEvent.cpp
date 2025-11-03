@@ -4,10 +4,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+#include "mozilla/dom/UIEvent.h"
+
 #include "base/basictypes.h"
 #include "ipc/IPCMessageUtils.h"
 #include "ipc/IPCMessageUtilsSpecializations.h"
-#include "mozilla/dom/UIEvent.h"
 #include "mozilla/ArrayUtils.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/ContentEvents.h"
@@ -18,9 +19,9 @@
 #include "nsCOMPtr.h"
 #include "nsContentUtils.h"
 #include "nsIContent.h"
-#include "nsIInterfaceRequestorUtils.h"
 #include "nsIDocShell.h"
 #include "nsIFrame.h"
+#include "nsIInterfaceRequestorUtils.h"
 #include "nsLayoutUtils.h"
 #include "prtime.h"
 
@@ -158,17 +159,23 @@ nsIntPoint UIEvent::GetLayerPoint() const {
 void UIEvent::DuplicatePrivateData() {
   mLayerPoint = GetLayerPoint();
 
-  // GetScreenPoint converts mEvent->mRefPoint to right coordinates.
+  // GetScreenCoords() converts mEvent->mRefPoint to right coordinates.
+  // Note that mPresContext will be cleared by Event::DuplicatePrivateData().
+  // Therefore, we need to use mPresContext before calling it.
   const CSSIntPoint screenPoint = RoundedToInt(
       Event::GetScreenCoords(mPresContext, mEvent, mEvent->mRefPoint)
           .valueOr(CSSIntPoint{0, 0}));
 
   Event::DuplicatePrivateData();
+  MOZ_ASSERT_IF(!mEventIsInternal, !mPresContext);
 
-  CSSToLayoutDeviceScale scale = mPresContext
-                                     ? mPresContext->CSSToDevPixelScale()
-                                     : CSSToLayoutDeviceScale(1);
-  mEvent->mRefPoint = RoundedToInt(screenPoint * scale);
+  // GetScreenCoords() has already computed the screen point in CSS pixels which
+  // applied the scale of mPresContext.  Additionally, we don't have the widget
+  // anymore.  Therefore, we need to cache the point as in the screen
+  // coordinates.
+  MOZ_ASSERT(!mEvent || !mEvent->AsGUIEvent() ||
+             !mEvent->AsGUIEvent()->mWidget);
+  mEvent->mRefPoint = RoundedToInt(screenPoint * CSSToLayoutDeviceScale(1));
 }
 
 void UIEvent::Serialize(IPC::MessageWriter* aWriter,

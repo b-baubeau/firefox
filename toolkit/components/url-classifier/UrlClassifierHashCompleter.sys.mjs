@@ -482,9 +482,9 @@ HashCompleterRequest.prototype = {
     // channel.
     if (this._channel && this._channel.isPending()) {
       log("cancelling request to " + this.gethashUrl + " (timeout)\n");
-      Services.telemetry
-        .getKeyedHistogramById("URLCLASSIFIER_COMPLETE_TIMEOUT2")
-        .add(this.telemetryProvider, 1);
+      Glean.urlclassifier.completeTimeout
+        .get(this.telemetryProvider, true)
+        .add(1);
       this._channel.cancel(Cr.NS_BINDING_ABORTED);
     }
   },
@@ -865,9 +865,9 @@ HashCompleterRequest.prototype = {
 
     if (this.telemetryClockStart > 0) {
       let msecs = Date.now() - this.telemetryClockStart;
-      Services.telemetry
-        .getKeyedHistogramById("URLCLASSIFIER_COMPLETE_SERVER_RESPONSE_TIME")
-        .add(this.telemetryProvider, msecs);
+      Glean.urlclassifier.completeServerResponseTime[
+        this.telemetryProvider
+      ].accumulateSingleSample(msecs);
     }
   },
 
@@ -908,9 +908,9 @@ HashCompleterRequest.prototype = {
         btoa(this._response)
     );
 
-    Services.telemetry
-      .getKeyedHistogramById("URLCLASSIFIER_COMPLETE_REMOTE_STATUS2")
-      .add(this.telemetryProvider, httpStatusToBucket(httpStatus));
+    Glean.urlclassifier.completeRemoteStatus2[
+      this.telemetryProvider
+    ].accumulateSingleSample(httpStatusToBucket(httpStatus));
     if (httpStatus == 400) {
       dump(
         "Safe Browsing server returned a 400 during completion: request= " +
@@ -921,9 +921,9 @@ HashCompleterRequest.prototype = {
       );
     }
 
-    Services.telemetry
-      .getKeyedHistogramById("URLCLASSIFIER_COMPLETE_TIMEOUT2")
-      .add(this.telemetryProvider, 0);
+    Glean.urlclassifier.completeTimeout
+      .get(this.telemetryProvider, false)
+      .add(1);
 
     // Notify the RequestBackoff once a response is received.
     this._completer.finishRequest(this, httpStatus);

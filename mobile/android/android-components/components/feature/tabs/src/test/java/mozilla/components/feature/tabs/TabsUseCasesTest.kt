@@ -7,6 +7,7 @@ package mozilla.components.feature.tabs
 import kotlinx.coroutines.test.runTest
 import mozilla.components.browser.session.storage.RecoverableBrowserState
 import mozilla.components.browser.session.storage.SessionStorage
+import mozilla.components.browser.state.action.DefaultDesktopModeAction
 import mozilla.components.browser.state.action.EngineAction
 import mozilla.components.browser.state.action.TabListAction
 import mozilla.components.browser.state.engine.EngineMiddleware
@@ -159,7 +160,7 @@ class TabsUseCasesTest {
         store.waitUntilIdle()
         assertEquals(1, store.state.tabs.size)
         assertEquals("https://www.mozilla.org", store.state.tabs[0].content.url)
-        verify(engineSession, never()).loadUrl(anyString(), any(), any(), any())
+        verify(engineSession, never()).loadUrl(anyString(), any(), any(), any(), any(), anyBoolean())
     }
 
     @Test
@@ -181,7 +182,12 @@ class TabsUseCasesTest {
 
     @Test
     fun `AddNewTabUseCase forwards load flags to engine`() {
-        tabsUseCases.addTab.invoke("https://www.mozilla.org", flags = LoadUrlFlags.external(), startLoading = true)
+        tabsUseCases.addTab.invoke(
+            "https://www.mozilla.org",
+            flags = LoadUrlFlags.external(),
+            startLoading = true,
+            textDirectiveUserActivation = true,
+        )
 
         // Wait for CreateEngineSessionAction and middleware
         store.waitUntilIdle()
@@ -193,7 +199,7 @@ class TabsUseCasesTest {
 
         assertEquals(1, store.state.tabs.size)
         assertEquals("https://www.mozilla.org", store.state.tabs[0].content.url)
-        verify(engineSession, times(1)).loadUrl("https://www.mozilla.org", null, LoadUrlFlags.external(), null)
+        verify(engineSession, times(1)).loadUrl("https://www.mozilla.org", null, LoadUrlFlags.external(), null, null, true)
     }
 
     @Test
@@ -228,6 +234,23 @@ class TabsUseCasesTest {
         assertEquals(1, store.state.tabs.size)
         assertEquals("https://www.mozilla.org", store.state.tabs[0].content.url)
         assertEquals(contextId, store.state.tabs[0].contextId)
+    }
+
+    @Test
+    fun `AddNewTabUseCase uses provided title`() {
+        val title = "Mozilla"
+        tabsUseCases.addTab.invoke(
+            "https://www.mozilla.org",
+            flags = LoadUrlFlags.external(),
+            startLoading = true,
+            title = title,
+        )
+
+        store.waitUntilIdle()
+
+        assertEquals(1, store.state.tabs.size)
+        assertEquals("https://www.mozilla.org", store.state.tabs[0].content.url)
+        assertEquals(title, store.state.tabs[0].content.title)
     }
 
     @Test
@@ -536,6 +559,29 @@ class TabsUseCasesTest {
 
         assertEquals(2, store.state.tabs.size)
         assertEquals(store.state.selectedTabId, tabID)
+    }
+
+    @Test
+    fun `selectOrAddTab adds new tab when store desktop mode is false and tab's desktop mode matches`() {
+        assertEquals(false, store.state.desktopMode)
+
+        val tabID = tabsUseCases.selectOrAddTab(url = "https://firefox.com")
+        store.waitUntilIdle()
+
+        assertEquals(store.state.selectedTabId, tabID)
+        assertEquals(false, store.state.selectedTab?.content?.desktopMode)
+    }
+
+    @Test
+    fun `selectOrAddTab adds new tab when store desktop mode is true and tab's desktop mode matches`() {
+        store.dispatch(DefaultDesktopModeAction.ToggleDesktopMode).joinBlocking()
+        assertEquals(true, store.state.desktopMode)
+
+        val tabID = tabsUseCases.selectOrAddTab(url = "https://firefox.com")
+        store.waitUntilIdle()
+
+        assertEquals(store.state.selectedTabId, tabID)
+        assertEquals(true, store.state.selectedTab?.content?.desktopMode)
     }
 
     private fun assertTabsDuplicates(tab: TabSessionState, dup: TabSessionState) {

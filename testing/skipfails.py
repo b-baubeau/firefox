@@ -3,7 +3,6 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import gzip
-import io
 import json
 import logging
 import os
@@ -16,10 +15,11 @@ import urllib.parse
 from copy import deepcopy
 from pathlib import Path
 from statistics import median
-from typing import Any, Dict, Literal
+from typing import Any, Literal, Union
 from xmlrpc.client import Fault
 
 from failedplatform import FailedPlatform
+from mozinfo.platforminfo import PlatformInfo
 from yaml import load
 
 try:
@@ -34,6 +34,11 @@ from manifestparser import ManifestParser
 from manifestparser.toml import add_skip_if, alphabetize_toml_str, sort_paths
 from mozci.task import Optional, TestTask
 from mozci.util.taskcluster import get_task
+from wpt_path_utils import (
+    WPT_META0,
+    WPT_META0_CLASSIC,
+    parse_wpt_path,
+)
 
 from taskcluster.exceptions import TaskclusterRestFailure
 
@@ -92,18 +97,9 @@ TEST = "test"
 TEST_TYPES = [EQEQ, NOTEQ]
 TOTAL_DURATION = "duration_total"
 TOTAL_RUNS = "runs_total"
-WP = "testing/web-platform/"
-WPT0 = WP + "tests/infrastructure"
-WPT_META0 = WP + "tests/infrastructure/metadata"
-WPT_META0_CLASSIC = WP + "meta/infrastructure"
-WPT1 = WP + "tests"
-WPT_META1 = WPT1.replace("tests", "meta")
-WPT2 = WP + "mozilla/tests"
-WPT_META2 = WPT2.replace("tests", "meta")
-WPT_MOZILLA = "/_mozilla"
 
 
-class Mock(object):
+class Mock:
     def __init__(self, data, defaults={}, inits=[]):
         self._data = data
         self._defaults = defaults
@@ -120,7 +116,7 @@ class Mock(object):
         return ""
 
 
-class Classification(object):
+class Classification:
     "Classification of the failure (not the task result)"
 
     DISABLE_INTERMITTENT = "disable_intermittent"  # reftest [40%, 80%)
@@ -134,7 +130,7 @@ class Classification(object):
     UNKNOWN = "unknown"
 
 
-class Kind(object):
+class Kind:
     "Kind of manifest"
 
     LIST = "list"
@@ -143,7 +139,7 @@ class Kind(object):
     WPT = "wpt"
 
 
-class Skipfails(object):
+class Skipfails:
     "mach manifest skip-fails implementation: Update manifests to skip failing tests"
 
     REPO = "repo"
@@ -161,6 +157,7 @@ class Skipfails(object):
         turbo=False,
         implicit_vars=False,
         new_version=None,
+        task_id=None,
     ):
         self.command_context = command_context
         if self.command_context is not None:
@@ -177,7 +174,7 @@ class Skipfails(object):
         self.new_version = new_version
         self.verbose = verbose
         self.turbo = turbo
-        if bugzilla is not None:
+        if bugzilla is not None and dry_run:
             self.bugzilla = bugzilla
         elif "BUGZILLA" in os.environ:
             self.bugzilla = os.environ["BUGZILLA"]
@@ -197,23 +194,29 @@ class Skipfails(object):
         self.jobs_url = "https://treeherder.mozilla.org/api/jobs/"
         self.push_ids = {}
         self.job_ids = {}
-        self.extras = {}
+        self.extras: dict[str, PlatformInfo] = {}
         self.bugs = []  # preloaded bugs, currently not an updated cache
         self.error_summary = {}
         self._subtest_rx = None
         self.lmp = None
         self.failure_types = None
-        self.failed_platforms: Dict[str, FailedPlatform] = {}
-        self.platform_permutations: Dict[
+        self.task_id: Optional[str] = task_id
+        self.failed_platforms: dict[str, FailedPlatform] = {}
+        self.platform_permutations: dict[
             str,  # Manifest
-            Dict[
+            dict[
                 str,  # OS
-                Dict[
+                dict[
                     str,  # OS Version
-                    Dict[
+                    dict[
                         str,  # Processor
-                        # Test variants for each build type
-                        Dict[str, list[str]],
+                        dict[
+                            str,  # Build type
+                            dict[
+                                str,  # Test Variant
+                                dict[str, int],  # {'pass': x, 'fail': y}
+                            ],
+                        ],
                     ],
                 ],
             ],
@@ -294,6 +297,8 @@ class Skipfails(object):
             self.failure_types = None  # do NOT cache failure_types
         else:
             tasks = self.get_tasks(revision, repo)
+            if len(tasks) > 0 and self.task_id is not None:
+                tasks = [t for t in tasks if t.id == self.task_id]
             self.failure_types = {}  # cache failure_types
         if use_failures is not None:
             failures = self.read_failures(use_failures)
@@ -323,7 +328,7 @@ class Skipfails(object):
                         pixels = []
                         status = FAIL
                         lineno = failures[manifest][LL][label][PP][path].get(LINENO, 0)
-                        runs: Dict[str, Dict[str, Any]] = failures[manifest][LL][label][
+                        runs: dict[str, dict[str, Any]] = failures[manifest][LL][label][
                             PP
                         ][path][RUNS]
                         # skip_failure only needs to run against one task for each path
@@ -359,6 +364,10 @@ class Skipfails(object):
                             manifest,
                             kind,
                             path,
+                            first_task_id,
+                            None,
+                            None,
+                            False,
                             anyjs,
                             differences,
                             pixels,
@@ -366,7 +375,6 @@ class Skipfails(object):
                             status,
                             label,
                             classification,
-                            first_task_id,
                             try_url,
                             revision,
                             repo,
@@ -403,7 +411,39 @@ class Skipfails(object):
         push = mozci.push.Push(revision, repo)
         return push.tasks
 
-    def get_failures(self, tasks):
+    def get_kind_manifest(self, manifest: str):
+        kind = Kind.UNKNOWN
+        if manifest.endswith(".ini"):
+            self.warning(f"cannot analyze skip-fails on INI manifests: {manifest}")
+            return (None, None)
+        elif manifest.endswith(".list"):
+            kind = Kind.LIST
+        elif manifest.endswith(".toml"):
+            kind = Kind.TOML
+        else:
+            kind = Kind.WPT
+            path, wpt_manifest, _query, _anyjs = self.wpt_paths(manifest)
+            if path is None or wpt_manifest is None:  # not WPT
+                self.warning(
+                    f"cannot analyze skip-fails on unknown manifest type: {manifest}"
+                )
+                return (None, None)
+            manifest = wpt_manifest
+        return (kind, manifest)
+
+    def get_task_config(self, task: TestTask):
+        if task.label is None:
+            self.warning(f"Cannot find task label for task: {task.id}")
+            return None
+        # strip chunk number - this finds failures across different chunks
+        try:
+            parts = task.label.split("-")
+            int(parts[-1])
+            return "-".join(parts[:-1])
+        except ValueError:
+            return task.label
+
+    def get_failures(self, tasks: list[TestTask]):
         """
         find failures and create structure comprised of runs by path:
            result:
@@ -418,8 +458,8 @@ class Skipfails(object):
             * success
         """
 
-        ff = {}
-        manifest_paths = {}
+        failures = {}
+        manifest_paths: dict[str, dict[str, list[str]]] = {}
         manifest_ = {
             KIND: Kind.UNKNOWN,
             LL: {},
@@ -443,105 +483,107 @@ class Skipfails(object):
         }
 
         for task in tasks:  # add explicit failures
-            # strip chunk number - this finds failures across different chunks
-            try:
-                parts = task.label.split("-")
-                int(parts[-1])
-                config = "-".join(parts[:-1])
-            except ValueError:
-                config = task.label
+            config = self.get_task_config(task)
+            if config is None:
+                continue
 
             try:
                 if len(task.results) == 0:
                     continue  # ignore aborted tasks
-                failure_types = task.failure_types  # call magic property once
+                _fail_types = task.failure_types  # call magic property once
+                if _fail_types is None:
+                    continue
                 if self.failure_types is None:
                     self.failure_types = {}
+
+                # This remove known failures
+                failure_types = {}
+                failing_groups = [r.group for r in task.results if not r.ok]
+                for ft in _fail_types:
+                    failtype = ft
+                    kind, manifest = self.get_kind_manifest(ft)
+                    if kind == Kind.WPT:
+                        failtype = parse_wpt_path(ft)[0]
+
+                    if [fg for fg in failing_groups if fg.endswith(failtype)]:
+                        failure_types[ft] = _fail_types[ft]
+
                 self.failure_types[task.id] = failure_types
                 self.vinfo(f"Getting failure_types from task: {task.id}")
-                for manifest in failure_types:
-                    mm = manifest
-                    ll = task.label
-                    kind = Kind.UNKNOWN
-                    if mm.endswith(".ini"):
-                        self.warning(
-                            f"cannot analyze skip-fails on INI manifests: {mm}"
-                        )
+                for raw_manifest in failure_types:
+                    kind, manifest = self.get_kind_manifest(raw_manifest)
+                    if kind is None or manifest is None:
                         continue
-                    elif mm.endswith(".list"):
-                        kind = Kind.LIST
-                    elif mm.endswith(".toml"):
-                        kind = Kind.TOML
-                    else:
-                        kind = Kind.WPT
-                        path, mm, _query, _anyjs = self.wpt_paths(mm)
-                        if path is None:  # not WPT
-                            self.warning(
-                                f"cannot analyze skip-fails on unknown manifest type: {manifest}"
-                            )
-                            continue
+
                     if kind != Kind.WPT:
-                        if mm not in ff:
-                            ff[mm] = deepcopy(manifest_)
-                            ff[mm][KIND] = kind
-                        if ll not in ff[mm][LL]:
-                            ff[mm][LL][ll] = deepcopy(label_)
+                        if manifest not in failures:
+                            failures[manifest] = deepcopy(manifest_)
+                            failures[manifest][KIND] = kind
+                        if task.label not in failures[manifest][LL]:
+                            failures[manifest][LL][task.label] = deepcopy(label_)
 
-                    if mm not in manifest_paths:
-                        manifest_paths[mm] = {}
-                    if config not in manifest_paths[mm]:
-                        manifest_paths[mm][config] = []
+                    if manifest not in manifest_paths:
+                        manifest_paths[manifest] = {}
+                    if config not in manifest_paths[manifest]:
+                        manifest_paths[manifest][config] = []
 
-                    for path_type in failure_types[manifest]:
+                    for path_type in failure_types[raw_manifest]:
                         path, _type = path_type
                         query = None
                         anyjs = None
                         allpaths = []
                         if kind == Kind.WPT:
                             path, mmpath, query, anyjs = self.wpt_paths(path)
-                            if path is None:
+                            if path is None or mmpath is None:
                                 self.warning(
                                     f"non existant failure path: {path_type[0]}"
                                 )
                                 break
                             allpaths = [path]
-                            mm = os.path.dirname(mmpath)
-                            if mm not in manifest_paths:
-                                manifest_paths[mm] = []
-                            if mm not in ff:
-                                ff[mm] = deepcopy(manifest_)
-                                ff[mm][KIND] = kind
-                            if ll not in ff[mm][LL]:
-                                ff[mm][LL][ll] = deepcopy(label_)
+                            manifest = os.path.dirname(mmpath)
+                            if manifest not in manifest_paths:
+                                # this can be a subdir, or translated path
+                                manifest_paths[manifest] = {}
+                            if config not in manifest_paths[manifest]:
+                                manifest_paths[manifest][config] = []
+                            if manifest not in failures:
+                                failures[manifest] = deepcopy(manifest_)
+                                failures[manifest][KIND] = kind
+                            if task.label not in failures[manifest][LL]:
+                                failures[manifest][LL][task.label] = deepcopy(label_)
                         elif kind == Kind.LIST:
                             words = path.split()
                             if len(words) != 3 or words[1] not in TEST_TYPES:
                                 self.warning(f"reftest type not supported: {path}")
                                 continue
-                            allpaths = self.get_allpaths(task.id, mm, path)
+                            allpaths = self.get_allpaths(task.id, manifest, path)
                         elif kind == Kind.TOML:
-                            if path == mm:
+                            if path == manifest:
                                 path = DEF  # refers to the manifest itself
                             allpaths = [path]
                         for path in allpaths:
-                            if path not in manifest_paths[mm].get(config, []):
-                                manifest_paths[mm][config].append(path)
+                            if path not in manifest_paths[manifest].get(config, []):
+                                manifest_paths[manifest][config].append(path)
                             self.vinfo(
-                                f"Getting failure info in manifest: {mm}, path: {path}"
+                                f"Getting failure info in manifest: {manifest}, path: {path}"
                             )
-                            if path not in ff[mm][LL][ll][PP]:
-                                ff[mm][LL][ll][PP][path] = deepcopy(path_)
-                            if task.id not in ff[mm][LL][ll][PP][path][RUNS]:
-                                ff[mm][LL][ll][PP][path][RUNS][task.id] = deepcopy(run_)
+                            task_path_object = failures[manifest][LL][task.label][PP]
+                            if path not in task_path_object:
+                                task_path_object[path] = deepcopy(path_)
+                            task_path = task_path_object[path]
+                            if task.id not in task_path[RUNS]:
+                                task_path[RUNS][task.id] = deepcopy(run_)
                             else:
                                 continue
-                            ff[mm][LL][ll][PP][path][RUNS][task.id][RR] = False
+                            result = task.result == "passed"
+                            task_path[RUNS][task.id][RR] = result
                             if query is not None:
-                                ff[mm][LL][ll][PP][path][RUNS][task.id][QUERY] = query
+                                task_path[RUNS][task.id][QUERY] = query
                             if anyjs is not None:
-                                ff[mm][LL][ll][PP][path][RUNS][task.id][ANYJS] = anyjs
-                            ff[mm][LL][ll][PP][path][TOTAL_RUNS] += 1
-                            ff[mm][LL][ll][PP][path][FAILED_RUNS] += 1
+                                task_path[RUNS][task.id][ANYJS] = anyjs
+                            task_path[TOTAL_RUNS] += 1
+                            if not result:
+                                task_path[FAILED_RUNS] += 1
                             if kind == Kind.LIST:
                                 (
                                     lineno,
@@ -549,96 +591,77 @@ class Skipfails(object):
                                     pixels,
                                     status,
                                 ) = self.get_lineno_difference_pixels_status(
-                                    task.id, mm, path
+                                    task.id, manifest, path
                                 )
                                 if lineno > 0:
-                                    ff[mm][LL][ll][PP][path][LINENO] = lineno
+                                    task_path[LINENO] = lineno
                                 else:
                                     self.vinfo(f"ERROR no lineno for {path}")
                                 if status != FAIL:
-                                    ff[mm][LL][ll][PP][path][RUNS][task.id][
-                                        STATUS
-                                    ] = status
+                                    task_path[RUNS][task.id][STATUS] = status
                                 if status == FAIL and difference == 0 and pixels == 0:
                                     # intermittent, not error
-                                    ff[mm][LL][ll][PP][path][RUNS][task.id][RR] = True
-                                    ff[mm][LL][ll][PP][path][FAILED_RUNS] -= 1
+                                    task_path[RUNS][task.id][RR] = True
+                                    task_path[FAILED_RUNS] -= 1
                                 elif difference > 0:
-                                    ff[mm][LL][ll][PP][path][RUNS][task.id][
-                                        DIFFERENCE
-                                    ] = difference
+                                    task_path[RUNS][task.id][DIFFERENCE] = difference
                                 if pixels > 0:
-                                    ff[mm][LL][ll][PP][path][RUNS][task.id][
-                                        PIXELS
-                                    ] = pixels
+                                    task_path[RUNS][task.id][PIXELS] = pixels
             except AttributeError:
                 pass  # self.warning(f"unknown attribute in task (#1): {ae}")
 
         for task in tasks:  # add results
-            try:
-                parts = task.label.split("-")
-                int(parts[-1])
-                config = "-".join(parts[:-1])
-            except ValueError:
-                config = task.label
+            config = self.get_task_config(task)
+            if config is None:
+                continue
 
             try:
                 if len(task.results) == 0:
                     continue  # ignore aborted tasks
+                if self.failure_types is None:
+                    continue
                 self.vinfo(f"Getting results from task: {task.id}")
                 for result in task.results:
-                    mm = result.group
-                    ll = task.label
-                    kind = Kind.UNKNOWN
-                    if mm.endswith(".ini"):
-                        self.warning(
-                            f"cannot analyze skip-fails on INI manifests: {mm}"
-                        )
+                    kind, manifest = self.get_kind_manifest(result.group)
+                    if kind is None or manifest is None:
                         continue
-                    elif mm.endswith(".list"):
-                        kind = Kind.LIST
-                    elif mm.endswith(".toml"):
-                        kind = Kind.TOML
-                    else:
-                        kind = Kind.WPT
-                        path, mm, _query, _anyjs = self.wpt_paths(mm)
-                        if path is None:  # not WPT
-                            self.warning(
-                                f"cannot analyze skip-fails on unknown manifest type: {result.group}"
-                            )
-                            continue
-                    if mm not in manifest_paths:
+
+                    if manifest not in manifest_paths:
                         continue
-                    if config not in manifest_paths[mm]:
+                    if config not in manifest_paths[manifest]:
                         continue
-                    if mm not in ff:
-                        ff[mm] = deepcopy(manifest_)
-                    if ll not in ff[mm][LL]:
-                        ff[mm][LL][ll] = deepcopy(label_)
-                    if task.id not in ff[mm][LL][ll][DURATIONS]:
+                    if manifest not in failures:
+                        failures[manifest] = deepcopy(manifest_)
+                    task_label_object = failures[manifest][LL]
+                    if task.label not in task_label_object:
+                        task_label_object[task.label] = deepcopy(label_)
+                    task_label = task_label_object[task.label]
+                    if task.id not in task_label[DURATIONS]:
                         # duration may be None !!!
-                        ff[mm][LL][ll][DURATIONS][task.id] = result.duration or 0
-                        if ff[mm][LL][ll][OPT] is None:
-                            ff[mm][LL][ll][OPT] = self.get_opt_for_task(task.id)
-                    for path in manifest_paths[mm][config]:  # all known paths
+                        task_label[DURATIONS][task.id] = result.duration or 0
+                        if task_label[OPT] is None:
+                            task_label[OPT] = self.get_opt_for_task(task.id)
+                    for path in manifest_paths[manifest][config]:  # all known paths
                         # path can be one of any paths that have failed for the manifest/config
                         # ensure the path is in the specific task failure data
                         if path not in [
                             path
                             for path, type in self.failure_types.get(task.id, {}).get(
-                                mm, [("", "")]
+                                manifest, [("", "")]
                             )
                         ]:
                             result.ok = True
 
-                        if path not in ff[mm][LL][ll][PP]:
-                            ff[mm][LL][ll][PP][path] = deepcopy(path_)
-                        if task.id not in ff[mm][LL][ll][PP][path][RUNS]:
-                            ff[mm][LL][ll][PP][path][RUNS][task.id] = deepcopy(run_)
-                            ff[mm][LL][ll][PP][path][RUNS][task.id][RR] = result.ok
-                            ff[mm][LL][ll][PP][path][TOTAL_RUNS] += 1
+                        task_path_object = task_label[PP]
+                        if path not in task_path_object:
+                            task_path_object[path] = deepcopy(path_)
+                        task_path = task_path_object[path]
+                        if task.id not in task_path[RUNS]:
+                            task_path[RUNS][task.id] = deepcopy(run_)
+                            task_path[RUNS][task.id][RR] = result.ok
+                            task_path[TOTAL_RUNS] += 1
                             if not result.ok:
-                                ff[mm][LL][ll][PP][path][FAILED_RUNS] += 1
+                                task_path[FAILED_RUNS] += 1
                             if kind == Kind.LIST:
                                 (
                                     lineno,
@@ -646,16 +669,14 @@ class Skipfails(object):
                                     pixels,
                                     status,
                                 ) = self.get_lineno_difference_pixels_status(
-                                    task.id, mm, path
+                                    task.id, manifest, path
                                 )
                                 if lineno > 0:
-                                    ff[mm][LL][ll][PP][path][LINENO] = lineno
+                                    task_path[LINENO] = lineno
                                 else:
                                     self.vinfo(f"ERROR no lineno for {path}")
                                 if status != FAIL:
-                                    ff[mm][LL][ll][PP][path][RUNS][task.id][
-                                        STATUS
-                                    ] = status
+                                    task_path[RUNS][task.id][STATUS] = status
                                 if (
                                     status == FAIL
                                     and difference == 0
@@ -663,62 +684,61 @@ class Skipfails(object):
                                     and not result.ok
                                 ):
                                     # intermittent, not error
-                                    ff[mm][LL][ll][PP][path][RUNS][task.id][RR] = True
-                                    ff[mm][LL][ll][PP][path][FAILED_RUNS] -= 1
+                                    task_path[RUNS][task.id][RR] = True
+                                    task_path[FAILED_RUNS] -= 1
                                 if difference > 0:
-                                    ff[mm][LL][ll][PP][path][RUNS][task.id][
-                                        DIFFERENCE
-                                    ] = difference
+                                    task_path[RUNS][task.id][DIFFERENCE] = difference
                                 if pixels > 0:
-                                    ff[mm][LL][ll][PP][path][RUNS][task.id][
-                                        PIXELS
-                                    ] = pixels
+                                    task_path[RUNS][task.id][PIXELS] = pixels
             except AttributeError:
                 pass  # self.warning(f"unknown attribute in task (#2): {ae}")
 
-        for mm in ff:  # determine classifications
-            kind = ff[mm][KIND]
-            for label in ff[mm][LL]:
-                ll = label
-                opt = ff[mm][LL][ll][OPT]
+        for manifest in failures:  # determine classifications
+            kind = failures[manifest][KIND]
+            for label in failures[manifest][LL]:
+                task_label = failures[manifest][LL][label]
+                opt = task_label[OPT]
                 durations = []  # summarize durations
-                for task_id in ff[mm][LL][ll][DURATIONS]:
-                    duration = ff[mm][LL][ll][DURATIONS][task_id]
+                try:
+                    first_task_id: str = next(iter(task_label.get(DURATIONS, {})))
+                except StopIteration:
+                    continue
+                for task_id in task_label.get(DURATIONS, {}):
+                    duration = task_label[DURATIONS][task_id]
                     durations.append(duration)
                 if len(durations) > 0:
                     total_duration = sum(durations)
                     median_duration = median(durations)
-                    ff[mm][LL][ll][TOTAL_DURATION] = total_duration
-                    ff[mm][LL][ll][MEDIAN_DURATION] = median_duration
+                    task_label[TOTAL_DURATION] = total_duration
+                    task_label[MEDIAN_DURATION] = median_duration
                     if (opt and median_duration > OPT_THRESHOLD) or (
                         (not opt) and median_duration > DEBUG_THRESHOLD
                     ):
                         if kind == Kind.TOML:
                             paths = [DEF]
                         else:
-                            paths = ff[mm][LL][ll][PP].keys()
+                            paths = task_label[PP].keys()
                         for path in paths:
-                            if path not in ff[mm][LL][ll][PP]:
-                                ff[mm][LL][ll][PP][path] = deepcopy(path_)
-                            if task_id not in ff[mm][LL][ll][PP][path][RUNS]:
-                                ff[mm][LL][ll][PP][path][RUNS][task.id] = deepcopy(run_)
-                                ff[mm][LL][ll][PP][path][RUNS][task.id][RR] = False
-                                ff[mm][LL][ll][PP][path][TOTAL_RUNS] += 1
-                                ff[mm][LL][ll][PP][path][FAILED_RUNS] += 1
-                            ff[mm][LL][ll][PP][path][
-                                CC
-                            ] = Classification.DISABLE_TOO_LONG
+                            task_path_object = task_label[PP]
+                            if path not in task_path_object:
+                                task_path_object[path] = deepcopy(path_)
+                            task_path = task_path_object[path]
+                            if first_task_id not in task_path[RUNS]:
+                                task_path[RUNS][first_task_id] = deepcopy(run_)
+                                task_path[RUNS][first_task_id][RR] = False
+                                task_path[TOTAL_RUNS] += 1
+                                task_path[FAILED_RUNS] += 1
+                            task_path[CC] = Classification.DISABLE_TOO_LONG
                 primary = True  # we have not seen the first failure
-                for path in sort_paths(ff[mm][LL][ll][PP]):
-                    classification = ff[mm][LL][ll][PP][path][CC]
+                for path in sort_paths(task_label[PP]):
+                    task_path = task_label[PP][path]
+                    classification = task_path[CC]
                     if classification == Classification.UNKNOWN:
-                        failed_runs = ff[mm][LL][ll][PP][path][FAILED_RUNS]
-                        total_runs = ff[mm][LL][ll][PP][path][TOTAL_RUNS]
+                        failed_runs = task_path[FAILED_RUNS]
+                        total_runs = task_path[TOTAL_RUNS]
                         status = FAIL  # default status, only one run could be PASS
-                        for task_id in ff[mm][LL][ll][PP][path][RUNS]:
-                            status = ff[mm][LL][ll][PP][path][RUNS][task_id].get(
-                                STATUS, status
-                            )
+                        for first_task_id in task_path[RUNS]:
+                            status = task_path[RUNS][first_task_id].get(STATUS, status)
                         if kind == Kind.LIST:
                             failure_ratio = INTERMITTENT_RATIO_REFTEST
                         else:
@@ -742,11 +762,14 @@ class Skipfails(object):
                                 primary = False
                             else:
                                 classification = Classification.SECONDARY
-                        ff[mm][LL][ll][PP][path][CC] = classification
-                    if classification not in ff[mm][LL][ll][SUM_BY_LABEL]:
-                        ff[mm][LL][ll][SUM_BY_LABEL][classification] = 0
-                    ff[mm][LL][ll][SUM_BY_LABEL][classification] += 1
-        return ff
+                        elif self.task_id is not None:
+                            classification = Classification.DISABLE_RECOMMENDED
+                        task_path[CC] = classification
+                    if classification not in task_label[SUM_BY_LABEL]:
+                        task_label[SUM_BY_LABEL][classification] = 0
+                    task_label[SUM_BY_LABEL][classification] += 1
+
+        return failures
 
     def _get_os_version(self, os, platform):
         """Return the os_version given the label platform string"""
@@ -771,6 +794,8 @@ class Skipfails(object):
     def get_bugs_by_summary(self, summary):
         """Get bug by bug summary"""
 
+        if self.dry_run:
+            return []
         bugs = []
         for b in self.bugs:
             if b.summary == summary:
@@ -788,7 +813,10 @@ class Skipfails(object):
                 "summary",
                 "blocks",
             ]
-            bugs = self._bzapi.query(query)
+            try:
+                bugs = self._bzapi.query(query)
+            except requests.exceptions.HTTPError:
+                raise
         return bugs
 
     def create_bug(
@@ -841,16 +869,16 @@ class Skipfails(object):
         manifest: str,
         kind: str,
         path: str,
-        anyjs: Optional[Dict[str, bool]],
-        lineno: int,
-        label: str,
-        classification: str,
-        task_id: Optional[str],
-        try_url: str,
-        revision: str,
-        repo: str,
         skip_if: str,
         filename: str,
+        anyjs: Optional[dict[str, bool]],
+        lineno: Optional[int],
+        label: Optional[str],
+        classification: Optional[str],
+        task_id: Optional[str],
+        try_url: Optional[str],
+        revision: Optional[str],
+        repo: Optional[str],
         meta_bug_id: Optional[str] = None,
     ):
         bug_reference = ""
@@ -871,37 +899,43 @@ class Skipfails(object):
             for p in sorted(anyjs.keys()):
                 if p != filename:
                     comment += f'\n  "{p}"'
-        platform, testname = self.label_to_platform_testname(label)
-        if platform is not None:
-            comment += "\nCommand line to reproduce (experimental):\n"
-            comment += f"  \"mach try fuzzy -q '{platform}' {testname}\""
-        comment += f"\nTry URL = {try_url}"
-        comment += f"\nrevision = {revision}"
-        comment += f"\nrepo = {repo}"
-        comment += f"\nlabel = {label}"
+        if label is not None:
+            platform, testname = self.label_to_platform_testname(label)
+            if platform is not None:
+                comment += "\nCommand line to reproduce (experimental):\n"
+                comment += f"  \"mach try fuzzy -q '{platform}' {testname}\""
+        if try_url is not None:
+            comment += f"\nTry URL = {try_url}"
+        if revision is not None:
+            comment += f"\nrevision = {revision}"
+        if repo is not None:
+            comment += f"\nrepo = {repo}"
+        if label is not None:
+            comment += f"\nlabel = {label}"
         if task_id is not None:
             comment += f"\ntask_id = {task_id}"
             if kind != Kind.LIST:
-                push_id = self.get_push_id(revision, repo)
-                if push_id is not None:
-                    comment += f"\npush_id = {push_id}"
-                    job_id = self.get_job_id(push_id, task_id)
-                    if job_id is not None:
-                        comment += f"\njob_id = {job_id}"
-                        (
-                            suggestions_url,
-                            line_number,
-                            line,
-                            log_url,
-                        ) = self.get_bug_suggestions(repo, job_id, path, anyjs)
-                        if log_url is not None:
-                            comment += f"\nBug suggestions: {suggestions_url}"
-                            comment += f"\nSpecifically see at line {line_number} in the attached log: {log_url}"
-                            comment += f'\n\n  "{line}"\n'
+                if revision is not None and repo is not None:
+                    push_id = self.get_push_id(revision, repo)
+                    if push_id is not None:
+                        comment += f"\npush_id = {push_id}"
+                        job_id = self.get_job_id(push_id, task_id)
+                        if job_id is not None:
+                            comment += f"\njob_id = {job_id}"
+                            (
+                                suggestions_url,
+                                line_number,
+                                line,
+                                log_url,
+                            ) = self.get_bug_suggestions(repo, job_id, path, anyjs)
+                            if log_url is not None:
+                                comment += f"\nBug suggestions: {suggestions_url}"
+                                comment += f"\nSpecifically see at line {line_number} in the attached log: {log_url}"
+                                comment += f'\n\n  "{line}"\n'
         bug_summary = f"MANIFEST {manifest}"
         attachments = {}
         bugid = "TBD"
-        if self.bugzilla is None:
+        if self.bugzilla is None or self.dry_run:
             self.vinfo("Bugzilla has been disabled: no bugs created or updated")
         else:
             bugs = self.get_bugs_by_summary(bug_summary)
@@ -910,12 +944,10 @@ class Skipfails(object):
                     f"This bug covers excluded failing tests in the MANIFEST {manifest}"
                 )
                 description += "\n(generated by `mach manifest skip-fails`)"
-                product, component = self.get_file_info(path)
                 if self.dry_run:
-                    self.warning(
-                        f'Dry-run NOT creating bug: {product}::{component} "{bug_summary}"'
-                    )
+                    self.warning(f'Dry-run NOT creating bug: "{bug_summary}"')
                 else:
+                    product, component = self.get_file_info(path)
                     bug = self.create_bug(bug_summary, description, product, component)
                     if bug is not None:
                         bugid = bug.id
@@ -949,8 +981,6 @@ class Skipfails(object):
             else:
                 raise Exception(f'More than one bug found for summary: "{bug_summary}"')
         bug_reference = f"Bug {bugid}" + bug_reference
-        extra = self.get_extra(task_id)
-        json.dumps(extra)
         if kind == Kind.LIST:
             comment += (
                 f"\nfuzzy-if condition on line {lineno}: {skip_if} # {bug_reference}"
@@ -966,7 +996,15 @@ class Skipfails(object):
         elif kind == Kind.WPT:
             filename = os.path.basename(path)
         elif kind == Kind.LIST:
-            filename = path
+            filename = [
+                am
+                for am in self.error_summary.get(manifest, "")
+                if self.error_summary[manifest][am]["test"].endswith(path)
+            ]
+            if filename:
+                filename = filename[0]
+            else:
+                filename = path
         return filename
 
     def resolve_failure_manifest(self, path: str, kind: str, manifest: str) -> str:
@@ -982,17 +1020,20 @@ class Skipfails(object):
         manifest: str,
         kind: str,
         path: str,
-        anyjs: Optional[Dict[str, bool]],
-        differences: list[int],
-        pixels: list[int],
-        lineno: int,
-        status: str,
-        label: str,
-        classification: str,
         task_id: Optional[str],
-        try_url: str,
-        revision: str,
-        repo: str,
+        platform_info: Optional[PlatformInfo] = None,
+        bug_id: Optional[str] = None,
+        high_freq: bool = False,
+        anyjs: Optional[dict[str, bool]] = None,
+        differences: Optional[list[int]] = None,
+        pixels: Optional[list[int]] = None,
+        lineno: Optional[int] = None,
+        status: Optional[str] = None,
+        label: Optional[str] = None,
+        classification: Optional[str] = None,
+        try_url: Optional[str] = None,
+        revision: Optional[str] = None,
+        repo: Optional[str] = None,
         meta_bug_id: Optional[str] = None,
     ):
         """
@@ -1000,6 +1041,7 @@ class Skipfails(object):
         For wpt anyjs is a dictionary mapping from alternate basename to
         a boolean (indicating if the basename has been handled in the manifest)
         """
+        path = path.split(":")[-1]
 
         self.vinfo(f"\n\n===== Skip failure in manifest: {manifest} =====")
         self.vinfo(f"    path: {path}")
@@ -1007,36 +1049,47 @@ class Skipfails(object):
         if task_id is None:
             skip_if = "true"
         else:
-            skip_if = self.task_to_skip_if(manifest, task_id, kind, path)
-        if skip_if is None:
-            raise Exception(
-                f"Unable to calculate skip-if condition from manifest={manifest} from failure label={label}"
+            skip_if = self.task_to_skip_if(
+                manifest,
+                platform_info if platform_info is not None else task_id,
+                kind,
+                path,
+                high_freq,
             )
+        if skip_if is None:
+            self.info("Not adding skip-if condition")
+            return
 
         filename = self.resolve_failure_filename(path, kind, manifest)
         manifest = self.resolve_failure_manifest(path, kind, manifest)
         manifest_path = self.full_path(manifest)
         manifest_str = ""
         additional_comment = ""
-        comment, bug_reference, bugid, attachments = self.generate_bugzilla_comment(
-            manifest,
-            kind,
-            path,
-            anyjs,
-            lineno,
-            label,
-            classification,
-            task_id,
-            try_url,
-            revision,
-            repo,
-            skip_if,
-            filename,
-            meta_bug_id,
-        )
+        if bug_id is None:
+            comment, generated_bug_reference, bugid, attachments = (
+                self.generate_bugzilla_comment(
+                    manifest,
+                    kind,
+                    path,
+                    skip_if,
+                    filename,
+                    anyjs,
+                    lineno,
+                    label,
+                    classification,
+                    task_id,
+                    try_url,
+                    revision,
+                    repo,
+                    meta_bug_id,
+                )
+            )
+            bug_reference = generated_bug_reference
+        else:
+            bug_reference = f"Bug {bug_id}"
         if kind == Kind.WPT:
             if os.path.exists(manifest_path):
-                manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+                manifest_str = open(manifest_path, encoding="utf-8").read()
             else:
                 # ensure parent directories exist
                 os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
@@ -1047,7 +1100,7 @@ class Skipfails(object):
             mp = ManifestParser(use_toml=True, document=True)
             try:
                 mp.read(manifest_path)
-            except IOError:
+            except OSError:
                 raise Exception(f"Unable to find path: {manifest_path}")
 
             document = mp.source_documents[manifest_path]
@@ -1072,7 +1125,7 @@ class Skipfails(object):
             elif not os.path.exists(manifest_path):
                 self.error(f"manifest does not exist: {manifest_path}")
             else:
-                manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+                manifest_str = open(manifest_path, encoding="utf-8").read()
                 if status == PASS:
                     self.info(f"Unexpected status: {status}")
                 if (
@@ -1097,31 +1150,35 @@ class Skipfails(object):
         if additional_comment:
             comment += "\n" + additional_comment
         if len(manifest_str) > 0:
-            fp = io.open(manifest_path, "w", encoding="utf-8", newline="\n")
+            fp = open(manifest_path, "w", encoding="utf-8", newline="\n")
             fp.write(manifest_str)
             fp.close()
             self.info(f'Edited ["{filename}"] in manifest: "{manifest}"')
             if kind != Kind.LIST:
                 self.info(f'added skip-if condition: "{skip_if}" # {bug_reference}')
-            if self.dry_run:
-                self.info(f"Dry-run NOT adding comment to Bug {bugid}:\n{comment}")
-                self.info(
-                    f'Dry-run NOT editing ["{filename}"] in manifest: "{manifest}"'
-                )
-                self.info(f'would add skip-if condition: "{skip_if}" # {bug_reference}')
-                if task_id is not None and task_id not in attachments:
-                    self.info("would add compressed log for this task")
-                return
-            elif self.bugzilla is None:
-                self.warning(f"NOT adding comment to Bug {bugid}:\n{comment}")
-            else:
-                self.add_bug_comment(bugid, comment, meta_bug_id)
-                self.info(f"Added comment to Bug {bugid}:\n{comment}")
-                if meta_bug_id is not None:
-                    self.info(f"  Bug {bugid} blocks meta Bug: {meta_bug_id}")
-                if task_id is not None and task_id not in attachments:
-                    self.add_attachment_log_for_task(bugid, task_id)
-                    self.info("Added compressed log for this task")
+
+            if bug_id is None:
+                if self.dry_run:
+                    self.info(f"Dry-run NOT adding comment to Bug {bugid}:\n{comment}")
+                    self.info(
+                        f'Dry-run NOT editing ["{filename}"] in manifest: "{manifest}"'
+                    )
+                    self.info(
+                        f'would add skip-if condition: "{skip_if}" # {bug_reference}'
+                    )
+                    if task_id is not None and task_id not in attachments:
+                        self.info("would add compressed log for this task")
+                    return
+                elif self.bugzilla is None:
+                    self.warning(f"NOT adding comment to Bug {bugid}:\n{comment}")
+                else:
+                    self.add_bug_comment(bugid, comment, meta_bug_id)
+                    self.info(f"Added comment to Bug {bugid}:\n{comment}")
+                    if meta_bug_id is not None:
+                        self.info(f"  Bug {bugid} blocks meta Bug: {meta_bug_id}")
+                    if task_id is not None and task_id not in attachments:
+                        self.add_attachment_log_for_task(bugid, task_id)
+                        self.info("Added compressed log for this task")
         else:
             self.error(f'Error editing ["{filename}"] in manifest: "{manifest}"')
 
@@ -1129,9 +1186,9 @@ class Skipfails(object):
         """Get mozinfo for each test variants"""
 
         if len(self.variants) == 0:
-            variants_file = "taskcluster/kinds/test/variants.yml"
+            variants_file = "taskcluster/test_configs/variants.yml"
             variants_path = self.full_path(variants_file)
-            fp = io.open(variants_path, "r", encoding="utf-8")
+            fp = open(variants_path, encoding="utf-8")
             raw_variants = load(fp, Loader=Loader)
             fp.close()
             for k, v in raw_variants.items():
@@ -1156,99 +1213,28 @@ class Skipfails(object):
             self.tasks[task_id] = task
         return task
 
-    def get_pretty_os_name(self, os: str):
-        pretty = os
-        if pretty == "windows":
-            pretty = "win"
-        elif pretty == "macosx":
-            pretty = "mac"
-        return pretty
-
-    def get_pretty_os_version(self, os_version: str):
-        # Ubuntu/macos version numbers
-        if len(os_version) == 4:
-            return os_version[0:2] + "." + os_version[2:4]
-        return os_version
-
-    def get_pretty_arch(self, arch: str):
-        if arch == "x86" or arch.find("32") >= 0:
-            bits = "32"
-            arch = "x86"
-        else:
-            bits = "64"
-            if arch not in ("aarch64", "ppc", "arm7"):
-                arch = "x86_64"
-        return (arch, bits)
-
     def get_extra(self, task_id):
         """Calculate extra for task task_id"""
 
         if task_id in self.extras:  # if cached
-            extra = self.extras[task_id]
+            platform_info = self.extras[task_id]
         else:
             self.get_variants()
             task = self.get_task_details(task_id) or {}
-            arch = None
-            bits = None
-            build = None
-            build_types = []
-            display = None
-            os = None
-            os_version = None
-            runtimes = []
             test_setting = task.get("extra", {}).get("test-setting", {})
             platform = test_setting.get("platform", {})
             platform_os = platform.get("os", {})
-            opt = False
-            debug = False
-            if "name" in platform_os:
-                os = self.get_pretty_os_name(platform_os["name"])
-            if "version" in platform_os:
-                os_version = self.get_pretty_os_version(
-                    self.new_version or platform_os["version"]
-                )
-            if "build" in platform_os:
-                build = platform_os["build"]
-            if "arch" in platform:
-                arch, bits = self.get_pretty_arch(platform["arch"])
-            if "display" in platform:
-                display = platform["display"]
-            if "runtime" in test_setting:
-                for k in test_setting["runtime"]:
-                    if k == "no-fission" and test_setting["runtime"][k]:
-                        runtimes.append("no-fission")
-                    elif k in self.variants:  # draw-snapshot -> snapshot
-                        runtimes.append(self.variants[k])  # adds mozinfo
-            if "build" in test_setting:
-                tbuild = test_setting["build"]
-                for k in tbuild:
-                    if k == "type":
-                        if tbuild[k] == "opt":
-                            opt = True
-                        elif tbuild[k] == "debug":
-                            debug = True
-                        build_types.append(tbuild[k])
-                    else:
-                        build_types.append(k)
-            unknown = None
-            extra = {
-                "arch": arch or unknown,
-                "bits": bits or unknown,
-                "build": build or unknown,
-                "build_types": build_types,
-                "debug": debug,
-                "display": display or unknown,
-                "opt": opt,
-                "os": os or unknown,
-                "os_version": os_version or unknown,
-                "runtimes": runtimes,
-            }
-        self.extras[task_id] = extra
-        return extra
+            if self.new_version:
+                platform_os["version"] = self.new_version
+            if not test_setting:
+                return None
+            platform_info = PlatformInfo(test_setting)
+        self.extras[task_id] = platform_info
+        return platform_info
 
     def get_opt_for_task(self, task_id):
         extra = self.get_extra(task_id)
-        return extra["opt"]
+        return extra.opt
 
     def _fetch_platform_permutations(self):
         self.info("Fetching platform permutations...")
@@ -1268,12 +1254,12 @@ class Skipfails(object):
         )
 
         # Typing from findTask is wrong, so we need to convert to Any
-        result: Optional[Dict[str, Any]] = index.findTask(route)
+        result: Optional[dict[str, Any]] = index.findTask(route)
         if result is not None:
             task_id: str = result["taskId"]
             result = queue.listLatestArtifacts(task_id)
             if result is not None and task_id is not None:
-                artifact_list: list[Dict[Literal["name"], str]] = result["artifacts"]
+                artifact_list: list[dict[Literal["name"], str]] = result["artifacts"]
                 for artifact in artifact_list:
                     artifact_name = artifact["name"]
                     if artifact_name.endswith("test-info-testrun-matrix.json"):
@@ -1288,13 +1274,13 @@ class Skipfails(object):
         else:
             self.info("Failed fetching platform permutations...")
 
-    def _get_list_skip_if(self, extra):
+    def _get_list_skip_if(self, platform_info: PlatformInfo):
         aa = "&&"
         nn = "!"
 
-        os = extra.get("os")
-        build_types = extra.get("build_types", [])
-        runtimes = extra.get("runtimes", [])
+        os = platform_info.os
+        build_type = platform_info.build_type
+        runtimes = platform_info.test_variant
 
         skip_if = None
         if os == "linux":
@@ -1307,17 +1293,17 @@ class Skipfails(object):
             skip_if = "Android"
         else:
             self.error(f"cannot calculate skip-if for unknown OS: '{os}'")
-        os = extra.get("os")
         if skip_if is not None:
-            debug = "debug" in build_types
-            ccov = "ccov" in build_types
-            asan = "asan" in build_types
-            tsan = "tsan" in build_types
-            optimized = (not debug) and (not ccov) and (not asan) and (not tsan)
+            ccov = "ccov" in build_type
+            asan = "asan" in build_type
+            tsan = "tsan" in build_type
+            optimized = (
+                (not platform_info.debug) and (not ccov) and (not asan) and (not tsan)
+            )
             skip_if += aa
             if optimized:
                 skip_if += "optimized"
-            elif debug:
+            elif platform_info.debug:
                 skip_if += "isDebugBuild"
             elif ccov:
                 skip_if += "isCoverageBuild"
@@ -1330,12 +1316,13 @@ class Skipfails(object):
             fission = "no-fission" not in runtimes
             snapshot = "snapshot" in runtimes
             swgl = "swgl" in runtimes
+            nogpu = "nogpu" in runtimes
             if not self.implicit_vars and fission:
                 skip_if += aa + "fission"
             elif not fission:  # implicit default: fission
                 skip_if += aa + nn + "fission"
-            if extra.get("bits") is not None:
-                if extra["bits"] == "32":
+            if platform_info.bits is not None:
+                if platform_info.bits == "32":
                     skip_if += aa + nn + "is64Bit"  # override implicit is64Bit
                 elif not self.implicit_vars and os == "winWidget":
                     skip_if += aa + "is64Bit"
@@ -1343,6 +1330,12 @@ class Skipfails(object):
                 skip_if += aa + nn + "swgl"
             elif swgl:  # implicit default: !swgl
                 skip_if += aa + "swgl"
+
+            if not self.implicit_vars and not nogpu:
+                skip_if += aa + nn + "nogpu"
+            elif nogpu:  # implicit default: !swgl
+                skip_if += aa + "nogpu"
+
             if os == "gtkWidget":
                 if not self.implicit_vars and not snapshot:
                     skip_if += aa + nn + "useDrawSnapshot"
@@ -1351,9 +1344,19 @@ class Skipfails(object):
         return skip_if
 
     def task_to_skip_if(
-        self, manifest: str, task_id: str, kind: str, file_path: str
-    ) -> str:
+        self,
+        manifest: str,
+        task: Union[str, PlatformInfo],
+        kind: str,
+        file_path: str,
+        high_freq: bool,
+    ) -> Optional[str]:
         """Calculate the skip-if condition for failing task task_id"""
+        if isinstance(task, str):
+            self.info(f"Fetching task data for {task}")
+            extra = self.get_extra(task)
+        else:
+            extra = task
 
         if kind == Kind.WPT:
             qq = '"'
@@ -1362,29 +1365,25 @@ class Skipfails(object):
             qq = "'"
             aa = " && "
         eq = " == "
-        extra = self.get_extra(task_id)
         skip_if = None
-        os = extra.get("os")
-        os_version = extra.get("os_version")
+        os = extra.os
+        os_version = extra.os_version
         if os is not None:
             if kind == Kind.LIST:
                 skip_if = self._get_list_skip_if(extra)
-            elif (
-                os_version is not None
-                and extra.get("build") is not None
-                and os == "win"
-                and os_version == "11"
-                and extra["build"] == "2009"
-            ):
-                skip_if = "win11_2009"  # mozinfo.py:137
-                os_version = "11.2009"
             elif os_version is not None:
                 skip_if = "os" + eq + qq + os + qq
-                skip_if += aa + "os_version" + eq + qq + os_version + qq
+                if os == "android":
+                    skip_if += aa + "android_version" + eq + qq + os_version + qq
+                else:
+                    skip_if += aa + "os_version" + eq + qq + os_version + qq
 
-        processor = extra.get("arch")
+        processor = extra.arch
         if skip_if is not None and kind != Kind.LIST:
-            if processor is not None:
+            # Rosetta specific hack for macos 11.20
+            if extra.os == "mac" and processor == "aarch64":
+                skip_if += aa + "arch" + eq + qq + processor + qq
+            elif processor is not None:
                 skip_if += aa + "processor" + eq + qq + processor + qq
 
             failure_key = os + os_version + processor + manifest + file_path
@@ -1397,19 +1396,26 @@ class Skipfails(object):
                     .get(os_version, {})
                     .get(processor, None)
                 )
-                # Pushes to try made with --full may schedule tests not handled here. We ignore those
-                if permutations is not None:
-                    self.failed_platforms[failure_key] = FailedPlatform(
-                        self.platform_permutations[manifest][os][os_version][processor]
-                    )
 
-            build_types = extra.get("build_types", [])
-            failed_platform = self.failed_platforms.get(failure_key, None)
-            if failed_platform is not None:
-                test_variants = extra.get("runtimes", [])
-                skip_if += failed_platform.get_skip_string(
-                    aa, build_types, test_variants
+                self.failed_platforms[failure_key] = FailedPlatform(
+                    permutations, high_freq
                 )
+
+            build_types = extra.build_type
+            skip_cond = self.failed_platforms[failure_key].get_skip_string(
+                aa, build_types, extra.test_variant
+            )
+            if skip_cond is not None:
+                if kind == Kind.WPT:
+                    # ensure ! -> 'not', primarily fission and e10s
+                    skip_cond = skip_cond.replace("!", "not ")
+                skip_if += skip_cond
+            else:
+                skip_if = None
+        elif skip_if is None:
+            raise Exception(
+                f"Unable to calculate skip-if condition from manifest={manifest} and file={file_path}"
+            )
         return skip_if
 
     def get_file_info(self, path, product="Testing", component="General"):
@@ -1444,7 +1450,7 @@ class Skipfails(object):
             filename = path[i + 1 :]
         return filename
 
-    def get_push_id(self, revision, repo):
+    def get_push_id(self, revision: str, repo: str):
         """Return the push_id for revision and repo (or None)"""
 
         self.vinfo(f"Retrieving push_id for {repo} revision: {revision} ...")
@@ -1536,7 +1542,7 @@ class Skipfails(object):
     def read_json(self, filename):
         """read data as JSON from filename"""
 
-        fp = io.open(filename, "r", encoding="utf-8")
+        fp = open(filename, encoding="utf-8")
         data = json.load(fp)
         fp.close()
         return data
@@ -1551,7 +1557,10 @@ class Skipfails(object):
         tasks = [Mock(task, MOCK_TASK_DEFAULTS, MOCK_TASK_INITS) for task in tasks]
         for task in tasks:
             if len(task.extra) > 0:  # pre-warm cache for extra information
-                self.extras[task.id] = task.extra
+                platform_info = PlatformInfo()
+                extra: Any = task.extra
+                platform_info.from_dict(extra)
+                self.extras[task.id] = platform_info
         return tasks
 
     def read_failures(self, filename):
@@ -1575,7 +1584,7 @@ class Skipfails(object):
 
     def write_json(self, filename, data):
         """saves data as JSON to filename"""
-        fp = io.open(filename, "w", encoding="utf-8")
+        fp = open(filename, "w", encoding="utf-8")
         json.dump(data, fp, indent=2, sort_keys=True)
         fp.close()
 
@@ -1585,13 +1594,18 @@ class Skipfails(object):
         for task in tasks:
             if not isinstance(task, TestTask):
                 continue
+
+            extras = self.get_extra(task.id)
+            if not extras:
+                continue
+
             jtask = {}
             jtask["id"] = task.id
             jtask["label"] = task.label
             jtask["duration"] = task.duration
             jtask["result"] = task.result
             jtask["state"] = task.state
-            jtask["extra"] = self.get_extra(task.id)
+            jtask["extra"] = extras.to_dict()
             jtags = {}
             for k, v in task.tags.items():
                 if k == "createdForUser":
@@ -1609,14 +1623,19 @@ class Skipfails(object):
             if self.failure_types is not None and task.id in self.failure_types:
                 failure_types = self.failure_types[task.id]  # use cache
             else:
-                failure_types = task.failure_types
+                try:
+                    failure_types = task.failure_types
+                except requests.exceptions.HTTPError:
+                    continue
+                except TaskclusterRestFailure:
+                    continue
             for k in failure_types:
                 jft[k] = [[f[0], f[1].value] for f in task.failure_types[k]]
             jtask["failure_types"] = jft
             jtasks.append(jtask)
         self.write_json(save_tasks, jtasks)
 
-    def label_to_platform_testname(self, label):
+    def label_to_platform_testname(self, label: str):
         """convert from label to platform, testname for mach command line"""
         platform = None
         testname = None
@@ -1667,25 +1686,6 @@ class Skipfails(object):
             except Fault:
                 pass  # Fault expected: Failed to fetch key 9372091 from network storage: The specified key does not exist.
 
-    def get_wpt_path_meta(self, shortpath: str):
-        if shortpath.startswith(WPT0):
-            path = shortpath
-            meta = shortpath.replace(WPT0, WPT_META0, 1)
-        elif shortpath.startswith(WPT1):
-            path = shortpath
-            meta = shortpath.replace(WPT1, WPT_META1, 1)
-        elif shortpath.startswith(WPT2):
-            path = shortpath
-            meta = shortpath.replace(WPT2, WPT_META2, 1)
-        elif shortpath.startswith(WPT_MOZILLA):
-            shortpath = shortpath[len(WPT_MOZILLA) :]
-            path = WPT2 + shortpath
-            meta = WPT_META2 + shortpath
-        else:
-            path = WPT1 + shortpath
-            meta = WPT_META1 + shortpath
-        return (path, meta)
-
     def wpt_paths(
         self, shortpath: str
     ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
@@ -1697,35 +1697,8 @@ class Skipfails(object):
         query is the test file query paramters (or None)
         anyjs is the html test file as reported by mozci (or None)
         """
-        query: Optional[str] = None
-        anyjs: Optional[str] = None
-        i = shortpath.find("?")
-        if i > 0:
-            query = shortpath[i:]
-            shortpath = shortpath[0:i]
-        path, manifest = self.get_wpt_path_meta(shortpath)
-        failure_type = not self.isdir(path)
-        if failure_type:
-            i = path.find(".any.")
-            if i > 0:
-                anyjs = path  # orig path
-                manifest = manifest.replace(path[i:], ".any.js")
-                path = path[0:i] + ".any.js"
-            else:
-                i = path.find(".window.")
-                if i > 0:
-                    anyjs = path  # orig path
-                    manifest = manifest.replace(path[i:], ".window.js")
-                    path = path[0:i] + ".window.js"
-                else:
-                    i = path.find(".worker.")
-                    if i > 0:
-                        anyjs = path  # orig path
-                        manifest = manifest.replace(path[i:], ".worker.js")
-                        path = path[0:i] + ".worker.js"
-            manifest += ".ini"
-        manifest_classic = ""
-        if manifest.startswith(WPT_META0):
+        path, manifest, query, anyjs = parse_wpt_path(shortpath, self.isdir)
+        if manifest and manifest.startswith(WPT_META0):
             manifest_classic = manifest.replace(WPT_META0, WPT_META0_CLASSIC, 1)
             if self.exists(manifest_classic):
                 if self.exists(manifest):
@@ -1737,7 +1710,10 @@ class Skipfails(object):
                         f"Using the classic {manifest_classic} manifest as the metadata manifest {manifest} does not exist"
                     )
                     manifest = manifest_classic
-        if not self.exists(path):
+
+        self.vinfo(f"wpt_paths::{path},{manifest}")
+
+        if path and not self.exists(path):
             return (None, None, None, None)
         return (path, manifest, query, anyjs)
 
@@ -1771,7 +1747,7 @@ class Skipfails(object):
                     n += 2
                     anyjs[section] = True
                 section = line[1:-1]
-                if section in anyjs and not anyjs[section]:
+                if section and anyjs and section in anyjs and not anyjs[section]:
                     disabled_key = False
                 else:
                     section = None  # ignore section we are not interested in
@@ -1818,18 +1794,19 @@ class Skipfails(object):
             i += 2
             n += 2
             anyjs[section] = True
-        for section in anyjs:
-            if not anyjs[section]:
-                if i > 0 and i - 1 < n and lines[i - 1] != "":
-                    lines.append("")  # blank line before condition
-                    i += 1
-                    n += 1
-                lines.append("[" + section + "]")
-                lines.append(disabled)
-                lines.append(condition)
-                lines.append("")  # blank line after condition
-                i += 4
-                n += 4
+        if anyjs:
+            for section in anyjs:
+                if not anyjs[section]:
+                    if i > 0 and i - 1 < n and lines[i - 1] != "":
+                        lines.append("")  # blank line before condition
+                        i += 1
+                        n += 1
+                    lines.append("[" + section + "]")
+                    lines.append(disabled)
+                    lines.append(condition)
+                    lines.append("")  # blank line after condition
+                    i += 4
+                    n += 4
         manifest_str = "\n".join(lines) + "\n"
         return manifest_str, additional_comment
 
@@ -1875,9 +1852,11 @@ class Skipfails(object):
         - status (PASS or FAIL)
         as cached from reftest_errorsummary.log for a task
         """
-
         manifest_obj = self.error_summary.get(manifest, {})
-        allmods_obj = manifest_obj.get(allmods, {})
+        # allmods_obj: manifest_test_name: {test: allmods, error: ...}
+        allmods_obj = manifest_obj[
+            [am for am in manifest_obj if manifest_obj[am]["test"].endswith(allmods)][0]
+        ]
         lineno = allmods_obj.get(LINENO, 0)
         runs_obj = allmods_obj.get(RUNS, {})
         task_obj = runs_obj.get(task_id, {})
@@ -1900,7 +1879,7 @@ class Skipfails(object):
             else:
                 mods.append(modifiers[i])
         m = len(mods)
-        manifest_str = io.open(manifest, "r", encoding="utf-8").read()
+        manifest_str = open(manifest, encoding="utf-8").read()
         lines = manifest_str.splitlines()
         defaults = []
         found = False

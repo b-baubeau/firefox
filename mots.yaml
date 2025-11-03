@@ -8,7 +8,7 @@
 # documentation and how to modify this file.
 repo: mozilla-central
 created_at: '2021-10-14T12:50:40.073465'
-updated_at: '2024-12-13T13:27:25.205577+00:00'
+updated_at: '2025-09-11T08:39:34.268334+00:00'
 export:
   path: ./docs/mots/index.rst
   format: rst
@@ -50,6 +50,10 @@ people:
     bmo_id: 693303
     name: Alex Hochheiden
     nick: ahochheiden
+  - &aleiserson
+    bmo_id: 713407
+    name: Andy Leiserson
+    nick: aleiserson
   - &allstarschh
     bmo_id: 434670
     name: Yoshi Cheng-Hao Huang
@@ -121,8 +125,7 @@ people:
     bmo_id: 683100
     name: Ben Dean-Kawamura
     nick: bdk
-  - &benbangert
-    bmo_id: 424312
+  - bmo_id: 424312
     name: Ben Bangert
     nick: benbangert
   - &beth
@@ -611,10 +614,18 @@ people:
     bmo_id: 701257
     name: James Teow
     nick: jteow
+  - &jthomas
+    bmo_id: 421957
+    name: Jason Thomas
+    nick: jthomas
   - &jules
     bmo_id: 699161
     name: Jules Simplicio
     nick: jules
+  - &Julian
+    bmo_id: 656418
+    name: Julian Gaibler
+    nick: Julian
   - &jwatt
     bmo_id: 32767
     name: Jonathan Watt
@@ -830,6 +841,10 @@ people:
     bmo_id: 534482
     name: Nika Layzell
     nick: nika
+  - &nikkis
+    bmo_id: 725309
+    name: Nikki Sharpley
+    nick: nikkis
   - &niklas
     bmo_id: 690738
     name: Niklas Baumgardner
@@ -886,10 +901,6 @@ people:
     bmo_id: 697076
     name: Perry McManis
     nick: perry.mcmanis
-  - &peterv
-    bmo_id: 24295
-    name: Peter Van der Beken
-    nick: peterv
   - &prathiksha
     bmo_id: 580428
     name: ''
@@ -898,6 +909,10 @@ people:
     bmo_id: 5630
     name: ''
     nick: rbs
+  - &relud
+    bmo_id: 444787
+    name: Daniel Thorn
+    nick: relud
   - &rhunt
     bmo_id: 573202
     name: Ryan Hunt
@@ -970,6 +985,10 @@ people:
     bmo_id: 430165
     name: Sam Foster
     nick: sfoster
+  - &sfriedberger
+    bmo_id: 704251
+    name: Simon Friedberger
+    nick: sfriedberger
   - &shravanrn
     bmo_id: 639827
     name: Shravan Narayan
@@ -1009,6 +1028,10 @@ people:
   - bmo_id: 468136
     name: Dan Gohman
     nick: sunfish
+  - &sunil
+    bmo_id: 711499
+    name: Sunil Mayya
+    nick: sunil
   - &Sylvestre
     bmo_id: 495955
     name: Sylvestre Ledru
@@ -1088,10 +1111,6 @@ people:
     bmo_id: 415378
     name: Valentin Gosu
     nick: valentin
-  - &wchen
-    bmo_id: 414438
-    name: William Chen
-    nick: wchen
   - &whimboo
     bmo_id: 76551
     name: Henrik Skupin
@@ -1139,13 +1158,14 @@ modules:
       - README.txt
     meta:
       owners_emeritus:
+        - Ben Bangert
         - Brendan Eich
         - Kate Hudson
     owners:
       - *bholley
       - *overholt
+      - *jthomas
       - *mossop
-      - *benbangert
       - *nalexander
       - *nika
     peers: []
@@ -1181,6 +1201,7 @@ modules:
     peers:
       - *kaya
     meta:
+      review_group: android-reviewers
   - machine_name: code_coverage
     name: Code Coverage
     description: Tools for code coverage instrumentation, and coverage data parsing
@@ -1239,7 +1260,7 @@ modules:
     meta:
       group: dev-platform
       components:
-        - Core::DOM::Animation
+        - 'Core::DOM: Animation'
         - Core::CSS Transitions and Animations
       peers_emeritus:
         - Matt Woodrow
@@ -1265,12 +1286,14 @@ modules:
       group: dev-platform
       components:
         - 'Core::Privacy: Anti-Tracking'
+      review_group: anti-tracking
     owners:
       - *timhuang
     peers:
       - *bvandersloot
       - *dimi
       - *emz
+      - *tjr
     machine_name: core_antitracking
 
   - name: 'Core: APZ (Graphics submodule)'
@@ -1380,6 +1403,7 @@ modules:
             - Brian Stack
             - Gregory Szorc
             - Justin Wood
+          review_group: taskgraph-reviewers
         owners:
           - *ahal
         peers:
@@ -1430,6 +1454,7 @@ modules:
       - *dveditz
       - *freddy
       - *tschuster
+      - *sfriedberger
     machine_name: core_content_security
 
   - name: 'Core: Cookies'
@@ -1439,7 +1464,6 @@ modules:
     meta:
       owners_emeritus:
         - Monica Chew
-        - Andrea Marchesini
       peers_emeritus:
         - Josh Matthews
         - Mike Connor
@@ -1448,17 +1472,20 @@ modules:
         - Shawn Wilsher
         - Ehsan Akhgari
         - Honza Bambas
+        - Emma Zühlcke
+        - Tom Schuster
       group: dev-platform
       components:
         - 'Core::Networking: Cookies'
+      review_group: cookies
     owners:
       - *dveditz
       - *timhuang
       - *valentin
+      - *baku
     peers:
       - *edgul
-      - *emz
-      - *tschuster
+      - *bvandersloot
     machine_name: core_cookies
 
   - name: 'Core: Crash reporting'
@@ -1543,13 +1570,13 @@ modules:
     meta:
       peers_emeritus:
         - David Baron
+        - Peter Van der Beken
       group: dev-platform
       components:
         - Core::Cycle Collector
     owners:
       - *mccr8
     peers:
-      - *peterv
       - *smaug
     machine_name: core_cycle_collector
 
@@ -1585,6 +1612,7 @@ modules:
         - Justin Lebar
         - Samael Wang
         - Kyle Machulis
+        - Peter Van der Beken
       group: dev-platform
       components:
         - 'Core::DOM: Navigation'
@@ -1592,7 +1620,6 @@ modules:
       - *smaug
       - *nika
     peers:
-      - *peterv
       - *farre
     machine_name: core_docshell
 
@@ -1604,6 +1631,7 @@ modules:
     meta:
       owners_emeritus:
         - Johnny Stenback
+        - Peter Van der Beken
       peers_emeritus:
         - Justin Lebar
         - Jonas Sicking
@@ -1616,20 +1644,21 @@ modules:
         - Kyle Machulis
         - Boris Zbarsky
         - Ehsan Akhgari
-      group: dev-tech-dom
+        - Axel Hecht
+        - Eric Rahm
       url: http://developer.mozilla.org/en/docs/DOM
       components:
         - Core::DOM
         - 'Core::DOM: Core & HTML'
+        - Core::XSLT
       review_group: dom-core
     owners:
-      - *peterv
+      - *mccr8
     peers:
       - *smaug
       - *hsivonen
       - *bholley
       - *baku
-      - *mccr8
       - *nika
       - *farre
       - *emilio
@@ -1684,7 +1713,7 @@ modules:
       group: dev-platform
       url: :ref:`Editor`
       components:
-        - Core::Editor
+        - 'Core::DOM: Editor'
     owners:
       - *masayuki
     peers:
@@ -1780,6 +1809,7 @@ modules:
       url: https://wiki.mozilla.org/Mobile/GeckoView
       components:
         - GeckoView::General
+      review_group: geckoview-reviewers
     owners:
       - *owlish
     peers:
@@ -1838,6 +1868,7 @@ modules:
         - 'Core::Graphics: Color Management'
         - 'Core::Graphics: Canvas2D'
         - 'Core::Graphics: CanvasWebGL'
+      review_group: gfx-reviewers
     owners:
       - *jrmuizel
     peers:
@@ -1876,11 +1907,11 @@ modules:
       group: dev-platform
       url: http://about.validator.nu/
       components:
-        - 'Core::HTML: Parser'
+        - 'Core::DOM: HTML Parser'
+      peers_emeritus:
+        - William Chen
     owners:
       - *hsivonen
-    peers:
-      - *wchen
     machine_name: core_html_parser
 
   - name: 'Core: I18N Library'
@@ -1984,7 +2015,9 @@ modules:
   - name: 'Core: JavaScript'
     description: JavaScript engine (SpiderMonkey)
     includes:
-      - js/src/**/*
+      - js/**/*
+    excludes:
+      - js/xpconnect/**/*
     meta:
       owners_emeritus:
         - Brendan Eich
@@ -1994,6 +2027,7 @@ modules:
       peers_emeritus:
         - Andreas Gal
         - Ashley Hauck
+        - Benjamin Bouvier
         - Bill McCloskey
         - Blake Kaplan
         - Brian Hackett
@@ -2009,16 +2043,19 @@ modules:
         - Nicholas Nethercote
         - Nick Fitzgerald
         - Niko Matsakis
+        - Sean Stangl
         - Shu-yu Guo
         - Till Schneidereit
       url: https://spidermonkey.dev/
       components:
         - Core::JavaScript Engine
+        - 'Core::JavaScript Engine: JIT'
         - 'Core::JavaScript: GC'
         - 'Core::JavaScript: Internationalization API'
         - 'Core::JavaScript: Standard Library'
         - 'Core::JavaScript: WebAssembly'
         - Core::js-ctypes
+      review_group: spidermonkey-reviewers
     owners:
       - *jandem
     peers:
@@ -2040,35 +2077,6 @@ modules:
       - *yulia
       - *yury
     machine_name: core_javascript
-
-  - name: 'Core: JavaScript JIT'
-    description: JavaScript engine's JIT compilers (IonMonkey, Baseline)
-    includes:
-      - js/src/jit/**/*
-    meta:
-      peers_emeritus:
-        - Benjamin Bouvier
-        - Brian Hackett
-        - Caroline Cullen
-        - David Anderson
-        - Hannes Verschore
-        - Kannan Vijayan
-        - Luke Wagner
-        - Shu-yu Guo
-        - Sean Stangl
-      url: https://spidermonkey.dev/
-      components:
-        - 'Core::JavaScript Engine: JIT'
-    owners:
-      - *jandem
-    peers:
-      - *anba
-      - *tcampbell
-      - *mgaudet
-      - *iain
-      - *nbp
-      - *evilpie
-    machine_name: core_javascript_jit
 
   - name: 'Core: Layout Engine'
     description: rendering tree construction, layout (reflow), etc.
@@ -2108,6 +2116,7 @@ modules:
         - 'Core::Layout: Text and Fonts'
         - Core::Print Preview
         - 'Core::Printing: Output'
+      review_group: layout-reviewers
     owners:
       - *dholbert
     peers:
@@ -2127,6 +2136,7 @@ modules:
       peers_emeritus:
         - Johnny Stenback
         - David Baron
+        - Peter Van der Beken
       owners_emeritus:
         - Blake Kaplan
       url: http://www.mozilla.org/newlayout/doc/parser.html
@@ -2134,7 +2144,6 @@ modules:
         - 'Core::HTML: Parser'
     owners: []
     peers:
-      - *peterv
       - *rbs
     machine_name: core_legacy_html_parser
 
@@ -2160,6 +2169,20 @@ modules:
       - *jesup
     machine_name: core_libjar
 
+  - machine_name: core_localstorage_sessionstorage
+    name: localStorage & sessionStorage
+    description: Implementation of localStorage & sessionStorage exposed only on window
+      objects as “localStorage” and “sessionStorage”.
+    includes:
+      - dom/localstorage/**/*
+      - dom/storage/**/*
+    excludes: []
+    owners:
+      - *janv
+    peers:
+      - *asuth
+      - *farre
+    meta:
   - machine_name: core_machine_learning
     name: 'Core: Machine Learning'
     description: AI services and local inference
@@ -2170,6 +2193,7 @@ modules:
     meta:
       components:
         - Core::Machine Learning
+      review_group: firefox-ai-ml-reviewers
     owners:
       - *Mardak
       - *tarek
@@ -2220,6 +2244,7 @@ modules:
       group: dev-media
       components:
         - Core::Audio/Video
+      review_group: media-playback-reviewers
     peers:
       - *kinetik
       - *jhlin
@@ -2385,11 +2410,13 @@ modules:
         - 'Core::Networking: Proxy'
         - 'Core::Networking: Websockets'
         - 'Core::DOM: Networking'
+      review_group: necko-reviewers
     owners:
       - *valentin
     peers:
       - *kershaw
       - *jesup
+      - *sunil
     machine_name: core_necko
 
   - name: 'Core: NodeJS usage, tools, and style'
@@ -2606,6 +2633,20 @@ modules:
     peers: []
     machine_name: core_push_subscriptions
 
+  - machine_name: core_quota_manager
+    name: 'Core: Quota Manager'
+    description: Centralized quota tracked storage management and implementation of
+      StorageManager.
+    includes:
+      - dom/quota/**/*
+      - dom/simpledb/**/*
+    excludes: []
+    owners:
+      - *janv
+    peers:
+      - *asuth
+      - *jstutte
+    meta:
   - name: 'Core: Sandboxing (Linux)'
     description: Sandboxing for the Linux platform
     includes:
@@ -2678,6 +2719,7 @@ modules:
         - JSS
         - Core::Security
         - 'Core::Security: S/MIME'
+      review_group: nss-reviewers
     owners:
       - *beurdouche
       - *rrelyea
@@ -2743,6 +2785,7 @@ modules:
       group: dev-platform
       components:
         - Core::Rewriting & Analysis
+      review_group: static-analysis-reviewers
     owners:
       - *andi
     peers:
@@ -2806,6 +2849,7 @@ modules:
       components:
         - Core::CSS Parsing and Computation
         - 'Core::DOM: CSS Object Model'
+      review_group: firefox-style-system-reviewers
     owners:
       - *emilio
     peers:
@@ -2821,12 +2865,14 @@ modules:
     description: Policy management for third-party Rust dependencies
     includes:
       - supply-chain/**/*
+      - .cargo/audit.toml
     meta:
       peers_emeritus:
         - Aria Beingessner
       group: dev-platform
       components:
         - Firefox Build System::General
+      review_group: supply-chain-reviewers
     owners:
       - *bholley
     peers:
@@ -2847,6 +2893,7 @@ modules:
         - Core::SVG
       peers_emeritus:
         - Robert O'Callahan
+      review_group: firefox-svg-reviewers
     owners:
       - *jwatt
     peers:
@@ -2861,7 +2908,7 @@ modules:
       - netwerk/protocol/http/**/*
     meta:
       group: dev-platform
-      url: https://developer.mozilla.org/docs/Web/HTTP/Headers/User-Agent/Firefox
+      url: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/User-Agent/Firefox
       components:
         - 'Core::Networking: HTTP'
     owners:
@@ -2951,6 +2998,7 @@ modules:
       group: dev-platform
       url: https://developer.mozilla.org/docs/Web/API/Web_Workers_API/Using_web_workers
       components:
+        - 'Core::DOM: Service Workers'
         - 'Core::DOM: Workers'
       review_group: dom-worker-reviewers
     owners:
@@ -2968,9 +3016,7 @@ modules:
       - dom/webgpu/**/*
       - gfx/wgpu_bindings/**/*
       - third_party/rust/naga/**/*
-      - third_party/rust/wgpu-core/**/*
-      - third_party/rust/wgpu-hal/**/*
-      - third_party/rust/wgpu-types/**/*
+      - third_party/rust/wgpu-*/**/*
       - testing/web-platform/tests/webgpu/**/*
       - testing/web-platform/meta/webgpu/**/*
       - testing/web-platform/mozilla/tests/webgpu/**/*
@@ -2992,6 +3038,7 @@ modules:
       - *jgilbert
       - *nical
       - *teoxoy
+      - *aleiserson
     machine_name: core_webgpu_graphics_submodule
 
   - name: 'Core: WebRTC'
@@ -3157,6 +3204,7 @@ modules:
       group: dev-platform
       components:
         - 'Core::Widget: Cocoa'
+      review_group: mac-reviewers
     owners:
       - *spohl
     peers:
@@ -3201,6 +3249,8 @@ modules:
       - dom/xml/**/*
       - parser/expat/**/*
     meta:
+      owners_emeritus:
+        - Peter Van der Beken
       peers_emeritus:
         - Jonas Sicking
         - Johnny Stenback
@@ -3210,7 +3260,8 @@ modules:
       components:
         - Core::XML
     owners:
-      - *peterv
+      - *hsivonen
+      - *mccr8
     peers: []
     machine_name: core_xml
 
@@ -3232,6 +3283,8 @@ modules:
   - name: 'Core: XPCOM'
     description: The cross-platform object model and core data structures.
     includes:
+      - dom/chrome-webidl/IOUtils.webidl
+      - dom/chrome-webidl/PathUtils.webidl
       - startupcache/**/*
       - xpcom/**/*
       - xpcom/base/**/*
@@ -3240,6 +3293,8 @@ modules:
       - xpcom/docs/**/*
       - xpcom/ds/**/*
       - xpcom/glue/**/*
+      - xpcom/io/**/*
+      - xpcom/ioutils/**/*
       - xpcom/reflect/**/*
       - xpcom/rust/**/*
       - xpcom/system/**/*
@@ -3258,6 +3313,7 @@ modules:
       url: :ref:`XPCOM`
       components:
         - Core::XPCOM
+        - Toolkit::IOUtils and PathUtils
       review_group: xpcom-reviewers
     owners:
       - *nika
@@ -3280,12 +3336,12 @@ modules:
         - Andreas Gal
         - Johnny Stenback
         - Gabor Krizsanits
+        - Peter Van der Beken
       components:
         - Core::XPConnect
     owners:
       - *bholley
     peers:
-      - *peterv
       - *mccr8
       - *kmag
       - *nika
@@ -3310,24 +3366,6 @@ modules:
     peers:
       - *mccr8
     machine_name: core_xpidl
-
-  - name: 'Core: XSLT Processor'
-    description: XSLT transformations processor
-    includes:
-      - dom/xslt/**/*
-    meta:
-      peers_emeritus:
-        - Jonas Sicking
-        - Axel Hecht
-        - Eric Rahm
-      group: dev-tech-xslt
-      url: https://developer.mozilla.org/docs/Web/XSLT
-      components:
-        - Core::XSLT
-    owners:
-      - *peterv
-    peers: []
-    machine_name: core_xslt_processor
 
   - name: Desktop Firefox
     description: Standalone Web Browser.
@@ -3366,6 +3404,7 @@ modules:
       components:
         - Firefox
         - Toolkit
+      review_group: firefox-desktop-core-reviewers
     owners:
       - *mossop
       - *Gijs
@@ -3385,6 +3424,7 @@ modules:
             - Robert Strong
             - Andrew Swan
             - Kris Maglione
+          review_group: extension-reviewers
         owners:
           - *scaraveo
           - *rpl
@@ -3403,6 +3443,7 @@ modules:
           owners_emeritus:
             - Robert Strong
             - Andrew Swan
+          review_group: extension-reviewers
         owners:
           - *scaraveo
           - *mstriemer
@@ -3444,11 +3485,13 @@ modules:
         meta:
           peers_emeritus:
             - Adam Gashlin
+          review_group: application-update-reviewers
 
 
       - name: Bookmarks & History
         description: The bookmarks and history services (Places).
         includes:
+          - browser/components/pagedata/**/*
           - browser/components/places/**/*
           - toolkit/components/places/**/*
         meta:
@@ -3457,6 +3500,7 @@ modules:
           peers_emeritus:
             - Asaf Romano
             - David Dahl
+            - Lina Butler
             - Shawn Wilsher
           components:
             - Firefox::Bookmarks & History
@@ -3467,7 +3511,6 @@ modules:
         peers:
           - *adw
           - *daisuke
-          - *lina
           - *standard8
         machine_name: bookmarks_history
 
@@ -3483,16 +3526,18 @@ modules:
           components:
             - Firefox::Theme
             - Toolkit::Themes
+          review_group: desktop-theme-reviewers
         owners:
           - *dao
         peers:
-          - *cmkm
           - *emilio
           - *hjones
           - *itielyn8
+          - *Julian
           - *jules
           - *kcochrane
           - *sfoster
+          - *tgiles
         machine_name: desktop_theme
 
       - name: Desktop UI
@@ -3553,6 +3598,7 @@ modules:
           components:
             - Firefox::Normandy
             - Firefox::Nimbus Desktop Client
+          review_group: nimbus-reviewers
           url: https://experimenter.info/
         owners:
           - *beth
@@ -3560,6 +3606,7 @@ modules:
           - *Gijs
           - *emcminn
           - *charlie
+          - *relud
         machine_name: normandy
 
       - machine_name: firefox_view
@@ -3643,6 +3690,8 @@ modules:
         description: Tooling to enable translation and facilitate localization.
         includes: []
         excludes: []
+        meta:
+          review_group: fluent-reviewers
         owners:
           - *flod
         peers:
@@ -3652,6 +3701,7 @@ modules:
         description: The new tab/home page.
         includes:
           - browser/components/newtab/**/*
+          - browser/extensions/newtab/**/*
         meta:
           components:
             - Firefox::New Tab Page
@@ -3733,7 +3783,6 @@ modules:
       - name: Screenshots
         description: Code relating to Screenshots functionality
         includes:
-          - browser/extensions/screenshots/**/*
           - browser/components/screenshots/**/*
         meta:
           owners_emeritus:
@@ -3807,12 +3856,15 @@ modules:
             - Anny Gakhokidze
           components:
             - Firefox::Session Restore
+          review_group: sessionstore-reviewers
         owners:
           - *sclements
           - *sfoster
           - *farre
         peers:
-          - *dao
+          - *dwalker
+          - *nikkis
+          - *jswinarton
         machine_name: session_restore
 
       - name: Settings UI
@@ -3824,12 +3876,13 @@ modules:
         meta:
           owners_emeritus:
             - Jared Wein
+            - *mossop
           peers_emeritus:
             - Tim Nguyen
+          review_group: preferences-reviewers
         owners:
-          - *mossop
-        peers:
           - *mstriemer
+        peers:
           - *Gijs
           - *mconley
         machine_name: settings_ui
@@ -3845,15 +3898,17 @@ modules:
           peers_emeritus:
             - Jared Wein
             - Matthew N
+            - *mconley
         owners:
           - *dao
         peers:
           - *mak
-          - *mconley
           - *dwalker
+          - *nikkis
           - *niklas
           - *jswinarton
           - *sthompson
+          - *sclements
         machine_name: tabbed_browser
 
       - name: Windows Installer
@@ -3864,6 +3919,7 @@ modules:
         meta:
           components:
             - Firefox::Installer
+          review_group: browser-installer-reviewers
         owners:
           - *molly
         peers:
@@ -3931,6 +3987,7 @@ modules:
       url: http://firefox-dev.tools/
       components:
         - DevTools
+      review_group: devtools-reviewers
   - machine_name: fenix
     name: Fenix
     description: Android Project to build Firefox for Android
@@ -3944,6 +4001,33 @@ modules:
       - *royang
       - *rsainani
     meta:
+    submodules:
+
+      - machine_name: fenix_addons
+        name: Fenix - Add-ons
+        description: Submodule for the add-ons code in Firefox for Android.
+        includes:
+          - mobile/android/android-components/components/browser/engine-gecko/src/*/java/mozilla/components/browser/engine/gecko/webextension/*
+          - mobile/android/android-components/components/browser/state/src/*/java/mozilla/components/browser/state/state/extension/*
+          - mobile/android/android-components/components/concept/engine/src/*/java/mozilla/components/concept/engine/webextension/*
+          - mobile/android/android-components/components/feature/addons/**/*
+          - mobile/android/android-components/components/support/webextensions/**/*
+          - mobile/android/android-components/samples/browser/src/*/java/org/mozilla/samples/browser/addons/*
+          - mobile/android/fenix/app/src/*/java/org/mozilla/fenix/addons/*
+          - mobile/android/fenix/app/src/*/java/org/mozilla/fenix/extension/*
+        meta:
+          components:
+            - 'Firefox for Android :: WebExtensions'
+            - 'WebExtensions :: Android'
+        owners:
+          - *willdurand
+        peers:
+          - *rpl
+          - *robwu
+          - *zombie
+          - *tcampbell
+          - *jonalmeida
+
   - machine_name: focus_android
     name: Focus for Android
     description: Android Project to build Focus for Android
@@ -3961,7 +4045,7 @@ modules:
     description: Aspects of JavaScript use such as language feature usage, tooling
       such as lint configurations, formatting and naming style.
     includes:
-      - .eslintrc-test-paths.js
+      - eslint*.config.mjs
       - '**/.eslintrc*.js'
       - tools/lint/eslint/**/*
       - .prettier*
@@ -4080,6 +4164,7 @@ modules:
             - Yulia Startsev
           components:
             - 'Remote Protocol :: CDP'
+          review_group: webdriver-reviewers
         owners:
           - *whimboo
         peers:
@@ -4103,6 +4188,7 @@ modules:
           components:
             - 'Remote Protocol :: Marionette'
           group: dev-webdriver
+          review_group: webdriver-reviewers
         owners:
           - *whimboo
         peers:
@@ -4119,6 +4205,7 @@ modules:
           components:
             - 'Remote Protocol :: WebDriver BiDi'
           group: dev-webdriver
+          review_group: webdriver-reviewers
         owners:
           - *whimboo
         peers:
@@ -4236,14 +4323,15 @@ modules:
       - *jmaher
     peers:
       - *ahal
-      - *ato
-      - *bc
       - *jgraham
       - *whimboo
     meta:
       components:
         - 'Testing :: Mozbase'
         - 'Testing :: Mozbase Rust'
+      peers_emeritus:
+        - *ato
+        - *bc
   - machine_name: testing_performance_testing
     name: Performance Testing
     description: >
@@ -4278,6 +4366,7 @@ modules:
         - 'Testing :: mozperftest'
         - 'Testing :: Condprofile'
       url: :ref:`Performance Testing`
+      review_group: perftest-reviewers
   - machine_name: testing_reftest
     name: Reftest (+ jsreftest + crashtest)
     description: Reftest test framework
@@ -4416,7 +4505,6 @@ modules:
         description: Compatibility interventions (webcompat system addon) and bug
           reporting capabilities (Report Site Issue addon).
         includes:
-          - browser/extensions/report-site-issue
           - browser/extensions/webcompat
           - mobile/android/android-components/components/feature/webcompat
           - mobile/android/android-components/components/feature/webcompat-reporter
@@ -4430,6 +4518,7 @@ modules:
           components:
             - Web Compatibility::Interventions
             - Web Compatibility::Tooling & Investigations
+          review_group: webcompat-reviewers
         owners:
           - *denschub
           - *twisniewski
@@ -4446,6 +4535,7 @@ modules:
           peers_emeritus:
             - Andrew Swan
             - Kris Maglione
+          review_group: extension-reviewers
         owners:
           - *scaraveo
           - *zombie
@@ -4461,7 +4551,6 @@ modules:
       new translation language models.
     includes:
       - toolkit/components/translations/**/*
-      - toolkit/components/translation/**/*
       - browser/components/translations/**/*
     excludes: []
     owners:
@@ -4526,5 +4615,5 @@ modules:
         - Ryan Tilder
       group: dev-platform
 hashes:
-  config: 47203670aa6060cfd7790c4bbf1ef02ff80d49b7
-  export: faee9ad768d4c2fb9d5672b4089e0dd157049838
+  config: f795fa874f67eaa09d668f2b0498edcc46704e76
+  export: d8f845ae53106b196977988edaddd0882bd76e84

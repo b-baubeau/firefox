@@ -31,7 +31,7 @@ use crate::stylist::Stylist;
 use crate::values::{computed, serialize_atom_name};
 use arrayvec::{ArrayVec, Drain as ArrayVecDrain};
 use cssparser::{Parser, ParserInput};
-use fxhash::FxHashMap;
+use rustc_hash::FxHashMap;
 use servo_arc::Arc;
 use std::{
     borrow::Cow,
@@ -254,8 +254,8 @@ impl NonCustomPropertyId {
     /// Returns a shorthand id, if this property is one.
     #[inline]
     pub fn as_shorthand(self) -> Option<ShorthandId> {
-        if self.0 >= property_counts::LONGHANDS as u16 &&
-            self.0 < property_counts::LONGHANDS_AND_SHORTHANDS as u16
+        if self.0 >= property_counts::LONGHANDS as u16
+            && self.0 < property_counts::LONGHANDS_AND_SHORTHANDS as u16
         {
             return Some(unsafe { mem::transmute(self.0 - (property_counts::LONGHANDS as u16)) });
         }
@@ -360,7 +360,7 @@ impl PropertyId {
     pub fn is_animatable(&self) -> bool {
         match self {
             Self::NonCustom(id) => id.is_animatable(),
-            Self::Custom(..) => true,
+            Self::Custom(_) => cfg!(feature = "gecko"),
         }
     }
 
@@ -490,7 +490,12 @@ impl PropertyId {
     fn allowed_in(&self, context: &ParserContext) -> bool {
         let id = match self.non_custom_id() {
             // Custom properties are allowed everywhere, except `position-try`.
-            None => return !context.nesting_context.rule_types.contains(CssRuleType::PositionTry),
+            None => {
+                return !context
+                    .nesting_context
+                    .rule_types
+                    .contains(CssRuleType::PositionTry)
+            },
             Some(id) => id,
         };
         id.allowed_in(context)
@@ -552,6 +557,12 @@ impl LonghandId {
     #[inline]
     pub fn inherited(self) -> bool {
         !LonghandIdSet::reset().contains(self)
+    }
+
+    /// Returns whether the longhand property is zoom-dependent.
+    #[inline]
+    pub fn zoom_dependent(self) -> bool {
+        LonghandIdSet::zoom_dependent().contains(self)
     }
 
     /// Returns true if the property is one that is ignored when document
@@ -1086,7 +1097,7 @@ impl<'a> PropertyDeclarationId<'a> {
     pub fn is_animatable(&self) -> bool {
         match self {
             Self::Longhand(id) => id.is_animatable(),
-            Self::Custom(_) => true,
+            Self::Custom(_) => cfg!(feature = "gecko"),
         }
     }
 
@@ -1096,7 +1107,7 @@ impl<'a> PropertyDeclarationId<'a> {
         match self {
             Self::Longhand(longhand) => longhand.is_discrete_animatable(),
             // TODO(bug 1885995): Refine this.
-            Self::Custom(_) => true,
+            Self::Custom(_) => cfg!(feature = "gecko"),
         }
     }
 
@@ -1184,8 +1195,9 @@ impl LonghandIdSet {
     /// Iterate over the current longhand id set.
     pub fn iter(&self) -> LonghandIdSetIterator {
         LonghandIdSetIterator {
-            longhands: self,
-            cur: 0,
+            chunks: &self.storage,
+            cur_chunk: 0,
+            cur_bit: 0,
         }
     }
 
@@ -1262,8 +1274,9 @@ impl LonghandIdSet {
 
 /// An iterator over a set of longhand ids.
 pub struct LonghandIdSetIterator<'a> {
-    longhands: &'a LonghandIdSet,
-    cur: usize,
+    chunks: &'a [u32],
+    cur_chunk: u32,
+    cur_bit: u32, // [0..31], note that zero means the end-most bit
 }
 
 impl<'a> Iterator for LonghandIdSetIterator<'a> {
@@ -1271,16 +1284,27 @@ impl<'a> Iterator for LonghandIdSetIterator<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if self.cur >= property_counts::LONGHANDS {
-                return None;
+            debug_assert!(self.cur_bit < 32);
+            let cur_chunk = self.cur_chunk;
+            let cur_bit = self.cur_bit;
+            let chunk = *self.chunks.get(cur_chunk as usize)?;
+            let next_bit = (chunk >> cur_bit).trailing_zeros();
+            if next_bit == 32 {
+                // Totally empty chunk, skip it.
+                self.cur_bit = 0;
+                self.cur_chunk += 1;
+                continue;
             }
-
-            let id: LonghandId = unsafe { mem::transmute(self.cur as u16) };
-            self.cur += 1;
-
-            if self.longhands.contains(id) {
-                return Some(id);
+            debug_assert!(cur_bit + next_bit < 32);
+            let longhand_id = cur_chunk * 32 + cur_bit + next_bit;
+            debug_assert!(longhand_id as usize <= property_counts::LONGHANDS);
+            let id: LonghandId = unsafe { mem::transmute(longhand_id as u16) };
+            self.cur_bit += next_bit + 1;
+            if self.cur_bit == 32 {
+                self.cur_bit = 0;
+                self.cur_chunk += 1;
             }
+            return Some(id);
         }
     }
 }
@@ -1301,7 +1325,10 @@ pub struct SourcePropertyDeclaration {
 
 // This is huge, but we allocate it on the stack and then never move it,
 // we only pass `&mut SourcePropertyDeclaration` references around.
+#[cfg(feature = "gecko")]
 size_of_test!(SourcePropertyDeclaration, 632);
+#[cfg(feature = "servo")]
+size_of_test!(SourcePropertyDeclaration, 568);
 
 impl SourcePropertyDeclaration {
     /// Create one with a single PropertyDeclaration.

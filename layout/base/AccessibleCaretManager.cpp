@@ -14,11 +14,6 @@
 #include "mozilla/AsyncEventDispatcher.h"
 #include "mozilla/AutoRestore.h"
 #include "mozilla/CaretAssociationHint.h"
-#include "mozilla/dom/Element.h"
-#include "mozilla/dom/MouseEventBinding.h"
-#include "mozilla/dom/NodeFilterBinding.h"
-#include "mozilla/dom/Selection.h"
-#include "mozilla/dom/TreeWalker.h"
 #include "mozilla/FocusModel.h"
 #include "mozilla/IMEStateManager.h"
 #include "mozilla/IntegerPrintfMacros.h"
@@ -27,14 +22,19 @@
 #include "mozilla/SelectionMovementUtils.h"
 #include "mozilla/StaticAnalysisFunctions.h"
 #include "mozilla/StaticPrefs_layout.h"
+#include "mozilla/dom/Element.h"
+#include "mozilla/dom/MouseEventBinding.h"
+#include "mozilla/dom/NodeFilterBinding.h"
+#include "mozilla/dom/Selection.h"
+#include "mozilla/dom/TreeWalker.h"
 #include "nsCaret.h"
 #include "nsContainerFrame.h"
 #include "nsContentUtils.h"
 #include "nsDebug.h"
 #include "nsFocusManager.h"
-#include "nsIFrame.h"
 #include "nsFrameSelection.h"
 #include "nsGenericHTMLElement.h"
+#include "nsIFrame.h"
 #include "nsIHapticFeedback.h"
 #include "nsLayoutUtils.h"
 #include "nsServiceManagerUtils.h"
@@ -305,14 +305,16 @@ void AccessibleCaretManager::UpdateCaretsForSelectionMode(
   AC_LOG("%s: selection: %p", __FUNCTION__, GetSelection());
 
   int32_t startOffset = 0;
-  nsIFrame* startFrame =
-      GetFrameForFirstRangeStartOrLastRangeEnd(eDirNext, &startOffset);
+  nsCOMPtr<nsIContent> startContent;
+  nsIFrame* startFrame = GetFrameForFirstRangeStartOrLastRangeEnd(
+      eDirNext, &startOffset, getter_AddRefs(startContent));
 
   int32_t endOffset = 0;
-  nsIFrame* endFrame =
-      GetFrameForFirstRangeStartOrLastRangeEnd(eDirPrevious, &endOffset);
+  nsCOMPtr<nsIContent> endContent;
+  nsIFrame* endFrame = GetFrameForFirstRangeStartOrLastRangeEnd(
+      eDirPrevious, &endOffset, getter_AddRefs(endContent));
 
-  if (!CompareTreePosition(startFrame, endFrame)) {
+  if (!CompareTreePosition(startFrame, endFrame, startContent, endContent)) {
     // XXX: Do we really have to hide carets if this condition isn't satisfied?
     HideCaretsAndDispatchCaretStateChangedEvent();
     return;
@@ -828,9 +830,10 @@ nsAutoString AccessibleCaretManager::StringifiedSelection() const {
   nsAutoString str;
   RefPtr<Selection> selection = GetSelection();
   if (selection) {
-    selection->Stringify(str, mLayoutFlusher.mAllowFlushing
-                                  ? Selection::FlushFrames::Yes
-                                  : Selection::FlushFrames::No);
+    selection->Stringify(str, CallerType::System,
+                         mLayoutFlusher.mAllowFlushing
+                             ? Selection::FlushFrames::Yes
+                             : Selection::FlushFrames::No);
   }
   return str;
 }
@@ -910,9 +913,8 @@ nsresult AccessibleCaretManager::SelectWord(nsIFrame* aFrame,
   AC_LOGV("%s", __FUNCTION__);
 
   SetSelectionDragState(true);
-  const RefPtr<nsPresContext> pinnedPresContext{mPresShell->GetPresContext()};
-  nsresult rs = aFrame->SelectByTypeAtPoint(pinnedPresContext, aPoint,
-                                            eSelectWord, eSelectWord, 0);
+  nsresult rs =
+      aFrame->SelectByTypeAtPoint(aPoint, eSelectWord, eSelectWord, 0);
 
   SetSelectionDragState(false);
   ClearMaintainedSelection();
@@ -978,8 +980,7 @@ void AccessibleCaretManager::ExtendPhoneNumberSelection(
     nsAutoString oldSelectedText = StringifiedSelection();
 
     // Extend the selection by one char.
-    selection->Modify(u"extend"_ns, aDirection, u"character"_ns,
-                      IgnoreErrors());
+    selection->Modify(u"extend"_ns, aDirection, u"character"_ns);
     if (IsTerminated() == Terminated::Yes) {
       return;
     }
@@ -1216,10 +1217,13 @@ bool AccessibleCaretManager::RestrictCaretDraggingOffsets(
   return true;
 }
 
-bool AccessibleCaretManager::CompareTreePosition(nsIFrame* aStartFrame,
-                                                 nsIFrame* aEndFrame) const {
-  return (aStartFrame && aEndFrame &&
-          nsLayoutUtils::CompareTreePosition(aStartFrame, aEndFrame) <= 0);
+bool AccessibleCaretManager::CompareTreePosition(
+    const nsIFrame* aStartFrame, const nsIFrame* aEndFrame,
+    const nsIContent* aStartContent, const nsIContent* aEndContent) const {
+  // nsContentUtils::CompareTreePosition expects non-null content pointers.
+  return aStartFrame && aEndFrame && aStartContent && aEndContent &&
+         nsContentUtils::CompareTreePosition<TreeKind::DOM>(
+             aStartContent, aEndContent, nullptr) <= 0;
 }
 
 nsresult AccessibleCaretManager::DragCaretInternal(const nsPoint& aPoint) {
@@ -1289,7 +1293,7 @@ nsRect AccessibleCaretManager::GetAllChildFrameRectsUnion(nsIFrame* aFrame) {
   // frames below.
   for (nsIFrame* frame = aFrame->GetContentInsertionFrame(); frame;
        frame = frame->GetNextContinuation()) {
-    nsRect frameRect;
+    Maybe<nsRect> childrenRect;
 
     for (const auto& childList : frame->ChildLists()) {
       // Loop all children to union their scrollable overflow rect.
@@ -1297,24 +1301,24 @@ nsRect AccessibleCaretManager::GetAllChildFrameRectsUnion(nsIFrame* aFrame) {
         nsRect childRect = child->ScrollableOverflowRectRelativeToSelf();
         nsLayoutUtils::TransformRect(child, frame, childRect);
 
-        // A TextFrame containing only '\n' has positive height and width 0, or
-        // positive width and height 0 if it's vertical. Need to use UnionEdges
-        // to add its rect. BRFrame rect should be non-empty.
-        if (childRect.IsEmpty()) {
-          frameRect = frameRect.UnionEdges(childRect);
+        if (childrenRect) {
+          // Some frames (e.g. BRFrame or a TextFrame that only contains '\n')
+          // can have a positive block size but a zero inline size. Using
+          // UnionEdges ensures these dimensions are properly included in
+          // childrenRect.
+          *childrenRect = childrenRect->UnionEdges(childRect);
         } else {
-          frameRect = frameRect.Union(childRect);
+          childrenRect.emplace(childRect);
         }
       }
     }
 
-    MOZ_ASSERT(!frameRect.IsEmpty(),
-               "Editable frames should have at least one BRFrame child to make "
-               "frameRect non-empty!");
-    if (frame != aFrame) {
-      nsLayoutUtils::TransformRect(frame, aFrame, frameRect);
+    if (childrenRect) {
+      if (frame != aFrame) {
+        nsLayoutUtils::TransformRect(frame, aFrame, *childrenRect);
+      }
+      unionRect = unionRect.Union(*childrenRect);
     }
-    unionRect = unionRect.Union(frameRect);
   }
 
   return unionRect;

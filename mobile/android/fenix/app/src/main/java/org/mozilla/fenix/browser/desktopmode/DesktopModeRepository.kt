@@ -5,6 +5,7 @@
 package org.mozilla.fenix.browser.desktopmode
 
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -14,7 +15,7 @@ import org.mozilla.fenix.datastore.editOrCatch
 import org.mozilla.fenix.datastore.preferencesDataStore
 import org.mozilla.fenix.utils.isLargeScreenSize
 
-private const val DESKTOP_BROWSING_KEY = "desktop_browsing_key"
+private const val DESKTOP_BROWSING_KEY = "desktop_browsing_key_2"
 
 private val desktopBrowsingEnabledKey = booleanPreferencesKey(DESKTOP_BROWSING_KEY)
 
@@ -43,11 +44,12 @@ interface DesktopModeRepository {
  * @param dataStore [DataStore] for accessing user preferences.
  */
 class DefaultDesktopModeRepository(
-    context: Context,
+    private val context: Context,
     private val dataStore: DataStore<Preferences> = context.preferencesDataStore,
 ) : DesktopModeRepository {
 
-    private val defaultDesktopMode by lazy {
+    @VisibleForTesting
+    internal val defaultDesktopMode by lazy {
         context.isLargeScreenSize()
     }
 

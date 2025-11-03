@@ -7,49 +7,47 @@
 #ifndef nsGlobalWindowOuter_h___
 #define nsGlobalWindowOuter_h___
 
+#include "nsHashKeys.h"
+#include "nsInterfaceHashtable.h"
 #include "nsNodeInfoManager.h"
 #include "nsPIDOMWindow.h"
-
-#include "nsTHashtable.h"
-#include "nsHashKeys.h"
 #include "nsRefPtrHashtable.h"
-#include "nsInterfaceHashtable.h"
+#include "nsTHashtable.h"
 
 // Local Includes
 // Helper Classes
 #include "nsCOMPtr.h"
-#include "nsWeakReference.h"
-#include "nsTHashMap.h"
 #include "nsCycleCollectionParticipant.h"
+#include "nsTHashMap.h"
+#include "nsWeakReference.h"
 
 // Interfaces Needed
-#include "nsIBrowserDOMWindow.h"
-#include "nsIInterfaceRequestor.h"
-#include "nsIScriptGlobalObject.h"
-#include "nsIScriptObjectPrincipal.h"
+#include "Units.h"
+#include "X11UndefineNone.h"
+#include "mozilla/Attributes.h"
 #include "mozilla/EventListenerManager.h"
-#include "nsIPrincipal.h"
-#include "nsSize.h"
 #include "mozilla/FlushType.h"
-#include "prclist.h"
+#include "mozilla/LinkedList.h"
+#include "mozilla/UniquePtr.h"
 #include "mozilla/dom/BindingDeclarations.h"
+#include "mozilla/dom/BrowsingContext.h"
 #include "mozilla/dom/ChromeMessageBroadcaster.h"
+#include "mozilla/dom/EventTarget.h"
+#include "mozilla/dom/ImageBitmapSource.h"
 #include "mozilla/dom/PopupBlocker.h"
 #include "mozilla/dom/StorageEvent.h"
 #include "mozilla/dom/StorageEventBinding.h"
-#include "mozilla/dom/UnionTypes.h"
-#include "mozilla/Attributes.h"
-#include "mozilla/LinkedList.h"
-#include "nsWrapperCacheInlines.h"
-#include "mozilla/dom/EventTarget.h"
 #include "mozilla/dom/WindowBinding.h"
-#include "Units.h"
-#include "nsComponentManagerUtils.h"
 #include "nsCheapSets.h"
-#include "mozilla/dom/ImageBitmapSource.h"
-#include "mozilla/UniquePtr.h"
-#include "mozilla/dom/BrowsingContext.h"
-#include "X11UndefineNone.h"
+#include "nsComponentManagerUtils.h"
+#include "nsIBrowserDOMWindow.h"
+#include "nsIInterfaceRequestor.h"
+#include "nsIPrincipal.h"
+#include "nsIScriptGlobalObject.h"
+#include "nsIScriptObjectPrincipal.h"
+#include "nsSize.h"
+#include "nsWrapperCacheInlines.h"
+#include "prclist.h"
 
 class nsDocShell;
 class nsIArray;
@@ -75,7 +73,7 @@ class nsGlobalWindowObserver;
 class nsGlobalWindowInner;
 class nsDOMWindowUtils;
 struct nsRect;
-
+class nsWindowRoot;
 class nsWindowSizes;
 
 namespace mozilla {
@@ -102,7 +100,6 @@ class IntlUtils;
 class Location;
 class MediaQueryList;
 class Navigator;
-class OwningExternalOrWindowProxy;
 class Promise;
 class PostMessageData;
 class PostMessageEvent;
@@ -290,7 +287,7 @@ class nsGlobalWindowOuter final : public mozilla::dom::EventTarget,
 
   // Outer windows only.
   virtual void SetInitialPrincipal(
-      nsIPrincipal* aNewWindowPrincipal, nsIContentSecurityPolicy* aCSP,
+      nsIPrincipal* aNewWindowPrincipal, nsIPolicyContainer* aPolicyContainer,
       const mozilla::Maybe<nsILoadInfo::CrossOriginEmbedderPolicy>& aCoep)
       override;
 
@@ -308,6 +305,9 @@ class nsGlobalWindowOuter final : public mozilla::dom::EventTarget,
 
   void DetachFromDocShell(bool aIsBeingDiscarded);
 
+  // aState is only non-null if we are restoring from the bfcache.
+  // aForceReuseInnerWindow is only true if we are being triggered via XSLT.
+  // aActor is only non-null if the new document is about:blank.
   virtual nsresult SetNewDocument(
       Document* aDocument, nsISupports* aState, bool aForceReuseInnerWindow,
       mozilla::dom::WindowGlobalChild* aActor = nullptr) override;
@@ -336,7 +336,6 @@ class nsGlobalWindowOuter final : public mozilla::dom::EventTarget,
   virtual bool DispatchCustomEvent(
       const nsAString& aEventName,
       mozilla::ChromeOnlyDispatch aChromeOnlyDispatch) override;
-  bool DispatchResizeEvent(const mozilla::CSSIntSize& aSize);
 
   // For accessing protected field mFullscreen
   friend class FullscreenTransitionTask;
@@ -453,8 +452,9 @@ class nsGlobalWindowOuter final : public mozilla::dom::EventTarget,
   bool IsCleanedUp() const { return mCleanedUp; }
 
   virtual void FirePopupBlockedEvent(
-      Document* aDoc, nsIURI* aPopupURI, const nsAString& aPopupWindowName,
+      nsIURI* aPopupURI, const nsAString& aPopupWindowName,
       const nsAString& aPopupWindowFeatures) override;
+  virtual void FireRedirectBlockedEvent(nsIURI* aRedirectURI) override;
 
   void AddSizeOfIncludingThis(nsWindowSizes& aWindowSizes) const;
 
@@ -761,9 +761,6 @@ class nsGlobalWindowOuter final : public mozilla::dom::EventTarget,
  public:
   mozilla::dom::PopupBlocker::PopupControlState RevisePopupAbuseLevel(
       mozilla::dom::PopupBlocker::PopupControlState aState);
-  void FireAbuseEvents(const nsACString& aPopupURL,
-                       const nsAString& aPopupWindowName,
-                       const nsAString& aPopupWindowFeatures);
 
   void FlushPendingNotifications(mozilla::FlushType aType);
 
@@ -962,8 +959,6 @@ class nsGlobalWindowOuter final : public mozilla::dom::EventTarget,
   nsresult GetInterfaceInternal(const nsIID& aIID, void** aSink);
 
   void MaybeAllowStorageForOpenedWindow(nsIURI* aURI);
-
-  bool IsOnlyTopLevelDocumentInSHistory();
 
   void MaybeResetWindowName(Document* aNewDocument);
 

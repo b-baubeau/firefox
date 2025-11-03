@@ -29,7 +29,7 @@ std::optional<AudioDecoderL16::Config> AudioDecoderL16::SdpToConfig(
     const SdpAudioFormat& format) {
   Config config;
   config.sample_rate_hz = format.clockrate_hz;
-  config.num_channels = rtc::checked_cast<int>(format.num_channels);
+  config.num_channels = checked_cast<int>(format.num_channels);
   if (absl::EqualsIgnoreCase(format.name, "L16") && config.IsOk()) {
     return config;
   }
@@ -44,7 +44,7 @@ void AudioDecoderL16::AppendSupportedDecoders(
 std::unique_ptr<AudioDecoder> AudioDecoderL16::MakeAudioDecoder(
     const Config& config,
     std::optional<AudioCodecPairId> /*codec_pair_id*/,
-    const FieldTrialsView* field_trials) {
+    const FieldTrialsView* /* field_trials */) {
   if (!config.IsOk()) {
     return nullptr;
   }

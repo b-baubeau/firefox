@@ -11,7 +11,7 @@ from mozdevice import ADBDevice, ADBError
 
 from mozperftest.layers import Layer
 from mozperftest.system.android_perf_tuner import tune_performance
-from mozperftest.utils import download_file
+from mozperftest.utils import MOBILE_APPS, download_file
 
 HERE = Path(__file__).parent
 
@@ -48,6 +48,12 @@ _PERMALINKS = {
 
 
 class DeviceError(Exception):
+    pass
+
+
+class AndroidSetupError(Exception):
+    """Raised when there's an issue in the android setup."""
+
     pass
 
 
@@ -195,7 +201,7 @@ class AndroidDevice(Layer):
         for apks in applications:
             apk = apks
             self.info("Uninstalling old version")
-            self.device.uninstall_app(self.get_arg("android-app-name"))
+            self.device.uninstall_app(self.app_name)
             self.info("Installing %s" % apk)
             if str(apk) in _PERMALINKS:
                 apk = _PERMALINKS[apk]
@@ -206,6 +212,9 @@ class AndroidDevice(Layer):
                     download_file(apk, target)
                     self.info("Installing downloaded APK")
                     self.device.install_app(str(target))
+            elif "fenix" in self.app_name:
+                self.info("Installing Fenix APK with baseline profile")
+                self.device.install_app_baseline_profile(apk, replace=True)
             else:
                 self.device.install_app(apk, replace=True)
             self.info("Done.")
@@ -215,6 +224,13 @@ class AndroidDevice(Layer):
             raise Exception("%s is not installed" % self.app_name)
 
     def run(self, metadata):
+        if self.get_arg("app") not in MOBILE_APPS:
+            raise AndroidSetupError(
+                f"Incorrect app '{self.get_arg('app')}' specified for android test run. "
+                f"Use --app to  set it to one of the following options: "
+                f"{', '.join(MOBILE_APPS)}"
+            )
+
         self.app_name = self.get_arg("android-app-name")
         self.android_activity = self.get_arg("android-activity")
         self.clear_logcat = self.get_arg("clear-logcat")

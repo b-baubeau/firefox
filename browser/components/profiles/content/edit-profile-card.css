@@ -4,42 +4,50 @@
 
 @import url("chrome://browser/content/profiles/profiles-pages.css");
 
-#edit-profile-card {
-  display: flex;
-  gap: var(--space-xxlarge);
-  margin: var(--space-xxlarge);
-  padding: var(--space-xxlarge);
-}
-
 #profile-content {
   display: flex;
   flex-direction: column;
-  gap: var(--space-medium);
+  gap: var(--space-xlarge);
 }
 
-#header-avatar {
-  -moz-context-properties: fill, stroke;
+#profile-content h1[data-l10n-id="edit-profile-page-header"] {
+  margin-block: 0;
+}
 
-  width: var(--header-avatar-size);
-  height: var(--header-avatar-size);
-  border-radius: var(--border-radius-circle);
+.avatar-header-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-small);
+  align-items: center;
+
+  .avatar-selector-parent {
+    position: relative;
+  }
+
+  profile-avatar-selector {
+    position: absolute;
+    inset-inline-start: -140px;
+  }
 }
 
 #profile-name-area {
   display: flex;
   flex-direction: column;
+  gap: var(--space-xsmall);
+}
+
+#profile-name-area label {
+  margin-bottom: var(--space-xsmall);
 }
 
 #profile-name {
-  width: fit-content;
+  width: min(400px, 100%);
+  margin: 0;
 
   &:invalid {
     border-color: var(--outline-color-error);
+    outline-color: var(--outline-color-error);
   }
-}
-
-.message-parent {
-  position: relative;
 }
 
 .message {
@@ -47,17 +55,15 @@
   gap: var(--space-xsmall);
   padding: var(--space-xsmall);
 
-  position: absolute;
-  inset-inline-start: 0;
-
   &[hidden] {
-    visibility: hidden;
+    display: none;
   }
 
   > .message-icon {
     -moz-context-properties: fill, stroke;
     fill: currentColor;
     stroke: currentColor;
+    align-self: center;
   }
 }
 
@@ -70,9 +76,10 @@
   color: var(--icon-color-success);
 }
 
-#themes,
-#avatars {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-xlarge);
+.avatar-item {
+  --visual-picker-item-border-radius: var(--border-radius-circle);
+}
+
+.theme-item {
+  --visual-picker-item-border-radius: 10px;
 }

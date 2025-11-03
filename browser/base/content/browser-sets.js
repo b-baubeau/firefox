@@ -206,13 +206,16 @@ document.addEventListener(
             gProfiles.handleCommand(event);
             break;
           case "Tools:Search":
-            BrowserSearch.webSearch();
+            SearchUIUtils.webSearch(window);
             break;
           case "Tools:Downloads":
             BrowserCommands.downloadsUI();
             break;
           case "Tools:Addons":
             BrowserAddonUI.openAddonsMgr();
+            break;
+          case "cmd_openUnifiedExtensionsPanel":
+            gUnifiedExtensions.openPanel(event);
             break;
           case "Tools:Sanitize":
             Sanitizer.showUI(window);
@@ -224,13 +227,13 @@ document.addEventListener(
             ScreenshotsUtils.notify(window, "Shortcut");
             break;
           case "History:UndoCloseTab":
-            undoCloseTab();
+            SessionWindowUI.undoCloseTab(window);
             break;
           case "History:UndoCloseWindow":
-            undoCloseWindow();
+            SessionWindowUI.undoCloseWindow();
             break;
           case "History:RestoreLastClosedTabOrWindowOrSession":
-            restoreLastClosedTabOrWindowOrSession();
+            SessionWindowUI.restoreLastClosedTabOrWindowOrSession(window);
             break;
           case "History:SearchHistory":
             PlacesCommandHook.searchHistory();
@@ -272,14 +275,13 @@ document.addEventListener(
         case "viewGenaiChatSidebarKb": {
           const pref = "browser.ml.chat.enabled";
           const enabled = Services.prefs.getBoolPref(pref);
-          if (!enabled) {
-            Services.prefs.setBoolPref(pref, true);
-          }
           Glean.genaiChatbot.keyboardShortcut.record({
             enabled,
             sidebar: SidebarController.currentID,
           });
-          SidebarController.toggle("viewGenaiChatSidebar");
+          if (enabled) {
+            SidebarController.toggle("viewGenaiChatSidebar");
+          }
           break;
         }
         case "toggleSidebarKb":

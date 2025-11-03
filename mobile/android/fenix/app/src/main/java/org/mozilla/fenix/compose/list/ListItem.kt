@@ -7,12 +7,12 @@ package org.mozilla.fenix.compose.list
 import android.content.res.Configuration
 import android.widget.Toast
 import androidx.annotation.DrawableRes
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -24,9 +24,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.Icon
-import androidx.compose.material.IconButton
-import androidx.compose.material.Text
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -48,16 +50,16 @@ import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import mozilla.components.compose.base.Divider
-import mozilla.components.compose.base.annotation.LightDarkPreview
+import mozilla.components.compose.base.modifier.thenConditional
 import mozilla.components.ui.colors.PhotonColors
-import org.mozilla.fenix.R
 import org.mozilla.fenix.compose.Favicon
 import org.mozilla.fenix.compose.button.RadioButton
-import org.mozilla.fenix.compose.ext.thenConditional
 import org.mozilla.fenix.theme.FirefoxTheme
+import mozilla.components.ui.icons.R as iconsR
 
 private val LIST_ITEM_HEIGHT = 56.dp
 private val ICON_SIZE = 24.dp
@@ -70,29 +72,29 @@ private const val TOAST_LENGTH = Toast.LENGTH_SHORT
  *
  * @param label The label in the list item.
  * @param iconPainter [Painter] used to display an [Icon] at the beginning of the list item.
- * @param iconTint Tint color to be applied on the [Icon].
  * @param enabled Controls the enabled state of the list item. When `false`, the list item will not
  * be clickable.
  * @param modifier [Modifier] to be applied to the layout.
+ * @param iconTint Tint color to be applied on the [Icon].
  * @param onClick Called when the user clicks on the item.
- * @param afterListAction Optional Composable for adding UI to the end of the list item.
+ * @param afterListItemAction Optional Composable for adding UI to the end of the list item.
  */
 @Composable
 fun ImageListItem(
     label: String,
     iconPainter: Painter,
-    iconTint: Color? = null,
     enabled: Boolean,
     modifier: Modifier = Modifier,
+    iconTint: Color? = null,
     onClick: (() -> Unit)? = null,
-    afterListAction: @Composable RowScope.() -> Unit = {},
+    afterListItemAction: @Composable RowScope.() -> Unit = {},
 ) {
     ListItem(
         label = label,
         modifier = modifier,
         enabled = enabled,
         onClick = onClick,
-        beforeListAction = {
+        beforeListItemAction = {
             Image(
                 painter = iconPainter,
                 contentDescription = null,
@@ -102,7 +104,7 @@ fun ImageListItem(
 
             Spacer(modifier = Modifier.width(16.dp))
         },
-        afterListAction = afterListAction,
+        afterListItemAction = afterListItemAction,
     )
 }
 
@@ -185,13 +187,16 @@ fun TextListItem(
  * @param label The label in the list item.
  * @param url Website [url] for which the favicon will be shown.
  * @param modifier [Modifier] to be applied to the layout.
+ * @param faviconShape The shape used to clip the favicon. Defaults to a slightly rounded rectangle.
  * @param labelModifier [Modifier] to be applied to the label.
  * @param description An optional description text below the label.
+ * @param maxDescriptionLines An optional maximum number of lines for the description text to span.
  * @param faviconPainter Optional painter to use when fetching a new favicon is unnecessary.
  * @param onClick Called when the user clicks on the item.
  * @param onLongClick Called when the user long clicks on the item.
  * @param showDivider Whether or not to display a vertical divider line before the [IconButton]
  * at the end.
+ * @param dividerColor [Color] to be applied to the divider. Default is [FirefoxTheme.colors.borderSecondary].
  * @param iconPainter [Painter] used to display an [IconButton] after the list item.
  * @param iconButtonModifier [Modifier] to be applied to the icon button.
  * @param iconDescription Content description of the icon.
@@ -202,12 +207,15 @@ fun FaviconListItem(
     label: String,
     url: String,
     modifier: Modifier = Modifier,
+    faviconShape: Shape = RoundedCornerShape(2.dp),
     labelModifier: Modifier = Modifier,
     description: String? = null,
+    maxDescriptionLines: Int = 1,
     faviconPainter: Painter? = null,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     showDivider: Boolean = false,
+    dividerColor: Color = FirefoxTheme.colors.borderSecondary,
     iconPainter: Painter? = null,
     iconButtonModifier: Modifier = Modifier,
     iconDescription: String? = null,
@@ -218,9 +226,10 @@ fun FaviconListItem(
         modifier = modifier,
         labelModifier = labelModifier,
         description = description,
+        maxDescriptionLines = maxDescriptionLines,
         onClick = onClick,
         onLongClick = onLongClick,
-        beforeListAction = {
+        beforeListItemAction = {
             if (faviconPainter != null) {
                 Image(
                     painter = faviconPainter,
@@ -231,12 +240,13 @@ fun FaviconListItem(
                 Favicon(
                     url = url,
                     size = ICON_SIZE,
+                    shape = faviconShape,
                 )
             }
 
             Spacer(modifier = Modifier.width(16.dp))
         },
-        afterListAction = {
+        afterListItemAction = {
             if (iconPainter == null || onIconClick == null) {
                 return@ListItem
             }
@@ -249,7 +259,7 @@ fun FaviconListItem(
                         .padding(vertical = DIVIDER_VERTICAL_PADDING)
                         .fillMaxHeight()
                         .width(1.dp),
-                    color = FirefoxTheme.colors.borderSecondary,
+                    color = dividerColor,
                 )
             }
 
@@ -274,7 +284,7 @@ fun FaviconListItem(
 
 /**
  * List item used to display a label and an icon at the beginning with an optional description
- * text and an optional [IconButton] or [Icon] at the end.
+ * text and an optional [IconButton], [Icon], or Composable at the end.
  *
  * @param label The label in the list item.
  * @param modifier [Modifier] to be applied to the layout.
@@ -283,6 +293,7 @@ fun FaviconListItem(
  * @param descriptionTextColor [Color] to be applied to the description.
  * @param maxLabelLines An optional maximum number of lines for the label text to span.
  * @param description An optional description text below the label.
+ * @param maxDescriptionLines An optional maximum number of lines for the description text to span.
  * @param enabled Controls the enabled state of the list item. When `false`, the list item will not
  * be clickable.
  * @param minHeight An optional minimum height for the list item.
@@ -298,6 +309,7 @@ fun FaviconListItem(
  * @param afterIconTint Tint applied to [afterIconPainter].
  * @param onAfterIconClick Called when the user clicks on the icon. An [IconButton] will be
  * displayed if this is provided. Otherwise, an [Icon] will be displayed.
+ * @param afterListAction Optional Composable for adding UI to the end of the list item.
  */
 @Composable
 fun IconListItem(
@@ -308,6 +320,7 @@ fun IconListItem(
     descriptionTextColor: Color = FirefoxTheme.colors.textSecondary,
     maxLabelLines: Int = 1,
     description: String? = null,
+    maxDescriptionLines: Int = 1,
     enabled: Boolean = true,
     minHeight: Dp = LIST_ITEM_HEIGHT,
     onClick: (() -> Unit)? = null,
@@ -320,6 +333,7 @@ fun IconListItem(
     afterIconDescription: String? = null,
     afterIconTint: Color = FirefoxTheme.colors.iconPrimary,
     onAfterIconClick: (() -> Unit)? = null,
+    afterListAction: (@Composable RowScope.() -> Unit)? = null,
 ) {
     ListItem(
         label = label,
@@ -329,11 +343,12 @@ fun IconListItem(
         descriptionTextColor = descriptionTextColor,
         maxLabelLines = maxLabelLines,
         description = description,
+        maxDescriptionLines = maxDescriptionLines,
         enabled = enabled,
         minHeight = minHeight,
         onClick = onClick,
         onLongClick = onLongClick,
-        beforeListAction = {
+        beforeListItemAction = {
             Icon(
                 painter = beforeIconPainter,
                 contentDescription = beforeIconDescription,
@@ -342,7 +357,12 @@ fun IconListItem(
 
             Spacer(modifier = Modifier.width(16.dp))
         },
-        afterListAction = {
+        afterListItemAction = {
+            afterListAction?.let {
+                it()
+                return@ListItem
+            }
+
             if (afterIconPainter == null) {
                 return@ListItem
             }
@@ -423,7 +443,7 @@ fun RadioButtonListItem(
         description = description,
         maxDescriptionLines = maxDescriptionLines,
         onClick = onClick,
-        beforeListAction = {
+        beforeListItemAction = {
             RadioButton(
                 selected = selected,
                 modifier = Modifier
@@ -478,7 +498,7 @@ fun SelectableFaviconListItem(
         description = description,
         onClick = onClick,
         onLongClick = onLongClick,
-        beforeListAction = {
+        beforeListItemAction = {
             SelectableItemIcon(
                 isSelected = isSelected,
                 icon = {
@@ -499,7 +519,7 @@ fun SelectableFaviconListItem(
 
             Spacer(modifier = Modifier.width(16.dp))
         },
-        afterListAction = {
+        afterListItemAction = {
             if ((iconPainter == null || onIconClick == null) && iconSlot == null) {
                 return@ListItem
             }
@@ -544,6 +564,7 @@ fun SelectableFaviconListItem(
  * @param label The label in the list item.
  * @param isSelected The selected state of the item.
  * @param modifier [Modifier] to be applied to the layout.
+ * @param labelModifier [Modifier] to be applied to the label layout.
  * @param labelTextColor [Color] to be applied to the label.
  * @param descriptionTextColor [Color] to be applied to the description.
  * @param maxLabelLines An optional maximum number of lines for the label text to span.
@@ -571,6 +592,7 @@ fun SelectableIconListItem(
     label: String,
     isSelected: Boolean,
     modifier: Modifier = Modifier,
+    labelModifier: Modifier = modifier,
     labelTextColor: Color = FirefoxTheme.colors.textPrimary,
     descriptionTextColor: Color = FirefoxTheme.colors.textSecondary,
     maxLabelLines: Int = 1,
@@ -592,6 +614,7 @@ fun SelectableIconListItem(
     ListItem(
         label = label,
         modifier = modifier,
+        labelModifier = labelModifier,
         labelTextColor = labelTextColor,
         descriptionTextColor = descriptionTextColor,
         maxLabelLines = maxLabelLines,
@@ -600,7 +623,7 @@ fun SelectableIconListItem(
         minHeight = minHeight,
         onClick = onClick,
         onLongClick = onLongClick,
-        beforeListAction = {
+        beforeListItemAction = {
             SelectableItemIcon(
                 isSelected = isSelected,
                 icon = {
@@ -614,7 +637,7 @@ fun SelectableIconListItem(
 
             Spacer(modifier = Modifier.width(16.dp))
         },
-        afterListAction = {
+        afterListItemAction = {
             if (afterIconPainter == null && iconSlot == null) {
                 return@ListItem
             }
@@ -671,8 +694,12 @@ fun SelectableIconListItem(
  * @param description The description text below the label.
  * @param icon The icon resource to be displayed at the beginning of the list item.
  * @param isSelected The selected state of the item.
- * @param afterListAction Composable for adding UI to the end of the list item.
  * @param modifier [Modifier] to be applied to the composable.
+ * @param descriptionTextColor [Color] to be applied to the description.
+ * @param iconTint Tint to be applied to [icon].
+ * @param labelOverflow How visual overflow should be handled for the label.
+ * @param afterListItemAction Composable for adding UI to the end of the list item.
+ * @param belowListItemContent Composable for adding UI to the bottom of the list item content.
  */
 @Composable
 fun SelectableListItem(
@@ -680,20 +707,27 @@ fun SelectableListItem(
     description: String,
     @DrawableRes icon: Int,
     isSelected: Boolean,
-    afterListAction: @Composable RowScope.() -> Unit,
     modifier: Modifier = Modifier,
+    descriptionTextColor: Color = FirefoxTheme.colors.textSecondary,
+    iconTint: Color = FirefoxTheme.colors.iconPrimary,
+    labelOverflow: TextOverflow = TextOverflow.Ellipsis,
+    afterListItemAction: @Composable RowScope.() -> Unit,
+    belowListItemContent: @Composable ColumnScope.() -> Unit = {},
 ) {
     ListItem(
         label = label,
         description = description,
         modifier = modifier,
-        beforeListAction = {
+        descriptionTextColor = descriptionTextColor,
+        belowListItemContent = belowListItemContent,
+        labelOverflow = labelOverflow,
+        beforeListItemAction = {
             SelectableItemIcon(
                 icon = {
                     Icon(
                         painter = painterResource(id = icon),
                         contentDescription = null,
-                        tint = FirefoxTheme.colors.iconPrimary,
+                        tint = iconTint,
                     )
                 },
                 isSelected = isSelected,
@@ -701,7 +735,7 @@ fun SelectableListItem(
 
             Spacer(modifier = Modifier.width(16.dp))
         },
-        afterListAction = afterListAction,
+        afterListItemAction = afterListItemAction,
     )
 }
 
@@ -727,7 +761,7 @@ private fun SelectableItemIcon(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                painter = painterResource(id = R.drawable.mozac_ic_checkmark_24),
+                painter = painterResource(id = iconsR.drawable.mozac_ic_checkmark_24),
                 contentDescription = null,
                 modifier = Modifier.size(12.dp),
                 tint = PhotonColors.White,
@@ -747,6 +781,7 @@ private fun SelectableItemIcon(
  * @param labelModifier [Modifier] to be applied to the label.
  * @param labelTextColor [Color] to be applied to the label.
  * @param descriptionTextColor [Color] to be applied to the description.
+ * @param labelOverflow How visual overflow should be handled for the label.
  * @param maxLabelLines An optional maximum number of lines for the label text to span.
  * @param description An optional description text below the label.
  * @param maxDescriptionLines An optional maximum number of lines for the description text to span.
@@ -755,10 +790,10 @@ private fun SelectableItemIcon(
  * @param minHeight An optional minimum height for the list item.
  * @param onClick Called when the user clicks on the item.
  * @param onLongClick Called when the user long clicks on the item.
- * @param beforeListAction Optional Composable for adding UI before the list item.
- * @param afterListAction Optional Composable for adding UI to the end of the list item.
+ * @param belowListItemContent Optional Composable for adding UI below the list item content.
+ * @param beforeListItemAction Optional Composable for adding UI before the list item.
+ * @param afterListItemAction Optional Composable for adding UI to the end of the list item.
  */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ListItem(
     label: String,
@@ -766,6 +801,7 @@ private fun ListItem(
     labelModifier: Modifier = Modifier,
     labelTextColor: Color = FirefoxTheme.colors.textPrimary,
     descriptionTextColor: Color = FirefoxTheme.colors.textSecondary,
+    labelOverflow: TextOverflow = TextOverflow.Ellipsis,
     maxLabelLines: Int = 1,
     description: String? = null,
     maxDescriptionLines: Int = 1,
@@ -773,8 +809,9 @@ private fun ListItem(
     minHeight: Dp = LIST_ITEM_HEIGHT,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
-    beforeListAction: @Composable RowScope.() -> Unit = {},
-    afterListAction: @Composable RowScope.() -> Unit = {},
+    belowListItemContent: @Composable ColumnScope.() -> Unit = {},
+    beforeListItemAction: @Composable RowScope.() -> Unit = {},
+    afterListItemAction: @Composable RowScope.() -> Unit = {},
 ) {
     val haptics = LocalHapticFeedback.current
     Row(
@@ -793,46 +830,80 @@ private fun ListItem(
                 ),
                 predicate = { (onClick != null || onLongClick != null) && enabled },
             )
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+            .padding(
+                horizontal = FirefoxTheme.layout.space.dynamic200,
+                vertical = FirefoxTheme.layout.space.static100,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        beforeListAction()
+        beforeListItemAction()
 
-        Column(
+        ListItemContent(
+            label = label,
             modifier = Modifier.weight(1f),
-        ) {
-            Text(
-                text = label,
-                modifier = labelModifier,
-                color = if (enabled) labelTextColor else FirefoxTheme.colors.textDisabled,
-                overflow = TextOverflow.Ellipsis,
-                style = FirefoxTheme.typography.subtitle1.merge(
-                    platformStyle = PlatformTextStyle(includeFontPadding = true),
-                ),
-                maxLines = maxLabelLines,
-            )
+            labelModifier = labelModifier,
+            labelTextColor = labelTextColor,
+            descriptionTextColor = descriptionTextColor,
+            labelOverflow = labelOverflow,
+            maxLabelLines = maxLabelLines,
+            description = description,
+            maxDescriptionLines = maxDescriptionLines,
+            enabled = enabled,
+            belowListItemContent = belowListItemContent,
+        )
 
-            description?.let {
-                Text(
-                    text = description,
-                    color = if (enabled) descriptionTextColor else FirefoxTheme.colors.textDisabled,
-                    overflow = TextOverflow.Ellipsis,
-                    maxLines = maxDescriptionLines,
-                    style = FirefoxTheme.typography.body2
-                        .merge(
-                            // Bug 1915867 - We must force the text direction to correctly truncate a LTR
-                            // description that is too long when the app in RTL mode - at least until this
-                            // bug gets fixed in Compose.
-                            // This isn't the most optional solution but it should have less side-effects
-                            // than forcing no letter spacing (which would be the best approach here).
-                            textDirection = TextDirection.Content,
-                            platformStyle = PlatformTextStyle(includeFontPadding = true),
-                        ),
-                )
-            }
+        afterListItemAction()
+    }
+}
+
+@Composable
+private fun ListItemContent(
+    label: String,
+    modifier: Modifier = Modifier,
+    labelModifier: Modifier = Modifier,
+    labelTextColor: Color = FirefoxTheme.colors.textPrimary,
+    descriptionTextColor: Color = FirefoxTheme.colors.textSecondary,
+    labelOverflow: TextOverflow = TextOverflow.Ellipsis,
+    maxLabelLines: Int = 1,
+    description: String? = null,
+    maxDescriptionLines: Int = 1,
+    enabled: Boolean = true,
+    belowListItemContent: @Composable ColumnScope.() -> Unit = {},
+) {
+    Column(
+        modifier = modifier,
+    ) {
+        Text(
+            text = label,
+            modifier = labelModifier,
+            color = if (enabled) labelTextColor else FirefoxTheme.colors.textDisabled,
+            overflow = labelOverflow,
+            style = FirefoxTheme.typography.subtitle1.merge(
+                platformStyle = PlatformTextStyle(includeFontPadding = true),
+            ),
+            maxLines = maxLabelLines,
+        )
+
+        description?.let {
+            Text(
+                text = description,
+                color = if (enabled) descriptionTextColor else FirefoxTheme.colors.textDisabled,
+                overflow = TextOverflow.Ellipsis,
+                maxLines = maxDescriptionLines,
+                style = FirefoxTheme.typography.body2
+                    .merge(
+                        // Bug 1915867 - We must force the text direction to correctly truncate a LTR
+                        // description that is too long when the app in RTL mode - at least until this
+                        // bug gets fixed in Compose.
+                        // This isn't the most optional solution but it should have less side-effects
+                        // than forcing no letter spacing (which would be the best approach here).
+                        textDirection = TextDirection.Content,
+                        platformStyle = PlatformTextStyle(includeFontPadding = true),
+                    ),
+            )
         }
 
-        afterListAction()
+        belowListItemContent()
     }
 }
 
@@ -868,7 +939,7 @@ private fun TextListItemWithIconPreview() {
             TextListItem(
                 label = "Label + right icon button",
                 onClick = {},
-                iconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                iconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 iconDescription = "click me",
                 onIconClick = { Toast.makeText(context, "icon click", TOAST_LENGTH).show() },
             )
@@ -876,7 +947,7 @@ private fun TextListItemWithIconPreview() {
             TextListItem(
                 label = "Label + right icon",
                 onClick = {},
-                iconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                iconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 iconDescription = "click me",
             )
         }
@@ -891,7 +962,7 @@ private fun IconListItemPreview() {
             IconListItem(
                 label = "Left icon list item",
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
             )
 
@@ -899,7 +970,7 @@ private fun IconListItemPreview() {
                 label = "Left icon list item",
                 labelTextColor = FirefoxTheme.colors.textAccent,
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
                 beforeIconTint = FirefoxTheme.colors.iconAccentViolet,
             )
@@ -907,9 +978,9 @@ private fun IconListItemPreview() {
             IconListItem(
                 label = "Left icon list item + right icon",
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
-                afterIconPainter = painterResource(R.drawable.mozac_ic_chevron_right_24),
+                afterIconPainter = painterResource(iconsR.drawable.mozac_ic_chevron_right_24),
                 afterIconDescription = null,
             )
 
@@ -917,9 +988,9 @@ private fun IconListItemPreview() {
                 label = "Left icon list item + right icon (disabled)",
                 enabled = false,
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
-                afterIconPainter = painterResource(R.drawable.mozac_ic_chevron_right_24),
+                afterIconPainter = painterResource(iconsR.drawable.mozac_ic_chevron_right_24),
                 afterIconDescription = null,
             )
         }
@@ -937,19 +1008,19 @@ private fun IconListItemWithAfterListActionPreview() {
             val context = LocalContext.current
             IconListItem(
                 label = "IconListItem + right icon + clicks",
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = null,
-                afterIconPainter = painterResource(R.drawable.mozac_ic_ellipsis_vertical_24),
+                afterIconPainter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
                 afterIconDescription = "click me",
                 onAfterIconClick = { Toast.makeText(context, "icon click", TOAST_LENGTH).show() },
             )
 
             IconListItem(
                 label = "IconListItem + right icon + divider + clicks",
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = null,
                 showDivider = true,
-                afterIconPainter = painterResource(R.drawable.mozac_ic_ellipsis_vertical_24),
+                afterIconPainter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
                 afterIconDescription = "click me",
                 onAfterIconClick = { Toast.makeText(context, "icon click", TOAST_LENGTH).show() },
             )
@@ -971,7 +1042,7 @@ private fun FaviconListItemPreview() {
                 url = "",
                 description = "Description text",
                 onClick = { Toast.makeText(context, "list item click", TOAST_LENGTH).show() },
-                iconPainter = painterResource(R.drawable.mozac_ic_ellipsis_vertical_24),
+                iconPainter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
                 onIconClick = { Toast.makeText(context, "icon click", TOAST_LENGTH).show() },
             )
 
@@ -981,7 +1052,7 @@ private fun FaviconListItemPreview() {
                 description = "Description text",
                 onClick = { Toast.makeText(context, "list item click", TOAST_LENGTH).show() },
                 showDivider = true,
-                iconPainter = painterResource(R.drawable.mozac_ic_ellipsis_vertical_24),
+                iconPainter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
                 onIconClick = { Toast.makeText(context, "icon click", TOAST_LENGTH).show() },
             )
 
@@ -989,7 +1060,7 @@ private fun FaviconListItemPreview() {
                 label = "Favicon + painter",
                 url = "",
                 description = "Description text",
-                faviconPainter = painterResource(id = R.drawable.mozac_ic_collection_24),
+                faviconPainter = painterResource(id = iconsR.drawable.mozac_ic_collection_24),
                 onClick = { Toast.makeText(context, "list item click", TOAST_LENGTH).show() },
             )
         }
@@ -997,16 +1068,16 @@ private fun FaviconListItemPreview() {
 }
 
 @Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun ImageListItemPreview() {
     FirefoxTheme {
         Column(Modifier.background(FirefoxTheme.colors.layer1)) {
             ImageListItem(
                 label = "label",
-                iconPainter = painterResource(R.drawable.mozac_ic_web_extension_default_icon),
+                iconPainter = painterResource(iconsR.drawable.mozac_ic_web_extension_default_icon),
                 enabled = true,
                 onClick = {},
-                afterListAction = {
+                afterListItemAction = {
                     Text(
                         text = "afterListItemText",
                         color = Color.White,
@@ -1020,7 +1091,7 @@ private fun ImageListItemPreview() {
 }
 
 @Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun RadioButtonListItemPreview() {
     val radioOptions =
         listOf("Radio button first item", "Radio button second item", "Radio button third item")
@@ -1040,7 +1111,7 @@ private fun RadioButtonListItemPreview() {
 }
 
 @Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun SelectableFaviconListItemPreview() {
     FirefoxTheme {
         Column(Modifier.background(FirefoxTheme.colors.layer1)) {
@@ -1051,7 +1122,7 @@ private fun SelectableFaviconListItemPreview() {
                 description = "Description text",
                 onClick = { },
                 onLongClick = { },
-                iconPainter = painterResource(R.drawable.mozac_ic_ellipsis_vertical_24),
+                iconPainter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
                 onIconClick = { },
             )
 
@@ -1062,7 +1133,7 @@ private fun SelectableFaviconListItemPreview() {
                 description = "Description text",
                 onClick = { },
                 onLongClick = { },
-                iconPainter = painterResource(R.drawable.mozac_ic_ellipsis_vertical_24),
+                iconPainter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
                 onIconClick = { },
             )
 
@@ -1074,7 +1145,7 @@ private fun SelectableFaviconListItemPreview() {
                 onClick = { },
                 onLongClick = { },
                 showDivider = true,
-                iconPainter = painterResource(R.drawable.mozac_ic_ellipsis_vertical_24),
+                iconPainter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
                 onIconClick = { },
             )
 
@@ -1086,7 +1157,7 @@ private fun SelectableFaviconListItemPreview() {
                 onClick = { },
                 onLongClick = { },
                 showDivider = true,
-                iconPainter = painterResource(R.drawable.mozac_ic_ellipsis_vertical_24),
+                iconPainter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
                 onIconClick = { },
             )
 
@@ -1095,7 +1166,7 @@ private fun SelectableFaviconListItemPreview() {
                 url = "",
                 isSelected = false,
                 description = "Description text",
-                faviconPainter = painterResource(id = R.drawable.mozac_ic_collection_24),
+                faviconPainter = painterResource(id = iconsR.drawable.mozac_ic_collection_24),
                 onClick = { },
                 onLongClick = { },
             )
@@ -1105,7 +1176,7 @@ private fun SelectableFaviconListItemPreview() {
                 url = "",
                 isSelected = true,
                 description = "Description text",
-                faviconPainter = painterResource(id = R.drawable.mozac_ic_collection_24),
+                faviconPainter = painterResource(id = iconsR.drawable.mozac_ic_collection_24),
                 onClick = { },
                 onLongClick = { },
             )
@@ -1123,7 +1194,7 @@ private fun SelectableIconListItemPreview() {
                 label = "Left icon list item",
                 isSelected = false,
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
             )
 
@@ -1131,7 +1202,7 @@ private fun SelectableIconListItemPreview() {
                 label = "Selected left icon list item",
                 isSelected = true,
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
             )
 
@@ -1140,7 +1211,7 @@ private fun SelectableIconListItemPreview() {
                 isSelected = false,
                 labelTextColor = FirefoxTheme.colors.textAccent,
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
                 beforeIconTint = FirefoxTheme.colors.iconAccentViolet,
             )
@@ -1150,7 +1221,7 @@ private fun SelectableIconListItemPreview() {
                 isSelected = true,
                 labelTextColor = FirefoxTheme.colors.textAccent,
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
                 beforeIconTint = FirefoxTheme.colors.iconAccentViolet,
             )
@@ -1159,9 +1230,9 @@ private fun SelectableIconListItemPreview() {
                 label = "Left icon list item + right icon",
                 isSelected = false,
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
-                afterIconPainter = painterResource(R.drawable.mozac_ic_chevron_right_24),
+                afterIconPainter = painterResource(iconsR.drawable.mozac_ic_chevron_right_24),
                 afterIconDescription = null,
             )
 
@@ -1169,9 +1240,9 @@ private fun SelectableIconListItemPreview() {
                 label = "Selected left icon list item + right icon",
                 isSelected = true,
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
-                afterIconPainter = painterResource(R.drawable.mozac_ic_chevron_right_24),
+                afterIconPainter = painterResource(iconsR.drawable.mozac_ic_chevron_right_24),
                 afterIconDescription = null,
             )
 
@@ -1180,9 +1251,9 @@ private fun SelectableIconListItemPreview() {
                 isSelected = false,
                 enabled = false,
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
-                afterIconPainter = painterResource(R.drawable.mozac_ic_chevron_right_24),
+                afterIconPainter = painterResource(iconsR.drawable.mozac_ic_chevron_right_24),
                 afterIconDescription = null,
             )
 
@@ -1191,9 +1262,9 @@ private fun SelectableIconListItemPreview() {
                 isSelected = true,
                 enabled = false,
                 onClick = {},
-                beforeIconPainter = painterResource(R.drawable.mozac_ic_folder_24),
+                beforeIconPainter = painterResource(iconsR.drawable.mozac_ic_folder_24),
                 beforeIconDescription = "click me",
-                afterIconPainter = painterResource(R.drawable.mozac_ic_chevron_right_24),
+                afterIconPainter = painterResource(iconsR.drawable.mozac_ic_chevron_right_24),
                 afterIconDescription = null,
             )
         }
@@ -1201,38 +1272,38 @@ private fun SelectableIconListItemPreview() {
 }
 
 @Composable
-@LightDarkPreview
+@PreviewLightDark
 private fun SelectableListItemPreview() {
     FirefoxTheme {
         Column(Modifier.background(FirefoxTheme.colors.layer1)) {
             SelectableListItem(
                 label = "Selected item",
                 description = "Description text",
-                icon = R.drawable.mozac_ic_folder_24,
+                icon = iconsR.drawable.mozac_ic_folder_24,
                 isSelected = true,
-                afterListAction = {},
+                afterListItemAction = {},
             )
 
             SelectableListItem(
                 label = "Non selectable item",
                 description = "without after action",
-                icon = R.drawable.mozac_ic_folder_24,
+                icon = iconsR.drawable.mozac_ic_folder_24,
                 isSelected = false,
-                afterListAction = {},
+                afterListItemAction = {},
             )
 
             SelectableListItem(
                 label = "Non selectable item",
                 description = "with after action",
-                icon = R.drawable.mozac_ic_folder_24,
+                icon = iconsR.drawable.mozac_ic_folder_24,
                 isSelected = false,
-                afterListAction = {
+                afterListItemAction = {
                     IconButton(
                         onClick = {},
                         modifier = Modifier.size(ICON_SIZE),
                     ) {
                         Icon(
-                            painter = painterResource(R.drawable.mozac_ic_ellipsis_vertical_24),
+                            painter = painterResource(iconsR.drawable.mozac_ic_ellipsis_vertical_24),
                             tint = FirefoxTheme.colors.iconPrimary,
                             contentDescription = null,
                         )

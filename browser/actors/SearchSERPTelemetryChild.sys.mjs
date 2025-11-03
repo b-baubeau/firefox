@@ -8,7 +8,7 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   clearTimeout: "resource://gre/modules/Timer.sys.mjs",
-  SearchUtils: "resource://gre/modules/SearchUtils.sys.mjs",
+  SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
   setTimeout: "resource://gre/modules/Timer.sys.mjs",
 });
 
@@ -107,12 +107,19 @@ class SearchProviders {
         if (p.shoppingTab?.inspectRegexpInSERP) {
           p.shoppingTab.regexp = new RegExp(p.shoppingTab.regexp);
         }
+        let subframes =
+          p.subframes
+            ?.filter(obj => obj.inspectRegexpInSERP)
+            .map(obj => {
+              return { ...obj, regexp: new RegExp(obj.regexp) };
+            }) ?? [];
         return {
           ...p,
           searchPageRegexp: new RegExp(p.searchPageRegexp),
           extraAdServersRegexps: p.extraAdServersRegexps.map(
             r => new RegExp(r)
           ),
+          subframes,
         };
       });
 
@@ -226,7 +233,7 @@ class ListenerHelper {
       if (CONDITIONS[eventListenerParam.condition]) {
         let condition = CONDITIONS[eventListenerParam.condition];
         eventCallback = async event => {
-          let start = Cu.now();
+          let start = ChromeUtils.now();
           if (condition(event)) {
             callback({ action, target });
           }
@@ -520,25 +527,12 @@ class SearchAdImpression {
       return "";
     }
 
-    // Avoid extracting or fixing up Javascript URLs.
-    if (href.startsWith("javascript")) {
+    let url = URL.parse(href, origin);
+    if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
       return "";
     }
 
-    // Hrefs can be relative.
-    if (!href.startsWith("https://") && !href.startsWith("http://")) {
-      href = origin + href;
-    }
-    // Per Bug 376844, apostrophes in query params are escaped, and thus, are
-    // percent-encoded by the time they are observed in the network. Even
-    // though it's more comprehensive, we avoid using newURI because its more
-    // expensive and conversions should be the exception.
-    // e.g. /path'?q=Mozilla's -> /path'?q=Mozilla%27s
-    let arr = href.split("?");
-    if (arr.length == 2 && arr[1].includes("'")) {
-      href = arr[0] + "?" + arr[1].replaceAll("'", "%27");
-    }
-    return href;
+    return url.href;
   }
 
   /**
@@ -1227,10 +1221,8 @@ class DomainExtractor {
 
       let href = element.getAttribute("href");
 
-      let url;
-      try {
-        url = new URL(href, origin);
-      } catch (ex) {
+      let url = URL.parse(href, origin);
+      if (!url) {
         continue;
       }
 
@@ -1242,9 +1234,8 @@ class DomainExtractor {
       if (queryParam) {
         let paramValue = url.searchParams.get(queryParam);
         if (queryParamValueIsHref) {
-          try {
-            paramValue = new URL(paramValue).hostname;
-          } catch (e) {
+          paramValue = URL.parse(paramValue)?.hostname;
+          if (!paramValue) {
             continue;
           }
           paramValue = this.#processDomain(paramValue, providerName);
@@ -1339,9 +1330,8 @@ class DomainExtractor {
           textContent = "https://" + textContent;
         }
 
-        try {
-          domain = new URL(textContent).hostname;
-        } catch (e) {
+        domain = URL.parse(textContent)?.hostname;
+        if (!domain) {
           domain = fixup(textContent);
         }
       } else {
@@ -1491,6 +1481,11 @@ export class SearchSERPTelemetryChild extends JSWindowActorChild {
       }
     }
 
+    // If there are no ads in hrefs, they could be present in a subframe.
+    if (!hasAds) {
+      hasAds = this.#checkForSponsoredSubframes(this.document, providerInfo);
+    }
+
     if (hasAds) {
       this.sendAsyncMessage("SearchTelemetry:PageInfo", {
         hasAds,
@@ -1503,7 +1498,7 @@ export class SearchSERPTelemetryChild extends JSWindowActorChild {
       (eventType == "load" || eventType == "pageshow")
     ) {
       // Start performance measurements.
-      let start = Cu.now();
+      let start = ChromeUtils.now();
       let timerId = Glean.serp.categorizationDuration.start();
 
       let pageActionCallback = info => {
@@ -1512,7 +1507,6 @@ export class SearchSERPTelemetryChild extends JSWindowActorChild {
         }
         this.sendAsyncMessage("SearchTelemetry:Action", {
           target: info.target,
-          url: info.url,
           action: info.action,
         });
       };
@@ -1550,7 +1544,7 @@ export class SearchSERPTelemetryChild extends JSWindowActorChild {
       providerInfo.domainExtraction &&
       (eventType == "load" || eventType == "pageshow")
     ) {
-      let start = Cu.now();
+      let start = ChromeUtils.now();
       let nonAdDomains = domainExtractor.extractDomainsFromDocument(
         doc,
         providerInfo.domainExtraction.nonAds,
@@ -1586,7 +1580,7 @@ export class SearchSERPTelemetryChild extends JSWindowActorChild {
     let providerInfo = this._getProviderInfoForUrl(url);
     if (providerInfo.components?.length) {
       searchAdImpression.providerInfo = providerInfo;
-      let start = Cu.now();
+      let start = ChromeUtils.now();
       let shoppingTabDisplayed = searchAdImpression.hasShoppingTab(
         this.document
       );
@@ -1600,6 +1594,30 @@ export class SearchSERPTelemetryChild extends JSWindowActorChild {
         shoppingTabDisplayed,
       });
     }
+  }
+
+  #checkForSponsoredSubframes(document, providerInfo) {
+    if (!providerInfo.subframes?.length) {
+      return false;
+    }
+
+    let subframes = document.querySelectorAll("iframe");
+    for (let subframe of subframes) {
+      let foundMatch = providerInfo.subframes.some(obj =>
+        obj.regexp?.test(subframe.src)
+      );
+      if (
+        foundMatch &&
+        subframe.checkVisibility({
+          visibilityProperty: true,
+          contentVisibilityAuto: true,
+        })
+      ) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   #removeEventListeners() {
@@ -1618,7 +1636,7 @@ export class SearchSERPTelemetryChild extends JSWindowActorChild {
    * @param {object} event The event details.
    */
   handleEvent(event) {
-    if (!this.#urlIsSERP(this.document.documentURI)) {
+    if (!this.#urlIsSERP()) {
       return;
     }
     switch (event.type) {
@@ -1634,11 +1652,11 @@ export class SearchSERPTelemetryChild extends JSWindowActorChild {
         break;
       }
       case "DOMContentLoaded": {
-        this.#checkForPageImpressionComponents();
         this.#check(event.type);
         break;
       }
       case "load": {
+        this.#checkForPageImpressionComponents();
         // We check both DOMContentLoaded and load in case the page has
         // taken a long time to load and the ad is only detected on load.
         // We still check at DOMContentLoaded because if the page hasn't
@@ -1687,7 +1705,7 @@ export class SearchSERPTelemetryChild extends JSWindowActorChild {
     documentToSubmitMap.delete(this.document);
   }
 
-  #urlIsSERP(url) {
+  #urlIsSERP() {
     let provider = this._getProviderInfoForUrl(this.document.documentURI);
     if (provider) {
       // Some URLs can match provider info but also be the provider's homepage
@@ -1695,7 +1713,7 @@ export class SearchSERPTelemetryChild extends JSWindowActorChild {
       // e.g. https://example.com/ vs. https://example.com/?foo=bar
       // To check this, we look for the presence of the query parameter
       // that contains a search term.
-      let queries = new URLSearchParams(url.split("#")[0].split("?")[1]);
+      let queries = URL.fromURI(this.document.documentURIObject).searchParams;
       for (let queryParamName of provider.queryParamNames) {
         if (queries.get(queryParamName)) {
           return true;

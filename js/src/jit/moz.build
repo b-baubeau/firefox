@@ -20,6 +20,7 @@ UNIFIED_SOURCES += [
     "BaselineBailouts.cpp",
     "BaselineCacheIRCompiler.cpp",
     "BaselineCodeGen.cpp",
+    "BaselineCompileTask.cpp",
     "BaselineDebugModeOSR.cpp",
     "BaselineFrame.cpp",
     "BaselineFrameInfo.cpp",
@@ -42,6 +43,7 @@ UNIFIED_SOURCES += [
     "ExecutableAllocator.cpp",
     "FlushICache.cpp",
     "FoldLinearArithConstants.cpp",
+    "GraphSpewer.cpp",
     "InlinableNatives.cpp",
     "InstructionReordering.cpp",
     "InterpreterEntryTrampoline.cpp",
@@ -60,7 +62,6 @@ UNIFIED_SOURCES += [
     "JitScript.cpp",
     "JitSpewer.cpp",
     "JSJitFrameIter.cpp",
-    "JSONSpewer.cpp",
     "KnownClass.cpp",
     "Label.cpp",
     "LICM.cpp",
@@ -88,12 +89,14 @@ UNIFIED_SOURCES += [
     "shared/Disassembler-shared.cpp",
     "shared/Lowering-shared.cpp",
     "ShuffleAnalysis.cpp",
+    "SimpleAllocator.cpp",
     "Sink.cpp",
     "Snapshots.cpp",
     "Trampoline.cpp",
     "TrampolineNatives.cpp",
     "TrialInlining.cpp",
     "TypePolicy.cpp",
+    "UnrollLoops.cpp",
     "ValueNumbering.cpp",
     "VMFunctions.cpp",
     "WarpBuilder.cpp",
@@ -171,6 +174,8 @@ elif CONFIG["JS_CODEGEN_ARM64"]:
         "arm64/vixl/MozAssembler-vixl.cpp",
         "arm64/vixl/MozCpu-vixl.cpp",
         "arm64/vixl/MozInstructions-vixl.cpp",
+        "arm64/vixl/Operands-vixl.cpp",
+        "arm64/vixl/Registers-vixl.cpp",
         "arm64/vixl/Utils-vixl.cpp",
     ]
     vixl_werror_sources = [
@@ -188,7 +193,7 @@ elif CONFIG["JS_CODEGEN_ARM64"]:
             "arm64/vixl/MozSimulator-vixl.cpp",
             "arm64/vixl/Simulator-vixl.cpp",
         ]
-elif CONFIG["JS_CODEGEN_MIPS32"] or CONFIG["JS_CODEGEN_MIPS64"]:
+elif CONFIG["JS_CODEGEN_MIPS64"]:
     UNIFIED_SOURCES += [
         "mips-shared/Architecture-mips-shared.cpp",
         "mips-shared/Assembler-mips-shared.cpp",
@@ -196,31 +201,16 @@ elif CONFIG["JS_CODEGEN_MIPS32"] or CONFIG["JS_CODEGEN_MIPS64"]:
         "mips-shared/Lowering-mips-shared.cpp",
         "mips-shared/MacroAssembler-mips-shared.cpp",
         "mips-shared/MoveEmitter-mips-shared.cpp",
+        "mips64/Architecture-mips64.cpp",
+        "mips64/Assembler-mips64.cpp",
+        "mips64/CodeGenerator-mips64.cpp",
+        "mips64/Lowering-mips64.cpp",
+        "mips64/MacroAssembler-mips64.cpp",
+        "mips64/MoveEmitter-mips64.cpp",
+        "mips64/Trampoline-mips64.cpp",
     ]
-    if CONFIG["JS_CODEGEN_MIPS32"]:
-        UNIFIED_SOURCES += [
-            "mips32/Architecture-mips32.cpp",
-            "mips32/Assembler-mips32.cpp",
-            "mips32/CodeGenerator-mips32.cpp",
-            "mips32/Lowering-mips32.cpp",
-            "mips32/MacroAssembler-mips32.cpp",
-            "mips32/MoveEmitter-mips32.cpp",
-            "mips32/Trampoline-mips32.cpp",
-        ]
-        if CONFIG["JS_SIMULATOR_MIPS32"]:
-            UNIFIED_SOURCES += ["mips32/Simulator-mips32.cpp"]
-    elif CONFIG["JS_CODEGEN_MIPS64"]:
-        UNIFIED_SOURCES += [
-            "mips64/Architecture-mips64.cpp",
-            "mips64/Assembler-mips64.cpp",
-            "mips64/CodeGenerator-mips64.cpp",
-            "mips64/Lowering-mips64.cpp",
-            "mips64/MacroAssembler-mips64.cpp",
-            "mips64/MoveEmitter-mips64.cpp",
-            "mips64/Trampoline-mips64.cpp",
-        ]
-        if CONFIG["JS_SIMULATOR_MIPS64"]:
-            UNIFIED_SOURCES += ["mips64/Simulator-mips64.cpp"]
+    if CONFIG["JS_SIMULATOR_MIPS64"]:
+        UNIFIED_SOURCES += ["mips64/Simulator-mips64.cpp"]
 elif CONFIG["JS_CODEGEN_LOONG64"]:
     UNIFIED_SOURCES += [
         "loong64/Architecture-loong64.cpp",

@@ -7,7 +7,7 @@ import {
   LitElement,
   classMap,
 } from "chrome://global/content/vendor/lit.all.mjs";
-import { storybookTables, variableLookupTable } from "./tokens-storybook.mjs";
+import { tokensTable, variableLookupTable } from "./tokens-table.mjs";
 import styles from "./tokens-table.css";
 
 export default {
@@ -36,23 +36,24 @@ const HCM_MAP = {
   MarkText: "#000000",
   SelectedItem: "#D6B4FD",
   SelectedItemText: "#2B2B2B",
-  AccentColor: "8080FF",
+  AccentColor: "AccentColor",
   AccentColorText: "#2B2B2B",
   VisitedText: "#8080FF",
 };
 
 const THEMED_TABLES = [
-  "attention-dot",
   "background-color",
   "border",
+  "box-shadow",
   "border-color",
   "opacity",
   "text-color",
   "color",
   "outline",
   "icon-color",
+  "icon-fill",
+  "icon-stroke",
   "link",
-  "table-row",
 ];
 
 /**
@@ -65,12 +66,13 @@ class TablesPage extends LitElement {
     surface: { type: String, state: true },
     tokensData: { type: Object, state: true },
     filteredTokens: { type: Object, state: true },
+    tableFilter: { type: String, state: true },
   };
 
   constructor() {
     super();
     this.surface = "brand";
-    this.tokensData = storybookTables;
+    this.tokensData = tokensTable;
   }
 
   handleSurfaceChange(e) {
@@ -138,6 +140,13 @@ class TablesPage extends LitElement {
     this.handleSearch();
   }
 
+  handleTableFilterClick(e) {
+    if (!e.target.dataset.filter) {
+      this.tableFilter = "";
+    }
+    this.tableFilter = e.target.dataset.filter;
+  }
+
   render() {
     if (!this.tokensData) {
       return "";
@@ -147,46 +156,67 @@ class TablesPage extends LitElement {
       <link rel="stylesheet" href=${styles} />
       <div class="page-wrapper">
         <div class="filters-wrapper">
-          <div class="search-wrapper">
-            <div class="search-icon"></div>
-            <input
-              type="search"
-              placeholder="Filter tokens"
-              @input=${this.debounce(this.handleInput)}
-              .value=${this.#query}
-            />
-            <div
-              class="clear-icon"
-              role="button"
-              title="Clear"
-              ?hidden=${!this.#query}
-              @click=${this.handleClearSearch}
-            ></div>
+          <div class="top-filters">
+            <div class="search-wrapper">
+              <div class="search-icon"></div>
+              <input
+                type="search"
+                placeholder="Filter tokens"
+                @input=${this.debounce(this.handleInput)}
+                .value=${this.#query}
+              />
+              <div
+                class="clear-icon"
+                role="button"
+                title="Clear"
+                ?hidden=${!this.#query}
+                @click=${this.handleClearSearch}
+              ></div>
+            </div>
+            <fieldset id="surface" @change=${this.handleSurfaceChange}>
+              <label>
+                <input
+                  type="radio"
+                  name="surface"
+                  value="brand"
+                  ?checked=${this.surface == "brand"}
+                />
+                In-content
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="surface"
+                  value="platform"
+                  ?checked=${this.surface == "platform"}
+                />
+                Chrome
+              </label>
+            </fieldset>
           </div>
-          <fieldset id="surface" @change=${this.handleSurfaceChange}>
-            <label>
-              <input
-                type="radio"
-                name="surface"
-                value="brand"
-                ?checked=${this.surface == "brand"}
-              />
-              In-content
-            </label>
-            <label>
-              <input
-                type="radio"
-                name="surface"
-                value="platform"
-                ?checked=${this.surface == "platform"}
-              />
-              Chrome
-            </label>
-          </fieldset>
+          <div class="table-filter" @click=${this.handleTableFilterClick}>
+            <moz-button type=${!this.tableFilter ? "primary" : "default"}>
+              All tokens
+            </moz-button>
+            ${Object.keys(tokensTable).map(table => {
+              return html`<moz-button
+                type=${this.tableFilter == table ? "primary" : "default"}
+                data-filter=${table}
+              >
+                ${table
+                  .split("-")
+                  .map(word => word.charAt(0).toUpperCase() + word.slice(1))
+                  .join(" ")}
+              </moz-button>`;
+            })}
+          </div>
         </div>
         <div class="tables-wrapper">
           ${Object.entries(this.filteredTokens ?? this.tokensData).map(
             ([tableName, tableEntries]) => {
+              if (this.tableFilter && tableName !== this.tableFilter) {
+                return "";
+              }
               return html`
                 <tokens-table
                   name=${tableName}
@@ -212,12 +242,15 @@ class TokensTable extends LitElement {
     "font-size": this.fontTemplate,
     "font-weight": this.fontTemplate,
     "icon-color": this.iconTemplate,
+    "icon-fill": this.iconTemplate,
     "icon-size": this.iconTemplate,
+    "icon-stroke": this.iconTemplate,
     link: this.linkTemplate,
     margin: this.spaceAndSizeTemplate,
     "min-height": this.spaceAndSizeTemplate,
     outline: this.outlineTemplate,
     padding: this.paddingTemplate,
+    "box-shadow": this.shadowTemplate,
     size: this.spaceAndSizeTemplate,
     space: this.spaceAndSizeTemplate,
     "text-color": this.fontTemplate,
@@ -294,6 +327,13 @@ class TokensTable extends LitElement {
       return "N/A";
     }
 
+    if (
+      category.match("box-shadow") &&
+      tokenName.startsWith("--box-shadow-color")
+    ) {
+      category = "color";
+    }
+
     let templateFn = this.TEMPLATES[category]?.bind(this);
     if (templateFn) {
       return templateFn(category, value, tokenName);
@@ -334,7 +374,8 @@ class TokensTable extends LitElement {
   }
 
   iconTemplate(_, value, tokenName) {
-    let property = tokenName.includes("color") ? "background-color" : "height";
+    const pattern = /color|fill|stroke/;
+    let property = pattern.test(tokenName) ? "background-color" : "height";
     return html`
       <div
         class="icon-preview"
@@ -356,6 +397,10 @@ class TokensTable extends LitElement {
   }
 
   spaceAndSizeTemplate(_, value, tokenName) {
+    if (tokenName.includes("page-main")) {
+      return "";
+    }
+
     let isSize = tokenName.includes("size") || tokenName.includes("height");
     let items = isSize
       ? html`
@@ -386,11 +431,20 @@ class TokensTable extends LitElement {
     `;
   }
 
+  shadowTemplate(_, value) {
+    return html`
+      <div
+        class="shadow-preview"
+        style="box-shadow: ${HCM_MAP[value] ?? value};"
+      ></div>
+    `;
+  }
+
   getDisplayProperty(category) {
     switch (category) {
       case "attention-dot":
       case "color":
-      case "table-row":
+      case "box-shadow":
         return "background-color";
       case "text-color":
         return "color";

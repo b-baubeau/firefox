@@ -18,9 +18,11 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   AppMenuNotifications: "resource://gre/modules/AppMenuNotifications.sys.mjs",
-  DefaultBrowserCheck: "resource:///modules/BrowserGlue.sys.mjs",
+  DefaultBrowserCheck:
+    "moz-src:///browser/components/DefaultBrowserCheck.sys.mjs",
   LaterRun: "resource:///modules/LaterRun.sys.mjs",
-  SearchStaticData: "resource://gre/modules/SearchStaticData.sys.mjs",
+  SearchStaticData:
+    "moz-src:///toolkit/components/search/SearchStaticData.sys.mjs",
   UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
   UrlbarProviderTopSites: "resource:///modules/UrlbarProviderTopSites.sys.mjs",
   UrlbarResult: "resource:///modules/UrlbarResult.sys.mjs",
@@ -34,11 +36,7 @@ XPCOMUtils.defineLazyPreferenceGetter(
   true
 );
 
-// The possible tips to show.  These names (except NONE) are used in the names
-// of keys in the `urlbar.tips` keyed scalar telemetry (see telemetry.rst).
-// Don't modify them unless you've considered that.  If you do modify them or
-// add new tips, then you are also adding new `urlbar.tips` keys and therefore
-// need an expanded data collection review.
+// The possible tips to show.
 const TIPS = {
   NONE: "",
   ONBOARD: "searchTip_onboard",
@@ -86,10 +84,19 @@ const LAST_UPDATE_THRESHOLD_HOURS = 24;
 /**
  * A provider that sometimes returns a tip result when the user visits the
  * newtab page or their default search engine's homepage.
+ *
+ * This class supports only one instance.
  */
-class ProviderSearchTips extends UrlbarProvider {
+export class UrlbarProviderSearchTips extends UrlbarProvider {
+  /** @type {?UrlbarProviderSearchTips} */
+  static #instance = null;
+
   constructor() {
     super();
+    if (UrlbarProviderSearchTips.#instance) {
+      throw new Error("Can only have one instance of UrlbarProviderSearchTips");
+    }
+    UrlbarProviderSearchTips.#instance = this;
 
     // Whether we should disable tips for the current browser session, for
     // example because a tip was already shown.
@@ -116,29 +123,17 @@ class ProviderSearchTips extends UrlbarProvider {
    *
    * @returns {{ NONE: string; ONBOARD: string; REDIRECT: string; }}
    */
-  get TIP_TYPE() {
+  static get TIP_TYPE() {
     return TIPS;
   }
 
-  get PRIORITY() {
+  static get PRIORITY() {
     // Search tips are prioritized over the Places and top sites providers.
     return lazy.UrlbarProviderTopSites.PRIORITY + 1;
   }
 
   /**
-   * Unique name for the provider, used by the context to filter on providers.
-   * Not using a unique name will cause the newest registration to win.
-   *
-   * @returns {string}
-   */
-  get name() {
-    return "UrlbarProviderSearchTips";
-  }
-
-  /**
-   * The type of the provider.
-   *
-   * @returns {UrlbarUtils.PROVIDER_TYPE}
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.PROFILE;
@@ -148,11 +143,9 @@ class ProviderSearchTips extends UrlbarProvider {
    * Whether this provider should be invoked for the given context.
    * If this method returns false, the providers manager won't start a query
    * with this provider, to save on resources.
-   *
-   * @returns {boolean} Whether this provider should be invoked for the search.
    */
-  isActive() {
-    return this.currentTip && lazy.cfrFeaturesUserPref;
+  async isActive() {
+    return !!this.currentTip && lazy.cfrFeaturesUserPref;
   }
 
   /**
@@ -161,7 +154,7 @@ class ProviderSearchTips extends UrlbarProvider {
    * @returns {number} The provider's priority for the given query.
    */
   getPriority() {
-    return this.PRIORITY;
+    return UrlbarProviderSearchTips.PRIORITY;
   }
 
   /**
@@ -217,8 +210,6 @@ class ProviderSearchTips extends UrlbarProvider {
         break;
     }
 
-    Glean.urlbar.tips[`${tip}-shown`].add(1);
-
     addCallback(this, result);
   }
 
@@ -256,6 +247,29 @@ class ProviderSearchTips extends UrlbarProvider {
 
   /**
    * Called from `onLocationChange` in browser.js.
+   *
+   * @param {window} window
+   *  The browser window where the location change happened.
+   * @param {nsIURI} uri
+   *  The URI being navigated to.
+   * @param {nsIWebProgress} webProgress
+   *   The progress object, which can have event listeners added to it.
+   * @param {number} flags
+   *   Load flags. See nsIWebProgressListener.idl for possible values.
+   */
+  static async onLocationChange(window, uri, webProgress, flags) {
+    if (UrlbarProviderSearchTips.#instance) {
+      UrlbarProviderSearchTips.#instance.onLocationChange(
+        window,
+        uri,
+        webProgress,
+        flags
+      );
+    }
+  }
+
+  /**
+   * Called by the static function with the same name.
    *
    * @param {window} window
    *  The browser window where the location change happened.
@@ -478,7 +492,7 @@ async function isBrowserShowingNotification(window) {
  * @param {string} urlStr
  *   The URL to check, in string form.
  *
- * @returns {boolean}
+ * @returns {Promise<boolean>}
  */
 async function isDefaultEngineHomepage(urlStr) {
   let defaultEngine = await Services.search.getDefault();
@@ -491,11 +505,8 @@ async function isDefaultEngineHomepage(urlStr) {
     return false;
   }
 
-  // The URL object throws if the string isn't a valid URL.
-  let url;
-  try {
-    url = new URL(urlStr);
-  } catch (e) {
+  let url = URL.parse(urlStr);
+  if (!url) {
     return false;
   }
 
@@ -508,5 +519,3 @@ async function isDefaultEngineHomepage(urlStr) {
 
   return homepageMatches.domainPath.test(urlStr);
 }
-
-export var UrlbarProviderSearchTips = new ProviderSearchTips();

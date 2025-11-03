@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { ReaderMode } from "resource://gre/modules/ReaderMode.sys.mjs";
+import { ReaderMode } from "moz-src:///toolkit/components/reader/ReaderMode.sys.mjs";
 
 import { AppConstants } from "resource://gre/modules/AppConstants.sys.mjs";
 
@@ -127,9 +127,7 @@ export var AboutReader = function (
   this._innerWindowId = win.windowGlobalChild.innerWindowId;
 
   this._article = null;
-  this._languagePromise = new Promise(resolve => {
-    this._foundLanguage = resolve;
-  });
+  this._languageDeferred = Promise.withResolvers();
 
   if (articlePromise) {
     this._articlePromise = articlePromise;
@@ -305,11 +303,21 @@ export var AboutReader = function (
       value: "right",
       itemClass: "right-align-button",
     },
+    {
+      l10nId: "about-reader-text-alignment-justify",
+      groupName: "text-alignment",
+      value: "justify",
+      itemClass: "justify-align-button",
+    },
   ];
 
   // If the page is rtl, reverse order of text alignment options.
+  // The justify text option remains as the last.
   if (isAppLocaleRTL) {
-    textAlignmentOptions = textAlignmentOptions.reverse();
+    textAlignmentOptions = [
+      ...textAlignmentOptions.slice(0, 3).reverse(),
+      ...textAlignmentOptions.slice(3),
+    ];
   }
 
   let selectorFontTypeValues = ["sans-serif", "serif", "monospace"];
@@ -415,7 +423,7 @@ export var AboutReader = function (
   this._setupFontSizeButtons();
 
   if (win.speechSynthesis && Services.prefs.getBoolPref("narrate.enabled")) {
-    new lazy.NarrateControls(win, this._languagePromise);
+    new lazy.NarrateControls(win, this._languageDeferred.promise);
   }
 
   this._loadArticle(docContentType);
@@ -1038,10 +1046,10 @@ AboutReader.prototype = {
     }
 
     if (this._colorScheme == "custom") {
-      const colorInputs = this._doc.querySelectorAll("color-input");
+      const colorInputs = this._doc.querySelectorAll("moz-input-color");
       colorInputs.forEach(input => {
         // Set document body styles to pref values.
-        let property = input.getAttribute("prop-name");
+        let property = input.getAttribute("name");
         let pref = `reader.custom_colors.${property}`;
         let customColor = Services.prefs.getStringPref(pref, "");
         // If customColor is truthy, set the value from pref.
@@ -1130,28 +1138,29 @@ AboutReader.prototype = {
 
   _setupColorInput(prop) {
     let doc = this._doc;
-    let input = doc.createElement("color-input");
-    input.setAttribute("prop-name", prop);
-    let labelL10nId = `about-reader-custom-colors-${prop}`;
+    let input = doc.createElement("moz-input-color");
+    input.setAttribute("name", prop);
+    let labelL10nId = `about-reader-custom-colors-${prop}2`;
     input.setAttribute("data-l10n-id", labelL10nId);
 
     let pref = `reader.custom_colors.${prop}`;
     let customColor = Services.prefs.getStringPref(pref, "");
     // Set the swatch color from prefs if one has been set.
-    if (customColor) {
-      input.setAttribute("color", customColor);
-    } else {
-      let defaultColor = DEFAULT_COLORS[prop];
-      input.setAttribute("color", defaultColor);
-    }
+    let defaultColor = customColor || DEFAULT_COLORS[prop];
+    input.setAttribute("value", defaultColor);
 
     // Attach event listener to update the pref and page colors on input.
-    input.addEventListener("color-picked", e => {
+    input.addEventListener("input", e => {
       const cssPropToUpdate = `--custom-theme-${prop}`;
-      this._doc.body.style.setProperty(cssPropToUpdate, e.detail);
+      const { value: updatedValue } = e.originalTarget;
+      this._doc.body.style.setProperty(cssPropToUpdate, updatedValue);
 
       const prefToUpdate = `reader.custom_colors.${prop}`;
-      lazy.AsyncPrefs.set(prefToUpdate, e.detail);
+      lazy.AsyncPrefs.set(prefToUpdate, updatedValue);
+
+      if (updatedValue != DEFAULT_COLORS[prop].toLowerCase()) {
+        this._toggleColorsResetButton(true);
+      }
     });
 
     return input;
@@ -1160,20 +1169,32 @@ AboutReader.prototype = {
   _setupCustomColors(options, id) {
     let doc = this._doc;
     const list = doc.getElementsByClassName(id)[0];
+    let isCustom = false;
 
     for (let option of options) {
       let listItem = doc.createElement("li");
       let colorInput = this._setupColorInput(option);
       listItem.appendChild(colorInput);
       list.appendChild(listItem);
+
+      // Verify that user preferences exist and use custom colors.
+      let pref = `reader.custom_colors.${option}`;
+      let customColor = Services.prefs.getStringPref(pref, "");
+      if (
+        customColor &&
+        customColor.toLowerCase() !== DEFAULT_COLORS[option].toLowerCase()
+      ) {
+        isCustom = true;
+      }
     }
+    this._toggleColorsResetButton(isCustom);
   },
 
   _resetCustomColors() {
     // Need to reset prefs, page colors, and color inputs.
-    const colorInputs = this._doc.querySelectorAll("color-input");
+    const colorInputs = this._doc.querySelectorAll("moz-input-color");
     colorInputs.forEach(input => {
-      let property = input.getAttribute("prop-name");
+      let property = input.getAttribute("name");
       let pref = `reader.custom_colors.${property}`;
       lazy.AsyncPrefs.set(pref, "");
 
@@ -1182,8 +1203,14 @@ AboutReader.prototype = {
       this._doc.body.style.setProperty(cssProp, "");
 
       let defaultColor = DEFAULT_COLORS[property];
-      input.setAttribute("color", defaultColor);
+      input.setAttribute("value", defaultColor);
     });
+    this._toggleColorsResetButton(false);
+  },
+
+  _toggleColorsResetButton(visible) {
+    let button = this._doc.querySelector(".custom-colors-reset-button");
+    button.hidden = !visible;
   },
 
   _handleThemeFocus() {
@@ -1455,7 +1482,10 @@ AboutReader.prototype = {
       this._doc.title = article.title;
     }
 
-    this._containerElement.setAttribute("lang", article.lang);
+    let lang = article.lang ?? article.detectedLanguage;
+    if (lang) {
+      this._containerElement.setAttribute("lang", lang);
+    }
 
     this._headerElement.classList.add("reader-show-element");
 
@@ -1473,7 +1503,7 @@ AboutReader.prototype = {
     this._contentElement.innerHTML = "";
     this._contentElement.appendChild(contentFragment);
     this._maybeSetTextDirection(article);
-    this._foundLanguage(article.language);
+    this._languageDeferred.resolve(article.detectedLanguage);
 
     this._contentElement.classList.add("reader-show-element");
     this._updateImageMargins();
@@ -1578,7 +1608,6 @@ AboutReader.prototype = {
 
   _setupButton(id, callback) {
     let button = this._doc.querySelector("." + id);
-    button.removeAttribute("hidden");
     button.addEventListener(
       "click",
       function (aEvent) {

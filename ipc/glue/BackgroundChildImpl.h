@@ -146,11 +146,6 @@ class BackgroundChildImpl : public PBackgroundChild {
 
   virtual bool DeallocPMessagePortChild(PMessagePortChild* aActor) override;
 
-  virtual PWebAuthnTransactionChild* AllocPWebAuthnTransactionChild() override;
-
-  virtual bool DeallocPWebAuthnTransactionChild(
-      PWebAuthnTransactionChild* aActor) override;
-
   already_AddRefed<PServiceWorkerChild> AllocPServiceWorkerChild(
       const IPCServiceWorkerDescriptor&);
 
@@ -170,7 +165,7 @@ class BackgroundChildImpl : public PBackgroundChild {
 };
 
 class BackgroundChildImpl::ThreadLocal final {
-  friend class mozilla::DefaultDelete<ThreadLocal>;
+  friend mozilla::DefaultDelete<ThreadLocal>;
 
  public:
   mozilla::UniquePtr<mozilla::dom::indexedDB::ThreadLocal>

@@ -11,9 +11,9 @@
 
 [package]
 edition = "2021"
-rust-version = "1.76"
+rust-version = "1.82.0"
 name = "wgpu-core"
-version = "23.0.1"
+version = "26.0.0"
 authors = ["gfx-rs developers"]
 build = "build.rs"
 autolib = false
@@ -21,7 +21,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "WebGPU core logic on wgpu-hal"
+description = "Core implementation logic of wgpu, the cross-platform, safe, pure-rust graphics API"
 homepage = "https://wgpu.rs/"
 readme = false
 keywords = ["graphics"]
@@ -44,100 +44,31 @@ targets = [
     "wasm32-unknown-unknown",
 ]
 
-[lib]
-name = "wgpu_core"
-path = "src/lib.rs"
-
-[dependencies.arrayvec]
-version = "0.7"
-
-[dependencies.bit-vec]
-version = "0.8"
-
-[dependencies.bitflags]
-version = "2.6"
-
-[dependencies.bytemuck]
-version = "1.20"
-optional = true
-
-[dependencies.document-features]
-version = "0.2.10"
-
-[dependencies.hal]
-version = "23.0.0"
-path = "../wgpu-hal"
-default-features = false
-package = "wgpu-hal"
-
-[dependencies.indexmap]
-version = "2"
-
-[dependencies.log]
-version = "0.4"
-
-[dependencies.naga]
-version = "23.0.0"
-path = "../naga"
-
-[dependencies.once_cell]
-version = "1.20.2"
-
-[dependencies.parking_lot]
-version = "0.12.1"
-
-[dependencies.profiling]
-version = "1"
-default-features = false
-
-[dependencies.raw-window-handle]
-version = "0.6"
-optional = true
-
-[dependencies.ron]
-version = "0.8"
-optional = true
-
-[dependencies.rustc-hash]
-version = "1.1.0"
-
-[dependencies.serde]
-version = "1"
-features = ["derive"]
-optional = true
-
-[dependencies.smallvec]
-version = "1"
-
-[dependencies.thiserror]
-version = "1.0.69"
-
-[dependencies.wgt]
-version = "23.0.0"
-path = "../wgpu-types"
-package = "wgpu-types"
-
-[build-dependencies.cfg_aliases]
-version = "0.1"
-
 [features]
+angle = ["wgpu-core-deps-apple/angle"]
 api_log_info = []
-counters = ["wgt/counters"]
-dx12 = ["hal/dx12"]
-fragile-send-sync-non-atomic-wasm = [
-    "hal/fragile-send-sync-non-atomic-wasm",
-    "wgt/fragile-send-sync-non-atomic-wasm",
+counters = ["wgpu-types/counters"]
+default = ["std"]
+dx12 = ["wgpu-core-deps-windows-linux-android/dx12"]
+fragile-send-sync-non-atomic-wasm = ["wgpu-hal/fragile-send-sync-non-atomic-wasm"]
+gles = [
+    "wgpu-core-deps-windows-linux-android/gles",
+    "wgpu-core-deps-emscripten/gles",
 ]
-gles = ["hal/gles"]
 glsl = ["naga/glsl-in"]
-indirect-validation = ["naga/wgsl-in"]
-metal = ["hal/metal"]
+metal = ["wgpu-core-deps-apple/metal"]
+noop = []
 observe_locks = [
+    "std",
     "dep:ron",
     "serde/serde_derive",
 ]
+portable-atomic = [
+    "dep:portable-atomic",
+    "wgpu-hal/portable-atomic",
+]
 raw-window-handle = ["dep:raw-window-handle"]
-renderdoc = ["hal/renderdoc"]
+renderdoc = ["wgpu-core-deps-windows-linux-android/renderdoc"]
 replay = [
     "serde",
     "naga/deserialize",
@@ -145,18 +76,155 @@ replay = [
 resource_log_info = []
 serde = [
     "dep:serde",
-    "wgt/serde",
+    "wgpu-types/serde",
     "arrayvec/serde",
+    "hashbrown/serde",
 ]
-spirv = [
-    "naga/spv-in",
-    "dep:bytemuck",
-]
-strict_asserts = ["wgt/strict_asserts"]
+spirv = ["naga/spv-in"]
+static-dxc = ["wgpu-hal/static-dxc"]
+std = []
+strict_asserts = ["wgpu-types/strict_asserts"]
 trace = [
-    "dep:ron",
     "serde",
+    "std",
+    "dep:ron",
     "naga/serialize",
+    "wgpu-types/trace",
 ]
-vulkan = ["hal/vulkan"]
+vulkan = ["wgpu-core-deps-windows-linux-android/vulkan"]
+vulkan-portability = ["wgpu-core-deps-apple/vulkan-portability"]
+webgl = [
+    "wgpu-core-deps-wasm/webgl",
+    "wgpu-types/web",
+]
 wgsl = ["naga/wgsl-in"]
+
+[lib]
+name = "wgpu_core"
+path = "src/lib.rs"
+
+[dependencies.arrayvec]
+version = "0.7.1"
+default-features = false
+
+[dependencies.bit-set]
+version = "0.8"
+default-features = false
+
+[dependencies.bit-vec]
+version = "0.8"
+default-features = false
+
+[dependencies.bitflags]
+version = "2.9"
+
+[dependencies.bytemuck]
+version = "1.22"
+features = [
+    "extern_crate_alloc",
+    "min_const_generics",
+]
+
+[dependencies.document-features]
+version = "0.2.10"
+
+[dependencies.hashbrown]
+version = "0.15"
+features = [
+    "default-hasher",
+    "inline-more",
+]
+default-features = false
+
+[dependencies.indexmap]
+version = "2.7"
+default-features = false
+
+[dependencies.log]
+version = "0.4.21"
+
+[dependencies.naga]
+version = "26.0.0"
+path = "../naga"
+
+[dependencies.once_cell]
+version = "1.21"
+features = ["std"]
+default-features = false
+
+[dependencies.parking_lot]
+version = "0.12.3"
+
+[dependencies.profiling]
+version = "1.0.1"
+default-features = false
+
+[dependencies.raw-window-handle]
+version = "0.6.2"
+optional = true
+default-features = false
+
+[dependencies.ron]
+version = "0.10"
+optional = true
+
+[dependencies.rustc-hash]
+version = "1.1"
+default-features = false
+
+[dependencies.serde]
+version = "1.0.219"
+features = [
+    "default",
+    "derive",
+]
+optional = true
+default-features = false
+
+[dependencies.smallvec]
+version = "1.13.1"
+
+[dependencies.thiserror]
+version = "2.0.12"
+default-features = false
+
+[dependencies.wgpu-hal]
+version = "26.0.0"
+path = "../wgpu-hal"
+
+[dependencies.wgpu-types]
+version = "26.0.0"
+path = "../wgpu-types"
+default-features = false
+
+[build-dependencies.cfg_aliases]
+version = "0.2.1"
+
+[target.'cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))'.dependencies.wgpu-core-deps-wasm]
+version = "26.0.0"
+path = "platform-deps/wasm"
+optional = true
+
+[target.'cfg(any(windows, target_os = "linux", target_os = "android"))'.dependencies.wgpu-core-deps-windows-linux-android]
+version = "26.0.0"
+path = "platform-deps/windows-linux-android"
+optional = true
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies.portable-atomic]
+version = "1.8"
+optional = true
+
+[target.'cfg(target_os = "emscripten")'.dependencies.wgpu-core-deps-emscripten]
+version = "26.0.0"
+path = "platform-deps/emscripten"
+optional = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-core-deps-apple]
+version = "26.0.0"
+path = "platform-deps/apple"
+optional = true
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(wgpu_validate_locks)"]

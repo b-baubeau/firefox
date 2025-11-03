@@ -29,10 +29,10 @@ with Files("WebExtension*.webidl"):
     BUG_COMPONENT = ("WebExtensions", "General")
 
 with Files("IOUtils.webidl"):
-    BUG_COMPONENT = ("Toolkit", "IOUtils and PathUtils")
+    BUG_COMPONENT = ("Core", "XPCOM")
 
 with Files("PathUtils.webidl"):
-    BUG_COMPONENT = ("Toolkit", "IOUtils and PathUtils")
+    BUG_COMPONENT = ("Core", "XPCOM")
 
 with Files("WidevineCDMManifest.webidl"):
     BUG_COMPONENT = ("Core", "Audio/Video: Playback")
@@ -49,7 +49,6 @@ WEBIDL_FILES = [
     "ChildSHistory.webidl",
     "ChromeNodeList.webidl",
     "ClonedErrorHolder.webidl",
-    "CommandEvent.webidl",
     "ConsoleInstance.webidl",
     "CSSCustomPropertyRegisteredEvent.webidl",
     "DebuggerNotification.webidl",
@@ -91,7 +90,6 @@ WEBIDL_FILES = [
     "StructuredCloneHolder.webidl",
     "StyleSheetApplicableStateChangeEvent.webidl",
     "StyleSheetRemovedEvent.webidl",
-    "TelemetryStopwatch.webidl",
     "TreeColumn.webidl",
     "TreeColumns.webidl",
     "TreeContentView.webidl",
@@ -116,6 +114,7 @@ GENERATED_EVENTS_WEBIDL_FILES = [
     "CSSCustomPropertyRegisteredEvent.webidl",
     "PluginCrashedEvent.webidl",
     "PopupPositionedEvent.webidl",
+    "RedirectBlockedEvent.webidl",
     "StyleSheetApplicableStateChangeEvent.webidl",
     "StyleSheetRemovedEvent.webidl",
 ]

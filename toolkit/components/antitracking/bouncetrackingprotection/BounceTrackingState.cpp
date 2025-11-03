@@ -204,9 +204,14 @@ nsresult BounceTrackingState::Init(
   dom::BrowsingContext* browsingContext = aWebProgress->GetBrowsingContext();
   NS_ENSURE_TRUE(browsingContext, NS_ERROR_FAILURE);
   mBrowserId = browsingContext->BrowserId();
+
   // Create a copy of the BC's OriginAttributes so we can use it later without
   // having to hold a reference to the BC.
   mOriginAttributes = browsingContext->OriginAttributesRef();
+  // We don't need first party domain. Many things in BTP are keyed by
+  // OriginAttributes and we don't want to create unecessary partitions.
+  mOriginAttributes.mFirstPartyDomain.Truncate();
+
   MOZ_ASSERT(mOriginAttributes.mPartitionKey.IsEmpty(),
              "Top level BCs mus not have a partition key.");
 
@@ -452,7 +457,7 @@ nsresult BounceTrackingState::OnDocumentStartRequest(nsIChannel* aChannel) {
   rv = aChannel->GetURI(getter_AddRefs(channelURI));
   NS_ENSURE_SUCCESS(rv, rv);
 
-  if (channelURI->SchemeIs("http") || channelURI->SchemeIs("https")) {
+  if (mozilla::net::SchemeIsHttpOrHttps(channelURI)) {
     nsCOMPtr<nsIEffectiveTLDService> tldService =
         do_GetService(NS_EFFECTIVETLDSERVICE_CONTRACTID, &rv);
     NS_ENSURE_SUCCESS(rv, rv);
@@ -506,6 +511,18 @@ BounceTrackingState::OnStateChange(nsIWebProgress* aWebProgress,
   // Filter for window loads.
   if (!(aStateFlags & nsIWebProgressListener::STATE_STOP) ||
       !(aStateFlags & nsIWebProgressListener::STATE_IS_WINDOW)) {
+    return NS_OK;
+  }
+
+  MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Verbose,
+              "{}: Top level window load: aStateFlags: {}, aStatus: {:#x}",
+              __PRETTY_FUNCTION__, aStateFlags, static_cast<uint32_t>(aStatus));
+
+  // Discard failed loads. Those are not valid destinations.
+  if (NS_FAILED(aStatus)) {
+    MOZ_LOG_FMT(gBounceTrackingProtectionLog, LogLevel::Verbose,
+                "{}: Discarding failed load. aStatus: {:#x}",
+                __PRETTY_FUNCTION__, static_cast<uint32_t>(aStatus));
     return NS_OK;
   }
 
@@ -607,12 +624,22 @@ nsresult BounceTrackingState::OnStartNavigation(
     }
   }
 
+  // If sourceSnapshotParams’s has transient activation is true,
+  // we initialize a new bounce tracking record with the initialHost
+  // having been activated. Also treat system principal navigation as
+  // having user interaction.
+  bool hasUserActivation = aHasValidUserGestureActivation ||
+                           aTriggeringPrincipal->IsSystemPrincipal();
+
   // If navigable’s bounce tracking record is null: Set navigable’s bounce
   // tracking record to a new bounce tracking record with initial host set to
   // initialHost.
   if (!mBounceTrackingRecord) {
     mBounceTrackingRecord = Some(BounceTrackingRecord());
     mBounceTrackingRecord->SetInitialHost(siteHost);
+    if (hasUserActivation) {
+      mBounceTrackingRecord->AddUserActivationHost(siteHost);
+    }
 
     MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
             ("%s: new BounceTrackingRecord(): %s", __FUNCTION__,
@@ -624,10 +651,6 @@ nsresult BounceTrackingState::OnStartNavigation(
 
   // If sourceSnapshotParams’s has transient activation is true: The user
   // activation ends the extended navigation. Process the bounce candidates.
-  // Also treat system principal navigation as having user interaction
-  bool hasUserActivation = aHasValidUserGestureActivation ||
-                           aTriggeringPrincipal->IsSystemPrincipal();
-
   MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
           ("%s: site: %s, hasUserActivation? %d", __FUNCTION__, siteHost.get(),
            hasUserActivation));
@@ -638,6 +661,7 @@ nsresult BounceTrackingState::OnStartNavigation(
     MOZ_ASSERT(!mBounceTrackingRecord);
     mBounceTrackingRecord = Some(BounceTrackingRecord());
     mBounceTrackingRecord->SetInitialHost(siteHost);
+    mBounceTrackingRecord->AddUserActivationHost(siteHost);
 
     return NS_OK;
   }
@@ -725,7 +749,7 @@ nsresult BounceTrackingState::OnResponseReceived(
       },
       StaticPrefs::
           privacy_bounceTrackingProtection_clientBounceDetectionTimerPeriodMS(),
-      nsITimer::TYPE_ONE_SHOT, "mClientBounceDetectionTimeout");
+      nsITimer::TYPE_ONE_SHOT, "mClientBounceDetectionTimeout"_ns);
   NS_ENSURE_SUCCESS(rv, rv);
 
   // For each URL in URLs: Insert host to the navigable’s bounce tracking
@@ -828,6 +852,20 @@ nsresult BounceTrackingState::OnStorageAccess(nsIPrincipal* aPrincipal) {
   NS_ENSURE_TRUE(!siteHost.IsEmpty(), NS_ERROR_FAILURE);
 
   mBounceTrackingRecord->AddStorageAccessHost(siteHost);
+
+  return NS_OK;
+}
+
+nsresult BounceTrackingState::OnUserActivation(const nsACString& aSiteHost) {
+  MOZ_LOG(gBounceTrackingProtectionLog, LogLevel::Debug,
+          ("%s: aSiteHost: %s, mBounceTrackingRecord: %s", __FUNCTION__,
+           PromiseFlatCString(aSiteHost).get(),
+           mBounceTrackingRecord ? mBounceTrackingRecord->Describe().get()
+                                 : "null"));
+
+  if (mBounceTrackingRecord) {
+    mBounceTrackingRecord->AddUserActivationHost(aSiteHost);
+  }
 
   return NS_OK;
 }

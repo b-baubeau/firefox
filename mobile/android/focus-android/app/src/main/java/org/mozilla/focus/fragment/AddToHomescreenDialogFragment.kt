@@ -5,7 +5,6 @@
 package org.mozilla.focus.fragment
 
 import android.os.Bundle
-import android.text.TextUtils
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -15,6 +14,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import androidx.appcompat.app.AlertDialog
 import androidx.constraintlayout.widget.ConstraintLayout
+import androidx.core.content.edit
 import androidx.core.view.isVisible
 import androidx.fragment.app.DialogFragment
 import androidx.preference.PreferenceManager
@@ -25,6 +25,7 @@ import org.mozilla.focus.R
 import org.mozilla.focus.ext.components
 import org.mozilla.focus.shortcut.HomeScreen
 import org.mozilla.focus.shortcut.IconGenerator
+import mozilla.components.ui.icons.R as iconsR
 
 /**
  * Fragment displaying a dialog where a user can change the title for a homescreen shortcut
@@ -52,15 +53,15 @@ class AddToHomescreenDialogFragment : DialogFragment() {
         )
 
         val blockIcon = dialogView.findViewById<ImageView>(R.id.homescreen_dialog_block_icon)
-        blockIcon.setImageResource(R.drawable.mozac_ic_shield_slash_24)
+        blockIcon.setImageResource(iconsR.drawable.mozac_ic_shield_slash_24)
         val warning =
             dialogView.findViewById<ConstraintLayout>(R.id.homescreen_dialog_warning_layout)
         warning.isVisible = !blockingEnabled
 
         val editableTitle = dialogView.findViewById<EditText>(R.id.edit_title)
 
-        if (!TextUtils.isEmpty(title)) {
-            editableTitle.setText(title)
+        title?.takeIf { it.isNotEmpty() }?.let {
+            editableTitle.setText(it)
         }
 
         setButtons(dialogView, editableTitle, url, blockingEnabled, requestDesktop, title)
@@ -93,23 +94,24 @@ class AddToHomescreenDialogFragment : DialogFragment() {
                 requireContext(),
                 IconGenerator.generateLauncherIcon(requireContext(), iconUrl),
                 iconUrl,
-                editableTitle.text.toString().trim { it <= ' ' },
+                editableTitle.text.toString().trim(),
                 blockingEnabled,
                 requestDesktop,
             )
 
-            val hasEditedTitle = initialTitle != editableTitle.text.toString().trim { it <= ' ' }
+            val hasEditedTitle = initialTitle != editableTitle.text.toString().trim()
             AddToHomeScreen.addButtonTapped.record(
                 AddToHomeScreen.AddButtonTappedExtra(
                     hasEditedTitle = hasEditedTitle,
                 ),
             )
 
-            PreferenceManager.getDefaultSharedPreferences(requireContext()).edit()
-                .putBoolean(
+            PreferenceManager.getDefaultSharedPreferences(requireContext()).edit {
+                putBoolean(
                     requireContext().getString(R.string.has_added_to_home_screen),
                     true,
-                ).apply()
+                )
+            }
             dismiss()
         }
     }

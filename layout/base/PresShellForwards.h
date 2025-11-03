@@ -7,8 +7,8 @@
 #ifndef mozilla_PresShellForwards_h
 #define mozilla_PresShellForwards_h
 
-#include "mozilla/TypedEnumBits.h"
 #include "mozilla/Maybe.h"
+#include "mozilla/TypedEnumBits.h"
 
 struct CapturingContentInfo;
 
@@ -146,11 +146,12 @@ enum class ScrollFlags : uint8_t {
   ScrollSmooth = 1 << 3,
   ScrollSmoothAuto = 1 << 4,
   TriggeredByScript = 1 << 5,
+  AxesAreLogical = 1 << 6,
   // NOTE: `Anchor` means here is "scrolling to an anchor", not "CSS scroll
   // anchoring".
   AnchorScrollFlags =
       ScrollOverflowHidden | ScrollNoParentFrames | TriggeredByScript,
-  ALL_BITS = (1 << 6) - 1,
+  ALL_BITS = (1 << 7) - 1,
 };
 
 MOZ_MAKE_ENUM_CLASS_BITWISE_OPERATORS(ScrollFlags)
@@ -191,6 +192,8 @@ enum class PaintFlags {
   None = 0,
   /* Sync-decode images. */
   PaintSyncDecodeImages = 1 << 1,
+  /* Render without presenting to the window */
+  PaintCompositeOffscreen = 1 << 2,
 };
 
 MOZ_MAKE_ENUM_CLASS_BITWISE_OPERATORS(PaintFlags)
@@ -201,6 +204,8 @@ enum class PaintInternalFlags {
   PaintSyncDecodeImages = 1 << 1,
   /* Composite layers to the window. */
   PaintComposite = 1 << 2,
+  /* Render without presenting to the window */
+  PaintCompositeOffscreen = 1 << 3,
 };
 
 MOZ_MAKE_ENUM_CLASS_BITWISE_OPERATORS(PaintInternalFlags)

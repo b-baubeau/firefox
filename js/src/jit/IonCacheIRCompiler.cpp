@@ -55,7 +55,7 @@ IonCacheIRCompiler::IonCacheIRCompiler(JSContext* cx, TempAllocator& alloc,
       ionScript_(ionScript),
       savedLiveRegs_(false),
       localTracingSlots_(0),
-      perfSpewer_(ic->pc()) {
+      perfSpewer_(ic->script(), ic->pc()) {
   MOZ_ASSERT(ic_);
   MOZ_ASSERT(ionScript_);
 }
@@ -267,7 +267,7 @@ void IonCacheIRCompiler::enterStubFrame(MacroAssembler& masm,
                                         const AutoSaveLiveRegisters&) {
   MOZ_ASSERT(!enteredStubFrame_);
   pushStubCodePointer();
-  masm.PushFrameDescriptor(FrameType::IonJS);
+  masm.Push(FrameDescriptor(FrameType::IonJS));
   masm.Push(ImmPtr(GetReturnAddressToIonCode(cx_)));
 
   masm.Push(FramePointer);
@@ -571,6 +571,7 @@ bool IonCacheIRCompiler::init() {
     case CacheKind::NewArray:
     case CacheKind::NewObject:
     case CacheKind::Lambda:
+    case CacheKind::GetImport:
       MOZ_CRASH("Unsupported IC");
   }
 
@@ -590,6 +591,8 @@ JitCode* IonCacheIRCompiler::compile(IonICStub* stub) {
   }
 
   allocator.fixupAliasedInputs(masm);
+
+  perfSpewer_.startRecording();
 
   CacheIRReader reader(writer_);
   do {
@@ -612,6 +615,8 @@ JitCode* IonCacheIRCompiler::compile(IonICStub* stub) {
   masm.assumeUnreachable("Should have returned from IC");
 
   // Done emitting the main IC code. Now emit the failure paths.
+  perfSpewer_.recordOffset(masm, "FailurePath");
+
   for (size_t i = 0; i < failurePaths.length(); i++) {
     if (!emitFailurePath(i)) {
       return nullptr;
@@ -623,6 +628,8 @@ JitCode* IonCacheIRCompiler::compile(IonICStub* stub) {
       return nullptr;
     }
   }
+
+  perfSpewer_.endRecording();
 
   Linker linker(masm);
   Rooted<JitCode*> newStubCode(cx_, linker.newCode(cx_, CodeKind::Ion));
@@ -686,6 +693,7 @@ void IonCacheIRCompiler::assertFloatRegisterAvailable(FloatRegister reg) {
     case CacheKind::NewArray:
     case CacheKind::NewObject:
     case CacheKind::Lambda:
+    case CacheKind::GetImport:
       MOZ_CRASH("Unsupported IC");
   }
 }
@@ -833,7 +841,7 @@ bool IonCacheIRCompiler::emitGuardSpecificAtom(StringOperandId strId,
   Register str = allocator.useRegister(masm, strId);
   AutoScratchRegister scratch(allocator, masm);
 
-  JSAtom* atom = &stringStubField(expectedOffset)->asAtom();
+  JSOffThreadAtom* atom = &stringStubField(expectedOffset)->asOffThreadAtom();
 
   FailurePath* failure;
   if (!addFailurePath(&failure)) {
@@ -863,8 +871,60 @@ bool IonCacheIRCompiler::emitGuardSpecificSymbol(SymbolOperandId symId,
   return true;
 }
 
+bool IonCacheIRCompiler::emitGuardSpecificValue(ValOperandId valId,
+                                                uint32_t expectedOffset) {
+  JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
+  ValueOperand val = allocator.useValueRegister(masm, valId);
+  Value expected = valueStubField(expectedOffset);
+
+  Maybe<AutoScratchRegister> maybeScratch;
+  if (expected.isNaN()) {
+    maybeScratch.emplace(allocator, masm);
+  }
+
+  FailurePath* failure;
+  if (!addFailurePath(&failure)) {
+    return false;
+  }
+
+  if (expected.isNaN()) {
+    masm.branchTestNaNValue(Assembler::NotEqual, val, *maybeScratch,
+                            failure->label());
+  } else {
+    masm.branchTestValue(Assembler::NotEqual, val, expected, failure->label());
+  }
+  return true;
+}
+
 bool IonCacheIRCompiler::emitLoadValueResult(uint32_t valOffset) {
-  MOZ_CRASH("Baseline-specific op");
+  JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
+  AutoOutputRegister output(*this);
+  masm.moveValue(valueStubField(valOffset), output.valueReg());
+  return true;
+}
+
+bool IonCacheIRCompiler::emitUncheckedLoadWeakValueResult(uint32_t valOffset) {
+  JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
+  AutoOutputRegister output(*this);
+
+  // Note: if we change this code to not use a strong reference for the Value,
+  // we should remove the isIon check in
+  // emitCheckWeakValueResultFor{Fixed,Dynamic}Slot.
+  masm.moveValue(weakValueStubField(valOffset), output.valueReg());
+  return true;
+}
+
+bool IonCacheIRCompiler::emitUncheckedLoadWeakObjectResult(uint32_t objOffset) {
+  JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
+  AutoOutputRegister output(*this);
+  AutoScratchRegisterMaybeOutput scratch(allocator, masm, output);
+
+  // Note: if we change this code to not use a strong reference for the Value,
+  // we should remove the isIon check in
+  // emitCheckWeakValueResultFor{Fixed,Dynamic}Slot.
+  Value result = ObjectValue(*weakObjectStubField(objOffset));
+  masm.moveValue(result, output.valueReg());
+  return true;
 }
 
 bool IonCacheIRCompiler::emitLoadFixedSlotResult(ObjOperandId objId,
@@ -897,18 +957,18 @@ bool IonCacheIRCompiler::emitLoadDynamicSlotResult(ObjOperandId objId,
 }
 
 bool IonCacheIRCompiler::emitCallScriptedGetterResult(
-    ValOperandId receiverId, uint32_t getterOffset, bool sameRealm,
+    ValOperandId receiverId, ObjOperandId calleeId, bool sameRealm,
     uint32_t nargsAndFlagsOffset) {
   JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
   AutoSaveLiveRegisters save(*this);
   AutoOutputRegister output(*this);
 
   ValueOperand receiver = allocator.useValueRegister(masm, receiverId);
-
-  JSFunction* target = &objectStubField(getterOffset)->as<JSFunction>();
+  Register callee = allocator.useRegister(masm, calleeId);
   AutoScratchRegister scratch(allocator, masm);
 
-  MOZ_ASSERT(sameRealm == (cx_->realm() == target->realm()));
+  int32_t nargsAndFlags = int32StubField(nargsAndFlagsOffset);
+  size_t nargs = nargsAndFlags >> JSFunction::ArgCountShift;
 
   allocator.discardStack(masm);
 
@@ -919,34 +979,31 @@ bool IonCacheIRCompiler::emitCallScriptedGetterResult(
   // The JitFrameLayout pushed below will be aligned to JitStackAlignment,
   // so we just have to make sure the stack is aligned after we push the
   // |this| + argument Values.
-  uint32_t argSize = (target->nargs() + 1) * sizeof(Value);
+  uint32_t argSize = (nargs + 1) * sizeof(Value);
   uint32_t padding =
       ComputeByteAlignment(masm.framePushed() + argSize, JitStackAlignment);
   MOZ_ASSERT(padding % sizeof(uintptr_t) == 0);
   MOZ_ASSERT(padding < JitStackAlignment);
   masm.reserveStack(padding);
 
-  for (size_t i = 0; i < target->nargs(); i++) {
+  for (size_t i = 0; i < nargs; i++) {
     masm.Push(UndefinedValue());
   }
   masm.Push(receiver);
 
   if (!sameRealm) {
-    masm.switchToRealm(target->realm(), scratch);
+    masm.switchToObjectRealm(callee, scratch);
   }
 
-  masm.movePtr(ImmGCPtr(target), scratch);
-
-  masm.Push(scratch);
-  masm.PushFrameDescriptorForJitCall(FrameType::IonICCall, /* argc = */ 0);
+  masm.Push(callee);
+  masm.Push(FrameDescriptor(FrameType::IonICCall, /* argc = */ 0));
 
   // Check stack alignment. Add 2 * sizeof(uintptr_t) for the return address and
   // frame pointer pushed by the call/callee.
   MOZ_ASSERT(
       ((masm.framePushed() + 2 * sizeof(uintptr_t)) % JitStackAlignment) == 0);
 
-  MOZ_ASSERT(target->hasJitEntry());
-  masm.loadJitCodeRaw(scratch, scratch);
+  masm.loadJitCodeRaw(callee, scratch);
   masm.callJit(scratch);
 
   if (!sameRealm) {
@@ -1032,7 +1089,7 @@ bool IonCacheIRCompiler::emitCallScriptedProxyGetShared(
   masm.Push(scratchVal);
 
   masm.Push(callee);
-  masm.PushFrameDescriptorForJitCall(FrameType::IonICCall, /* argc = */ 3);
+  masm.Push(FrameDescriptor(FrameType::IonICCall, /* argc = */ 3));
 
   // Check stack alignment. Add 2 * sizeof(uintptr_t) for the return address and
   // frame pointer pushed by the call/callee.
@@ -1099,7 +1156,7 @@ bool IonCacheIRCompiler::emitCallScriptedProxyGetByValueResult(
 #endif
 
 bool IonCacheIRCompiler::emitCallInlinedGetterResult(
-    ValOperandId receiverId, uint32_t getterOffset, uint32_t icScriptOffset,
+    ValOperandId receiverId, ObjOperandId calleeId, uint32_t icScriptOffset,
     bool sameRealm, uint32_t nargsAndFlagsOffset) {
   MOZ_CRASH("Trial inlining not supported in Ion");
 }
@@ -1389,7 +1446,8 @@ bool IonCacheIRCompiler::emitStoreDynamicSlot(ObjOperandId objId,
 
 bool IonCacheIRCompiler::emitAddAndStoreSlotShared(
     CacheOp op, ObjOperandId objId, uint32_t offsetOffset, ValOperandId rhsId,
-    uint32_t newShapeOffset, Maybe<uint32_t> numNewSlotsOffset) {
+    uint32_t newShapeOffset, Maybe<uint32_t> numNewSlotsOffset,
+    bool preserveWrapper) {
   JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
   Register obj = allocator.useRegister(masm, objId);
   int32_t offset = int32StubField(offsetOffset);
@@ -1398,8 +1456,20 @@ bool IonCacheIRCompiler::emitAddAndStoreSlotShared(
   AutoScratchRegister scratch1(allocator, masm);
 
   Maybe<AutoScratchRegister> scratch2;
-  if (op == CacheOp::AllocateAndStoreDynamicSlot) {
+  if (op == CacheOp::AllocateAndStoreDynamicSlot || preserveWrapper) {
     scratch2.emplace(allocator, masm);
+  }
+
+  FailurePath* failure = nullptr;
+  if (preserveWrapper) {
+    if (!addFailurePath(&failure)) {
+      return false;
+    }
+    LiveRegisterSet save = liveVolatileRegs();
+    save.takeUnchecked(scratch1);
+    save.takeUnchecked(scratch2.ref());
+    masm.preserveWrapper(obj, scratch1, scratch2.ref(), save);
+    masm.branchIfFalseBool(scratch1, failure->label());
   }
 
   Shape* newShape = shapeStubField(newShapeOffset);
@@ -1409,8 +1479,7 @@ bool IonCacheIRCompiler::emitAddAndStoreSlotShared(
     // only fallible operation here. Note that growSlotsPure is
     // fallible but does not GC.
 
-    FailurePath* failure;
-    if (!addFailurePath(&failure)) {
+    if (!failure && !addFailurePath(&failure)) {
       return false;
     }
 
@@ -1464,32 +1533,34 @@ bool IonCacheIRCompiler::emitAddAndStoreSlotShared(
 bool IonCacheIRCompiler::emitAddAndStoreFixedSlot(ObjOperandId objId,
                                                   uint32_t offsetOffset,
                                                   ValOperandId rhsId,
-                                                  uint32_t newShapeOffset) {
+                                                  uint32_t newShapeOffset,
+                                                  bool preserveWrapper) {
   JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
   Maybe<uint32_t> numNewSlotsOffset = mozilla::Nothing();
   return emitAddAndStoreSlotShared(CacheOp::AddAndStoreFixedSlot, objId,
                                    offsetOffset, rhsId, newShapeOffset,
-                                   numNewSlotsOffset);
+                                   numNewSlotsOffset, preserveWrapper);
 }
 
 bool IonCacheIRCompiler::emitAddAndStoreDynamicSlot(ObjOperandId objId,
                                                     uint32_t offsetOffset,
                                                     ValOperandId rhsId,
-                                                    uint32_t newShapeOffset) {
+                                                    uint32_t newShapeOffset,
+                                                    bool preserveWrapper) {
   JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
   Maybe<uint32_t> numNewSlotsOffset = mozilla::Nothing();
   return emitAddAndStoreSlotShared(CacheOp::AddAndStoreDynamicSlot, objId,
                                    offsetOffset, rhsId, newShapeOffset,
-                                   numNewSlotsOffset);
+                                   numNewSlotsOffset, preserveWrapper);
 }
 
 bool IonCacheIRCompiler::emitAllocateAndStoreDynamicSlot(
     ObjOperandId objId, uint32_t offsetOffset, ValOperandId rhsId,
-    uint32_t newShapeOffset, uint32_t numNewSlotsOffset) {
+    uint32_t newShapeOffset, uint32_t numNewSlotsOffset, bool preserveWrapper) {
   JitSpew(JitSpew_Codegen, "%s", __FUNCTION__);
-  return emitAddAndStoreSlotShared(CacheOp::AllocateAndStoreDynamicSlot, objId,
-                                   offsetOffset, rhsId, newShapeOffset,
-                                   mozilla::Some(numNewSlotsOffset));
+  return emitAddAndStoreSlotShared(
+      CacheOp::AllocateAndStoreDynamicSlot, objId, offsetOffset, rhsId,
+      newShapeOffset, mozilla::Some(numNewSlotsOffset), preserveWrapper);
 }
 
 bool IonCacheIRCompiler::emitLoadStringCharResult(StringOperandId strId,
@@ -1648,7 +1719,7 @@ bool IonCacheIRCompiler::emitCallNativeSetter(ObjOperandId receiverId,
 }
 
 bool IonCacheIRCompiler::emitCallScriptedSetter(ObjOperandId receiverId,
-                                                uint32_t setterOffset,
+                                                ObjOperandId calleeId,
                                                 ValOperandId rhsId,
                                                 bool sameRealm,
                                                 uint32_t nargsAndFlagsOffset) {
@@ -1656,10 +1727,11 @@ bool IonCacheIRCompiler::emitCallScriptedSetter(ObjOperandId receiverId,
   AutoSaveLiveRegisters save(*this);
 
   Register receiver = allocator.useRegister(masm, receiverId);
-  JSFunction* target = &objectStubField(setterOffset)->as<JSFunction>();
+  Register callee = allocator.useRegister(masm, calleeId);
   ConstantOrRegister val = allocator.useConstantOrRegister(masm, rhsId);
 
-  MOZ_ASSERT(sameRealm == (cx_->realm() == target->realm()));
+  int32_t nargsAndFlags = int32StubField(nargsAndFlagsOffset);
+  size_t nargs = nargsAndFlags >> JSFunction::ArgCountShift;
 
   AutoScratchRegister scratch(allocator, masm);
 
@@ -1672,36 +1744,33 @@ bool IonCacheIRCompiler::emitCallScriptedSetter(ObjOperandId receiverId,
   // The JitFrameLayout pushed below will be aligned to JitStackAlignment,
   // so we just have to make sure the stack is aligned after we push the
   // |this| + argument Values.
-  size_t numArgs = std::max<size_t>(1, target->nargs());
-  uint32_t argSize = (numArgs + 1) * sizeof(Value);
+  size_t numPushedArgs = std::max<size_t>(1, nargs);
+  uint32_t argSize = (numPushedArgs + 1) * sizeof(Value);
   uint32_t padding =
       ComputeByteAlignment(masm.framePushed() + argSize, JitStackAlignment);
   MOZ_ASSERT(padding % sizeof(uintptr_t) == 0);
   MOZ_ASSERT(padding < JitStackAlignment);
   masm.reserveStack(padding);
 
-  for (size_t i = 1; i < target->nargs(); i++) {
+  for (size_t i = 1; i < nargs; i++) {
     masm.Push(UndefinedValue());
   }
   masm.Push(val);
   masm.Push(TypedOrValueRegister(MIRType::Object, AnyRegister(receiver)));
 
   if (!sameRealm) {
-    masm.switchToRealm(target->realm(), scratch);
+    masm.switchToObjectRealm(callee, scratch);
   }
 
-  masm.movePtr(ImmGCPtr(target), scratch);
-
-  masm.Push(scratch);
-  masm.PushFrameDescriptorForJitCall(FrameType::IonICCall, /* argc = */ 1);
+  masm.Push(callee);
+  masm.Push(FrameDescriptor(FrameType::IonICCall, /* argc = */ 1));
 
   // Check stack alignment. Add 2 * sizeof(uintptr_t) for the return address and
   // frame pointer pushed by the call/callee.
   MOZ_ASSERT(
       ((masm.framePushed() + 2 * sizeof(uintptr_t)) % JitStackAlignment) == 0);
 
-  MOZ_ASSERT(target->hasJitEntry());
-  masm.loadJitCodeRaw(scratch, scratch);
+  masm.loadJitCodeRaw(callee, scratch);
   masm.callJit(scratch);
 
   if (!sameRealm) {
@@ -1715,7 +1784,7 @@ bool IonCacheIRCompiler::emitCallScriptedSetter(ObjOperandId receiverId,
 }
 
 bool IonCacheIRCompiler::emitCallInlinedSetter(
-    ObjOperandId receiverId, uint32_t setterOffset, ValOperandId rhsId,
+    ObjOperandId receiverId, ObjOperandId calleeId, ValOperandId rhsId,
     uint32_t icScriptOffset, bool sameRealm, uint32_t nargsAndFlagsOffset) {
   MOZ_CRASH("Trial inlining not supported in Ion");
 }
@@ -1904,7 +1973,17 @@ void IonIC::attachCacheIRStub(JSContext* cx, const CacheIRWriter& writer,
 
   // Do nothing if the IR generator failed or triggered a GC that invalidated
   // the script.
-  if (writer.failed() || ionScript->invalidated()) {
+  if (writer.tooLarge()) {
+    cx->runtime()->setUseCounter(cx->global(), JSUseCounter::IC_STUB_TOO_LARGE);
+    return;
+  }
+  if (writer.oom()) {
+    cx->runtime()->setUseCounter(cx->global(), JSUseCounter::IC_STUB_OOM);
+    return;
+  }
+  MOZ_ASSERT(!writer.failed());
+
+  if (ionScript->invalidated()) {
     return;
   }
 
@@ -2066,7 +2145,7 @@ bool IonCacheIRCompiler::emitCloseIterScriptedResult(ObjOperandId iterId,
   masm.Push(TypedOrValueRegister(MIRType::Object, AnyRegister(iter)));
 
   masm.Push(callee);
-  masm.PushFrameDescriptorForJitCall(FrameType::IonICCall, /* argc = */ 0);
+  masm.Push(FrameDescriptor(FrameType::IonICCall, /* argc = */ 0));
 
   masm.loadJitCodeRaw(callee, callee);
   masm.callJit(callee);
@@ -2267,6 +2346,11 @@ bool IonCacheIRCompiler::emitHasClassResult(ObjOperandId objId,
   MOZ_CRASH("Call ICs not used in ion");
 }
 
+bool IonCacheIRCompiler::emitHasShapeResult(ObjOperandId objId,
+                                            uint32_t shapeOffset) {
+  MOZ_CRASH("Call ICs not used in ion");
+}
+
 bool IonCacheIRCompiler::emitSameValueResult(ValOperandId lhs,
                                              ValOperandId rhs) {
   MOZ_CRASH("Call ICs not used in ion");
@@ -2302,7 +2386,8 @@ bool IonCacheIRCompiler::emitNewPlainObjectResult(uint32_t numFixedSlots,
 }
 
 bool IonCacheIRCompiler::emitNewFunctionCloneResult(uint32_t canonicalOffset,
-                                                    gc::AllocKind allocKind) {
+                                                    gc::AllocKind allocKind,
+                                                    uint32_t siteOffset) {
   MOZ_CRASH("Lambda ICs not used in ion");
 }
 

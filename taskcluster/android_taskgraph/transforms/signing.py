@@ -3,7 +3,7 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 
-from gecko_taskgraph.util.scriptworker import get_signing_cert_scope
+from gecko_taskgraph.util.scriptworker import get_signing_type
 from taskgraph.transforms.base import TransformSequence
 from taskgraph.util.schema import resolve_keyed_by
 
@@ -78,14 +78,14 @@ def set_detached_signature_artifacts(config, tasks):
 def set_signing_format(config, tasks):
     for task in tasks:
         for upstream_artifact in task["worker"]["upstream-artifacts"]:
-            upstream_artifact["formats"] = ["autograph_gpg"]
+            upstream_artifact["formats"] = ["gcp_prod_autograph_gpg"]
 
         yield task
 
 
 @transforms.add
-def add_signing_cert_scope(config, tasks):
-    signing_cert_scope = get_signing_cert_scope(config)
+def add_signing_type(config, tasks):
+    signing_type = get_signing_type(config)
     for task in tasks:
-        task.setdefault("scopes", []).append(signing_cert_scope)
+        task["worker"]["signing-type"] = signing_type
         yield task

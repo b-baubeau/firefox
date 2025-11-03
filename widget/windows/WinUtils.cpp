@@ -29,11 +29,13 @@
 #include "mozilla/ProfilerThreadSleep.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/SchedulerGroup.h"
+#include "mozilla/WindowsVersion.h"
 #include "mozilla/WinHeaderOnlyUtils.h"
 #include "mozilla/Unused.h"
 #include "nsIContentPolicy.h"
 #include "WindowsUIUtils.h"
 #include "nsContentUtils.h"
+#include "nsLookAndFeel.h"
 
 #include "mozilla/Logging.h"
 
@@ -46,7 +48,7 @@
 #include "nsNetCID.h"
 #include "prtime.h"
 #ifdef MOZ_PLACES
-#  include "nsIFaviconService.h"
+#  include "mozilla/places/nsFaviconService.h"
 #endif
 #include "nsIDownloader.h"
 #include "nsIChannel.h"
@@ -58,7 +60,7 @@
 #include "WinWindowOcclusionTracker.h"
 
 #include <textstor.h>
-#include "TSFTextStore.h"
+#include "TSFUtils.h"
 
 #include <shellscalingapi.h>
 #include <shlobj.h>
@@ -66,17 +68,12 @@
 
 mozilla::LazyLogModule gWindowsLog("Widget");
 
-#define LOG_E(...) MOZ_LOG(gWindowsLog, LogLevel::Error, (__VA_ARGS__))
-#define LOG_D(...) MOZ_LOG(gWindowsLog, LogLevel::Debug, (__VA_ARGS__))
-
 using namespace mozilla::gfx;
 
-namespace mozilla {
-namespace widget {
+namespace mozilla::widget {
 
 #ifdef MOZ_PLACES
 NS_IMPL_ISUPPORTS(myDownloadObserver, nsIDownloadObserver)
-NS_IMPL_ISUPPORTS(AsyncFaviconDataReady, nsIFaviconDataCallback)
 #endif
 NS_IMPL_ISUPPORTS(AsyncEncodeAndWriteIcon, nsIRunnable)
 NS_IMPL_ISUPPORTS(AsyncDeleteAllFaviconsFromDisk, nsIRunnable)
@@ -398,8 +395,7 @@ a11y::LocalAccessible* WinUtils::GetRootAccessibleForHWND(HWND aHwnd) {
 /* static */
 bool WinUtils::PeekMessage(LPMSG aMsg, HWND aWnd, UINT aFirstMessage,
                            UINT aLastMessage, UINT aOption) {
-  RefPtr<ITfMessagePump> msgPump = TSFTextStore::GetMessagePump();
-  if (msgPump) {
+  if (const RefPtr<ITfMessagePump> msgPump = TSFUtils::GetMessagePump()) {
     BOOL ret = FALSE;
     HRESULT hr = msgPump->PeekMessageW(aMsg, aWnd, aFirstMessage, aLastMessage,
                                        aOption, &ret);
@@ -412,8 +408,7 @@ bool WinUtils::PeekMessage(LPMSG aMsg, HWND aWnd, UINT aFirstMessage,
 /* static */
 bool WinUtils::GetMessage(LPMSG aMsg, HWND aWnd, UINT aFirstMessage,
                           UINT aLastMessage) {
-  RefPtr<ITfMessagePump> msgPump = TSFTextStore::GetMessagePump();
-  if (msgPump) {
+  if (const RefPtr<ITfMessagePump> msgPump = TSFUtils::GetMessagePump()) {
     BOOL ret = FALSE;
     HRESULT hr =
         msgPump->GetMessageW(aMsg, aWnd, aFirstMessage, aLastMessage, &ret);
@@ -636,38 +631,6 @@ HWND WinUtils::FindOurWindowAtPoint(const POINT& aPointInScreen) {
 }
 
 /* static */
-UINT WinUtils::GetInternalMessage(UINT aNativeMessage) {
-  switch (aNativeMessage) {
-    case WM_MOUSEWHEEL:
-      return MOZ_WM_MOUSEVWHEEL;
-    case WM_MOUSEHWHEEL:
-      return MOZ_WM_MOUSEHWHEEL;
-    case WM_VSCROLL:
-      return MOZ_WM_VSCROLL;
-    case WM_HSCROLL:
-      return MOZ_WM_HSCROLL;
-    default:
-      return aNativeMessage;
-  }
-}
-
-/* static */
-UINT WinUtils::GetNativeMessage(UINT aInternalMessage) {
-  switch (aInternalMessage) {
-    case MOZ_WM_MOUSEVWHEEL:
-      return WM_MOUSEWHEEL;
-    case MOZ_WM_MOUSEHWHEEL:
-      return WM_MOUSEHWHEEL;
-    case MOZ_WM_VSCROLL:
-      return WM_VSCROLL;
-    case MOZ_WM_HSCROLL:
-      return WM_HSCROLL;
-    default:
-      return aInternalMessage;
-  }
-}
-
-/* static */
 uint16_t WinUtils::GetMouseInputSource() {
   int32_t inputSource = dom::MouseEvent_Binding::MOZ_SOURCE_MOUSE;
   LPARAM lParamExtraInfo = ::GetMessageExtraInfo();
@@ -706,31 +669,6 @@ MSG WinUtils::InitMSG(UINT aMessage, WPARAM wParam, LPARAM lParam, HWND aWnd) {
 }
 
 #ifdef MOZ_PLACES
-/************************************************************************
- * Constructs as AsyncFaviconDataReady Object
- * @param aIOThread : the thread which performs the action
- * @param aURLShortcut : Differentiates between (false)Jumplistcache and
- *                       (true)Shortcutcache
- * @param aRunnable : Executed in the aIOThread when the favicon cache is
- *                    avaiable
- * @param [aPromiseHolder=null]: Optional PromiseHolder that will be forwarded
- *                               to AsyncEncodeAndWriteIcon if getting the
- *                               favicon from the favicon service succeeds. If
- *                               it doesn't succeed, the held MozPromise will
- *                               be rejected.
- ************************************************************************/
-
-AsyncFaviconDataReady::AsyncFaviconDataReady(
-    nsIURI* aNewURI, RefPtr<nsISerialEventTarget> aIOThread,
-    const bool aURLShortcut, already_AddRefed<nsIRunnable> aRunnable,
-    UniquePtr<MozPromiseHolder<ObtainCachedIconFileAsyncPromise>>
-        aPromiseHolder)
-    : mNewURI(aNewURI),
-      mIOThread(aIOThread),
-      mRunnable(aRunnable),
-      mPromiseHolder(std::move(aPromiseHolder)),
-      mURLShortcut(aURLShortcut) {}
-
 NS_IMETHODIMP
 myDownloadObserver::OnDownloadComplete(nsIDownloader* downloader,
                                        nsIRequest* request, nsresult status,
@@ -738,28 +676,25 @@ myDownloadObserver::OnDownloadComplete(nsIDownloader* downloader,
   return NS_OK;
 }
 
-nsresult AsyncFaviconDataReady::OnFaviconDataNotAvailable(void) {
-  if (!mURLShortcut) {
+static nsresult MaybeDownloadFavicon(nsIURI* aNewURI, const bool aURLShortcut) {
+  if (!aURLShortcut) {
     return NS_OK;
   }
 
   nsCOMPtr<nsIFile> icoFile;
   nsresult rv =
-      FaviconHelper::GetOutputIconPath(mNewURI, icoFile, mURLShortcut);
+      FaviconHelper::GetOutputIconPath(aNewURI, icoFile, aURLShortcut);
   NS_ENSURE_SUCCESS(rv, rv);
 
   nsCOMPtr<nsIURI> mozIconURI;
   rv = NS_NewURI(getter_AddRefs(mozIconURI), "moz-icon://.html?size=32");
-  if (NS_FAILED(rv)) {
-    return rv;
-  }
+  NS_ENSURE_SUCCESS(rv, rv);
 
   nsCOMPtr<nsIChannel> channel;
   rv = NS_NewChannel(getter_AddRefs(channel), mozIconURI,
                      nsContentUtils::GetSystemPrincipal(),
                      nsILoadInfo::SEC_ALLOW_CROSS_ORIGIN_SEC_CONTEXT_IS_NULL,
                      nsIContentPolicy::TYPE_INTERNAL_IMAGE);
-
   NS_ENSURE_SUCCESS(rv, rv);
 
   nsCOMPtr<nsIDownloadObserver> downloadObserver = new myDownloadObserver;
@@ -770,22 +705,38 @@ nsresult AsyncFaviconDataReady::OnFaviconDataNotAvailable(void) {
   return channel->AsyncOpen(listener);
 }
 
-NS_IMETHODIMP
-AsyncFaviconDataReady::OnComplete(nsIURI* aFaviconURI, uint32_t aDataLen,
-                                  const uint8_t* aData,
-                                  const nsACString& aMimeType,
-                                  uint16_t aWidth) {
-  if (!aDataLen || !aData) {
-    if (mURLShortcut) {
-      OnFaviconDataNotAvailable();
-    }
+static nsresult CacheFavicon(
+    const places::FaviconPromise::ResolveOrRejectValue& aPromiseResult,
+    nsIURI* aNewURI, RefPtr<nsISerialEventTarget> aIOThread,
+    const bool aURLShortcut, nsCOMPtr<nsIRunnable> aRunnable,
+    UniquePtr<MozPromiseHolder<ObtainCachedIconFileAsyncPromise>>
+        aPromiseHolder) {
+  nsresult rv = NS_OK;
+  auto guard = MakeScopeExit([&]() {
+    MOZ_ASSERT(NS_FAILED(rv));
 
-    return NS_OK;
+    if (aPromiseHolder) {
+      aPromiseHolder->RejectIfExists(rv, __func__);
+    }
+  });
+
+  nsCOMPtr<nsIFavicon> favicon =
+      aPromiseResult.IsResolve() ? aPromiseResult.ResolveValue() : nullptr;
+  if (!favicon) {
+    MaybeDownloadFavicon(std::move(aNewURI), aURLShortcut);
+    return (rv = NS_ERROR_FAILURE);
   }
 
+  // Get favicon content.
+  nsTArray<uint8_t> rawData;
+  rv = favicon->GetRawData(rawData);
+  NS_ENSURE_SUCCESS(rv, rv);
+  nsAutoCString mimeType;
+  rv = favicon->GetMimeType(mimeType);
+  NS_ENSURE_SUCCESS(rv, rv);
+
   nsCOMPtr<nsIFile> icoFile;
-  nsresult rv =
-      FaviconHelper::GetOutputIconPath(mNewURI, icoFile, mURLShortcut);
+  rv = FaviconHelper::GetOutputIconPath(aNewURI, icoFile, aURLShortcut);
   NS_ENSURE_SUCCESS(rv, rv);
 
   nsAutoString path;
@@ -795,40 +746,43 @@ AsyncFaviconDataReady::OnComplete(nsIURI* aFaviconURI, uint32_t aDataLen,
   // Decode the image from the format it was returned to us in (probably PNG)
   nsCOMPtr<imgIContainer> container;
   nsCOMPtr<imgITools> imgtool = do_CreateInstance("@mozilla.org/image/tools;1");
-  rv = imgtool->DecodeImageFromBuffer(reinterpret_cast<const char*>(aData),
-                                      aDataLen, aMimeType,
-                                      getter_AddRefs(container));
+  rv = imgtool->DecodeImageFromBuffer(
+      reinterpret_cast<const char*>(rawData.Elements()), rawData.Length(),
+      mimeType, getter_AddRefs(container));
   NS_ENSURE_SUCCESS(rv, rv);
 
   RefPtr<SourceSurface> surface = container->GetFrame(
       imgIContainer::FRAME_FIRST,
       imgIContainer::FLAG_SYNC_DECODE | imgIContainer::FLAG_ASYNC_NOTIFY);
-  NS_ENSURE_TRUE(surface, NS_ERROR_FAILURE);
+  if (MOZ_UNLIKELY(!surface)) {
+    return (rv = NS_ERROR_FAILURE);
+  }
 
   RefPtr<DataSourceSurface> dataSurface;
   IntSize size;
 
-  if (mURLShortcut &&
+  if (aURLShortcut &&
       (surface->GetSize().width < 48 || surface->GetSize().height < 48)) {
     // Create a 48x48 surface and paint the icon into the central rect.
     size.width = std::max(surface->GetSize().width, 48);
     size.height = std::max(surface->GetSize().height, 48);
     dataSurface =
         Factory::CreateDataSourceSurface(size, SurfaceFormat::B8G8R8A8);
-    NS_ENSURE_TRUE(dataSurface, NS_ERROR_FAILURE);
+    if (MOZ_UNLIKELY(!dataSurface)) {
+      return (rv = NS_ERROR_FAILURE);
+    }
 
     DataSourceSurface::MappedSurface map;
     if (!dataSurface->Map(DataSourceSurface::MapType::WRITE, &map)) {
-      return NS_ERROR_FAILURE;
+      return (rv = NS_ERROR_FAILURE);
     }
 
     RefPtr<DrawTarget> dt = Factory::CreateDrawTargetForData(
         BackendType::CAIRO, map.mData, dataSurface->GetSize(), map.mStride,
         dataSurface->GetFormat());
     if (!dt) {
-      gfxWarning() << "AsyncFaviconDataReady::OnComplete failed in "
-                      "CreateDrawTargetForData";
-      return NS_ERROR_OUT_OF_MEMORY;
+      gfxWarning() << "CreateDrawTargetForData failed in CacheFavicon";
+      return (rv = NS_ERROR_OUT_OF_MEMORY);
     }
     dt->FillRect(Rect(0, 0, size.width, size.height),
                  ColorPattern(ToDeviceColor(sRGBColor::OpaqueWhite())));
@@ -853,24 +807,26 @@ AsyncFaviconDataReady::OnComplete(nsIURI* aFaviconURI, uint32_t aDataLen,
     size.width = surface->GetSize().width;
     size.height = surface->GetSize().height;
     dataSurface = surface->GetDataSurface();
-    NS_ENSURE_TRUE(dataSurface, NS_ERROR_FAILURE);
+    if (MOZ_UNLIKELY(!dataSurface)) {
+      return (rv = NS_ERROR_FAILURE);
+    }
   }
 
   // Allocate a new buffer that we own and can use out of line in
   // another thread.
   UniquePtr<uint8_t[]> data = SurfaceToPackedBGRA(dataSurface);
   if (!data) {
-    return NS_ERROR_OUT_OF_MEMORY;
+    return (rv = NS_ERROR_OUT_OF_MEMORY);
   }
   int32_t stride = 4 * size.width;
+
+  guard.release();
 
   // AsyncEncodeAndWriteIcon takes ownership of the heap allocated buffer
   nsCOMPtr<nsIRunnable> event = new AsyncEncodeAndWriteIcon(
       path, std::move(data), stride, size.width, size.height,
-      mRunnable.forget(), std::move(mPromiseHolder));
-  mIOThread->Dispatch(event, NS_DISPATCH_NORMAL);
-
-  return NS_OK;
+      aRunnable.forget(), std::move(aPromiseHolder));
+  return aIOThread->Dispatch(event, NS_DISPATCH_NORMAL);
 }
 #endif
 
@@ -892,6 +848,18 @@ AsyncEncodeAndWriteIcon::AsyncEncodeAndWriteIcon(
 NS_IMETHODIMP AsyncEncodeAndWriteIcon::Run() {
   MOZ_ASSERT(!NS_IsMainThread(), "Should not be called on the main thread.");
 
+  nsresult rv = NS_OK;
+  auto guard = MakeScopeExit([&]() {
+    if (!mPromiseHolder) {
+      return;
+    }
+    if (NS_SUCCEEDED(rv)) {
+      mPromiseHolder->ResolveIfExists(mIconPath, __func__);
+    } else {
+      mPromiseHolder->RejectIfExists(rv, __func__);
+    }
+  });
+
   // Note that since we're off the main thread we can't use
   // gfxPlatform::GetPlatform()->ScreenReferenceDrawTarget()
   RefPtr<DataSourceSurface> surface = Factory::CreateWrappingDataSourceSurface(
@@ -905,25 +873,22 @@ NS_IMETHODIMP AsyncEncodeAndWriteIcon::Run() {
     MOZ_TRY(NS_NewLocalFile(mIconPath, getter_AddRefs(comFile)));
     nsCOMPtr<nsIFile> dirPath;
     MOZ_TRY(comFile->GetParent(getter_AddRefs(dirPath)));
-    nsresult rv = dirPath->Create(nsIFile::DIRECTORY_TYPE, 0777);
+    rv = dirPath->Create(nsIFile::DIRECTORY_TYPE, 0777);
     if (NS_FAILED(rv) && rv != NS_ERROR_FILE_ALREADY_EXISTS) {
       return rv;
     }
     file = _wfopen(mIconPath.get(), L"wb");
     if (!file) {
-      return NS_ERROR_FAILURE;
+      return (rv = NS_ERROR_FAILURE);
     }
   }
-  nsresult rv = gfxUtils::EncodeSourceSurface(surface, ImageType::ICO, u""_ns,
-                                              gfxUtils::eBinaryEncode, file);
+  rv = gfxUtils::EncodeSourceSurface(surface, ImageType::ICO, u""_ns,
+                                     gfxUtils::eBinaryEncode, file);
   fclose(file);
   NS_ENSURE_SUCCESS(rv, rv);
 
   if (mRunnable) {
     mRunnable->Run();
-  }
-  if (mPromiseHolder) {
-    mPromiseHolder->ResolveIfExists(mIconPath, __func__);
   }
   return rv;
 }
@@ -1140,7 +1105,6 @@ auto FaviconHelper::ObtainCachedIconFileAsync(
         // CacheIconFileFromFaviconURIAsync to request the favicon.
         RefPtr<nsISerialEventTarget> currentThread =
             GetCurrentSerialEventTarget();
-
         return InvokeAsync(
             GetMainThreadSerialEventTarget(),
             "ObtainCachedIconFileAsync call to "
@@ -1240,16 +1204,17 @@ nsresult FaviconHelper::CacheIconFileFromFaviconURIAsync(
   nsCOMPtr<nsIRunnable> runnable = aRunnable;
 #ifdef MOZ_PLACES
   // Obtain the favicon service and get the favicon for the specified page
-  nsCOMPtr<nsIFaviconService> favIconSvc(
-      do_GetService("@mozilla.org/browser/favicon-service;1"));
+  auto* favIconSvc = nsFaviconService::GetFaviconService();
   NS_ENSURE_TRUE(favIconSvc, NS_ERROR_FAILURE);
-
-  nsCOMPtr<nsIFaviconDataCallback> callback =
-      new mozilla::widget::AsyncFaviconDataReady(
-          aFaviconPageURI, aIOThread, aURLShortcut, runnable.forget(),
-          std::move(aPromiseHolder));
-
-  favIconSvc->GetFaviconDataForPage(aFaviconPageURI, callback, 0);
+  favIconSvc->AsyncGetFaviconForPage(aFaviconPageURI)
+      ->Then(GetMainThreadSerialEventTarget(), __func__,
+             [aFaviconPageURI, aIOThread, aURLShortcut, runnable,
+              promiseHolder = std::move(aPromiseHolder)](
+                 const places::FaviconPromise::ResolveOrRejectValue&
+                     aResult) mutable {
+               CacheFavicon(aResult, aFaviconPageURI, aIOThread, aURLShortcut,
+                            runnable, std::move(promiseHolder));
+             });
 #endif
   return NS_OK;
 }
@@ -1672,7 +1637,11 @@ PointerCapabilities WinUtils::GetAllPointerCapabilities() {
 
 /* static */
 bool WinUtils::ResolveJunctionPointsAndSymLinks(std::wstring& aPath) {
-  LOG_D("ResolveJunctionPointsAndSymLinks: Resolving path: %S", aPath.c_str());
+  static mozilla::LazyLogModule sNTFSLog("NTFS");
+
+  MOZ_LOG(
+      sNTFSLog, LogLevel::Debug,
+      ("ResolveJunctionPointsAndSymLinks: Resolving path: %S", aPath.c_str()));
 
   wchar_t path[MAX_PATH] = {0};
 
@@ -1681,15 +1650,18 @@ bool WinUtils::ResolveJunctionPointsAndSymLinks(std::wstring& aPath) {
       nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
 
   if (handle == INVALID_HANDLE_VALUE) {
-    LOG_E("Failed to open file handle to resolve path. GetLastError=%lu",
-          GetLastError());
+    MOZ_LOG(sNTFSLog, LogLevel::Error,
+            ("Failed to open file handle to resolve path. GetLastError=%lu",
+             GetLastError()));
     return false;
   }
 
   DWORD pathLen = GetFinalPathNameByHandleW(
       handle, path, MAX_PATH, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
   if (pathLen == 0 || pathLen >= MAX_PATH) {
-    LOG_E("GetFinalPathNameByHandleW failed. GetLastError=%lu", GetLastError());
+    MOZ_LOG(
+        sNTFSLog, LogLevel::Error,
+        ("GetFinalPathNameByHandleW failed. GetLastError=%lu", GetLastError()));
     return false;
   }
   aPath = path;
@@ -1703,8 +1675,9 @@ bool WinUtils::ResolveJunctionPointsAndSymLinks(std::wstring& aPath) {
     aPath.erase(0, 4);
   }
 
-  LOG_D("ResolveJunctionPointsAndSymLinks: Resolved path to: %S",
-        aPath.c_str());
+  MOZ_LOG(sNTFSLog, LogLevel::Debug,
+          ("ResolveJunctionPointsAndSymLinks: Resolved path to: %S",
+           aPath.c_str()));
   return true;
 }
 
@@ -2032,10 +2005,57 @@ bool WinUtils::GetTimezoneName(wchar_t* aBuffer) {
   return true;
 }
 
+static constexpr nsLiteralCString kMicaPrefs[] = {
+    "widget.windows.mica"_ns,
+    "widget.windows.mica.popups"_ns,
+    "widget.windows.mica.toplevel-backdrop"_ns,
+};
+
+static BOOL CALLBACK UpdateMicaInHwnd(HWND aHwnd, LPARAM aLParam) {
+  if (RefPtr<nsWindow> win = WinUtils::GetNSWindowPtr(aHwnd)) {
+    win->UpdateMicaBackdrop(/* aForce = */ true);
+  }
+  return TRUE;
+}
+
+void WinUtils::UpdateMicaInAllWindows() {
+  ::EnumWindows(&UpdateMicaInHwnd, 0);
+  LookAndFeel::NotifyChangedAllWindows(
+      widget::ThemeChangeKind::MediaQueriesOnly);
+}
+
+bool WinUtils::MicaAvailable() {
+  static bool sAvailable = [] {
+    if (!IsWin1122H2OrLater()) {
+      return false;
+    }
+    for (const auto& pref : kMicaPrefs) {
+      Preferences::RegisterCallback(
+          [](const char*, void*) { WinUtils::UpdateMicaInAllWindows(); }, pref);
+    }
+    return true;
+  }();
+  return sAvailable;
+}
+
 bool WinUtils::MicaEnabled() {
-  static bool sEnabled =
-      IsWin1122H2OrLater() && StaticPrefs::widget_windows_mica_AtStartup();
-  return sEnabled;
+  return MicaAvailable() && StaticPrefs::widget_windows_mica();
+}
+
+bool WinUtils::MicaPopupsEnabled() {
+  if (!MicaAvailable()) {
+    return false;
+  }
+  switch (StaticPrefs::widget_windows_mica_popups()) {
+    case 0:
+      return false;
+    case 1:
+      return true;
+    default:
+      break;
+  }
+  auto* lf = static_cast<nsLookAndFeel*>(nsLookAndFeel::GetInstance());
+  return !lf->NeedsMicaWorkaround();
 }
 
 // There are undocumented APIs to query/change the system DPI settings found by
@@ -2246,5 +2266,4 @@ ScopedRtlShimWindow::~ScopedRtlShimWindow() {
   }
 }
 
-}  // namespace widget
-}  // namespace mozilla
+}  // namespace mozilla::widget

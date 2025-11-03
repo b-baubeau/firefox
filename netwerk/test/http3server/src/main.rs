@@ -4,10 +4,8 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-#![deny(warnings)]
-
 use base64::prelude::*;
-use neqo_bin::server::{HttpServer, ServerRunner};
+use neqo_bin::server::{HttpServer, Runner};
 use neqo_common::{event::Provider, qdebug, qtrace, Datagram, Header};
 use neqo_crypto::{generate_ech_keys, init_db, AllowZeroRtt, AntiReplay};
 use neqo_http3::{
@@ -16,13 +14,14 @@ use neqo_http3::{
 };
 use neqo_transport::server::ConnectionRef;
 use neqo_transport::{
-    ConnectionEvent, ConnectionParameters, Output, RandomConnectionIdGenerator, StreamId,
-    StreamType,
+    ConnectionEvent, ConnectionParameters, OutputBatch, RandomConnectionIdGenerator, StreamType,
 };
 use std::env;
+use tokio::task::LocalSet;
 
 use std::cell::RefCell;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::exit;
 use std::rc::Rc;
@@ -45,12 +44,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
-use std::mem;
 use std::net::SocketAddr;
 
 const MAX_TABLE_SIZE: u64 = 65536;
 const MAX_BLOCKED_STREAMS: u16 = 10;
-const PROTOCOLS: &[&str] = &["h3-29", "h3"];
+const PROTOCOLS: &[&str] = &["h3"];
 const ECH_CONFIG_ID: u8 = 7;
 const ECH_PUBLIC_NAME: &str = "public.example";
 
@@ -65,9 +63,10 @@ struct Http3TestServer {
     // The respons will carry the amount of data received.
     posts: HashMap<Http3OrWebTransportStream, usize>,
     responses: HashMap<Http3OrWebTransportStream, Vec<u8>>,
+    connections_to_close: HashMap<Instant, Vec<ConnectionRef>>,
     current_connection_hash: u64,
     sessions_to_close: HashMap<Instant, Vec<WebTransportRequest>>,
-    sessions_to_create_stream: Vec<(WebTransportRequest, StreamType, bool)>,
+    sessions_to_create_stream: Vec<(WebTransportRequest, StreamType, Option<Vec<u8>>)>,
     webtransport_bidi_stream: HashSet<Http3OrWebTransportStream>,
     wt_unidi_conn_to_stream: HashMap<ConnectionRef, Http3OrWebTransportStream>,
     wt_unidi_echo_back: HashMap<Http3OrWebTransportStream, Http3OrWebTransportStream>,
@@ -79,13 +78,13 @@ impl ::std::fmt::Display for Http3TestServer {
         write!(f, "{}", self.server)
     }
 }
-
 impl Http3TestServer {
     pub fn new(server: Http3Server) -> Self {
         Self {
             server,
             posts: HashMap::new(),
             responses: HashMap::new(),
+            connections_to_close: HashMap::new(),
             current_connection_hash: 0,
             sessions_to_close: HashMap::new(),
             sessions_to_create_stream: Vec::new(),
@@ -139,11 +138,24 @@ impl Http3TestServer {
         for (expires, sessions) in self.sessions_to_close.iter_mut() {
             if *expires <= now {
                 for s in sessions.iter_mut() {
-                    mem::drop(s.close_session(0, ""));
+                    drop(s.close_session(0, ""));
                 }
             }
         }
         self.sessions_to_close.retain(|expires, _| *expires >= now);
+    }
+
+    fn maybe_close_connection(&mut self) {
+        let now = Instant::now();
+        for (expires, connections) in self.connections_to_close.iter_mut() {
+            if *expires <= now {
+                for c in connections.iter_mut() {
+                    c.borrow_mut().close(now, 0x0100, "");
+                }
+            }
+        }
+        self.connections_to_close
+            .retain(|expires, _| *expires >= now);
     }
 
     fn maybe_create_wt_stream(&mut self) {
@@ -154,9 +166,8 @@ impl Http3TestServer {
         let session = tuple.0;
         let wt_server_stream = session.create_stream(tuple.1).unwrap();
         if tuple.1 == StreamType::UniDi {
-            if tuple.2 {
-                wt_server_stream.send_data(b"qwerty").unwrap();
-                wt_server_stream.stream_close_send().unwrap();
+            if let Some(data) = tuple.2 {
+                self.new_response(wt_server_stream, data);
             } else {
                 // relaying Http3ServerEvent::Data to uni streams
                 // slows down netwerk/test/unit/test_webtransport_simple.js
@@ -165,12 +176,8 @@ impl Http3TestServer {
                     .insert(wt_server_stream.conn.clone(), wt_server_stream);
             }
         } else {
-            if tuple.2 {
-                wt_server_stream.send_data(b"asdfg").unwrap();
-                wt_server_stream.stream_close_send().unwrap();
-                wt_server_stream
-                    .stream_stop_sending(Error::HttpNoError.code())
-                    .unwrap();
+            if let Some(data) = tuple.2 {
+                self.new_response(wt_server_stream, data);
             } else {
                 self.webtransport_bidi_stream.insert(wt_server_stream);
             }
@@ -179,10 +186,15 @@ impl Http3TestServer {
 }
 
 impl HttpServer for Http3TestServer {
-    fn process(&mut self, dgram: Option<Datagram<&[u8]>>, now: Instant) -> Output {
-        let output = self.server.process(dgram, now);
+    fn process_multiple<'a>(
+        &mut self,
+        dgrams: impl IntoIterator<Item = Datagram<&'a mut [u8]>>,
+        now: Instant,
+        max_datagrams: NonZeroUsize,
+    ) -> OutputBatch {
+        let output = self.server.process_multiple(dgrams, now, max_datagrams);
 
-        let output = if self.sessions_to_close.is_empty() {
+        let output = if self.sessions_to_close.is_empty() && self.connections_to_close.is_empty() {
             output
         } else {
             // In case there are pending sessions to close, use a shorter
@@ -190,9 +202,9 @@ impl HttpServer for Http3TestServer {
             const MIN_INTERVAL: Duration = Duration::from_millis(100);
 
             match output {
-                Output::None => Output::Callback(MIN_INTERVAL),
-                o @ Output::Datagram(_) => o,
-                Output::Callback(d) => Output::Callback(min(d, MIN_INTERVAL)),
+                OutputBatch::None => OutputBatch::Callback(MIN_INTERVAL),
+                o @ OutputBatch::DatagramBatch(_) => o,
+                OutputBatch::Callback(d) => OutputBatch::Callback(min(d, MIN_INTERVAL)),
             }
         };
 
@@ -200,6 +212,7 @@ impl HttpServer for Http3TestServer {
     }
 
     fn process_events(&mut self, now: Instant) {
+        self.maybe_close_connection();
         self.maybe_close_session();
         self.maybe_create_wt_stream();
 
@@ -260,9 +273,7 @@ impl HttpServer for Http3TestServer {
                                     .stream_reset_send(Error::HttpVersionFallback.code())
                                     .unwrap();
                             } else if path == "/EarlyResponse" {
-                                stream
-                                    .stream_stop_sending(Error::HttpNoError.code())
-                                    .unwrap();
+                                stream.stream_stop_sending(Error::HttpNone.code()).unwrap();
                             } else if path == "/RequestRejected" {
                                 stream
                                     .stream_stop_sending(Error::HttpRequestRejected.code())
@@ -270,6 +281,29 @@ impl HttpServer for Http3TestServer {
                                 stream
                                     .stream_reset_send(Error::HttpRequestRejected.code())
                                     .unwrap();
+                            } else if path == "/closeafter1000ms" {
+                                let response_body = b"0123456789".to_vec();
+                                stream
+                                    .send_headers(&[
+                                        Header::new(":status", "200"),
+                                        Header::new("cache-control", "no-cache"),
+                                        Header::new("content-type", "text/plain"),
+                                        Header::new(
+                                            "content-length",
+                                            response_body.len().to_string(),
+                                        ),
+                                    ])
+                                    .unwrap();
+                                let expires = Instant::now() + Duration::from_millis(1000);
+                                if !self.connections_to_close.contains_key(&expires) {
+                                    self.connections_to_close.insert(expires, Vec::new());
+                                }
+                                self.connections_to_close
+                                    .get_mut(&expires)
+                                    .unwrap()
+                                    .push(stream.conn.clone());
+
+                                self.new_response(stream, response_body);
                             } else if path == "/.well-known/http-opportunistic" {
                                 let host_hdr = headers.iter().find(|&h| h.name() == ":authority");
                                 match host_hdr {
@@ -392,6 +426,32 @@ impl HttpServer for Http3TestServer {
                                         ])
                                         .unwrap();
                                     stream.stream_close_send().unwrap();
+                                }
+                            } else if path == "/alt_svc_header" {
+                                if let Some(alt_svc) =
+                                    headers.iter().find(|h| h.name() == "x-altsvc")
+                                {
+                                    stream
+                                        .send_headers(&[
+                                            Header::new(":status", "200"),
+                                            Header::new("cache-control", "no-cache"),
+                                            Header::new("content-type", "text/plain"),
+                                            Header::new("content-length", 100.to_string()),
+                                            Header::new(
+                                                "alt-svc",
+                                                format!("h3={}", alt_svc.value()),
+                                            ),
+                                        ])
+                                        .unwrap();
+                                    self.new_response(stream, vec![b'a'; 100]);
+                                } else {
+                                    stream
+                                        .send_headers(&[
+                                            Header::new(":status", "200"),
+                                            Header::new("cache-control", "no-cache"),
+                                        ])
+                                        .unwrap();
+                                    self.new_response(stream, vec![b'a'; 100]);
                                 }
                             } else {
                                 match path.trim_matches(|p| p == '/').parse::<usize>() {
@@ -535,7 +595,7 @@ impl HttpServer for Http3TestServer {
                                 self.sessions_to_create_stream.push((
                                     session,
                                     StreamType::UniDi,
-                                    false,
+                                    None,
                                 ));
                             } else if path == "/create_unidi_stream_and_hello" {
                                 session
@@ -544,7 +604,7 @@ impl HttpServer for Http3TestServer {
                                 self.sessions_to_create_stream.push((
                                     session,
                                     StreamType::UniDi,
-                                    true,
+                                    Some(Vec::from("qwerty")),
                                 ));
                             } else if path == "/create_bidi_stream" {
                                 session
@@ -553,7 +613,7 @@ impl HttpServer for Http3TestServer {
                                 self.sessions_to_create_stream.push((
                                     session,
                                     StreamType::BiDi,
-                                    false,
+                                    None,
                                 ));
                             } else if path == "/create_bidi_stream_and_hello" {
                                 self.webtransport_bidi_stream.clear();
@@ -563,7 +623,18 @@ impl HttpServer for Http3TestServer {
                                 self.sessions_to_create_stream.push((
                                     session,
                                     StreamType::BiDi,
-                                    true,
+                                    Some(Vec::from("asdfg")),
+                                ));
+                            } else if path == "/create_bidi_stream_and_large_data" {
+                                self.webtransport_bidi_stream.clear();
+                                let data: Vec<u8> = vec![1u8; 32 * 1024 * 1024];
+                                session
+                                    .response(&WebTransportSessionAcceptAction::Accept)
+                                    .unwrap();
+                                self.sessions_to_create_stream.push((
+                                    session,
+                                    StreamType::BiDi,
+                                    Some(data),
                                 ));
                             } else {
                                 session
@@ -637,8 +708,13 @@ impl ::std::fmt::Display for Server {
 }
 
 impl HttpServer for Server {
-    fn process(&mut self, dgram: Option<Datagram<&[u8]>>, now: Instant) -> Output {
-        self.0.process(dgram, now)
+    fn process_multiple<'a>(
+        &mut self,
+        dgrams: impl IntoIterator<Item = Datagram<&'a mut [u8]>>,
+        now: Instant,
+        max_datagrams: NonZeroUsize,
+    ) -> OutputBatch {
+        self.0.process_multiple(dgrams, now, max_datagrams)
     }
 
     fn process_events(&mut self, _now: Instant) {
@@ -673,12 +749,9 @@ struct Http3ProxyServer {
     server: Http3Server,
     responses: HashMap<Http3OrWebTransportStream, Vec<u8>>,
     server_port: i32,
-    request_header: HashMap<StreamId, Vec<Header>>,
-    request_body: HashMap<StreamId, Vec<u8>>,
+    requests: HashMap<Http3OrWebTransportStream, (Vec<Header>, Vec<u8>)>,
     #[cfg(not(target_os = "android"))]
-    stream_map: HashMap<StreamId, Http3OrWebTransportStream>,
-    #[cfg(not(target_os = "android"))]
-    response_to_send: HashMap<StreamId, Receiver<(Vec<Header>, Vec<u8>)>>,
+    response_to_send: HashMap<Http3OrWebTransportStream, Receiver<(Vec<Header>, Vec<u8>)>>,
 }
 
 impl ::std::fmt::Display for Http3ProxyServer {
@@ -693,10 +766,7 @@ impl Http3ProxyServer {
             server,
             responses: HashMap::new(),
             server_port,
-            request_header: HashMap::new(),
-            request_body: HashMap::new(),
-            #[cfg(not(target_os = "android"))]
-            stream_map: HashMap::new(),
+            requests: HashMap::new(),
             #[cfg(not(target_os = "android"))]
             response_to_send: HashMap::new(),
         }
@@ -744,7 +814,7 @@ impl Http3ProxyServer {
 
     #[cfg(not(target_os = "android"))]
     async fn fetch_url(
-        request: hyper::Request<Body>,
+        request: Request<Body>,
         out_header: &mut Vec<Header>,
         out_body: &mut Vec<u8>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -780,7 +850,7 @@ impl Http3ProxyServer {
         request_headers: &Vec<Header>,
         request_body: Vec<u8>,
     ) {
-        let mut request: hyper::Request<Body> = Request::default();
+        let mut request: Request<Body> = Request::default();
         let mut path = String::new();
         for hdr in request_headers.iter() {
             match hdr.name() {
@@ -840,9 +910,7 @@ impl Http3ProxyServer {
                 }
             }
         });
-
-        self.response_to_send.insert(stream.stream_id(), receiver);
-        self.stream_map.insert(stream.stream_id(), stream);
+        self.response_to_send.insert(stream, receiver);
     }
 
     #[cfg(target_os = "android")]
@@ -861,15 +929,14 @@ impl Http3ProxyServer {
         self.response_to_send
             .retain(|id, receiver| match receiver.try_recv() {
                 Ok((headers, body)) => {
-                    data_to_send.insert(*id, (headers.clone(), body.clone()));
+                    data_to_send.insert(id.clone(), (headers.clone(), body.clone()));
                     false
                 }
                 Err(TryRecvError::Empty) => true,
                 Err(TryRecvError::Disconnected) => false,
             });
-        while let Some(id) = data_to_send.keys().next().cloned() {
-            let stream = self.stream_map.remove(&id).unwrap();
-            let (header, data) = data_to_send.remove(&id).unwrap();
+        while let Some(stream) = data_to_send.keys().next().cloned() {
+            let (header, data) = data_to_send.remove(&stream).unwrap();
             qtrace!("response headers: {:?}", header);
             match stream.send_headers(&header) {
                 Ok(()) => {
@@ -882,8 +949,13 @@ impl Http3ProxyServer {
 }
 
 impl HttpServer for Http3ProxyServer {
-    fn process(&mut self, dgram: Option<Datagram<&[u8]>>, now: Instant) -> Output {
-        let output = self.server.process(dgram, now);
+    fn process_multiple<'a>(
+        &mut self,
+        dgrams: impl IntoIterator<Item = Datagram<&'a mut [u8]>>,
+        now: Instant,
+        max_datagrams: NonZeroUsize,
+    ) -> OutputBatch {
+        let output = self.server.process_multiple(dgrams, now, max_datagrams);
 
         #[cfg(not(target_os = "android"))]
         let output = if self.response_to_send.is_empty() {
@@ -894,9 +966,9 @@ impl HttpServer for Http3ProxyServer {
             const MIN_INTERVAL: Duration = Duration::from_millis(100);
 
             match output {
-                Output::None => Output::Callback(MIN_INTERVAL),
-                o @ Output::Datagram(_) => o,
-                Output::Callback(d) => Output::Callback(min(d, MIN_INTERVAL)),
+                OutputBatch::None => OutputBatch::Callback(MIN_INTERVAL),
+                o @ OutputBatch::DatagramBatch(_) => o,
+                OutputBatch::Callback(d) => OutputBatch::Callback(min(d, MIN_INTERVAL)),
             }
         };
 
@@ -925,10 +997,7 @@ impl HttpServer for Http3ProxyServer {
                                     if let Some(length_str) = content_length {
                                         if let Ok(len) = length_str.value().parse::<u32>() {
                                             if len > 0 {
-                                                self.request_header
-                                                    .insert(stream.stream_id(), headers);
-                                                self.request_body
-                                                    .insert(stream.stream_id(), Vec::new());
+                                                self.requests.insert(stream, (headers, Vec::new()));
                                             } else {
                                                 self.fetch(stream, &headers, b"".to_vec());
                                             }
@@ -973,13 +1042,12 @@ impl HttpServer for Http3ProxyServer {
                     mut data,
                     fin,
                 } => {
-                    if let Some(d) = self.request_body.get_mut(&stream.stream_id()) {
-                        d.append(&mut data);
+                    if let Some((_, body)) = self.requests.get_mut(&stream) {
+                        body.append(&mut data);
                     }
                     if fin {
-                        if let Some(d) = self.request_body.remove(&stream.stream_id()) {
-                            let headers = self.request_header.remove(&stream.stream_id()).unwrap();
-                            self.fetch(stream, &headers, d);
+                        if let Some((headers, body)) = self.requests.remove(&stream) {
+                            self.fetch(stream, &headers, body);
                         }
                     }
                 }
@@ -1015,8 +1083,13 @@ impl ::std::fmt::Display for NonRespondingServer {
 }
 
 impl HttpServer for NonRespondingServer {
-    fn process(&mut self, _dgram: Option<Datagram<&[u8]>>, _now: Instant) -> Output {
-        Output::None
+    fn process_multiple<'a>(
+        &mut self,
+        _dgrams: impl IntoIterator<Item = Datagram<&'a mut [u8]>>,
+        _now: Instant,
+        _max_datagrams: NonZeroUsize,
+    ) -> OutputBatch {
+        OutputBatch::None
     }
 
     fn process_events(&mut self, _now: Instant) {}
@@ -1025,20 +1098,18 @@ impl HttpServer for NonRespondingServer {
         false
     }
 }
-enum ServerType {
-    Http3,
-    Http3Fail,
-    Http3NoResponse,
-    Http3Ech,
-    Http3Proxy,
-}
 
-fn new_runner(
-    server_type: ServerType,
+fn spawn_server<S: HttpServer + 'static>(
+    server: S,
     port: u16,
-) -> Result<(SocketAddr, Option<Vec<u8>>, ServerRunner), io::Error> {
-    let mut ech_config = None;
-    let addr: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+    task_set: &LocalSet,
+    hosts: &mut Vec<SocketAddr>,
+) -> Result<(), io::Error> {
+    let addr: SocketAddr = if cfg!(target_os = "windows") {
+        format!("127.0.0.1:{}", port).parse().unwrap()
+    } else {
+        format!("[::]:{}", port).parse().unwrap()
+    };
 
     let socket = match neqo_bin::udp::Socket::bind(&addr) {
         Err(err) => {
@@ -1056,98 +1127,11 @@ fn new_runner(
         Ok(s) => s,
     };
 
-    let anti_replay = AntiReplay::new(Instant::now(), Duration::from_secs(10), 7, 14)
-        .expect("unable to setup anti-replay");
-    let cid_mgr = Rc::new(RefCell::new(RandomConnectionIdGenerator::new(10)));
+    task_set
+        .spawn_local(Runner::new(server, Box::new(Instant::now), vec![(local_addr, socket)]).run());
+    hosts.push(local_addr);
 
-    let server: Box<dyn HttpServer> = match server_type {
-        ServerType::Http3 => Box::new(Http3TestServer::new(
-            neqo_http3::Http3Server::new(
-                Instant::now(),
-                &[" HTTP2 Test Cert"],
-                PROTOCOLS,
-                anti_replay,
-                cid_mgr,
-                Http3Parameters::default()
-                    .max_table_size_encoder(MAX_TABLE_SIZE)
-                    .max_table_size_decoder(MAX_TABLE_SIZE)
-                    .max_blocked_streams(MAX_BLOCKED_STREAMS)
-                    .webtransport(true)
-                    .connection_parameters(ConnectionParameters::default().datagram_size(1200)),
-                None,
-            )
-            .expect("We cannot make a server!"),
-        )),
-        ServerType::Http3Fail => Box::new(Server(
-            neqo_transport::server::Server::new(
-                Instant::now(),
-                &[" HTTP2 Test Cert"],
-                PROTOCOLS,
-                anti_replay,
-                Box::new(AllowZeroRtt {}),
-                cid_mgr,
-                ConnectionParameters::default(),
-            )
-            .expect("We cannot make a server!"),
-        )),
-        ServerType::Http3NoResponse => Box::new(NonRespondingServer::default()),
-        ServerType::Http3Ech => {
-            let mut server = Box::new(Http3TestServer::new(
-                neqo_http3::Http3Server::new(
-                    Instant::now(),
-                    &[" HTTP2 Test Cert"],
-                    PROTOCOLS,
-                    anti_replay,
-                    cid_mgr,
-                    Http3Parameters::default()
-                        .max_table_size_encoder(MAX_TABLE_SIZE)
-                        .max_table_size_decoder(MAX_TABLE_SIZE)
-                        .max_blocked_streams(MAX_BLOCKED_STREAMS),
-                    None,
-                )
-                .expect("We cannot make a server!"),
-            ));
-            let ref mut unboxed_server = (*server).server;
-            let (sk, pk) = generate_ech_keys().unwrap();
-            unboxed_server
-                .enable_ech(ECH_CONFIG_ID, ECH_PUBLIC_NAME, &sk, &pk)
-                .expect("unable to enable ech");
-            ech_config = Some(Vec::from(unboxed_server.ech_config()));
-            server
-        }
-        ServerType::Http3Proxy => {
-            let server_config = if env::var("MOZ_HTTP3_MOCHITEST").is_ok() {
-                ("mochitest-cert", 8888)
-            } else {
-                (" HTTP2 Test Cert", -1)
-            };
-            let server = Box::new(Http3ProxyServer::new(
-                neqo_http3::Http3Server::new(
-                    Instant::now(),
-                    &[server_config.0],
-                    PROTOCOLS,
-                    anti_replay,
-                    cid_mgr,
-                    Http3Parameters::default()
-                        .max_table_size_encoder(MAX_TABLE_SIZE)
-                        .max_table_size_decoder(MAX_TABLE_SIZE)
-                        .max_blocked_streams(MAX_BLOCKED_STREAMS)
-                        .webtransport(true)
-                        .connection_parameters(ConnectionParameters::default().datagram_size(1200)),
-                    None,
-                )
-                .expect("We cannot make a server!"),
-                server_config.1,
-            ));
-            server
-        }
-    };
-
-    Ok((
-        local_addr,
-        ech_config,
-        ServerRunner::new(Box::new(Instant::now), server, vec![(local_addr, socket)]),
-    ))
+    Ok(())
 }
 
 #[tokio::main]
@@ -1178,30 +1162,120 @@ async fn main() -> Result<(), io::Error> {
 
     init_db(PathBuf::from(args[1].clone())).unwrap();
 
-    let local = tokio::task::LocalSet::new();
+    let local = LocalSet::new();
     let mut hosts = vec![];
-    let mut ech_config = None;
 
     let proxy_port = match env::var("MOZ_HTTP3_PROXY_PORT") {
         Ok(val) => val.parse::<u16>().unwrap(),
         _ => 0,
     };
 
-    for (server_type, port) in [
-        (ServerType::Http3, 0),
-        (ServerType::Http3Fail, 0),
-        (ServerType::Http3Ech, 0),
-        (ServerType::Http3Proxy, proxy_port),
-        (ServerType::Http3NoResponse, 0),
-    ] {
-        let (address, ech, runner) = new_runner(server_type, port)?;
-        hosts.push(address);
-        if let Some(ech) = ech {
-            ech_config = Some(ech);
-        }
+    let anti_replay = || {
+        AntiReplay::new(Instant::now(), Duration::from_secs(10), 7, 14)
+            .expect("unable to setup anti-replay")
+    };
+    let cid_mgr = Rc::new(RefCell::new(RandomConnectionIdGenerator::new(10)));
 
-        local.spawn_local(runner.run());
-    }
+    spawn_server(
+        Http3TestServer::new(
+            Http3Server::new(
+                Instant::now(),
+                &[" HTTP2 Test Cert"],
+                PROTOCOLS,
+                anti_replay(),
+                cid_mgr.clone(),
+                Http3Parameters::default()
+                    .max_table_size_encoder(MAX_TABLE_SIZE)
+                    .max_table_size_decoder(MAX_TABLE_SIZE)
+                    .max_blocked_streams(MAX_BLOCKED_STREAMS)
+                    .webtransport(true)
+                    .connection_parameters(ConnectionParameters::default().datagram_size(1200)),
+                None,
+            )
+            .expect("We cannot make a server!"),
+        ),
+        0,
+        &local,
+        &mut hosts,
+    )?;
+
+    spawn_server(
+        Server(
+            neqo_transport::server::Server::new(
+                Instant::now(),
+                &[" HTTP2 Test Cert"],
+                PROTOCOLS,
+                anti_replay(),
+                Box::new(AllowZeroRtt {}),
+                cid_mgr.clone(),
+                ConnectionParameters::default(),
+            )
+            .expect("We cannot make a server!"),
+        ),
+        0,
+        &local,
+        &mut hosts,
+    )?;
+
+    let ech_config = {
+        let mut server = Http3TestServer::new(
+            Http3Server::new(
+                Instant::now(),
+                &[" HTTP2 Test Cert"],
+                PROTOCOLS,
+                anti_replay(),
+                cid_mgr.clone(),
+                Http3Parameters::default()
+                    .max_table_size_encoder(MAX_TABLE_SIZE)
+                    .max_table_size_decoder(MAX_TABLE_SIZE)
+                    .max_blocked_streams(MAX_BLOCKED_STREAMS),
+                None,
+            )
+            .expect("We cannot make a server!"),
+        );
+        let (sk, pk) = generate_ech_keys().unwrap();
+        server
+            .server
+            .enable_ech(ECH_CONFIG_ID, ECH_PUBLIC_NAME, &sk, &pk)
+            .expect("unable to enable ech");
+        let ech_config = server.server.ech_config().to_vec();
+        spawn_server(server, 0, &local, &mut hosts)?;
+        ech_config
+    };
+
+    spawn_server(
+        {
+            let server_config = if env::var("MOZ_HTTP3_MOCHITEST").is_ok() {
+                ("mochitest-cert", 8888)
+            } else {
+                (" HTTP2 Test Cert", -1)
+            };
+            let server = Http3ProxyServer::new(
+                Http3Server::new(
+                    Instant::now(),
+                    &[server_config.0],
+                    PROTOCOLS,
+                    anti_replay(),
+                    cid_mgr,
+                    Http3Parameters::default()
+                        .max_table_size_encoder(MAX_TABLE_SIZE)
+                        .max_table_size_decoder(MAX_TABLE_SIZE)
+                        .max_blocked_streams(MAX_BLOCKED_STREAMS)
+                        .webtransport(true)
+                        .connection_parameters(ConnectionParameters::default().datagram_size(1200)),
+                    None,
+                )
+                .expect("We cannot make a server!"),
+                server_config.1,
+            );
+            server
+        },
+        proxy_port,
+        &local,
+        &mut hosts,
+    )?;
+
+    spawn_server(NonRespondingServer::default(), 0, &local, &mut hosts)?;
 
     // Note this is parsed by test runner.
     // https://searchfox.org/mozilla-central/rev/e69f323af80c357d287fb6314745e75c62eab92a/testing/mozbase/mozserve/mozserve/servers.py#116-121
@@ -1212,7 +1286,7 @@ async fn main() -> Result<(), io::Error> {
         hosts[2].port(),
         hosts[3].port(),
         hosts[4].port(),
-        BASE64_STANDARD.encode(&ech_config.unwrap())
+        BASE64_STANDARD.encode(ech_config)
     );
 
     local.await;
@@ -1230,4 +1304,6 @@ extern "C" fn __tsan_default_suppressions() -> *const std::os::raw::c_char {
 #[cfg_attr(target_os = "windows", link(name = "runtimeobject"))]
 extern "C" {}
 #[cfg_attr(target_os = "windows", link(name = "propsys"))]
+extern "C" {}
+#[cfg_attr(target_os = "windows", link(name = "iphlpapi"))]
 extern "C" {}

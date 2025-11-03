@@ -7,16 +7,6 @@
 #ifndef mozilla_dom_DataTransfer_h
 #define mozilla_dom_DataTransfer_h
 
-#include "nsCycleCollectionParticipant.h"
-#include "nsString.h"
-#include "nsStringStream.h"
-#include "nsTArray.h"
-#include "nsIClipboard.h"
-#include "nsIDragService.h"
-#include "nsIPrincipal.h"
-#include "nsITransferable.h"
-#include "nsIVariant.h"
-
 #include "mozilla/ArrayUtils.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/Attributes.h"
@@ -24,6 +14,15 @@
 #include "mozilla/dom/BindingDeclarations.h"
 #include "mozilla/dom/DataTransferItemList.h"
 #include "mozilla/dom/File.h"
+#include "nsCycleCollectionParticipant.h"
+#include "nsIClipboard.h"
+#include "nsIDragService.h"
+#include "nsIPrincipal.h"
+#include "nsITransferable.h"
+#include "nsIVariant.h"
+#include "nsString.h"
+#include "nsStringStream.h"
+#include "nsTArray.h"
 
 class nsIClipboardDataSnapshot;
 class nsINode;
@@ -47,19 +46,15 @@ template <typename T>
 class Optional;
 class WindowContext;
 
-#define NS_DATATRANSFER_IID                          \
-  {                                                  \
-    0x6c5f90d1, 0xa886, 0x42c8, {                    \
-      0x85, 0x06, 0x10, 0xbe, 0x5c, 0x0d, 0xc6, 0x77 \
-    }                                                \
-  }
+#define NS_DATATRANSFER_IID \
+  {0x6c5f90d1, 0xa886, 0x42c8, {0x85, 0x06, 0x10, 0xbe, 0x5c, 0x0d, 0xc6, 0x77}}
 
 /**
  * See <https://html.spec.whatwg.org/multipage/dnd.html#datatransfer>.
  */
 class DataTransfer final : public nsISupports, public nsWrapperCache {
  public:
-  NS_DECLARE_STATIC_IID_ACCESSOR(NS_DATATRANSFER_IID)
+  NS_INLINE_DECL_STATIC_IID(NS_DATATRANSFER_IID)
 
   NS_DECL_CYCLE_COLLECTING_ISUPPORTS
 
@@ -282,7 +277,7 @@ class DataTransfer final : public nsISupports, public nsWrapperCache {
 
   void GetMozTriggeringPrincipalURISpec(nsAString& aPrincipalURISpec);
 
-  nsIContentSecurityPolicy* GetMozCSP();
+  nsIPolicyContainer* GetPolicyContainer();
 
   mozilla::dom::Element* GetDragTarget() const { return mDragTarget; }
 
@@ -557,8 +552,6 @@ class DataTransfer final : public nsISupports, public nsWrapperCache {
   // Not supported everywhere.
   bool mShowFailAnimation = true;
 };
-
-NS_DEFINE_STATIC_IID_ACCESSOR(DataTransfer, NS_DATATRANSFER_IID)
 
 }  // namespace dom
 }  // namespace mozilla

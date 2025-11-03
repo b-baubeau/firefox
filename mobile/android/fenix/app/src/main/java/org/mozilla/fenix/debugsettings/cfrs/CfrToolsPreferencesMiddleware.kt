@@ -41,33 +41,13 @@ class CfrToolsPreferencesMiddleware(
                 }
                 cfrPreferencesRepository.init()
             }
-            is CfrToolsAction.HomepageSyncShownToggled -> {
+            is CfrToolsAction.HomepageSearchBarShownToggled -> {
                 cfrPreferencesRepository.updateCfrPreference(
                     CfrPreferencesRepository.CfrPreferenceUpdate(
-                        preferenceType = CfrPreferencesRepository.CfrPreference.HomepageSync,
-                        value = context.state.homepageSyncShown,
+                        preferenceType = CfrPreferencesRepository.CfrPreference.HomepageSearchBar,
+                        value = context.state.homepageSearchBarShown,
                     ),
                 )
-            }
-            is CfrToolsAction.HomepageNavToolbarShownToggled -> {
-                cfrPreferencesRepository.updateCfrPreference(
-                    CfrPreferencesRepository.CfrPreferenceUpdate(
-                        preferenceType = CfrPreferencesRepository.CfrPreference.HomepageNavToolbar,
-                        value = context.state.homepageNavToolbarShown,
-                    ),
-                )
-            }
-            is CfrToolsAction.NavButtonsShownToggled -> {
-                cfrPreferencesRepository.updateCfrPreference(
-                    CfrPreferencesRepository.CfrPreferenceUpdate(
-                        preferenceType = CfrPreferencesRepository.CfrPreference.NavButtons,
-                        value = context.state.navButtonsShown,
-                    ),
-                )
-            }
-            is CfrToolsAction.AddPrivateTabToHomeShownToggled -> {
-                // This will be implemented at a later date due to its complex nature.
-                // See https://bugzilla.mozilla.org/show_bug.cgi?id=1916830 for more details.
             }
             is CfrToolsAction.TabAutoCloseBannerShownToggled -> {
                 cfrPreferencesRepository.updateCfrPreference(
@@ -100,7 +80,7 @@ class CfrToolsPreferencesMiddleware(
             is CfrToolsAction.ResetLastCFRTimestampButtonClicked -> {
                 cfrPreferencesRepository.resetLastCfrTimestamp()
             }
-            is CfrToolsAction.CfrPreferenceUpdate -> {} // No-op
+            is CfrToolsAction.LoadCfrPreference -> {} // No-op
         }
     }
 
@@ -109,22 +89,14 @@ class CfrToolsPreferencesMiddleware(
         cfrPreferenceUpdate: CfrPreferencesRepository.CfrPreferenceUpdate,
     ): CfrToolsAction {
         return when (cfrPreferenceUpdate.preferenceType) {
-            CfrPreferencesRepository.CfrPreference.HomepageSync ->
-                CfrToolsAction.HomepageSyncCfrUpdated(newValue = !cfrPreferenceUpdate.value)
-            CfrPreferencesRepository.CfrPreference.HomepageNavToolbar ->
-                CfrToolsAction.HomepageNavToolbarCfrUpdated(newValue = !cfrPreferenceUpdate.value)
-            CfrPreferencesRepository.CfrPreference.NavButtons ->
-                CfrToolsAction.NavButtonsCfrUpdated(newValue = !cfrPreferenceUpdate.value)
-            CfrPreferencesRepository.CfrPreference.AddPrivateTabToHome ->
-                // Note that the new value is not inverted in this CFR because of the different
-                // logic for the pref key
-                CfrToolsAction.AddPrivateTabToHomeCfrUpdated(newValue = cfrPreferenceUpdate.value)
+            CfrPreferencesRepository.CfrPreference.HomepageSearchBar ->
+                CfrToolsAction.HomepageSearchbarCfrLoaded(newValue = !cfrPreferenceUpdate.value)
             CfrPreferencesRepository.CfrPreference.TabAutoCloseBanner ->
-                CfrToolsAction.TabAutoCloseBannerCfrUpdated(newValue = !cfrPreferenceUpdate.value)
+                CfrToolsAction.TabAutoCloseBannerCfrLoaded(newValue = !cfrPreferenceUpdate.value)
             CfrPreferencesRepository.CfrPreference.InactiveTabs ->
-                CfrToolsAction.InactiveTabsCfrUpdated(newValue = !cfrPreferenceUpdate.value)
+                CfrToolsAction.InactiveTabsCfrLoaded(newValue = !cfrPreferenceUpdate.value)
             CfrPreferencesRepository.CfrPreference.OpenInApp ->
-                CfrToolsAction.OpenInAppCfrUpdated(newValue = !cfrPreferenceUpdate.value)
+                CfrToolsAction.OpenInAppCfrLoaded(newValue = !cfrPreferenceUpdate.value)
         }
     }
 }

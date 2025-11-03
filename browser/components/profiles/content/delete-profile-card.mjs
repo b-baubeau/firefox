@@ -23,6 +23,7 @@ export class DeleteProfileCard extends MozLitElement {
 
   static queries = {
     headerAvatar: "#header-avatar",
+    cancelButton: "#cancel-delete",
   };
 
   connectedCallback() {
@@ -37,6 +38,12 @@ export class DeleteProfileCard extends MozLitElement {
     }
 
     this.data = await RPMSendQuery("Profiles:GetDeleteProfileContent");
+
+    if (this.data.profile.hasCustomAvatar) {
+      const objURL = URL.createObjectURL(this.data.profile.avatarFiles.file16);
+      this.data.profile.avatarURLs.url16 = objURL;
+      this.data.profile.avatarURLs.url80 = objURL;
+    }
 
     let titleEl = document.querySelector("title");
     titleEl.setAttribute(
@@ -63,7 +70,7 @@ export class DeleteProfileCard extends MozLitElement {
 
   setFavicon() {
     let favicon = document.getElementById("favicon");
-    favicon.href = `chrome://browser/content/profiles/assets/16_${this.data.profile.avatar}.svg`;
+    favicon.href = this.data.profile.avatarURLs.url16;
   }
 
   cancelDelete() {
@@ -93,17 +100,17 @@ export class DeleteProfileCard extends MozLitElement {
             id="header-avatar"
             width="80"
             height="80"
-            src="chrome://browser/content/profiles/assets/80_${this.data.profile
-              .avatar}.svg"
+            data-l10n-id=${this.data.profile.avatarL10nId}
+            src=${this.data.profile.avatarURLs.url80}
           />
           <div id="profile-content">
             <div>
-              <h2
+              <h1
                 data-l10n-id="delete-profile-header"
-                data-l10n-args="${JSON.stringify({
+                data-l10n-args=${JSON.stringify({
                   profilename: this.data.profile.name,
-                })}"
-              ></h2>
+                })}
+              ></h1>
               <p
                 class="sub-header"
                 data-l10n-id="delete-profile-description"

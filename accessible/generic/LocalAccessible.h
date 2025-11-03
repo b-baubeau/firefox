@@ -26,6 +26,8 @@ class nsIFrame;
 
 class nsAttrValue;
 
+enum class AttrModType : uint8_t;  // Defined in nsIMutationObserver.h
+
 namespace mozilla::dom {
 class Element;
 }
@@ -90,7 +92,7 @@ class LocalAccessible : public nsISupports, public Accessible {
   NS_DECL_CYCLE_COLLECTING_ISUPPORTS
   NS_DECL_CYCLE_COLLECTION_CLASS(LocalAccessible)
 
-  NS_DECLARE_STATIC_IID_ACCESSOR(NS_ACCESSIBLE_IMPL_IID)
+  NS_INLINE_DECL_STATIC_IID(NS_ACCESSIBLE_IMPL_IID)
 
   //////////////////////////////////////////////////////////////////////////////
   // Public methods
@@ -142,7 +144,8 @@ class LocalAccessible : public nsISupports, public Accessible {
   /**
    * Get the description of this accessible.
    */
-  virtual void Description(nsString& aDescription) const override;
+  virtual EDescriptionValueFlag Description(
+      nsString& aDescription) const override;
 
   /**
    * Get the value of this accessible.
@@ -435,6 +438,9 @@ class LocalAccessible : public nsISupports, public Accessible {
 
   virtual Maybe<int32_t> GetIntARIAAttr(nsAtom* aAttrName) const override;
 
+  virtual bool GetStringARIAAttr(nsAtom* aAttrName,
+                                 nsAString& aAttrValue) const override;
+
   //////////////////////////////////////////////////////////////////////////////
   // Downcasting and types
 
@@ -446,6 +452,11 @@ class LocalAccessible : public nsISupports, public Accessible {
   ApplicationAccessible* AsApplication();
 
   DocAccessible* AsDoc();
+
+  const DocAccessible* AsDoc() const {
+    DocAccessible* doc = const_cast<LocalAccessible*>(this)->AsDoc();
+    return const_cast<const DocAccessible*>(doc);
+  }
 
   HyperTextAccessible* AsHyperText();
   virtual HyperTextAccessibleBase* AsHyperTextBase() override;
@@ -593,7 +604,7 @@ class LocalAccessible : public nsISupports, public Accessible {
    * document. This method is only used for ID changes and therefore does not
    * need to work for direct element references via ariaActiveDescendantElement.
    */
-  bool IsActiveDescendantId(LocalAccessible** aWidget = nullptr) const;
+  bool IsActiveDescendant(LocalAccessible** aWidget = nullptr) const;
 
   /**
    * Return true if the accessible is defunct.
@@ -733,11 +744,11 @@ class LocalAccessible : public nsISupports, public Accessible {
 
   virtual nsAtom* TagName() const override;
 
-  virtual already_AddRefed<nsAtom> InputType() const override;
-
   virtual already_AddRefed<nsAtom> DisplayStyle() const override;
 
   virtual float Opacity() const override;
+
+  virtual WritingMode GetWritingMode() const override;
 
   virtual void DOMNodeID(nsString& aID) const override;
 
@@ -764,6 +775,8 @@ class LocalAccessible : public nsISupports, public Accessible {
    */
   void NativeDescription(nsString& aDescription) const;
 
+  uint64_t ExplicitState() const;
+
   /**
    * Return object attributes provided by native markup. It doesn't take into
    * account ARIA.
@@ -783,7 +796,7 @@ class LocalAccessible : public nsISupports, public Accessible {
    * relevant events.
    */
   virtual void DOMAttributeChanged(int32_t aNameSpaceID, nsAtom* aAttribute,
-                                   int32_t aModType,
+                                   AttrModType aModType,
                                    const nsAttrValue* aOldValue,
                                    uint64_t aOldState);
 
@@ -862,12 +875,12 @@ class LocalAccessible : public nsISupports, public Accessible {
   /**
    * Returns the accessible name specified by ARIA.
    */
-  void ARIAName(nsString& aName) const;
+  ENameValueFlag ARIAName(nsString& aName) const;
 
   /**
    * Returns the accessible description specified by ARIA.
    */
-  void ARIADescription(nsString& aDescription) const;
+  bool ARIADescription(nsString& aDescription) const;
 
   /**
    * Returns the accessible name specified for this control using XUL
@@ -1030,10 +1043,10 @@ class LocalAccessible : public nsISupports, public Accessible {
   role FindNextValidARIARole(
       std::initializer_list<nsStaticAtom*> aRolesToSkip) const;
 
+  LocalAccessible* GetCommandForDetailsRelation() const;
+
   LocalAccessible* GetPopoverTargetDetailsRelation() const;
 };
-
-NS_DEFINE_STATIC_IID_ACCESSOR(LocalAccessible, NS_ACCESSIBLE_IMPL_IID)
 
 ////////////////////////////////////////////////////////////////////////////////
 // LocalAccessible downcasting method

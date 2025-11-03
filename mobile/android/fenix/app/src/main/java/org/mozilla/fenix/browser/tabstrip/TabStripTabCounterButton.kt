@@ -4,17 +4,17 @@
 
 package org.mozilla.fenix.browser.tabstrip
 
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.Text
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -29,10 +29,10 @@ import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
-import org.mozilla.fenix.compose.TabCounter
-import org.mozilla.fenix.compose.button.PrimaryButton
-import org.mozilla.fenix.compose.menu.DropdownMenu
-import org.mozilla.fenix.compose.menu.MenuItem
+import mozilla.components.compose.base.button.PrimaryButton
+import mozilla.components.compose.base.menu.DropdownMenu
+import mozilla.components.compose.base.menu.MenuItem
+import mozilla.components.ui.tabcounter.TabCounter
 import org.mozilla.fenix.theme.FirefoxTheme
 
 /**
@@ -47,7 +47,6 @@ import org.mozilla.fenix.theme.FirefoxTheme
  * @param onClick Invoked when the user clicks the button.
  */
 @Composable
-@OptIn(ExperimentalFoundationApi::class)
 fun TabStripTabCounterButton(
     tabCount: Int,
     size: Dp,
@@ -96,8 +95,8 @@ private fun TabStripTabCounterButtonPreview() {
             modifier = Modifier
                 .fillMaxSize()
                 .background(FirefoxTheme.colors.layer1)
-                .padding(FirefoxTheme.space.baseContentEqualPadding),
-            verticalArrangement = Arrangement.spacedBy(FirefoxTheme.space.baseContentEqualPadding),
+                .padding(FirefoxTheme.layout.space.dynamic400),
+            verticalArrangement = Arrangement.spacedBy(FirefoxTheme.layout.space.dynamic400),
         ) {
             Text(
                 text = "TabStripTabCounterButton",
@@ -133,6 +132,7 @@ private fun TabStripTabCounterButtonPreview() {
 
             PrimaryButton(
                 text = "Toggle privacy badge",
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 privacyBadgeVisible = !privacyBadgeVisible
             }

@@ -32,8 +32,6 @@ namespace widget {
 
 LazyLogModule gMouseScrollLog("MouseScrollHandlerWidgets");
 
-static const char* GetBoolName(bool aBool) { return aBool ? "TRUE" : "FALSE"; }
-
 MouseScrollHandler* MouseScrollHandler::sInstance = nullptr;
 
 bool MouseScrollHandler::Device::sFakeScrollableWindowNeeded = false;
@@ -82,11 +80,10 @@ class MouseScrollHandler::SynthesizingEvent {
                       WPARAM aWParam, LPARAM aLParam,
                       const BYTE (&aKeyStates)[256]);
 
-  void NativeMessageReceived(nsWindow* aWidget, UINT aMessage, WPARAM aWParam,
-                             LPARAM aLParam);
+  void NotifyMessageReceived(nsWindow* aExpectedWindow, UINT msg, WPARAM wParam,
+                             LPARAM lParam);
 
-  void NotifyNativeMessageHandlingFinished();
-  void NotifyInternalMessageHandlingFinished();
+  void NotifyMessageHandlingFinished();
 
   const POINTS& GetCursorPoint() const { return mCursorPoint; }
 
@@ -102,8 +99,6 @@ class MouseScrollHandler::SynthesizingEvent {
   enum Status {
     NOT_SYNTHESIZING,
     SENDING_MESSAGE,
-    NATIVE_MESSAGE_RECEIVED,
-    INTERNAL_MESSAGE_POSTED,
   };
   Status mStatus;
 
@@ -113,10 +108,6 @@ class MouseScrollHandler::SynthesizingEvent {
         return "NOT_SYNTHESIZING";
       case SENDING_MESSAGE:
         return "SENDING_MESSAGE";
-      case NATIVE_MESSAGE_RECEIVED:
-        return "NATIVE_MESSAGE_RECEIVED";
-      case INTERNAL_MESSAGE_POSTED:
-        return "INTERNAL_MESSAGE_POSTED";
       default:
         return "Unknown";
     }
@@ -167,8 +158,7 @@ MouseScrollHandler* MouseScrollHandler::GetInstance() {
   return sInstance;
 }
 
-MouseScrollHandler::MouseScrollHandler()
-    : mIsWaitingInternalMessage(false), mSynthesizingEvent(nullptr) {
+MouseScrollHandler::MouseScrollHandler() {
   MOZ_LOG(gMouseScrollLog, LogLevel::Info,
           ("MouseScroll: Creating an instance, this=%p, sInstance=%p", this,
            sInstance));
@@ -206,44 +196,9 @@ void MouseScrollHandler::MaybeLogKeyState() {
   }
 }
 
-/* static */
-bool MouseScrollHandler::SkipScrollWheelHack() {
-  return !StaticPrefs::widget_windows_old_scrollwheel_message_hack();
-}
-
-/* static */
-bool MouseScrollHandler::NeedsMessage(UINT aMsg) {
-  switch (aMsg) {
-    case WM_SETTINGCHANGE:
-    case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL:
-    case WM_HSCROLL:
-    case WM_VSCROLL:
-    case MOZ_WM_MOUSEVWHEEL:
-    case MOZ_WM_MOUSEHWHEEL:
-    case MOZ_WM_HSCROLL:
-    case MOZ_WM_VSCROLL:
-    case WM_KEYDOWN:
-    case WM_KEYUP:
-      return true;
-  }
-  return false;
-}
-
-bool MouseScrollHandler::ProcessMessageDirectly(UINT msg, WPARAM wParam,
-                                                LPARAM lParam,
-                                                MSGResult& aResult) {
-  // This should never be entered recursively. Assert if that somehow
-  // happens. (In release, bail out rather than crashing due to a stack
-  // overflow, to give the user time to diagnose and report.)
-  static bool isRecursing = false;
-  MOZ_ASSERT(!isRecursing, "recursive event handler detected");
-  if (isRecursing) {
-    return false;
-  }
-  AutoRestore<bool> _restore{isRecursing};
-  isRecursing = true;
-
+bool MouseScrollHandler::ProcessMouseMessage(UINT msg, WPARAM wParam,
+                                             LPARAM lParam,
+                                             MSGResult& aResult) {
   // Select the appropriate message handler.
   using HandlerT =
       bool (MouseScrollHandler::*)(nsWindow*, UINT, WPARAM, LPARAM);
@@ -259,7 +214,7 @@ bool MouseScrollHandler::ProcessMessageDirectly(UINT msg, WPARAM wParam,
         }
         return &MouseScrollHandler::HandleScrollMessageAsItself;
       default:
-        MOZ_ASSERT(false, "wrong message type in ProcessMessageDirectly");
+        MOZ_ASSERT(false, "wrong message type in ProcessMouseMessage");
         return nullptr;
     }
   }();
@@ -270,6 +225,13 @@ bool MouseScrollHandler::ProcessMessageDirectly(UINT msg, WPARAM wParam,
   // Find the appropriate nsWindow to handle this message. (This is not
   // necessarily the window to which the message was sent!)
   nsWindow* const destWindow = FindTargetWindow(msg, wParam, lParam);
+
+  // Emit a warning if the received message is unexpected, given the
+  // synthesis-state.
+  if (auto* synth = GetActiveSynthEvent()) {
+    synth->NotifyMessageReceived(destWindow, msg, wParam, lParam);
+  }
+
   if (!destWindow) {
     // Not over our window; return without consuming. (This will not recurse.)
     aResult.mConsumed = false;
@@ -283,12 +245,9 @@ bool MouseScrollHandler::ProcessMessageDirectly(UINT msg, WPARAM wParam,
 
   // Reset the synthesis-state, if necessary.
   if (auto* synth = GetActiveSynthEvent()) {
-    // redundant; skip straight to Internal
-    // synth->NotifyNativeMessageHandlingFinished();
-    synth->NotifyInternalMessageHandlingFinished();
+    synth->NotifyMessageHandlingFinished();
   }
 
-  MOZ_ASSERT(!IsWaitingInternalMessage());
   return true;
 }
 
@@ -311,59 +270,9 @@ bool MouseScrollHandler::ProcessMessage(nsWindow* aWidget, UINT msg,
 
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL:
-      if (SkipScrollWheelHack()) {
-        return GetInstance()->ProcessMessageDirectly(msg, wParam, lParam,
-                                                     aResult);
-      }
-
-      GetInstance()->ProcessNativeMouseWheelMessage(aWidget, msg, wParam,
-                                                    lParam);
-      if (auto* synth = GetActiveSynthEvent()) {
-        synth->NotifyNativeMessageHandlingFinished();
-      }
-      // We don't need to call next wndproc for WM_MOUSEWHEEL and
-      // WM_MOUSEHWHEEL.  We should consume them always.  If the messages
-      // would be handled by our window again, it caused making infinite
-      // message loop.
-      aResult.mConsumed = true;
-      aResult.mResult = 0;
-      return true;
-
     case WM_HSCROLL:
     case WM_VSCROLL:
-      if (SkipScrollWheelHack()) {
-        return GetInstance()->ProcessMessageDirectly(msg, wParam, lParam,
-                                                     aResult);
-      }
-
-      aResult.mConsumed = GetInstance()->ProcessNativeScrollMessage(
-          aWidget, msg, wParam, lParam);
-      if (auto* synth = GetActiveSynthEvent()) {
-        synth->NotifyNativeMessageHandlingFinished();
-      }
-      aResult.mResult = 0;
-      return true;
-
-    case MOZ_WM_MOUSEVWHEEL:
-    case MOZ_WM_MOUSEHWHEEL:
-      GetInstance()->HandleMouseWheelMessage(aWidget, msg, wParam, lParam);
-      if (auto* synth = GetActiveSynthEvent()) {
-        synth->NotifyInternalMessageHandlingFinished();
-      }
-      // Doesn't need to call next wndproc for internal wheel message.
-      aResult.mConsumed = true;
-      return true;
-
-    case MOZ_WM_HSCROLL:
-    case MOZ_WM_VSCROLL:
-      GetInstance()->HandleScrollMessageAsMouseWheelMessage(aWidget, msg,
-                                                            wParam, lParam);
-      if (auto* synth = GetActiveSynthEvent()) {
-        synth->NotifyInternalMessageHandlingFinished();
-      }
-      // Doesn't need to call next wndproc for internal scroll message.
-      aResult.mConsumed = true;
-      return true;
+      return GetInstance()->ProcessMouseMessage(msg, wParam, lParam, aResult);
 
     case WM_KEYDOWN:
     case WM_KEYUP:
@@ -393,14 +302,17 @@ nsresult MouseScrollHandler::SynthesizeNativeMouseScrollEvent(
     nsWindow* aWidget, const LayoutDeviceIntPoint& aPoint,
     uint32_t aNativeMessage, int32_t aDelta, uint32_t aModifierFlags,
     uint32_t aAdditionalFlags) {
-  bool useFocusedWindow = !(
+  const bool useFocusedWindow = !(
       aAdditionalFlags & nsIDOMWindowUtils::MOUSESCROLL_PREFER_WIDGET_AT_POINT);
 
   POINT pt;
   pt.x = aPoint.x;
   pt.y = aPoint.y;
 
-  HWND target = useFocusedWindow ? ::WindowFromPoint(pt) : ::GetFocus();
+  // The default behavior before Win10 1903 is, WM_MOUSEWHEEL message is always
+  // sent to the focused window.  After that, WM_MOUSEWHEEL message is sent to
+  // the window under the cursor by default (but configurable).
+  HWND const target = useFocusedWindow ? ::GetFocus() : ::WindowFromPoint(pt);
   NS_ENSURE_TRUE(target, NS_ERROR_FAILURE);
 
   WPARAM wParam = 0;
@@ -494,8 +406,8 @@ ModifierKeyState MouseScrollHandler::GetModifierKeyState(UINT aMessage) {
   // Assume the Control key is down if the Elantech touchpad has sent the
   // mis-ordered WM_KEYDOWN/WM_MOUSEWHEEL messages.  (See the comment in
   // MouseScrollHandler::Device::Elantech::HandleKeyMessage().)
-  if ((aMessage == MOZ_WM_MOUSEVWHEEL || aMessage == WM_MOUSEWHEEL) &&
-      !result.IsControl() && Device::Elantech::IsZooming()) {
+  if (aMessage == WM_MOUSEWHEEL && !result.IsControl() &&
+      Device::Elantech::IsZooming()) {
     // XXX Do we need to unset MODIFIER_SHIFT, MODIFIER_ALT, MODIFIER_META too?
     //     If one of them are true, the default action becomes not zooming.
     result.Unset(MODIFIER_ALTGRAPH);
@@ -591,57 +503,6 @@ nsWindow* MouseScrollHandler::FindTargetWindow(UINT aMessage, WPARAM aWParam,
   return nullptr;
 }
 
-void MouseScrollHandler::ProcessNativeMouseWheelMessage(nsWindow* aWidget,
-                                                        UINT aMessage,
-                                                        WPARAM aWParam,
-                                                        LPARAM aLParam) {
-  if (auto* synth = GetActiveSynthEvent()) {
-    synth->NativeMessageReceived(aWidget, aMessage, aWParam, aLParam);
-  }
-
-  nsWindow* const destWindow = FindTargetWindow(aMessage, aWParam, aLParam);
-  if (!destWindow) {
-    return;
-  }
-
-  // Some odd touchpad utils sets focus to window under the mouse cursor.
-  // This emulates the odd behavior for debug.
-  if (mUserPrefs.ShouldEmulateToMakeWindowUnderCursorForeground() &&
-      (aMessage == WM_MOUSEWHEEL || aMessage == WM_MOUSEHWHEEL) &&
-      ::GetForegroundWindow() != destWindow->GetWindowHandle()) {
-    ::SetForegroundWindow(destWindow->GetWindowHandle());
-  }
-
-  MOZ_LOG(gMouseScrollLog, LogLevel::Info,
-          ("MouseScroll::ProcessNativeMouseWheelMessage: Succeeded, "
-           "Posting internal message to an nsWindow (%p)...",
-           destWindow));
-  mIsWaitingInternalMessage = true;
-  UINT internalMessage = WinUtils::GetInternalMessage(aMessage);
-  ::PostMessage(destWindow->GetWindowHandle(), internalMessage, aWParam,
-                aLParam);
-}
-
-bool MouseScrollHandler::ProcessNativeScrollMessage(nsWindow* aWidget,
-                                                    UINT aMessage,
-                                                    WPARAM aWParam,
-                                                    LPARAM aLParam) {
-  if (aLParam || mUserPrefs.IsScrollMessageHandledAsWheelMessage()) {
-    // Scroll message generated by Thinkpad Trackpoint Driver or similar
-    // Treat as a mousewheel message and scroll appropriately
-    ProcessNativeMouseWheelMessage(aWidget, aMessage, aWParam, aLParam);
-    // Always consume the scroll message if we try to emulate mouse wheel
-    // action.
-    return true;
-  }
-
-  if (auto* synth = GetActiveSynthEvent()) {
-    synth->NativeMessageReceived(aWidget, aMessage, aWParam, aLParam);
-  }
-
-  return HandleScrollMessageAsItself(aWidget, aMessage, aWParam, aLParam);
-}
-
 bool MouseScrollHandler::HandleScrollMessageAsItself(nsWindow* aWidget,
                                                      UINT aMessage,
                                                      WPARAM aWParam,
@@ -701,10 +562,6 @@ bool MouseScrollHandler::HandleMouseWheelMessage(nsWindow* aWidget,
   // for logging only
   const char* const msgName [[maybe_unused]] = [&]() {
     switch (aMessage) {
-      case MOZ_WM_MOUSEVWHEEL:
-        return "MOZ_WM_MOUSEVWHEEL";
-      case MOZ_WM_MOUSEHWHEEL:
-        return "MOZ_WM_MOUSEHWHEEL";
       case WM_MOUSEWHEEL:
         return "WM_MOUSEWHEEL";
       case WM_MOUSEHWHEEL:
@@ -714,34 +571,20 @@ bool MouseScrollHandler::HandleMouseWheelMessage(nsWindow* aWidget,
     }
   }();
 
-  // direct call is OK if this pref is set; to simplify internal logic, adjust
-  // message ID as though we had gone through the hack
-  if (SkipScrollWheelHack()) {
-    if (aMessage == WM_MOUSEWHEEL) {
-      aMessage = MOZ_WM_MOUSEVWHEEL;
-    } else if (aMessage == WM_MOUSEHWHEEL) {
-      aMessage = MOZ_WM_MOUSEHWHEEL;
-    }
-  }
-
-  // N.B.: text here is not entirely accurate if SkipScrollWheelHack()
-  MOZ_ASSERT((aMessage == MOZ_WM_MOUSEVWHEEL || aMessage == MOZ_WM_MOUSEHWHEEL),
+  MOZ_ASSERT((aMessage == WM_MOUSEWHEEL || aMessage == WM_MOUSEHWHEEL),
              "HandleMouseWheelMessage must be called with "
-             "MOZ_WM_MOUSEVWHEEL or MOZ_WM_MOUSEHWHEEL");
+             "WM_MOUSEWHEEL or WM_MOUSEHWHEEL");
 
   MOZ_LOG(gMouseScrollLog, LogLevel::Info,
           ("MouseScroll::HandleMouseWheelMessage: aWidget=%p, "
            "aMessage=%s, aWParam=0x%08zX, aLParam=0x%08" PRIXLPTR,
            aWidget, msgName, aWParam, aLParam));
 
-  mIsWaitingInternalMessage = false;
-
   // If it's not allowed to cache system settings, we need to reset the cache
   // before handling the mouse wheel message.
   mSystemSettings.TrustedScrollSettingsDriver();
 
-  EventInfo eventInfo(aWidget, WinUtils::GetNativeMessage(aMessage), aWParam,
-                      aLParam);
+  EventInfo eventInfo(aWidget, aMessage, aWParam, aLParam);
   if (!eventInfo.CanDispatchWheelEvent()) {
     MOZ_LOG(
         gMouseScrollLog, LogLevel::Info,
@@ -788,10 +631,6 @@ bool MouseScrollHandler::HandleScrollMessageAsMouseWheelMessage(
   // for logging only
   const char* const msgName [[maybe_unused]] = [&]() {
     switch (aMessage) {
-      case MOZ_WM_VSCROLL:
-        return "MOZ_WM_VSCROLL";
-      case MOZ_WM_HSCROLL:
-        return "MOZ_WM_HSCROLL";
       case WM_VSCROLL:
         return "WM_VSCROLL";
       case WM_HSCROLL:
@@ -801,29 +640,16 @@ bool MouseScrollHandler::HandleScrollMessageAsMouseWheelMessage(
     }
   }();
 
-  // direct call is OK if this pref is set; to simplify internal logic, adjust
-  // message ID as though we had gone through the hack
-  if (SkipScrollWheelHack()) {
-    if (aMessage == WM_VSCROLL) {
-      aMessage = MOZ_WM_VSCROLL;
-    } else if (aMessage == WM_HSCROLL) {
-      aMessage = MOZ_WM_HSCROLL;
-    }
-  }
-
-  // N.B.: text here is not entirely accurate if SkipScrollWheelHack()
-  MOZ_ASSERT((aMessage == MOZ_WM_VSCROLL || aMessage == MOZ_WM_HSCROLL),
+  MOZ_ASSERT((aMessage == WM_VSCROLL || aMessage == WM_HSCROLL),
              "HandleScrollMessageAsMouseWheelMessage must be called with "
-             "MOZ_WM_VSCROLL or MOZ_WM_HSCROLL");
-
-  mIsWaitingInternalMessage = false;
+             "WM_VSCROLL or WM_HSCROLL");
 
   ModifierKeyState modKeyState = GetModifierKeyState(aMessage);
 
   WidgetWheelEvent wheelEvent(true, eWheel, aWidget);
   double& delta =
-      (aMessage == MOZ_WM_VSCROLL) ? wheelEvent.mDeltaY : wheelEvent.mDeltaX;
-  int32_t& lineOrPageDelta = (aMessage == MOZ_WM_VSCROLL)
+      (aMessage == WM_VSCROLL) ? wheelEvent.mDeltaY : wheelEvent.mDeltaX;
+  int32_t& lineOrPageDelta = (aMessage == WM_VSCROLL)
                                  ? wheelEvent.mLineOrPageDeltaY
                                  : wheelEvent.mLineOrPageDeltaX;
 
@@ -868,8 +694,8 @@ bool MouseScrollHandler::HandleScrollMessageAsMouseWheelMessage(
        aWidget, msgName, aWParam, aLParam, wheelEvent.mRefPoint.x.value,
        wheelEvent.mRefPoint.y.value, wheelEvent.mDeltaX, wheelEvent.mDeltaY,
        wheelEvent.mLineOrPageDeltaX, wheelEvent.mLineOrPageDeltaY,
-       GetBoolName(wheelEvent.IsShift()), GetBoolName(wheelEvent.IsControl()),
-       GetBoolName(wheelEvent.IsAlt()), GetBoolName(wheelEvent.IsMeta())));
+       TrueOrFalse(wheelEvent.IsShift()), TrueOrFalse(wheelEvent.IsControl()),
+       TrueOrFalse(wheelEvent.IsAlt()), TrueOrFalse(wheelEvent.IsMeta())));
 
   aWidget->DispatchWheelEvent(&wheelEvent);
   return true;
@@ -1018,10 +844,10 @@ bool MouseScrollHandler::LastEventInfo::InitWheelEvent(
        "mAccumulatedDelta: %d",
        aWidget, aWheelEvent.mRefPoint.x.value, aWheelEvent.mRefPoint.y.value,
        aWheelEvent.mDeltaX, aWheelEvent.mDeltaY, aWheelEvent.mLineOrPageDeltaX,
-       aWheelEvent.mLineOrPageDeltaY, GetBoolName(aWheelEvent.IsShift()),
-       GetBoolName(aWheelEvent.IsControl()), GetBoolName(aWheelEvent.IsAlt()),
-       GetBoolName(aWheelEvent.IsMeta()),
-       GetBoolName(aWheelEvent.mAllowToOverrideSystemScrollSpeed),
+       aWheelEvent.mLineOrPageDeltaY, TrueOrFalse(aWheelEvent.IsShift()),
+       TrueOrFalse(aWheelEvent.IsControl()), TrueOrFalse(aWheelEvent.IsAlt()),
+       TrueOrFalse(aWheelEvent.IsMeta()),
+       TrueOrFalse(aWheelEvent.mAllowToOverrideSystemScrollSpeed),
        mAccumulatedDelta));
 
   return (delta != 0);
@@ -1232,10 +1058,10 @@ void MouseScrollHandler::UserPrefs::Init() {
            "mOverriddenVerticalScrollAmount=%d, "
            "mOverriddenHorizontalScrollAmount=%d, "
            "mMouseScrollTransactionTimeout=%d",
-           GetBoolName(mScrollMessageHandledAsWheelMessage),
-           GetBoolName(mEnableSystemSettingCache),
-           GetBoolName(mForceEnableSystemSettingCache),
-           GetBoolName(mEmulateToMakeWindowUnderCursorForeground),
+           TrueOrFalse(mScrollMessageHandledAsWheelMessage),
+           TrueOrFalse(mEnableSystemSettingCache),
+           TrueOrFalse(mForceEnableSystemSettingCache),
+           TrueOrFalse(mEmulateToMakeWindowUnderCursorForeground),
            mOverriddenVerticalScrollAmount, mOverriddenHorizontalScrollAmount,
            mMouseScrollTransactionTimeout));
 }
@@ -1276,14 +1102,14 @@ bool MouseScrollHandler::Device::GetWorkaroundPref(const char* aPrefName,
             ("MouseScroll::Device::GetWorkaroundPref(): Preferences::GetInt() "
              "failed,"
              " aPrefName=\"%s\", aValueIfAutomatic=%s",
-             aPrefName, GetBoolName(aValueIfAutomatic)));
+             aPrefName, TrueOrFalse(aValueIfAutomatic)));
     return aValueIfAutomatic;
   }
 
   MOZ_LOG(gMouseScrollLog, LogLevel::Info,
           ("MouseScroll::Device::GetWorkaroundPref(): Succeeded, "
            "aPrefName=\"%s\", aValueIfAutomatic=%s, lHackValue=%d",
-           aPrefName, GetBoolName(aValueIfAutomatic), lHackValue));
+           aPrefName, TrueOrFalse(aValueIfAutomatic), lHackValue));
 
   switch (lHackValue) {
     case 0:  // disabled
@@ -1310,7 +1136,7 @@ void MouseScrollHandler::Device::Init() {
 
   MOZ_LOG(gMouseScrollLog, LogLevel::Info,
           ("MouseScroll::Device::Init(): sFakeScrollableWindowNeeded=%s",
-           GetBoolName(sFakeScrollableWindowNeeded)));
+           TrueOrFalse(sFakeScrollableWindowNeeded)));
 }
 
 /******************************************************************************
@@ -1369,7 +1195,7 @@ void MouseScrollHandler::Device::Elantech::Init() {
       gMouseScrollLog, LogLevel::Info,
       ("MouseScroll::Device::Elantech::Init(): version=%d, sUseSwipeHack=%s, "
        "sUsePinchHack=%s",
-       version, GetBoolName(sUseSwipeHack), GetBoolName(sUsePinchHack)));
+       version, TrueOrFalse(sUseSwipeHack), TrueOrFalse(sUsePinchHack)));
 }
 
 /* static */
@@ -1733,7 +1559,7 @@ nsresult MouseScrollHandler::SynthesizingEvent::Synthesize(
        "x: %d, y: %d }, aWnd=0x%p, aMessage=0x%04X, aWParam=0x%08zX, "
        "aLParam=0x%08" PRIXLPTR ", synthesizing=%s, mStatus=%s",
        aCursorPoint.x, aCursorPoint.y, aWnd, aMessage, aWParam, aLParam,
-       GetBoolName(!!GetActiveInstance()), GetStatusName()));
+       TrueOrFalse(!!GetActiveInstance()), GetStatusName()));
 
   if (mStatus != NOT_SYNTHESIZING) {
     return NS_ERROR_NOT_AVAILABLE;
@@ -1746,17 +1572,14 @@ nsresult MouseScrollHandler::SynthesizingEvent::Synthesize(
   // unexpected message which were not sent from here.
   mCursorPoint = aCursorPoint;
 
-  if (!MouseScrollHandler::SkipScrollWheelHack()) {
-    mWnd = aWnd;
-    mMessage = aMessage;
-    mWParam = aWParam;
-    mLParam = aLParam;
-  }
-
   memcpy(mKeyState, aKeyStates, sizeof(mKeyState));
   ::SetKeyboardState(mKeyState);
 
   mStatus = SENDING_MESSAGE;
+  mWnd = aWnd;
+  mMessage = aMessage;
+  mWParam = aWParam;
+  mLParam = aLParam;
 
   // Don't assume that aWnd is always managed by nsWindow.  It might be
   // a plugin window.
@@ -1765,52 +1588,38 @@ nsresult MouseScrollHandler::SynthesizingEvent::Synthesize(
   return NS_OK;
 }
 
-void MouseScrollHandler::SynthesizingEvent::NativeMessageReceived(
-    nsWindow* aWidget, UINT aMessage, WPARAM aWParam, LPARAM aLParam) {
-  if (mStatus == SENDING_MESSAGE && mMessage == aMessage &&
-      mWParam == aWParam && mLParam == aLParam) {
-    mStatus = NATIVE_MESSAGE_RECEIVED;
-    if (aWidget && aWidget->GetWindowHandle() == mWnd) {
-      return;
-    }
-    // Otherwise, the message may not be sent by us.
-  }
-
-  MOZ_LOG(gMouseScrollLog, LogLevel::Info,
-          ("MouseScrollHandler::SynthesizingEvent::NativeMessageReceived(): "
-           "aWidget=%p, aWidget->GetWindowHandle()=0x%p, mWnd=0x%p, "
-           "aMessage=0x%04X, aWParam=0x%08zX, aLParam=0x%08" PRIXLPTR
-           ", mStatus=%s",
-           aWidget, aWidget ? aWidget->GetWindowHandle() : nullptr, mWnd,
-           aMessage, aWParam, aLParam, GetStatusName()));
-
-  // We failed to receive our sent message, we failed to do the job.
-  Finish();
-}
-
-void MouseScrollHandler::SynthesizingEvent::
-    NotifyNativeMessageHandlingFinished() {
+void MouseScrollHandler::SynthesizingEvent::NotifyMessageReceived(
+    nsWindow* aWindow, UINT msg, WPARAM wParam, LPARAM lParam) {
   MOZ_ASSERT(mStatus != NOT_SYNTHESIZING);
 
-  MOZ_LOG(gMouseScrollLog, LogLevel::Info,
-          ("MouseScrollHandler::SynthesizingEvent::"
-           "NotifyNativeMessageHandlingFinished(): this=%p, "
-           "IsWaitingInternalMessage=%s",
-           this, GetBoolName(MouseScrollHandler::IsWaitingInternalMessage())));
+  // check that the received message is as expected
+  HWND handle = aWindow ? aWindow->GetWindowHandle() : nullptr;
+  nsWindow* widget [[maybe_unused]] = WinUtils::GetNSWindowPtr(mWnd);
 
-  if (MouseScrollHandler::IsWaitingInternalMessage()) {
-    mStatus = INTERNAL_MESSAGE_POSTED;
+  if (mStatus == SENDING_MESSAGE && aWindow == widget && mWnd == handle &&
+      mMessage == msg && mWParam == wParam && mLParam == lParam) {
+    // all is well; do nothing
+    MOZ_LOG(
+        gMouseScrollLog, LogLevel::Debug,
+        ("MouseScrollHandler::SynthesizingEvent::NotifyMessageReceived(): OK"));
     return;
   }
 
-  // If the native message handler didn't post our internal message,
-  // we our job is finished.
-  // TODO: When we post the message to plugin window, there is remaning job.
-  Finish();
+  // log values: [{received} vs. {expected}]
+  MOZ_LOG(gMouseScrollLog, LogLevel::Info,
+          ("MouseScrollHandler::SynthesizingEvent::NotifyMessageReceived(): "
+           "handle=[0x%08zu vs. 0x%08zu], widget=[%p vs. %p], "
+           "msg=[0x%04X vs. 0x%04X], wParam=[0x%08zX vs. 0x%08zX], "
+           "lParam=[0x%08" PRIXLPTR "vs. 0x%08" PRIXLPTR "], mStatus=%s",
+           size_t(handle), size_t(mWnd), aWindow, widget, msg, mMessage, wParam,
+           mWParam, lParam, mLParam, GetStatusName()));
+
+  // We probably shouldn't get here in normal operation, but we do during
+  // testing. (See failures on bug 1945257.) Fall through without further
+  // action.
 }
 
-void MouseScrollHandler::SynthesizingEvent::
-    NotifyInternalMessageHandlingFinished() {
+void MouseScrollHandler::SynthesizingEvent::NotifyMessageHandlingFinished() {
   MOZ_ASSERT(mStatus != NOT_SYNTHESIZING);
 
   MOZ_LOG(gMouseScrollLog, LogLevel::Info,
@@ -1830,6 +1639,10 @@ void MouseScrollHandler::SynthesizingEvent::Finish() {
   ::SetKeyboardState(mOriginalKeyState);
 
   mStatus = NOT_SYNTHESIZING;
+  mWnd = nullptr;
+  mMessage = 0;
+  mWParam = 0;
+  mLParam = 0;
 }
 
 }  // namespace widget

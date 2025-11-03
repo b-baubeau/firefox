@@ -31,7 +31,6 @@
 #include "mozilla/Unused.h"
 #include "mozilla/StaticPrefs_dom.h"
 #include "mozilla/StaticPtr.h"
-#include "mozilla/Telemetry.h"
 #include "mozilla/BaseProfilerMarkerTypes.h"
 #include "GeckoProfiler.h"
 
@@ -371,6 +370,19 @@ void ContentCompositorBridgeParent::SetConfirmedTargetAPZC(
 
   state->mParent->SetConfirmedTargetAPZC(aLayersId, aInputBlockId,
                                          std::move(aTargets));
+}
+
+void ContentCompositorBridgeParent::EndWheelTransaction(
+    const LayersId& aLayersId,
+    PWebRenderBridgeParent::EndWheelTransactionResolver&& aResolve) {
+  MOZ_ASSERT(aLayersId.IsValid());
+  const CompositorBridgeParent::LayerTreeState* state =
+      CompositorBridgeParent::GetIndirectShadowTree(aLayersId);
+  if (!state || !state->mParent) {
+    return;
+  }
+
+  state->mParent->EndWheelTransaction(aLayersId, std::move(aResolve));
 }
 
 void ContentCompositorBridgeParent::DeferredDestroy() { mSelfRef = nullptr; }

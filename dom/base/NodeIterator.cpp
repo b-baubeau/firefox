@@ -10,14 +10,13 @@
 
 #include "mozilla/dom/NodeIterator.h"
 
-#include "nsError.h"
-
-#include "nsIContent.h"
 #include "mozilla/dom/Document.h"
-#include "nsContentUtils.h"
-#include "nsCOMPtr.h"
 #include "mozilla/dom/NodeFilterBinding.h"
 #include "mozilla/dom/NodeIteratorBinding.h"
+#include "nsCOMPtr.h"
+#include "nsContentUtils.h"
+#include "nsError.h"
+#include "nsIContent.h"
 
 namespace mozilla::dom {
 
@@ -201,7 +200,8 @@ void NodeIterator::Detach() {
  * nsIMutationObserver interface
  */
 
-void NodeIterator::ContentWillBeRemoved(nsIContent* aChild) {
+void NodeIterator::ContentWillBeRemoved(nsIContent* aChild,
+                                        const ContentRemoveInfo&) {
   nsINode* container = aChild->GetParentNode();
   mPointer.AdjustForRemoval(mRoot, container, aChild);
   mWorkingPointer.AdjustForRemoval(mRoot, container, aChild);

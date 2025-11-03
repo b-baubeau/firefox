@@ -12,7 +12,6 @@
 
 // Forward declarations
 class nsIURI;
-class nsTextFragment;
 class nsIFrame;
 
 namespace mozilla {
@@ -22,6 +21,7 @@ class HTMLEditor;
 struct URLExtraData;
 namespace dom {
 struct BindContext;
+class CharacterDataBuffer;
 struct UnbindContext;
 class ShadowRoot;
 class HTMLSlotElement;
@@ -73,7 +73,7 @@ class nsIContent : public nsINode {
   }
 #endif  // MOZILLA_INTERNAL_API
 
-  NS_DECLARE_STATIC_IID_ACCESSOR(NS_ICONTENT_IID)
+  NS_INLINE_DECL_STATIC_IID(NS_ICONTENT_IID)
 
   NS_DECL_ISUPPORTS_INHERITED
   NS_IMETHOD_(void) DeleteCycleCollectable(void) final;
@@ -114,7 +114,7 @@ class nsIContent : public nsINode {
    * @note This method is safe to call on nodes that are not bound to a tree.
    */
   virtual void UnbindFromTree(UnbindContext&) = 0;
-  void UnbindFromTree();
+  void UnbindFromTree(nsINode* aNewParent = nullptr);
 
   enum {
     /**
@@ -227,7 +227,8 @@ class nsIContent : public nsINode {
    * NOTE: For elements this is *not* the concatenation of all text children,
    * it is simply null;
    */
-  virtual const nsTextFragment* GetText() = 0;
+  virtual const mozilla::dom::CharacterDataBuffer* GetCharacterDataBuffer()
+      const = 0;
 
   /**
    * Get the length of the text content.
@@ -356,6 +357,22 @@ class nsIContent : public nsINode {
    * non-nsIContent.
    */
   inline nsIContent* GetFlattenedTreeParent() const;
+
+  // This method is used to provide a similar CanStartSelection behaviour in
+  // Chromium, see the link for exact Chromium's behaviour.
+  // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/dom/node.cc;l=1909;drc=58fb75d86a0ad2642beec2d6c16b1e6c008e33cd;bpv=1;bpt=1
+  //
+  // Basically, Chromium has this method to decide if the selection should be
+  // changed or remain at the current element when an element is focused. This
+  // creates a webcompat issue for when window.getSelection().toString()
+  // is called, web authors expect Firefox to serialize the old content, but
+  // Firefox decides to serialize a different content.
+  //
+  // This method, along with PresShell::mLastSelectionForToString is used to
+  // address this webcompat issue.
+  //
+  // THIS METHOD SHOULD BE USED WITH EXTRA CAUTIOUS.
+  bool CanStartSelectionAsWebCompatHack() const;
 
  protected:
   // Handles getting inserted or removed directly under a <slot> element.
@@ -537,7 +554,7 @@ class nsIContent : public nsINode {
    * host content.  When the content is in designMode, this returns its body
    * element.  Also, when the content isn't editable, this returns null.
    */
-  mozilla::dom::Element* GetEditingHost();
+  mozilla::dom::Element* GetEditingHost() const;
 
   bool SupportsLangAttr() const {
     return IsHTMLElement() || IsSVGElement() || IsXULElement();
@@ -755,7 +772,5 @@ class nsIContent : public nsINode {
 };
 
 NON_VIRTUAL_ADDREF_RELEASE(nsIContent)
-
-NS_DEFINE_STATIC_IID_ACCESSOR(nsIContent, NS_ICONTENT_IID)
 
 #endif /* nsIContent_h___ */

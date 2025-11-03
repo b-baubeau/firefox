@@ -9,6 +9,7 @@ import android.util.AttributeSet
 import android.view.View
 import android.widget.RadioButton
 import android.widget.TextView
+import androidx.core.content.edit
 import androidx.core.content.res.TypedArrayUtils.getAttr
 import androidx.core.content.withStyledAttributes
 import androidx.core.text.HtmlCompat
@@ -18,6 +19,7 @@ import org.mozilla.fenix.R
 import org.mozilla.fenix.ext.settings
 import org.mozilla.fenix.utils.view.GroupableRadioButton
 import org.mozilla.fenix.utils.view.uncheckAll
+import androidx.preference.R as preferenceR
 
 @Suppress("RestrictedApi")
 open class RadioButtonPreference @JvmOverloads constructor(
@@ -43,7 +45,7 @@ open class RadioButtonPreference @JvmOverloads constructor(
             R.styleable.RadioButtonPreference,
             getAttr(
                 context,
-                androidx.preference.R.attr.preferenceStyle,
+                preferenceR.attr.preferenceStyle,
                 android.R.attr.preferenceStyle,
             ),
             0,
@@ -103,8 +105,7 @@ open class RadioButtonPreference @JvmOverloads constructor(
     override fun updateRadioValue(isChecked: Boolean) {
         persistBoolean(isChecked)
         radioButton?.isChecked = isChecked
-        context.settings().preferences.edit().putBoolean(key, isChecked)
-            .apply()
+        context.settings().preferences.edit { putBoolean(key, isChecked) }
         onPreferenceChangeListener?.onPreferenceChange(this, isChecked)
     }
 

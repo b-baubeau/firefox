@@ -23,7 +23,7 @@
 //! let cfg = ConfigurationBuilder::new(true, "/tmp/data", "org.mozilla.glean_core.example").build();
 //! glean::initialize(cfg, ClientInfoMetrics::unknown());
 //!
-//! let prototype_ping = PingType::new("prototype", true, true, true, true, true, vec!(), vec!(), true);
+//! let prototype_ping = PingType::new("prototype", true, true, true, true, true, vec!(), vec!(), true, vec![]);
 //!
 //! prototype_ping.submit(None);
 //! ```
@@ -35,9 +35,12 @@ use configuration::DEFAULT_GLEAN_ENDPOINT;
 pub use configuration::{Builder as ConfigurationBuilder, Configuration};
 pub use core_metrics::ClientInfoMetrics;
 pub use glean_core::{
-    metrics::{Datetime, DistributionData, MemoryUnit, Rate, RecordedEvent, TimeUnit, TimerId},
-    traits, CommonMetricData, Error, ErrorType, Glean, HistogramType, LabeledMetricData, Lifetime,
-    PingRateLimit, RecordedExperiment, Result,
+    metrics::{
+        Datetime, DistributionData, MemoryUnit, MetricIdentifier, Rate, RecordedEvent,
+        TestGetValue, TimeUnit, TimerId,
+    },
+    traits, AttributionMetrics, CommonMetricData, DistributionMetrics, Error, ErrorType, Glean,
+    HistogramType, LabeledMetricData, Lifetime, PingRateLimit, RecordedExperiment, Result,
 };
 
 mod configuration;
@@ -200,7 +203,7 @@ pub fn test_get_experimentation_id() -> Option<String> {
 
 /// Set the remote configuration values for the metrics' disabled property
 ///
-/// See [`glean_core::Glean::glean_apply_server_knobs_config`].
+/// See [`glean_core::Glean::apply_server_knobs_config`].
 pub fn glean_apply_server_knobs_config(json: String) {
     glean_core::glean_apply_server_knobs_config(json)
 }
@@ -351,6 +354,39 @@ pub fn persist_ping_lifetime_data() {
 /// The list of ping names that are currently registered.
 pub fn get_registered_ping_names() -> Vec<String> {
     glean_core::glean_get_registered_ping_names()
+}
+
+/// Updates attribution fields with new values.
+/// AttributionMetrics fields with `None` values will not overwrite older values.
+pub fn update_attribution(attribution: AttributionMetrics) {
+    glean_core::glean_update_attribution(attribution);
+}
+
+/// **TEST-ONLY Method**
+///
+/// Returns the current attribution metrics.
+pub fn test_get_attribution() -> AttributionMetrics {
+    glean_core::glean_test_get_attribution()
+}
+
+/// Updates distribution fields with new values.
+/// DistributionMetrics fields with `None` values will not overwrite older values.
+pub fn update_distribution(distribution: DistributionMetrics) {
+    glean_core::glean_update_distribution(distribution);
+}
+
+/// **TEST-ONLY Method**
+///
+/// Returns the current distribution metrics.
+pub fn test_get_distribution() -> DistributionMetrics {
+    glean_core::glean_test_get_distribution()
+}
+
+/// Return the heap usage of the `Glean` object and all descendant heap-allocated structures.
+///
+/// Value is in bytes.
+pub fn alloc_size(ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+    glean_core::alloc_size(ops)
 }
 
 #[cfg(test)]

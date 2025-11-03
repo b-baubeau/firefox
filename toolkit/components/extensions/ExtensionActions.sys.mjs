@@ -12,14 +12,12 @@ const { IconDetails, StartupCache } = ExtensionParent;
 
 import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-const lazy = {};
-
-XPCOMUtils.defineLazyPreferenceGetter(
-  lazy,
-  "MV2_ACTION_POPURL_RESTRICTED",
-  "extensions.manifestV2.actionsPopupURLRestricted",
-  false
-);
+const lazy = XPCOMUtils.declareLazy({
+  MV2_ACTION_POPURL_RESTRICTED: {
+    pref: "extensions.manifestV2.actionsPopupURLRestricted",
+    default: false,
+  },
+});
 
 const PERSONAL_TOOLBAR_VISIBILITY_PREF =
   "browser.toolbars.bookmarks.visibility";

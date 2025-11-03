@@ -98,7 +98,7 @@ add_task(async function test_empty_jar_file_async() {
   await new Promise(resolve => {
     chan.asyncOpen(
       new Listener(function () {
-        Assert.ok(chan.contentLength == 0);
+        Assert.equal(chan.contentLength, 0);
         resolve();
       })
     );
@@ -116,6 +116,7 @@ add_task(async function test_empty_jar_file_async() {
           file_name: `${fileBase}!/test.txt`,
           status: "NS_OK",
           cancelled: "false",
+          cancel_reason: "",
         },
       },
     ],
@@ -146,6 +147,7 @@ add_task(async function test_empty_jar_file_sync() {
           file_name: `${fileBase}!/test.txt`,
           status: "NS_OK",
           cancelled: "false",
+          cancel_reason: "",
         },
       },
     ],

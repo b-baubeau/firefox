@@ -5,7 +5,8 @@
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  CustomizableUI: "resource:///modules/CustomizableUI.sys.mjs",
+  CustomizableUI:
+    "moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs",
   ExtensionParent: "resource://gre/modules/ExtensionParent.sys.mjs",
   ExtensionPreferencesManager:
     "resource://gre/modules/ExtensionPreferencesManager.sys.mjs",
@@ -131,6 +132,17 @@ export let HomePage = {
     }
 
     return homePages;
+  },
+
+  getForErrorPage(win) {
+    if (lazy.PrivateBrowsingUtils.isWindowPrivate(win)) {
+      return win.BROWSER_NEW_TAB_URL;
+    }
+    let url = this.get(win);
+    if (url.includes("|")) {
+      url = url.split("|")[0];
+    }
+    return url;
   },
 
   /**

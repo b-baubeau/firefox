@@ -15,23 +15,27 @@
 
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "api/environment/environment.h"
 #include "api/environment/environment_factory.h"
+#include "api/make_ref_counted.h"
 #include "api/scoped_refptr.h"
 #include "api/test/mock_fec_controller_override.h"
 #include "api/video/builtin_video_bitrate_allocator_factory.h"
 #include "api/video/video_bitrate_allocation.h"
 #include "api/video/video_bitrate_allocator.h"
 #include "api/video/video_bitrate_allocator_factory.h"
+#include "api/video/video_codec_type.h"
+#include "api/video_codecs/scalability_mode.h"
+#include "api/video_codecs/video_codec.h"
 #include "api/video_codecs/video_encoder.h"
-#include "api/video_codecs/vp8_temporal_layers.h"
+#include "api/video_codecs/vp8_frame_buffer_controller.h"
 #include "api/video_codecs/vp8_temporal_layers_factory.h"
 #include "modules/video_coding/codecs/vp9/include/vp9_globals.h"
 #include "rtc_base/checks.h"
-#include "test/explicit_key_value_config.h"
-#include "test/gmock.h"
 #include "test/gtest.h"
+#include "video/config/video_encoder_config.h"
 
 namespace webrtc {
 
@@ -80,15 +84,17 @@ class VideoCodecInitializerTest : public ::testing::Test {
       ASSERT_FALSE(num_spatial_streams.has_value());
       VideoCodecVP8 vp8_settings = VideoEncoder::GetDefaultVp8Settings();
       vp8_settings.numberOfTemporalLayers = num_temporal_streams;
-      config_.encoder_specific_settings = rtc::make_ref_counted<
-          webrtc::VideoEncoderConfig::Vp8EncoderSpecificSettings>(vp8_settings);
+      config_.encoder_specific_settings =
+          make_ref_counted<VideoEncoderConfig::Vp8EncoderSpecificSettings>(
+              vp8_settings);
     } else if (type == VideoCodecType::kVideoCodecVP9) {
       ASSERT_TRUE(num_spatial_streams.has_value());
       VideoCodecVP9 vp9_settings = VideoEncoder::GetDefaultVp9Settings();
       vp9_settings.numberOfSpatialLayers = num_spatial_streams.value();
       vp9_settings.numberOfTemporalLayers = num_temporal_streams;
-      config_.encoder_specific_settings = rtc::make_ref_counted<
-          webrtc::VideoEncoderConfig::Vp9EncoderSpecificSettings>(vp9_settings);
+      config_.encoder_specific_settings =
+          make_ref_counted<VideoEncoderConfig::Vp9EncoderSpecificSettings>(
+              vp9_settings);
     }
   }
 
@@ -688,5 +694,67 @@ TEST_F(VideoCodecInitializerTest, UpdatesVp9SpecificFieldsWithScalabilityMode) {
   EXPECT_EQ(codec.VP9()->numberOfTemporalLayers, 1u);
   EXPECT_EQ(codec.VP9()->interLayerPred, InterLayerPredMode::kOff);
 }
+
+#ifdef RTC_ENABLE_H265
+TEST_F(VideoCodecInitializerTest, H265SingleSpatialLayerBitratesAreConsistent) {
+  VideoEncoderConfig config;
+  config.codec_type = VideoCodecType::kVideoCodecH265;
+  std::vector<VideoStream> streams = {DefaultStream()};
+  streams[0].scalability_mode = ScalabilityMode::kL1T2;
+
+  VideoCodec codec =
+      VideoCodecInitializer::SetupCodec(env_.field_trials(), config, streams);
+
+  EXPECT_GE(codec.spatialLayers[0].targetBitrate,
+            codec.spatialLayers[0].minBitrate);
+  EXPECT_LE(codec.spatialLayers[0].targetBitrate,
+            codec.spatialLayers[0].maxBitrate);
+}
+
+// Test that the H.265 codec initializer carries over invalid simulcast layer
+// scalability mode to top level scalability mode setting.
+TEST_F(VideoCodecInitializerTest,
+       H265ScalabilityModeConfiguredToTopLevelWhenNotAllowed) {
+  VideoEncoderConfig config;
+  config.codec_type = VideoCodecType::kVideoCodecH265;
+
+  std::vector<VideoStream> streams = {DefaultStream()};
+  streams[0].scalability_mode = ScalabilityMode::kL3T3;
+
+  VideoCodec codec =
+      VideoCodecInitializer::SetupCodec(env_.field_trials(), config, streams);
+
+  // Check that an unsupported scalability mode will cause top-level scalability
+  // to be set to the same unsupported mode.
+  EXPECT_EQ(codec.GetScalabilityMode(), ScalabilityMode::kL3T3);
+  EXPECT_EQ(codec.spatialLayers[0].numberOfTemporalLayers, 3);
+  EXPECT_EQ(codec.simulcastStream[0].numberOfTemporalLayers, 3);
+}
+
+// Test that inconistent scalability mode settings in simulcast streams will
+// clear top level scalability mode setting.
+TEST_F(VideoCodecInitializerTest,
+       H265InconsistentScalabilityModesWillClearTopLevelScalability) {
+  VideoEncoderConfig config;
+  config.simulcast_layers.resize(2);
+  config.simulcast_layers[0].active = true;
+  config.simulcast_layers[1].active = true;
+  config.codec_type = VideoCodecType::kVideoCodecH265;
+
+  std::vector<VideoStream> streams = {DefaultStream(), DefaultStream()};
+  streams[0].scalability_mode = ScalabilityMode::kL1T3;
+  streams[1].scalability_mode = ScalabilityMode::kL1T1;
+
+  VideoCodec codec =
+      VideoCodecInitializer::SetupCodec(env_.field_trials(), config, streams);
+
+  // Top level scalability mode should be cleared if the simulcast streams have
+  // different per-stream temporal layer settings.
+  EXPECT_EQ(codec.GetScalabilityMode(), std::nullopt);
+  EXPECT_EQ(codec.spatialLayers[0].numberOfTemporalLayers, 3);
+  EXPECT_EQ(codec.simulcastStream[0].numberOfTemporalLayers, 3);
+  EXPECT_EQ(codec.simulcastStream[1].numberOfTemporalLayers, 1);
+}
+#endif
 
 }  // namespace webrtc

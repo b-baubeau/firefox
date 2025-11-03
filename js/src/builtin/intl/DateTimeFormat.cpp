@@ -25,19 +25,17 @@
 #include "builtin/intl/FormatBuffer.h"
 #include "builtin/intl/LanguageTag.h"
 #include "builtin/intl/SharedIntlData.h"
-#ifdef JS_HAS_TEMPORAL_API
-#  include "builtin/temporal/Calendar.h"
-#  include "builtin/temporal/Instant.h"
-#  include "builtin/temporal/PlainDate.h"
-#  include "builtin/temporal/PlainDateTime.h"
-#  include "builtin/temporal/PlainMonthDay.h"
-#  include "builtin/temporal/PlainTime.h"
-#  include "builtin/temporal/PlainYearMonth.h"
-#  include "builtin/temporal/Temporal.h"
-#  include "builtin/temporal/TemporalParser.h"
-#  include "builtin/temporal/TimeZone.h"
-#  include "builtin/temporal/ZonedDateTime.h"
-#endif
+#include "builtin/temporal/Calendar.h"
+#include "builtin/temporal/Instant.h"
+#include "builtin/temporal/PlainDate.h"
+#include "builtin/temporal/PlainDateTime.h"
+#include "builtin/temporal/PlainMonthDay.h"
+#include "builtin/temporal/PlainTime.h"
+#include "builtin/temporal/PlainYearMonth.h"
+#include "builtin/temporal/Temporal.h"
+#include "builtin/temporal/TemporalParser.h"
+#include "builtin/temporal/TimeZone.h"
+#include "builtin/temporal/ZonedDateTime.h"
 #include "gc/GCContext.h"
 #include "js/Date.h"
 #include "js/experimental/Intl.h"     // JS::AddMozDateTimeFormatConstructor
@@ -58,15 +56,13 @@
 #include "vm/NativeObject-inl.h"
 
 using namespace js;
-
-#ifdef JS_HAS_TEMPORAL_API
 using namespace js::temporal;
-#endif
 
 using JS::AutoStableStringChars;
 using JS::ClippedTime;
 using JS::TimeClip;
 
+using js::intl::DateTimeFormatKind;
 using js::intl::DateTimeFormatOptions;
 using js::intl::FormatBuffer;
 using js::intl::INITIAL_CHAR_BUFFER_SIZE;
@@ -202,18 +198,82 @@ static bool MozDateTimeFormat(JSContext* cx, unsigned argc, Value* vp) {
                         DateTimeFormatOptions::EnableMozExtensions);
 }
 
-bool js::intl_CreateDateTimeFormat(JSContext* cx, unsigned argc, Value* vp) {
-  CallArgs args = CallArgsFromVp(argc, vp);
-  MOZ_ASSERT(args.length() == 4);
-  MOZ_ASSERT(!args.isConstructing());
+static Handle<PropertyName*> ToRequired(JSContext* cx,
+                                        DateTimeFormatKind kind) {
+  switch (kind) {
+    case DateTimeFormatKind::All:
+      return cx->names().any;
+    case DateTimeFormatKind::Date:
+      return cx->names().date;
+    case DateTimeFormatKind::Time:
+      return cx->names().time;
+  }
+  MOZ_CRASH("invalid date time format kind");
+}
 
-  RootedString required(cx, args[2].toString());
-  RootedString defaults(cx, args[3].toString());
+static Handle<PropertyName*> ToDefaults(JSContext* cx,
+                                        DateTimeFormatKind kind) {
+  switch (kind) {
+    case DateTimeFormatKind::All:
+      return cx->names().all;
+    case DateTimeFormatKind::Date:
+      return cx->names().date;
+    case DateTimeFormatKind::Time:
+      return cx->names().time;
+  }
+  MOZ_CRASH("invalid date time format kind");
+}
 
-  // intl_CreateDateTimeFormat is an intrinsic for self-hosted JavaScript, so it
-  // cannot be used with "new", but it still has to be treated as a constructor.
-  return DateTimeFormat(cx, args, true, required, defaults,
-                        DateTimeFormatOptions::Standard);
+static DateTimeFormatObject* CreateDateTimeFormat(
+    JSContext* cx, Handle<Value> locales, Handle<Value> options,
+    Handle<Value> toLocaleStringTimeZone, DateTimeFormatKind kind) {
+  Rooted<DateTimeFormatObject*> dateTimeFormat(
+      cx, NewBuiltinClassInstance<DateTimeFormatObject>(cx));
+  if (!dateTimeFormat) {
+    return nullptr;
+  }
+
+  Handle<PropertyName*> required = ToRequired(cx, kind);
+  Handle<PropertyName*> defaults = ToDefaults(cx, kind);
+
+  Rooted<Value> thisValue(cx, ObjectValue(*dateTimeFormat));
+  Rooted<Value> ignored(cx);
+  if (!InitializeDateTimeFormatObject(
+          cx, dateTimeFormat, thisValue, locales, options, required, defaults,
+          toLocaleStringTimeZone, DateTimeFormatOptions::Standard, &ignored)) {
+    return nullptr;
+  }
+  MOZ_ASSERT(&ignored.toObject() == dateTimeFormat);
+
+  return dateTimeFormat;
+}
+
+DateTimeFormatObject* js::intl::CreateDateTimeFormat(JSContext* cx,
+                                                     Handle<Value> locales,
+                                                     Handle<Value> options,
+                                                     DateTimeFormatKind kind) {
+  return CreateDateTimeFormat(cx, locales, options, UndefinedHandleValue, kind);
+}
+
+DateTimeFormatObject* js::intl::GetOrCreateDateTimeFormat(
+    JSContext* cx, Handle<Value> locales, Handle<Value> options,
+    DateTimeFormatKind kind) {
+  // Try to use a cached instance when |locales| is either undefined or a
+  // string, and |options| is undefined.
+  if ((locales.isUndefined() || locales.isString()) && options.isUndefined()) {
+    Rooted<JSLinearString*> locale(cx);
+    if (locales.isString()) {
+      locale = locales.toString()->ensureLinear(cx);
+      if (!locale) {
+        return nullptr;
+      }
+    }
+    return cx->global()->globalIntlData().getOrCreateDateTimeFormat(cx, kind,
+                                                                    locale);
+  }
+
+  // Create a new Intl.DateTimeFormat instance.
+  return CreateDateTimeFormat(cx, locales, options, UndefinedHandleValue, kind);
 }
 
 void js::DateTimeFormatObject::finalize(JS::GCContext* gcx, JSObject* obj) {
@@ -366,167 +426,6 @@ bool js::intl_defaultCalendar(JSContext* cx, unsigned argc, Value* vp) {
   return DefaultCalendar(cx, locale, args.rval());
 }
 
-bool js::intl_IsValidTimeZoneName(JSContext* cx, unsigned argc, Value* vp) {
-  CallArgs args = CallArgsFromVp(argc, vp);
-  MOZ_ASSERT(args.length() == 1);
-  MOZ_ASSERT(args[0].isString());
-
-  SharedIntlData& sharedIntlData = cx->runtime()->sharedIntlData.ref();
-
-  RootedString timeZone(cx, args[0].toString());
-  Rooted<JSAtom*> validatedTimeZone(cx);
-  if (!sharedIntlData.validateTimeZoneName(cx, timeZone, &validatedTimeZone)) {
-    return false;
-  }
-
-  if (validatedTimeZone) {
-    cx->markAtom(validatedTimeZone);
-    args.rval().setString(validatedTimeZone);
-  } else {
-    args.rval().setNull();
-  }
-  return true;
-}
-
-JSLinearString* js::intl::CanonicalizeTimeZone(JSContext* cx,
-                                               Handle<JSString*> timeZone) {
-  SharedIntlData& sharedIntlData = cx->runtime()->sharedIntlData.ref();
-
-  // Some time zone names are canonicalized differently by ICU -- handle those
-  // first.
-  Rooted<JSAtom*> ianaTimeZone(cx);
-  if (!sharedIntlData.tryCanonicalizeTimeZoneConsistentWithIANA(
-          cx, timeZone, &ianaTimeZone)) {
-    return nullptr;
-  }
-
-  JSLinearString* resultTimeZone;
-  if (ianaTimeZone) {
-    cx->markAtom(ianaTimeZone);
-    resultTimeZone = ianaTimeZone;
-  } else {
-    AutoStableStringChars stableChars(cx);
-    if (!stableChars.initTwoByte(cx, timeZone)) {
-      return nullptr;
-    }
-
-    // Call into ICU to canonicalize the time zone.
-    FormatBuffer<char16_t, INITIAL_CHAR_BUFFER_SIZE> canonicalTimeZone(cx);
-    auto result = mozilla::intl::TimeZone::GetCanonicalTimeZoneID(
-        stableChars.twoByteRange(), canonicalTimeZone);
-    if (result.isErr()) {
-      ReportInternalError(cx, result.unwrapErr());
-      return nullptr;
-    }
-
-    resultTimeZone = canonicalTimeZone.toString(cx);
-    if (!resultTimeZone) {
-      return nullptr;
-    }
-  }
-
-  MOZ_ASSERT(!StringEqualsLiteral(resultTimeZone, "Etc/Unknown"),
-             "Invalid canonical time zone");
-
-  // Links to UTC are handled by SharedIntlData.
-  MOZ_ASSERT(!StringEqualsLiteral(resultTimeZone, "GMT"));
-  MOZ_ASSERT(!StringEqualsLiteral(resultTimeZone, "Etc/UTC"));
-  MOZ_ASSERT(!StringEqualsLiteral(resultTimeZone, "Etc/GMT"));
-
-  return resultTimeZone;
-}
-
-bool js::intl_canonicalizeTimeZone(JSContext* cx, unsigned argc, Value* vp) {
-  CallArgs args = CallArgsFromVp(argc, vp);
-  MOZ_ASSERT(args.length() == 1);
-  MOZ_ASSERT(args[0].isString());
-
-  RootedString timeZone(cx, args[0].toString());
-  auto* result = intl::CanonicalizeTimeZone(cx, timeZone);
-  if (!result) {
-    return false;
-  }
-
-  args.rval().setString(result);
-  return true;
-}
-
-bool js::intl_defaultTimeZone(JSContext* cx, unsigned argc, Value* vp) {
-  CallArgs args = CallArgsFromVp(argc, vp);
-  MOZ_ASSERT(args.length() == 0);
-
-  FormatBuffer<char16_t, intl::INITIAL_CHAR_BUFFER_SIZE> timeZone(cx);
-  auto result =
-      DateTimeInfo::timeZoneId(DateTimeInfo::forceUTC(cx->realm()), timeZone);
-  if (result.isErr()) {
-    intl::ReportInternalError(cx, result.unwrapErr());
-    return false;
-  }
-
-  JSString* str = timeZone.toString(cx);
-  if (!str) {
-    return false;
-  }
-
-  args.rval().setString(str);
-  return true;
-}
-
-bool js::intl_defaultTimeZoneOffset(JSContext* cx, unsigned argc, Value* vp) {
-  CallArgs args = CallArgsFromVp(argc, vp);
-  MOZ_ASSERT(args.length() == 0);
-
-  auto offset =
-      DateTimeInfo::getRawOffsetMs(DateTimeInfo::forceUTC(cx->realm()));
-  if (offset.isErr()) {
-    intl::ReportInternalError(cx, offset.unwrapErr());
-    return false;
-  }
-
-  args.rval().setInt32(offset.unwrap());
-  return true;
-}
-
-bool js::intl_isDefaultTimeZone(JSContext* cx, unsigned argc, Value* vp) {
-  CallArgs args = CallArgsFromVp(argc, vp);
-  MOZ_ASSERT(args.length() == 1);
-  MOZ_ASSERT(args[0].isString() || args[0].isUndefined());
-
-  // |undefined| is the default value when the Intl runtime caches haven't
-  // yet been initialized. Handle it the same way as a cache miss.
-  if (args[0].isUndefined()) {
-    args.rval().setBoolean(false);
-    return true;
-  }
-
-  FormatBuffer<char16_t, intl::INITIAL_CHAR_BUFFER_SIZE> chars(cx);
-  auto result =
-      DateTimeInfo::timeZoneId(DateTimeInfo::forceUTC(cx->realm()), chars);
-  if (result.isErr()) {
-    intl::ReportInternalError(cx, result.unwrapErr());
-    return false;
-  }
-
-  JSLinearString* str = args[0].toString()->ensureLinear(cx);
-  if (!str) {
-    return false;
-  }
-
-  bool equals;
-  if (str->length() == chars.length()) {
-    JS::AutoCheckCannotGC nogc;
-    equals =
-        str->hasLatin1Chars()
-            ? EqualChars(str->latin1Chars(nogc), chars.data(), str->length())
-            : EqualChars(str->twoByteChars(nogc), chars.data(), str->length());
-  } else {
-    equals = false;
-  }
-
-  args.rval().setBoolean(equals);
-  return true;
-}
-
 enum class HourCycle {
   // 12 hour cycle, from 0 to 11.
   H11,
@@ -545,28 +444,12 @@ static UniqueChars DateTimeFormatLocale(
     JSContext* cx, HandleObject internals,
     mozilla::Maybe<mozilla::intl::DateTimeFormat::HourCycle> hourCycle =
         mozilla::Nothing()) {
-  RootedValue value(cx);
-  if (!GetProperty(cx, internals, internals, cx->names().locale, &value)) {
-    return nullptr;
-  }
-
   // ICU expects calendar, numberingSystem, and hourCycle as Unicode locale
   // extensions on locale.
 
-  mozilla::intl::Locale tag;
-  {
-    Rooted<JSLinearString*> locale(cx, value.toString()->ensureLinear(cx));
-    if (!locale) {
-      return nullptr;
-    }
-
-    if (!intl::ParseLocale(cx, locale, tag)) {
-      return nullptr;
-    }
-  }
-
   JS::RootedVector<intl::UnicodeExtensionKeyword> keywords(cx);
 
+  RootedValue value(cx);
   if (!GetProperty(cx, internals, internals, cx->names().calendar, &value)) {
     return nullptr;
   }
@@ -620,20 +503,7 @@ static UniqueChars DateTimeFormatLocale(
     }
   }
 
-  // |ApplyUnicodeExtensionToTag| applies the new keywords to the front of
-  // the Unicode extension subtag. We're then relying on ICU to follow RFC
-  // 6067, which states that any trailing keywords using the same key
-  // should be ignored.
-  if (!intl::ApplyUnicodeExtensionToTag(cx, tag, keywords)) {
-    return nullptr;
-  }
-
-  FormatBuffer<char> buffer(cx);
-  if (auto result = tag.ToString(buffer); result.isErr()) {
-    intl::ReportInternalError(cx, result.unwrapErr());
-    return nullptr;
-  }
-  return buffer.extractStringZ();
+  return intl::FormatLocale(cx, internals, keywords);
 }
 
 static bool AssignTextComponent(
@@ -1179,9 +1049,6 @@ GetDateTimeFormat(const mozilla::intl::DateTimeFormat::ComponentsBag& options,
       formatOptions.second = numericOption;
     }
 
-    // FIXME: spec bug - don't override timeZoneName option if present
-    // https://github.com/tc39/proposal-temporal/issues/3064
-
     // Step 17.c.
     if (defaults == Defaults::ZonedDateTime && !formatOptions.timeZoneName) {
       formatOptions.timeZoneName =
@@ -1646,10 +1513,6 @@ static mozilla::intl::DateTimeFormat* NewDateTimeFormat(
     df = dfResult.unwrap();
   }
 
-  // ECMAScript requires the Gregorian calendar to be used from the beginning
-  // of ECMAScript time.
-  df->SetStartTimeIfGregorian(StartOfTime);
-
   return df.release();
 }
 
@@ -1822,7 +1685,6 @@ bool js::intl_resolveDateTimeFormatComponents(JSContext* cx, unsigned argc,
  * https://tc39.es/proposal-temporal/#sec-todatetimeformattable
  */
 static auto ToDateTimeFormattable(const Value& value) {
-#ifdef JS_HAS_TEMPORAL_API
   // Step 1. (Inlined IsTemporalObject)
   if (value.isObject()) {
     auto* obj = CheckedUnwrapStatic(&value.toObject());
@@ -1851,13 +1713,11 @@ static auto ToDateTimeFormattable(const Value& value) {
       return DateTimeValueKind::Number;
     }
   }
-#endif
 
   // Step 2. (ToNumber performed in caller)
   return DateTimeValueKind::Number;
 }
 
-#ifdef JS_HAS_TEMPORAL_API
 static bool ResolveCalendarAndTimeZone(
     JSContext* cx, Handle<DateTimeFormatObject*> dateTimeFormat) {
   Rooted<JSObject*> internals(cx, intl::GetInternalsObject(cx, dateTimeFormat));
@@ -2181,7 +2041,6 @@ static bool HandleDateTimeTemporalZonedDateTime(
   *result = JS::TimeClip(double(milliseconds));
   return true;
 }
-#endif
 
 /**
  * HandleDateTimeOthers ( dateTimeFormat, x )
@@ -2217,7 +2076,6 @@ static bool HandleDateTimeValue(JSContext* cx, const char* method,
                                 Handle<Value> x, ClippedTime* result) {
   MOZ_ASSERT(x.isObject() || x.isNumber());
 
-#ifdef JS_HAS_TEMPORAL_API
   // Step 1.
   if (x.isObject()) {
     Rooted<JSObject*> unwrapped(cx, CheckedUnwrapStatic(&x.toObject()));
@@ -2271,7 +2129,6 @@ static bool HandleDateTimeValue(JSContext* cx, const char* method,
                               unwrapped->getClass()->name);
     return false;
   }
-#endif
 
   // Step 2.
   return HandleDateTimeOthers(cx, method, x.toNumber(), result);
@@ -2487,6 +2344,21 @@ bool js::intl_FormatDateTime(JSContext* cx, unsigned argc, Value* vp) {
                        : intl_FormatDateTime(cx, df, x, args.rval());
 }
 
+bool js::intl::FormatDateTime(JSContext* cx,
+                              Handle<DateTimeFormatObject*> dateTimeFormat,
+                              double millis, MutableHandle<Value> result) {
+  auto x = JS::TimeClip(millis);
+  MOZ_ASSERT(x.isValid());
+
+  mozilla::intl::DateTimeFormat* df =
+      GetOrCreateDateTimeFormat(cx, dateTimeFormat, DateTimeValueKind::Number);
+  if (!df) {
+    return false;
+  }
+
+  return intl_FormatDateTime(cx, df, x, result);
+}
+
 /**
  * Returns a new DateIntervalFormat with the locale and date-time formatting
  * options of the given DateTimeFormat.
@@ -2592,51 +2464,12 @@ static bool PartitionDateTimeRangePattern(
   MOZ_ASSERT(x.isValid());
   MOZ_ASSERT(y.isValid());
 
-  // We can't access the calendar used by UDateIntervalFormat to change it to a
-  // proleptic Gregorian calendar. Instead we need to call a different formatter
-  // function which accepts UCalendar instead of UDate.
-  // But creating new UCalendar objects for each call is slow, so when we can
-  // ensure that the input dates are later than the Gregorian change date,
-  // directly call the formatter functions taking UDate.
-
-  // The Gregorian change date "1582-10-15T00:00:00.000Z".
-  constexpr double GregorianChangeDate = -12219292800000.0;
-
-  // Add a full day to account for time zone offsets.
-  constexpr double GregorianChangeDatePlusOneDay =
-      GregorianChangeDate + msPerDay;
-
-  mozilla::intl::ICUResult result = Ok();
-  if (x.toDouble() < GregorianChangeDatePlusOneDay ||
-      y.toDouble() < GregorianChangeDatePlusOneDay) {
-    // Create calendar objects for the start and end date by cloning the date
-    // formatter calendar. The date formatter calendar already has the correct
-    // time zone set and was changed to use a proleptic Gregorian calendar.
-    auto startCal = df->CloneCalendar(x.toDouble());
-    if (startCal.isErr()) {
-      intl::ReportInternalError(cx, startCal.unwrapErr());
-      return false;
-    }
-
-    auto endCal = df->CloneCalendar(y.toDouble());
-    if (endCal.isErr()) {
-      intl::ReportInternalError(cx, endCal.unwrapErr());
-      return false;
-    }
-
-    result = dif->TryFormatCalendar(*startCal.unwrap(), *endCal.unwrap(),
-                                    formatted, equal);
-  } else {
-    // The common fast path which doesn't require creating calendar objects.
-    result =
-        dif->TryFormatDateTime(x.toDouble(), y.toDouble(), formatted, equal);
-  }
-
+  auto result =
+      dif->TryFormatDateTime(x.toDouble(), y.toDouble(), df, formatted, equal);
   if (result.isErr()) {
     intl::ReportInternalError(cx, result.unwrapErr());
     return false;
   }
-
   return true;
 }
 
@@ -2790,10 +2623,9 @@ bool js::intl_FormatDateTimeRange(JSContext* cx, unsigned argc, Value* vp) {
              : FormatDateTimeRange(cx, df, dif, x, y, args.rval());
 }
 
-bool js::TemporalObjectToLocaleString(JSContext* cx, const CallArgs& args,
-                                      Handle<JSString*> required,
-                                      Handle<JSString*> defaults,
-                                      Handle<Value> toLocaleStringTimeZone) {
+bool js::intl::TemporalObjectToLocaleString(
+    JSContext* cx, const CallArgs& args, DateTimeFormatKind formatKind,
+    Handle<Value> toLocaleStringTimeZone) {
   MOZ_ASSERT(args.thisv().isObject());
 
   auto kind = ToDateTimeFormattable(args.thisv());
@@ -2803,34 +2635,30 @@ bool js::TemporalObjectToLocaleString(JSContext* cx, const CallArgs& args,
   MOZ_ASSERT_IF(kind == DateTimeValueKind::TemporalZonedDateTime,
                 toLocaleStringTimeZone.isString());
 
-  Rooted<DateTimeFormatObject*> dateTimeFormat(
-      cx, NewBuiltinClassInstance<DateTimeFormatObject>(cx));
+  HandleValue locales = args.get(0);
+  HandleValue options = args.get(1);
+
+  Rooted<DateTimeFormatObject*> dateTimeFormat(cx);
+  if (kind != DateTimeValueKind::TemporalZonedDateTime) {
+    dateTimeFormat =
+        GetOrCreateDateTimeFormat(cx, locales, options, formatKind);
+  } else {
+    // Cache doesn't yet support Temporal.ZonedDateTime.
+    dateTimeFormat = ::CreateDateTimeFormat(cx, locales, options,
+                                            toLocaleStringTimeZone, formatKind);
+  }
   if (!dateTimeFormat) {
     return false;
   }
 
-  Rooted<Value> thisValue(cx, ObjectValue(*dateTimeFormat));
-  Rooted<Value> ignored(cx);
-  if (!intl::InitializeDateTimeFormatObject(
-          cx, dateTimeFormat, thisValue, args.get(0), args.get(1), required,
-          defaults, toLocaleStringTimeZone, DateTimeFormatOptions::Standard,
-          &ignored)) {
-    return false;
-  }
-  MOZ_ASSERT(&ignored.toObject() == dateTimeFormat);
-
   JS::ClippedTime x;
   if (kind == DateTimeValueKind::TemporalZonedDateTime) {
-#ifdef JS_HAS_TEMPORAL_API
     Rooted<ZonedDateTimeObject*> zonedDateTime(
         cx, &args.thisv().toObject().as<ZonedDateTimeObject>());
     if (!HandleDateTimeTemporalZonedDateTime(cx, dateTimeFormat, zonedDateTime,
                                              &x)) {
       return false;
     }
-#else
-    MOZ_CRASH("Temporal disabled");
-#endif
   } else {
     if (!HandleDateTimeValue(cx, "toLocaleString", dateTimeFormat, args.thisv(),
                              &x)) {

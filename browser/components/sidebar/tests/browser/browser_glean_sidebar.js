@@ -7,6 +7,10 @@ requestLongerTimeout(10);
 
 const lazy = {};
 
+const initialTabDirection = Services.prefs.getBoolPref(VERTICAL_TABS_PREF)
+  ? "vertical"
+  : "horizontal";
+
 ChromeUtils.defineESModuleGetters(lazy, {
   TabsSetupFlowManager:
     "resource:///modules/firefox-view-tabs-setup-manager.sys.mjs",
@@ -14,14 +18,13 @@ ChromeUtils.defineESModuleGetters(lazy, {
 });
 
 add_setup(async () => {
-  Services.fog.testResetFOG();
-  SidebarController.init();
-  await TestUtils.waitForTick();
+  await SidebarController.init();
+  await SidebarController.promiseInitialized;
+  await SidebarController.sidebarMain?.updateComplete;
 });
+
 registerCleanupFunction(() => {
-  while (gBrowser.tabs.length > 1) {
-    BrowserTestUtils.removeTab(gBrowser.tabs[0]);
-  }
+  cleanUpExtraTabs();
 });
 
 function getExpectedVersionString() {
@@ -41,24 +44,46 @@ add_task(async function test_metrics_initialized() {
 });
 
 add_task(async function test_sidebar_expand() {
-  await SidebarController.setUIState({ expanded: false });
-
-  info("Expand the sidebar.");
-  EventUtils.synthesizeMouseAtCenter(SidebarController.toolbarButton, {});
-  await TestUtils.waitForCondition(
-    () => SidebarController.sidebarMain.expanded,
-    "Sidebar is expanded."
+  await SidebarController.initializeUIState({ launcherExpanded: false });
+  await SpecialPowers.pushPrefEnv({
+    set: [[VERTICAL_TABS_PREF, true]],
+  });
+  await waitForTabstripOrientation("vertical");
+  // Vertical tabs are expanded by default
+  info("Waiting for sidebar main to be expanded");
+  await BrowserTestUtils.waitForMutationCondition(
+    SidebarController.sidebarMain,
+    { attributes: true, attributeFilter: ["expanded"] },
+    () => SidebarController.sidebarMain.expanded
   );
+  info("Sidebar is expanded.");
 
   info("Collapse the sidebar.");
+
   EventUtils.synthesizeMouseAtCenter(SidebarController.toolbarButton, {});
-  await TestUtils.waitForCondition(
-    () => !SidebarController.sidebarMain.expanded,
-    "Sidebar is collapsed."
+  info("Waiting for sidebar main to be collapsed");
+  await BrowserTestUtils.waitForMutationCondition(
+    SidebarController.sidebarMain,
+    { attributes: true, attributeFilter: ["expanded"] },
+    () => !SidebarController.sidebarMain.expanded
   );
+  info("Sidebar is collapsed.");
+
+  info("Re-expand the sidebar.");
+  EventUtils.synthesizeMouseAtCenter(SidebarController.toolbarButton, {});
+  info("Waiting for sidebar main to be expanded");
+  await BrowserTestUtils.waitForMutationCondition(
+    SidebarController.sidebarMain,
+    { attributes: true, attributeFilter: ["expanded"] },
+    () => SidebarController.sidebarMain.expanded
+  );
+  info("Sidebar is expanded.");
 
   const events = Glean.sidebar.expand.testGetValue();
-  Assert.equal(events?.length, 1, "One event was reported.");
+  Assert.equal(events?.length, 2, "Two events were reported.");
+
+  await SpecialPowers.popPrefEnv();
+  await waitForTabstripOrientation(initialTabDirection);
 });
 
 async function testSidebarToggle(commandID, gleanEvent, otherCommandID) {
@@ -88,9 +113,11 @@ async function testSidebarToggle(commandID, gleanEvent, otherCommandID) {
     "false",
     "Event indicates that the panel was closed."
   );
-  if (otherCommandID) {
-    SidebarController.hide();
-  }
+  await SidebarController.initializeUIState({
+    panelOpen: false,
+    command: "",
+    launcherVisible: true,
+  });
 }
 
 add_task(async function test_history_sidebar_toggle() {
@@ -154,6 +181,7 @@ async function test_synced_tabs_sidebar_toggle(revampEnabled) {
 
   sandbox.restore();
   await SpecialPowers.popPrefEnv();
+  await SidebarController.waitUntilStable();
   Services.fog.testResetFOG();
 }
 
@@ -204,6 +232,23 @@ add_task(async function test_extension_sidebar_toggle() {
   Assert.equal(events?.length, 2, "Two events were reported.");
 });
 
+add_task(async function test_contextual_manager_toggle() {
+  await SpecialPowers.pushPrefEnv({
+    set: [["browser.contextual-password-manager.enabled", true]],
+  });
+  await SidebarController.waitUntilStable();
+  const gleanEvent = Glean.contextualManager.sidebarToggle;
+  await testSidebarToggle("viewCPMSidebar", gleanEvent);
+  await testCustomizeToggle(
+    "viewCPMSidebar",
+    Glean.contextualManager.passwordsEnabled,
+    false // Remove this in bug 1957425
+  );
+  await SpecialPowers.popPrefEnv();
+  await SidebarController.waitUntilStable();
+  Services.fog.testResetFOG();
+});
+
 add_task(async function test_customize_panel_toggle() {
   await testSidebarToggle(
     "viewCustomizeSidebar",
@@ -214,8 +259,14 @@ add_task(async function test_customize_panel_toggle() {
 add_task(async function test_customize_icon_click() {
   info("Click on the gear icon.");
   const { customizeButton } = SidebarController.sidebarMain;
+  Assert.ok(
+    BrowserTestUtils.isVisible(customizeButton),
+    "The customize button is visible to click on"
+  );
+  const sideShown = BrowserTestUtils.waitForEvent(document, "SidebarShown");
   EventUtils.synthesizeMouseAtCenter(customizeButton, {});
 
+  await sideShown;
   const events = Glean.sidebarCustomize.iconClick.testGetValue();
   Assert.equal(events?.length, 1, "One event was reported.");
 
@@ -277,6 +328,8 @@ add_task(async function test_customize_chatbot_enabled() {
     "viewGenaiChatSidebar",
     Glean.sidebarCustomize.chatbotEnabled
   );
+  await SpecialPowers.popPrefEnv();
+  await SidebarController.waitUntilStable();
 });
 
 add_task(async function test_customize_synced_tabs_enabled() {
@@ -296,8 +349,7 @@ add_task(async function test_customize_history_enabled() {
 add_task(async function test_customize_bookmarks_enabled() {
   await testCustomizeToggle(
     "viewBookmarksSidebar",
-    Glean.sidebarCustomize.bookmarksEnabled,
-    false
+    Glean.sidebarCustomize.bookmarksEnabled
   );
 });
 
@@ -315,17 +367,18 @@ add_task(async function test_customize_extensions_clicked() {
     );
 
   info("Click on the extension link.");
-  const deferredEMLoaded = Promise.withResolvers();
-  Services.obs.addObserver(function observer(_, topic) {
-    Services.obs.removeObserver(observer, topic);
-    deferredEMLoaded.resolve();
-  }, "EM-loaded");
+  let browserLocationChanged = BrowserTestUtils.waitForLocationChange(
+    window.gBrowser,
+    "about:addons"
+  );
+  customizeComponent.extensionLink.focus();
+
   EventUtils.synthesizeMouseAtCenter(
-    customizeComponent.extensionLinks[0],
+    customizeComponent.extensionLink,
     {},
     SidebarController.browser.contentWindow
   );
-  await deferredEMLoaded.promise;
+  await browserLocationChanged;
 
   const events = Glean.sidebarCustomize.extensionsClicked.testGetValue();
   Assert.equal(events.length, 1, "One event was reported.");
@@ -335,21 +388,18 @@ add_task(async function test_customize_extensions_clicked() {
 });
 
 async function testCustomizeSetting(
-  inputs,
+  input,
   gleanEventOrMetric,
   firstExpected,
-  secondExpected,
-  reverseInputsOrder
+  secondExpected
 ) {
   await SidebarController.show("viewCustomizeSidebar");
-  const { contentDocument, contentWindow } = SidebarController.browser;
+  const { contentDocument } = SidebarController.browser;
   const component = contentDocument.querySelector("sidebar-customize");
-  const [firstInput, secondInput] = reverseInputsOrder
-    ? [...component[inputs]].reverse()
-    : component[inputs];
 
-  info(`Toggle the setting for ${inputs}.`);
-  EventUtils.synthesizeMouseAtCenter(firstInput, {}, contentWindow);
+  info(`Toggle the setting for ${input}.`);
+  // Use click as the rect in synthesizeMouseAtCenter can change for the vertical tabs toggle
+  component[input].click();
   await TestUtils.waitForTick();
   let value = gleanEventOrMetric.testGetValue();
   if (Array.isArray(value)) {
@@ -359,7 +409,8 @@ async function testCustomizeSetting(
     Assert.equal(value, firstExpected);
   }
 
-  EventUtils.synthesizeMouseAtCenter(secondInput, {}, contentWindow);
+  info(`Toggle the setting for ${input}.`);
+  component[input].click();
   await TestUtils.waitForTick();
   value = gleanEventOrMetric.testGetValue();
   if (Array.isArray(value)) {
@@ -373,37 +424,41 @@ async function testCustomizeSetting(
 }
 
 add_task(async function test_customize_sidebar_display() {
+  await SpecialPowers.pushPrefEnv({
+    set: [[VERTICAL_TABS_PREF, true]],
+  });
+  await waitForTabstripOrientation("vertical");
   await testCustomizeSetting(
-    "visibilityInputs",
+    "visibilityInput",
     Glean.sidebarCustomize.sidebarDisplay,
     { preference: "hide" },
-    { preference: "always" },
-    true
+    { preference: "always" }
   );
+  await SpecialPowers.popPrefEnv();
+  await waitForTabstripOrientation(initialTabDirection);
 });
 
 add_task(async function test_customize_sidebar_position() {
   await testCustomizeSetting(
-    "positionInputs",
+    "positionInput",
     Glean.sidebarCustomize.sidebarPosition,
     { position: "right" },
-    { position: "left" },
-    true
+    { position: "left" }
   );
 });
 
 add_task(async function test_customize_tabs_layout() {
   await testCustomizeSetting(
-    "verticalTabsInputs",
+    "verticalTabsInput",
     Glean.sidebarCustomize.tabsLayout,
     { orientation: "vertical" },
-    { orientation: "horizontal" },
-    false
+    { orientation: "horizontal" }
   );
 });
 
 add_task(async function test_customize_firefox_settings_clicked() {
   await SidebarController.show("viewCustomizeSidebar");
+  await SidebarController.waitUntilStable();
   const { contentDocument, contentWindow } = SidebarController.browser;
   const component = contentDocument.querySelector("sidebar-customize");
   let settingsLink = component.shadowRoot.querySelector("#manage-settings > a");
@@ -416,6 +471,10 @@ add_task(async function test_customize_firefox_settings_clicked() {
 });
 
 add_task(async function test_sidebar_resize() {
+  await SpecialPowers.pushPrefEnv({
+    set: [[VERTICAL_TABS_PREF, true]],
+  });
+  await waitForTabstripOrientation("vertical");
   await SidebarController.show("viewHistorySidebar");
   const originalWidth = SidebarController._box.style.width;
   SidebarController._box.style.width = "500px";
@@ -438,103 +497,149 @@ add_task(async function test_sidebar_resize() {
 
   SidebarController._box.style.width = originalWidth;
   SidebarController.hide();
+  await SpecialPowers.popPrefEnv();
+  await waitForTabstripOrientation(initialTabDirection);
 });
 
 add_task(async function test_sidebar_display_settings() {
+  await SpecialPowers.pushPrefEnv({
+    set: [[VERTICAL_TABS_PREF, true]],
+  });
+  await waitForTabstripOrientation("vertical");
   await testCustomizeSetting(
-    "visibilityInputs",
+    "visibilityInput",
     Glean.sidebar.displaySettings,
     "hide",
-    "always",
-    true
+    "always"
   );
+  await SpecialPowers.popPrefEnv();
+  await waitForTabstripOrientation(initialTabDirection);
 });
 
 add_task(async function test_sidebar_position_settings() {
   await testCustomizeSetting(
-    "positionInputs",
+    "positionInput",
     Glean.sidebar.positionSettings,
     "right",
-    "left",
-    true
+    "left"
   );
 });
 
 add_task(async function test_sidebar_tabs_layout() {
   await testCustomizeSetting(
-    "verticalTabsInputs",
+    "verticalTabsInput",
     Glean.sidebar.tabsLayout,
     "vertical",
-    "horizontal",
-    false
+    "horizontal"
   );
 });
 
 add_task(async function test_sidebar_position_rtl_ui() {
-  const sandbox = sinon.createSandbox();
-  sandbox.stub(window, "RTL_UI").value(true);
-  await SpecialPowers.pushPrefEnv({ set: [["intl.l10n.pseudo", "bidi"]] });
+  await BrowserTestUtils.enableRtlLocale();
   Services.fog.testResetFOG();
 
   // When RTL is enabled, sidebar is shown on the right by default.
   // Toggle position setting to move it to the left, then back to the right.
   await testCustomizeSetting(
-    "positionInputs",
+    "positionInput",
     Glean.sidebarCustomize.sidebarPosition,
     { position: "left" },
     { position: "right" }
   );
   await testCustomizeSetting(
-    "positionInputs",
+    "positionInput",
     Glean.sidebar.positionSettings,
     "left",
     "right"
   );
 
-  sandbox.restore();
-  await SpecialPowers.popPrefEnv();
+  await BrowserTestUtils.disableRtlLocale();
+  await SidebarController.waitUntilStable();
 });
 
 async function testIconClick(expanded) {
   await SpecialPowers.pushPrefEnv({
     set: [
       ["browser.ml.chat.enabled", true],
-      ["sidebar.main.tools", "aichat,syncedtabs,history,bookmarks"],
+      [VERTICAL_TABS_PREF, true],
     ],
   });
+  await waitForTabstripOrientation("vertical");
 
   const { sidebarMain } = SidebarController;
-  const gleanEvents = [
-    Glean.sidebar.chatbotIconClick,
-    Glean.sidebar.syncedTabsIconClick,
-    Glean.sidebar.historyIconClick,
-    Glean.sidebar.bookmarksIconClick,
-  ];
-  for (const [i, button] of Array.from(sidebarMain.toolButtons).entries()) {
-    await SidebarController.setUIState({ expanded });
+  const gleanEvents = new Map([
+    ["viewGenaiChatSidebar", Glean.sidebar.chatbotIconClick],
+    ["viewTabsSidebar", Glean.sidebar.syncedTabsIconClick],
+    ["viewHistorySidebar", Glean.sidebar.historyIconClick],
+    ["viewBookmarksSidebar", Glean.sidebar.bookmarksIconClick],
+  ]);
 
-    info(`Click the icon for: ${button.getAttribute("view")}`);
-    EventUtils.synthesizeMouseAtCenter(button, {});
+  sidebarMain.updateComplete;
 
-    const events = gleanEvents[i].testGetValue();
-    Assert.equal(events?.length, 1, "One event was reported.");
-    Assert.deepEqual(
-      events?.[0].extra,
-      { sidebar_open: `${expanded}` },
-      `Event indicates the sidebar was ${expanded ? "expanded" : "collapsed"}.`
+  for (const button of sidebarMain.toolButtons) {
+    await SidebarController.initializeUIState({
+      launcherExpanded: expanded,
+      command: "",
+    });
+    Assert.equal(
+      SidebarController.sidebarMain.expanded,
+      expanded,
+      `The launcher is ${expanded ? "expanded" : "collapsed"}`
     );
+    Assert.ok(!SidebarController._state.panelOpen, "No panel is open");
+
+    let view = button.getAttribute("view");
+    if (view) {
+      info(`Click the icon for: ${view}`);
+
+      // The nodelist for sidebarMain may be out of date.
+      let buttonEl = sidebarMain.shadowRoot.querySelector(
+        `moz-button[view='${view}']`
+      );
+      EventUtils.synthesizeMouseAtCenter(buttonEl, {});
+
+      let gleanEvent = gleanEvents.get(view);
+      if (gleanEvent) {
+        const events = gleanEvent.testGetValue();
+        if (events?.length) {
+          Assert.equal(events?.length, 1, "One event was reported.");
+          Assert.deepEqual(
+            events?.[0].extra,
+            { sidebar_open: `${expanded}` },
+            `Event indicates the sidebar was ${expanded ? "expanded" : "collapsed"}.`
+          );
+        }
+      }
+    }
   }
 
   info("Load an extension.");
+  // The extensions's sidebar will open when it loads
   const extension = ExtensionTestUtils.loadExtension({ ...extData });
   await extension.startup();
   await extension.awaitMessage("sidebar");
 
-  await SidebarController.setUIState({ expanded });
+  await SidebarController.initializeUIState({
+    launcherExpanded: expanded,
+    panelOpen: false,
+    command: "",
+  });
+  Assert.equal(
+    SidebarController.sidebarMain.expanded,
+    expanded,
+    `The launcher is ${expanded ? "expanded" : "collapsed"}`
+  );
+  Assert.ok(!SidebarController._state.panelOpen, "No panel is open");
 
   info("Click the icon for the extension.");
-  const extensionButton = sidebarMain.extensionButtons[0];
-  EventUtils.synthesizeMouseAtCenter(extensionButton, {});
+  info("Waiting for sidebar main to visible and extension button present");
+  await BrowserTestUtils.waitForMutationCondition(
+    sidebarMain,
+    { subTree: true, childList: true },
+    () =>
+      BrowserTestUtils.isVisible(sidebarMain) && sidebarMain.extensionButtons[0]
+  );
+  EventUtils.synthesizeMouseAtCenter(sidebarMain.extensionButtons[0], {});
 
   const events = Glean.sidebar.addonIconClick.testGetValue();
   Assert.equal(events?.length, 1, "One event was reported.");
@@ -549,6 +654,7 @@ async function testIconClick(expanded) {
   await extension.unload();
 
   await SpecialPowers.popPrefEnv();
+  await waitForTabstripOrientation(initialTabDirection);
   Services.fog.testResetFOG();
 }
 
@@ -559,3 +665,137 @@ add_task(async function test_icon_click_collapsed_sidebar() {
 add_task(async function test_icon_click_expanded_sidebar() {
   await testIconClick(true);
 });
+
+async function test_pinned_tabs_activations(verticalTabs) {
+  await SpecialPowers.pushPrefEnv({
+    set: [[VERTICAL_TABS_PREF, verticalTabs]],
+  });
+
+  info("Switch to a pinned tab.");
+  const pinnedTab = BrowserTestUtils.addTab(gBrowser, "https://example.com/", {
+    pinned: true,
+  });
+  await BrowserTestUtils.switchTab(gBrowser, pinnedTab);
+
+  const counter = verticalTabs
+    ? Glean.pinnedTabs.activations.sidebar
+    : Glean.pinnedTabs.activations.horizontalBar;
+  Assert.equal(counter.testGetValue(), 1, "Pinned tab activation was counted.");
+
+  gBrowser.removeTab(pinnedTab);
+  await SpecialPowers.popPrefEnv();
+}
+
+add_task(async function test_pinned_tabs_activations_sidebar() {
+  await test_pinned_tabs_activations(true);
+
+  const pinEvent = Glean.pinnedTabs.pin.testGetValue()?.at(-1);
+  const closeEvent = Glean.pinnedTabs.close.testGetValue()?.at(-1);
+  Assert.deepEqual(
+    pinEvent?.extra,
+    { layout: "vertical", source: "unknown" },
+    "Pin event was recorded for vertical tabs."
+  );
+  Assert.deepEqual(
+    closeEvent?.extra,
+    { layout: "vertical" },
+    "Close event was recorded for vertical tabs."
+  );
+});
+
+add_task(async function test_pinned_tabs_activations_horizontal_bar() {
+  await test_pinned_tabs_activations(false);
+
+  const pinEvent = Glean.pinnedTabs.pin.testGetValue()?.at(-1);
+  const closeEvent = Glean.pinnedTabs.close.testGetValue()?.at(-1);
+  Assert.deepEqual(
+    pinEvent?.extra,
+    { layout: "horizontal", source: "unknown" },
+    "Pin event was recorded for horizontal tabs."
+  );
+  Assert.deepEqual(
+    closeEvent?.extra,
+    { layout: "horizontal" },
+    "Close event was recorded for horizontal tabs."
+  );
+});
+
+async function test_pinned_tabs_count(verticalTabs) {
+  await SpecialPowers.pushPrefEnv({
+    set: [[VERTICAL_TABS_PREF, verticalTabs]],
+  });
+
+  info("Add two pinned tabs.");
+  const firstTab = BrowserTestUtils.addTab(gBrowser, "https://example.com/", {
+    pinned: true,
+  });
+  const secondTab = BrowserTestUtils.addTab(gBrowser, "https://example.com/", {
+    pinned: true,
+  });
+
+  const quantity = verticalTabs
+    ? Glean.pinnedTabs.count.sidebar
+    : Glean.pinnedTabs.count.horizontalBar;
+  Assert.equal(quantity.testGetValue(), 2, "Both tabs were counted.");
+
+  gBrowser.unpinTab(firstTab);
+  Assert.equal(
+    quantity.testGetValue(),
+    1,
+    "Count was updated after unpinning a tab."
+  );
+
+  gBrowser.removeTab(secondTab);
+  Assert.equal(
+    quantity.testGetValue(),
+    0,
+    "Count was updated after removing a pinned tab."
+  );
+
+  gBrowser.removeTab(firstTab);
+  await SpecialPowers.popPrefEnv();
+}
+
+add_task(async function test_pinned_tabs_count_sidebar() {
+  await test_pinned_tabs_count(true);
+});
+
+add_task(async function test_pinned_tabs_count_horizontal_bar() {
+  await test_pinned_tabs_count(false);
+});
+
+add_task(async function test_pinned_tabs_pin_from_context_menu() {
+  info("Open a new tab.");
+  const newTab = BrowserTestUtils.addTab(gBrowser, "https://example.com/", {
+    skipAnimation: true,
+  });
+
+  info("Pin the new tab using context menu.");
+  const tabContextMenu = document.getElementById("tabContextMenu");
+  const promiseMenuShown = BrowserTestUtils.waitForEvent(
+    tabContextMenu,
+    "popupshown"
+  );
+  EventUtils.synthesizeMouseAtCenter(newTab, {
+    type: "contextmenu",
+    button: 2,
+  });
+  await promiseMenuShown;
+  const promiseTabPinned = BrowserTestUtils.waitForEvent(
+    window,
+    "TabPinned",
+    true
+  );
+  const pinTabMenuItem = document.getElementById("context_pinTab");
+  tabContextMenu.activateItem(pinTabMenuItem);
+  await promiseTabPinned;
+
+  const pinEvent = Glean.pinnedTabs.pin.testGetValue()?.at(-1);
+  Assert.deepEqual(
+    pinEvent?.extra,
+    { layout: "horizontal", source: "tab_menu" },
+    "Pin event was recorded with the correct telemetry source."
+  );
+});
+
+// TODO: Bug 1971584 - Add test coverage for pinning and unpinning a tab from the vertical grid

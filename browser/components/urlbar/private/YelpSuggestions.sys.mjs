@@ -9,13 +9,19 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   GeolocationUtils:
     "resource:///modules/urlbar/private/GeolocationUtils.sys.mjs",
-  GeonameMatchType: "resource://gre/modules/RustSuggest.sys.mjs",
-  GeonameType: "resource://gre/modules/RustSuggest.sys.mjs",
+  GeonameMatchType:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustSuggest.sys.mjs",
   QuickSuggest: "resource:///modules/QuickSuggest.sys.mjs",
   UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
   UrlbarResult: "resource:///modules/UrlbarResult.sys.mjs",
   UrlbarUtils: "resource:///modules/UrlbarUtils.sys.mjs",
+  YelpSubjectType:
+    "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustSuggest.sys.mjs",
 });
+
+/**
+ * @import {GeonameMatch} from "moz-src:///toolkit/components/uniffi-bindgen-gecko-js/components/generated/RustSuggest.sys.mjs"
+ */
 
 const RESULT_MENU_COMMAND = {
   INACCURATE_LOCATION: "inaccurate_location",
@@ -29,20 +35,20 @@ const RESULT_MENU_COMMAND = {
  * A feature for Yelp suggestions.
  */
 export class YelpSuggestions extends SuggestProvider {
-  get shouldEnable() {
-    return (
-      lazy.UrlbarPrefs.get("suggest.quicksuggest.sponsored") &&
-      lazy.UrlbarPrefs.get("yelpFeatureGate") &&
-      lazy.UrlbarPrefs.get("suggest.yelp")
-    );
-  }
-
   get enablingPreferences() {
-    return ["suggest.quicksuggest.sponsored", "suggest.yelp"];
+    return [
+      "yelpFeatureGate",
+      "suggest.yelp",
+      "suggest.quicksuggest.sponsored",
+    ];
   }
 
-  get rustSuggestionTypes() {
-    return ["Yelp"];
+  get primaryUserControlledPreferences() {
+    return ["suggest.yelp"];
+  }
+
+  get rustSuggestionType() {
+    return "Yelp";
   }
 
   get mlIntent() {
@@ -177,9 +183,9 @@ export class YelpSuggestions extends SuggestProvider {
     let resultProperties = {
       isRichSuggestion: true,
       showFeedbackMenu: true,
+      isBestMatch: lazy.UrlbarPrefs.get("yelpSuggestPriority"),
     };
-    suggestion.is_top_pick = lazy.UrlbarPrefs.get("yelpSuggestPriority");
-    if (!suggestion.is_top_pick) {
+    if (!resultProperties.isBestMatch) {
       let suggestedIndex = lazy.UrlbarPrefs.get("yelpSuggestNonPriorityIndex");
       if (suggestedIndex !== null) {
         resultProperties.isSuggestedIndexRelativeToGroup = true;
@@ -187,28 +193,67 @@ export class YelpSuggestions extends SuggestProvider {
       }
     }
 
+    let titleHighlights = lazy.UrlbarUtils.getTokenMatches(
+      queryContext.tokens,
+      title,
+      lazy.UrlbarUtils.HIGHLIGHT.TYPED
+    );
+    let payload = {
+      url: url.toString(),
+      originalUrl: suggestion.url,
+      bottomTextL10n: { id: "firefox-suggest-yelp-bottom-text" },
+      iconBlob: suggestion.icon_blob,
+    };
+    let highlights = {};
+
+    if (
+      lazy.UrlbarPrefs.get("yelpServiceResultDistinction") &&
+      suggestion.subjectType === lazy.YelpSubjectType.SERVICE
+    ) {
+      payload.titleL10n = {
+        id: "firefox-suggest-yelp-service-title",
+        args: {
+          service: title,
+        },
+        argsHighlights: {
+          service: titleHighlights,
+        },
+      };
+    } else {
+      payload.title = title;
+      highlights.title = titleHighlights;
+    }
+
     return Object.assign(
       new lazy.UrlbarResult(
         lazy.UrlbarUtils.RESULT_TYPE.URL,
         lazy.UrlbarUtils.RESULT_SOURCE.SEARCH,
-        ...lazy.UrlbarResult.payloadAndSimpleHighlights(queryContext.tokens, {
-          url: url.toString(),
-          originalUrl: suggestion.url,
-          title: [title, lazy.UrlbarUtils.HIGHLIGHT.TYPED],
-          bottomTextL10n: { id: "firefox-suggest-yelp-bottom-text" },
-          iconBlob: suggestion.icon_blob,
-        })
+        payload,
+        highlights
       ),
       resultProperties
     );
   }
 
+  /**
+   * @typedef {object} L10nItem
+   * @property {Values<RESULT_MENU_COMMAND>} [name]
+   * @property {{id: string}} [l10n]
+   */
+
+  /**
+   * Gets the list of commands that should be shown in the result menu for a
+   * given result from the provider. All commands returned by this method should
+   * be handled by implementing `onEngagement()` with the possible exception of
+   * commands automatically handled by the urlbar, like "help".
+   */
   getResultCommands() {
+    /** @type {UrlbarResultCommand[]} */
     let commands = [
       {
         name: RESULT_MENU_COMMAND.INACCURATE_LOCATION,
         l10n: {
-          id: "firefox-suggest-weather-command-inaccurate-location",
+          id: "urlbar-result-menu-report-inaccurate-location",
         },
       },
     ];
@@ -217,7 +262,7 @@ export class YelpSuggestions extends SuggestProvider {
       commands.push({
         name: RESULT_MENU_COMMAND.SHOW_LESS_FREQUENTLY,
         l10n: {
-          id: "firefox-suggest-command-show-less-frequently",
+          id: "urlbar-result-menu-show-less-frequently",
         },
       });
     }
@@ -254,8 +299,9 @@ export class YelpSuggestions extends SuggestProvider {
     return commands;
   }
 
-  handleCommand(view, result, selType, searchString) {
-    switch (selType) {
+  onEngagement(queryContext, controller, details, searchString) {
+    let { result } = details;
+    switch (details.selType) {
       case RESULT_MENU_COMMAND.MANAGE:
         // "manage" is handled by UrlbarInput, no need to do anything here.
         break;
@@ -264,29 +310,29 @@ export class YelpSuggestions extends SuggestProvider {
         // engagement event. As with all commands, it will be recorded with an
         // `engagement_type` value that is the command's name, in this case
         // `inaccurate_location`.
-        view.acknowledgeFeedback(result);
+        controller.view.acknowledgeFeedback(result);
         break;
       // selType == "dismiss" when the user presses the dismiss key shortcut.
       case "dismiss":
       case RESULT_MENU_COMMAND.NOT_RELEVANT:
-        lazy.QuickSuggest.blockedSuggestions.add(result.payload.originalUrl);
+        lazy.QuickSuggest.dismissResult(result);
         result.acknowledgeDismissalL10n = {
           id: "firefox-suggest-dismissal-acknowledgment-one-yelp",
         };
-        view.controller.removeResult(result);
+        controller.removeResult(result);
         break;
       case RESULT_MENU_COMMAND.NOT_INTERESTED:
         lazy.UrlbarPrefs.set("suggest.yelp", false);
         result.acknowledgeDismissalL10n = {
           id: "firefox-suggest-dismissal-acknowledgment-all-yelp",
         };
-        view.controller.removeResult(result);
+        controller.removeResult(result);
         break;
       case RESULT_MENU_COMMAND.SHOW_LESS_FREQUENTLY:
-        view.acknowledgeFeedback(result);
+        controller.view.acknowledgeFeedback(result);
         this.incrementShowLessFrequentlyCount();
         if (!this.canShowLessFrequently) {
-          view.invalidateResultMenuCommands();
+          controller.view.invalidateResultMenuCommands();
         }
         lazy.UrlbarPrefs.set("yelp.minKeywordLength", searchString.length + 1);
         break;
@@ -381,9 +427,6 @@ export class YelpSuggestions extends SuggestProvider {
    * `#metadataCache`. If the known Yelp suggestion is absent for some reason,
    * we fall back to hardcoded values. This is a tad hacky and we should come up
    * with something better.
-   *
-   * @returns {object}
-   *   The metadata cache.
    */
   async #makeMetadataCache() {
     let cache;
@@ -436,20 +479,20 @@ export class YelpSuggestions extends SuggestProvider {
    *
    * @param {string|null} city
    *   The candidate city name or null if you're only matching regions.
-   * @param {region|null} region
+   * @param {string|null} region
    *   The candidate region name or abbreviation, or null if you're only
    *   matching cities.
-   * @returns {object|null}
+   * @returns {Promise<{city: string|null, region: string|null}|null>}
    *   If a city was passed in and it didn't match a city in the DB, or if a
    *   region was passed in and it didn't match a region in the DB, null is
    *   returned. Null is also returned if both were passed but they aren't a
    *   valid city-region combination. Otherwise, an object `{ city, region }` is
    *   returned:
    *
-   *   {string|null} city
+   *   city
    *     The best matching city's name, or if the passed-in city was null and a
    *     region was matched, this will be null.
-   *   {string} region
+   *   region
    *     The best matching region. If a city was matched, it will be the ISO
    *     code of the city's region (e.g., the usual two-letter abbreviation for
    *     U.S. states). If a city wasn't passed in, this will be the best
@@ -464,8 +507,7 @@ export class YelpSuggestions extends SuggestProvider {
       regionMatches = await lazy.QuickSuggest.rustBackend.fetchGeonames(
         region,
         false, // prefix matching
-        lazy.GeonameType.REGION,
-        null
+        null // geonames filter array
       );
       if (!regionMatches.length) {
         // The user typed something we thought was a region but isn't, so assume
@@ -478,7 +520,6 @@ export class YelpSuggestions extends SuggestProvider {
       let cityMatches = await lazy.QuickSuggest.rustBackend.fetchGeonames(
         city,
         true, // prefix matching
-        lazy.GeonameType.CITY,
         regionMatches?.map(m => m.geoname)
       );
       // Discard prefix matches on any names that aren't full names, i.e., on
@@ -499,7 +540,10 @@ export class YelpSuggestions extends SuggestProvider {
         cityMatches,
         locationFromGeonameMatch
       );
-      return { city: best.geoname.name, region: best.geoname.admin1Code };
+      return {
+        city: best.geoname.name,
+        region: best.geoname.adminDivisionCodes.get(1),
+      };
     }
 
     // We didn't detect a city in the query but we detected a region, so try to
@@ -543,7 +587,7 @@ function locationFromGeonameMatch(match) {
     latitude: match.geoname.latitude,
     longitude: match.geoname.longitude,
     country: match.geoname.countryCode,
-    region: match.geoname.admin1Code,
+    region: match.geoname.adminDivisionCodes.get(1),
     population: match.geoname.population,
   };
 }

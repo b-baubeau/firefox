@@ -15,10 +15,10 @@ Mercurial Revision: https://hg.mozilla.org/mozilla-central/rev/d380a43d59f4f7cbc
  4 files changed, 35 insertions(+)
 
 diff --git a/audio/audio_send_stream.cc b/audio/audio_send_stream.cc
-index 6e5bd18fef..831e6c2815 100644
+index 94991f76e4..9347e8e860 100644
 --- a/audio/audio_send_stream.cc
 +++ b/audio/audio_send_stream.cc
-@@ -413,6 +413,7 @@ webrtc::AudioSendStream::Stats AudioSendStream::GetStats(
+@@ -412,6 +412,7 @@ webrtc::AudioSendStream::Stats AudioSendStream::GetStats(
    stats.target_bitrate_bps = channel_send_->GetTargetBitrate();
  
    webrtc::CallSendStatistics call_stats = channel_send_->GetRTCPStatistics();
@@ -27,10 +27,10 @@ index 6e5bd18fef..831e6c2815 100644
    stats.header_and_padding_bytes_sent =
        call_stats.header_and_padding_bytes_sent;
 diff --git a/audio/channel_send.cc b/audio/channel_send.cc
-index fa8a42146c..70d3eaabbd 100644
+index 2077d97718..4a5cd4fdbf 100644
 --- a/audio/channel_send.cc
 +++ b/audio/channel_send.cc
-@@ -57,6 +57,31 @@ constexpr int64_t kMinRetransmissionWindowMs = 30;
+@@ -81,6 +81,31 @@ constexpr TimeDelta kMinRetransmissionWindow = TimeDelta::Millis(30);
  class RtpPacketSenderProxy;
  class TransportSequenceNumberProxy;
  
@@ -62,7 +62,7 @@ index fa8a42146c..70d3eaabbd 100644
  class AudioBitrateAccountant {
   public:
    void RegisterPacketOverhead(int packet_byte_overhead) {
-@@ -261,6 +286,8 @@ class ChannelSend : public ChannelSendInterface,
+@@ -285,6 +310,8 @@ class ChannelSend : public ChannelSendInterface,
    bool input_mute_ RTC_GUARDED_BY(volume_settings_mutex_) = false;
    bool previous_frame_muted_ RTC_GUARDED_BY(encoder_queue_checker_) = false;
  
@@ -71,15 +71,15 @@ index fa8a42146c..70d3eaabbd 100644
    PacketRouter* packet_router_ RTC_GUARDED_BY(&worker_thread_checker_) =
        nullptr;
    const std::unique_ptr<RtpPacketSenderProxy> rtp_packet_pacer_proxy_;
-@@ -472,6 +499,7 @@ ChannelSend::ChannelSend(
+@@ -496,6 +523,7 @@ ChannelSend::ChannelSend(
      RtpTransportControllerSendInterface* transport_controller)
      : env_(env),
        ssrc_(ssrc),
 +      rtcp_counter_observer_(new RtcpCounterObserver(ssrc)),
        rtp_packet_pacer_proxy_(new RtpPacketSenderProxy()),
        retransmission_rate_limiter_(
-           new RateLimiter(&env_.clock(), kMaxRetransmissionWindowMs)),
-@@ -493,6 +521,8 @@ ChannelSend::ChannelSend(
+           new RateLimiter(&env_.clock(), kMaxRetransmissionWindow.ms())),
+@@ -517,6 +545,8 @@ ChannelSend::ChannelSend(
  
    configuration.paced_sender = rtp_packet_pacer_proxy_.get();
    configuration.rtt_stats = rtcp_rtt_stats;
@@ -88,19 +88,19 @@ index fa8a42146c..70d3eaabbd 100644
    if (env_.field_trials().IsDisabled("WebRTC-DisableRtxRateLimiter")) {
      configuration.retransmission_rate_limiter =
          retransmission_rate_limiter_.get();
-@@ -760,6 +790,7 @@ CallSendStatistics ChannelSend::GetRTCPStatistics() const {
+@@ -780,6 +810,7 @@ CallSendStatistics ChannelSend::GetRTCPStatistics() const {
    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
    CallSendStatistics stats = {0};
-   stats.rttMs = GetRTT();
+   stats.rttMs = rtp_rtcp_->LastRtt().value_or(TimeDelta::Zero()).ms();
 +  stats.rtcp_packet_type_counts = rtcp_counter_observer_->GetCounts();
  
    StreamDataCounters rtp_stats;
    StreamDataCounters rtx_stats;
 diff --git a/audio/channel_send.h b/audio/channel_send.h
-index 02215e49cb..a1b09feb5e 100644
+index 8991fc0f44..69c1822109 100644
 --- a/audio/channel_send.h
 +++ b/audio/channel_send.h
-@@ -41,6 +41,7 @@ struct CallSendStatistics {
+@@ -49,6 +49,7 @@ struct CallSendStatistics {
    TimeDelta total_packet_send_delay = TimeDelta::Zero();
    // https://w3c.github.io/webrtc-stats/#dom-rtcoutboundrtpstreamstats-retransmittedpacketssent
    uint64_t retransmitted_packets_sent;
@@ -109,7 +109,7 @@ index 02215e49cb..a1b09feb5e 100644
    // Within this list, the sender-source SSRC pair is unique and per-pair the
    // ReportBlockData represents the latest Report Block that was received for
 diff --git a/call/audio_send_stream.h b/call/audio_send_stream.h
-index c60526771e..949bb32a88 100644
+index fa465f7d89..1e5e9b8292 100644
 --- a/call/audio_send_stream.h
 +++ b/call/audio_send_stream.h
 @@ -32,6 +32,7 @@

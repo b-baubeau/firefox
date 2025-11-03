@@ -9,10 +9,12 @@
 "use strict";
 
 ChromeUtils.defineESModuleGetters(this, {
-  SearchSERPCategorization: "resource:///modules/SearchSERPTelemetry.sys.mjs",
-  SearchSERPDomainToCategoriesMap:
-    "resource:///modules/SearchSERPTelemetry.sys.mjs",
-  SearchSERPTelemetryUtils: "resource:///modules/SearchSERPTelemetry.sys.mjs",
+  SERPCategorization:
+    "moz-src:///browser/components/search/SERPCategorization.sys.mjs",
+  SERPDomainToCategoriesMap:
+    "moz-src:///browser/components/search/SERPCategorization.sys.mjs",
+  CATEGORIZATION_SETTINGS:
+    "moz-src:///browser/components/search/SERPCategorization.sys.mjs",
 });
 
 ChromeUtils.defineLazyGetter(this, "gCryptoHash", () => {
@@ -115,11 +117,11 @@ add_setup(async () => {
     "browser.search.serpEventTelemetryCategorization.enabled",
     true
   );
-  await SearchSERPDomainToCategoriesMap.init();
+  await SERPDomainToCategoriesMap.init();
 });
 
 add_task(async function test_categorization_simple() {
-  await SearchSERPDomainToCategoriesMap.overrideMapForTests(
+  await SERPDomainToCategoriesMap.overrideMapForTests(
     TEST_DOMAIN_TO_CATEGORIES_MAP_SIMPLE
   );
 
@@ -137,17 +139,22 @@ add_task(async function test_categorization_simple() {
   ]);
 
   let resultsToReport =
-    await SearchSERPCategorization.applyCategorizationLogic(domains);
+    await SERPCategorization.applyCategorizationLogic(domains);
 
   Assert.deepEqual(
     resultsToReport,
-    { category: "2", num_domains: 10, num_inconclusive: 0, num_unknown: 0 },
+    {
+      category: "2",
+      num_domains: "10",
+      num_inconclusive: "0",
+      num_unknown: "0",
+    },
     "Should report the correct values for categorizing the SERP."
   );
 });
 
 add_task(async function test_categorization_inconclusive() {
-  await SearchSERPDomainToCategoriesMap.overrideMapForTests(
+  await SERPDomainToCategoriesMap.overrideMapForTests(
     TEST_DOMAIN_TO_CATEGORIES_MAP_INCONCLUSIVE
   );
 
@@ -165,15 +172,15 @@ add_task(async function test_categorization_inconclusive() {
   ]);
 
   let resultsToReport =
-    await SearchSERPCategorization.applyCategorizationLogic(domains);
+    await SERPCategorization.applyCategorizationLogic(domains);
 
   Assert.deepEqual(
     resultsToReport,
     {
-      category: SearchSERPTelemetryUtils.CATEGORIZATION.INCONCLUSIVE,
-      num_domains: 10,
-      num_inconclusive: 10,
-      num_unknown: 0,
+      category: CATEGORIZATION_SETTINGS.INCONCLUSIVE,
+      num_domains: "10",
+      num_inconclusive: "10",
+      num_unknown: "0",
     },
     "Should report the correct values for categorizing the SERP."
   );
@@ -182,7 +189,7 @@ add_task(async function test_categorization_inconclusive() {
 add_task(async function test_categorization_unknown() {
   // Reusing TEST_DOMAIN_TO_CATEGORIES_MAP_SIMPLE since none of this task's
   // domains will be keys within it.
-  await SearchSERPDomainToCategoriesMap.overrideMapForTests(
+  await SERPDomainToCategoriesMap.overrideMapForTests(
     TEST_DOMAIN_TO_CATEGORIES_MAP_SIMPLE
   );
 
@@ -200,22 +207,22 @@ add_task(async function test_categorization_unknown() {
   ]);
 
   let resultsToReport =
-    await SearchSERPCategorization.applyCategorizationLogic(domains);
+    await SERPCategorization.applyCategorizationLogic(domains);
 
   Assert.deepEqual(
     resultsToReport,
     {
-      category: SearchSERPTelemetryUtils.CATEGORIZATION.INCONCLUSIVE,
-      num_domains: 10,
-      num_inconclusive: 0,
-      num_unknown: 10,
+      category: CATEGORIZATION_SETTINGS.INCONCLUSIVE,
+      num_domains: "10",
+      num_inconclusive: "0",
+      num_unknown: "10",
     },
     "Should report the correct values for categorizing the SERP."
   );
 });
 
 add_task(async function test_categorization_unknown_and_inconclusive() {
-  await SearchSERPDomainToCategoriesMap.overrideMapForTests(
+  await SERPDomainToCategoriesMap.overrideMapForTests(
     TEST_DOMAIN_TO_CATEGORIES_MAP_UNKNOWN_AND_INCONCLUSIVE
   );
 
@@ -233,15 +240,15 @@ add_task(async function test_categorization_unknown_and_inconclusive() {
   ]);
 
   let resultsToReport =
-    await SearchSERPCategorization.applyCategorizationLogic(domains);
+    await SERPCategorization.applyCategorizationLogic(domains);
 
   Assert.deepEqual(
     resultsToReport,
     {
-      category: SearchSERPTelemetryUtils.CATEGORIZATION.INCONCLUSIVE,
-      num_domains: 10,
-      num_inconclusive: 5,
-      num_unknown: 5,
+      category: CATEGORIZATION_SETTINGS.INCONCLUSIVE,
+      num_domains: "10",
+      num_inconclusive: "5",
+      num_unknown: "5",
     },
     "Should report the correct values for categorizing the SERP."
   );
@@ -249,7 +256,7 @@ add_task(async function test_categorization_unknown_and_inconclusive() {
 
 // Tests a mixture of categorized, inconclusive and unknown domains.
 add_task(async function test_categorization_all_types() {
-  await SearchSERPDomainToCategoriesMap.overrideMapForTests(
+  await SERPDomainToCategoriesMap.overrideMapForTests(
     TEST_DOMAIN_TO_CATEGORIES_MAP_ALL_TYPES
   );
 
@@ -269,22 +276,22 @@ add_task(async function test_categorization_all_types() {
   ]);
 
   let resultsToReport =
-    await SearchSERPCategorization.applyCategorizationLogic(domains);
+    await SERPCategorization.applyCategorizationLogic(domains);
 
   Assert.deepEqual(
     resultsToReport,
     {
       category: "3",
-      num_domains: 10,
-      num_inconclusive: 2,
-      num_unknown: 3,
+      num_domains: "10",
+      num_inconclusive: "2",
+      num_unknown: "3",
     },
     "Should report the correct values for categorizing the SERP."
   );
 });
 
 add_task(async function test_categorization_tie() {
-  await SearchSERPDomainToCategoriesMap.overrideMapForTests(
+  await SERPDomainToCategoriesMap.overrideMapForTests(
     TEST_DOMAIN_TO_CATEGORIES_MAP_TIE
   );
 
@@ -302,10 +309,10 @@ add_task(async function test_categorization_tie() {
   ]);
 
   let resultsToReport =
-    await SearchSERPCategorization.applyCategorizationLogic(domains);
+    await SERPCategorization.applyCategorizationLogic(domains);
 
   Assert.equal(
-    [1, 2].includes(resultsToReport.category),
+    ["1", "2"].includes(resultsToReport.category),
     true,
     "Category should be one of the 2 categories with the max score."
   );
@@ -313,16 +320,16 @@ add_task(async function test_categorization_tie() {
   Assert.deepEqual(
     resultsToReport,
     {
-      num_domains: 10,
-      num_inconclusive: 0,
-      num_unknown: 0,
+      num_domains: "10",
+      num_inconclusive: "0",
+      num_unknown: "0",
     },
     "Should report the correct counts for the various domain types."
   );
 });
 
 add_task(async function test_rank_penalization_equal_scores() {
-  await SearchSERPDomainToCategoriesMap.overrideMapForTests(
+  await SERPDomainToCategoriesMap.overrideMapForTests(
     TEST_DOMAIN_TO_CATEGORIES_MAP_RANK_PENALIZATION_1
   );
 
@@ -340,28 +347,38 @@ add_task(async function test_rank_penalization_equal_scores() {
   ]);
 
   let resultsToReport =
-    await SearchSERPCategorization.applyCategorizationLogic(domains);
+    await SERPCategorization.applyCategorizationLogic(domains);
 
   Assert.deepEqual(
     resultsToReport,
-    { category: "1", num_domains: 10, num_inconclusive: 0, num_unknown: 0 },
+    {
+      category: "1",
+      num_domains: "10",
+      num_inconclusive: "0",
+      num_unknown: "0",
+    },
     "Should report the correct values for categorizing the SERP."
   );
 });
 
 add_task(async function test_rank_penalization_highest_score_lower_on_page() {
-  await SearchSERPDomainToCategoriesMap.overrideMapForTests(
+  await SERPDomainToCategoriesMap.overrideMapForTests(
     TEST_DOMAIN_TO_CATEGORIES_MAP_RANK_PENALIZATION_2
   );
 
   let domains = new Set(["test61.com", "test62.com"]);
 
   let resultsToReport =
-    await SearchSERPCategorization.applyCategorizationLogic(domains);
+    await SERPCategorization.applyCategorizationLogic(domains);
 
   Assert.deepEqual(
     resultsToReport,
-    { category: "2", num_domains: 2, num_inconclusive: 0, num_unknown: 0 },
+    {
+      category: "2",
+      num_domains: "2",
+      num_inconclusive: "0",
+      num_unknown: "0",
+    },
     "Should report the correct values for categorizing the SERP."
   );
 });

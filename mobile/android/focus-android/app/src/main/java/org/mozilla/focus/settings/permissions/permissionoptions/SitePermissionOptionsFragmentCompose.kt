@@ -1,6 +1,7 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
 package org.mozilla.focus.settings.permissions.permissionoptions
 
 import androidx.compose.foundation.background
@@ -15,11 +16,11 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.material.Button
-import androidx.compose.material.ButtonDefaults
-import androidx.compose.material.RadioButton
-import androidx.compose.material.RadioButtonDefaults
-import androidx.compose.material.Text
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableIntStateOf
@@ -29,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -154,7 +156,7 @@ private fun OptionPermissionDisplayName(sitePermissionOption: SitePermissionOpti
         Text(
             textAlign = TextAlign.Start,
             color = focusColors.settingsTextColor,
-            text = AnnotatedString(LocalContext.current.resources.getString(sitePermissionOption.titleId)),
+            text = AnnotatedString(stringResource(id = sitePermissionOption.titleId)),
             style = TextStyle(
                 fontSize = 16.sp,
             ),
@@ -164,7 +166,7 @@ private fun OptionPermissionDisplayName(sitePermissionOption: SitePermissionOpti
         sitePermissionOption.summaryId?.let {
             Text(
                 textAlign = TextAlign.Start,
-                text = AnnotatedString(LocalContext.current.resources.getString(it)),
+                text = AnnotatedString(stringResource(id = it)),
                 color = focusColors.settingsTextSummaryColor,
                 style = TextStyle(
                     fontSize = 14.sp,
@@ -228,7 +230,7 @@ private fun ComponentPermissionBlockedByAndroidButton(goToPhoneSettings: () -> U
     Button(
         onClick = goToPhoneSettings,
         colors = ButtonDefaults.textButtonColors(
-            backgroundColor = PhotonColors.LightGrey50,
+            containerColor = PhotonColors.LightGrey50,
         ),
         modifier = Modifier
             .padding(16.dp)
@@ -236,11 +238,7 @@ private fun ComponentPermissionBlockedByAndroidButton(goToPhoneSettings: () -> U
     ) {
         Text(
             color = PhotonColors.Ink20,
-            text = AnnotatedString(
-                LocalContext.current.resources.getString(
-                    R.string.phone_feature_go_to_settings,
-                ),
-            ),
+            text = AnnotatedString(stringResource(id = R.string.phone_feature_go_to_settings)),
         )
     }
 }

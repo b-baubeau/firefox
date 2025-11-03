@@ -28,24 +28,13 @@ ChromeUtils.defineESModuleGetters(lazy, {
  * Omnibox API. If the user types a registered keyword, we send subsequent
  * keystrokes to the extension.
  */
-class ProviderOmnibox extends UrlbarProvider {
+export class UrlbarProviderOmnibox extends UrlbarProvider {
   constructor() {
     super();
   }
 
   /**
-   * Returns the name of this provider.
-   *
-   * @returns {string} the name of this provider.
-   */
-  get name() {
-    return "Omnibox";
-  }
-
-  /**
-   * Returns the type of this provider.
-   *
-   * @returns {integer} one of the types from UrlbarUtils.PROVIDER_TYPE.*
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.HEURISTIC;
@@ -58,10 +47,8 @@ class ProviderOmnibox extends UrlbarProvider {
    *
    * @param {UrlbarQueryContext} queryContext
    *   The query context object.
-   * @returns {boolean}
-   *   Whether this provider should be invoked for the search.
    */
-  isActive(queryContext) {
+  async isActive(queryContext) {
     if (
       queryContext.tokens[0] &&
       queryContext.tokens[0].value.length &&
@@ -132,7 +119,7 @@ class ProviderOmnibox extends UrlbarProvider {
       text: queryContext.searchString,
       inPrivateWindow: queryContext.isPrivate,
     };
-    this._resultsPromise = lazy.ExtensionSearchHandler.handleSearch(
+    let resultsPromise = lazy.ExtensionSearchHandler.handleSearch(
       data,
       suggestions => {
         if (instance != this.queryInstance) {
@@ -155,7 +142,6 @@ class ProviderOmnibox extends UrlbarProvider {
                   queryContext.tokens[0].value,
                   UrlbarUtils.HIGHLIGHT.TYPED,
                 ],
-                blockL10n: { id: "urlbar-result-menu-dismiss-firefox-suggest" },
                 isBlockable: suggestion.deletable,
                 icon: UrlbarUtils.ICON.EXTENSION,
               }
@@ -174,7 +160,7 @@ class ProviderOmnibox extends UrlbarProvider {
       time: lazy.UrlbarPrefs.get("extension.omnibox.timeout"),
       logger: this.logger,
     }).promise;
-    await Promise.race([timeoutPromise, this._resultsPromise]).catch(ex =>
+    await Promise.race([timeoutPromise, resultsPromise]).catch(ex =>
       this.logger.error(ex)
     );
   }
@@ -187,5 +173,3 @@ class ProviderOmnibox extends UrlbarProvider {
     }
   }
 }
-
-export var UrlbarProviderOmnibox = new ProviderOmnibox();

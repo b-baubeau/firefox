@@ -8,10 +8,10 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(
   lazy,
   {
+    HTMLSourcesCache:
+      "resource://devtools/server/actors/utils/HTMLSourcesCache.sys.mjs",
     isWindowGlobalPartOfContext:
       "resource://devtools/server/actors/watcher/browsing-context-helpers.sys.mjs",
-    WindowGlobalLogger:
-      "resource://devtools/server/connectors/js-window-actor/WindowGlobalLogger.sys.mjs",
     WEBEXTENSION_FALLBACK_DOC_URL:
       "resource://devtools/server/actors/watcher/browsing-context-helpers.sys.mjs",
   },
@@ -28,29 +28,6 @@ ChromeUtils.defineESModuleGetters(
   },
   { global: "shared" }
 );
-
-const isEveryFrameTargetEnabled = Services.prefs.getBoolPref(
-  "devtools.every-frame-target.enabled",
-  false
-);
-
-// If true, log info about DOMProcess's being created.
-const DEBUG = false;
-
-/**
- * Print information about operation being done against each Window Global.
- *
- * @param {WindowGlobalChild} windowGlobal
- *        The window global for which we should log a message.
- * @param {String} message
- *        Message to log.
- */
-function logWindowGlobal(windowGlobal, message) {
-  if (!DEBUG) {
-    return;
-  }
-  lazy.WindowGlobalLogger.logWindowGlobal(windowGlobal, message);
-}
 
 function watch() {
   // Set the following preference in this function, so that we can easily
@@ -157,8 +134,15 @@ function createTargetsForWatcher(watcherDataObject, isProcessActorStartup) {
   }
 
   const topWindows = [];
-  for (const window of Services.ww.getWindowEnumerator()) {
-    topWindows.push(window);
+  // Do not use a for loop on `windowEnumerator` as underlying call to `getNext` may throw on some windows
+  const windowEnumerator = Services.ww.getWindowEnumerator();
+  while (windowEnumerator.hasMoreElements()) {
+    try {
+      const window = windowEnumerator.getNext();
+      topWindows.push(window);
+    } catch (e) {
+      console.error("Failed to process a top level window", e);
+    }
   }
 
   // When debugging an extension, we have to ensure create the top level target first.
@@ -184,13 +168,21 @@ function createTargetsForWatcher(watcherDataObject, isProcessActorStartup) {
     for (const browser of window.document.querySelectorAll(
       `browser[type="content"]`
     )) {
-      const childWindow = browser.browsingContext.window;
+      // Bug 1947777 - the browser context may not have an active DOM Window
+      const childWindow = browser.browsingContext?.window;
       // If the tab isn't on a document loaded in the parent process,
       // the window will be null.
       if (childWindow) {
         lookupForTargets(childWindow);
       }
     }
+  }
+
+  // Utility class to watch for HTML Sources text content emitted by the HTML Parser.
+  // As this can come from the previous WindowGlobal, we need this logic to be running outside
+  // of individual WindowGlobal targets.
+  if (sessionContext.type != "all") {
+    lazy.HTMLSourcesCache.watch(sessionContext.browserId);
   }
 }
 
@@ -209,6 +201,10 @@ function destroyTargetsForWatcher(watcherDataObject, options) {
       actor,
       options
     );
+  }
+
+  if (watcherDataObject.sessionContext.type != "all") {
+    lazy.HTMLSourcesCache.unwatch(watcherDataObject.sessionContext.browserId);
   }
 }
 
@@ -244,6 +240,14 @@ function onWindowGlobalCreated(
       "frame"
     )) {
       const { sessionContext } = watcherDataObject;
+      /*
+      try {
+        windowGlobal.browsingContext.watchedByDevTools = true;
+      } catch (e) {}
+      try {
+        windowGlobal.browsingContext.top.watchedByDevTools = true;
+      } catch (e) {}
+      */
       if (
         lazy.isWindowGlobalPartOfContext(windowGlobal, sessionContext, {
           forceAcceptTopLevelTarget,
@@ -262,6 +266,16 @@ function onWindowGlobalCreated(
         const existingTarget = findTargetActor({
           watcherDataObject,
           innerWindowId: windowGlobal.innerWindowId,
+          // Also use a loose match per browsing context's ID instead of only window global's innerWindowId
+          // as we would like to destroy eagerly the previous target actor,
+          // which will anyway be wiped by the frontend as soon as we notify it about this new target.
+          // TargetCommand wipes all existing targets as soon as we receive a new Top Level target.
+          //
+          // Matching only per innerWindowId was making browser_webconsole_message_categories.js test to fail
+          // because some very early message resource was attached to this `existingTarget` actor.
+          // The `existingTarget` actor is actually destroyed and their related resource ignored.
+          // Instead we bind these early resources to the new target actor.
+          browsingContextID: windowGlobal.browsingContext.id,
         });
 
         // See comment in `observe()` method and `DOMDocElementInserted` condition to know why we sometime
@@ -393,8 +407,6 @@ function createWindowGlobalTargetActor(
   windowGlobalChild,
   isDocumentCreation = false
 ) {
-  logWindowGlobal(windowGlobalChild, "Instantiate WindowGlobalTarget");
-
   // When debugging privileged pages running a the shared system compartment, and we aren't in the browser toolbox (which already uses a distinct loader),
   // we have to use the distinct loader in order to ensure running DevTools in a distinct compartment than the page we are about to debug
   // Such page could be about:addons, chrome://browser/content/browser.xhtml,...
@@ -442,7 +454,7 @@ function createWindowGlobalTargetActor(
     // type of navigation/reload.
     followWindowGlobalLifeCycle: true,
     isTopLevelTarget,
-    ignoreSubFrames: isEveryFrameTargetEnabled,
+    ignoreSubFrames: true,
     sessionContext,
   });
   targetActor.createdFromJsWindowActor = true;
@@ -576,12 +588,24 @@ function handleEvent({ type, persisted, target }) {
  *
  * @returns {WindowGlobalTargetActor|null}
  */
-function findTargetActor({ watcherDataObject, innerWindowId }) {
+function findTargetActor({
+  watcherDataObject,
+  innerWindowId,
+  browsingContextID,
+}) {
   // First let's check if a target was created for this watcher actor in this specific
   // DevToolsProcessChild instance.
-  const targetActor = watcherDataObject.actors.find(
+  //
+  // And start by checking if there is a perfect match first by doing a WindowGlobal / innerWindowId lookup,
+  // before falling back to a BrowsingContext / browsingContextID lookup.
+  let targetActor = watcherDataObject.actors.find(
     actor => actor.innerWindowId == innerWindowId
   );
+  if (!targetActor && browsingContextID) {
+    targetActor = watcherDataObject.actors.find(
+      actor => actor.browsingContextID == browsingContextID
+    );
+  }
   if (targetActor) {
     return targetActor;
   }

@@ -9,8 +9,9 @@
 #include "mozilla/EndianUtils.h"
 #include "mozilla/dom/TypedArray.h"
 #include "mozilla/HoldDropJSObjects.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/NetwerkMetrics.h"
 
+#include "MockNetworkLayer.h"
 #include "nsQueryObject.h"
 #include "nsSocketTransport2.h"
 #include "nsUDPSocket.h"
@@ -415,6 +416,13 @@ void nsUDPSocket::OnSocketReady(PRFileDesc* fd, int16_t outFlags) {
   }
 
   if (mSyncListener) {
+    if (outFlags & PR_POLL_WRITE) {
+      // If we see PR_POLL_WRITE, we revert the poll to read+except only, and we
+      // call OnPacketReceived() to trigger the read code (which eventually
+      // calls SendData). We might consider splitting out a separate
+      // write-ready-only callback in the future.
+      mPollFlags = (PR_POLL_READ | PR_POLL_EXCEPT);
+    }
     mSyncListener->OnPacketReceived(this);
     return;
   }
@@ -641,6 +649,16 @@ nsUDPSocket::InitWithAddress(const NetAddr* aAddr, nsIPrincipal* aPrincipal,
 
   PRNetAddrToNetAddr(&addr, &mAddr);
 
+  if (StaticPrefs::network_socket_attach_mock_network_layer() &&
+      xpc::AreNonLocalConnectionsDisabled()) {
+    if (NS_FAILED(AttachMockNetworkLayer(mFD))) {
+      UDPSOCKET_LOG(
+          ("nsSocketTransport::InitiateSocket "
+           "AttachMockNetworkLayer failed [this=%p]\n",
+           this));
+    }
+  }
+
   // wait until AsyncListen is called before polling the socket for
   // client connections.
   return NS_OK;
@@ -749,30 +767,26 @@ void nsUDPSocket::CloseSocket() {
 
       if (gSocketTransportService->IsTelemetryEnabledAndNotSleepPhase()) {
         PRIntervalTime now = PR_IntervalNow();
+        TimeDuration delta = TimeDuration::FromMilliseconds(
+            PR_IntervalToMilliseconds(now - closeStarted));
         if (gIOService->IsNetTearingDown()) {
-          Telemetry::Accumulate(Telemetry::PRCLOSE_UDP_BLOCKING_TIME_SHUTDOWN,
-                                PR_IntervalToMilliseconds(now - closeStarted));
-
+          glean::networking::prclose_udp_blocking_time_shutdown
+              .AccumulateRawDuration(delta);
         } else if (PR_IntervalToSeconds(
                        now - gIOService->LastConnectivityChange()) < 60) {
-          Telemetry::Accumulate(
-              Telemetry::PRCLOSE_UDP_BLOCKING_TIME_CONNECTIVITY_CHANGE,
-              PR_IntervalToMilliseconds(now - closeStarted));
-
+          glean::networking::prclose_udp_blocking_time_connectivity_change
+              .AccumulateRawDuration(delta);
         } else if (PR_IntervalToSeconds(
                        now - gIOService->LastNetworkLinkChange()) < 60) {
-          Telemetry::Accumulate(
-              Telemetry::PRCLOSE_UDP_BLOCKING_TIME_LINK_CHANGE,
-              PR_IntervalToMilliseconds(now - closeStarted));
-
+          glean::networking::prclose_udp_blocking_time_link_change
+              .AccumulateRawDuration(delta);
         } else if (PR_IntervalToSeconds(
                        now - gIOService->LastOfflineStateChange()) < 60) {
-          Telemetry::Accumulate(Telemetry::PRCLOSE_UDP_BLOCKING_TIME_OFFLINE,
-                                PR_IntervalToMilliseconds(now - closeStarted));
-
+          glean::networking::prclose_udp_blocking_time_offline
+              .AccumulateRawDuration(delta);
         } else {
-          Telemetry::Accumulate(Telemetry::PRCLOSE_UDP_BLOCKING_TIME_NORMAL,
-                                PR_IntervalToMilliseconds(now - closeStarted));
+          glean::networking::prclose_udp_blocking_time_normal
+              .AccumulateRawDuration(delta);
         }
       }
     }
@@ -1200,6 +1214,16 @@ int64_t nsUDPSocket::GetFileDescriptor() {
   return PR_FileDesc2NativeHandle(mFD);
 }
 
+/**
+ * Request that the UDP socket polls for write-availability.
+ * Typically called after a non-blocking send returns WOULD_BLOCK.
+ *
+ * Note that the socket always polls for read-availability.
+ */
+void nsUDPSocket::EnableWritePoll() {
+  mPollFlags = (PR_POLL_WRITE | PR_POLL_READ | PR_POLL_EXCEPT);
+}
+
 NS_IMETHODIMP
 nsUDPSocket::SendBinaryStream(const nsACString& aHost, uint16_t aPort,
                               nsIInputStream* aStream) {
@@ -1243,8 +1267,8 @@ nsUDPSocket::RecvWithAddr(NetAddr* addr, nsTArray<uint8_t>& aData) {
   PRNetAddrToNetAddr(&prAddr, addr);
 
   if (!aData.AppendElements(buff, count, fallible)) {
-    UDPSOCKET_LOG((
-        "nsUDPSocket::OnSocketReady: AppendElements FAILED [this=%p]\n", this));
+    UDPSOCKET_LOG(
+        ("nsUDPSocket::RecvWithAddr: AppendElements FAILED [this=%p]\n", this));
     mCondition = NS_ERROR_UNEXPECTED;
   }
   return NS_OK;

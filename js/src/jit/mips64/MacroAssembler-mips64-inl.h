@@ -88,6 +88,10 @@ void MacroAssembler::andPtr(Register src, Register dest) { ma_and(dest, src); }
 
 void MacroAssembler::andPtr(Imm32 imm, Register dest) { ma_and(dest, imm); }
 
+void MacroAssembler::andPtr(Imm32 imm, Register src, Register dest) {
+  ma_and(dest, src, imm);
+}
+
 void MacroAssembler::and64(Imm64 imm, Register64 dest) {
   ma_li(ScratchRegister, ImmWord(imm.value));
   ma_and(dest.reg, ScratchRegister);
@@ -122,6 +126,10 @@ void MacroAssembler::orPtr(Register src, Register dest) { ma_or(dest, src); }
 
 void MacroAssembler::orPtr(Imm32 imm, Register dest) { ma_or(dest, imm); }
 
+void MacroAssembler::orPtr(Imm32 imm, Register src, Register dest) {
+  ma_or(dest, src, imm);
+}
+
 void MacroAssembler::or64(Register64 src, Register64 dest) {
   ma_or(dest.reg, src.reg);
 }
@@ -155,6 +163,10 @@ void MacroAssembler::xor64(const Operand& src, Register64 dest) {
 void MacroAssembler::xorPtr(Register src, Register dest) { ma_xor(dest, src); }
 
 void MacroAssembler::xorPtr(Imm32 imm, Register dest) { ma_xor(dest, imm); }
+
+void MacroAssembler::xorPtr(Imm32 imm, Register src, Register dest) {
+  ma_xor(dest, src, imm);
+}
 
 // ===============================================================
 // Swap instructions
@@ -214,10 +226,13 @@ CodeOffset MacroAssembler::sub32FromStackPtrWithPatch(Register dest) {
 void MacroAssembler::patchSub32FromStackPtr(CodeOffset offset, Imm32 imm) {
   Instruction* lui =
       (Instruction*)m_buffer.getInst(BufferOffset(offset.offset()));
-  MOZ_ASSERT(lui->extractOpcode() == ((uint32_t)op_lui >> OpcodeShift));
-  MOZ_ASSERT(lui->next()->extractOpcode() == ((uint32_t)op_ori >> OpcodeShift));
+  Instruction* ori =
+      (Instruction*)m_buffer.getInst(BufferOffset(offset.offset() + 4));
 
-  MacroAssemblerMIPSShared::UpdateLuiOriValue(lui, lui->next(), imm.value);
+  MOZ_ASSERT(lui->extractOpcode() == ((uint32_t)op_lui >> OpcodeShift));
+  MOZ_ASSERT(ori->extractOpcode() == ((uint32_t)op_ori >> OpcodeShift));
+
+  MacroAssemblerMIPSShared::UpdateLuiOriValue(lui, ori, imm.value);
 }
 
 void MacroAssembler::subPtr(Register src, Register dest) {
@@ -371,8 +386,12 @@ void MacroAssembler::negPtr(Register reg) { as_dsubu(reg, zero, reg); }
 // Shift functions
 
 void MacroAssembler::lshiftPtr(Imm32 imm, Register dest) {
+  lshiftPtr(imm, dest, dest);
+}
+
+void MacroAssembler::lshiftPtr(Imm32 imm, Register src, Register dest) {
   MOZ_ASSERT(0 <= imm.value && imm.value < 64);
-  ma_dsll(dest, dest, imm);
+  ma_dsll(dest, src, imm);
 }
 
 void MacroAssembler::lshiftPtr(Register shift, Register dest) {
@@ -389,8 +408,12 @@ void MacroAssembler::lshift64(Register shift, Register64 dest) {
 }
 
 void MacroAssembler::rshiftPtr(Imm32 imm, Register dest) {
+  rshiftPtr(imm, dest, dest);
+}
+
+void MacroAssembler::rshiftPtr(Imm32 imm, Register src, Register dest) {
   MOZ_ASSERT(0 <= imm.value && imm.value < 64);
-  ma_dsrl(dest, dest, imm);
+  ma_dsrl(dest, src, imm);
 }
 
 void MacroAssembler::rshiftPtr(Register shift, Register dest) {
@@ -407,8 +430,13 @@ void MacroAssembler::rshift64(Register shift, Register64 dest) {
 }
 
 void MacroAssembler::rshiftPtrArithmetic(Imm32 imm, Register dest) {
+  rshiftPtrArithmetic(imm, dest, dest);
+}
+
+void MacroAssembler::rshiftPtrArithmetic(Imm32 imm, Register src,
+                                         Register dest) {
   MOZ_ASSERT(0 <= imm.value && imm.value < 64);
-  ma_dsra(dest, dest, imm);
+  ma_dsra(dest, src, imm);
 }
 
 void MacroAssembler::rshiftPtrArithmetic(Register shift, Register dest) {
@@ -571,7 +599,13 @@ void MacroAssembler::branch64(Condition cond, Register64 lhs, Register64 rhs,
 
 void MacroAssembler::branch64(Condition cond, const Address& lhs, Imm64 val,
                               Label* success, Label* fail) {
-  MOZ_ASSERT(cond == Assembler::NotEqual || cond == Assembler::Equal,
+  MOZ_ASSERT(cond == Assembler::NotEqual || cond == Assembler::Equal ||
+                 cond == Assembler::LessThan ||
+                 cond == Assembler::LessThanOrEqual ||
+                 cond == Assembler::GreaterThan ||
+                 cond == Assembler::GreaterThanOrEqual ||
+                 cond == Assembler::Below || cond == Assembler::BelowOrEqual ||
+                 cond == Assembler::Above || cond == Assembler::AboveOrEqual,
              "other condition codes not supported");
 
   branchPtr(cond, lhs, ImmWord(val.value), success);
@@ -582,7 +616,13 @@ void MacroAssembler::branch64(Condition cond, const Address& lhs, Imm64 val,
 
 void MacroAssembler::branch64(Condition cond, const Address& lhs,
                               Register64 rhs, Label* success, Label* fail) {
-  MOZ_ASSERT(cond == Assembler::NotEqual || cond == Assembler::Equal,
+  MOZ_ASSERT(cond == Assembler::NotEqual || cond == Assembler::Equal ||
+                 cond == Assembler::LessThan ||
+                 cond == Assembler::LessThanOrEqual ||
+                 cond == Assembler::GreaterThan ||
+                 cond == Assembler::GreaterThanOrEqual ||
+                 cond == Assembler::Below || cond == Assembler::BelowOrEqual ||
+                 cond == Assembler::Above || cond == Assembler::AboveOrEqual,
              "other condition codes not supported");
 
   branchPtr(cond, lhs, rhs.reg, success);
@@ -765,7 +805,8 @@ void MacroAssembler::branchTestMagic(Condition cond, const Address& valaddr,
   ma_b(scratch, ImmWord(magic), label, cond);
 }
 
-void MacroAssembler::branchTestValue(Condition cond, const BaseIndex& lhs,
+template <typename T>
+void MacroAssembler::branchTestValue(Condition cond, const T& lhs,
                                      const ValueOperand& rhs, Label* label) {
   MOZ_ASSERT(cond == Assembler::Equal || cond == Assembler::NotEqual);
   branchPtr(cond, lhs, rhs.valueReg(), label);
@@ -834,7 +875,7 @@ void MacroAssembler::fallibleUnboxPtr(const ValueOperand& src, Register dest,
   //
   // Note: src and dest can be the same register
   ScratchRegisterScope scratch(asMasm());
-  mov(ImmWord(JSVAL_TYPE_TO_SHIFTED_TAG(type)), scratch);
+  mov(ImmShiftedTag(type), scratch);
   ma_xor(scratch, src.valueReg());
   ma_move(dest, scratch);
   ma_dsrl(scratch, scratch, Imm32(JSVAL_TAG_SHIFT));

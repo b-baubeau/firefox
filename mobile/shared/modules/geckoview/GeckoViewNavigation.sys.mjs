@@ -167,7 +167,7 @@ export class GeckoViewNavigation extends GeckoViewModule {
       case "GeckoView:GotoHistoryIndex":
         this.browser.gotoIndex(aData.index);
         break;
-      case "GeckoView:LoadUri":
+      case "GeckoView:LoadUri": {
         const {
           uri,
           referrerUri,
@@ -175,6 +175,8 @@ export class GeckoViewNavigation extends GeckoViewModule {
           flags,
           headers,
           headerFilter,
+          originalInput,
+          textDirectiveUserActivation,
         } = aData;
 
         let navFlags = convertFlags(flags);
@@ -182,11 +184,11 @@ export class GeckoViewNavigation extends GeckoViewModule {
         // from Gecko, and instead we call it directly in the loadUri Java API.
         navFlags |= Ci.nsIWebNavigation.LOAD_FLAGS_BYPASS_LOAD_URI_DELEGATE;
 
-        let triggeringPrincipal, referrerInfo, csp;
+        let triggeringPrincipal, referrerInfo, policyContainer;
         if (referrerSessionId) {
           const referrerWindow = Services.ww.getWindowByName(referrerSessionId);
           triggeringPrincipal = referrerWindow.browser.contentPrincipal;
-          csp = referrerWindow.browser.csp;
+          policyContainer = referrerWindow.browser.policyContainer;
 
           const { contentPrincipal } = this.browser;
           const isNormal = contentPrincipal.privateBrowsingId == 0;
@@ -243,6 +245,15 @@ export class GeckoViewNavigation extends GeckoViewModule {
           }
         }
 
+        let schemelessInput = 0;
+        if (originalInput) {
+          schemelessInput =
+            !originalInput.toLowerCase().startsWith("http://") &&
+            uri.toLowerCase().startsWith("http://")
+              ? Ci.nsILoadInfo.SchemelessInputTypeSchemeless
+              : Ci.nsILoadInfo.SchemelessInputTypeSchemeful;
+        }
+
         // For any navigation here, we should have an appropriate triggeringPrincipal:
         //
         // 1) If we have a referring session, triggeringPrincipal is the contentPrincipal from the
@@ -258,15 +269,18 @@ export class GeckoViewNavigation extends GeckoViewModule {
         // with the specified URI and no policy set. If no referrerUri is present and we have no
         // referring session, the referrerInfo is null.
         //
-        // csp is only present if we have a referring document, null otherwise.
+        // policyContainer is only present if we have a referring document, null otherwise.
         this.browser.fixupAndLoadURIString(uri, {
           loadFlags: navFlags,
           referrerInfo,
           triggeringPrincipal,
           headers: additionalHeaders,
-          csp,
+          policyContainer,
+          textDirectiveUserActivation,
+          schemelessInput,
         });
         break;
+      }
       case "GeckoView:Reload":
         // At the moment, GeckoView only supports one reload, which uses
         // nsIWebNavigation.LOAD_FLAGS_NONE flag, and the telemetry doesn't
@@ -370,7 +384,8 @@ export class GeckoViewNavigation extends GeckoViewModule {
     aOpenWindowInfo,
     aWhere,
     aFlags,
-    aTriggeringPrincipal
+    aTriggeringPrincipal,
+    aPolicyContainer
   ) {
     debug`createContentWindow: uri=${aUri && aUri.spec}
                                 where=${aWhere} flags=${aFlags}`;
@@ -488,7 +503,7 @@ export class GeckoViewNavigation extends GeckoViewModule {
     where,
     flags,
     triggeringPrincipal,
-    csp,
+    policyContainer,
     referrerInfo = null,
     name = null,
   }) {
@@ -527,7 +542,7 @@ export class GeckoViewNavigation extends GeckoViewModule {
     // 3) We have a new session and a browser element, load the requested URI.
     browser.loadURI(uri, {
       triggeringPrincipal,
-      csp,
+      policyContainer,
       referrerInfo,
       hasValidUserGestureActivation:
         !!openWindowInfo?.hasValidUserGestureActivation,
@@ -538,14 +553,21 @@ export class GeckoViewNavigation extends GeckoViewModule {
   }
 
   // nsIBrowserDOMWindow.
-  openURI(aUri, aOpenWindowInfo, aWhere, aFlags, aTriggeringPrincipal, aCsp) {
+  openURI(
+    aUri,
+    aOpenWindowInfo,
+    aWhere,
+    aFlags,
+    aTriggeringPrincipal,
+    aPolicyContainer
+  ) {
     const browser = this.handleOpenUri({
       uri: aUri,
       openWindowInfo: aOpenWindowInfo,
       where: aWhere,
       flags: aFlags,
       triggeringPrincipal: aTriggeringPrincipal,
-      csp: aCsp,
+      policyContainer: aPolicyContainer,
     });
     return browser && browser.browsingContext;
   }
@@ -558,7 +580,7 @@ export class GeckoViewNavigation extends GeckoViewModule {
       where: aWhere,
       flags: aFlags,
       triggeringPrincipal: aParams.triggeringPrincipal,
-      csp: aParams.csp,
+      policyContainer: aParams.policyContainer,
       referrerInfo: aParams.referrerInfo,
       name: aName,
     });

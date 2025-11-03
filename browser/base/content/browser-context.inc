@@ -99,15 +99,15 @@
                 class="context-menu-open-link"
                 data-l10n-id="main-context-menu-open-link-new-private-window"
                 />
+      <menuitem id="context-previewlink"
+                data-l10n-id="main-context-menu-preview-link"
+                />
       <menuseparator id="context-sep-open"/>
       <menuitem id="context-bookmarklink"
                 data-l10n-id="main-context-menu-bookmark-link-2"
                 />
       <menuitem id="context-savelink"
                 data-l10n-id="main-context-menu-save-link"
-                />
-      <menuitem id="context-savelinktopocket"
-                data-l10n-id="main-context-menu-save-link-to-pocket"
                 />
       <menuitem id="context-copyemail"
                 data-l10n-id="main-context-menu-copy-email"
@@ -216,11 +216,9 @@
       <menuitem id="context-saveaudio"
                 data-l10n-id="main-context-menu-audio-save-as"
                 />
-#ifdef CONTEXT_COPY_IMAGE_CONTENTS
       <menuitem id="context-copyimage-contents"
                 data-l10n-id="main-context-menu-image-copy"
                 />
-#endif
       <menuitem id="context-copyimage"
                 data-l10n-id="main-context-menu-image-copy-link"
                 />
@@ -249,6 +247,9 @@
       <menuitem id="context-viewimagedesc"
                 data-l10n-id="main-context-menu-image-desc"
                 />
+      <menuitem id="context-visual-search"
+                hidden="true"
+                />
       <menuseparator id="context-sep-setbackground"/>
       <menuitem id="context-setDesktopBackground"
                 data-l10n-id="main-context-menu-image-set-image-as-background"
@@ -261,9 +262,6 @@
 #endif
       <menuitem id="context-savepage"
                 data-l10n-id="main-context-menu-page-save"
-                />
-      <menuitem id="context-pocket"
-                data-l10n-id="main-context-menu-save-to-pocket"
                 />
       <menu id="context-sendpagetodevice"
             class="sync-ui-item"
@@ -312,6 +310,8 @@
       <menuitem id="context-selectall"
                 data-l10n-id="text-action-select-all"
                 command="cmd_selectAll"/>
+      <menuitem id="context-pdfjs-comment-selection"
+                data-l10n-id="text-action-comment-selection"/>
       <menuitem id="context-pdfjs-highlight-selection"
                 data-l10n-id="text-action-highlight-selection"/>
       <menuitem id="context-reveal-password"
@@ -320,6 +320,16 @@
       <menuitem id="context-print-selection"
                 data-l10n-id="main-context-menu-print-selection-2"/>
       <menuseparator id="context-sep-selectall"/>
+      <menuitem id="context-copy-link-to-highlight"
+                data-l10n-id="text-action-copy-link-to-highlight"
+                />
+      <menuitem id="context-copy-clean-link-to-highlight"
+                data-l10n-id="text-action-copy-clean-link-to-highlight"
+                />
+      <menuitem id="context-remove-highlight"
+                data-l10n-id="text-action-remove-highlight"
+                />
+      <menuseparator id="context-sep-highlights"/>
 
       <menuitem id="context-pdfjs-undo"
                 data-l10n-id="text-action-undo"/>
@@ -343,6 +353,8 @@
       <menuseparator id="context-sep-screenshots"/>
       <menuitem id="context-keywordfield"
                 data-l10n-id="main-context-menu-keyword"/>
+      <menuitem id="context-add-engine"
+                data-l10n-id="main-context-menu-add-engine"/>
       <menuitem id="context-searchselect"/>
       <menuitem id="context-searchselect-private"/>
       <menuitem id="context-translate-selection"
@@ -376,11 +388,7 @@
           <menuitem id="context-printframe"
                     data-l10n-id="main-context-menu-frame-print"
                     />
-          <menuseparator/>
-          <menuitem id="context-take-frame-screenshot"
-                    data-l10n-id="main-context-menu-take-frame-screenshot"
-                    />
-          <menuseparator id="context-sep-frame-screenshot"/>
+          <menuseparator id="print-frame-sep"/>
           <menuitem id="context-viewframesource"
                     data-l10n-id="main-context-menu-frame-view-source"
                     />

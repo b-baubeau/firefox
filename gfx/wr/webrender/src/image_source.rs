@@ -24,6 +24,7 @@ pub fn resolve_image(
     resource_cache: &ResourceCache,
     gpu_cache: &mut GpuCache,
     deferred_resolves: &mut FrameVec<DeferredResolve>,
+    is_composited: bool,
 ) -> CacheItem {
     match resource_cache.get_image_properties(request.key) {
         Some(image_properties) => {
@@ -66,6 +67,7 @@ pub fn resolve_image(
                         image_properties,
                         address: gpu_cache.get_address(&cache_handle),
                         rendering: request.rendering,
+                        is_composited,
                     });
 
                     cache_item
@@ -93,5 +95,5 @@ pub fn resolve_cached_render_task(
     let rt_cache_entry = resource_cache
         .get_cached_render_task(&handle);
 
-    resource_cache.get_texture_cache_item(&rt_cache_entry.handle)
+    resource_cache.get_texture_cache_item(&rt_cache_entry.handle).unwrap()
 }

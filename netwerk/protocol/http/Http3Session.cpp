@@ -19,8 +19,8 @@
 #include "mozilla/RandomNum.h"
 #include "mozilla/RefPtr.h"
 #include "mozilla/ScopeExit.h"
-#include "mozilla/Telemetry.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NetwerkMetrics.h"
+#include "mozilla/glean/NetwerkProtocolHttpMetrics.h"
 #include "mozilla/net/DNS.h"
 #include "nsHttpHandler.h"
 #include "nsIHttpActivityObserver.h"
@@ -34,6 +34,8 @@
 #include "WebTransportCertificateVerifier.h"
 
 namespace mozilla::net {
+
+extern const nsCString& TRRProviderKey();
 
 const uint64_t HTTP3_APP_ERROR_NO_ERROR = 0x100;
 // const uint64_t HTTP3_APP_ERROR_GENERAL_PROTOCOL_ERROR = 0x101;
@@ -58,8 +60,8 @@ const uint32_t MAX_PTO_COUNTS = 16;
 
 const uint32_t TRANSPORT_ERROR_STATELESS_RESET = 20;
 
-NS_IMPL_ADDREF(Http3Session)
-NS_IMPL_RELEASE(Http3Session)
+NS_IMPL_ADDREF_INHERITED(Http3Session, nsAHttpConnection)
+NS_IMPL_RELEASE_INHERITED(Http3Session, nsAHttpConnection)
 NS_INTERFACE_MAP_BEGIN(Http3Session)
   NS_INTERFACE_MAP_ENTRY(nsAHttpConnection)
   NS_INTERFACE_MAP_ENTRY(nsISupportsWeakReference)
@@ -139,6 +141,11 @@ nsresult Http3Session::Init(const nsHttpConnectionInfo* aConnInfo,
 
   mUseNSPRForIO = StaticPrefs::network_http_http3_use_nspr_for_io();
 
+  uint32_t idleTimeout =
+      mConnInfo->GetIsTrrServiceChannel()
+          ? StaticPrefs::network_trr_idle_timeout_for_http3_conn()
+          : StaticPrefs::network_http_http3_idle_timeout();
+
   nsresult rv;
   if (mUseNSPRForIO) {
     rv = NeqoHttp3Conn::InitUseNSPRForIO(
@@ -149,8 +156,8 @@ nsresult Http3Session::Init(const nsHttpConnectionInfo* aConnInfo,
         StaticPrefs::network_http_http3_max_stream_data(),
         StaticPrefs::network_http_http3_version_negotiation_enabled(),
         mConnInfo->GetWebTransport(), gHttpHandler->Http3QlogDir(),
-        datagramSize, StaticPrefs::network_http_http3_max_accumlated_time_ms(),
-        aProviderFlags, getter_AddRefs(mHttp3Connection));
+        datagramSize, aProviderFlags, idleTimeout,
+        getter_AddRefs(mHttp3Connection));
   } else {
     rv = NeqoHttp3Conn::Init(
         mConnInfo->GetOrigin(), mConnInfo->GetNPNToken(), selfAddr, peerAddr,
@@ -160,8 +167,7 @@ nsresult Http3Session::Init(const nsHttpConnectionInfo* aConnInfo,
         StaticPrefs::network_http_http3_max_stream_data(),
         StaticPrefs::network_http_http3_version_negotiation_enabled(),
         mConnInfo->GetWebTransport(), gHttpHandler->Http3QlogDir(),
-        datagramSize, StaticPrefs::network_http_http3_max_accumlated_time_ms(),
-        aProviderFlags, socket->GetFileDescriptor(),
+        datagramSize, aProviderFlags, idleTimeout, socket->GetFileDescriptor(),
         getter_AddRefs(mHttp3Connection));
   }
   if (NS_FAILED(rv)) {
@@ -182,6 +188,32 @@ nsresult Http3Session::Init(const nsHttpConnectionInfo* aConnInfo,
         gHttpHandler->ConnMgr()->GetServerCertHashes(mConnInfo);
     return servCertHashes && !servCertHashes->IsEmpty();
   };
+
+  // See https://github.com/mozilla/neqo/issues/2442.
+  // We need to set ECH first before set resumption token.
+  auto config = mConnInfo->GetEchConfig();
+  if (config.IsEmpty()) {
+    if (StaticPrefs::security_tls_ech_grease_http3() && config.IsEmpty()) {
+      if ((RandomUint64().valueOr(0) % 100) >=
+          100 - StaticPrefs::security_tls_ech_grease_probability()) {
+        // Setting an empty config enables GREASE mode.
+        mSocketControl->SetEchConfig(config);
+        mEchExtensionStatus = EchExtensionStatus::kGREASE;
+      }
+    }
+  } else if (nsHttpHandler::EchConfigEnabled(true) && !config.IsEmpty()) {
+    mSocketControl->SetEchConfig(config);
+    mEchExtensionStatus = EchExtensionStatus::kReal;
+    HttpConnectionActivity activity(
+        mConnInfo->HashKey(), mConnInfo->GetOrigin(), mConnInfo->OriginPort(),
+        mConnInfo->EndToEndSSL(), !mConnInfo->GetEchConfig().IsEmpty(),
+        mConnInfo->IsHttp3());
+    gHttpHandler->ObserveHttpActivityWithArgs(
+        activity, NS_ACTIVITY_TYPE_HTTP_CONNECTION,
+        NS_HTTP_ACTIVITY_SUBTYPE_ECH_SET, PR_Now(), 0, ""_ns);
+  } else {
+    mEchExtensionStatus = EchExtensionStatus::kNotPresent;
+  }
 
   // In WebTransport, when servCertHashes is specified, it indicates that the
   // connection to the WebTransport server should authenticate using the
@@ -219,30 +251,6 @@ nsresult Http3Session::Init(const nsHttpConnectionInfo* aConnInfo,
   }
 #endif
 
-  auto config = mConnInfo->GetEchConfig();
-  if (config.IsEmpty()) {
-    if (StaticPrefs::security_tls_ech_grease_http3() && config.IsEmpty()) {
-      if ((RandomUint64().valueOr(0) % 100) >=
-          100 - StaticPrefs::security_tls_ech_grease_probability()) {
-        // Setting an empty config enables GREASE mode.
-        mSocketControl->SetEchConfig(config);
-        mEchExtensionStatus = EchExtensionStatus::kGREASE;
-      }
-    }
-  } else if (gHttpHandler->EchConfigEnabled(true) && !config.IsEmpty()) {
-    mSocketControl->SetEchConfig(config);
-    mEchExtensionStatus = EchExtensionStatus::kReal;
-    HttpConnectionActivity activity(
-        mConnInfo->HashKey(), mConnInfo->GetOrigin(), mConnInfo->OriginPort(),
-        mConnInfo->EndToEndSSL(), !mConnInfo->GetEchConfig().IsEmpty(),
-        mConnInfo->IsHttp3());
-    gHttpHandler->ObserveHttpActivityWithArgs(
-        activity, NS_ACTIVITY_TYPE_HTTP_CONNECTION,
-        NS_HTTP_ACTIVITY_SUBTYPE_ECH_SET, PR_Now(), 0, ""_ns);
-  } else {
-    mEchExtensionStatus = EchExtensionStatus::kNotPresent;
-  }
-
   // After this line, Http3Session and HttpConnectionUDP become a cycle. We put
   // this line in the end of Http3Session::Init to make sure Http3Session can be
   // released when Http3Session::Init early returned.
@@ -275,6 +283,7 @@ void Http3Session::Shutdown() {
     mTimer->Cancel();
   }
   mTimer = nullptr;
+  mTimerCallback = nullptr;
 
   bool isEchRetry = mError == mozilla::psm::GetXPCOMFromNSSError(
                                   SSL_ERROR_ECH_RETRY_WITH_ECH);
@@ -377,26 +386,22 @@ Http3Session::~Http3Session() {
 #ifndef ANDROID
   EchOutcomeTelemetry();
 #endif
-  Telemetry::Accumulate(Telemetry::HTTP3_REQUEST_PER_CONN, mTransactionCount);
-  Telemetry::Accumulate(Telemetry::HTTP3_BLOCKED_BY_STREAM_LIMIT_PER_CONN,
-                        mBlockedByStreamLimitCount);
-  Telemetry::Accumulate(Telemetry::HTTP3_TRANS_BLOCKED_BY_STREAM_LIMIT_PER_CONN,
-                        mTransactionsBlockedByStreamLimitCount);
+  glean::http3::request_per_conn.AccumulateSingleSample(mTransactionCount);
+  glean::http3::blocked_by_stream_limit_per_conn.AccumulateSingleSample(
+      mBlockedByStreamLimitCount);
+  glean::http3::trans_blocked_by_stream_limit_per_conn.AccumulateSingleSample(
+      mTransactionsBlockedByStreamLimitCount);
 
-  Telemetry::Accumulate(
-      Telemetry::HTTP3_TRANS_SENDING_BLOCKED_BY_FLOW_CONTROL_PER_CONN,
-      mTransactionsSenderBlockedByFlowControlCount);
+  glean::http3::trans_sending_blocked_by_flow_control_per_conn
+      .AccumulateSingleSample(mTransactionsSenderBlockedByFlowControlCount);
+
+  if (mTrrStreams) {
+    mozilla::glean::networking::trr_request_count_per_conn
+        .Get(nsPrintfCString("%s_h3", mConnInfo->Origin()))
+        .Add(static_cast<int32_t>(mTrrStreams));
+  }
 
   Shutdown();
-
-  // We only record the average interval for performance reason.
-  if (mTotelReadInterval) {
-    nsAutoCString key(mServer.EqualsLiteral("cloudflare") ? "cloudflare"_ns
-                                                          : "others"_ns);
-    glean::network::http3_avg_read_interval.Get(key).AccumulateRawDuration(
-        TimeDuration::FromMilliseconds(
-            static_cast<double>(mTotelReadInterval / mTotelReadIntervalCount)));
-  }
 }
 
 // This function may return a socket error.
@@ -412,15 +417,6 @@ nsresult Http3Session::ProcessInput(nsIUDPSocket* socket) {
   LOG(("Http3Session::ProcessInput writer=%p [this=%p state=%d]",
        mUdpConn.get(), this, mState));
 
-  PRIntervalTime now = PR_IntervalNow();
-  if (!mLastReadTime) {
-    mLastReadTime = now;
-  } else {
-    mTotelReadInterval +=
-        PR_IntervalToMilliseconds(PR_IntervalNow() - mLastReadTime);
-    mTotelReadIntervalCount++;
-    mLastReadTime = now;
-  }
   if (mUseNSPRForIO) {
     while (true) {
       nsTArray<uint8_t> data;
@@ -613,7 +609,6 @@ nsresult Http3Session::ProcessEvents() {
         if (!mAuthenticationStarted) {
           mAuthenticationStarted = true;
           LOG(("Http3Session::ProcessEvents - AuthenticationNeeded called"));
-          OnTransportStatus(nullptr, NS_NET_STATUS_TLS_HANDSHAKE_STARTING, 0);
           CallCertVerification(Nothing());
         }
         break;
@@ -655,8 +650,6 @@ nsresult Http3Session::ProcessEvents() {
         }
 
         OnTransportStatus(nullptr, NS_NET_STATUS_CONNECTED_TO, 0);
-        // Also send the NS_NET_STATUS_TLS_HANDSHAKE_ENDED event.
-        OnTransportStatus(nullptr, NS_NET_STATUS_TLS_HANDSHAKE_ENDED, 0);
 
         ReportHttp3Connection();
         // Maybe call ResumeSend:
@@ -1003,8 +996,11 @@ nsresult Http3Session::ProcessOutput(nsIUDPSocket* socket) {
         Http3Session* self = (Http3Session*)aContext;
         self->SetupTimer(timeout);
       });
-  // Note: WOULD_BLOCK is handled in neqo_glue.
-  if (NS_FAILED(rv.result)) {
+  if (rv.result == NS_BASE_STREAM_WOULD_BLOCK) {
+    // The OS buffer was full. Tell the UDP socket to poll for
+    // write-availability.
+    socket->EnableWritePoll();
+  } else if (NS_FAILED(rv.result)) {
     mSocketError = rv.result;
     // If there was an error return from here. We do not need to set a timer,
     // because we will close the connection.
@@ -1025,13 +1021,19 @@ nsresult Http3Session::ProcessOutput(nsIUDPSocket* socket) {
 // properly and close the connection.
 nsresult Http3Session::ProcessOutputAndEvents(nsIUDPSocket* socket) {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
-  // ProcessOutput could fire another timer. Need to unset the flag before that.
-  mTimerActive = false;
 
   MOZ_ASSERT(mTimerShouldTrigger);
 
-  Telemetry::AccumulateTimeDelta(Telemetry::HTTP3_TIMER_DELAYED,
-                                 mTimerShouldTrigger, TimeStamp::Now());
+  if (Telemetry::CanRecordPrereleaseData()) {
+    auto now = TimeStamp::Now();
+    if (mTimerShouldTrigger > now) {
+      // See bug 1935459
+      glean::http3::timer_delayed.AccumulateRawDuration(0);
+    } else {
+      glean::http3::timer_delayed.AccumulateRawDuration(now -
+                                                        mTimerShouldTrigger);
+    }
+  }
 
   mTimerShouldTrigger = TimeStamp();
 
@@ -1039,6 +1041,25 @@ nsresult Http3Session::ProcessOutputAndEvents(nsIUDPSocket* socket) {
   if (NS_FAILED(rv)) {
     return rv;
   }
+  return NS_OK;
+}
+
+NS_IMPL_ISUPPORTS(Http3Session::OnQuicTimeout, nsITimerCallback, nsINamed)
+
+Http3Session::OnQuicTimeout::OnQuicTimeout(HttpConnectionUDP* aConnection)
+    : mConnection(aConnection) {
+  MOZ_ASSERT(mConnection);
+}
+
+NS_IMETHODIMP
+Http3Session::OnQuicTimeout::Notify(nsITimer* timer) {
+  mConnection->OnQuicTimeoutExpired();
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+Http3Session::OnQuicTimeout::GetName(nsACString& aName) {
+  aName.AssignLiteral("net::HttpConnectionUDP::OnQuicTimeout");
   return NS_OK;
 }
 
@@ -1057,27 +1078,21 @@ void Http3Session::SetupTimer(uint64_t aTimeout) {
   mTimerShouldTrigger =
       TimeStamp::Now() + TimeDuration::FromMilliseconds(aTimeout);
 
-  if (mTimerActive && mTimer) {
-    LOG(
-        ("  -- Previous timer has not fired. Update the delay instead of "
-         "re-initializing the timer"));
-    mTimer->SetDelay(aTimeout);
-    return;
+  if (!mTimerCallback) {
+    // We can keep the same callback object for all our lifetime.
+    mTimerCallback = MakeRefPtr<OnQuicTimeout>(mUdpConn);
   }
 
-  nsresult rv = NS_NewTimerWithCallback(
-      getter_AddRefs(mTimer),
-      [conn = RefPtr{mUdpConn}](nsITimer*) { conn->OnQuicTimeoutExpired(); },
-      aTimeout, nsITimer::TYPE_ONE_SHOT,
-      "net::HttpConnectionUDP::OnQuicTimeout");
-
-  mTimerActive = true;
-
-  if (NS_FAILED(rv)) {
-    NS_DispatchToCurrentThread(
-        NewRunnableMethod("net::HttpConnectionUDP::OnQuicTimeoutExpired",
-                          mUdpConn, &HttpConnectionUDP::OnQuicTimeoutExpired));
+  if (!mTimer) {
+    // This can only fail on OOM and we'd crash.
+    mTimer = NS_NewTimer();
   }
+
+  DebugOnly<nsresult> rv = mTimer->InitWithCallback(mTimerCallback, aTimeout,
+                                                    nsITimer::TYPE_ONE_SHOT);
+  // There is no meaningful error handling we can do here. But an error here
+  // should only be possible if the timer thread did already shut down.
+  MOZ_ASSERT(NS_SUCCEEDED(rv));
 }
 
 bool Http3Session::AddStream(nsAHttpTransaction* aHttpTransaction,
@@ -1517,9 +1532,7 @@ void Http3Session::OnTransportStatus(nsITransport* aTransport, nsresult aStatus,
     case NS_NET_STATUS_RESOLVING_HOST:
     case NS_NET_STATUS_RESOLVED_HOST:
     case NS_NET_STATUS_CONNECTING_TO:
-    case NS_NET_STATUS_CONNECTED_TO:
-    case NS_NET_STATUS_TLS_HANDSHAKE_STARTING:
-    case NS_NET_STATUS_TLS_HANDSHAKE_ENDED: {
+    case NS_NET_STATUS_CONNECTED_TO: {
       if (!mFirstHttpTransaction) {
         // if we still do not have a HttpTransaction store timings info in
         // a HttpConnection.
@@ -1736,8 +1749,8 @@ void Http3Session::Close(nsresult aReason) {
     mError = aReason;
     // If necko closes connection, this will map to the "closing" key and the
     // value HTTP3_TELEMETRY_APP_NECKO.
-    Telemetry::Accumulate(Telemetry::HTTP3_CONNECTION_CLOSE_CODE_3,
-                          "app_closing"_ns, HTTP3_TELEMETRY_APP_NECKO);
+    glean::http3::connection_close_code.Get("app_closing"_ns)
+        .AccumulateSingleSample(HTTP3_TELEMETRY_APP_NECKO);
     CloseInternal(true);
   }
 
@@ -1750,6 +1763,7 @@ void Http3Session::Close(nsresult aReason) {
       mTimer->Cancel();
     }
     mTimer = nullptr;
+    mTimerCallback = nullptr;
     mConnection = nullptr;
     mUdpConn = nullptr;
     mState = CLOSED;
@@ -1904,6 +1918,13 @@ void Http3Session::CloseStream(Http3StreamBase* aStream, nsresult aResult) {
                                   HTTP3_APP_ERROR_REQUEST_CANCELLED);
   }
 
+  if ((NS_SUCCEEDED(aResult) || NS_BASE_STREAM_CLOSED == aResult) &&
+      mConnInfo->GetIsTrrServiceChannel()) {
+    // save time of last successful response
+    mLastTRRResponseTime = TimeStamp::Now();
+    mTrrStreams++;
+  }
+
   aStream->Close(aResult);
   CloseStreamInternal(aStream, aResult);
 }
@@ -1995,7 +2016,7 @@ nsresult Http3Session::TakeTransport(nsISocketTransport**,
   return NS_ERROR_UNEXPECTED;
 }
 
-Http3WebTransportSession* Http3Session::GetWebTransportSession(
+WebTransportSessionBase* Http3Session::GetWebTransportSession(
     nsAHttpTransaction* aTransaction) {
   RefPtr<Http3StreamBase> stream = mStreamTransactionHash.Get(aTransaction);
 
@@ -2251,7 +2272,7 @@ void Http3Session::CallCertVerification(Maybe<nsCString> aEchPublicName) {
         return;
       }
       // ok, we succeded
-      Authenticated(0);
+      Authenticated(0, true);
       return;
     }
   }
@@ -2289,7 +2310,8 @@ void Http3Session::CallCertVerification(Maybe<nsCString> aEchPublicName) {
   }
 }
 
-void Http3Session::Authenticated(int32_t aError) {
+void Http3Session::Authenticated(int32_t aError,
+                                 bool aServCertHashesSucceeded) {
   LOG(("Http3Session::Authenticated error=0x%" PRIx32 " [this=%p].", aError,
        this));
   if ((mState == INITIALIZING) || (mState == ZERORTT)) {
@@ -2306,9 +2328,12 @@ void Http3Session::Authenticated(int32_t aError) {
               ? StaticPrefs::
                     network_http_http3_has_third_party_roots_found_in_automation()
               : !mSocketControl->IsBuiltCertChainRootBuiltInRoot();
-      LOG(("Http3Session::Authenticated [this=%p, hasThirdPartyRoots=%d]", this,
-           hasThirdPartyRoots));
-      if (hasThirdPartyRoots) {
+      LOG(
+          ("Http3Session::Authenticated [this=%p, hasThirdPartyRoots=%d, "
+           "servCertHashesSucceeded=%d]",
+           this, hasThirdPartyRoots, aServCertHashesSucceeded));
+      // If serverCertificateHashes is used a thirdPartyRoot is legal
+      if (hasThirdPartyRoots && !aServCertHashesSucceeded) {
         if (mFirstHttpTransaction) {
           mFirstHttpTransaction->DisableHttp3(false);
         }
@@ -2476,40 +2501,58 @@ void Http3Session::CloseConnectionTelemetry(CloseError& aError, bool aClosing) {
 
   key.Append(aClosing ? "_closing"_ns : "_closed"_ns);
 
-  Telemetry::Accumulate(Telemetry::HTTP3_CONNECTION_CLOSE_CODE_3, key, value);
+  glean::http3::connection_close_code.Get(key).AccumulateSingleSample(value);
 
   Http3Stats stats{};
   mHttp3Connection->GetStats(&stats);
 
   if (stats.packets_tx > 0) {
     unsigned long loss = (stats.lost * 10000) / stats.packets_tx;
-    Telemetry::Accumulate(Telemetry::HTTP3_LOSS_RATIO, loss);
+    glean::http3::loss_ratio.AccumulateSingleSample(loss);
 
-    Telemetry::Accumulate(Telemetry::HTTP3_LATE_ACK, "ack"_ns, stats.late_ack);
-    Telemetry::Accumulate(Telemetry::HTTP3_LATE_ACK, "pto"_ns, stats.pto_ack);
+    glean::http3::late_ack.EnumGet(glean::http3::LateAckLabel::eAck)
+        .AccumulateSingleSample(stats.late_ack);
+    glean::http3::late_ack.EnumGet(glean::http3::LateAckLabel::ePto)
+        .AccumulateSingleSample(stats.pto_ack);
 
     unsigned long late_ack_ratio = (stats.late_ack * 10000) / stats.packets_tx;
     unsigned long pto_ack_ratio = (stats.pto_ack * 10000) / stats.packets_tx;
-    Telemetry::Accumulate(Telemetry::HTTP3_LATE_ACK_RATIO, "ack"_ns,
-                          late_ack_ratio);
-    Telemetry::Accumulate(Telemetry::HTTP3_LATE_ACK_RATIO, "pto"_ns,
-                          pto_ack_ratio);
+    glean::http3::late_ack_ratio.EnumGet(glean::http3::LateAckRatioLabel::eAck)
+        .AccumulateSingleSample(late_ack_ratio);
+    glean::http3::late_ack_ratio.EnumGet(glean::http3::LateAckRatioLabel::ePto)
+        .AccumulateSingleSample(pto_ack_ratio);
 
     for (uint32_t i = 0; i < MAX_PTO_COUNTS; i++) {
       nsAutoCString key;
       key.AppendInt(i);
-      Telemetry::Accumulate(Telemetry::HTTP3_COUNTS_PTO, key,
-                            stats.pto_counts[i]);
+      glean::http3::counts_pto.Get(key).AccumulateSingleSample(
+          stats.pto_counts[i]);
     }
 
-    Telemetry::Accumulate(Telemetry::HTTP3_DROP_DGRAMS, stats.dropped_rx);
-    Telemetry::Accumulate(Telemetry::HTTP3_SAVED_DGRAMS, stats.saved_datagrams);
+    glean::http3::drop_dgrams.AccumulateSingleSample(stats.dropped_rx);
+    glean::http3::saved_dgrams.AccumulateSingleSample(stats.saved_datagrams);
   }
 
-  Telemetry::Accumulate(Telemetry::HTTP3_RECEIVED_SENT_DGRAMS, "received"_ns,
-                        stats.packets_rx);
-  Telemetry::Accumulate(Telemetry::HTTP3_RECEIVED_SENT_DGRAMS, "sent"_ns,
-                        stats.packets_tx);
+  glean::http3::received_sent_dgrams
+      .EnumGet(glean::http3::ReceivedSentDgramsLabel::eReceived)
+      .AccumulateSingleSample(stats.packets_rx);
+  glean::http3::received_sent_dgrams
+      .EnumGet(glean::http3::ReceivedSentDgramsLabel::eSent)
+      .AccumulateSingleSample(stats.packets_tx);
+
+  if (aClosing) {
+    RefPtr<nsHttpConnectionInfo> ci;
+    GetConnectionInfo(getter_AddRefs(ci));
+    if (ci && ci->GetIsTrrServiceChannel() && !mLastTRRResponseTime.IsNull() &&
+        (mGoawayReceived ||
+         (aError.tag == CloseError::Tag::PeerAppError &&
+          aError.peer_app_error._0 == HTTP3_APP_ERROR_NO_ERROR))) {
+      // Record telemetry keyed by TRR provider.
+      glean::network::trr_idle_close_time_h3.Get(TRRProviderKey())
+          .AccumulateRawDuration(TimeStamp::Now() - mLastTRRResponseTime);
+      mLastTRRResponseTime = TimeStamp();
+    }
+  }
 }
 
 void Http3Session::Finish0Rtt(bool aRestart) {
@@ -2550,21 +2593,21 @@ void Http3Session::ReportHttp3Connection() {
 void Http3Session::EchOutcomeTelemetry() {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
 
-  nsAutoCString key;
+  glean::http3::EchOutcomeLabel label;
   switch (mEchExtensionStatus) {
     case EchExtensionStatus::kNotPresent:
-      key = "NONE";
+      label = glean::http3::EchOutcomeLabel::eNone;
       break;
     case EchExtensionStatus::kGREASE:
-      key = "GREASE";
+      label = glean::http3::EchOutcomeLabel::eGrease;
       break;
     case EchExtensionStatus::kReal:
-      key = "REAL";
+      label = glean::http3::EchOutcomeLabel::eReal;
       break;
   }
 
-  Telemetry::Accumulate(Telemetry::HTTP3_ECH_OUTCOME, key,
-                        mHandshakeSucceeded ? 0 : 1);
+  glean::http3::ech_outcome.EnumGet(label).AccumulateSingleSample(
+      mHandshakeSucceeded ? 0 : 1);
 }
 
 void Http3Session::ZeroRttTelemetry(ZeroRttOutcome aOutcome) {
@@ -2677,6 +2720,16 @@ void Http3Session::SetSendOrder(Http3StreamBase* aStream,
     MOZ_ASSERT(NS_SUCCEEDED(rv));
     Unused << rv;
   }
+}
+
+Http3Stats Http3Session::GetStats() {
+  if (!mHttp3Connection) {
+    return Http3Stats();
+  }
+
+  Http3Stats stats{};
+  mHttp3Connection->GetStats(&stats);
+  return stats;
 }
 
 }  // namespace mozilla::net

@@ -10,11 +10,11 @@
 use crate::applicable_declarations::ApplicableDeclarationBlock;
 use crate::context::SharedStyleContext;
 #[cfg(feature = "gecko")]
-use crate::context::{PostAnimationTasks, UpdateAnimationsTasks};
+use crate::context::UpdateAnimationsTasks;
 use crate::data::ElementData;
 use crate::media_queries::Device;
 use crate::properties::{AnimationDeclarations, ComputedValues, PropertyDeclarationBlock};
-use crate::selector_parser::{AttrValue, Lang, PseudoElement, SelectorImpl};
+use crate::selector_parser::{AttrValue, Lang, PseudoElement, RestyleDamage, SelectorImpl};
 use crate::shared_lock::{Locked, SharedRwLock};
 use crate::stylesheets::scope_rule::ImplicitScopeRoot;
 use crate::stylist::CascadeData;
@@ -396,9 +396,6 @@ pub trait TElement:
     /// syntax.
     type TraversalChildrenIterator: Iterator<Item = Self::ConcreteNode>;
 
-    /// Convert an opaque element back into the element.
-    fn unopaque(opaque: OpaqueElement) -> Self;
-
     /// Get this element as a node.
     fn as_node(&self) -> Self::ConcreteNode;
 
@@ -435,21 +432,6 @@ pub trait TElement:
     /// closest non-NAC ancestor.
     fn inheritance_parent(&self) -> Option<Self> {
         self.parent_element()
-    }
-
-    /// The ::before pseudo-element of this element, if it exists.
-    fn before_pseudo_element(&self) -> Option<Self> {
-        None
-    }
-
-    /// The ::after pseudo-element of this element, if it exists.
-    fn after_pseudo_element(&self) -> Option<Self> {
-        None
-    }
-
-    /// The ::marker pseudo-element of this element, if it exists.
-    fn marker_pseudo_element(&self) -> Option<Self> {
-        None
     }
 
     /// Execute `f` for each anonymous content child (apart from ::before and
@@ -672,8 +654,6 @@ pub trait TElement:
     ///
     /// Note that we still need to compute the pseudo-elements before-hand,
     /// given otherwise we don't know if we need to create an element or not.
-    ///
-    /// Servo doesn't have to deal with this.
     fn implemented_pseudo_element(&self) -> Option<PseudoElement> {
         None
     }
@@ -724,10 +704,6 @@ pub trait TElement:
         tasks: UpdateAnimationsTasks,
     );
 
-    /// Creates a task to process post animation on a given element.
-    #[cfg(feature = "gecko")]
-    fn process_post_animation(&self, tasks: PostAnimationTasks);
-
     /// Returns true if the element has relevant animations. Relevant
     /// animations are those animations that are affecting the element's style
     /// or are scheduled to do so in the future.
@@ -773,12 +749,13 @@ pub trait TElement:
     /// element-backed pseudo-element, in which case we return the originating
     /// element.
     fn rule_hash_target(&self) -> Self {
-        if self.is_pseudo_element() {
-            self.pseudo_element_originating_element()
+        let mut cur = *self;
+        while cur.is_pseudo_element() {
+            cur = cur
+                .pseudo_element_originating_element()
                 .expect("Trying to collect rules for a detached pseudo-element")
-        } else {
-            *self
         }
+        cur
     }
 
     /// Executes the callback for each applicable style rule data which isn't
@@ -896,6 +873,15 @@ pub trait TElement:
     ) where
         V: Push<ApplicableDeclarationBlock>;
 
+    /// Generate the proper applicable declarations due to view transition dynamic rules, and
+    /// insert them into `rules`.
+    /// https://drafts.csswg.org/css-view-transitions-1/#document-dynamic-view-transition-style-sheet
+    fn synthesize_view_transition_dynamic_rules<V>(&self, _rules: &mut V)
+    where
+        V: Push<ApplicableDeclarationBlock>,
+    {
+    }
+
     /// Returns element's local name.
     fn local_name(&self) -> &<SelectorImpl as selectors::parser::SelectorImpl>::BorrowedLocalName;
 
@@ -916,6 +902,19 @@ pub trait TElement:
 
     /// Returns the search direction for relative selector invalidation, if it is on the search path.
     fn relative_selector_search_direction(&self) -> ElementSelectorFlags;
+
+    /// Returns the implicit scope root for given sheet index and host.
+    fn implicit_scope_for_sheet_in_shadow_root(
+        _opaque_host: OpaqueElement,
+        _sheet_index: usize,
+    ) -> Option<ImplicitScopeRoot> {
+        None
+    }
+
+    /// Compute the damage incurred by the change from the `_old` to `_new`.
+    fn compute_layout_damage(_old: &ComputedValues, _new: &ComputedValues) -> RestyleDamage {
+        Default::default()
+    }
 }
 
 /// TNode and TElement aren't Send because we want to be careful and explicit

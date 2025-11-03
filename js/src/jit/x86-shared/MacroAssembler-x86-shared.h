@@ -410,7 +410,7 @@ class MacroAssemblerX86Shared : public Assembler {
   void convertFloat16ToFloat32(FloatRegister src, FloatRegister dest) {
     // Zero extend word to quadword. This ensures all high words in the result
     // are zeroed after vcvtph2ps.
-    vpmovzxwq(Operand(dest), dest);
+    vpmovzxwq(Operand(src), dest);
 
     // Convert Float16 to Float32.
     vcvtph2ps(dest, dest);
@@ -932,9 +932,11 @@ class MacroAssemblerX86Shared : public Assembler {
     } else if constexpr (std::is_base_of_v<ValueOperand, T>) {
       return src.aliases(dest);
     } else {
+      // Immediates don't contain any registers that might alias `dest`.
       static_assert(
           std::is_base_of_v<Imm32, T> || std::is_base_of_v<Imm64, T> ||
-              std::is_base_of_v<ImmPtr, T> || std::is_base_of_v<ImmWord, T>,
+              std::is_base_of_v<ImmPtr, T> || std::is_base_of_v<ImmGCPtr, T> ||
+              std::is_base_of_v<ImmWord, T>,
           "unhandled operand");
       return false;
     }

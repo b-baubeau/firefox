@@ -1,3 +1,7 @@
+const { TabGroupTestUtils } = ChromeUtils.importESModule(
+  "resource://testing-common/TabGroupTestUtils.sys.mjs"
+);
+
 function promiseTabLoadEvent(tab, url) {
   info("Wait tab event: load");
 
@@ -66,7 +70,7 @@ async function addTabTo(
   params.skipAnimation = true;
   const tab = BrowserTestUtils.addTab(targetBrowser, url, params);
   const browser = targetBrowser.getBrowserForTab(tab);
-  await BrowserTestUtils.browserLoaded(browser);
+  await BrowserTestUtils.browserLoaded(browser, { wantLoad: url });
   return tab;
 }
 
@@ -282,7 +286,7 @@ async function test_mute_tab(tab, icon, expectMuted) {
 async function dragAndDrop(
   tab1,
   tab2,
-  copy,
+  copy = false,
   destWindow = window,
   afterTab = true,
   origWindow = window
@@ -292,7 +296,7 @@ async function dragAndDrop(
     ctrlKey: copy,
     altKey: copy,
     clientX: rect.left + rect.width / 2 + (afterTab ? 1 : -1),
-    clientY: rect.top + rect.height / 2,
+    clientY: rect.top + rect.height / 2 + (afterTab ? 1 : -1),
   };
 
   if (destWindow != origWindow) {
@@ -301,7 +305,7 @@ async function dragAndDrop(
     origWindow.moveTo(rect.left, rect.top + rect.height * 3);
   }
 
-  let originalTPos = tab1._tPos;
+  let originalIndex = tab1.elementIndex;
   EventUtils.synthesizeDrop(
     tab1,
     tab2,
@@ -315,7 +319,7 @@ async function dragAndDrop(
   EventUtils.synthesizeMouseAtCenter(tab2, { type: "mouseup" }, destWindow);
   if (!copy && destWindow == origWindow) {
     await BrowserTestUtils.waitForCondition(() => {
-      return tab1._tPos != originalTPos;
+      return tab1.elementIndex != originalIndex;
     }, "Waiting for tab position to be updated");
   } else if (destWindow != origWindow) {
     await BrowserTestUtils.waitForCondition(
@@ -323,6 +327,50 @@ async function dragAndDrop(
       "Waiting for tab closing"
     );
   }
+}
+
+// The dragAndDrop function is specific to tabs.
+// This function allows us to customize the drop destination to interaction cue,
+// promo card, other containers, or tabs themselves. It also provides an option
+// to wait for a condition between initial drag and final drop.
+/**
+ * @param {Element} src
+ * @param {Element} dest
+ * @param {Promise<void>} [dragCond]
+ * @param {Promise<void>} [dropCond]
+ * @param {object} [dragEvent={}]
+ */
+async function customDragAndDrop(
+  src,
+  dest,
+  dragCond = null,
+  dropCond = null,
+  dragEvent = {}
+) {
+  EventUtils.startDragSession(window, "move");
+
+  info("Start drag");
+  let [result, dataTransfer] = EventUtils.synthesizeDragOver(
+    src,
+    // In some cases, the dest is hidden and we use coords instead.
+    // Default to src in this scenario.
+    BrowserTestUtils.isHidden(dest) && dragEvent?.clientX && dragEvent?.clientY
+      ? src
+      : dest,
+    null,
+    "move",
+    window,
+    window,
+    dragEvent
+  );
+  await dragCond;
+
+  info("Start drop");
+  EventUtils.synthesizeDropAfterDragOver(result, dataTransfer, dest);
+  let srcWindowUtils = EventUtils._getDOMWindowUtils(window);
+  const srcDragSession = srcWindowUtils.dragSession;
+  srcDragSession.endDragSession(true, EventUtils._parseModifiers(dragEvent));
+  await dropCond;
 }
 
 function getUrl(tab) {
@@ -593,11 +641,38 @@ function loadTestSubscript(filePath) {
  * @returns {Promise<void>}
  */
 async function removeTabGroup(group) {
-  if (!group.parentNode) {
-    ok(false, "group was already removed");
-    return;
-  }
-  let removePromise = BrowserTestUtils.waitForEvent(group, "TabGroupRemoved");
-  group.ownerGlobal.gBrowser.removeTabGroup(group, { animate: false });
-  await removePromise;
+  return TabGroupTestUtils.removeTabGroup(group);
+}
+
+/**
+ * @param {Node} triggerNode
+ * @param {string} contextMenuId
+ * @returns {Promise<XULMenuElement|XULPopupElement>}
+ */
+async function getContextMenu(triggerNode, contextMenuId) {
+  let win = triggerNode.ownerGlobal;
+  triggerNode.scrollIntoView({ behavior: "instant" });
+  const contextMenu = win.document.getElementById(contextMenuId);
+  const contextMenuShown = BrowserTestUtils.waitForPopupEvent(
+    contextMenu,
+    "shown"
+  );
+
+  EventUtils.synthesizeMouseAtCenter(
+    triggerNode,
+    { type: "contextmenu", button: 2 },
+    win
+  );
+  await contextMenuShown;
+  return contextMenu;
+}
+
+/**
+ * @param {XULMenuElement|XULPopupElement} contextMenu
+ * @returns {Promise<void>}
+ */
+async function closeContextMenu(contextMenu) {
+  let menuHidden = BrowserTestUtils.waitForPopupEvent(contextMenu, "hidden");
+  contextMenu.hidePopup();
+  await menuHidden;
 }

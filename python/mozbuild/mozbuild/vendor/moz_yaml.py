@@ -85,9 +85,9 @@ def load_moz_yaml(filename, verify=True, require_license_file=True):
 
     # Load and parse YAML.
     try:
-        with open(filename, "r") as f:
+        with open(filename) as f:
             manifest = yaml.load(f, Loader=yaml.BaseLoader)
-    except IOError as e:
+    except OSError as e:
         if e.errno == errno.ENOENT:
             raise MozYamlVerifyError(filename, "Failed to find manifest: %s" % filename)
         raise
@@ -215,6 +215,7 @@ def _schema_1():
                                     "run-script",
                                     "run-command",
                                     "delete-path",
+                                    "vcs-add-remove-files",
                                 ],
                                 msg="Invalid action specified in update-actions",
                             ),
@@ -288,7 +289,6 @@ def _schema_1_additional(filename, manifest, require_license_file=True):
         and manifest["vendoring"].get("flavor", "regular") != "regular"
     ):
         for i in [
-            "skip-vendoring-steps",
             "keep",
             "exclude",
             "include",
@@ -299,6 +299,7 @@ def _schema_1_additional(filename, manifest, require_license_file=True):
 
         if manifest["vendoring"].get("flavor", "regular") == "rust":
             for i in [
+                "skip-vendoring-steps",
                 "update-actions",
             ]:
                 if i in manifest["vendoring"]:
@@ -378,6 +379,19 @@ def _schema_1_additional(filename, manifest, require_license_file=True):
                 raise ValueError(
                     "individual-files-default-destination must be used with individual-files-list"
                 )
+            misplaced = []
+            previous = None
+            for current in manifest["vendoring"]["individual-files-list"]:
+                if previous is not None and not (previous.lower() <= current.lower()):
+                    misplaced.append(current)
+                else:
+                    previous = current
+            if len(misplaced) > 0:
+                raise ValueError(
+                    "individual-files-list must be sorted, the following files are misplaced: {}".format(
+                        ", ".join(misplaced)
+                    )
+                )
 
     if "updatebot" in manifest:
         # If there are Updatebot tasks, then certain fields must be present and
@@ -396,7 +410,7 @@ def _schema_1_additional(filename, manifest, require_license_file=True):
                     )
 
     # Check for a simple YAML file
-    with open(filename, "r") as f:
+    with open(filename) as f:
         has_schema = False
         for line in f.readlines():
             m = RE_SECTION(line)
@@ -424,7 +438,7 @@ def _schema_1_transform(manifest):
     return manifest
 
 
-class UpdateActions(object):
+class UpdateActions:
     """Voluptuous validator which verifies the update actions(s) are valid."""
 
     def __call__(self, values):
@@ -452,6 +466,11 @@ class UpdateActions(object):
                 if "path" not in v or len(v.keys()) != 2:
                     raise Invalid(
                         "delete-path action must (only) specify the 'path' key"
+                    )
+            elif v["action"] == "vcs-add-remove-files":
+                if "path" not in v or len(v.keys()) != 2:
+                    raise Invalid(
+                        "vcs-add-remove-files action must (only) specify the 'path' key"
                     )
             elif v["action"] == "run-script":
                 if "script" not in v or "cwd" not in v:
@@ -481,7 +500,7 @@ class UpdateActions(object):
         return "UpdateActions"
 
 
-class UpdatebotTasks(object):
+class UpdatebotTasks:
     """Voluptuous validator which verifies the updatebot task(s) are valid."""
 
     def __call__(self, values):
@@ -512,7 +531,7 @@ class UpdatebotTasks(object):
         return "UpdatebotTasks"
 
 
-class License(object):
+class License:
     """Voluptuous validator which verifies the license(s) are valid as per our
     allow list."""
 

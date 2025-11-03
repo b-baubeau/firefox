@@ -4,7 +4,7 @@
 
 extern crate geckoservo;
 
-extern crate app_services_logger;
+extern crate abridged_certs;
 #[cfg(feature = "cubeb-remoting")]
 extern crate audioipc2_client;
 #[cfg(feature = "cubeb-remoting")]
@@ -14,7 +14,7 @@ extern crate authrs_bridge;
 extern crate bitsdownload;
 #[cfg(feature = "moz_places")]
 extern crate bookmark_sync;
-extern crate buildid_reader;
+extern crate buildid_reader_ffi;
 extern crate cascade_bloom_filter;
 extern crate cert_storage;
 extern crate chardetng_c;
@@ -85,30 +85,45 @@ extern crate fluent_fallback;
 extern crate l10nregistry_ffi;
 extern crate localization_ffi;
 
+extern crate ipcclientcerts;
+extern crate trust_anchors;
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "windows", not(target_arch = "aarch64"))
+))]
+extern crate osclientcerts;
+
 #[cfg(not(target_os = "android"))]
 extern crate gkrust_uniffi_components;
 
-#[cfg(feature = "uniffi_fixtures")]
-extern crate gkrust_uniffi_fixtures;
+#[cfg(all(feature = "uniffi_fixtures", not(target_os = "android")))]
+extern crate uniffi_bindgen_gecko_js_test_fixtures;
 
 #[cfg(not(target_os = "android"))]
 extern crate viaduct;
 
 extern crate gecko_logger;
+extern crate gecko_tracing;
 
 #[cfg(feature = "oxidized_breakpad")]
 extern crate rust_minidump_writer_linux;
 
 #[cfg(feature = "crashreporter")]
 extern crate mozannotation_client;
+
 #[cfg(feature = "crashreporter")]
-extern crate mozannotation_server;
+extern crate crash_helper_client;
 
 #[cfg(feature = "webmidi_midir_impl")]
 extern crate midir_impl;
 
 #[cfg(target_os = "windows")]
 extern crate detect_win32k_conflicts;
+#[cfg(target_os = "windows")]
+extern crate widget_windows;
 
 extern crate origin_trials_ffi;
 
@@ -121,6 +136,10 @@ extern crate mls_gk;
 extern crate oblivious_http;
 
 extern crate mime_guess_ffi;
+
+extern crate urlpattern;
+extern crate urlpattern_glue;
+extern crate uritemplate_glue;
 
 #[cfg(feature = "libz-rs-sys")]
 extern crate libz_rs_sys;
@@ -136,6 +155,8 @@ use gecko_logger::GeckoLogger;
 pub extern "C" fn GkRust_Init() {
     // Initialize logging.
     let _ = GeckoLogger::init();
+    // Initialize tracing.
+    gecko_tracing::initialize_tracing();
 }
 
 #[no_mangle]

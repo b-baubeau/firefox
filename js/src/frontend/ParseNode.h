@@ -107,8 +107,6 @@ class FunctionBox;
   F(NullExpr, NullLiteral)                                                \
   F(RawUndefinedExpr, RawUndefinedLiteral)                                \
   F(ThisExpr, UnaryNode)                                                  \
-  IF_RECORD_TUPLE(F(RecordExpr, ListNode))                                \
-  IF_RECORD_TUPLE(F(TupleExpr, ListNode))                                 \
   F(Function, FunctionNode)                                               \
   F(Module, ModuleNode)                                                   \
   F(IfStmt, TernaryNode)                                                  \
@@ -821,6 +819,8 @@ class ParseNode {
 
   inline bool isConstant();
 
+  inline bool isUndefinedLiteral();
+
   template <class NodeType>
   inline bool is() const {
     return NodeType::test(*this);
@@ -1292,17 +1292,13 @@ class ListNode : public ParseNode {
 
   void setHasNonConstInitializer() {
     MOZ_ASSERT(isKind(ParseNodeKind::ArrayExpr) ||
-               isKind(ParseNodeKind::ObjectExpr) ||
-               IF_RECORD_TUPLE(isKind(ParseNodeKind::TupleExpr), false) ||
-               IF_RECORD_TUPLE(isKind(ParseNodeKind::RecordExpr), false));
+               isKind(ParseNodeKind::ObjectExpr));
     xflags |= hasNonConstInitializerBit;
   }
 
   void unsetHasNonConstInitializer() {
     MOZ_ASSERT(isKind(ParseNodeKind::ArrayExpr) ||
-               isKind(ParseNodeKind::ObjectExpr) ||
-               IF_RECORD_TUPLE(isKind(ParseNodeKind::TupleExpr), false) ||
-               IF_RECORD_TUPLE(isKind(ParseNodeKind::RecordExpr), false));
+               isKind(ParseNodeKind::ObjectExpr));
     xflags &= ~hasNonConstInitializerBit;
   }
 
@@ -2615,6 +2611,18 @@ inline bool ParseNode::isConstant() {
       return !as<ListNode>().hasNonConstInitializer();
     default:
       return false;
+  }
+}
+
+inline bool ParseNode::isUndefinedLiteral() {
+  switch (pn_type) {
+    case ParseNodeKind::Name: {
+      return as<NameNode>().name() ==
+             TaggedParserAtomIndex::WellKnown::undefined();
+    }
+    default: {
+      return false;
+    }
   }
 }
 

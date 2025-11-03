@@ -34,13 +34,15 @@ fail-if = ["true"]
 ["ensure-exts/test_EXT_sRGB.html"]
 
 ["ensure-exts/test_EXT_shader_texture_lod.html"]
-fail-if = ["os == 'android'"]
+fail-if = ["os == 'android' && android_version == '33'"]
 
 ["ensure-exts/test_EXT_texture_compression_bptc.html"]
 fail-if = [
   "os == 'android'",
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64'",
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'",
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'",
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'",
 ]
 
 ["ensure-exts/test_EXT_texture_compression_rgtc.html"]
@@ -58,9 +60,12 @@ fail-if = ["os == 'linux'  && os_version == '18.04' && processor == 'x86_64'"]
 ["ensure-exts/test_OVR_multiview2.html"]
 fail-if = [
   "os == 'linux' && os_version == '18.04' && processor == 'x86_64'",
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11'",
   "os == 'linux' && os_version == '22.04' && processor == 'x86_64'",
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64'",
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'",
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'",
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'",
 ]
 
 ["ensure-exts/test_WEBGL_color_buffer_float.html"]
@@ -68,18 +73,24 @@ fail-if = [
 ["ensure-exts/test_WEBGL_compressed_texture_astc.html"]
 fail-if = [
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64'",
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'",
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'",
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'",
   "win10_2009",
   "win11_2009",
+  "os == 'win' && os_version == '11.26100' && processor == 'x86'",
   "os == 'win' && os_version == '11.26100' && processor == 'x86_64'",
 ]
 
 ["ensure-exts/test_WEBGL_compressed_texture_etc.html"]
 fail-if = [
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64'",
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'",
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'",
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'",
   "win10_2009",
   "win11_2009",
+  "os == 'win' && os_version == '11.26100' && processor == 'x86'",
   "os == 'win' && os_version == '11.26100' && processor == 'x86_64'",
 ]
 
@@ -87,10 +98,14 @@ fail-if = [
 fail-if = [
   "os == 'linux' && os_version == '18.04' && processor == 'x86_64'",
   "os == 'linux' && os_version == '22.04' && processor == 'x86_64'",
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11'",
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64'",
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'",
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'",
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'",
   "win10_2009",
   "win11_2009",
+  "os == 'win' && os_version == '11.26100' && processor == 'x86'",
   "os == 'win' && os_version == '11.26100' && processor == 'x86_64'",
 ]
 
@@ -99,26 +114,31 @@ fail-if = [
   "os == 'android'",
   "os == 'linux' && os_version == '18.04' && processor == 'x86_64'",
   "os == 'linux' && os_version == '22.04' && processor == 'x86_64'",
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11'",
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64'",
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'",
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'",
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'",
   "win10_2009",
   "win11_2009",
+  "os == 'win' && os_version == '11.26100' && processor == 'x86'",
   "os == 'win' && os_version == '11.26100' && processor == 'x86_64'",
 ]
 
 ["ensure-exts/test_WEBGL_compressed_texture_s3tc.html"]
-fail-if = ["os == 'android'"]
+fail-if = ["os == 'android' && android_version == '33'"]
 
 ["ensure-exts/test_WEBGL_depth_texture.html"]
 
 ["ensure-exts/test_WEBGL_draw_buffers.html"]
-fail-if = ["os == 'android'"]
+fail-if = ["os == 'android' && android_version == '33'"]
 
 ["ensure-exts/test_WEBGL_provoking_vertex.html"]
 fail-if = [
   "os == 'android'",
   "os == 'linux' && os_version == '18.04' && processor == 'x86_64'",
   "os == 'linux' && os_version == '22.04' && processor == 'x86_64'",
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11'",
 ]
 
 ["ensure-exts/test_common.html"]
@@ -133,6 +153,7 @@ fail-if = [
 
 ["test_backends.html"]
 tags = "os_integration"
+skip-if = ["os == 'android' && android_version == '34'"]
 
 ["test_canvas_size.html"]
 
@@ -162,8 +183,11 @@ support-files = ["../captureStream_common.js"]
 fail-if = [
   "os == 'linux' && os_version == '18.04' && processor == 'x86_64'",
   "os == 'linux' && os_version == '22.04' && processor == 'x86_64'",
+  "os == 'linux' && os_version == '24.04' && processor == 'x86_64' && display == 'x11'",
   "os == 'mac' && os_version == '10.15' && processor == 'x86_64'",
+  "os == 'mac' && os_version == '14.70' && processor == 'x86_64'",
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'",
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'",
 ]
 
 ["test_hidden_alpha.html"]
@@ -185,9 +209,14 @@ skip-if = [
   "win10_2009", # Unofficial DXGL support regressed by bug 1632249
   "win11_2009", # Unofficial DXGL support regressed by bug 1632249
   "os == 'mac' && os_version == '11.20' && arch == 'aarch64'",
+  "os == 'mac' && os_version == '15.30' && arch == 'aarch64'",
+  "os == 'android' && android_version == '34'",
 ]
 
 ["test_privileged_exts.html"]
+
+["test_read_pixels_naive_impl_read_formats.html"]
+tags = "os_integration"
 
 ["test_read_pixels_no_format.html"]
 

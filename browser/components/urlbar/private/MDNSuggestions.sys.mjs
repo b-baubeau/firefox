@@ -23,14 +23,6 @@ const RESULT_MENU_COMMAND = {
  * A feature that supports MDN suggestions.
  */
 export class MDNSuggestions extends SuggestProvider {
-  get shouldEnable() {
-    return (
-      lazy.UrlbarPrefs.get("mdn.featureGate") &&
-      lazy.UrlbarPrefs.get("suggest.mdn") &&
-      lazy.UrlbarPrefs.get("suggest.quicksuggest.nonsponsored")
-    );
-  }
-
   get enablingPreferences() {
     return [
       "mdn.featureGate",
@@ -39,12 +31,16 @@ export class MDNSuggestions extends SuggestProvider {
     ];
   }
 
+  get primaryUserControlledPreferences() {
+    return ["suggest.mdn"];
+  }
+
   get merinoProvider() {
     return "mdn";
   }
 
-  get rustSuggestionTypes() {
-    return ["Mdn"];
+  get rustSuggestionType() {
+    return "Mdn";
   }
 
   async makeResult(queryContext, suggestion) {
@@ -53,10 +49,6 @@ export class MDNSuggestions extends SuggestProvider {
       // mdn suggestions anyway, and we filter them out here.
       return null;
     }
-
-    // Set `is_top_pick` on the suggestion to tell the provider to set
-    // best-match related properties on the result.
-    suggestion.is_top_pick = true;
 
     const url = new URL(suggestion.url);
     url.searchParams.set("utm_medium", "firefox-desktop");
@@ -86,12 +78,21 @@ export class MDNSuggestions extends SuggestProvider {
           payload
         )
       ),
-      { showFeedbackMenu: true }
+      {
+        isBestMatch: true,
+        showFeedbackMenu: true,
+      }
     );
   }
 
+  /**
+   * Gets the list of commands that should be shown in the result menu for a
+   * given result from the provider. All commands returned by this method should
+   * be handled by implementing `onEngagement()` with the possible exception of
+   * commands automatically handled by the urlbar, like "help".
+   */
   getResultCommands() {
-    return [
+    return /** @type {UrlbarResultCommand[]} */ ([
       {
         l10n: {
           id: "firefox-suggest-command-dont-show-mdn",
@@ -118,34 +119,30 @@ export class MDNSuggestions extends SuggestProvider {
           id: "urlbar-result-menu-manage-firefox-suggest",
         },
       },
-    ];
+    ]);
   }
 
-  handleCommand(view, result, selType) {
-    switch (selType) {
+  onEngagement(queryContext, controller, details, _searchString) {
+    let { result } = details;
+    switch (details.selType) {
       case RESULT_MENU_COMMAND.MANAGE:
         // "manage" is handled by UrlbarInput, no need to do anything here.
         break;
       // selType == "dismiss" when the user presses the dismiss key shortcut.
       case "dismiss":
       case RESULT_MENU_COMMAND.NOT_RELEVANT:
-        // MDNSuggestions adds the UTM parameters to the original URL and
-        // returns it as payload.url in the result. However, as
-        // UrlbarProviderQuickSuggest filters suggestions with original URL of
-        // provided suggestions, need to use the original URL when adding to the
-        // block list.
-        lazy.QuickSuggest.blockedSuggestions.add(result.payload.originalUrl);
+        lazy.QuickSuggest.dismissResult(result);
         result.acknowledgeDismissalL10n = {
           id: "firefox-suggest-dismissal-acknowledgment-one-mdn",
         };
-        view.controller.removeResult(result);
+        controller.removeResult(result);
         break;
       case RESULT_MENU_COMMAND.NOT_INTERESTED:
         lazy.UrlbarPrefs.set("suggest.mdn", false);
         result.acknowledgeDismissalL10n = {
           id: "firefox-suggest-dismissal-acknowledgment-all-mdn",
         };
-        view.controller.removeResult(result);
+        controller.removeResult(result);
         break;
     }
   }

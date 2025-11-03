@@ -39,10 +39,10 @@
 #include "TRRService.h"
 
 #include "mozilla/Atomics.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/NetwerkMetrics.h"
 #include "mozilla/HashFunctions.h"
 #include "mozilla/TimeStamp.h"
-#include "mozilla/Telemetry.h"
+#include "mozilla/glean/NetwerkDnsMetrics.h"
 #include "mozilla/DebugOnly.h"
 #include "mozilla/Preferences.h"
 #include "mozilla/StaticPrefs_network.h"
@@ -112,10 +112,10 @@ struct HostResolverMarker {
     using MS = MarkerSchema;
     MS schema(MS::Location::MarkerChart, MS::Location::MarkerTable);
     schema.SetTableLabel("{marker.name} - {marker.data.host}");
-    schema.AddKeyFormatSearchable("host", MS::Format::SanitizedString,
-                                  MS::Searchable::Searchable);
-    schema.AddKeyFormatSearchable("originSuffix", MS::Format::SanitizedString,
-                                  MS::Searchable::Searchable);
+    schema.AddKeyFormat("host", MS::Format::SanitizedString,
+                        MS::PayloadFlags::Searchable);
+    schema.AddKeyFormat("originSuffix", MS::Format::SanitizedString,
+                        MS::PayloadFlags::Searchable);
     schema.AddKeyFormat("qtype", MS::Format::Integer);
     schema.AddKeyFormat("flags", MS::Format::String);
     return schema;
@@ -140,25 +140,11 @@ class DnsThreadListener final : public nsIThreadPoolListener {
 };
 
 NS_IMETHODIMP
-DnsThreadListener::OnThreadCreated() {
-#if defined(HAVE_RES_NINIT)
-  if (!(_res.options & RES_INIT)) {
-    auto result = res_ninit(&_res);
-    LOG(("'res_ninit' returned %d ", result));
-  }
-#endif
-  return NS_OK;
-}
+DnsThreadListener::OnThreadCreated() { return NS_OK; }
 
 NS_IMETHODIMP
 DnsThreadListener::OnThreadShuttingDown() {
   DNSThreadShutdown();
-#if defined(HAVE_RES_NINIT)
-  if (_res.options & RES_INIT) {
-    res_nclose(&_res);
-    memset(&_res, 0, sizeof(_res));
-  }
-#endif
   return NS_OK;
 }
 
@@ -283,10 +269,12 @@ void nsHostResolver::ClearPendingQueue(
 // cache that have 'Resolve' set true but not 'OnQueue' are being resolved
 // right now, so we need to mark them to get re-resolved on completion!
 
-void nsHostResolver::FlushCache(bool aTrrToo) {
+void nsHostResolver::FlushCache(bool aTrrToo, bool aFlushEvictionQueue) {
   MutexAutoLock lock(mLock);
 
-  mQueue.FlushEvictionQ(mRecordDB, lock);
+  if (aFlushEvictionQueue) {
+    mQueue.FlushEvictionQ(mRecordDB, lock);
+  }
 
   // Refresh the cache entries that are resolving RIGHT now, remove the rest.
   for (auto iter = mRecordDB.Iter(); !iter.Done(); iter.Next()) {
@@ -392,6 +380,18 @@ nsHostRecord* nsHostResolver::InitRecord(const nsHostKey& key) {
   return new TypeHostRecord(key);
 }
 
+namespace {
+class NetAddrIPv6FirstComparator {
+ public:
+  static bool Equals(const NetAddr& aLhs, const NetAddr& aRhs) {
+    return aLhs.raw.family == aRhs.raw.family;
+  }
+  static bool LessThan(const NetAddr& aLhs, const NetAddr& aRhs) {
+    return aLhs.raw.family > aRhs.raw.family;
+  }
+};
+}  // namespace
+
 already_AddRefed<nsHostRecord> nsHostResolver::InitLoopbackRecord(
     const nsHostKey& key, nsresult* aRv) {
   MOZ_ASSERT(aRv);
@@ -411,6 +411,12 @@ already_AddRefed<nsHostRecord> nsHostResolver::InitLoopbackRecord(
     addresses.AppendElement(addr);
   }
 
+  if (StaticPrefs::network_dns_preferIPv6() && addresses.Length() > 1 &&
+      addresses[0].IsIPAddrV4()) {
+    // Sort IPv6 addresses first.
+    addresses.Sort(NetAddrIPv6FirstComparator());
+  }
+
   RefPtr<AddrInfo> ai =
       new AddrInfo(rec->host, DNSResolverType::Native, 0, std::move(addresses));
 
@@ -421,6 +427,9 @@ already_AddRefed<nsHostRecord> nsHostResolver::InitLoopbackRecord(
                          StaticPrefs::network_dnsCacheExpiration(),
                          StaticPrefs::network_dnsCacheExpirationGracePeriod());
   addrRec->negative = false;
+  // Use the oldest possible timestamp, since the contents of this record never
+  // change.
+  addrRec->mLastUpdate = TimeStamp::ProcessCreation();
 
   *aRv = NS_OK;
   return rec.forget();
@@ -478,6 +487,12 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
 
   PROFILER_MARKER("nsHostResolver::ResolveHost", NETWORK, {},
                   HostResolverMarker, host, originSuffix, type, flags);
+
+  // When this pref is set, we always set the flag, to make sure consumers
+  // that forget to set the flag don't end up being a cache miss.
+  if (StaticPrefs::network_dns_always_ai_canonname()) {
+    flags |= nsIDNSService::RESOLVE_CANONICAL_NAME;
+  }
 
   // ensure that we are working with a valid hostname before proceeding.  see
   // bug 304904 for details.
@@ -598,7 +613,7 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
            "host [%s].\n",
            IsMediumPriority(flags) ? "medium" : "low", host.get()));
       if (IS_ADDR_TYPE(type)) {
-        Telemetry::Accumulate(Telemetry::DNS_LOOKUP_METHOD2, METHOD_OVERFLOW);
+        glean::dns::lookup_method.AccumulateSingleSample(METHOD_OVERFLOW);
       }
       // This is a lower priority request and we are swamped, so refuse it.
       rv = NS_ERROR_DNS_LOOKUP_QUEUE_FULL;
@@ -631,8 +646,8 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
         rec->flags = flags;
         rv = NameLookup(rec, lock);
         if (IS_ADDR_TYPE(type)) {
-          Telemetry::Accumulate(Telemetry::DNS_LOOKUP_METHOD2,
-                                METHOD_NETWORK_FIRST);
+          glean::dns::lookup_method.AccumulateSingleSample(
+              METHOD_NETWORK_FIRST);
         }
         if (NS_FAILED(rv) && callback->isInList()) {
           callback->remove();
@@ -653,8 +668,7 @@ nsresult nsHostResolver::ResolveHost(const nsACString& aHost,
       rec->mCallbacks.insertBack(callback);
 
       if (rec && rec->onQueue()) {
-        Telemetry::Accumulate(Telemetry::DNS_LOOKUP_METHOD2,
-                              METHOD_NETWORK_SHARED);
+        glean::dns::lookup_method.AccumulateSingleSample(METHOD_NETWORK_SHARED);
 
         // Consider the case where we are on a pending queue of
         // lower priority than the request is being made at.
@@ -694,21 +708,16 @@ already_AddRefed<nsHostRecord> nsHostResolver::FromCache(
 
   // put reference to host record on stack...
   RefPtr<nsHostRecord> result = aRec;
-  if (IS_ADDR_TYPE(aType)) {
-    Telemetry::Accumulate(Telemetry::DNS_LOOKUP_METHOD2, METHOD_HIT);
-  }
 
-  // For entries that are in the grace period
-  // or all cached negative entries, use the cache but start a new
-  // lookup in the background
+  // For cached entries that are in the grace period or negative, use the cache
+  // but start a new lookup in the background.
+  //
+  // Also records telemetry for type of cache hit (HIT/NEGATIVE_HIT/RENEWAL).
   ConditionallyRefreshRecord(aRec, aHost, aLock);
 
   if (aRec->negative) {
     LOG(("  Negative cache entry for host [%s].\n",
          nsPromiseFlatCString(aHost).get()));
-    if (IS_ADDR_TYPE(aType)) {
-      Telemetry::Accumulate(Telemetry::DNS_LOOKUP_METHOD2, METHOD_NEGATIVE_HIT);
-    }
     aStatus = NS_ERROR_UNKNOWN_HOST;
   }
 
@@ -717,7 +726,7 @@ already_AddRefed<nsHostRecord> nsHostResolver::FromCache(
 
 already_AddRefed<nsHostRecord> nsHostResolver::FromCachedIPLiteral(
     nsHostRecord* aRec) {
-  Telemetry::Accumulate(Telemetry::DNS_LOOKUP_METHOD2, METHOD_LITERAL);
+  glean::dns::lookup_method.AccumulateSingleSample(METHOD_LITERAL);
   RefPtr<nsHostRecord> result = aRec;
   return result.forget();
 }
@@ -727,7 +736,7 @@ already_AddRefed<nsHostRecord> nsHostResolver::FromIPLiteral(
   // ok, just copy the result into the host record, and be
   // done with it! ;-)
   aAddrRec->addr = MakeUnique<NetAddr>(aAddr);
-  Telemetry::Accumulate(Telemetry::DNS_LOOKUP_METHOD2, METHOD_LITERAL);
+  glean::dns::lookup_method.AccumulateSingleSample(METHOD_LITERAL);
   // put reference to host record on stack...
   RefPtr<nsHostRecord> result = aAddrRec;
   return result.forget();
@@ -802,7 +811,6 @@ already_AddRefed<nsHostRecord> nsHostResolver::FromUnspecEntry(
         if (aRec->negative) {
           aStatus = NS_ERROR_UNKNOWN_HOST;
         }
-        Telemetry::Accumulate(Telemetry::DNS_LOOKUP_METHOD2, METHOD_HIT);
         ConditionallyRefreshRecord(aRec, aHost, lock);
       } else if (af == PR_AF_INET6) {
         // For AF_INET6, a new lookup means another AF_UNSPEC
@@ -816,8 +824,9 @@ already_AddRefed<nsHostRecord> nsHostResolver::FromUnspecEntry(
         result = aRec;
         aRec->negative = true;
         aStatus = NS_ERROR_UNKNOWN_HOST;
-        Telemetry::Accumulate(Telemetry::DNS_LOOKUP_METHOD2,
-                              METHOD_NEGATIVE_HIT);
+        // this record has just been marked as negative so we record the
+        // telemetry for it.
+        glean::dns::lookup_method.AccumulateSingleSample(METHOD_NEGATIVE_HIT);
       }
     }
   }
@@ -1112,16 +1121,6 @@ void nsHostResolver::ComputeEffectiveTRRMode(nsHostRecord* aRec) {
 
   if ((requestMode == nsIRequest::TRR_DEFAULT_MODE &&
        resolverMode == nsIDNSService::MODE_NATIVEONLY)) {
-    if (StaticPrefs::network_trr_display_fallback_warning()) {
-      TRRSkippedReason heuristicResult =
-          TRRService::Get()->GetHeuristicDetectionResult();
-      if (heuristicResult != TRRSkippedReason::TRR_UNSET &&
-          heuristicResult != TRRSkippedReason::TRR_OK) {
-        aRec->RecordReason(heuristicResult);
-        aRec->mEffectiveTRRMode = nsIRequest::TRR_DISABLED_MODE;
-        return;
-      }
-    }
     aRec->RecordReason(TRRSkippedReason::TRR_MODE_NOT_ENABLED);
     aRec->mEffectiveTRRMode = nsIRequest::TRR_DISABLED_MODE;
     return;
@@ -1216,38 +1215,6 @@ nsresult nsHostResolver::NameLookup(nsHostRecord* rec,
     MOZ_ASSERT_IF(addrRec, addrRec->mResolverType == DNSResolverType::Native);
 #endif
 
-    // We did not lookup via TRR - don't fallback to native if the
-    // network.trr.display_fallback_warning pref is set and either
-    // 1. we are in TRR first mode and confirmation failed
-    // 2. the record has trr_disabled and a heuristic skip reason
-    if (StaticPrefs::network_trr_display_fallback_warning() &&
-        rec->mEffectiveTRRMode != nsIRequest::TRR_ONLY_MODE) {
-      if ((rec->mEffectiveTRRMode == nsIRequest::TRR_FIRST_MODE &&
-           rec->mTRRSkippedReason == TRRSkippedReason::TRR_NOT_CONFIRMED) ||
-          (rec->mEffectiveTRRMode == nsIRequest::TRR_DISABLED_MODE &&
-           rec->mTRRSkippedReason >=
-               nsITRRSkipReason::TRR_HEURISTIC_TRIPPED_GOOGLE_SAFESEARCH &&
-           rec->mTRRSkippedReason <=
-               nsITRRSkipReason::TRR_HEURISTIC_TRIPPED_NRPT)) {
-        LOG((
-            "NameLookup: ResolveHostComplete with status NS_ERROR_UNKNOWN_HOST "
-            "for: %s effectiveTRRmode: "
-            "%d SkippedReason: %d",
-            rec->host.get(),
-            static_cast<nsIRequest::TRRMode>(rec->mEffectiveTRRMode),
-            static_cast<int32_t>(rec->mTRRSkippedReason)));
-
-        mozilla::LinkedList<RefPtr<nsResolveHostCallback>> cbs =
-            std::move(rec->mCallbacks);
-        for (nsResolveHostCallback* c = cbs.getFirst(); c;
-             c = c->removeAndGetNext()) {
-          c->OnResolveHostComplete(this, rec, NS_ERROR_UNKNOWN_HOST);
-        }
-
-        return NS_OK;
-      }
-    }
-
     rv = NativeLookup(rec, aLock);
   }
 
@@ -1256,19 +1223,31 @@ nsresult nsHostResolver::NameLookup(nsHostRecord* rec,
 
 nsresult nsHostResolver::ConditionallyRefreshRecord(
     nsHostRecord* rec, const nsACString& host, const MutexAutoLock& aLock) {
-  if ((rec->CheckExpiration(TimeStamp::NowLoRes()) != nsHostRecord::EXP_VALID ||
+  if ((rec->CheckExpiration(TimeStamp::NowLoRes()) == nsHostRecord::EXP_GRACE ||
        rec->negative) &&
       !rec->mResolving && rec->RefreshForNegativeResponse()) {
     LOG(("  Using %s cache entry for host [%s] but starting async renewal.",
          rec->negative ? "negative" : "positive", host.BeginReading()));
     NameLookup(rec, aLock);
 
-    if (rec->IsAddrRecord() && !rec->negative) {
-      // negative entries are constantly being refreshed, only
-      // track positive grace period induced renewals
-      Telemetry::Accumulate(Telemetry::DNS_LOOKUP_METHOD2, METHOD_RENEWAL);
+    if (rec->IsAddrRecord()) {
+      if (!rec->negative) {
+        glean::dns::lookup_method.AccumulateSingleSample(METHOD_RENEWAL);
+      } else {
+        glean::dns::lookup_method.AccumulateSingleSample(METHOD_NEGATIVE_HIT);
+      }
+    }
+  } else if (rec->IsAddrRecord()) {
+    // it could be that the record is negative, but we haven't entered the above
+    // if condition due to the second expression being false. In that case we
+    // need to record the telemetry for the negative record here.
+    if (!rec->negative) {
+      glean::dns::lookup_method.AccumulateSingleSample(METHOD_HIT);
+    } else {
+      glean::dns::lookup_method.AccumulateSingleSample(METHOD_NEGATIVE_HIT);
     }
   }
+
   return NS_OK;
 }
 
@@ -1358,13 +1337,8 @@ void nsHostResolver::PrepareRecordExpirationAddrRecord(
   unsigned int lifetime = StaticPrefs::network_dnsCacheExpiration();
   unsigned int grace = StaticPrefs::network_dnsCacheExpirationGracePeriod();
 
-  unsigned int ttl = StaticPrefs::network_dnsCacheExpiration();
-  if (StaticPrefs::network_dns_get_ttl() || rec->addr_info->IsTRR()) {
-    if (rec->addr_info && rec->addr_info->TTL() != AddrInfo::NO_TTL_DATA) {
-      ttl = rec->addr_info->TTL();
-    }
-    lifetime = ttl;
-    grace = 0;
+  if (rec->addr_info && rec->addr_info->TTL() != AddrInfo::NO_TTL_DATA) {
+    lifetime = rec->addr_info->TTL();
   }
 
   rec->SetExpiration(TimeStamp::NowLoRes(), lifetime, grace);
@@ -1514,18 +1488,6 @@ nsHostResolver::LookupStatus nsHostResolver::CompleteLookup(
                               aReason, aTRRRequest, lock);
 }
 
-namespace {
-class NetAddrIPv6FirstComparator {
- public:
-  static bool Equals(const NetAddr& aLhs, const NetAddr& aRhs) {
-    return aLhs.raw.family == aRhs.raw.family;
-  }
-  static bool LessThan(const NetAddr& aLhs, const NetAddr& aRhs) {
-    return aLhs.raw.family > aRhs.raw.family;
-  }
-};
-}  // namespace
-
 nsHostResolver::LookupStatus nsHostResolver::CompleteLookupLocked(
     nsHostRecord* rec, nsresult status, AddrInfo* aNewRRSet, bool pb,
     const nsACString& aOriginsuffix, TRRSkippedReason aReason,
@@ -1618,11 +1580,13 @@ nsHostResolver::LookupStatus nsHostResolver::CompleteLookupLocked(
   if (!mShutdown) {
     MutexAutoLock lock(addrRec->addr_info_lock);
     RefPtr<AddrInfo> old_addr_info;
-    if (different_rrset(addrRec->addr_info, newRRSet)) {
+    bool isDifferentRRSet = different_rrset(addrRec->addr_info, newRRSet);
+    if (isDifferentRRSet) {
       LOG(("nsHostResolver record %p new gencnt\n", addrRec.get()));
       old_addr_info = addrRec->addr_info;
       addrRec->addr_info = std::move(newRRSet);
       addrRec->addr_info_gencnt++;
+      addrRec->mLastUpdate = TimeStamp::NowLoRes();
     } else {
       if (addrRec->addr_info && newRRSet) {
         auto builder = addrRec->addr_info->Build();
@@ -1897,8 +1861,7 @@ void nsHostResolver::ThreadFunc() {
     TimeStamp startTime = TimeStamp::Now();
     bool getTtl = rec->LoadGetTtl();
     TimeDuration inQueue = startTime - rec->mNativeStart;
-    uint32_t ms = static_cast<uint32_t>(inQueue.ToMilliseconds());
-    Telemetry::Accumulate(Telemetry::DNS_NATIVE_QUEUING, ms);
+    glean::dns::native_queuing.AccumulateRawDuration(inQueue);
 
     if (!rec->IsAddrRecord()) {
       LOG(("byType on DNS thread"));

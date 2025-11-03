@@ -19,13 +19,29 @@
   --default-focusring-width: 2px;
   --default-focusring: var(--default-focusring-width) dotted;
 
-  --animation-easing-function: cubic-bezier(.07, .95, 0, 1);
+  --animation-easing-function: cubic-bezier(0.07, 0.95, 0, 1);
 
   --arrowpanel-background: Field;
   --arrowpanel-color: FieldText;
   --arrowpanel-border-color: ThreeDShadow;
   --arrowpanel-border-radius: 8px;
   --arrowpanel-padding: 16px;
+  --arrowpanel-shadow-margin: 4px;
+
+  --arrowpanel-menuitem-border-radius: 4px;
+  --arrowpanel-menuitem-margin-block: 0px;
+  --arrowpanel-menuitem-margin-inline: 8px;
+  --arrowpanel-menuitem-margin: var(--arrowpanel-menuitem-margin-block) var(--arrowpanel-menuitem-margin-inline);
+  --arrowpanel-menuitem-padding-block: 8px;
+  --arrowpanel-menuitem-padding-inline: 8px;
+  --arrowpanel-menuitem-padding: var(--arrowpanel-menuitem-padding-block) var(--arrowpanel-menuitem-padding-inline);
+
+  --search-engine-name-max-width: 25em;
+
+  @media (-moz-platform: macos) {
+    /* On macOS we use native shadows via -moz-window-shadow */
+    --arrowpanel-shadow-margin: 0px;
+  }
 
   --arrowpanel-dimmed: color-mix(in srgb, currentColor 17%, transparent);
   --arrowpanel-dimmed-further: color-mix(in srgb, currentColor 30%, transparent);
@@ -61,7 +77,7 @@
    */
   @media not (prefers-contrast) {
     --toolbar-field-border-color: transparent;
-    --toolbar-field-background-color: light-dark(rgba(0, 0, 0, .05), rgba(0, 0, 0, .3));
+    --toolbar-field-background-color: light-dark(rgba(0, 0, 0, 0.05), rgba(0, 0, 0, 0.3));
     --toolbar-field-color: inherit;
 
     @media (prefers-color-scheme: light) {
@@ -70,7 +86,7 @@
   }
 
   &[lwtheme] {
-    --toolbar-bgcolor: rgba(255,255,255,.4);
+    --toolbar-bgcolor: rgba(255, 255, 255, 0.4);
     --toolbar-color: var(--lwt-text-color, inherit);
 
     --toolbarbutton-icon-fill-attention: light-dark(rgb(0, 97, 224), rgb(0, 221, 255));
@@ -124,21 +140,27 @@
   }
 }
 
-:is(menupopup, panel):where([type=arrow]) {
+:is(menupopup, panel):where([type="arrow"]) {
   --panel-background: var(--arrowpanel-background);
   --panel-color: var(--arrowpanel-color);
   --panel-border-color: var(--arrowpanel-border-color);
   --panel-border-radius: var(--arrowpanel-border-radius);
   --panel-padding: var(--arrowpanel-padding);
+  --panel-shadow-margin: var(--arrowpanel-shadow-margin);
+  --menuitem-border-radius: var(--arrowpanel-menuitem-border-radius);
+  --menuitem-padding: var(--arrowpanel-menuitem-padding);
+  --menuitem-margin: var(--arrowpanel-menuitem-margin);
 }
 
 /* Lightweight theme roots */
 
 :root[lwtheme] {
+  .browser-toolbox-background,
   toolbar,
   &[lwt-popup="light"] panel {
     color-scheme: light;
   }
+  &[lwtheme-brighttext] .browser-toolbox-background,
   toolbar[brighttext],
   &[lwt-popup="dark"] panel {
     color-scheme: dark;
@@ -183,7 +205,7 @@ html|textarea {
   font: inherit;
 }
 
-html|input:where(:not([type=radio i], [type=checkbox i], [type=range i])),
+html|input:where(:not([type="radio" i], [type="checkbox" i], [type="range" i])),
 html|textarea {
   appearance: none;
   padding: var(--space-small);
@@ -203,7 +225,7 @@ html|textarea {
   }
 }
 
-/* adapted from toolkit/themes/shared/menulist-shared.css */
+/* adapted from toolkit/themes/shared/menulist.css */
 html|select:where(:not([size], [multiple])) {
   appearance: none;
   padding: 6px 16px;
@@ -294,13 +316,21 @@ a,
   cursor: pointer;
   text-decoration: underline;
 
+  &:hover {
+    color: var(--link-color-hover);
+  }
+
+  &:hover:active {
+    color: var(--link-color-active);
+    text-decoration: none;
+  }
+
   &:focus-visible {
     outline: var(--focus-outline);
     outline-offset: var(--link-focus-outline-offset);
     border-radius: 1px;
   }
 }
-
 
 /* Override properties set on buttons, to display the links without unwanted styling */
 button.text-link {
@@ -314,7 +344,7 @@ button.text-link {
 }
 
 button.text-link .button-text {
- /* Cancel out the default internal margin */
+  /* Cancel out the default internal margin */
   margin: 0;
 }
 
@@ -336,7 +366,7 @@ button.text-link .button-text {
   border-radius: var(--border-radius-small);
   color: var(--button-text-color);
   background-color: var(--button-background-color);
-  padding: .45em 1em;
+  padding: 0.45em 1em;
   min-height: var(--size-item-large);
   font-weight: 600;
   min-width: 0;
@@ -364,7 +394,8 @@ button.text-link .button-text {
       color: var(--button-text-color-hover);
       background-color: var(--button-background-color-hover);
     }
-    &:hover:active {
+    &:hover:active,
+    &[open] {
       color: var(--button-text-color-active);
       background-color: var(--button-background-color-active);
     }
@@ -372,18 +403,19 @@ button.text-link .button-text {
     &.primary {
       color: var(--button-text-color-primary);
       background-color: var(--color-accent-primary);
-
       &:hover {
         color: var(--button-text-color-primary-hover);
         background-color: var(--color-accent-primary-hover);
       }
-      &:hover:active {
+      &:hover:active,
+      &[open] {
+        color: var(--button-text-color-primary-active);
         background-color: var(--color-accent-primary-active);
       }
     }
   }
 
-  &[type=menu] > .button-box > .button-menu-dropmarker {
+  &[type="menu"] > .button-box > .button-menu-dropmarker {
     appearance: none;
     display: flex;
     content: url("chrome://global/skin/icons/arrow-down-12.svg");
@@ -403,10 +435,10 @@ button.text-link .button-text {
   -moz-window-shadow: none;
 
   --autoscroll-background-image: url("chrome://global/skin/icons/autoscroll.svg");
-  --panel-border-color: rgba(0,0,0,.4);
+  --panel-border-color: rgba(0, 0, 0, 0.4);
   --panel-padding: 0;
-  --panel-background: rgba(249,249,250,.8) no-repeat center var(--autoscroll-background-image);
-  --panel-shadow: 0 0 var(--panel-shadow-margin) rgba(0,0,0,.2);
+  --panel-background: rgba(249, 249, 250, 0.8) no-repeat center var(--autoscroll-background-image);
+  --panel-shadow: 0 0 var(--panel-shadow-margin) rgba(0, 0, 0, 0.2);
   --panel-shadow-margin: 4px;
   --panel-border-radius: 100%;
 
@@ -427,7 +459,6 @@ button.text-link .button-text {
     --autoscroll-background-image: url("chrome://global/skin/icons/autoscroll-horizontal.svg");
   }
 }
-
 
 /* Combobox dropdown renderer */
 #ContentSelectDropdown > menupopup {
@@ -454,10 +485,6 @@ button.text-link .button-text {
 }
 
 /* Indent options in optgroups */
-.contentSelectDropdown-ingroup .menu-iconic-text {
+.contentSelectDropdown-ingroup .menu-text {
   padding-inline-start: 2em;
-}
-
-.deemphasized {
-  color: var(--text-color-deemphasized);
 }

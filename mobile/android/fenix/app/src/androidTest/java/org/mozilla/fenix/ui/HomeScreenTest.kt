@@ -8,15 +8,14 @@ import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import org.junit.Rule
 import org.junit.Test
 import org.mozilla.fenix.customannotations.SmokeTest
-import org.mozilla.fenix.helpers.AppAndSystemHelper.clickSystemHomeScreenShortcutAddButton
 import org.mozilla.fenix.helpers.HomeActivityIntentTestRule
 import org.mozilla.fenix.helpers.RetryTestRule
 import org.mozilla.fenix.helpers.TestAssetHelper
-import org.mozilla.fenix.helpers.TestHelper
+import org.mozilla.fenix.helpers.TestHelper.waitUntilSnackbarGone
 import org.mozilla.fenix.helpers.TestSetup
+import org.mozilla.fenix.helpers.perf.DetectMemoryLeaksRule
 import org.mozilla.fenix.ui.robots.homeScreen
 import org.mozilla.fenix.ui.robots.navigationToolbar
-import org.mozilla.fenix.ui.robots.searchScreen
 
 /**
  *  Tests for verifying the presence of home screen and first-run homescreen elements
@@ -32,7 +31,10 @@ class HomeScreenTest : TestSetup() {
             HomeActivityIntentTestRule.withDefaultSettingsOverrides(),
         ) { it.activity }
 
-    @Rule(order = 1)
+    @get:Rule(order = 1)
+    val memoryLeaksRule = DetectMemoryLeaksRule()
+
+    @Rule(order = 2)
     @JvmField
     val retryTestRule = RetryTestRule(3)
 
@@ -46,15 +48,11 @@ class HomeScreenTest : TestSetup() {
         }.goBack {
             verifyHomeWordmark()
             verifyHomePrivateBrowsingButton()
-            verifyExistingTopSitesTabs("Wikipedia")
-            verifyExistingTopSitesTabs("Top Articles")
-            verifyExistingTopSitesTabs("Google")
-            verifyCollectionsHeader()
-            verifyNoCollectionsText()
-            scrollToPocketProvokingStories()
+            verifyExistingTopSitesTabs(activityTestRule, "Wikipedia")
+            verifyExistingTopSitesTabs(activityTestRule, "Google")
+            verifyCollectionsHeader(activityTestRule)
+            verifyNoCollectionsText(activityTestRule)
             verifyThoughtProvokingStories(true)
-            verifyStoriesByTopicItems()
-            verifyCustomizeHomepageButton(true)
             verifyNavigationToolbar()
             verifyHomeMenuButton()
             verifyTabButton()
@@ -69,7 +67,7 @@ class HomeScreenTest : TestSetup() {
 
         homeScreen {
             verifyPrivateBrowsingHomeScreenItems()
-        }.openCommonMythsLink {
+        }.openPrivateBrowsingModeLearnMoreLink(activityTestRule) {
             verifyUrl("common-myths-about-private-browsing")
         }
     }
@@ -90,7 +88,7 @@ class HomeScreenTest : TestSetup() {
         }.enterURLAndEnterToBrowser(firstWebPage.url) {
             verifyPageContent(firstWebPage.content)
             verifyUrl(firstWebPage.url.toString())
-        }.goToHomescreen {
+        }.goToHomescreen(activityTestRule) {
             verifyJumpBackInSectionIsDisplayed()
             verifyJumpBackInItemTitle(activityTestRule, firstWebPage.title)
             verifyJumpBackInItemWithUrl(activityTestRule, firstWebPage.url.toString())
@@ -104,12 +102,14 @@ class HomeScreenTest : TestSetup() {
         }.enterURLAndEnterToBrowser(secondWebPage.url) {
             verifyPageContent(secondWebPage.content)
             verifyUrl(secondWebPage.url.toString())
-        }.goToHomescreen {
+        }.goToHomescreen(activityTestRule) {
             verifyJumpBackInSectionIsDisplayed()
             verifyJumpBackInItemTitle(activityTestRule, secondWebPage.title)
             verifyJumpBackInItemWithUrl(activityTestRule, secondWebPage.url.toString())
         }.openTabDrawer(activityTestRule) {
             closeTabWithTitle(secondWebPage.title)
+            waitUntilSnackbarGone()
+            verifyExistingOpenTabs(firstWebPage.title)
         }.closeTabDrawer {
         }
 
@@ -122,49 +122,7 @@ class HomeScreenTest : TestSetup() {
         }
 
         homeScreen {
-            verifyJumpBackInSectionIsNotDisplayed()
-        }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/1569839
-    @Test
-    fun verifyCustomizeHomepageButtonTest() {
-        val defaultWebPage = TestAssetHelper.getGenericAsset(mockWebServer, 1)
-
-        navigationToolbar {
-        }.enterURLAndEnterToBrowser(defaultWebPage.url) {
-        }.goToHomescreen {
-        }.openCustomizeHomepage {
-            clickShortcutsButton()
-            clickJumpBackInButton()
-            clickRecentBookmarksButton()
-            clickRecentSearchesButton()
-            clickPocketButton()
-        }.goBackToHomeScreen {
-            verifyCustomizeHomepageButton(false)
-        }.openThreeDotMenu {
-        }.openCustomizeHome {
-            clickShortcutsButton()
-        }.goBackToHomeScreen {
-            verifyCustomizeHomepageButton(true)
-        }
-    }
-
-    // TestRail link: https://mozilla.testrail.io/index.php?/cases/view/414970
-    @SmokeTest
-    @Test
-    fun addPrivateBrowsingShortcutFromHomeScreenCFRTest() {
-        homeScreen {
-        }.triggerPrivateBrowsingShortcutPrompt {
-            verifyNoThanksPrivateBrowsingShortcutButton(activityTestRule)
-            verifyAddPrivateBrowsingShortcutButton(activityTestRule)
-            clickAddPrivateBrowsingShortcutButton(activityTestRule)
-            clickSystemHomeScreenShortcutAddButton()
-        }.openHomeScreenShortcut("Private ${TestHelper.appName}") {}
-        searchScreen {
-            verifySearchView()
-        }.dismissSearchBar {
-            verifyCommonMythsLink()
+            verifyJumpBackInSectionIsNotDisplayed(activityTestRule)
         }
     }
 }

@@ -66,7 +66,8 @@ class DocAccessible : public HyperTextAccessible,
   Document* DocumentNode() const { return mDocumentNode; }
 
   virtual mozilla::a11y::ENameValueFlag Name(nsString& aName) const override;
-  virtual void Description(nsString& aDescription) const override;
+  virtual EDescriptionValueFlag Description(
+      nsString& aDescription) const override;
   virtual Accessible* FocusedChild() override;
   virtual mozilla::a11y::role NativeRole() const override;
   virtual uint64_t NativeState() const override;
@@ -217,14 +218,13 @@ class DocAccessible : public HyperTextAccessible,
    */
   void MaybeNotifyOfValueChange(LocalAccessible* aAccessible);
 
-  /**
-   * Get/set the anchor jump.
-   */
-  LocalAccessible* AnchorJump() {
-    return GetAccessibleOrContainer(mAnchorJumpElm);
-  }
-
   void SetAnchorJump(nsIContent* aTargetNode) { mAnchorJumpElm = aTargetNode; }
+
+  /**
+   * Process an anchor jump, if any. Returns false if the current focus caused
+   * us to ignore the anchor jump, true otherwise.
+   */
+  bool ProcessAnchorJump();
 
   /**
    * Bind the child document to the tree.
@@ -624,10 +624,8 @@ class DocAccessible : public HyperTextAccessible,
    * Return true if the document is a target of document loading events
    * (for example, state busy change or document reload events).
    *
-   * Rules: The root chrome document accessible is never an event target
-   * (for example, Firefox UI window). If the sub document is loaded within its
-   * parent document then the parent document is a target only (aka events
-   * coalescence).
+   * Rule: The root chrome document accessible is never an event target
+   * (for example, Firefox UI window).
    */
   bool IsLoadEventTarget() const;
 

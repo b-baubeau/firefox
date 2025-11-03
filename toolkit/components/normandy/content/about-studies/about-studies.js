@@ -24,7 +24,7 @@ function sendPageEvent(action, data) {
 }
 
 function readOptinParams() {
-  let searchParams = new URLSearchParams(new URL(location).search);
+  let { searchParams } = new URL(location);
   return {
     slug: searchParams.get("optin_slug"),
     branch: searchParams.get("optin_branch"),
@@ -225,7 +225,7 @@ class StudyList extends React.Component {
 
     for (const study of experiments) {
       const clonedStudy = Object.assign({}, study, {
-        type: study.experimentType,
+        type: study.isRollout ? "rollout" : "nimbus",
         sortDate: new Date(study.lastSeen),
       });
       if (!study.active) {
@@ -319,7 +319,6 @@ class MessagingSystemListItem extends React.Component {
   handleClickRemove() {
     sendPageEvent("RemoveMessagingSystemExperiment", {
       slug: this.props.study.slug,
-      reason: "individual-opt-out",
     });
   }
 

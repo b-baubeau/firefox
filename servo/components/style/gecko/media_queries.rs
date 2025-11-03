@@ -18,7 +18,9 @@ use crate::string_cache::Atom;
 use crate::values::computed::font::GenericFontFamily;
 use crate::values::computed::{ColorScheme, Length, NonNegativeLength};
 use crate::values::specified::color::{ColorSchemeFlags, ForcedColors, SystemColor};
-use crate::values::specified::font::{FONT_MEDIUM_LINE_HEIGHT_PX, FONT_MEDIUM_PX};
+use crate::values::specified::font::{
+    QueryFontMetricsFlags, FONT_MEDIUM_LINE_HEIGHT_PX, FONT_MEDIUM_PX,
+};
 use crate::values::specified::ViewportVariant;
 use crate::values::{CustomIdent, KeyframesName};
 use app_units::{Au, AU_PER_PX};
@@ -227,25 +229,15 @@ impl Device {
         vertical: bool,
         font: &crate::properties::style_structs::Font,
         base_size: Length,
-        in_media_query: bool,
-        retrieve_math_scales: bool,
+        flags: QueryFontMetricsFlags,
     ) -> FontMetrics {
         self.used_font_metrics.store(true, Ordering::Relaxed);
         let pc = match self.pres_context() {
             Some(pc) => pc,
             None => return Default::default(),
         };
-        let gecko_metrics = unsafe {
-            bindings::Gecko_GetFontMetrics(
-                pc,
-                vertical,
-                &**font,
-                base_size,
-                // we don't use the user font set in a media query
-                !in_media_query,
-                retrieve_math_scales,
-            )
-        };
+        let gecko_metrics =
+            unsafe { bindings::Gecko_GetFontMetrics(pc, vertical, &**font, base_size, flags) };
         FontMetrics {
             x_height: Some(gecko_metrics.mXSize),
             zero_advance_measure: if gecko_metrics.mChSize.px() >= 0. {
@@ -428,8 +420,8 @@ impl Device {
                 );
                 Size2D::new(
                     Au(size.width),
-                    Au(size.height +
-                        pc.mDynamicToolbarMaxHeight as i32 * pc.mCurAppUnitsPerDevPixel),
+                    Au(size.height
+                        + pc.mDynamicToolbarMaxHeight as i32 * pc.mCurAppUnitsPerDevPixel),
                 )
             },
             ViewportVariant::Dynamic => {
@@ -443,9 +435,9 @@ impl Device {
                 );
                 Size2D::new(
                     Au(size.width),
-                    Au(size.height +
-                        (pc.mDynamicToolbarMaxHeight - pc.mDynamicToolbarHeight) as i32 *
-                            pc.mCurAppUnitsPerDevPixel),
+                    Au(size.height
+                        + (pc.mDynamicToolbarMaxHeight - pc.mDynamicToolbarHeight) as i32
+                            * pc.mCurAppUnitsPerDevPixel),
                 )
             },
         }
@@ -479,6 +471,20 @@ impl Device {
         }
     }
 
+    /// Returns app units per pixel at 1x full-zoom.
+    fn app_units_per_device_pixel_at_unit_full_zoom(&self) -> i32 {
+        match self.pres_context() {
+            Some(pc) => unsafe { (*pc.mDeviceContext.mRawPtr).mAppUnitsPerDevPixelAtUnitFullZoom },
+            None => AU_PER_PX,
+        }
+    }
+
+    /// Returns the device pixel ratio, ignoring the full zoom factor.
+    pub fn device_pixel_ratio_ignoring_full_zoom(&self) -> Scale<f32, CSSPixel, DevicePixel> {
+        let au_per_px = AU_PER_PX as f32;
+        Scale::new(au_per_px / self.app_units_per_device_pixel_at_unit_full_zoom() as f32)
+    }
+
     /// Returns the device pixel ratio.
     pub fn device_pixel_ratio(&self) -> Scale<f32, CSSPixel, DevicePixel> {
         let pc = match self.pres_context() {
@@ -498,7 +504,8 @@ impl Device {
     /// Returns whether document colors are enabled.
     #[inline]
     pub fn forced_colors(&self) -> ForcedColors {
-        self.pres_context().map_or(ForcedColors::None, |pc| pc.mForcedColors)
+        self.pres_context()
+            .map_or(ForcedColors::None, |pc| pc.mForcedColors)
     }
 
     /// Computes a system color and returns it as an nscolor.
@@ -520,14 +527,18 @@ impl Device {
     /// This is only for forced-colors/high-contrast, so looking at light colors
     /// is ok.
     pub fn default_background_color(&self) -> AbsoluteColor {
-        convert_nscolor_to_absolute_color(self.system_nscolor(SystemColor::Canvas, ColorScheme::normal().bits))
+        convert_nscolor_to_absolute_color(
+            self.system_nscolor(SystemColor::Canvas, ColorScheme::normal().bits),
+        )
     }
 
     /// Returns the default foreground color.
     ///
     /// See above for looking at light colors only.
     pub fn default_color(&self) -> AbsoluteColor {
-        convert_nscolor_to_absolute_color(self.system_nscolor(SystemColor::Canvastext, ColorScheme::normal().bits))
+        convert_nscolor_to_absolute_color(
+            self.system_nscolor(SystemColor::Canvastext, ColorScheme::normal().bits),
+        )
     }
 
     /// Returns the current effective text zoom.

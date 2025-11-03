@@ -9,6 +9,7 @@ const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
   Downloads: "resource://gre/modules/Downloads.sys.mjs",
+  ExtensionUtils: "resource://gre/modules/ExtensionUtils.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
   ServiceWorkerCleanUp: "resource://gre/modules/ServiceWorkerCleanUp.sys.mjs",
 });
@@ -67,6 +68,12 @@ function maybeFixupIpv6(host) {
   if (!host?.includes(":")) {
     return host;
   }
+
+  // don't fixup an ipv6 that already has [...]
+  if (host.startsWith("[") && host.endsWith("]")) {
+    return host;
+  }
+
   return `[${host}]`;
 }
 
@@ -182,7 +189,8 @@ function hasSite(
 //                                      cleaner needs a separate step after
 //                                      deletion. No-op if not implemented.
 //                                      Currently called via
-//                                      Sanitizer.maybeSanitizeSessionPrincipals().
+//                                      Sanitizer.sanitizeOnShutdown() and
+//                                      Sanitizer.onStartup()
 
 const CookieCleaner = {
   deleteByLocalFiles(aOriginAttributes) {
@@ -408,16 +416,89 @@ const CookieBannerExecutedRecordCleaner = {
 
 // A cleaner for cleaning fingerprinting protection states.
 const FingerprintingProtectionStateCleaner = {
+  async _maybeClearSiteSpecificZoom(
+    deleteAll,
+    aSchemelessSite,
+    aOriginAttributes = {}
+  ) {
+    if (
+      !ChromeUtils.shouldResistFingerprinting("SiteSpecificZoom", null, true)
+    ) {
+      return;
+    }
+
+    const cps2 = Cc["@mozilla.org/content-pref/service;1"].getService(
+      Ci.nsIContentPrefService2
+    );
+    const ZOOM_PREF_NAME = "browser.content.full-zoom";
+
+    await new Promise((aResolve, aReject) => {
+      if (deleteAll) {
+        cps2.removeByName(ZOOM_PREF_NAME, null, {
+          handleCompletion: aReason => {
+            if (aReason === cps2.COMPLETE_ERROR) {
+              aReject();
+            } else {
+              aResolve();
+            }
+          },
+        });
+      } else {
+        aOriginAttributes =
+          ChromeUtils.fillNonDefaultOriginAttributes(aOriginAttributes);
+
+        let loadContext;
+        if (
+          aOriginAttributes.privateBrowsingId ==
+          Services.scriptSecurityManager.DEFAULT_PRIVATE_BROWSING_ID
+        ) {
+          loadContext = Cu.createLoadContext();
+        } else {
+          loadContext = Cu.createPrivateLoadContext();
+        }
+
+        cps2.removeBySubdomainAndName(
+          aSchemelessSite,
+          ZOOM_PREF_NAME,
+          loadContext,
+          {
+            handleCompletion: aReason => {
+              if (aReason === cps2.COMPLETE_ERROR) {
+                aReject();
+              } else {
+                aResolve();
+              }
+            },
+          }
+        );
+      }
+    });
+  },
+
   async deleteAll() {
     Services.rfp.cleanAllRandomKeys();
+
+    await this._maybeClearSiteSpecificZoom(true);
   },
 
   async deleteByPrincipal(aPrincipal) {
     Services.rfp.cleanRandomKeyByPrincipal(aPrincipal);
+
+    await this._maybeClearSiteSpecificZoom(
+      false,
+      aPrincipal.host,
+      aPrincipal.originAttributes
+    );
   },
 
   async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
     Services.rfp.cleanRandomKeyBySite(
+      aSchemelessSite,
+      aOriginAttributesPattern
+    );
+
+    await this._maybeClearSiteSpecificZoom(
+      false,
       aSchemelessSite,
       aOriginAttributesPattern
     );
@@ -428,12 +509,21 @@ const FingerprintingProtectionStateCleaner = {
       aHost,
       JSON.stringify(aOriginAttributesPattern)
     );
+
+    await this._maybeClearSiteSpecificZoom(
+      false,
+      aHost,
+      aOriginAttributesPattern
+    );
   },
 
   async deleteByOriginAttributes(aOriginAttributesString) {
     Services.rfp.cleanRandomKeyByOriginAttributesPattern(
       aOriginAttributesString
     );
+
+    // For deleteByOriginAttributes, we only receive userContextId which is not enough to target specific
+    // site-specific zooms. So we don't clear site-specific zooms here.
   },
 };
 
@@ -491,8 +581,8 @@ const NetworkCacheCleaner = {
       aOriginAttributes
     );
 
-    Services.cache2.clearOrigin(httpPrincipal);
-    Services.cache2.clearOrigin(httpsPrincipal);
+    Services.cache2.clearOriginsByPrincipal(httpPrincipal);
+    Services.cache2.clearOriginsByPrincipal(httpsPrincipal);
   },
 
   async deleteBySite(aSchemelessSite, _aOriginAttributesPattern) {
@@ -502,14 +592,14 @@ const NetworkCacheCleaner = {
 
   deleteByPrincipal(aPrincipal) {
     return new Promise(aResolve => {
-      Services.cache2.clearOrigin(aPrincipal);
+      Services.cache2.clearOriginsByPrincipal(aPrincipal);
       aResolve();
     });
   },
 
   deleteByOriginAttributes(aOriginAttributesString) {
     return new Promise(aResolve => {
-      Services.cache2.clearOriginAttributes(aOriginAttributesString);
+      Services.cache2.clearOriginsByOriginAttributes(aOriginAttributesString);
       aResolve();
     });
   },
@@ -522,7 +612,7 @@ const NetworkCacheCleaner = {
   },
 };
 
-const CSSCacheCleaner = {
+const createResourceCleaner = type => ({
   async deleteByHost(aHost, aOriginAttributes) {
     // Delete data from both HTTP and HTTPS sites.
     let httpURI = Services.io.newURI("http://" + aHost);
@@ -536,25 +626,35 @@ const CSSCacheCleaner = {
       aOriginAttributes
     );
 
-    ChromeUtils.clearStyleSheetCacheByPrincipal(httpPrincipal);
-    ChromeUtils.clearStyleSheetCacheByPrincipal(httpsPrincipal);
+    this.deleteByPrincipal(httpPrincipal);
+    this.deleteByPrincipal(httpsPrincipal);
   },
 
   async deleteByPrincipal(aPrincipal) {
-    ChromeUtils.clearStyleSheetCacheByPrincipal(aPrincipal);
+    ChromeUtils.clearResourceCache({
+      types: [type],
+      principal: aPrincipal,
+    });
   },
 
   async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
-    ChromeUtils.clearStyleSheetCacheBySite(
-      aSchemelessSite,
-      aOriginAttributesPattern
-    );
+    ChromeUtils.clearResourceCache({
+      types: [type],
+      schemelessSite: aSchemelessSite,
+      pattern: aOriginAttributesPattern,
+    });
   },
 
   async deleteAll() {
-    ChromeUtils.clearStyleSheetCache();
+    ChromeUtils.clearResourceCache({
+      types: [type],
+    });
   },
-};
+});
+
+const CSSCacheCleaner = createResourceCleaner("stylesheet");
+const JSCacheCleaner = createResourceCleaner("script");
+const ImageCacheCleaner = createResourceCleaner("image");
 
 const MessagingLayerSecurityStateCleaner = {
   async deleteByHost(aHost, aOriginAttributes) {
@@ -585,90 +685,6 @@ const MessagingLayerSecurityStateCleaner = {
   },
   async deleteAll() {
     ChromeUtils.clearMessagingLayerSecurityState();
-  },
-};
-
-const JSCacheCleaner = {
-  async deleteByHost(aHost, aOriginAttributes) {
-    // Delete data from both HTTP and HTTPS sites.
-    let httpURI = Services.io.newURI("http://" + aHost);
-    let httpsURI = Services.io.newURI("https://" + aHost);
-    let httpPrincipal = Services.scriptSecurityManager.createContentPrincipal(
-      httpURI,
-      aOriginAttributes
-    );
-    let httpsPrincipal = Services.scriptSecurityManager.createContentPrincipal(
-      httpsURI,
-      aOriginAttributes
-    );
-
-    ChromeUtils.clearScriptCacheByPrincipal(httpPrincipal);
-    ChromeUtils.clearScriptCacheByPrincipal(httpsPrincipal);
-  },
-
-  async deleteByPrincipal(aPrincipal) {
-    ChromeUtils.clearScriptCacheByPrincipal(aPrincipal);
-  },
-
-  async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
-    ChromeUtils.clearScriptCacheBySite(
-      aSchemelessSite,
-      aOriginAttributesPattern
-    );
-  },
-
-  async deleteAll() {
-    ChromeUtils.clearScriptCache();
-  },
-};
-
-const ImageCacheCleaner = {
-  async deleteByHost(aHost, aOriginAttributes) {
-    let imageCache = Cc["@mozilla.org/image/tools;1"]
-      .getService(Ci.imgITools)
-      .getImgCacheForDocument(null);
-
-    // Delete data from both HTTP and HTTPS sites.
-    let httpURI = Services.io.newURI("http://" + aHost);
-    let httpsURI = Services.io.newURI("https://" + aHost);
-    let httpPrincipal = Services.scriptSecurityManager.createContentPrincipal(
-      httpURI,
-      aOriginAttributes
-    );
-    let httpsPrincipal = Services.scriptSecurityManager.createContentPrincipal(
-      httpsURI,
-      aOriginAttributes
-    );
-
-    imageCache.removeEntriesFromPrincipalInAllProcesses(httpPrincipal);
-    imageCache.removeEntriesFromPrincipalInAllProcesses(httpsPrincipal);
-  },
-
-  async deleteByPrincipal(aPrincipal) {
-    let imageCache = Cc["@mozilla.org/image/tools;1"]
-      .getService(Ci.imgITools)
-      .getImgCacheForDocument(null);
-    imageCache.removeEntriesFromPrincipalInAllProcesses(aPrincipal);
-  },
-
-  async deleteBySite(aSchemelessSite, aOriginAttributesPattern) {
-    let imageCache = Cc["@mozilla.org/image/tools;1"]
-      .getService(Ci.imgITools)
-      .getImgCacheForDocument(null);
-    imageCache.removeEntriesFromSiteInAllProcesses(
-      aSchemelessSite,
-      aOriginAttributesPattern
-    );
-  },
-
-  deleteAll() {
-    return new Promise(aResolve => {
-      let imageCache = Cc["@mozilla.org/image/tools;1"]
-        .getService(Ci.imgITools)
-        .getImgCacheForDocument(null);
-      imageCache.clearCache(false); // true=chrome, false=content
-      aResolve();
-    });
   },
 };
 
@@ -895,12 +911,14 @@ const QuotaCleaner = {
     );
 
     // Clear sessionStorage
-    // TODO: aOriginAttributesPattern
-    Services.obs.notifyObservers(
-      null,
-      "browser:purge-sessionStorage",
-      aSchemelessSite
+    let entry = Cc["@mozilla.org/clear-by-site-entry;1"].createInstance(
+      Ci.nsIClearBySiteEntry
     );
+    entry.schemelessSite = aSchemelessSite;
+    // Convert the pattern to a JSON string.
+    entry.patternJSON = JSON.stringify(aOriginAttributesPattern);
+
+    Services.obs.notifyObservers(entry, "browser:purge-sessionStorage");
 
     // Clear third-party storage partitioned under aSchemelessSite.
     // This notification is forwarded via the StorageObserver and consumed only
@@ -1061,17 +1079,40 @@ const QuotaCleaner = {
   },
 
   async cleanupAfterDeletionAtShutdown() {
+    const tobeRemoveDirName = "to-be-removed";
+    const storageName = Services.prefs.getStringPref(
+      "dom.quotaManager.storageName"
+    );
+
+    if (!storageName) {
+      throw new Error("storage name must not be empty");
+    }
+
     const toBeRemovedDir = PathUtils.join(
       PathUtils.profileDir,
-      Services.prefs.getStringPref("dom.quotaManager.storageName"),
-      "to-be-removed"
+      storageName,
+      tobeRemoveDirName
     );
 
     if (
       !AppConstants.MOZ_BACKGROUNDTASKS ||
       !Services.prefs.getBoolPref("dom.quotaManager.backgroundTask.enabled")
     ) {
+      // Our behavior in this case differs from our use of the background-task below because
+      // while the background-task will only try to empty the contents of the directory but
+      // leave the directory itself intact, our call here will remove the directory. We
+      // remove the directory here for reasons of implementation simplicity and because
+      // we do not have to worry about the same race that the background task has to worry
+      // about. Specifically, the background task needs to worry about gecko restarting and
+      // racing on QM trying to move directories into the to-be-removed directory. But as long
+      // as we are confident QM has fully processed its I/O thread, we know it should not be
+      // trying to move new files into it because we are in the same process.
+
       await IOUtils.remove(toBeRemovedDir, { recursive: true });
+      return;
+    }
+    // return early if directory does not exist or empty
+    if (!(await IOUtils.hasChildren(toBeRemovedDir, { ignoreAbsent: true }))) {
       return;
     }
 
@@ -2218,8 +2259,22 @@ const StoragePermissionsCleaner = {
       // AddonPolicy() returns a WebExtensionPolicy that has been registered before,
       // typically during extension startup. Since Disabled or uninstalled add-ons
       // don't appear there, we should use schemeIs instead
-      aPrincipal.schemeIs("moz-extension")
+      lazy.ExtensionUtils.isExtensionUrl(aPrincipal)
     );
+  },
+};
+
+const BfcacheCleaner = {
+  async deleteAll() {
+    // TODO(Bug 1959477)
+  },
+
+  async deleteBySite(_aSchemelessSite, _aOriginAttributesPattern) {
+    // TODO(Bug 1959477)
+  },
+
+  async deleteByPrincipal(aPrincipal) {
+    ChromeUtils.clearBfcacheByPrincipal(aPrincipal);
   },
 };
 
@@ -2370,6 +2425,11 @@ const FLAGS_MAP = [
   {
     flag: Ci.nsIClearDataService.CLEAR_SHUTDOWN_EXCEPTIONS,
     cleaners: [ShutdownExceptionsCleaner],
+  },
+
+  {
+    flag: Ci.nsIClearDataService.CLEAR_BFCACHE,
+    cleaners: [BfcacheCleaner],
   },
 ];
 

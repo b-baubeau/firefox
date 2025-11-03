@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import zipfile
 
-import six
 from mozlog import get_proxy_logger
 
 from .symbolicationRequest import SymbolicationRequest
@@ -17,19 +16,8 @@ from .symFileManager import SymFileManager
 
 LOG = get_proxy_logger("profiler")
 
-if six.PY2:
-    # Import for Python 2
-    from cStringIO import StringIO as sio
-    from urllib2 import urlopen
-else:
-    # Import for Python 3
-    from io import BytesIO as sio
-    from urllib.request import urlopen
-
-    # Symbolication is broken when using type 'str' in python 2.7, so we use 'basestring'.
-    # But for python 3.0 compatibility, 'basestring' isn't defined, but the 'str' type works.
-    # So we force 'basestring' to 'str'.
-    basestring = str
+from io import BytesIO as sio
+from urllib.request import urlopen
 
 
 class SymbolError(Exception):
@@ -160,17 +148,13 @@ class ProfileSymbolicator:
     def integrate_symbol_zip_from_url(self, symbol_zip_url):
         if self.have_integrated(symbol_zip_url):
             return
-        LOG.info(
-            "Retrieving symbol zip from {symbol_zip_url}...".format(
-                symbol_zip_url=symbol_zip_url
-            )
-        )
+        LOG.info(f"Retrieving symbol zip from {symbol_zip_url}...")
         try:
             io = urlopen(symbol_zip_url, None, 30)
             with zipfile.ZipFile(sio(io.read())) as zf:
                 self.integrate_symbol_zip(zf)
             self._create_file_if_not_exists(self._marker_file(symbol_zip_url))
-        except (IOError, http.client.IncompleteRead):
+        except (OSError, http.client.IncompleteRead):
             LOG.info("Symbol zip request failed.")
 
     def integrate_symbol_zip_from_file(self, filename):
@@ -188,7 +172,7 @@ class ProfileSymbolicator:
             pass
         try:
             open(filename, "a").close()
-        except IOError:
+        except OSError:
             pass
 
     def integrate_symbol_zip(self, symbol_zip_file):
@@ -296,7 +280,7 @@ class ProfileSymbolicator:
     def _find_addresses(self, profile_json):
         addresses = set()
         for thread in profile_json["threads"]:
-            if isinstance(thread, basestring):
+            if isinstance(thread, str):
                 continue
             for s in thread["stringTable"]:
                 if s[0:2] == "0x":
@@ -305,7 +289,7 @@ class ProfileSymbolicator:
 
     def _substitute_symbols(self, profile_json, symbolication_table):
         for thread in profile_json["threads"]:
-            if isinstance(thread, basestring):
+            if isinstance(thread, str):
                 continue
             for i, s in enumerate(thread["stringTable"]):
                 thread["stringTable"][i] = symbolication_table.get(s, s)

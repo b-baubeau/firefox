@@ -13,17 +13,31 @@
 
 ChromeUtils.defineESModuleGetters(this, {
   MerinoClient: "resource:///modules/MerinoClient.sys.mjs",
+  Region: "resource://gre/modules/Region.sys.mjs",
   UrlbarProviderPlaces: "resource:///modules/UrlbarProviderPlaces.sys.mjs",
 });
 
-const HISTOGRAM_LATENCY = "FX_URLBAR_MERINO_LATENCY_WEATHER_MS";
-const HISTOGRAM_RESPONSE = "FX_URLBAR_MERINO_RESPONSE_WEATHER";
-
 const { WEATHER_SUGGESTION } = MerinoTestUtils;
+
+const EXPECTED_MERINO_PARAMS_WATERLOO_IA = {
+  city: "Waterloo",
+  region: "IA,013,94597",
+  country: "US",
+};
+
+const EXPECTED_MERINO_PARAMS_WATERLOO_AL = {
+  city: "Waterloo",
+  region: "AL,077",
+  country: "US",
+};
 
 let gWeather;
 
 add_setup(async () => {
+  // Weather suggestion titles depend on the current home region, and this test
+  // assumes it's the US.
+  Region._setHomeRegion("US", true);
+
   await QuickSuggestTestUtils.ensureQuickSuggestInit({
     prefs: [
       ["suggest.quicksuggest.sponsored", true],
@@ -31,7 +45,8 @@ add_setup(async () => {
     ],
     remoteSettingsRecords: [
       QuickSuggestTestUtils.weatherRecord(),
-      QuickSuggestTestUtils.geonamesRecord(),
+      ...QuickSuggestTestUtils.geonamesRecords(),
+      ...QuickSuggestTestUtils.geonamesAlternatesRecords(),
     ],
   });
 
@@ -73,11 +88,6 @@ async function doBasicDisableAndEnableTest(pref) {
     matches: [],
   });
 
-  let histograms = MerinoTestUtils.getAndClearHistograms({
-    extraLatency: HISTOGRAM_LATENCY,
-    extraResponse: HISTOGRAM_RESPONSE,
-  });
-
   // Re-enable the feature.
   info("Re-enable the feature");
   UrlbarPrefs.set(pref, true);
@@ -91,22 +101,10 @@ async function doBasicDisableAndEnableTest(pref) {
     context,
     matches: [QuickSuggestTestUtils.weatherResult()],
   });
-
-  MerinoTestUtils.checkAndClearHistograms({
-    histograms,
-    response: "success",
-    latencyRecorded: true,
-    client: gWeather._test_merino,
-  });
 }
 
 // Tests a Merino fetch that doesn't return a suggestion.
 add_task(async function noSuggestion() {
-  let histograms = MerinoTestUtils.getAndClearHistograms({
-    extraLatency: HISTOGRAM_LATENCY,
-    extraResponse: HISTOGRAM_RESPONSE,
-  });
-
   let { suggestions } = MerinoTestUtils.server.response.body;
   MerinoTestUtils.server.response.body.suggestions = [];
 
@@ -119,11 +117,33 @@ add_task(async function noSuggestion() {
     matches: [],
   });
 
-  MerinoTestUtils.checkAndClearHistograms({
-    histograms,
-    response: "no_suggestion",
-    latencyRecorded: true,
-    client: gWeather._test_merino,
+  MerinoTestUtils.server.response.body.suggestions = suggestions;
+});
+
+// When the Merino response doesn't include a `region_code` for the geolocated
+// version of the suggestion, the suggestion title should only contain a city.
+add_task(async function geolocationSuggestionNoRegion() {
+  let { suggestions } = MerinoTestUtils.server.response.body;
+  let s = { ...MerinoTestUtils.WEATHER_SUGGESTION };
+  delete s.region_code;
+  MerinoTestUtils.server.response.body.suggestions = [s];
+
+  let context = createContext("weather", {
+    providers: [UrlbarProviderQuickSuggest.name],
+    isPrivate: false,
+  });
+  await check_results({
+    context,
+    matches: [
+      QuickSuggestTestUtils.weatherResult({
+        titleL10n: {
+          id: "urlbar-result-weather-title-city-only",
+          args: {
+            city: s.city_name,
+          },
+        },
+      }),
+    ],
   });
 
   MerinoTestUtils.server.response.body.suggestions = suggestions;
@@ -180,119 +200,6 @@ add_task(async function urlAlreadyInHistory() {
   });
 
   await PlacesUtils.history.clear();
-});
-
-// Tests a Merino fetch that fails with a network error.
-add_task(async function networkError() {
-  // This task is unreliable on Windows. See the comment in
-  // `MerinoTestUtils.withNetworkError()`.
-  if (AppConstants.platform == "win") {
-    Assert.ok(true, "Skipping this task on Windows");
-    return;
-  }
-
-  let histograms = MerinoTestUtils.getAndClearHistograms({
-    extraLatency: HISTOGRAM_LATENCY,
-    extraResponse: HISTOGRAM_RESPONSE,
-  });
-
-  await MerinoTestUtils.server.withNetworkError(async () => {
-    let context = createContext("weather", {
-      providers: [UrlbarProviderQuickSuggest.name],
-      isPrivate: false,
-    });
-    await check_results({
-      context,
-      matches: [],
-    });
-  });
-
-  MerinoTestUtils.checkAndClearHistograms({
-    histograms,
-    response: "network_error",
-    latencyRecorded: false,
-    client: gWeather._test_merino,
-  });
-});
-
-// Tests a Merino fetch that fails with an HTTP error.
-add_task(async function httpError() {
-  let histograms = MerinoTestUtils.getAndClearHistograms({
-    extraLatency: HISTOGRAM_LATENCY,
-    extraResponse: HISTOGRAM_RESPONSE,
-  });
-
-  MerinoTestUtils.server.response = { status: 500 };
-
-  let context = createContext("weather", {
-    providers: [UrlbarProviderQuickSuggest.name],
-    isPrivate: false,
-  });
-  await check_results({
-    context,
-    matches: [],
-  });
-
-  MerinoTestUtils.checkAndClearHistograms({
-    histograms,
-    response: "http_error",
-    latencyRecorded: true,
-    client: gWeather._test_merino,
-  });
-
-  MerinoTestUtils.server.reset();
-  MerinoTestUtils.server.response.body.suggestions = [WEATHER_SUGGESTION];
-});
-
-// Tests a Merino fetch that fails due to a client timeout.
-add_task(async function clientTimeout() {
-  let histograms = MerinoTestUtils.getAndClearHistograms({
-    extraLatency: HISTOGRAM_LATENCY,
-    extraResponse: HISTOGRAM_RESPONSE,
-  });
-
-  // Make the server return a delayed response so the Merino client times out
-  // waiting for it.
-  MerinoTestUtils.server.response.delay = 400;
-
-  // Make the client time out immediately.
-  gWeather._test_setTimeoutMs(1);
-
-  // Set up a promise that will be resolved when the client finally receives the
-  // response.
-  let responsePromise = gWeather._test_merino.waitForNextResponse();
-
-  let context = createContext("weather", {
-    providers: [UrlbarProviderQuickSuggest.name],
-    isPrivate: false,
-  });
-  await check_results({
-    context,
-    matches: [],
-  });
-
-  MerinoTestUtils.checkAndClearHistograms({
-    histograms,
-    response: "timeout",
-    latencyRecorded: false,
-    latencyStopwatchRunning: true,
-    client: gWeather._test_merino,
-  });
-
-  // Await the response.
-  await responsePromise;
-
-  // The `checkAndClearHistograms()` call above cleared the histograms. After
-  // that, nothing else should have been recorded for the response.
-  MerinoTestUtils.checkAndClearHistograms({
-    histograms,
-    response: null,
-    latencyRecorded: true,
-    client: gWeather._test_merino,
-  });
-
-  gWeather._test_setTimeoutMs(-1);
-  delete MerinoTestUtils.server.response.delay;
 });
 
 // Locale task for when this test runs on an en-US OS.
@@ -421,62 +328,157 @@ async function doLocaleTest({ shouldRunTask, osUnit, unitsByLocale }) {
   }
 }
 
-// Blocks a result and makes sure the weather pref is disabled.
-add_task(async function block() {
-  // Sanity check initial state.
-  Assert.ok(
-    UrlbarPrefs.get("suggest.weather"),
-    "Sanity check: suggest.weather is true initially"
-  );
-
-  // Do a search so we can get an actual result.
-  let context = createContext("weather", {
-    providers: [UrlbarProviderQuickSuggest.name],
-    isPrivate: false,
-  });
-  await check_results({
-    context,
-    matches: [QuickSuggestTestUtils.weatherResult()],
-  });
-
-  // Block the result.
-  const controller = UrlbarTestUtils.newMockController();
-  controller.setView({
-    get visibleResults() {
-      return context.results;
-    },
-    controller: {
-      removeResult() {},
+// Query for country in North America (US), client in same country
+//
+// Suggestion title should be: "{city}, {region}"
+add_task(async function queryForNorthAmerica_clientInSameCountry() {
+  await doRegionTest({
+    homeRegion: "US",
+    locale: "en-US",
+    query: "waterloo ia",
+    expectedTitleL10n: {
+      id: "urlbar-result-weather-title",
+      args: {
+        city: "Waterloo",
+        region: "IA",
+      },
     },
   });
-  let result = context.results[0];
-  let provider = UrlbarProvidersManager.getProvider(result.providerName);
-  Assert.ok(provider, "Sanity check: Result provider found");
+});
 
-  provider.onEngagement(context, controller, {
-    result,
-    selType: "dismiss",
-    selIndex: context.results[0].rowIndex,
+// Query for country in North America (US), client in different North American
+// country (CA)
+//
+// Suggestion title should be: "{city}, {region}, {country}"
+add_task(async function queryForNorthAmerica_clientInNorthAmerica() {
+  await doRegionTest({
+    homeRegion: "CA",
+    locale: "en-CA",
+    query: "waterloo ia",
+    expectedTitleL10n: {
+      id: "urlbar-result-weather-title-with-country",
+      args: {
+        city: "Waterloo",
+        region: "IA",
+        country: "United States",
+      },
+    },
   });
-  Assert.ok(
-    !UrlbarPrefs.get("suggest.weather"),
-    "suggest.weather is false after blocking the result"
-  );
+});
 
-  // Do a second search. Nothing should be returned.
-  context = createContext("weather", {
-    providers: [UrlbarProviderQuickSuggest.name],
-    isPrivate: false,
+// Query for country in North America (US), client in different country outside
+// North America (GB)
+//
+// Suggestion title should be: "{city}, {region}, {country}"
+add_task(async function queryForNorthAmerica_clientOutsideNorthAmerica() {
+  await doRegionTest({
+    homeRegion: "GB",
+    locale: "en-GB",
+    query: "waterloo ia",
+    expectedTitleL10n: {
+      id: "urlbar-result-weather-title-with-country",
+      args: {
+        city: "Waterloo",
+        region: "IA",
+        country: "United States",
+      },
+    },
   });
-  await check_results({
-    context,
-    matches: [],
-  });
+});
 
-  // Re-enable the pref and (when Rust is disabled) wait for keywords to be
-  // re-synced from remote settings.
-  UrlbarPrefs.set("suggest.weather", true);
-  await QuickSuggestTestUtils.forceSync();
+// Query for country outside North America (GB), client in same country
+//
+// Suggestion title should be: "{city}"
+add_task(async function queryOutsideNorthAmerica_clientInSameCountry() {
+  await doRegionTest({
+    homeRegion: "GB",
+    locale: "en-GB",
+    query: "liverpool uk",
+    expectedTitleL10n: {
+      id: "urlbar-result-weather-title-city-only",
+      args: {
+        city: "Liverpool",
+      },
+    },
+  });
+});
+
+// Query for country outside North America (GB), client in North American
+// country (US)
+//
+// Suggestion title should be: "{city}, {region}"
+// * `region` should be the country name (GB)
+add_task(async function queryOutsideNorthAmerica_clientInNorthAmerica() {
+  await doRegionTest({
+    homeRegion: "US",
+    locale: "en-US",
+    query: "liverpool uk",
+    expectedTitleL10n: {
+      id: "urlbar-result-weather-title",
+      args: {
+        city: "Liverpool",
+        region: "United Kingdom",
+      },
+    },
+  });
+});
+
+// Query for country outside North America (GB), client different country
+// outside North America (DE)
+//
+// Suggestion title should be: "{city}, {region}"
+// * `region` should be the country name (GB)
+add_task(async function queryOutsideNorthAmerica_clientOutsideNorthAmerica() {
+  await doRegionTest({
+    homeRegion: "DE",
+    locale: "de",
+    query: "liverpool uk",
+    expectedTitleL10n: {
+      id: "urlbar-result-weather-title",
+      args: {
+        city: "Liverpool",
+        region: "United Kingdom",
+      },
+    },
+  });
+});
+
+async function doRegionTest({ homeRegion, locale, query, expectedTitleL10n }) {
+  await QuickSuggestTestUtils.withLocales({
+    homeRegion,
+    locales: [locale],
+    callback: async () => {
+      info(
+        "Doing region test: " + JSON.stringify({ homeRegion, locale, query })
+      );
+      await check_results({
+        context: createContext(query, {
+          providers: [UrlbarProviderQuickSuggest.name],
+          isPrivate: false,
+        }),
+        matches: [
+          QuickSuggestTestUtils.weatherResult({
+            titleL10n: expectedTitleL10n,
+          }),
+        ],
+      });
+    },
+  });
+}
+
+// Tests dismissal.
+add_task(async function dismissal() {
+  await doDismissAllTest({
+    result: QuickSuggestTestUtils.weatherResult(),
+    command: "dismiss",
+    feature: QuickSuggest.getFeature("WeatherSuggestions"),
+    pref: "suggest.weather",
+    queries: [
+      {
+        query: "weather",
+      },
+    ],
+  });
 });
 
 // When a Nimbus experiment is installed, it should override the remote settings
@@ -530,12 +532,14 @@ add_task(async function cityQueries_noGeo() {
     geolocation: null,
     expected: {
       geolocationCalled: true,
-      weatherParams: {
-        city: "Waterloo",
-        region: "IA",
-        country: "US",
+      weatherParams: EXPECTED_MERINO_PARAMS_WATERLOO_IA,
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: "Waterloo",
+          region: "IA",
+        },
       },
-      suggestionCity: "Waterloo",
     },
   });
 });
@@ -554,12 +558,14 @@ add_task(async function cityQueries_geoCoords() {
     },
     expected: {
       geolocationCalled: true,
-      weatherParams: {
-        city: "Waterloo",
-        region: "IA",
-        country: "US",
+      weatherParams: EXPECTED_MERINO_PARAMS_WATERLOO_IA,
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: "Waterloo",
+          region: "IA",
+        },
       },
-      suggestionCity: "Waterloo",
     },
   });
 
@@ -574,12 +580,14 @@ add_task(async function cityQueries_geoCoords() {
     },
     expected: {
       geolocationCalled: true,
-      weatherParams: {
-        city: "Waterloo",
-        region: "AL",
-        country: "US",
+      weatherParams: EXPECTED_MERINO_PARAMS_WATERLOO_AL,
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: "Waterloo",
+          region: "AL",
+        },
       },
-      suggestionCity: "Waterloo",
     },
   });
 
@@ -603,7 +611,12 @@ add_task(async function cityQueries_geoCoords() {
         region: "GA",
         country: "US",
       },
-      suggestionCity: "Twin City B",
+      titleL10n: {
+        id: "urlbar-result-weather-title-city-only",
+        args: {
+          city: "Twin City B",
+        },
+      },
     },
   });
 });
@@ -620,12 +633,14 @@ add_task(async function cityQueries_geoRegion() {
     },
     expected: {
       geolocationCalled: true,
-      weatherParams: {
-        city: "Waterloo",
-        region: "IA",
-        country: "US",
+      weatherParams: EXPECTED_MERINO_PARAMS_WATERLOO_IA,
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: "Waterloo",
+          region: "IA",
+        },
       },
-      suggestionCity: "Waterloo",
     },
   });
 
@@ -638,12 +653,14 @@ add_task(async function cityQueries_geoRegion() {
     },
     expected: {
       geolocationCalled: true,
-      weatherParams: {
-        city: "Waterloo",
-        region: "AL",
-        country: "US",
+      weatherParams: EXPECTED_MERINO_PARAMS_WATERLOO_AL,
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: "Waterloo",
+          region: "AL",
+        },
       },
-      suggestionCity: "Waterloo",
     },
   });
 
@@ -656,12 +673,14 @@ add_task(async function cityQueries_geoRegion() {
     },
     expected: {
       geolocationCalled: true,
-      weatherParams: {
-        city: "Waterloo",
-        region: "IA",
-        country: "US",
+      weatherParams: EXPECTED_MERINO_PARAMS_WATERLOO_IA,
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: "Waterloo",
+          region: "IA",
+        },
       },
-      suggestionCity: "Waterloo",
     },
   });
 
@@ -674,12 +693,14 @@ add_task(async function cityQueries_geoRegion() {
     },
     expected: {
       geolocationCalled: true,
-      weatherParams: {
-        city: "Waterloo",
-        region: "IA",
-        country: "US",
+      weatherParams: EXPECTED_MERINO_PARAMS_WATERLOO_IA,
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: "Waterloo",
+          region: "IA",
+        },
       },
-      suggestionCity: "Waterloo",
     },
   });
 
@@ -697,7 +718,13 @@ add_task(async function cityQueries_geoRegion() {
         region: "IA",
         country: "US",
       },
-      suggestionCity: "US CA City",
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: "US CA City",
+          region: "IA",
+        },
+      },
     },
   });
 
@@ -715,7 +742,14 @@ add_task(async function cityQueries_geoRegion() {
         region: "08",
         country: "CA",
       },
-      suggestionCity: "US CA City",
+      // There isn't a geoname in the data for the region of the CA version of
+      // this city, so the city-only title should be used.
+      titleL10n: {
+        id: "urlbar-result-weather-title-city-only",
+        args: {
+          city: "US CA City",
+        },
+      },
     },
   });
 });
@@ -728,12 +762,14 @@ add_task(async function cityRegionQueries() {
     geolocation: null,
     expected: {
       geolocationCalled: false,
-      weatherParams: {
-        city: "Waterloo",
-        region: "IA",
-        country: "US",
+      weatherParams: EXPECTED_MERINO_PARAMS_WATERLOO_IA,
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: "Waterloo",
+          region: "IA",
+        },
       },
-      suggestionCity: "Waterloo",
     },
   });
 
@@ -743,12 +779,14 @@ add_task(async function cityRegionQueries() {
     geolocation: null,
     expected: {
       geolocationCalled: false,
-      weatherParams: {
-        city: "Waterloo",
-        region: "AL",
-        country: "US",
+      weatherParams: EXPECTED_MERINO_PARAMS_WATERLOO_AL,
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: "Waterloo",
+          region: "AL",
+        },
       },
-      suggestionCity: "Waterloo",
     },
   });
 
@@ -769,12 +807,24 @@ add_task(async function noCityQuery() {
     expected: {
       geolocationCalled: false,
       weatherParams: {},
-      suggestionCity: WEATHER_SUGGESTION.city_name,
+      titleL10n: {
+        id: "urlbar-result-weather-title",
+        args: {
+          city: MerinoTestUtils.WEATHER_SUGGESTION.city_name,
+          region: MerinoTestUtils.WEATHER_SUGGESTION.region_code,
+        },
+      },
     },
   });
 });
 
-async function doCityTest({ desc, query, geolocation, expected }) {
+async function doCityTest({
+  desc,
+  query,
+  geolocation,
+  expected,
+  merinoSuggestion = null,
+}) {
   info("Doing city test: " + JSON.stringify({ desc, query }));
 
   if (expected) {
@@ -784,7 +834,8 @@ async function doCityTest({ desc, query, geolocation, expected }) {
   let callsByProvider = await doSearch({
     query,
     geolocation,
-    suggestionCity: expected?.suggestionCity,
+    merinoSuggestion,
+    expectedTitleL10n: expected?.titleL10n,
   });
 
   // Check the Merino calls.
@@ -799,6 +850,8 @@ async function doCityTest({ desc, query, geolocation, expected }) {
     "accuweather provider should have been called the correct number of times"
   );
   if (expected) {
+    expected.weatherParams.source = "urlbar";
+
     for (let [key, value] of Object.entries(expected.weatherParams)) {
       Assert.strictEqual(
         callsByProvider.accuweather[0].get(key),
@@ -835,7 +888,13 @@ add_task(async function merinoCache() {
   let callsByProvider = await doSearch({
     query,
     geolocation,
-    suggestionCity: "Waterloo",
+    expectedTitleL10n: {
+      id: "urlbar-result-weather-title",
+      args: {
+        city: "Waterloo",
+        region: "IA",
+      },
+    },
   });
   info("search 1 callsByProvider: " + JSON.stringify(callsByProvider));
   Assert.equal(
@@ -858,7 +917,13 @@ add_task(async function merinoCache() {
   info("Doing search 2");
   callsByProvider = await doSearch({
     query,
-    suggestionCity: "Waterloo",
+    expectedTitleL10n: {
+      id: "urlbar-result-weather-title",
+      args: {
+        city: "Waterloo",
+        region: "IA",
+      },
+    },
   });
   info("search 2 callsByProvider: " + JSON.stringify(callsByProvider));
   Assert.ok(
@@ -879,7 +944,13 @@ add_task(async function merinoCache() {
   info("Doing search 3");
   callsByProvider = await doSearch({
     query,
-    suggestionCity: "Waterloo",
+    expectedTitleL10n: {
+      id: "urlbar-result-weather-title",
+      args: {
+        city: "Waterloo",
+        region: "IA",
+      },
+    },
   });
   info("search 3 callsByProvider: " + JSON.stringify(callsByProvider));
   Assert.ok(
@@ -899,7 +970,13 @@ add_task(async function merinoCache() {
   info("Doing search 4");
   callsByProvider = await doSearch({
     query,
-    suggestionCity: "Waterloo",
+    expectedTitleL10n: {
+      id: "urlbar-result-weather-title",
+      args: {
+        city: "Waterloo",
+        region: "IA",
+      },
+    },
   });
   info("search 4 callsByProvider: " + JSON.stringify(callsByProvider));
   Assert.equal(
@@ -917,7 +994,12 @@ add_task(async function merinoCache() {
   MerinoTestUtils.enableClientCache(false);
 });
 
-async function doSearch({ query, geolocation, suggestionCity }) {
+async function doSearch({
+  query,
+  geolocation,
+  merinoSuggestion,
+  expectedTitleL10n,
+}) {
   let callsByProvider = {};
 
   // Set up the Merino request handler.
@@ -949,14 +1031,10 @@ async function doSearch({ query, geolocation, suggestionCity }) {
       "accuweather",
       "Sanity check: If the request isn't geolocation, it should be accuweather"
     );
-    let suggestion = { ...WEATHER_SUGGESTION };
-    if (suggestionCity) {
-      suggestion = {
-        ...suggestion,
-        title: "Weather for " + suggestionCity,
-        city_name: suggestionCity,
-      };
-    }
+    let suggestion = {
+      ...WEATHER_SUGGESTION,
+      ...(merinoSuggestion ?? {}),
+    };
     return {
       body: {
         request_id: "request_id",
@@ -971,11 +1049,11 @@ async function doSearch({ query, geolocation, suggestionCity }) {
       providers: [UrlbarProviderQuickSuggest.name],
       isPrivate: false,
     }),
-    matches: !suggestionCity
+    matches: !expectedTitleL10n
       ? []
       : [
           QuickSuggestTestUtils.weatherResult({
-            city: suggestionCity,
+            titleL10n: expectedTitleL10n,
           }),
         ],
   });

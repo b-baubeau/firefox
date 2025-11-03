@@ -30,6 +30,7 @@
 #include "mozilla/dom/BrowsingContextGroup.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/DocumentInlines.h"
+#include "mozilla/dom/PolicyContainer.h"
 #include "mozilla/dom/UserActivation.h"
 #include "nsIDragService.h"
 #include "nsIPrompt.h"
@@ -483,6 +484,10 @@ nsWindowWatcher::OpenWindowWithRemoteTab(
     const UserActivation::Modifiers& aModifiers, bool aCalledFromJS,
     float aOpenerFullZoom, nsIOpenWindowInfo* aOpenWindowInfo,
     nsIRemoteTab** aResult) {
+#ifdef MOZ_GECKOVIEW
+  MOZ_ASSERT(false, "GeckoView should use nsIBrowserDOMWindow instead");
+  return NS_ERROR_NOT_IMPLEMENTED;
+#else
   MOZ_ASSERT(XRE_IsParentProcess());
   MOZ_ASSERT(mWindowCreator);
 
@@ -609,6 +614,7 @@ nsWindowWatcher::OpenWindowWithRemoteTab(
 
   newBrowserParent.forget(aResult);
   return NS_OK;
+#endif
 }
 
 nsresult nsWindowWatcher::OpenWindowInternal(
@@ -943,7 +949,7 @@ nsresult nsWindowWatcher::OpenWindowInternal(
   }
 
   uint32_t activeDocsSandboxFlags = 0;
-  nsCOMPtr<nsIContentSecurityPolicy> cspToInheritForAboutBlank;
+  nsCOMPtr<nsIPolicyContainer> policyContainerToInheritForAboutBlank;
   Maybe<nsILoadInfo::CrossOriginEmbedderPolicy> coepToInheritForAboutBlank;
   if (!targetBC) {
     // We're going to either open up a new window ourselves or ask a
@@ -958,7 +964,7 @@ nsresult nsWindowWatcher::OpenWindowInternal(
       activeDocsSandboxFlags = parentDoc->GetSandboxFlags();
 
       if (!aForceNoOpener) {
-        cspToInheritForAboutBlank = parentDoc->GetCsp();
+        policyContainerToInheritForAboutBlank = parentDoc->GetPolicyContainer();
         coepToInheritForAboutBlank = parentDoc->GetEmbedderPolicy();
       }
 
@@ -1046,10 +1052,10 @@ nsresult nsWindowWatcher::OpenWindowInternal(
     // where we can't shut down because an invisible window is open.  If
     // someone tries to do this, throw.
     if (!hasChromeParent && (chromeFlags & nsIWebBrowserChrome::CHROME_MODAL)) {
-      nsCOMPtr<nsIBaseWindow> parentWindow(do_GetInterface(parentTreeOwner));
       nsCOMPtr<nsIWidget> parentWidget;
-      if (parentWindow) {
-        parentWindow->GetMainWidget(getter_AddRefs(parentWidget));
+      if (nsCOMPtr<nsIBaseWindow> parentWindow =
+              do_GetInterface(parentTreeOwner)) {
+        parentWidget = parentWindow->GetMainWidget();
       }
       // NOTE: the logic for this visibility check is duplicated in
       // nsIDOMWindowUtils::isParentWindowMainWidgetVisible - if we change
@@ -1266,7 +1272,7 @@ nsresult nsWindowWatcher::OpenWindowInternal(
       MOZ_ASSERT(!targetOuterWin->GetSameProcessOpener() ||
                  targetOuterWin->GetSameProcessOpener() == aParent);
       targetOuterWin->SetInitialPrincipal(newWindowPrincipal,
-                                          cspToInheritForAboutBlank,
+                                          policyContainerToInheritForAboutBlank,
                                           coepToInheritForAboutBlank);
 
       if (aIsPopupSpam) {
@@ -1342,8 +1348,9 @@ nsresult nsWindowWatcher::OpenWindowInternal(
     if (cx) {
       nsGlobalWindowInner* win = xpc::CurrentWindowOrNull(cx);
       if (win) {
-        nsCOMPtr<nsIContentSecurityPolicy> csp = win->GetCsp();
-        aLoadState->SetCsp(csp);
+        nsCOMPtr<nsIPolicyContainer> policyContainer =
+            win->GetPolicyContainer();
+        aLoadState->SetPolicyContainer(policyContainer);
       }
     }
   }
@@ -1444,8 +1451,7 @@ nsresult nsWindowWatcher::OpenWindowInternal(
     nsCOMPtr<nsIBaseWindow> parentWindow(do_GetInterface(newTreeOwner));
     nsCOMPtr<nsIWidget> parentWidget;
     if (parentWindow) {
-      parentWindow->GetMainWidget(getter_AddRefs(parentWidget));
-      if (parentWidget) {
+      if ((parentWidget = parentWindow->GetMainWidget())) {
         isAppModal = parentWidget->IsRunningAppModal();
       }
     }
@@ -2083,6 +2089,8 @@ already_AddRefed<nsDocShellLoadState> nsWindowWatcher::CreateLoadState(
       loadState->SetTextDirectiveUserActivation(
           parentDoc->ConsumeTextDirectiveUserActivation() ||
           loadState->HasValidUserGestureActivation());
+      loadState->SetTriggeringClassificationFlags(
+          parentDoc->GetScriptTrackingFlags());
     }
   }
 
@@ -2501,7 +2509,6 @@ bool nsWindowWatcher::IsWindowOpenLocationModified(
 
   bool middleMouse = aModifiers.IsMiddleMouse();
   bool middleUsesTabs = StaticPrefs::browser_tabs_opentabfor_middleclick();
-  bool middleUsesNewWindow = StaticPrefs::middlemouse_openNewWindow();
 
   if (metaKey || (middleMouse && middleUsesTabs)) {
     bool loadInBackground = StaticPrefs::browser_tabs_loadInBackground();
@@ -2516,10 +2523,14 @@ bool nsWindowWatcher::IsWindowOpenLocationModified(
     return true;
   }
 
+#ifndef MOZ_GECKOVIEW
+  // GeckoView doesn't support new window.
+  bool middleUsesNewWindow = StaticPrefs::middlemouse_openNewWindow();
   if (shiftKey || (middleMouse && !middleUsesTabs && middleUsesNewWindow)) {
     *aLocation = nsIBrowserDOMWindow::OPEN_NEWWINDOW;
     return true;
   }
+#endif
 
   // If both middleUsesTabs and middleUsesNewWindow are false, it means the
   // middle-click is used for different purpose, such as paste or scroll.
@@ -2566,10 +2577,18 @@ int32_t nsWindowWatcher::GetWindowOpenLocation(
 
   if (containerPref != nsIBrowserDOMWindow::OPEN_NEWTAB &&
       containerPref != nsIBrowserDOMWindow::OPEN_CURRENTWINDOW) {
+#ifdef MOZ_GECKOVIEW
+    // GeckoView doesn't support new window. Just open a new tab.
+    return nsIBrowserDOMWindow::OPEN_NEWTAB;
+#else
     // Just open a window normally
     return nsIBrowserDOMWindow::OPEN_NEWWINDOW;
+#endif
   }
 
+#ifndef MOZ_GECKOVIEW
+  // GeckoView doesn't support new window, so don't check the preference for
+  // restriction.
   if (aCalledFromJS) {
     /* Now check our restriction pref.  The restriction pref is a power-user's
        fine-tuning pref. values:
@@ -2608,6 +2627,7 @@ int32_t nsWindowWatcher::GetWindowOpenLocation(
       }
     }
   }
+#endif
 
   return containerPref;
 }

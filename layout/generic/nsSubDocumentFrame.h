@@ -7,13 +7,13 @@
 #ifndef NSSUBDOCUMENTFRAME_H_
 #define NSSUBDOCUMENTFRAME_H_
 
+#include "Units.h"
 #include "mozilla/Attributes.h"
 #include "mozilla/gfx/Matrix.h"
-#include "nsDisplayList.h"
 #include "nsAtomicContainerFrame.h"
-#include "nsIReflowCallback.h"
+#include "nsDisplayList.h"
 #include "nsFrameLoader.h"
-#include "Units.h"
+#include "nsIReflowCallback.h"
 
 namespace mozilla {
 class PresShell;
@@ -72,7 +72,7 @@ class nsSubDocumentFrame final : public nsAtomicContainerFrame,
                         const nsDisplayListSet& aLists) override;
 
   nsresult AttributeChanged(int32_t aNameSpaceID, nsAtom* aAttribute,
-                            int32_t aModType) override;
+                            AttrModType aModType) override;
 
   void DidSetComputedStyle(ComputedStyle* aOldComputedStyle) override;
 
@@ -101,9 +101,11 @@ class nsSubDocumentFrame final : public nsAtomicContainerFrame,
   nsIFrame* GetSubdocumentRootFrame();
   enum { IGNORE_PAINT_SUPPRESSION = 0x1 };
   mozilla::PresShell* GetSubdocumentPresShellForPainting(uint32_t aFlags);
-  nsRect GetDestRect();
-  nsRect GetDestRect(const nsRect& aConstraintRect);
-  mozilla::LayoutDeviceIntSize GetSubdocumentSize();
+  nsRect GetDestRect() const;
+  nsRect GetDestRect(const nsRect& aConstraintRect) const;
+
+  mozilla::LayoutDeviceIntSize GetInitialSubdocumentSize() const;
+  mozilla::LayoutDeviceIntSize GetSubdocumentSize() const;
 
   bool ContentReactsToPointerEvents() const;
 
@@ -154,6 +156,7 @@ class nsSubDocumentFrame final : public nsAtomicContainerFrame,
   friend class AsyncFrameInit;
 
   void MaybeUpdateEmbedderColorScheme();
+  void MaybeUpdateEmbedderZoom();
   void MaybeUpdateRemoteStyle(ComputedStyle* aOldComputedStyle = nullptr);
   void PropagateIsUnderHiddenEmbedderElement(bool aValue);
   void UpdateEmbeddedBrowsingContextDependentData();

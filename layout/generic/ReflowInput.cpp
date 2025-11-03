@@ -12,9 +12,11 @@
 
 #include "CounterStyleManager.h"
 #include "LayoutLogging.h"
-#include "mozilla/dom/HTMLInputElement.h"
+#include "PresShell.h"
+#include "StickyScrollContainer.h"
 #include "mozilla/ScrollContainerFrame.h"
 #include "mozilla/WritingModes.h"
+#include "mozilla/dom/HTMLInputElement.h"
 #include "nsBlockFrame.h"
 #include "nsFlexContainerFrame.h"
 #include "nsFontInflationData.h"
@@ -24,14 +26,13 @@
 #include "nsIContent.h"
 #include "nsIFrame.h"
 #include "nsIFrameInlines.h"
-#include "nsImageFrame.h"
 #include "nsIPercentBSizeObserver.h"
+#include "nsImageFrame.h"
 #include "nsLayoutUtils.h"
 #include "nsLineBox.h"
 #include "nsPresContext.h"
 #include "nsStyleConsts.h"
 #include "nsTableFrame.h"
-#include "StickyScrollContainer.h"
 
 using namespace mozilla;
 using namespace mozilla::css;
@@ -106,10 +107,12 @@ static nscoord FontSizeInflationListMarginAdjustment(const nsIFrame* aFrame) {
   return 0;
 }
 
-SizeComputationInput::SizeComputationInput(nsIFrame* aFrame,
-                                           gfxContext* aRenderingContext)
+SizeComputationInput::SizeComputationInput(
+    nsIFrame* aFrame, gfxContext* aRenderingContext,
+    AnchorPosReferencedAnchors* aReferencedAnchors)
     : mFrame(aFrame),
       mRenderingContext(aRenderingContext),
+      mReferencedAnchors(aReferencedAnchors),
       mWritingMode(aFrame->GetWritingMode()),
       mIsThemed(aFrame->IsThemed()),
       mComputedMargin(mWritingMode),
@@ -154,6 +157,19 @@ ReflowInput::ReflowInput(nsPresContext* aPresContext, nsIFrame* aFrame,
   mFlags.mCanHaveClassABreakpoints = false;
 }
 
+static nsSize GetICBSize(const nsPresContext* aPresContext,
+                         const nsIFrame* aFrame) {
+  if (!aPresContext->IsPaginated()) {
+    return aPresContext->GetVisibleArea().Size();
+  }
+  for (const nsIFrame* f = aFrame->GetParent(); f; f = f->GetParent()) {
+    if (f->IsPageContentFrame()) {
+      return f->GetSize();
+    }
+  }
+  return aPresContext->GetPageSize();
+}
+
 // Initialize a reflow input for a child frame's reflow. Some state
 // is copied from the parent reflow input; the remaining state is
 // computed.
@@ -163,8 +179,10 @@ ReflowInput::ReflowInput(nsPresContext* aPresContext,
                          const Maybe<LogicalSize>& aContainingBlockSize,
                          InitFlags aFlags,
                          const StyleSizeOverrides& aSizeOverrides,
-                         ComputeSizeFlags aComputeSizeFlags)
-    : SizeComputationInput(aFrame, aParentReflowInput.mRenderingContext),
+                         ComputeSizeFlags aComputeSizeFlags,
+                         AnchorPosReferencedAnchors* aReferencedAnchors)
+    : SizeComputationInput(aFrame, aParentReflowInput.mRenderingContext,
+                           aReferencedAnchors),
       mParentReflowInput(&aParentReflowInput),
       mFloatManager(aParentReflowInput.mFloatManager),
       mLineLayout(mFrame->IsLineParticipant() ? aParentReflowInput.mLineLayout
@@ -186,13 +204,78 @@ ReflowInput::ReflowInput(nsPresContext* aPresContext,
   MOZ_ASSERT(!mFlags.mSpecialBSizeReflow || !aFrame->IsSubtreeDirty(),
              "frame should be clean when getting special bsize reflow");
 
-  if (mWritingMode.IsOrthogonalTo(aParentReflowInput.GetWritingMode())) {
-    // If we're setting up for an orthogonal flow, and the parent reflow input
-    // had a constrained ComputedBSize, we can use that as our AvailableISize
-    // in preference to leaving it unconstrained.
-    if (AvailableISize() == NS_UNCONSTRAINEDSIZE &&
-        aParentReflowInput.ComputedBSize() != NS_UNCONSTRAINEDSIZE) {
-      SetAvailableISize(aParentReflowInput.ComputedBSize());
+  if (mWritingMode.IsOrthogonalTo(mParentReflowInput->GetWritingMode())) {
+    // If the block establishes an orthogonal flow, set up its AvailableISize
+    // per https://drafts.csswg.org/css-writing-modes/#orthogonal-auto
+
+    auto GetISizeConstraint = [this](const nsIFrame* aFrame,
+                                     bool* aFixed = nullptr) -> nscoord {
+      nscoord limit = NS_UNCONSTRAINEDSIZE;
+      const auto* pos = aFrame->StylePosition();
+      // Don't add to referenced anchors, since this function is called for
+      // other frames.
+      const auto anchorResolutionParams =
+          AnchorPosResolutionParams::From(aFrame);
+      if (auto size = nsLayoutUtils::GetAbsoluteSize(
+              *pos->ISize(mWritingMode, anchorResolutionParams))) {
+        limit = size.value();
+        if (aFixed) {
+          *aFixed = true;
+        }
+      } else if (auto maxSize = nsLayoutUtils::GetAbsoluteSize(
+                     *pos->MaxISize(mWritingMode, anchorResolutionParams))) {
+        limit = maxSize.value();
+      }
+      if (limit != NS_UNCONSTRAINEDSIZE) {
+        if (auto minSize = nsLayoutUtils::GetAbsoluteSize(
+                *pos->MinISize(mWritingMode, anchorResolutionParams))) {
+          limit = std::max(limit, minSize.value());
+        }
+      }
+      return limit;
+    };
+
+    // See if the containing block has a fixed size we should respect:
+    const nsIFrame* cb = mFrame->GetContainingBlock();
+    bool isFixed = false;
+    nscoord cbLimit = aContainingBlockSize
+                          ? aContainingBlockSize->ISize(mWritingMode)
+                          : NS_UNCONSTRAINEDSIZE;
+    if (cbLimit != NS_UNCONSTRAINEDSIZE) {
+      isFixed = true;
+    } else {
+      cbLimit = GetISizeConstraint(cb, &isFixed);
+    }
+
+    if (isFixed) {
+      SetAvailableISize(cbLimit);
+    } else {
+      // If the CB size wasn't fixed, we consider the nearest scroll container
+      // and the ICB.
+
+      nscoord scLimit = NS_UNCONSTRAINEDSIZE;
+      // If the containing block was not a scroll container itself, look up the
+      // parent chain for a scroller size that we should respect.
+      // XXX Could maybe use nsLayoutUtils::GetNearestScrollContainerFrame here,
+      // but unsure if we need the additional complexity it supports?
+      if (!cb->IsScrollContainerFrame()) {
+        for (const nsIFrame* p = mFrame->GetParent(); p; p = p->GetParent()) {
+          if (p->IsScrollContainerFrame()) {
+            scLimit = GetISizeConstraint(p);
+            // Only the closest ancestor scroller is relevant, so quit as soon
+            // as we've found one (whether or not it had fixed sizing).
+            break;
+          }
+        }
+      }
+
+      LogicalSize icbSize(mWritingMode, GetICBSize(aPresContext, mFrame));
+      nscoord icbLimit = icbSize.ISize(mWritingMode);
+
+      SetAvailableISize(std::min(icbLimit, std::min(scLimit, cbLimit)));
+
+      // Record that this frame needs to be invalidated on a resize reflow.
+      mFrame->PresShell()->AddOrthogonalFlow(mFrame);
     }
   }
 
@@ -209,6 +292,10 @@ ReflowInput::ReflowInput(nsPresContext* aPresContext,
   mFlags.mDummyParentReflowInput = false;
   mFlags.mStaticPosIsCBOrigin = aFlags.contains(InitFlag::StaticPosIsCBOrigin);
   mFlags.mIOffsetsNeedCSSAlign = mFlags.mBOffsetsNeedCSSAlign = false;
+
+  // We don't want the mOrthogonalCellFinalReflow flag to be inherited; it's up
+  // to the table row frame to set it for its direct children as needed.
+  mFlags.mOrthogonalCellFinalReflow = false;
 
   // aPresContext->IsPaginated() and the named pages pref should have been
   // checked when constructing the root ReflowInput.
@@ -278,10 +365,12 @@ nscoord SizeComputationInput::ComputeISizeValue(
       contentEdgeToBoxSizing.ISize(wm);
 
   return mFrame
-      ->ComputeISizeValue(mRenderingContext, wm, aContainingBlockSize,
-                          contentEdgeToBoxSizing, boxSizingToMarginEdgeISize,
-                          aSize, mFrame->StylePosition()->BSize(wm),
-                          mFrame->GetAspectRatio())
+      ->ComputeISizeValue(
+          mRenderingContext, wm, aContainingBlockSize, contentEdgeToBoxSizing,
+          boxSizingToMarginEdgeISize, aSize,
+          *mFrame->StylePosition()->BSize(
+              wm, AnchorPosResolutionParams::From(mFrame, mReferencedAnchors)),
+          mFrame->GetAspectRatio())
       .mISize;
 }
 
@@ -376,19 +465,6 @@ void ReflowInput::Init(nsPresContext* aPresContext,
                        const Maybe<LogicalSize>& aContainingBlockSize,
                        const Maybe<LogicalMargin>& aBorder,
                        const Maybe<LogicalMargin>& aPadding) {
-  if (AvailableISize() == NS_UNCONSTRAINEDSIZE) {
-    // Look up the parent chain for an orthogonal inline limit,
-    // and reset AvailableISize() if found.
-    for (const ReflowInput* parent = mParentReflowInput; parent != nullptr;
-         parent = parent->mParentReflowInput) {
-      if (parent->GetWritingMode().IsOrthogonalTo(mWritingMode) &&
-          parent->mOrthogonalLimit != NS_UNCONSTRAINEDSIZE) {
-        SetAvailableISize(parent->mOrthogonalLimit);
-        break;
-      }
-    }
-  }
-
   LAYOUT_WARN_IF_FALSE(AvailableISize() != NS_UNCONSTRAINEDSIZE,
                        "have unconstrained inline-size; this should only "
                        "result from very large sizes, not attempts at "
@@ -425,10 +501,13 @@ void ReflowInput::Init(nsPresContext* aPresContext,
     // An SVG foreignObject frame is inherently constrained block-size.
     mFrame->AddStateBits(NS_FRAME_IN_CONSTRAINED_BSIZE);
   } else {
-    const auto& bSizeCoord = mStylePosition->BSize(mWritingMode);
-    const auto& maxBSizeCoord = mStylePosition->MaxBSize(mWritingMode);
-    if ((!bSizeCoord.BehavesLikeInitialValueOnBlockAxis() ||
-         !maxBSizeCoord.BehavesLikeInitialValueOnBlockAxis()) &&
+    const auto anchorResolutionParams = AnchorPosResolutionParams::From(this);
+    const auto bSizeCoord =
+        mStylePosition->BSize(mWritingMode, anchorResolutionParams);
+    const auto maxBSizeCoord =
+        mStylePosition->MaxBSize(mWritingMode, anchorResolutionParams);
+    if ((!bSizeCoord->BehavesLikeInitialValueOnBlockAxis() ||
+         !maxBSizeCoord->BehavesLikeInitialValueOnBlockAxis()) &&
         // Don't set NS_FRAME_IN_CONSTRAINED_BSIZE on body or html elements.
         (mFrame->GetContent() && !(mFrame->GetContent()->IsAnyOfHTMLElements(
                                      nsGkAtoms::body, nsGkAtoms::html)))) {
@@ -438,14 +517,19 @@ void ReflowInput::Init(nsPresContext* aPresContext,
       nsIFrame* containingBlk = mFrame;
       while (containingBlk) {
         const nsStylePosition* stylePos = containingBlk->StylePosition();
-        const auto& bSizeCoord = stylePos->BSize(mWritingMode);
-        const auto& maxBSizeCoord = stylePos->MaxBSize(mWritingMode);
-        if ((bSizeCoord.IsLengthPercentage() && !bSizeCoord.HasPercent()) ||
-            (maxBSizeCoord.IsLengthPercentage() &&
-             !maxBSizeCoord.HasPercent())) {
+        // It's for containing block, so don't add to referenced anchors
+        const auto containingBlkAnchorResolutionParams =
+            AnchorPosResolutionParams::From(containingBlk);
+        const auto bSizeCoord =
+            stylePos->BSize(mWritingMode, containingBlkAnchorResolutionParams);
+        const auto& maxBSizeCoord = stylePos->MaxBSize(
+            mWritingMode, containingBlkAnchorResolutionParams);
+        if ((bSizeCoord->IsLengthPercentage() && !bSizeCoord->HasPercent()) ||
+            (maxBSizeCoord->IsLengthPercentage() &&
+             !maxBSizeCoord->HasPercent())) {
           mFrame->AddStateBits(NS_FRAME_IN_CONSTRAINED_BSIZE);
           break;
-        } else if (bSizeCoord.HasPercent() || maxBSizeCoord.HasPercent()) {
+        } else if (bSizeCoord->HasPercent() || maxBSizeCoord->HasPercent()) {
           if (!(containingBlk = containingBlk->GetContainingBlock())) {
             // If we've reached the top of the tree, then we don't have
             // a constrained block-size.
@@ -472,7 +556,9 @@ void ReflowInput::Init(nsPresContext* aPresContext,
     // with auto-height it's the inline-size, so that they can add
     // columns in the container's block direction
     if (type == LayoutFrameType::ColumnSet &&
-        mStylePosition->ISize(mWritingMode).IsAuto()) {
+        mStylePosition
+            ->ISize(mWritingMode, AnchorPosResolutionParams::From(this))
+            ->IsAuto()) {
       SetComputedISize(NS_UNCONSTRAINEDSIZE, ResetResizeFlags::No);
     } else {
       SetAvailableBSize(NS_UNCONSTRAINEDSIZE);
@@ -677,7 +763,16 @@ void ReflowInput::InitResizeFlags(nsPresContext* aPresContext,
   }
 
   SetIResize(!mFrame->HasAnyStateBits(NS_FRAME_IS_DIRTY) && isIResize);
+  const auto anchorResolutionParams =
+      AnchorPosOffsetResolutionParams::UseCBFrameSize(
+          AnchorPosResolutionParams::From(this));
 
+  const auto bSize =
+      mStylePosition->BSize(wm, anchorResolutionParams.mBaseParams);
+  const auto minBSize =
+      mStylePosition->MinBSize(wm, anchorResolutionParams.mBaseParams);
+  const auto maxBSize =
+      mStylePosition->MaxBSize(wm, anchorResolutionParams.mBaseParams);
   // XXX Should we really need to null check mCBReflowInput?  (We do for
   // at least nsBoxFrame).
   if (mFrame->HasBSizeChange()) {
@@ -694,9 +789,8 @@ void ReflowInput::InitResizeFlags(nsPresContext* aPresContext,
     // clear it in nsIFrame::DidReflow.
   } else if (mCBReflowInput &&
              mCBReflowInput->IsBResizeForPercentagesForWM(wm) &&
-             (mStylePosition->BSize(wm).HasPercent() ||
-              mStylePosition->MinBSize(wm).HasPercent() ||
-              mStylePosition->MaxBSize(wm).HasPercent())) {
+             (bSize->HasPercent() || minBSize->HasPercent() ||
+              maxBSize->HasPercent())) {
     // We have a percentage (or calc-with-percentage) block-size, and the
     // value it's relative to has changed.
     SetBResize(true);
@@ -727,7 +821,10 @@ void ReflowInput::InitResizeFlags(nsPresContext* aPresContext,
     } else {
       SetBResize(IsIResize());
     }
-    SetBResize(IsBResize() || mFrame->IsSubtreeDirty());
+    SetBResize(IsBResize() || mFrame->IsSubtreeDirty() ||
+               // For an inner table frame, copy IsBResize from its wrapper.
+               (aFrameType == LayoutFrameType::Table &&
+                mParentReflowInput->IsBResize()));
   } else {
     // We have a non-'auto' block-size, i.e., a length.  Set the BResize
     // flag to whether the size is actually different.
@@ -737,13 +834,24 @@ void ReflowInput::InitResizeFlags(nsPresContext* aPresContext,
   }
 
   bool dependsOnCBBSize =
-      (mStylePosition->BSizeDependsOnContainer(wm) &&
+      (nsStylePosition::BSizeDependsOnContainer(bSize) &&
        // FIXME: condition this on not-abspos?
-       !mStylePosition->BSize(wm).IsAuto()) ||
-      mStylePosition->MinBSizeDependsOnContainer(wm) ||
-      mStylePosition->MaxBSizeDependsOnContainer(wm) ||
-      mStylePosition->GetInset(LogicalSide::BStart, wm).HasPercent() ||
-      !mStylePosition->GetInset(LogicalSide::BEnd, wm).IsAuto();
+       !bSize->IsAuto()) ||
+      nsStylePosition::MinBSizeDependsOnContainer(minBSize) ||
+      nsStylePosition::MaxBSizeDependsOnContainer(maxBSize) ||
+      mStylePosition
+          ->GetAnchorResolvedInset(LogicalSide::BStart, wm,
+                                   anchorResolutionParams)
+          ->HasPercent() ||
+      !mStylePosition
+           ->GetAnchorResolvedInset(LogicalSide::BEnd, wm,
+                                    anchorResolutionParams)
+           ->IsAuto() ||
+      // We assume orthogonal flows depend on the containing-block's BSize,
+      // as that will commonly provide the available inline size. This is not
+      // always strictly needed, but orthogonal flows are rare enough that
+      // attempting to be more precise seems overly complex.
+      (mCBReflowInput && mCBReflowInput->GetWritingMode().IsOrthogonalTo(wm));
 
   // If mFrame is a flex item, and mFrame's block axis is the flex container's
   // main axis (e.g. in a column-oriented flex container with same
@@ -836,7 +944,10 @@ bool ReflowInput::ShouldApplyAutomaticMinimumOnBlockAxis() const {
   MOZ_ASSERT(!mFrame->HasReplacedSizing());
   return mFlags.mIsBSizeSetByAspectRatio &&
          !mStyleDisplay->IsScrollableOverflow() &&
-         mStylePosition->MinBSize(GetWritingMode()).IsAuto();
+         mStylePosition
+             ->MinBSize(GetWritingMode(), AnchorPosResolutionParams::From(this))
+             ->IsAuto() &&
+         !mFrame->GetContainSizeAxes().mBContained;
 }
 
 bool ReflowInput::IsInFragmentedContext() const {
@@ -850,17 +961,25 @@ bool ReflowInput::IsInFragmentedContext() const {
 LogicalMargin ReflowInput::ComputeRelativeOffsets(WritingMode aWM,
                                                   nsIFrame* aFrame,
                                                   const LogicalSize& aCBSize) {
+  // In relative positioning, anchor functions are always invalid;
+  // anchor-resolved insets should no longer contain any reference to anchor
+  // functions.
   LogicalMargin offsets(aWM);
   const nsStylePosition* position = aFrame->StylePosition();
+  const auto anchorResolutionParams =
+      AnchorPosOffsetResolutionParams::UseCBFrameSize(
+          AnchorPosResolutionParams::From(aFrame));
 
   // Compute the 'inlineStart' and 'inlineEnd' values. 'inlineStart'
   // moves the boxes to the end of the line, and 'inlineEnd' moves the
   // boxes to the start of the line. The computed values are always:
   // inlineStart=-inlineEnd
-  const auto& inlineStart = position->GetInset(LogicalSide::IStart, aWM);
-  const auto& inlineEnd = position->GetInset(LogicalSide::IEnd, aWM);
-  bool inlineStartIsAuto = !inlineStart.IsLengthPercentage();
-  bool inlineEndIsAuto = !inlineEnd.IsLengthPercentage();
+  const auto inlineStart = position->GetAnchorResolvedInset(
+      LogicalSide::IStart, aWM, anchorResolutionParams);
+  const auto inlineEnd = position->GetAnchorResolvedInset(
+      LogicalSide::IEnd, aWM, anchorResolutionParams);
+  bool inlineStartIsAuto = inlineStart->IsAuto();
+  bool inlineEndIsAuto = inlineEnd->IsAuto();
 
   // If neither 'inlineStart' nor 'inlineEnd' is auto, then we're
   // over-constrained and we ignore one of them
@@ -873,9 +992,11 @@ LogicalMargin ReflowInput::ComputeRelativeOffsets(WritingMode aWM,
       // If both are 'auto' (their initial values), the computed values are 0
       offsets.IStart(aWM) = offsets.IEnd(aWM) = 0;
     } else {
-      // 'inlineEnd' isn't 'auto' so compute its value
-      offsets.IEnd(aWM) =
-          nsLayoutUtils::ComputeCBDependentValue(aCBSize.ISize(aWM), inlineEnd);
+      // 'inlineEnd' isn't being treated as 'auto' so compute its value
+      offsets.IEnd(aWM) = inlineEnd->IsAuto()
+                              ? 0
+                              : nsLayoutUtils::ComputeCBDependentValue(
+                                    aCBSize.ISize(aWM), inlineEnd);
 
       // Computed value for 'inlineStart' is minus the value of 'inlineEnd'
       offsets.IStart(aWM) = -offsets.IEnd(aWM);
@@ -896,18 +1017,20 @@ LogicalMargin ReflowInput::ComputeRelativeOffsets(WritingMode aWM,
   // and 'blockEnd' properties move relatively positioned elements in
   // the block progression direction. They also must be each other's
   // negative
-  const auto& blockStart = position->GetInset(LogicalSide::BStart, aWM);
-  const auto& blockEnd = position->GetInset(LogicalSide::BEnd, aWM);
-  bool blockStartIsAuto = blockStart.IsAuto();
-  bool blockEndIsAuto = blockEnd.IsAuto();
+  const auto blockStart = position->GetAnchorResolvedInset(
+      LogicalSide::BStart, aWM, anchorResolutionParams);
+  const auto blockEnd = position->GetAnchorResolvedInset(
+      LogicalSide::BEnd, aWM, anchorResolutionParams);
+  bool blockStartIsAuto = blockStart->IsAuto();
+  bool blockEndIsAuto = blockEnd->IsAuto();
 
   // Check for percentage based values and a containing block block-size
   // that depends on the content block-size. Treat them like 'auto'
   if (NS_UNCONSTRAINEDSIZE == aCBSize.BSize(aWM)) {
-    if (blockStart.HasPercent()) {
+    if (blockStart->HasPercent()) {
       blockStartIsAuto = true;
     }
-    if (blockEnd.HasPercent()) {
+    if (blockEnd->HasPercent()) {
       blockEndIsAuto = true;
     }
   }
@@ -922,9 +1045,11 @@ LogicalMargin ReflowInput::ComputeRelativeOffsets(WritingMode aWM,
       // If both are 'auto' (their initial values), the computed values are 0
       offsets.BStart(aWM) = offsets.BEnd(aWM) = 0;
     } else {
-      // 'blockEnd' isn't 'auto' so compute its value
-      offsets.BEnd(aWM) =
-          nsLayoutUtils::ComputeCBDependentValue(aCBSize.BSize(aWM), blockEnd);
+      // 'blockEnd' isn't being treated as 'auto' so compute its value
+      offsets.BEnd(aWM) = blockEnd->IsAuto()
+                              ? 0
+                              : nsLayoutUtils::ComputeCBDependentValue(
+                                    aCBSize.BSize(aWM), blockEnd);
 
       // Computed value for 'blockStart' is minus the value of 'blockEnd'
       offsets.BStart(aWM) = -offsets.BEnd(aWM);
@@ -1151,10 +1276,13 @@ void ReflowInput::CalculateBorderPaddingMargin(
     // If the margin is 'auto', ComputeCBDependentValue() will return 0. The
     // correct margin value will be computed later in InitAbsoluteConstraints
     // (which is caller of this function, via CalculateHypotheticalPosition).
+    const auto anchorResolutionParams = AnchorPosResolutionParams::From(this);
     const nscoord start = nsLayoutUtils::ComputeCBDependentValue(
-        aContainingBlockSize, mStyleMargin->GetMargin(startSide));
+        aContainingBlockSize,
+        mStyleMargin->GetMargin(startSide, anchorResolutionParams));
     const nscoord end = nsLayoutUtils::ComputeCBDependentValue(
-        aContainingBlockSize, mStyleMargin->GetMargin(endSide));
+        aContainingBlockSize,
+        mStyleMargin->GetMargin(endSide, anchorResolutionParams));
     marginStartEnd = start + end;
   }
 
@@ -1251,8 +1379,9 @@ void ReflowInput::CalculateHypotheticalPosition(
   // us to exactly determine both the inline edges
   WritingMode wm = containingBlock->GetWritingMode();
 
-  const auto& styleISize = mStylePosition->ISize(wm);
-  bool isAutoISize = styleISize.IsAuto();
+  const auto anchorResolutionParams = AnchorPosResolutionParams::From(this);
+  const auto styleISize = mStylePosition->ISize(wm, anchorResolutionParams);
+  bool isAutoISize = styleISize->IsAuto();
   Maybe<nsSize> intrinsicSize;
   if (mFlags.mIsReplaced && isAutoISize) {
     // See if we can get the intrinsic size of the element
@@ -1300,12 +1429,13 @@ void ReflowInput::CalculateHypotheticalPosition(
 
       const auto contentISize =
           mFrame
-              ->ComputeISizeValue(mRenderingContext, wm, blockContentSize,
-                                  LogicalSize(wm, contentEdgeToBoxSizingISize,
-                                              contentEdgeToBoxSizingBSize),
-                                  boxSizingToMarginEdgeISize, styleISize,
-                                  mStylePosition->BSize(wm),
-                                  mFrame->GetAspectRatio())
+              ->ComputeISizeValue(
+                  mRenderingContext, wm, blockContentSize,
+                  LogicalSize(wm, contentEdgeToBoxSizingISize,
+                              contentEdgeToBoxSizingBSize),
+                  boxSizingToMarginEdgeISize, *styleISize,
+                  *mStylePosition->BSize(wm, anchorResolutionParams),
+                  mFrame->GetAspectRatio())
               .mISize;
       boxISize.emplace(contentISize + contentEdgeToBoxSizingISize +
                        boxSizingToMarginEdgeISize);
@@ -1502,9 +1632,9 @@ void ReflowInput::CalculateHypotheticalPosition(
                                  &insideBoxSizing, &outsideBoxSizing);
 
     nscoord boxBSize;
-    const auto& styleBSize = mStylePosition->BSize(wm);
+    const auto styleBSize = mStylePosition->BSize(wm, anchorResolutionParams);
     const bool isAutoBSize =
-        nsLayoutUtils::IsAutoBSize(styleBSize, blockContentSize.BSize(wm));
+        nsLayoutUtils::IsAutoBSize(*styleBSize, blockContentSize.BSize(wm));
     if (isAutoBSize) {
       if (mFlags.mIsReplaced && intrinsicSize) {
         // It's a replaced element with an 'auto' block size so the box
@@ -1517,7 +1647,7 @@ void ReflowInput::CalculateHypotheticalPosition(
         // positioned frame?)
         boxBSize = 0;
       }
-    } else if (styleBSize.BehavesLikeStretchOnBlockAxis()) {
+    } else if (styleBSize->BehavesLikeStretchOnBlockAxis()) {
       MOZ_ASSERT(blockContentSize.BSize(wm) != NS_UNCONSTRAINEDSIZE,
                  "If we're 'stretch' with unconstrained size, isAutoBSize "
                  "should be true which should make us skip this code");
@@ -1533,15 +1663,15 @@ void ReflowInput::CalculateHypotheticalPosition(
       // computed value calculated using the absolute containing block height.
       boxBSize = nsLayoutUtils::ComputeBSizeValue(
                      blockContentSize.BSize(wm), insideBoxSizing,
-                     styleBSize.AsLengthPercentage()) +
+                     styleBSize->AsLengthPercentage()) +
                  insideBoxSizing + outsideBoxSizing;
     }
 
     LogicalSize boxSize(wm, boxISize.valueOr(0), boxBSize);
 
     LogicalPoint origin(wm, aHypotheticalPos.mIStart, aHypotheticalPos.mBStart);
-    origin =
-        origin.ConvertTo(cbwm, wm, reflowSize - boxSize.GetPhysicalSize(wm));
+    origin = origin.ConvertRectOriginTo(cbwm, wm, boxSize.GetPhysicalSize(wm),
+                                        reflowSize);
 
     aHypotheticalPos.mIStart = origin.I(cbwm);
     aHypotheticalPos.mBStart = origin.B(cbwm);
@@ -1549,104 +1679,6 @@ void ReflowInput::CalculateHypotheticalPosition(
   } else {
     aHypotheticalPos.mWritingMode = wm;
   }
-}
-
-bool ReflowInput::IsInlineSizeComputableByBlockSizeAndAspectRatio(
-    nscoord aBlockSize) const {
-  WritingMode wm = GetWritingMode();
-  MOZ_ASSERT(!mStylePosition->GetInset(LogicalSide::BStart, wm).IsAuto() &&
-                 !mStylePosition->GetInset(LogicalSide::BEnd, wm).IsAuto(),
-             "If any of the block-start and block-end are auto, aBlockSize "
-             "doesn't make sense");
-  NS_WARNING_ASSERTION(
-      aBlockSize >= 0 && aBlockSize != NS_UNCONSTRAINEDSIZE,
-      "The caller shouldn't give us an unresolved or invalid block size");
-
-  if (!mStylePosition->mAspectRatio.HasFiniteRatio()) {
-    return false;
-  }
-
-  // We don't have to compute the inline size by aspect-ratio and the resolved
-  // block size (from insets) for replaced elements.
-  if (mFrame->IsReplaced()) {
-    return false;
-  }
-
-  // If inline size is specified, we should have it by mFrame->ComputeSize()
-  // already.
-  if (mStylePosition->ISize(wm).IsLengthPercentage()) {
-    return false;
-  }
-
-  // If both inline insets are non-auto, mFrame->ComputeSize() should get a
-  // possible inline size by those insets, so we don't rely on aspect-ratio.
-  if (!mStylePosition->GetInset(LogicalSide::IStart, wm).IsAuto() &&
-      !mStylePosition->GetInset(LogicalSide::IEnd, wm).IsAuto()) {
-    return false;
-  }
-
-  // Just an error handling. If |aBlockSize| is NS_UNCONSTRAINEDSIZE, there must
-  // be something wrong, and we don't want to continue the calculation for
-  // aspect-ratio. So we return false if this happens.
-  return aBlockSize != NS_UNCONSTRAINEDSIZE;
-}
-
-// FIXME: Move this into nsIFrame::ComputeSize() if possible, so most of the
-// if-checks can be simplier.
-LogicalSize ReflowInput::CalculateAbsoluteSizeWithResolvedAutoBlockSize(
-    nscoord aAutoBSize, const LogicalSize& aTentativeComputedSize) {
-  LogicalSize resultSize = aTentativeComputedSize;
-  WritingMode wm = GetWritingMode();
-
-  // Two cases we don't want to early return:
-  // 1. If the block size behaves as initial value and we haven't resolved it in
-  //    ComputeSize() yet, we need to apply |aAutoBSize|.
-  //    Also, we check both computed style and |resultSize.BSize(wm)| to avoid
-  //    applying |aAutoBSize| when the resolved block size is saturated at
-  //    nscoord_MAX, and wrongly treated as NS_UNCONSTRAINEDSIZE because of a
-  //    giant specified block-size.
-  // 2. If the block size needs to be computed via aspect-ratio and
-  //    |aAutoBSize|, we need to apply |aAutoBSize|. In this case,
-  //    |resultSize.BSize(wm)| may not be NS_UNCONSTRAINEDSIZE because we apply
-  //    aspect-ratio in ComputeSize() for block axis by default, so we have to
-  //    check its computed style.
-  const bool bSizeBehavesAsInitial =
-      mStylePosition->BSize(wm).BehavesLikeInitialValueOnBlockAxis();
-  const bool bSizeIsStillUnconstrained =
-      bSizeBehavesAsInitial && resultSize.BSize(wm) == NS_UNCONSTRAINEDSIZE;
-  const bool needsComputeInlineSizeByAspectRatio =
-      bSizeBehavesAsInitial &&
-      IsInlineSizeComputableByBlockSizeAndAspectRatio(aAutoBSize);
-  if (!bSizeIsStillUnconstrained && !needsComputeInlineSizeByAspectRatio) {
-    return resultSize;
-  }
-
-  // For non-replaced elements with block-size auto, the block-size
-  // fills the remaining space, and we clamp it by min/max size constraints.
-  resultSize.BSize(wm) = ApplyMinMaxBSize(aAutoBSize);
-
-  if (!needsComputeInlineSizeByAspectRatio) {
-    return resultSize;
-  }
-
-  // Calculate transferred inline size through aspect-ratio.
-  // For non-replaced elements, we always take box-sizing into account.
-  const auto boxSizingAdjust =
-      mStylePosition->mBoxSizing == StyleBoxSizing::Border
-          ? ComputedLogicalBorderPadding(wm).Size(wm)
-          : LogicalSize(wm);
-  auto transferredISize =
-      mStylePosition->mAspectRatio.ToLayoutRatio().ComputeRatioDependentSize(
-          LogicalAxis::Inline, wm, aAutoBSize, boxSizingAdjust);
-  resultSize.ISize(wm) = ApplyMinMaxISize(transferredISize);
-
-  MOZ_ASSERT(mFlags.mIsBSizeSetByAspectRatio,
-             "This flag should have been set because nsIFrame::ComputeSize() "
-             "returns AspectRatioUsage::ToComputeBSize unconditionally for "
-             "auto block-size");
-  mFlags.mIsBSizeSetByAspectRatio = false;
-
-  return resultSize;
 }
 
 void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
@@ -1660,17 +1692,23 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
                "InitAbsoluteConstraints should not be called on table frames");
   NS_ASSERTION(mFrame->HasAnyStateBits(NS_FRAME_OUT_OF_FLOW),
                "Why are we here?");
+  MOZ_ASSERT(mStyleDisplay->IsAbsolutelyPositionedStyle());
 
-  const auto& iStartOffset =
-      mStylePosition->GetInset(LogicalSide::IStart, cbwm);
-  const auto& iEndOffset = mStylePosition->GetInset(LogicalSide::IEnd, cbwm);
-  const auto& bStartOffset =
-      mStylePosition->GetInset(LogicalSide::BStart, cbwm);
-  const auto& bEndOffset = mStylePosition->GetInset(LogicalSide::BEnd, cbwm);
-  bool iStartIsAuto = iStartOffset.IsAuto();
-  bool iEndIsAuto = iEndOffset.IsAuto();
-  bool bStartIsAuto = bStartOffset.IsAuto();
-  bool bEndIsAuto = bEndOffset.IsAuto();
+  const auto anchorResolutionParams =
+      AnchorPosOffsetResolutionParams::ExplicitCBFrameSize(
+          AnchorPosResolutionParams::From(this), &aCBSize);
+  const auto iStartOffset = mStylePosition->GetAnchorResolvedInset(
+      LogicalSide::IStart, cbwm, anchorResolutionParams);
+  const auto iEndOffset = mStylePosition->GetAnchorResolvedInset(
+      LogicalSide::IEnd, cbwm, anchorResolutionParams);
+  const auto bStartOffset = mStylePosition->GetAnchorResolvedInset(
+      LogicalSide::BStart, cbwm, anchorResolutionParams);
+  const auto bEndOffset = mStylePosition->GetAnchorResolvedInset(
+      LogicalSide::BEnd, cbwm, anchorResolutionParams);
+  bool iStartIsAuto = iStartOffset->IsAuto();
+  bool iEndIsAuto = iEndOffset->IsAuto();
+  bool bStartIsAuto = bStartOffset->IsAuto();
+  bool bEndIsAuto = bEndOffset->IsAuto();
 
   // If both 'inline-start' and 'inline-end' are 'auto' or both 'block-start'
   // and 'block-end' are 'auto', then compute the hypothetical box position
@@ -1738,8 +1776,6 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
     }
   }
 
-  // Size of the containing block in its writing mode
-  LogicalSize cbSize = aCBSize;
   LogicalMargin offsets(cbwm);
 
   // Handle auto inset values, as per [1].
@@ -1752,17 +1788,18 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
     offsets.IStart(cbwm) = 0;
   } else {
     offsets.IStart(cbwm) = nsLayoutUtils::ComputeCBDependentValue(
-        cbSize.ISize(cbwm), iStartOffset);
+        aCBSize.ISize(cbwm), iStartOffset);
   }
   if (iEndIsAuto) {
     offsets.IEnd(cbwm) = 0;
   } else {
     offsets.IEnd(cbwm) =
-        nsLayoutUtils::ComputeCBDependentValue(cbSize.ISize(cbwm), iEndOffset);
+        nsLayoutUtils::ComputeCBDependentValue(aCBSize.ISize(cbwm), iEndOffset);
   }
 
   if (iStartIsAuto && iEndIsAuto) {
-    if (cbwm.IsBidiLTR() != hypotheticalPos.mWritingMode.IsBidiLTR()) {
+    if (cbwm.IsInlineReversed() !=
+        hypotheticalPos.mWritingMode.IsInlineReversed()) {
       offsets.IEnd(cbwm) = hypotheticalPos.mIStart;
       iEndIsAuto = false;
     } else {
@@ -1775,13 +1812,13 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
     offsets.BStart(cbwm) = 0;
   } else {
     offsets.BStart(cbwm) = nsLayoutUtils::ComputeCBDependentValue(
-        cbSize.BSize(cbwm), bStartOffset);
+        aCBSize.BSize(cbwm), bStartOffset);
   }
   if (bEndIsAuto) {
     offsets.BEnd(cbwm) = 0;
   } else {
     offsets.BEnd(cbwm) =
-        nsLayoutUtils::ComputeCBDependentValue(cbSize.BSize(cbwm), bEndOffset);
+        nsLayoutUtils::ComputeCBDependentValue(aCBSize.BSize(cbwm), bEndOffset);
   }
 
   if (bStartIsAuto && bEndIsAuto) {
@@ -1791,8 +1828,8 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
   }
 
   SetComputedLogicalOffsets(cbwm, offsets);
-
-  if (wm.IsOrthogonalTo(cbwm)) {
+  const bool isOrthogonal = wm.IsOrthogonalTo(cbwm);
+  if (isOrthogonal) {
     if (bStartIsAuto || bEndIsAuto) {
       mComputeSizeFlags += ComputeSizeFlag::ShrinkWrap;
     }
@@ -1808,8 +1845,8 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
     AutoMaybeDisableFontInflation an(mFrame);
 
     sizeResult = mFrame->ComputeSize(
-        mRenderingContext, wm, cbSize.ConvertTo(wm, cbwm),
-        cbSize.ConvertTo(wm, cbwm).ISize(wm),  // XXX or AvailableISize()?
+        mRenderingContext, wm, aCBSize.ConvertTo(wm, cbwm),
+        aCBSize.ConvertTo(wm, cbwm).ISize(wm),  // XXX or AvailableISize()?
         ComputedLogicalMargin(wm).Size(wm) +
             ComputedLogicalOffsets(wm).Size(wm),
         ComputedLogicalBorderPadding(wm).Size(wm), {}, mComputeSizeFlags);
@@ -1832,11 +1869,26 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
   LogicalMargin margin = ComputedLogicalMargin(cbwm);
   const LogicalMargin borderPadding = ComputedLogicalBorderPadding(cbwm);
 
-  bool iSizeIsAuto = mStylePosition->ISize(cbwm).IsAuto();
+  bool iSizeIsAuto =
+      mStylePosition->ISize(cbwm, anchorResolutionParams.mBaseParams)->IsAuto();
   bool marginIStartIsAuto = false;
   bool marginIEndIsAuto = false;
   bool marginBStartIsAuto = false;
   bool marginBEndIsAuto = false;
+  const bool hasIntrinsicKeywordForBSize =
+      mFrame->HasIntrinsicKeywordForBSize();
+  // Unconstrained size implies fit-content sizing, so auto margin(s) cannot
+  // be resolved at this time, except for cases where any inset is auto (Which
+  // will take up available space and leave auto margins to be zero).
+  const bool nonZeroAutoMarginOnUnconstrainedSize =
+      isOrthogonal ? computedSize.ISize(cbwm) == NS_UNCONSTRAINEDSIZE &&
+                         !(iStartIsAuto || iEndIsAuto)
+                   : computedSize.BSize(cbwm) == NS_UNCONSTRAINEDSIZE &&
+                         !(bStartIsAuto || bEndIsAuto);
+  // TODO(dshin, Bug 1985982): We should defer _all_ auto margin computation for
+  // simplicity.
+  mFlags.mDeferAutoMarginComputation =
+      nonZeroAutoMarginOnUnconstrainedSize || hasIntrinsicKeywordForBSize;
   if (iStartIsAuto) {
     // We know 'right' is not 'auto' anymore thanks to the hypothetical
     // box code above.
@@ -1847,7 +1899,7 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
       // we always compute widths.
       offsets.IStart(cbwm) = NS_AUTOOFFSET;
     } else {
-      offsets.IStart(cbwm) = cbSize.ISize(cbwm) - offsets.IEnd(cbwm) -
+      offsets.IStart(cbwm) = aCBSize.ISize(cbwm) - offsets.IEnd(cbwm) -
                              computedSize.ISize(cbwm) - margin.IStartEnd(cbwm) -
                              borderPadding.IStartEnd(cbwm);
     }
@@ -1861,12 +1913,11 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
       // we always compute widths.
       offsets.IEnd(cbwm) = NS_AUTOOFFSET;
     } else {
-      offsets.IEnd(cbwm) = cbSize.ISize(cbwm) - offsets.IStart(cbwm) -
+      offsets.IEnd(cbwm) = aCBSize.ISize(cbwm) - offsets.IStart(cbwm) -
                            computedSize.ISize(cbwm) - margin.IStartEnd(cbwm) -
                            borderPadding.IStartEnd(cbwm);
     }
-  } else if (!mFrame->HasIntrinsicKeywordForBSize() ||
-             !wm.IsOrthogonalTo(cbwm)) {
+  } else if (!mFlags.mDeferAutoMarginComputation || !isOrthogonal) {
     // Neither 'inline-start' nor 'inline-end' is 'auto'.
     // The inline-size might not fill all the available space (even though we
     // didn't shrink-wrap) in case:
@@ -1878,22 +1929,27 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
     nscoord availMarginSpace =
         aCBSize.ISize(cbwm) - offsets.IStartEnd(cbwm) - margin.IStartEnd(cbwm) -
         borderPadding.IStartEnd(cbwm) - computedSize.ISize(cbwm);
-    marginIStartIsAuto =
-        mStyleMargin->GetMargin(LogicalSide::IStart, cbwm).IsAuto();
-    marginIEndIsAuto =
-        mStyleMargin->GetMargin(LogicalSide::IEnd, cbwm).IsAuto();
+    marginIStartIsAuto = mStyleMargin
+                             ->GetMargin(LogicalSide::IStart, cbwm,
+                                         anchorResolutionParams.mBaseParams)
+                             ->IsAuto();
+    marginIEndIsAuto = mStyleMargin
+                           ->GetMargin(LogicalSide::IEnd, cbwm,
+                                       anchorResolutionParams.mBaseParams)
+                           ->IsAuto();
     ComputeAbsPosInlineAutoMargin(availMarginSpace, cbwm, marginIStartIsAuto,
                                   marginIEndIsAuto, margin, offsets);
   }
 
   bool bSizeIsAuto =
-      mStylePosition->BSize(cbwm).BehavesLikeInitialValueOnBlockAxis();
+      mStylePosition->BSize(cbwm, anchorResolutionParams.mBaseParams)
+          ->BehavesLikeInitialValueOnBlockAxis();
   if (bStartIsAuto) {
     // solve for block-start
     if (bSizeIsAuto) {
       offsets.BStart(cbwm) = NS_AUTOOFFSET;
     } else {
-      offsets.BStart(cbwm) = cbSize.BSize(cbwm) - margin.BStartEnd(cbwm) -
+      offsets.BStart(cbwm) = aCBSize.BSize(cbwm) - margin.BStartEnd(cbwm) -
                              borderPadding.BStartEnd(cbwm) -
                              computedSize.BSize(cbwm) - offsets.BEnd(cbwm);
     }
@@ -1902,14 +1958,13 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
     if (bSizeIsAuto) {
       offsets.BEnd(cbwm) = NS_AUTOOFFSET;
     } else {
-      offsets.BEnd(cbwm) = cbSize.BSize(cbwm) - margin.BStartEnd(cbwm) -
+      offsets.BEnd(cbwm) = aCBSize.BSize(cbwm) - margin.BStartEnd(cbwm) -
                            borderPadding.BStartEnd(cbwm) -
                            computedSize.BSize(cbwm) - offsets.BStart(cbwm);
     }
-  } else if (!mFrame->HasIntrinsicKeywordForBSize() ||
-             wm.IsOrthogonalTo(cbwm)) {
+  } else if (!mFlags.mDeferAutoMarginComputation || isOrthogonal) {
     // Neither block-start nor -end is 'auto'.
-    nscoord autoBSize = cbSize.BSize(cbwm) - margin.BStartEnd(cbwm) -
+    nscoord autoBSize = aCBSize.BSize(cbwm) - margin.BStartEnd(cbwm) -
                         borderPadding.BStartEnd(cbwm) - offsets.BStartEnd(cbwm);
     autoBSize = std::max(autoBSize, 0);
     // FIXME: Bug 1602669: if |autoBSize| happens to be numerically equal to
@@ -1924,10 +1979,14 @@ void ReflowInput::InitAbsoluteConstraints(const ReflowInput* aCBReflowInput,
     //  * we're dealing with a replaced element
     //  * bsize was constrained by min- or max-bsize.
     nscoord availMarginSpace = autoBSize - computedSize.BSize(cbwm);
-    marginBStartIsAuto =
-        mStyleMargin->GetMargin(LogicalSide::BStart, cbwm).IsAuto();
-    marginBEndIsAuto =
-        mStyleMargin->GetMargin(LogicalSide::BEnd, cbwm).IsAuto();
+    marginBStartIsAuto = mStyleMargin
+                             ->GetMargin(LogicalSide::BStart, cbwm,
+                                         anchorResolutionParams.mBaseParams)
+                             ->IsAuto();
+    marginBEndIsAuto = mStyleMargin
+                           ->GetMargin(LogicalSide::BEnd, cbwm,
+                                       anchorResolutionParams.mBaseParams)
+                           ->IsAuto();
 
     ComputeAbsPosBlockAutoMargin(availMarginSpace, cbwm, marginBStartIsAuto,
                                  marginBEndIsAuto, margin, offsets);
@@ -2132,6 +2191,7 @@ LogicalSize ReflowInput::ComputeContainingBlockRectangle(
     auto IsQuirky = [](const StyleSize& aSize) -> bool {
       return aSize.ConvertsToPercentage();
     };
+    const auto anchorResolutionParams = AnchorPosResolutionParams::From(this);
     // an element in quirks mode gets a containing block based on looking for a
     // parent with a non-auto height if the element has a percent height.
     // Note: We don't emulate this quirk for percents in calc(), or in vertical
@@ -2139,12 +2199,12 @@ LogicalSize ReflowInput::ComputeContainingBlockRectangle(
     if (!wm.IsVertical() && NS_UNCONSTRAINEDSIZE == cbSize.BSize(wm)) {
       if (eCompatibility_NavQuirks == aPresContext->CompatibilityMode() &&
           !aContainingBlockRI->mFrame->IsFlexOrGridItem() &&
-          (IsQuirky(mStylePosition->GetHeight()) ||
+          (IsQuirky(*mStylePosition->GetHeight(anchorResolutionParams)) ||
            (mFrame->IsTableWrapperFrame() &&
-            IsQuirky(mFrame->PrincipalChildList()
-                         .FirstChild()
-                         ->StylePosition()
-                         ->GetHeight())))) {
+            IsQuirky(*mFrame->PrincipalChildList()
+                          .FirstChild()
+                          ->StylePosition()
+                          ->GetHeight(anchorResolutionParams))))) {
         cbSize.BSize(wm) = CalcQuirkContainingBlockHeight(aContainingBlockRI);
       }
     }
@@ -2221,12 +2281,13 @@ void ReflowInput::InitConstraints(
                 mComputeSizeFlags, aBorder, aPadding, mStyleDisplay);
 
     // For calculating the size of this box, we use its own writing mode
-    const auto& blockSize = mStylePosition->BSize(wm);
-    bool isAutoBSize = blockSize.BehavesLikeInitialValueOnBlockAxis();
+    const auto blockSize =
+        mStylePosition->BSize(wm, AnchorPosResolutionParams::From(this));
+    bool isAutoBSize = blockSize->BehavesLikeInitialValueOnBlockAxis();
 
     // Check for a percentage based block size and a containing block
     // block size that depends on the content block size
-    if (blockSize.HasPercent()) {
+    if (blockSize->HasPercent()) {
       if (NS_UNCONSTRAINEDSIZE == cbSize.BSize(wm)) {
         // this if clause enables %-blockSize on replaced inline frames,
         // such as images.  See bug 54119.  The else clause "blockSizeUnit =
@@ -2291,8 +2352,9 @@ void ReflowInput::InitConstraints(
       // Internal table elements. The rules vary depending on the type.
       // Calculate the computed isize
       bool rowOrRowGroup = false;
-      const auto& inlineSize = mStylePosition->ISize(wm);
-      bool isAutoISize = inlineSize.IsAuto();
+      const auto inlineSize =
+          mStylePosition->ISize(wm, AnchorPosResolutionParams::From(this));
+      bool isAutoISize = inlineSize->IsAuto();
       if ((StyleDisplay::TableRow == mStyleDisplay->mDisplay) ||
           (StyleDisplay::TableRowGroup == mStyleDisplay->mDisplay)) {
         // 'inlineSize' property doesn't apply to table rows and row groups
@@ -2302,7 +2364,7 @@ void ReflowInput::InitConstraints(
 
       // calc() with both percentages and lengths act like auto on internal
       // table elements
-      if (isAutoISize || inlineSize.HasLengthAndPercentage()) {
+      if (isAutoISize || inlineSize->HasLengthAndPercentage()) {
         if (AvailableISize() != NS_UNCONSTRAINEDSIZE && !rowOrRowGroup) {
           // Internal table elements don't have margins. Only tables and
           // cells have border and padding
@@ -2317,7 +2379,7 @@ void ReflowInput::InitConstraints(
 
       } else {
         SetComputedISize(
-            ComputeISizeValue(cbSize, mStylePosition->mBoxSizing, inlineSize),
+            ComputeISizeValue(cbSize, mStylePosition->mBoxSizing, *inlineSize),
             ResetResizeFlags::No);
       }
 
@@ -2329,12 +2391,12 @@ void ReflowInput::InitConstraints(
       }
       // calc() with both percentages and lengths acts like 'auto' on internal
       // table elements
-      if (isAutoBSize || blockSize.HasLengthAndPercentage()) {
+      if (isAutoBSize || blockSize->HasLengthAndPercentage()) {
         SetComputedBSize(NS_UNCONSTRAINEDSIZE, ResetResizeFlags::No);
       } else {
         SetComputedBSize(
             ComputeBSizeValue(cbSize.BSize(wm), mStylePosition->mBoxSizing,
-                              blockSize.AsLengthPercentage()),
+                              blockSize->AsLengthPercentage()),
             ResetResizeFlags::No);
       }
 
@@ -2396,36 +2458,50 @@ void ReflowInput::InitConstraints(
         return false;
       }();
 
-      const bool shouldShrinkWrap = [&] {
-        if (isInlineLevel) {
-          return true;
-        }
-        if (mFlags.mIsReplaced && !alignCB->IsFlexOrGridContainer()) {
-          // Shrink-wrap replaced elements when in-flow (out of flows are
-          // handled above). We exclude replaced elements in grid or flex
-          // contexts, where we don't want to shrink-wrap unconditionally (so
-          // that stretching can happen). When grid/flex explicitly want
-          // shrink-wrapping, they can request it directly using the relevant
-          // flag.
-          return true;
-        }
-        if (!alignCB->IsGridContainerFrame() &&
-            mWritingMode.IsOrthogonalTo(GetCBWritingMode())) {
-          // Shrink-wrap blocks that are orthogonal to their container (unless
-          // we're in a grid?)
-          return true;
-        }
-        return false;
-      }();
+      if (mParentReflowInput->mFlags.mOrthogonalCellFinalReflow) {
+        // This is the "extra" reflow for the inner content of an orthogonal
+        // table cell, after the row size has been determined; so we want to
+        // respect the cell's size without further adjustment. Its rect may
+        // not yet be correct, however, so we base our size on the parent
+        // reflow input's available size, adjusted for border widths.
+        MOZ_ASSERT(mFrame->GetParent()->IsTableCellFrame(),
+                   "unexpected mOrthogonalCellFinalReflow flag!");
+        cbSize = mParentReflowInput->AvailableSize().ConvertTo(
+            wm, mParentReflowInput->GetWritingMode());
+        cbSize -= mParentReflowInput->ComputedLogicalBorder(wm).Size(wm);
+        SetAvailableISize(cbSize.ISize(wm));
+      } else {
+        const bool shouldShrinkWrap = [&] {
+          if (isInlineLevel) {
+            return true;
+          }
+          if (mFlags.mIsReplaced && !alignCB->IsFlexOrGridContainer()) {
+            // Shrink-wrap replaced elements when in-flow (out of flows are
+            // handled above). We exclude replaced elements in grid or flex
+            // contexts, where we don't want to shrink-wrap unconditionally (so
+            // that stretching can happen). When grid/flex explicitly want
+            // shrink-wrapping, they can request it directly using the relevant
+            // flag.
+            return true;
+          }
+          if (!alignCB->IsGridContainerFrame() &&
+              mWritingMode.IsOrthogonalTo(alignCB->GetWritingMode())) {
+            // Shrink-wrap blocks that are orthogonal to their container (unless
+            // we're in a grid?)
+            return true;
+          }
+          return false;
+        }();
 
-      if (shouldShrinkWrap) {
-        mComputeSizeFlags += ComputeSizeFlag::ShrinkWrap;
-      }
+        if (shouldShrinkWrap) {
+          mComputeSizeFlags += ComputeSizeFlag::ShrinkWrap;
+        }
 
-      if (cbSize.ISize(wm) == NS_UNCONSTRAINEDSIZE) {
-        // For orthogonal flows, where we found a parent orthogonal-limit for
-        // AvailableISize() in Init(), we'll use the same here as well.
-        cbSize.ISize(wm) = AvailableISize();
+        if (cbSize.ISize(wm) == NS_UNCONSTRAINEDSIZE) {
+          // For orthogonal flows, where we found a parent orthogonal-limit for
+          // AvailableISize() in Init(), we'll use the same here as well.
+          cbSize.ISize(wm) = AvailableISize();
+        }
       }
 
       auto size =
@@ -2640,7 +2716,8 @@ void ReflowInput::CalculateBlockSideMargins() {
 
   nscoord availISizeCBWM = AvailableSize(cbWM).ISize(cbWM);
   nscoord computedISizeCBWM = ComputedSize(cbWM).ISize(cbWM);
-  if (computedISizeCBWM == NS_UNCONSTRAINEDSIZE) {
+  if (availISizeCBWM == NS_UNCONSTRAINEDSIZE ||
+      computedISizeCBWM == NS_UNCONSTRAINEDSIZE) {
     // For orthogonal flows, where we found a parent orthogonal-limit
     // for AvailableISize() in Init(), we don't have meaningful sizes to
     // adjust.  Act like the sum is already correct (below).
@@ -2676,12 +2753,15 @@ void ReflowInput::CalculateBlockSideMargins() {
     return;
   }
 
+  const auto anchorResolutionParams = AnchorPosResolutionParams::From(this);
   // The css2 spec clearly defines how block elements should behave
   // in section 10.3.3.
   bool isAutoStartMargin =
-      mStyleMargin->GetMargin(LogicalSide::IStart, cbWM).IsAuto();
+      mStyleMargin->GetMargin(LogicalSide::IStart, cbWM, anchorResolutionParams)
+          ->IsAuto();
   bool isAutoEndMargin =
-      mStyleMargin->GetMargin(LogicalSide::IEnd, cbWM).IsAuto();
+      mStyleMargin->GetMargin(LogicalSide::IEnd, cbWM, anchorResolutionParams)
+          ->IsAuto();
   if (!isAutoStartMargin && !isAutoEndMargin) {
     // Neither margin is 'auto' so we're over constrained. Use the
     // 'direction' property of the parent to tell which margin to
@@ -2898,10 +2978,9 @@ bool SizeComputationInput::ComputeMargin(WritingMode aCBWM,
 
   // If style style can provide us the margin directly, then use it.
   const nsStyleMargin* styleMargin = mFrame->StyleMargin();
-
   nsMargin margin;
-  const bool isCBDependent = !styleMargin->GetMargin(margin);
-  if (isCBDependent) {
+  const bool isLayoutDependent = !styleMargin->GetMargin(margin);
+  if (isLayoutDependent) {
     // We have to compute the value. Note that this calculation is
     // performed according to the writing mode of the containing block
     // (http://dev.w3.org/csswg/css-writing-modes-3/#orthogonal-flows)
@@ -2909,9 +2988,12 @@ bool SizeComputationInput::ComputeMargin(WritingMode aCBWM,
       aPercentBasis = 0;
     }
     LogicalMargin m(aCBWM);
+    const auto anchorResolutionParams =
+        AnchorPosResolutionParams::From(mFrame, mReferencedAnchors);
     for (const LogicalSide side : LogicalSides::All) {
       m.Side(side, aCBWM) = nsLayoutUtils::ComputeCBDependentValue(
-          aPercentBasis, styleMargin->GetMargin(side, aCBWM));
+          aPercentBasis,
+          styleMargin->GetMargin(side, aCBWM, anchorResolutionParams));
     }
     SetComputedLogicalMargin(aCBWM, m);
   } else {
@@ -2928,7 +3010,7 @@ bool SizeComputationInput::ComputeMargin(WritingMode aCBWM,
     SetComputedLogicalMargin(mWritingMode, m);
   }
 
-  return isCBDependent;
+  return isLayoutDependent;
 }
 
 bool SizeComputationInput::ComputePadding(WritingMode aCBWM,
@@ -2970,10 +3052,11 @@ bool SizeComputationInput::ComputePadding(WritingMode aCBWM,
 void ReflowInput::ComputeMinMaxValues(const LogicalSize& aCBSize) {
   WritingMode wm = GetWritingMode();
 
-  const auto& minISize = mStylePosition->MinISize(wm);
-  const auto& maxISize = mStylePosition->MaxISize(wm);
-  const auto& minBSize = mStylePosition->MinBSize(wm);
-  const auto& maxBSize = mStylePosition->MaxBSize(wm);
+  const auto anchorResolutionParams = AnchorPosResolutionParams::From(this);
+  const auto minISize = mStylePosition->MinISize(wm, anchorResolutionParams);
+  const auto maxISize = mStylePosition->MaxISize(wm, anchorResolutionParams);
+  const auto minBSize = mStylePosition->MinBSize(wm, anchorResolutionParams);
+  const auto maxBSize = mStylePosition->MaxBSize(wm, anchorResolutionParams);
 
   LogicalSize minWidgetSize(wm);
   if (mIsThemed) {
@@ -2992,23 +3075,23 @@ void ReflowInput::ComputeMinMaxValues(const LogicalSize& aCBSize) {
   // NOTE: min-width:auto resolves to 0, except on a flex item. (But
   // even there, it's supposed to be ignored (i.e. treated as 0) until
   // the flex container explicitly resolves & considers it.)
-  if (minISize.IsAuto()) {
+  if (minISize->IsAuto()) {
     SetComputedMinISize(0);
   } else {
     SetComputedMinISize(
-        ComputeISizeValue(aCBSize, mStylePosition->mBoxSizing, minISize));
+        ComputeISizeValue(aCBSize, mStylePosition->mBoxSizing, *minISize));
   }
 
   if (mIsThemed) {
     SetComputedMinISize(std::max(ComputedMinISize(), minWidgetSize.ISize(wm)));
   }
 
-  if (maxISize.IsNone()) {
+  if (maxISize->IsNone()) {
     // Specified value of 'none'
     SetComputedMaxISize(NS_UNCONSTRAINEDSIZE);
   } else {
     SetComputedMaxISize(
-        ComputeISizeValue(aCBSize, mStylePosition->mBoxSizing, maxISize));
+        ComputeISizeValue(aCBSize, mStylePosition->mBoxSizing, *maxISize));
   }
 
   // If the computed value of 'min-width' is greater than the value of
@@ -3036,23 +3119,23 @@ void ReflowInput::ComputeMinMaxValues(const LogicalSize& aCBSize) {
   // NOTE: min-height:auto resolves to 0, except on a flex item. (But
   // even there, it's supposed to be ignored (i.e. treated as 0) until
   // the flex container explicitly resolves & considers it.)
-  if (BSizeBehavesAsInitialValue(minBSize)) {
+  if (BSizeBehavesAsInitialValue(*minBSize)) {
     SetComputedMinBSize(0);
   } else {
     SetComputedMinBSize(ComputeBSizeValueHandlingStretch(
-        bPercentageBasis, mStylePosition->mBoxSizing, minBSize));
+        bPercentageBasis, mStylePosition->mBoxSizing, *minBSize));
   }
 
   if (mIsThemed) {
     SetComputedMinBSize(std::max(ComputedMinBSize(), minWidgetSize.BSize(wm)));
   }
 
-  if (BSizeBehavesAsInitialValue(maxBSize)) {
+  if (BSizeBehavesAsInitialValue(*maxBSize)) {
     // Specified value of 'none'
     SetComputedMaxBSize(NS_UNCONSTRAINEDSIZE);
   } else {
     SetComputedMaxBSize(ComputeBSizeValueHandlingStretch(
-        bPercentageBasis, mStylePosition->mBoxSizing, maxBSize));
+        bPercentageBasis, mStylePosition->mBoxSizing, *maxBSize));
   }
 
   // If the computed value of 'min-height' is greater than the value of

@@ -125,10 +125,14 @@ async function addBreach() {
   await emitSync();
 }
 
-async function openPasswordsSidebar() {
+async function openPasswordsSidebar(aWindow = window) {
   info("Open Passwords sidebar");
-  await SidebarController.show("viewMegalistSidebar");
-  const sidebar = document.getElementById("sidebar");
+
+  await aWindow.SidebarController.show("viewCPMSidebar");
+  const sidebar = aWindow.document.getElementById("sidebar");
+  await TestUtils.waitForCondition(
+    () => sidebar.contentDocument.querySelector("megalist-alpha")?.shadowRoot
+  );
   const megalist =
     sidebar.contentDocument.querySelector("megalist-alpha").shadowRoot;
   return megalist;
@@ -155,6 +159,23 @@ async function addLocalOriginLogin() {
   });
 }
 
+async function ensureNoNotifications(megalist, notificationId) {
+  info(`Ensure no notification with id ${notificationId} is rendered.`);
+  await new Promise(resolve => setTimeout(resolve, 1000));
+
+  const notifyMsgBars = Array.from(
+    megalist.querySelectorAll("notification-message-bar")
+  );
+  notifyMsgBars.forEach(notifyMsgBar => {
+    info(`Notification: ${notifyMsgBar.notification.id}`);
+  });
+
+  const notification = notifyMsgBars?.find(
+    notifyMsgBar => notifyMsgBar.notification.id === notificationId
+  );
+  ok(!notification, `Notification with id ${notificationId} should not exist.`);
+}
+
 function waitForNotification(megalist, notificationId) {
   info(`Wait for notification with id ${notificationId}.`);
   const notifcationPromise = BrowserTestUtils.waitForCondition(() => {
@@ -166,6 +187,36 @@ function waitForNotification(megalist, notificationId) {
     );
   }, `Notification with id ${notificationId} did not render.`);
   return notifcationPromise;
+}
+
+async function checkNotificationAndTelemetry(
+  megalist,
+  notificationId,
+  eventIndex = 0
+) {
+  const notificationMessageBar = await waitForNotification(
+    megalist,
+    notificationId
+  );
+  const events = Glean.contextualManager.notificationShown.testGetValue();
+  assertCPMGleanEvent(events[eventIndex], {
+    notification_detail: notificationId.replaceAll("-", "_"),
+  });
+  return notificationMessageBar;
+}
+
+async function checkNotificationInteractionTelemetry(
+  notifMsgBar,
+  buttonId,
+  expectedEvent,
+  eventIndex = 0
+) {
+  info(`Click on ${buttonId} button and test telemetry.`);
+  const mozMessageBar = notifMsgBar.shadowRoot.querySelector("moz-message-bar");
+  const element = mozMessageBar.querySelector(`#${buttonId}`);
+  element.click();
+  const events = Glean.contextualManager.notificationInteraction.testGetValue();
+  assertCPMGleanEvent(events[eventIndex], expectedEvent);
 }
 
 function setInputValue(loginForm, fieldElement, value) {
@@ -196,4 +247,88 @@ async function waitForReauth(callBackFn) {
   }
   await callBackFn();
   return reauthObserved;
+}
+
+function waitForPasswordReveal(passwordLine) {
+  const revealBtnPromise = BrowserTestUtils.waitForMutationCondition(
+    passwordLine.loginLine,
+    {
+      attributeFilter: ["inputtype"],
+    },
+    () => passwordLine.loginLine.getAttribute("inputtype") === "text"
+  );
+  info("click on reveal button");
+  passwordLine.revealBtn.click();
+  return revealBtnPromise;
+}
+
+function waitForSnapshots() {
+  info("Wait for headers.");
+  const sidebar = document.getElementById("sidebar");
+  const megalistComponent =
+    sidebar.contentDocument.querySelector("megalist-alpha");
+  return BrowserTestUtils.waitForCondition(
+    () => megalistComponent.header,
+    "Megalist header loaded."
+  );
+}
+
+async function checkEmptyState(selector, megalist) {
+  return await BrowserTestUtils.waitForCondition(() => {
+    const emptyStateCard = megalist.querySelector(".empty-state-card");
+    return !!emptyStateCard?.querySelector(selector);
+  }, "Empty state card failed to render");
+}
+
+function assertCPMGleanEvent(actualEvent, expectedEvent) {
+  info("Asserting CPM Glean event");
+
+  for (let key of Object.keys(expectedEvent)) {
+    Assert.equal(
+      actualEvent.extra[key],
+      expectedEvent[key],
+      `${actualEvent.extra[key]} is the recorded ${key}.
+        Expected: '${expectedEvent[key]}'.`
+    );
+  }
+}
+
+async function resetTelemetryIfKeyStoreTestable() {
+  if (!OSKeyStoreTestUtils.canTestOSKeyStoreLogin()) {
+    ok(true, "Cannot test OSAuth.");
+    return false;
+  }
+  Services.fog.testResetFOG();
+  await Services.fog.testFlushAllChildren();
+  return true;
+}
+
+function mockServicePrompt(buttonClicked = 0, checked = true) {
+  return {
+    async asyncConfirmEx(
+      browsingContext,
+      win,
+      title,
+      message,
+      _flags,
+      _button0,
+      _button1,
+      _button2,
+      _checkLabel,
+      _checkValue,
+      _extraArgs
+    ) {
+      info(`Prompt title ${title}`);
+      info(`Prompt message ${message}`);
+      return {
+        // eslint-disable-next-line mozilla/use-chromeutils-generateqi
+        QueryInterface() {
+          const propBag = new Map();
+          propBag.set("buttonNumClicked", buttonClicked);
+          propBag.set("checked", checked);
+          return propBag;
+        },
+      };
+    },
+  };
 }

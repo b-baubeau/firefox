@@ -7,12 +7,14 @@
 #include "ARIAMap.h"
 #include "nsAccUtils.h"
 #include "nsIURI.h"
+#include "Pivot.h"
 #include "Relation.h"
 #include "States.h"
 #include "mozilla/a11y/FocusManager.h"
 #include "mozilla/a11y/HyperTextAccessibleBase.h"
 #include "mozilla/BasicEvents.h"
 #include "mozilla/Components.h"
+#include "mozilla/ProfilerMarkers.h"
 #include "nsIStringBundle.h"
 
 #ifdef A11Y_LOG
@@ -166,7 +168,8 @@ bool Accessible::IsTextRole() {
                        roleMapEntry->role == roles::IMAGE_MAP ||
                        roleMapEntry->role == roles::SLIDER ||
                        roleMapEntry->role == roles::PROGRESSBAR ||
-                       roleMapEntry->role == roles::SEPARATOR)) {
+                       roleMapEntry->role == roles::SEPARATOR ||
+                       roleMapEntry->role == roles::METER)) {
     return false;
   }
 
@@ -451,16 +454,6 @@ already_AddRefed<nsIURI> Accessible::AnchorURIAt(uint32_t aAnchorIndex) const {
   return nullptr;
 }
 
-bool Accessible::IsSearchbox() const {
-  const nsRoleMapEntry* roleMapEntry = ARIARoleMap();
-  if (roleMapEntry && roleMapEntry->Is(nsGkAtoms::searchbox)) {
-    return true;
-  }
-
-  RefPtr<nsAtom> inputType = InputType();
-  return inputType == nsGkAtoms::search;
-}
-
 #ifdef A11Y_LOG
 void Accessible::DebugDescription(nsCString& aDesc) const {
   aDesc.Truncate();
@@ -632,9 +625,6 @@ nsStaticAtom* Accessible::ComputedARIARole() const {
     // map to a unique Gecko role.
     return roleMap->roleAtom;
   }
-  if (IsSearchbox()) {
-    return nsGkAtoms::searchbox;
-  }
   role geckoRole = Role();
   if (geckoRole == roles::LANDMARK) {
     // Landmark role from native markup; e.g. <main>, <nav>.
@@ -690,7 +680,16 @@ void Accessible::ApplyImplicitState(uint64_t& aState) const {
       }
     } else if (aState & states::FOCUSED) {
       Accessible* container = nsAccUtils::GetSelectableContainer(this, aState);
-      if (container && !(container->State() & states::MULTISELECTABLE)) {
+      AUTO_PROFILER_MARKER_TEXT(
+          "Accessible::ApplyImplicitState::ImplicitSelection", A11Y, {}, ""_ns);
+      auto HasExplicitSelection = [](Accessible* aAcc) {
+        Pivot p = Pivot(aAcc);
+        PivotARIASelectedRule rule;
+        return p.First(rule) != nullptr;
+      };
+
+      if (container && !(container->State() & states::MULTISELECTABLE) &&
+          !HasExplicitSelection(container)) {
         aState |= states::SELECTED;
       }
     }
@@ -698,6 +697,29 @@ void Accessible::ApplyImplicitState(uint64_t& aState) const {
 
   if (Opacity() == 1.0f && !(aState & states::INVISIBLE)) {
     aState |= states::OPAQUE1;
+  }
+
+  if (aState & states::EXPANDABLE && !(aState & states::EXPANDED)) {
+    aState |= states::COLLAPSED;
+  }
+
+  if (!(aState & states::UNAVAILABLE)) {
+    aState |= states::ENABLED | states::SENSITIVE;
+  }
+
+  if (aState & states::FOCUSABLE && !(aState & states::UNAVAILABLE)) {
+    // Propagate UNAVAILABLE state from ancestors down to any focusable
+    // descendant.
+    for (auto ancestor = Parent(); ancestor; ancestor = ancestor->Parent()) {
+      if (ancestor->IsDoc() || ancestor->IsOuterDoc()) {
+        break;
+      }
+
+      if (ancestor->State() & states::UNAVAILABLE) {
+        aState |= states::UNAVAILABLE;
+        break;
+      }
+    }
   }
 }
 

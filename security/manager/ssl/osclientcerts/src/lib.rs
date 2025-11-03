@@ -9,6 +9,8 @@ extern crate byteorder;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[macro_use]
 extern crate core_foundation;
+#[macro_use]
+extern crate cstr;
 extern crate env_logger;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[macro_use]
@@ -20,49 +22,51 @@ extern crate log;
 extern crate pkcs11_bindings;
 #[macro_use]
 extern crate rsclientcerts;
-extern crate sha2;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 extern crate winapi;
+#[macro_use]
+extern crate xpcom;
 
+use nserror::{nsresult, NS_OK};
 use pkcs11_bindings::*;
-use rsclientcerts::manager::{ManagerProxy, SlotType};
-use std::ffi::CStr;
+use rsclientcerts::manager::{IsSearchingForClientCerts, Manager};
+use std::convert::TryInto;
+use std::os::raw::c_char;
 use std::sync::Mutex;
 use std::thread;
+use xpcom::interfaces::{nsIObserverService, nsISupports};
 
+#[cfg(target_os = "android")]
+mod backend_android;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod backend_macos;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 mod backend_windows;
 
+#[cfg(target_os = "android")]
+use crate::backend_android::Backend;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::backend_macos::Backend;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 use crate::backend_windows::Backend;
 
-struct ModuleState {
-    manager_proxy: ManagerProxy,
-    mechanisms: Vec<CK_MECHANISM_TYPE>,
-}
-
-/// The singleton `ModuleState` that handles state with respect to PKCS #11. Only one thread
-/// may use it at a time, but there is no restriction on which threads may use it. However, as
-/// OS APIs being used are not necessarily thread-safe (e.g. they may be using
-/// thread-local-storage), the `ManagerProxy` of the `ModuleState` forwards calls from any
-/// thread to a single thread where the real `Manager` does the actual work.
-static MODULE_STATE: Mutex<Option<ModuleState>> = Mutex::new(None);
+/// The singleton `Manager` that handles state with respect to PKCS#11. Only one thread may use it
+/// at a time, but there is no restriction on which threads may use it. Note that the underlying OS
+/// APIs may not necessarily be thread safe. For platforms where this is the case, the `Backend`
+/// will synchronously run the relevant code on a background thread.
+static MANAGER: Mutex<Option<Manager<Backend, IsGeckoSearchingForClientCerts>>> = Mutex::new(None);
 
 // Obtaining a handle on the manager proxy is a two-step process. First the mutex must be locked,
 // which (if successful), results in a mutex guard object. We must then get a mutable refence to the
 // underlying manager proxy (if set - otherwise we return an error). This can't happen all in one
 // macro without dropping a reference that needs to live long enough for this to be safe. In
 // practice, this looks like:
-//   let mut module_state_guard = try_to_get_module_state_guard!();
-//   let manager = module_state_guard_to_manager!(module_state_guard);
-macro_rules! try_to_get_module_state_guard {
+//   let mut manager_guard = try_to_get_manager_guard!();
+//   let manager = manager_guard_to_manager!(manager_guard);
+macro_rules! try_to_get_manager_guard {
     () => {
-        match MODULE_STATE.lock() {
-            Ok(maybe_module_state) => maybe_module_state,
+        match MANAGER.lock() {
+            Ok(maybe_manager) => maybe_manager,
             Err(poison_error) => {
                 log_with_thread_id!(
                     error,
@@ -75,22 +79,10 @@ macro_rules! try_to_get_module_state_guard {
     };
 }
 
-macro_rules! module_state_guard_to_manager {
-    ($module_state_guard:ident) => {
-        match $module_state_guard.as_mut() {
-            Some(module_state) => &mut module_state.manager_proxy,
-            None => {
-                log_with_thread_id!(error, "module state expected to be set, but it is not");
-                return CKR_DEVICE_ERROR;
-            }
-        }
-    };
-}
-
-macro_rules! module_state_guard_to_mechanisms {
-    ($module_state_guard:ident) => {
-        match $module_state_guard.as_ref() {
-            Some(module_state) => &module_state.mechanisms,
+macro_rules! manager_guard_to_manager {
+    ($manager_guard:ident) => {
+        match $manager_guard.as_mut() {
+            Some(manager) => manager,
             None => {
                 log_with_thread_id!(error, "module state expected to be set, but it is not");
                 return CKR_DEVICE_ERROR;
@@ -106,72 +98,106 @@ macro_rules! log_with_thread_id {
     };
 }
 
+#[xpcom(implement(nsIObserver), nonatomic)]
+struct ShutdownObserver {}
+
+impl ShutdownObserver {
+    xpcom_method!(observe => Observe(_subject: *const nsISupports, topic: *const c_char, _data: *const u16));
+    /// Ensure any OS-backed resources are released on the proper thread before all non-main
+    /// threads are shut down. Also remove this observer.
+    fn observe(
+        &self,
+        _subject: &nsISupports,
+        topic: *const c_char,
+        _data: *const u16,
+    ) -> Result<(), nsresult> {
+        // Ignore errors since we're shutting down and there's no sensible way to handle them.
+        let _ = C_Finalize(std::ptr::null_mut());
+        if let Ok(service) = xpcom::components::Observer::service::<nsIObserverService>() {
+            let _ = unsafe { service.RemoveObserver(self.coerce(), topic) };
+        }
+        Ok(())
+    }
+}
+
+extern "C" {
+    fn IsGeckoSearchingForClientAuthCertificates() -> bool;
+}
+
+struct IsGeckoSearchingForClientCerts;
+
+impl IsSearchingForClientCerts for IsGeckoSearchingForClientCerts {
+    fn is_searching_for_client_certs() -> bool {
+        unsafe { IsGeckoSearchingForClientAuthCertificates() }
+    }
+}
+
 /// This gets called to initialize the module. For this implementation, this consists of
-/// instantiating the `ManagerProxy`.
-extern "C" fn C_Initialize(pInitArgs: CK_VOID_PTR) -> CK_RV {
+/// instantiating the `Manager`.
+extern "C" fn C_Initialize(_pInitArgs: CK_VOID_PTR) -> CK_RV {
     // This will fail if this has already been called, but this isn't a problem because either way,
     // logging has been initialized.
     let _ = env_logger::try_init();
 
-    if pInitArgs.is_null() {
-        return CKR_DEVICE_ERROR;
+    #[cfg(target_os = "android")]
+    {
+        android_logger::init_once(
+            android_logger::Config::default().with_max_level(log::LevelFilter::Trace),
+        );
     }
-    let init_args_ptr = unsafe { (*(pInitArgs as CK_C_INITIALIZE_ARGS_PTR)).pReserved };
-    if init_args_ptr.is_null() {
-        return CKR_DEVICE_ERROR;
-    }
-    let init_args_cstr = unsafe { CStr::from_ptr(init_args_ptr as *mut std::os::raw::c_char) };
-    let init_args = match init_args_cstr.to_str() {
-        Ok(init_args) => init_args,
-        Err(_) => return CKR_DEVICE_ERROR,
-    };
-    let mechanisms = if init_args == "RSA-PSS" {
-        vec![CKM_ECDSA, CKM_RSA_PKCS, CKM_RSA_PKCS_PSS]
-    } else {
-        vec![CKM_ECDSA, CKM_RSA_PKCS]
-    };
-    let mut module_state_guard = try_to_get_module_state_guard!();
-    let manager_proxy = match ManagerProxy::new(Backend {}) {
-        Ok(p) => p,
+
+    let backend = match Backend::new() {
+        Ok(backend) => backend,
         Err(e) => {
-            log_with_thread_id!(error, "C_Initialize: ManagerProxy: {}", e);
+            log_with_thread_id!(error, "C_Initialize: Backend::new() failed: {}", e);
             return CKR_DEVICE_ERROR;
         }
     };
-    match module_state_guard.replace(ModuleState {
-        manager_proxy,
-        mechanisms,
-    }) {
-        Some(_unexpected_previous_module_state) => {
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            {
-                log_with_thread_id!(info, "C_Initialize: module state previously set (this is expected on macOS - replacing it)");
-            }
-            #[cfg(target_os = "windows")]
-            {
-                log_with_thread_id!(
-                    warn,
-                    "C_Initialize: module state unexpectedly previously set (replacing it)"
-                );
-            }
+    let mut manager_guard = try_to_get_manager_guard!();
+    match manager_guard.replace(Manager::new(vec![backend])) {
+        Some(_unexpected_previous_manager) => {
+            log_with_thread_id!(
+        warn,
+        "C_Initialize: replacing previously set module state (this is expected on macOS but not on Windows)"
+    );
         }
         None => {}
     }
+
+    // Register an observer to release any OS-backed resources on the background thread at shutdown,
+    // before the background thread goes away. Ideally this will have already happened due to
+    // nsNSSComponent shutting down, but if there are any lingering network connections, this module
+    // may not have been unloaded yet.
+    if let Ok(main_thread) = moz_task::get_main_thread() {
+        moz_task::spawn_onto("register shutdown observer", main_thread.coerce(), async {
+            if let Ok(service) = xpcom::components::Observer::service::<nsIObserverService>() {
+                let observer = ShutdownObserver::allocate(InitShutdownObserver {});
+                unsafe {
+                    let _ = service.AddObserver(
+                        observer.coerce(),
+                        cstr!("xpcom-shutdown").as_ptr(),
+                        false,
+                    );
+                };
+            }
+        })
+        .detach();
+    }
+
     log_with_thread_id!(debug, "C_Initialize: CKR_OK");
     CKR_OK
 }
 
 extern "C" fn C_Finalize(_pReserved: CK_VOID_PTR) -> CK_RV {
-    let mut module_state_guard = try_to_get_module_state_guard!();
-    let manager = module_state_guard_to_manager!(module_state_guard);
-    match manager.stop() {
-        Ok(()) => {
+    let mut manager_guard = try_to_get_manager_guard!();
+    match manager_guard.take() {
+        Some(_) => {
             log_with_thread_id!(debug, "C_Finalize: CKR_OK");
             CKR_OK
         }
-        Err(e) => {
-            log_with_thread_id!(error, "C_Finalize: CKR_DEVICE_ERROR: {}", e);
-            CKR_DEVICE_ERROR
+        None => {
+            log_with_thread_id!(debug, "C_Finalize: CKR_CRYPTOKI_NOT_INITIALIZED");
+            CKR_CRYPTOKI_NOT_INITIALIZED
         }
     }
 }
@@ -201,14 +227,10 @@ extern "C" fn C_GetInfo(pInfo: CK_INFO_PTR) -> CK_RV {
     CKR_OK
 }
 
-/// This module has one slot.
-const SLOT_COUNT: CK_ULONG = 1;
-const SLOT_ID: CK_SLOT_ID = 1;
-
 /// This gets called twice: once with a null `pSlotList` to get the number of slots (returned via
 /// `pulCount`) and a second time to get the ID for each slot.
 extern "C" fn C_GetSlotList(
-    _tokenPresent: CK_BBOOL,
+    tokenPresent: CK_BBOOL,
     pSlotList: CK_SLOT_ID_PTR,
     pulCount: CK_ULONG_PTR,
 ) -> CK_RV {
@@ -216,38 +238,38 @@ extern "C" fn C_GetSlotList(
         log_with_thread_id!(error, "C_GetSlotList: CKR_ARGUMENTS_BAD");
         return CKR_ARGUMENTS_BAD;
     }
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    let slot_ids = manager.get_slot_ids(if tokenPresent == CK_TRUE { true } else { false });
+    let slot_count: CK_ULONG = slot_ids.len().try_into().unwrap();
     if !pSlotList.is_null() {
-        if unsafe { *pulCount } < SLOT_COUNT {
+        if unsafe { *pulCount } < slot_count {
             log_with_thread_id!(error, "C_GetSlotList: CKR_BUFFER_TOO_SMALL");
             return CKR_BUFFER_TOO_SMALL;
         }
         unsafe {
-            *pSlotList = SLOT_ID;
+            std::ptr::copy_nonoverlapping(slot_ids.as_ptr(), pSlotList, slot_ids.len());
         }
     };
     unsafe {
-        *pulCount = SLOT_COUNT;
+        *pulCount = slot_count;
     }
     log_with_thread_id!(debug, "C_GetSlotList: CKR_OK");
     CKR_OK
 }
 
-const SLOT_DESCRIPTION_BYTES: &[u8; 64] =
-    b"OS Client Cert Slot                                             ";
-
 /// This gets called to obtain information about slots. In this implementation, the token is
 /// always present in the singular slot.
 extern "C" fn C_GetSlotInfo(slotID: CK_SLOT_ID, pInfo: CK_SLOT_INFO_PTR) -> CK_RV {
-    if slotID != SLOT_ID || pInfo.is_null() {
+    if pInfo.is_null() {
         log_with_thread_id!(error, "C_GetSlotInfo: CKR_ARGUMENTS_BAD");
         return CKR_ARGUMENTS_BAD;
     }
-    let slot_info = CK_SLOT_INFO {
-        slotDescription: *SLOT_DESCRIPTION_BYTES,
-        manufacturerID: *MANUFACTURER_ID_BYTES,
-        flags: CKF_TOKEN_PRESENT,
-        hardwareVersion: CK_VERSION::default(),
-        firmwareVersion: CK_VERSION::default(),
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    let Ok(slot_info) = manager.get_slot_info(slotID) else {
+        log_with_thread_id!(error, "C_GetSlotInfo: CKR_ARGUMENTS_BAD");
+        return CKR_ARGUMENTS_BAD;
     };
     unsafe {
         *pInfo = slot_info;
@@ -256,22 +278,19 @@ extern "C" fn C_GetSlotInfo(slotID: CK_SLOT_ID, pInfo: CK_SLOT_INFO_PTR) -> CK_R
     CKR_OK
 }
 
-const TOKEN_LABEL_BYTES: &[u8; 32] = b"OS Client Cert Token            ";
-const TOKEN_MODEL_BYTES: &[u8; 16] = b"osclientcerts   ";
-const TOKEN_SERIAL_NUMBER_BYTES: &[u8; 16] = b"0000000000000000";
-
 /// This gets called to obtain some information about tokens. This implementation has one slot,
 /// so it has one token. This information is primarily for display purposes.
 extern "C" fn C_GetTokenInfo(slotID: CK_SLOT_ID, pInfo: CK_TOKEN_INFO_PTR) -> CK_RV {
-    if slotID != SLOT_ID || pInfo.is_null() {
+    if pInfo.is_null() {
         log_with_thread_id!(error, "C_GetTokenInfo: CKR_ARGUMENTS_BAD");
         return CKR_ARGUMENTS_BAD;
     }
-    let mut token_info = CK_TOKEN_INFO::default();
-    token_info.label = *TOKEN_LABEL_BYTES;
-    token_info.manufacturerID = *MANUFACTURER_ID_BYTES;
-    token_info.model = *TOKEN_MODEL_BYTES;
-    token_info.serialNumber = *TOKEN_SERIAL_NUMBER_BYTES;
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    let Ok(token_info) = manager.get_token_info(slotID) else {
+        log_with_thread_id!(error, "C_GetTokenInfo: CKR_ARGUMENTS_BAD");
+        return CKR_ARGUMENTS_BAD;
+    };
     unsafe {
         *pInfo = token_info;
     }
@@ -279,33 +298,33 @@ extern "C" fn C_GetTokenInfo(slotID: CK_SLOT_ID, pInfo: CK_TOKEN_INFO_PTR) -> CK
     CKR_OK
 }
 
-/// This gets called to determine what mechanisms a slot supports. The singular slot supports
-/// ECDSA and RSA PKCS1. Depending on the configuration the module was loaded with, it may also
-/// support RSA PSS.
 extern "C" fn C_GetMechanismList(
     slotID: CK_SLOT_ID,
     pMechanismList: CK_MECHANISM_TYPE_PTR,
     pulCount: CK_ULONG_PTR,
 ) -> CK_RV {
-    if slotID != SLOT_ID || pulCount.is_null() {
+    if pulCount.is_null() {
         log_with_thread_id!(error, "C_GetMechanismList: CKR_ARGUMENTS_BAD");
         return CKR_ARGUMENTS_BAD;
     }
-    let module_state_guard = try_to_get_module_state_guard!();
-    let mechanisms = module_state_guard_to_mechanisms!(module_state_guard);
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    let Ok(mechanisms) = manager.get_mechanism_list(slotID) else {
+        log_with_thread_id!(error, "C_GetMechanismList: CKR_ARGUMENTS_BAD");
+        return CKR_ARGUMENTS_BAD;
+    };
+    let mechanisms_len: CK_ULONG = mechanisms.len().try_into().unwrap();
     if !pMechanismList.is_null() {
-        if unsafe { *pulCount as usize } < mechanisms.len() {
+        if unsafe { *pulCount } < mechanisms_len {
             log_with_thread_id!(error, "C_GetMechanismList: CKR_ARGUMENTS_BAD");
             return CKR_ARGUMENTS_BAD;
         }
-        for (i, mechanism) in mechanisms.iter().enumerate() {
-            unsafe {
-                *pMechanismList.add(i) = *mechanism;
-            }
+        unsafe {
+            std::ptr::copy_nonoverlapping(mechanisms.as_ptr(), pMechanismList, mechanisms.len());
         }
     }
     unsafe {
-        *pulCount = mechanisms.len() as CK_ULONG;
+        *pulCount = mechanisms_len;
     }
     log_with_thread_id!(debug, "C_GetMechanismList: CKR_OK");
     CKR_OK
@@ -350,8 +369,7 @@ extern "C" fn C_SetPIN(
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
-/// This gets called to create a new session. This module defers to the `ManagerProxy` to implement
-/// this.
+/// This gets called to create a new session. This module defers to the `Manager` to implement this.
 extern "C" fn C_OpenSession(
     slotID: CK_SLOT_ID,
     _flags: CK_FLAGS,
@@ -359,16 +377,13 @@ extern "C" fn C_OpenSession(
     _Notify: CK_NOTIFY,
     phSession: CK_SESSION_HANDLE_PTR,
 ) -> CK_RV {
-    if slotID != SLOT_ID || phSession.is_null() {
+    if phSession.is_null() {
         log_with_thread_id!(error, "C_OpenSession: CKR_ARGUMENTS_BAD");
         return CKR_ARGUMENTS_BAD;
     }
-    let mut module_state_guard = try_to_get_module_state_guard!();
-    let manager = module_state_guard_to_manager!(module_state_guard);
-    // The "modern"/"legacy" slot distinction still exists in ipcclientcerts,
-    // which shares some library code with this module, to allow for a more
-    // nuanced notion of whether or not e.g. RSA-PSS is supported.
-    let session_handle = match manager.open_session(SlotType::Modern) {
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    let session_handle = match manager.open_session(slotID) {
         Ok(session_handle) => session_handle,
         Err(e) => {
             log_with_thread_id!(error, "C_OpenSession: open_session failed: {}", e);
@@ -382,10 +397,10 @@ extern "C" fn C_OpenSession(
     CKR_OK
 }
 
-/// This gets called to close a session. This is handled by the `ManagerProxy`.
+/// This gets called to close a session. This is handled by the `Manager`.
 extern "C" fn C_CloseSession(hSession: CK_SESSION_HANDLE) -> CK_RV {
-    let mut module_state_guard = try_to_get_module_state_guard!();
-    let manager = module_state_guard_to_manager!(module_state_guard);
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
     if manager.close_session(hSession).is_err() {
         log_with_thread_id!(error, "C_CloseSession: CKR_SESSION_HANDLE_INVALID");
         return CKR_SESSION_HANDLE_INVALID;
@@ -394,15 +409,11 @@ extern "C" fn C_CloseSession(hSession: CK_SESSION_HANDLE) -> CK_RV {
     CKR_OK
 }
 
-/// This gets called to close all open sessions at once. This is handled by the `ManagerProxy`.
+/// This gets called to close all open sessions at once. This is handled by the `Manager`.
 extern "C" fn C_CloseAllSessions(slotID: CK_SLOT_ID) -> CK_RV {
-    if slotID != SLOT_ID {
-        log_with_thread_id!(error, "C_CloseAllSessions: CKR_ARGUMENTS_BAD");
-        return CKR_ARGUMENTS_BAD;
-    }
-    let mut module_state_guard = try_to_get_module_state_guard!();
-    let manager = module_state_guard_to_manager!(module_state_guard);
-    match manager.close_all_sessions(SlotType::Modern) {
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    match manager.close_all_sessions(slotID) {
         Ok(()) => {
             log_with_thread_id!(debug, "C_CloseAllSessions: CKR_OK");
             CKR_OK
@@ -497,13 +508,13 @@ extern "C" fn C_GetObjectSize(
 }
 
 /// This gets called to obtain the values of a number of attributes of an object identified by the
-/// given handle. This module implements this by requesting that the `ManagerProxy` find the object
+/// given handle. This module implements this by requesting that the `Manager` find the object
 /// and attempt to get the value of each attribute. If a specified attribute is not defined on the
 /// object, the length of that attribute is set to -1 to indicate that it is not available.
 /// This gets called twice: once to obtain the lengths of the attributes and again to get the
 /// values.
 extern "C" fn C_GetAttributeValue(
-    _hSession: CK_SESSION_HANDLE,
+    hSession: CK_SESSION_HANDLE,
     hObject: CK_OBJECT_HANDLE,
     pTemplate: CK_ATTRIBUTE_PTR,
     ulCount: CK_ULONG,
@@ -517,9 +528,9 @@ extern "C" fn C_GetAttributeValue(
         let attr = unsafe { &*pTemplate.add(i) };
         attr_types.push(attr.type_);
     }
-    let mut module_state_guard = try_to_get_module_state_guard!();
-    let manager = module_state_guard_to_manager!(module_state_guard);
-    let values = match manager.get_attributes(hObject, attr_types) {
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
+    let values = match manager.get_attributes(hSession, hObject, attr_types) {
         Ok(values) => values,
         Err(e) => {
             log_with_thread_id!(error, "C_GetAttributeValue: CKR_ARGUMENTS_BAD ({})", e);
@@ -610,8 +621,8 @@ const RELEVANT_ATTRIBUTES: &[CK_ATTRIBUTE_TYPE] = &[
 ];
 
 /// This gets called to initialize a search for objects matching a given list of attributes. This
-/// module implements this by gathering the attributes and passing them to the `ManagerProxy` to
-/// start the search.
+/// module implements this by gathering the attributes and passing them to the `Manager` to start
+/// the search.
 extern "C" fn C_FindObjectsInit(
     hSession: CK_SESSION_HANDLE,
     pTemplate: CK_ATTRIBUTE_PTR,
@@ -640,8 +651,8 @@ extern "C" fn C_FindObjectsInit(
         };
         attrs.push((attr_type, slice.to_owned()));
     }
-    let mut module_state_guard = try_to_get_module_state_guard!();
-    let manager = module_state_guard_to_manager!(module_state_guard);
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
     match manager.start_search(hSession, attrs) {
         Ok(()) => {}
         Err(e) => {
@@ -654,7 +665,7 @@ extern "C" fn C_FindObjectsInit(
 }
 
 /// This gets called after `C_FindObjectsInit` to get the results of a search. This module
-/// implements this by looking up the search in the `ManagerProxy` and copying out the matching
+/// implements this by looking up the search in the `Manager` and copying out the matching
 /// object handles.
 extern "C" fn C_FindObjects(
     hSession: CK_SESSION_HANDLE,
@@ -666,8 +677,8 @@ extern "C" fn C_FindObjects(
         log_with_thread_id!(error, "C_FindObjects: CKR_ARGUMENTS_BAD");
         return CKR_ARGUMENTS_BAD;
     }
-    let mut module_state_guard = try_to_get_module_state_guard!();
-    let manager = module_state_guard_to_manager!(module_state_guard);
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
     let handles = match manager.search(hSession, ulMaxObjectCount as usize) {
         Ok(handles) => handles,
         Err(e) => {
@@ -695,10 +706,10 @@ extern "C" fn C_FindObjects(
 }
 
 /// This gets called after `C_FindObjectsInit` and `C_FindObjects` to finish a search. The module
-/// tells the `ManagerProxy` to clear the search.
+/// tells the `Manager` to clear the search.
 extern "C" fn C_FindObjectsFinal(hSession: CK_SESSION_HANDLE) -> CK_RV {
-    let mut module_state_guard = try_to_get_module_state_guard!();
-    let manager = module_state_guard_to_manager!(module_state_guard);
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
     // It would be an error if there were no search for this session, but we can be permissive here.
     match manager.clear_search(hSession) {
         Ok(()) => {
@@ -831,8 +842,7 @@ extern "C" fn C_DigestFinal(
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
-/// This gets called to set up a sign operation. The module essentially defers to the
-/// `ManagerProxy`.
+/// This gets called to set up a sign operation. The module essentially defers to the `Manager`.
 extern "C" fn C_SignInit(
     hSession: CK_SESSION_HANDLE,
     pMechanism: CK_MECHANISM_PTR,
@@ -859,8 +869,8 @@ extern "C" fn C_SignInit(
     } else {
         None
     };
-    let mut module_state_guard = try_to_get_module_state_guard!();
-    let manager = module_state_guard_to_manager!(module_state_guard);
+    let mut manager_guard = try_to_get_manager_guard!();
+    let manager = manager_guard_to_manager!(manager_guard);
     match manager.start_sign(hSession, hKey, mechanism_params) {
         Ok(()) => {}
         Err(e) => {
@@ -874,7 +884,7 @@ extern "C" fn C_SignInit(
 
 /// NSS calls this after `C_SignInit` (there are more ways in the PKCS #11 specification to sign
 /// data, but this is the only way supported by this module). The module essentially defers to the
-/// `ManagerProxy` and copies out the resulting signature.
+/// `Manager` and copies out the resulting signature.
 extern "C" fn C_Sign(
     hSession: CK_SESSION_HANDLE,
     pData: CK_BYTE_PTR,
@@ -888,21 +898,20 @@ extern "C" fn C_Sign(
     }
     let data = unsafe { std::slice::from_raw_parts(pData, ulDataLen as usize) };
     if pSignature.is_null() {
-        let mut module_state_guard = try_to_get_module_state_guard!();
-        let manager = module_state_guard_to_manager!(module_state_guard);
+        let mut manager_guard = try_to_get_manager_guard!();
+        let manager = manager_guard_to_manager!(manager_guard);
         match manager.get_signature_length(hSession, data.to_vec()) {
             Ok(signature_length) => unsafe {
                 *pulSignatureLen = signature_length as CK_ULONG;
             },
             Err(e) => {
                 log_with_thread_id!(error, "C_Sign: get_signature_length failed: {}", e);
-                log_with_thread_id!(error, "C_Sign: try setting security.osclientcerts.assume_rsa_pss_support to false and restarting");
                 return CKR_GENERAL_ERROR;
             }
         }
     } else {
-        let mut module_state_guard = try_to_get_module_state_guard!();
-        let manager = module_state_guard_to_manager!(module_state_guard);
+        let mut manager_guard = try_to_get_manager_guard!();
+        let manager = manager_guard_to_manager!(manager_guard);
         match manager.sign(hSession, data.to_vec()) {
             Ok(signature) => {
                 let signature_capacity = unsafe { *pulSignatureLen } as usize;
@@ -918,7 +927,6 @@ extern "C" fn C_Sign(
             }
             Err(e) => {
                 log_with_thread_id!(error, "C_Sign: sign failed: {}", e);
-                log_with_thread_id!(error, "C_Sign: try setting security.osclientcerts.assume_rsa_pss_support to false and restarting");
                 return CKR_GENERAL_ERROR;
             }
         }
@@ -1247,7 +1255,9 @@ static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
 /// comprising this module.
 /// ppFunctionList must be a valid pointer.
 #[no_mangle]
-pub unsafe extern "C" fn C_GetFunctionList(ppFunctionList: CK_FUNCTION_LIST_PTR_PTR) -> CK_RV {
+pub unsafe extern "C" fn OSClientCerts_C_GetFunctionList(
+    ppFunctionList: CK_FUNCTION_LIST_PTR_PTR,
+) -> CK_RV {
     if ppFunctionList.is_null() {
         return CKR_ARGUMENTS_BAD;
     }

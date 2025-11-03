@@ -43,6 +43,7 @@ rtc_library("voip_engine_factory") {
     "../audio:audio_device",
     "../audio:audio_processing",
     "../audio_codecs:audio_codecs_api",
+    "../environment",
     "../environment:environment_factory",
     "../task_queue",
   ]
@@ -66,12 +67,13 @@ if (rtc_include_tests) {
     sources = [ "test/voip_engine_factory_unittest.cc" ]
     deps = [
       ":voip_engine_factory",
+      "..:field_trials",
       "..:make_ref_counted",
       "../../modules/audio_device:mock_audio_device",
       "../../modules/audio_processing:mocks",
       "../../test:audio_codec_mocks",
       "../../test:test_support",
-      "../task_queue:default_task_queue_factory",
+      "../environment:environment_factory",
     ]
   }
 

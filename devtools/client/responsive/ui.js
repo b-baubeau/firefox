@@ -55,6 +55,8 @@ loader.lazyRequireGetter(
 const RELOAD_CONDITION_PREF_PREFIX = "devtools.responsive.reloadConditions.";
 const RELOAD_NOTIFICATION_PREF =
   "devtools.responsive.reloadNotification.enabled";
+const USE_DYNAMIC_TOOLBAR_PREF = "devtools.responsive.dynamicToolbar.enabled";
+const DYNAMIC_TOOLBAR_MAX_HEIGHT = 40; // px
 
 function debug(_msg) {
   // console.log(`RDM manager: ${_msg}`);
@@ -95,6 +97,7 @@ class ResponsiveUI {
     this.onResizeStop = this.onResizeStop.bind(this);
 
     this.onTargetAvailable = this.onTargetAvailable.bind(this);
+    this.onContentScrolled = this.onContentScrolled.bind(this);
 
     this.networkFront = null;
     // Promise resolved when the UI init has completed.
@@ -102,6 +105,7 @@ class ResponsiveUI {
     this.initialized = promise;
     this.resolveInited = resolve;
 
+    this.dynamicToolbar = null;
     EventEmitter.decorate(this);
   }
 
@@ -174,6 +178,24 @@ class ResponsiveUI {
     rdmFrame.src = "chrome://devtools/content/responsive/toolbar.xhtml";
     rdmFrame.classList.add("rdm-toolbar");
 
+    // Create dynamic toolbar
+    this.dynamicToolbar = doc.createElement("div");
+    this.dynamicToolbar.classList.add("rdm-dynamic-toolbar", "dynamic-toolbar");
+    this.dynamicToolbar.style.visibility = "hidden";
+
+    if (Services.prefs.getBoolPref(USE_DYNAMIC_TOOLBAR_PREF)) {
+      this.dynamicToolbar.style.visibility = "visible";
+      this.dynamicToolbar.style.height = DYNAMIC_TOOLBAR_MAX_HEIGHT + "px";
+      InspectorUtils.setDynamicToolbarMaxHeight(
+        this.tab.linkedBrowser.browsingContext,
+        DYNAMIC_TOOLBAR_MAX_HEIGHT
+      );
+      InspectorUtils.setVerticalClipping(
+        this.tab.linkedBrowser.browsingContext,
+        -DYNAMIC_TOOLBAR_MAX_HEIGHT
+      );
+    }
+
     // Create resizer handlers
     const resizeHandle = doc.createElement("div");
     resizeHandle.classList.add(
@@ -202,9 +224,12 @@ class ResponsiveUI {
     // Prepend the RDM iframe inside of the current tab's browser container.
     this.browserContainerEl.prepend(rdmFrame);
 
-    this.browserStackEl.append(resizeHandle);
-    this.browserStackEl.append(resizeHandleX);
-    this.browserStackEl.append(resizeHandleY);
+    this.browserStackEl.append(
+      this.dynamicToolbar,
+      resizeHandle,
+      resizeHandleX,
+      resizeHandleY
+    );
 
     // Wait for the frame script to be loaded.
     message.wait(rdmFrame.contentWindow, "script-init").then(async () => {
@@ -241,7 +266,7 @@ class ResponsiveUI {
           // in devtools/client/responsive/index.css
           this.rdmFrame.classList.toggle(
             "accomodate-ua",
-            entry.contentBoxSize[0].inlineSize < 520
+            entry.contentBoxSize[0].inlineSize <= 800
           );
         }
       }
@@ -268,8 +293,7 @@ class ResponsiveUI {
     // If our tab is about to be closed, there's not enough time to exit
     // gracefully, but that shouldn't be a problem since the tab will go away.
     // So, skip any waiting when we're about to close the tab.
-    const isTabDestroyed =
-      !this.tab.linkedBrowser || this.responsiveFront?.isDestroyed();
+    const isTabDestroyed = !this.tab.linkedBrowser;
     const isWindowClosing = options?.reason === "unload" || isTabDestroyed;
     const isTabContentDestroying =
       isWindowClosing || options?.reason === "TabClose";
@@ -311,6 +335,7 @@ class ResponsiveUI {
     this.resizeHandle.remove();
     this.resizeHandleX.remove();
     this.resizeHandleY.remove();
+    this.dynamicToolbar.remove();
 
     this.browserContainerEl.classList.remove("responsive-mode");
     this.browserStackEl.style.removeProperty("--rdm-width");
@@ -363,6 +388,7 @@ class ResponsiveUI {
     this.resizeHandle = null;
     this.resizeHandleX = null;
     this.resizeHandleY = null;
+    this.dynamicToolbar = null;
     this.resizeToolbarObserver = null;
 
     // Destroying the commands will close the devtools client used to speak with responsive emulation actor.
@@ -372,7 +398,7 @@ class ResponsiveUI {
     if (!isTabContentDestroying) {
       await commandsDestroyed;
     }
-    this.commands = this.responsiveFront = null;
+    this.commands = null;
     this.destroyed = true;
 
     return true;
@@ -691,8 +717,8 @@ class ResponsiveUI {
   }
 
   async onRotateViewport(event) {
-    const { orientationType: type, angle, isViewportRotated } = event.data;
-    await this.updateScreenOrientation(type, angle, isViewportRotated);
+    const { orientationType: type, angle } = event.data;
+    await this.updateScreenOrientation(type, angle);
   }
 
   async onScreenshot() {
@@ -862,10 +888,19 @@ class ResponsiveUI {
   async updateNetworkThrottling(enabled, profile) {
     if (!enabled) {
       await this.networkFront.clearNetworkThrottling();
+      await this.commands.targetConfigurationCommand.updateConfiguration({
+        setTabOffline: false,
+      });
       return false;
     }
     const data = throttlingProfiles.profiles.find(({ id }) => id == profile);
-    const { download, upload, latency } = data;
+    const { download, upload, latency, id } = data;
+
+    // Update offline mode
+    await this.commands.targetConfigurationCommand.updateConfiguration({
+      setTabOffline: id === throttlingProfiles.PROFILE_CONSTANTS.OFFLINE,
+    });
+
     await this.networkFront.setNetworkThrottling({
       downloadThroughput: download,
       uploadThroughput: upload,
@@ -918,21 +953,12 @@ class ResponsiveUI {
    *        The orientation type to update the current device screen to.
    * @param {Number} angle
    *        The rotation angle to update the current device screen to.
-   * @param {Boolean} isViewportRotated
-   *        Whether or not the reason for updating the screen orientation is a result
-   *        of actually rotating the device via the RDM toolbar. If true, then an
-   *        "orientationchange" event is simulated. Otherwise, the screen orientation is
-   *        updated because of changing devices, opening RDM, or the page has been
-   *        reloaded/navigated to, so we should not be simulating "orientationchange".
    */
-  async updateScreenOrientation(type, angle, isViewportRotated = false) {
-    await this.commands.targetConfigurationCommand.simulateScreenOrientationChange(
-      {
-        type,
-        angle,
-        isViewportRotated,
-      }
-    );
+  async updateScreenOrientation(type, angle) {
+    // We need to call the method on the parent process
+    await this.commands.targetConfigurationCommand.updateConfiguration({
+      rdmPaneOrientation: { type, angle },
+    });
   }
 
   /**
@@ -1050,22 +1076,44 @@ class ResponsiveUI {
     return this.browserWindow;
   }
 
+  clamp(min, max, value) {
+    return Math.min(Math.max(value, min), max);
+  }
+
+  onContentScrolled(deltaY) {
+    const currentHeight = parseInt(this.dynamicToolbar.style.height, 10);
+    const newHeight = this.clamp(
+      0,
+      DYNAMIC_TOOLBAR_MAX_HEIGHT,
+      currentHeight + deltaY
+    );
+    this.dynamicToolbar.style.height = newHeight + "px";
+    const offset = newHeight - DYNAMIC_TOOLBAR_MAX_HEIGHT;
+    InspectorUtils.setVerticalClipping(
+      this.tab.linkedBrowser.browsingContext,
+      offset
+    );
+  }
+
   async onTargetAvailable({ targetFront, isTargetSwitching }) {
     if (this.destroying) {
       return;
     }
 
     if (targetFront.isTopLevel) {
-      this.responsiveFront = await targetFront.getFront("responsive");
-
-      if (this.destroying) {
-        return;
-      }
-
       await this.restoreActorState(isTargetSwitching);
       this.emitForTests("responsive-ui-target-switch-done");
     }
+
+    if (Services.prefs.getBoolPref(USE_DYNAMIC_TOOLBAR_PREF)) {
+      targetFront.on("contentScrolled", this.onContentScrolled);
+    }
   }
+
+  async setElementPickerState(state, pickerType) {
+    this.commands.responsiveCommand.setElementPickerState(state, pickerType);
+  }
+
   // This just needed to setup watching for network resources,
   // to support network throttling.
   onNetworkResourceAvailable() {}

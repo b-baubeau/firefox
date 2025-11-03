@@ -5,7 +5,9 @@
 /* import-globals-from mochitest-e10s-utils.js */
 
 // Test timeout (seconds)
-var gTimeoutSeconds = 45;
+var gTimeoutSeconds = Services.prefs.getIntPref(
+  "testing.browserTestHarness.timeout"
+);
 var gConfig;
 
 var { AppConstants } = ChromeUtils.importESModule(
@@ -14,6 +16,29 @@ var { AppConstants } = ChromeUtils.importESModule(
 
 ChromeUtils.defineESModuleGetters(this, {
   AddonManager: "resource://gre/modules/AddonManager.sys.mjs",
+});
+
+// saveScopeVariablesAsJSON is an experimental feature which will attempt to
+// save the values of all variables when a test fails (ie an assert fails).
+// It relies on the DevTools Debugger API to inspect variables and for the
+// moment will only be enabled if either:
+// - the preference devtools.testing.testScopes is set to true
+// - the environment variable MOZ_DEVTOOLS_TEST_SCOPES is set to 1
+//
+// For instance for a try push, you can enable it with
+// `./mach try fuzzy --env MOZ_DEVTOOLS_TEST_SCOPES=1`
+ChromeUtils.defineLazyGetter(this, "saveScopeVariablesAsJSON", () => {
+  const isDevToolsTestScopesEnabled =
+    Services.prefs.getBoolPref("devtools.testing.testScopes", false) ||
+    Services.env.get("MOZ_DEVTOOLS_TEST_SCOPES") === "1";
+  return () => {
+    if (isDevToolsTestScopesEnabled) {
+      ChromeUtils.importESModule(
+        "resource://devtools/shared/test-helpers/dump-scope.sys.mjs",
+        { global: "devtools" }
+      ).dumpScope();
+    }
+  };
 });
 
 const SIMPLETEST_OVERRIDES = [
@@ -72,16 +97,10 @@ function testInit() {
 
   if (gConfig.testRoot == "browser") {
     // Make sure to launch the test harness for the first opened window only
-    var prefs = Services.prefs;
-    if (prefs.prefHasUserValue("testing.browserTestHarness.running")) {
+    if (Services.prefs.prefHasUserValue("testing.browserTestHarness.running")) {
       return;
     }
-
-    prefs.setBoolPref("testing.browserTestHarness.running", true);
-
-    if (prefs.prefHasUserValue("testing.browserTestHarness.timeout")) {
-      gTimeoutSeconds = prefs.getIntPref("testing.browserTestHarness.timeout");
-    }
+    Services.prefs.setBoolPref("testing.browserTestHarness.running", true);
 
     var sstring = Cc["@mozilla.org/supports-string;1"].createInstance(
       Ci.nsISupportsString
@@ -123,11 +142,11 @@ function testInit() {
   if (gConfig.e10s) {
     e10s_init();
 
-    let processCount = prefs.getIntPref("dom.ipc.processCount", 1);
+    let processCount = Services.prefs.getIntPref("dom.ipc.processCount", 1);
     if (processCount > 1) {
       // Currently starting a content process is slow, to aviod timeouts, let's
       // keep alive content processes.
-      prefs.setIntPref("dom.ipc.keepProcessesAlive.web", processCount);
+      Services.prefs.setIntPref("dom.ipc.keepProcessesAlive.web", processCount);
     }
 
     Services.mm.loadFrameScript(
@@ -158,17 +177,6 @@ function Tester(aTests, structuredLogger, aCallback) {
     this.EventUtils
   );
 
-  this._scriptLoader.loadSubScript(
-    "chrome://mochikit/content/tests/SimpleTest/AccessibilityUtils.js",
-    // AccessibilityUtils are integrated with EventUtils to perform additional
-    // accessibility checks for certain user interactions (clicks, etc). Load
-    // them into the EventUtils scope here.
-    this.EventUtils
-  );
-  this.AccessibilityUtils = this.EventUtils.AccessibilityUtils;
-
-  this.AccessibilityUtils.init();
-
   // Make sure our SpecialPowers actor is instantiated, in case it was
   // registered after our DOMWindowCreated event was fired (which it
   // most likely was).
@@ -191,6 +199,17 @@ function Tester(aTests, structuredLogger, aCallback) {
 
   window.SpecialPowers.SimpleTest = this.SimpleTest;
   window.SpecialPowers.setAsDefaultAssertHandler();
+
+  this._scriptLoader.loadSubScript(
+    "chrome://mochikit/content/tests/SimpleTest/AccessibilityUtils.js",
+    // AccessibilityUtils are integrated with EventUtils to perform additional
+    // accessibility checks for certain user interactions (clicks, etc). Load
+    // them into the EventUtils scope here.
+    this.EventUtils
+  );
+  this.AccessibilityUtils = this.EventUtils.AccessibilityUtils;
+
+  this.AccessibilityUtils.init(this.SimpleTest);
 
   var extensionUtilsScope = {
     registerCleanupFunction: fn => {
@@ -642,6 +661,12 @@ Tester.prototype = {
         continue;
       }
 
+      // Same as ScrollFrameActivityTracker and the other expiration trackers
+      // ignored above.
+      if (name == "PopupExpirationTracker") {
+        continue;
+      }
+
       // Ignore nsHttpConnectionMgr timers which show up on browser mochitests
       // running with http3. See Bug 1829841.
       if (name == "nsHttpConnectionMgr") {
@@ -692,6 +717,106 @@ Tester.prototype = {
       // this._repeatingTimers to avoid reporting them again for the next
       // tests of the manifest.
       this._repeatingTimers.push(...newTimers);
+    }
+  },
+
+  async checkPreferencesAfterTest() {
+    if (!this._ignorePrefs) {
+      const ignorePrefsFile = `chrome://mochikit/content/${gConfig.ignorePrefsFile}`;
+      try {
+        const res = await fetch(ignorePrefsFile);
+        this._ignorePrefs = await res.json();
+      } catch (e) {
+        this.Assert.ok(
+          false,
+          `Failed to load ignorePrefsFile (${ignorePrefsFile}): ${e}`
+        );
+      }
+    }
+    // This comparison relies on a snapshot of the prefs having been saved by
+    // a call to getBaselinePrefs in SpecialPowersParent's init().
+    const failures = await window.SpecialPowers.comparePrefsToBaseline(
+      this._ignorePrefs
+    );
+
+    let testPath = this.currentTest.path;
+    if (testPath.startsWith("chrome://mochitests/content/browser/")) {
+      testPath = testPath.replace("chrome://mochitests/content/browser/", "");
+    }
+    let changedPrefs = [];
+    for (let p of failures) {
+      this.structuredLogger.error(
+        // We only report unexpected failures when --compare-preferences is set.
+        `TEST-${gConfig.comparePrefs ? "UN" : ""}EXPECTED-FAIL | ${testPath} | changed preference: ${p}`
+      );
+      changedPrefs.push(p);
+    }
+
+    if (changedPrefs.length && Services.env.exists("MOZ_UPLOAD_DIR")) {
+      let modifiedPrefsPath = PathUtils.join(
+        Services.env.get("MOZ_UPLOAD_DIR"),
+        "modifiedPrefs.json"
+      );
+
+      if (!this._modifiedPrefs) {
+        try {
+          this._modifiedPrefs = JSON.parse(
+            await IOUtils.readUTF8(modifiedPrefsPath)
+          );
+        } catch (e) {
+          this._modifiedPrefs = {};
+        }
+      }
+
+      this._modifiedPrefs[testPath] = changedPrefs;
+      await IOUtils.writeJSON(modifiedPrefsPath, this._modifiedPrefs);
+    }
+  },
+
+  async notifyProfilerOfTestEnd() {
+    // Note the test run time
+    let name = this.currentTest.path;
+    name = name.slice(name.lastIndexOf("/") + 1);
+    ChromeUtils.addProfilerMarker(
+      "browser-test",
+      { category: "Test", startTime: this.lastStartTimestamp },
+      name
+    );
+
+    // See if we should upload a profile of a failing test.
+    if (this.currentTest.failCount) {
+      // If MOZ_PROFILER_SHUTDOWN is set, the profiler got started from --profiler
+      // and a profile will be shown even if there's no test failure.
+      if (
+        Services.env.exists("MOZ_UPLOAD_DIR") &&
+        !Services.env.exists("MOZ_PROFILER_SHUTDOWN") &&
+        Services.profiler.IsActive()
+      ) {
+        let filename = `profile_${name}.json`;
+        let path = Services.env.get("MOZ_UPLOAD_DIR");
+        let profilePath = PathUtils.join(path, filename);
+        try {
+          const { profile } =
+            await Services.profiler.getProfileDataAsGzippedArrayBuffer();
+          await IOUtils.write(profilePath, new Uint8Array(profile));
+          this.currentTest.addResult(
+            new testResult({
+              name:
+                "Found unexpected failures during the test; profile uploaded in " +
+                filename,
+            })
+          );
+        } catch (e) {
+          // If the profile is large, we may encounter out of memory errors.
+          this.currentTest.addResult(
+            new testResult({
+              name:
+                "Found unexpected failures during the test; failed to upload profile: " +
+                e,
+            })
+          );
+        }
+      }
     }
   },
 
@@ -804,8 +929,9 @@ Tester.prototype = {
 
       await this.ensureNoNewRepeatingTimers();
 
-      // eslint-disable-next-line no-undef
-      await new Promise(resolve => SpecialPowers.flushPrefEnv(resolve));
+      await new Promise(resolve => window.SpecialPowers.flushPrefEnv(resolve));
+
+      await this.checkPreferencesAfterTest();
 
       window.SpecialPowers.cleanupAllClipboard();
 
@@ -948,51 +1074,9 @@ Tester.prototype = {
         );
       }
 
-      // Note the test run time
-      let name = this.currentTest.path;
-      name = name.slice(name.lastIndexOf("/") + 1);
-      ChromeUtils.addProfilerMarker(
-        "browser-test",
-        { category: "Test", startTime: this.lastStartTimestamp },
-        name
-      );
+      this.PromiseTestUtils.assertNoUncaughtRejections();
 
-      // See if we should upload a profile of a failing test.
-      if (this.currentTest.failCount) {
-        // If MOZ_PROFILER_SHUTDOWN is set, the profiler got started from --profiler
-        // and a profile will be shown even if there's no test failure.
-        if (
-          Services.env.exists("MOZ_UPLOAD_DIR") &&
-          !Services.env.exists("MOZ_PROFILER_SHUTDOWN") &&
-          Services.profiler.IsActive()
-        ) {
-          let filename = `profile_${name}.json`;
-          let path = Services.env.get("MOZ_UPLOAD_DIR");
-          let profilePath = PathUtils.join(path, filename);
-          try {
-            const { profile } =
-              await Services.profiler.getProfileDataAsGzippedArrayBuffer();
-            await IOUtils.write(profilePath, new Uint8Array(profile));
-            this.currentTest.addResult(
-              new testResult({
-                name:
-                  "Found unexpected failures during the test; profile uploaded in " +
-                  filename,
-              })
-            );
-          } catch (e) {
-            // If the profile is large, we may encounter out of memory errors.
-            this.currentTest.addResult(
-              new testResult({
-                name:
-                  "Found unexpected failures during the test; failed to upload profile: " +
-                  e,
-              })
-            );
-          }
-        }
-      }
-
+      await this.notifyProfilerOfTestEnd();
       let time = Date.now() - this.lastStartTime;
 
       this.structuredLogger.testEnd(
@@ -1142,7 +1226,16 @@ Tester.prototype = {
     let currentScope = currentTest.scope;
     let desc = isSetup ? "setup" : "test";
     currentScope.SimpleTest.info(`Entering ${desc} ${task.name}`);
-    let startTimestamp = performance.now();
+    // This newtab train-hop compatibility shim can be removed once Firefox 144
+    // makes it to the release channel.
+    let startTimestamp = ChromeUtils.now?.() || performance.now();
+    let controller = new AbortController();
+    currentScope.__signal = controller.signal;
+    if (isSetup) {
+      currentScope.registerCleanupFunction(() => {
+        controller.abort();
+      });
+    }
     try {
       let result = await task();
       if (isGenerator(result)) {
@@ -1171,6 +1264,10 @@ Tester.prototype = {
           allowFailure: currentTest.allowFailure,
         })
       );
+    } finally {
+      if (!isSetup) {
+        controller.abort();
+      }
     }
     PromiseTestUtils.assertNoUncaughtRejections();
     ChromeUtils.addProfilerMarker(
@@ -1198,22 +1295,35 @@ Tester.prototype = {
     // Allow for a task to be skipped; we need only use the structured logger
     // for this, whilst deactivating log buffering to ensure that messages
     // are always printed to stdout.
-    let skipTask = task => {
+    let skipTask = (task, reason) => {
       let logger = this.structuredLogger;
       logger.deactivateBuffering();
       logger.testStatus(this.currentTest.path, task.name, "SKIP");
-      logger.warning("Skipping test " + task.name);
+      let message = "Skipping test " + task.name;
+      if (reason) {
+        message += ` because the following conditions were met: (${reason})`;
+      }
+      logger.warning(message);
       logger.activateBuffering();
     };
 
     let task;
     while ((task = currentScope.__tasks.shift())) {
+      let reason;
+      let shouldSkip = false;
       if (
         task.__skipMe ||
         (currentScope.__runOnlyThisTask &&
           task != currentScope.__runOnlyThisTask)
       ) {
-        skipTask(task);
+        shouldSkip = true;
+      } else if (typeof task.__skip_if === "function" && task.__skip_if()) {
+        shouldSkip = true;
+        reason = task.__skip_if.toSource().replace(/\(\)\s*=>\s*/, "");
+      }
+
+      if (shouldSkip) {
+        skipTask(task, reason);
         continue;
       }
       await this.handleTask(task, currentTest, this.PromiseTestUtils);
@@ -1284,6 +1394,12 @@ Tester.prototype = {
 
     this.ContentTask.setTestScope(currentScope);
 
+    // Import Mochia methods in the test scope
+    Services.scriptloader.loadSubScript(
+      "resource://testing-common/Mochia.js",
+      scope
+    );
+
     // Allow Assert.sys.mjs methods to be tacked to the current scope.
     scope.export_assertions = function () {
       for (let func in this.Assert) {
@@ -1341,7 +1457,9 @@ Tester.prototype = {
 
     // Import the test script.
     try {
-      this.lastStartTimestamp = performance.now();
+      // This newtab train-hop compatibility shim can be removed once Firefox 144
+      // makes it to the release channel.
+      this.lastStartTimestamp = ChromeUtils.now?.() || performance.now();
       this.TestUtils.promiseTestFinished = new Promise(resolve => {
         this.resolveFinishTestPromise = resolve;
       });
@@ -1392,7 +1510,7 @@ Tester.prototype = {
       var waitUntilAtLeast = timeoutExpires - 1000;
       this.currentTest.scope.__waitTimer =
         this.SimpleTest._originalSetTimeout.apply(window, [
-          function timeoutFn() {
+          async function timeoutFn() {
             // We sometimes get woken up long before the gTimeoutSeconds
             // have elapsed (when running in chaos mode for example). This
             // code ensures that we don't wrongly time out in that case.
@@ -1452,6 +1570,7 @@ Tester.prototype = {
             if (gConfig.timeoutAsPass) {
               self.nextTest();
             } else {
+              await self.notifyProfilerOfTestEnd();
               self.finish();
             }
           },
@@ -1576,6 +1695,10 @@ function testResult({ name, pass, todo, ex, stack, allowFailure }) {
     // eslint-disable-next-line no-debugger
     debugger;
   }
+
+  // Optionally, test variables can be saved to a file, which will be uploaded
+  // as an artifact if the test is running on try.
+  saveScopeVariablesAsJSON();
 }
 
 function testMessage(msg) {
@@ -1843,6 +1966,8 @@ testScope.prototype = {
   __timeoutFactor: 1,
   __expectedMinAsserts: 0,
   __expectedMaxAsserts: 0,
+  /** @type {AbortSignal} */
+  __signal: null,
 
   EventUtils: {},
   AccessibilityUtils: {},
@@ -1883,13 +2008,29 @@ testScope.prototype = {
    *
    *   is(result, "foo");
    * });
+   *
+   * add_task({
+   *   skip_if: () => !AppConstants.DEBUG,
+   * },
+   * async function test_debug_only() {
+   *   ok(true, "Test ran in a debug build");
+   * });
    */
-  add_task(aFunction) {
+  add_task(properties, func = properties) {
     if (!this.__tasks) {
       this.waitForExplicitFinish();
       this.__tasks = [];
     }
-    let bound = decorateTaskFn.call(this, aFunction);
+
+    let bound = decorateTaskFn.call(this, func);
+
+    if (
+      typeof properties === "object" &&
+      typeof properties.skip_if === "function"
+    ) {
+      bound.__skip_if = properties.skip_if;
+    }
+
     this.__tasks.push(bound);
     return bound;
   },
@@ -1907,5 +2048,9 @@ testScope.prototype = {
     for (let prop in this) {
       delete this[prop];
     }
+  },
+
+  get testSignal() {
+    return this.__signal;
   },
 };

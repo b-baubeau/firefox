@@ -1,6 +1,6 @@
 /* Any copyright is dedicated to the Public Domain.
  * http://creativecommons.org/publicdomain/zero/1.0/ */
-/* eslint no-unused-vars: [2, {"vars": "local"}] */
+/* eslint no-unused-vars: [2, {"vars": "local", caughtErrors: "none"}] */
 
 /* import-globals-from ../../inspector/test/shared-head.js */
 
@@ -9,6 +9,40 @@
 // This shared-head.js file is used by most mochitests
 // and we start using it in xpcshell tests as well.
 // It contains various common helper functions.
+
+// Recording already set preferences.
+const devtoolsPreferences = Services.prefs.getBranch("devtools");
+const alreadySetPreferences = new Set();
+for (const pref of devtoolsPreferences.getChildList("")) {
+  if (devtoolsPreferences.prefHasUserValue(pref)) {
+    alreadySetPreferences.add(pref);
+  }
+}
+
+async function resetPreferencesModifiedDuringTest() {
+  if (!isXpcshell) {
+    await SpecialPowers.flushPrefEnv();
+  }
+
+  // Reset devtools preferences modified by the test.
+  for (const pref of devtoolsPreferences.getChildList("")) {
+    if (
+      devtoolsPreferences.prefHasUserValue(pref) &&
+      !alreadySetPreferences.has(pref)
+    ) {
+      devtoolsPreferences.clearUserPref(pref);
+    }
+  }
+
+  // Cleanup some generic Firefox preferences set indirectly by tests.
+  for (const pref of [
+    "browser.firefox-view.view-count",
+    "extensions.ui.lastCategory",
+    "sidebar.old-sidebar.has-used",
+  ]) {
+    Services.prefs.clearUserPref(pref);
+  }
+}
 
 const isMochitest = "gTestPath" in this;
 const isXpcshell = !isMochitest;
@@ -25,9 +59,8 @@ const { Constructor: CC } = Components;
 // and allocation sites if DEBUG_DEVTOOLS_ALLOCATIONS is set to "verbose".
 const DEBUG_ALLOCATIONS = Services.env.get("DEBUG_DEVTOOLS_ALLOCATIONS");
 if (DEBUG_ALLOCATIONS) {
-  // Use a custom loader with `invisibleToDebugger` flag for the allocation tracker
-  // as it instantiates custom Debugger API instances and has to be running in a distinct
-  // compartments from DevTools and system scopes (JSMs, XPCOM,...)
+  // Load the allocation tracker from the distinct privileged loader in order
+  // to be able to debug all privileged code (ESMs, XPCOM,...) running in the shared privileged global.
   const {
     useDistinctSystemPrincipalLoader,
     releaseDistinctSystemPrincipalLoader,
@@ -72,9 +105,8 @@ if (DEBUG_ALLOCATIONS) {
 // in any other way on parent process's main thread.
 const DEBUG_STEP = Services.env.get("DEBUG_STEP");
 if (DEBUG_STEP) {
-  // Use a custom loader with `invisibleToDebugger` flag for the allocation tracker
-  // as it instantiates custom Debugger API instances and has to be running in a distinct
-  // compartments from DevTools and system scopes (JSMs, XPCOM,...)
+  // Load the stepper code from the distinct privileged loader in order
+  // to be able to debug all privileged code (ESMs, XPCOM,...) running in the shared privileged global.
   const {
     useDistinctSystemPrincipalLoader,
     releaseDistinctSystemPrincipalLoader,
@@ -97,9 +129,8 @@ if (DEBUG_STEP) {
 
 const DEBUG_TRACE_LINE = Services.env.get("DEBUG_TRACE_LINE");
 if (DEBUG_TRACE_LINE) {
-  // Use a custom loader with `invisibleToDebugger` flag for the allocation tracker
-  // as it instantiates custom Debugger API instances and has to be running in a distinct
-  // compartments from DevTools and system scopes (ESMs, XPCOM,...)
+  // Load the tracing code from the distinct privileged loader in order
+  // to be able to debug all privileged code (ESMs, XPCOM,...) running in the shared privileged global.
   const {
     useDistinctSystemPrincipalLoader,
     releaseDistinctSystemPrincipalLoader,
@@ -273,11 +304,13 @@ registerCleanupFunction(() => {
   ConsoleAPIStorage.removeLogEventListener(onConsoleMessage);
 });
 
-Services.prefs.setBoolPref("devtools.inspector.three-pane-enabled", true);
-
 // Disable this preference to reduce exceptions related to pending `listWorkers`
 // requests occuring after a process is created/destroyed. See Bug 1620983.
-Services.prefs.setBoolPref("dom.ipc.processPrelaunch.enabled", false);
+add_setup(async () => {
+  if (!isXpcshell) {
+    await pushPref("dom.ipc.processPrelaunch.enabled", false);
+  }
+});
 
 // On some Linux platforms, prefers-reduced-motion is enabled, which would
 // trigger the notification to be displayed in the toolbox. Dismiss the message
@@ -287,18 +320,8 @@ Services.prefs.setBoolPref(
   true
 );
 
-registerCleanupFunction(() => {
-  Services.prefs.clearUserPref("devtools.dump.emit");
-  Services.prefs.clearUserPref("devtools.inspector.three-pane-enabled");
-  Services.prefs.clearUserPref("dom.ipc.processPrelaunch.enabled");
-  Services.prefs.clearUserPref("devtools.toolbox.host");
-  Services.prefs.clearUserPref("devtools.toolbox.previousHost");
-  Services.prefs.clearUserPref("devtools.toolbox.splitconsole.open");
-  Services.prefs.clearUserPref("devtools.toolbox.splitconsoleHeight");
-  Services.prefs.clearUserPref(
-    "devtools.inspector.simple-highlighters.message-dismissed"
-  );
-});
+// Enable dumping scope variables when a test failure occurs.
+Services.prefs.setBoolPref("devtools.testing.testScopes", true);
 
 var {
   BrowserConsoleManager,
@@ -337,6 +360,10 @@ registerCleanupFunction(async function cleanup() {
       conn.close();
     }
   }
+
+  // Reset all preferences AFTER the toolbox is closed.
+  // NOTE: Doing it before toolbox destruction could trigger observers.
+  await resetPreferencesModifiedDuringTest();
 });
 
 async function safeCloseBrowserConsole({ clearOutput = false } = {}) {
@@ -537,7 +564,10 @@ async function addTab(url, options = {}) {
   }
 
   if (waitForLoad) {
-    await BrowserTestUtils.browserLoaded(tab.linkedBrowser);
+    // accept any URL as url arg might not be serialized or redirects might happen
+    await BrowserTestUtils.browserLoaded(tab.linkedBrowser, {
+      wantLoad: () => true,
+    });
     // Waiting for presShell helps with test timeouts in webrender platforms.
     await waitForPresShell(tab.linkedBrowser);
     info("Tab added and finished loading");
@@ -984,17 +1014,6 @@ async function createAndAttachTargetForTab(tab) {
   return target;
 }
 
-function isFissionEnabled() {
-  return SpecialPowers.useRemoteSubframes;
-}
-
-function isEveryFrameTargetEnabled() {
-  return Services.prefs.getBoolPref(
-    "devtools.every-frame-target.enabled",
-    false
-  );
-}
-
 /**
  * Open the inspector in a tab with given URL.
  * @param {string} url  The URL to open.
@@ -1078,10 +1097,19 @@ function wait(ms) {
  * @param number maxTries [optional]
  *        How many times the predicate is invoked before timing out.
  *        Can be set globally for a test via `waitFor.overrideMaxTriesForTestFile = someNumber;`.
+ * @param boolean expectTimeout [optional]
+ *        Whether the helper is expected to reach the timeout or not. Consider
+ *        using waitForTimeout instead of passing this to true.
  * @return object
  *         A promise that is resolved with the result of the condition.
  */
-async function waitFor(condition, message = "", interval = 10, maxTries = 500) {
+async function waitFor(
+  condition,
+  message = "",
+  interval = 10,
+  maxTries = 500,
+  expectTimeout = false
+) {
   // Update interval & maxTries if overrides are defined on the waitFor object.
   interval =
     typeof waitFor.overrideIntervalForTestFile !== "undefined"
@@ -1099,11 +1127,44 @@ async function waitFor(condition, message = "", interval = 10, maxTries = 500) {
       interval,
       maxTries
     );
+    if (expectTimeout) {
+      // If we expected a timeout, fail the test here.
+      const errorMessage = `Expected timeout in waitFor(): ${message} \nUnexpected condition: ${condition} \n`;
+      ok(false, errorMessage);
+    }
     return value;
   } catch (e) {
+    if (expectTimeout) {
+      // If we expected a timeout, simply return null, the consumer should not
+      // need any return value.
+      return null;
+    }
+
+    // If we didn't expect a timeout, fail the test here.
     const errorMessage = `Failed waitFor(): ${message} \nFailed condition: ${condition} \nException Message: ${e}`;
+    // Use both assert ok(false) and throw.
+    // Assert captures the correct frame to log variables with dump-scope.js.
+    // Error will make sure the test stops.
+    ok(false, errorMessage);
     throw new Error(errorMessage);
   }
+}
+
+/**
+ * Similar to @see waitFor defined above but expect the predicate to never
+ * be satisfied and therefore to timeout.
+ *
+ * Arguments are identical to `waitFor` but the default values for interval and
+ * maxTries are more conservative since this method expects a timeout.
+ *
+ */
+async function waitForTimeout(
+  condition,
+  message = "",
+  interval = 100,
+  maxTries = 10
+) {
+  return waitFor(condition, message, interval, maxTries, true);
 }
 
 /**
@@ -1400,7 +1461,12 @@ function pushPref(preferenceName, value) {
   return SpecialPowers.pushPrefEnv(options);
 }
 
-async function closeToolbox() {
+/**
+ * Close the toolbox for the selected tab if needed.
+ */
+async function closeToolboxIfOpen() {
+  // `closeToolboxForTab` will be a noop if the selected tab does not have any
+  // toolbox.
   await gDevTools.closeToolboxForTab(gBrowser.selectedTab);
 }
 
@@ -1571,14 +1637,15 @@ function colorAt(image, x, y) {
 
 let allDownloads = [];
 /**
- * Returns a Promise that resolves when a new screenshot is available in the download folder.
+ * Returns a Promise that resolves when a new file (e.g. screenshot, JSON, …) is available
+ * in the download folder.
  *
  * @param {Object} [options]
- * @param {Boolean} options.isWindowPrivate: Set to true if the window from which the screenshot
- *                  is taken is a private window. This will ensure that we check that the
- *                  screenshot appears in the private window, not the non-private one (See Bug 1783373)
+ * @param {Boolean} options.isWindowPrivate: Set to true if the window from which the file
+ *                  is downloaded is a private window. This will ensure that we check that the
+ *                  file appears in the private window, not the non-private one (See Bug 1783373)
  */
-async function waitUntilScreenshot({ isWindowPrivate = false } = {}) {
+async function waitUntilDownload({ isWindowPrivate = false } = {}) {
   const { Downloads } = ChromeUtils.importESModule(
     "resource://gre/modules/Downloads.sys.mjs"
   );
@@ -1641,7 +1708,7 @@ async function takeNodeScreenshot(inspector) {
   info(
     "Call screenshotNode() and wait until the screenshot is found in the Downloads"
   );
-  const whenScreenshotSucceeded = waitUntilScreenshot();
+  const whenScreenshotSucceeded = waitUntilDownload();
   inspector.screenshotNode();
   const filePath = await whenScreenshotSucceeded;
 
@@ -2445,39 +2512,39 @@ async function toggleJsTracer(toolbox) {
 }
 
 /**
- * Retrieve the context menu element corresponding to the provided id, for the provided
- * netmonitor instance.
+ * Retrieve the context menu element corresponding to the provided id, for the
+ * provided netmonitor instance.
  * @param {Object} monitor
- *        The network monnitor object
+ *        The network monitor object
  * @param {String} id
  *        The id of the context menu item
  */
-function getContextMenuItem(monitor, id) {
+function getNetmonitorContextMenuItem(monitor, id) {
   const Menu = require("resource://devtools/client/framework/menu.js");
   return Menu.getMenuElementById(id, monitor.panelWin.document);
 }
 
 /*
- * Selects and clicks the context menu item, it should
+ * Selects and clicks the context menu item of the netmonitor, it should
  * also wait for the popup to close.
  * @param {Object} monitor
- *        The network monnitor object
+ *        The network monitor object
  * @param {String} id
  *        The id of the context menu item
  */
-async function selectContextMenuItem(monitor, id) {
-  const contextMenuItem = getContextMenuItem(monitor, id);
+async function selectNetmonitorContextMenuItem(monitor, id) {
+  const contextMenuItem = getNetmonitorContextMenuItem(monitor, id);
 
   const popup = contextMenuItem.parentNode;
-  await maybeOpenAncestorMenu(contextMenuItem);
+  await _maybeOpenAncestorMenu(contextMenuItem);
   const hidden = BrowserTestUtils.waitForEvent(popup, "popuphidden");
   popup.activateItem(contextMenuItem);
   await hidden;
 }
 
-async function maybeOpenAncestorMenu(menuItem) {
+async function _maybeOpenAncestorMenu(menuItem) {
   const parentPopup = menuItem.parentNode;
-  if (parentPopup.state == "shown") {
+  if (parentPopup.state == "open") {
     return;
   }
   const shown = BrowserTestUtils.waitForEvent(parentPopup, "popupshown");
@@ -2486,7 +2553,52 @@ async function maybeOpenAncestorMenu(menuItem) {
     return;
   }
   const parentMenu = parentPopup.parentNode;
-  await maybeOpenAncestorMenu(parentMenu);
+  await _maybeOpenAncestorMenu(parentMenu);
   parentMenu.openMenu(true);
   await shown;
+}
+
+/**
+ * Returns the list of console messages DOM Element display in the Web Console
+ * which contains a given string.
+ *
+ * @param {Toolbox} toolbox
+ * @param {String} query
+ * @return {Array<DOMElement>}
+ */
+async function findConsoleMessages(toolbox, query) {
+  const webConsole = await toolbox.getPanel("webconsole");
+  const win = webConsole._frameWindow;
+  return Array.prototype.filter.call(
+    win.document.querySelectorAll(".message"),
+    e => e.innerText.includes(query)
+  );
+}
+
+/**
+ * Wait for a console message to appear with a given text and a given link to
+ * a specific location in a JS source.
+ * Returns the DOM Element in the Web Console for the link to the JS Source.
+ *
+ * @param {Toolbox} toolbox
+ * @param {String} messageText
+ * @param {String} linkText
+ * @return {DOMElement}
+ */
+async function waitForConsoleMessageLink(toolbox, messageText, linkText) {
+  await toolbox.selectTool("webconsole");
+
+  return waitFor(async () => {
+    // Wait until the message updates.
+    const [message] = await findConsoleMessages(toolbox, messageText);
+    if (!message) {
+      return false;
+    }
+    const linkEl = message.querySelector(".frame-link-source");
+    if (!linkEl || linkEl.textContent !== linkText) {
+      return false;
+    }
+
+    return linkEl;
+  });
 }

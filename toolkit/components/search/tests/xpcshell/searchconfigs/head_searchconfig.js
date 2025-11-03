@@ -12,10 +12,11 @@ ChromeUtils.defineESModuleGetters(this, {
   ObjectUtils: "resource://gre/modules/ObjectUtils.sys.mjs",
   Region: "resource://gre/modules/Region.sys.mjs",
   RemoteSettings: "resource://services-settings/remote-settings.sys.mjs",
-  SearchEngine: "resource://gre/modules/SearchEngine.sys.mjs",
-  SearchEngineSelector: "resource://gre/modules/SearchEngineSelector.sys.mjs",
+  SearchEngine: "moz-src:///toolkit/components/search/SearchEngine.sys.mjs",
+  SearchEngineSelector:
+    "moz-src:///toolkit/components/search/SearchEngineSelector.sys.mjs",
   SearchTestUtils: "resource://testing-common/SearchTestUtils.sys.mjs",
-  SearchUtils: "resource://gre/modules/SearchUtils.sys.mjs",
+  SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
   sinon: "resource://testing-common/Sinon.sys.mjs",
   updateAppInfo: "resource://testing-common/AppInfo.sys.mjs",
 });
@@ -25,8 +26,6 @@ const TEST_DEBUG = Services.env.get("TEST_DEBUG");
 
 const URLTYPE_SUGGEST_JSON = "application/x-suggestions+json";
 const URLTYPE_SEARCH_HTML = "text/html";
-
-let engineSelector;
 
 /**
  * This function is used to override the remote settings configuration
@@ -87,6 +86,11 @@ async function maybeSetupConfig() {
  */
 class SearchConfigTest {
   /**
+   * @type {?SearchEngineSelector}
+   */
+  #engineSelector;
+
+  /**
    * @param {object} config
    *   The initial configuration for this test, see above.
    */
@@ -124,21 +128,7 @@ class SearchConfigTest {
       true
     );
 
-    await Services.search.init();
-
-    // We must use the engine selector that the search service has created (if
-    // it has), as remote settings can only easily deal with us loading the
-    // configuration once - after that, it tries to access the network.
-    engineSelector =
-      Services.search.wrappedJSObject._engineSelector ||
-      new SearchEngineSelector();
-
-    // Note: we don't use the helper function here, so that we have at least
-    // one message output per process.
-    Assert.ok(
-      Services.search.isInitialized,
-      "Should have correctly initialized the search service"
-    );
+    this.#engineSelector = new SearchEngineSelector();
   }
 
   /**
@@ -152,8 +142,16 @@ class SearchConfigTest {
     // when updating the requested/available locales.
     for (let region of regions) {
       for (let locale of locales) {
-        const engines = await this._getEngines(region, locale);
-        this._assertEngineRules([engines[0]], region, locale, "default");
+        const { engines, appDefaultEngineId } = await this._getEngines(
+          region,
+          locale
+        );
+        this._assertEngineRules(
+          engines.filter(e => e.id == appDefaultEngineId),
+          region,
+          locale,
+          "default"
+        );
         const isPresent = this._assertAvailableEngines(region, locale, engines);
         if (isPresent) {
           this._assertEngineDetails(region, locale, engines);
@@ -163,13 +161,16 @@ class SearchConfigTest {
   }
 
   async _getEngines(region, locale) {
-    let configs = await engineSelector.fetchEngineConfiguration({
+    let configs = await this.#engineSelector.fetchEngineConfiguration({
       locale,
       region: region || "default",
       channel: SearchUtils.MODIFIED_APP_CHANNEL,
     });
 
-    return SearchTestUtils.searchConfigToEngines(configs.engines);
+    return {
+      engines: await SearchTestUtils.searchConfigToEngines(configs.engines),
+      appDefaultEngineId: configs.appDefaultEngineId,
+    };
   }
 
   /**
@@ -187,7 +188,7 @@ class SearchConfigTest {
   }
 
   /**
-   * @returns {Array} the list of locales for the tests to run with.
+   * @returns {Promise<string[]>} the list of locales for the tests to run with.
    */
   async getLocales() {
     if (TEST_DEBUG) {
@@ -402,27 +403,32 @@ class SearchConfigTest {
 
     for (const rule of details) {
       this._assertCorrectDomains(location, engine, rule);
-      if (rule.searchUrlCode || rule.suggestUrlCode) {
-        this._assertCorrectUrlCode(location, engine, rule);
-      }
-      if (rule.aliases) {
+      this._assertCorrectUrlCode(location, engine, rule);
+      if ("aliases" in rule) {
         this.assertDeepEqual(
           engine.aliases,
           rule.aliases,
           "Should have the correct aliases for the engine"
         );
       }
-      if (rule.required_aliases) {
+      if ("required_aliases" in rule) {
         this.assertOk(
           rule.required_aliases.every(a => engine.aliases.includes(a)),
           "Should have the required aliases for the engine"
         );
       }
-      if (rule.telemetryId) {
+      if ("telemetryId" in rule) {
         this.assertEqual(
           engine.telemetryId,
           rule.telemetryId,
           `Should have the correct telemetryId ${location}.`
+        );
+      }
+      if ("partnerCode" in rule) {
+        this.assertEqual(
+          engine.partnerCode,
+          rule.partnerCode,
+          `Should have the correct partnerCode ${location}.`
         );
       }
     }
@@ -489,7 +495,7 @@ class SearchConfigTest {
     if (rule.searchUrlCodeNotInQuery) {
       const submission = engine.getSubmission("test", URLTYPE_SEARCH_HTML);
       this.assertOk(
-        submission.uri.includes(rule.searchUrlCodeNotInQuery),
+        submission.uri.query.includes(rule.searchUrlCodeNotInQuery),
         `Expected "${rule.searchUrlCodeNotInQuery}" in search url "${submission.uri.spec}"`
       );
     }

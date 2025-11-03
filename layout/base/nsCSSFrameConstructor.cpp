@@ -13,21 +13,12 @@
 
 #include "ActiveLayerTracker.h"
 #include "ChildIterator.h"
+#include "RetainedDisplayListBuilder.h"
+#include "RubyUtils.h"
+#include "StickyScrollContainer.h"
 #include "mozilla/AutoRestore.h"
 #include "mozilla/ComputedStyleInlines.h"
 #include "mozilla/DebugOnly.h"
-#include "mozilla/dom/BindContext.h"
-#include "mozilla/dom/BrowsingContext.h"
-#include "mozilla/dom/CharacterData.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/DocumentInlines.h"
-#include "mozilla/dom/Element.h"
-#include "mozilla/dom/ElementInlines.h"
-#include "mozilla/dom/GeneratedImageContent.h"
-#include "mozilla/dom/HTMLInputElement.h"
-#include "mozilla/dom/HTMLSelectElement.h"
-#include "mozilla/dom/HTMLSharedListElement.h"
-#include "mozilla/dom/HTMLSummaryElement.h"
 #include "mozilla/ErrorResult.h"
 #include "mozilla/Likely.h"
 #include "mozilla/LinkedList.h"
@@ -39,6 +30,7 @@
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/ProfilerMarkers.h"
 #include "mozilla/RestyleManager.h"
+#include "mozilla/SVGGradientFrame.h"
 #include "mozilla/ScopeExit.h"
 #include "mozilla/ScrollContainerFrame.h"
 #include "mozilla/ServoBindings.h"
@@ -46,21 +38,33 @@
 #include "mozilla/StaticPrefs_browser.h"
 #include "mozilla/StaticPrefs_layout.h"
 #include "mozilla/StaticPrefs_mathml.h"
-#include "mozilla/SVGGradientFrame.h"
 #include "mozilla/Unused.h"
+#include "mozilla/dom/BindContext.h"
+#include "mozilla/dom/BrowsingContext.h"
+#include "mozilla/dom/CharacterData.h"
+#include "mozilla/dom/CharacterDataBuffer.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/DocumentInlines.h"
+#include "mozilla/dom/Element.h"
+#include "mozilla/dom/ElementInlines.h"
+#include "mozilla/dom/GeneratedImageContent.h"
+#include "mozilla/dom/HTMLInputElement.h"
+#include "mozilla/dom/HTMLSelectElement.h"
+#include "mozilla/dom/HTMLSharedListElement.h"
+#include "mozilla/dom/HTMLSummaryElement.h"
 #include "nsAbsoluteContainingBlock.h"
 #include "nsAtom.h"
 #include "nsAutoLayoutPhase.h"
 #include "nsBackdropFrame.h"
 #include "nsBlockFrame.h"
+#include "nsCRT.h"
+#include "nsCSSAnonBoxes.h"
+#include "nsCSSPseudoElements.h"
 #include "nsCanvasFrame.h"
 #include "nsCheckboxRadioFrame.h"
 #include "nsComboboxControlFrame.h"
 #include "nsContainerFrame.h"
 #include "nsContentUtils.h"
-#include "nsCRT.h"
-#include "nsCSSAnonBoxes.h"
-#include "nsCSSPseudoElements.h"
 #include "nsError.h"
 #include "nsFieldSetFrame.h"
 #include "nsFirstLetterFrame.h"
@@ -71,11 +75,11 @@
 #include "nsIAnonymousContentCreator.h"
 #include "nsIFormControl.h"
 #include "nsIFrameInlines.h"
-#include "nsImageFrame.h"
-#include "nsInlineFrame.h"
 #include "nsIObjectLoadingContent.h"
 #include "nsIPopupContainer.h"
 #include "nsIScriptError.h"
+#include "nsImageFrame.h"
+#include "nsInlineFrame.h"
 #include "nsLayoutUtils.h"
 #include "nsListControlFrame.h"
 #include "nsMathMLParts.h"
@@ -93,22 +97,18 @@
 #include "nsRubyTextFrame.h"
 #include "nsStyleConsts.h"
 #include "nsStyleStructInlines.h"
+#include "nsTArray.h"
 #include "nsTableCellFrame.h"
 #include "nsTableColFrame.h"
 #include "nsTableFrame.h"
 #include "nsTableRowFrame.h"
 #include "nsTableRowGroupFrame.h"
 #include "nsTableWrapperFrame.h"
-#include "nsTArray.h"
-#include "nsTextFragment.h"
 #include "nsTextNode.h"
 #include "nsTransitionManager.h"
 #include "nsUnicharUtils.h"
 #include "nsViewManager.h"
 #include "nsXULElement.h"
-#include "RetainedDisplayListBuilder.h"
-#include "RubyUtils.h"
-#include "StickyScrollContainer.h"
 
 #ifdef XP_MACOSX
 #  include "nsIDocShell.h"
@@ -169,11 +169,12 @@ nsIFrame* NS_NewSVGFEUnstyledLeafFrame(PresShell* aPresShell,
 nsIFrame* NS_NewFileControlLabelFrame(PresShell*, ComputedStyle*);
 nsIFrame* NS_NewComboboxLabelFrame(PresShell*, ComputedStyle*);
 nsIFrame* NS_NewMiddleCroppingLabelFrame(PresShell*, ComputedStyle*);
+nsIFrame* NS_NewInputButtonControlFrame(PresShell*, ComputedStyle*);
 
 #include "mozilla/dom/NodeInfo.h"
-#include "prenv.h"
-#include "nsNodeInfoManager.h"
 #include "nsContentCreatorFunctions.h"
+#include "nsNodeInfoManager.h"
+#include "prenv.h"
 
 #ifdef DEBUG
 // Set the environment variable GECKO_FRAMECTOR_DEBUG_FLAGS to one or
@@ -188,12 +189,12 @@ struct FrameCtorDebugFlags {
   bool* on;
 };
 
-static FrameCtorDebugFlags gFlags[] = {
+static FrameCtorDebugFlags gFrameCtorDebugFlags[] = {
     {"content-updates", &gNoisyContentUpdates},
     {"really-noisy-content-updates", &gReallyNoisyContentUpdates},
     {"noisy-inline", &gNoisyInlineConstruction}};
 
-#  define NUM_DEBUG_FLAGS (sizeof(gFlags) / sizeof(gFlags[0]))
+#  define NUM_DEBUG_FLAGS (std::size(gFrameCtorDebugFlags))
 #endif
 
 //------------------------------------------------------------------
@@ -221,6 +222,7 @@ nsIFrame* NS_NewXULImageFrame(PresShell*, ComputedStyle*);
 nsIFrame* NS_NewImageFrameForContentProperty(PresShell*, ComputedStyle*);
 nsIFrame* NS_NewImageFrameForGeneratedContentIndex(PresShell*, ComputedStyle*);
 nsIFrame* NS_NewImageFrameForListStyleImage(PresShell*, ComputedStyle*);
+nsIFrame* NS_NewImageFrameForViewTransition(PresShell*, ComputedStyle*);
 
 // Returns true if aFrame is an anonymous flex/grid item.
 static inline bool IsAnonymousItem(const nsIFrame* aFrame) {
@@ -230,8 +232,7 @@ static inline bool IsAnonymousItem(const nsIFrame* aFrame) {
 // Returns true IFF the given nsIFrame is a nsFlexContainerFrame and represents
 // a -webkit-{inline-}box container.
 static inline bool IsFlexContainerForLegacyWebKitBox(const nsIFrame* aFrame) {
-  return aFrame->IsFlexContainerFrame() &&
-         aFrame->HasAnyStateBits(NS_STATE_FLEX_IS_EMULATING_LEGACY_WEBKIT_BOX);
+  return aFrame->IsFlexContainerFrame() && aFrame->IsLegacyWebkitBox();
 }
 
 #if DEBUG
@@ -1078,6 +1079,14 @@ void nsFrameConstructorState::ConstructBackdropFrameFor(nsIContent* aContent,
   }
 
   ComputedStyle* parentStyle = nsLayoutUtils::GetStyleFrame(aFrame)->Style();
+  if (parentStyle->GetPseudoType() != PseudoStyleType::NotPseudo) {
+    // ::backdrop only applies to actual elements in the top layer, for now at
+    // least. Prevent creating it for internal pseudos like
+    // ::-moz-snapshot-containing-block.
+    // https://drafts.csswg.org/css-position-4/#backdrop
+    return;
+  }
+
   RefPtr<ComputedStyle> style =
       mPresShell->StyleSet()->ResolvePseudoElementStyle(
           *aContent->AsElement(), PseudoStyleType::backdrop, nullptr,
@@ -1229,8 +1238,8 @@ MOZ_NEVER_INLINE void nsFrameConstructorState::ProcessFrameInsertions(
     nsIFrame* firstNewFrame = aFrameList.FirstChild();
 
     // Cache the ancestor chain so that we can reuse it if needed.
-    AutoTArray<nsIFrame*, 20> firstNewFrameAncestors;
-    nsIFrame* notCommonAncestor = nullptr;
+    AutoTArray<const nsIFrame*, 20> firstNewFrameAncestors;
+    const nsIFrame* notCommonAncestor = nullptr;
     if (lastChild) {
       notCommonAncestor = nsLayoutUtils::FillAncestors(
           firstNewFrame, containingBlock, &firstNewFrameAncestors);
@@ -1435,8 +1444,8 @@ nsCSSFrameConstructor::nsCSSFrameConstructor(Document* aDocument,
         if (comma) *comma = '\0';
 
         bool found = false;
-        FrameCtorDebugFlags* flag = gFlags;
-        FrameCtorDebugFlags* limit = gFlags + NUM_DEBUG_FLAGS;
+        FrameCtorDebugFlags* flag = gFrameCtorDebugFlags;
+        FrameCtorDebugFlags* limit = gFrameCtorDebugFlags + NUM_DEBUG_FLAGS;
         while (flag < limit) {
           if (nsCRT::strcasecmp(flag->name, flags) == 0) {
             *(flag->on) = true;
@@ -1458,8 +1467,8 @@ nsCSSFrameConstructor::nsCSSFrameConstructor(Document* aDocument,
 
       if (error) {
         printf("Here are the available GECKO_FRAMECTOR_DEBUG_FLAGS:\n");
-        FrameCtorDebugFlags* flag = gFlags;
-        FrameCtorDebugFlags* limit = gFlags + NUM_DEBUG_FLAGS;
+        FrameCtorDebugFlags* flag = gFrameCtorDebugFlags;
+        FrameCtorDebugFlags* limit = gFrameCtorDebugFlags + NUM_DEBUG_FLAGS;
         while (flag < limit) {
           printf("  %s\n", flag->name);
           ++flag;
@@ -1980,8 +1989,8 @@ static bool IsTablePseudo(nsIFrame* aFrame) {
           aFrame->GetParent()->Style()->GetPseudoType() ==
               PseudoStyleType::tableCell) ||
          (pseudoType == PseudoStyleType::tableWrapper &&
-          aFrame->PrincipalChildList()
-              .FirstChild()
+          static_cast<nsTableWrapperFrame*>(aFrame)
+              ->InnerTableFrame()
               ->Style()
               ->IsPseudoOrAnonBox());
 }
@@ -2130,15 +2139,14 @@ nsIFrame* nsCSSFrameConstructor::ConstructTable(nsFrameConstructorState& aState,
   nsFrameList captionList;
   PullOutCaptionFrames(childList, captionList);
 
-  // Set the inner table frame's initial primary list
+  // Set the inner table frame's principal child list.
   innerFrame->SetInitialChildList(FrameChildListID::Principal,
                                   std::move(childList));
 
-  // Set the table wrapper frame's secondary childlist lists
+  // Append caption frames to the table wrapper frame's principal child list.
   if (captionList.NotEmpty()) {
     captionList.ApplySetParent(newFrame);
-    newFrame->SetInitialChildList(FrameChildListID::Caption,
-                                  std::move(captionList));
+    newFrame->AppendFrames(FrameChildListID::Principal, std::move(captionList));
   }
 
   return newFrame;
@@ -2378,6 +2386,8 @@ nsIFrame* nsCSSFrameConstructor::ConstructDocElementFrame(
   }
 
   // Ensure the document element is styled at this point.
+  // FIXME(emilio, bug 1852735): This is only needed because of the sync frame
+  // construction from PresShell::Initialize.
   if (!aDocElement->HasServoData()) {
     mPresShell->StyleSet()->StyleNewSubtree(aDocElement);
   }
@@ -2627,8 +2637,8 @@ nsIFrame* nsCSSFrameConstructor::ConstructDocElementFrame(
   // changing nsCanvasFrame (and a whole lot of other potentially unknown code)
   // to look at the last child to find the root frame rather than the first
   // child.
-  ConstructAnonymousContentForCanvas(
-      state, mCanvasFrame, mRootElementFrame->GetContent(), frameList);
+  ConstructAnonymousContentForRoot(state, mCanvasFrame,
+                                   mRootElementFrame->GetContent(), frameList);
   mCanvasFrame->AppendFrames(FrameChildListID::Principal, std::move(frameList));
 
   return newFrame;
@@ -2883,23 +2893,38 @@ void nsCSSFrameConstructor::SetUpDocElementContainingBlock(
   }
 }
 
-void nsCSSFrameConstructor::ConstructAnonymousContentForCanvas(
-    nsFrameConstructorState& aState, nsContainerFrame* aFrame,
+void nsCSSFrameConstructor::ConstructAnonymousContentForRoot(
+    nsFrameConstructorState& aState, nsContainerFrame* aCanvasFrame,
     nsIContent* aDocElement, nsFrameList& aFrameList) {
-  NS_ASSERTION(aFrame->IsCanvasFrame(), "aFrame should be canvas frame!");
+  NS_ASSERTION(aCanvasFrame->IsCanvasFrame(), "aFrame should be canvas frame!");
   MOZ_ASSERT(mRootElementFrame->GetContent() == aDocElement);
 
   AutoTArray<nsIAnonymousContentCreator::ContentInfo, 4> anonymousItems;
-  GetAnonymousContent(aDocElement, aFrame, anonymousItems);
+  GetAnonymousContent(aDocElement, aCanvasFrame, anonymousItems);
+
+  // If we get here, we are rebuilding the anonymous content of the root
+  // element. In this case, we also need to deal with the custom content
+  // container.
+  if (auto* container =
+          aState.mPresContext->Document()->GetCustomContentContainer()) {
+    // FIXME(emilio, bug 1852735): This is only needed because of the sync frame
+    // construction from PresShell::Initialize. See the similar code-path in
+    // ConstructDocElementFrame.
+    if (!container->HasServoData()) {
+      mPresShell->StyleSet()->StyleNewSubtree(container);
+    }
+    anonymousItems.AppendElement(container);
+  }
+
   if (anonymousItems.IsEmpty()) {
     return;
   }
 
   AutoFrameConstructionItemList itemsToConstruct(this);
-  AutoFrameConstructionPageName pageNameTracker(aState, aFrame);
-  AddFCItemsForAnonymousContent(aState, aFrame, anonymousItems,
+  AutoFrameConstructionPageName pageNameTracker(aState, aCanvasFrame);
+  AddFCItemsForAnonymousContent(aState, aCanvasFrame, anonymousItems,
                                 itemsToConstruct, pageNameTracker);
-  ConstructFramesFromItemList(aState, itemsToConstruct, aFrame,
+  ConstructFramesFromItemList(aState, itemsToConstruct, aCanvasFrame,
                               /* aParentIsWrapperAnonBox = */ false,
                               aFrameList);
 }
@@ -3030,8 +3055,7 @@ nsCSSFrameConstructor::FindSelectData(const Element& aElement,
   MOZ_ASSERT(sel);
   if (sel->IsCombobox()) {
     static constexpr FrameConstructionData sComboboxData{
-        ToCreationFunc(NS_NewComboboxControlFrame), 0,
-        PseudoStyleType::buttonContent};
+        ToCreationFunc(NS_NewComboboxControlFrame)};
     return &sComboboxData;
   }
   // FIXME: Can we simplify this to avoid needing ConstructListboxSelectFrame,
@@ -3449,18 +3473,24 @@ nsCSSFrameConstructor::FindHTMLData(const Element& aElement,
                    aParentFrame->GetParent()->IsFieldSetFrame(),
                "Unexpected parent for fieldset content anon box");
 
-  if (aElement.IsInNativeAnonymousSubtree() &&
-      aElement.NodeInfo()->NameAtom() == nsGkAtoms::label && aParentFrame) {
-    if (aParentFrame->IsFileControlFrame()) {
-      static constexpr FrameConstructionData sFileLabelData(
-          NS_NewFileControlLabelFrame);
-      return &sFileLabelData;
+  if (aElement.IsInNativeAnonymousSubtree()) {
+    if (aElement.NodeInfo()->NameAtom() == nsGkAtoms::label && aParentFrame) {
+      if (aParentFrame->IsFileControlFrame()) {
+        static constexpr FrameConstructionData sFileLabelData(
+            NS_NewFileControlLabelFrame);
+        return &sFileLabelData;
+      }
+      if (aParentFrame->IsComboboxControlFrame()) {
+        static constexpr FrameConstructionData sComboboxLabelData(
+            NS_NewComboboxLabelFrame);
+        return &sComboboxLabelData;
+      }
     }
-    if (aParentFrame->GetParent() &&
-        aParentFrame->GetParent()->IsComboboxControlFrame()) {
-      static constexpr FrameConstructionData sComboboxLabelData(
-          NS_NewComboboxLabelFrame);
-      return &sComboboxLabelData;
+    if (aStyle.GetPseudoType() == PseudoStyleType::viewTransitionOld ||
+        aStyle.GetPseudoType() == PseudoStyleType::viewTransitionNew) {
+      static constexpr FrameConstructionData sViewTransitionData(
+          NS_NewImageFrameForViewTransition);
+      return &sViewTransitionData;
     }
   }
 
@@ -3471,6 +3501,7 @@ nsCSSFrameConstructor::FindHTMLData(const Element& aElement,
       {nsGkAtoms::br,
        {NS_NewBRFrame, FCDATA_IS_LINE_PARTICIPANT | FCDATA_IS_LINE_BREAK}},
       SIMPLE_TAG_CREATE(wbr, NS_NewWBRFrame),
+      SIMPLE_TAG_CHAIN(button, nsCSSFrameConstructor::FindHTMLButtonData),
       SIMPLE_TAG_CHAIN(input, nsCSSFrameConstructor::FindInputData),
       SIMPLE_TAG_CREATE(textarea, NS_NewTextControlFrame),
       SIMPLE_TAG_CHAIN(select, nsCSSFrameConstructor::FindSelectData),
@@ -3480,10 +3511,6 @@ nsCSSFrameConstructor::FindHTMLData(const Element& aElement,
                          &nsCSSFrameConstructor::ConstructFieldSetFrame),
       SIMPLE_TAG_CREATE(frameset, NS_NewHTMLFramesetFrame),
       SIMPLE_TAG_CREATE(iframe, NS_NewSubDocumentFrame),
-      {nsGkAtoms::button,
-       {ToCreationFunc(NS_NewHTMLButtonControlFrame),
-        FCDATA_ALLOW_BLOCK_STYLES | FCDATA_ALLOW_GRID_FLEX_COLUMN,
-        PseudoStyleType::buttonContent}},
       SIMPLE_TAG_CHAIN(canvas, nsCSSFrameConstructor::FindCanvasData),
       SIMPLE_TAG_CREATE(video, NS_NewHTMLVideoFrame),
       SIMPLE_TAG_CREATE(audio, NS_NewHTMLAudioFrame),
@@ -3513,6 +3540,38 @@ nsCSSFrameConstructor::FindGeneratedImageData(const Element& aElement,
   static constexpr FrameConstructionData sImgData(
       NS_NewImageFrameForGeneratedContentIndex);
   return &sImgData;
+}
+
+const nsCSSFrameConstructor::FrameConstructionData*
+nsCSSFrameConstructor::FindHTMLButtonData(const Element&,
+                                          ComputedStyle& aStyle) {
+  // Buttons force a (maybe inline) block unless their display is flex or grid.
+  // TODO(emilio): It'd be good to remove this restriction more broadly.
+  // There are some tests that expect block baselines on e.g. a `display: table`
+  // button, but seems like it would be doable.
+  const auto* disp = aStyle.StyleDisplay();
+  const bool respectDisplay = [&] {
+    if (disp->IsInlineFlow()) {
+      // For compat, `display: inline` and co need to create an inline-block.
+      return false;
+    }
+    switch (disp->DisplayInside()) {
+      case StyleDisplayInside::Flex:
+      case StyleDisplayInside::Grid:
+      case StyleDisplayInside::FlowRoot:
+        return true;
+      default:
+        return false;
+    }
+  }();
+  if (respectDisplay) {
+    return nullptr;
+  }
+  static constexpr FrameConstructionData sBlockData[2] = {
+      {&nsCSSFrameConstructor::ConstructNonScrollableBlock},
+      {&nsCSSFrameConstructor::ConstructScrollableBlock},
+  };
+  return &sBlockData[disp->IsScrollableOverflow()];
 }
 
 /* static */
@@ -3547,7 +3606,11 @@ nsCSSFrameConstructor::FindImgControlData(const Element& aElement,
 const nsCSSFrameConstructor::FrameConstructionData*
 nsCSSFrameConstructor::FindSearchControlData(const Element& aElement,
                                              ComputedStyle& aStyle) {
-  if (StaticPrefs::layout_forms_input_type_search_enabled()) {
+  // Bug 1936648: Until we're absolutely sure we've solved the
+  // accessibility issues around the clear search button, we're only
+  // enabling the clear button in chrome contexts. See also Bug 1655503
+  if (StaticPrefs::layout_forms_input_type_search_enabled() ||
+      aElement.OwnerDoc()->ChromeRulesEnabled()) {
     static constexpr FrameConstructionData sSearchControlData(
         NS_NewSearchControlFrame);
     return &sSearchControlData;
@@ -3576,9 +3639,7 @@ nsCSSFrameConstructor::FindInputData(const Element& aElement,
       SIMPLE_INT_CREATE(FormControlType::InputUrl, NS_NewTextControlFrame),
       SIMPLE_INT_CREATE(FormControlType::InputRange, NS_NewRangeFrame),
       SIMPLE_INT_CREATE(FormControlType::InputPassword, NS_NewTextControlFrame),
-      {int32_t(FormControlType::InputColor),
-       {NS_NewColorControlFrame, 0, PseudoStyleType::buttonContent}},
-
+      SIMPLE_INT_CREATE(FormControlType::InputColor, NS_NewColorControlFrame),
       SIMPLE_INT_CHAIN(FormControlType::InputSearch,
                        nsCSSFrameConstructor::FindSearchControlData),
       SIMPLE_INT_CREATE(FormControlType::InputNumber, NS_NewNumberControlFrame),
@@ -3590,15 +3651,12 @@ nsCSSFrameConstructor::FindInputData(const Element& aElement,
       SIMPLE_INT_CREATE(FormControlType::InputMonth, NS_NewTextControlFrame),
       // TODO: this is temporary until a frame is written: bug 888320
       SIMPLE_INT_CREATE(FormControlType::InputWeek, NS_NewTextControlFrame),
-      {int32_t(FormControlType::InputSubmit),
-       {ToCreationFunc(NS_NewGfxButtonControlFrame), 0,
-        PseudoStyleType::buttonContent}},
-      {int32_t(FormControlType::InputReset),
-       {ToCreationFunc(NS_NewGfxButtonControlFrame), 0,
-        PseudoStyleType::buttonContent}},
-      {int32_t(FormControlType::InputButton),
-       {ToCreationFunc(NS_NewGfxButtonControlFrame), 0,
-        PseudoStyleType::buttonContent}}
+      SIMPLE_INT_CREATE(FormControlType::InputSubmit,
+                        NS_NewInputButtonControlFrame),
+      SIMPLE_INT_CREATE(FormControlType::InputReset,
+                        NS_NewInputButtonControlFrame),
+      SIMPLE_INT_CREATE(FormControlType::InputButton,
+                        NS_NewInputButtonControlFrame),
       // Keeping hidden inputs out of here on purpose for so they get frames by
       // display (in practice, none).
   };
@@ -3702,9 +3760,6 @@ void nsCSSFrameConstructor::ConstructFrameFromItemInternal(
   MOZ_ASSERT(
       !(bits & FCDATA_IS_WRAPPER_ANON_BOX) || (bits & FCDATA_USE_CHILD_ITEMS),
       "Wrapper anon boxes should always have FCDATA_USE_CHILD_ITEMS");
-  MOZ_ASSERT(!(bits & FCDATA_ALLOW_GRID_FLEX_COLUMN) ||
-                 (bits & FCDATA_CREATE_BLOCK_WRAPPER_FOR_ALL_KIDS),
-             "Need the block wrapper bit to create grid/flex/column.");
 
   // Don't create a subdocument frame for iframes if we're creating extra frames
   if (aState.mCreatingExtraFrames &&
@@ -3762,37 +3817,9 @@ void nsCSSFrameConstructor::ConstructFrameFromItemInternal(
       MOZ_ASSERT(containerFrame);
 #endif
       nsContainerFrame* container = static_cast<nsContainerFrame*>(newFrame);
-      nsContainerFrame* innerFrame;
-      if (bits & FCDATA_ALLOW_GRID_FLEX_COLUMN) {
-        switch (display->DisplayInside()) {
-          case StyleDisplayInside::Flex:
-            outerFrame = NS_NewFlexContainerFrame(mPresShell, outerStyle);
-            InitAndRestoreFrame(aState, content, container, outerFrame);
-            innerFrame = outerFrame;
-            break;
-          case StyleDisplayInside::Grid:
-            outerFrame = NS_NewGridContainerFrame(mPresShell, outerStyle);
-            InitAndRestoreFrame(aState, content, container, outerFrame);
-            innerFrame = outerFrame;
-            break;
-          default: {
-            innerFrame = NS_NewBlockFrame(mPresShell, outerStyle);
-            if (outerStyle->StyleColumn()->IsColumnContainerStyle()) {
-              outerFrame = BeginBuildingColumns(aState, content, container,
-                                                innerFrame, outerStyle);
-            } else {
-              // No need to create column container. Initialize innerFrame.
-              InitAndRestoreFrame(aState, content, container, innerFrame);
-              outerFrame = innerFrame;
-            }
-            break;
-          }
-        }
-      } else {
-        innerFrame = NS_NewBlockFrame(mPresShell, outerStyle);
-        InitAndRestoreFrame(aState, content, container, innerFrame);
-        outerFrame = innerFrame;
-      }
+      nsContainerFrame* innerFrame = NS_NewBlockFrame(mPresShell, outerStyle);
+      InitAndRestoreFrame(aState, content, container, innerFrame);
+      outerFrame = innerFrame;
 
       SetInitialSingleChild(container, outerFrame);
 
@@ -3881,34 +3908,10 @@ void nsCSSFrameConstructor::ConstructFrameFromItemInternal(
         childList = std::move(newList);
       }
 
-      if (!(bits & FCDATA_ALLOW_GRID_FLEX_COLUMN) ||
-          !MayNeedToCreateColumnSpanSiblings(newFrameAsContainer, childList)) {
-        // Set the frame's initial child list. Note that MathML depends on this
-        // being called even if childList is empty!
-        newFrameAsContainer->SetInitialChildList(FrameChildListID::Principal,
-                                                 std::move(childList));
-      } else {
-        // Extract any initial non-column-span kids, and put them in inner
-        // frame's child list.
-        nsFrameList initialNonColumnSpanKids =
-            childList.Split([](nsIFrame* f) { return f->IsColumnSpan(); });
-        newFrameAsContainer->SetInitialChildList(
-            FrameChildListID::Principal, std::move(initialNonColumnSpanKids));
-
-        if (childList.NotEmpty()) {
-          nsFrameList columnSpanSiblings = CreateColumnSpanSiblings(
-              aState, newFrameAsContainer, childList,
-              // Column content should never be a absolute/fixed positioned
-              // containing block. Pass nullptr as aPositionedFrame.
-              nullptr);
-
-          MOZ_ASSERT(outerFrame,
-                     "outerFrame should be non-null if multi-column container "
-                     "is created.");
-          FinishBuildingColumns(aState, outerFrame, newFrameAsContainer,
-                                columnSpanSiblings);
-        }
-      }
+      // Set the frame's initial child list. Note that MathML depends on this
+      // being called even if childList is empty!
+      newFrameAsContainer->SetInitialChildList(FrameChildListID::Principal,
+                                               std::move(childList));
     }
   }
 
@@ -4085,53 +4088,31 @@ nsresult nsCSSFrameConstructor::GetAnonymousContent(
   return NS_OK;
 }
 
-// XUL frames are not allowed to be out of flow.
-#define SIMPLE_XUL_FCDATA(_func) \
-  FrameConstructionData(_func,   \
-                        FCDATA_DISALLOW_OUT_OF_FLOW | FCDATA_SKIP_ABSPOS_PUSH)
-#define SCROLLABLE_XUL_FCDATA(_func)                         \
-  FrameConstructionData(_func, FCDATA_DISALLOW_OUT_OF_FLOW | \
-                                   FCDATA_SKIP_ABSPOS_PUSH | \
-                                   FCDATA_MAY_NEED_SCROLLFRAME)
-// .. but we allow some XUL frames to be _containers_ for out-of-flow content
-// (This is the same as SCROLLABLE_XUL_FCDATA, but w/o FCDATA_SKIP_ABSPOS_PUSH)
-#define SCROLLABLE_ABSPOS_CONTAINER_XUL_FCDATA(_func) \
-  FrameConstructionData(                              \
-      _func, FCDATA_DISALLOW_OUT_OF_FLOW | FCDATA_MAY_NEED_SCROLLFRAME)
-
-#define SIMPLE_XUL_CREATE(_tag, _func) \
-  {nsGkAtoms::_tag, SIMPLE_XUL_FCDATA(_func)}
-#define SCROLLABLE_XUL_CREATE(_tag, _func) \
-  {nsGkAtoms::_tag, SCROLLABLE_XUL_FCDATA(_func)}
-
 /* static */
 const nsCSSFrameConstructor::FrameConstructionData*
 nsCSSFrameConstructor::FindXULTagData(const Element& aElement,
                                       ComputedStyle& aStyle) {
   MOZ_ASSERT(aElement.IsXULElement());
-  static constexpr FrameConstructionData kPopupData(
-      NS_NewMenuPopupFrame, FCDATA_IS_POPUP | FCDATA_SKIP_ABSPOS_PUSH);
+  static constexpr FrameConstructionData kPopupData(NS_NewMenuPopupFrame,
+                                                    FCDATA_IS_POPUP);
 
   static constexpr FrameConstructionDataByTag sXULTagData[] = {
-      SIMPLE_XUL_CREATE(image, NS_NewXULImageFrame),
-      SIMPLE_XUL_CREATE(treechildren, NS_NewTreeBodyFrame),
+      SIMPLE_TAG_CREATE(image, NS_NewXULImageFrame),
+      SIMPLE_TAG_CREATE(treechildren, NS_NewTreeBodyFrame),
       SIMPLE_TAG_CHAIN(label,
                        nsCSSFrameConstructor::FindXULLabelOrDescriptionData),
       SIMPLE_TAG_CHAIN(description,
                        nsCSSFrameConstructor::FindXULLabelOrDescriptionData),
-#ifdef XP_MACOSX
-      SIMPLE_TAG_CHAIN(menubar, nsCSSFrameConstructor::FindXULMenubarData),
-#endif /* XP_MACOSX */
-      SIMPLE_XUL_CREATE(iframe, NS_NewSubDocumentFrame),
-      SIMPLE_XUL_CREATE(editor, NS_NewSubDocumentFrame),
-      SIMPLE_XUL_CREATE(browser, NS_NewSubDocumentFrame),
-      SIMPLE_XUL_CREATE(splitter, NS_NewSplitterFrame),
-      SIMPLE_XUL_CREATE(scrollbar, NS_NewScrollbarFrame),
-      SIMPLE_XUL_CREATE(slider, NS_NewSliderFrame),
-      SIMPLE_XUL_CREATE(thumb, NS_NewSimpleXULLeafFrame),
-      SIMPLE_XUL_CREATE(scrollcorner, NS_NewSimpleXULLeafFrame),
-      SIMPLE_XUL_CREATE(resizer, NS_NewSimpleXULLeafFrame),
-      SIMPLE_XUL_CREATE(scrollbarbutton, NS_NewScrollbarButtonFrame),
+      SIMPLE_TAG_CREATE(iframe, NS_NewSubDocumentFrame),
+      SIMPLE_TAG_CREATE(editor, NS_NewSubDocumentFrame),
+      SIMPLE_TAG_CREATE(browser, NS_NewSubDocumentFrame),
+      SIMPLE_TAG_CREATE(splitter, NS_NewSplitterFrame),
+      SIMPLE_TAG_CREATE(scrollbar, NS_NewScrollbarFrame),
+      SIMPLE_TAG_CREATE(slider, NS_NewSliderFrame),
+      SIMPLE_TAG_CREATE(thumb, NS_NewSimpleXULLeafFrame),
+      SIMPLE_TAG_CREATE(scrollcorner, NS_NewSimpleXULLeafFrame),
+      SIMPLE_TAG_CREATE(resizer, NS_NewSimpleXULLeafFrame),
+      SIMPLE_TAG_CREATE(scrollbarbutton, NS_NewScrollbarButtonFrame),
       {nsGkAtoms::panel, kPopupData},
       {nsGkAtoms::menupopup, kPopupData},
       {nsGkAtoms::tooltip, kPopupData},
@@ -4155,30 +4136,10 @@ nsCSSFrameConstructor::FindXULLabelOrDescriptionData(const Element& aElement,
     return nullptr;
   }
 
-  static constexpr FrameConstructionData sMiddleCroppingData =
-      SIMPLE_XUL_FCDATA(NS_NewMiddleCroppingLabelFrame);
+  static constexpr FrameConstructionData sMiddleCroppingData(
+      NS_NewMiddleCroppingLabelFrame);
   return &sMiddleCroppingData;
 }
-
-#ifdef XP_MACOSX
-/* static */
-const nsCSSFrameConstructor::FrameConstructionData*
-nsCSSFrameConstructor::FindXULMenubarData(const Element& aElement,
-                                          ComputedStyle&) {
-  if (aElement.OwnerDoc()->IsInChromeDocShell()) {
-    BrowsingContext* bc = aElement.OwnerDoc()->GetBrowsingContext();
-    bool isRoot = bc && !bc->GetParent();
-    if (isRoot) {
-      // This is the root.  Suppress the menubar, since on Mac
-      // window menus are not attached to the window.
-      static constexpr FrameConstructionData sSuppressData = SUPPRESS_FCDATA();
-      return &sSuppressData;
-    }
-  }
-
-  return nullptr;
-}
-#endif /* XP_MACOSX */
 
 already_AddRefed<ComputedStyle>
 nsCSSFrameConstructor::BeginBuildingScrollContainerFrame(
@@ -4575,14 +4536,13 @@ void nsCSSFrameConstructor::FlushAccumulatedBlock(
 
 // Only <math> elements can be floated or positioned.  All other MathML
 // should be in-flow.
-#define SIMPLE_MATHML_CREATE(_tag, _func)             \
-  {                                                   \
-    nsGkAtoms::_tag, {                                \
-      _func, FCDATA_DISALLOW_OUT_OF_FLOW |            \
-                 FCDATA_FORCE_NULL_ABSPOS_CONTAINER | \
-                 FCDATA_WRAP_KIDS_IN_BLOCKS           \
-    }                                                 \
+#define MATHML_DATA(_func)                                                    \
+  FrameConstructionData {                                                     \
+    _func, FCDATA_DISALLOW_OUT_OF_FLOW | FCDATA_FORCE_NULL_ABSPOS_CONTAINER | \
+               FCDATA_WRAP_KIDS_IN_BLOCKS                                     \
   }
+
+#define SIMPLE_MATHML_CREATE(_tag, _func) {nsGkAtoms::_tag, MATHML_DATA(_func)}
 
 /* static */
 const nsCSSFrameConstructor::FrameConstructionData*
@@ -4612,38 +4572,57 @@ nsCSSFrameConstructor::FindMathMLData(const Element& aElement,
     return &sInlineMathData;
   }
 
-  static constexpr FrameConstructionDataByTag sMathMLData[] = {
-      SIMPLE_MATHML_CREATE(annotation_, NS_NewMathMLTokenFrame),
-      SIMPLE_MATHML_CREATE(annotation_xml_, NS_NewMathMLmrowFrame),
-      SIMPLE_MATHML_CREATE(mi_, NS_NewMathMLTokenFrame),
-      SIMPLE_MATHML_CREATE(mn_, NS_NewMathMLTokenFrame),
-      SIMPLE_MATHML_CREATE(ms_, NS_NewMathMLTokenFrame),
-      SIMPLE_MATHML_CREATE(mtext_, NS_NewMathMLTokenFrame),
-      SIMPLE_MATHML_CREATE(mo_, NS_NewMathMLmoFrame),
-      SIMPLE_MATHML_CREATE(mfrac_, NS_NewMathMLmfracFrame),
-      SIMPLE_MATHML_CREATE(msup_, NS_NewMathMLmmultiscriptsFrame),
-      SIMPLE_MATHML_CREATE(msub_, NS_NewMathMLmmultiscriptsFrame),
-      SIMPLE_MATHML_CREATE(msubsup_, NS_NewMathMLmmultiscriptsFrame),
-      SIMPLE_MATHML_CREATE(munder_, NS_NewMathMLmunderoverFrame),
-      SIMPLE_MATHML_CREATE(mover_, NS_NewMathMLmunderoverFrame),
-      SIMPLE_MATHML_CREATE(munderover_, NS_NewMathMLmunderoverFrame),
-      SIMPLE_MATHML_CREATE(mphantom_, NS_NewMathMLmrowFrame),
-      SIMPLE_MATHML_CREATE(mpadded_, NS_NewMathMLmpaddedFrame),
-      SIMPLE_MATHML_CREATE(mspace_, NS_NewMathMLmspaceFrame),
-      SIMPLE_MATHML_CREATE(none, NS_NewMathMLmrowFrame),
-      SIMPLE_MATHML_CREATE(mprescripts_, NS_NewMathMLmrowFrame),
-      SIMPLE_MATHML_CREATE(mfenced_, NS_NewMathMLmrowFrame),
-      SIMPLE_MATHML_CREATE(mmultiscripts_, NS_NewMathMLmmultiscriptsFrame),
-      SIMPLE_MATHML_CREATE(mstyle_, NS_NewMathMLmrowFrame),
-      SIMPLE_MATHML_CREATE(msqrt_, NS_NewMathMLmrootFrame),
-      SIMPLE_MATHML_CREATE(mroot_, NS_NewMathMLmrootFrame),
-      SIMPLE_MATHML_CREATE(maction_, NS_NewMathMLmrowFrame),
-      SIMPLE_MATHML_CREATE(mrow_, NS_NewMathMLmrowFrame),
-      SIMPLE_MATHML_CREATE(merror_, NS_NewMathMLmrowFrame),
-      SIMPLE_MATHML_CREATE(menclose_, NS_NewMathMLmencloseFrame),
-      SIMPLE_MATHML_CREATE(semantics_, NS_NewMathMLmrowFrame)};
+  // Special case for elements with a display value other than none
+  // specified in mathml.css that are not handled by this function.
+  // These shouldn't be rendered as an mrow.
+  if (tag == nsGkAtoms::mtable || tag == nsGkAtoms::mtr ||
+      tag == nsGkAtoms::mlabeledtr || tag == nsGkAtoms::mtd) {
+    return nullptr;
+  }
 
-  return FindDataByTag(aElement, aStyle, sMathMLData, std::size(sMathMLData));
+  static constexpr FrameConstructionDataByTag sMathMLData[] = {
+      SIMPLE_MATHML_CREATE(annotation, NS_NewMathMLTokenFrame),
+      SIMPLE_MATHML_CREATE(annotation_xml, NS_NewMathMLmrowFrame),
+      SIMPLE_MATHML_CREATE(mi, NS_NewMathMLTokenFrame),
+      SIMPLE_MATHML_CREATE(mn, NS_NewMathMLTokenFrame),
+      SIMPLE_MATHML_CREATE(ms, NS_NewMathMLTokenFrame),
+      SIMPLE_MATHML_CREATE(mtext, NS_NewMathMLTokenFrame),
+      SIMPLE_MATHML_CREATE(mo, NS_NewMathMLmoFrame),
+      SIMPLE_MATHML_CREATE(mfrac, NS_NewMathMLmfracFrame),
+      SIMPLE_MATHML_CREATE(msup, NS_NewMathMLmmultiscriptsFrame),
+      SIMPLE_MATHML_CREATE(msub, NS_NewMathMLmmultiscriptsFrame),
+      SIMPLE_MATHML_CREATE(msubsup, NS_NewMathMLmmultiscriptsFrame),
+      SIMPLE_MATHML_CREATE(munder, NS_NewMathMLmunderoverFrame),
+      SIMPLE_MATHML_CREATE(mover, NS_NewMathMLmunderoverFrame),
+      SIMPLE_MATHML_CREATE(munderover, NS_NewMathMLmunderoverFrame),
+      SIMPLE_MATHML_CREATE(mphantom, NS_NewMathMLmrowFrame),
+      SIMPLE_MATHML_CREATE(mpadded, NS_NewMathMLmpaddedFrame),
+      SIMPLE_MATHML_CREATE(mspace, NS_NewMathMLmspaceFrame),
+      SIMPLE_MATHML_CREATE(none, NS_NewMathMLmrowFrame),
+      SIMPLE_MATHML_CREATE(mprescripts, NS_NewMathMLmrowFrame),
+      SIMPLE_MATHML_CREATE(mfenced, NS_NewMathMLmrowFrame),
+      SIMPLE_MATHML_CREATE(mmultiscripts, NS_NewMathMLmmultiscriptsFrame),
+      SIMPLE_MATHML_CREATE(mstyle, NS_NewMathMLmrowFrame),
+      SIMPLE_MATHML_CREATE(msqrt, NS_NewMathMLmrootFrame),
+      SIMPLE_MATHML_CREATE(mroot, NS_NewMathMLmrootFrame),
+      SIMPLE_MATHML_CREATE(maction, NS_NewMathMLmrowFrame),
+      SIMPLE_MATHML_CREATE(mrow, NS_NewMathMLmrowFrame),
+      SIMPLE_MATHML_CREATE(merror, NS_NewMathMLmrowFrame),
+      SIMPLE_MATHML_CREATE(menclose, NS_NewMathMLmencloseFrame),
+      SIMPLE_MATHML_CREATE(semantics, NS_NewMathMLmrowFrame)};
+
+  if (const auto* data = FindDataByTag(aElement, aStyle, sMathMLData,
+                                       std::size(sMathMLData))) {
+    return data;
+  }
+  if (!StaticPrefs::mathml_unknown_mrow_enabled()) {
+    return nullptr;
+  }
+  // Unknown MathML elements render as an mrow, see:
+  // https://w3c.github.io/mathml-core/#ref-for-dfn-unknown-mathml-element-2
+  static constexpr FrameConstructionData sMrowData =
+      MATHML_DATA(NS_NewMathMLmrowFrame);
+  return &sMrowData;
 }
 
 nsContainerFrame* nsCSSFrameConstructor::ConstructFrameWithAnonymousChild(
@@ -5009,10 +4988,6 @@ void nsCSSFrameConstructor::AddFrameConstructionItems(
     ItemFlags aFlags) {
   nsContainerFrame* parentFrame = aInsertion.mParentFrame;
   if (!ShouldCreateItemsForChild(aState, aContent, parentFrame)) {
-    return;
-  }
-  if (MOZ_UNLIKELY(aParentStyle.StyleContent()->mContent.IsNone()) &&
-      StaticPrefs::layout_css_element_content_none_enabled()) {
     return;
   }
 
@@ -6617,7 +6592,7 @@ void nsCSSFrameConstructor::ContentAppended(nsIContent* aFirstNewContent,
                           frameList);
     // That moved things into line frames as needed, reparenting their
     // styles.  Nothing else needs to be done.
-  } else if (parentFrame->Style()->HasPseudoElementData()) {
+  } else if (parentFrame->Style()->IsInFirstLineSubtree()) {
     // parentFrame might be inside a ::first-line frame.  Check whether it is,
     // and if so fix up our styles.
     CheckForFirstLineInsertion(parentFrame, frameList);
@@ -6631,7 +6606,8 @@ void nsCSSFrameConstructor::ContentAppended(nsIContent* aFirstNewContent,
     NS_ASSERTION(LayoutFrameType::Table == frameType, "how did that happen?");
     nsContainerFrame* outerTable = parentFrame->GetParent();
     captionList.ApplySetParent(outerTable);
-    AppendFrames(outerTable, FrameChildListID::Caption, std::move(captionList));
+    AppendFrames(outerTable, FrameChildListID::Principal,
+                 std::move(captionList));
   }
 
   LAYOUT_PHASE_TEMP_EXIT();
@@ -6682,11 +6658,12 @@ void nsCSSFrameConstructor::ContentInserted(nsIContent* aChild,
 // pass the first node in the range to GetInsertionPrevSibling, and if
 // IsValidSibling (the only place GetInsertionPrevSibling might look at the
 // passed in node itself) needs to resolve style on the node we record this and
-// return that this range needs to be split up and inserted separately. Table
-// captions need extra attention as we need to determine where to insert them
-// in the caption list, while skipping any nodes in the range being inserted
-// (because when we treat the caption frames the other nodes have had their
-// frames constructed but not yet inserted into the frame tree).
+// return that this range needs to be split up and inserted separately.
+// Table captions require special handling, as we need to determine where to
+// insert them in the table wrapper frame's principal child list while skipping
+// any nodes in the range being inserted. This is because when we process the
+// caption frames, the other nodes have already had their frames constructed,
+// but those frames have not yet been inserted into the frame tree.
 void nsCSSFrameConstructor::ContentRangeInserted(nsIContent* aStartChild,
                                                  nsIContent* aEndChild,
                                                  InsertionKind aInsertionKind) {
@@ -7087,13 +7064,13 @@ void nsCSSFrameConstructor::ContentRangeInserted(nsIContent* aStartChild,
     // frame. Look at it and see...
     AppendFirstLineFrames(state, containingBlock->GetContent(), containingBlock,
                           frameList);
-  } else if (insertion.mParentFrame->Style()->HasPseudoElementData()) {
+  } else if (insertion.mParentFrame->Style()->IsInFirstLineSubtree()) {
     CheckForFirstLineInsertion(insertion.mParentFrame, frameList);
     CheckForFirstLineInsertion(insertion.mParentFrame, captionList);
   }
 
-  // We might have captions; put them into the caption list of the
-  // table wrapper frame.
+  // We might have captions; put them into the principal child list of the table
+  // wrapper frame.
   if (captionList.NotEmpty()) {
     NS_ASSERTION(LayoutFrameType::Table == frameType ||
                      LayoutFrameType::TableWrapper == frameType,
@@ -7134,17 +7111,19 @@ void nsCSSFrameConstructor::ContentRangeInserted(nsIContent* aStartChild,
 
     // If the parent of our current prevSibling is different from the frame
     // we'll actually use as the parent, then the calculated insertion
-    // point is now invalid (bug 341382).
-    if (captionPrevSibling && captionPrevSibling->GetParent() != outerTable) {
-      captionPrevSibling = nullptr;
+    // point is now invalid (bug 341382). Insert right after the table frame
+    // instead.
+    if (!captionPrevSibling || captionPrevSibling->GetParent() != outerTable) {
+      captionPrevSibling =
+          static_cast<nsTableWrapperFrame*>(outerTable)->InnerTableFrame();
     }
 
     captionList.ApplySetParent(outerTable);
     if (captionIsAppend) {
-      AppendFrames(outerTable, FrameChildListID::Caption,
+      AppendFrames(outerTable, FrameChildListID::Principal,
                    std::move(captionList));
     } else {
-      InsertFrames(outerTable, FrameChildListID::Caption, captionPrevSibling,
+      InsertFrames(outerTable, FrameChildListID::Principal, captionPrevSibling,
                    std::move(captionList));
     }
   }
@@ -7200,9 +7179,13 @@ static bool IsSyntheticColGroup(const nsIFrame* aFrame) {
          static_cast<const nsTableColGroupFrame*>(aFrame)->IsSynthetic();
 }
 
-static bool IsOnlyNonWhitespaceFrameInList(const nsFrameList& aFrameList,
-                                           const nsIFrame* aFrame) {
+static bool IsOnlyNonWhitespaceFrameInList(
+    const nsFrameList& aFrameList, const nsIFrame* aFrame,
+    const nsIFrame* aIgnoreFrame = nullptr) {
   for (const nsIFrame* f : aFrameList) {
+    if (f == aIgnoreFrame) {
+      continue;
+    }
     if (f == aFrame) {
       // If we have continuations, ignore them too.
       aFrame = aFrame->GetNextContinuation();
@@ -7253,7 +7236,7 @@ static bool IsOnlyMeaningfulChildOfWrapperPseudo(nsIFrame* aFrame,
     // We can't remove the table if there are any captions present (captions are
     // never anonymous themselves), because table wrapper always relies on
     // having a table frame.
-    if (!wrapper->GetChildList(FrameChildListID::Caption).IsEmpty()) {
+    if (!wrapper->PrincipalChildList().OnlyChild()) {
       return false;
     }
     // Similarly we can't remove the table if there's still a non-anonymous col
@@ -7274,14 +7257,13 @@ static bool IsOnlyMeaningfulChildOfWrapperPseudo(nsIFrame* aFrame,
   }
   if (aFrame->IsTableCaption()) {
     MOZ_ASSERT(aParent->IsTableWrapperFrame());
-    MOZ_ASSERT(aParent->PrincipalChildList().OnlyChild());
-    MOZ_ASSERT(aParent->PrincipalChildList().OnlyChild()->IsTableFrame());
-    return IsOnlyNonWhitespaceFrameInList(
-               aParent->GetChildList(FrameChildListID::Caption), aFrame) &&
+    auto* table = static_cast<nsTableWrapperFrame*>(aParent)->InnerTableFrame();
+    MOZ_ASSERT(table);
+    return IsOnlyNonWhitespaceFrameInList(aParent->PrincipalChildList(), aFrame,
+                                          /* aIgnoreFrame = */ table) &&
            // This checks for both colgroups and the principal list of the table
            // frame.
-           AllChildListsAreEffectivelyEmpty(
-               aParent->PrincipalChildList().OnlyChild());
+           AllChildListsAreEffectivelyEmpty(table);
   }
   MOZ_ASSERT(!aFrame->IsTableColGroupFrame());
   return IsOnlyNonWhitespaceFrameInList(aParent->PrincipalChildList(), aFrame);
@@ -7836,18 +7818,17 @@ nsIFrame* nsCSSFrameConstructor::CreateContinuingOuterTableFrame(
 
   newFrame->Init(aContent, aParentFrame, aFrame);
 
-  // Create a continuing inner table frame, and if there's a caption then
-  // replicate the caption
+  // Create a continuing inner table frame. Note we don't replicate the
+  // captions: a comment used to hint at that, but the code dealing with that
+  // never worked and was removed in bug 309322.
   nsFrameList newChildFrames;
 
-  nsIFrame* childFrame = aFrame->PrincipalChildList().FirstChild();
-  if (childFrame) {
+  MOZ_ASSERT(aFrame->IsTableWrapperFrame());
+  if (nsTableFrame* childFrame =
+          static_cast<nsTableWrapperFrame*>(aFrame)->InnerTableFrame()) {
     nsIFrame* continuingTableFrame =
         CreateContinuingFrame(childFrame, newFrame);
     newChildFrames.AppendFrame(nullptr, continuingTableFrame);
-
-    NS_ASSERTION(!childFrame->GetNextSibling(),
-                 "there can be only one inner table frame");
   }
 
   // Set the table wrapper's initial child list
@@ -8414,6 +8395,12 @@ static bool ShouldRecreateContainerForNativeAnonymousContentRoot(
     return false;
   }
   if (auto* el = Element::FromNode(aContent)) {
+    if (el->GetPseudoElementType() ==
+        PseudoStyleType::mozSnapshotContainingBlock) {
+      // Much like above, all abspos and on its own top layer so insertion order
+      // wouldn't really matter anyways.
+      return false;
+    }
     if (auto* classes = el->GetClasses()) {
       if (classes->Contains(nsGkAtoms::mozCustomContentContainer,
                             eCaseMatters)) {
@@ -9382,14 +9369,6 @@ inline void nsCSSFrameConstructor::ConstructFramesFromItemList(
     nsContainerFrame* aParentFrame, bool aParentIsWrapperAnonBox,
     nsFrameList& aFrameList) {
 #ifdef DEBUG
-  if (aParentFrame->StyleContent()->mContent.IsNone() &&
-      StaticPrefs::layout_css_element_content_none_enabled()) {
-    for (FCItemIterator iter(aItems); !iter.IsDone(); iter.Next()) {
-      MOZ_ASSERT(iter.item().mContent->IsInNativeAnonymousSubtree() ||
-                 iter.item().mComputedStyle->IsPseudoOrAnonBox());
-    }
-  }
-
   // The assertion condition should match the logic in
   // MaybePushFloatContainingBlock().
   MOZ_ASSERT(!(ShouldSuppressFloatingOfDescendants(aParentFrame) ||
@@ -9872,7 +9851,7 @@ void nsCSSFrameConstructor::AppendFirstLineFrames(
 
 void nsCSSFrameConstructor::CheckForFirstLineInsertion(
     nsIFrame* aParentFrame, nsFrameList& aFrameList) {
-  MOZ_ASSERT(aParentFrame->Style()->HasPseudoElementData(),
+  MOZ_ASSERT(aParentFrame->Style()->IsInFirstLineSubtree(),
              "Why were we called?");
 
   if (aFrameList.IsEmpty()) {
@@ -9889,7 +9868,7 @@ void nsCSSFrameConstructor::CheckForFirstLineInsertion(
   // tree; in particular it might be past our containing block.
   nsIFrame* ancestor = aParentFrame;
   while (ancestor) {
-    if (!ancestor->Style()->HasPseudoElementData()) {
+    if (!ancestor->Style()->IsInFirstLineSubtree()) {
       // We know we won't find a ::first-line now.
       return;
     }
@@ -9919,13 +9898,14 @@ void nsCSSFrameConstructor::CheckForFirstLineInsertion(
 
 // Determine how many characters in the text fragment apply to the
 // first letter
-static int32_t FirstLetterCount(const nsTextFragment* aFragment) {
+static int32_t FirstLetterCount(
+    const CharacterDataBuffer* aCharacterDataBuffer) {
   int32_t count = 0;
   int32_t firstLetterLength = 0;
 
-  const uint32_t n = aFragment->GetLength();
+  const uint32_t n = aCharacterDataBuffer->GetLength();
   for (uint32_t i = 0; i < n; i++) {
-    const char16_t ch = aFragment->CharAt(i);
+    const char16_t ch = aCharacterDataBuffer->CharAt(i);
     // FIXME: take content language into account when deciding whitespace.
     if (dom::IsSpaceCharacter(ch)) {
       if (firstLetterLength) {
@@ -9952,7 +9932,7 @@ static int32_t FirstLetterCount(const nsTextFragment* aFragment) {
 
 static bool NeedFirstLetterContinuation(Text* aText) {
   MOZ_ASSERT(aText, "null ptr");
-  int32_t flc = FirstLetterCount(&aText->TextFragment());
+  int32_t flc = FirstLetterCount(&aText->DataBuffer());
   int32_t tl = aText->TextDataLength();
   return flc < tl;
 }

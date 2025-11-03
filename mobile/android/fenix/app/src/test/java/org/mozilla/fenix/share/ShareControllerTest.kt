@@ -9,10 +9,13 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import androidx.navigation.NavController
+import androidx.navigation.NavDirections
+import androidx.navigation.NavOptions
 import io.mockk.Runs
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
+import io.mockk.runs
 import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.verify
@@ -42,12 +45,11 @@ import org.mozilla.fenix.R
 import org.mozilla.fenix.components.AppStore
 import org.mozilla.fenix.components.accounts.FenixFxAEntryPoint
 import org.mozilla.fenix.components.appstate.AppAction.ShareAction
-import org.mozilla.fenix.ext.nav
 import org.mozilla.fenix.helpers.FenixGleanTestRule
-import org.mozilla.fenix.helpers.FenixRobolectricTestRunner
 import org.mozilla.fenix.share.listadapters.AppShareOption
+import org.robolectric.RobolectricTestRunner
 
-@RunWith(FenixRobolectricTestRunner::class)
+@RunWith(RobolectricTestRunner::class)
 class ShareControllerTest {
     // Need a valid context to retrieve Strings for example, but we also need it to return our "metrics"
     private val context: Context = spyk(testContext)
@@ -67,7 +69,12 @@ class ShareControllerTest {
     private val sendTabUseCases = mockk<SendTabUseCases>(relaxed = true)
     private val saveToPdfUseCase = mockk<SessionUseCases.SaveToPdfUseCase>(relaxed = true)
     private val printUseCase = mockk<SessionUseCases.PrintContentUseCase>(relaxed = true)
-    private val navController = mockk<NavController>(relaxed = true)
+    private val sentFromFirefoxManager = mockk<SentFromFirefoxManager>(relaxed = true)
+    private val navController = mockk<NavController>(relaxed = true) {
+        every { navigate(any<NavDirections>(), any<NavOptions>()) } just runs
+        every { currentDestination?.id } returns R.id.shareFragment
+    }
+
     private val dismiss = mockk<(ShareController.Result) -> Unit>(relaxed = true)
     private val recentAppStorage = mockk<RecentAppsStorage>(relaxed = true)
 
@@ -79,8 +86,8 @@ class ShareControllerTest {
     private val testDispatcher = coroutinesTestRule.testDispatcher
     private val testCoroutineScope = coroutinesTestRule.scope
     private val controller = DefaultShareController(
-        context, appStore, shareSubject, shareData, sendTabUseCases, saveToPdfUseCase, printUseCase, navController,
-        recentAppStorage, testCoroutineScope, testDispatcher, FenixFxAEntryPoint.ShareMenu, dismiss,
+        context, appStore, shareSubject, shareData, sendTabUseCases, saveToPdfUseCase, printUseCase, sentFromFirefoxManager,
+        navController, recentAppStorage, testCoroutineScope, testDispatcher, FenixFxAEntryPoint.ShareMenu, dismiss,
     )
 
     @Test
@@ -104,11 +111,12 @@ class ShareControllerTest {
         val activityContext: Context = mockk<Activity>()
         val testController = DefaultShareController(
             activityContext, appStore, shareSubject, shareData, mockk(), mockk(),
-            mockk(), mockk(), recentAppStorage, testCoroutineScope, testDispatcher,
+            mockk(), sentFromFirefoxManager, mockk(), recentAppStorage, testCoroutineScope, testDispatcher,
             FenixFxAEntryPoint.ShareMenu, dismiss,
         )
         every { activityContext.startActivity(capture(shareIntent)) } just Runs
         every { recentAppStorage.updateRecentApp(appShareOption.activityName) } just Runs
+        every { sentFromFirefoxManager.maybeAppendShareText(any(), any()) } returns textToShare
 
         testController.handleShareToApp(appShareOption)
         advanceUntilIdle()
@@ -149,7 +157,7 @@ class ShareControllerTest {
         val activityContext: Context = mockk<Activity>()
         val testController = DefaultShareController(
             activityContext, appStore, shareSubject, shareData, mockk(), mockk(),
-            mockk(), mockk(), recentAppStorage, testCoroutineScope, testDispatcher,
+            mockk(), sentFromFirefoxManager, mockk(), recentAppStorage, testCoroutineScope, testDispatcher,
             FenixFxAEntryPoint.ShareMenu, dismiss,
         )
 
@@ -176,7 +184,7 @@ class ShareControllerTest {
         val activityContext: Context = mockk<Activity>()
         val testController = DefaultShareController(
             activityContext, appStore, shareSubject, shareData, mockk(), mockk(),
-            mockk(), mockk(), recentAppStorage, testCoroutineScope, testDispatcher,
+            mockk(), sentFromFirefoxManager, mockk(), recentAppStorage, testCoroutineScope, testDispatcher,
             FenixFxAEntryPoint.ShareMenu, dismiss,
         )
 
@@ -208,6 +216,7 @@ class ShareControllerTest {
             sendTabUseCases = mockk(),
             saveToPdfUseCase = mockk(),
             printUseCase = mockk(),
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = mockk(),
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,
@@ -245,6 +254,7 @@ class ShareControllerTest {
             sendTabUseCases = mockk(),
             saveToPdfUseCase = mockk(),
             printUseCase = mockk(),
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = mockk(),
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,
@@ -274,6 +284,7 @@ class ShareControllerTest {
             sendTabUseCases = mockk(),
             saveToPdfUseCase = saveToPdfUseCase,
             printUseCase = mockk(),
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = mockk(),
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,
@@ -299,6 +310,7 @@ class ShareControllerTest {
             sendTabUseCases = mockk(),
             saveToPdfUseCase = mockk(),
             printUseCase = printUseCase,
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = mockk(),
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,
@@ -330,6 +342,7 @@ class ShareControllerTest {
             sendTabUseCases = mockk(),
             saveToPdfUseCase = mockk(),
             printUseCase = mockk(),
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = mockk(),
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,
@@ -351,6 +364,7 @@ class ShareControllerTest {
             sendTabUseCases = mockk(),
             saveToPdfUseCase = mockk(),
             printUseCase = mockk(),
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = mockk(),
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,
@@ -376,6 +390,7 @@ class ShareControllerTest {
             sendTabUseCases = mockk(),
             saveToPdfUseCase = mockk(),
             printUseCase = mockk(),
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = mockk(),
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,
@@ -401,6 +416,7 @@ class ShareControllerTest {
             sendTabUseCases = mockk(),
             saveToPdfUseCase = mockk(),
             printUseCase = mockk(),
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = mockk(),
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,
@@ -426,6 +442,7 @@ class ShareControllerTest {
             sendTabUseCases = mockk(),
             saveToPdfUseCase = mockk(),
             printUseCase = mockk(),
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = mockk(),
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,
@@ -523,11 +540,11 @@ class ShareControllerTest {
         assertNull(SyncAccount.signInToSendTab.testGetValue()!!.single().extra)
 
         verifyOrder {
-            navController.nav(
-                R.id.shareFragment,
+            navController.navigate(
                 ShareFragmentDirections.actionGlobalTurnOnSync(
                     entrypoint = FenixFxAEntryPoint.ShareMenu,
                 ),
+                null,
             )
             dismiss(ShareController.Result.DISMISSED)
         }
@@ -538,11 +555,11 @@ class ShareControllerTest {
         controller.handleReauth()
 
         verifyOrder {
-            navController.nav(
-                R.id.shareFragment,
+            navController.navigate(
                 ShareFragmentDirections.actionGlobalAccountProblemFragment(
                     entrypoint = FenixFxAEntryPoint.ShareMenu,
                 ),
+                null,
             )
             dismiss(ShareController.Result.DISMISSED)
         }
@@ -588,6 +605,7 @@ class ShareControllerTest {
             sendTabUseCases = sendTabUseCases,
             saveToPdfUseCase = mockk(),
             printUseCase = mockk(),
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = navController,
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,
@@ -614,6 +632,7 @@ class ShareControllerTest {
             sendTabUseCases = sendTabUseCases,
             saveToPdfUseCase = mockk(),
             printUseCase = mockk(),
+            sentFromFirefoxManager = sentFromFirefoxManager,
             navController = navController,
             recentAppsStorage = recentAppStorage,
             viewLifecycleScope = testCoroutineScope,

@@ -6,135 +6,134 @@
 
 #include "nsDOMWindowUtils.h"
 
+#include <algorithm>
+
+#include "CubebDeviceEnumerator.h"
 #include "LayoutConstants.h"
 #include "MobileViewportManager.h"
-#include "mozilla/layers/CompositorBridgeChild.h"
-#include "nsPresContext.h"
-#include "nsCaret.h"
-#include "nsContentList.h"
-#include "nsError.h"
-#include "nsQueryContentEventResult.h"
-#include "nsGlobalWindowOuter.h"
-#include "nsFocusManager.h"
-#include "nsFrameManager.h"
-#include "nsRefreshDriver.h"
-#include "nsStyleUtil.h"
-#include "mozilla/Base64.h"
-#include "mozilla/dom/Animation.h"
-#include "mozilla/dom/BindingDeclarations.h"
-#include "mozilla/dom/BlobBinding.h"
-#include "mozilla/dom/DocumentInlines.h"
-#include "mozilla/dom/DocumentTimeline.h"
-#include "mozilla/dom/DOMCollectedFramesBinding.h"
-#include "mozilla/dom/Event.h"
-#include "mozilla/dom/Touch.h"
-#include "mozilla/dom/UserActivation.h"
-#include "mozilla/EventStateManager.h"
-#include "mozilla/ScrollContainerFrame.h"
-#include "mozilla/ServoStyleSet.h"
-#include "mozilla/SharedStyleSheetCache.h"
-#include "mozilla/dom/SharedScriptCache.h"
-#include "mozilla/StaticPrefs_test.h"
-#include "mozilla/InputTaskManager.h"
-#include "nsIObjectLoadingContent.h"
-#include "nsIFrame.h"
-#include "mozilla/layers/APZCCallbackHelper.h"
-#include "mozilla/layers/PCompositorBridgeTypes.h"
-#include "mozilla/layers/TouchActionHelper.h"
-#include "mozilla/media/MediaUtils.h"
-#include "nsQueryObject.h"
-#include "CubebDeviceEnumerator.h"
-
-#include "nsContentUtils.h"
-
-#include "nsIWidget.h"
-#include "nsCharsetSource.h"
-#include "nsJSEnvironment.h"
-#include "nsJSUtils.h"
-#include "js/experimental/PCCountProfiling.h"  // JS::{Start,Stop}PCCountProfiling, JS::PurgePCCounts, JS::GetPCCountScript{Count,Summary,Contents}
 #include "js/Object.h"                         // JS::GetClass
-
+#include "js/experimental/PCCountProfiling.h"  // JS::{Start,Stop}PCCountProfiling, JS::PurgePCCounts, JS::GetPCCountScript{Count,Summary,Contents}
+#include "mozilla/Base64.h"
 #include "mozilla/ChaosMode.h"
 #include "mozilla/CheckedInt.h"
+#include "mozilla/EventStateManager.h"
+#include "mozilla/InputTaskManager.h"
+#include "mozilla/Logging.h"
 #include "mozilla/MiscEvents.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/PresShellInlines.h"
+#include "mozilla/ScrollContainerFrame.h"
+#include "mozilla/ServoStyleSet.h"
 #include "mozilla/Span.h"
 #include "mozilla/StaticPrefs_layout.h"
-#include "mozilla/TextEvents.h"
-#include "mozilla/TextEventDispatcher.h"
-#include "mozilla/TouchEvents.h"
-
-#include "nsViewManager.h"
-
-#include "nsLayoutUtils.h"
-#include "nsComputedDOMStyle.h"
-#include "nsCSSProps.h"
-#include "nsIDocShell.h"
+#include "mozilla/StaticPrefs_test.h"
 #include "mozilla/StyleAnimationValue.h"
+#include "mozilla/TextEventDispatcher.h"
+#include "mozilla/TextEvents.h"
+#include "mozilla/TouchEvents.h"
+#include "mozilla/css/Loader.h"
+#include "mozilla/dom/Animation.h"
+#include "mozilla/dom/BindingDeclarations.h"
+#include "mozilla/dom/BlobBinding.h"
+#include "mozilla/dom/DOMCollectedFramesBinding.h"
+#include "mozilla/dom/DOMRect.h"
+#include "mozilla/dom/DocumentInlines.h"
+#include "mozilla/dom/DocumentTimeline.h"
+#include "mozilla/dom/Event.h"
 #include "mozilla/dom/File.h"
 #include "mozilla/dom/FileBinding.h"
-#include "mozilla/dom/DOMRect.h"
-#include <algorithm>
+#include "mozilla/dom/FunctionBinding.h"
+#include "mozilla/dom/Touch.h"
+#include "mozilla/dom/UserActivation.h"
+#include "mozilla/layers/APZCCallbackHelper.h"
+#include "mozilla/layers/CompositorBridgeChild.h"
+#include "mozilla/layers/PCompositorBridgeTypes.h"
+#include "mozilla/layers/TouchActionHelper.h"
+#include "mozilla/media/MediaUtils.h"
+#include "nsCSSProps.h"
+#include "nsCaret.h"
+#include "nsCharsetSource.h"
+#include "nsComputedDOMStyle.h"
+#include "nsContentList.h"
+#include "nsContentUtils.h"
+#include "nsError.h"
+#include "nsFocusManager.h"
+#include "nsFrameManager.h"
+#include "nsGlobalWindowOuter.h"
+#include "nsIDocShell.h"
+#include "nsIFrame.h"
+#include "nsIObjectLoadingContent.h"
+#include "nsIWidget.h"
+#include "nsJSEnvironment.h"
+#include "nsJSUtils.h"
+#include "nsLayoutUtils.h"
+#include "nsPresContext.h"
+#include "nsQueryContentEventResult.h"
+#include "nsQueryObject.h"
+#include "nsRefreshDriver.h"
+#include "nsStyleUtil.h"
+#include "nsViewManager.h"
 
 #if defined(MOZ_WIDGET_GTK)
 #  include <gdk/gdk.h>
 #  if defined(MOZ_X11)
 #    include <gdk/gdkx.h>
+
 #    include "X11UndefineNone.h"
 #  endif
 #endif
 
 #include "mozilla/dom/AudioDeviceInfo.h"
-#include "mozilla/dom/Element.h"
 #include "mozilla/dom/BrowserChild.h"
+#include "mozilla/dom/ContentChild.h"
+#include "mozilla/dom/Element.h"
 #include "mozilla/dom/IDBFactoryBinding.h"
 #include "mozilla/dom/IndexedDatabaseManager.h"
 #include "mozilla/dom/PermissionMessageUtils.h"
 #include "mozilla/dom/Text.h"
 #include "mozilla/dom/quota/PersistenceType.h"
 #include "mozilla/dom/quota/PrincipalUtils.h"
-#include "mozilla/dom/ContentChild.h"
 #include "mozilla/layers/FrameUniformityData.h"
+#include "nsIFormControl.h"
 #include "nsPrintfCString.h"
 #include "nsViewportInfo.h"
-#include "nsIFormControl.h"
 // #include "nsWidgetsCID.h"
-#include "nsDisplayList.h"
-#include "nsROCSSPrimitiveValue.h"
-#include "nsIBaseWindow.h"
-#include "nsIDocShellTreeOwner.h"
-#include "nsIInterfaceRequestorUtils.h"
-#include "mozilla/Preferences.h"
-#include "nsContentPermissionHelper.h"
-#include "nsCSSPseudoElements.h"  // for PseudoStyleType
-#include "nsNetUtil.h"
-#include "HTMLImageElement.h"
 #include "HTMLCanvasElement.h"
-#include "mozilla/css/ImageLoader.h"
-#include "mozilla/layers/IAPZCTreeManager.h"  // for layers::ZoomToRectBehavior
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/Promise.h"
-#include "mozilla/RDDProcessManager.h"
-#include "mozilla/ServoBindings.h"
-#include "mozilla/StyleSheetInlines.h"
-#include "mozilla/gfx/gfxVars.h"
-#include "mozilla/gfx/GPUProcessManager.h"
-#include "mozilla/dom/TimeoutManager.h"
+#include "HTMLImageElement.h"
+#include "mozilla/AnimatedPropertyID.h"
+#include "mozilla/CycleCollectedJSContext.h"
+#include "mozilla/DisplayPortUtils.h"
+#include "mozilla/IMEContentObserver.h"
+#include "mozilla/IMEStateManager.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/PreloadedStyleSheet.h"
 #include "mozilla/ProfilerLabels.h"
 #include "mozilla/ProfilerMarkers.h"
+#include "mozilla/RDDProcessManager.h"
+#include "mozilla/ResultExtensions.h"
+#include "mozilla/ServoBindings.h"
+#include "mozilla/StyleSheetInlines.h"
+#include "mozilla/ViewportUtils.h"
+#include "mozilla/WheelHandlingHelper.h"
+#include "mozilla/css/ImageLoader.h"
+#include "mozilla/dom/BrowsingContextGroup.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/Promise.h"
+#include "mozilla/dom/TimeoutManager.h"
+#include "mozilla/gfx/GPUProcessManager.h"
+#include "mozilla/gfx/gfxVars.h"
+#include "mozilla/layers/IAPZCTreeManager.h"  // for layers::ZoomToRectBehavior
 #include "mozilla/layers/WebRenderBridgeChild.h"
 #include "mozilla/layers/WebRenderLayerManager.h"
-#include "mozilla/DisplayPortUtils.h"
-#include "mozilla/ResultExtensions.h"
-#include "mozilla/ViewportUtils.h"
-#include "mozilla/dom/BrowsingContextGroup.h"
-#include "mozilla/IMEStateManager.h"
-#include "mozilla/IMEContentObserver.h"
-#include "mozilla/WheelHandlingHelper.h"
-#include "mozilla/AnimatedPropertyID.h"
+#include "nsCSSPseudoElements.h"  // for PseudoStyleType
+#include "nsContentPermissionHelper.h"
+#include "nsDisplayList.h"
+#include "nsIBaseWindow.h"
+#include "nsIDocShellTreeOwner.h"
+#include "nsIInterfaceRequestorUtils.h"
+#include "nsNetUtil.h"
+#include "nsROCSSPrimitiveValue.h"
 
 #ifdef XP_WIN
 #  include <direct.h>
@@ -152,6 +151,10 @@ using namespace mozilla::ipc;
 using namespace mozilla::layers;
 using namespace mozilla::widget;
 using namespace mozilla::gfx;
+
+static LazyLogModule sApzZoomToFocusedInputLog("apz.zoomtofocusedinput");
+#define APZZTFI_LOG(...) \
+  MOZ_LOG(sApzZoomToFocusedInputLog, LogLevel::Debug, (__VA_ARGS__))
 
 class gfxContext;
 
@@ -294,13 +297,14 @@ CompositorBridgeChild* nsDOMWindowUtils::GetCompositorBridge() {
 
 nsresult nsDOMWindowUtils::GetWidgetOpaqueRegion(
     nsTArray<RefPtr<DOMRect>>& aRects) {
+  const nsPresContext* pc = GetPresContext();
   nsIWidget* widget = GetWidget();
-  if (!widget) {
+  if (!widget || !pc) {
     return NS_ERROR_FAILURE;
   }
   auto AddRect = [&](const LayoutDeviceIntRect& aRect) {
     RefPtr rect = new DOMRect(mWindow);
-    CSSRect cssRect = aRect / widget->GetDefaultScale();
+    CSSRect cssRect = aRect / pc->CSSToDevPixelScale();
     rect->SetRect(cssRect.x, cssRect.y, cssRect.width, cssRect.height);
     aRects.AppendElement(std::move(rect));
   };
@@ -418,12 +422,8 @@ nsDOMWindowUtils::GetDocumentMetadata(const nsAString& aName,
 
 NS_IMETHODIMP
 nsDOMWindowUtils::UpdateLayerTree() {
+  FlushLayoutWithoutThrottledAnimations();
   if (RefPtr<PresShell> presShell = GetPresShell()) {
-    // Don't flush throttled animations since it might fire MozAfterPaint event
-    // (in WebRender it constantly does), thus the reftest harness can't take
-    // any snapshot until the throttled animations finished.
-    presShell->FlushPendingNotifications(
-        ChangesToFlush(FlushType::Layout, false /* flush animations */));
     RefPtr<nsViewManager> vm = presShell->GetViewManager();
     if (nsView* view = vm->GetRootView()) {
       nsAutoScriptBlocker scriptBlocker;
@@ -711,62 +711,6 @@ nsDOMWindowUtils::GetPresShellId(uint32_t* aPresShellId) {
 }
 
 NS_IMETHODIMP
-nsDOMWindowUtils::SendMouseEvent(
-    const nsAString& aType, float aX, float aY, int32_t aButton,
-    int32_t aClickCount, int32_t aModifiers, bool aIgnoreRootScrollFrame,
-    float aPressure, unsigned short aInputSourceArg,
-    bool aIsDOMEventSynthesized, bool aIsWidgetEventSynthesized,
-    int32_t aButtons, uint32_t aIdentifier, uint8_t aOptionalArgCount,
-    bool* aPreventDefault) {
-  return SendMouseEventCommon(
-      aType, aX, aY, aButton, aClickCount, aModifiers, aIgnoreRootScrollFrame,
-      aPressure, aInputSourceArg,
-      aOptionalArgCount >= 7 ? aIdentifier : DEFAULT_MOUSE_POINTER_ID, false,
-      aPreventDefault, aOptionalArgCount >= 4 ? aIsDOMEventSynthesized : true,
-      aOptionalArgCount >= 5 ? aIsWidgetEventSynthesized : false,
-      aOptionalArgCount >= 6 ? aButtons : MOUSE_BUTTONS_NOT_SPECIFIED);
-}
-
-NS_IMETHODIMP
-nsDOMWindowUtils::SendMouseEventToWindow(
-    const nsAString& aType, float aX, float aY, int32_t aButton,
-    int32_t aClickCount, int32_t aModifiers, bool aIgnoreRootScrollFrame,
-    float aPressure, unsigned short aInputSourceArg,
-    bool aIsDOMEventSynthesized, bool aIsWidgetEventSynthesized,
-    int32_t aButtons, uint32_t aIdentifier, uint8_t aOptionalArgCount) {
-  AUTO_PROFILER_LABEL("nsDOMWindowUtils::SendMouseEventToWindow", OTHER);
-
-  return SendMouseEventCommon(
-      aType, aX, aY, aButton, aClickCount, aModifiers, aIgnoreRootScrollFrame,
-      aPressure, aInputSourceArg,
-      aOptionalArgCount >= 7 ? aIdentifier : DEFAULT_MOUSE_POINTER_ID, true,
-      nullptr, aOptionalArgCount >= 4 ? aIsDOMEventSynthesized : true,
-      aOptionalArgCount >= 5 ? aIsWidgetEventSynthesized : false,
-      aOptionalArgCount >= 6 ? aButtons : MOUSE_BUTTONS_NOT_SPECIFIED);
-}
-
-NS_IMETHODIMP
-nsDOMWindowUtils::SendMouseEventCommon(
-    const nsAString& aType, float aX, float aY, int32_t aButton,
-    int32_t aClickCount, int32_t aModifiers, bool aIgnoreRootScrollFrame,
-    float aPressure, unsigned short aInputSourceArg, uint32_t aPointerId,
-    bool aToWindow, bool* aPreventDefault, bool aIsDOMEventSynthesized,
-    bool aIsWidgetEventSynthesized, int32_t aButtons) {
-  RefPtr<PresShell> presShell = GetPresShell();
-  PreventDefaultResult preventDefaultResult;
-  nsresult rv = nsContentUtils::SendMouseEvent(
-      presShell, aType, aX, aY, aButton, aButtons, aClickCount, aModifiers,
-      aIgnoreRootScrollFrame, aPressure, aInputSourceArg, aPointerId, aToWindow,
-      &preventDefaultResult, aIsDOMEventSynthesized, aIsWidgetEventSynthesized);
-
-  if (aPreventDefault) {
-    *aPreventDefault = preventDefaultResult != PreventDefaultResult::No;
-  }
-
-  return rv;
-}
-
-NS_IMETHODIMP
 nsDOMWindowUtils::IsCORSSafelistedRequestHeader(const nsACString& aName,
                                                 const nsACString& aValue,
                                                 bool* aRetVal) {
@@ -780,13 +724,25 @@ nsDOMWindowUtils::SendWheelEvent(float aX, float aY, double aDeltaX,
                                  double aDeltaY, double aDeltaZ,
                                  uint32_t aDeltaMode, int32_t aModifiers,
                                  int32_t aLineOrPageDeltaX,
-                                 int32_t aLineOrPageDeltaY, uint32_t aOptions) {
+                                 int32_t aLineOrPageDeltaY, uint32_t aOptions,
+                                 nsISynthesizedEventCallback* aCallback) {
+  if (XRE_IsContentProcess() && aCallback &&
+      ((aOptions & WHEEL_EVENT_ASYNC_ENABLED) ||
+       StaticPrefs::test_events_async_enabled())) {
+    NS_WARNING(
+        "nsDOMWindowUtils::SendWheelEvent() does not support being called in "
+        "the content process with both a callback and async enabled");
+    return NS_ERROR_FAILURE;
+  }
+
   // get the widget to send the event to
   nsPoint offset;
   nsCOMPtr<nsIWidget> widget = GetWidget(&offset);
   if (!widget) {
     return NS_ERROR_NULL_POINTER;
   }
+
+  mozilla::widget::AutoSynthesizedEventCallbackNotifier notifier(aCallback);
 
   WidgetWheelEvent wheelEvent(true, eWheel, widget);
   wheelEvent.mModifiers = nsContentUtils::GetWidgetModifiers(aModifiers);
@@ -801,6 +757,7 @@ nsDOMWindowUtils::SendWheelEvent(float aX, float aY, double aDeltaX,
       (aOptions & WHEEL_EVENT_CUSTOMIZED_BY_USER_PREFS) != 0;
   wheelEvent.mLineOrPageDeltaX = aLineOrPageDeltaX;
   wheelEvent.mLineOrPageDeltaY = aLineOrPageDeltaY;
+  wheelEvent.mCallbackId = notifier.SaveCallback();
 
   nsPresContext* presContext = GetPresContext();
   NS_ENSURE_TRUE(presContext, NS_ERROR_FAILURE);
@@ -808,12 +765,21 @@ nsDOMWindowUtils::SendWheelEvent(float aX, float aY, double aDeltaX,
   wheelEvent.mRefPoint =
       nsContentUtils::ToWidgetPoint(CSSPoint(aX, aY), offset, presContext);
 
-  if (StaticPrefs::test_events_async_enabled()) {
+  if ((aOptions & WHEEL_EVENT_ASYNC_ENABLED) ||
+      StaticPrefs::test_events_async_enabled()) {
     widget->DispatchInputEvent(&wheelEvent);
   } else {
     nsEventStatus status = nsEventStatus_eIgnore;
     nsresult rv = widget->DispatchEvent(&wheelEvent, status);
     NS_ENSURE_SUCCESS(rv, rv);
+  }
+
+  // The callback ID may be cleared when the event also needs to be dispatched
+  // to a content process. In such cases, the callback will be notified after
+  // the event has been dispatched in the target content process.
+  if (wheelEvent.mCallbackId.isSome()) {
+    mozilla::widget::AutoSynthesizedEventCallbackNotifier::NotifySavedCallback(
+        wheelEvent.mCallbackId.ref());
   }
 
   if (widget->AsyncPanZoomEnabled()) {
@@ -873,12 +839,11 @@ nsDOMWindowUtils::SendTouchEvent(
     const nsTArray<float>& aRotationAngles, const nsTArray<float>& aForces,
     const nsTArray<int32_t>& aTiltXs, const nsTArray<int32_t>& aTiltYs,
     const nsTArray<int32_t>& aTwists, int32_t aModifiers,
-    bool aIgnoreRootScrollFrame, bool* aPreventDefault) {
-  return SendTouchEventCommon(aType, aIdentifiers, aXs, aYs, aRxs, aRys,
-                              aRotationAngles, aForces, aTiltXs, aTiltYs,
-                              aTwists, aModifiers, aIgnoreRootScrollFrame,
-                              /* aIsPen */ false,
-                              /* aToWindow */ false, aPreventDefault);
+    AsyncEnabledOption aAsyncEnabled, bool* aPreventDefault) {
+  return SendTouchEventCommon(
+      aType, aIdentifiers, aXs, aYs, aRxs, aRys, aRotationAngles, aForces,
+      aTiltXs, aTiltYs, aTwists, aModifiers, /* aIsPen */ false,
+      /* aToWindow */ false, aAsyncEnabled, aPreventDefault);
 }
 
 NS_IMETHODIMP
@@ -886,14 +851,12 @@ nsDOMWindowUtils::SendTouchEventAsPen(
     const nsAString& aType, uint32_t aIdentifier, int32_t aX, int32_t aY,
     uint32_t aRx, uint32_t aRy, float aRotationAngle, float aForce,
     int32_t aTiltX, int32_t aTiltY, int32_t aTwist, int32_t aModifier,
-    bool aIgnoreRootScrollFrame, bool* aPreventDefault) {
+    AsyncEnabledOption aAsyncEnabled, bool* aPreventDefault) {
   return SendTouchEventCommon(
       aType, nsTArray{aIdentifier}, nsTArray{aX}, nsTArray{aY}, nsTArray{aRx},
       nsTArray{aRy}, nsTArray{aRotationAngle}, nsTArray{aForce},
       nsTArray{aTiltX}, nsTArray{aTiltY}, nsTArray{aTwist}, aModifier,
-      aIgnoreRootScrollFrame,
-      /* aIsPen */ true,
-      /* aToWindow */ false, aPreventDefault);
+      /* aIsPen */ true, /* aToWindow */ false, aAsyncEnabled, aPreventDefault);
 }
 
 NS_IMETHODIMP
@@ -904,12 +867,12 @@ nsDOMWindowUtils::SendTouchEventToWindow(
     const nsTArray<float>& aRotationAngles, const nsTArray<float>& aForces,
     const nsTArray<int32_t>& aTiltXs, const nsTArray<int32_t>& aTiltYs,
     const nsTArray<int32_t>& aTwists, int32_t aModifiers,
-    bool aIgnoreRootScrollFrame, bool* aPreventDefault) {
-  return SendTouchEventCommon(aType, aIdentifiers, aXs, aYs, aRxs, aRys,
-                              aRotationAngles, aForces, aTiltXs, aTiltYs,
-                              aTwists, aModifiers, aIgnoreRootScrollFrame,
-                              /* aIsPen */ false,
-                              /* aToWindow */ true, aPreventDefault);
+    bool* aPreventDefault) {
+  return SendTouchEventCommon(
+      aType, aIdentifiers, aXs, aYs, aRxs, aRys, aRotationAngles, aForces,
+      aTiltXs, aTiltYs, aTwists, aModifiers, /* aIsPen */ false,
+      /* aToWindow */ true, AsyncEnabledOption::ASYNC_DISABLED,
+      aPreventDefault);
 }
 
 nsresult nsDOMWindowUtils::SendTouchEventCommon(
@@ -918,9 +881,8 @@ nsresult nsDOMWindowUtils::SendTouchEventCommon(
     const nsTArray<uint32_t>& aRxs, const nsTArray<uint32_t>& aRys,
     const nsTArray<float>& aRotationAngles, const nsTArray<float>& aForces,
     const nsTArray<int32_t>& aTiltXs, const nsTArray<int32_t>& aTiltYs,
-    const nsTArray<int32_t>& aTwists, int32_t aModifiers,
-    bool aIgnoreRootScrollFrame, bool aIsPen, bool aToWindow,
-    bool* aPreventDefault) {
+    const nsTArray<int32_t>& aTwists, int32_t aModifiers, bool aIsPen,
+    bool aToWindow, AsyncEnabledOption aAsyncEnabled, bool* aPreventDefault) {
   // get the widget to send the event to
   nsPoint offset;
   nsCOMPtr<nsIWidget> widget = GetWidget(&offset);
@@ -982,7 +944,8 @@ nsresult nsDOMWindowUtils::SendTouchEventCommon(
     return presShell->HandleEvent(view->GetFrame(), &event, false, &status);
   }
 
-  if (StaticPrefs::test_events_async_enabled()) {
+  if (aAsyncEnabled == AsyncEnabledOption::ASYNC_ENABLED ||
+      StaticPrefs::test_events_async_enabled()) {
     status = widget->DispatchInputEvent(&event).mContentStatus;
   } else {
     nsresult rv = widget->DispatchEvent(&event, status);
@@ -1087,18 +1050,20 @@ nsDOMWindowUtils::SendNativeKeyEvent(int32_t aNativeKeyboardLayout,
                                      uint32_t aModifiers,
                                      const nsAString& aCharacters,
                                      const nsAString& aUnmodifiedCharacters,
-                                     nsIObserver* aObserver) {
+                                     nsISynthesizedEventCallback* aCallback) {
   // get the widget to send the event to
   nsCOMPtr<nsIWidget> widget = GetWidget();
-  if (!widget) return NS_ERROR_FAILURE;
+  if (!widget) {
+    return NS_ERROR_FAILURE;
+  }
 
   NS_DispatchToMainThread(NativeInputRunnable::Create(
       NewRunnableMethod<int32_t, int32_t, uint32_t, nsString, nsString,
-                        nsIObserver*>(
+                        nsISynthesizedEventCallback*>(
           "nsIWidget::SynthesizeNativeKeyEvent", widget,
           &nsIWidget::SynthesizeNativeKeyEvent, aNativeKeyboardLayout,
           aNativeKeyCode, static_cast<uint32_t>(GetWidgetModifiers(aModifiers)),
-          aCharacters, aUnmodifiedCharacters, aObserver)));
+          aCharacters, aUnmodifiedCharacters, aCallback)));
   return NS_OK;
 }
 
@@ -1107,7 +1072,7 @@ nsDOMWindowUtils::SendNativeMouseEvent(int32_t aScreenX, int32_t aScreenY,
                                        uint32_t aNativeMessage, int16_t aButton,
                                        uint32_t aModifierFlags,
                                        Element* aElementOnWidget,
-                                       nsIObserver* aObserver) {
+                                       nsISynthesizedEventCallback* aCallback) {
   // get the widget to send the event to
   nsCOMPtr<nsIWidget> widget = GetWidgetForElement(aElementOnWidget);
   if (!widget) {
@@ -1137,12 +1102,13 @@ nsDOMWindowUtils::SendNativeMouseEvent(int32_t aScreenX, int32_t aScreenY,
 
   NS_DispatchToMainThread(NativeInputRunnable::Create(
       NewRunnableMethod<LayoutDeviceIntPoint, nsIWidget::NativeMouseMessage,
-                        MouseButton, nsIWidget::Modifiers, nsIObserver*>(
+                        MouseButton, nsIWidget::Modifiers,
+                        nsISynthesizedEventCallback*>(
           "nsIWidget::SynthesizeNativeMouseEvent", widget,
           &nsIWidget::SynthesizeNativeMouseEvent,
           LayoutDeviceIntPoint(aScreenX, aScreenY), message,
           static_cast<MouseButton>(aButton), GetWidgetModifiers(aModifierFlags),
-          aObserver)));
+          aCallback)));
   return NS_OK;
 }
 
@@ -1150,7 +1116,8 @@ NS_IMETHODIMP
 nsDOMWindowUtils::SendNativeMouseScrollEvent(
     int32_t aScreenX, int32_t aScreenY, uint32_t aNativeMessage, double aDeltaX,
     double aDeltaY, double aDeltaZ, uint32_t aModifierFlags,
-    uint32_t aAdditionalFlags, Element* aElement, nsIObserver* aObserver) {
+    uint32_t aAdditionalFlags, Element* aElement,
+    nsISynthesizedEventCallback* aCallback) {
   // get the widget to send the event to
   nsCOMPtr<nsIWidget> widget = GetWidgetForElement(aElement);
   if (!widget) {
@@ -1159,11 +1126,12 @@ nsDOMWindowUtils::SendNativeMouseScrollEvent(
 
   NS_DispatchToMainThread(NativeInputRunnable::Create(
       NewRunnableMethod<mozilla::LayoutDeviceIntPoint, uint32_t, double, double,
-                        double, uint32_t, uint32_t, nsIObserver*>(
+                        double, uint32_t, uint32_t,
+                        nsISynthesizedEventCallback*>(
           "nsIWidget::SynthesizeNativeMouseScrollEvent", widget,
           &nsIWidget::SynthesizeNativeMouseScrollEvent,
           LayoutDeviceIntPoint(aScreenX, aScreenY), aNativeMessage, aDeltaX,
-          aDeltaY, aDeltaZ, aModifierFlags, aAdditionalFlags, aObserver)));
+          aDeltaY, aDeltaZ, aModifierFlags, aAdditionalFlags, aCallback)));
   return NS_OK;
 }
 
@@ -1172,7 +1140,7 @@ nsDOMWindowUtils::SendNativeTouchPoint(uint32_t aPointerId,
                                        uint32_t aTouchState, int32_t aScreenX,
                                        int32_t aScreenY, double aPressure,
                                        uint32_t aOrientation,
-                                       nsIObserver* aObserver,
+                                       nsISynthesizedEventCallback* aCallback,
                                        Element* aElement) {
   // FYI: This was designed for automated tests, but currently, this is used by
   //      DevTools to emulate touch events from mouse events in the responsive
@@ -1189,12 +1157,13 @@ nsDOMWindowUtils::SendNativeTouchPoint(uint32_t aPointerId,
 
   NS_DispatchToMainThread(NativeInputRunnable::Create(
       NewRunnableMethod<uint32_t, nsIWidget::TouchPointerState,
-                        LayoutDeviceIntPoint, double, uint32_t, nsIObserver*>(
+                        LayoutDeviceIntPoint, double, uint32_t,
+                        nsISynthesizedEventCallback*>(
           "nsIWidget::SynthesizeNativeTouchPoint", widget,
           &nsIWidget::SynthesizeNativeTouchPoint, aPointerId,
           (nsIWidget::TouchPointerState)aTouchState,
           LayoutDeviceIntPoint(aScreenX, aScreenY), aPressure, aOrientation,
-          aObserver)));
+          aCallback)));
   return NS_OK;
 }
 
@@ -1218,17 +1187,19 @@ nsDOMWindowUtils::SendNativeTouchpadPinch(uint32_t aEventPhase, float aScale,
 
 NS_IMETHODIMP
 nsDOMWindowUtils::SendNativeTouchTap(int32_t aScreenX, int32_t aScreenY,
-                                     bool aLongTap, nsIObserver* aObserver) {
+                                     bool aLongTap,
+                                     nsISynthesizedEventCallback* aCallback) {
   nsCOMPtr<nsIWidget> widget = GetWidget();
   if (!widget) {
     return NS_ERROR_FAILURE;
   }
 
   NS_DispatchToMainThread(NativeInputRunnable::Create(
-      NewRunnableMethod<LayoutDeviceIntPoint, bool, nsIObserver*>(
+      NewRunnableMethod<LayoutDeviceIntPoint, bool,
+                        nsISynthesizedEventCallback*>(
           "nsIWidget::SynthesizeNativeTouchTap", widget,
           &nsIWidget::SynthesizeNativeTouchTap,
-          LayoutDeviceIntPoint(aScreenX, aScreenY), aLongTap, aObserver)));
+          LayoutDeviceIntPoint(aScreenX, aScreenY), aLongTap, aCallback)));
   return NS_OK;
 }
 
@@ -1238,7 +1209,7 @@ nsDOMWindowUtils::SendNativePenInput(uint32_t aPointerId,
                                      int32_t aScreenY, double aPressure,
                                      uint32_t aRotation, int32_t aTiltX,
                                      int32_t aTiltY, int32_t aButton,
-                                     nsIObserver* aObserver,
+                                     nsISynthesizedEventCallback* aCallback,
                                      Element* aElement) {
   nsCOMPtr<nsIWidget> widget = GetWidgetForElement(aElement);
   if (!widget) {
@@ -1253,12 +1224,12 @@ nsDOMWindowUtils::SendNativePenInput(uint32_t aPointerId,
   NS_DispatchToMainThread(NativeInputRunnable::Create(
       NewRunnableMethod<uint32_t, nsIWidget::TouchPointerState,
                         LayoutDeviceIntPoint, double, uint32_t, int32_t,
-                        int32_t, int32_t, nsIObserver*>(
+                        int32_t, int32_t, nsISynthesizedEventCallback*>(
           "nsIWidget::SynthesizeNativePenInput", widget,
           &nsIWidget::SynthesizeNativePenInput, aPointerId,
           (nsIWidget::TouchPointerState)aPointerState,
           LayoutDeviceIntPoint(aScreenX, aScreenY), aPressure, aRotation,
-          aTiltX, aTiltY, aButton, aObserver)));
+          aTiltX, aTiltY, aButton, aCallback)));
   return NS_OK;
 }
 
@@ -1281,10 +1252,10 @@ nsDOMWindowUtils::SendNativeTouchpadDoubleTap(int32_t aScreenX,
 }
 
 NS_IMETHODIMP
-nsDOMWindowUtils::SendNativeTouchpadPan(uint32_t aEventPhase, int32_t aScreenX,
-                                        int32_t aScreenY, double aDeltaX,
-                                        double aDeltaY, int32_t aModifierFlags,
-                                        nsIObserver* aObserver) {
+nsDOMWindowUtils::SendNativeTouchpadPan(
+    uint32_t aEventPhase, int32_t aScreenX, int32_t aScreenY, double aDeltaX,
+    double aDeltaY, int32_t aModifierFlags,
+    nsISynthesizedEventCallback* aCallback) {
   nsCOMPtr<nsIWidget> widget = GetWidget();
   if (!widget) {
     return NS_ERROR_FAILURE;
@@ -1293,12 +1264,12 @@ nsDOMWindowUtils::SendNativeTouchpadPan(uint32_t aEventPhase, int32_t aScreenX,
   MOZ_ASSERT(aModifierFlags >= 0);
   NS_DispatchToMainThread(NativeInputRunnable::Create(
       NewRunnableMethod<nsIWidget::TouchpadGesturePhase, LayoutDeviceIntPoint,
-                        double, double, uint32_t, nsIObserver*>(
+                        double, double, uint32_t, nsISynthesizedEventCallback*>(
           "nsIWidget::SynthesizeNativeTouchpadPan", widget,
           &nsIWidget::SynthesizeNativeTouchpadPan,
           (nsIWidget::TouchpadGesturePhase)aEventPhase,
           LayoutDeviceIntPoint(aScreenX, aScreenY), aDeltaX, aDeltaY,
-          aModifierFlags, aObserver)));
+          aModifierFlags, aCallback)));
   return NS_OK;
 }
 
@@ -1312,18 +1283,6 @@ nsDOMWindowUtils::SuppressAnimation(bool aSuppress) {
 }
 
 NS_IMETHODIMP
-nsDOMWindowUtils::ClearSharedStyleSheetCache() {
-  SharedStyleSheetCache::Clear();
-  return NS_OK;
-}
-
-NS_IMETHODIMP
-nsDOMWindowUtils::ClearSharedScriptCache() {
-  SharedScriptCache::Clear();
-  return NS_OK;
-}
-
-NS_IMETHODIMP
 nsDOMWindowUtils::GetParsedStyleSheets(uint32_t* aSheets) {
   RefPtr<Document> doc = GetDocument();
   if (!doc) {
@@ -1331,20 +1290,6 @@ nsDOMWindowUtils::GetParsedStyleSheets(uint32_t* aSheets) {
   }
 
   *aSheets = doc->CSSLoader()->ParsedSheetCount();
-  return NS_OK;
-}
-
-NS_IMETHODIMP
-nsDOMWindowUtils::ClearNativeTouchSequence(nsIObserver* aObserver) {
-  nsCOMPtr<nsIWidget> widget = GetWidget();
-  if (!widget) {
-    return NS_ERROR_FAILURE;
-  }
-
-  NS_DispatchToMainThread(
-      NativeInputRunnable::Create(NewRunnableMethod<nsIObserver*>(
-          "nsIWidget::ClearNativeTouchSequence", widget,
-          &nsIWidget::ClearNativeTouchSequence, aObserver)));
   return NS_OK;
 }
 
@@ -1389,9 +1334,10 @@ nsIWidget* nsDOMWindowUtils::GetWidget(nsPoint* aOffset) {
   return nullptr;
 }
 
-nsIWidget* nsDOMWindowUtils::GetWidgetForElement(Element* aElement) {
+nsIWidget* nsDOMWindowUtils::GetWidgetForElement(Element* aElement,
+                                                 nsPoint* aOffset) {
   if (!aElement) {
-    return GetWidget();
+    return GetWidget(aOffset);
   }
   if (Document* doc = aElement->GetUncomposedDoc()) {
     if (PresShell* presShell = doc->GetPresShell()) {
@@ -1400,7 +1346,12 @@ nsIWidget* nsDOMWindowUtils::GetWidgetForElement(Element* aElement) {
         frame = presShell->GetRootFrame();
       }
       if (frame) {
-        return frame->GetNearestWidget();
+        nsPoint offset;
+        nsIWidget* widget = frame->GetNearestWidget(offset);
+        if (aOffset) {
+          *aOffset = offset;
+        }
+        return widget;
       }
     }
   }
@@ -2172,12 +2123,11 @@ nsDOMWindowUtils::NeedsFlush(int32_t aFlushType, bool* aResult) {
 
 NS_IMETHODIMP
 nsDOMWindowUtils::FlushLayoutWithoutThrottledAnimations() {
-  nsCOMPtr<Document> doc = GetDocument();
-  if (doc) {
+  if (nsCOMPtr<Document> doc = GetDocument()) {
     doc->FlushPendingNotifications(
-        ChangesToFlush(FlushType::Layout, false /* flush animations */));
+        ChangesToFlush(FlushType::Layout, /* aFlushAnimations = */ false,
+                       /* aUpdateRelevancy = */ true));
   }
-
   return NS_OK;
 }
 
@@ -2295,7 +2245,7 @@ nsDOMWindowUtils::GetCanvasBackgroundColor(nsAString& aColor) {
   }
   nscolor color = NS_RGB(255, 255, 255);
   if (PresShell* presShell = GetPresShell()) {
-    color = presShell->ComputeCanvasBackground().mViewportColor;
+    color = presShell->ComputeCanvasBackground().mViewport.mColor;
   }
   nsStyleUtil::GetSerializedColorValue(color, aColor);
   return NS_OK;
@@ -3112,7 +3062,7 @@ static nsTArray<ScrollContainerFrame*> CollectScrollableAncestors(
   nsTArray<ScrollContainerFrame*> result;
   nsIFrame* frame = aStart;
   while (frame) {
-    frame = nsLayoutUtils::GetCrossDocParentFrame(frame);
+    frame = DisplayPortUtils::OneStepInAsyncScrollableAncestorChain(frame);
     if (!frame) {
       break;
     }
@@ -3127,46 +3077,56 @@ static nsTArray<ScrollContainerFrame*> CollectScrollableAncestors(
   return result;
 }
 
-static std::pair<nsIContent*, CSSRect> GetCaretContentAndBounds(
+struct CaretInfo {
+  /* the text content including the caret */
+  nsIContent* textContent;
+  /* the text frame bounds relative to the root scroll contaner frame */
+  CSSRect textFrameBoundsRelativeToRootScroller;
+  /* the caret rect relative to the text frame */
+  Maybe<nsRect> caretRectRelativeToTextFrame;
+};
+
+static CaretInfo GetCaretContentAndBounds(
     const ScrollContainerFrame* aRootScrollContainerFrame, Element* aElement) {
   nsIContent* content = aElement;
   CSSRect bounds;
 
   if (!aRootScrollContainerFrame) {
-    return {content, bounds};
+    return CaretInfo{content, bounds, Nothing()};
   }
 
-  if (aElement->IsHTMLElement(nsGkAtoms::input)) {
-    bounds = nsLayoutUtils::GetBoundingContentRect(aElement,
-                                                   aRootScrollContainerFrame);
-  } else {
-    // When focused elment is content editable or <textarea> element,
-    // focused element will have multi-line content.
-    nsIFrame* frame = aElement->GetPrimaryFrame();
-    if (frame) {
-      RefPtr<nsCaret> caret = frame->PresShell()->GetCaret();
-      if (caret && caret->IsVisible()) {
-        nsRect rect;
-        if (nsIFrame* frame = caret->GetGeometry(&rect)) {
-          bounds = nsLayoutUtils::GetBoundingFrameRect(
-              frame, aRootScrollContainerFrame);
-          content = frame->GetContent();
-        }
+  Maybe<nsRect> caretRect;
+  // When focused elment is content editable or <textarea> element,
+  // focused element will have multi-line content.
+  nsIFrame* frame = aElement->GetPrimaryFrame();
+  if (frame) {
+    RefPtr<nsCaret> caret = frame->PresShell()->GetCaret();
+    if (caret && caret->IsVisible()) {
+      nsRect rect;
+      if (nsIFrame* frame = caret->GetGeometry(&rect)) {
+        // This |frame| is a text frame and the returned rectangle represents
+        // the caret position relative to the text frame, so we need to pass the
+        // rectangle to ScrollFrameIntoView along with the text frame.
+        bounds = nsLayoutUtils::GetBoundingFrameRect(frame,
+                                                     aRootScrollContainerFrame);
+        content = frame->GetContent();
+        caretRect = Some(rect);
       }
     }
-    if (bounds.IsEmpty()) {
-      // Fallback if no caret frame.
-      bounds = nsLayoutUtils::GetBoundingContentRect(aElement,
-                                                     aRootScrollContainerFrame);
-    }
+  }
+  if (bounds.IsEmpty()) {
+    // Fallback if no caret frame.
+    bounds = nsLayoutUtils::GetBoundingContentRect(aElement,
+                                                   aRootScrollContainerFrame);
   }
 
-  return {content, bounds};
+  return CaretInfo{content, bounds, caretRect};
 }
 
 NS_IMETHODIMP
 nsDOMWindowUtils::ZoomToFocusedInput() {
   if (!Preferences::GetBool("apz.zoom-to-focused-input.enabled")) {
+    APZZTFI_LOG("disabled by pref");
     return NS_OK;
   }
 
@@ -3185,6 +3145,7 @@ nsDOMWindowUtils::ZoomToFocusedInput() {
 
   const RefPtr<Element> element = nsFocusManager::GetFocusedElementStatic();
   if (!element) {
+    APZZTFI_LOG("no focused element");
     return NS_OK;
   }
 
@@ -3196,19 +3157,24 @@ nsDOMWindowUtils::ZoomToFocusedInput() {
 
   ScrollContainerFrame* rootScrollContainerFrame =
       presShell->GetRootScrollContainerFrame();
-  auto [targetContent, bounds] =
-      GetCaretContentAndBounds(rootScrollContainerFrame, element);
+  auto caretInfo = GetCaretContentAndBounds(rootScrollContainerFrame, element);
+  APZZTFI_LOG("calculated rect %s (caret rect %s)",
+              ToString(caretInfo.textFrameBoundsRelativeToRootScroller).c_str(),
+              ToString(caretInfo.caretRectRelativeToTextFrame).c_str());
 
   // Hold a strong reference of the target content.
-  RefPtr<nsIContent> refContent = targetContent;
+  RefPtr<nsIContent> refContent = caretInfo.textContent;
   // The content may be inside a scrollable subframe inside a non-scrollable
   // root content document. In this scenario, we want to ensure that the
   // main-thread side knows to scroll the content into view before we get
   // the bounding content rect and ask APZ to zoom in to the target content.
-  presShell->ScrollContentIntoView(
-      refContent, ScrollAxis(WhereToScroll::Center, WhenToScroll::IfNotVisible),
-      ScrollAxis(WhereToScroll::Center, WhenToScroll::IfNotVisible),
-      ScrollFlags::ScrollOverflowHidden);
+  if (nsIFrame* frame = refContent->GetPrimaryFrame()) {
+    presShell->ScrollFrameIntoView(
+        frame, caretInfo.caretRectRelativeToTextFrame,
+        ScrollAxis(WhereToScroll::Center, WhenToScroll::IfNotVisible),
+        ScrollAxis(WhereToScroll::Center, WhenToScroll::IfNotVisible),
+        ScrollFlags::ScrollOverflowHidden);
+  }
 
   RefPtr<Document> document = presShell->GetDocument();
   if (!document) {
@@ -3236,12 +3202,12 @@ nsDOMWindowUtils::ZoomToFocusedInput() {
     flags |= layers::ONLY_ZOOM_TO_DEFAULT_SCALE;
   }
 
-  if (bounds.IsEmpty()) {
+  if (caretInfo.textFrameBoundsRelativeToRootScroller.IsEmpty()) {
     // Do not zoom on empty bounds. Bail out.
     return NS_OK;
   }
 
-  bounds -=
+  caretInfo.textFrameBoundsRelativeToRootScroller -=
       CSSPoint::FromAppUnits(rootScrollContainerFrame->GetScrollPosition());
 
   bool waitForRefresh = false;
@@ -3252,14 +3218,19 @@ nsDOMWindowUtils::ZoomToFocusedInput() {
       break;
     }
   }
+  APZZTFI_LOG("zooming to rect %s with flags %d, waitForRefresh=%d",
+              ToString(caretInfo.textFrameBoundsRelativeToRootScroller).c_str(),
+              flags, waitForRefresh);
   if (waitForRefresh) {
     waitForRefresh = false;
     if (nsPresContext* presContext = presShell->GetPresContext()) {
       waitForRefresh = true;
       presContext->RegisterManagedPostRefreshObserver(
           new ManagedPostRefreshObserver(
-              presContext, [widget = RefPtr<nsIWidget>(widget), presShellId,
-                            viewId, bounds = bounds, flags](bool aWasCanceled) {
+              presContext,
+              [widget = RefPtr<nsIWidget>(widget), presShellId, viewId,
+               bounds = caretInfo.textFrameBoundsRelativeToRootScroller,
+               flags](bool aWasCanceled) {
                 if (!aWasCanceled) {
                   widget->ZoomToRect(presShellId, viewId, bounds, flags);
                 }
@@ -3268,7 +3239,8 @@ nsDOMWindowUtils::ZoomToFocusedInput() {
     }
   }
   if (!waitForRefresh) {
-    widget->ZoomToRect(presShellId, viewId, bounds, flags);
+    widget->ZoomToRect(presShellId, viewId,
+                       caretInfo.textFrameBoundsRelativeToRootScroller, flags);
   }
 
   return NS_OK;
@@ -3687,7 +3659,7 @@ static void PrepareForFullscreenChange(nsIDocShell* aDocShell,
     // Since we are suppressing the resize reflow which would originally
     // be triggered by view manager, we need to ensure that the refresh
     // driver actually schedules a flush, otherwise it may get stuck.
-    rd->ScheduleViewManagerFlush();
+    rd->SchedulePaint();
   }
   if (!aSize.IsEmpty()) {
     nsCOMPtr<nsIDocumentViewer> viewer;
@@ -3817,9 +3789,8 @@ nsDOMWindowUtils::SelectAtPoint(float aX, float aY, uint32_t aSelectBehavior,
   nsPoint relPoint = nsLayoutUtils::GetEventCoordinatesRelativeTo(
       widget, pt, RelativeTo{targetFrame});
 
-  const RefPtr<nsPresContext> pinnedPresContext{GetPresContext()};
-  nsresult rv = targetFrame->SelectByTypeAtPoint(
-      pinnedPresContext, relPoint, amount, amount, nsIFrame::SELECT_ACCUMULATE);
+  nsresult rv = targetFrame->SelectByTypeAtPoint(relPoint, amount, amount,
+                                                 nsIFrame::SELECT_ACCUMULATE);
   *_retval = !NS_FAILED(rv);
   return NS_OK;
 }
@@ -3874,14 +3845,7 @@ nsDOMWindowUtils::AddSheet(nsIPreloadedStyleSheet* aSheet,
   NS_ENSURE_TRUE(doc, NS_ERROR_FAILURE);
 
   StyleSheet* sheet = nullptr;
-  auto* preloadedSheet = static_cast<PreloadedStyleSheet*>(aSheet);
-  nsresult rv = preloadedSheet->GetSheet(&sheet);
-  NS_ENSURE_SUCCESS(rv, rv);
-  NS_ENSURE_TRUE(sheet, NS_ERROR_FAILURE);
-
-  if (sheet->GetAssociatedDocumentOrShadowRoot()) {
-    return NS_ERROR_INVALID_ARG;
-  }
+  MOZ_TRY_VAR(sheet, static_cast<PreloadedStyleSheet*>(aSheet)->GetSheet());
 
   Document::additionalSheetType type = convertSheetType(aSheetType);
   return doc->AddAdditionalStyleSheet(type, sheet);
@@ -3960,7 +3924,7 @@ nsDOMWindowUtils::GetIsParentWindowMainWidgetVisible(bool* aIsVisible) {
     docShell->GetTreeOwner(getter_AddRefs(parentTreeOwner));
     nsCOMPtr<nsIBaseWindow> parentWindow(do_GetInterface(parentTreeOwner));
     if (parentWindow) {
-      parentWindow->GetMainWidget(getter_AddRefs(parentWidget));
+      parentWidget = parentWindow->GetMainWidget();
     }
   }
   if (!parentWidget) {
@@ -4165,8 +4129,9 @@ nsDOMWindowUtils::IsKeyboardEventUserActivity(Event* aEvent, bool* aResult) {
 
 NS_IMETHODIMP
 nsDOMWindowUtils::GetContentAPZTestData(
-    JSContext* aContext, JS::MutableHandle<JS::Value> aOutContentTestData) {
-  if (nsIWidget* widget = GetWidget()) {
+    Element* aElement, JSContext* aContext,
+    JS::MutableHandle<JS::Value> aOutContentTestData) {
+  if (nsIWidget* widget = GetWidgetForElement(aElement)) {
     WindowRenderer* renderer = widget->GetWindowRenderer();
     if (!renderer) {
       return NS_OK;
@@ -4183,8 +4148,9 @@ nsDOMWindowUtils::GetContentAPZTestData(
 
 NS_IMETHODIMP
 nsDOMWindowUtils::GetCompositorAPZTestData(
-    JSContext* aContext, JS::MutableHandle<JS::Value> aOutCompositorTestData) {
-  if (nsIWidget* widget = GetWidget()) {
+    Element* aElement, JSContext* aContext,
+    JS::MutableHandle<JS::Value> aOutCompositorTestData) {
+  if (nsIWidget* widget = GetWidgetForElement(aElement)) {
     WindowRenderer* renderer = widget->GetWindowRenderer();
     if (!renderer) {
       return NS_OK;
@@ -4223,9 +4189,7 @@ nsDOMWindowUtils::SetCustomTitlebar(bool aCustomTitlebar) {
   if (nsCOMPtr<nsPIDOMWindowOuter> window = do_QueryReferent(mWindow)) {
     if (nsCOMPtr<nsIBaseWindow> baseWindow =
             do_QueryInterface(window->GetDocShell())) {
-      nsCOMPtr<nsIWidget> widget;
-      baseWindow->GetMainWidget(getter_AddRefs(widget));
-      if (widget) {
+      if (nsCOMPtr<nsIWidget> widget = baseWindow->GetMainWidget()) {
         widget->SetCustomTitlebar(aCustomTitlebar);
       }
     }
@@ -4239,9 +4203,7 @@ nsDOMWindowUtils::SetResizeMargin(int32_t aResizeMargin) {
   if (nsCOMPtr<nsPIDOMWindowOuter> window = do_QueryReferent(mWindow)) {
     if (nsCOMPtr<nsIBaseWindow> baseWindow =
             do_QueryInterface(window->GetDocShell())) {
-      nsCOMPtr<nsIWidget> widget;
-      baseWindow->GetMainWidget(getter_AddRefs(widget));
-      if (widget) {
+      if (nsCOMPtr<nsIWidget> widget = baseWindow->GetMainWidget()) {
         CSSToLayoutDeviceScale scaleFactor = widget->GetDefaultScale();
         widget->SetResizeMargin(
             (CSSCoord(float(aResizeMargin)) * scaleFactor).Rounded());
@@ -4823,16 +4785,12 @@ nsDOMWindowUtils::IsCoepCredentialless(bool* aResult) {
 }
 
 NS_IMETHODIMP
-nsDOMWindowUtils::GetLayersId(uint64_t* aOutLayersId) {
-  nsIWidget* widget = GetWidget();
+nsDOMWindowUtils::GetLayersId(Element* aElement, uint64_t* aOutLayersId) {
+  nsIWidget* widget = GetWidgetForElement(aElement);
   if (!widget) {
     return NS_ERROR_FAILURE;
   }
-  BrowserChild* child = widget->GetOwningBrowserChild();
-  if (!child) {
-    return NS_ERROR_FAILURE;
-  }
-  *aOutLayersId = (uint64_t)child->GetLayersId();
+  *aOutLayersId = (uint64_t)widget->GetLayersId();
   return NS_OK;
 }
 
@@ -4872,8 +4830,7 @@ nsDOMWindowUtils::GetEffectivelyThrottlesFrameRequests(bool* aResult) {
   if (!doc) {
     return NS_ERROR_FAILURE;
   }
-  *aResult = !doc->ShouldFireFrameRequestCallbacks() ||
-             doc->ShouldThrottleFrameRequests();
+  *aResult = doc->IsRenderingSuppressed() || doc->ShouldThrottleFrameRequests();
   return NS_OK;
 }
 
@@ -4967,5 +4924,43 @@ NS_IMETHODIMP
 nsDOMWindowUtils::GetDragSession(nsIDragSession** aSession) {
   RefPtr<nsIDragSession> session = nsContentUtils::GetDragSession(GetWidget());
   session.forget(aSession);
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsDOMWindowUtils::SendMozMouseHitTestEvent(float aX, float aY,
+                                           Element* aElement) {
+  RefPtr<PresShell> presShell = GetPresShell();
+  nsPoint offset;
+  RefPtr<nsIWidget> widget = GetWidgetForElement(aElement, &offset);
+  LayoutDeviceIntPoint refPoint = nsContentUtils::ToWidgetPoint(
+      CSSPoint(aX, aY), offset, presShell->GetPresContext());
+
+  SynthesizeMouseEventOptions options;
+  options.mIgnoreRootScrollFrame = true;
+  options.mIsDOMEventSynthesized = true;
+  options.mIsWidgetEventSynthesized = true;
+  options.mIsAsyncEnabled = false;
+
+  auto result = nsContentUtils::SynthesizeMouseEvent(
+      presShell, widget, u"MozMouseHittest"_ns, refPoint,
+      SynthesizeMouseEventData{}, options,
+      Optional<OwningNonNull<VoidFunction>>{});
+  return result.isOk() ? NS_OK : result.unwrapErr();
+}
+
+NS_IMETHODIMP
+nsDOMWindowUtils::GetMicroTaskLevel(uint32_t* aLevel) {
+  CycleCollectedJSContext* ccjs = CycleCollectedJSContext::Get();
+  NS_ENSURE_STATE(ccjs);
+  *aLevel = ccjs->MicroTaskLevel();
+  return NS_OK;
+}
+
+NS_IMETHODIMP
+nsDOMWindowUtils::SetMicroTaskLevel(uint32_t aLevel) {
+  CycleCollectedJSContext* ccjs = CycleCollectedJSContext::Get();
+  NS_ENSURE_STATE(ccjs);
+  ccjs->SetMicroTaskLevel(aLevel);
   return NS_OK;
 }

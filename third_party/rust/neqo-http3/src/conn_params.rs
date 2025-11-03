@@ -6,7 +6,7 @@
 
 use std::cmp::min;
 
-use neqo_qpack::QpackSettings;
+use neqo_qpack as qpack;
 use neqo_transport::ConnectionParameters;
 
 const QPACK_MAX_TABLE_SIZE_DEFAULT: u64 = 65536;
@@ -19,7 +19,7 @@ const HTTP3_DATAGRAM_DEFAULT: bool = false;
 #[derive(Debug, Clone)]
 pub struct Http3Parameters {
     conn_params: ConnectionParameters,
-    qpack_settings: QpackSettings,
+    qpack_settings: qpack::Settings,
     max_concurrent_push_streams: u64,
     webtransport: bool,
     http3_datagram: bool,
@@ -29,7 +29,7 @@ impl Default for Http3Parameters {
     fn default() -> Self {
         Self {
             conn_params: ConnectionParameters::default(),
-            qpack_settings: QpackSettings {
+            qpack_settings: qpack::Settings {
                 max_table_size_encoder: QPACK_MAX_TABLE_SIZE_DEFAULT,
                 max_table_size_decoder: QPACK_MAX_TABLE_SIZE_DEFAULT,
                 max_blocked_streams: QPACK_MAX_BLOCKED_STREAMS_DEFAULT,
@@ -64,11 +64,6 @@ impl Http3Parameters {
         self
     }
 
-    #[must_use]
-    pub const fn get_max_table_size_encoder(&self) -> u64 {
-        self.qpack_settings.max_table_size_encoder
-    }
-
     /// # Panics
     ///
     /// The table size must be smaller than 1 << 30 by the spec.
@@ -97,7 +92,7 @@ impl Http3Parameters {
     }
 
     #[must_use]
-    pub const fn get_qpack_settings(&self) -> &QpackSettings {
+    pub const fn get_qpack_settings(&self) -> &qpack::Settings {
         &self.qpack_settings
     }
 
@@ -123,6 +118,7 @@ impl Http3Parameters {
         self.webtransport
     }
 
+    // TODO: Not used in neqo, but Gecko calls it. Needs a test to call it.
     #[must_use]
     pub const fn http3_datagram(mut self, http3_datagram: bool) -> Self {
         self.http3_datagram = http3_datagram;

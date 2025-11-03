@@ -11,17 +11,27 @@ from datetime import datetime, timedelta
 
 import requests
 from redo import retry
+from taskgraph import create
 from taskgraph.target_tasks import register_target_task
-from taskgraph.util.taskcluster import find_task_id, parse_time
+from taskgraph.util.attributes import attrmatch
+from taskgraph.util.parameterization import resolve_timestamps
+from taskgraph.util.taskcluster import (
+    find_task_id,
+    get_artifact,
+    get_task_definition,
+    parse_time,
+)
+from taskgraph.util.yaml import load_yaml
 
-from gecko_taskgraph import GECKO, try_option_syntax
+from gecko_taskgraph import GECKO, TEST_CONFIGS
 from gecko_taskgraph.util.attributes import (
+    is_try,
     match_run_on_hg_branches,
     match_run_on_projects,
 )
 from gecko_taskgraph.util.hg import find_hg_revision_push_info, get_hg_commit_message
 from gecko_taskgraph.util.platforms import platform_family
-from gecko_taskgraph.util.taskcluster import find_task
+from gecko_taskgraph.util.taskcluster import find_task, insert_index
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +48,7 @@ UNCOMMON_TRY_TASK_LABELS = [
     r"android-geckoview-docs",
     r"android-hw",
     # Windows tasks
-    r"windows11-64-2009-hw-ref",
+    r"windows11-64-24h2-hw-ref",
     r"windows10-aarch64-qr",
     # Linux tasks
     r"linux-",  # hide all linux32 tasks by default - bug 1599197
@@ -149,6 +159,7 @@ def filter_release_tasks(task, parameters):
     if platform in (
         "linux",
         "linux64",
+        "linux64-aarch64",
         "macosx64",
         "win32",
         "win64",
@@ -336,77 +347,11 @@ def _try_task_config(full_task_graph, parameters, graph_config):
     return list(selected_tasks - missing)
 
 
-def _try_option_syntax(full_task_graph, parameters, graph_config):
-    """Generate a list of target tasks based on try syntax in
-    parameters['message'] and, for context, the full task graph."""
-    options = try_option_syntax.TryOptionSyntax(
-        parameters, full_task_graph, graph_config
-    )
-    target_tasks_labels = [
-        t.label
-        for t in full_task_graph.tasks.values()
-        if options.task_matches(t)
-        and filter_by_uncommon_try_tasks(t.label)
-        and filter_unsupported_artifact_builds(t, parameters)
-    ]
-
-    attributes = {
-        k: getattr(options, k)
-        for k in [
-            "no_retry",
-            "tag",
-        ]
-    }
-
-    for l in target_tasks_labels:
-        task = full_task_graph[l]
-        if "unittest_suite" in task.attributes:
-            task.attributes["task_duplicates"] = options.trigger_tests
-
-    for l in target_tasks_labels:
-        task = full_task_graph[l]
-        # If the developer wants test jobs to be rebuilt N times we add that value here
-        if options.trigger_tests > 1 and "unittest_suite" in task.attributes:
-            task.attributes["task_duplicates"] = options.trigger_tests
-
-        # If the developer wants test talos jobs to be rebuilt N times we add that value here
-        if (
-            options.talos_trigger_tests > 1
-            and task.attributes.get("unittest_suite") == "talos"
-        ):
-            task.attributes["task_duplicates"] = options.talos_trigger_tests
-
-        # If the developer wants test raptor jobs to be rebuilt N times we add that value here
-        if (
-            options.raptor_trigger_tests
-            and options.raptor_trigger_tests > 1
-            and task.attributes.get("unittest_suite") == "raptor"
-        ):
-            task.attributes["task_duplicates"] = options.raptor_trigger_tests
-
-        task.attributes.update(attributes)
-
-    # Add notifications here as well
-    if options.notifications:
-        for task in full_task_graph:
-            owner = parameters.get("owner")
-            routes = task.task.setdefault("routes", [])
-            if options.notifications == "all":
-                routes.append(f"notify.email.{owner}.on-any")
-            elif options.notifications == "failure":
-                routes.append(f"notify.email.{owner}.on-failed")
-                routes.append(f"notify.email.{owner}.on-exception")
-
-    return target_tasks_labels
-
-
 @register_target_task("try_tasks")
 def target_tasks_try(full_task_graph, parameters, graph_config):
     try_mode = parameters["try_mode"]
     if try_mode == "try_task_config":
         return _try_task_config(full_task_graph, parameters, graph_config)
-    if try_mode == "try_option_syntax":
-        return _try_option_syntax(full_task_graph, parameters, graph_config)
     # With no try mode, we schedule nothing, allowing the user to add tasks
     # later via treeherder.
     return []
@@ -535,8 +480,8 @@ def target_tasks_mozilla_release(full_task_graph, parameters, graph_config):
     ]
 
 
-@register_target_task("mozilla_esr128_tasks")
-def target_tasks_mozilla_esr128(full_task_graph, parameters, graph_config):
+@register_target_task("mozilla_esr140_tasks")
+def target_tasks_mozilla_esr140(full_task_graph, parameters, graph_config):
     """Select the set of tasks required for a promotable beta or release build
     of desktop, without android CI. The candidates build process involves a pipeline
     of builds and signing, but does not include beetmover or balrog jobs."""
@@ -729,8 +674,7 @@ def target_tasks_custom_car_perf_testing(full_task_graph, parameters, graph_conf
             return False
 
         try_name = attributes.get("raptor_try_name")
-
-        if "network-bench" in try_name:
+        if "network-bench" in try_name and "linux" not in platform:
             return False
 
         # Desktop and Android selection for CaR
@@ -742,6 +686,9 @@ def target_tasks_custom_car_perf_testing(full_task_graph, parameters, graph_conf
                 # Bug 1928416
                 # For ARM coverage, this will only run on M2 machines at the moment.
                 if "jetstream2" in try_name:
+                    # Bug 1963732 - Disable js2 on 1500 mac for custom-car due to near perma
+                    if "m-car" in try_name and "1500" in platform:
+                        return False
                     return True
                 return True
         elif accept_raptor_android_build(platform):
@@ -752,8 +699,20 @@ def target_tasks_custom_car_perf_testing(full_task_graph, parameters, graph_conf
                     return False
                 if "jetstream2" in try_name:
                     return True
-                # Bug 1898514: avoid tp6m or non-essential tp6 jobs in cron
+                if "jetstream3" in try_name:
+                    return True
+                # Bug 1898514 - Avoid tp6m or non-essential tp6 jobs in cron on non-a55 platform
+                # Bug 1961831 - Disable pageload tests temporarily during provider switch
                 if "tp6m" in try_name:
+                    return False
+                # Bug 1945165 - Disable ebay-kleinanzeigen on cstm-car-m because of permafail
+                if (
+                    "ebay-kleinanzeigen" in try_name
+                    and "ebay-kleinanzeigen-search" not in try_name
+                ):
+                    return False
+                # Bug 1960921 Disable ebay-kleinanzeigen-search-nofis on custom-car
+                if "ebay-kleinanzeigen-search-nofis" in try_name:
                     return False
                 return True
         return False
@@ -795,6 +754,9 @@ def target_tasks_general_perf_testing(full_task_graph, parameters, graph_config)
                 # Disabled chrome responsiveness tests temporarily in bug 1898351
                 # due to frequent failures
                 return False
+            # Bug 1961145 - Disable bing-search for test-windows11-64-24h2-shippable
+            if "windows11" in platform and "bing-search" in try_name:
+                return False
             if "browsertime" in try_name:
                 if "chrome" in try_name:
                     if "tp6" in try_name and "essential" not in try_name:
@@ -811,6 +773,8 @@ def target_tasks_general_perf_testing(full_task_graph, parameters, graph_config)
                     if "speedometer" in try_name:
                         return True
                 if "safari" and "benchmark" in try_name:
+                    if "jetstream2" in try_name and "safari" in try_name:
+                        return False
                     return True
         # Android selection
         elif accept_raptor_android_build(platform):
@@ -818,7 +782,15 @@ def target_tasks_general_perf_testing(full_task_graph, parameters, graph_config)
                 return False
             if "chrome-m" in try_name and "-nofis" not in try_name:
                 return False
-            if "chrome-m" in try_name and "essential" in try_name:
+            # Bug 1929960 - Enable all chrome-m tp6m tests on a55 only
+            if "chrome-m" in try_name and "tp6m" in try_name and "hw-a55" in platform:
+                # Bug 1954923 - Disable ebay-kleinanzeigen
+                if (
+                    "ebay-kleinanzeigen" in try_name
+                    and "search" not in try_name
+                    and "nofis" in try_name
+                ):
+                    return False
                 return True
             if "chrome-m" in try_name and (
                 ("ebay" in try_name and "live" not in try_name)
@@ -847,6 +819,8 @@ def target_tasks_general_perf_testing(full_task_graph, parameters, graph_config)
                 if "m-car" in try_name:
                     return False
                 if "jetstream2" in try_name:
+                    return True
+                if "jetstream3" in try_name:
                     return True
                 if "fenix" in try_name:
                     return False
@@ -1073,7 +1047,7 @@ def target_tasks_searchfox(full_task_graph, parameters, graph_config):
     """Select tasks required for indexing Firefox for Searchfox web site each day"""
     index_path = (
         f"{graph_config['trust-domain']}.v2.{parameters['project']}.revision."
-        f"{parameters['head_rev']}.taskgraph.decision-searchfox-index"
+        f"{parameters['head_rev']}.searchfox-index"
     )
     if os.environ.get("MOZ_AUTOMATION"):
         print(
@@ -1087,11 +1061,21 @@ def target_tasks_searchfox(full_task_graph, parameters, graph_config):
                 raise
             print(f"Index {index_path} doesn't exist.")
         else:
-            # Assume expiry of the downstream searchfox tasks is the same as that of the cron decision task
-            expiry = parse_time(task["expires"])
-            if expiry > datetime.utcnow() + timedelta(days=7):
-                print("Skipping index tasks")
-                return []
+            # Find the earlier expiration time of existing tasks
+            taskdef = get_task_definition(task["taskId"])
+            task_graph = get_artifact(task["taskId"], "public/task-graph.json")
+            if task_graph:
+                base_time = parse_time(taskdef["created"])
+                first_expiry = min(
+                    resolve_timestamps(base_time, t["task"]["expires"])
+                    for t in task_graph.values()
+                )
+                expiry = parse_time(first_expiry)
+                if expiry > datetime.utcnow() + timedelta(days=7):
+                    print("Skipping index tasks")
+                    return []
+        if not create.testing:
+            insert_index(index_path, os.environ["TASK_ID"], use_proxy=True)
 
     return [
         "searchfox-linux64-searchfox/debug",
@@ -1115,7 +1099,10 @@ def target_tasks_build_linux64_clang_trunk_perf(
 
     # Only keep tasks generated from platform `linux1804-64-clang-trunk-qr/opt`
     def filter(task_label):
-        if "linux1804-64-clang-trunk-qr/opt" in task_label:
+        # Bug 1961141 - Disable unity webgl for linux1804-64-clang-trunk-qr
+        if "linux1804-64-clang-trunk-qr/opt" in task_label and "unity" in task_label:
+            return False
+        if "linux1804-64-clang-trunk-qr/opt" in task_label and "live" not in task_label:
             return True
         return False
 
@@ -1197,7 +1184,7 @@ def _filter_by_release_project(parameters):
         "nightly": "mozilla-central",
         "beta": "mozilla-beta",
         "release": "mozilla-release",
-        "esr128": "mozilla-esr128",
+        "esr140": "mozilla-esr140",
     }
     target_project = project_by_release.get(parameters["release_type"])
     if target_project is None:
@@ -1407,7 +1394,6 @@ def target_tasks_weekly_release_perf(full_task_graph, parameters, graph_config):
                 if "youtube-playback" in try_name:
                     return True
         elif accept_raptor_android_build(platform):
-
             if "browsertime" and "geckoview" in try_name:
                 return False
 
@@ -1583,14 +1569,17 @@ def target_tasks_holly(full_task_graph, parameters, graph_config):
     return [l for l, t in full_task_graph.tasks.items() if filter(t)]
 
 
-@register_target_task("snap_upstream_tests")
-def target_tasks_snap_upstream_tests(full_task_graph, parameters, graph_config):
+@register_target_task("snap_upstream_tasks")
+def target_tasks_snap_upstream_tasks(full_task_graph, parameters, graph_config):
     """
-    Select tasks for testing Snap package built as upstream. Omit -try because
-    it does not really make sense on a m-c cron
+    Select tasks for building/testing Snap package built as upstream. Omit -try
+    because it does not really make sense on a m-c cron
+
+    Use test tasks for linux64 builds and only builds for arm* until there is
+    support for running tests (bug 1855463)
     """
     for name, task in full_task_graph.tasks.items():
-        if "snap-upstream-test" in name and not "-try" in name:
+        if "snap-upstream" in name and not "-local" in name:
             yield name
 
 
@@ -1647,22 +1636,41 @@ def target_tasks_android_l10n_sync(full_task_graph, parameters, graph_config):
 
 @register_target_task("os-integration")
 def target_tasks_os_integration(full_task_graph, parameters, graph_config):
-    labels = []
+    candidate_attrs = load_yaml(os.path.join(TEST_CONFIGS, "os-integration.yml"))
 
+    labels = []
     for label, task in full_task_graph.tasks.items():
-        if task.attributes.get("unittest_variant") != "os-integration":
+        if task.kind not in ("test", "source-test", "perftest", "startup-test"):
             continue
 
-        index = label.index("-osint")
-        base_label = label[:index]
-        if base_label not in full_task_graph.tasks:
-            base_label += "-1"
-        base_task = full_task_graph.tasks[base_label]
+        # Match tasks against attribute sets defined in os-integration.yml.
+        if not any(attrmatch(task.attributes, **c) for c in candidate_attrs):
+            continue
 
-        if (
-            filter_for_project(base_task, parameters)
-            and filter_for_hg_branch(base_task, parameters)
-            and filter_tests_without_manifests(base_task, parameters)
-        ):
-            labels.append(label)
+        if not is_try(parameters):
+            # Only run hardware tasks if scheduled from try. We do this because
+            # the `cron` task is designed to provide a base for testing worker
+            # images, which isn't something that impacts our hardware pools.
+            if (
+                task.attributes.get("build_platform") == "macosx64"
+                or "android-hw" in label
+            ):
+                continue
+
+            # Perform additional filtering for non-try repos. We don't want to
+            # limit what can be scheduled on try as os-integration tests are still
+            # useful for manual verification of things.
+            if not (
+                filter_for_project(task, parameters)
+                and filter_for_hg_branch(task, parameters)
+                and filter_tests_without_manifests(task, parameters)
+            ):
+                continue
+
+        labels.append(label)
     return labels
+
+
+@register_target_task("weekly-test-info")
+def target_tasks_weekly_test_info(full_task_graph, parameters, graph_config):
+    return ["source-test-file-metadata-test-info-all"]

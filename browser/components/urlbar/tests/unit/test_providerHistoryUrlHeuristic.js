@@ -6,12 +6,66 @@
 // Test for the behavior of UrlbarProviderHistoryUrlHeuristic.
 
 add_setup(async function () {
+  Services.prefs.setBoolPref("browser.search.suggest.enabled", false);
   Services.prefs.setBoolPref("browser.urlbar.autoFill", false);
   Services.prefs.setBoolPref("browser.urlbar.suggest.quickactions", false);
-  registerCleanupFunction(() => {
+  registerCleanupFunction(async () => {
+    Services.prefs.clearUserPref("browser.search.suggest.enabled");
     Services.prefs.clearUserPref("browser.urlbar.autoFill");
     Services.prefs.clearUserPref("browser.urlbar.suggest.quickactions");
+    await PlacesUtils.history.clear();
+    await PlacesUtils.bookmarks.eraseEverything();
   });
+});
+
+add_task(async function test_after_clear_history() {
+  await PlacesTestUtils.addVisits([
+    { uri: "https://example.com/", title: "VISIT" },
+  ]);
+  await PlacesTestUtils.addBookmarkWithDetails({
+    uri: "https://example.com/",
+    title: "BOOKMARK",
+  });
+
+  const before = createContext("example.com", { isPrivate: false });
+  await check_results({
+    context: before,
+    matches: [
+      makeVisitResult(before, {
+        uri: "http://example.com/",
+        title: "VISIT",
+        iconUri: "page-icon:https://example.com/",
+        heuristic: true,
+        providerName: "UrlbarProviderHistoryUrlHeuristic",
+      }),
+      makeBookmarkResult(before, {
+        uri: "https://example.com/",
+        title: "BOOKMARK",
+      }),
+    ],
+  });
+
+  await PlacesUtils.history.clear();
+
+  const after = createContext("example.com", { isPrivate: false });
+  await check_results({
+    context: after,
+    matches: [
+      makeVisitResult(after, {
+        uri: "http://example.com/",
+        title: "BOOKMARK",
+        iconUri: "page-icon:https://example.com/",
+        heuristic: true,
+        providerName: "UrlbarProviderHistoryUrlHeuristic",
+      }),
+      makeBookmarkResult(after, {
+        uri: "https://example.com/",
+        title: "BOOKMARK",
+      }),
+    ],
+  });
+
+  await PlacesUtils.bookmarks.eraseEverything();
 });
 
 add_task(async function test_basic() {
@@ -28,7 +82,7 @@ add_task(async function test_basic() {
           title: "Example COM",
           iconUri: "page-icon:https://example.com/",
           heuristic: true,
-          providerName: "HistoryUrlHeuristic",
+          providerName: "UrlbarProviderHistoryUrlHeuristic",
         }),
       ],
     },
@@ -40,7 +94,7 @@ add_task(async function test_basic() {
           title: "Example COM",
           iconUri: "page-icon:https://example.com/",
           heuristic: true,
-          providerName: "HistoryUrlHeuristic",
+          providerName: "UrlbarProviderHistoryUrlHeuristic",
         }),
       ],
     },
@@ -52,13 +106,13 @@ add_task(async function test_basic() {
           title: "Example COM",
           iconUri: "page-icon:https://example.com/",
           heuristic: true,
-          providerName: "HistoryUrlHeuristic",
+          providerName: "UrlbarProviderHistoryUrlHeuristic",
         }),
         makeVisitResult(context, {
           uri: "https://example.com/",
           title: "Example COM",
           iconUri: "page-icon:https://example.com/",
-          providerName: "Places",
+          providerName: "UrlbarProviderPlaces",
         }),
       ],
     },
@@ -70,13 +124,13 @@ add_task(async function test_basic() {
           title: "Example COM",
           iconUri: "page-icon:https://example.com/",
           heuristic: true,
-          providerName: "HistoryUrlHeuristic",
+          providerName: "UrlbarProviderHistoryUrlHeuristic",
         }),
         makeVisitResult(context, {
           uri: "https://example.com/",
           title: "Example COM",
           iconUri: "page-icon:https://example.com/",
-          providerName: "Places",
+          providerName: "UrlbarProviderPlaces",
         }),
       ],
     },
@@ -88,7 +142,7 @@ add_task(async function test_basic() {
           title: "Example COM",
           iconUri: "page-icon:https://example.com/",
           heuristic: true,
-          providerName: "HistoryUrlHeuristic",
+          providerName: "UrlbarProviderHistoryUrlHeuristic",
         }),
       ],
     },
@@ -100,7 +154,7 @@ add_task(async function test_basic() {
           title: "Example COM",
           iconUri: "page-icon:https://example.com/",
           heuristic: true,
-          providerName: "HistoryUrlHeuristic",
+          providerName: "UrlbarProviderHistoryUrlHeuristic",
         }),
       ],
     },
@@ -131,7 +185,7 @@ add_task(async function test_null_title() {
         fallbackTitle: "https://example.com/",
         iconUri: "page-icon:https://example.com/",
         heuristic: true,
-        providerName: "HeuristicFallback",
+        providerName: "UrlbarProviderHeuristicFallback",
       }),
     ],
   });
@@ -157,7 +211,7 @@ add_task(async function test_over_max_length_text() {
         fallbackTitle: uri,
         iconUri: "page-icon:https://example.com/",
         heuristic: true,
-        providerName: "HeuristicFallback",
+        providerName: "UrlbarProviderHeuristicFallback",
       }),
     ],
   });
@@ -180,7 +234,7 @@ add_task(async function test_unsupported_protocol() {
         uri: "about:robots",
         fallbackTitle: "about:robots",
         heuristic: true,
-        providerName: "HeuristicFallback",
+        providerName: "UrlbarProviderHeuristicFallback",
       }),
       makeBookmarkResult(context, {
         uri: "about:robots",
@@ -192,7 +246,7 @@ add_task(async function test_unsupported_protocol() {
         title: "about:robots",
         iconUri: "page-icon:about:robots",
         tags: null,
-        providerName: "AboutPages",
+        providerName: "UrlbarProviderAboutPages",
       }),
     ],
   });

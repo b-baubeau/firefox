@@ -1,9 +1,7 @@
-# -*- coding: utf-8 -*-"
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import io
 import json
 import os
 from pathlib import Path
@@ -236,7 +234,7 @@ def test_task_to_skip_if():
                 "build": {"type": "debug"},
                 "platform": {
                     "arch": "32",
-                    "os": {"build": "2009", "name": "windows", "version": "11"},
+                    "os": {"build": "24h2", "name": "windows", "version": "11"},
                 },
                 "runtime": {},
             },
@@ -246,13 +244,20 @@ def test_task_to_skip_if():
     sf.platform_permutations = {
         "test-manifest": {
             "win": {
-                "11.2009": {"x86": {"debug": ["no_variant"], "opt": ["no_variant"]}}
+                "11.26100": {
+                    "x86": {"debug": {"no_variant": {}}, "opt": {"no_variant": {}}}
+                }
             }
         }
     }
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
-    assert skip_if == "win11_2009 && processor == 'x86' && debug"
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
+    assert (
+        skip_if
+        == "os == 'win' && os_version == '11.26100' && processor == 'x86' && debug"
+    )
 
     # Failed task on specific runtime on x86_64
     sf = Skipfails()
@@ -276,19 +281,63 @@ def test_task_to_skip_if():
         "test-manifest": {
             "mac": {
                 "10.15": {
-                    "x86_64": {"debug": ["swgl", "no_variant"], "opt": ["no_variant"]}
+                    "x86_64": {
+                        "debug": {"swgl": {}, "no_variant": {}},
+                        "opt": {"no_variant": {}},
+                    }
                 }
             }
         }
     }
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert (
         skip_if
         == "os == 'mac' && os_version == '10.15' && processor == 'x86_64' && debug && swgl"
     )
 
     # Failed task on specific runtime on aarch64
+    sf = Skipfails()
+    task_id = "bAkMaQIVQp6oeEIW6fzBDw"
+    task_details = {
+        "expires": "2024-01-09T16:05:56.825Z",
+        "extra": {
+            "suite": "mochitest-media",
+            "test-setting": {
+                "build": {"type": "debug"},
+                "platform": {
+                    "arch": "aarch64",
+                    "os": {"name": "macosx", "version": "1015"},
+                },
+                "runtime": {"webrender-sw": True},
+            },
+        },
+    }
+    sf.tasks[task_id] = task_details
+    sf.platform_permutations = {
+        "test-manifest": {
+            "mac": {
+                "10.15": {
+                    "aarch64": {
+                        "debug": {"swgl": {}, "no_variant": {}},
+                        "opt": {"no_variant": {}},
+                    }
+                }
+            }
+        }
+    }
+    # function under test
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
+    assert (
+        skip_if
+        == "os == 'mac' && os_version == '10.15' && arch == 'aarch64' && debug && swgl"
+    )
+
+    # Hacks for macosx 11
     sf = Skipfails()
     task_id = "bAkMaQIVQp6oeEIW6fzBDw"
     task_details = {
@@ -309,17 +358,22 @@ def test_task_to_skip_if():
     sf.platform_permutations = {
         "test-manifest": {
             "mac": {
-                "11.00": {
-                    "aarch64": {"debug": ["swgl", "no_variant"], "opt": ["no_variant"]}
+                "11.20": {
+                    "aarch64": {
+                        "debug": {"swgl": {}, "no_variant": {}},
+                        "opt": {"no_variant": {}},
+                    }
                 }
             }
         }
     }
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert (
         skip_if
-        == "os == 'mac' && os_version == '11.00' && processor == 'aarch64' && debug && swgl"
+        == "os == 'mac' && os_version == '11.20' && arch == 'aarch64' && debug && swgl"
     )
 
     # Do not include build type or test variant if everything failed
@@ -343,10 +397,12 @@ def test_task_to_skip_if():
     }
     sf.tasks[task_id] = task_details
     sf.platform_permutations = {
-        "test-manifest": {"linux": {"18.04": {"x86": {"opt": ["no_variant"]}}}}
+        "test-manifest": {"linux": {"18.04": {"x86": {"opt": {"no_variant": {}}}}}}
     }
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert skip_if == "os == 'linux' && os_version == '18.04' && processor == 'x86'"
 
     sf = Skipfails()
@@ -369,10 +425,12 @@ def test_task_to_skip_if():
     }
     sf.tasks[task_id] = task_details
     sf.platform_permutations = {
-        "test-manifest": {"linux": {"18.04": {"x86": {"opt": ["xorigin"]}}}}
+        "test-manifest": {"linux": {"18.04": {"x86": {"opt": {"xorigin": {}}}}}}
     }
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert skip_if == "os == 'linux' && os_version == '18.04' && processor == 'x86'"
 
     # Only the test without variant failed
@@ -397,11 +455,13 @@ def test_task_to_skip_if():
     sf.tasks[task_id] = task_details
     sf.platform_permutations = {
         "test-manifest": {
-            "linux": {"18.04": {"x86": {"opt": ["no_variant", "xorigin"]}}}
+            "linux": {"18.04": {"x86": {"opt": {"no_variant": {}, "xorigin": {}}}}}
         }
     }
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert (
         skip_if
         == "os == 'linux' && os_version == '18.04' && processor == 'x86' && opt && !xorigin"
@@ -429,8 +489,41 @@ def test_task_to_skip_if():
     sf.tasks[task_id] = task_details
     sf.platform_permutations = {}
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
-    assert skip_if == "os == 'linux' && os_version == '18.04' && processor == 'x86'"
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
+    assert (
+        skip_if == "os == 'linux' && os_version == '18.04' && processor == 'x86' && opt"
+    )
+
+    sf = Skipfails()
+    task_id = "czj2mQwqQv6PwON5aijPJg"
+    task_details = {
+        "expires": "2024-03-19T03:29:11.050Z",
+        "extra": {
+            "suite": "web-platform-tests",
+            "test-setting": {
+                "build": {
+                    "type": "opt",
+                },
+                "platform": {
+                    "arch": "32",
+                    "os": {"name": "linux", "version": "1804"},
+                },
+                "runtime": {"xorigin": True},
+            },
+        },
+    }
+    sf.tasks[task_id] = task_details
+    sf.platform_permutations = {}
+    # function under test
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
+    assert (
+        skip_if
+        == "os == 'linux' && os_version == '18.04' && processor == 'x86' && opt && xorigin"
+    )
 
     # Full fail with everal tasks
     sf = Skipfails()
@@ -438,7 +531,10 @@ def test_task_to_skip_if():
         "test-manifest": {
             "linux": {
                 "18.04": {
-                    "x86": {"opt": ["no_variant", "xorigin"], "debug": ["no_variant"]}
+                    "x86": {
+                        "opt": {"no_variant": {}, "xorigin": {}},
+                        "debug": {"no_variant": {}},
+                    }
                 }
             }
         }
@@ -462,7 +558,9 @@ def test_task_to_skip_if():
     }
     sf.tasks[task_id] = task_details
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert (
         skip_if
         == "os == 'linux' && os_version == '18.04' && processor == 'x86' && opt && xorigin"
@@ -487,7 +585,9 @@ def test_task_to_skip_if():
     }
     sf.tasks[task_id] = task_details
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert (
         skip_if == "os == 'linux' && os_version == '18.04' && processor == 'x86' && opt"
     )
@@ -511,7 +611,9 @@ def test_task_to_skip_if():
     }
     sf.tasks[task_id] = task_details
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert skip_if == "os == 'linux' && os_version == '18.04' && processor == 'x86'"
 
     # Multiple failed tasks allowing for optimized skip if
@@ -520,7 +622,10 @@ def test_task_to_skip_if():
         "test-manifest": {
             "linux": {
                 "18.04": {
-                    "x86": {"opt": ["no_variant"], "debug": ["no_variant", "xorigin"]}
+                    "x86": {
+                        "opt": {"no_variant": {}},
+                        "debug": {"no_variant": {}, "xorigin": {}},
+                    }
                 }
             }
         }
@@ -544,7 +649,9 @@ def test_task_to_skip_if():
     }
     sf.tasks[task_id] = task_details
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert (
         skip_if
         == "os == 'linux' && os_version == '18.04' && processor == 'x86' && debug && xorigin"
@@ -569,7 +676,9 @@ def test_task_to_skip_if():
     }
     sf.tasks[task_id] = task_details
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert (
         skip_if
         == "os == 'linux' && os_version == '18.04' && processor == 'x86' && debug"
@@ -594,8 +703,152 @@ def test_task_to_skip_if():
     }
     sf.tasks[task_id] = task_details
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path")
+    skip_if = sf.task_to_skip_if(
+        "test-manifest", task_id, Kind.TOML, "test-path", False
+    )
     assert skip_if == "os == 'linux' && os_version == '18.04' && processor == 'x86'"
+
+
+def test_task_to_skip_if_high_freq():
+    """Test task_to_skip_if with high freq flag"""
+
+    # Do not add skip if line if failed less than 7 times
+    sf = Skipfails()
+    task_id = "UP-t3xrGSDWvUNjFGIt_aQ"
+    task_details = {
+        "expires": "2024-01-09T16:05:56.825Z",
+        "extra": {
+            "suite": "mochitest-plain",
+            "test-setting": {
+                "build": {"type": "debug"},
+                "platform": {
+                    "arch": "64",
+                    "os": {"name": "linux", "version": "2204"},
+                },
+                "runtime": {},
+            },
+        },
+    }
+    sf.tasks[task_id] = task_details
+    sf.platform_permutations = {
+        "test-manifest": {
+            "linux": {
+                "22.04": {
+                    "x86_64": {"debug": {"no_variant": {}}, "opt": {"no_variant": {}}}
+                }
+            }
+        }
+    }
+    for i in range(0, 6):
+        skip_if = sf.task_to_skip_if(
+            "test-manifest", task_id, Kind.TOML, "test-path", True
+        )
+        assert skip_if is None
+    # Skip whole platform with build type if there are at least 7 failures
+    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path", True)
+    assert (
+        skip_if
+        == "os == 'linux' && os_version == '22.04' && processor == 'x86_64' && debug"
+    )
+
+    # Same if we add failures to other build types
+    task_id = "caDMGUmnT7muCqNWj6w3nQ"
+    task_details = {
+        "expires": "2024-01-09T16:05:56.825Z",
+        "extra": {
+            "suite": "mochitest-plain",
+            "test-setting": {
+                "build": {"type": "opt"},
+                "platform": {
+                    "arch": "64",
+                    "os": {"name": "linux", "version": "2204"},
+                },
+                "runtime": {},
+            },
+        },
+    }
+    sf.tasks[task_id] = task_details
+    for i in range(0, 6):
+        skip_if = sf.task_to_skip_if(
+            "test-manifest", task_id, Kind.TOML, "test-path", True
+        )
+        assert skip_if is None
+    # Skip whole platform if all build types failed 7 times or more
+    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path", True)
+    assert skip_if == "os == 'linux' && os_version == '22.04' && processor == 'x86_64'"
+
+    # Only skip a specific test variant if it represents more than 75% of failures
+    sf = Skipfails()
+    task_id = "UP-t3xrGSDWvUNjFGIt_aQ"
+    task_details = {
+        "expires": "2024-01-09T16:05:56.825Z",
+        "extra": {
+            "suite": "mochitest-plain",
+            "test-setting": {
+                "build": {"type": "debug"},
+                "platform": {
+                    "arch": "64",
+                    "os": {"name": "linux", "version": "2204"},
+                },
+                "runtime": {"webrender-sw": "swgl"},
+            },
+        },
+    }
+    sf.tasks[task_id] = task_details
+    sf.platform_permutations = {
+        "test-manifest": {
+            "linux": {
+                "22.04": {
+                    "x86_64": {
+                        "debug": {"no_variant": {}, "swgl": {}},
+                        "opt": {"no_variant": {}},
+                    }
+                }
+            }
+        }
+    }
+    for i in range(0, 6):
+        skip_if = sf.task_to_skip_if(
+            "test-manifest", task_id, Kind.TOML, "test-path", True
+        )
+        assert skip_if is None
+    # Skip whole platform with build type and test variant
+    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path", True)
+    assert (
+        skip_if
+        == "os == 'linux' && os_version == '22.04' && processor == 'x86_64' && debug && swgl"
+    )
+
+    # Skip only build type if there are less than 75% failures on a test variant
+    task_id = "caDMGUmnT7muCqNWj6w3nQ"
+    task_details = {
+        "expires": "2024-01-09T16:05:56.825Z",
+        "extra": {
+            "suite": "mochitest-plain",
+            "test-setting": {
+                "build": {"type": "debug"},
+                "platform": {
+                    "arch": "64",
+                    "os": {"name": "linux", "version": "2204"},
+                },
+                "runtime": {},
+            },
+        },
+    }
+    sf.tasks[task_id] = task_details
+    for i in range(0, 2):
+        skip_if = sf.task_to_skip_if(
+            "test-manifest", task_id, Kind.TOML, "test-path", True
+        )
+        assert (
+            skip_if
+            == "os == 'linux' && os_version == '22.04' && processor == 'x86_64' && debug && swgl"
+        )
+    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.TOML, "test-path", True)
+    assert (
+        skip_if
+        == "os == 'linux' && os_version == '22.04' && processor == 'x86_64' && debug"
+    )
 
 
 def test_task_to_skip_if_wpt():
@@ -625,12 +878,14 @@ def test_task_to_skip_if_wpt():
     sf.platform_permutations = {
         "test-manifest": {
             "linux": {
-                "18.04": {"x86": {"debug": ["no_variant"], "opt": ["no_variant"]}}
+                "18.04": {
+                    "x86": {"debug": {"no_variant": {}}, "opt": {"no_variant": {}}}
+                }
             }
         }
     }
     # function under test
-    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.WPT, "test-path")
+    skip_if = sf.task_to_skip_if("test-manifest", task_id, Kind.WPT, "test-path", False)
     assert (
         skip_if
         == 'os == "linux" and os_version == "18.04" and processor == "x86" and opt'
@@ -662,7 +917,7 @@ def test_task_to_skip_if_reftest():
     sf = Skipfails(implicit_vars=True)
     sf.tasks[task_id] = task_details
     # function under test
-    skip_if = sf.task_to_skip_if("", task_id, Kind.LIST, "test-path")
+    skip_if = sf.task_to_skip_if("", task_id, Kind.LIST, "test-path", False)
     assert skip_if == "gtkWidget&&optimized&&!is64Bit"
 
 
@@ -685,7 +940,7 @@ def test_task_to_skip_if_reftest2():
     sf = Skipfails(implicit_vars=True)
     sf.tasks[task_id] = task_details
     # function under test
-    skip_if = sf.task_to_skip_if("", task_id, Kind.LIST, "test-path")
+    skip_if = sf.task_to_skip_if("", task_id, Kind.LIST, "test-path", False)
     assert skip_if == "gtkWidget&&ThreadSanitizer&&swgl"
 
 
@@ -702,7 +957,7 @@ def test_task_to_skip_if_reftest3():
                 "build": {"type": "debug"},
                 "platform": {
                     "arch": "32",
-                    "os": {"build": "2009", "name": "windows", "version": "11"},
+                    "os": {"build": "24h2", "name": "windows", "version": "11"},
                 },
                 "runtime": {},
             },
@@ -711,8 +966,8 @@ def test_task_to_skip_if_reftest3():
     sf = Skipfails(implicit_vars=False)
     sf.tasks[task_id] = task_details
     # function under test
-    skip_if = sf.task_to_skip_if("", task_id, Kind.LIST, "test-path")
-    assert skip_if == "winWidget&&isDebugBuild&&fission&&!is64Bit&&!swgl"
+    skip_if = sf.task_to_skip_if("", task_id, Kind.LIST, "test-path", False)
+    assert skip_if == "winWidget&&isDebugBuild&&fission&&!is64Bit&&!swgl&&!nogpu"
 
 
 def test_task_to_skip_if_reftest4():
@@ -734,8 +989,8 @@ def test_task_to_skip_if_reftest4():
     sf = Skipfails(implicit_vars=False)
     sf.tasks[task_id] = task_details
     # function under test
-    skip_if = sf.task_to_skip_if("", task_id, Kind.LIST, "test-path")
-    assert skip_if == "gtkWidget&&ThreadSanitizer&&fission&&!swgl"
+    skip_if = sf.task_to_skip_if("", task_id, Kind.LIST, "test-path", False)
+    assert skip_if == "gtkWidget&&ThreadSanitizer&&fission&&!swgl&&!nogpu"
 
 
 def test_wpt_add_skip_if():
@@ -797,7 +1052,7 @@ expected: [FAIL, PASS]
     assert manifest_str == manifest_expected4
     manifest_before5 = """[myfile.html]
   disabled:
-    if win11_2009 && processor == '32' && debug: Bug 456
+    if os == 'win' && os_version == '11.26100' && processor == '32' && debug: Bug 456
 """
     anyjs[filename] = False
     manifest_str, additional_comment_ = sf.wpt_add_skip_if(
@@ -946,9 +1201,9 @@ def test_reftest_add_fuzzy_if():
 
     sf = Skipfails(implicit_vars=True)
     manifest_path = DATA_PATH.joinpath("reftest-1-before.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     after_path = DATA_PATH.joinpath("reftest-1-after.list")
-    after_str = io.open(after_path, "r", encoding="utf-8").read()
+    after_str = open(after_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "fuzzy(0-11,0-7155) == blur-inside-clipPath.svg blur-inside-clipPath-ref.svg",
@@ -968,9 +1223,9 @@ def test_reftest_add_fuzzy_if2():
 
     sf = Skipfails(implicit_vars=True)
     manifest_path = DATA_PATH.joinpath("reftest-2-before.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     after_path = DATA_PATH.joinpath("reftest-2-after.list")
-    after_str = io.open(after_path, "r", encoding="utf-8").read()
+    after_str = open(after_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "fuzzy(0-11,0-7155) HTTP(..) == blur-inside-clipPath.svg  blur-inside-clipPath-ref.svg",
@@ -990,9 +1245,9 @@ def test_reftest_add_fuzzy_if3():
 
     sf = Skipfails(implicit_vars=True)
     manifest_path = DATA_PATH.joinpath("reftest-2-after.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     after_path = DATA_PATH.joinpath("reftest-3-after.list")
-    after_str = io.open(after_path, "r", encoding="utf-8").read()
+    after_str = open(after_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "fuzzy(0-11,0-7155) fuzzy-if(gtkWidget,10-12,7000-8400) HTTP(..) == blur-inside-clipPath.svg blur-inside-clipPath-ref.svg",
@@ -1016,9 +1271,9 @@ def test_reftest_add_fuzzy_if4():
 
     sf = Skipfails(implicit_vars=True)
     manifest_path = DATA_PATH.joinpath("reftest-4-before.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     after_path = DATA_PATH.joinpath("reftest-4-after.list")
-    after_str = io.open(after_path, "r", encoding="utf-8").read()
+    after_str = open(after_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "fuzzy-if(winWidget,0-177,0-1) == 23605-5.html 23605-5-ref.html",
@@ -1042,9 +1297,9 @@ def test_reftest_add_fuzzy_if5():
 
     sf = Skipfails(implicit_vars=True)
     manifest_path = DATA_PATH.joinpath("reftest-2-after.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     after_path = DATA_PATH.joinpath("reftest-5-after.list")
-    after_str = io.open(after_path, "r", encoding="utf-8").read()
+    after_str = open(after_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "fuzzy(0-11,0-7155) fuzzy-if(gtkWidget,10-12,7000-8400) HTTP(..) == blur-inside-clipPath.svg blur-inside-clipPath-ref.svg",
@@ -1064,9 +1319,9 @@ def test_reftest_add_fuzzy_if6():
 
     sf = Skipfails(implicit_vars=True)
     manifest_path = DATA_PATH.joinpath("reftest-6-before.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     after_path = DATA_PATH.joinpath("reftest-6-after.list")
-    after_str = io.open(after_path, "r", encoding="utf-8").read()
+    after_str = open(after_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "fuzzy(16-51,5234-5622) fuzzy-if(swgl,32-38,1600-91746) fuzzy-if(useDrawSnapshot,16-16,11600-11600) fuzzy-if(cocoaWidget,16-73,5212-5622) == ../reftest_video.html?src=color_quads/720p.png.bt709.bt709.tv.yuv420p.av1.webm ../reftest_img.html?src=color_quads/720p.png",
@@ -1086,9 +1341,9 @@ def test_reftest_add_fuzzy_if7():
 
     sf = Skipfails(implicit_vars=False)
     manifest_path = DATA_PATH.joinpath("reftest-7-before.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     after_path = DATA_PATH.joinpath("reftest-7-after.list")
-    after_str = io.open(after_path, "r", encoding="utf-8").read()
+    after_str = open(after_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "skip-if(winWidget&&isCoverageBuild) fuzzy(0-16,75-1941) fuzzy-if(Android,28-255,273680-359920) fuzzy-if(appleSilicon,30-48,1835-187409) fuzzy-if(cocoaWidget,30-32,187326-187407) == ../reftest_video.html?src=color_quads/720p.png.bt709.bt709.tv.yuv420p.h264.mp4 ../reftest_video.html?src=color_quads/720p.png.bt709.bt709.tv.yuv420p.av1.webm",
@@ -1108,9 +1363,9 @@ def test_reftest_add_fuzzy_if8():
 
     sf = Skipfails(implicit_vars=True)
     manifest_path = DATA_PATH.joinpath("reftest-6-after.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     after_path = DATA_PATH.joinpath("reftest-8-after.list")
-    after_str = io.open(after_path, "r", encoding="utf-8").read()
+    after_str = open(after_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "fuzzy(16-51,5234-5622) fuzzy-if(swgl,32-38,1600-91746) fuzzy-if(useDrawSnapshot,16-16,11600-11600) fuzzy-if(Android&&isDebugBuild&&!fission&&swgl,0-33,0-1848) fuzzy-if(cocoaWidget,16-73,5212-5622) == ../reftest_video.html?src=color_quads/720p.png.bt709.bt709.tv.yuv420p.av1.webm ../reftest_img.html?src=color_quads/720p.png",
@@ -1130,9 +1385,9 @@ def test_reftest_add_fuzzy_if9():
 
     sf = Skipfails(implicit_vars=True)
     manifest_path = DATA_PATH.joinpath("reftest-9-before.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     after_path = DATA_PATH.joinpath("reftest-9-after.list")
-    after_str = io.open(after_path, "r", encoding="utf-8").read()
+    after_str = open(after_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "fuzzy(0-201,0-1486) fuzzy-if(Android&&(fission||!fission),201-267,42-1560) fuzzy-if(Android&&!fission&&(swgl||!swgl),201-267,40-1560) fuzzy-if(Android&&isDebugBuild&&!fission&&swgl,198-207,1439-1510) fuzzy-if(cocoaWidget&&isDebugBuild&&swgl,198-267,40-1510) fuzzy-if(gtkWidget&&swgl,198-267,40-1510) fuzzy-if(gtkWidget&&!fission&&swgl,0-267,0-1510) fuzzy-if(gtkWidget&&!fission&&(swgl||!swgl),201-267,40-1560) == element-paint-transform-02.html element-paint-transform-02-ref.html",
@@ -1151,9 +1406,9 @@ def test_reftest_add_fuzzy_if10():
 
     sf = Skipfails(implicit_vars=False)
     manifest_path = DATA_PATH.joinpath("reftest-10-before.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     after_path = DATA_PATH.joinpath("reftest-10-after.list")
-    after_str = io.open(after_path, "r", encoding="utf-8").read()
+    after_str = open(after_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "skip-if(winWidget&&isCoverageBuild) fuzzy(0-16,75-1941) fuzzy-if(Android,28-255,273680-359920) fuzzy-if(appleSilicon,30-48,1835-187409) fuzzy-if(cocoaWidget,0-0,0-0) == ../reftest_video.html?src=color_quads/720p.png.bt709.bt709.tv.yuv420p.h264.mp4 ../reftest_video.html?src=color_quads/720p.png.bt709.bt709.tv.yuv420p.av1.webm",
@@ -1173,7 +1428,7 @@ def test_reftest_add_fuzzy_if11():
 
     sf = Skipfails(implicit_vars=False)
     manifest_path = DATA_PATH.joinpath("reftest-10-before.list")
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     manifest_str, additional_comment = sf.reftest_add_fuzzy_if(
         manifest_str,
         "skip-if(winWidget&&isCoverageBuild) fuzzy(0-16,75-1941) fuzzy-if(Android,28-255,273680-359920) fuzzy-if(cocoaWidget,30-32,187326-187407) fuzzy-if(appleSilicon,30-48,1835-187409) == ../reftest_video.html?src=color_quads/720p.png.bt709.bt709.tv.yuv420p.h264.mp4 ../reftest_video.html?src=color_quads/720p.png.bt709.bt709.tv.yuv420p.av1.webm",
@@ -1249,7 +1504,7 @@ def test_reftest_get_lineno3():
 def test_reftest_skip_failure_win_32(capsys):
     """Test reftest_skip_failure_win_32"""
 
-    sf = Skipfails(verbose=True, bugzilla="disable", implicit_vars=True)
+    sf = Skipfails(verbose=True, bugzilla="disable", implicit_vars=True, dry_run=True)
     manifest = "layout/reftests/svg/reftest.list"
     kind = Kind.LIST
     path = "fuzzy(0-1,0-5) fuzzy-if(winWidget,0-96,0-21713) skip-if(winWidget&&isCoverageBuild) fuzzy-if(Android&&device,0-4,0-946) == radialGradient-basic-03.svg radialGradient-basic-03-ref.html"
@@ -1258,7 +1513,7 @@ def test_reftest_skip_failure_win_32(capsys):
     pixels = [21668]
     lineno = 419
     status = "FAIL"
-    label = "test-windows11-32-2009-qr/debug-reftest-1"
+    label = "test-windows11-32-24h2-qr/debug-reftest-1"
     classification = "disable_recommended"
     task_id = "BpoP8I2CRZekXUKoSIZjUQ"
     try_url = "https://treeherder.mozilla.org/jobs?repo=try&tier=1%2C2%2C3&revision=3e54b0b81de7d6a3e6a2c3408892ffd6430bc137&selectedTaskRun=BpoP8I2CRZekXUKoSIZjUQ.0"
@@ -1273,7 +1528,7 @@ def test_reftest_skip_failure_win_32(capsys):
                 "build": {"type": "debug"},
                 "platform": {
                     "arch": "32",
-                    "os": {"build": "2009", "name": "windows", "version": "11"},
+                    "os": {"build": "24h2", "name": "windows", "version": "11"},
                 },
                 "runtime": {},
             },
@@ -1285,6 +1540,10 @@ def test_reftest_skip_failure_win_32(capsys):
         manifest,
         kind,
         path,
+        task_id,
+        None,
+        None,
+        False,
         anyjs,
         differences,
         pixels,
@@ -1292,7 +1551,6 @@ def test_reftest_skip_failure_win_32(capsys):
         status,
         label,
         classification,
-        task_id,
         try_url,
         revision,
         repo,
@@ -1311,14 +1569,14 @@ def test_reftest_skip_failure_reorder(capsys):
     """Test reftest_skip_failure_reorder"""
 
     manifest_before_path = DATA_PATH.joinpath("reftest-reorder-before.list")
-    manifest_before = io.open(manifest_before_path, "r", encoding="utf-8").read()
+    manifest_before = open(manifest_before_path, encoding="utf-8").read()
     manifest_path = DATA_PATH.joinpath("reftest-reorder.list")
-    manifest_fp = io.open(manifest_path, "w", encoding="utf-8")
+    manifest_fp = open(manifest_path, "w", encoding="utf-8")
     manifest_fp.write(manifest_before)
     manifest_fp.close()
     manifest_after_path = DATA_PATH.joinpath("reftest-reorder-after.list")
-    manifest_after = io.open(manifest_after_path, "r", encoding="utf-8").read()
-    sf = Skipfails(verbose=True, bugzilla="disable", implicit_vars=True)
+    manifest_after = open(manifest_after_path, encoding="utf-8").read()
+    sf = Skipfails(verbose=True, bugzilla="disable", implicit_vars=True, dry_run=True)
     manifest = "testing/test/data/reftest-reorder.list"
     kind = Kind.LIST
     path = "fuzzy-if(cocoaWidget,0-80,0-76800) fuzzy-if(appleSilicon,0-80,0-76800) skip-if(Android) fuzzy-if(winWidget,0-63,0-76799) fuzzy-if(gtkWidget,0-70,0-2032) HTTP(..) == short.mp4.firstframe.html short.mp4.firstframe-ref.html"
@@ -1354,6 +1612,10 @@ def test_reftest_skip_failure_reorder(capsys):
         manifest,
         kind,
         path,
+        task_id,
+        None,
+        None,
+        False,
         anyjs,
         differences,
         pixels,
@@ -1361,14 +1623,13 @@ def test_reftest_skip_failure_reorder(capsys):
         status,
         label,
         classification,
-        task_id,
         try_url,
         revision,
         repo,
         meta_bug_id,
     )
     assert os.path.exists(manifest_path)
-    manifest_str = io.open(manifest_path, "r", encoding="utf-8").read()
+    manifest_str = open(manifest_path, encoding="utf-8").read()
     assert manifest_str == manifest_after
     os.remove(manifest_path)
     # captured = capsys.readouterr()

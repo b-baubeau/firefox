@@ -5,12 +5,13 @@
 const lazy = {};
 
 ChromeUtils.defineESModuleGetters(lazy, {
-  BrowserSearchTelemetry: "resource:///modules/BrowserSearchTelemetry.sys.mjs",
+  BrowserSearchTelemetry:
+    "moz-src:///browser/components/search/BrowserSearchTelemetry.sys.mjs",
   BrowserUtils: "resource://gre/modules/BrowserUtils.sys.mjs",
   FormHistory: "resource://gre/modules/FormHistory.sys.mjs",
   PrivateBrowsingUtils: "resource://gre/modules/PrivateBrowsingUtils.sys.mjs",
   SearchSuggestionController:
-    "resource://gre/modules/SearchSuggestionController.sys.mjs",
+    "moz-src:///toolkit/components/search/SearchSuggestionController.sys.mjs",
   UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
 });
 
@@ -203,14 +204,9 @@ export let ContentSearch = {
       "engineName",
       "searchString",
       "healthReportKey",
-      "searchPurpose",
     ]);
     let engine = Services.search.getEngineByName(data.engineName);
-    let submission = engine.getSubmission(
-      data.searchString,
-      "",
-      data.searchPurpose
-    );
+    let submission = engine.getSubmission(data.searchString, "");
     let win = browser.ownerGlobal;
     if (!win) {
       // The browser may have been closed between the time its content sent the
@@ -267,11 +263,14 @@ export let ContentSearch = {
     let ok = lazy.SearchSuggestionController.engineOffersSuggestions(engine);
     controller.maxLocalResults = ok ? MAX_LOCAL_SUGGESTIONS : MAX_SUGGESTIONS;
     controller.maxRemoteResults = ok ? MAX_SUGGESTIONS : 0;
-    let priv = lazy.PrivateBrowsingUtils.isBrowserPrivate(browser);
     // fetch() rejects its promise if there's a pending request, but since we
     // process our event queue serially, there's never a pending request.
     this._currentSuggestion = { controller, browser };
-    let suggestions = await controller.fetch(searchString, priv, engine);
+    let suggestions = await controller.fetch({
+      searchString,
+      inPrivateBrowsing: lazy.PrivateBrowsingUtils.isBrowserPrivate(browser),
+      engine,
+    });
 
     // Simplify results since we do not support rich results in this component.
     suggestions.local = suggestions.local.map(e => e.value);
@@ -332,7 +331,12 @@ export let ContentSearch = {
     return true;
   },
 
-  async currentStateObj(window) {
+  /**
+   * Construct a state object representing the search engine state.
+   *
+   * @returns {Object} state
+   */
+  async currentStateObj() {
     let state = {
       engines: [],
       currentEngine: await this._currentEngineObj(false),
@@ -344,15 +348,8 @@ export let ContentSearch = {
         name: engine.name,
         iconData: await this._getEngineIconURL(engine),
         hidden: engine.hideOneOffButton,
-        isAppProvided: engine.isAppProvided,
+        isConfigEngine: engine.isConfigEngine,
       });
-    }
-
-    if (window) {
-      state.isInPrivateBrowsingMode =
-        lazy.PrivateBrowsingUtils.isContentWindowPrivate(window);
-      state.isAboutPrivateBrowsing =
-        window.gBrowser.currentURI.spec == "about:privatebrowsing";
     }
 
     return state;
@@ -411,21 +408,19 @@ export let ContentSearch = {
     }
   },
 
-  _onMessageGetState({ actor, browser }) {
-    return this.currentStateObj(browser.ownerGlobal).then(state => {
-      this._reply(actor, "State", state);
-    });
+  async _onMessageGetState({ actor }) {
+    let state = await this.currentStateObj();
+    return this._reply(actor, "State", state);
   },
 
-  _onMessageGetEngine({ actor, browser }) {
-    return this.currentStateObj(browser.ownerGlobal).then(state => {
-      this._reply(actor, "Engine", {
-        isPrivateEngine: state.isInPrivateBrowsingMode,
-        isAboutPrivateBrowsing: state.isAboutPrivateBrowsing,
-        engine: state.isInPrivateBrowsingMode
-          ? state.currentPrivateEngine
-          : state.currentEngine,
-      });
+  async _onMessageGetEngine({ actor }) {
+    let state = await this.currentStateObj();
+    let { usePrivateBrowsing } = actor.browsingContext;
+    return this._reply(actor, "Engine", {
+      isPrivateEngine: usePrivateBrowsing,
+      engine: usePrivateBrowsing
+        ? state.currentPrivateEngine
+        : state.currentEngine,
     });
   },
 
@@ -549,7 +544,7 @@ export let ContentSearch = {
     let obj = {
       name: engine.name,
       iconData: await this._getEngineIconURL(engine),
-      isAppProvided: engine.isAppProvided,
+      isConfigEngine: engine.isConfigEngine,
     };
     return obj;
   },

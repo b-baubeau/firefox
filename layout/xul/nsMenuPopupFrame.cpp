@@ -5,63 +5,65 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "nsMenuPopupFrame.h"
+
+#include <algorithm>
+
 #include "LayoutConstants.h"
+#include "X11UndefineNone.h"
 #include "XULButtonElement.h"
 #include "XULPopupElement.h"
-#include "mozilla/dom/XULPopupElement.h"
-#include "nsGkAtoms.h"
-#include "nsIContent.h"
-#include "nsIFrameInlines.h"
-#include "nsAtom.h"
-#include "nsPresContext.h"
-#include "mozilla/ComputedStyle.h"
-#include "nsCSSRendering.h"
-#include "nsNameSpaceManager.h"
-#include "nsIFrameInlines.h"
-#include "nsViewManager.h"
-#include "nsWidgetsCID.h"
-#include "nsPIDOMWindow.h"
-#include "nsFrameManager.h"
-#include "mozilla/dom/Document.h"
-#include "nsRect.h"
-#include "nsIPopupContainer.h"
-#include "nsIDocShell.h"
-#include "nsReadableUtils.h"
-#include "nsUnicharUtils.h"
-#include "nsLayoutUtils.h"
-#include "nsContentUtils.h"
-#include "nsCSSFrameConstructor.h"
-#include "nsPIWindowRoot.h"
-#include "nsIReflowCallback.h"
-#include "nsIDocShellTreeOwner.h"
-#include "nsIBaseWindow.h"
-#include "nsISound.h"
-#include "nsIScreenManager.h"
-#include "nsServiceManagerUtils.h"
-#include "nsStyleConsts.h"
-#include "nsStyleStructInlines.h"
-#include "nsTransitionManager.h"
-#include "nsDisplayList.h"
-#include "nsIDOMXULSelectCntrlEl.h"
-#include "mozilla/widget/ScreenManager.h"
 #include "mozilla/AnimationUtils.h"
 #include "mozilla/BasePrincipal.h"
+#include "mozilla/ClearOnShutdown.h"
+#include "mozilla/ComputedStyle.h"
 #include "mozilla/EventDispatcher.h"
 #include "mozilla/EventStateManager.h"
-#include "mozilla/Preferences.h"
 #include "mozilla/LookAndFeel.h"
 #include "mozilla/MouseEvents.h"
+#include "mozilla/Preferences.h"
 #include "mozilla/PresShell.h"
 #include "mozilla/ScrollContainerFrame.h"
 #include "mozilla/Services.h"
 #include "mozilla/dom/BrowserParent.h"
+#include "mozilla/dom/Document.h"
 #include "mozilla/dom/Element.h"
 #include "mozilla/dom/Event.h"
 #include "mozilla/dom/KeyboardEvent.h"
 #include "mozilla/dom/KeyboardEventBinding.h"
-#include <algorithm>
-
-#include "X11UndefineNone.h"
+#include "mozilla/dom/XULPopupElement.h"
+#include "mozilla/widget/ScreenManager.h"
+#include "nsAtom.h"
+#include "nsCSSFrameConstructor.h"
+#include "nsCSSRendering.h"
+#include "nsContentUtils.h"
+#include "nsDisplayList.h"
+#include "nsExpirationTracker.h"
+#include "nsFrameManager.h"
+#include "nsGkAtoms.h"
+#include "nsIBaseWindow.h"
+#include "nsIContent.h"
+#include "nsIDOMXULSelectCntrlEl.h"
+#include "nsIDocShell.h"
+#include "nsIDocShellTreeOwner.h"
+#include "nsIFrameInlines.h"
+#include "nsIPopupContainer.h"
+#include "nsIReflowCallback.h"
+#include "nsIScreenManager.h"
+#include "nsISound.h"
+#include "nsLayoutUtils.h"
+#include "nsNameSpaceManager.h"
+#include "nsPIDOMWindow.h"
+#include "nsPIWindowRoot.h"
+#include "nsPresContext.h"
+#include "nsReadableUtils.h"
+#include "nsRect.h"
+#include "nsServiceManagerUtils.h"
+#include "nsStyleConsts.h"
+#include "nsStyleStructInlines.h"
+#include "nsTransitionManager.h"
+#include "nsUnicharUtils.h"
+#include "nsViewManager.h"
+#include "nsWidgetsCID.h"
 #include "nsXULPopupManager.h"
 
 using namespace mozilla;
@@ -83,10 +85,6 @@ extern mozilla::LazyLogModule gWidgetPopupLog;
 #  define LOG_WAYLAND(...)
 #endif
 
-// NS_NewMenuPopupFrame
-//
-// Wrapper for creating a new menu popup container
-//
 nsIFrame* NS_NewMenuPopupFrame(PresShell* aPresShell, ComputedStyle* aStyle) {
   return new (aPresShell)
       nsMenuPopupFrame(aStyle, aPresShell->GetPresContext());
@@ -98,9 +96,32 @@ NS_QUERYFRAME_HEAD(nsMenuPopupFrame)
   NS_QUERYFRAME_ENTRY(nsMenuPopupFrame)
 NS_QUERYFRAME_TAIL_INHERITING(nsBlockFrame)
 
-//
-// nsMenuPopupFrame ctor
-//
+// Three generations of 5000ms (so 15s to get rid of all the closed popups).
+class PopupExpirationTracker final
+    : public nsExpirationTracker<nsMenuPopupFrame, 3> {
+  static StaticAutoPtr<PopupExpirationTracker> sInstance;
+
+  void NotifyExpired(nsMenuPopupFrame* aPopup) override {
+    // printf_stderr("PopupExpirationTracker::NotifyExpired(%s)\n",
+    //               aPopup->ListTag().get());
+    RemoveObject(aPopup);
+    aPopup->DestroyWidgetIfNeeded();
+  }
+
+ public:
+  PopupExpirationTracker()
+      : nsExpirationTracker(5000 /* ms */, "PopupExpirationTracker"_ns) {}
+  static PopupExpirationTracker* Get() { return sInstance.get(); }
+  static PopupExpirationTracker& GetOrCreate() {
+    if (!sInstance) {
+      sInstance = new PopupExpirationTracker();
+      ClearOnShutdown(&sInstance);
+    }
+    return *sInstance;
+  }
+};
+StaticAutoPtr<PopupExpirationTracker> PopupExpirationTracker::sInstance;
+
 nsMenuPopupFrame::nsMenuPopupFrame(ComputedStyle* aStyle,
                                    nsPresContext* aPresContext)
     : nsBlockFrame(aStyle, aPresContext, kClassID) {}
@@ -121,16 +142,29 @@ static nsIWidget::InputRegion ComputeInputRegion(const ComputedStyle& aStyle,
               .Truncated()};
 }
 
-bool nsMenuPopupFrame::ShouldCreateWidgetUpfront() const {
-  if (mPopupType != PopupType::Menu) {
-    // Any panel with a type attribute, such as the autocomplete popup, is
-    // always generated right away.
-    return mContent->AsElement()->HasAttr(nsGkAtoms::type);
-  }
+bool nsMenuPopupFrame::IsDragPopup() const {
+  return !mInContentShell && mPopupType == PopupType::Panel &&
+         mContent->AsElement()->AttrValueIs(kNameSpaceID_None, nsGkAtoms::type,
+                                            nsGkAtoms::drag, eIgnoreCase);
+}
 
-  // Generate the widget up-front if the parent menu is a <menulist> unless its
-  // sizetopopup is set to "none".
-  return ShouldExpandToInflowParentOrAnchor();
+bool nsMenuPopupFrame::ShouldHaveWidgetWhenHidden() const {
+  if (mContent->AsElement()->HasAttr(nsGkAtoms::neverhidden)) {
+    // Create a widget upfront for panels that never hide frames for their
+    // contents (like web extension popups). These, for now, need to create the
+    // widgets upfront, so that the frames inside the popup don't get
+    // "reparented" in the widget tree.
+    //
+    // TODO(emilio, bug 1976324): Try to somehow remove this special-case,
+    // web-ext panel needs it to compute the "natural" bounds of their contents
+    // before showing the popup, but that seems like it could be tweaked.
+    return true;
+  }
+  if (IsDragPopup()) {
+    // Create widgets upfront for the drag popup for now, see bug 1976623.
+    return true;
+  }
+  return false;
 }
 
 void nsMenuPopupFrame::Init(nsIContent* aContent, nsContainerFrame* aParent,
@@ -164,12 +198,7 @@ void nsMenuPopupFrame::Init(nsIContent* aContent, nsContainerFrame* aParent,
     }
   }
 
-  // To improve performance, create the widget for the popup if needed. Popups
-  // such as menus will create their widgets later when the popup opens.
-  //
-  // FIXME(emilio): Doing this up-front for all menupopups causes a bunch of
-  // assertions, while it's supposed to be just an optimization.
-  if (!ourView->HasWidget() && ShouldCreateWidgetUpfront()) {
+  if (!ourView->HasWidget() && ShouldHaveWidgetWhenHidden()) {
     CreateWidgetForView(ourView);
   }
 
@@ -230,6 +259,9 @@ widget::PopupLevel nsMenuPopupFrame::GetPopupLevel(bool aIsNoAutoHide) const {
 }
 
 void nsMenuPopupFrame::PrepareWidget(bool aForceRecreate) {
+  if (mExpirationState.IsTracked()) {
+    PopupExpirationTracker::Get()->RemoveObject(this);
+  }
   nsView* ourView = GetView();
   if (auto* widget = GetWidget()) {
     nsCOMPtr<nsIWidget> parent = ComputeParentWidget();
@@ -266,9 +298,8 @@ already_AddRefed<nsIWidget> nsMenuPopupFrame::ComputeParentWidget() const {
       return nullptr;
     }
 
-    nsCOMPtr<nsIBaseWindow> baseWindow(do_QueryInterface(treeOwner));
-    if (baseWindow) {
-      baseWindow->GetMainWidget(getter_AddRefs(parentWidget));
+    if (nsCOMPtr<nsIBaseWindow> baseWindow = do_QueryInterface(treeOwner)) {
+      parentWidget = baseWindow->GetMainWidget();
     }
   }
   if (!parentWidget && mView && mView->GetParent()) {
@@ -284,23 +315,14 @@ nsresult nsMenuPopupFrame::CreateWidgetForView(nsView* aView) {
   widgetData.mBorderStyle = widget::BorderStyle::Default;
   widgetData.mClipSiblings = true;
   widgetData.mPopupHint = mPopupType;
-  widgetData.mNoAutoHide = IsNoAutoHide();
-
-  if (!mInContentShell) {
-    // A drag popup may be used for non-static translucent drag feedback
-    if (mPopupType == PopupType::Panel &&
-        mContent->AsElement()->AttrValueIs(kNameSpaceID_None, nsGkAtoms::type,
-                                           nsGkAtoms::drag, eIgnoreCase)) {
-      widgetData.mIsDragPopup = true;
-    }
-  }
+  widgetData.mIsDragPopup = IsDragPopup();
 
   const bool remote = HasRemoteContent();
 
   const auto mode = nsLayoutUtils::GetFrameTransparency(this, this);
   widgetData.mHasRemoteContent = remote;
   widgetData.mTransparencyMode = mode;
-  widgetData.mPopupLevel = GetPopupLevel(widgetData.mNoAutoHide);
+  widgetData.mPopupLevel = GetPopupLevel(IsNoAutoHide());
 
   nsCOMPtr<nsIWidget> parentWidget = ComputeParentWidget();
   if (NS_WARN_IF(!parentWidget)) {
@@ -345,6 +367,10 @@ void nsMenuPopupFrame::PropagateStyleToWidget(WidgetStyleFlags aFlags) const {
   }
   if (aFlags.contains(WidgetStyle::Transform)) {
     widget->SetWindowTransform(ComputeWidgetTransform());
+  }
+  if (aFlags.contains(WidgetStyle::MicaBackdrop)) {
+    widget->SetMicaBackdrop(StyleDisplay()->EffectiveAppearance() ==
+                            StyleAppearance::Menupopup);
   }
 }
 
@@ -454,6 +480,11 @@ void nsMenuPopupFrame::DidSetComputedStyle(ComputedStyle* aOldStyle) {
 
   if (newUI.mWindowShadow != oldUI.mWindowShadow) {
     flags += WidgetStyle::Shadow;
+  }
+
+  if (aOldStyle->StyleDisplay()->EffectiveAppearance() !=
+      StyleDisplay()->EffectiveAppearance()) {
+    flags += WidgetStyle::MicaBackdrop;
   }
 
   const auto& pc = *PresContext();
@@ -746,15 +777,15 @@ static FlipType FlipFromAttribute(nsMenuPopupFrame* aFrame) {
   nsAutoString flip;
   aFrame->PopupElement().GetAttr(nsGkAtoms::flip, flip);
   if (flip.EqualsLiteral("none")) {
-    return FlipType_None;
+    return FlipType::None;
   }
   if (flip.EqualsLiteral("both")) {
-    return FlipType_Both;
+    return FlipType::Both;
   }
   if (flip.EqualsLiteral("slide")) {
-    return FlipType_Slide;
+    return FlipType::Slide;
   }
-  return FlipType_Default;
+  return FlipType::Default;
 }
 
 void nsMenuPopupFrame::InitializePopup(nsIContent* aAnchorContent,
@@ -864,6 +895,8 @@ void nsMenuPopupFrame::InitializePopup(nsIContent* aAnchorContent,
       InitPositionFromAnchorAlign(anchor, align);
     }
   }
+  mUntransformedPopupAnchor = mPopupAnchor;
+  mUntransformedPopupAlignment = mPopupAlignment;
 
   if (aAttributesOverride) {
     // Use |left| and |top| dimension attributes to position the popup if
@@ -919,7 +952,7 @@ void nsMenuPopupFrame::InitializePopupAsNativeContextMenu(
   mScreenRect =
       nsRect(CSSPixel::ToAppUnits(CSSIntPoint(aXPos, aYPos)), nsSize());
   mExtraMargin = {};
-  mFlip = FlipType_Default;
+  mFlip = FlipType::Default;
   mPopupAnchor = POPUPALIGNMENT_NONE;
   mPopupAlignment = POPUPALIGNMENT_NONE;
   mPosition = POPUPPOSITION_UNKNOWN;
@@ -1034,10 +1067,10 @@ void nsMenuPopupFrame::HidePopup(bool aDeselectMenu, nsPopupState aNewState,
   mConstrainedByLayout = false;
 
   if (auto* widget = GetWidget()) {
-    // Ideally we should call ClearCachedWebrenderResources but there are
-    // intermittent failures (see bug 1748788), so we currently call
-    // ClearWebrenderAnimationResources instead.
-    widget->ClearWebrenderAnimationResources();
+    widget->ClearCachedWebrenderResources();
+    if (!aFromFrameDestruction && !ShouldHaveWidgetWhenHidden()) {
+      PopupExpirationTracker::GetOrCreate().AddObject(this);
+    }
   }
 
   nsView* view = GetView();
@@ -1207,22 +1240,22 @@ nsPoint nsMenuPopupFrame::AdjustPositionForAnchorAlign(
   switch (popupAnchor) {
     case POPUPALIGNMENT_LEFTCENTER:
     case POPUPALIGNMENT_RIGHTCENTER:
-      aHFlip = FlipStyle_Outside;
-      aVFlip = FlipStyle_Inside;
+      aHFlip = FlipStyle::Outside;
+      aVFlip = FlipStyle::Inside;
       break;
     case POPUPALIGNMENT_TOPCENTER:
     case POPUPALIGNMENT_BOTTOMCENTER:
-      aHFlip = FlipStyle_Inside;
-      aVFlip = FlipStyle_Outside;
+      aHFlip = FlipStyle::Inside;
+      aVFlip = FlipStyle::Outside;
       break;
     default: {
       FlipStyle anchorEdge =
-          mFlip == FlipType_Both ? FlipStyle_Inside : FlipStyle_None;
-      aHFlip = (popupAnchor == -popupAlign) ? FlipStyle_Outside : anchorEdge;
+          mFlip == FlipType::Both ? FlipStyle::Inside : FlipStyle::None;
+      aHFlip = (popupAnchor == -popupAlign) ? FlipStyle::Outside : anchorEdge;
       if (((popupAnchor > 0) == (popupAlign > 0)) ||
           (popupAnchor == POPUPALIGNMENT_TOPLEFT &&
            popupAlign == POPUPALIGNMENT_TOPLEFT)) {
-        aVFlip = FlipStyle_Outside;
+        aVFlip = FlipStyle::Outside;
       } else {
         aVFlip = anchorEdge;
       }
@@ -1282,10 +1315,11 @@ nscoord nsMenuPopupFrame::FlipOrResize(nscoord& aScreenPoint, nscoord aSize,
   if (aScreenPoint < aScreenBegin) {
     // at its current position, the popup would extend past the left or top
     // edge of the screen, so it will have to be moved or resized.
-    if (aFlip) {
+    if (aFlip != FlipStyle::None) {
       // for inside flips, we flip on the opposite side of the anchor
-      nscoord startpos = aFlip == FlipStyle_Outside ? aAnchorBegin : aAnchorEnd;
-      nscoord endpos = aFlip == FlipStyle_Outside ? aAnchorEnd : aAnchorBegin;
+      nscoord startpos =
+          aFlip == FlipStyle::Outside ? aAnchorBegin : aAnchorEnd;
+      nscoord endpos = aFlip == FlipStyle::Outside ? aAnchorEnd : aAnchorBegin;
 
       // check whether there is more room to the left and right (or top and
       // bottom) of the anchor and put the popup on the side with more room.
@@ -1315,10 +1349,11 @@ nscoord nsMenuPopupFrame::FlipOrResize(nscoord& aScreenPoint, nscoord aSize,
   } else if (aScreenPoint + aSize > aScreenEnd) {
     // at its current position, the popup would extend past the right or
     // bottom edge of the screen, so it will have to be moved or resized.
-    if (aFlip) {
+    if (aFlip != FlipStyle::None) {
       // for inside flips, we flip on the opposite side of the anchor
-      nscoord startpos = aFlip == FlipStyle_Outside ? aAnchorBegin : aAnchorEnd;
-      nscoord endpos = aFlip == FlipStyle_Outside ? aAnchorEnd : aAnchorBegin;
+      nscoord startpos =
+          aFlip == FlipStyle::Outside ? aAnchorBegin : aAnchorEnd;
+      nscoord endpos = aFlip == FlipStyle::Outside ? aAnchorEnd : aAnchorBegin;
 
       // check whether there is more room to the left and right (or top and
       // bottom) of the anchor and put the popup on the side with more room.
@@ -1423,7 +1458,8 @@ auto nsMenuPopupFrame::GetRects(const nsSize& aPrefSize) const -> Rects {
                "rootFrame's view is not our view's parent???");
 
   // Indicators of whether the popup should be flipped or resized.
-  FlipStyle hFlip = FlipStyle_None, vFlip = FlipStyle_None;
+  FlipStyle hFlip = FlipStyle::None;
+  FlipStyle vFlip = FlipStyle::None;
 
   const nsMargin margin = GetMargin();
 
@@ -1499,17 +1535,21 @@ auto nsMenuPopupFrame::GetRects(const nsSize& aPrefSize) const -> Rects {
       result.mUsedRect.MoveBy(margin.left, margin.top);
     }
 #ifdef XP_MACOSX
-    // OSX tooltips follow standard flip rule but other popups flip horizontally
-    // not vertically
+    // On macOS, tooltips follow standard flip rule but other popups like
+    // context menus flip horizontally, not vertically.
     if (mPopupType == PopupType::Tooltip) {
-      vFlip = FlipStyle_Outside;
+      vFlip = FlipStyle::Outside;
     } else {
-      hFlip = FlipStyle_Outside;
+      hFlip = FlipStyle::Outside;
     }
 #else
-    // Other OS screen positioned popups can be flipped vertically but never
-    // horizontally
-    vFlip = FlipStyle_Outside;
+    // On Windows and Linux, other OS screen positioned popups can be flipped
+    // vertically. Only the context menu can be flipped horizontally as well, in
+    // order to avoid showing the context menu accidentally under the mouse.
+    vFlip = FlipStyle::Outside;
+    if (mIsContextMenu) {
+      hFlip = FlipStyle::Outside;
+    }
 #endif  // #ifdef XP_MACOSX
   }
 
@@ -1523,7 +1563,7 @@ auto nsMenuPopupFrame::GetRects(const nsSize& aPrefSize) const -> Rects {
   // If a panel has flip="none", don't constrain or flip it.
   // Also, always do this for content shells, so that the popup doesn't extend
   // outside the containing frame.
-  if (mInContentShell || mFlip != FlipType_None) {
+  if (mInContentShell || mFlip != FlipType::None) {
     const Maybe<nsRect> constraintRect =
         GetConstraintRect(result.mAnchorRect, rootScreenRect, popupLevel);
 
@@ -1581,7 +1621,7 @@ auto nsMenuPopupFrame::GetRects(const nsSize& aPrefSize) const -> Rects {
       // but we can only slide on one axis - the other axis must be "flipped or
       // resized" as normal.
       bool slideHorizontal = false, slideVertical = false;
-      if (mFlip == FlipType_Slide) {
+      if (mFlip == FlipType::Slide) {
         int8_t position = GetAlignmentPosition();
         slideHorizontal = position >= POPUPPOSITION_BEFORESTART &&
                           position <= POPUPPOSITION_AFTEREND;
@@ -1738,41 +1778,6 @@ void nsMenuPopupFrame::PerformMove(const Rects& aRects) {
     mAnchorType = MenuPopupAnchorType::Rect;
     mScreenRect = aRects.mUntransformedAnchorRect;
   }
-
-  // NOTE(emilio): This call below is kind of a workaround, but we need to do
-  // this here because some position changes don't go through the
-  // view system -> popup manager, like:
-  //
-  //   https://searchfox.org/mozilla-central/rev/477950cf9ca9c9bb5ff6f34e0d0f6ca4718ea798/widget/gtk/nsWindow.cpp#3847
-  //
-  // So this might be the last chance we have to set the remote browser's
-  // position.
-  //
-  // Ultimately this probably wants to get fixed in the widget size of things,
-  // but given this is worst-case a redundant DOM traversal, and that popups
-  // usually don't have all that much content, this is probably an ok
-  // workaround.
-  WidgetPositionOrSizeDidChange();
-}
-
-void nsMenuPopupFrame::WidgetPositionOrSizeDidChange() {
-  // In the case this popup has remote contents having OOP iframes, it's
-  // possible that OOP iframe's nsSubDocumentFrame has been already reflowed
-  // thus, we will never have a chance to tell this parent browser's position
-  // update to the OOP documents without notifying it explicitly.
-  if (!HasRemoteContent()) {
-    return;
-  }
-  for (nsIContent* content = mContent->GetFirstChild(); content;
-       content = content->GetNextNode(mContent)) {
-    if (content->IsXULElement(nsGkAtoms::browser) &&
-        content->AsElement()->AttrValueIs(kNameSpaceID_None, nsGkAtoms::remote,
-                                          nsGkAtoms::_true, eIgnoreCase)) {
-      if (auto* browserParent = dom::BrowserParent::GetFrom(content)) {
-        browserParent->NotifyPositionUpdatedForContentsInPopup();
-      }
-    }
-  }
 }
 
 Maybe<nsRect> nsMenuPopupFrame::GetConstraintRect(
@@ -1793,9 +1798,18 @@ Maybe<nsRect> nsMenuPopupFrame::GetConstraintRect(
   // Determine the available screen space. It will be reduced by the OS chrome
   // such as menubars. It addition, for content shells, it will be the area of
   // the content rather than the screen.
-  // In Wayland we can't use the screen rect because we can't know absolute
-  // window position.
-  if (!IS_WAYLAND_DISPLAY()) {
+  if (IS_WAYLAND_DISPLAY()) {
+    // In Wayland we can't use the screen rect, because we can't know the
+    // absolute window position. MoveToRect usually deals with this, but we
+    // can't use it unconditionally. Tooltips are presumed small enough, and
+    // they can open basically at any time with any other open menu, so we
+    // constrain them to the window area, see bug 1941237.
+    // TODO(emilio, stransky): Do we want to constrain other popups to the
+    // window area, if the window is big enough or maximized?
+    if (mPopupType == PopupType::Tooltip) {
+      AddConstraint(aRootScreenRect);
+    }
+  } else {
     const DesktopToLayoutDeviceScale scale =
         pc->DeviceContext()->GetDesktopToDeviceScale();
     // For content shells, get the screen where the root frame is located. This
@@ -2072,7 +2086,7 @@ nsIWidget* nsMenuPopupFrame::GetWidget() const {
 
 nsresult nsMenuPopupFrame::AttributeChanged(int32_t aNameSpaceID,
                                             nsAtom* aAttribute,
-                                            int32_t aModType)
+                                            AttrModType aModType)
 
 {
   nsresult rv =
@@ -2146,6 +2160,10 @@ void nsMenuPopupFrame::Destroy(DestroyContext& aContext) {
   HidePopup(/* aDeselectMenu = */ false, ePopupClosed,
             /* aFromFrameDestruction = */ true);
 
+  if (mExpirationState.IsTracked()) {
+    PopupExpirationTracker::Get()->RemoveObject(this);
+  }
+
   if (RefPtr<nsXULPopupManager> pm = nsXULPopupManager::GetInstance()) {
     pm->PopupDestroyed(this);
   }
@@ -2186,6 +2204,16 @@ nsMargin nsMenuPopupFrame::GetMargin() const {
     margin.right -= mExtraMargin.x;
   }
   return margin;
+}
+
+void nsMenuPopupFrame::DestroyWidgetIfNeeded() {
+  if (IsVisibleOrShowing()) {
+    MOZ_ASSERT_UNREACHABLE("Shouldn't be tracked while visible");
+    return;
+  }
+  if (auto* view = GetView()) {
+    view->DestroyWidget();
+  }
 }
 
 void nsMenuPopupFrame::MoveTo(const CSSPoint& aPos, bool aUpdateAttrs,

@@ -160,20 +160,19 @@ ManualNACPtr HTMLEditor::CreateAnonymousElement(nsAtom* aTag,
     return nullptr;
   }
 
-  // add the "hidden" class if needed
   if (aIsCreatedHidden) {
-    nsresult rv = newElement->SetAttr(kNameSpaceID_None, nsGkAtoms::_class,
-                                      u"hidden"_ns, true);
+    nsresult rv =
+        newElement->SetAttr(kNameSpaceID_None, nsGkAtoms::hidden, u""_ns, true);
     if (NS_FAILED(rv)) {
-      NS_WARNING("Element::SetAttr(nsGkAtoms::_class, hidden) failed");
+      NS_WARNING("Element::SetAttr(nsGkAtoms::hidden, ...) failed");
       return nullptr;
     }
   }
 
   // add an _moz_anonclass attribute if needed
   if (!aAnonClass.IsEmpty()) {
-    nsresult rv = newElement->SetAttr(
-        kNameSpaceID_None, nsGkAtoms::_moz_anonclass, aAnonClass, true);
+    nsresult rv = newElement->SetAttr(kNameSpaceID_None, nsGkAtoms::_class,
+                                      aAnonClass, true);
     if (NS_FAILED(rv)) {
       NS_WARNING("Element::SetAttr(nsGkAtoms::_moz_anonclass) failed");
       return nullptr;
@@ -207,7 +206,7 @@ ManualNACPtr HTMLEditor::CreateAnonymousElement(nsAtom* aTag,
 #endif  // DEBUG
 
   // display the element
-  presShell->ContentAppended(newNativeAnonymousContent);
+  presShell->ContentAppended(newNativeAnonymousContent, {});
 
   return newNativeAnonymousContent;
 }
@@ -250,7 +249,7 @@ void HTMLEditor::DeleteRefToAnonymousNode(ManualNACPtr aContent,
 
     // FIXME(emilio): This is the only caller to PresShell::ContentRemoved that
     // passes NAC into it. This is not great!
-    aPresShell->ContentWillBeRemoved(aContent);
+    aPresShell->ContentWillBeRemoved(aContent, {});
   }
 
   // The ManualNACPtr destructor will invoke UnbindFromTree.
@@ -419,9 +418,8 @@ nsresult HTMLEditor::RefreshEditingUI() {
   //                cellElement   contains the element for InlineTableEditing
   //                absPosElement contains the element for Positioning
 
-  // Note: All the Hide/Show methods below may change attributes on real
-  // content which means a DOMAttrModified handler may cause arbitrary
-  // side effects while this code runs (bug 420439).
+  // TODO: Since we've already stopped supporting the DOM mutation events.
+  // So, we may not need to verity the result below.
 
   if (IsAbsolutePositionEditorEnabled() && mAbsolutelyPositionedObject &&
       absPosElement != mAbsolutelyPositionedObject) {
@@ -585,7 +583,7 @@ nsresult HTMLEditor::SetAnonymousElementPositionWithoutTransaction(
     nsStyledElement& aStyledElement, int32_t aX, int32_t aY) {
   nsresult rv;
   rv = CSSEditUtils::SetCSSPropertyPixelsWithoutTransaction(
-      aStyledElement, *nsGkAtoms::left, aX);
+      *this, aStyledElement, *nsGkAtoms::left, aX);
   if (rv == NS_ERROR_EDITOR_DESTROYED) {
     NS_WARNING(
         "CSSEditUtils::SetCSSPropertyPixelsWithoutTransaction(nsGkAtoms::left) "
@@ -597,7 +595,7 @@ nsresult HTMLEditor::SetAnonymousElementPositionWithoutTransaction(
       "CSSEditUtils::SetCSSPropertyPixelsWithoutTransaction(nsGkAtoms::left) "
       "failed, but ignored");
   rv = CSSEditUtils::SetCSSPropertyPixelsWithoutTransaction(
-      aStyledElement, *nsGkAtoms::top, aY);
+      *this, aStyledElement, *nsGkAtoms::top, aY);
   if (rv == NS_ERROR_EDITOR_DESTROYED) {
     NS_WARNING(
         "CSSEditUtils::SetCSSPropertyPixelsWithoutTransaction(nsGkAtoms::top) "

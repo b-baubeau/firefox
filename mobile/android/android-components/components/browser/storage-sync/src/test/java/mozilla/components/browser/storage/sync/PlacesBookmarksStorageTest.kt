@@ -5,7 +5,6 @@
 package mozilla.components.browser.storage.sync
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
 import mozilla.appservices.places.BookmarkRoot
 import mozilla.appservices.places.uniffi.PlacesApiException
@@ -27,7 +26,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.TimeUnit
 
-@ExperimentalCoroutinesApi // for runTestOnMain
 @RunWith(AndroidJUnit4::class)
 class PlacesBookmarksStorageTest {
     @get:Rule
@@ -198,7 +196,9 @@ class PlacesBookmarksStorageTest {
             try {
                 bookmarks.deleteNode(root.id)
                 fail("Expected root deletion for ${root.id} to fail")
-            } catch (e: PlacesApiException.InvalidBookmarkOperation) {}
+            } catch (e: PlacesApiException.InvalidBookmarkOperation) {
+                // Expected
+            }
         }
 
         with(bookmarks.searchBookmarks("mozilla")) {

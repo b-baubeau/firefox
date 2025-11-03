@@ -8,7 +8,7 @@ task-defaults:
     instance-size: xlarge-noscratch
     virtualization:
         by-test-platform:
-            windows.*(?:-shippable)?-qr/.*: virtual-with-gpu
+            windows.*(?:-shippable)?.*/.*: virtual-with-gpu
             default: virtual
     allow-software-gl-layers: false
     mozharness:
@@ -39,8 +39,9 @@ awsy-tp6:
     run-on-projects:
         by-test-platform:
             .*-devedition/.*: []  # don't run on devedition
-            windows.*-32.*/opt: []
-            (linux|windows|mac)(?!.*shippable).*/opt: []
+            linux(?!.*shippable).*/opt: []
+            windows(?!.*shippable).*/opt: []
+            mac(?!.*shippable).*/opt: []
             default: [trunk]
 
 awsy-dmd:
@@ -57,8 +58,9 @@ awsy-base:
     run-on-projects:
         by-test-platform:
             .*-devedition/.*: []  # don't run on devedition.
-            windows.*-32.*/opt: []
-            (linux|windows|mac)(?!.*shippable).*/opt: []
+            linux(?!.*shippable).*/opt: []
+            windows(?!.*shippable).*/opt: []
+            mac(?!.*shippable).*/opt: []
             default: [trunk]
     tier: default
     mozharness:

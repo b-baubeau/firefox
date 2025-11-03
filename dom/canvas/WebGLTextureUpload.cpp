@@ -4,7 +4,6 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "WebGLTextureUpload.h"
-#include "WebGLTexture.h"
 
 #include <algorithm>
 #include <limits>
@@ -13,28 +12,29 @@
 #include "ClientWebGLContext.h"
 #include "GLBlitHelper.h"
 #include "GLContext.h"
+#include "ScopedGLHelpers.h"
+#include "TexUnpackBlob.h"
+#include "WebGLBuffer.h"
+#include "WebGLContext.h"
+#include "WebGLContextUtils.h"
+#include "WebGLFormats.h"
+#include "WebGLFramebuffer.h"
+#include "WebGLTexelConversions.h"
+#include "WebGLTexture.h"
 #include "mozilla/Casting.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/gfx/Logging.h"
+#include "mozilla/MathAlgorithms.h"
+#include "mozilla/ScopeExit.h"
+#include "mozilla/StaticPrefs_webgl.h"
+#include "mozilla/Unused.h"
 #include "mozilla/dom/HTMLCanvasElement.h"
 #include "mozilla/dom/HTMLVideoElement.h"
 #include "mozilla/dom/ImageBitmap.h"
 #include "mozilla/dom/ImageData.h"
 #include "mozilla/dom/OffscreenCanvas.h"
+#include "mozilla/gfx/2D.h"
+#include "mozilla/gfx/Logging.h"
 #include "mozilla/layers/SharedSurfacesChild.h"
-#include "mozilla/MathAlgorithms.h"
-#include "mozilla/ScopeExit.h"
-#include "mozilla/StaticPrefs_webgl.h"
-#include "mozilla/Unused.h"
 #include "nsLayoutUtils.h"
-#include "ScopedGLHelpers.h"
-#include "TexUnpackBlob.h"
-#include "WebGLBuffer.h"
-#include "WebGLContext.h"
-#include "WebGLFormats.h"
-#include "WebGLContextUtils.h"
-#include "WebGLFramebuffer.h"
-#include "WebGLTexelConversions.h"
 
 namespace mozilla {
 namespace webgl {
@@ -198,18 +198,33 @@ Maybe<webgl::TexUnpackBlobDesc> FromSurfaceFromElementResult(
     }
   }
 
-  RefPtr<gfx::DataSourceSurface> dataSurf;
+  RefPtr<gfx::SourceSurface> sourceSurf;
   if (!sd && sfer.GetSourceSurface()) {
     const auto surf = sfer.GetSourceSurface();
     elemSize = *uvec2::FromSize(surf->GetSize());
-
-    // WARNING: OSX can lose our MakeCurrent here.
-    dataSurf = surf->GetDataSurface();
+    if (surf->GetType() == gfx::SurfaceType::RECORDING) {
+      // If we find a recording surface, then try to create a descriptor for it
+      // to avoid transferring data for it. The underlying Canvas2D commands
+      // have most likely not been processed yet, so trying to access the data
+      // here would cause cross-process synchronization. The descriptor avoids
+      // having to synchronize and then read back Canvas2D data across a process
+      // gap. If CanvasSurface descriptors are unsupported, then the underlying
+      // source surface will be converted to data for transferring later.
+      layers::SurfaceDescriptor desc;
+      if (surf->GetSurfaceDescriptor(desc)) {
+        sd = Some(desc);
+        sourceSurf = surf;
+      }
+    }
+    if (!sd) {
+      // WARNING: OSX can lose our MakeCurrent here.
+      sourceSurf = surf->GetDataSurface();
+    }
   }
 
   if (!sd) {
     // For SourceSurfaceSharedData, try to get SurfaceDescriptorExternalImage.
-    layers::SharedSurfacesChild::Share(dataSurf, sd);
+    layers::SharedSurfacesChild::Share(sourceSurf, sd);
   }
 
   //////
@@ -220,7 +235,7 @@ Maybe<webgl::TexUnpackBlobDesc> FromSurfaceFromElementResult(
 
   ////
 
-  if (!sd && !dataSurf) {
+  if (!sd && !sourceSurf) {
     webgl.EnqueueWarning("Resource has no data (yet?). Uploading zeros.");
     if (!size) {
       size.emplace(0, 0, 1);
@@ -265,7 +280,7 @@ Maybe<webgl::TexUnpackBlobDesc> FromSurfaceFromElementResult(
                                 Some(elemSize),
                                 layersImage,
                                 sd,
-                                dataSurf});
+                                sourceSurf});
 }
 
 }  // namespace webgl

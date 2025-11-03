@@ -28,7 +28,7 @@ import mozilla.components.support.base.android.Clock
 import mozilla.components.support.test.ext.joinBlocking
 import mozilla.components.support.test.robolectric.testContext
 import mozilla.components.support.test.rule.MainCoroutineRule
-import mozilla.telemetry.glean.internal.TimerId
+import mozilla.telemetry.glean.GleanTimerId
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,14 +49,14 @@ import org.mozilla.fenix.components.metrics.Event
 import org.mozilla.fenix.components.metrics.MetricController
 import org.mozilla.fenix.ext.components
 import org.mozilla.fenix.helpers.FenixGleanTestRule
-import org.mozilla.fenix.helpers.FenixRobolectricTestRunner
 import org.mozilla.fenix.utils.Settings
+import org.robolectric.RobolectricTestRunner
 import org.robolectric.shadows.ShadowLooper
 import org.mozilla.fenix.GleanMetrics.EngineTab as EngineMetrics
 
 private const val SEARCH_ENGINE_NAME = "Test"
 
-@RunWith(FenixRobolectricTestRunner::class)
+@RunWith(RobolectricTestRunner::class)
 class TelemetryMiddlewareTest {
 
     private lateinit var store: BrowserStore
@@ -72,7 +72,7 @@ class TelemetryMiddlewareTest {
 
     private val clock = FakeClock()
     private val metrics: MetricController = mockk()
-    private val searchState: MutableMap<String, TimerId> = mutableMapOf()
+    private val searchState: MutableMap<String, GleanTimerId> = mutableMapOf()
     private val timerId = Metrics.searchPageLoadTime.start()
 
     @Before
@@ -92,6 +92,8 @@ class TelemetryMiddlewareTest {
         every { engine.disableExtensionProcessSpawning() } just runs
         every { engine.getSupportedTranslationLanguages(any(), any()) } just runs
         every { engine.isTranslationsEngineSupported(any(), any()) } just runs
+        every { engine.createSession(any(), any()) } returns mockk(relaxed = true)
+
         store = BrowserStore(
             middleware = listOf(telemetryMiddleware) + EngineMiddleware.create(engine),
             initialState = BrowserState(),
@@ -423,6 +425,98 @@ class TelemetryMiddlewareTest {
         ShadowLooper.idleMainLooper()
 
         assertNotNull(Events.formDataFailure.testGetValue())
+    }
+
+    @Test
+    fun `GIVEN an existing tab WHEN it reloads THEN telemetry is sent`() {
+        val tabId = "test-tab-id"
+
+        store.dispatch(TabListAction.AddTabAction(createTab(id = tabId, url = "https://firefox.com")))
+            .joinBlocking()
+
+        store.dispatch(
+            EngineAction.KillEngineSessionAction(tabId),
+        ).joinBlocking()
+        assertTrue(store.state.recentlyKilledTabs.contains(tabId))
+
+        store.dispatch(
+            EngineAction.CreateEngineSessionAction(tabId),
+        ).joinBlocking()
+
+        ShadowLooper.idleMainLooper()
+
+        val recordedEvents = EngineMetrics.reloaded.testGetValue()
+        assertNotNull(recordedEvents)
+        assertEquals(1, recordedEvents!!.size)
+
+        assertFalse(store.state.recentlyKilledTabs.contains(tabId))
+    }
+
+    @Test
+    fun `GIVEN a tab that was not recently killed WHEN it reloads THEN telemetry is NOT sent`() {
+        val tabId = "test-tab-id"
+
+        store.dispatch(
+            TabListAction.AddTabAction(createTab(id = tabId, url = "https://firefox.com")),
+        ).joinBlocking()
+
+        store.dispatch(
+            EngineAction.CreateEngineSessionAction(tabId),
+        ).joinBlocking()
+
+        ShadowLooper.idleMainLooper()
+
+        val recordedEvents = EngineMetrics.reloaded.testGetValue()
+        assertTrue(recordedEvents.isNullOrEmpty())
+    }
+
+    @Test
+    fun `GIVEN a tab that is killed multiple times WHEN checking recentlyKilledTabs THEN it only appears once`() {
+        val tabId = "test-tab-id"
+
+        store.dispatch(EngineAction.KillEngineSessionAction(tabId)).joinBlocking()
+        store.dispatch(EngineAction.KillEngineSessionAction(tabId)).joinBlocking()
+
+        assertEquals(1, store.state.recentlyKilledTabs.count { it == tabId })
+    }
+
+    @Test
+    fun `GIVEN more than 50 tabs are killed WHEN checking recentlyKilledTabs THEN it does not exceed 50`() {
+        repeat(51) { i ->
+            store.dispatch(EngineAction.KillEngineSessionAction("tab-$i")).joinBlocking()
+        }
+
+        assertEquals(50, store.state.recentlyKilledTabs.size)
+    }
+
+    @Test
+    fun `GIVEN 50 killed tabs WHEN another killed tab is reloaded THEN oldest tab is removed and reloaded tab is recorded`() {
+        val oldestTabId = "tab-id-0"
+        val newTabId = "new-tab-id"
+
+        // Fill recentlyKilledTabs with 50 entries and verify max limit is reached
+        repeat(50) { i ->
+            val tabId = "tab-id-$i"
+            store.dispatch(TabListAction.AddTabAction(createTab(id = tabId, url = "https://example.com/$i"))).joinBlocking()
+            store.dispatch(EngineAction.KillEngineSessionAction(tabId)).joinBlocking()
+        }
+        assertTrue(store.state.recentlyKilledTabs.contains(oldestTabId))
+        assertEquals(50, store.state.recentlyKilledTabs.size)
+
+        // Kill one more tab and verify oldest tab is removed
+        store.dispatch(TabListAction.AddTabAction(createTab(id = newTabId, url = "https://example.com/$newTabId"))).joinBlocking()
+        store.dispatch(EngineAction.KillEngineSessionAction(newTabId)).joinBlocking()
+        assertFalse(store.state.recentlyKilledTabs.contains(oldestTabId))
+        assertTrue(store.state.recentlyKilledTabs.contains(newTabId))
+        assertEquals(50, store.state.recentlyKilledTabs.size)
+
+        // Verify the reload of the newest tab was recorded
+        val recordedEventsBefore = EngineMetrics.reloaded.testGetValue()?.size ?: 0
+        store.dispatch(EngineAction.CreateEngineSessionAction(newTabId)).joinBlocking()
+        ShadowLooper.idleMainLooper()
+        val recordedEventsAfter = EngineMetrics.reloaded.testGetValue()
+        assertNotNull(recordedEventsAfter)
+        assertEquals(recordedEventsBefore + 1, recordedEventsAfter!!.size)
     }
 
     @Test

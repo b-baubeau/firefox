@@ -4,14 +4,15 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-#![allow(clippy::future_not_send)]
+#![expect(clippy::unwrap_used, reason = "This is example code.")]
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fmt::{self, Display},
     fs::{create_dir_all, File, OpenOptions},
-    io::{self, BufWriter},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    io::{self, BufWriter, ErrorKind},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _},
+    num::NonZeroUsize,
     path::PathBuf,
     pin::Pin,
     process::exit,
@@ -21,15 +22,17 @@ use std::{
 use clap::Parser;
 use futures::{
     future::{select, Either},
-    FutureExt, TryFutureExt,
+    FutureExt as _, TryFutureExt as _,
 };
-use neqo_common::{qdebug, qerror, qinfo, qlog::NeqoQlog, qwarn, Datagram, Role};
+use neqo_common::{qdebug, qerror, qinfo, qlog::Qlog, qwarn, Datagram, Role};
 use neqo_crypto::{
     constants::{TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256},
     init, Cipher, ResumptionToken,
 };
-use neqo_http3::Output;
-use neqo_transport::{AppError, CloseReason, ConnectionId, Version};
+use neqo_http3::Header;
+use neqo_transport::{AppError, CloseReason, ConnectionId, OutputBatch, Version};
+use neqo_udp::RecvBuf;
+use rustc_hash::FxHashMap as HashMap;
 use tokio::time::Sleep;
 use url::{Host, Origin, Url};
 
@@ -42,50 +45,50 @@ const BUFWRITER_BUFFER_SIZE: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub enum Error {
-    ArgumentError(&'static str),
-    Http3Error(neqo_http3::Error),
-    IoError(io::Error),
-    QlogError(qlog::Error),
-    TransportError(neqo_transport::Error),
-    ApplicationError(neqo_transport::AppError),
-    CryptoError(neqo_crypto::Error),
+    Argument(&'static str),
+    Http3(neqo_http3::Error),
+    Io(io::Error),
+    Qlog(qlog::Error),
+    Transport(neqo_transport::Error),
+    Application(AppError),
+    Crypto(neqo_crypto::Error),
 }
 
 impl From<neqo_crypto::Error> for Error {
     fn from(err: neqo_crypto::Error) -> Self {
-        Self::CryptoError(err)
+        Self::Crypto(err)
     }
 }
 
 impl From<io::Error> for Error {
     fn from(err: io::Error) -> Self {
-        Self::IoError(err)
+        Self::Io(err)
     }
 }
 
 impl From<neqo_http3::Error> for Error {
     fn from(err: neqo_http3::Error) -> Self {
-        Self::Http3Error(err)
+        Self::Http3(err)
     }
 }
 
 impl From<qlog::Error> for Error {
     fn from(err: qlog::Error) -> Self {
-        Self::QlogError(err)
+        Self::Qlog(err)
     }
 }
 
 impl From<neqo_transport::Error> for Error {
     fn from(err: neqo_transport::Error) -> Self {
-        Self::TransportError(err)
+        Self::Transport(err)
     }
 }
 
-impl From<neqo_transport::CloseReason> for Error {
-    fn from(err: neqo_transport::CloseReason) -> Self {
+impl From<CloseReason> for Error {
+    fn from(err: CloseReason) -> Self {
         match err {
-            CloseReason::Transport(e) => Self::TransportError(e),
-            CloseReason::Application(e) => Self::ApplicationError(e),
+            CloseReason::Transport(e) => Self::Transport(e),
+            CloseReason::Application(e) => Self::Application(e),
         }
     }
 }
@@ -103,7 +106,10 @@ type Res<T> = Result<T, Error>;
 
 #[derive(Debug, Parser)]
 #[command(author, version, about, long_about = None)]
-#[allow(clippy::struct_excessive_bools)] // Not a good use of that lint.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Not a good use of that lint."
+)]
 pub struct Args {
     #[command(flatten)]
     shared: SharedArgs,
@@ -113,8 +119,8 @@ pub struct Args {
     #[arg(short = 'm', default_value = "GET")]
     method: String,
 
-    #[arg(short = 'H', long, number_of_values = 2)]
-    header: Vec<String>,
+    #[arg(name = "header", short = 'H', long)]
+    headers: Vec<Header>,
 
     #[arg(name = "max-push", short = 'p', long, default_value = "10")]
     max_concurrent_push_streams: u64,
@@ -179,17 +185,28 @@ pub struct Args {
 impl Args {
     #[must_use]
     #[cfg(any(test, feature = "bench"))]
-    #[allow(clippy::missing_panics_doc)]
-    pub fn new(requests: &[usize], upload: bool) -> Self {
-        use std::str::FromStr;
+    #[expect(clippy::missing_panics_doc, reason = "This is example code.")]
+    pub fn new(
+        server_addr: Option<SocketAddr>,
+        num_requests: usize,
+        upload_size: usize,
+        download_size: usize,
+    ) -> Self {
+        use std::{iter::repeat_with, str::FromStr as _};
+
+        let addr =
+            server_addr.map_or_else(|| "[::1]:12345".into(), |a| format!("[::1]:{}", a.port()));
         Self {
-            shared: crate::SharedArgs::default(),
-            urls: requests
-                .iter()
-                .map(|r| Url::from_str(&format!("http://[::1]:12345/{r}")).unwrap())
+            shared: SharedArgs::default(),
+            urls: repeat_with(|| Url::from_str(&format!("http://{addr}/{download_size}")).unwrap())
+                .take(num_requests)
                 .collect(),
-            method: if upload { "POST".into() } else { "GET".into() },
-            header: vec![],
+            method: if upload_size == 0 {
+                "GET".into()
+            } else {
+                "POST".into()
+            },
+            headers: vec![],
             max_concurrent_push_streams: 10,
             download_in_series: false,
             concurrency: 100,
@@ -201,7 +218,7 @@ impl Args {
             ipv4_only: false,
             ipv6_only: false,
             test: None,
-            upload_size: if upload { requests[0] } else { 100 },
+            upload_size,
             stats: false,
             cid_len: 0,
         }
@@ -238,10 +255,14 @@ impl Args {
         // Only use v1 for most QNS tests.
         self.shared.quic_parameters.quic_version = vec![Version::Version1];
         // This is the default for all tests except http3.
-        self.shared.use_old_http = true;
+        self.shared.alpn = String::from("hq-interop");
+        // Wireshark can't reassemble sliced CRYPTO frames, which causes tests to fail.
+        // So let's turn that off by default, and only enable for some known-good QNS tests.
+        self.shared.quic_parameters.no_sni_slicing = true;
         match testcase.as_str() {
             "http3" => {
-                self.shared.use_old_http = false;
+                self.shared.quic_parameters.no_sni_slicing = false;
+                self.shared.alpn = String::from("h3");
                 if let Some(testcase) = &self.test {
                     if testcase.as_str() != "upload" {
                         qerror!("Unsupported test case: {testcase}");
@@ -264,6 +285,7 @@ impl Args {
                     qerror!("Warning: zerortt test won't work without >1 URL");
                     exit(127);
                 }
+                self.shared.quic_parameters.no_sni_slicing = false;
                 self.resume = true;
                 // PMTUD probes inflate what we sent in 1-RTT, causing QNS to fail the test.
                 self.shared.quic_parameters.no_pmtud = true;
@@ -284,6 +306,7 @@ impl Args {
                 self.key_update = true;
             }
             "v2" => {
+                self.shared.quic_parameters.no_sni_slicing = false;
                 // Use default version set for this test (which allows compatible vneg.)
                 self.shared.quic_parameters.quic_version.clear();
             }
@@ -373,10 +396,11 @@ enum CloseState {
 
 /// Network client, e.g. [`neqo_transport::Connection`] or [`neqo_http3::Http3Client`].
 trait Client {
-    fn process_output(&mut self, now: Instant) -> Output;
+    fn process_multiple_output(&mut self, now: Instant, max_datagrams: NonZeroUsize)
+        -> OutputBatch;
     fn process_multiple_input<'a>(
         &mut self,
-        dgrams: impl IntoIterator<Item = Datagram<&'a [u8]>>,
+        dgrams: impl IntoIterator<Item = Datagram<&'a mut [u8]>>,
         now: Instant,
     );
     fn has_events(&self) -> bool;
@@ -394,7 +418,7 @@ struct Runner<'a, H: Handler> {
     handler: H,
     timeout: Option<Pin<Box<Sleep>>>,
     args: &'a Args,
-    recv_buf: Vec<u8>,
+    recv_buf: RecvBuf,
 }
 
 impl<'a, H: Handler> Runner<'a, H> {
@@ -412,7 +436,7 @@ impl<'a, H: Handler> Runner<'a, H> {
             handler,
             args,
             timeout: None,
-            recv_buf: vec![0; neqo_udp::RECV_BUF_SIZE],
+            recv_buf: RecvBuf::default(),
         }
     }
 
@@ -424,17 +448,14 @@ impl<'a, H: Handler> Runner<'a, H> {
                 continue;
             }
 
-            #[allow(clippy::match_same_arms)]
             match (handler_done, self.client.is_closed()?) {
-                // more work
-                (false, _) => {}
+                // more work; or no more work, already closing connection
+                (true, CloseState::Closing) | (false, _) => {}
                 // no more work, closing connection
                 (true, CloseState::NotClosing) => {
                     self.client.close(Instant::now(), 0, "kthxbye!");
                     continue;
                 }
-                // no more work, already closing connection
-                (true, CloseState::Closing) => {}
                 // no more work, connection closed, terminating
                 (true, CloseState::Closed) => break,
             }
@@ -456,17 +477,36 @@ impl<'a, H: Handler> Runner<'a, H> {
 
     async fn process_output(&mut self) -> Result<(), io::Error> {
         loop {
-            match self.client.process_output(Instant::now()) {
-                Output::Datagram(dgram) => {
-                    self.socket.writable().await?;
-                    self.socket.send(&dgram)?;
-                }
-                Output::Callback(new_timeout) => {
-                    qdebug!("Setting timeout of {:?}", new_timeout);
+            let max_datagrams = self
+                .socket
+                .max_gso_segments()
+                .try_into()
+                .inspect_err(|_| qerror!("Socket return GSO size of 0"))
+                .map_err(|_| io::Error::from(ErrorKind::Unsupported))?;
+
+            match self
+                .client
+                .process_multiple_output(Instant::now(), max_datagrams)
+            {
+                OutputBatch::DatagramBatch(dgram) => loop {
+                    // Optimistically attempt sending datagram. In case the OS
+                    // buffer is full, wait till socket is writable then try
+                    // again.
+                    match self.socket.send(&dgram) {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            self.socket.writable().await?;
+                            // Now try again.
+                        }
+                        e @ Err(_) => return e,
+                    }
+                },
+                OutputBatch::Callback(new_timeout) => {
+                    qdebug!("Setting timeout of {new_timeout:?}");
                     self.timeout = Some(Box::pin(tokio::time::sleep(new_timeout)));
                     break;
                 }
-                Output::None => {
+                OutputBatch::None => {
                     qdebug!("Output::None");
                     break;
                 }
@@ -481,9 +521,6 @@ impl<'a, H: Handler> Runner<'a, H> {
             let Some(dgrams) = self.socket.recv(self.local_addr, &mut self.recv_buf)? else {
                 break;
             };
-            if dgrams.len() == 0 {
-                break;
-            }
             self.client.process_multiple_input(dgrams, Instant::now());
             self.process_output().await?;
         }
@@ -492,9 +529,9 @@ impl<'a, H: Handler> Runner<'a, H> {
     }
 }
 
-fn qlog_new(args: &Args, hostname: &str, cid: &ConnectionId) -> Res<NeqoQlog> {
+fn qlog_new(args: &Args, hostname: &str, cid: &ConnectionId) -> Res<Qlog> {
     let Some(qlog_dir) = args.shared.qlog_dir.clone() else {
-        return Ok(NeqoQlog::disabled());
+        return Ok(Qlog::disabled());
     };
 
     // hostname might be an IPv6 address, e.g. `[::1]`. `:` is an invalid
@@ -505,14 +542,14 @@ fn qlog_new(args: &Args, hostname: &str, cid: &ConnectionId) -> Res<NeqoQlog> {
         .map(|c| if c == ':' { '_' } else { c })
         .collect();
 
-    NeqoQlog::enabled_with_file(
+    Qlog::enabled_with_file(
         qlog_dir,
         Role::Client,
-        Some("Example qlog".to_string()),
-        Some("Example qlog description".to_string()),
-        format!("{hostname}-{cid}"),
+        Some("Neqo client qlog".to_string()),
+        Some("Neqo client qlog".to_string()),
+        format!("client-{hostname}-{cid}"),
     )
-    .map_err(Error::QlogError)
+    .map_err(Error::Qlog)
 }
 
 const fn local_addr_for(remote_addr: &SocketAddr, local_port: u16) -> SocketAddr {
@@ -524,10 +561,13 @@ const fn local_addr_for(remote_addr: &SocketAddr, local_port: u16) -> SocketAddr
 
 fn urls_by_origin(urls: &[Url]) -> impl Iterator<Item = ((Host, u16), VecDeque<Url>)> {
     urls.iter()
-        .fold(HashMap::<Origin, VecDeque<Url>>::new(), |mut urls, url| {
-            urls.entry(url.origin()).or_default().push_back(url.clone());
-            urls
-        })
+        .fold(
+            HashMap::<Origin, VecDeque<Url>>::default(),
+            |mut urls, url| {
+                urls.entry(url.origin()).or_default().push_back(url.clone());
+                urls
+            },
+        )
         .into_iter()
         .filter_map(|(origin, urls)| match origin {
             Origin::Tuple(_scheme, h, p) => Some(((h, p), urls)),
@@ -538,6 +578,12 @@ fn urls_by_origin(urls: &[Url]) -> impl Iterator<Item = ((Host, u16), VecDeque<U
         })
 }
 
+#[expect(
+    clippy::future_not_send,
+    clippy::missing_panics_doc,
+    clippy::missing_errors_doc,
+    reason = "This is example code."
+)]
 pub async fn client(mut args: Args) -> Res<()> {
     neqo_common::log::init(
         args.shared
@@ -553,7 +599,7 @@ pub async fn client(mut args: Args) -> Res<()> {
 
     for ((host, port), mut urls) in urls_by_origin(&args.urls) {
         if args.resume && urls.len() < 2 {
-            qerror!("Resumption to {host} cannot work without at least 2 URLs.");
+            qerror!("Resumption to {host} cannot work without at least 2 URLs");
             exit(127);
         }
 
@@ -570,10 +616,8 @@ pub async fn client(mut args: Args) -> Res<()> {
         let mut socket = crate::udp::Socket::bind(local_addr_for(&remote_addr, 0))?;
         let real_local = socket.local_addr().unwrap();
         qinfo!(
-            "{} Client connecting: {:?} -> {:?}",
-            if args.shared.use_old_http { "H9" } else { "H3" },
-            real_local,
-            remote_addr,
+            "{} Client connecting: {real_local:?} -> {remote_addr:?}",
+            args.shared.alpn
         );
 
         let hostname = format!("{host}");
@@ -588,21 +632,21 @@ pub async fn client(mut args: Args) -> Res<()> {
 
             first = false;
 
-            token = if args.shared.use_old_http {
-                let client =
-                    http09::create_client(&args, real_local, remote_addr, &hostname, token)
-                        .expect("failed to create client");
+            token = if args.shared.alpn == "h3" {
+                let client = http3::create_client(&args, real_local, remote_addr, &hostname, token)
+                    .expect("failed to create client");
 
-                let handler = http09::Handler::new(to_request, &args);
+                let handler = http3::Handler::new(to_request, &args);
 
                 Runner::new(real_local, &mut socket, client, handler, &args)
                     .run()
                     .await?
             } else {
-                let client = http3::create_client(&args, real_local, remote_addr, &hostname, token)
-                    .expect("failed to create client");
+                let client =
+                    http09::create_client(&args, real_local, remote_addr, &hostname, token)
+                        .expect("failed to create client");
 
-                let handler = http3::Handler::new(to_request, &args);
+                let handler = http09::Handler::new(to_request, &args);
 
                 Runner::new(real_local, &mut socket, client, handler, &args)
                     .run()

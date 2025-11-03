@@ -1,5 +1,5 @@
-commit 569233210a81e6a1ff65ed1ac0987dab4054ebcd
-Author: Christopher Chapman <cjchapman@apple.com>
-Date:   Fri Sep 20 15:20:20 2024 -0700
+commit d6a3a85e988251a7e4966035e618c6d203f1bb7c
+Author: Almaz <mingaleev@google.com>
+Date:   Fri Apr 11 18:26:16 2025 +0100
 
-    ICU-22896 updating tzdata to 2024b (#43)
+    ICU-23096 Update ICU data to TZDB 2025b. (#45)

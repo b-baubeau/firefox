@@ -4,10 +4,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-#include "mozilla/dom/quota/QuotaCommon.h"
-
-#include "gtest/gtest.h"
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -18,15 +14,18 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
 #include "ErrorList.h"
+#include "gtest/gtest.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/Result.h"
 #include "mozilla/ResultExtensions.h"
 #include "mozilla/ResultVariant.h"
 #include "mozilla/Unused.h"
-#include "mozilla/fallible.h"
+#include "mozilla/dom/quota/QuotaCommon.h"
 #include "mozilla/dom/quota/QuotaTestParent.h"
 #include "mozilla/dom/quota/ResultExtensions.h"
+#include "mozilla/fallible.h"
 #include "nsCOMPtr.h"
 #include "nsDirectoryServiceDefs.h"
 #include "nsDirectoryServiceUtils.h"
@@ -1088,7 +1087,7 @@ TEST(QuotaCommon_TryUnwrap, NonConstDecl)
 
 TEST(QuotaCommon_TryUnwrap, RvalueDecl)
 {
-  QM_TRY_UNWRAP(int32_t && x, (Result<int32_t, nsresult>{42}), QM_VOID);
+  QM_TRY_UNWRAP(int32_t&& x, (Result<int32_t, nsresult>{42}), QM_VOID);
 
   static_assert(std::is_same_v<decltype(x), int32_t&&>);
 
@@ -1836,10 +1835,14 @@ TEST(QuotaCommon_ErrToDefaultOkOrErr, NsCOMPtr_Err)
 }
 
 TEST(QuotaCommon_IsSpecificError, Match)
-{ EXPECT_TRUE(IsSpecificError<NS_ERROR_FAILURE>(NS_ERROR_FAILURE)); }
+{
+  EXPECT_TRUE(IsSpecificError<NS_ERROR_FAILURE>(NS_ERROR_FAILURE));
+}
 
 TEST(QuotaCommon_IsSpecificError, Mismatch)
-{ EXPECT_FALSE(IsSpecificError<NS_ERROR_FAILURE>(NS_ERROR_UNEXPECTED)); }
+{
+  EXPECT_FALSE(IsSpecificError<NS_ERROR_FAILURE>(NS_ERROR_UNEXPECTED));
+}
 
 TEST(QuotaCommon_ErrToOk, Bool_True)
 {

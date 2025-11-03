@@ -6,10 +6,11 @@
 
 #include "mozilla/EMEUtils.h"
 
-#include "jsfriendapi.h"
-#include "MediaData.h"
 #include "KeySystemConfig.h"
+#include "MediaData.h"
+#include "jsfriendapi.h"
 #include "mozilla/StaticPrefs_media.h"
+#include "mozilla/dom/BufferSourceBinding.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/KeySystemNames.h"
 #include "mozilla/dom/UnionTypes.h"
@@ -33,8 +34,7 @@ LogModule* GetEMEVerboseLog() {
 }
 
 void CopyArrayBufferViewOrArrayBufferData(
-    const dom::ArrayBufferViewOrArrayBuffer& aBufferOrView,
-    nsTArray<uint8_t>& aOutData) {
+    const dom::BufferSource& aBufferOrView, nsTArray<uint8_t>& aOutData) {
   aOutData.Clear();
   Unused << dom::AppendTypedArrayDataTo(aBufferOrView, aOutData);
 }
@@ -53,7 +53,7 @@ bool IsWidevineKeySystem(const nsAString& aKeySystem) {
 
 #ifdef MOZ_WMF_CDM
 bool IsMediaFoundationCDMPlaybackEnabled() {
-  // 1=enabled encrypted and clear, 2=enabled encrytped.
+  // 1=enabled encrypted and clear, 2=enabled encrypted.
   return StaticPrefs::media_wmf_media_engine_enabled() == 1 ||
          StaticPrefs::media_wmf_media_engine_enabled() == 2;
 }

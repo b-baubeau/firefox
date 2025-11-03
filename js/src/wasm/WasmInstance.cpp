@@ -42,12 +42,14 @@
 #include "util/Unicode.h"
 #include "vm/ArrayBufferObject.h"
 #include "vm/BigIntType.h"
+#include "vm/BoundFunctionObject.h"
 #include "vm/Compartment.h"
 #include "vm/ErrorObject.h"
 #include "vm/Interpreter.h"
 #include "vm/Iteration.h"
 #include "vm/JitActivation.h"
 #include "vm/JSFunction.h"
+#include "vm/JSObject.h"
 #include "vm/PlainObject.h"  // js::PlainObject
 #include "wasm/WasmBuiltins.h"
 #include "wasm/WasmCode.h"
@@ -248,18 +250,32 @@ bool Instance::callImport(JSContext* cx, uint32_t funcImportIndex,
                           unsigned argc, uint64_t* argv) {
   AssertRealmUnchanged aru(cx);
 
-  const FuncImport& fi = code().funcImport(funcImportIndex);
+  FuncImportInstanceData& instanceFuncImport =
+      funcImportInstanceData(funcImportIndex);
   const FuncType& funcType = codeMeta().getFuncType(funcImportIndex);
-
-  ArgTypeVector argTypes(funcType);
-  InvokeArgs args(cx);
-  if (!args.init(cx, argTypes.lengthWithoutStackResults())) {
-    return false;
-  }
 
   if (funcType.hasUnexposableArgOrRet()) {
     JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
                              JSMSG_WASM_BAD_VAL_TYPE);
+    return false;
+  }
+
+  ArgTypeVector argTypes(funcType);
+  size_t invokeArgsLength = argTypes.lengthWithoutStackResults();
+
+  // If we're applying the Function.prototype.call.bind optimization, the
+  // number of arguments to the target function is decreased by one to account
+  // for the 'this' parameter we're passing
+  bool isFunctionCallBind = instanceFuncImport.isFunctionCallBind;
+  if (isFunctionCallBind) {
+    // Guarded against in MaybeOptimizeFunctionCallBind.
+    MOZ_ASSERT(invokeArgsLength != 0);
+    invokeArgsLength -= 1;
+  }
+
+  RootedValue thisv(cx, UndefinedValue());
+  InvokeArgs invokeArgs(cx);
+  if (!invokeArgs.init(cx, invokeArgsLength)) {
     return false;
   }
 
@@ -270,18 +286,26 @@ bool Instance::callImport(JSContext* cx, uint32_t funcImportIndex,
     JS::AutoAssertNoGC nogc;
     for (size_t i = 0; i < argc; i++) {
       const void* rawArgLoc = &argv[i];
+
       if (argTypes.isSyntheticStackResultPointerArg(i)) {
         stackResultPointer = Some(*(char**)rawArgLoc);
         continue;
       }
+
       size_t naturalIndex = argTypes.naturalIndex(i);
       ValType type = funcType.args()[naturalIndex];
-      // Avoid boxes creation not to trigger GC.
+
+      // Skip JS value conversion that may GC (as the argument array is not
+      // rooted), and do that in a follow up loop.
       if (ToJSValueMayGC(type)) {
         lastBoxIndexPlusOne = i + 1;
         continue;
       }
-      MutableHandleValue argValue = args[naturalIndex];
+
+      MutableHandleValue argValue =
+          isFunctionCallBind
+              ? ((naturalIndex == 0) ? &thisv : invokeArgs[naturalIndex - 1])
+              : invokeArgs[naturalIndex];
       if (!ToJSValue(cx, rawArgLoc, type, argValue)) {
         return false;
       }
@@ -294,29 +318,37 @@ bool Instance::callImport(JSContext* cx, uint32_t funcImportIndex,
     if (argTypes.isSyntheticStackResultPointerArg(i)) {
       continue;
     }
-    const void* rawArgLoc = &argv[i];
+
     size_t naturalIndex = argTypes.naturalIndex(i);
     ValType type = funcType.args()[naturalIndex];
+
+    // Visit the arguments that could trigger a GC now.
     if (!ToJSValueMayGC(type)) {
       continue;
     }
+    // All value types that require boxing when converted to a JS value are not
+    // references.
     MOZ_ASSERT(!type.isRefRepr());
+
     // The conversions are safe here because source values are not references
-    // and will not be moved.
-    MutableHandleValue argValue = args[naturalIndex];
+    // and will not be moved. This may move the unrooted arguments in the array
+    // but that's okay because those were handled in the above loop.
+    const void* rawArgLoc = &argv[i];
+    MutableHandleValue argValue =
+        isFunctionCallBind
+            ? ((naturalIndex == 0) ? &thisv : invokeArgs[naturalIndex - 1])
+            : invokeArgs[naturalIndex];
     if (!ToJSValue(cx, rawArgLoc, type, argValue)) {
       return false;
     }
   }
 
-  FuncImportInstanceData& import = funcImportInstanceData(funcImportIndex);
-  Rooted<JSObject*> importCallable(cx, import.callable);
+  Rooted<JSObject*> importCallable(cx, instanceFuncImport.callable);
   MOZ_ASSERT(cx->realm() == importCallable->nonCCWRealm());
 
   RootedValue fval(cx, ObjectValue(*importCallable));
-  RootedValue thisv(cx, UndefinedValue());
   RootedValue rval(cx);
-  if (!Call(cx, fval, thisv, args, &rval)) {
+  if (!Call(cx, fval, thisv, invokeArgs, &rval)) {
     return false;
   }
 
@@ -328,10 +360,17 @@ bool Instance::callImport(JSContext* cx, uint32_t funcImportIndex,
     return true;
   }
 
+  // JIT exits have not been updated to support the Function.prototype.call.bind
+  // optimization.
+  if (instanceFuncImport.isFunctionCallBind) {
+    return true;
+  }
+
   // The import may already have become optimized.
+  const FuncImport& funcImport = code().funcImport(funcImportIndex);
   void* jitExitCode =
-      code().sharedStubs().segment->base() + fi.jitExitCodeOffset();
-  if (import.code == jitExitCode) {
+      code().sharedStubs().base() + funcImport.jitExitCodeOffset();
+  if (instanceFuncImport.code == jitExitCode) {
     return true;
   }
 
@@ -356,7 +395,7 @@ bool Instance::callImport(JSContext* cx, uint32_t funcImportIndex,
 
   // Let's optimize it!
 
-  import.code = jitExitCode;
+  instanceFuncImport.code = jitExitCode;
   return true;
 }
 
@@ -488,8 +527,11 @@ static int32_t PerformWake(Instance* instance, PtrT byteOffset, int32_t count,
   }
 
   MOZ_ASSERT(byteOffset <= SIZE_MAX, "Bounds check is broken");
-  int64_t woken = atomics_notify_impl(instance->sharedMemoryBuffer(memoryIndex),
-                                      size_t(byteOffset), int64_t(count));
+  int64_t woken;
+  if (!atomics_notify_impl(cx, instance->sharedMemoryBuffer(memoryIndex),
+                           size_t(byteOffset), int64_t(count), &woken)) {
+    return -1;
+  }
 
   if (woken > INT32_MAX) {
     ReportTrapError(cx, JSMSG_WASM_WAKE_OVERFLOW);
@@ -957,7 +999,7 @@ bool Instance::initSegments(JSContext* cx,
         return false;
       }
 
-      if (!initElems(seg.tableIndex, seg, offset)) {
+      if (!initElems(cx, seg.tableIndex, seg, offset)) {
         return false;  // OOM
       }
     }
@@ -993,8 +1035,8 @@ bool Instance::initSegments(JSContext* cx,
   return true;
 }
 
-bool Instance::initElems(uint32_t tableIndex, const ModuleElemSegment& seg,
-                         uint32_t dstOffset) {
+bool Instance::initElems(JSContext* cx, uint32_t tableIndex,
+                         const ModuleElemSegment& seg, uint32_t dstOffset) {
   Table& table = *tables_[tableIndex];
   MOZ_ASSERT(dstOffset <= table.length());
   MOZ_ASSERT(seg.numElements() <= table.length() - dstOffset);
@@ -1002,8 +1044,6 @@ bool Instance::initElems(uint32_t tableIndex, const ModuleElemSegment& seg,
   if (seg.numElements() == 0) {
     return true;
   }
-
-  Rooted<WasmInstanceObject*> instanceObj(cx(), object());
 
   if (table.isFunction() &&
       seg.encoding == ModuleElemSegment::Encoding::Indices) {
@@ -1018,7 +1058,7 @@ bool Instance::initElems(uint32_t tableIndex, const ModuleElemSegment& seg,
       return false;
     }
   } else {
-    bool ok = iterElemsAnyrefs(seg, [&](uint32_t i, AnyRef ref) -> bool {
+    bool ok = iterElemsAnyrefs(cx, seg, [&](uint32_t i, AnyRef ref) -> bool {
       table.setRef(dstOffset + i, ref);
       return true;
     });
@@ -1054,22 +1094,14 @@ bool Instance::iterElemsFunctions(const ModuleElemSegment& seg,
 
       if (import.callable->is<JSFunction>()) {
         JSFunction* fun = &import.callable->as<JSFunction>();
-        if (IsWasmExportedFunction(fun)) {
+        if (!codeMeta().funcImportsAreJS && fun->isWasm()) {
           // This element is a wasm function imported from another
           // instance. To preserve the === function identity required by
           // the JS embedding spec, we must get the imported function's
           // underlying CodeRange.funcCheckedCallEntry and Instance so that
           // future Table.get()s produce the same function object as was
           // imported.
-          WasmInstanceObject* calleeInstanceObj =
-              ExportedFunctionToInstanceObject(fun);
-          Instance& calleeInstance = calleeInstanceObj->instance();
-          uint8_t* codeRangeBase;
-          const CodeRange* codeRange;
-          calleeInstanceObj->getExportedFunctionCodeRange(fun, &codeRange,
-                                                          &codeRangeBase);
-          void* code = codeRangeBase + codeRange->funcCheckedCallEntry();
-          if (!onFunc(i, code, &calleeInstance)) {
+          if (!onFunc(i, fun->wasmCheckedCallEntry(), &fun->wasmInstance())) {
             return false;
           }
           continue;
@@ -1077,13 +1109,10 @@ bool Instance::iterElemsFunctions(const ModuleElemSegment& seg,
       }
     }
 
-    const CodeBlock& codeBlock = code().funcCodeBlock(elemFuncIndex);
-    const CodeRangeVector& codeRanges = codeBlock.codeRanges;
-    const FuncToCodeRangeMap& funcToCodeRange = codeBlock.funcToCodeRange;
-    void* code =
-        codeBlock.segment->base() +
-        codeRanges[funcToCodeRange[elemFuncIndex]].funcCheckedCallEntry();
-    if (!onFunc(i, code, this)) {
+    const CodeRange* codeRange;
+    uint8_t* codeBase;
+    code().funcCodeRange(elemFuncIndex, &codeRange, &codeBase);
+    if (!onFunc(i, codeBase + codeRange->funcCheckedCallEntry(), this)) {
       return false;
     }
   }
@@ -1092,7 +1121,7 @@ bool Instance::iterElemsFunctions(const ModuleElemSegment& seg,
 }
 
 template <typename F>
-bool Instance::iterElemsAnyrefs(const ModuleElemSegment& seg,
+bool Instance::iterElemsAnyrefs(JSContext* cx, const ModuleElemSegment& seg,
                                 const F& onAnyRef) {
   if (seg.numElements() == 0) {
     return true;
@@ -1103,20 +1132,18 @@ bool Instance::iterElemsAnyrefs(const ModuleElemSegment& seg,
       // The only types of indices that exist right now are function indices, so
       // this code is specialized to functions.
 
+      RootedFunction fun(cx);
       for (uint32_t i = 0; i < seg.numElements(); i++) {
         uint32_t funcIndex = seg.elemIndices[i];
-        // Note, fnref must be rooted if we do anything more than just store it.
-        void* fnref = Instance::refFunc(this, funcIndex);
-        if (fnref == AnyRef::invalid().forCompiledCode()) {
-          return false;  // OOM, which has already been reported.
-        }
-        if (!onAnyRef(i, AnyRef::fromCompiledCode(fnref))) {
+        if (!getExportedFunction(cx, funcIndex, &fun) ||
+            !onAnyRef(i, AnyRef::fromJSObject(*fun.get()))) {
           return false;
         }
       }
-    } break;
+      break;
+    }
     case ModuleElemSegment::Encoding::Expressions: {
-      Rooted<WasmInstanceObject*> instanceObj(cx(), object());
+      Rooted<WasmInstanceObject*> instanceObj(cx, object());
       const ModuleElemSegment::Expressions& exprs = seg.elemExpressions;
 
       UniqueChars error;
@@ -1124,8 +1151,8 @@ bool Instance::iterElemsAnyrefs(const ModuleElemSegment& seg,
       // validated.
       Decoder d(exprs.exprBytes.begin(), exprs.exprBytes.end(), 0, &error);
       for (uint32_t i = 0; i < seg.numElements(); i++) {
-        RootedVal result(cx());
-        if (!InitExpr::decodeAndEvaluate(cx(), instanceObj, d, seg.elemType,
+        RootedVal result(cx);
+        if (!InitExpr::decodeAndEvaluate(cx, instanceObj, d, seg.elemType,
                                          &result)) {
           MOZ_ASSERT(!error);  // The only possible failure should be OOM.
           return false;
@@ -1137,7 +1164,8 @@ bool Instance::iterElemsAnyrefs(const ModuleElemSegment& seg,
           return false;
         }
       }
-    } break;
+      break;
+    }
     default:
       MOZ_CRASH("unknown encoding type for element segment");
   }
@@ -1415,30 +1443,29 @@ static int32_t MemDiscardShared(Instance* instance, I byteOffset, I byteLen,
 //
 // AnyRef support.
 
-/* static */ void Instance::postBarrier(Instance* instance, void** location) {
-  MOZ_ASSERT(SASigPostBarrier.failureMode == FailureMode::Infallible);
+/* static */ void Instance::postBarrierEdge(Instance* instance,
+                                            AnyRef* location) {
+  MOZ_ASSERT(SASigPostBarrierEdge.failureMode == FailureMode::Infallible);
   MOZ_ASSERT(location);
-  instance->storeBuffer_->putWasmAnyRef(
-      reinterpret_cast<wasm::AnyRef*>(location));
+  instance->storeBuffer_->putWasmAnyRef(location);
 }
 
-/* static */ void Instance::postBarrierPrecise(Instance* instance,
-                                               void** location, void* prev) {
-  MOZ_ASSERT(SASigPostBarrierPrecise.failureMode == FailureMode::Infallible);
-  postBarrierPreciseWithOffset(instance, location, /*offset=*/0, prev);
-}
-
-/* static */ void Instance::postBarrierPreciseWithOffset(Instance* instance,
-                                                         void** base,
-                                                         uint32_t offset,
-                                                         void* prev) {
-  MOZ_ASSERT(SASigPostBarrierPreciseWithOffset.failureMode ==
+/* static */ void Instance::postBarrierEdgePrecise(Instance* instance,
+                                                   AnyRef* location,
+                                                   void* prev) {
+  MOZ_ASSERT(SASigPostBarrierEdgePrecise.failureMode ==
              FailureMode::Infallible);
-  MOZ_ASSERT(base);
-  wasm::AnyRef* location = (wasm::AnyRef*)(uintptr_t(base) + size_t(offset));
-  wasm::AnyRef next = *location;
+  MOZ_ASSERT(location);
+  AnyRef next = *location;
   InternalBarrierMethods<AnyRef>::postBarrier(
       location, wasm::AnyRef::fromCompiledCode(prev), next);
+}
+
+/* static */ void Instance::postBarrierWholeCell(Instance* instance,
+                                                 gc::Cell* object) {
+  MOZ_ASSERT(SASigPostBarrierWholeCell.failureMode == FailureMode::Infallible);
+  MOZ_ASSERT(object);
+  instance->storeBuffer_->putWholeCell(object);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1447,60 +1474,72 @@ static int32_t MemDiscardShared(Instance* instance, I byteOffset, I byteLen,
 
 /* static */
 template <bool ZeroFields>
-void* Instance::structNewIL(Instance* instance,
-                            TypeDefInstanceData* typeDefData) {
+void* Instance::structNewIL(Instance* instance, uint32_t typeDefIndex,
+                            gc::AllocSite* allocSite) {
   MOZ_ASSERT((ZeroFields ? SASigStructNewIL_true : SASigStructNewIL_false)
                  .failureMode == FailureMode::FailOnNullPtr);
   JSContext* cx = instance->cx();
+  TypeDefInstanceData* typeDefData =
+      instance->typeDefInstanceData(typeDefIndex);
   // The new struct will be allocated in an initial heap as determined by
   // pretenuring logic as set up in `Instance::init`.
   return WasmStructObject::createStructIL<ZeroFields>(
-      cx, typeDefData, typeDefData->allocSite.initialHeap());
+      cx, typeDefData, allocSite, allocSite->initialHeap());
 }
 
 template void* Instance::structNewIL<true>(Instance* instance,
-                                           TypeDefInstanceData* typeDefData);
+                                           uint32_t typeDefIndex,
+                                           gc::AllocSite* allocSite);
 template void* Instance::structNewIL<false>(Instance* instance,
-                                            TypeDefInstanceData* typeDefData);
+                                            uint32_t typeDefIndex,
+                                            gc::AllocSite* allocSite);
 
 /* static */
 template <bool ZeroFields>
-void* Instance::structNewOOL(Instance* instance,
-                             TypeDefInstanceData* typeDefData) {
+void* Instance::structNewOOL(Instance* instance, uint32_t typeDefIndex,
+                             gc::AllocSite* allocSite) {
   MOZ_ASSERT((ZeroFields ? SASigStructNewOOL_true : SASigStructNewOOL_false)
                  .failureMode == FailureMode::FailOnNullPtr);
   JSContext* cx = instance->cx();
+  TypeDefInstanceData* typeDefData =
+      instance->typeDefInstanceData(typeDefIndex);
   // The new struct will be allocated in an initial heap as determined by
   // pretenuring logic as set up in `Instance::init`.
   return WasmStructObject::createStructOOL<ZeroFields>(
-      cx, typeDefData, typeDefData->allocSite.initialHeap());
+      cx, typeDefData, allocSite, allocSite->initialHeap());
 }
 
 template void* Instance::structNewOOL<true>(Instance* instance,
-                                            TypeDefInstanceData* typeDefData);
+                                            uint32_t typeDefIndex,
+                                            gc::AllocSite* allocSite);
 template void* Instance::structNewOOL<false>(Instance* instance,
-                                             TypeDefInstanceData* typeDefData);
+                                             uint32_t typeDefIndex,
+                                             gc::AllocSite* allocSite);
 
 /* static */
 template <bool ZeroFields>
 void* Instance::arrayNew(Instance* instance, uint32_t numElements,
-                         TypeDefInstanceData* typeDefData) {
+                         uint32_t typeDefIndex, gc::AllocSite* allocSite) {
   MOZ_ASSERT(
       (ZeroFields ? SASigArrayNew_true : SASigArrayNew_false).failureMode ==
       FailureMode::FailOnNullPtr);
   JSContext* cx = instance->cx();
+  TypeDefInstanceData* typeDefData =
+      instance->typeDefInstanceData(typeDefIndex);
   // The new array will be allocated in an initial heap as determined by
   // pretenuring logic as set up in `Instance::init`.
   return WasmArrayObject::createArray<ZeroFields>(
-      cx, typeDefData, typeDefData->allocSite.initialHeap(), numElements);
+      cx, typeDefData, allocSite, allocSite->initialHeap(), numElements);
 }
 
 template void* Instance::arrayNew<true>(Instance* instance,
                                         uint32_t numElements,
-                                        TypeDefInstanceData* typeDefData);
+                                        uint32_t typeDefIndex,
+                                        gc::AllocSite* allocSite);
 template void* Instance::arrayNew<false>(Instance* instance,
                                          uint32_t numElements,
-                                         TypeDefInstanceData* typeDefData);
+                                         uint32_t typeDefIndex,
+                                         gc::AllocSite* allocSite);
 
 // Copies from a data segment into a wasm GC array. Performs the necessary
 // bounds checks, accounting for the array's element size. If this function
@@ -1596,13 +1635,13 @@ static bool ArrayCopyFromElem(JSContext* cx, Handle<WasmArrayObject*> arrayObj,
 // segment whose index is `segIndex`, starting at byte offset `segByteOffset`
 // in the segment.  Traps if the segment doesn't hold enough bytes to fill the
 // array.
-/* static */ void* Instance::arrayNewData(Instance* instance,
-                                          uint32_t segByteOffset,
-                                          uint32_t numElements,
-                                          TypeDefInstanceData* typeDefData,
-                                          uint32_t segIndex) {
+/* static */ void* Instance::arrayNewData(
+    Instance* instance, uint32_t segByteOffset, uint32_t numElements,
+    uint32_t typeDefIndex, gc::AllocSite* allocSite, uint32_t segIndex) {
   MOZ_ASSERT(SASigArrayNewData.failureMode == FailureMode::FailOnNullPtr);
   JSContext* cx = instance->cx();
+  TypeDefInstanceData* typeDefData =
+      instance->typeDefInstanceData(typeDefIndex);
 
   // Check that the data segment is valid for use.
   MOZ_RELEASE_ASSERT(size_t(segIndex) < instance->passiveDataSegments_.length(),
@@ -1623,7 +1662,7 @@ static bool ArrayCopyFromElem(JSContext* cx, Handle<WasmArrayObject*> arrayObj,
   Rooted<WasmArrayObject*> arrayObj(
       cx,
       WasmArrayObject::createArray<true>(
-          cx, typeDefData, typeDefData->allocSite.initialHeap(), numElements));
+          cx, typeDefData, allocSite, allocSite->initialHeap(), numElements));
   if (!arrayObj) {
     // WasmArrayObject::createArray will have reported OOM.
     return nullptr;
@@ -1649,13 +1688,13 @@ static bool ArrayCopyFromElem(JSContext* cx, Handle<WasmArrayObject*> arrayObj,
 // with data copied from the element segment whose index is `segIndex`,
 // starting at element number `srcOffset` in the segment.  Traps if the
 // segment doesn't hold enough elements to fill the array.
-/* static */ void* Instance::arrayNewElem(Instance* instance,
-                                          uint32_t srcOffset,
-                                          uint32_t numElements,
-                                          TypeDefInstanceData* typeDefData,
-                                          uint32_t segIndex) {
+/* static */ void* Instance::arrayNewElem(
+    Instance* instance, uint32_t srcOffset, uint32_t numElements,
+    uint32_t typeDefIndex, gc::AllocSite* allocSite, uint32_t segIndex) {
   MOZ_ASSERT(SASigArrayNewElem.failureMode == FailureMode::FailOnNullPtr);
   JSContext* cx = instance->cx();
+  TypeDefInstanceData* typeDefData =
+      instance->typeDefInstanceData(typeDefIndex);
 
   // Check that the element segment is valid for use.
   MOZ_RELEASE_ASSERT(size_t(segIndex) < instance->passiveElemSegments_.length(),
@@ -1673,7 +1712,7 @@ static bool ArrayCopyFromElem(JSContext* cx, Handle<WasmArrayObject*> arrayObj,
   Rooted<WasmArrayObject*> arrayObj(
       cx,
       WasmArrayObject::createArray<true>(
-          cx, typeDefData, typeDefData->allocSite.initialHeap(), numElements));
+          cx, typeDefData, allocSite, allocSite->initialHeap(), numElements));
   if (!arrayObj) {
     // WasmArrayObject::createArray will have reported OOM.
     return nullptr;
@@ -1754,7 +1793,7 @@ static bool ArrayCopyFromElem(JSContext* cx, Handle<WasmArrayObject*> arrayObj,
 /* static */ int32_t Instance::arrayInitElem(Instance* instance, void* array,
                                              uint32_t index, uint32_t segOffset,
                                              uint32_t numElements,
-                                             TypeDefInstanceData* typeDefData,
+                                             uint32_t typeDefIndex,
                                              uint32_t segIndex) {
   MOZ_ASSERT(SASigArrayInitElem.failureMode == FailureMode::FailOnNegI32);
   JSContext* cx = instance->cx();
@@ -1770,13 +1809,12 @@ static bool ArrayCopyFromElem(JSContext* cx, Handle<WasmArrayObject*> arrayObj,
     return -1;
   }
 
-  const TypeDef* typeDef = typeDefData->typeDef;
-
   // Any data coming from an element segment will be an AnyRef. Writes into
   // array memory are done with raw pointers, so we must ensure here that the
   // destination size is correct.
-  MOZ_RELEASE_ASSERT(typeDef->arrayType().elementType().size() ==
-                     sizeof(AnyRef));
+  DebugOnly<const TypeDef*> typeDef =
+      &instance->codeMeta().types->type(typeDefIndex);
+  MOZ_ASSERT(typeDef->arrayType().elementType().size() == sizeof(AnyRef));
 
   // Get hold of the array.
   Rooted<WasmArrayObject*> arrayObj(cx, static_cast<WasmArrayObject*>(array));
@@ -1889,6 +1927,15 @@ static bool ArrayCopyFromElem(JSContext* cx, Handle<WasmArrayObject*> arrayObj,
   Rooted<WasmTagObject*> tagObj(cx, &tag.toJSObject().as<WasmTagObject>());
   RootedObject proto(cx, &cx->global()->getPrototype(JSProto_WasmException));
   RootedObject stack(cx, nullptr);
+
+  // We don't create the .stack property by default, unless the pref is set for
+  // debugging.
+  if (JS::Prefs::wasm_exception_force_stack_trace() &&
+      !CaptureStack(cx, &stack)) {
+    ReportOutOfMemory(cx);
+    return nullptr;
+  }
+
   // An OOM will result in null which will be caught on the wasm side.
   return AnyRef::fromJSObjectOrNull(
              WasmExceptionObject::create(cx, tagObj, stack, proto))
@@ -1913,8 +1960,9 @@ static bool ArrayCopyFromElem(JSContext* cx, Handle<WasmArrayObject*> arrayObj,
                                             uint32_t src1, uint32_t src2,
                                             uint32_t len, uint8_t* memBase) {
   MOZ_ASSERT(SASigIntrI8VecMul.failureMode == FailureMode::FailOnNegI32);
+  MOZ_ASSERT(SASigIntrI8VecMul.failureTrap == Trap::OutOfBounds);
+  AutoUnsafeCallWithABI unsafe;
 
-  JSContext* cx = instance->cx();
   const WasmArrayRawBuffer* rawBuf = WasmArrayRawBuffer::fromDataPtr(memBase);
   size_t memLen = rawBuf->byteLength();
 
@@ -1923,7 +1971,6 @@ static bool ArrayCopyFromElem(JSContext* cx, Handle<WasmArrayObject*> arrayObj,
   uint64_t src1Limit = uint64_t(src1) + uint64_t(len);
   uint64_t src2Limit = uint64_t(src2) + uint64_t(len);
   if (destLimit > memLen || src1Limit > memLen || src2Limit > memLen) {
-    ReportTrapError(cx, JSMSG_WASM_OUT_OF_BOUNDS);
     return -1;
   }
 
@@ -1939,11 +1986,9 @@ static bool ArrayCopyFromElem(JSContext* cx, Handle<WasmArrayObject*> arrayObj,
     src2Ptr++;
     len--;
   }
-
   return 0;
 }
 
-#ifdef ENABLE_WASM_JS_STRING_BUILTINS
 template <bool isMutable>
 static WasmArrayObject* UncheckedCastToArrayI16(HandleAnyRef ref) {
   JSObject& object = ref.toJSObject();
@@ -2000,7 +2045,16 @@ void* Instance::stringFromCharCodeArray(Instance* instance, void* arrayArg,
   JSLinearString* string = NewStringCopyN<NoGC, char16_t>(
       cx, (char16_t*)array->data_ + arrayStart, arrayCount);
   if (!string) {
-    return nullptr;
+    // If the first attempt failed, we need to try again with a potential GC.
+    // Acquire a stable version of the array that we can use. This may copy
+    // inline data to the stack, so we avoid doing it unless we must.
+    StableWasmArrayObjectElements<uint16_t> stableElements(cx, array);
+    string = NewStringCopyN<CanGC, char16_t>(
+        cx, (char16_t*)stableElements.elements() + arrayStart, arrayCount);
+    if (!string) {
+      MOZ_ASSERT(cx->isThrowingOutOfMemory());
+      return nullptr;
+    }
   }
   return AnyRef::fromJSString(string).forCompiledCode();
 }
@@ -2245,7 +2299,67 @@ int32_t Instance::stringCompare(Instance* instance, void* firstStringArg,
   }
   return result;
 }
-#endif  // ENABLE_WASM_JS_STRING_BUILTINS
+
+// [SMDOC] Wasm Function.prototype.call.bind optimization
+//
+// Check if our import is of the form `Function.prototype.call.bind(targetFunc)`
+// and optimize it so that we call `targetFunc` directly and pass the
+// first wasm function parameter as the 'this' value.
+//
+// Breaking it down:
+//   1. `Function.prototype.call` invokes the function given by `this`
+//       and passes the first argument as the `this` value, then the
+//       remaining arguments as the natural arguments.
+//   2. `Function.prototype.bind` creates a new bound function that will
+//      always pass a chosen value as the `this` value.
+//   3. Binding 'targetFunc' to `Function.prototype.call` is equivalent to
+//      `(thisValue, ...args) => targetFunc.call(thisValue, ...args)`;
+//      but in a form the VM can pattern match on easily.
+//
+// When all of these conditions match, we set the `isFunctionCallBind` flag on
+// FuncImportInstanceData and set callable to `targetFunc`. Then
+// Instance::callImport reads the flag to figure out if the first parameter
+// should be stored in invokeArgs.thisv() or in normal arguments.
+//
+// JIT exits do not support this flag yet, and so we don't use them on the
+// targetFunc. This is okay because we couldn't use them on BoundFunctionObject
+// anyways, and so this is strictly faster. Eventually we can add JIT exit
+// support here.
+JSObject* MaybeOptimizeFunctionCallBind(const wasm::FuncType& funcType,
+                                        JSObject* f) {
+  // Skip this for functions with no args. This is useless as it would result
+  // in `this` always being undefined. Skipping this simplifies the logic in
+  // Instance::callImport.
+  if (funcType.args().length() == 0) {
+    return nullptr;
+  }
+
+  if (!f->is<BoundFunctionObject>()) {
+    return nullptr;
+  }
+
+  BoundFunctionObject* boundFun = &f->as<BoundFunctionObject>();
+  JSObject* boundTarget = boundFun->getTarget();
+  Value boundThis = boundFun->getBoundThis();
+
+  // There cannot be any extra bound args in addition to the 'this'.
+  if (boundFun->numBoundArgs() != 0) {
+    return nullptr;
+  }
+
+  // The bound `target` must be the Function.prototype.call builtin
+  if (!IsNativeFunction(boundTarget, fun_call)) {
+    return nullptr;
+  }
+
+  // The bound `this` must be a callable object
+  if (!boundThis.isObject() || !boundThis.toObject().isCallable() ||
+      IsCrossCompartmentWrapper(boundThis.toObjectOrNull())) {
+    return nullptr;
+  }
+
+  return boundThis.toObjectOrNull();
+}
 
 //////////////////////////////////////////////////////////////////////////////
 //
@@ -2256,6 +2370,7 @@ Instance::Instance(JSContext* cx, Handle<WasmInstanceObject*> object,
                    UniqueDebugState maybeDebug)
     : realm_(cx->realm()),
       onSuspendableStack_(false),
+      allocSites_(nullptr),
       jsJitArgsRectifier_(
           cx->runtime()->jitRuntime()->getArgumentsRectifier().value),
       jsJitExceptionHandler_(
@@ -2269,7 +2384,10 @@ Instance::Instance(JSContext* cx, Handle<WasmInstanceObject*> object,
       maybeDebug_(std::move(maybeDebug)),
       debugFilter_(nullptr),
       callRefMetrics_(nullptr),
-      maxInitializedGlobalsIndexPlus1_(0) {
+      maxInitializedGlobalsIndexPlus1_(0),
+      allocationMetadataBuilder_(nullptr),
+      addressOfLastBufferedWholeCell_(
+          cx->runtime()->gc.addressOfLastBufferedWholeCell()) {
   for (size_t i = 0; i < N_BASELINE_SCRATCH_WORDS; i++) {
     baselineScratchWords_[i] = 0;
   }
@@ -2305,7 +2423,7 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
                     const WasmTagObjectVector& tagObjs,
                     const DataSegmentVector& dataSegments,
                     const ModuleElemSegmentVector& elemSegments) {
-  MOZ_ASSERT(!!maybeDebug_ == codeMeta().debugEnabled);
+  MOZ_ASSERT(!!maybeDebug_ == code().debugEnabled());
 
   MOZ_ASSERT(funcImports.length() == code().funcImports().length());
   MOZ_ASSERT(tables_.length() == codeMeta().tables.length());
@@ -2325,9 +2443,9 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
 
   // Initialize the request-tier-up stub pointer, if relevant
   if (code().mode() == CompileMode::LazyTiering) {
-    setRequestTierUpStub(code().sharedStubs().segment->base() +
+    setRequestTierUpStub(code().sharedStubs().base() +
                          code().requestTierUpStubOffset());
-    setUpdateCallRefMetricsStub(code().sharedStubs().segment->base() +
+    setUpdateCallRefMetricsStub(code().sharedStubs().base() +
                                 code().updateCallRefMetricsStubOffset());
   } else {
     setRequestTierUpStub(nullptr);
@@ -2336,10 +2454,12 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
 
   // Initialize the hotness counters, if relevant.
   if (code().mode() == CompileMode::LazyTiering) {
+    // Computing the initial hotness counters requires the code section size.
+    const size_t codeSectionSize = codeMeta().codeSectionSize();
     for (uint32_t funcIndex = codeMeta().numFuncImports;
          funcIndex < codeMeta().numFuncs(); funcIndex++) {
       funcDefInstanceData(funcIndex)->hotnessCounter =
-          computeInitialHotnessCounter(funcIndex);
+          computeInitialHotnessCounter(funcIndex, codeSectionSize);
     }
   }
 
@@ -2367,11 +2487,7 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
       if (typeDef.kind() == TypeDefKind::Struct) {
         clasp = WasmStructObject::classForTypeDef(&typeDef);
         allocKind = WasmStructObject::allocKindForTypeDef(&typeDef);
-
-        // Move the alloc kind to background if possible
-        if (CanChangeToBackgroundAllocKind(allocKind, clasp)) {
-          allocKind = ForegroundToBackgroundAllocKind(allocKind);
-        }
+        allocKind = gc::GetFinalizedAllocKindForClass(allocKind, clasp);
       } else {
         clasp = &WasmArrayObject::class_;
         allocKind = gc::AllocKind::INVALID;
@@ -2388,9 +2504,6 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
 
       typeDefData->clasp = clasp;
       typeDefData->allocKind = allocKind;
-
-      // Initialize the allocation site for pre-tenuring.
-      typeDefData->allocSite.initWasm(zone);
 
       // If `typeDef` is a struct, cache its size here, so that allocators
       // don't have to chase back through `typeDef` to determine that.
@@ -2416,6 +2529,21 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
     }
   }
 
+  // Create and initialize alloc sites, they are all the same for Wasm.
+  uint32_t allocSitesCount = codeTailMeta().numAllocSites;
+  if (allocSitesCount > 0) {
+    allocSites_ =
+        (gc::AllocSite*)js_malloc(sizeof(gc::AllocSite) * allocSitesCount);
+    if (!allocSites_) {
+      ReportOutOfMemory(cx);
+      return false;
+    }
+    for (uint32_t i = 0; i < allocSitesCount; ++i) {
+      new (&allocSites_[i]) gc::AllocSite();
+      allocSites_[i].initWasm(zone);
+    }
+  }
+
   // Initialize function imports in the instance data
   for (size_t i = 0; i < code().funcImports().length(); i++) {
     JSObject* f = funcImports[i];
@@ -2430,7 +2558,7 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
       if (!wrapper) {
         return false;
       }
-      MOZ_ASSERT(IsWasmExportedFunction(wrapper));
+      MOZ_ASSERT(wrapper->isWasm());
       f = wrapper;
     }
 #endif
@@ -2440,34 +2568,33 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
     const FuncType& funcType = codeMeta().getFuncType(i);
     FuncImportInstanceData& import = funcImportInstanceData(i);
     import.callable = f;
+    import.isFunctionCallBind = false;
     if (f->is<JSFunction>()) {
       JSFunction* fun = &f->as<JSFunction>();
-      if (!isAsmJS() && IsWasmExportedFunction(fun)) {
-        WasmInstanceObject* calleeInstanceObj =
-            ExportedFunctionToInstanceObject(fun);
-        Instance& calleeInstance = calleeInstanceObj->instance();
-        uint8_t* codeRangeBase;
-        const CodeRange* codeRange;
-        calleeInstanceObj->getExportedFunctionCodeRange(
-            &f->as<JSFunction>(), &codeRange, &codeRangeBase);
-        import.instance = &calleeInstance;
+      if (!isAsmJS() && !codeMeta().funcImportsAreJS && fun->isWasm()) {
+        import.instance = &fun->wasmInstance();
         import.realm = fun->realm();
-        import.code = codeRangeBase + codeRange->funcUncheckedCallEntry();
-      } else if (void* thunk = MaybeGetBuiltinThunk(fun, funcType)) {
+        import.code = fun->wasmUncheckedCallEntry();
+      } else if (void* thunk = MaybeGetTypedNative(fun, funcType)) {
         import.instance = this;
         import.realm = fun->realm();
         import.code = thunk;
       } else {
         import.instance = this;
         import.realm = fun->realm();
-        import.code =
-            code().sharedStubs().segment->base() + fi.interpExitCodeOffset();
+        import.code = code().sharedStubs().base() + fi.interpExitCodeOffset();
       }
+    } else if (JSObject* callable =
+                   MaybeOptimizeFunctionCallBind(funcType, f)) {
+      import.instance = this;
+      import.callable = callable;
+      import.realm = import.callable->nonCCWRealm();
+      import.code = code().sharedStubs().base() + fi.interpExitCodeOffset();
+      import.isFunctionCallBind = true;
     } else {
       import.instance = this;
-      import.realm = f->nonCCWRealm();
-      import.code =
-          code().sharedStubs().segment->base() + fi.interpExitCodeOffset();
+      import.realm = import.callable->nonCCWRealm();
+      import.code = code().sharedStubs().base() + fi.interpExitCodeOffset();
     }
   }
 
@@ -2607,7 +2734,7 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
   pendingExceptionTag_ = nullptr;
 
   // Add debug filtering table.
-  if (codeMeta().debugEnabled) {
+  if (code().debugEnabled()) {
     size_t numFuncs = codeMeta().numFuncs();
     size_t numWords = std::max<size_t>((numFuncs + 31) / 32, 1);
     debugFilter_ = (uint32_t*)js_calloc(numWords, sizeof(uint32_t));
@@ -2618,18 +2745,18 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
   }
 
   if (code().mode() == CompileMode::LazyTiering) {
-    callRefMetrics_ = (CallRefMetrics*)js_calloc(codeMeta().numCallRefMetrics,
-                                                 sizeof(CallRefMetrics));
+    callRefMetrics_ = (CallRefMetrics*)js_calloc(
+        codeTailMeta().numCallRefMetrics, sizeof(CallRefMetrics));
     if (!callRefMetrics_) {
       ReportOutOfMemory(cx);
       return false;
     }
     // A zeroed-out CallRefMetrics should satisfy
     // CallRefMetrics::checkInvariants.
-    MOZ_ASSERT_IF(codeMeta().numCallRefMetrics > 0,
+    MOZ_ASSERT_IF(codeTailMeta().numCallRefMetrics > 0,
                   callRefMetrics_[0].checkInvariants());
   } else {
-    MOZ_ASSERT(codeMeta().numCallRefMetrics == 0);
+    MOZ_ASSERT(codeTailMeta().numCallRefMetrics == 0);
   }
 
   // Add observers if our tables may grow
@@ -2666,7 +2793,7 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
         return false;
       }
 
-      bool ok = iterElemsAnyrefs(seg, [&](uint32_t _, AnyRef ref) -> bool {
+      bool ok = iterElemsAnyrefs(cx, seg, [&](uint32_t _, AnyRef ref) -> bool {
         instanceSeg.infallibleAppend(ref);
         return true;
       });
@@ -2687,6 +2814,9 @@ Instance::~Instance() {
   }
   if (callRefMetrics_) {
     js_free(callRefMetrics_);
+  }
+  if (allocSites_) {
+    js_free(allocSites_);
   }
 
   // Any pending exceptions should have been consumed.
@@ -2727,10 +2857,13 @@ void Instance::resetTemporaryStackLimit(JSContext* cx) {
   onSuspendableStack_ = false;
 }
 
-int32_t Instance::computeInitialHotnessCounter(uint32_t funcIndex) {
+int32_t Instance::computeInitialHotnessCounter(uint32_t funcIndex,
+                                               size_t codeSectionSize) {
   MOZ_ASSERT(code().mode() == CompileMode::LazyTiering);
-  uint32_t bodyLength = codeMeta().funcDefRange(funcIndex).size;
-  return LazyTieringHeuristics::estimateIonCompilationCost(bodyLength);
+  MOZ_ASSERT(codeSectionSize > 0);
+  uint32_t bodyLength = codeTailMeta().funcDefRange(funcIndex).size();
+  return LazyTieringHeuristics::estimateIonCompilationCost(bodyLength,
+                                                           codeSectionSize);
 }
 
 void Instance::resetHotnessCounter(uint32_t funcIndex) {
@@ -2754,10 +2887,10 @@ void Instance::submitCallRefHints(uint32_t funcIndex) {
   MOZ_ASSERT(requiredHotnessFraction >= 0.1 - epsilon);
   MOZ_ASSERT(requiredHotnessFraction <= 1.0 + epsilon);
 
-  CallRefMetricsRange range = codeMeta().getFuncDefCallRefs(funcIndex);
+  CallRefMetricsRange range = codeTailMeta().getFuncDefCallRefs(funcIndex);
   for (uint32_t callRefIndex = range.begin;
        callRefIndex < range.begin + range.length; callRefIndex++) {
-    MOZ_RELEASE_ASSERT(callRefIndex < codeMeta().numCallRefMetrics);
+    MOZ_RELEASE_ASSERT(callRefIndex < codeTailMeta().numCallRefMetrics);
 
     // In this loop, for each CallRefMetrics, we create a corresponding
     // CallRefHint.  The CallRefHint is a recommendation of which function(s)
@@ -2828,8 +2961,7 @@ void Instance::submitCallRefHints(uint32_t funcIndex) {
                   .toPrivate());
       MOZ_ASSERT(targetFuncInstance == this);
 
-      uint32_t targetFuncIndex =
-          wasm::ExportedFunctionToFuncIndex(metrics.targets[i]);
+      uint32_t targetFuncIndex = metrics.targets[i]->wasmFuncIndex();
       if (codeMeta().funcIsImport(targetFuncIndex)) {
         continue;
       }
@@ -2861,7 +2993,7 @@ void Instance::submitCallRefHints(uint32_t funcIndex) {
       uint32_t totalTargetBodySize = 0;
       for (size_t i = 0; i < numCandidates; i++) {
         totalTargetBodySize +=
-            codeMeta().funcDefRange(candidates[i].funcIndex).size;
+            codeTailMeta().funcDefRange(candidates[i].funcIndex).size();
       }
       if (totalCount < 2 * totalTargetBodySize) {
         skipReason = "(callsite too cold)";
@@ -2904,16 +3036,15 @@ void Instance::submitCallRefHints(uint32_t funcIndex) {
     if (!skipReason) {
       // Success!
       MOZ_ASSERT(hints.length() > 0);
-      codeMeta().setCallRefHint(callRefIndex, hints);
+      codeTailMeta().setCallRefHint(callRefIndex, hints);
     } else {
       CallRefHint empty;
-      codeMeta().setCallRefHint(callRefIndex, empty);
+      codeTailMeta().setCallRefHint(callRefIndex, empty);
     }
 
 #ifdef JS_JITSPEW
     if (!headerShown) {
-      JS_LOG(wasmPerf, mozilla::LogLevel::Info,
-             "CM=..%06lx  CallRefMetrics for I=..%06lx fI=%-4u",
+      JS_LOG(wasmPerf, Info, "CM=..%06lx  CallRefMetrics for I=..%06lx fI=%-4u",
              (unsigned long)(uintptr_t(&codeMeta()) & 0xFFFFFFL),
              (unsigned long)(uintptr_t(this) & 0xFFFFFFL), funcIndex);
       headerShown = true;
@@ -2935,7 +3066,7 @@ void Instance::submitCallRefHints(uint32_t funcIndex) {
                               i + 1 < hints.length() ? ", " : "");
       }
     }
-    JS_LOG(wasmPerf, mozilla::LogLevel::Info, "CM=..%06lx    %sother:%u --> %s",
+    JS_LOG(wasmPerf, Info, "CM=..%06lx    %sother:%u --> %s",
            (unsigned long)(uintptr_t(&codeMeta()) & 0xFFFFFFL), countsStr.get(),
            metrics.countOther, targetStr.get());
 #endif
@@ -3028,7 +3159,7 @@ void Instance::tracePrivate(JSTracer* trc) {
   }
 
   if (callRefMetrics_) {
-    for (uint32_t i = 0; i < codeMeta().numCallRefMetrics; i++) {
+    for (uint32_t i = 0; i < codeTailMeta().numCallRefMetrics; i++) {
       CallRefMetrics* metrics = &callRefMetrics_[i];
       MOZ_ASSERT(metrics->checkInvariants());
       for (size_t j = 0; j < CallRefMetrics::NUM_SLOTS; j++) {
@@ -3597,8 +3728,8 @@ static bool WasmCall(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
   RootedFunction callee(cx, &args.callee().as<JSFunction>());
 
-  Instance& instance = ExportedFunctionToInstance(callee);
-  uint32_t funcIndex = ExportedFunctionToFuncIndex(callee);
+  Instance& instance = callee->wasmInstance();
+  uint32_t funcIndex = callee->wasmFuncIndex();
   return instance.callExport(cx, funcIndex, args);
 }
 
@@ -3625,7 +3756,7 @@ bool Instance::getExportedFunction(JSContext* cx, uint32_t funcIndex,
     FuncImportInstanceData& import = funcImportInstanceData(funcIndex);
     if (import.callable->is<JSFunction>()) {
       JSFunction* fun = &import.callable->as<JSFunction>();
-      if (IsWasmExportedFunction(fun)) {
+      if (!codeMeta().funcImportsAreJS && fun->isWasm()) {
         instanceData.func = fun;
         result.set(fun);
         return true;
@@ -3636,9 +3767,13 @@ bool Instance::getExportedFunction(JSContext* cx, uint32_t funcIndex,
   // Otherwise this is a locally defined function which we've never created a
   // function object for yet.
   const CodeBlock& codeBlock = code().funcCodeBlock(funcIndex);
-  const FuncExport& funcExport = codeBlock.lookupFuncExport(funcIndex);
+  const CodeRange& codeRange = codeBlock.codeRange(funcIndex);
   const TypeDef& funcTypeDef = codeMeta().getFuncTypeDef(funcIndex);
   unsigned numArgs = funcTypeDef.funcType().args().length();
+  Instance* instance = const_cast<Instance*>(this);
+  const SuperTypeVector* superTypeVector = funcTypeDef.superTypeVector();
+  void* uncheckedCallEntry =
+      codeBlock.base() + codeRange.funcUncheckedCallEntry();
 
   if (isAsmJS()) {
     // asm.js needs to act like a normal JS function which means having the
@@ -3657,7 +3792,7 @@ bool Instance::getExportedFunction(JSContext* cx, uint32_t funcIndex,
     STATIC_ASSERT_WASM_FUNCTIONS_TENURED;
 
     // asm.js does not support jit entries.
-    result->setWasmFuncIndex(funcIndex);
+    result->initWasm(funcIndex, instance, superTypeVector, uncheckedCallEntry);
   } else {
     Rooted<JSAtom*> name(cx, NumberToAtom(cx, funcIndex));
     if (!name) {
@@ -3685,6 +3820,7 @@ bool Instance::getExportedFunction(JSContext* cx, uint32_t funcIndex,
     // so use a shared, provisional (and slow) lazy stub as JitEntry and wait
     // until Instance::callExport() to create the fast entry stubs.
     if (funcTypeDef.funcType().canHaveJitEntry()) {
+      const FuncExport& funcExport = codeBlock.lookupFuncExport(funcIndex);
       if (!funcExport.hasEagerStubs()) {
         if (!EnsureBuiltinThunksInitialized()) {
           return false;
@@ -3693,21 +3829,14 @@ bool Instance::getExportedFunction(JSContext* cx, uint32_t funcIndex,
         MOZ_ASSERT(provisionalLazyJitEntryStub);
         code().setJitEntryIfNull(funcIndex, provisionalLazyJitEntryStub);
       }
-      result->setWasmJitEntry(code().getAddressOfJitEntry(funcIndex));
+      result->initWasmWithJitEntry(code().getAddressOfJitEntry(funcIndex),
+                                   instance, superTypeVector,
+                                   uncheckedCallEntry);
     } else {
-      result->setWasmFuncIndex(funcIndex);
+      result->initWasm(funcIndex, instance, superTypeVector,
+                       uncheckedCallEntry);
     }
   }
-
-  result->setExtendedSlot(FunctionExtended::WASM_INSTANCE_SLOT,
-                          PrivateValue(const_cast<Instance*>(this)));
-  result->setExtendedSlot(FunctionExtended::WASM_STV_SLOT,
-                          PrivateValue((void*)funcTypeDef.superTypeVector()));
-
-  const CodeRange& codeRange = codeBlock.codeRange(funcExport);
-  result->setExtendedSlot(FunctionExtended::WASM_FUNC_UNCHECKED_ENTRY_SLOT,
-                          PrivateValue(codeBlock.segment->base() +
-                                       codeRange.funcUncheckedCallEntry()));
 
   instanceData.func = result;
   return true;
@@ -3872,16 +4001,6 @@ void Instance::constantGlobalGet(uint32_t globalIndex,
   result.address()->initFromHeapLocation(global.type(), cell);
 }
 
-bool Instance::constantRefFunc(uint32_t funcIndex,
-                               MutableHandleFuncRef result) {
-  void* fnref = Instance::refFunc(this, funcIndex);
-  if (fnref == AnyRef::invalid().forCompiledCode()) {
-    return false;  // OOM, which has already been reported.
-  }
-  result.set(FuncRef::fromCompiledCode(fnref));
-  return true;
-}
-
 WasmStructObject* Instance::constantStructNewDefault(JSContext* cx,
                                                      uint32_t typeIndex) {
   // We assume that constant structs will have a long lifetime and hence
@@ -3894,10 +4013,10 @@ WasmStructObject* Instance::constantStructNewDefault(JSContext* cx,
   uint32_t totalBytes = typeDef->structType().size_;
 
   bool needsOOL = WasmStructObject::requiresOutlineBytes(totalBytes);
-  return needsOOL ? WasmStructObject::createStructOOL<true>(cx, typeDefData,
-                                                            gc::Heap::Tenured)
-                  : WasmStructObject::createStructIL<true>(cx, typeDefData,
-                                                           gc::Heap::Tenured);
+  return needsOOL ? WasmStructObject::createStructOOL<true>(
+                        cx, typeDefData, nullptr, gc::Heap::Tenured)
+                  : WasmStructObject::createStructIL<true>(
+                        cx, typeDefData, nullptr, gc::Heap::Tenured);
 }
 
 WasmArrayObject* Instance::constantArrayNewDefault(JSContext* cx,
@@ -3906,8 +4025,8 @@ WasmArrayObject* Instance::constantArrayNewDefault(JSContext* cx,
   TypeDefInstanceData* typeDefData = typeDefInstanceData(typeIndex);
   // We assume that constant arrays will have a long lifetime and hence
   // allocate them directly in the tenured heap.
-  return WasmArrayObject::createArray<true>(cx, typeDefData, gc::Heap::Tenured,
-                                            numElements);
+  return WasmArrayObject::createArray<true>(cx, typeDefData, nullptr,
+                                            gc::Heap::Tenured, numElements);
 }
 
 JSAtom* Instance::getFuncDisplayAtom(JSContext* cx, uint32_t funcIndex) const {
@@ -3919,6 +4038,7 @@ JSAtom* Instance::getFuncDisplayAtom(JSContext* cx, uint32_t funcIndex) const {
     ok = codeMetaForAsmJS()->getFuncNameForAsmJS(funcIndex, &name);
   } else {
     ok = codeMeta().getFuncNameForWasm(NameContext::BeforeLocation, funcIndex,
+                                       codeTailMeta().nameSectionPayload.get(),
                                        &name);
   }
   if (!ok) {
@@ -4022,12 +4142,12 @@ JSString* Instance::createDisplayURL(JSContext* cx) {
     }
   }
 
-  if (codeMeta().debugEnabled) {
+  if (code().debugEnabled()) {
     if (!result.append(":")) {
       return nullptr;
     }
 
-    const ModuleHash& hash = codeMeta().debugHash;
+    const ModuleHash& hash = codeTailMeta().debugHash;
     for (unsigned char byte : hash) {
       unsigned char digit1 = byte / 16, digit2 = byte % 16;
       if (!result.append(
@@ -4060,12 +4180,11 @@ void Instance::disassembleExport(JSContext* cx, uint32_t funcIndex, Tier tier,
   const CodeBlock& codeBlock = code().funcCodeBlock(funcIndex);
   const FuncExport& funcExport = codeBlock.lookupFuncExport(funcIndex);
   const CodeRange& range = codeBlock.codeRange(funcExport);
-  const CodeSegment& segment = *codeBlock.segment;
 
-  MOZ_ASSERT(range.begin() < segment.lengthBytes());
-  MOZ_ASSERT(range.end() < segment.lengthBytes());
+  MOZ_ASSERT(range.begin() < codeBlock.length());
+  MOZ_ASSERT(range.end() < codeBlock.length());
 
-  uint8_t* functionCode = segment.base() + range.begin();
+  uint8_t* functionCode = codeBlock.base() + range.begin();
   jit::Disassemble(functionCode, range.end() - range.begin(), printString);
 }
 
@@ -4092,6 +4211,20 @@ void Instance::addSizeOfMisc(
 //
 // Reporting of errors that are traps.
 
+void wasm::MarkPendingExceptionAsTrap(JSContext* cx) {
+  RootedValue exn(cx);
+  if (!cx->getPendingException(&exn)) {
+    return;
+  }
+
+  if (cx->isThrowingOutOfMemory()) {
+    return;
+  }
+
+  MOZ_RELEASE_ASSERT(exn.isObject() && exn.toObject().is<ErrorObject>());
+  exn.toObject().as<ErrorObject>().setFromWasmTrap();
+}
+
 void wasm::ReportTrapError(JSContext* cx, unsigned errorNumber) {
   JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr, errorNumber);
 
@@ -4101,11 +4234,5 @@ void wasm::ReportTrapError(JSContext* cx, unsigned errorNumber) {
 
   // Mark the exception as thrown from a trap to prevent if from being handled
   // by wasm exception handlers.
-  RootedValue exn(cx);
-  if (!cx->getPendingException(&exn)) {
-    return;
-  }
-
-  MOZ_ASSERT(exn.isObject() && exn.toObject().is<ErrorObject>());
-  exn.toObject().as<ErrorObject>().setFromWasmTrap();
+  MarkPendingExceptionAsTrap(cx);
 }

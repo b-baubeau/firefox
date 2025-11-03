@@ -294,29 +294,25 @@ static bool ToTemporalYearMonth(JSContext* cx, Handle<Value> item,
     }
   }
 
-  // Steps 8-9. (Moved below)
-
-  // Steps 10-11.
+  // Steps 8-9.
   YearMonthOptions ignoredOptions;
   if (!ToTemporalYearMonthOptions(cx, options, &ignoredOptions)) {
     return false;
   }
 
-  // Step 8. (Reordered to throw exceptions in correct order)
-  //
-  // Call CreateTemporalYearMonth to reject too large dates early.
+  // Step 10-11.
   Rooted<PlainYearMonth> yearMonth(cx);
   if (!CreateTemporalYearMonth(cx, date, calendar, &yearMonth)) {
     return false;
   }
 
-  // Step 9.
+  // Step 12.
   Rooted<CalendarFields> fields(cx);
   if (!ISODateToFields(cx, yearMonth, &fields)) {
     return false;
   }
 
-  // Steps 12-13.
+  // Steps 13-14.
   return CalendarYearMonthFromFields(cx, calendar, fields,
                                      TemporalOverflow::Constrain, result);
 }
@@ -1179,9 +1175,8 @@ static bool PlainYearMonth_toString(JSContext* cx, unsigned argc, Value* vp) {
  */
 static bool PlainYearMonth_toLocaleString(JSContext* cx, const CallArgs& args) {
   // Steps 3-4.
-  Handle<PropertyName*> required = cx->names().date;
-  Handle<PropertyName*> defaults = cx->names().date;
-  return TemporalObjectToLocaleString(cx, args, required, defaults);
+  return intl::TemporalObjectToLocaleString(cx, args,
+                                            intl::DateTimeFormatKind::Date);
 }
 
 /**

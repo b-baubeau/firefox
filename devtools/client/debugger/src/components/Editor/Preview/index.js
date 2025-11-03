@@ -13,15 +13,16 @@ import {
   getSelectedTraceIndex,
 } from "../../../selectors/index";
 import actions from "../../../actions/index";
-import { features } from "../../../utils/prefs";
 
 const EXCEPTION_MARKER = "mark-text-exception";
+
+const LOADING_CLASS = "preview-loading-token";
 
 class Preview extends PureComponent {
   target = null;
   constructor(props) {
     super(props);
-    this.state = { selecting: false };
+    this.state = { selecting: false, loading: null };
   }
 
   static get propTypes() {
@@ -36,39 +37,32 @@ class Preview extends PureComponent {
   }
 
   componentDidMount() {
-    if (features.codemirrorNext) {
-      this.props.editor.on("tokenenter", this.onTokenEnter);
-      this.props.editor.addEditorDOMEventListeners({
-        mouseup: this.onMouseUp,
-        mousedown: this.onMouseDown,
-        scroll: this.onScroll,
-      });
-    } else {
-      const { codeMirror } = this.props.editor;
-      const codeMirrorWrapper = codeMirror.getWrapperElement();
-      codeMirror.on("tokenenter", this.onTokenEnter);
-      codeMirror.on("scroll", this.onScroll);
-      codeMirrorWrapper.addEventListener("mouseup", this.onMouseUp);
-      codeMirrorWrapper.addEventListener("mousedown", this.onMouseDown);
-    }
+    this.props.editor.on("tokenenter", this.onTokenEnter);
+    this.props.editor.addEditorDOMEventListeners({
+      mouseup: this.onMouseUp,
+      mousedown: this.onMouseDown,
+      scroll: this.onScroll,
+    });
   }
 
   componentWillUnmount() {
-    if (features.codemirrorNext) {
-      this.props.editor.off("tokenenter", this.onTokenEnter);
-      this.props.editor.removeEditorDOMEventListeners({
-        mouseup: this.onMouseUp,
-        mousedown: this.onMouseDown,
-        scroll: this.onScroll,
-      });
-    } else {
-      const { codeMirror } = this.props.editor;
-      const codeMirrorWrapper = codeMirror.getWrapperElement();
+    this.props.editor.off("tokenenter", this.onTokenEnter);
+    this.props.editor.removeEditorDOMEventListeners({
+      mouseup: this.onMouseUp,
+      mousedown: this.onMouseDown,
+      scroll: this.onScroll,
+    });
+  }
 
-      codeMirror.off("tokenenter", this.onTokenEnter);
-      codeMirror.off("scroll", this.onScroll);
-      codeMirrorWrapper.removeEventListener("mouseup", this.onMouseUp);
-      codeMirrorWrapper.removeEventListener("mousedown", this.onMouseDown);
+  componentDidUpdate(_prevProps, prevState) {
+    // Ensure that only one token is highlighted as "loading"
+    const previous = prevState.loading;
+    if (previous) {
+      previous.classList.remove(LOADING_CLASS);
+    }
+    const { loading } = this.state;
+    if (loading) {
+      loading.classList.add(LOADING_CLASS);
     }
   }
 
@@ -78,6 +72,9 @@ class Preview extends PureComponent {
     // and bail out if we started hovering another token.
     const tokenId = {};
     this.currentTokenId = tokenId;
+
+    // Immediately highlight the hovered token as "loading"
+    this.setState({ loading: target });
 
     const {
       editor,
@@ -90,24 +87,29 @@ class Preview extends PureComponent {
     const isTargetException = target.closest(`.${EXCEPTION_MARKER}`);
 
     let preview;
-    if (isTargetException) {
-      preview = await getExceptionPreview(target, tokenPos, editor);
-    }
+    try {
+      if (isTargetException) {
+        preview = await getExceptionPreview(target, tokenPos, editor);
+      }
 
-    if (!preview && (hasSelectedTrace || isPaused) && !this.state.selecting) {
-      if (hasSelectedTrace) {
-        preview = await getTracerPreview(target, tokenPos, editor);
+      if (!preview && (hasSelectedTrace || isPaused) && !this.state.selecting) {
+        if (hasSelectedTrace) {
+          preview = await getTracerPreview(target, tokenPos, editor);
+        }
+        if (!preview && isPaused) {
+          preview = await getPausedPreview(target, tokenPos, editor);
+        }
       }
-      if (!preview && isPaused) {
-        preview = await getPausedPreview(target, tokenPos, editor);
-      }
+    } catch (e) {
+      // Ignore any exception and dismiss the popup (as preview will be null)
     }
 
     // Prevent modifying state and showing this preview if we started hovering another token
-    if (!preview || this.currentTokenId !== tokenId) {
+    if (this.currentTokenId !== tokenId) {
       return;
     }
-    this.setState({ preview });
+
+    this.setState({ loading: null, preview });
   };
 
   onMouseUp = () => {
@@ -129,14 +131,19 @@ class Preview extends PureComponent {
   };
 
   clearPreview = () => {
-    this.setState({ preview: null });
+    this.setState({ loading: null, preview: null });
   };
 
   render() {
-    const { preview } = this.state;
-    if (!preview || this.state.selecting) {
+    if (this.state.selecting) {
       return null;
     }
+
+    const { preview } = this.state;
+    if (!preview) {
+      return null;
+    }
+
     return React.createElement(Popup, {
       preview,
       editor: this.props.editor,

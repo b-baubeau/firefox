@@ -16,6 +16,7 @@
 #include "js/ErrorReport.h"
 #include "mozIThirdPartyUtil.h"
 #include "mozilla/Assertions.h"
+#include "mozilla/ContentBlockingAllowList.h"
 #include "mozilla/CycleCollectedJSContext.h"  // for MicroTaskRunnable
 #include "mozilla/ErrorResult.h"
 #include "mozilla/JSObjectHolder.h"
@@ -28,27 +29,45 @@
 #include "mozilla/ScopeExit.h"
 #include "mozilla/Services.h"
 #include "mozilla/StaticPrefs_dom.h"
+#include "mozilla/StaticPrefs_privacy.h"
 #include "mozilla/StoragePrincipalHelper.h"
-#include "mozilla/Telemetry.h"
 #include "mozilla/Unused.h"
+#include "mozilla/dom/Client.h"
 #include "mozilla/dom/ClientIPCTypes.h"
 #include "mozilla/dom/ClientManager.h"
 #include "mozilla/dom/DOMTypes.h"
 #include "mozilla/dom/FetchEventOpChild.h"
+#include "mozilla/dom/FetchUtil.h"
+#include "mozilla/dom/IndexedDatabaseManager.h"
 #include "mozilla/dom/InternalHeaders.h"
 #include "mozilla/dom/InternalRequest.h"
+#include "mozilla/dom/NotificationEvent.h"
+#include "mozilla/dom/PromiseNativeHandler.h"
+#include "mozilla/dom/PushEventBinding.h"
+#include "mozilla/dom/PushManager.h"
 #include "mozilla/dom/ReferrerInfo.h"
 #include "mozilla/dom/RemoteType.h"
 #include "mozilla/dom/RemoteWorkerControllerChild.h"
 #include "mozilla/dom/RemoteWorkerManager.h"  // RemoteWorkerManager::GetRemoteType
+#include "mozilla/dom/RequestBinding.h"
+#include "mozilla/dom/RootedDictionary.h"
 #include "mozilla/dom/ServiceWorkerBinding.h"
 #include "mozilla/dom/ServiceWorkerLifetimeExtension.h"
+#include "mozilla/dom/WorkerDebugger.h"
+#include "mozilla/dom/WorkerRef.h"
+#include "mozilla/dom/WorkerRunnable.h"
+#include "mozilla/dom/WorkerScope.h"
+#include "mozilla/dom/ipc/StructuredCloneData.h"
 #include "mozilla/extensions/WebExtensionPolicy.h"  // WebExtensionPolicy
+#include "mozilla/glean/DomServiceworkersMetrics.h"
 #include "mozilla/ipc/BackgroundChild.h"
+#include "mozilla/ipc/BackgroundUtils.h"
 #include "mozilla/ipc/IPCStreamUtils.h"
 #include "mozilla/ipc/PBackgroundChild.h"
 #include "mozilla/ipc/URIUtils.h"
 #include "mozilla/net/CookieJarSettings.h"
+#include "mozilla/net/CookieService.h"
+#include "mozilla/net/NeckoChannelParams.h"
 #include "nsContentUtils.h"
 #include "nsDebug.h"
 #include "nsError.h"
@@ -57,10 +76,11 @@
 #include "nsIHttpChannel.h"
 #include "nsIHttpChannelInternal.h"
 #include "nsIHttpHeaderVisitor.h"
-#include "nsINetworkInterceptController.h"
 #include "nsINamed.h"
+#include "nsINetworkInterceptController.h"
 #include "nsIObserverService.h"
 #include "nsIRedirectHistoryEntry.h"
+#include "nsIReferrerInfo.h"
 #include "nsIScriptError.h"
 #include "nsIScriptSecurityManager.h"
 #include "nsISupportsImpl.h"
@@ -74,24 +94,6 @@
 #include "nsStreamUtils.h"
 #include "nsStringStream.h"
 #include "nsThreadUtils.h"
-
-#include "mozilla/dom/Client.h"
-#include "mozilla/dom/FetchUtil.h"
-#include "mozilla/dom/IndexedDatabaseManager.h"
-#include "mozilla/dom/NotificationEvent.h"
-#include "mozilla/dom/PromiseNativeHandler.h"
-#include "mozilla/dom/PushEventBinding.h"
-#include "mozilla/dom/RequestBinding.h"
-#include "mozilla/dom/RootedDictionary.h"
-#include "mozilla/dom/WorkerDebugger.h"
-#include "mozilla/dom/WorkerRef.h"
-#include "mozilla/dom/WorkerRunnable.h"
-#include "mozilla/dom/WorkerScope.h"
-#include "mozilla/dom/ipc/StructuredCloneData.h"
-#include "mozilla/ipc/BackgroundUtils.h"
-#include "mozilla/net/NeckoChannelParams.h"
-#include "mozilla/StaticPrefs_privacy.h"
-#include "nsIReferrerInfo.h"
 
 extern mozilla::LazyLogModule sWorkerTelemetryLog;
 
@@ -110,14 +112,6 @@ uint32_t ServiceWorkerPrivate::sRunningServiceWorkers = 0;
 uint32_t ServiceWorkerPrivate::sRunningServiceWorkersFetch = 0;
 uint32_t ServiceWorkerPrivate::sRunningServiceWorkersMax = 0;
 uint32_t ServiceWorkerPrivate::sRunningServiceWorkersFetchMax = 0;
-
-// Tracks the "dom.serviceWorkers.disable_open_click_delay" preference. Modified
-// on main thread, read on worker threads.
-// It is updated every time a "notificationclick" event is dispatched. While
-// this is done without synchronization, at the worst, the thread will just get
-// an older value within which a popup is allowed to be displayed, which will
-// still be a valid value since it was set prior to dispatching the runnable.
-Atomic<uint32_t> gDOMDisableOpenClickDelay(0);
 
 /**
  * KeepAliveToken
@@ -192,6 +186,24 @@ ServiceWorkerPrivate::PendingFunctionalEvent::PendingFunctionalEvent(
 
 ServiceWorkerPrivate::PendingFunctionalEvent::~PendingFunctionalEvent() {
   AssertIsOnMainThread();
+}
+
+ServiceWorkerPrivate::PendingCookieChangeEvent::PendingCookieChangeEvent(
+    ServiceWorkerPrivate* aOwner,
+    RefPtr<ServiceWorkerRegistrationInfo>&& aRegistration,
+    ServiceWorkerCookieChangeEventOpArgs&& aArgs)
+    : PendingFunctionalEvent(aOwner, std::move(aRegistration)),
+      mArgs(std::move(aArgs)) {
+  AssertIsOnMainThread();
+}
+
+nsresult ServiceWorkerPrivate::PendingCookieChangeEvent::Send() {
+  AssertIsOnMainThread();
+  MOZ_ASSERT(mOwner);
+  MOZ_ASSERT(mOwner->mInfo);
+
+  return mOwner->SendCookieChangeEventInternal(std::move(mRegistration),
+                                               std::move(mArgs));
 }
 
 ServiceWorkerPrivate::PendingPushEvent::PendingPushEvent(
@@ -357,7 +369,7 @@ Result<IPCInternalRequest, nsresult> GetIPCInternalRequest(
   }
 
   nsAutoString integrity;
-  MOZ_TRY(internalChannel->GetIntegrityMetadata(integrity));
+  MOZ_TRY(loadInfo->GetIntegrityMetadata(integrity));
 
   RefPtr<HeaderFiller> headerFiller =
       MakeRefPtr<HeaderFiller>(HeadersGuardEnum::Request);
@@ -552,10 +564,15 @@ nsresult ServiceWorkerPrivate::Initialize() {
   // it's a third-party service worker. So, the cookieJarSettings can directly
   // use the partitionKey from it. For first-party case, we can populate the
   // partitionKey from the principal URI.
-  Maybe<uint64_t> overriddenFingerprintingSettingsArg;
-  Maybe<RFPTarget> overriddenFingerprintingSettings;
+  Maybe<RFPTargetSet> overriddenFingerprintingSettingsArg;
+  Maybe<RFPTargetSet> overriddenFingerprintingSettings;
   nsCOMPtr<nsIURI> firstPartyURI;
   bool foreignByAncestorContext = false;
+  bool isOn3PCBExceptionList = false;
+  // Firefox doesn't support service workers in PBM,
+  // but we add this just so that when we do,
+  // we can handle it correctly.
+  bool isPBM = principal->GetIsInPrivateBrowsing();
   if (!principal->OriginAttributesRef().mPartitionKey.IsEmpty()) {
     net::CookieJarSettings::Cast(cookieJarSettings)
         ->SetPartitionKey(principal->OriginAttributesRef().mPartitionKey);
@@ -578,11 +595,17 @@ nsresult ServiceWorkerPrivate::Initialize() {
       if (NS_SUCCEEDED(rv)) {
         overriddenFingerprintingSettings =
             nsRFPService::GetOverriddenFingerprintingSettingsForURI(
-                firstPartyURI, uri);
+                firstPartyURI, uri, isPBM);
         if (overriddenFingerprintingSettings.isSome()) {
           overriddenFingerprintingSettingsArg.emplace(
-              uint64_t(overriddenFingerprintingSettings.ref()));
+              overriddenFingerprintingSettings.ref());
         }
+
+        RefPtr<net::CookieService> csSingleton =
+            net::CookieService::GetSingleton();
+        isOn3PCBExceptionList =
+            csSingleton->ThirdPartyCookieBlockingExceptionsRef()
+                .CheckExceptionForURIs(firstPartyURI, uri);
       }
     }
   } else if (!principal->OriginAttributesRef().mFirstPartyDomain.IsEmpty()) {
@@ -605,13 +628,20 @@ nsresult ServiceWorkerPrivate::Initialize() {
       overriddenFingerprintingSettings =
           isThirdParty
               ? nsRFPService::GetOverriddenFingerprintingSettingsForURI(
-                    firstPartyURI, uri)
+                    firstPartyURI, uri, isPBM)
               : nsRFPService::GetOverriddenFingerprintingSettingsForURI(
-                    uri, nullptr);
+                    uri, nullptr, isPBM);
+
+      RefPtr<net::CookieService> csSingleton =
+          net::CookieService::GetSingleton();
+      isOn3PCBExceptionList =
+          isThirdParty ? csSingleton->ThirdPartyCookieBlockingExceptionsRef()
+                             .CheckExceptionForURIs(firstPartyURI, uri)
+                       : false;
 
       if (overriddenFingerprintingSettings.isSome()) {
         overriddenFingerprintingSettingsArg.emplace(
-            uint64_t(overriddenFingerprintingSettings.ref()));
+            overriddenFingerprintingSettings.ref());
       }
     }
   } else {
@@ -623,12 +653,18 @@ nsresult ServiceWorkerPrivate::Initialize() {
     // the service worker as the first-party domain to get the fingerprinting
     // protection overrides.
     overriddenFingerprintingSettings =
-        nsRFPService::GetOverriddenFingerprintingSettingsForURI(uri, nullptr);
+        nsRFPService::GetOverriddenFingerprintingSettingsForURI(uri, nullptr,
+                                                                isPBM);
 
     if (overriddenFingerprintingSettings.isSome()) {
       overriddenFingerprintingSettingsArg.emplace(
-          uint64_t(overriddenFingerprintingSettings.ref()));
+          overriddenFingerprintingSettings.ref());
     }
+  }
+
+  if (ContentBlockingAllowList::Check(principal, isPBM)) {
+    net::CookieJarSettings::Cast(cookieJarSettings)
+        ->SetIsOnContentBlockingAllowList(true);
   }
 
   bool shouldResistFingerprinting =
@@ -636,11 +672,13 @@ nsresult ServiceWorkerPrivate::Initialize() {
           principal,
           "Service Workers exist outside a Document or Channel; as a property "
           "of the domain (and origin attributes). We don't have a "
-          "CookieJarSettings to perform the nested check, but we can rely on"
+          "CookieJarSettings to perform the *nested check*, but we can rely on"
           "the FPI/dFPI partition key check. The WorkerPrivate's "
           "ShouldResistFingerprinting function for the ServiceWorker depends "
           "on this boolean and will also consider an explicit RFPTarget.",
-          RFPTarget::IsAlwaysEnabledForPrecompute);
+          RFPTarget::IsAlwaysEnabledForPrecompute) &&
+      !nsContentUtils::ETPSaysShouldNotResistFingerprinting(cookieJarSettings,
+                                                            isPBM);
 
   if (shouldResistFingerprinting && NS_SUCCEEDED(rv) && firstPartyURI) {
     auto rfpKey = nsRFPService::GenerateKeyForServiceWorker(
@@ -726,7 +764,7 @@ nsresult ServiceWorkerPrivate::Initialize() {
       /* referrerInfo */ nullptr,
 
       storageAccess, isThirdPartyContextToTopWindow, shouldResistFingerprinting,
-      overriddenFingerprintingSettingsArg,
+      overriddenFingerprintingSettingsArg, isOn3PCBExceptionList,
       // Origin trials are associated to a window, so it doesn't make sense on
       // service workers.
       OriginTrials(), std::move(serviceWorkerData), regInfo->AgentClusterId(),
@@ -897,6 +935,50 @@ nsresult ServiceWorkerPrivate::SendLifeCycleEvent(
       });
 }
 
+nsresult ServiceWorkerPrivate::SendCookieChangeEvent(
+    const net::CookieStruct& aCookie, bool aCookieDeleted,
+    RefPtr<ServiceWorkerRegistrationInfo> aRegistration) {
+  AssertIsOnMainThread();
+  MOZ_ASSERT(mInfo);
+  MOZ_ASSERT(aRegistration);
+
+  ServiceWorkerCookieChangeEventOpArgs args;
+  args.cookie() = aCookie;
+  args.deleted() = aCookieDeleted;
+
+  if (mInfo->State() == ServiceWorkerState::Activating) {
+    UniquePtr<PendingFunctionalEvent> pendingEvent =
+        MakeUnique<PendingCookieChangeEvent>(this, std::move(aRegistration),
+                                             std::move(args));
+
+    mPendingFunctionalEvents.AppendElement(std::move(pendingEvent));
+
+    return NS_OK;
+  }
+
+  MOZ_ASSERT(mInfo->State() == ServiceWorkerState::Activated);
+
+  return SendCookieChangeEventInternal(std::move(aRegistration),
+                                       std::move(args));
+}
+
+nsresult ServiceWorkerPrivate::SendCookieChangeEventInternal(
+    RefPtr<ServiceWorkerRegistrationInfo>&& aRegistration,
+    ServiceWorkerCookieChangeEventOpArgs&& aArgs) {
+  MOZ_ASSERT(aRegistration);
+
+  return ExecServiceWorkerOp(
+      std::move(aArgs), ServiceWorkerLifetimeExtension(FullLifetimeExtension{}),
+      [registration = aRegistration](ServiceWorkerOpResult&& aResult) {
+        MOZ_ASSERT(aResult.type() == ServiceWorkerOpResult::Tnsresult);
+
+        registration->MaybeScheduleTimeCheckAndUpdate();
+      },
+      [registration = aRegistration]() {
+        registration->MaybeScheduleTimeCheckAndUpdate();
+      });
+}
+
 nsresult ServiceWorkerPrivate::SendPushEvent(
     const nsAString& aMessageId, const Maybe<nsTArray<uint8_t>>& aData,
     RefPtr<ServiceWorkerRegistrationInfo> aRegistration) {
@@ -945,44 +1027,52 @@ nsresult ServiceWorkerPrivate::SendPushEventInternal(
       });
 }
 
-nsresult ServiceWorkerPrivate::SendPushSubscriptionChangeEvent() {
+nsresult ServiceWorkerPrivate::SendPushSubscriptionChangeEvent(
+    const RefPtr<nsIPushSubscription>& aOldSubscription) {
   AssertIsOnMainThread();
 
+  ServiceWorkerPushSubscriptionChangeEventOpArgs args{};
+  if (aOldSubscription) {
+    PushSubscriptionData oldSubscription{};
+    MOZ_TRY(GetSubscriptionParams(aOldSubscription, oldSubscription.endpoint(),
+                                  oldSubscription.rawP256dhKey(),
+                                  oldSubscription.authSecret(),
+                                  oldSubscription.appServerKey()));
+    args.oldSubscription().emplace(oldSubscription);
+  }
+
   return ExecServiceWorkerOp(
-      ServiceWorkerPushSubscriptionChangeEventOpArgs(),
-      ServiceWorkerLifetimeExtension(FullLifetimeExtension{}),
+      std::move(args), ServiceWorkerLifetimeExtension(FullLifetimeExtension{}),
       [](ServiceWorkerOpResult&& aResult) {
         MOZ_ASSERT(aResult.type() == ServiceWorkerOpResult::Tnsresult);
       });
 }
 
-nsresult ServiceWorkerPrivate::SendNotificationEvent(
-    const nsAString& aEventName, const nsAString& aID, const nsAString& aTitle,
-    const nsAString& aDir, const nsAString& aLang, const nsAString& aBody,
-    const nsAString& aTag, const nsAString& aIcon, const nsAString& aData,
-    const nsAString& aScope) {
+nsresult ServiceWorkerPrivate::SendNotificationClickEvent(
+    const IPCNotification& aNotification, const nsAString& aAction) {
   MOZ_ASSERT(NS_IsMainThread());
 
-  if (aEventName.EqualsLiteral(NOTIFICATION_CLICK_EVENT_NAME)) {
-    gDOMDisableOpenClickDelay =
-        Preferences::GetInt("dom.serviceWorkers.disable_open_click_delay");
-  } else if (!aEventName.EqualsLiteral(NOTIFICATION_CLOSE_EVENT_NAME)) {
-    MOZ_ASSERT_UNREACHABLE("Invalid notification event name");
-    return NS_ERROR_FAILURE;
-  }
+  ServiceWorkerNotificationClickEventOpArgs clickArgs;
+  clickArgs.notification() = aNotification;
+  clickArgs.action() = aAction;
 
-  ServiceWorkerNotificationEventOpArgs args;
-  args.eventName() = nsString(aEventName);
-  args.id() = nsString(aID);
-  args.title() = nsString(aTitle);
-  args.dir() = nsString(aDir);
-  args.lang() = nsString(aLang);
-  args.body() = nsString(aBody);
-  args.tag() = nsString(aTag);
-  args.icon() = nsString(aIcon);
-  args.data() = nsString(aData);
-  args.scope() = nsString(aScope);
-  args.disableOpenClickDelay() = gDOMDisableOpenClickDelay;
+  ServiceWorkerNotificationEventOpArgs args(std::move(clickArgs));
+
+  return ExecServiceWorkerOp(
+      std::move(args), ServiceWorkerLifetimeExtension(FullLifetimeExtension{}),
+      [](ServiceWorkerOpResult&& aResult) {
+        MOZ_ASSERT(aResult.type() == ServiceWorkerOpResult::Tnsresult);
+      });
+}
+
+nsresult ServiceWorkerPrivate::SendNotificationCloseEvent(
+    const IPCNotification& aNotification) {
+  MOZ_ASSERT(NS_IsMainThread());
+
+  ServiceWorkerNotificationCloseEventOpArgs closeArgs;
+  closeArgs.notification() = aNotification;
+
+  ServiceWorkerNotificationEventOpArgs args(std::move(closeArgs));
 
   return ExecServiceWorkerOp(
       std::move(args), ServiceWorkerLifetimeExtension(FullLifetimeExtension{}),
@@ -1311,6 +1401,23 @@ void ServiceWorkerPrivate::UpdateState(ServiceWorkerState aState) {
   mPendingFunctionalEvents.Clear();
 }
 
+void ServiceWorkerPrivate::UpdateIsOnContentBlockingAllowList(
+    bool aOnContentBlockingAllowList) {
+  AssertIsOnMainThread();
+
+  if (!mControllerChild) {
+    return;
+  }
+
+  ExecServiceWorkerOp(
+      ServiceWorkerUpdateIsOnContentBlockingAllowListOpArgs(
+          aOnContentBlockingAllowList),
+      ServiceWorkerLifetimeExtension(NoLifetimeExtension{}),
+      [](ServiceWorkerOpResult&& aResult) {
+        MOZ_ASSERT(aResult.type() == ServiceWorkerOpResult::Tnsresult);
+      });
+}
+
 nsresult ServiceWorkerPrivate::GetDebugger(nsIWorkerDebugger** aResult) {
   MOZ_ASSERT(NS_IsMainThread());
   MOZ_ASSERT(aResult);
@@ -1387,7 +1494,10 @@ RefPtr<GenericPromise> ServiceWorkerPrivate::GetIdlePromise() {
   mIdlePromiseObtained = true;
 #endif
 
-  return mIdlePromiseHolder.Ensure(__func__);
+  RefPtr<GenericPromise> promise = mIdlePromiseHolder.Ensure(__func__);
+  mIdlePromiseHolder.UseDirectTaskDispatch(__func__);
+
+  return promise;
 }
 
 namespace {
@@ -1649,12 +1759,11 @@ void ServiceWorkerPrivate::CreationFailed() {
 
   if (mRemoteWorkerData.remoteType().Find(SERVICEWORKER_REMOTE_TYPE) !=
       kNotFound) {
-    Telemetry::AccumulateTimeDelta(
-        Telemetry::SERVICE_WORKER_ISOLATED_LAUNCH_TIME,
-        mServiceWorkerLaunchTimeStart);
+    glean::service_worker::isolated_launch_time.AccumulateRawDuration(
+        TimeStamp::Now() - mServiceWorkerLaunchTimeStart);
   } else {
-    Telemetry::AccumulateTimeDelta(Telemetry::SERVICE_WORKER_LAUNCH_TIME_2,
-                                   mServiceWorkerLaunchTimeStart);
+    glean::service_worker::launch_time.AccumulateRawDuration(
+        TimeStamp::Now() - mServiceWorkerLaunchTimeStart);
   }
 
   mPendingSpawnLifetime = ServiceWorkerLifetimeExtension(NoLifetimeExtension{});
@@ -1677,12 +1786,11 @@ void ServiceWorkerPrivate::CreationSucceeded() {
 
   if (mRemoteWorkerData.remoteType().Find(SERVICEWORKER_REMOTE_TYPE) !=
       kNotFound) {
-    Telemetry::AccumulateTimeDelta(
-        Telemetry::SERVICE_WORKER_ISOLATED_LAUNCH_TIME,
-        mServiceWorkerLaunchTimeStart);
+    glean::service_worker::isolated_launch_time.AccumulateRawDuration(
+        TimeStamp::Now() - mServiceWorkerLaunchTimeStart);
   } else {
-    Telemetry::AccumulateTimeDelta(Telemetry::SERVICE_WORKER_LAUNCH_TIME_2,
-                                   mServiceWorkerLaunchTimeStart);
+    glean::service_worker::launch_time.AccumulateRawDuration(
+        TimeStamp::Now() - mServiceWorkerLaunchTimeStart);
   }
 
   RenewKeepAliveToken(mPendingSpawnLifetime);

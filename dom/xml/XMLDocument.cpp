@@ -5,40 +5,41 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include "mozilla/dom/XMLDocument.h"
-#include "nsCharsetSource.h"
-#include "nsIXMLContentSink.h"
-#include "nsPresContext.h"
-#include "nsIContent.h"
-#include "nsIDocShell.h"
-#include "nsHTMLParts.h"
-#include "nsCOMPtr.h"
-#include "nsString.h"
-#include "nsIURI.h"
-#include "nsNetUtil.h"
-#include "nsError.h"
-#include "nsIPrincipal.h"
+
+#include "mozilla/BasicEvents.h"
+#include "mozilla/Encoding.h"
+#include "mozilla/EventDispatcher.h"
 #include "mozilla/dom/Attr.h"
+#include "mozilla/dom/DocGroup.h"
+#include "mozilla/dom/DocumentBinding.h"
+#include "mozilla/dom/DocumentType.h"
+#include "mozilla/dom/Element.h"
+#include "mozilla/dom/XMLDocumentBinding.h"
 #include "nsCExternalHandlerService.h"
-#include "nsMimeTypes.h"
-#include "nsContentUtils.h"
-#include "nsThreadUtils.h"
-#include "nsJSUtils.h"
+#include "nsCOMPtr.h"
 #include "nsCRT.h"
+#include "nsCharsetSource.h"
 #include "nsComponentManagerUtils.h"
 #include "nsContentCreatorFunctions.h"
 #include "nsContentPolicyUtils.h"
-#include "nsIConsoleService.h"
-#include "nsIScriptError.h"
+#include "nsContentUtils.h"
+#include "nsError.h"
 #include "nsHTMLDocument.h"
+#include "nsHTMLParts.h"
+#include "nsIConsoleService.h"
+#include "nsIContent.h"
+#include "nsIDocShell.h"
+#include "nsIPrincipal.h"
+#include "nsIScriptError.h"
+#include "nsIURI.h"
+#include "nsIXMLContentSink.h"
+#include "nsJSUtils.h"
+#include "nsMimeTypes.h"
+#include "nsNetUtil.h"
 #include "nsParser.h"
-#include "mozilla/BasicEvents.h"
-#include "mozilla/EventDispatcher.h"
-#include "mozilla/Encoding.h"
-#include "mozilla/dom/DocumentType.h"
-#include "mozilla/dom/Element.h"
-#include "mozilla/dom/DocGroup.h"
-#include "mozilla/dom/XMLDocumentBinding.h"
-#include "mozilla/dom/DocumentBinding.h"
+#include "nsPresContext.h"
+#include "nsString.h"
+#include "nsThreadUtils.h"
 
 using namespace mozilla;
 using namespace mozilla::dom;
@@ -65,18 +66,18 @@ nsresult NS_NewDOMDocument(Document** aInstancePtrResult,
   nsCOMPtr<Document> d;
   bool isHTML = false;
   bool isXHTML = false;
-  if (aFlavor == DocumentFlavorSVG) {
+  if (aFlavor == DocumentFlavor::SVG) {
     rv = NS_NewSVGDocument(getter_AddRefs(d), aPrincipal, aPrincipal);
-  } else if (aFlavor == DocumentFlavorHTML) {
+  } else if (aFlavor == DocumentFlavor::HTML) {
     rv = NS_NewHTMLDocument(getter_AddRefs(d), aPrincipal, aPrincipal);
     isHTML = true;
-  } else if (aFlavor == DocumentFlavorXML) {
+  } else if (aFlavor == DocumentFlavor::XML) {
     rv = NS_NewXMLDocument(getter_AddRefs(d), aPrincipal, aPrincipal);
-  } else if (aFlavor == DocumentFlavorPlain) {
+  } else if (aFlavor == DocumentFlavor::Plain) {
     rv = NS_NewXMLDocument(getter_AddRefs(d), aPrincipal, aPrincipal,
                            aLoadedAsData, true);
   } else if (aDoctype) {
-    MOZ_ASSERT(aFlavor == DocumentFlavorLegacyGuess);
+    MOZ_ASSERT(aFlavor == DocumentFlavor::LegacyGuess);
     nsAutoString publicId, name;
     aDoctype->GetPublicId(publicId);
     if (publicId.IsEmpty()) {
@@ -100,13 +101,11 @@ nsresult NS_NewDOMDocument(Document** aInstancePtrResult,
       isXHTML = true;
     } else if (publicId.EqualsLiteral("-//W3C//DTD SVG 1.1//EN")) {
       rv = NS_NewSVGDocument(getter_AddRefs(d), aPrincipal, aPrincipal);
-    }
-    // XXX Add support for XUL documents.
-    else {
+    } else {
       rv = NS_NewXMLDocument(getter_AddRefs(d), aPrincipal, aPrincipal);
     }
   } else {
-    MOZ_ASSERT(aFlavor == DocumentFlavorLegacyGuess);
+    MOZ_ASSERT(aFlavor == DocumentFlavor::LegacyGuess);
     rv = NS_NewXMLDocument(getter_AddRefs(d), aPrincipal, aPrincipal);
   }
 

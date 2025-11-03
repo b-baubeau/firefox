@@ -12,12 +12,12 @@
 #include "mozIStorageConnection.h"
 #include "mozIStorageStatement.h"
 #include "mozilla/ErrorNames.h"
-#include "mozilla/MozPromise.h"
 #include "mozilla/Logging.h"
+#include "mozilla/MozPromise.h"
 #include "mozilla/TextUtils.h"
 #include "mozilla/dom/quota/ResultExtensions.h"
 #include "mozilla/dom/quota/ScopedLogExtraInfo.h"
-#include "mozilla/glean/GleanMetrics.h"
+#include "mozilla/glean/DomQuotaMetrics.h"
 #include "nsIConsoleService.h"
 #include "nsIFile.h"
 #include "nsServiceManagerUtils.h"
@@ -29,8 +29,8 @@
 
 #ifdef XP_WIN
 #  include "mozilla/Atomics.h"
-#  include "mozilla/ipc/BackgroundParent.h"
 #  include "mozilla/StaticPrefs_dom.h"
+#  include "mozilla/ipc/BackgroundParent.h"
 #  include "nsILocalFileWin.h"
 #endif
 
@@ -412,6 +412,17 @@ void LogError(const nsACString& aExpr, const Maybe<nsresult> aMaybeRv,
 
   if (maybeRv) {
     nsresult rv = *maybeRv;
+
+    // Ignore this special error code, as it's an expected failure in certain
+    // cases, especially preloading of datastores for LSNG. See the related
+    // comment in InitializeTemporaryClientOp::DoDirectoryWork.
+    //
+    // Note: For now, this simple check is sufficient. However, if more cases
+    // like this are added in the future, it may be worth introducing a more
+    // structured system for handling expected errors.
+    if (rv == NS_ERROR_DOM_QM_CLIENT_INIT_ORIGIN_UNINITIALIZED) {
+      return;
+    }
 
     rvCode = nsPrintfCString("0x%" PRIX32, static_cast<uint32_t>(rv));
 

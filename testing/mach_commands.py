@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 from datetime import date, timedelta
+from typing import Optional
 
 import requests
 from mach.decorators import Command, CommandArgument, SubCommand
@@ -72,17 +73,15 @@ ADD_TEST_SUPPORTED_SUITES = [
     "mochitest-chrome",
     "mochitest-plain",
     "mochitest-browser-chrome",
-    "web-platform-tests-privatebrowsing",
-    "web-platform-tests-testharness",
+    "web-platform-tests",
     "web-platform-tests-reftest",
     "xpcshell",
 ]
 ADD_TEST_SUPPORTED_DOCS = ["js", "html", "xhtml", "xul"]
 
 SUITE_SYNONYMS = {
-    "wpt": "web-platform-tests-testharness",
-    "wpt-privatebrowsing": "web-platform-tests-privatebrowsing",
-    "wpt-testharness": "web-platform-tests-testharness",
+    "wpt": "web-platform-tests",
+    "wpt-testharness": "web-platform-tests",
     "wpt-reftest": "web-platform-tests-reftest",
 }
 
@@ -149,7 +148,6 @@ def addtest(
     editor=MISSING_ARG,
     **kwargs,
 ):
-    import io
 
     import addtest
     from moztest.resolve import TEST_SUITES
@@ -183,25 +181,23 @@ def addtest(
     if not suite:
         print(
             "We couldn't automatically determine a suite. "
-            "Please specify `--suite` with one of the following options:\n{}\n"
+            f"Please specify `--suite` with one of the following options:\n{ADD_TEST_SUPPORTED_SUITES}\n"
             "If you'd like to add support to a new suite, please file a bug "
-            "blocking https://bugzilla.mozilla.org/show_bug.cgi?id=1540285.".format(
-                ADD_TEST_SUPPORTED_SUITES
-            )
+            "blocking https://bugzilla.mozilla.org/show_bug.cgi?id=1540285."
         )
         return 1
 
     if doc not in ADD_TEST_SUPPORTED_DOCS:
         print(
             "Error: invalid `doc`. Either pass in a test with a valid extension"
-            "({}) or pass in the `doc` argument".format(ADD_TEST_SUPPORTED_DOCS)
+            f"({ADD_TEST_SUPPORTED_DOCS}) or pass in the `doc` argument"
         )
         return 1
 
     creator_cls = addtest.creator_for_suite(suite)
 
     if creator_cls is None:
-        print("Sorry, `addtest` doesn't currently know how to add {}".format(suite))
+        print(f"Sorry, `addtest` doesn't currently know how to add {suite}")
         return 1
 
     creator = creator_cls(command_context.topsrcdir, test, suite, doc, **kwargs)
@@ -216,14 +212,14 @@ def addtest(
         added_tests = True
         if path:
             paths.append(path)
-            print("Adding a test file at {} (suite `{}`)".format(path, suite))
+            print(f"Adding a test file at {path} (suite `{suite}`)")
 
             try:
                 os.makedirs(os.path.dirname(path))
             except OSError:
                 pass
 
-            with io.open(path, "w", newline="\n") as f:
+            with open(path, "w", newline="\n") as f:
                 f.write(template)
         else:
             # write to stdout if you passed only suite and doc and not a file path
@@ -242,9 +238,7 @@ def addtest(
         mach_command = TEST_SUITES[suite]["mach_command"]
         print(
             "Please make sure to add the new test to your commit. "
-            "You can now run the test with:\n    ./mach {} {}".format(
-                mach_command, test
-            )
+            f"You can now run the test with:\n    ./mach {mach_command} {test}"
         )
 
     if editor is not MISSING_ARG:
@@ -297,7 +291,7 @@ def guess_suite(abs_test):
     )
 
     if in_wpt_folder:
-        guessed_suite = "web-platform-tests-testharness"
+        guessed_suite = "web-platform-tests"
         if "/css/" in abs_test:
             guessed_suite = "web-platform-tests-reftest"
     elif (
@@ -377,7 +371,7 @@ def test(command_context, what, extra_args, **log_args):
     `./mach <test-harness> --help`. For example, `./mach mochitest --help`.
     """
     from mozlog.commandline import setup_logging
-    from mozlog.handlers import StreamHandler
+    from mozlog.handlers import ResourceHandler, StreamHandler
     from moztest.resolve import TEST_SUITES, TestResolver, get_suite_definition
 
     resolver = command_context._spawn(TestResolver)
@@ -414,6 +408,8 @@ def test(command_context, what, extra_args, **log_args):
         if isinstance(handler, StreamHandler):
             handler.formatter.inner.summary_on_shutdown = True
 
+    log.add_handler(ResourceHandler(command_context))
+
     if log_args.get("custom_handler", None) is not None:
         log.add_handler(log_args.get("custom_handler"))
 
@@ -442,7 +438,7 @@ def test(command_context, what, extra_args, **log_args):
     for (flavor, subsuite), tests in sorted(buckets.items()):
         _, m = get_suite_definition(flavor, subsuite)
         if "mach_command" not in m:
-            substr = "-{}".format(subsuite) if subsuite else ""
+            substr = f"-{subsuite}" if subsuite else ""
             print(UNKNOWN_FLAVOR % (flavor, substr))
             status = 1
             continue
@@ -508,7 +504,9 @@ def run_cppunit_test(command_context, **params):
         )
 
         verify_android_device(command_context, install=InstallIntent.NO)
-        return run_android_test(tests, symbols_path, manifest_path, log)
+        return run_android_test(
+            command_context, tests, symbols_path, manifest_path, log
+        )
 
     return run_desktop_test(
         command_context, tests, symbols_path, manifest_path, utility_path, log
@@ -555,9 +553,9 @@ def run_android_test(command_context, tests, symbols_path, manifest_path, log):
     options.symbols_path = symbols_path
     options.manifest_path = manifest_path
     options.xre_path = command_context.bindir
-    options.local_lib = command_context.bindir.replace("bin", "fennec")
+    options.local_lib = command_context.bindir.replace("bin", "geckoview")
     for file in os.listdir(os.path.join(command_context.topobjdir, "dist")):
-        if file.endswith(".apk") and file.startswith("fennec"):
+        if file.endswith(".apk") and file.startswith("geckoview"):
             options.local_apk = os.path.join(command_context.topobjdir, "dist", file)
             log.info("using APK: " + options.local_apk)
             break
@@ -943,16 +941,25 @@ def test_info_testrun_report(command_context, output_file):
         "https://hg.mozilla.org/mozilla-central",
         "https://hg.mozilla.org/try",
     ]:
+        # keep the original format around as data store
         runcounts = ti.get_runcounts()
-        if output_file:
-            output_file = os.path.abspath(output_file)
-            output_dir = os.path.dirname(output_file)
-            if not os.path.isdir(output_dir):
-                os.makedirs(output_dir)
-            with open(output_file, "w") as f:
-                json.dump(runcounts, f)
-        else:
+        if not output_file:
             print(runcounts)
+            return
+
+        output_file = os.path.abspath(output_file)
+        output_dir = os.path.dirname(output_file)
+        if not os.path.isdir(output_dir):
+            os.makedirs(output_dir)
+        with open(output_file, "w") as f:
+            json.dump(runcounts, f)
+
+        # creating custom 1, 7, 30 day artifacts instead
+        for days in [1, 7, 30]:
+            optimized_data = ti.optimize_runcounts_data(runcounts, days)
+            new_output_file = output_file.replace(".json", f"-{days}days.json")
+            with open(new_output_file, "w") as f:
+                json.dump(optimized_data, f)
 
 
 @SubCommand(
@@ -1035,7 +1042,7 @@ def test_info_failures(
     # query VCS to get current list of variants:
     import yaml
 
-    url = "https://hg.mozilla.org/mozilla-central/raw-file/tip/taskcluster/kinds/test/variants.yml"
+    url = "https://hg.mozilla.org/mozilla-central/raw-file/default/taskcluster/test_configs/variants.yml"
     r = requests.get(url, headers={"User-agent": "mach-test-info/1.0"})
     variants = yaml.safe_load(r.text)
 
@@ -1184,6 +1191,29 @@ def run_migration_tests(command_context, test_paths=None, **kwargs):
 
 
 @Command(
+    "platform-diff",
+    category="testing",
+    description="Displays the difference in platforms used for the given task by using the output of the tgdiff artifact",
+)
+@CommandArgument("task_id", help="task_id to fetch the tgdiff from.")
+@CommandArgument(
+    "-r",
+    "--replace",
+    default=None,
+    dest="replace",
+    help='Array of strings to replace from the old platforms to find matches in new platforms. Eg: ["1804=2404", "-qr"] will replace "1804" by "2404" and remove "-qr" before looking at new platforms.',
+)
+def platform_diff(
+    command_context,
+    task_id,
+    replace,
+):
+    from platform_diff import PlatformDiff
+
+    PlatformDiff(command_context, task_id, replace).run()
+
+
+@Command(
     "manifest",
     category="testing",
     description="Manifest operations",
@@ -1264,6 +1294,12 @@ def manifest(_command_context):
     dest="new_version",
     help="New version to use for annotations",
 )
+@CommandArgument(
+    "-i",
+    "--task-id",
+    dest="task_id",
+    help="Task id to write a condition for instead of all tasks from the push",
+)
 def skipfails(
     command_context,
     try_url,
@@ -1279,6 +1315,7 @@ def skipfails(
     dry_run=False,
     implicit_vars=False,
     new_version=None,
+    task_id=None,
 ):
     from skipfails import Skipfails
 
@@ -1305,6 +1342,7 @@ def skipfails(
         turbo,
         implicit_vars,
         new_version,
+        task_id,
     ).run(
         meta_bug_id,
         save_tasks,
@@ -1313,3 +1351,81 @@ def skipfails(
         use_failures,
         max_failures,
     )
+
+
+@SubCommand(
+    "manifest",
+    "high-freq-skip-fails",
+    description="Update manifests to skip failing tests",
+)
+@CommandArgument(
+    "-f",
+    "--failures",
+    default="30",
+    dest="failures",
+    help="Minimum number of failures for the bug to be skipped",
+)
+@CommandArgument(
+    "-d",
+    "--days",
+    default="7",
+    dest="days",
+    help="Number of days to look for failures since now",
+)
+def high_freq_skipfails(command_context, failures: str, days: str):
+    from high_freq_skipfails import HighFreqSkipfails
+
+    try:
+        failures_num = int(failures)
+    except ValueError:
+        failures_num = 30
+    try:
+        days_num = int(days)
+    except ValueError:
+        days_num = 7
+    HighFreqSkipfails(command_context, failures_num, days_num).run()
+
+
+@SubCommand(
+    "manifest",
+    "clean-skip-fails",
+    description="Update manifests to remove skip-if conditions for a specific platform. Only works for TOML manifests.",
+)
+@CommandArgument(
+    "manifest_search_path",
+    nargs=1,
+    help="Path to the folder containing the manifests to update, or the path to a single manifest",
+)
+@CommandArgument(
+    "-o",
+    "--os",
+    default=None,
+    dest="os_name",
+    help="OS to remove (linux, mac, win)",
+)
+@CommandArgument(
+    "-s",
+    "--os_version",
+    default=None,
+    dest="os_version",
+    help="Version of the OS to remove (eg: 18.04 for linux)",
+)
+@CommandArgument(
+    "-p",
+    "--processor",
+    default=None,
+    dest="processor",
+    help="Type of processor architecture to remove (eg: x86)",
+)
+def clean_skipfails(
+    command_context,
+    manifest_search_path: list[str],
+    os_name: Optional[str] = None,
+    os_version: Optional[str] = None,
+    processor: Optional[str] = None,
+):
+    from clean_skipfails import CleanSkipfails
+
+    CleanSkipfails(
+        command_context, manifest_search_path[0], os_name, os_version, processor
+    ).run()

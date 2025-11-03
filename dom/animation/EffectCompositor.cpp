@@ -6,9 +6,6 @@
 
 #include "EffectCompositor.h"
 
-#include "mozilla/dom/Animation.h"
-#include "mozilla/dom/Element.h"
-#include "mozilla/dom/KeyframeEffect.h"
 #include "mozilla/AnimationComparator.h"
 #include "mozilla/AnimationPerformanceWarning.h"
 #include "mozilla/AnimationTarget.h"
@@ -20,14 +17,18 @@
 #include "mozilla/PresShell.h"
 #include "mozilla/PresShellInlines.h"
 #include "mozilla/RestyleManager.h"
+#include "mozilla/SVGObserverUtils.h"
 #include "mozilla/ServoBindings.h"  // Servo_GetProperties_Overriding_Animation
 #include "mozilla/ServoStyleSet.h"
 #include "mozilla/StaticPrefs_layers.h"
 #include "mozilla/StyleAnimationValue.h"
-#include "mozilla/SVGObserverUtils.h"
-#include "nsContentUtils.h"
+#include "mozilla/dom/Animation.h"
+#include "mozilla/dom/Element.h"
+#include "mozilla/dom/KeyframeEffect.h"
 #include "nsCSSPropertyIDSet.h"
 #include "nsCSSProps.h"
+#include "nsComputedDOMStyle.h"
+#include "nsContentUtils.h"
 #include "nsDisplayItemTypes.h"
 #include "nsLayoutUtils.h"
 #include "nsTArray.h"
@@ -318,18 +319,20 @@ void EffectCompositor::UpdateEffectProperties(
 
 namespace {
 class EffectCompositeOrderComparator {
+  mutable nsContentUtils::NodeIndexCache mCache;
+
  public:
   bool Equals(const KeyframeEffect* a, const KeyframeEffect* b) const {
     return a == b;
   }
 
   bool LessThan(const KeyframeEffect* a, const KeyframeEffect* b) const {
-    MOZ_ASSERT(a->GetAnimation() && b->GetAnimation());
-    MOZ_ASSERT(
-        Equals(a, b) ||
-        a->GetAnimation()->HasLowerCompositeOrderThan(*b->GetAnimation()) !=
-            b->GetAnimation()->HasLowerCompositeOrderThan(*a->GetAnimation()));
-    return a->GetAnimation()->HasLowerCompositeOrderThan(*b->GetAnimation());
+    MOZ_ASSERT(a->GetAnimation());
+    MOZ_ASSERT(b->GetAnimation());
+    const int32_t cmp =
+        a->GetAnimation()->CompareCompositeOrder(*b->GetAnimation(), mCache);
+    MOZ_ASSERT(Equals(a, b) || cmp != 0);
+    return cmp < 0;
   }
 };
 }  // namespace
@@ -337,7 +340,9 @@ class EffectCompositeOrderComparator {
 static void ComposeSortedEffects(
     const nsTArray<KeyframeEffect*>& aSortedEffects,
     const EffectSet* aEffectSet, EffectCompositor::CascadeLevel aCascadeLevel,
-    StyleAnimationValueMap* aAnimationValues) {
+    StyleAnimationValueMap* aAnimationValues,
+    dom::EndpointBehavior aEndpointBehavior =
+        dom::EndpointBehavior::Exclusive) {
   const bool isTransition =
       aCascadeLevel == EffectCompositor::CascadeLevel::Transitions;
   InvertibleAnimatedPropertyIDSet propertiesToSkip;
@@ -364,7 +369,8 @@ static void ComposeSortedEffects(
   for (KeyframeEffect* effect : aSortedEffects) {
     auto* animation = effect->GetAnimation();
     MOZ_ASSERT(!isTransition || animation->CascadeLevel() == aCascadeLevel);
-    animation->ComposeStyle(*aAnimationValues, propertiesToSkip);
+    animation->ComposeStyle(*aAnimationValues, propertiesToSkip,
+                            aEndpointBehavior);
   }
 }
 
@@ -416,7 +422,8 @@ bool EffectCompositor::GetServoAnimationRule(
 
 bool EffectCompositor::ComposeServoAnimationRuleForEffect(
     KeyframeEffect& aEffect, CascadeLevel aCascadeLevel,
-    StyleAnimationValueMap* aAnimationValues) {
+    StyleAnimationValueMap* aAnimationValues,
+    dom::EndpointBehavior aEndpointBehavior) {
   MOZ_ASSERT(aAnimationValues);
   MOZ_ASSERT(mPresContext && mPresContext->IsDynamic(),
              "Should not be in print preview");
@@ -438,6 +445,16 @@ bool EffectCompositor::ComposeServoAnimationRuleForEffect(
   // need to ensure the cascade results are up-to-date manually.
   MaybeUpdateCascadeResults(target.mElement, target.mPseudoRequest);
 
+  // We may need to update the base styles cached on the keyframes for |aEffect|
+  // since they won't be updated as part of the regular animation processing if
+  // |aEffect| has finished but doesn't have an appropriate fill mode.
+  // We can get computed style without flush, because |CommitStyles| should have
+  // already flushed styles.
+  RefPtr<const ComputedStyle> style =
+      nsComputedDOMStyle::GetComputedStyleNoFlush(target.mElement,
+                                                  target.mPseudoRequest);
+  aEffect.UpdateBaseStyle(style);
+
   EffectSet* effectSet = EffectSet::Get(target);
 
   // Get a list of effects sorted by composite order up to and including
@@ -456,7 +473,7 @@ bool EffectCompositor::ComposeServoAnimationRuleForEffect(
   sortedEffectList.AppendElement(&aEffect);
 
   ComposeSortedEffects(sortedEffectList, effectSet, aCascadeLevel,
-                       aAnimationValues);
+                       aAnimationValues, aEndpointBehavior);
 
   MOZ_ASSERT(effectSet == EffectSet::Get(target),
              "EffectSet should not change while composing style");
@@ -530,34 +547,52 @@ EffectCompositor::GetAnimationElementAndPseudoForFrame(const nsIFrame* aFrame) {
   // Always return the same object to benefit from return-value optimization.
   Maybe<NonOwningAnimationTarget> result;
 
-  // FIXME: Bug 1922095. We also need to retrieve the functional parameter for
-  // view transitions.
-  const auto& request = PseudoStyleRequest(aFrame->Style()->GetPseudoType());
+  auto request = PseudoStyleRequest(aFrame->Style()->GetPseudoType());
   const bool isSupportedPseudo =
       AnimationUtils::IsSupportedPseudoForAnimations(request);
 
+  // If it is a pseudo element but we don't support animations for it, just
+  // return.
   if (!request.IsNotPseudo() && !isSupportedPseudo) {
     return result;
   }
 
   nsIContent* content = aFrame->GetContent();
-  if (!content) {
+  if (!content || !content->IsElement()) {
     return result;
   }
 
-  if (isSupportedPseudo) {
-    content = content->GetParent();
-    if (!content) {
-      return result;
+  Element* element = content->AsElement();
+  switch (request.mType) {
+    case PseudoStyleType::before:
+    case PseudoStyleType::after:
+    case PseudoStyleType::marker: {
+      nsIContent* parent = element->GetParent();
+      if (!parent || !parent->IsElement()) {
+        return result;
+      }
+      element = parent->AsElement();
+      break;
     }
+    case PseudoStyleType::viewTransition:
+    case PseudoStyleType::viewTransitionGroup:
+    case PseudoStyleType::viewTransitionImagePair:
+    case PseudoStyleType::viewTransitionOld:
+    case PseudoStyleType::viewTransitionNew: {
+      request.mIdentifier =
+          element->HasName()
+              ? element->GetParsedAttr(nsGkAtoms::name)->GetAtomValue()
+              : nullptr;
+      element = element->OwnerDoc()->GetRootElement();
+      break;
+    }
+    case PseudoStyleType::NotPseudo:
+      break;
+    default:
+      MOZ_ASSERT_UNREACHABLE("Unknown PseudoStyleType");
   }
 
-  if (!content->IsElement()) {
-    return result;
-  }
-
-  result.emplace(content->AsElement(), request);
-
+  result.emplace(element, request);
   return result;
 }
 

@@ -89,6 +89,9 @@ enum JSExnType {
   JSEXN_WASMCOMPILEERROR,
   JSEXN_WASMLINKERROR,
   JSEXN_WASMRUNTIMEERROR,
+#ifdef ENABLE_WASM_JSPI
+  JSEXN_WASMSUSPENDERROR,
+#endif
   JSEXN_ERROR_LIMIT,
   // Warnings
   JSEXN_WARN = JSEXN_ERROR_LIMIT,
@@ -405,6 +408,11 @@ struct MOZ_STACK_CLASS JS_PUBLIC_API ErrorReportBuilder {
 
   // Reports exceptions from add-on scopes to telemetry.
   void ReportAddonExceptionToTelemetry(JSContext* cx);
+
+  // Maybe create an (owned) JSErrorReport when obj is a DOM Exception object.
+  // Return the "toStringResult" str.
+  JSString* maybeCreateReportFromDOMException(JS::HandleObject obj,
+                                              JSContext* cx);
 
   // We may have a provided JSErrorReport, so need a way to represent that.
   JSErrorReport* reportp;

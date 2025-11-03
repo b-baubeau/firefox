@@ -6,12 +6,12 @@
 
 #include "mozilla/dom/BrowserHost.h"
 
+#include "mozilla/ProcessPriorityManager.h"
 #include "mozilla/Unused.h"
+#include "mozilla/dom/BrowsingContextGroup.h"
 #include "mozilla/dom/CancelContentJSOptionsBinding.h"
 #include "mozilla/dom/ContentParent.h"
 #include "mozilla/dom/WindowGlobalParent.h"
-#include "mozilla/ProcessPriorityManager.h"
-
 #include "nsIObserverService.h"
 
 namespace mozilla::dom {
@@ -253,12 +253,26 @@ BrowserHost::CreateAboutBlankDocumentViewer(
     return NS_OK;
   }
 
+  // Before creating the viewer in-content, ensure that the process is allowed
+  // to load this principal.
+  if (NS_WARN_IF(!mRoot->Manager()->ValidatePrincipal(aPrincipal))) {
+    ContentParent::LogAndAssertFailedPrincipalValidationInfo(
+        aPrincipal, "BrowserHost::CreateAboutBlankDocumentViewer");
+    return NS_ERROR_DOM_SECURITY_ERR;
+  }
+
   // Ensure the content process has permisisons for the new document we're about
   // to create in it.
   nsresult rv = GetContentParent()->TransmitPermissionsForPrincipal(aPrincipal);
   if (NS_FAILED(rv)) {
     return rv;
   }
+
+  // Ensure that UsesOriginAgentCluster has been initialized for this
+  // BrowsingContextGroup/principal pair before creating the document in
+  // content.
+  mRoot->GetBrowsingContext()->Group()->EnsureUsesOriginAgentClusterInitialized(
+      aPrincipal);
 
   Unused << mRoot->SendCreateAboutBlankDocumentViewer(aPrincipal,
                                                       aPartitionedPrincipal);

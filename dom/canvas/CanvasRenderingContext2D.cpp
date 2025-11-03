@@ -5,135 +5,121 @@
 
 #include "CanvasRenderingContext2D.h"
 
-#include "mozilla/gfx/Helpers.h"
-#include "nsCSSValue.h"
-#include "nsXULElement.h"
-
-#include "nsMathUtils.h"
-
-#include "nsContentUtils.h"
-
-#include "mozilla/intl/BidiEmbeddingLevel.h"
-#include "mozilla/GeckoBindings.h"
-#include "mozilla/PresShell.h"
-#include "mozilla/PresShellInlines.h"
-#include "mozilla/SVGImageContext.h"
-#include "mozilla/SVGObserverUtils.h"
-#include "mozilla/dom/Document.h"
-#include "mozilla/dom/FontFaceSetImpl.h"
-#include "mozilla/dom/FontFaceSet.h"
-#include "mozilla/dom/HTMLCanvasElement.h"
-#include "mozilla/dom/GeneratePlaceholderCanvasData.h"
-#include "mozilla/dom/VideoFrame.h"
-#include "mozilla/gfx/CanvasShutdownManager.h"
-#include "nsPresContext.h"
-
-#include "nsIInterfaceRequestorUtils.h"
-#include "nsIFrame.h"
-#include "nsError.h"
-
-#include "nsCSSPseudoElements.h"
-#include "nsComputedDOMStyle.h"
-
-#include "nsPrintfCString.h"
-
-#include "nsRFPService.h"
-#include "nsReadableUtils.h"
-
-#include "nsColor.h"
-#include "nsGfxCIID.h"
-#include "nsIDocShell.h"
-#include "nsPIDOMWindow.h"
-#include "nsDisplayList.h"
-#include "nsFocusManager.h"
-
-#include "nsTArray.h"
-
-#include "ImageEncoder.h"
-#include "ImageRegion.h"
-
-#include "gfxContext.h"
-#include "gfxPlatform.h"
-#include "gfxFont.h"
-#include "gfxBlur.h"
-#include "gfxTextRun.h"
-#include "gfxUtils.h"
-
-#include "nsFrameLoader.h"
-#include "nsBidiPresUtils.h"
-#include "LayerUserData.h"
-#include "CanvasUtils.h"
-#include "nsIMemoryReporter.h"
-#include "nsStyleUtil.h"
-#include "CanvasImageCache.h"
-
 #include <algorithm>
 
-#include "jsapi.h"
-#include "jsfriendapi.h"
+#include "CanvasImageCache.h"
+#include "CanvasUtils.h"
+#include "GeckoBindings.h"
+#include "ImageEncoder.h"
+#include "ImageRegion.h"
+#include "LayerUserData.h"
+#include "Units.h"
+#include "WindowRenderer.h"
+#include "gfxBlur.h"
+#include "gfxContext.h"
+#include "gfxFont.h"
+#include "gfxPlatform.h"
+#include "gfxTextRun.h"
+#include "gfxUtils.h"
 #include "js/Array.h"  // JS::GetArrayLength
 #include "js/Conversions.h"
-#include "js/experimental/TypedData.h"  // JS_NewUint8ClampedArray, JS_GetUint8ClampedArrayData
 #include "js/HeapAPI.h"
 #include "js/PropertyAndElement.h"  // JS_GetElement
 #include "js/Warnings.h"            // JS::WarnASCII
-
+#include "js/experimental/TypedData.h"  // JS_NewUint8ClampedArray, JS_GetUint8ClampedArrayData
+#include "jsapi.h"
+#include "jsfriendapi.h"
 #include "mozilla/Alignment.h"
 #include "mozilla/Assertions.h"
 #include "mozilla/CheckedInt.h"
+#include "mozilla/CycleCollectedJSRuntime.h"
 #include "mozilla/DebugOnly.h"
-#include "mozilla/dom/CanvasGradient.h"
-#include "mozilla/dom/CanvasPattern.h"
-#include "mozilla/dom/DOMMatrix.h"
-#include "mozilla/dom/ImageBitmap.h"
-#include "mozilla/dom/ImageData.h"
-#include "mozilla/dom/PBrowserParent.h"
-#include "mozilla/dom/ToJSValue.h"
-#include "mozilla/dom/TypedArray.h"
 #include "mozilla/EndianUtils.h"
 #include "mozilla/FilterInstance.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/gfx/Tools.h"
-#include "mozilla/gfx/PathHelpers.h"
-#include "mozilla/gfx/DataSurfaceHelpers.h"
-#include "mozilla/gfx/PatternHelpers.h"
-#include "mozilla/gfx/Swizzle.h"
-#include "mozilla/layers/ImageBridgeChild.h"
-#include "mozilla/layers/PersistentBufferProvider.h"
+#include "mozilla/FloatingPoint.h"
+#include "mozilla/GeckoBindings.h"
+#include "mozilla/Logging.h"
 #include "mozilla/MathAlgorithms.h"
 #include "mozilla/Preferences.h"
+#include "mozilla/PresShell.h"
+#include "mozilla/PresShellInlines.h"
 #include "mozilla/RestyleManager.h"
+#include "mozilla/SVGContentUtils.h"
+#include "mozilla/SVGImageContext.h"
+#include "mozilla/SVGObserverUtils.h"
 #include "mozilla/ServoBindings.h"
+#include "mozilla/ServoCSSParser.h"
+#include "mozilla/ServoStyleSet.h"
 #include "mozilla/StaticPrefs_browser.h"
 #include "mozilla/StaticPrefs_gfx.h"
-#include "mozilla/Telemetry.h"
 #include "mozilla/TimeStamp.h"
 #include "mozilla/UniquePtr.h"
 #include "mozilla/Unused.h"
-#include "nsCCUncollectableMarker.h"
-#include "nsWrapperCacheInlines.h"
-#include "mozilla/dom/CanvasRenderingContext2DBinding.h"
+#include "mozilla/dom/CanvasGradient.h"
 #include "mozilla/dom/CanvasPath.h"
+#include "mozilla/dom/CanvasPattern.h"
+#include "mozilla/dom/CanvasRenderingContext2DBinding.h"
+#include "mozilla/dom/DOMMatrix.h"
+#include "mozilla/dom/Document.h"
+#include "mozilla/dom/FontFaceSet.h"
+#include "mozilla/dom/FontFaceSetImpl.h"
+#include "mozilla/dom/GeneratePlaceholderCanvasData.h"
+#include "mozilla/dom/HTMLCanvasElement.h"
 #include "mozilla/dom/HTMLImageElement.h"
 #include "mozilla/dom/HTMLVideoElement.h"
+#include "mozilla/dom/ImageBitmap.h"
+#include "mozilla/dom/ImageData.h"
+#include "mozilla/dom/PBrowserParent.h"
 #include "mozilla/dom/SVGImageElement.h"
 #include "mozilla/dom/TextMetrics.h"
-#include "mozilla/FloatingPoint.h"
-#include "mozilla/Logging.h"
-#include "nsGlobalWindowInner.h"
-#include "nsDeviceContext.h"
-#include "nsFontMetrics.h"
-#include "nsLayoutUtils.h"
-#include "Units.h"
-#include "mozilla/CycleCollectedJSRuntime.h"
-#include "mozilla/ServoCSSParser.h"
-#include "mozilla/ServoStyleSet.h"
-#include "mozilla/SVGContentUtils.h"
+#include "mozilla/dom/ToJSValue.h"
+#include "mozilla/dom/TypedArray.h"
+#include "mozilla/dom/VideoFrame.h"
+#include "mozilla/gfx/2D.h"
+#include "mozilla/gfx/CanvasShutdownManager.h"
+#include "mozilla/gfx/DataSurfaceHelpers.h"
+#include "mozilla/gfx/Filters.h"
+#include "mozilla/gfx/Helpers.h"
+#include "mozilla/gfx/PathHelpers.h"
+#include "mozilla/gfx/PatternHelpers.h"
+#include "mozilla/gfx/Swizzle.h"
+#include "mozilla/gfx/Tools.h"
+#include "mozilla/intl/BidiEmbeddingLevel.h"
 #include "mozilla/layers/CanvasClient.h"
-#include "mozilla/layers/WebRenderUserData.h"
+#include "mozilla/layers/ImageBridgeChild.h"
+#include "mozilla/layers/PersistentBufferProvider.h"
 #include "mozilla/layers/WebRenderCanvasRenderer.h"
-#include "WindowRenderer.h"
-#include "GeckoBindings.h"
+#include "mozilla/layers/WebRenderUserData.h"
+#include "nsBidiPresUtils.h"
+#include "nsCCUncollectableMarker.h"
+#include "nsCSSPseudoElements.h"
+#include "nsCSSValue.h"
+#include "nsColor.h"
+#include "nsComputedDOMStyle.h"
+#include "nsContentUtils.h"
+#include "nsDeviceContext.h"
+#include "nsDisplayList.h"
+#include "nsError.h"
+#include "nsFocusManager.h"
+#include "nsFontMetrics.h"
+#include "nsFrameLoader.h"
+#include "nsGfxCIID.h"
+#include "nsGlobalWindowInner.h"
+#include "nsIDocShell.h"
+#include "nsIFrame.h"
+#include "nsIInterfaceRequestorUtils.h"
+#include "nsIMemoryReporter.h"
+#include "nsLayoutUtils.h"
+#include "nsMathUtils.h"
+#include "nsPIDOMWindow.h"
+#include "nsPresContext.h"
+#include "nsPrintfCString.h"
+#include "nsRFPService.h"
+#include "nsReadableUtils.h"
+#include "nsStyleUtil.h"
+#include "nsTArray.h"
+#include "nsWrapperCacheInlines.h"
+#include "nsXULElement.h"
 
 #undef free  // apparently defined by some windows header, clashing with a
              // free() method in SkTypes.h
@@ -355,12 +341,14 @@ class AdjustedTargetForFilter {
                           const gfx::IntPoint& aFilterSpaceToTargetOffset,
                           const gfx::IntRect& aPreFilterBounds,
                           const gfx::IntRect& aPostFilterBounds,
-                          gfx::CompositionOp aCompositionOp)
+                          gfx::CompositionOp aCompositionOp,
+                          bool aAllowOptimization = false)
       : mFinalTarget(aFinalTarget),
         mCtx(aCtx),
         mPostFilterBounds(aPostFilterBounds),
         mOffset(aFilterSpaceToTargetOffset),
-        mCompositionOp(aCompositionOp) {
+        mCompositionOp(aCompositionOp),
+        mAllowOptimization(aAllowOptimization) {
     nsIntRegion sourceGraphicNeededRegion;
     nsIntRegion fillPaintNeededRegion;
     nsIntRegion strokePaintNeededRegion;
@@ -383,7 +371,17 @@ class AdjustedTargetForFilter {
       mSourceGraphicRect.SizeTo(1, 1);
     }
 
-    if (!mFinalTarget->CanCreateSimilarDrawTarget(mSourceGraphicRect.Size(),
+    if (mAllowOptimization) {
+      return;
+    }
+
+    if (!(mFillPaintRect.IsEmpty() ||
+          mFinalTarget->CanCreateSimilarDrawTarget(mFillPaintRect.Size(),
+                                                   SurfaceFormat::B8G8R8A8)) ||
+        !(mStrokePaintRect.IsEmpty() ||
+          mFinalTarget->CanCreateSimilarDrawTarget(mStrokePaintRect.Size(),
+                                                   SurfaceFormat::B8G8R8A8)) ||
+        !mFinalTarget->CanCreateSimilarDrawTarget(mSourceGraphicRect.Size(),
                                                   SurfaceFormat::B8G8R8A8)) {
       mTarget = mFinalTarget;
       mCtx = nullptr;
@@ -412,11 +410,105 @@ class AdjustedTargetForFilter {
         -mSourceGraphicRect.TopLeft() + mOffset));
   }
 
+  void Fill(const Path* aPath, const Pattern& aPattern,
+            const DrawOptions& aOptions) {
+    if (mAllowOptimization) {
+      mDeferInput = mFinalTarget->DeferFilterInput(
+          aPath, aPattern, mSourceGraphicRect, mOffset, aOptions);
+    } else {
+      mTarget->Fill(aPath, aPattern, aOptions);
+    }
+  }
+
+  void FillRect(const Rect& aRect, const Pattern& aPattern,
+                const DrawOptions& aOptions) {
+    if (mAllowOptimization) {
+      RefPtr<Path> path = MakePathForRect(*mFinalTarget, aRect);
+      mDeferInput = mFinalTarget->DeferFilterInput(
+          path, aPattern, mSourceGraphicRect, mOffset, aOptions);
+    } else {
+      mTarget->FillRect(aRect, aPattern, aOptions);
+    }
+  }
+
+  void Stroke(const Path* aPath, const Pattern& aPattern,
+              const StrokeOptions& aStrokeOptions,
+              const DrawOptions& aOptions) {
+    if (mAllowOptimization) {
+      mDeferInput =
+          mFinalTarget->DeferFilterInput(aPath, aPattern, mSourceGraphicRect,
+                                         mOffset, aOptions, &aStrokeOptions);
+    } else {
+      mTarget->Stroke(aPath, aPattern, aStrokeOptions, aOptions);
+    }
+  }
+
+  void StrokeRect(const Rect& aRect, const Pattern& aPattern,
+                  const StrokeOptions& aStrokeOptions,
+                  const DrawOptions& aOptions) {
+    if (mAllowOptimization) {
+      RefPtr<Path> path = MakePathForRect(*mFinalTarget, aRect);
+      mDeferInput =
+          mFinalTarget->DeferFilterInput(path, aPattern, mSourceGraphicRect,
+                                         mOffset, aOptions, &aStrokeOptions);
+    } else {
+      mTarget->StrokeRect(aRect, aPattern, aStrokeOptions, aOptions);
+    }
+  }
+
+  void StrokeLine(const Point& aStart, const Point& aEnd,
+                  const Pattern& aPattern, const StrokeOptions& aStrokeOptions,
+                  const DrawOptions& aOptions) {
+    if (mAllowOptimization) {
+      RefPtr<PathBuilder> builder = mFinalTarget->CreatePathBuilder();
+      builder->MoveTo(aStart);
+      builder->LineTo(aEnd);
+      RefPtr<Path> path = builder->Finish();
+      mDeferInput =
+          mFinalTarget->DeferFilterInput(path, aPattern, mSourceGraphicRect,
+                                         mOffset, aOptions, &aStrokeOptions);
+    } else {
+      mTarget->StrokeLine(aStart, aEnd, aPattern, aStrokeOptions, aOptions);
+    }
+  }
+
+  void DrawSurface(SourceSurface* aSurface, const Rect& aDest,
+                   const Rect& aSource, const DrawSurfaceOptions& aSurfOptions,
+                   const DrawOptions& aOptions) {
+    if (mAllowOptimization) {
+      RefPtr<Path> path = MakePathForRect(*mFinalTarget, aSource);
+      SurfacePattern pattern(aSurface, ExtendMode::CLAMP, Matrix(),
+                             aSurfOptions.mSamplingFilter);
+      Matrix matrix = Matrix::Scaling(aDest.width / aSource.width,
+                                      aDest.height / aSource.height);
+      matrix.PreTranslate(-aSource.x, -aSource.y);
+      matrix.PostTranslate(aDest.x, aDest.y);
+      AutoRestoreTransform autoRestoreTransform(mFinalTarget);
+      mFinalTarget->ConcatTransform(matrix);
+      mDeferInput = mFinalTarget->DeferFilterInput(
+          path, pattern, mSourceGraphicRect, mOffset, aOptions);
+    } else {
+      mTarget->DrawSurface(aSurface, aDest, aSource, aSurfOptions, aOptions);
+    }
+  }
+
   // Return a SourceSurface that contains the FillPaint or StrokePaint source.
-  already_AddRefed<SourceSurface> DoSourcePaint(
+  already_AddRefed<FilterNode> DoSourcePaint(
       gfx::IntRect& aRect, CanvasRenderingContext2D::Style aStyle) {
     if (aRect.IsEmpty()) {
       return nullptr;
+    }
+
+    if (mAllowOptimization) {
+      Matrix transform = mFinalTarget->GetTransform();
+      RefPtr<Path> path =
+          transform.Invert()
+              ? MakePathForRect(*mFinalTarget, transform.TransformBounds(
+                                                   Rect(aRect - mOffset)))
+              : MakeEmptyPath(*mFinalTarget);
+      return mFinalTarget->DeferFilterInput(
+          path, CanvasGeneralPattern().ForStyle(mCtx, aStyle, mFinalTarget),
+          aRect, mOffset);
     }
 
     RefPtr<DrawTarget> dt = mFinalTarget->CreateSimilarDrawTarget(
@@ -442,7 +534,13 @@ class AdjustedTargetForFilter {
       gfx::Rect fillRect = transform.TransformBounds(dtBounds);
       dt->FillRect(fillRect, CanvasGeneralPattern().ForStyle(mCtx, aStyle, dt));
     }
-    return dt->Snapshot();
+
+    RefPtr<SourceSurface> snapshot = dt->Snapshot();
+    if (!snapshot) {
+      return nullptr;
+    }
+
+    return FilterWrappers::ForSurface(mFinalTarget, snapshot, aRect.TopLeft());
   }
 
   ~AdjustedTargetForFilter() {
@@ -450,11 +548,16 @@ class AdjustedTargetForFilter {
       return;
     }
 
-    RefPtr<SourceSurface> snapshot = mTarget->Snapshot();
-
-    RefPtr<SourceSurface> fillPaint =
+    RefPtr<FilterNode> sourceGraphic;
+    if (mAllowOptimization) {
+      sourceGraphic = mDeferInput;
+    } else if (RefPtr<SourceSurface> snapshot = mTarget->Snapshot()) {
+      sourceGraphic = FilterWrappers::ForSurface(mFinalTarget, snapshot,
+                                                 mSourceGraphicRect.TopLeft());
+    }
+    RefPtr<FilterNode> fillPaint =
         DoSourcePaint(mFillPaintRect, CanvasRenderingContext2D::Style::FILL);
-    RefPtr<SourceSurface> strokePaint = DoSourcePaint(
+    RefPtr<FilterNode> strokePaint = DoSourcePaint(
         mStrokePaintRect, CanvasRenderingContext2D::Style::STROKE);
 
     AutoRestoreTransform autoRestoreTransform(mFinalTarget);
@@ -463,8 +566,9 @@ class AdjustedTargetForFilter {
     MOZ_RELEASE_ASSERT(!mCtx->CurrentState().filter.mPrimitives.IsEmpty());
     gfx::FilterSupport::RenderFilterDescription(
         mFinalTarget, mCtx->CurrentState().filter, gfx::Rect(mPostFilterBounds),
-        snapshot, mSourceGraphicRect, fillPaint, mFillPaintRect, strokePaint,
-        mStrokePaintRect, mCtx->CurrentState().filterAdditionalImages,
+        std::move(sourceGraphic), mSourceGraphicRect, std::move(fillPaint),
+        mFillPaintRect, std::move(strokePaint), mStrokePaintRect,
+        mCtx->CurrentState().filterAdditionalImages,
         mPostFilterBounds.TopLeft() - mOffset,
         DrawOptions(1.0f, mCompositionOp));
 
@@ -491,6 +595,8 @@ class AdjustedTargetForFilter {
   gfx::IntRect mPostFilterBounds;
   gfx::IntPoint mOffset;
   gfx::CompositionOp mCompositionOp;
+  bool mAllowOptimization;
+  RefPtr<FilterNode> mDeferInput;
 };
 
 /* This is an RAII based class that can be used as a drawtarget for
@@ -590,9 +696,7 @@ class AdjustedTarget {
   explicit AdjustedTarget(CanvasRenderingContext2D* aCtx,
                           const gfx::Rect* aBounds = nullptr,
                           bool aAllowOptimization = false)
-      : mCtx(aCtx),
-        mOptimizeShadow(false),
-        mUsedOperation(aCtx->CurrentState().op) {
+      : mCtx(aCtx), mUsedOperation(aCtx->CurrentState().op) {
     // All rects in this function are in the device space of ctx->mTarget.
 
     // In order to keep our temporary surfaces as small as possible, we first
@@ -659,9 +763,16 @@ class AdjustedTarget {
       if (!bounds.ToIntRect(&intBounds)) {
         return;
       }
+
+      // Only allow optimization of filters if no shadow is being drawn.
+      if (aAllowOptimization && !mShadowTarget) {
+        mOptimizeFilter = true;
+      }
+
       mFilterTarget = MakeUnique<AdjustedTargetForFilter>(
           aCtx, mTarget, offsetToFinalDT, intBounds,
-          gfx::RoundedToInt(boundsAfterFilter), mUsedOperation);
+          gfx::RoundedToInt(boundsAfterFilter), mUsedOperation,
+          mOptimizeFilter);
       mTarget = mFilterTarget->DT();
       mUsedOperation = CompositionOp::OP_OVER;
     }
@@ -684,6 +795,7 @@ class AdjustedTarget {
   CompositionOp UsedOperation() const { return mUsedOperation; }
 
   bool UseOptimizeShadow() const { return mOptimizeShadow; }
+  bool UseOptimizeFilter() const { return mOptimizeFilter; }
 
   ShadowOptions ShadowParams() const {
     const ContextState& state = mCtx->CurrentState();
@@ -693,6 +805,10 @@ class AdjustedTarget {
 
   void Fill(const Path* aPath, const Pattern& aPattern,
             const DrawOptions& aOptions) {
+    if (mOptimizeFilter) {
+      mFilterTarget->Fill(aPath, aPattern, aOptions);
+      return;
+    }
     if (mOptimizeShadow) {
       mTarget->DrawShadow(aPath, aPattern, ShadowParams(), aOptions);
     }
@@ -701,6 +817,10 @@ class AdjustedTarget {
 
   void FillRect(const Rect& aRect, const Pattern& aPattern,
                 const DrawOptions& aOptions) {
+    if (mOptimizeFilter) {
+      mFilterTarget->FillRect(aRect, aPattern, aOptions);
+      return;
+    }
     if (mOptimizeShadow) {
       RefPtr<Path> path = MakePathForRect(*mTarget, aRect);
       mTarget->DrawShadow(path, aPattern, ShadowParams(), aOptions);
@@ -711,6 +831,10 @@ class AdjustedTarget {
   void Stroke(const Path* aPath, const Pattern& aPattern,
               const StrokeOptions& aStrokeOptions,
               const DrawOptions& aOptions) {
+    if (mOptimizeFilter) {
+      mFilterTarget->Stroke(aPath, aPattern, aStrokeOptions, aOptions);
+      return;
+    }
     if (mOptimizeShadow) {
       mTarget->DrawShadow(aPath, aPattern, ShadowParams(), aOptions,
                           &aStrokeOptions);
@@ -721,6 +845,10 @@ class AdjustedTarget {
   void StrokeRect(const Rect& aRect, const Pattern& aPattern,
                   const StrokeOptions& aStrokeOptions,
                   const DrawOptions& aOptions) {
+    if (mOptimizeFilter) {
+      mFilterTarget->StrokeRect(aRect, aPattern, aStrokeOptions, aOptions);
+      return;
+    }
     if (mOptimizeShadow) {
       RefPtr<Path> path = MakePathForRect(*mTarget, aRect);
       mTarget->DrawShadow(path, aPattern, ShadowParams(), aOptions,
@@ -732,6 +860,11 @@ class AdjustedTarget {
   void StrokeLine(const Point& aStart, const Point& aEnd,
                   const Pattern& aPattern, const StrokeOptions& aStrokeOptions,
                   const DrawOptions& aOptions) {
+    if (mOptimizeFilter) {
+      mFilterTarget->StrokeLine(aStart, aEnd, aPattern, aStrokeOptions,
+                                aOptions);
+      return;
+    }
     if (mOptimizeShadow) {
       RefPtr<PathBuilder> builder = mTarget->CreatePathBuilder();
       builder->MoveTo(aStart);
@@ -746,6 +879,11 @@ class AdjustedTarget {
   void DrawSurface(SourceSurface* aSurface, const Rect& aDest,
                    const Rect& aSource, const DrawSurfaceOptions& aSurfOptions,
                    const DrawOptions& aOptions) {
+    if (mOptimizeFilter) {
+      mFilterTarget->DrawSurface(aSurface, aDest, aSource, aSurfOptions,
+                                 aOptions);
+      return;
+    }
     if (mOptimizeShadow) {
       RefPtr<Path> path = MakePathForRect(*mTarget, aSource);
       ShadowOptions shadowParams(ShadowParams());
@@ -826,7 +964,8 @@ class AdjustedTarget {
   }
 
   CanvasRenderingContext2D* mCtx;
-  bool mOptimizeShadow;
+  bool mOptimizeShadow = false;
+  bool mOptimizeFilter = false;
   CompositionOp mUsedOperation;
   RefPtr<DrawTarget> mTarget;
   UniquePtr<AdjustedTargetForShadow> mShadowTarget;
@@ -963,8 +1102,8 @@ CanvasRenderingContext2D::ContextState::ContextState() = default;
 
 CanvasRenderingContext2D::ContextState::ContextState(const ContextState& aOther)
     : fontGroup(aOther.fontGroup),
-      fontLanguage(aOther.fontLanguage),
       fontFont(aOther.fontFont),
+      fontComputedStyle(aOther.fontComputedStyle),
       gradientStyles(aOther.gradientStyles),
       patternStyles(aOther.patternStyles),
       colorStyles(aOther.colorStyles),
@@ -978,7 +1117,6 @@ CanvasRenderingContext2D::ContextState::ContextState(const ContextState& aOther)
       textRendering(aOther.textRendering),
       letterSpacing(aOther.letterSpacing),
       wordSpacing(aOther.wordSpacing),
-      fontLineHeight(aOther.fontLineHeight),
       letterSpacingStr(aOther.letterSpacingStr),
       wordSpacingStr(aOther.wordSpacingStr),
       shadowColor(aOther.shadowColor),
@@ -1000,8 +1138,7 @@ CanvasRenderingContext2D::ContextState::ContextState(const ContextState& aOther)
       filter(aOther.filter),
       filterAdditionalImages(aOther.filterAdditionalImages.Clone()),
       filterSourceGraphicTainted(aOther.filterSourceGraphicTainted),
-      imageSmoothingEnabled(aOther.imageSmoothingEnabled),
-      fontExplicitLanguage(aOther.fontExplicitLanguage) {}
+      imageSmoothingEnabled(aOther.imageSmoothingEnabled) {}
 
 CanvasRenderingContext2D::ContextState::~ContextState() = default;
 
@@ -1164,9 +1301,10 @@ CanvasRenderingContext2D::ParseColorSlow(const nsACString& aString) {
 
   PresShell* presShell = GetPresShell();
   ServoStyleSet* set = presShell ? presShell->StyleSet() : nullptr;
+  const StylePerDocumentStyleData* data = set ? set->RawData() : nullptr;
   bool wasCurrentColor = false;
   nscolor color;
-  if (ServoCSSParser::ComputeColor(set, NS_RGB(0, 0, 0), aString, &color,
+  if (ServoCSSParser::ComputeColor(data, NS_RGB(0, 0, 0), aString, &color,
                                    &wasCurrentColor, loader)) {
     result.mWasCurrentColor = wasCurrentColor;
     result.mColor.emplace(color);
@@ -1283,6 +1421,9 @@ void CanvasRenderingContext2D::OnRemoteCanvasLost() {
         // true.
         self->mAllowContextRestore = self->DispatchEvent(
             u"contextlost"_ns, CanBubble::eNo, Cancelable::eYes);
+        gfxCriticalNote << gfx::hexa(self.get())
+                        << " accel canvas lost, can restore: "
+                        << self->mAllowContextRestore;
       }));
 }
 
@@ -1308,6 +1449,8 @@ void CanvasRenderingContext2D::OnRemoteCanvasRestored() {
           // context's attributes and associating them with context. If this
           // fails, then abort these steps.
           if (!self->EnsureTarget()) {
+            gfxCriticalNote << gfx::hexa(self.get())
+                            << " accel canvas failed to restore";
             self->mIsContextLost = true;
             return;
           }
@@ -1315,6 +1458,7 @@ void CanvasRenderingContext2D::OnRemoteCanvasRestored() {
           // 8. Fire an event named contextrestored at canvas.
           self->DispatchEvent(u"contextrestored"_ns, CanBubble::eNo,
                               Cancelable::eNo);
+          gfxCriticalNote << gfx::hexa(self.get()) << " accel canvas restored";
         }
       }));
 }
@@ -1476,7 +1620,7 @@ void CanvasRenderingContext2D::RestoreClipsAndTransformToTarget() {
   for (auto& style : mStyleStack) {
     for (auto& clipOrTransform : style.clipsAndTransforms) {
       if (clipOrTransform.IsClip()) {
-        if (mClipsNeedConverting) {
+        if (clipOrTransform.clip->GetBackendType() != mPathType) {
           // We have possibly changed backends, so we need to convert the clips
           // in case they are no longer compatible with mTarget.
           RefPtr<PathBuilder> pathBuilder = mTarget->CreatePathBuilder();
@@ -1489,8 +1633,6 @@ void CanvasRenderingContext2D::RestoreClipsAndTransformToTarget() {
       }
     }
   }
-
-  mClipsNeedConverting = false;
 }
 
 bool CanvasRenderingContext2D::BorrowTarget(const IntRect& aPersistedRect,
@@ -1511,7 +1653,8 @@ bool CanvasRenderingContext2D::BorrowTarget(const IntRect& aPersistedRect,
     }
     return false;
   }
-  if (mBufferNeedsClear) {
+  if (!mBufferProvider->PreservesDrawingState() || mBufferNeedsClear ||
+      mTargetNeedsClipsAndTransforms) {
     if (mBufferProvider->PreservesDrawingState()) {
       // If the buffer provider preserves the clip and transform state, then
       // we must ensure it is cleared before reusing the target.
@@ -1521,30 +1664,58 @@ bool CanvasRenderingContext2D::BorrowTarget(const IntRect& aPersistedRect,
       }
       mTarget->SetTransform(Matrix());
     }
+
     // If the canvas was reset, then we need to clear the target in case its
     // contents was somehow preserved. We only need to clear the target if
     // the operation doesn't fill the entire canvas.
-    if (aNeedsClear) {
+    if (mBufferNeedsClear && aNeedsClear) {
       mTarget->ClearRect(gfx::Rect(mTarget->GetRect()));
     }
-  }
-  if (!mBufferProvider->PreservesDrawingState() || mBufferNeedsClear) {
+
     RestoreClipsAndTransformToTarget();
+
+    mBufferNeedsClear = false;
+    mTargetNeedsClipsAndTransforms = false;
   }
-  mBufferNeedsClear = false;
   return true;
 }
 
-bool CanvasRenderingContext2D::EnsureTarget(ErrorResult& aError,
-                                            const gfx::Rect* aCoveredRect,
-                                            bool aWillClear,
-                                            bool aSkipTransform) {
+bool CanvasRenderingContext2D::HasAnyClips() const {
+  for (const auto& style : mStyleStack) {
+    for (const auto& clipOrTransform : style.clipsAndTransforms) {
+      if (clipOrTransform.IsClip()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool CanvasRenderingContext2D::HasErrorState(ErrorResult& aError,
+                                             bool aInitProvider) {
+  // If there is no buffer provider, then attempt to initialize it to flush any
+  // error state. It also forces any backend resources (such as WebGL contexts)
+  // in the buffer provider to initialize as soon as possible, so that it may
+  // speed up initial page loads.
+  // It is normally beneficial to delay initialization of just the target until
+  // we encounter a drawing operation, since this may allow us to elide copying
+  // the old contents of the target to the new target if the drawing operation
+  // would overwrite the entire framebuffer contents.
+  // However, if there is no old target to copy from, there is no benefit to
+  // delaying it. It may incidentally delay creation of the buffer provider,
+  // which is an expensive operation that benefits from being scheduled as soon
+  // as possible. Thus, we only want to delay initialization of the target when
+  // a buffer provider already exists.
+  if (aInitProvider && !mBufferProvider && !EnsureTarget(aError)) {
+    return true;
+  }
+
   if (AlreadyShutDown()) {
     gfxCriticalNoteOnce << "Attempt to render into a Canvas2d after shutdown.";
     SetErrorState();
     aError.ThrowInvalidStateError(
         "Cannot use canvas after shutdown initiated.");
-    return false;
+    return true;
   }
 
   // The spec doesn't say what to do in this case, but Chrome silently fails
@@ -1555,14 +1726,27 @@ bool CanvasRenderingContext2D::EnsureTarget(ErrorResult& aError,
       aError.ThrowInvalidStateError(
           "Cannot use canvas as context is lost forever.");
     }
+    return true;
+  }
+
+  if (mTarget && mTarget == sErrorTarget.get()) {
+    aError.ThrowInvalidStateError("Canvas is already in error state.");
+    return true;
+  }
+
+  return false;
+}
+
+bool CanvasRenderingContext2D::EnsureTarget(ErrorResult& aError,
+                                            const gfx::Rect* aCoveredRect,
+                                            bool aWillClear,
+                                            bool aSkipTransform) {
+  if (HasErrorState(aError, false)) {
     return false;
   }
 
+  // If there is an existing target and no error state, just reuse it.
   if (mTarget) {
-    if (mTarget == sErrorTarget.get()) {
-      aError.ThrowInvalidStateError("Canvas is already in error state.");
-      return false;
-    }
     return true;
   }
 
@@ -1582,26 +1766,15 @@ bool CanvasRenderingContext2D::EnsureTarget(ErrorResult& aError,
 
   // If the next drawing command covers the entire canvas, we can skip copying
   // from the previous frame and/or clearing the canvas.
+  // If a clip is active we don't know for sure that the next drawing command
+  // will really cover the entire canvas.
   gfx::Rect canvasRect(0, 0, mWidth, mHeight);
   bool canDiscardContent =
       aCoveredRect &&
       (aSkipTransform ? *aCoveredRect
-                      : CurrentState().transform.TransformBounds(*aCoveredRect))
-          .Contains(canvasRect);
-
-  // If a clip is active we don't know for sure that the next drawing command
-  // will really cover the entire canvas.
-  for (const auto& style : mStyleStack) {
-    if (!canDiscardContent) {
-      break;
-    }
-    for (const auto& clipOrTransform : style.clipsAndTransforms) {
-      if (clipOrTransform.IsClip()) {
-        canDiscardContent = false;
-        break;
-      }
-    }
-  }
+                      : GetCurrentTransform().TransformBounds(*aCoveredRect))
+          .Contains(canvasRect) &&
+      !HasAnyClips();
 
   ScheduleStableStateCallback();
 
@@ -1654,13 +1827,14 @@ bool CanvasRenderingContext2D::EnsureTarget(ErrorResult& aError,
 
   // Ensure any Path state is compatible with the type of DrawTarget used. This
   // may require making a copy with the correct type if they (rarely) mismatch.
-  if (mPathBuilder &&
-      mPathBuilder->GetBackendType() != newTarget->GetBackendType()) {
+  mPathType = newTarget->GetPathType();
+  MOZ_ASSERT(mPathType != BackendType::NONE);
+  if (mPathBuilder && mPathBuilder->GetBackendType() != mPathType) {
     RefPtr<Path> path = mPathBuilder->Finish();
     mPathBuilder = newTarget->CreatePathBuilder(path->GetFillRule());
     path->StreamToSink(mPathBuilder);
   }
-  if (mPath && mPath->GetBackendType() != newTarget->GetBackendType()) {
+  if (mPath && mPath->GetBackendType() != mPathType) {
     RefPtr<PathBuilder> builder =
         newTarget->CreatePathBuilder(mPath->GetFillRule());
     mPath->StreamToSink(builder);
@@ -1670,6 +1844,7 @@ bool CanvasRenderingContext2D::EnsureTarget(ErrorResult& aError,
   mTarget = std::move(newTarget);
   mBufferProvider = std::move(newProvider);
   mBufferNeedsClear = false;
+  mTargetNeedsClipsAndTransforms = false;
 
   RegisterAllocation();
   AddZoneWaitingForGC();
@@ -1698,6 +1873,10 @@ void CanvasRenderingContext2D::SetInitialState() {
   mPathPruned = false;
   mPathTransform = Matrix();
   mPathTransformDirty = false;
+  mPathType =
+      (mTarget ? mTarget : gfxPlatform::ThreadLocalScreenReferenceDrawTarget())
+          ->GetPathType();
+  MOZ_ASSERT(mPathType != BackendType::NONE);
 
   mStyleStack.Clear();
   ContextState* state = mStyleStack.AppendElement();
@@ -1810,7 +1989,6 @@ bool CanvasRenderingContext2D::TrySharedTarget(
     // we are already using a shared buffer provider, we are allocating a new
     // one because the current one failed so let's just fall back to the basic
     // provider.
-    mClipsNeedConverting = true;
     return false;
   }
 
@@ -2081,6 +2259,7 @@ CanvasRenderingContext2D::SetContextOptions(JSContext* aCx,
 }
 
 UniquePtr<uint8_t[]> CanvasRenderingContext2D::GetImageBuffer(
+    mozilla::CanvasUtils::ImageExtraction aExtractionBehavior,
     int32_t* out_format, gfx::IntSize* out_imageSize) {
   UniquePtr<uint8_t[]> ret;
 
@@ -2103,10 +2282,11 @@ UniquePtr<uint8_t[]> CanvasRenderingContext2D::GetImageBuffer(
 
   mBufferProvider->ReturnSnapshot(snapshot.forget());
 
-  if (ret && ShouldResistFingerprinting(RFPTarget::CanvasRandomization)) {
+  if (ret && aExtractionBehavior == CanvasUtils::ImageExtraction::Randomize) {
     nsRFPService::RandomizePixels(
-        GetCookieJarSettings(), ret.get(), out_imageSize->width,
-        out_imageSize->height, out_imageSize->width * out_imageSize->height * 4,
+        GetCookieJarSettings(), PrincipalOrNull(), ret.get(),
+        out_imageSize->width, out_imageSize->height,
+        out_imageSize->width * out_imageSize->height * 4,
         SurfaceFormat::A8R8G8B8_UINT32);
   }
 
@@ -2114,9 +2294,10 @@ UniquePtr<uint8_t[]> CanvasRenderingContext2D::GetImageBuffer(
 }
 
 NS_IMETHODIMP
-CanvasRenderingContext2D::GetInputStream(const char* aMimeType,
-                                         const nsAString& aEncoderOptions,
-                                         nsIInputStream** aStream) {
+CanvasRenderingContext2D::GetInputStream(
+    const char* aMimeType, const nsAString& aEncoderOptions,
+    mozilla::CanvasUtils::ImageExtraction aExtractionBehavior,
+    nsIInputStream** aStream) {
   nsCString enccid("@mozilla.org/image/encoder;2?type=");
   enccid += aMimeType;
   nsCOMPtr<imgIEncoder> encoder = do_CreateInstance(enccid.get());
@@ -2126,7 +2307,8 @@ CanvasRenderingContext2D::GetInputStream(const char* aMimeType,
 
   int32_t format = 0;
   gfx::IntSize imageSize = {};
-  UniquePtr<uint8_t[]> imageBuffer = GetImageBuffer(&format, &imageSize);
+  UniquePtr<uint8_t[]> imageBuffer =
+      GetImageBuffer(aExtractionBehavior, &format, &imageSize);
   if (!imageBuffer) {
     return NS_ERROR_FAILURE;
   }
@@ -2170,13 +2352,30 @@ SurfaceFormat CanvasRenderingContext2D::GetSurfaceFormat() const {
 // state
 //
 
+Matrix CanvasRenderingContext2D::GetCurrentTransform() const {
+  if (IsTargetValid()) {
+    return mTarget->GetTransform();
+  }
+  for (auto style = mStyleStack.crbegin(); style != mStyleStack.crend();
+       ++style) {
+    const auto& clipsAndTransforms = style->clipsAndTransforms;
+    auto clipOrTransform = clipsAndTransforms.end();
+    while (clipOrTransform != clipsAndTransforms.begin()) {
+      --clipOrTransform;
+      if (!clipOrTransform->IsClip()) {
+        return clipOrTransform->transform;
+      }
+    }
+  }
+  return Matrix();
+}
+
 void CanvasRenderingContext2D::Save() {
-  EnsureTarget();
-  if (MOZ_UNLIKELY(!mTarget || mStyleStack.IsEmpty())) {
+  if (MOZ_UNLIKELY(HasErrorState() || mStyleStack.IsEmpty())) {
     SetErrorState();
     return;
   }
-  mStyleStack[mStyleStack.Length() - 1].transform = mTarget->GetTransform();
+  mStyleStack[mStyleStack.Length() - 1].transform = GetCurrentTransform();
   mStyleStack.SetCapacity(mStyleStack.Length() + 1);
   mStyleStack.AppendElement(CurrentState());
 
@@ -2188,24 +2387,23 @@ void CanvasRenderingContext2D::Save() {
 }
 
 void CanvasRenderingContext2D::Restore() {
-  if (MOZ_UNLIKELY(mStyleStack.Length() < 2)) {
+  if (MOZ_UNLIKELY(mStyleStack.Length() < 2 || HasErrorState())) {
     return;
   }
 
-  EnsureTarget();
-  if (!IsTargetValid()) {
-    return;
-  }
-
-  for (const auto& clipOrTransform : CurrentState().clipsAndTransforms) {
-    if (clipOrTransform.IsClip()) {
-      mTarget->PopClip();
+  if (IsTargetValid()) {
+    for (const auto& clipOrTransform : CurrentState().clipsAndTransforms) {
+      if (clipOrTransform.IsClip()) {
+        mTarget->PopClip();
+      }
     }
+    mTarget->SetTransform(PreviousState().transform);
+  } else {
+    mTargetNeedsClipsAndTransforms = true;
   }
 
   mStyleStack.RemoveLastElement();
 
-  mTarget->SetTransform(CurrentState().transform);
   mPathTransformDirty = true;
 }
 
@@ -2215,37 +2413,28 @@ void CanvasRenderingContext2D::Restore() {
 
 void CanvasRenderingContext2D::Scale(double aX, double aY,
                                      ErrorResult& aError) {
-  if (!EnsureTarget(aError)) {
+  if (HasErrorState(aError)) {
     return;
   }
-
-  MOZ_ASSERT(IsTargetValid());
-
-  Matrix newMatrix = mTarget->GetTransform();
+  Matrix newMatrix = GetCurrentTransform();
   newMatrix.PreScale(aX, aY);
   SetTransformInternal(newMatrix);
 }
 
 void CanvasRenderingContext2D::Rotate(double aAngle, ErrorResult& aError) {
-  if (!EnsureTarget(aError)) {
+  if (HasErrorState(aError)) {
     return;
   }
-
-  MOZ_ASSERT(IsTargetValid());
-
-  Matrix newMatrix = Matrix::Rotation(aAngle) * mTarget->GetTransform();
+  Matrix newMatrix = Matrix::Rotation(aAngle) * GetCurrentTransform();
   SetTransformInternal(newMatrix);
 }
 
 void CanvasRenderingContext2D::Translate(double aX, double aY,
                                          ErrorResult& aError) {
-  if (!EnsureTarget(aError)) {
+  if (HasErrorState(aError)) {
     return;
   }
-
-  MOZ_ASSERT(IsTargetValid());
-
-  Matrix newMatrix = mTarget->GetTransform();
+  Matrix newMatrix = GetCurrentTransform();
   newMatrix.PreTranslate(aX, aY);
   SetTransformInternal(newMatrix);
 }
@@ -2253,14 +2442,11 @@ void CanvasRenderingContext2D::Translate(double aX, double aY,
 void CanvasRenderingContext2D::Transform(double aM11, double aM12, double aM21,
                                          double aM22, double aDx, double aDy,
                                          ErrorResult& aError) {
-  if (!EnsureTarget(aError)) {
+  if (HasErrorState(aError)) {
     return;
   }
-
-  MOZ_ASSERT(IsTargetValid());
-
   Matrix newMatrix(aM11, aM12, aM21, aM22, aDx, aDy);
-  newMatrix *= mTarget->GetTransform();
+  newMatrix *= GetCurrentTransform();
   SetTransformInternal(newMatrix);
 }
 
@@ -2268,14 +2454,8 @@ already_AddRefed<DOMMatrix> CanvasRenderingContext2D::GetTransform(
     ErrorResult& aError) {
   // If we are silently failing, then we still need to return a transform while
   // we are in the process of recovering.
-  Matrix transform;
-  if (EnsureTarget(aError)) {
-    transform = mTarget->GetTransform();
-  } else if (aError.Failed()) {
-    return nullptr;
-  }
-
-  RefPtr<DOMMatrix> matrix = new DOMMatrix(GetParentObject(), transform);
+  RefPtr<DOMMatrix> matrix =
+      new DOMMatrix(GetParentObject(), GetCurrentTransform());
   return matrix.forget();
 }
 
@@ -2283,24 +2463,18 @@ void CanvasRenderingContext2D::SetTransform(double aM11, double aM12,
                                             double aM21, double aM22,
                                             double aDx, double aDy,
                                             ErrorResult& aError) {
-  if (!EnsureTarget(aError)) {
+  if (HasErrorState(aError)) {
     return;
   }
-
-  MOZ_ASSERT(IsTargetValid());
-
   Matrix newMatrix(aM11, aM12, aM21, aM22, aDx, aDy);
   SetTransformInternal(newMatrix);
 }
 
 void CanvasRenderingContext2D::SetTransform(const DOMMatrix2DInit& aInit,
                                             ErrorResult& aError) {
-  if (!EnsureTarget(aError)) {
+  if (HasErrorState(aError)) {
     return;
   }
-
-  MOZ_ASSERT(IsTargetValid());
-
   RefPtr<DOMMatrixReadOnly> matrix =
       DOMMatrixReadOnly::FromMatrix(GetParentObject(), aInit, aError);
   if (!aError.Failed()) {
@@ -2325,7 +2499,11 @@ void CanvasRenderingContext2D::SetTransformInternal(const Matrix& aTransform) {
     clipsAndTransforms.LastElement().transform = aTransform;
   }
 
-  mTarget->SetTransform(aTransform);
+  if (IsTargetValid()) {
+    mTarget->SetTransform(aTransform);
+  } else {
+    mTargetNeedsClipsAndTransforms = true;
+  }
   mPathTransformDirty = true;
 }
 
@@ -2771,10 +2949,7 @@ bool CanvasRenderingContext2D::ParseFilter(
     return true;
   }
 
-  nsAutoCString usedFont;  // unused
-
-  RefPtr<const ComputedStyle> parentStyle = GetFontStyleForServo(
-      mCanvasElement, GetFont(), presShell, usedFont, aError);
+  const ComputedStyle* parentStyle = GetCurrentFontComputedStyle();
   if (!parentStyle) {
     return false;
   }
@@ -2831,15 +3006,13 @@ CanvasRenderingContext2D::ResolveStyleForProperty(nsCSSPropertyID aProperty,
     return nullptr;
   }
 
-  nsAutoCString usedFont;
-  IgnoredErrorResult err;
-  RefPtr<const ComputedStyle> parentStyle =
-      GetFontStyleForServo(mCanvasElement, GetFont(), presShell, usedFont, err);
+  const ComputedStyle* parentStyle = GetCurrentFontComputedStyle();
   if (!parentStyle) {
     return nullptr;
   }
 
-  return ResolveStyleForServo(aProperty, aValue, parentStyle, presShell, err);
+  return ResolveStyleForServo(aProperty, aValue, parentStyle, presShell,
+                              IgnoreErrors());
 }
 
 void CanvasRenderingContext2D::GetLetterSpacing(nsACString& aLetterSpacing) {
@@ -2884,7 +3057,9 @@ static GeckoFontMetrics GetFontMetricsFromCanvas(void* aContext) {
             0.0f,
             0.0f};
   }
-  auto metrics = fontGroup->GetMetricsForCSSUnits(nsFontMetrics::eHorizontal);
+  auto metrics = fontGroup->GetMetricsForCSSUnits(
+      nsFontMetrics::eHorizontal, StyleQueryFontMetricsFlags::NEEDS_CH |
+                                      StyleQueryFontMetricsFlags::NEEDS_IC);
   return {Length::FromPixels(metrics.xHeight),
           Length::FromPixels(metrics.zeroWidth),
           Length::FromPixels(metrics.capHeight),
@@ -3002,8 +3177,9 @@ class CanvasUserSpaceMetrics final : public UserSpaceMetricsWithSize {
         return Gecko_GetFontMetrics(
             mPresContext, WritingMode(mCanvasStyle).IsVertical(),
             mCanvasStyle->StyleFont(), mCanvasStyle->StyleFont()->mFont.size,
-            /* aUseUserFontSet = */ true,
-            /* aRetrieveMathScales */ false);
+            StyleQueryFontMetricsFlags::USE_USER_FONT_SET |
+                StyleQueryFontMetricsFlags::NEEDS_CH |
+                StyleQueryFontMetricsFlags::NEEDS_IC);
       }
       case Type::Root:
         return GetFontMetrics(mPresContext->Document()->GetRootElement());
@@ -3075,22 +3251,33 @@ void CanvasRenderingContext2D::UpdateFilter(bool aFlushIfNeeded) {
 
     presContext = presShell->GetPresContext();
   }
-  RefPtr<const ComputedStyle> canvasStyle;
-  if (mCanvasElement) {
-    canvasStyle = nsComputedDOMStyle::GetComputedStyleNoFlush(mCanvasElement);
-  }
+  // FIXME(emilio): This seems like it should use GetCurrentFontComputedStyle to
+  // make sure the font is up-to-date, but the old code didn't... Find a
+  // test-case where it matters?
+  const ComputedStyle* currentFontStyle = CurrentState().fontComputedStyle;
+  const RefPtr<const ComputedStyle> canvasStyle =
+      mCanvasElement
+          ? nsComputedDOMStyle::GetComputedStyleNoFlush(mCanvasElement)
+          : nullptr;
 
   MOZ_RELEASE_ASSERT(!mStyleStack.IsEmpty());
-
-  CurrentState().filter = FilterInstance::GetFilterDescription(
-      mCanvasElement, CurrentState().filterChain.AsSpan(),
-      CurrentState().autoSVGFiltersObserver, writeOnly,
-      CanvasUserSpaceMetrics(
-          GetSize(), CurrentState().fontFont, CurrentState().fontLineHeight,
-          CurrentState().fontLanguage, CurrentState().fontExplicitLanguage,
-          canvasStyle, presContext),
-      gfxRect(0, 0, mWidth, mHeight), CurrentState().filterAdditionalImages);
-  CurrentState().filterSourceGraphicTainted = writeOnly;
+  auto& state = CurrentState();
+  auto lineHeight = currentFontStyle
+                        ? currentFontStyle->StyleFont()->mLineHeight
+                        : StyleLineHeight::Normal();
+  auto* language = currentFontStyle
+                       ? currentFontStyle->StyleFont()->mLanguage.get()
+                       : nullptr;
+  bool explicitLanguage =
+      state.fontComputedStyle &&
+      state.fontComputedStyle->StyleFont()->mExplicitLanguage;
+  state.filter = FilterInstance::GetFilterDescription(
+      mCanvasElement, state.filterChain.AsSpan(), state.autoSVGFiltersObserver,
+      writeOnly,
+      CanvasUserSpaceMetrics(GetSize(), state.fontFont, lineHeight, language,
+                             explicitLanguage, canvasStyle, presContext),
+      gfxRect(0, 0, mWidth, mHeight), state.filterAdditionalImages);
+  state.filterSourceGraphicTainted = writeOnly;
 }
 
 //
@@ -3366,7 +3553,7 @@ void CanvasRenderingContext2D::FillImpl(const gfx::Path& aPath) {
 }
 
 void CanvasRenderingContext2D::Fill(const CanvasWindingRule& aWinding) {
-  EnsureUserSpacePath(aWinding);
+  EnsureTargetAndUserSpacePath(aWinding);
   if (!IsTargetValid()) {
     return;
   }
@@ -3429,7 +3616,7 @@ void CanvasRenderingContext2D::StrokeImpl(const gfx::Path& aPath) {
 void CanvasRenderingContext2D::Stroke() {
   mFeatureUsage |= CanvasFeatureUsage::Stroke;
 
-  EnsureUserSpacePath();
+  EnsureTargetAndUserSpacePath();
   if (!IsTargetValid()) {
     return;
   }
@@ -3453,7 +3640,7 @@ void CanvasRenderingContext2D::Stroke(const CanvasPath& aPath) {
 
 void CanvasRenderingContext2D::DrawFocusIfNeeded(
     mozilla::dom::Element& aElement, ErrorResult& aRv) {
-  EnsureUserSpacePath();
+  EnsureTargetAndUserSpacePath();
   if (!mPath) {
     return;
   }
@@ -3514,7 +3701,7 @@ bool CanvasRenderingContext2D::DrawCustomFocusRing(Element& aElement) {
     return false;
   }
 
-  EnsureUserSpacePath();
+  EnsureTargetAndUserSpacePath();
   return true;
 }
 
@@ -3525,24 +3712,34 @@ void CanvasRenderingContext2D::Clip(const CanvasWindingRule& aWinding) {
     return;
   }
 
-  mTarget->PushClip(mPath);
+  if (IsTargetValid()) {
+    mTarget->PushClip(mPath);
+  } else {
+    mTargetNeedsClipsAndTransforms = true;
+  }
   CurrentState().clipsAndTransforms.AppendElement(ClipState(mPath));
 }
 
 void CanvasRenderingContext2D::Clip(const CanvasPath& aPath,
                                     const CanvasWindingRule& aWinding) {
-  EnsureTarget();
-  if (!IsTargetValid()) {
-    return;
+  if (!mBufferProvider) {
+    EnsureTarget();
+    if (!IsTargetValid()) {
+      return;
+    }
   }
 
-  RefPtr<gfx::Path> gfxpath = aPath.GetPath(aWinding, mTarget);
+  RefPtr<gfx::Path> gfxpath = aPath.GetPath(aWinding, mPathType);
 
   if (!gfxpath) {
     return;
   }
 
-  mTarget->PushClip(gfxpath);
+  if (IsTargetValid()) {
+    mTarget->PushClip(gfxpath);
+  } else {
+    mTargetNeedsClipsAndTransforms = true;
+  }
   CurrentState().clipsAndTransforms.AppendElement(ClipState(gfxpath));
 }
 
@@ -3870,23 +4067,25 @@ void CanvasRenderingContext2D::FlushPathTransform() {
   if (!mPathTransformDirty) {
     return;
   }
+  Matrix newTransform = GetCurrentTransform();
   if (mPath || mPathBuilder) {
-    Matrix inverse = mTarget->GetTransform();
+    Matrix inverse = newTransform;
     if (!inverse.ExactlyEquals(mPathTransform) && inverse.Invert()) {
       TransformCurrentPath(mPathTransform * inverse);
     }
   }
-  mPathTransform = mTarget->GetTransform();
+  mPathTransform = newTransform;
   mPathTransformDirty = false;
 }
 
 bool CanvasRenderingContext2D::EnsureWritablePath() {
-  EnsureTarget();
-
-  // NOTE: IsTargetValid() may be false here (mTarget == sErrorTarget) but we
-  // go ahead and create a path anyway since callers depend on that.
-  if (NS_WARN_IF(!mTarget)) {
-    return false;
+  if (!mBufferProvider) {
+    EnsureTarget();
+    // NOTE: IsTargetValid() may be false here (mTarget == sErrorTarget) but we
+    // go ahead and create a path anyway since callers depend on that.
+    if (!mTarget) {
+      return false;
+    }
   }
 
   FillRule fillRule = CurrentState().fillRule;
@@ -3900,11 +4099,23 @@ bool CanvasRenderingContext2D::EnsureWritablePath() {
   }
 
   if (!mPath) {
-    mPathBuilder = mTarget->CreatePathBuilder(fillRule);
+    if (mBufferProvider) {
+      mPathBuilder = Factory::CreatePathBuilder(mPathType, fillRule);
+    } else {
+      mPathBuilder = mTarget->CreatePathBuilder(fillRule);
+    }
   } else {
     mPathBuilder = Path::ToBuilder(mPath.forget(), fillRule);
   }
   return true;
+}
+
+bool CanvasRenderingContext2D::EnsureBufferProvider() {
+  if (mBufferProvider) {
+    return true;
+  }
+  EnsureTarget();
+  return IsTargetValid();
 }
 
 void CanvasRenderingContext2D::EnsureUserSpacePath(
@@ -3914,8 +4125,7 @@ void CanvasRenderingContext2D::EnsureUserSpacePath(
     fillRule = FillRule::FILL_EVEN_ODD;
   }
 
-  EnsureTarget();
-  if (!IsTargetValid()) {
+  if (!EnsureBufferProvider()) {
     return;
   }
 
@@ -3924,7 +4134,7 @@ void CanvasRenderingContext2D::EnsureUserSpacePath(
   }
 
   if (!mPath && !mPathBuilder) {
-    mPathBuilder = mTarget->CreatePathBuilder(fillRule);
+    mPathBuilder = Factory::CreatePathBuilder(mPathType, fillRule);
   }
 
   if (mPathBuilder) {
@@ -3941,11 +4151,6 @@ void CanvasRenderingContext2D::EnsureUserSpacePath(
 }
 
 void CanvasRenderingContext2D::TransformCurrentPath(const Matrix& aTransform) {
-  EnsureTarget();
-  if (!IsTargetValid()) {
-    return;
-  }
-
   if (mPathBuilder) {
     mPathBuilder = Path::ToBuilder(mPathBuilder->Finish(), aTransform);
   } else if (mPath) {
@@ -4126,9 +4331,7 @@ bool CanvasRenderingContext2D::SetFontInternal(const nsACString& aFont,
   CurrentState().font = data.mUsedFont;
   CurrentState().fontFont = fontStyle->mFont;
   CurrentState().fontFont.size = fontStyle->mSize;
-  CurrentState().fontLanguage = fontStyle->mLanguage;
-  CurrentState().fontExplicitLanguage = fontStyle->mExplicitLanguage;
-  CurrentState().fontLineHeight = data.mStyle->StyleFont()->mLineHeight;
+  CurrentState().fontComputedStyle = data.mStyle;
 
   return true;
 }
@@ -4204,8 +4407,6 @@ bool CanvasRenderingContext2D::SetFontInternalDisconnected(
   // In the OffscreenCanvas case we don't have the context necessary to call
   // GetFontStyleForServo(), as we do in the main-thread canvas context, so
   // instead we borrow ParseFontShorthandForMatching to parse the attribute.
-  StyleComputedFontStyleDescriptor style(
-      StyleComputedFontStyleDescriptor::Normal());
   StyleFontFamilyList list;
   gfxFontStyle fontStyle;
   float size = 0.0f;
@@ -4324,7 +4525,7 @@ bool CanvasRenderingContext2D::SetFontInternalDisconnected(
 
   // TODO: Cache fontGroups in the Worker (use an nsFontCache?)
   gfxFontGroup* fontGroup =
-      new gfxFontGroup(nullptr,           // aPresContext
+      new gfxFontGroup(mOffscreenCanvas,  // aFontVisibilityProvider
                        list,              // aFontFamilyList
                        &fontStyle,        // aStyle
                        language,          // aLanguage
@@ -4333,15 +4534,13 @@ bool CanvasRenderingContext2D::SetFontInternalDisconnected(
                        fontFaceSetImpl,   // aUserFontSet
                        1.0,               // aDevToCssSize
                        StyleFontVariantEmoji::Normal);
-  CurrentState().fontGroup = fontGroup;
-  SerializeFontForCanvas(list, fontStyle, CurrentState().font);
-  CurrentState().fontFont = nsFont(StyleFontFamily{list, false, false},
-                                   StyleCSSPixelLength::FromPixels(size));
-  CurrentState().fontFont.variantCaps = fontStyle.variantCaps;
-  CurrentState().fontLanguage = nullptr;
-  CurrentState().fontExplicitLanguage = false;
-  // We don't have any computed style, assume normal height.
-  CurrentState().fontLineHeight = StyleLineHeight::Normal();
+  auto& state = CurrentState();
+  state.fontGroup = fontGroup;
+  SerializeFontForCanvas(list, fontStyle, state.font);
+  state.fontFont = nsFont(StyleFontFamily{list, false, false},
+                          StyleCSSPixelLength::FromPixels(size));
+  state.fontFont.variantCaps = fontStyle.variantCaps;
+  state.fontComputedStyle = nullptr;
   return true;
 }
 
@@ -4900,9 +5099,7 @@ UniquePtr<TextMetrics> CanvasRenderingContext2D::DrawOrMeasureText(
   // If we don't have a target then we don't have a transform. A target won't
   // be needed in the case where we're measuring the text size. This allows
   // to avoid creating a target if it's only being used to measure text sizes.
-  if (mTarget) {
-    processor.mDrawTarget->SetTransform(mTarget->GetTransform());
-  }
+  processor.mDrawTarget->SetTransform(GetCurrentTransform());
   processor.mCtx = this;
   processor.mOp = aOp;
   processor.mBoundingBox = gfxRect(0, 0, 0, 0);
@@ -5114,7 +5311,7 @@ gfxFontGroup* CanvasRenderingContext2D::GetCurrentFontStyle() {
   // prescontext; if not, we need to discard and re-create it.
   RefPtr<gfxFontGroup>& fontGroup = CurrentState().fontGroup;
   if (fontGroup) {
-    if (fontGroup->GetPresContext() != presContext) {
+    if (fontGroup->GetFontVisibilityProvider() != presContext) {
       fontGroup = nullptr;
     }
   }
@@ -5218,7 +5415,7 @@ bool CanvasRenderingContext2D::IsPointInPath(JSContext* aCx, double aX,
   if (mCanvasElement) {
     nsCOMPtr<Document> ownerDoc = mCanvasElement->OwnerDoc();
     if (!CanvasUtils::IsImageExtractionAllowed(ownerDoc, aCx,
-                                               aSubjectPrincipal)) {
+                                               &aSubjectPrincipal)) {
       return false;
     }
   } else if (mOffscreenCanvas && mOffscreenCanvas->ShouldResistFingerprinting(
@@ -5231,7 +5428,7 @@ bool CanvasRenderingContext2D::IsPointInPath(JSContext* aCx, double aX,
     return false;
   }
 
-  return mPath->ContainsPoint(Point(aX, aY), mTarget->GetTransform());
+  return mPath->ContainsPoint(Point(aX, aY), GetCurrentTransform());
 }
 
 bool CanvasRenderingContext2D::IsPointInPath(JSContext* aCx,
@@ -5243,14 +5440,13 @@ bool CanvasRenderingContext2D::IsPointInPath(JSContext* aCx,
     return false;
   }
 
-  EnsureTarget();
-  if (!IsTargetValid()) {
+  if (!EnsureBufferProvider()) {
     return false;
   }
 
-  RefPtr<gfx::Path> tempPath = aPath.GetPath(aWinding, mTarget);
+  RefPtr<gfx::Path> tempPath = aPath.GetPath(aWinding, mPathType);
 
-  return tempPath->ContainsPoint(Point(aX, aY), mTarget->GetTransform());
+  return tempPath->ContainsPoint(Point(aX, aY), GetCurrentTransform());
 }
 
 bool CanvasRenderingContext2D::IsPointInStroke(
@@ -5263,7 +5459,7 @@ bool CanvasRenderingContext2D::IsPointInStroke(
   if (mCanvasElement) {
     nsCOMPtr<Document> ownerDoc = mCanvasElement->OwnerDoc();
     if (!CanvasUtils::IsImageExtractionAllowed(ownerDoc, aCx,
-                                               aSubjectPrincipal)) {
+                                               &aSubjectPrincipal)) {
       return false;
     }
   } else if (mOffscreenCanvas && mOffscreenCanvas->ShouldResistFingerprinting(
@@ -5284,7 +5480,7 @@ bool CanvasRenderingContext2D::IsPointInStroke(
                               state.dashOffset);
 
   return mPath->StrokeContainsPoint(strokeOptions, Point(aX, aY),
-                                    mTarget->GetTransform());
+                                    GetCurrentTransform());
 }
 
 bool CanvasRenderingContext2D::IsPointInStroke(
@@ -5294,13 +5490,12 @@ bool CanvasRenderingContext2D::IsPointInStroke(
     return false;
   }
 
-  EnsureTarget();
-  if (!IsTargetValid()) {
+  if (!EnsureBufferProvider()) {
     return false;
   }
 
   RefPtr<gfx::Path> tempPath =
-      aPath.GetPath(CanvasWindingRule::Nonzero, mTarget);
+      aPath.GetPath(CanvasWindingRule::Nonzero, mPathType);
 
   const ContextState& state = CurrentState();
 
@@ -5310,7 +5505,7 @@ bool CanvasRenderingContext2D::IsPointInStroke(
                               state.dashOffset);
 
   return tempPath->StrokeContainsPoint(strokeOptions, Point(aX, aY),
-                                       mTarget->GetTransform());
+                                       GetCurrentTransform());
 }
 
 // Returns a surface that contains only the part needed to draw aSourceRect.
@@ -5322,7 +5517,8 @@ static already_AddRefed<SourceSurface> ExtractSubrect(SourceSurface* aSurface,
   gfx::Rect roundedOutSourceRect = *aSourceRect;
   roundedOutSourceRect.RoundOut();
   gfx::IntRect roundedOutSourceRectInt;
-  if (!roundedOutSourceRect.ToIntRect(&roundedOutSourceRectInt)) {
+  if (!roundedOutSourceRect.ToIntRect(&roundedOutSourceRectInt) ||
+      roundedOutSourceRectInt.IsEmpty()) {
     RefPtr<SourceSurface> surface(aSurface);
     return surface.forget();
   }
@@ -5450,6 +5646,65 @@ static Matrix ComputeRotationMatrix(gfxFloat aRotatedWidth,
       .PostTranslate(shiftLeftTopToOrigin);
 }
 
+// -
+
+bool ValidSurfaceDescriptorForRemoteCanvas2d(
+    const layers::SurfaceDescriptor& aSd,
+    Maybe<layers::SurfaceDescriptor>* aResultSd) {
+  if (aSd.type() != layers::SurfaceDescriptor::TSurfaceDescriptorGPUVideo) {
+    return false;
+  }
+
+  const auto& sdv = aSd.get_SurfaceDescriptorGPUVideo();
+  if (sdv.type() !=
+      layers::SurfaceDescriptorGPUVideo::TSurfaceDescriptorRemoteDecoder) {
+    return false;
+  }
+  const auto& sdrd = sdv.get_SurfaceDescriptorRemoteDecoder();
+  const auto& subdesc = sdrd.subdesc();
+  switch (subdesc.type()) {
+    case layers::RemoteDecoderVideoSubDescriptor::Tnull_t:
+      break;
+#ifdef XP_MACOSX
+    case layers::RemoteDecoderVideoSubDescriptor::
+        TSurfaceDescriptorMacIOSurface: {
+      const auto& ssd = subdesc.get_SurfaceDescriptorMacIOSurface();
+      if (ssd.gpuFence()) {
+        return false;
+      }
+      break;
+    }
+#endif
+#ifdef XP_WIN
+    case layers::RemoteDecoderVideoSubDescriptor::TSurfaceDescriptorD3D10: {
+      if (!StaticPrefs::gfx_canvas_remote_use_draw_image_fast_path_d3d()) {
+        return false;
+      }
+      const auto& ssd = subdesc.get_SurfaceDescriptorD3D10();
+      if (aResultSd) {
+        *aResultSd = Some(aSd);
+        // Not IPC-able, but it's just an optimization to have this.
+        aResultSd->ref()
+            .get_SurfaceDescriptorGPUVideo()
+            .get_SurfaceDescriptorRemoteDecoder()
+            .subdesc()
+            .get_SurfaceDescriptorD3D10()
+            .handle() = nullptr;
+      } else if (ssd.handle()) {
+        return false;
+      }
+      return true;
+    }
+#endif
+    default:
+      return false;
+  }
+  if (aResultSd) {
+    *aResultSd = Some(aSd);
+  }
+  return true;
+}
+
 static Maybe<layers::SurfaceDescriptor>
 MaybeGetSurfaceDescriptorForRemoteCanvas(
     const SurfaceFromElementResult& aResult) {
@@ -5461,46 +5716,12 @@ MaybeGetSurfaceDescriptorForRemoteCanvas(
     return Nothing();
   }
 
-  Maybe<layers::SurfaceDescriptor> sd;
-  sd = aResult.mLayersImage->GetDesc();
-  if (sd.isNothing() ||
-      sd.ref().type() !=
-          layers::SurfaceDescriptor::TSurfaceDescriptorGPUVideo) {
-    return Nothing();
-  }
-
-  auto& sdv = sd.ref().get_SurfaceDescriptorGPUVideo();
-  const auto& sdvType = sdv.type();
-  if (sdvType ==
-      layers::SurfaceDescriptorGPUVideo::TSurfaceDescriptorRemoteDecoder) {
-    auto& sdrd = sdv.get_SurfaceDescriptorRemoteDecoder();
-    auto& subdesc = sdrd.subdesc();
-    const auto& subdescType = subdesc.type();
-    if (subdescType == layers::RemoteDecoderVideoSubDescriptor::Tnull_t) {
-      return sd;
-    }
-    if (subdescType == layers::RemoteDecoderVideoSubDescriptor::
-                           TSurfaceDescriptorMacIOSurface) {
-      return sd;
-    }
-    if (subdescType ==
-            layers::RemoteDecoderVideoSubDescriptor::TSurfaceDescriptorD3D10 &&
-        StaticPrefs::gfx_canvas_remote_use_draw_image_fast_path_d3d()) {
-      auto& descD3D10 = subdesc.get_SurfaceDescriptorD3D10();
-      if (descD3D10.gpuProcessQueryId().isSome() &&
-          descD3D10.gpuProcessQueryId().ref().mOnlyForOverlay) {
-        return Nothing();
-      }
-      // Clear FileHandleWrapper, since FileHandleWrapper::mHandle could not be
-      // cross process delivered by using Shmem. Cross-process delivery of
-      // FileHandleWrapper::mHandle is not possible simply by using shmen. When
-      // it is tried, parent side process just causes crash during destroying
-      // FileHandleWrapper.
-      descD3D10.handle() = nullptr;
-      return sd;
+  if (const auto sd = aResult.mLayersImage->GetDesc()) {
+    Maybe<layers::SurfaceDescriptor> result;
+    if (ValidSurfaceDescriptorForRemoteCanvas2d(*sd, &result)) {
+      return result;
     }
   }
-
   return Nothing();
 }
 
@@ -5743,6 +5964,13 @@ void CanvasRenderingContext2D::DrawImage(const CanvasImageSource& aImage,
     return;
   }
 
+  if (static_cast<float>(aSw) <= 0.0 || static_cast<float>(aSh) <= 0.0 ||
+      static_cast<float>(aDw) <= 0.0 || static_cast<float>(aDh) <= 0.0) {
+    // When we actually draw we convert to float, so also check the values as
+    // floats.
+    return;
+  }
+
   // Per spec, the smoothing setting applies only to scaling up a bitmap image.
   // When down-scaling the user agent is free to choose whether or not to smooth
   // the image. Nearest sampling when down-scaling is rarely desirable and
@@ -5904,6 +6132,23 @@ void CanvasRenderingContext2D::DrawDirectlyToCanvas(
   // XXX hmm is scaledImageSize really in CSS pixels?
   CSSIntSize sz(scaledImageSize.width, scaledImageSize.height);
   SVGImageContext svgContext(Some(sz));
+
+  if (mContextProperties != CanvasContextProperties::None &&
+      aImage.mImgContainer->GetType() == imgIContainer::TYPE_VECTOR) {
+    SVGEmbeddingContextPaint* contextPaint =
+        svgContext.GetOrCreateContextPaint();
+    const ContextState& state = CurrentState();
+
+    if (mContextProperties != CanvasContextProperties::Fill &&
+        state.StyleIsColor(Style::STROKE)) {
+      contextPaint->SetStroke(state.colorStyles[Style::STROKE]);
+    }
+
+    if (mContextProperties != CanvasContextProperties::Stroke &&
+        state.StyleIsColor(Style::FILL)) {
+      contextPaint->SetFill(state.colorStyles[Style::FILL]);
+    }
+  }
 
   auto result = aImage.mImgContainer->Draw(
       &context, scaledImageSize,
@@ -6204,13 +6449,13 @@ already_AddRefed<ImageData> CanvasRenderingContext2D::GetImageData(
   // relevant direction.
   uint32_t w, h;
   if (aSw < 0) {
-    w = -aSw;
+    w = uint32_t(-aSw);
     aSx -= w;
   } else {
     w = aSw;
   }
   if (aSh < 0) {
-    h = -aSh;
+    h = uint32_t(-aSh);
     aSy -= h;
   } else {
     h = aSh;
@@ -6230,7 +6475,7 @@ already_AddRefed<ImageData> CanvasRenderingContext2D::GetImageData(
     return nullptr;
   }
   MOZ_ASSERT(array);
-  return MakeAndAddRef<ImageData>(w, h, *array);
+  return do_AddRef(new ImageData(GetParentObject(), w, h, array));
 }
 
 static IntRect ClipImageDataTransfer(IntRect& aSrc, const IntPoint& aDestOffset,
@@ -6296,10 +6541,10 @@ nsresult CanvasRenderingContext2D::GetImageDataArray(
       CanvasUtils::ImageExtraction::Unrestricted;
   if (mCanvasElement) {
     permission = CanvasUtils::ImageExtractionResult(mCanvasElement, aCx,
-                                                    aSubjectPrincipal);
+                                                    &aSubjectPrincipal);
   } else if (mOffscreenCanvas) {
     permission = CanvasUtils::ImageExtractionResult(mOffscreenCanvas, aCx,
-                                                    aSubjectPrincipal);
+                                                    &aSubjectPrincipal);
   }
 
   // Clone the data source surface if canvas randomization is enabled. We need
@@ -6332,9 +6577,10 @@ nsresult CanvasRenderingContext2D::GetImageDataArray(
       // holder.
 
       const IntSize size = readback->GetSize();
-      nsRFPService::RandomizePixels(
-          GetCookieJarSettings(), rawData.mData, size.width, size.height,
-          size.height * size.width * 4, SurfaceFormat::A8R8G8B8_UINT32);
+      nsRFPService::RandomizePixels(GetCookieJarSettings(), PrincipalOrNull(),
+                                    rawData.mData, size.width, size.height,
+                                    size.height * size.width * 4,
+                                    SurfaceFormat::A8R8G8B8_UINT32);
     }
 
     JS::AutoCheckCannotGC nogc;
@@ -6567,13 +6813,13 @@ static already_AddRefed<ImageData> CreateImageData(
   }
 
   // Create the fast typed array; it's initialized to 0 by default.
-  JSObject* darray =
-      Uint8ClampedArray::Create(aCx, aContext, len.value(), aError);
+  JS::Rooted<JSObject*> darray(
+      aCx, Uint8ClampedArray::Create(aCx, aContext, len.value(), aError));
   if (aError.Failed()) {
     return nullptr;
   }
 
-  return do_AddRef(new ImageData(aW, aH, *darray));
+  return do_AddRef(new ImageData(aContext->GetParentObject(), aW, aH, darray));
 }
 
 already_AddRefed<ImageData> CanvasRenderingContext2D::CreateImageData(
@@ -6718,9 +6964,7 @@ void CanvasRenderingContext2D::SetWriteOnly() {
 }
 
 bool CanvasRenderingContext2D::UseSoftwareRendering() const {
-  return (StaticPrefs::gfx_canvas_willreadfrequently_enabled_AtStartup() &&
-          mWillReadFrequently) ||
-         mForceSoftwareRendering;
+  return mWillReadFrequently || mForceSoftwareRendering;
 }
 
 NS_IMPL_CYCLE_COLLECTION_WRAPPERCACHE(CanvasPath, mParent)
@@ -7014,13 +7258,10 @@ void CanvasPath::AddPath(CanvasPath& aCanvasPath, const DOMMatrix2DInit& aInit,
   RefPtr<gfx::Path> tempPath =
       aCanvasPath.GetPath(CanvasWindingRule::Nonzero, drawTarget.get());
 
-  RefPtr<DOMMatrixReadOnly> matrix =
-      DOMMatrixReadOnly::FromMatrix(GetParentObject(), aInit, aError);
+  Matrix transform(DOMMatrixReadOnly::ToValidatedMatrixDouble(aInit, aError));
   if (aError.Failed()) {
     return;
   }
-
-  Matrix transform(*(matrix->GetInternal2D()));
 
   if (!transform.IsFinite()) {
     return;
@@ -7036,13 +7277,13 @@ void CanvasPath::AddPath(CanvasPath& aCanvasPath, const DOMMatrix2DInit& aInit,
 }
 
 already_AddRefed<gfx::Path> CanvasPath::GetPath(
-    const CanvasWindingRule& aWinding, const DrawTarget* aTarget) const {
+    const CanvasWindingRule& aWinding, BackendType aBackendType) const {
   FillRule fillRule = FillRule::FILL_WINDING;
   if (aWinding == CanvasWindingRule::Evenodd) {
     fillRule = FillRule::FILL_EVEN_ODD;
   }
 
-  if (mPath && (mPath->GetBackendType() == aTarget->GetBackendType()) &&
+  if (mPath && (mPath->GetBackendType() == aBackendType) &&
       (mPath->GetFillRule() == fillRule)) {
     RefPtr<gfx::Path> path(mPath);
     return path.forget();
@@ -7062,8 +7303,9 @@ already_AddRefed<gfx::Path> CanvasPath::GetPath(
   }
 
   // retarget our backend if we're used with a different backend
-  if (mPath->GetBackendType() != aTarget->GetBackendType()) {
-    RefPtr<PathBuilder> tmpPathBuilder = aTarget->CreatePathBuilder(fillRule);
+  if (mPath->GetBackendType() != aBackendType) {
+    RefPtr<PathBuilder> tmpPathBuilder =
+        Factory::CreatePathBuilder(aBackendType, fillRule);
     mPath->StreamToSink(tmpPathBuilder);
     mPath = tmpPathBuilder->Finish();
   } else if (mPath->GetFillRule() != fillRule) {

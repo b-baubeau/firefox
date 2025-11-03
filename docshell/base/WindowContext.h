@@ -23,6 +23,7 @@ class nsGlobalWindowInner;
 
 namespace mozilla {
 class LogModule;
+class nsRFPTargetSetIDL;
 
 namespace dom {
 
@@ -55,18 +56,19 @@ class BrowsingContextGroup;
    * the Storage Access API */                                           \
   FIELD(UsingStorageAccess, bool)                                        \
   FIELD(ShouldResistFingerprinting, bool)                                \
-  FIELD(OverriddenFingerprintingSettings, Maybe<RFPTarget>)              \
+  FIELD(OverriddenFingerprintingSettings, Maybe<RFPTargetSet>)           \
   FIELD(IsSecureContext, bool)                                           \
   FIELD(IsOriginalFrameSource, bool)                                     \
   /* Mixed-Content: If the corresponding documentURI is https,           \
    * then this flag is true. */                                          \
   FIELD(IsSecure, bool)                                                  \
-  /* Whether the user has overriden the mixed content blocker to allow   \
-   * mixed content loads to happen */                                    \
-  FIELD(AllowMixedContent, bool)                                         \
   /* Whether this window has registered a "beforeunload" event           \
    * handler */                                                          \
-  FIELD(HasBeforeUnload, bool)                                           \
+  FIELD(NeedsBeforeUnload, bool)                                         \
+  /* Whether this window's navigation object has registered any          \
+   * event handlers or has ongoing or upcoming method trackers. Only     \
+   * valid for the top-level context. */                                 \
+  FIELD(NeedsTraverse, bool)                                             \
   /* Controls whether the WindowContext is currently considered to be    \
    * activated by a gesture */                                           \
   FIELD(UserActivationStateAndModifiers,                                 \
@@ -100,7 +102,11 @@ class BrowsingContextGroup;
   /* If this field is `true`, it means that this WindowContext's         \
    * WindowState was saved to be stored in the legacy (non-SHIP) BFCache \
    * implementation. Always false for SHIP */                            \
-  FIELD(WindowStateSaved, bool)
+  FIELD(WindowStateSaved, bool)                                          \
+  /* If this field is `true`, it means that this WindowContext's         \
+   * CloseWatcherManager has active CloseWatchers, which some UIs may    \
+   * want to dismiss (for example the Android "back button"). */         \
+  FIELD(HasActiveCloseWatcher, bool)
 
 class WindowContext : public nsISupports, public nsWrapperCache {
   MOZ_DECL_SYNCED_CONTEXT(WindowContext, MOZ_EACH_WC_FIELD)
@@ -129,7 +135,9 @@ class WindowContext : public nsISupports, public nsWrapperCache {
 
   bool IsInProcess() const { return mIsInProcess; }
 
-  bool HasBeforeUnload() const { return GetHasBeforeUnload(); }
+  bool NeedsBeforeUnload() const { return GetNeedsBeforeUnload(); }
+
+  bool HasBeforeUnload() const { return NeedsBeforeUnload(); }
 
   bool IsLocalIP() const { return GetIsLocalIP(); }
 
@@ -139,15 +147,8 @@ class WindowContext : public nsISupports, public nsWrapperCache {
 
   bool UsingStorageAccess() const { return GetUsingStorageAccess(); }
 
-  Nullable<uint64_t> GetOverriddenFingerprintingSettingsWebIDL() const {
-    Maybe<RFPTarget> overriddenFingerprintingSettings =
-        GetOverriddenFingerprintingSettings();
-
-    return overriddenFingerprintingSettings.isSome()
-               ? Nullable<uint64_t>(
-                     uint64_t(overriddenFingerprintingSettings.ref()))
-               : Nullable<uint64_t>();
-  }
+  already_AddRefed<nsIRFPTargetSetIDL>
+  GetOverriddenFingerprintingSettingsWebIDL() const;
 
   nsGlobalWindowInner* GetInnerWindow() const;
   Document* GetDocument() const;
@@ -171,6 +172,9 @@ class WindowContext : public nsISupports, public nsWrapperCache {
   Span<RefPtr<BrowsingContext>> NonSyntheticChildren() {
     return mNonSyntheticChildren;
   }
+
+  BrowsingContext* NonSyntheticLightDOMChildAt(uint32_t aIndex);
+  uint32_t NonSyntheticLightDOMChildrenCount();
 
   // Cast this object to it's parent-process canonical form.
   WindowGlobalParent* Canonical();
@@ -221,7 +225,7 @@ class WindowContext : public nsISupports, public nsWrapperCache {
   // out.
   bool HasValidTransientUserGestureActivation();
 
-  // See `mUserGestureStart`.
+  // See `mLastActivationTimestamp`.
   const TimeStamp& GetUserGestureStart() const;
 
   // Return true if the corresponding window has valid transient user gesture
@@ -232,9 +236,11 @@ class WindowContext : public nsISupports, public nsWrapperCache {
   // Return true if its corresponding window has history activation.
   bool HasValidHistoryActivation() const;
 
-  // Return true if the corresponding window has valid history activation
-  // and the history activation had been consumed successfully.
-  bool ConsumeHistoryActivation();
+  // Consume the history-action user activation.
+  void ConsumeHistoryActivation();
+
+  // Update the history-action user activation for this window context
+  void UpdateLastHistoryActivation();
 
   bool GetTransientUserGestureActivationModifiers(
       UserActivation::Modifiers* aModifiers);
@@ -245,6 +251,10 @@ class WindowContext : public nsISupports, public nsWrapperCache {
   bool CanExecuteScripts() const { return mCanExecuteScripts; }
 
   void TransientSetHasActivePeerConnections();
+
+  bool HasActiveCloseWatcher() const { return GetHasActiveCloseWatcher(); }
+
+  void ProcessCloseRequest();
 
  protected:
   WindowContext(BrowsingContext* aBrowsingContext, uint64_t aInnerWindowId,
@@ -278,10 +288,11 @@ class WindowContext : public nsISupports, public nsWrapperCache {
   // Overload `CanSet` to get notifications for a particular field being set.
   bool CanSet(FieldIndex<IDX_IsSecure>, const bool& aIsSecure,
               ContentParent* aSource);
-  bool CanSet(FieldIndex<IDX_AllowMixedContent>, const bool& aAllowMixedContent,
+
+  bool CanSet(FieldIndex<IDX_NeedsBeforeUnload>, const bool& aHasBeforeUnload,
               ContentParent* aSource);
 
-  bool CanSet(FieldIndex<IDX_HasBeforeUnload>, const bool& aHasBeforeUnload,
+  bool CanSet(FieldIndex<IDX_NeedsTraverse>, const bool& aNeedsTraverse,
               ContentParent* aSource);
 
   bool CanSet(FieldIndex<IDX_CookieBehavior>, const Maybe<uint32_t>& aValue,
@@ -305,7 +316,7 @@ class WindowContext : public nsISupports, public nsWrapperCache {
   bool CanSet(FieldIndex<IDX_ShouldResistFingerprinting>,
               const bool& aShouldResistFingerprinting, ContentParent* aSource);
   bool CanSet(FieldIndex<IDX_OverriddenFingerprintingSettings>,
-              const Maybe<RFPTarget>& aValue, ContentParent* aSource);
+              const Maybe<RFPTargetSet>& aValue, ContentParent* aSource);
   bool CanSet(FieldIndex<IDX_IsSecureContext>, const bool& aIsSecureContext,
               ContentParent* aSource);
   bool CanSet(FieldIndex<IDX_IsOriginalFrameSource>,
@@ -355,8 +366,14 @@ class WindowContext : public nsISupports, public nsWrapperCache {
 
   void DidSet(FieldIndex<IDX_SHEntryHasUserInteraction>, bool aOldValue);
 
+  void DidSet(FieldIndex<IDX_HasActivePeerConnections>, bool aOldValue);
+
   bool CanSet(FieldIndex<IDX_WindowStateSaved>, bool aValue,
               ContentParent* aSource);
+
+  bool CanSet(FieldIndex<IDX_HasActiveCloseWatcher>, bool, ContentParent*) {
+    return true;
+  }
 
   // Overload `DidSet` to get notifications for a particular field being set.
   //
@@ -371,6 +388,10 @@ class WindowContext : public nsISupports, public nsWrapperCache {
   // the value of AllowJavascript() and whether scripts are allowed in the
   // BrowsingContext.
   void RecomputeCanExecuteScripts(bool aApplyChanges = true);
+
+  void ClearLightDOMChildren();
+
+  void EnsureLightDOMChildren();
 
   const uint64_t mInnerWindowId;
   const uint64_t mOuterWindowId;
@@ -392,6 +413,12 @@ class WindowContext : public nsISupports, public nsWrapperCache {
   // from named targeting, `Window.frames` etc.
   nsTArray<RefPtr<BrowsingContext>> mNonSyntheticChildren;
 
+  // mNonSyntheticLightDOMChildren is otherwise the same as
+  // mNonSyntheticChildren, but it contains only those BrowsingContexts where
+  // embedder is in light DOM. The contents of the array are computed lazily and
+  // cleared if there are changes to mChildren.
+  Maybe<nsTArray<RefPtr<BrowsingContext>>> mNonSyntheticLightDOMChildren;
+
   bool mIsDiscarded = false;
   bool mIsInProcess = false;
 
@@ -400,13 +427,14 @@ class WindowContext : public nsISupports, public nsWrapperCache {
   // BrowsingContext.
   bool mCanExecuteScripts = true;
 
+  // https://html.spec.whatwg.org/multipage/interaction.html#last-activation-timestamp
   // The start time of user gesture, this is only available if the window
   // context is in process.
-  TimeStamp mUserGestureStart;
+  TimeStamp mLastActivationTimestamp;
 
   // https://html.spec.whatwg.org/#history-action-activation
-  // This is set to mUserGestureStart every time ConsumeHistoryActivation is
-  // called.
+  // This is set to mLastActivationTimestamp every time ConsumeHistoryActivation
+  // is called.
   TimeStamp mHistoryActivation;
 };
 

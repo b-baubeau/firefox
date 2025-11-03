@@ -23,31 +23,20 @@ ChromeUtils.defineESModuleGetters(lazy, {
 /**
  * Class used to create the provider.
  */
-class ProviderTokenAliasEngines extends UrlbarProvider {
+export class UrlbarProviderTokenAliasEngines extends UrlbarProvider {
   constructor() {
     super();
     this._engines = [];
   }
 
   /**
-   * Returns the name of this provider.
-   *
-   * @returns {string} the name of this provider.
-   */
-  get name() {
-    return "TokenAliasEngines";
-  }
-
-  /**
-   * Returns the type of this provider.
-   *
-   * @returns {integer} one of the types from UrlbarUtils.PROVIDER_TYPE.*
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.HEURISTIC;
   }
 
-  get PRIORITY() {
+  static get PRIORITY() {
     // Beats UrlbarProviderSearchSuggestions and UrlbarProviderPlaces.
     return 1;
   }
@@ -58,7 +47,6 @@ class ProviderTokenAliasEngines extends UrlbarProvider {
    * with this provider, to save on resources.
    *
    * @param {UrlbarQueryContext} queryContext The query context object
-   * @returns {boolean} Whether this provider should be invoked for the search.
    */
   async isActive(queryContext) {
     let instance = this.queryInstance;
@@ -161,7 +149,7 @@ class ProviderTokenAliasEngines extends UrlbarProvider {
    * @returns {number} The provider's priority for the given query.
    */
   getPriority() {
-    return this.PRIORITY;
+    return UrlbarProviderTokenAliasEngines.PRIORITY;
   }
 
   /**
@@ -233,5 +221,3 @@ class ProviderTokenAliasEngines extends UrlbarProvider {
     return null;
   }
 }
-
-export var UrlbarProviderTokenAliasEngines = new ProviderTokenAliasEngines();

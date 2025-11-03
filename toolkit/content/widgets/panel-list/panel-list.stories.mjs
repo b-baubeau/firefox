@@ -24,6 +24,7 @@ export default {
 panel-list-item-one = Item One
 panel-list-item-two = Item Two
 panel-list-item-three = Item Three
+panel-list-disabled = Disabled
 panel-list-checked = Checked
 panel-list-badged = Badged, look at me
 panel-list-passwords = Passwords
@@ -34,16 +35,6 @@ submenu-item-three = Submenu Item Three
     `,
   },
 };
-
-function openMenu(event) {
-  if (
-    event.type == "mousedown" ||
-    event.inputSource == MouseEvent.MOZ_SOURCE_KEYBOARD ||
-    !event.detail
-  ) {
-    event.target.getRootNode().querySelector("panel-list").toggle(event);
-  }
-}
 
 const Template = ({
   isOpen,
@@ -60,11 +51,13 @@ const Template = ({
     panel-item[icon="settings"]::part(button) {
       background-image: url("chrome://global/skin/icons/settings.svg");
     }
-    button {
+    moz-button {
       position: absolute;
+    }
+    moz-button::part(button) {
       background-image: url("chrome://global/skin/icons/more.svg");
     }
-    button[wide] {
+    moz-button[wide] {
       width: 400px !important;
     }
     .end {
@@ -78,32 +71,32 @@ const Template = ({
   ${isOpen
     ? ""
     : html`
-        <button
-          class="ghost-button icon-button"
-          @click=${openMenu}
-          @mousedown=${openMenu}
-          ?wide="${wideAnchor}"
-        ></button>
-        <button
-          class="ghost-button icon-button end"
-          @click=${openMenu}
-          @mousedown=${openMenu}
-          ?wide="${wideAnchor}"
-        ></button>
-        <button
-          class="ghost-button icon-button bottom"
-          @click=${openMenu}
-          @mousedown=${openMenu}
-          ?wide="${wideAnchor}"
-        ></button>
-        <button
-          class="ghost-button icon-button bottom end"
-          @click=${openMenu}
-          @mousedown=${openMenu}
-          ?wide="${wideAnchor}"
-        ></button>
+        <moz-button
+          type="icon ghost"
+          menuid="panel-list"
+          ?wide=${wideAnchor}
+        ></moz-button>
+        <moz-button
+          type="icon ghost"
+          class="end"
+          menuid="panel-list"
+          ?wide=${wideAnchor}
+        ></moz-button>
+        <moz-button
+          type="icon ghost"
+          class="bottom"
+          menuid="panel-list"
+          ?wide=${wideAnchor}
+        ></moz-button>
+        <moz-button
+          type="icon ghost"
+          class="bottom end"
+          menuid="panel-list"
+          ?wide=${wideAnchor}
+        ></moz-button>
       `}
   <panel-list
+    id="panel-list"
     ?stay-open=${isOpen}
     ?open=${isOpen}
     ?min-width-from-anchor=${wideAnchor}
@@ -118,6 +111,7 @@ const Template = ({
             <panel-item
               icon=${item.icon ?? ""}
               ?checked=${item.checked}
+              ?disabled=${item.disabled}
               type=${ifDefined(item.checked ? "checkbox" : undefined)}
               ?badged=${item.badged}
               data-l10n-id=${item.l10nId ?? item}
@@ -148,6 +142,7 @@ Simple.args = {
     { l10nId: "panel-list-item-two" },
     "panel-list-item-three",
     "<hr>",
+    { l10nId: "panel-list-disabled", disabled: true },
     { l10nId: "panel-list-checked", checked: true },
     { l10nId: "panel-list-badged", badged: true, icon: "settings" },
   ],

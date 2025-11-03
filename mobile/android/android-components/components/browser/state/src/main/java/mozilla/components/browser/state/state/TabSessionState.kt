@@ -8,6 +8,7 @@ import mozilla.components.concept.engine.EngineSession
 import mozilla.components.concept.engine.EngineSession.CookieBannerHandlingStatus
 import mozilla.components.concept.engine.EngineSessionState
 import mozilla.components.concept.engine.manifest.WebAppManifest
+import mozilla.components.concept.storage.BookmarkInfo
 import mozilla.components.concept.storage.HistoryMetadataKey
 import java.util.UUID
 
@@ -32,6 +33,8 @@ import java.util.UUID
  * @property lastMediaAccessState - [LastMediaAccessState] detailing the tab state when media started playing.
  * Requires [LastMediaAccessMiddleware] to update the value when playback starts.
  * @property restored Indicates if this page was restored from a persisted state.
+ * @property originalInput If the user entered a URL, this is the original user
+ * input before any fixups were applied to it.
  */
 data class TabSessionState(
     override val id: String = UUID.randomUUID().toString(),
@@ -45,12 +48,14 @@ data class TabSessionState(
     override val contextId: String? = null,
     override val source: SessionState.Source = SessionState.Source.Internal.None,
     override val restored: Boolean = false,
+    override val originalInput: String? = null,
     val parentId: String? = null,
     val lastAccess: Long = 0L,
     val createdAt: Long = System.currentTimeMillis(),
     val lastMediaAccessState: LastMediaAccessState = LastMediaAccessState(),
     val readerState: ReaderState = ReaderState(),
     val historyMetadata: HistoryMetadataKey? = null,
+    val bookmarkInfo: BookmarkInfo? = null,
 ) : SessionState {
 
     override fun createCopy(
@@ -94,7 +99,6 @@ fun createTab(
     lastMediaAccessState: LastMediaAccessState = LastMediaAccessState(),
     source: SessionState.Source = SessionState.Source.Internal.None,
     restored: Boolean = false,
-    isProductUrl: Boolean = false,
     engineSession: EngineSession? = null,
     engineSessionState: EngineSessionState? = null,
     crashed: Boolean = false,
@@ -107,6 +111,8 @@ fun createTab(
     desktopMode: Boolean = false,
     previewImageUrl: String? = null,
     hasFormData: Boolean = false,
+    originalInput: String? = null,
+    initialTextDirectiveUserActivation: Boolean = false,
 ): TabSessionState {
     return TabSessionState(
         id = id,
@@ -119,7 +125,6 @@ fun createTab(
             desktopMode = desktopMode,
             previewImageUrl = previewImageUrl,
             hasFormData = hasFormData,
-            isProductUrl = isProductUrl,
         ),
         parentId = parentId ?: parent?.id,
         extensionState = extensions,
@@ -136,9 +141,11 @@ fun createTab(
             crashed = crashed,
             initialLoadFlags = initialLoadFlags,
             initialAdditionalHeaders = initialAdditionalHeaders,
+            initialTextDirectiveUserActivation = initialTextDirectiveUserActivation,
         ),
         mediaSessionState = mediaSessionState,
         historyMetadata = historyMetadata,
+        originalInput = originalInput,
     )
 }
 

@@ -18,10 +18,9 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   AboutNewTab: "resource:///modules/AboutNewTab.sys.mjs",
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
-  TopSites: "resource:///modules/TopSites.sys.mjs",
-  TOP_SITES_DEFAULT_ROWS: "resource://activity-stream/common/Reducers.sys.mjs",
-  TOP_SITES_MAX_SITES_PER_ROW:
-    "resource://activity-stream/common/Reducers.sys.mjs",
+  TopSites: "resource:///modules/topsites/TopSites.sys.mjs",
+  TOP_SITES_DEFAULT_ROWS: "resource:///modules/topsites/constants.mjs",
+  TOP_SITES_MAX_SITES_PER_ROW: "resource:///modules/topsites/constants.mjs",
   UrlbarPrefs: "resource:///modules/UrlbarPrefs.sys.mjs",
   UrlbarProviderOpenTabs: "resource:///modules/UrlbarProviderOpenTabs.sys.mjs",
   UrlbarResult: "resource:///modules/UrlbarResult.sys.mjs",
@@ -51,41 +50,18 @@ function sameUrlIgnoringRef(url1, url2) {
 /**
  * A provider that returns the Top Sites shown on about:newtab.
  */
-class ProviderTopSites extends UrlbarProvider {
+export class UrlbarProviderTopSites extends UrlbarProvider {
   constructor() {
     super();
-
-    this._topSitesListeners = [];
-    let callListeners = () => this._callTopSitesListeners();
-    if (Services.prefs.getBoolPref("browser.topsites.component.enabled")) {
-      Services.obs.addObserver(callListeners, "topsites-refreshed");
-    } else {
-      Services.obs.addObserver(callListeners, "newtab-top-sites-changed");
-    }
-    for (let pref of TOP_SITES_ENABLED_PREFS) {
-      Services.prefs.addObserver(pref, callListeners);
-    }
   }
 
-  get PRIORITY() {
+  static get PRIORITY() {
     // Top sites are prioritized over the UrlbarProviderPlaces provider.
     return 1;
   }
 
   /**
-   * Unique name for the provider, used by the context to filter on providers.
-   * Not using a unique name will cause the newest registration to win.
-   *
-   * @returns {string}
-   */
-  get name() {
-    return "UrlbarProviderTopSites";
-  }
-
-  /**
-   * The type of the provider.
-   *
-   * @returns {UrlbarUtils.PROVIDER_TYPE}
+   * @returns {Values<typeof UrlbarUtils.PROVIDER_TYPE>}
    */
   get type() {
     return UrlbarUtils.PROVIDER_TYPE.PROFILE;
@@ -97,9 +73,8 @@ class ProviderTopSites extends UrlbarProvider {
    * with this provider, to save on resources.
    *
    * @param {UrlbarQueryContext} queryContext The query context object
-   * @returns {boolean} Whether this provider should be invoked for the search.
    */
-  isActive(queryContext) {
+  async isActive(queryContext) {
     return (
       !queryContext.restrictSource &&
       !queryContext.searchString &&
@@ -113,7 +88,7 @@ class ProviderTopSites extends UrlbarProvider {
    * @returns {number} The provider's priority for the given query.
    */
   getPriority() {
-    return this.PRIORITY;
+    return UrlbarProviderTopSites.PRIORITY;
   }
 
   /**
@@ -158,11 +133,11 @@ class ProviderTopSites extends UrlbarProvider {
     }
 
     // This is done here, rather than in the global scope, because
-    // TOP_SITES_DEFAULT_ROWS causes the import of Reducers.sys.mjs, and we want to
+    // TOP_SITES_DEFAULT_ROWS causes import of topsites constants.mjs, and we want to
     // do that only when actually querying for Top Sites.
-    if (this.topSitesRows === undefined) {
+    if (UrlbarProviderTopSites.topSitesRows === undefined) {
       XPCOMUtils.defineLazyPreferenceGetter(
-        this,
+        UrlbarProviderTopSites,
         "topSitesRows",
         "browser.newtabpage.activity-stream.topSitesRows",
         lazy.TOP_SITES_DEFAULT_ROWS
@@ -174,11 +149,10 @@ class ProviderTopSites extends UrlbarProvider {
     // additional ones couldn't be managed from the page.
     let numTopSites = Math.min(
       lazy.UrlbarPrefs.get("maxRichResults"),
-      lazy.TOP_SITES_MAX_SITES_PER_ROW * this.topSitesRows
+      lazy.TOP_SITES_MAX_SITES_PER_ROW * UrlbarProviderTopSites.topSitesRows
     );
     sites = sites.slice(0, numTopSites);
 
-    let index = 1;
     sites = sites.map(link => {
       let site = {
         type: link.searchTopSite ? "search" : "url",
@@ -203,27 +177,37 @@ class ProviderTopSites extends UrlbarProvider {
           sponsoredTileId: sponsored_tile_id,
           sponsoredImpressionUrl: sponsored_impression_url,
           sponsoredClickUrl: sponsored_click_url,
-          position: index,
         };
       }
-      index++;
       return site;
     });
 
-    let tabUrlsToContextIds;
+    let tabUrlsToContextIds = new Map();
     if (lazy.UrlbarPrefs.get("suggest.openpage")) {
       if (lazy.UrlbarPrefs.get("switchTabs.searchAllContainers")) {
-        tabUrlsToContextIds = lazy.UrlbarProviderOpenTabs.getOpenTabUrls(
+        lazy.UrlbarProviderOpenTabs.getOpenTabUrls(
           queryContext.isPrivate
-        );
+        ).forEach((userContextAndGroupIds, url) => {
+          let userContextIds = new Set();
+          for (let [userContextId] of userContextAndGroupIds) {
+            userContextIds.add(userContextId);
+          }
+          tabUrlsToContextIds.set(url, userContextIds);
+        });
       } else {
-        // Build an object compatible with the output of getOpenTabs.
-        tabUrlsToContextIds = new Map();
-        for (let url of lazy.UrlbarProviderOpenTabs.getOpenTabUrlsForUserContextId(
+        for (let [
+          url,
+          userContextId,
+        ] of lazy.UrlbarProviderOpenTabs.getOpenTabUrlsForUserContextId(
           queryContext.userContextId,
           queryContext.isPrivate
         )) {
-          tabUrlsToContextIds.set(url, new Set([queryContext.userContextId]));
+          let userContextIds = tabUrlsToContextIds.get(url);
+          if (!userContextIds) {
+            userContextIds = new Set();
+          }
+          userContextIds.add(userContextId);
+          tabUrlsToContextIds.set(url, userContextIds);
         }
       }
     }
@@ -285,6 +269,7 @@ class ProviderTopSites extends UrlbarProvider {
           }
           payload.sendAttributionRequest = site.sendAttributionRequest;
 
+          /** @type {Values<typeof UrlbarUtils.RESULT_SOURCE>} */
           let resultSource = UrlbarUtils.RESULT_SOURCE.OTHER_LOCAL;
           if (lazy.UrlbarPrefs.get("suggest.bookmark")) {
             let bookmark = await lazy.PlacesUtils.bookmarks.fetch({
@@ -315,10 +300,7 @@ class ProviderTopSites extends UrlbarProvider {
 
           if (!engine && site.url) {
             // Look up the engine by its domain.
-            let host;
-            try {
-              host = new URL(site.url).hostname;
-            } catch (err) {}
+            let host = URL.parse(site.url)?.hostname;
             if (host) {
               engine = (
                 await lazy.UrlbarSearchUtils.enginesForDomainPrefix(host)
@@ -341,7 +323,6 @@ class ProviderTopSites extends UrlbarProvider {
             ...lazy.UrlbarResult.payloadAndSimpleHighlights(
               queryContext.tokens,
               {
-                title: site.title,
                 keyword: site.title,
                 providesSearchMode: true,
                 engine: engine.name,
@@ -374,6 +355,14 @@ class ProviderTopSites extends UrlbarProvider {
   }
 
   /**
+   * Once initialized, contains an array of weak
+   * references of top sites listener functions.
+   *
+   * @type {?{get: Function}[]}
+   */
+  static #topSitesListeners = null;
+
+  /**
    * Adds a listener function that will be called when the top sites change or
    * they are enabled/disabled. This class will hold a weak reference to the
    * listener, so you do not need to unregister it, but you or someone else must
@@ -383,22 +372,42 @@ class ProviderTopSites extends UrlbarProvider {
    * @param {Function} callback
    *   The listener function. This class will hold a weak reference to it.
    */
-  addTopSitesListener(callback) {
-    this._topSitesListeners.push(Cu.getWeakReference(callback));
+  static addTopSitesListener(callback) {
+    // Lazily init observers.
+    if (!UrlbarProviderTopSites.#topSitesListeners) {
+      UrlbarProviderTopSites.#topSitesListeners = [];
+      let callListeners = UrlbarProviderTopSites.#callTopSitesListeners;
+      if (Services.prefs.getBoolPref("browser.topsites.component.enabled")) {
+        Services.obs.addObserver(callListeners, "topsites-refreshed");
+      } else {
+        Services.obs.addObserver(callListeners, "newtab-top-sites-changed");
+      }
+      for (let pref of TOP_SITES_ENABLED_PREFS) {
+        Services.prefs.addObserver(pref, callListeners);
+      }
+    }
+    UrlbarProviderTopSites.#topSitesListeners.push(
+      Cu.getWeakReference(callback)
+    );
   }
 
-  _callTopSitesListeners() {
-    for (let i = 0; i < this._topSitesListeners.length; ) {
-      let listener = this._topSitesListeners[i].get();
+  static #callTopSitesListeners() {
+    for (let i = 0; i < UrlbarProviderTopSites.#topSitesListeners.length; ) {
+      let listener = UrlbarProviderTopSites.#topSitesListeners[i].get();
       if (!listener) {
         // The listener has been GC'ed, so remove it from our list.
-        this._topSitesListeners.splice(i, 1);
+        UrlbarProviderTopSites.#topSitesListeners.splice(i, 1);
       } else {
         listener();
         ++i;
       }
     }
   }
-}
 
-export var UrlbarProviderTopSites = new ProviderTopSites();
+  /**
+   * The number of top site rows to display by default.
+   *
+   * @type {number|undefined}
+   */
+  static topSitesRows;
+}

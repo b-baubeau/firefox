@@ -21,7 +21,6 @@
 #include "builtin/Promise.h"
 #include "debugger/DebugAPI.h"
 #include "debugger/Debugger.h"
-#include "jit/arm/Simulator-arm.h"
 #include "jit/JitRuntime.h"
 #include "jit/MIRGenerator.h"
 #include "js/CallAndConstruct.h"
@@ -42,8 +41,16 @@
 #include "wasm/WasmGcObject-inl.h"
 #include "wasm/WasmInstance-inl.h"
 
+#ifdef JS_CODEGEN_ARM
+#  include "jit/arm/Simulator-arm.h"
+#endif
+
 #ifdef JS_CODEGEN_ARM64
 #  include "jit/arm64/vixl/Simulator-vixl.h"
+#endif
+
+#ifdef JS_CODEGEN_RISCV64
+#  include "jit/riscv64/Simulator-riscv64.h"
 #endif
 
 #ifdef XP_WIN
@@ -125,6 +132,30 @@ void SuspenderObjectData::switchSimulatorToSuspendable() {
 }
 #  endif
 
+#  ifdef JS_SIMULATOR_RISCV64
+void SuspenderObjectData::switchSimulatorToMain() {
+  suspendableSP_ = (void*)Simulator::Current()->getRegister(Simulator::sp);
+  suspendableFP_ = (void*)Simulator::Current()->getRegister(Simulator::fp);
+  Simulator::Current()->setRegister(
+      Simulator::sp,
+      static_cast<int64_t>(reinterpret_cast<uintptr_t>(mainSP_)));
+  Simulator::Current()->setRegister(
+      Simulator::fp,
+      static_cast<int64_t>(reinterpret_cast<uintptr_t>(mainFP_)));
+}
+
+void SuspenderObjectData::switchSimulatorToSuspendable() {
+  mainSP_ = (void*)Simulator::Current()->getRegister(Simulator::sp);
+  mainFP_ = (void*)Simulator::Current()->getRegister(Simulator::fp);
+  Simulator::Current()->setRegister(
+      Simulator::sp,
+      static_cast<int64_t>(reinterpret_cast<uintptr_t>(suspendableSP_)));
+  Simulator::Current()->setRegister(
+      Simulator::fp,
+      static_cast<int64_t>(reinterpret_cast<uintptr_t>(suspendableFP_)));
+}
+#  endif
+
 // Slots that used in various JSFunctionExtended below.
 const size_t SUSPENDER_SLOT = 0;
 const size_t WRAPPED_FN_SLOT = 1;
@@ -153,15 +184,45 @@ void SuspenderContext::trace(JSTracer* trc) {
   }
 }
 
+static JitActivation* FindSuspendableStackActivation(
+    JSTracer* trc, const SuspenderObjectData& data) {
+  // The jitActivation.refNoCheck() can be used since during trace/marking
+  // the main thread will be paused.
+  JitActivation* activation =
+      trc->runtime()->mainContextFromAnyThread()->jitActivation.refNoCheck();
+  while (activation) {
+    // Skip activations without Wasm exit FP -- they are mostly debugger
+    // related.
+    if (activation->hasWasmExitFP()) {
+      // Scan all JitActivations to find one that starts with suspended stack
+      // frame pointer.
+      WasmFrameIter iter(activation);
+      if (!iter.done() && data.hasFramePointer(iter.frame())) {
+        return activation;
+      }
+    }
+    activation = activation->prevJitActivation();
+  }
+  MOZ_CRASH("Suspendable stack activation not found");
+}
+
 static void TraceSuspendableStack(JSTracer* trc,
                                   const SuspenderObjectData& data) {
-  void* startFP = data.suspendableFP();
-  void* returnAddress = data.suspendedReturnAddress();
   void* exitFP = data.suspendableExitFP();
-  MOZ_ASSERT(startFP != exitFP);
+  MOZ_ASSERT(data.traceable());
 
-  WasmFrameIter iter(static_cast<FrameWithInstances*>(startFP), returnAddress);
-  MOZ_ASSERT(iter.currentFrameStackSwitched());
+  // Create and iterator for wasm frames:
+  //  - If a stack entry for suspended stack exists, the data.suspendableFP()
+  //    and data.suspendedReturnAddress() provide start of the frames.
+  //  - Otherwise, the stack is the part of the main stack, the context
+  //    JitActivation frames will be used to trace.
+  WasmFrameIter iter =
+      data.hasStackEntry()
+          ? WasmFrameIter(
+                static_cast<FrameWithInstances*>(data.suspendableFP()),
+                data.suspendedReturnAddress())
+          : WasmFrameIter(FindSuspendableStackActivation(trc, data));
+  MOZ_ASSERT_IF(data.hasStackEntry(), iter.currentFrameStackSwitched());
   uintptr_t highestByteVisitedInPrevWasmFrame = 0;
   while (true) {
     MOZ_ASSERT(!iter.done());
@@ -215,7 +276,7 @@ class SuspenderObject : public NativeObject {
 
   enum { DataSlot, PromisingPromiseSlot, SuspendingReturnTypeSlot, SlotCount };
 
-  enum class ReturnType : int32_t { Unknown, Promise, Value, Exception };
+  enum class ReturnType : int32_t { Unknown, Promise, Exception };
 
   static SuspenderObject* create(JSContext* cx) {
     for (;;) {
@@ -367,8 +428,7 @@ void SuspenderObject::trace(JSTracer* trc, JSObject* obj) {
   SuspenderObjectData& data = *suspender.data();
   // The SuspenderObjectData refers stacks frames that need to be traced
   // only during major GC to determine if SuspenderObject content is
-  // reachable from JS. The frames must be suspended -- non-suspended
-  // stack frames are traced as part of TraceJitActivations.
+  // reachable from JS.
   if (!data.traceable() || trc->isTenuringTracer()) {
     return;
   }
@@ -445,6 +505,9 @@ void SuspenderObject::resume(JSContext* cx) {
   cx->wasm().promiseIntegration.setActiveSuspender(this);
   setActive(cx);
   data()->setSuspendedBy(nullptr);
+  // Use barrier because object is being removed from the suspendable stack
+  // from roots.
+  gc::PreWriteBarrier(this);
   cx->wasm().promiseIntegration.suspendedStacks_.remove(data());
 #  ifdef DEBUG
   cx->runtime()->jitRuntime()->disallowArbitraryCode();
@@ -504,9 +567,13 @@ bool CallOnMainStack(JSContext* cx, CallOnMainStackFn fn, void* data) {
 
   MOZ_ASSERT(suspender->state() == SuspenderState::Active);
   suspender->setSuspended(cx);
+  // Keep suspendedBy not set -- the stack has no defined entry.
+  // See TraceSuspendableStack for details.
+  MOZ_RELEASE_ASSERT(suspender->data()->suspendedBy() == nullptr);
 
 #  ifdef JS_SIMULATOR
-#    if defined(JS_SIMULATOR_ARM64) || defined(JS_SIMULATOR_ARM)
+#    if defined(JS_SIMULATOR_ARM64) || defined(JS_SIMULATOR_ARM) || \
+        defined(JS_SIMULATOR_RISCV64)
   // The simulator is using its own stack, however switching is needed for
   // virtual registers.
   stacks->switchSimulatorToMain();
@@ -711,11 +778,11 @@ bool CallOnMainStack(JSContext* cx, CallOnMainStackFn fn, void* data) {
 
 #elif defined(__loongarch_lp64)
 #    define CALLER_SAVED_REGS \
-      "ra", "a0", "a1", "a2","a3", "a4", "a5", "a6", "a7", "t0", "t1",    \
-      "t2", "t3", "t4", "t5", "t6", "t7", "t8",                           \
-      "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10",  \
-      "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19",      \
-      "f20", "f21", "f22", "f23"
+      "$ra", "$a0", "$a1", "$a2", "$a3", "$a4", "$a5", "$a6", "$a7",      \
+      "$t0", "$t1", "$t2", "$t3", "$t4", "$t5", "$t6", "$t7", "$t8",      \
+      "$f0", "$f1", "$f2", "$f3", "$f4", "$f5", "$f6", "$f7", "$f8",      \
+      "$f9", "$f10", "$f11", "$f12", "$f13", "$f14", "$f15", "$f16",      \
+      "$f17", "$f18", "$f19", "$f20", "$f21", "$f22", "$f23"
 #    define INLINED_ASM(MAIN_FP, MAIN_SP, SUSPENDABLE_FP, SUSPENDABLE_SP) \
       CHECK_OFFSETS(MAIN_FP, MAIN_SP, SUSPENDABLE_FP, SUSPENDABLE_SP);    \
       asm volatile(                                                       \
@@ -743,7 +810,47 @@ bool CallOnMainStack(JSContext* cx, CallOnMainStackFn fn, void* data) {
           "\n   move    %0, $a0"                                          \
           : "=r"(res)                                                     \
           : "r"(stacks), "r"(fn), "r"(data)                               \
-          : "a0", "a3", CALLER_SAVED_REGS, "cc", "memory")
+          : "$a0", "$a3", CALLER_SAVED_REGS, "cc", "memory")
+  INLINED_ASM(24, 32, 40, 48);
+
+#  elif defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 64)
+#    define CALLER_SAVED_REGS                                             \
+        "ra",                                                             \
+        "t0", "t1", "t2", "t3", "t4", "t5", "t6",                         \
+        "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",                   \
+        "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",           \
+        "ft8", "ft9", "ft10", "ft11",                                     \
+        "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7",           \
+        "fs0", "fs1", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7",           \
+        "fs8", "fs9", "fs10", "fs11"
+#    define INLINED_ASM(MAIN_FP, MAIN_SP, SUSPENDABLE_FP, SUSPENDABLE_SP) \
+      CHECK_OFFSETS(MAIN_FP, MAIN_SP, SUSPENDABLE_FP, SUSPENDABLE_SP);    \
+      asm volatile(                                                       \
+          "\n   mv      a0, %1"                                           \
+          "\n   sd      fp, " #SUSPENDABLE_FP "(a0)"                      \
+          "\n   sd      sp, " #SUSPENDABLE_SP "(a0)"                      \
+                                                                          \
+          "\n   ld      fp, " #MAIN_FP "(a0)"                             \
+          "\n   ld      sp, " #MAIN_SP "(a0)"                             \
+                                                                          \
+          "\n   addi    sp, sp, -16"                                      \
+          "\n   sd      a0, 8(sp)"                                        \
+                                                                          \
+          "\n   mv      a0, %3"                                           \
+          "\n   jalr    ra, 0(%2)"                                        \
+                                                                          \
+          "\n   ld      a3, 8(sp)"                                        \
+          "\n   addi    sp, sp, 16"                                       \
+                                                                          \
+          "\n   sd      fp, " #MAIN_FP "(a3)"                             \
+          "\n   sd      sp, " #MAIN_SP "(a3)"                             \
+                                                                          \
+          "\n   ld      fp, " #SUSPENDABLE_FP "(a3)"                      \
+          "\n   ld      sp, " #SUSPENDABLE_SP "(a3)"                      \
+          "\n   mv      %0, a0"                                           \
+          : "=r"(res)                                                     \
+          : "r"(stacks), "r"(fn), "r"(data)                               \
+          : "ra", "a0", "a3", CALLER_SAVED_REGS, "cc", "memory")
   INLINED_ASM(24, 32, 40, 48);
 
 #  else
@@ -752,7 +859,7 @@ bool CallOnMainStack(JSContext* cx, CallOnMainStackFn fn, void* data) {
   // clang-format on
 #  endif  // JS_SIMULATOR
 
-  bool ok = res;
+  bool ok = (res & 255) != 0;  // need only low byte
   suspender->setActive(cx);
   cx->wasm().promiseIntegration.setActiveSuspender(suspender);
 
@@ -1035,7 +1142,6 @@ class SuspendingFunctionModuleFactory {
                      ValTypeVector&& results) {
     FeatureOptions options;
     options.isBuiltinModule = true;
-    options.requireExnref = true;
 
     ScriptedCaller scriptedCaller;
     SharedCompileArgs compileArgs =
@@ -1196,12 +1302,7 @@ class SuspendingFunctionModuleFactory {
       return nullptr;
     }
 
-    SharedBytes shareableBytes = js_new<ShareableBytes>();
-    if (!shareableBytes) {
-      ReportOutOfMemory(cx);
-      return nullptr;
-    }
-    return mg.finishModule(*shareableBytes, moduleMeta,
+    return mg.finishModule(BytecodeBufferOrSource(), *moduleMeta,
                            /*maybeCompleteTier2Listener=*/nullptr);
   }
 };
@@ -1238,20 +1339,6 @@ static bool WasmPISuspendTaskContinue(JSContext* cx, unsigned argc, Value* vp) {
   Rooted<PromiseObject*> promise(
       cx, suspender.toObject().as<SuspenderObject>().promisingPromise());
   return RejectPromiseWithPendingError(cx, promise);
-}
-
-static bool IsPromiseValue(JSContext* aCx, JS::Handle<JS::Value> aValue) {
-  if (!aValue.isObject()) {
-    return false;
-  }
-
-  // We only care about Promise here, so CheckedUnwrapStatic is fine.
-  JS::Rooted<JSObject*> obj(aCx, js::CheckedUnwrapStatic(&aValue.toObject()));
-  if (!obj) {
-    return false;
-  }
-
-  return JS::IsPromiseObject(obj);
 }
 
 // Wraps original import to catch all exceptions and convert result to a
@@ -1611,12 +1698,7 @@ class PromisingFunctionModuleFactory {
       return nullptr;
     }
 
-    SharedBytes shareableBytes = js_new<ShareableBytes>();
-    if (!shareableBytes) {
-      ReportOutOfMemory(cx);
-      return nullptr;
-    }
-    return mg.finishModule(*shareableBytes, moduleMeta,
+    return mg.finishModule(BytecodeBufferOrSource(), *moduleMeta,
                            /*maybeCompleteTier2Listener=*/nullptr);
   }
 };
@@ -1786,6 +1868,10 @@ JSObject* GetSuspendingPromiseResult(Instance* instance, void* result,
     return nullptr;
   }
 
+  // The exception and rejection are handled above -- expect resolved promise.
+  MOZ_ASSERT(promise->state() == JS::PromiseState::Fulfilled);
+  RootedValue jsValue(cx, promise->value());
+
   // Construct the results object.
   Rooted<WasmStructObject*> results(
       cx, instance->constantStructNewDefault(
@@ -1793,14 +1879,6 @@ JSObject* GetSuspendingPromiseResult(Instance* instance, void* result,
   const FieldTypeVector& fields = results->typeDef().structType().fields_;
 
   if (fields.length() > 0) {
-    MOZ_ASSERT_IF(promise, promise->state() == JS::PromiseState::Fulfilled);
-    RootedValue jsValue(cx);
-    if (promise) {
-      jsValue.set(promise->value());
-    } else {
-      jsValue.set(resultRef.get().toJSValue());
-    }
-
     // The struct object is constructed based on returns of exported function.
     // It is the only way we can get ValType for Val::fromJSValue call.
     const wasm::FuncType& sig = instance->codeMeta().getFuncType(
@@ -1860,13 +1938,6 @@ void* AddPromiseReactions(Instance* instance, SuspenderObject* suspender,
   RootedValue resultValue(cx, resultRef.get().toJSValue());
   Rooted<SuspenderObject*> suspenderObject(cx, suspender);
   RootedFunction fn(cx, continueOnSuspendable);
-
-  if (!IsPromiseValue(cx, resultValue)) {
-    suspenderObject->forwardToSuspendable();
-    suspenderObject->setSuspendingReturnType(
-        SuspenderObject::ReturnType::Value);
-    return resultRef.get().forCompiledCode();
-  }
 
   // Wrap a promise.
   RootedObject promiseConstructor(cx, GetPromiseConstructor(cx));

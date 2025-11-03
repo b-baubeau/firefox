@@ -1,40 +1,26 @@
-# Version of this schema
 schema: 1
 
 bugzilla:
-  # Bugzilla product and component for this directory and subdirectories
   product: Core
   component: "Graphics: WebGPU"
 
-# Document the source of externally hosted code
 origin:
-
-  # Short name of the package/library
   name: wgpu
-
   description: A cross-platform pure-Rust graphics API, modeled on the WebGPU standard
-
-  # Full URL for the package's homepage/etc
-  # Usually different from repository url
   url: https://github.com/gfx-rs/wgpu
-
-  # Human-readable identifier for this version/release
-  # Generally "version NNN", "tag SSS", "bookmark SSS"
-  release: 5543961a71cc8e5399b696fae3f6aae82c019717 (2024-12-11T15:11:39Z).
-
-  # Revision to pull in
-  # Must be a long or short commit SHA (long preferred)
-  revision: 5543961a71cc8e5399b696fae3f6aae82c019717
-
+  release: c488bbe60447d28736c26c82a32cd87794b3bf1d (2025-09-02T16:21:16Z).
+  revision: c488bbe60447d28736c26c82a32cd87794b3bf1d
   license: ['MIT', 'Apache-2.0']
 
 updatebot:
-    maintainer-phab: jimb
+    maintainer-phab: "#webgpu-reviewers"
     maintainer-bz: jimb@mozilla.com
+    try-preset: webgpu
     tasks:
       - type: vendoring
         enabled: false
         frequency: 1 week
+        blocking: 1851881  # webgpu-update-wgpu
 
 vendoring:
   url: https://github.com/gfx-rs/wgpu

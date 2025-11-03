@@ -40,7 +40,8 @@
 #include "mozilla/layers/UiCompositorControllerParent.h"
 #include "mozilla/layers/WebRenderScrollDataWrapper.h"
 #include "mozilla/MouseEvents.h"
-#include "mozilla/mozalloc.h"     // for operator new
+#include "mozilla/mozalloc.h"  // for operator new
+#include "mozilla/MozPromise.h"
 #include "mozilla/Preferences.h"  // for Preferences
 #include "mozilla/StaticPrefs_accessibility.h"
 #include "mozilla/StaticPrefs_apz.h"
@@ -517,20 +518,15 @@ std::vector<LayersId> APZCTreeManager::UpdateHitTestingTree(
             MutexAutoLock lock(mMapLock);
             mGeckoFixedLayerMargins =
                 aLayerMetrics.Metrics().GetFixedLayerMargins();
-            mInteractiveWidget =
-                aLayerMetrics.Metadata().GetInteractiveWidget();
-            mIsSoftwareKeyboardVisible =
-                aLayerMetrics.Metadata().IsSoftwareKeyboardVisible();
+            SetInteractiveWidgetMode(
+                aLayerMetrics.Metadata().GetInteractiveWidget(), lock);
+            SetIsSoftwareKeyboardVisible(
+                aLayerMetrics.Metadata().IsSoftwareKeyboardVisible(), lock);
             currentRootContentLayersId = layersId;
           } else {
             MOZ_ASSERT(aLayerMetrics.Metrics().GetFixedLayerMargins() ==
                            ScreenMargin(),
                        "fixed-layer-margins should be 0 on non-root layer");
-            if (currentRootContentLayersId.IsValid() &&
-                currentRootContentLayersId != layersId &&
-                mRootLayersId != layersId) {
-              mHaveOOPIframes = true;
-            }
           }
 
           // Note that this check happens after the potential increment of
@@ -606,6 +602,15 @@ std::vector<LayersId> APZCTreeManager::UpdateHitTestingTree(
           if (Maybe<LayersId> newLayersId = aLayerMetrics.GetReferentId()) {
             layersId = *newLayersId;
             seenLayersIds.insert(layersId);
+
+            if (state.mOverrideFlags.size() > 1) {
+              // At this point, if `state.mOverrideFlags` has 2 or more
+              // elements, which means there's a node having a referent id
+              // corresponding to the top level content document and this node
+              // is an descendant of the node but for a different content
+              // process.
+              mHaveOOPIframes = true;
+            }
 
             // Propagate any event region override flags down into all
             // descendant nodes from the reflayer that has the flag. This is an
@@ -887,15 +892,16 @@ void APZCTreeManager::SampleForWebRender(const Maybe<VsyncId>& aVsyncId,
       aTxn.AddMinimapData(scrollId, minimapData);
     }
 
-#if defined(MOZ_WIDGET_ANDROID)
-    // Send the root frame metrics to java through the UIController
-    RefPtr<UiCompositorControllerParent> uiController =
-        UiCompositorControllerParent::GetFromRootLayerTreeId(mRootLayersId);
-    if (uiController &&
-        apzc->UpdateRootFrameMetricsIfChanged(mLastRootMetrics)) {
-      uiController->NotifyUpdateScreenMetrics(mLastRootMetrics);
+    if (apzc->IsRootContent()) {
+      // Send the root frame metrics to java through the UIController
+      if (RefPtr<UiCompositorControllerParent> uiController =
+              UiCompositorControllerParent::GetFromRootLayerTreeId(
+                  mRootLayersId)) {
+        for (const auto& update : apzc->GetCompositorScrollUpdates()) {
+          uiController->NotifyCompositorScrollUpdate(update);
+        }
+      }
     }
-#endif
   }
 
   // Now collect all the async transforms needed for the scrollthumbs.
@@ -927,8 +933,7 @@ void APZCTreeManager::SampleForWebRender(const Maybe<VsyncId>& aVsyncId,
     // We only care about the horizontal scrollbar.
     if (info.mScrollDirection == ScrollDirection::eHorizontal) {
       ScreenPoint translation =
-          ComputeFixedMarginsOffset(GetCompositorFixedLayerMargins(lock),
-                                    SideBits::eBottom, ScreenMargin());
+          ComputeFixedMarginsOffset(lock, SideBits::eBottom, ScreenMargin());
 
       LayerToParentLayerMatrix4x4 transform =
           LayerToParentLayerMatrix4x4::Translation(ViewAs<ParentLayerPixel>(
@@ -945,9 +950,8 @@ void APZCTreeManager::SampleForWebRender(const Maybe<VsyncId>& aVsyncId,
       continue;
     }
 
-    ScreenPoint translation =
-        ComputeFixedMarginsOffset(GetCompositorFixedLayerMargins(lock),
-                                  info.mFixedPosSides, mGeckoFixedLayerMargins);
+    ScreenPoint translation = ComputeFixedMarginsOffset(
+        lock, info.mFixedPosSides, mGeckoFixedLayerMargins);
 
     LayerToParentLayerMatrix4x4 transform =
         LayerToParentLayerMatrix4x4::Translation(ViewAs<ParentLayerPixel>(
@@ -965,8 +969,8 @@ void APZCTreeManager::SampleForWebRender(const Maybe<VsyncId>& aVsyncId,
       continue;
     }
 
-    ScreenPoint translation = ComputeFixedMarginsOffset(
-        GetCompositorFixedLayerMargins(lock), sides, mGeckoFixedLayerMargins);
+    ScreenPoint translation =
+        ComputeFixedMarginsOffset(lock, sides, mGeckoFixedLayerMargins);
 
     LayerToParentLayerMatrix4x4 transform =
         LayerToParentLayerMatrix4x4::Translation(ViewAs<ParentLayerPixel>(
@@ -2214,8 +2218,7 @@ void APZCTreeManager::AdjustEventPointForDynamicToolbar(
   if (aHit.mFixedPosSides != SideBits::eNone) {
     MutexAutoLock lock(mMapLock);
     aEventPoint -= RoundedToInt(ComputeFixedMarginsOffset(
-        GetCompositorFixedLayerMargins(lock), aHit.mFixedPosSides,
-        mGeckoFixedLayerMargins));
+        lock, aHit.mFixedPosSides, mGeckoFixedLayerMargins));
   } else if (aHit.mNode && aHit.mNode->GetStickyPositionAnimationId()) {
     SideBits sideBits = SideBits::eNone;
     {
@@ -2225,8 +2228,7 @@ void APZCTreeManager::AdjustEventPointForDynamicToolbar(
     }
     MutexAutoLock lock(mMapLock);
     aEventPoint -= RoundedToInt(
-        ComputeFixedMarginsOffset(GetCompositorFixedLayerMargins(lock),
-                                  sideBits, mGeckoFixedLayerMargins));
+        ComputeFixedMarginsOffset(lock, sideBits, mGeckoFixedLayerMargins));
   }
 }
 
@@ -2567,7 +2569,14 @@ void APZCTreeManager::ZoomToRect(const ScrollableLayerGuid& aGuid,
 
       apzc = FindZoomableApzc(apzc);
       if (apzc) {
-        apzc->ZoomToRect(zoomTarget, aFlags);
+        uint32_t flags = aFlags;
+        MutexAutoLock lock(mMapLock);
+        if (IsSoftwareKeyboardVisible(lock) &&
+            InteractiveWidgetMode(lock) ==
+                dom::InteractiveWidget::ResizesVisual) {
+          flags |= ZOOM_TO_FOCUSED_INPUT_ON_RESIZES_VISUAL;
+        }
+        apzc->ZoomToRect(zoomTarget, flags);
       }
     }
     return;
@@ -2991,6 +3000,7 @@ already_AddRefed<AsyncPanZoomController> APZCTreeManager::GetTargetAPZC(
 already_AddRefed<AsyncPanZoomController> APZCTreeManager::GetTargetAPZC(
     const LayersId& aLayersId, const ScrollableLayerGuid::ViewID& aScrollId,
     const MutexAutoLock& aProofOfMapLock) const {
+  mMapLock.AssertCurrentThreadOwns();
   ScrollableLayerGuid guid(aLayersId, 0, aScrollId);
   auto it = mApzcMap.find(guid);
   RefPtr<AsyncPanZoomController> apzc =
@@ -3207,8 +3217,8 @@ already_AddRefed<AsyncPanZoomController> APZCTreeManager::FindZoomableApzc(
 }
 
 ScreenMargin APZCTreeManager::GetCompositorFixedLayerMargins() const {
-  RecursiveMutexAutoLock lock(mTreeLock);
-  return mCompositorFixedLayerMargins;
+  MutexAutoLock lock(mMapLock);
+  return GetCompositorFixedLayerMargins(lock);
 }
 
 AsyncPanZoomController* APZCTreeManager::FindRootApzcFor(
@@ -3844,13 +3854,14 @@ void APZCTreeManager::SetFixedLayerMargins(ScreenIntCoord aTop,
 }
 
 ScreenPoint APZCTreeManager::ComputeFixedMarginsOffset(
-    const ScreenMargin& aCompositorFixedLayerMargins, SideBits aFixedSides,
+    const MutexAutoLock& aProofOfMapLock, SideBits aFixedSides,
     const ScreenMargin& aGeckoFixedLayerMargins) const {
-  // If the software keybaord is visible and the interactive-widget is not
+  // If the software keyboard is visible and the interactive-widget is not
   // resizes-content, we don't need to move the position:fixed or sticky
   // elements at all.
-  if (mIsSoftwareKeyboardVisible &&
-      mInteractiveWidget != dom::InteractiveWidget::ResizesContent) {
+  if (IsSoftwareKeyboardVisible(aProofOfMapLock) &&
+      InteractiveWidgetMode(aProofOfMapLock) !=
+          dom::InteractiveWidget::ResizesContent) {
     return ScreenPoint(0, 0);
   }
 
@@ -3858,7 +3869,7 @@ ScreenPoint APZCTreeManager::ComputeFixedMarginsOffset(
   ScreenPoint translation;
 
   ScreenMargin effectiveMargin =
-      aCompositorFixedLayerMargins - aGeckoFixedLayerMargins;
+      GetCompositorFixedLayerMargins(aProofOfMapLock) - aGeckoFixedLayerMargins;
   if (aFixedSides & SideBits::eLeft) {
     translation.x += effectiveMargin.left;
   } else if (aFixedSides & SideBits::eRight) {
@@ -3934,6 +3945,24 @@ void APZCTreeManager::SetDPI(float aDpiValue) {
 float APZCTreeManager::GetDPI() const {
   APZThreadUtils::AssertOnControllerThread();
   return mDPI;
+}
+
+void APZCTreeManager::EndWheelTransaction(
+    PWebRenderBridgeParent::EndWheelTransactionResolver&& aResolver) {
+  RefPtr<nsISerialEventTarget> controllerThread =
+      APZThreadUtils::GetControllerThread();
+  InvokeAsync(controllerThread, __func__,
+              [self = RefPtr{this}] {
+                if (WheelBlockState* txn =
+                        self->mInputQueue->GetActiveWheelTransaction()) {
+                  txn->EndTransaction();
+                }
+                return GenericPromise::CreateAndResolve(true, __func__);
+              })
+      // The resolver needs to be resolved on the thread where it was initiated.
+      ->Then(GetCurrentSerialEventTarget(), __func__,
+             [resolver = std::move(aResolver)](
+                 GenericPromise::ResolveOrRejectValue&&) { resolver(true); });
 }
 
 APZCTreeManager::FixedPositionInfo::FixedPositionInfo(

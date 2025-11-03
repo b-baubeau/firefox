@@ -41,8 +41,11 @@ namespace js {
 class SharedArrayRawBuffer;
 class WasmBreakpointSite;
 
+class WasmGcObject;
 class WasmStructObject;
 class WasmArrayObject;
+
+struct AllocationMetadataBuilder;
 
 namespace gc {
 class StoreBuffer;
@@ -50,6 +53,7 @@ class StoreBuffer;
 
 namespace wasm {
 
+struct CodeTailMetadata;
 struct FuncDefInstanceData;
 class FuncImport;
 struct FuncImportInstanceData;
@@ -132,13 +136,17 @@ class alignas(16) Instance {
   // be linked into code.
   const JS::shadow::Zone::BarrierState* addressOfNeedsIncrementalBarrier_;
 
+  // An array of AllocSites allocated for Wasm GC operations such as struct.new,
+  // array.new, etc.
+  js::gc::AllocSite* allocSites_;
+
  public:
   // NOTE: All fields commonly accessed by the JIT must be above this method,
   // and this method adapted for the last field present. This method is used
   // to assert that we can use compact offsets on x86(-64) for these fields.
   // We cannot have the assertion here, due to C++ 'offsetof' rules.
   static constexpr size_t offsetOfLastCommonJitField() {
-    return offsetof(Instance, addressOfNeedsIncrementalBarrier_);
+    return offsetof(Instance, allocSites_);
   }
 
   // The number of baseline scratch storage words available.
@@ -208,11 +216,16 @@ class alignas(16) Instance {
   void* allocatedBase_;
 
   // Fields from the JS context for memory allocation, stashed on the instance
-  // so it can be accessed from JIT code.
+  // so it can be accessed from JIT code efficiently.
   const void* addressOfNurseryPosition_;
 #ifdef JS_GC_ZEAL
   const void* addressOfGCZealModeBits_;
 #endif
+  const js::AllocationMetadataBuilder* allocationMetadataBuilder_;
+
+  // A copy of the runtime's addressOfLastBufferedWholeCell, used for whole-cell
+  // store buffer entries.
+  const void* addressOfLastBufferedWholeCell_;
 
   // Pointer to a per-module builtin stub that will request tier-up for the
   // wasm function that calls it.
@@ -315,6 +328,15 @@ class alignas(16) Instance {
   static constexpr size_t offsetOfOnSuspendableStack() {
     return offsetof(Instance, onSuspendableStack_);
   }
+  static constexpr size_t offsetOfAllocSites() {
+    return offsetof(Instance, allocSites_);
+  }
+  static constexpr size_t offsetOfAllocationMetadataBuilder() {
+    return offsetof(Instance, allocationMetadataBuilder_);
+  }
+  static constexpr size_t offsetOfAddressOfLastBufferedWholeCell() {
+    return offsetof(Instance, addressOfLastBufferedWholeCell_);
+  }
   static constexpr size_t offsetOfAddressOfNeedsIncrementalBarrier() {
     return offsetof(Instance, addressOfNeedsIncrementalBarrier_);
   }
@@ -384,7 +406,13 @@ class alignas(16) Instance {
   void setTemporaryStackLimit(JS::NativeStackLimit limit);
   void resetTemporaryStackLimit(JSContext* cx);
 
-  int32_t computeInitialHotnessCounter(uint32_t funcIndex);
+  void setAllocationMetadataBuilder(
+      const js::AllocationMetadataBuilder* allocationMetadataBuilder) {
+    allocationMetadataBuilder_ = allocationMetadataBuilder;
+  }
+
+  int32_t computeInitialHotnessCounter(uint32_t funcIndex,
+                                       size_t codeSectionSize);
   void resetHotnessCounter(uint32_t funcIndex);
   int32_t readHotnessCounter(uint32_t funcIndex) const;
   void submitCallRefHints(uint32_t funcIndex);
@@ -394,6 +422,7 @@ class alignas(16) Instance {
 
   const Code& code() const { return *code_; }
   inline const CodeMetadata& codeMeta() const;
+  inline const CodeTailMetadata& codeTailMeta() const;
   inline const CodeMetadataForAsmJS* codeMetaForAsmJS() const;
   inline bool isAsmJS() const;
 
@@ -424,8 +453,6 @@ class alignas(16) Instance {
   // Constant expression support
 
   void constantGlobalGet(uint32_t globalIndex, MutableHandleVal result);
-  [[nodiscard]] bool constantRefFunc(uint32_t funcIndex,
-                                     MutableHandleFuncRef result);
   WasmStructObject* constantStructNewDefault(JSContext* cx, uint32_t typeIndex);
   WasmArrayObject* constantArrayNewDefault(JSContext* cx, uint32_t typeIndex,
                                            uint32_t numElements);
@@ -446,7 +473,7 @@ class alignas(16) Instance {
 
   // Called to apply a single ElemSegment at a given offset, assuming
   // that all bounds validation has already been performed.
-  [[nodiscard]] bool initElems(uint32_t tableIndex,
+  [[nodiscard]] bool initElems(JSContext* cx, uint32_t tableIndex,
                                const ModuleElemSegment& seg,
                                uint32_t dstOffset);
 
@@ -476,7 +503,8 @@ class alignas(16) Instance {
   //   (uint32_t index, AnyRef ref) -> bool
   //
   template <typename F>
-  [[nodiscard]] bool iterElemsAnyrefs(const ModuleElemSegment& seg,
+  [[nodiscard]] bool iterElemsAnyrefs(JSContext* cx,
+                                      const ModuleElemSegment& seg,
                                       const F& onAnyRef);
 
   // Debugger support:
@@ -581,37 +609,33 @@ class alignas(16) Instance {
   static int32_t wake_m64(Instance* instance, uint64_t byteOffset,
                           int32_t count, uint32_t memoryIndex);
   static void* refFunc(Instance* instance, uint32_t funcIndex);
-  static void postBarrier(Instance* instance, void** location);
-  static void postBarrierPrecise(Instance* instance, void** location,
-                                 void* prev);
-  static void postBarrierPreciseWithOffset(Instance* instance, void** base,
-                                           uint32_t offset, void* prev);
+  static void postBarrierEdge(Instance* instance, AnyRef* location);
+  static void postBarrierEdgePrecise(Instance* instance, AnyRef* location,
+                                     void* prev);
+  static void postBarrierWholeCell(Instance* instance, gc::Cell* object);
   static void* exceptionNew(Instance* instance, void* exceptionArg);
   static int32_t throwException(Instance* instance, void* exceptionArg);
   template <bool ZeroFields>
-  static void* structNewIL(Instance* instance,
-                           TypeDefInstanceData* typeDefData);
+  static void* structNewIL(Instance* instance, uint32_t typeDefIndex,
+                           gc::AllocSite* allocSite);
   template <bool ZeroFields>
-  static void* structNewOOL(Instance* instance,
-                            TypeDefInstanceData* typeDefData);
+  static void* structNewOOL(Instance* instance, uint32_t typeDefIndex,
+                            gc::AllocSite* allocSite);
   template <bool ZeroFields>
   static void* arrayNew(Instance* instance, uint32_t numElements,
-                        TypeDefInstanceData* typeDefData);
+                        uint32_t typeDefIndex, gc::AllocSite* allocSite);
   static void* arrayNewData(Instance* instance, uint32_t segByteOffset,
-                            uint32_t numElements,
-                            TypeDefInstanceData* typeDefData,
-                            uint32_t segIndex);
+                            uint32_t numElements, uint32_t typeDefIndex,
+                            gc::AllocSite* allocSite, uint32_t segIndex);
   static void* arrayNewElem(Instance* instance, uint32_t srcOffset,
-                            uint32_t numElements,
-                            TypeDefInstanceData* typeDefData,
-                            uint32_t segIndex);
+                            uint32_t numElements, uint32_t typeDefIndex,
+                            gc::AllocSite* allocSite, uint32_t segIndex);
   static int32_t arrayInitData(Instance* instance, void* array, uint32_t index,
                                uint32_t segByteOffset, uint32_t numElements,
                                uint32_t segIndex);
   static int32_t arrayInitElem(Instance* instance, void* array, uint32_t index,
                                uint32_t segOffset, uint32_t numElements,
-                               TypeDefInstanceData* typeDefData,
-                               uint32_t segIndex);
+                               uint32_t typeDefIndex, uint32_t segIndex);
   static int32_t arrayCopy(Instance* instance, void* dstArray,
                            uint32_t dstIndex, void* srcArray, uint32_t srcIndex,
                            uint32_t numElements, uint32_t elementSize);
@@ -622,7 +646,6 @@ class alignas(16) Instance {
   static int32_t intrI8VecMul(Instance* instance, uint32_t dest, uint32_t src1,
                               uint32_t src2, uint32_t len, uint8_t* memBase);
 
-#ifdef ENABLE_WASM_JS_STRING_BUILTINS
   static int32_t stringTest(Instance* instance, void* stringArg);
   static void* stringCast(Instance* instance, void* stringArg);
   static void* stringFromCharCodeArray(Instance* instance, void* arrayArg,
@@ -644,7 +667,6 @@ class alignas(16) Instance {
                               void* secondStringArg);
   static int32_t stringCompare(Instance* instance, void* firstStringArg,
                                void* secondStringArg);
-#endif  // ENABLE_WASM_JS_STRING_BUILTINS
 };
 
 bool ResultsToJSValue(JSContext* cx, ResultType type, void* registerResultLoc,
@@ -655,6 +677,10 @@ bool ResultsToJSValue(JSContext* cx, ResultType type, void* registerResultLoc,
 // Report an error to `cx` and mark it as a 'trap' so that it cannot be caught
 // by wasm exception handlers.
 void ReportTrapError(JSContext* cx, unsigned errorNumber);
+
+// Mark an already reported error as a 'trap' so that it cannot be caught by
+// wasm exception handlers.
+void MarkPendingExceptionAsTrap(JSContext* cx);
 
 // Instance is not a GC thing itself but contains GC thing pointers. Ensure they
 // are traced appropriately.

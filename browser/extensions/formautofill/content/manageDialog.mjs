@@ -378,22 +378,38 @@ export class ManageCreditCards extends ManageRecords {
         "autofill-edit-payment-method-os-prompt-windows",
         "autofill-edit-payment-method-os-prompt-other"
       );
-
-      const verified = await lazy.FormAutofillUtils.verifyUserOSAuth(
-        FormAutofill.AUTOFILL_CREDITCARDS_REAUTH_PREF,
-        promptMessage
-      );
+      let verified;
+      let result;
+      try {
+        verified = await lazy.FormAutofillUtils.verifyUserOSAuth(
+          FormAutofill.AUTOFILL_CREDITCARDS_OS_AUTH_LOCKED_PREF,
+          promptMessage
+        );
+        result = verified ? "success" : "fail_user_canceled";
+      } catch (ex) {
+        result = "fail_error";
+        throw ex;
+      } finally {
+        Glean.formautofill.promptShownOsReauth.record({
+          trigger: "edit",
+          result,
+        });
+      }
       if (!verified) {
         return;
       }
     }
+
     let decryptedCCNumObj = {};
+    let errorResult = 0;
     if (creditCard && creditCard["cc-number-encrypted"]) {
       try {
         decryptedCCNumObj["cc-number"] = await lazy.OSKeyStore.decrypt(
-          creditCard["cc-number-encrypted"]
+          creditCard["cc-number-encrypted"],
+          "formautofill_cc"
         );
       } catch (ex) {
+        errorResult = ex.result;
         if (ex.result == Cr.NS_ERROR_ABORT) {
           // User shouldn't be ask to reauth here, but it could happen.
           // Return here and skip opening the dialog.
@@ -404,6 +420,12 @@ export class ManageCreditCards extends ManageRecords {
         // unencrypted credit card number.
         decryptedCCNumObj["cc-number"] = "";
         console.error(ex);
+      } finally {
+        Glean.creditcard.osKeystoreDecrypt.record({
+          isDecryptSuccess: errorResult === 0,
+          errorResult,
+          trigger: "edit",
+        });
       }
     }
     let decryptedCreditCard = Object.assign({}, creditCard, decryptedCCNumObj);

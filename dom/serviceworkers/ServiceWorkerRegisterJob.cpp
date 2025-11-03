@@ -6,9 +6,9 @@
 
 #include "ServiceWorkerRegisterJob.h"
 
-#include "mozilla/dom/WorkerCommon.h"
 #include "ServiceWorkerManager.h"
 #include "mozilla/ProfilerMarkers.h"
+#include "mozilla/dom/WorkerCommon.h"
 
 namespace mozilla::dom {
 
@@ -23,7 +23,7 @@ ServiceWorkerRegisterJob::ServiceWorkerRegisterJob(
 void ServiceWorkerRegisterJob::AsyncExecute() {
   MOZ_ASSERT(NS_IsMainThread());
 
-  AUTO_PROFILER_MARKER_TEXT("SWRJ AsyncExecute", DOM, {}, ""_ns);
+  AUTO_PROFILER_MARKER_UNTYPED("SWRJ AsyncExecute", DOM, {});
 
   RefPtr<ServiceWorkerManager> swm = ServiceWorkerManager::GetInstance();
   if (Canceled() || !swm) {

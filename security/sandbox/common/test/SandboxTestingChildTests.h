@@ -6,7 +6,6 @@
 
 #include "SandboxTestingChild.h"
 
-#include "mozilla/StaticPrefs_security.h"
 #include "mozilla/ipc/UtilityProcessSandboxing.h"
 #include "nsXULAppAPI.h"
 
@@ -14,7 +13,10 @@
 #  include <fcntl.h>
 #  include <netdb.h>
 #  ifdef XP_LINUX
+#    include <arpa/inet.h>
+#    include <linux/memfd.h>
 #    include <linux/mempolicy.h>
+#    include <linux/mman.h>
 #    include <sched.h>
 #    include <sys/ioctl.h>
 #    include <sys/mman.h>
@@ -74,6 +76,12 @@ namespace ApplicationServices {
 #  ifndef MREMAP_DONTUNMAP
 #    define MREMAP_DONTUNMAP 4
 #  endif
+// Added in 4.14.
+#  ifndef MFD_HUGETLB
+#    define MFD_HUGETLB 4U
+#    define MFD_HUGE_2MB (21U << 26)
+#  endif
+// (MAP_HUGE_* is from 3.8.  MAP_HUGETLB is 2.6.32.)
 #endif
 
 constexpr bool kIsDebug =
@@ -413,14 +421,14 @@ void RunTestsContent(SandboxTestingChild* child) {
   });
 
   // An abstract socket that does starts with /, so we do want it to work.
-  // Checking ECONNREFUSED because this is what the broker should get
-  // when trying to establish the connect call for us if it's allowed;
-  // otherwise we get EACCES, meaning that it was passed to the broker
-  // (unlike the previous test) but rejected.
-  const int errorForX =
-      StaticPrefs::security_sandbox_content_headless_AtStartup() ? EACCES
-                                                                 : ECONNREFUSED;
-  child->ErrnoValueTest("connect_abstract_permit"_ns, errorForX, [&] {
+  //
+  // Normally, this will be passed to the broker (unlike the previous
+  // test) and rejected, failing with EACCES.
+  //
+  // With content sandbox level <5, the expected error is ECONNREFUSED
+  // (the broker tries to connect but it fails at the OS level);
+  // however, these tests don't handle non-default pref settings.
+  child->ErrnoValueTest("connect_abstract_permit"_ns, EACCES, [&] {
     int sockfd;
     struct sockaddr_un addr;
     // we re-use actual X path, because this is what is allowed within
@@ -494,7 +502,7 @@ void RunTestsContent(SandboxTestingChild* child) {
 
 #    ifdef MOZ_X11
   // Check that X11 access is blocked (bug 1129492).
-  // This will fail if security.sandbox.content.headless is turned off.
+  // This will fail if security.sandbox.content.level is less than 5.
   if (PR_GetEnv("DISPLAY")) {
     Display* disp = XOpenDisplay(nullptr);
 
@@ -555,6 +563,35 @@ void RunTestsContent(SandboxTestingChild* child) {
 
     munmap(mapping, kMapSize);
   }
+
+  child->ErrnoValueTest("ioctl_dma_buf"_ns, ENOSYS, [] {
+    // Attempt an arbitrary non-tty ioctl, on the wrong type of fd; if
+    // allowed it would fail with ENOTTY (see the RDD tests) but in
+    // this sandbox it should be blocked (ENOSYS).
+    return ioctl(0, _IOW('b', 0, uint64_t), nullptr);
+  });
+
+  child->ErrnoValueTest("send_with_flag"_ns, ENOSYS, [] {
+    char c = 0;
+    return send(0, &c, 1, MSG_CONFIRM);
+  });
+
+  child->ErrnoValueTest("mmap_huge"_ns, ENOSYS, [] {
+    void* ptr =
+        mmap(nullptr, 1 << 21, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
+    return ptr == MAP_FAILED ? -1 : 0;
+  });
+
+  child->ErrnoValueTest("memfd_huge"_ns, ENOSYS, [] {
+    int fd = syscall(__NR_memfd_create, "hugemem",
+                     MFD_CLOEXEC | MFD_HUGETLB | MFD_HUGE_2MB);
+    if (fd >= 0) {
+      close(fd);
+    }
+    // Returning a closed fd is fine; it's just going to be tested for >= 0.
+    return fd;
+  });
 
 #  endif  // XP_LINUX
 
@@ -714,6 +751,18 @@ void RunTestsSocket(SandboxTestingChild* child) {
                "recvmmsg should return -1 with EAGAIN given that no datagrams "
                "are available");
     return 0;
+  });
+
+  child->ErrnoValueTest("send_with_flag"_ns, ENOSYS, [] {
+    char c = 0;
+    return send(0, &c, 1, MSG_OOB);
+  });
+
+  child->ErrnoValueTest("ioctl_dma_buf"_ns, ENOSYS, [] {
+    // Attempt an arbitrary non-tty ioctl, on the wrong type of fd; if
+    // allowed it would fail with ENOTTY (see the RDD tests) but in
+    // this sandbox it should be blocked (ENOSYS).
+    return ioctl(0, _IOW('b', 0, uint64_t), nullptr);
   });
 #  endif  // XP_LINUX
 #elif XP_MACOSX
@@ -971,7 +1020,7 @@ void RunTestsGenericUtility(SandboxTestingChild* child) {
 #endif             // XP_MACOSX
 }
 
-void RunTestsUtilityAudioDecoder(SandboxTestingChild* child,
+void RunTestsUtilityMediaService(SandboxTestingChild* child,
                                  ipc::SandboxingKind aSandbox) {
   MOZ_ASSERT(child, "No SandboxTestingChild*?");
 

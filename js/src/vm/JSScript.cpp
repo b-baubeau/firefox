@@ -713,7 +713,8 @@ static const JSClassOps ScriptSourceObjectClassOps = {
 
 const JSClass ScriptSourceObject::class_ = {
     "ScriptSource",
-    JSCLASS_HAS_RESERVED_SLOTS(RESERVED_SLOTS) | JSCLASS_FOREGROUND_FINALIZE,
+    JSCLASS_HAS_RESERVED_SLOTS(RESERVED_SLOTS) | JSCLASS_FOREGROUND_FINALIZE |
+        JSCLASS_SLOT0_IS_NSISUPPORTS,
     &ScriptSourceObjectClassOps,
 };
 
@@ -791,8 +792,7 @@ bool ScriptSourceObject::initFromOptions(
     return false;
   }
 
-  RootedValue introductionScript(cx);
-  source->setReservedSlot(INTRODUCTION_SCRIPT_SLOT, introductionScript);
+  source->setReservedSlot(INTRODUCTION_SCRIPT_SLOT, UndefinedValue());
 
   return true;
 }
@@ -2193,6 +2193,8 @@ void JSScript::relazify(JSRuntime* rt) {
   // interpreter trampoline which supports lazy scripts.
   MOZ_ASSERT_IF(jit::HasJitBackend(), isUsingInterpreterTrampoline(rt));
 
+  realm()->removeFromCompileQueue(this);
+
   // Without bytecode, the script counts are invalid so destroy them if they
   // still exist.
   destroyScriptCounts();
@@ -3065,7 +3067,7 @@ Scope* JSScript::innermostScope(const jsbytecode* pc) const {
 }
 
 void js::SetFrameArgumentsObject(JSContext* cx, AbstractFramePtr frame,
-                                 HandleScript script, JSObject* argsobj) {
+                                 JSObject* argsobj) {
   /*
    * If the arguments object was optimized out by scalar replacement,
    * we must recreate it when we bail out. Because 'arguments' may have
@@ -3073,7 +3075,9 @@ void js::SetFrameArgumentsObject(JSContext* cx, AbstractFramePtr frame,
    * contains a value.
    */
 
-  Rooted<BindingIter> bi(cx, BindingIter(script));
+  JSScript* script = frame.script();
+
+  BindingIter bi(script);
   while (bi && bi.name() != cx->names().arguments) {
     bi++;
   }

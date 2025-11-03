@@ -8,17 +8,15 @@
 
 /* eslint no-shadow: error, mozilla/no-aArgs: error */
 
-const lazy = {};
+import { XPCOMUtils } from "resource://gre/modules/XPCOMUtils.sys.mjs";
 
-ChromeUtils.defineESModuleGetters(lazy, {
-  SearchUtils: "resource://gre/modules/SearchUtils.sys.mjs",
-});
-
-ChromeUtils.defineLazyGetter(lazy, "logConsole", () => {
-  return console.createInstance({
-    prefix: "OpenSearchLoader",
-    maxLogLevel: lazy.SearchUtils.loggingEnabled ? "Debug" : "Warn",
-  });
+const lazy = XPCOMUtils.declareLazy({
+  SearchUtils: "moz-src:///toolkit/components/search/SearchUtils.sys.mjs",
+  logConsole: () =>
+    console.createInstance({
+      prefix: "OpenSearchLoader",
+      maxLogLevel: lazy.SearchUtils.loggingEnabled ? "Debug" : "Warn",
+    }),
 });
 
 // The namespaces from the specification at
@@ -48,17 +46,15 @@ const MOZSEARCH_LOCALNAME = "SearchPlugin";
  * @typedef {object} OpenSearchProperties
  * @property {string} name
  *   The display name of the engine.
- * @property {nsIURI} installURL
+ * @property {nsIURI} [installURL]
  *   The URL that the engine was initially loaded from.
- * @property {string} [description]
- *   The description of the engine.
  * @property {string} [queryCharset]
  *   The character set to use for encoding query values.
  * @property {string} [searchForm]
  *   Non-standard. The search form URL.
- * @property {string} [UpdateUrl]
+ * @property {string} [updateURL]
  *   Non-standard. The update URL for the engine.
- * @property {number} [UpdateInterval]
+ * @property {number} [updateInterval]
  *   Non-standard. The update interval for the engine.
  * @property {OpenSearchURL[]} urls
  *   An array of URLs associated with the engine.
@@ -88,8 +84,6 @@ const MOZSEARCH_LOCALNAME = "SearchPlugin";
  * @typedef {object} OpenSearchImage
  * @property {string} url
  *   The source URL of the image.
- * @property {boolean} isPreferred
- *   If this image is of the preferred 16x16 size.
  * @property {number} size
  *   The reported width and height of the image.
  */
@@ -101,13 +95,12 @@ const MOZSEARCH_LOCALNAME = "SearchPlugin";
  *   The uri from which to load the OpenSearch engine data.
  * @param {string} [lastModified]
  *   The UTC date when the engine was last updated, if any.
- * @returns {OpenSearchProperties}
+ * @returns {Promise<OpenSearchProperties>}
  *   The properties of the loaded OpenSearch engine.
  */
 export async function loadAndParseOpenSearchEngine(sourceURI, lastModified) {
   if (!sourceURI) {
     throw Components.Exception(
-      sourceURI,
       "Must have URI when calling _install!",
       Cr.NS_ERROR_UNEXPECTED
     );
@@ -229,20 +222,16 @@ function parseXML(xmlData) {
  *
  * @param {Element} xmlDocument
  *   The document to examine.
- * @returns {OpenSearchProperties}
- *   The properties of the OpenSearch engine.
  */
 function processXMLDocument(xmlDocument) {
-  let result = { urls: [], images: [] };
+  /** @type {OpenSearchProperties} */
+  let result = { name: "", urls: [], images: [] };
 
   for (let i = 0; i < xmlDocument.children.length; ++i) {
     var child = xmlDocument.children[i];
     switch (child.localName) {
       case "ShortName":
         result.name = child.textContent;
-        break;
-      case "Description":
-        result.description = child.textContent;
         break;
       case "Url":
         try {
@@ -373,7 +362,7 @@ function parseImage(element) {
 /**
  * Confirms if the document has the expected namespace.
  *
- * @param {DOMElement} element
+ * @param {Element} element
  *   The document to check.
  * @returns {boolean}
  *   True if the document matches the namespace.

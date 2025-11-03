@@ -24,6 +24,10 @@ async function addBrowserTabs(numberOfTabs) {
 }
 
 add_setup(async function () {
+  await SpecialPowers.pushPrefEnv({
+    set: [["test.wait300msAfterTabSwitch", true]],
+  });
+
   // This is helpful to avoid some weird race conditions in the test, specifically
   // the assertion that !this.blankTab in AsyncTabSwitcher when adding a new tab.
   await promiseTabLoadEvent(
@@ -164,6 +168,105 @@ add_task(async function test_unload_selected_tab() {
   await BrowserTestUtils.removeTab(tab1);
 });
 
+add_task(async function test_unload_selected_tab_switches_to_loaded_tab() {
+  await SpecialPowers.pushPrefEnv({
+    set: [["browser.tabs.unloadTabInContextMenu", true]],
+  });
+
+  let [tab1, tab2, tab3] = await addBrowserTabs(3);
+
+  let menuItemUnload = document.getElementById("context_unloadTab");
+
+  await BrowserTestUtils.switchTab(gBrowser, tab1);
+  updateTabContextMenu(tab2);
+  ok(!menuItemUnload.hidden, "Unload Tab is visible");
+  {
+    let menu = await openTabMenuFor(tab2);
+    let menuHiddenPromise = BrowserTestUtils.waitForPopupEvent(menu, "hidden");
+    menu.activateItem(menuItemUnload);
+    await menuHiddenPromise;
+  }
+  await TestUtils.waitForCondition(
+    () => !tab2.linkedPanel,
+    "Wait for Tab2 to be unloaded"
+  );
+
+  updateTabContextMenu(tab1);
+  ok(!menuItemUnload.hidden, "Unload Tab is visible");
+  {
+    let menu = await openTabMenuFor(tab1);
+    let menuHiddenPromise = BrowserTestUtils.waitForPopupEvent(menu, "hidden");
+    menu.activateItem(menuItemUnload);
+    await menuHiddenPromise;
+  }
+  await TestUtils.waitForCondition(
+    () => !tab1.linkedPanel,
+    "Wait for Tab1 to be unloaded"
+  );
+
+  is(gBrowser.selectedTab, tab3, "Should select another loaded tab");
+
+  await BrowserTestUtils.removeTab(tab3);
+  await BrowserTestUtils.removeTab(tab2);
+  await BrowserTestUtils.removeTab(tab1);
+});
+
+add_task(
+  async function test_unload_selected_tab_with_no_others_loaded_switches_to_firefoxview() {
+    await SpecialPowers.pushPrefEnv({
+      set: [["browser.tabs.unloadTabInContextMenu", true]],
+    });
+
+    let originalTab = gBrowser.selectedTab;
+    let [tab1] = await addBrowserTabs(1);
+
+    let menuItemUnload = document.getElementById("context_unloadTab");
+
+    await BrowserTestUtils.switchTab(gBrowser, tab1);
+    updateTabContextMenu(originalTab);
+    ok(!menuItemUnload.hidden, "Unload Tab is visible");
+    {
+      let menu = await openTabMenuFor(originalTab);
+      let menuHiddenPromise = BrowserTestUtils.waitForPopupEvent(
+        menu,
+        "hidden"
+      );
+      menu.activateItem(menuItemUnload);
+      await menuHiddenPromise;
+    }
+    await TestUtils.waitForCondition(
+      () => !originalTab.linkedPanel,
+      "Wait for original tab to be unloaded"
+    );
+
+    updateTabContextMenu(tab1);
+    ok(!menuItemUnload.hidden, "Unload Tab is visible");
+    {
+      let menu = await openTabMenuFor(tab1);
+      let menuHiddenPromise = BrowserTestUtils.waitForPopupEvent(
+        menu,
+        "hidden"
+      );
+      menu.activateItem(menuItemUnload);
+      await menuHiddenPromise;
+    }
+    await TestUtils.waitForCondition(
+      () => !tab1.linkedPanel,
+      "Wait for Tab1 to be unloaded"
+    );
+
+    is(
+      gBrowser.selectedTab,
+      FirefoxViewHandler.tab,
+      "Should select Firefox View"
+    );
+
+    await BrowserTestUtils.removeTab(tab1);
+    // Switch back to the original tab so as not to mess up subsequent tests
+    await BrowserTestUtils.switchTab(gBrowser, originalTab);
+  }
+);
+
 add_task(async function test_unload_all_tabs() {
   await SpecialPowers.pushPrefEnv({
     set: [["browser.tabs.unloadTabInContextMenu", true]],
@@ -203,6 +306,66 @@ add_task(async function test_unload_all_tabs() {
     FirefoxViewHandler.tab,
     "Should select Firefox View tab"
   );
+
+  await BrowserTestUtils.removeTab(tab3);
+  await BrowserTestUtils.removeTab(tab2);
+  await BrowserTestUtils.removeTab(tab1);
+});
+
+add_task(async function test_unload_all_tabs_no_firefox_view() {
+  await SpecialPowers.pushPrefEnv({
+    set: [["browser.tabs.unloadTabInContextMenu", true]],
+  });
+
+  // Remove Firefox View tab and button from toolbar
+  gBrowser.removeTab(FirefoxViewHandler.tab);
+  const firefoxViewPlacement = CustomizableUI.getPlacementOfWidget(
+    "firefox-view-button"
+  );
+  CustomizableUI.removeWidgetFromArea("firefox-view-button");
+
+  let originalTab = gBrowser.selectedTab;
+  let [tab1, tab2, tab3] = await addBrowserTabs(3);
+
+  let menuItemUnload = document.getElementById("context_unloadTab");
+
+  await triggerClickOn(tab1, { ctrlKey: true });
+  await triggerClickOn(tab2, { ctrlKey: true });
+  await triggerClickOn(tab3, { ctrlKey: true });
+  updateTabContextMenu(originalTab);
+  ok(!menuItemUnload.hidden, "Unload Tab is visible");
+  is(
+    JSON.parse(menuItemUnload.getAttribute("data-l10n-args")).tabCount,
+    4,
+    "showing 4 tabs on menu item"
+  );
+  {
+    let menu = await openTabMenuFor(originalTab);
+    let menuHiddenPromise = BrowserTestUtils.waitForPopupEvent(menu, "hidden");
+    menu.activateItem(menuItemUnload);
+    await menuHiddenPromise;
+  }
+  await TestUtils.waitForCondition(
+    () =>
+      !originalTab.linkedPanel &&
+      !tab1.linkedPanel &&
+      !tab2.linkedPanel &&
+      !tab3.linkedPanel,
+    "Wait for all tabs to be unloaded"
+  );
+  ok(
+    !FirefoxViewHandler.tab,
+    "Should not open Firefox View (since the button is hidden)"
+  );
+
+  await BrowserTestUtils.removeTab(gBrowser.selectedTab);
+  // restore Firefox View since other tests expect it
+  CustomizableUI.addWidgetToArea(
+    "firefox-view-button",
+    firefoxViewPlacement.area,
+    firefoxViewPlacement.position
+  );
+  FirefoxViewHandler.openTab();
 
   await BrowserTestUtils.removeTab(tab3);
   await BrowserTestUtils.removeTab(tab2);

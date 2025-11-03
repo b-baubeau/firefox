@@ -216,7 +216,7 @@ add_task(async function test_config_updated_engine_changes() {
 
   Assert.deepEqual(
     enginesAdded,
-    ["engineOrderedInFR", "onlyInFRRegion", "engineSameNameOther"],
+    ["engineOrderedInFR", "engineSameNameOther", "onlyInFRRegion"],
     "Should have added the correct engines"
   );
 
@@ -228,7 +228,7 @@ add_task(async function test_config_updated_engine_changes() {
 
   Assert.deepEqual(
     enginesRemoved,
-    ["notInFRRegion1", "notInFRRegion2", "engineSameName"],
+    ["engineSameName", "notInFRRegion1", "notInFRRegion2"],
     "Should have removed the expected engines"
   );
 

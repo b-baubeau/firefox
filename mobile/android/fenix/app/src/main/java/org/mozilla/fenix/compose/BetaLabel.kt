@@ -10,14 +10,15 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.Card
-import androidx.compose.material.Text
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
-import mozilla.components.compose.base.annotation.LightDarkPreview
 import mozilla.components.ui.colors.PhotonColors
 import org.mozilla.fenix.R
 import org.mozilla.fenix.theme.FirefoxTheme
@@ -43,9 +44,8 @@ fun BetaLabel(modifier: Modifier = Modifier) {
     Card(
         modifier = modifier,
         shape = RoundedCornerShape(8.dp),
-        backgroundColor = Color.Transparent,
+        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
         border = BorderStroke(width = 2.dp, color = borderColor),
-        elevation = 0.dp,
     ) {
         Text(
             text = stringResource(R.string.beta_feature),
@@ -56,7 +56,7 @@ fun BetaLabel(modifier: Modifier = Modifier) {
     }
 }
 
-@LightDarkPreview
+@PreviewLightDark
 @Composable
 private fun HeaderPreview() {
     FirefoxTheme {

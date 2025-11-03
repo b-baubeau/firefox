@@ -10,34 +10,31 @@
 
 #include <tuple>
 
+#include "Units.h"
 #include "gfx2DGlue.h"
+#include "gfxContext.h"
+#include "gfxGradientCache.h"
+#include "gfxUtils.h"
 #include "mozilla/ArrayUtils.h"
 #include "mozilla/ComputedStyle.h"
 #include "mozilla/DebugOnly.h"
-#include "mozilla/gfx/2D.h"
-#include "mozilla/gfx/Helpers.h"
 #include "mozilla/MathAlgorithms.h"
 #include "mozilla/ProfilerLabels.h"
-
-#include "nsLayoutUtils.h"
-#include "nsStyleConsts.h"
-#include "nsPresContext.h"
-#include "nsPoint.h"
-#include "nsRect.h"
-#include "nsCSSColorUtils.h"
-#include "gfxContext.h"
-#include "nsStyleStructInlines.h"
-#include "nsCSSProps.h"
-#include "gfxUtils.h"
-#include "gfxGradientCache.h"
-
+#include "mozilla/StaticPrefs_layout.h"
+#include "mozilla/gfx/2D.h"
+#include "mozilla/gfx/Helpers.h"
 #include "mozilla/layers/StackingContextHelper.h"
 #include "mozilla/layers/WebRenderLayerManager.h"
-#include "mozilla/webrender/WebRenderTypes.h"
 #include "mozilla/webrender/WebRenderAPI.h"
-#include "Units.h"
-
-#include "mozilla/StaticPrefs_layout.h"
+#include "mozilla/webrender/WebRenderTypes.h"
+#include "nsCSSColorUtils.h"
+#include "nsCSSProps.h"
+#include "nsLayoutUtils.h"
+#include "nsPoint.h"
+#include "nsPresContext.h"
+#include "nsRect.h"
+#include "nsStyleConsts.h"
+#include "nsStyleStructInlines.h"
 
 using namespace mozilla;
 using namespace mozilla::gfx;
@@ -366,6 +363,11 @@ static void ResolveMidpoints(nsTArray<ColorStop>& stops) {
       continue;
     }
 
+    // Calculate the intermediate color stops per the formula of the CSS
+    // images spec. http://dev.w3.org/csswg/css-images/#color-stop-syntax
+    // 9 points were chosen since it is the minimum number of stops that always
+    // give the smoothest appearace regardless of midpoint position and
+    // difference in luminance of the end points.
     float midpoint = (offset - offset1) / (offset2 - offset1);
     ColorStop newStops[9];
     if (midpoint > .5f) {
@@ -383,34 +385,13 @@ static void ResolveMidpoints(nsTArray<ColorStop>& stops) {
         newStops[y + 2].mPosition = offset + (offset2 - offset) * y / 13;
       }
     }
-    // calculate colors
 
+    // calculate colors
     for (auto& newStop : newStops) {
-      // Calculate the intermediate color stops per the formula of the CSS
-      // images spec. http://dev.w3.org/csswg/css-images/#color-stop-syntax 9
-      // points were chosen since it is the minimum number of stops that always
-      // give the smoothest appearace regardless of midpoint position and
-      // difference in luminance of the end points.
       const float relativeOffset =
           (newStop.mPosition - offset1) / (offset2 - offset1);
       const float multiplier = powf(relativeOffset, logf(.5f) / logf(midpoint));
-
-      auto srgb1 = color1.ToColorSpace(StyleColorSpace::Srgb);
-      auto srgb2 = color2.ToColorSpace(StyleColorSpace::Srgb);
-
-      const float red =
-          srgb1.components._0 +
-          multiplier * (srgb2.components._0 - srgb1.components._0);
-      const float green =
-          srgb1.components._1 +
-          multiplier * (srgb2.components._1 - srgb1.components._1);
-      const float blue =
-          srgb1.components._2 +
-          multiplier * (srgb2.components._2 - srgb1.components._2);
-      const float alpha =
-          srgb1.alpha + multiplier * (srgb2.alpha - srgb1.alpha);
-
-      newStop.mColor = StyleAbsoluteColor::SrgbLegacy(red, green, blue, alpha);
+      newStop.mColor = Interpolate(color1, color2, multiplier);
     }
 
     stops.ReplaceElementsAt(x, 1, newStops, 9);
@@ -608,8 +589,8 @@ static nsTArray<ColorStop> ComputeColorStopsForItems(
     ComputedStyle* aComputedStyle,
     Span<const StyleGenericGradientItem<StyleColor, T>> aItems,
     CSSCoord aLineLength) {
-  MOZ_ASSERT(aItems.Length() >= 2,
-             "The parser should reject gradients with less than two stops");
+  MOZ_ASSERT(!aItems.IsEmpty(),
+             "The parser should reject gradients with no stops");
 
   nsTArray<ColorStop> stops(aItems.Length());
 

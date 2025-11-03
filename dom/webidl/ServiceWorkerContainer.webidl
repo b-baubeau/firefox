@@ -18,8 +18,8 @@ interface ServiceWorkerContainer : EventTarget {
   [Throws]
   readonly attribute Promise<ServiceWorkerRegistration> ready;
 
-  [NewObject, NeedsCallerType]
-  Promise<ServiceWorkerRegistration> register(USVString scriptURL,
+  [NewObject, NeedsSubjectPrincipal=NonSystem, Throws]
+  Promise<ServiceWorkerRegistration> register((TrustedScriptURL or USVString) scriptURL,
                                               optional RegistrationOptions options = {});
 
   [NewObject]

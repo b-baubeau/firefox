@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 from collections import defaultdict
 
+import buildconfig
 import mozfile
 import mozpack.path as mozpath
 import requests
@@ -25,7 +26,7 @@ from mozbuild.vendor.rewrite_mozbuild import (
     remove_file_from_moz_build_file,
 )
 
-DEFAULT_EXCLUDE_FILES = [".git*", ".git*/**"]
+DEFAULT_EXCLUDE_FILES = [".git*", ".git*/**", "**/.cvsignore"]
 DEFAULT_KEEP_FILES = ["**/moz.build", "**/moz.yaml"]
 DEFAULT_INCLUDE_FILES = []
 
@@ -115,12 +116,14 @@ class VendorManifest(MozbuildObject):
         force,
         add_to_exports,
         patch_mode,
+        new_files_only,
     ):
         self.manifest = manifest
         self.yaml_file = yaml_file
         self._extract_directory = throwe
         self.logInfo = functools.partial(self.log, logging.INFO, "vendor")
         self.patch_mode = patch_mode
+        self.new_files_only = new_files_only
         if "vendor-directory" not in self.manifest["vendoring"]:
             self.manifest["vendoring"]["vendor-directory"] = os.path.dirname(
                 self.yaml_file
@@ -157,7 +160,11 @@ class VendorManifest(MozbuildObject):
         )
 
         # ==========================================================
-        if not force and self.manifest["origin"]["revision"] == new_revision:
+        if (
+            not force
+            and not new_files_only
+            and self.manifest["origin"]["revision"] == new_revision
+        ):
             # We're up to date, don't do anything
             self.logInfo({}, "Latest upstream matches in-tree.")
             return
@@ -165,6 +172,15 @@ class VendorManifest(MozbuildObject):
             # Only print the new revision to stdout
             print("%s %s" % (new_revision, timestamp))
             return
+
+        # ==========================================================
+        if new_files_only:
+            # Some steps don't make sense for new_files_only.
+            self.manifest["vendoring"].setdefault("skip-vendoring-steps", [])
+            self.manifest["vendoring"]["skip-vendoring-steps"] += [
+                "spurious-check",
+                "update-moz-yaml",
+            ]
 
         # ==========================================================
         if flavor == "regular":
@@ -212,13 +228,23 @@ class VendorManifest(MozbuildObject):
         # files and see if they changed...
 
         def download_file_revision(upstream_path, revision, destination):
+            if self.new_files_only and os.path.isfile(destination):
+                return
+
             url = self.source_host.upstream_path_to_file(revision, upstream_path)
             self.logInfo(
                 {"local_file": destination, "url": url},
                 "Downloading {local_file} from {url}...",
             )
 
-            self.source_host.download_single_file(url, destination)
+            if not self.source_host.download_single_file(url, destination):
+                self.log(
+                    logging.WARNING,
+                    "vendor",
+                    {"local_file": destination},
+                    "Remote file not found, {local_file} removed if it "
+                    "existed, please remove from moz.yaml",
+                )
 
         # Only one of these loops will have content, so just do them both
         for f in self.manifest["vendoring"].get("individual-files", []):
@@ -254,7 +280,7 @@ class VendorManifest(MozbuildObject):
                 os.path.dirname(self.yaml_file),
                 self.manifest["vendoring"]["vendor-directory"],
             )
-        elif "patches" in self.manifest["vendoring"]:
+        elif "patches" in self.manifest["vendoring"] and not self.new_files_only:
             # Remind the user
             self.log(
                 logging.CRITICAL,
@@ -372,6 +398,8 @@ class VendorManifest(MozbuildObject):
             path = path.replace(
                 "{vendor_dir}", self.manifest["vendoring"]["vendor-directory"]
             )
+        elif "{topsrcdir}" in path:
+            path = path.replace("{topsrcdir}", buildconfig.topsrcdir)
         else:
             path = mozpath.join(self.manifest["vendoring"]["vendor-directory"], path)
         return os.path.abspath(path)
@@ -687,6 +715,12 @@ class VendorManifest(MozbuildObject):
                     contents = f.read()
                 with open(dst, "w") as f:
                     f.write(contents)
+            elif update["action"] == "vcs-add-remove-files":
+                directory = self.get_full_path(update["path"])
+
+                self.logInfo({"d": directory}, "action: vcs-add-remove-files dir: {d}")
+
+                self.repository.add_remove_files(directory)
             elif update["action"] == "move-file":
                 src = self.get_full_path(update["from"])
                 dst = self.get_full_path(update["to"])
@@ -762,6 +796,7 @@ class VendorManifest(MozbuildObject):
                             "{vendor_dir}",
                             "{yaml_dir}",
                             "{tmpextractdir}",
+                            "{topsrcdir}",
                         ]
                     ):
                         args.append(self.get_full_path(a, support_cwd=True))
@@ -872,21 +907,45 @@ class VendorManifest(MozbuildObject):
         self.logInfo({}, "Importing local patches...")
         try:
             for patch in self.convert_patterns_to_paths(yaml_dir, patches):
-                script = [
-                    "patch",
-                    "-p1",
-                    "-r",
-                    "/dev/stdout",
-                    "--directory",
-                    vendor_dir,
-                    "--input",
-                    os.path.abspath(patch),
-                    "--no-backup-if-mismatch",
-                ]
-                self.run_process(
-                    args=script,
-                    log_name=script,
-                )
+                # Create temporary reject file
+                with tempfile.NamedTemporaryFile(
+                    mode="w+", suffix=".rej", delete=False
+                ) as reject_file:
+                    reject_path = reject_file.name
+
+                try:
+                    script = [
+                        "patch",
+                        "-r",
+                        reject_path,
+                        "-p1",
+                        "--directory",
+                        vendor_dir,
+                        "--input",
+                        os.path.abspath(patch),
+                        "--no-backup-if-mismatch",
+                    ]
+                    self.run_process(
+                        args=script,
+                        log_name=script,
+                    )
+                except Exception as e:
+                    # Check if reject file has content (patch failed)
+                    if os.path.exists(reject_path) and os.path.getsize(reject_path) > 0:
+                        with open(reject_path) as f:
+                            reject_content = f.read()
+                        self.log(
+                            logging.ERROR,
+                            "vendor",
+                            {},
+                            f"Patch rejection details:\n{reject_content}",
+                        )
+                    raise e
+                finally:
+                    # Clean up temporary reject file
+                    if os.path.exists(reject_path):
+                        os.unlink(reject_path)
+
         except Exception as e:
             msgs = [f"Could not apply {patch}, possible reasons:"]
             msgs.append(" - You ran --patch-mode=only before running --patch-mode=none")

@@ -17,10 +17,6 @@ const PROXY_TYPES_MAP_REVERSE = new Map([
   [proxyService.PROXYCONFIG_SYSTEM, "SYSTEM"],
 ]);
 
-document
-  .getElementById("ConnectionsDialog")
-  .addEventListener("dialoghelp", window.top.openPrefsHelp);
-
 Preferences.addAll([
   // Add network.proxy.autoconfig_url before network.proxy.type so they're
   // both initialized when network.proxy.type initialization triggers a call to
@@ -58,6 +54,10 @@ window.addEventListener(
     );
 
     document
+      .getElementById("key_close")
+      .addEventListener("command", event => Preferences.close(event));
+
+    document
       .getElementById("disableProxyExtension")
       .addEventListener(
         "command",
@@ -65,6 +65,14 @@ window.addEventListener(
           gConnectionsDialog
         )
       );
+    document
+      .getElementById("networkProxyAutoconfigURL")
+      .addEventListener("input", () => gConnectionsDialog.updateReloadButton());
+    document
+      .getElementById("autoReload")
+      .addEventListener("command", () => gConnectionsDialog.reloadPAC());
+
+    gConnectionsDialog.checkForSystemProxy();
     gConnectionsDialog.updateProxySettingsUI();
     initializeProxyUI(gConnectionsDialog);
     gConnectionsDialog.registerSyncPrefListeners();

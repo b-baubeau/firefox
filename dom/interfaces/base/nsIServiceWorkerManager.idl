@@ -12,6 +12,7 @@ interface mozIDOMWindowProxy;
 interface nsIArray;
 interface nsIInterceptedChannel;
 interface nsIPrincipal;
+interface nsIPushSubscription;
 interface nsIRunnable;
 interface nsIURI;
 %{C++
@@ -19,12 +20,14 @@ namespace mozilla {
 namespace dom {
 class ClientInfo;
 class ServiceWorkerDescriptor;
+class IPCNotification;
 } // namespace dom
 } // namespace mozilla
 %}
 
 [ref] native const_ClientInfoRef(const mozilla::dom::ClientInfo);
 [ref] native const_ServiceWorkerDescriptorRef(const mozilla::dom::ServiceWorkerDescriptor);
+[ref] native const_IPCNotificationRef(const mozilla::dom::IPCNotification);
 
 [scriptable, uuid(52ee2c9d-ee87-4caf-9588-23ae77ff8798)]
 interface nsIServiceWorkerUnregisterCallback : nsISupports
@@ -77,7 +80,7 @@ interface nsIServiceWorkerInfo : nsISupports
   // milliseconds since the (parent) process was created or 0 if there is no
   // current deadline.  This is primarily intended to allow tests to compare
   // consistent values, not be useful in general.  But note that
-  // `Components.utils.now()` operates in the same units (milliseconds since
+  // `ChromeUtils.now()` operates in the same units (milliseconds since
   // current process startup), and so can be used to hackily translate to wall
   // clock time.
   readonly attribute double lifetimeDeadline;
@@ -294,33 +297,23 @@ interface nsIServiceWorkerManager : nsISupports
                            in nsIServiceWorkerUnregisterCallback aCallback,
                            in AString aScope);
 
+  [noscript]
   void sendNotificationClickEvent(in ACString aOriginSuffix,
                                   in AString scope,
-                                  in AString aID,
-                                  in AString aTitle,
-                                  in AString aDir,
-                                  in AString aLang,
-                                  in AString aBody,
-                                  in AString aTag,
-                                  in AString aIcon,
-                                  in AString aData);
+                                  in const_IPCNotificationRef aNotification,
+                                  in AString aAction);
 
+  [noscript]
   void sendNotificationCloseEvent(in ACString aOriginSuffix,
                                   in AString scope,
-                                  in AString aID,
-                                  in AString aTitle,
-                                  in AString aDir,
-                                  in AString aLang,
-                                  in AString aBody,
-                                  in AString aTag,
-                                  in AString aIcon,
-                                  in AString aData);
+                                  in const_IPCNotificationRef aNotification);
 
   [optional_argc] void sendPushEvent(in ACString aOriginAttributes,
                                      in ACString aScope,
                                      [optional] in Array<uint8_t> aDataBytes);
   void sendPushSubscriptionChangeEvent(in ACString aOriginAttributes,
-                                       in ACString scope);
+                                       in ACString scope,
+                                       [optional] in nsIPushSubscription aOldSubscription);
 
   void addListener(in nsIServiceWorkerManagerListener aListener);
 

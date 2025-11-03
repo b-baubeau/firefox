@@ -7,7 +7,6 @@ package mozilla.components.lib.crash.handler
 import android.content.ComponentName
 import android.content.Intent
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import mozilla.components.lib.crash.CrashReporter
 import mozilla.components.support.test.any
 import mozilla.components.support.test.mock
@@ -26,7 +25,6 @@ import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.robolectric.Robolectric
 
-@ExperimentalCoroutinesApi
 @RunWith(AndroidJUnit4::class)
 class CrashHandlerServiceTest {
     private var service: CrashHandlerService? = null
@@ -47,7 +45,6 @@ class CrashHandlerServiceTest {
                 services = listOf(mock()),
                 nonFatalCrashIntent = mock(),
                 scope = scope,
-                notificationsDelegate = mock(),
             ),
         ).install(testContext)
 
@@ -81,7 +78,7 @@ class CrashHandlerServiceTest {
     fun `CrashHandlerService forwards main process native code crash to crash reporter`() = runTestOnMain {
         doNothing().`when`(reporter)!!.sendCrashReport(any(), any())
 
-        intent.putExtra("processType", "MAIN")
+        intent.putExtra("processVisibility", "MAIN")
         service!!.handleCrashIntent(intent, coroutinesTestRule.scope)
         verify(reporter)!!.onCrash(any(), any())
         verify(reporter)!!.sendCrashReport(any(), any())
@@ -92,7 +89,7 @@ class CrashHandlerServiceTest {
     fun `CrashHandlerService forwards foreground child process native code crash to crash reporter`() = runTestOnMain {
         doNothing().`when`(reporter)!!.sendCrashReport(any(), any())
 
-        intent.putExtra("processType", "FOREGROUND_CHILD")
+        intent.putExtra("processVisibility", "FOREGROUND_CHILD")
         service!!.handleCrashIntent(intent, coroutinesTestRule.scope)
         verify(reporter)!!.onCrash(any(), any())
         verify(reporter)!!.sendNonFatalCrashIntent(any(), any())
@@ -103,7 +100,7 @@ class CrashHandlerServiceTest {
     fun `CrashHandlerService forwards background child process native code crash to crash reporter`() = runTestOnMain {
         doNothing().`when`(reporter)!!.sendCrashReport(any(), any())
 
-        intent.putExtra("processType", "BACKGROUND_CHILD")
+        intent.putExtra("processVisibility", "BACKGROUND_CHILD")
         service!!.handleCrashIntent(intent, coroutinesTestRule.scope)
         verify(reporter)!!.onCrash(any(), any())
         verify(reporter)!!.sendCrashReport(any(), any())

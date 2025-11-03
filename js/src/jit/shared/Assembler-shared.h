@@ -27,16 +27,15 @@
 #include "wasm/WasmConstants.h"
 
 #if defined(JS_CODEGEN_ARM) || defined(JS_CODEGEN_ARM64) ||      \
-    defined(JS_CODEGEN_MIPS32) || defined(JS_CODEGEN_MIPS64) ||  \
-    defined(JS_CODEGEN_LOONG64) || defined(JS_CODEGEN_WASM32) || \
-    defined(JS_CODEGEN_RISCV64)
+    defined(JS_CODEGEN_MIPS64) || defined(JS_CODEGEN_LOONG64) || \
+    defined(JS_CODEGEN_WASM32) || defined(JS_CODEGEN_RISCV64)
 // Push return addresses callee-side.
 #  define JS_USE_LINK_REGISTER
 #endif
 
-#if defined(JS_CODEGEN_MIPS32) || defined(JS_CODEGEN_MIPS64) || \
-    defined(JS_CODEGEN_ARM64) || defined(JS_CODEGEN_LOONG64) || \
-    defined(JS_CODEGEN_RISCV64) || defined(JS_CODEGEN_ARM)
+#if defined(JS_CODEGEN_MIPS64) || defined(JS_CODEGEN_ARM64) ||    \
+    defined(JS_CODEGEN_LOONG64) || defined(JS_CODEGEN_RISCV64) || \
+    defined(JS_CODEGEN_ARM)
 // JS_CODELABEL_LINKMODE gives labels additional metadata
 // describing how Bind() should patch them.
 #  define JS_CODELABEL_LINKMODE
@@ -245,11 +244,13 @@ class ImmGCPtr {
   explicit ImmGCPtr(const gc::Cell* ptr) : value(ptr) {
     // Nursery pointers can't be used if the main thread might be currently
     // performing a minor GC.
-    MOZ_ASSERT_IF(ptr && !ptr->isTenured(), !CurrentThreadIsIonCompiling());
+    MOZ_ASSERT_IF(ptr && !ptr->isTenured(),
+                  !CurrentThreadIsOffThreadCompiling());
 
     // wasm shouldn't be creating GC things
     MOZ_ASSERT(!IsCompilingWasm());
   }
+  explicit ImmGCPtr(const JSOffThreadAtom* atom) : ImmGCPtr(atom->raw()) {}
 
  private:
   ImmGCPtr() : value(0) {}
@@ -643,6 +644,7 @@ namespace jit {
 
 // The base class of all Assemblers for all archs.
 class AssemblerShared {
+  wasm::InliningContext inliningContext_;
   wasm::CallSites callSites_;
   wasm::CallSiteTargetVector callSiteTargets_;
   wasm::TrapSites trapSites_;
@@ -650,6 +652,7 @@ class AssemblerShared {
   wasm::TryNoteVector tryNotes_;
   wasm::CodeRangeUnwindInfoVector codeRangesUnwind_;
   wasm::CallRefMetricsPatchVector callRefMetricsPatches_;
+  wasm::AllocSitePatchVector allocSitesPatches_;
 
 #ifdef DEBUG
   // To facilitate figuring out which part of SM created each instruction as
@@ -701,17 +704,16 @@ class AssemblerShared {
   template <typename... Args>
   void append(const wasm::CallSiteDesc& desc, CodeOffset retAddr,
               Args&&... args) {
-    enoughMemory_ &= callSites_.append(wasm::CallSite(desc, retAddr.offset()));
+    enoughMemory_ &= callSites_.append(desc, retAddr.offset());
     enoughMemory_ &= callSiteTargets_.emplaceBack(std::forward<Args>(args)...);
   }
-  void append(wasm::Trap trap, wasm::TrapSite site) {
-    enoughMemory_ &= trapSites_.append(trap, site);
+  void append(wasm::Trap trap, wasm::TrapMachineInsn insn, uint32_t pcOffset,
+              const wasm::TrapSiteDesc& desc) {
+    enoughMemory_ &= trapSites_.append(trap, insn, pcOffset, desc);
   }
   void append(const wasm::MemoryAccessDesc& access, wasm::TrapMachineInsn insn,
-              FaultingCodeOffset assemblerOffsetOfFaultingMachineInsn) {
-    append(wasm::Trap::OutOfBounds,
-           wasm::TrapSite(insn, assemblerOffsetOfFaultingMachineInsn,
-                          access.trapDesc()));
+              FaultingCodeOffset pcOffset) {
+    append(wasm::Trap::OutOfBounds, insn, pcOffset.get(), access.trapDesc());
   }
   void append(wasm::SymbolicAccess access) {
     enoughMemory_ &= symbolicAccesses_.append(access);
@@ -734,7 +736,11 @@ class AssemblerShared {
   void append(wasm::CallRefMetricsPatch patch) {
     enoughMemory_ &= callRefMetricsPatches_.append(patch);
   }
+  void append(wasm::AllocSitePatch patch) {
+    enoughMemory_ &= allocSitesPatches_.append(patch);
+  }
 
+  wasm::InliningContext& inliningContext() { return inliningContext_; }
   wasm::CallSites& callSites() { return callSites_; }
   wasm::CallSiteTargetVector& callSiteTargets() { return callSiteTargets_; }
   wasm::TrapSites& trapSites() { return trapSites_; }
@@ -746,6 +752,7 @@ class AssemblerShared {
   wasm::CallRefMetricsPatchVector& callRefMetricsPatches() {
     return callRefMetricsPatches_;
   }
+  wasm::AllocSitePatchVector& allocSitesPatches() { return allocSitesPatches_; }
 };
 
 // AutoCreatedBy pushes and later pops a who-created-these-insns? tag into the
@@ -774,6 +781,18 @@ class MOZ_RAII AutoCreatedBy {
   inline ~AutoCreatedBy() {}
 };
 #endif
+
+// Base class for architecture specific ABIArgGenerator classes.
+class ABIArgGeneratorShared {
+ protected:
+  ABIKind kind_;
+  uint32_t stackOffset_;
+
+  explicit ABIArgGeneratorShared(ABIKind kind);
+
+ public:
+  uint32_t stackBytesConsumedSoFar() const { return stackOffset_; }
+};
 
 }  // namespace jit
 }  // namespace js

@@ -15066,7 +15066,6 @@
   mirror: always
   rust: true
 
-<<<<<<< HEAD
 - name: network.http.http3.defense
   type: RelaxedAtomicUint32
   value: 0
@@ -15086,15 +15085,9 @@
 #  mirror: always
 #  rust: true
 
-
-# Send and receive IP ECN marks. Noop if network.http.http3.use_nspr_for_io is
-# true.
-- name: network.http.http3.ecn
-=======
 # Set IP ECN marks on HTTP3/QUIC UDP datagrams. Noop if
 # network.http.http3.use_nspr_for_io is true.
 - name: network.http.http3.ecn_mark
->>>>>>> FIREFOX_144_0_2_RELEASE
   type: RelaxedAtomicBool
   value: @IS_EARLY_BETA_OR_EARLIER@
   mirror: always

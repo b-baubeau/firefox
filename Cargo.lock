@@ -4666,7 +4666,6 @@ dependencies = [
 [[package]]
 name = "neqo-bin"
 version = "0.15.0"
-source = "git+https://github.com/mozilla/neqo?tag=v0.15.0#01e855911c2edf9745dafc02cf5156182d4fb1aa"
 dependencies = [
  "clap",
  "clap-verbosity-flag",
@@ -4675,6 +4674,7 @@ dependencies = [
  "log",
  "neqo-common",
  "neqo-crypto",
+ "neqo-defense",
  "neqo-http3",
  "neqo-transport",
  "neqo-udp",
@@ -4715,9 +4715,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "neqo-defense"
+version = "0.15.0"
+dependencies = [
+ "log",
+ "neqo-common",
+ "rand",
+]
+
+[[package]]
 name = "neqo-http3"
 version = "0.15.0"
-source = "git+https://github.com/mozilla/neqo?tag=v0.15.0#01e855911c2edf9745dafc02cf5156182d4fb1aa"
 dependencies = [
  "enumset",
  "log",
@@ -4735,7 +4743,6 @@ dependencies = [
 [[package]]
 name = "neqo-qpack"
 version = "0.15.0"
-source = "git+https://github.com/mozilla/neqo?tag=v0.15.0#01e855911c2edf9745dafc02cf5156182d4fb1aa"
 dependencies = [
  "log",
  "neqo-common",
@@ -4748,7 +4755,6 @@ dependencies = [
 [[package]]
 name = "neqo-transport"
 version = "0.15.0"
-source = "git+https://github.com/mozilla/neqo?tag=v0.15.0#01e855911c2edf9745dafc02cf5156182d4fb1aa"
 dependencies = [
  "enum-map",
  "enumset",
@@ -4757,6 +4763,7 @@ dependencies = [
  "mtu",
  "neqo-common",
  "neqo-crypto",
+ "neqo-defense",
  "qlog",
  "rustc-hash 2.1.1",
  "smallvec",
@@ -4767,7 +4774,6 @@ dependencies = [
 [[package]]
 name = "neqo-udp"
 version = "0.15.0"
-source = "git+https://github.com/mozilla/neqo?tag=v0.15.0#01e855911c2edf9745dafc02cf5156182d4fb1aa"
 dependencies = [
  "cfg_aliases",
  "libc",

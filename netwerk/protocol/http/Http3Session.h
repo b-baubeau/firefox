@@ -233,6 +233,8 @@ class Http3Session final : public nsAHttpTransaction, public nsAHttpConnection {
 
   Http3Stats GetStats();
 
+  nsresult ProcessStreamReady(Http3StreamBase* aStream);
+
  private:
   ~Http3Session();
 
@@ -269,6 +271,8 @@ class Http3Session final : public nsAHttpTransaction, public nsAHttpConnection {
 #ifndef ANDROID
   void EchOutcomeTelemetry();
 #endif
+
+  void StreamDelayed(Http3StreamBase* aStream);
 
   void StreamReadyToWrite(Http3StreamBase* aStream);
   void MaybeResumeSend();

@@ -561,7 +561,7 @@ nsresult Http3Session::ProcessEvents() {
             mStreamIdHash.Get(event.data_writable.stream_id);
 
         if (stream) {
-          StreamReadyToWrite(stream);
+          StreamDelayed(stream);
         }
       } break;
       case Http3Event::Tag::Reset:
@@ -1187,7 +1187,7 @@ bool Http3Session::AddStream(nsAHttpTransaction* aHttpTransaction,
     LOG3(("Http3Session::AddStream first session=%p trans=%p ", this,
           mFirstHttpTransaction.get()));
   }
-  StreamReadyToWrite(stream);
+  StreamDelayed(stream);
 
   return true;
 }
@@ -2129,7 +2129,7 @@ void Http3Session::TransactionHasDataToWrite(nsAHttpTransaction* caller) {
 
 void Http3Session::StreamHasDataToWrite(Http3StreamBase* aStream) {
   if (!IsClosing()) {
-    StreamReadyToWrite(aStream);
+    StreamDelayed(aStream);
   } else {
     LOG3(
         ("Http3Session::TransactionHasDataToWrite %p closed so not setting "
@@ -2730,6 +2730,33 @@ Http3Stats Http3Session::GetStats() {
   Http3Stats stats{};
   mHttp3Connection->GetStats(&stats);
   return stats;
+}
+
+//=========================================================================
+// Reordering
+//=========================================================================
+
+void Http3Session::StreamDelayed(Http3StreamBase* aStream) {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  LOG(("Http3Session::StreamDelayed %p %p", this, aStream));
+
+  if (aStream->IsDelayed()) {
+    return;
+  }
+
+  int randomDelay = StaticPrefs::network_http_http3_stream_delay_ms() *
+                    (rand() % 2);
+
+  uint64_t intervalMs = randomDelay;
+  aStream->SetupTimer(intervalMs);
+}
+
+nsresult Http3Session::ProcessStreamReady(Http3StreamBase* aStream) {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  LOG(("Http3Session::ProcessStreamReady %p %p", this, aStream));
+
+  StreamReadyToWrite(aStream);
+  return NS_OK;
 }
 
 }  // namespace mozilla::net

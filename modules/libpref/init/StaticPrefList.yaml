@@ -15085,6 +15085,11 @@
 #  mirror: always
 #  rust: true
 
+- name: network.http.http3.stream_delay_ms
+  type: RelaxedAtomicUint32
+  value: 10
+  mirror: always
+
 # Set IP ECN marks on HTTP3/QUIC UDP datagrams. Noop if
 # network.http.http3.use_nspr_for_io is true.
 - name: network.http.http3.ecn_mark

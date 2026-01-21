@@ -10,10 +10,12 @@
 #include "ARefBase.h"
 #include "mozilla/WeakPtr.h"
 #include "nsIClassOfService.h"
+#include "nsITimer.h"
+#include "Http3Session.h"
 
 namespace mozilla::net {
 
-class Http3Session;
+// class Http3Session;
 class Http3Stream;
 class Http3WebTransportSession;
 class Http3WebTransportStream;
@@ -55,6 +57,10 @@ class Http3StreamBase : public SupportsWeakPtr, public ARefBase {
   void SetInTxQueue(bool aValue) { mInTxQueue = aValue; }
   bool IsInTxQueue() const { return mInTxQueue; }
 
+  void SetupTimer(uint64_t intervalMs);
+
+  bool IsDelayed() const { return mDelayed; }
+
  protected:
   ~Http3StreamBase();
 
@@ -67,6 +73,28 @@ class Http3StreamBase : public SupportsWeakPtr, public ARefBase {
   bool mFin{false};
   bool mResetRecv{false};
   bool mInTxQueue{false};
+  bool mDelayed{false};
+
+  nsresult ProcessTimeout();
+
+  // nsITimerCallback is implemented on a subclass to avoid conflicts.
+  class TimerCallback final : public nsITimerCallback, public nsINamed {
+   public:
+    NS_DECL_ISUPPORTS
+    NS_DECL_NSITIMERCALLBACK
+    NS_DECL_NSINAMED
+
+    explicit TimerCallback(Http3StreamBase* aHttp3StreamBase);
+
+   private:
+    ~TimerCallback() = default;
+
+    RefPtr<Http3StreamBase> mHttp3StreamBase;
+  };
+
+  nsCOMPtr<nsITimer> mTimer;
+  RefPtr<TimerCallback> mTimerCallback;
+
 };
 
 }  // namespace mozilla::net

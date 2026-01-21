@@ -505,5 +505,57 @@ bool Http3Stream::PriorityIncremental() {
   return mPriorityIncremental;
 }
 
+// Http3StreamBase
+
+void Http3StreamBase::SetupTimer(uint64_t intervalMs) {
+  LOG(
+    ("Http3Session::SetupTimer to %" PRIu64 "ms [this=%p].", intervalMs, this));
+
+  if (!mTimerCallback) {
+    mTimerCallback = MakeRefPtr<TimerCallback>(this);
+  }
+
+  if (!mTimer) {
+    mTimer = NS_NewTimer();
+  }
+
+  nsresult rv = mTimer->InitWithCallback(mTimerCallback, intervalMs,
+                                                    nsITimer::TYPE_ONE_SHOT);
+  mDelayed = true;
+  MOZ_ASSERT(NS_SUCCEEDED(rv));
+}
+
+nsresult Http3StreamBase::ProcessTimeout() {
+  MOZ_ASSERT(OnSocketThread(), "not on socket thread");
+  LOG(("Http3StreamBase::ProcessTimeout %p", this));
+  mDelayed = false;
+  return mSession->ProcessStreamReady(this);
+}
+
+// nsITimerCallback
+
+Http3StreamBase::TimerCallback::TimerCallback(
+    Http3StreamBase* aHttp3StreamBase)
+    : mHttp3StreamBase(aHttp3StreamBase) {}
+
+NS_IMPL_ISUPPORTS(Http3StreamBase::TimerCallback, nsITimerCallback,
+                  nsINamed)
+
+NS_IMETHODIMP
+Http3StreamBase::TimerCallback::Notify(nsITimer* aTimer) {
+  mHttp3StreamBase->mTimer = nullptr;
+
+  nsresult rv = mHttp3StreamBase->ProcessTimeout();
+  return NS_OK;
+}
+
+// nsINamed
+
+NS_IMETHODIMP
+Http3StreamBase::TimerCallback::GetName(nsACString& aName) {
+  aName.AssignLiteral("nsIncrementalDownload");
+  return NS_OK;
+}
+
 }  // namespace net
 }  // namespace mozilla

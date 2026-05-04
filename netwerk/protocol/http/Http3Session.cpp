@@ -1071,8 +1071,7 @@ void Http3Session::SetupTimer(uint64_t aTimeout) {
     return;
   }
 
-  LOG3(
-      ("Http3Session::SetupTimer to %" PRIu64 "ms [this=%p].", aTimeout, this));
+  LOG3(("Http3Session::SetupTimer to %" PRIu64 "ms [this=%p].", aTimeout, this));
 
   // Remember the time when the timer should trigger.
   mTimerShouldTrigger =
@@ -2736,24 +2735,57 @@ Http3Stats Http3Session::GetStats() {
 // Reordering
 //=========================================================================
 
+int poissonRandom(double mean) {
+  int k = 0;
+  double L = exp(-mean);
+  double p = 1.0;
+
+  do {
+    k++;
+    double u = (double) rand() / RAND_MAX;
+    p *= u;
+  } while (p > L);
+
+  return k - 1;
+}
+
 void Http3Session::StreamDelayed(Http3StreamBase* aStream) {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
-  LOG(("Http3Session::StreamDelayed %p %p", this, aStream));
+  LOG3(("Http3Session::StreamDelayed %p %p", this, aStream));
 
   if (aStream->IsDelayed()) {
     return;
   }
 
-  int randomDelay = StaticPrefs::network_http_http3_stream_delay_ms() *
-                    (rand() % 2);
+  auto distribution = StaticPrefs::network_http_http3_stream_delay_distribution();
+  uint64_t mean = StaticPrefs::network_http_http3_stream_delay_mean_ms();
+  uint64_t granularity = StaticPrefs::network_http_http3_stream_delay_granularity_ms();
+  MOZ_ASSERT(granularity > 0, "granularity should be greater than 0");
+  
+  uint64_t intervalMs = 0;
+  if (*distribution == "none"_ns) {
+    intervalMs = 0;
+  } else if (*distribution == "constant"_ns) {
+    intervalMs = mean;
+  } else if (*distribution == "boolean"_ns) {
+    NS_WARNING_ASSERTION(granularity == 2 * mean, "granularity can only be equal to 2*mean for boolean distribution, ignoring granularity");
+    intervalMs = RandomUint64().valueOr(0) % 2 == 0 ? 0 : 2 * mean;
+  } else if (*distribution == "uniform"_ns) {
+    MOZ_ASSERT(mean % granularity == 0, "mean should be a multiple of granularity for uniform distribution");
+    intervalMs = RandomUint64().valueOr(0) % (mean / granularity + 1) * granularity;
+  } else if (*distribution == "poisson"_ns) {
+    intervalMs = poissonRandom(static_cast<double>(mean) / granularity) * granularity;
+  } else {
+    MOZ_ASSERT_UNREACHABLE("Unknown delay law, use none, constant, boolean, uniform or poisson");
+    intervalMs = 0;
+  }
 
-  uint64_t intervalMs = randomDelay;
   aStream->SetupTimer(intervalMs);
 }
 
 nsresult Http3Session::ProcessStreamReady(Http3StreamBase* aStream) {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
-  LOG(("Http3Session::ProcessStreamReady %p %p", this, aStream));
+  LOG3(("Http3Session::ProcessStreamReady %p %p", this, aStream));
 
   StreamReadyToWrite(aStream);
   return NS_OK;

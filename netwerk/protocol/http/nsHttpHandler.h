@@ -506,6 +506,7 @@ class nsHttpHandler final : public nsIHttpProtocolHandler,
 
   static bool GetParentalControlsEnabled() { return sParentalControlsEnabled; }
   static void UpdateParentalControlsEnabled(bool waitForCompletion);
+  [[nodiscard]] nsresult SetAcceptEncodings(const char*, bool mIsSecure);
 
  private:
   nsHttpHandler();
@@ -526,7 +527,6 @@ class nsHttpHandler final : public nsIHttpProtocolHandler,
   void PrefsChanged(const char* pref);
 
   [[nodiscard]] nsresult SetAcceptLanguages();
-  [[nodiscard]] nsresult SetAcceptEncodings(const char*, bool mIsSecure);
 
   [[nodiscard]] nsresult InitConnectionMgr();
 

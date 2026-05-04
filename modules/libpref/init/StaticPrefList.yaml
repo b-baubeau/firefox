@@ -15085,9 +15085,24 @@
 #  mirror: always
 #  rust: true
 
-- name: network.http.http3.stream_delay_ms
+- name: network.http.http3.stream_delay_distribution
+  type: DataMutexString
+  value: "none"
+  mirror: always
+
+- name: network.http.http3.stream_delay_mean_ms
   type: RelaxedAtomicUint32
-  value: 10
+  value: 0
+  mirror: always
+
+- name: network.http.http3.stream_delay_granularity_ms
+  type: RelaxedAtomicUint32
+  value: 1
+  mirror: always
+
+- name: network.http.random_compression.enabled
+  type: RelaxedAtomicBool
+  value: false
   mirror: always
 
 # Set IP ECN marks on HTTP3/QUIC UDP datagrams. Noop if

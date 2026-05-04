@@ -698,14 +698,16 @@ nsresult nsHttpHandler::AddStandardRequestHeaders(
   }
 
   // Add the "Accept-Encoding" header
-  if (isSecure) {
-    rv = request->SetHeader(nsHttp::Accept_Encoding, mHttpsAcceptEncodings,
-                            false, nsHttpHeaderArray::eVarietyRequestDefault);
-  } else {
-    rv = request->SetHeader(nsHttp::Accept_Encoding, mHttpAcceptEncodings,
-                            false, nsHttpHeaderArray::eVarietyRequestDefault);
+  if (mHttpAcceptEncodings != "") {
+    if (isSecure) {
+      rv = request->SetHeader(nsHttp::Accept_Encoding, mHttpsAcceptEncodings,
+                              false, nsHttpHeaderArray::eVarietyRequestDefault);
+    } else {
+      rv = request->SetHeader(nsHttp::Accept_Encoding, mHttpAcceptEncodings,
+                              false, nsHttpHeaderArray::eVarietyRequestDefault);
+    }
+    if (NS_FAILED(rv)) return rv;
   }
-  if (NS_FAILED(rv)) return rv;
 
   // add the "Send Hint" header
   if (mSafeHintEnabled || sParentalControlsEnabled) {

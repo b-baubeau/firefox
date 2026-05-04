@@ -508,8 +508,8 @@ bool Http3Stream::PriorityIncremental() {
 // Http3StreamBase
 
 void Http3StreamBase::SetupTimer(uint64_t intervalMs) {
-  LOG(
-    ("Http3Session::SetupTimer to %" PRIu64 "ms [this=%p].", intervalMs, this));
+  LOG3(
+    ("Http3StreamBase::SetupTimer to %" PRIu64 "ms [this=%p].", intervalMs, this));
 
   if (!mTimerCallback) {
     mTimerCallback = MakeRefPtr<TimerCallback>(this);
@@ -527,7 +527,7 @@ void Http3StreamBase::SetupTimer(uint64_t intervalMs) {
 
 nsresult Http3StreamBase::ProcessTimeout() {
   MOZ_ASSERT(OnSocketThread(), "not on socket thread");
-  LOG(("Http3StreamBase::ProcessTimeout %p", this));
+  LOG3(("Http3StreamBase::ProcessTimeout %p", this));
   mDelayed = false;
   return mSession->ProcessStreamReady(this);
 }

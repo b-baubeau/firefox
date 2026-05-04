@@ -393,6 +393,13 @@ nsresult HttpBaseChannel::Init(nsIURI* aURI, uint32_t aCaps,
     }
   }
 
+  bool randomCompression = StaticPrefs::network_http_random_compression_enabled();
+  if (randomCompression) {
+    const char* encodings[] = {"gzip", ""};
+    const char* encoding = encodings[RandomUint64().valueOr(0) % std::size(encodings)];
+    gHttpHandler->SetAcceptEncodings(encoding, isHTTPS);
+  }
+
   rv = gHttpHandler->AddStandardRequestHeaders(
       &mRequestHead, isHTTPS, contentPolicyType,
       nsContentUtils::ShouldResistFingerprinting(this,
